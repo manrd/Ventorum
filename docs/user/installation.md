@@ -15,11 +15,19 @@ pip install -e .
 | OpenMDAO | `pip install -e .[mdo]` | `openmdao` (Apache-2.0), for the OpenMDAO components (`ventorum.mdo`; see [How to use Ventorum in OpenMDAO](how_to_openmdao)) |
 | Study | `pip install -e .[study]` | `jax[cpu]`; no module of the package imports it |
 
-The required dependencies are `numpy`, `scipy`, `matplotlib`, `numba` (compiled CPU kernels), `threadpoolctl` (thread limits of the BLAS and OpenMP pools in the parallel plan) and `torch` (GPU kernels and the GPU pipelines). The GPU pipelines also need a GPU that PyTorch can use: an NVIDIA GPU with a CUDA driver and the CUDA build of PyTorch, or an AMD GPU with a ROCm build of PyTorch. The `gpu` extra (NVIDIA Warp) is optional and adds the Warp kernels on NVIDIA GPUs (see [Run solves on the GPU](how_to_gpu)). On a machine with no GPU you can install the smaller CPU build of PyTorch first:
+The required dependencies are `numpy`, `scipy`, `matplotlib`, `numba` (compiled CPU kernels), `threadpoolctl` (thread limits of the BLAS and OpenMP pools in the parallel plan) and `torch` (PyTorch CPU and GPU kernels, GPU pipelines and adjoint gradients). PyTorch stays a required dependency because the hardware tuner can only select installed backends. The GPU pipelines also need a GPU that PyTorch can use: an NVIDIA GPU with a CUDA driver and the CUDA build of PyTorch, or an AMD GPU with a ROCm build of PyTorch. The `gpu` extra (NVIDIA Warp) is optional and adds the Warp kernels on NVIDIA GPUs (see [Run solves on the GPU](how_to_gpu)).
+
+On a machine without a GPU, install the CPU-only PyTorch wheel from the PyTorch index first, then install Ventorum. This route avoids the large CUDA download on Linux:
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -e .
 ```
+
+The source distribution includes the Cython files and the generated C
+files. An isolated build installs Cython as a build dependency. A build
+from the source distribution without build isolation can use the C files
+when Cython is unavailable. Binary wheels omit the generated C files.
 
 The Cython kernels are optional. If the compiler setup, compilation or link
 step fails, the build prints one note with the cause. The installation

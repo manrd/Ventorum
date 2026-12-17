@@ -230,6 +230,10 @@ The source strengths $\sigma_j$ are known directly from the surface geometry and
 
 ### Wake model and Kutta options
 
+The following description applies to the default rigid wake.
+For an experimental steady calculation with a moving sheet, see
+[Experimental relaxed wake](panel3d.md#experimental-relaxed-wake).
+
 Lifting surfaces shed flat vortex sheets from their trailing edges, one strip of panels per trailing-edge panel pair. The default wake length is 50 times the largest streamwise chord of the mesh (the largest x extent of a section). In free air the wake panels extend downstream along the body $+x$ axis, so the influence matrix does not change with the flight condition and one factorization serves a whole sweep. The free-air wake does not turn with the free stream, so the Trefftz plane is normal to the body $x$ axis. The far-field drag is then the induced force along the body $x$ axis, not along the free stream. Its relative difference to the drag of a wake along the free stream is of order $\sin^2 \alpha$ (an estimate, not a measured value: about 1 % of $C_{D_i}$ at $\alpha = 6$ deg and 7 % at 15 deg). The solver has no option for a free-stream wake in free air. In ground effect the wake follows the free stream, parallel to the ground: the matrix depends on the attitude in ground effect anyway, and no wake panel goes below the ground plane.
 
 The aircraft solver uses the physical span of the main surface to check
@@ -537,7 +541,22 @@ L'_j = \frac{L_j}{w_j}, \qquad
 C_{l, j}^{\infty} = \frac{2 \Gamma_j}{V_\infty c_j} = \frac{L'_j}{q_\infty c_j}.
 ```
 
-$\mathbf{U}_{qc, j}$ is the onset velocity (the free stream and the velocity of the body rates about the moment reference point, without the induced velocity) at the strip quarter-chord point, the leading edge of the strip at its mid span fraction plus $c_j / 4$ in $x$. This is the rule of the lattice strip $C_l$ (see the [rotation rates page](rotation_rates.md)). Without body rates $q_j = q_\infty$. $C_{l, j}$ is `Cl`, and the effective angle $\alpha_{L0} + C_{l, j} / a_0$ uses it. $C_{l, j}^{\infty}$ is `Cl_freestream`, with the same rule as the lattice strips: `Cl_freestream * q_inf * c` is $\rho_\infty V_\infty \Gamma_j$. It stays on $q_\infty$ also with body rates. The strip `Cm_section` is $\mathbf M_{qc,j} \cdot \hat{\mathbf e}_j / (q_j S_j c_j)$. The pressure moment $\mathbf M_{qc,j}$ [N m] is about the strip quarter chord. The local dynamic pressure is the same as for $C_{l,j}$. The strip `Cd_i` stays on $q_\infty$ also with body rates: it is a part of the total induced drag, which uses $q_\infty$. With body rates $C_{l, j} = C_{l, j}^{\infty} \, (V_\infty / \lVert \mathbf{U}_{qc, j} \rVert)^2 \, w_j c_j / S_j$. A yaw rate changes $\lVert \mathbf{U}_{qc} \rVert$ to first order in $r y / V_\infty$, so the two coefficients then differ by a relative amount of about $2 \lvert r y \rvert / V_\infty$ at the span station $y$. Without body rates $C_{l, j}$ and $C_{l, j}^{\infty}$ differ only by $S_j / (w_j c_j)$: they are equal when the chord at the strip mid span fraction is the mean of the edge chords (constant chord, or a linear taper with uniform spacing). With a taper and a cosine spacing the strip mid span fraction is not the middle of the strip, and the two differ slightly (most at the tip strip): on a taper 0.4 wing with cosine spacing and 16 strips per semi-span the difference is 0.36 % at the tip strip. The difference is kept on purpose: $C_{l, j}$ is the pressure lift of the real strip area $S_j$, and $C_{l, j}^{\infty}$ keeps the identity `Cl_freestream * q_inf * c` $= \rho_\infty V_\infty \Gamma_j$ of the lattice strips.
+$\mathbf{U}_{qc, j}$ is the onset velocity (the free stream and the velocity of the body rates about the moment reference point, without the induced velocity) at the strip quarter-chord point, the leading edge of the strip at its mid span fraction plus $c_j / 4$ in $x$. This is the rule of the lattice strip $C_l$ (see the [rotation rates page](rotation_rates.md)). Without body rates $q_j = q_\infty$. $C_{l, j}$ is `Cl`, and the effective angle $\alpha_{L0} + C_{l, j} / a_0$ uses it. $C_{l, j}^{\infty}$ is `Cl_freestream`, with the same rule as the lattice strips: `Cl_freestream * q_inf * c` is $\rho_\infty V_\infty \Gamma_j$. It stays on $q_\infty$ also with body rates. The strip `Cm_section` is $\mathbf M_{qc,j} \cdot \hat{\mathbf e}_j / (q_j S_j c_j)$. The pressure moment $\mathbf M_{qc,j}$ [N m] is about the strip quarter chord. The local dynamic pressure is the same as for $C_{l,j}$. The strip `Cd_i` stays on $q_\infty$ also with body rates: it is a part of the total induced drag, which uses $q_\infty$. With body rates $C_{l, j} = C_{l, j}^{\infty} \, (V_\infty / \lVert \mathbf{U}_{qc, j} \rVert)^2 \, w_j c_j / S_j$. A yaw rate changes $\lVert \mathbf{U}_{qc} \rVert$ to first order in $r y / V_\infty$, so the two coefficients then differ by a relative amount of about $2 \lvert r y \rvert / V_\infty$ at the span station $y$.
+
+Without body rates, $C_{l,j}^{\infty}/C_{l,j}=S_j/(w_j c_j)$ for nonzero strip lift.
+The coefficients agree when the chord at the mid span fraction equals
+the mean of the two edge chords. This holds for a constant chord and
+for a linear taper with uniform spacing. With cosine spacing, the
+midpoint in the spacing parameter can differ from the geometric
+midpoint of the strip. On a tapered wing this changes the chord in
+the denominator. The strip coefficient `Cl` uses the actual strip area.
+The coefficient `Cl_freestream` preserves the lift per unit span
+identity of the lattice strips.
+
+:::{include} ../_measured.inc
+:start-after: <!-- tip-lift:start -->
+:end-before: <!-- tip-lift:end -->
+:::
 
 #### Yaw damping from pressure
 
@@ -691,7 +710,7 @@ page and equation numbers for right preconditioning: to be checked.
 ## Assumptions
 
 - Steady, incompressible, irrotational potential flow.
-- Thin vortex wake without roll-up, shed along the body axis in free air and along the free stream in ground effect.
+- By default, a thin rigid wake along the body axis in free air and along the free stream in ground effect.
 - Rigid aircraft geometry and rigid ground plane.
 - Attached potential flow without flow separation or stall.
 
@@ -700,10 +719,26 @@ page and equation numbers for right preconditioning: to be checked.
 - Use pre-stall conditions at a speed of Mach 0.3 or less. The panel method refuses a positive `FlightCondition.mach`. See the [compressibility envelope](compressibility.md#envelope).
 - Closed, watertight surface meshes without self-intersections.
 - In ground effect, ground clearance of the body and the wake above zero (ground strikes raise `GroundStrikeError`, a `ValueError`).
-- No wake sheet touches or crosses another closed surface: the wake is rigid and flat, so a surface directly behind another surface at the same height is refused with `ValidityError` (see the panel solver chapter, section *Wake Through Another Surface*). The solver keeps this refusal. A wake that ends at a body and continues from it (the wake model of B. Maskew, "Program VSAERO theory document", NASA CR-4023, 1987) is not modelled.
+- No wake sheet may touch or cross another closed surface. A surface directly behind another surface at the same height can make the initial sheet invalid. Both wake options refuse this case with `ValidityError` (see the panel solver chapter, section *Wake Through Another Surface*). A wake that ends at a body and continues from it (the wake model of B. Maskew, "Program VSAERO theory document", NASA CR-4023, 1987) is not modelled.
 - **Chordwise bias.** The low-order scheme (constant-strength source and doublet panels) at a trailing edge with a finite angle gives a lift that is low by about $(55 \text{ to } 85)/n_\text{chord}$ percent, for $t/c$ from 6 to 24 %. At the default `n_chord` of 40 the rule gives a lift 1.4 to 2.1 % low. The 2D panel scheme of the same kind has the same error, so it is a property of the method, not a defect. Each 3D panel result gets a trust note with the bias range for its `n_chord` (no penalty). The Richardson extrapolation in `n_chord` estimates the error of a mesh: see [Run the 3D panel method](../user/how_to_panel3d.md), section *Estimate the chordwise error*.
 - **Roll-rate side force.** The flat tip cap has one panel across the thickness and a chordwise-only surface gradient, so a planar wing gets $C_{Y_p} = 0$ by construction of the cap model, not by the physics (see [Body rates](rotation_rates.md), section *Envelope*).
-- **Coarse-mesh leading-edge speed.** The least-squares node values of the surface gradient (see *Tangential velocity and pressure coefficient*) are exact for a field that is linear in the node tangent plane. At the leading edge of a coarse cosine chord the doublet strength is strongly curved across the nose, and the node value on the leading-edge fold is too low for it. The first upper panel row (chord index 0) is then too slow. On the AR 8 rectangular NACA 0012 wing of the yaw-rate test (16 spanwise panels per semi-span, alpha 4 deg), the median speed error of that row against a 48-panel chord (interpolated at the same $x$ on the same station) is -9.6 % with 16 chordwise panels (-9.2 % at $y = 0.2$ m), -6.3 % with 24 and -1.1 % with 32. The error falls with chord refinement; span refinement alone does not remove it. Rows 1 and 2 are good. The error acts on the leading-edge suction, so it moves the near-field values of the axial pressure force on coarse wings, most of all the near-field yaw damping.
+- **Pitching moment of a thin cambered wing.** Refine the chord for
+  $C_m$ even if $C_L$ changes little. Compare wings of the same aspect
+  ratio at the same reference height. See the
+  [quarter-chord moment check](panel3d.md#quarter-chord-moment-of-a-thin-cambered-wing).
+- **Coarse-mesh leading-edge speed.** The least-squares fit at a node
+  is exact for a field that is linear in the node tangent plane.
+  The doublet strength varies rapidly across the nose. On a coarse
+  cosine mesh the fit gives too low a speed on the first upper row.
+  This changes the leading-edge suction and the axial pressure force.
+  The near-field yaw damping is particularly sensitive to this error.
+  Refine the chord to resolve the nose. Span refinement alone cannot
+  resolve this variation along the chord.
+
+  :::{include} ../_measured.inc
+  :start-after: <!-- row-speed:start -->
+  :end-before: <!-- row-speed:end -->
+  :::
 
   :::{include} ../_measured.inc
   :start-after: <!-- yaw-damping:start -->
@@ -731,7 +766,10 @@ page and equation numbers for right preconditioning: to be checked.
   checks that the difference from the lattice decreases on each step,
   and that the finest of these meshes agrees with the lattice at the
   original tolerance.
-  The row speeds come from `test_coarse_leading_edge_row_speed_converges_with_the_chord` in `tests/test_panel3d_rotation_pressure.py`. The script `validation/document_numbers.py` computes the derivatives with the central differences of the yaw-rate tests.
+  The script `validation/document_numbers.py` computes the row speeds
+  and the yaw derivatives. The speed check in
+  `tests/test_panel3d_rotation_pressure.py` uses the same interpolated
+  reference. The yaw-rate tests use central differences.
 
 - **Dihedral breaks.** At a dihedral break inside a surface (a gull wing), the peak of the strip lift at the break grows as the mesh is refined, so the strip loads next to the break are not converged. A break above `ventorum.core.trust.DIHEDRAL_BREAK_NOTE_DEG` (5 deg) gives a trust note (no penalty). Use the integrated loads.
 

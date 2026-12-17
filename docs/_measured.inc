@@ -12,6 +12,14 @@ For the aircraft in `examples/15_free_flight.py` at alpha = 4 deg with 8 chordwi
 In `examples/15_free_flight.py`, the wing-tail aircraft has a mass of 80 kg and I_yy = 24 kg m^2. It flies at 25 m/s and alpha = 4 deg with z and pitch free. With steady trim, a 2 deg sine elevator doublet gives a minimum pitch of -0.237 deg. With the pitch damper `delta = doublet + 0.10 pitch_dot`, the minimum is -0.189 deg.
 <!-- free-flight:end -->
 
+<!-- tip-lift:start -->
+The wing has a linear taper ratio of 0.4 and 16 cosine strips per semi-span. With positive strip lift and zero body rates, `Cl_freestream` exceeds `Cl` by 0.36 % on the tip strip.
+<!-- tip-lift:end -->
+
+<!-- row-speed:start -->
+On the rectangular NACA 0012 wing of aspect ratio 8 at 4 deg, use 16 strips per semi-span and zero body rates. Interpolate the speed on a 48-panel reference chord at the same streamwise position and span station. The median relative speed error of the first upper row is -10.2 % with 16, -7.5 % with 24 and -1.7 % with 32 chordwise panels.
+<!-- row-speed:end -->
+
 <!-- yaw-damping:start -->
 The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.001702 on the 40 x 8 vortex lattice (a known limit, marked `xfail` in `tests/test_panel3d_rotation_pressure.py`). With chord refinement it is -0.002286 on 24 x 24, -0.002165 on 32 x 32 and -0.002235 on 16 x 32. The far-field value from `Cn_trefftz` does not use the surface gradient. It is -0.001962 on 16 x 16, -0.001934 on 24 x 24 and -0.001924 on 32 x 32. On 16 x 16 its magnitude exceeds the lattice near-field value by 15.2 % and the lattice far-field value by 20.4 %.
 <!-- yaw-damping:end -->

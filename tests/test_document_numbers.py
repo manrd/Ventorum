@@ -16,6 +16,8 @@ DOCS = ROOT / "docs"
     ("user/how_to_time_response", "time-response"),
     ("user/how_to_free_flight", "start-load"),
     ("user/how_to_free_flight", "free-flight"),
+    ("theory/ventorum_3dp", "tip-lift"),
+    ("theory/ventorum_3dp", "row-speed"),
     ("theory/ventorum_3dp", "yaw-damping"),
     ("theory/panel3d", "span-convergence"),
 ])
@@ -37,6 +39,37 @@ def test_quick_start_matches_the_cpu_solve():
     assert numbers.update_readme(readme, numbers.quick_start()) == readme
     with pytest.raises(ValueError, match="quickstart-output"):
         numbers.update_readme(readme.replace("quickstart-output:end", "missing"), "example")
+
+
+def test_tip_lift_difference_uses_the_tapered_strip_area():
+    """Check the lift ratio [-] from the cosine stations of the last strip."""
+    from validation import document_numbers as numbers
+
+    # The last strip extends from theta = pi - step to pi.
+    step = np.pi / 16
+
+    def chord(angle):
+        return 1.0 - 0.6 * (1.0 - np.cos(angle)) / 2.0
+
+    mean = (chord(np.pi - step) + chord(np.pi)) / 2.0
+    middle = chord(np.pi - step / 2.0)
+    ratio = mean / middle
+    assert numbers._tip_lift_ratio() == pytest.approx(ratio, rel=1e-12, abs=1e-14)
+    difference = 100.0 * (ratio - 1.0)
+    text = numbers._tip_lift()
+    assert "positive strip lift" in text
+    assert f"`Cl_freestream` exceeds `Cl` by {difference:.2f} %" in text
+
+
+@pytest.mark.parametrize("cl", [0.0, -1.0])
+def test_tip_lift_requires_positive_strip_lift(monkeypatch, cl):
+    """Reject zero or negative tip lift before division."""
+    from validation import document_numbers as numbers
+
+    strips = SimpleNamespace(y=[0.5, 1.0], Cl=[1.0, cl], Cl_freestream=[1.0, cl])
+    monkeypatch.setattr(numbers.vt, "analyze", lambda *args, **kwargs: SimpleNamespace(spanwise=[strips]))
+    with pytest.raises(ValueError, match="positive strip lift"):
+        numbers._tip_lift()
 
 
 def test_panel_manual_uses_the_formal_order_for_the_grid_convergence_index():
@@ -137,20 +170,41 @@ def test_yaw_damping_shares_one_mesh_and_matches_single_solves(method, fold, mon
     assert calls == [method]
 
 
+@pytest.mark.parametrize("span,sweep,taper", [(8.0, 0.0, 1.0), (5.0, 30.0, 1.0), (1.0, 0.0, 0.5)])
+def test_span_table_uses_the_same_trefftz_drag_as_the_factory(span, sweep, taper):
+    """Check the induced drag [-] before the table rounds it."""
+    from validation import document_numbers as numbers
+
+    vt = numbers.vt
+    root = 1.0 if taper == 1 else 2 * span / (8 * (1 + taper))
+    wing = vt.LiftingSurface(semi_span=span / 2, sweep_le=np.radians(sweep), sections=[
+        vt.WingSection(eta, chord, x_le=-0.25 * chord if taper != 1 else None, shape="0012")
+        for eta, chord in ((0.0, root), (1.0, root * taper))
+    ])
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    condition = vt.FlightCondition(alpha=np.radians(4.0))
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=8, n_chord=16, panel_backend="numba")
+    expected = vt.analyze(aircraft, condition, settings).totals.CDi
+    panel = numbers._panel_solver(aircraft, settings)
+    assert panel.mesh.half
+    assert panel.solve(condition).CDi_trefftz == expected
+
+
 def test_swept_wing_keeps_its_leading_edge_sweep(monkeypatch):
     """Explicit section offsets would override the sweep in the convergence table."""
     from validation import document_numbers as numbers
 
     sweeps = []
 
-    def solve(aircraft, condition, settings):
+    def panel_solver(aircraft, settings):
         wing = aircraft.surfaces[0]
         if wing.sweep_le:
             sweeps.append(wing.sweep_le)
             assert all(section.x_le is None for section in wing.sections)
-        return SimpleNamespace(totals=SimpleNamespace(CDi=1.0 / settings.n_panels))
+        return SimpleNamespace(solve=lambda condition: SimpleNamespace(CDi_trefftz=1.0 / settings.n_panels))
 
-    monkeypatch.setattr(numbers, "make_solver", lambda name: SimpleNamespace(solve=solve))
+    monkeypatch.setattr(numbers, "_panel_solver", panel_solver)
     assert "1.00, 1.00" in numbers._span_convergence()
     assert len(sweeps) == 4
 

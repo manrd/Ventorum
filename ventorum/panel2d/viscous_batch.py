@@ -15,7 +15,7 @@ Jacobian code (:mod:`ventorum.panel2d.vii` and
   solver through both legs and all restart attempts. The full tuner
   measures workers and threads per worker together.
 * On the other paths, pass p takes the p-th angle of every sequence. Within a pass, the cases
-  with the same node and wake counts are solved together: one batched
+  with the same node, wake and source counts are solved together in one batched
   Newton iteration whose edge velocities, mass-defect influence matrices
   and linear solves (``torch.linalg.solve`` on the batch) run on the chosen
   device. The residuals and Jacobians of the equations are computed on the
@@ -469,7 +469,7 @@ def _cpu_sequence(plan):
 
 def _pass(items, bk, upward):
     """Solve one angle of each sequence: a batched first attempt, then the fallbacks per case."""
-    work = []
+    groups: dict = {}
     for plan, alpha in items:
         c = plan["case"]
         if plan["prev"] is None:
@@ -492,12 +492,11 @@ def _pass(items, bk, upward):
             reason = f"singular: a linear system of the angle setup is singular ({exc}) before a solve at this angle"
             plan["rows"][float(alpha)] = vs._failed_row(alpha, plan["body"], reason)
             continue
-        work.append((plan, alpha, setup, start))
-    groups: dict = {}
-    for w in work:
-        key = (w[2].n, w[2].nw, w[0]["case"].tol, w[0]["case"].max_iter, w[0]["rules"])
-        groups.setdefault(key, []).append(w)
-    for (_, _, tol, max_iter, rules), grp in groups.items():
+        # A blunt edge adds a gap source panel without adding a node.
+        shape = (setup.n, setup.nw, setup.n_src)
+        key = (shape, c.tol, c.max_iter, plan["rules"])
+        groups.setdefault(key, []).append((plan, alpha, setup, start))
+    for (_, tol, max_iter, rules), grp in groups.items():
         # The first attempt of the angle: the iteration limit is cut to the work budget.
         cap = max_iter if rules.work_budget <= 0 else min(max_iter, rules.work_budget)
         results = vii.newton_solve([w[2] for w in grp], [w[3] for w in grp], tol=tol, max_iter=cap,

@@ -104,6 +104,27 @@ def _solve(polar=None, *, wing=None, settings=None, conditions=None, **kwargs):
     )
 
 
+@pytest.mark.slow
+def test_fixed_lift_inverts_panel_reference_curve(monkeypatch):
+    captured = _capture_references(monkeypatch)
+    _solve()
+    polars = _reference_polars(captured["refs"], cm=(-0.05, 0., 0.13, 0.))
+    base = _solve(polars)
+    result = _solve(polars, decambering="fixed_lift")
+    assert base.converged and result.converged
+    assert np.asarray(base.totals.CL).tobytes() == np.asarray(result.totals.CL).tobytes()
+    assert base.spanwise[0].Cl.tobytes() == result.spanwise[0].Cl.tobytes()
+    d = result.details
+    assert not d["post_stall_strips"].any()
+    assert set(d["strip_flags"]) == {"attached"} and d["moment_applied"].all()
+    for i, angle in enumerate(d["alpha_polar"]):
+        lift, slope = polars[i].curve.evaluate(angle)
+        assert slope > 0
+        assert lift == pytest.approx(base.spanwise[0].Cl[i], abs=1e-14, rel=1e-12)
+        cm = d["cm_section_inviscid"][i] + d["delta_cm"][i]
+        assert cm == pytest.approx(polars[i].Cm(angle), abs=1e-14, rel=1e-12)
+
+
 @pytest.mark.parametrize("flap", [False, True])
 def test_missing_moment_keeps_pressure_moment(flap):
     wing = _wing(shape="4412")

@@ -92,6 +92,8 @@ def test_sparse_result_reports_the_internal_mesh_uncertainty():
         row = vs.solve_viscous(points, 2., 1e6)
     assert row.converged, row.reason
     info = row.details["internal_mesh"]
+    assert row.load_suitability["mesh"] == info
+    assert len(row.load_suitability["upper"]["Re_theta"]) > len(points) // 2
     n_check = len(_conditioning._sparse_mesh(points, refine=vs._MESH_CHECK_RATIO)[0])
     assert info["solve_nodes"] == len(_conditioning._sparse_mesh(points)[0])
     assert info["check_nodes"] == n_check
@@ -278,5 +280,7 @@ def test_clean_dense_solve_is_bit_identical(shape):
                     assert np.array_equal(row.wake[key], ref.wake[key], equal_nan=True)
             elif field == "reason":
                 assert row.reason == ref.reason
+            elif field in ("trip_diagnostics", "load_suitability"):
+                np.testing.assert_equal(getattr(row, field), getattr(ref, field))
             else:
                 assert np.array_equal(getattr(row, field), getattr(ref, field), equal_nan=True)

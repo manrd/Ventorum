@@ -326,7 +326,7 @@ def verification_data():
                 ac = verification.elliptic(ar, a0=a0f * 2 * np.pi)
                 slope = elliptic_wing_cl_alpha(verification.ar_of(ac), a0f * 2 * np.pi)
                 for solver in ("fourier", "linear", "nonlinear"):
-                    totals = verification.run(ac, solver)
+                    totals = verification.run(ac, solver, section_point="quarter_chord")
                     rows.append({"reference": "elliptic", "AR": ar, "a0_fraction": a0f,
                                  "solver": solver, "slope_reference_per_rad": slope,
                                  "slope_per_rad": verification.lift_slope(totals, solver),
@@ -336,7 +336,7 @@ def verification_data():
                 slope, efficiency = glauert_monoplane(ar, taper)
                 ac = verification.tapered(ar, taper, straight_qc=True)
                 for solver, count in (("fourier", 60), ("linear", 40)):
-                    totals = verification.run(ac, solver, n=count)
+                    totals = verification.run(ac, solver, n=count, section_point="quarter_chord")
                     rows.append({"reference": "glauert", "AR": ar, "taper": taper,
                                  "solver": solver, "slope_reference_per_rad": slope,
                                  "slope_per_rad": verification.lift_slope(totals, solver),

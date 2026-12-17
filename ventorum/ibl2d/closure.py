@@ -15,7 +15,7 @@ from the published papers only:
 * M. Drela, "Two-dimensional transonic aerodynamic design and analysis using
   the Euler equations", doctoral thesis, MIT Gas Turbine Laboratory Report
   187, 1986 (the same relations with their derivation).
-* T. J. Swafford, "Analytical approximation of two-dimensional separated
+* T. W. Swafford, "Analytical approximation of two-dimensional separated
   turbulent boundary-layer velocity profiles", AIAA Journal 21(6), 1983,
   pp. 923-926 (the turbulent profile family behind the skin-friction fit).
 * J. E. Green, D. J. Weeks and J. W. F. Brooman, "Prediction of turbulent
@@ -31,8 +31,9 @@ Each function is a pure function of arrays. It returns the value and its
 partial derivatives with respect to every input, as a tuple. Each function
 takes an optional ``xp`` argument (default numpy); with ``xp=torch`` the
 same code runs on torch tensors on the CPU or on CUDA. Where a relation has
-two branches, the code keeps the branches of the source; all branch points
-are continuous in value and in first derivative.
+two branches, the code keeps the branches of the source. The joins in H
+preserve the value and first derivative. At Re_theta = 400 the derivative
+of H0 with respect to Re_theta jumps. The code uses the left derivative.
 """
 
 from __future__ import annotations
@@ -191,12 +192,15 @@ def _h0(xp, Rt):
 
 
 def separation_shape_factor(Re_theta, xp=None):
-    """Return the turbulent shape factor H0 at the minimum of H* (C4).
+    """Return the turbulent branch point H0 of H* (C4).
 
     H0 = 3 + 400 / Re_theta for Re_theta > 400, else 4 (Drela and Giles
     1987). In a direct march (edge velocity given) the kinetic-energy
     equation is singular where dH*/dH = 0, which is at H = H0 for the
     turbulent relation and at H = 4 for the laminar relation (C1).
+    H0 is a strict minimum of H* only for Re_theta > (1.6 / 0.165)**2.
+    At equality the lower branch is flat. Below it H* increases with H
+    on that branch.
 
     Parameters
     ----------

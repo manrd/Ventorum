@@ -306,6 +306,7 @@ def test_false_branch_restart_from_the_quasi_simultaneous_estimate(former_sharp_
     assert r.converged
     assert "near-wake sawtooth" not in r.reason
     assert "false-branch restart: the first converged solution was flagged" in r.reason
+    assert abs(r.load_suitability["history"]["dCl"]) > 0.01
     assert wake_sawtooth_index(r.wake["theta"]) < 0.05
     assert 0.045 < r.Cl < 0.055
 
@@ -332,6 +333,7 @@ def test_false_branch_restart_from_a_lower_angle(former_sharp_edge):
         assert wake_sawtooth_note(rows[1.0]) is None
         assert wake_sawtooth_note(rows[2.0]) is not None
         work = rows[2.0]["newton_iterations"]
+        first = rows[2.0]
         same = {a: dict(r, _warm_from=1.0) for a, r in rows.items()}
         vs.restart_false_branches(same, dict(states), body, 1e6, 1e-6, 50, kw)
         assert wake_sawtooth_note(same[2.0]) is not None
@@ -341,6 +343,9 @@ def test_false_branch_restart_from_a_lower_angle(former_sharp_edge):
     assert wake_sawtooth_note(r) is None and "near-wake sawtooth" not in r["reason"]
     assert "false-branch restart: the first converged solution was flagged" in r["reason"]
     assert "warm start from 1 deg replaced it" in r["reason"]
+    assert r["load_suitability"]["warm_from_deg"] == 1.
+    for key in ("Cl", "Cd", "Cm"):
+        assert r["load_suitability"]["history"]["d" + key] == r[key] - first[key]
     assert 0.19 < r["Cl"] < 0.21
     assert r["newton_iterations"] > work
 

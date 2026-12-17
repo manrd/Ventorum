@@ -13,11 +13,17 @@ chord, the vortex lattice can also match the quarter-chord moment of
 the equivalent 2D section. The finite wing keeps the moment of its
 vortex forces. Both models keep the same system matrix.
 
+To keep the default one-variable forces and change only the section couple, use
+`decambering="fixed_lift"` with `model="panel3d"`, `"vlm"` or `"llt"`.
+This option uses the polar moment at the lift that the strip carries.
+The panel option `"moment_only"` uses the inviscid section angle instead.
+The default remains `"one_variable"`.
+
 ## Published sources
 
 1. J. B. Tseng and C. E. Lan, NASA TP-2828, 1988: alpha-reduction coupling of a vortex lattice with section data.
 2. C. P. van Dam, J. C. Vander Kam and P. C. Paris, "Design-Oriented High-Lift Methodology for General Aviation and Civil Transport Aircraft", *Journal of Aircraft*, 38(6), 2001, pp. 1076-1084.
-3. S. Gallay and E. Laurendeau, "Nonlinear Generalized Lifting-Line Coupling Algorithms for Pre/Poststall Flows", *AIAA Journal*, 53(7), 2015, pp. 1784-1792.
+3. S. Gallay and E. Laurendeau, [Nonlinear Generalized Lifting-Line Coupling Algorithms for Pre/Poststall Flows](https://doi.org/10.2514/1.J053530), *AIAA Journal*, 53(7), 2015, pp. 1784-1792.
 4. R. Mukherjee and A. Gopalarathnam, ["Poststall Prediction of Multiple-Lifting-Surface Configurations Using a Decambering Approach"](https://doi.org/10.2514/1.15149), *Journal of Aircraft*, 43(3), 2006, pp. 660-668 (origin of the decambering method).
 5. H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged Flap", ARC R&M 1095, 1927 (thin-airfoil flap shift); H. Glauert, *The Elements of Aerofoil and Airscrew Theory*, Cambridge University Press, 1926 (thin-airfoil theory, flap effectiveness).
 6. J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2nd ed., Cambridge University Press, 2001 (discrete vortex method, method of images).
@@ -167,6 +173,86 @@ The constant $a_j(\alpha_{0,j} - \alpha_{0,\text{TA},j})$ is the flap lift that 
 - The mesh-converged comparison is still available: the tests print the coupled CL at $n_\text{chord} = 4$ against the Richardson extrapolation of the inviscid CL at $n_\text{chord}$ = 8 and 16, without an assertion.
 
 `details["alpha0_thin_airfoil"]` holds $\alpha_{0,\text{TA},j}$ [rad] per strip, next to `alpha0_section` ($\alpha_{0,j}$) and `lift_slope_section` ($a_j$).
+
+**Checks of the flap factor.** Use the zero of the circulation lift.
+Let $D(h)$ be the clean zero-lift angle minus the flapped zero-lift
+angle [rad] at the same quarter-chord height $h$ [m]. Compare
+$D(h)/D(\infty)$ for the same flap deflection. Subtract the clean
+zero even on a symmetric thick section. Near the ground it can move
+away from zero. For an infinitesimal flap on a horizontal plate,
+$D/\phi$ is the ratio of the circulation derivatives with respect
+to flap angle and incidence. The incidence derivative removes the
+change in lift slope.
+
+The following checks use `tests/test_v1_flap_ground_factor.py`.
+The reference plate is horizontal at $h/c=0.25$. Ventorum-2D pitches
+a NACA 0002 section with 241 points about the clean quarter chord.
+The flap turns down 2 deg. The VLM uses a flat rectangular wing of
+aspect ratio 80 with six uniform strips per semi-span and a full-span
+flap. Use the circulation of the strip nearest midspan. Take centred
+differences at zero with a step of 0.05 deg in each angle. The VLM
+columns give the number of uniform chordwise panels. All ratios are
+dimensionless.
+
+| Flap chord / chord | V1 | Ventorum-2D inviscid | VLM 4 | VLM 32 |
+|---:|---:|---:|---:|---:|
+| 0.40 | 0.93001 | 0.92952 | 0.91475 | 0.92841 |
+| 0.25 | 0.89058 | 0.89057 | 0.87199 | 0.88855 |
+| 0.10 | 0.84374 | 0.84493 | 0.83083 | 0.84129 |
+
+The factor decreases as the flap chord decreases. In each case the
+coarse lattice gives a lower value than V1. Refinement reduces this
+difference. The V1 reference stays fixed when the lattice changes.
+A separate check at $h/c=0.20$ with 4 deg incidence and 5 deg flap
+down uses uniform and cosine spacing with 4, 16 and 64 chordwise panels. The strip ratios
+approach the ratio of a 1024-panel reference. The default reference
+differs from that ratio by at most 0.00040 in these cases.
+
+For a flap of chord $0.25c$ at 2 deg down and $h/c=0.25$,
+viscous Ventorum-2D on NACA 0012 gives 0.8396
+(121 points, $Re=10^6$). This check includes thickness, the change
+in attitude between the two zeros and the boundary layer. A repeat
+with 241 points gives 0.8409.
+Both meshes give a transition resolution warning. Use these values
+only to compare shifts.
+
+An independent limiting check follows from
+[K. V. Rozhdestvensky (2001), *Basics of Aerodynamics in Extreme Ground Effect*, Eqs. 51 and 52](https://www.ssg-aero.com/uploads/5/0/3/3/50331395/05-rozhdestvensky1.pdf).
+With no side leakage, the pressure coefficient in the gap is
+$1-(g_{\mathrm{TE}}/g)^2$, where $g$ is the local gap [m].
+Let $u$ measure distance upstream from the trailing edge in chords
+and let $f=1-x_h$. For a hinged plate,
+$(g-g_{\mathrm{TE}})/c=\alpha u+\phi\min(u,f)$ to first order.
+Take the angle derivatives at zero before reducing the height.
+The linear pressure integral is proportional to circulation in this
+limit. The ratio of the two integrals gives
+
+$$\lim_{h/c\to 0}\kappa =
+\frac{\int_0^1\min(u,f)\,du}{\tau(x_h)\int_0^1 u\,du}
+= \frac{1-x_h^2}{\tau(x_h)}.$$
+
+The computed factors approach this limit as $h/c$ decreases from
+0.25 to 0.05 and 0.005. A finite flap turn at this last height can
+put the trailing edge below the ground. The check uses a derivative
+on the undeflected line.
+
+**Limits of the published comparisons.**
+[M. I. Goldhammer, J. P. Crowder and D. N. Smyth (1975), NASA CR-137766, Figs. 1 to 4](https://ntrs.nasa.gov/citations/19760005984)
+show how a flap changes the effect of the image on a hinged plate.
+The image can induce downwash over the forward part of an aft-loaded
+plate. Their nonlinear calculation also moves the flap and includes
+the tangential velocity of the image.
+[V. Tremblay Dionne and T. Lee (2018), Fig. 6](https://doi.org/10.15406/fmrij.2018.02.00015)
+report a 90 % increase in pressure lift over the free-air value on
+NACA 0015 at 4 deg incidence, 5 deg flap down, $f=0.25$,
+$Re=161000$ and deflected trailing-edge clearance $0.025c$.
+The corresponding hinged line has $h/c=0.0990$ at the quarter chord
+and $\kappa=0.8313$. With the slope $a$ of a 128-panel strip,
+the thin reference gives a circulation lift increase of 137.7 %
+from $a(h)(\alpha+\kappa\tau\phi)/[a(\infty)(\alpha+\tau\phi)]-1$.
+The slope increases as the flap factor decreases. This comparison
+has different lift definitions and section thicknesses. The experiment
+does not give the four circulation zeros needed to measure $\kappa$.
 
 ## Residual and Newton iteration
 
@@ -384,6 +470,120 @@ compare strips at $|\eta|\leq 0.8$. The lift bound is the change for
 the change for a unit lift moved by two percent of the chord.
 These are regression limits for the test wings. They are not accuracy
 estimates for other configurations.
+
+## Section moment at fixed strip lift
+
+Use this option to study the effect of a section moment change on a
+given wing load. First solve the default one-variable coupling. Use
+the same polar inputs, symmetry choice, Newton settings and sweep
+order. Different polar entries on the two halves require the full
+system in both modes. The force solution includes profile drag.
+The moment read leaves wing and strip lift unchanged, bit for bit
+on the same backend and at the same precision.
+
+[J. C. Sivells and R. H. Neely (1947), NACA Report 865, Eqs. 18 and
+19](https://ntrs.nasa.gov/api/citations/19930091938/downloads/19930091938.pdf#page=11)
+read the quarter-chord moment at the local lift coefficient after
+they solve for the span load. Their procedure separates this couple
+from the moment of the forces. Ventorum uses that read after the
+one-variable angle correction of Gallay and Laurendeau (2015,
+Eqs. 19 to 21). It does not run the nonlinear lifting-line iteration
+of Sivells and Neely.
+
+For each strip, let $C_l^*$ be the solved pressure lift coefficient
+of the panel method or the circulation lift coefficient of the lattice.
+Use the same polar lift definition as in the lift residual. Find the
+polar angle $\alpha_p$ [rad] and form the increment
+
+$$
+C_{l,\mathrm{polar}}(\alpha_p)=C_l^*,\qquad
+\Delta C_m=C_{m,\mathrm{polar}}(\alpha_p)-C_{m,\mathrm{ref}}(C_l^*).
+$$
+
+The reference removes only the static 2D contribution already in the
+wing moment. This adapts the difference between the wing and the
+expected section moment in [K. F. Stadlberger (2016), Sec. 3.5.2,
+Eqs. 3.57 and 3.58](https://mediatum.ub.tum.de/doc/1307255/1307255.pdf).
+The fixed-lift read and the subtraction together are a Ventorum choice.
+
+- **Panel method.** Invert the inviscid lift of the same cut and
+  mesh at $C_l^*$. Evaluate its pressure moment at the resulting
+  $\alpha_e$ [rad]. The 3D pressure moment stays in the result.
+  The cut uses Morino closure even with pressure Kutta on the wing.
+  The difference between closures can affect the actual strip
+  moment on a finite chordwise mesh, even at large aspect ratio.
+- **Vortex lattice.** Use the discrete 2D moment at $C_l^*$ with
+  both correction angles zero. Include the static airfoil couple
+  of the geometry. With a resolved mean line this
+  separate couple is zero. The section calculation includes the flap.
+- **Lanchester–Prandtl lifting-line theory.** Use the static airfoil
+  couple. For either lattice, keep the pitch damping of a single
+  chordwise row.
+
+Add $\Delta C_m$ to the pressure moment or the original static
+airfoil couple in `Cm_section`. This replaces the one-variable
+polar moment read. The wing totals include the moment of the vortex
+forces. The change relative to the uncorrected couple [N m] is
+
+$$
+\Delta\mathbf M=\sum_j q_j S_j c_j \Delta C_{m,j}\,\mathbf e_j .
+$$
+
+Here $q_j$ [Pa] is the local onset dynamic pressure, $S_j$ [m$^2$]
+is the strip area and $c_j$ [m] is the reporting chord. The panel
+method uses the local span axis. The lattice uses its original
+section-couple axis, the direction of the bound segment projected
+normal to the local onset. All force arms, the wake, the induced
+drag and the profile drag stay fixed.
+
+**Limit of the check.** In 2D the reference plus the increment gives
+the polar moment at the same lift. If the polar and the inviscid
+section have different lift curves, $\alpha_p$ can differ from
+$\alpha_e$. This option cannot also impose the polar lift at a
+specified geometric incidence. On a finite wing the difference
+between the wing and the 2D moment remains. A fixed lift can retain
+an error in the original lift. The correction does not predict
+separation or establish better agreement with experiment.
+
+Use attached flow. The solver checks the rising interval that contains
+the one-variable polar angle. If a table has a flat or falling interval,
+the rising branch must contain the only rising zero-lift crossing.
+The inverse stops at the first stall on each side. It checks the lift
+with the selected polar method, including custom pressure and
+circulation methods.
+
+The solver inverts the standard linear law analytically. A subclass
+can override `Cl` and supply a curved lift law. In that case the
+solver follows the public method from the force angle towards zero
+lift and the target lift. It checks for a rise at the force angle
+and at the root. Between these angles it samples the curve at the
+source grid spacing and solves for the target in a bracket.
+The search stays in the forward half-plane. Sampling cannot detect
+every turn between samples. The flag `inverse unavailable` means that
+the solver could not verify the inverse and found no evidence of stall.
+
+The one-variable solve extends live tables.
+The moment read uses only the resulting knots. It does not request a
+second extension or extrapolate. The coverage masks describe the
+force solve. The moment check also tests gaps at the inverse angle.
+Before a blend and after an extension, the fixed-lift option checks
+each component for nonfinite moment data. It excludes a bad moment
+column from the shared interpolation. It keeps the lift and drag
+data and reports `nonfinite Cm` on the affected strips. The original
+polar retains its data and calibration.
+
+Check `details["alpha_polar"]` [rad] for the lookup angle
+(NaN if the inverse is unavailable). The one-variable values of
+`alpha_eff` and `delta` [rad] stay in the result. The equivalent
+section angle is their difference. The section relation has no
+compressibility correction at nonzero Mach. The fields
+`cm_section_inviscid` and `delta_cm` give the reference and increment.
+Missing or nonfinite moment data, a held end value, a gap, an
+unavailable lift or a failed panel reference prevent the correction.
+A measured zero is valid. Check `moment_applied` and `strip_flags`
+before using the result. The convergence flag and trust score refer
+to the force solve.
+See `tests/test_viscous_fixed_lift.py` for section and refinement checks.
 
 ## Factorizations and sweeps
 
@@ -958,8 +1158,9 @@ With [GPU execution](../user/how_to_gpu.md#viscous-coupling-v1), the
 device assembles the influence matrix and solves the onset and strip
 right-hand sides. The strip Newton iteration, section polar reads and
 polar extension stay on the CPU. A new polar read uses the same wing
-response. The moment-only option uses the inviscid panel solve and
-applies the section couple on the CPU.
+response. Fixed lift uses the one-variable strip response and
+applies the section couple on the CPU. The moment-only panel
+option uses the inviscid solve without a strip response matrix.
 
 The GPU uses the selected precision for LU factorization. In float32,
 the solver forms the residual $r=b-Ax$ in float64, solves for a correction
@@ -981,7 +1182,7 @@ floors are design constants and regression bounds:
 
 | Path | Floor of the relative residual |
 | --- | --- |
-| Vortex lattice and linear lifting line | $10^{-12}$ |
+| Vortex lattice and linear lifting line with strip responses | $10^{-12}$ |
 | 3D panel coupling (strip and wake columns) | $10^{-8}$ |
 | 3D panel, `"moment_only"` | $10^{-4}$ |
 

@@ -55,6 +55,15 @@ At `detail_level="full"`, each agent tool that runs a lattice solve gives the ke
 
 Each result has a `TrustScore` with a rating (`HIGH`, `MODERATE`, `LOW`, `UNRELIABLE`), warnings and recommendations.
 
+For steady flight, check the [sideslip warning](../theory/trust_score.md#sideslip)
+for either sign of the angle. Above 5 deg in magnitude, the score is at
+most 0.80. Above 10 deg, the limit is 0.60. This limit continues through
+20 deg and beyond. Other checks can lower the rating further. For example,
+a folded VLM wake limits the rating to MODERATE, and a strip lift jump
+above 0.6 on a cambered mean line gives UNRELIABLE. Check side force,
+roll, yaw and their sideslip derivatives against measurements. The score
+gives no error estimate for these quantities.
+
 Check `result.totals.trust.drag_rating` before you use `CDi`, `CD_total`, L/D,
 span efficiency or a performance estimate that depends on drag. This rating
 normally equals `rating`. JSON, agent tools and MCP report `drag_rating` too.

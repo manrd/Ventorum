@@ -60,6 +60,110 @@ Source panels exhibit continuous potential across the surface, giving a smooth s
 
 $$B_{ii} = \int_{S_i} -\frac{1}{4\pi \|\mathbf{c}_i - \mathbf{x}'\|} \, dS'$$
 
+#### On-plane limit of the influence kernels
+
+Let $z$ be the signed height of the target above the panel plane in m.
+Let $d$ be the distance in m from its projection to the nearest active
+edge. Use the perpendicular distance if the foot lies on the segment.
+Otherwise use the distance to the nearer endpoint. Ignore the zero-length
+edge of a triangle.
+
+[Hess and Smith (1967), equations 4.4.11 to 4.4.20](https://doi.org/10.1016/0376-0421(67)90003-6)
+use local edge coordinates and give the limiting normal influence.
+[Maskew (1987), NASA CR-4023, section 3.2.1.1](https://ntrs.nasa.gov/api/citations/19900004884/downloads/19900004884.pdf#page=49)
+gives the near-field doublet expression and its limits as the height
+tends to zero. See also Katz and Plotkin (2001) on
+[constant-strength panels](https://doi.org/10.1017/CBO9780511810329.012)
+and the [internal Dirichlet condition](https://doi.org/10.1017/CBO9780511810329.013).
+For the body-side limit Ventorum uses the in-plane angle divided by
+$4\pi$. This gives $1/2$ inside, $1/4$ on an edge, $\theta/(4\pi)$
+at a corner of interior angle $\theta$ in rad, and zero outside.
+
+Ventorum uses the following numerical test for this limit. Write $A$
+for projected area in m$^2$, $D$ for diameter in m and $\epsilon_p$
+for machine epsilon at precision $p$. The float64 band has half-width
+$t_{64}=32\epsilon_{64}(D+\|\mathbf c\|)$ in m.
+
+For float32 inputs or arithmetic, the developer path uses
+
+$$
+f = \max\left(t_{64},\;2\epsilon_{32}
+       \sum_{i=1}^{3}|n_i|\max_k |p_{ki}|\right),\qquad
+t_{32} = \max\left(f,\;32\epsilon_{32}\min(A/D,d)\right).
+$$
+
+Here $n_i$ is a component of the unit normal and $p_{ki}$ is the
+corresponding coordinate of corner $k$ in m. The floor $f$ allows for
+rounding of both the target and the panel in the normal direction.
+It protects the self term when the target and corners round separately.
+The length $A/D$ approaches the width of a long rectangular wake panel.
+Near an edge, the angle changes on the scale $|z|/d$. The factor $d$
+limits the error of replacing that angle by its plane value.
+These factors are Ventorum choices.
+
+For $|z|\le t_p$ the kernel uses the body-side limit. Otherwise it
+evaluates the solid angle at the signed height.
+
+For the float32 band, all backends transform the target and the
+projected corners to the panel frame in float64. This preserves a
+resolved displacement when the centroid lies between float32 values.
+Only the height floor uses absolute positions. The in-plane tests use
+differences from the panel centroid $\mathbf c$.
+
+Let $s_i=\max_k |p'_{ki}-c_i|$ in m, where $\mathbf p'_k$ is a
+projected corner. The band test uses $\max_i s_i$ as the coordinate
+scale in the repeated-corner test. A large translation along a long
+edge must not remove a short edge from the angle sum.
+
+Test for a vertex first. Both in-plane coordinate differences from
+that vertex must be at most $v=32\epsilon_{64}D$ in m. This test is
+independent of the uncertainty perpendicular to a side.
+
+Let $\mathbf l,\mathbf m$ be the local unit axes. For an active side
+with local components $(\Delta x,\Delta y)$ in m and length $L$ in m,
+let $\mathbf q=\Delta x\,\mathbf m-\Delta y\,\mathbf l$.
+Let $I$ contain the coordinate indices for which the projected ends
+of the side differ. A constant coordinate along the side has no
+rounding spread. For the vectors $\mathbf a,\mathbf b$ from the
+projected target to the two ends, use the straight-edge limit when
+
+$$
+\mathbf a\cdot\mathbf b\le 0,\qquad
+|\mathbf a\times\mathbf b|\le
+\max\left(vL,\;K\epsilon_{32}\sum_{i\in I}|q_i|s_i\right).
+$$
+
+The cross product bound has units of m$^2$. Ventorum uses $K=2$.
+It uses $K=32$ within $32\epsilon_{32}D$ in m of the midpoint on
+both local axes. This allows for independent rounding of the midpoint
+and both ends of an inclined side. A small perpendicular offset in
+this range can be indistinguishable from rounding. The wider bound
+does not affect the vertex test or the height band. On a straight
+edge use $\pi$ rad directly.
+
+For the doublet velocity the CPU kernels retain the vortex segment
+cutoff $32\epsilon_p(D+\|\mathbf c\|)$ in m. They omit the singular
+segment and keep the finite contributions from the other segments.
+
+Rounding can erase a displacement on input or during the change of frame.
+Float32 assembly remains restricted to developer tests. The solver uses
+float64 assembly even when it factors the matrix in float32.
+
+For the source integral a short edge of a long panel can give two nearly
+equal logarithms. Let $r_a$ and $r_b$ be the distances to its endpoints
+and $\ell$ its length, all in m. Write
+$2s=(r_a+r_b)^2-\ell^2$ in m$^2$. The float32 GPU kernels evaluate
+the logarithm in Hess and Smith (1967), equation 4.4.15, as
+
+$$
+\log\frac{r_a+r_b+\ell}{r_a+r_b-\ell}
+=\log(1+u),\qquad u=\ell(r_a+r_b+\ell)/s.
+$$
+
+PyTorch uses `log1p`. In Warp, let $v$ be the rounded sum $1+u$.
+Use $u$ when $v=1$. Otherwise multiply $\log(v)$ by $u/(v-1)$
+to correct for the rounding of the small increment.
+
 ### Far-Field Influence
 
 When a target is more than `far_ratio` panel diameters (default 5) from the area centroid of a panel, the influence of that panel comes from a multipole expansion about its area centroid instead of the exact integrals. The expansion keeps the area and the second moments of area of the panel (a Cartesian multipole expansion, Jackson 1999, section 4.1). Its relative error is $O((D / r)^3)$ for a general quadrilateral and $O((D / r)^4)$ for a parallelogram, with $D$ the panel diameter and $r$ the distance. The point source and point doublet alone have a relative error $O((D / r)^2)$, and $O(D / r)$ about the corner mean of a quadrilateral that is not a parallelogram; with them the lift did not converge with spanwise refinement. The collocation point stays at the corner mean. With `far_ratio = inf` the solver uses the exact integrals everywhere. The formulas and the error table are in the influence-kernel section of the [Ventorum-3DP chapter](ventorum_3dp.md).
@@ -80,6 +184,9 @@ The source strengths are known directly from the onset flow and surface geometry
 
 ### Wake Geometry
 
+This section describes the default rigid wake. The low-level solver
+also has an [experimental relaxed wake](#experimental-relaxed-wake).
+
 Each lifting surface sheds a flat vortex sheet from its trailing edge. The wake is discretized into strips of quadrilateral panels, one strip per trailing-edge panel pair. Each strip contains $n_{\text{wake}}$ panels ($n_{\text{wake}} = 1$ by default). The default wake length is 50 times the largest streamwise chord of the mesh: the largest x extent of a section, where a section is the set of nodes of one component in the station plane of a trailing-edge node (`ventorum.panel3d.wake.largest_streamwise_chord`). A node is in the station plane when its distance from the plane is at most a quarter of the width of the wake strip; this band is a code setting, not from a source. Without wake edges, or when no section is found, the chord is the x extent of the mesh. The option `wake_length` sets another length in m.
 
 The aircraft solver checks the resolved length against the automatic
@@ -97,6 +204,87 @@ In ground effect the wake follows the free stream, parallel to the ground (owner
 The wake is a rigid flat sheet of constant doublet strength. It does not deflect around a surface behind it. When the wake of one surface passes through another closed surface (for example a tandem wing at the height of the front wing), the potential of the sheet jumps by the wake strength inside that surface. The internal Dirichlet condition (zero perturbation potential inside each body) then has no solution, and the discrete system gives loads that are wrong by orders of magnitude and change sign with the mesh. A wake that passes near a surface without touching it is not a problem: the potential of the sheet is continuous on each side of the sheet.
 
 For each configuration (the free-air wake, and each attitude in ground effect) the solver therefore checks the wake of each component against the panels of the other components (`ventorum.panel3d.wake.check_wake_crossing`). A panel edge that touches or crosses a wake panel (tolerance $10^{-9}$ times the mesh size) makes the solver raise `ValidityError`. The check does not use a margin around the sheet, because tandem wings with the wake below the rear wing by much less than one panel size gave the same lift as with a larger gap (`tests/test_panel3d_wake_crossing.py`). In ground effect the wake follows the free stream, so the same geometry can pass at one angle of attack and be refused at another.
+
+### Experimental relaxed wake
+
+`PanelSolver.solve_relaxed` solves one steady inviscid condition.
+The initial sheet is the rigid wake. The method follows B. Maskew,
+[*Program VSAERO Theory Document*, NASA CR-4023](https://ntrs.nasa.gov/citations/19900004884)
+(1987), section 3.5. Each update aligns wake edges with the local flow.
+Ventorum uses a midpoint velocity for each interval and updates all
+lines together. The trailing edge stays fixed. Adjacent strips share
+one path at a common node.
+
+Use an incompressible condition with `mach=None` or `mach=0`. In
+ground effect the plane is fixed in the body frame. The free stream
+must be tangent to it. Any angular velocity must be parallel to its
+normal. These conditions make the normal onset velocity zero at
+every point on the plane. The images cancel only the normal velocity
+from the body and wake. The solver checks both conditions for an
+explicit plane and for a plane set by height. It refuses an incompatible
+onset before it solves the initial sheet.
+
+Let $d$ be the unit direction of the initial wake. The axial interval
+is $s=L/n_{\rm wake}$ in m. The solver splits each quadrilateral along
+the diagonal from corner zero to corner two. This keeps the edges of
+the doublet sheet connected when a face twists. Each triangle carries
+the strip strength. For each shape the solver assembles the new strip
+columns and factors the system again. It applies the Morino condition
+or closes the pressure condition below. The corrected pressure wake
+strengths enter both the velocity and the exit calculation.
+
+At each streamwise edge midpoint the velocity $V_i$ in m/s is the
+sum of onset, body source, body doublet and wake doublet velocities.
+In ground effect each source and doublet also has a reflected panel.
+The solver reflects the current sheet and reverses its corner order.
+It retains equal strengths. J. Katz and A. Plotkin,
+[*Low-Speed Aerodynamics*](https://doi.org/10.1017/CBO9780511810329)
+(2001), derive the equivalent vortex ring of a constant doublet panel
+in section 10.4.3 and give the ring sum in section 10.4.6.
+The midpoint and the finite part on an edge are numerical choices
+in Ventorum. The finite part excludes the singular segment at the
+midpoint. The other segments of that line still induce velocity.
+The two rings on an internal diagonal cancel there. This treatment
+adds no viscous core. Close passes can give large velocities.
+
+For each line, let $X_i$ denote its nodes in m, starting at the pinned
+node $X_0$. Form the dimensionless slope error
+
+$$e_i = \frac{V_i}{V_i\cdot d} - \frac{X_{i+1}-X_i}{s}.$$
+
+The undamped correction is $D_j=s\sum_{i<j}e_i$ in m. The next
+trial uses $X_j + D_j/2$. The residual is the larger of the maximum
+$\|e_i\|$ and the maximum $\|D_j\|/c_{\rm ref}$ over all lines.
+The stopping limit is `tol` (default $10^{-5}$). The default cap is
+200 updates. These are numerical controls. A small residual measures
+edge alignment only. It gives no bound on the velocity normal to a
+face interior or on the error in a load.
+
+The solver checks both directions of edge against triangle contact
+on each trial, including the shedding body. It excludes a narrow band
+at the pinned edge. It checks ground clearance at every corner.
+The checks apply to the discrete sheets. They do not certify the
+motion between trials or detect all wake self-intersections.
+A failed trial leaves the last solved sheet and its loads together.
+The result includes a warning and a trust note. An invalid initial
+sheet or a refused initial pressure solution has no previous solution.
+The solver then raises the corresponding exception.
+
+The Trefftz calculation uses the displaced strip ends at the last row
+and the initial plane normal $d$. Connectivity sets the circulation
+sign even when a tip rolls past vertical. The signed `state.exit_trace`
+has no faces. If the sign requires an exchange of endpoints, the
+control fraction changes from $f$ to $1-f$ to keep the same point.
+Use `state.wake` only for plotting. The rigid rule infers orientation
+from the first face and the exit tangent. It can reverse a rolled strip.
+
+The relaxed wake is an experimental sensitivity tool. The size and
+sometimes the sign of a load change depend on where the sheet ends.
+The exit estimate assumes parallel downstream filaments. The exit
+drag is too sensitive for design ranking. The pressure integral uses
+the real body panels. Compare both estimates under independent mesh
+and wake refinement. A closed wake iteration does not establish an
+accuracy gain.
 
 ### Morino Kutta Condition
 
@@ -510,6 +698,38 @@ $$C_l = -\frac{M_x}{q_{\infty} S_{\text{ref}} b_{\text{ref}}} \quad (\text{right
 $$C_m = +\frac{M_y}{q_{\infty} S_{\text{ref}} c_{\text{ref}}} \quad (\text{nose up positive})$$
 
 $$C_n = -\frac{M_z}{q_{\infty} S_{\text{ref}} b_{\text{ref}}} \quad (\text{nose right positive})$$
+
+### Quarter-chord moment of a thin cambered wing
+
+The pressure integral (Katz and Plotkin, 2001, chapter 12) gives
+$M_y=\sum_i [(z_i-z_{\rm ref}) F_{x,i}-(x_i-x_{\rm ref}) F_{z,i}]$.
+An upward force ahead of the reference gives a nose-up moment.
+The same force aft of the reference gives a nose-down moment.
+An error that moves load from one part of the chord to the other
+can have little effect on lift and a large effect on $C_m$.
+
+The check in `tests/test_camber_line_mesh.py` uses a rectangular
+NACA 2402 wing of aspect ratio 8 at 5 deg. It uses the quarter chord
+on the chord line for both the moment and the ground height.
+It sums the pressure forces at the centres of the rectangular wing's
+skin panels. The flat tip cap contributes only a side force.
+
+In free air and at $h/c=0.2$, refine the cosine chord at fixed span
+resolution. Compare the same intervals of $x/c$ on each grid.
+The nose gives less nose-up moment as the mesh gets finer.
+The aft part of the wing gives more nose-down moment even when the
+rows nearest the trailing edge are excluded. Both changes make
+$C_m$ more negative. The test also compares the result with the
+mean-line vortex lattice on the same wing.
+
+The two-dimensional section has no tips. In ground effect the
+finite wing retains a spanwise variation in load. Increasing the
+aspect ratio moves the panel moment toward the section value.
+Use the large-aspect-ratio limit of the lattice for the comparison
+with the two-dimensional references. The explicit mirror check in
+`tests/test_panel3d_images.py` tests the ground images separately.
+It solves for the wing and its reflection with independent unknowns
+and compares the pressure and moment on the real wing.
 
 ### Far-Field Trefftz Plane Induced Drag
 
