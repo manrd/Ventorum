@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
 - The yaw-damping numbers of the documentation solve both lattice parities in one batch and the panel cases in one batch per mesh (fewer factorizations; same numbers to round-off).
 - Reduce the Ventorum-2D CPU Newton system to one unknown per station
   above Re 1e5 in compiled float64 solves. Check the full equations and
