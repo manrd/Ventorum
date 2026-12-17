@@ -264,6 +264,44 @@ def test_first_interior_fold_keeps_kink_rule():
     assert np.all(scale[rows] == 0.)
 
 
+def test_unrelated_t_junction_keeps_the_kink_and_partial_blend():
+    """Keep the partner guard at a fence T-junction on a straight interior edge."""
+    from ventorum.aero.loads import LEG_KINK, leg_force_rules
+
+    gap = 0.00222416918
+    base = _overlap(-45., gap)
+    lat = lattice.build_lattice(base, _settings(8), n_chord=4)
+    root = lat.surfaces[1].edge_le_chord[1]
+    fence = vt.LiftingSurface(
+        name="Fence", semi_span=0.5, is_symmetric=False,
+        position=root.copy(), dihedral=np.radians(45.),
+        sections=[vt.WingSection(0., 0.6, shape="2412", airfoil=vt.LinearAirfoil(alpha_L0=-0.035)),
+                  vt.WingSection(1., 0.6, shape="2412", airfoil=vt.LinearAirfoil(alpha_L0=-0.035))],
+    )
+    fenced = _overlap(-45., gap)
+    fenced.surfaces.append(fence)
+    lat_fenced = lattice.build_lattice(fenced, _settings(8), n_chord=4)
+    _, scale, kind = leg_force_rules(lat_fenced)
+
+    # The right winglet edge 1 has an unrelated fence partner. The guard
+    # keeps the kink rule and removes the force.
+    p = lat_fenced.surfaces[1].strips.start * 4 + np.arange(4)
+    rows = np.r_[p + 4, p + lat_fenced.n_panels]
+    if lat_fenced.a_kink is not None:
+        rows = np.r_[rows, rows + 2 * lat_fenced.n_panels]
+    assert np.all(kind[rows] == LEG_KINK)
+    assert np.all(scale[rows] == 0.)
+
+    # The mirror winglet has no fence and keeps its partial interior blend.
+    s_left = lat_fenced.surfaces[2].strips.stop - 1
+    p_left = s_left * 4 + np.arange(4)
+    rows_left = np.r_[p_left, lat_fenced.n_panels + p_left - 4]
+    if lat_fenced.a_kink is not None:
+        rows_left = np.r_[rows_left, rows_left + 2 * lat_fenced.n_panels]
+    assert np.all(kind[rows_left] == LEG_KINK)
+    np.testing.assert_allclose(scale[rows_left], 0.51055638, rtol=0., atol=1.e-8)
+
+
 @pytest.mark.gpu
 @pytest.mark.slow
 def test_downward_leg_blend_gpu():
@@ -336,6 +374,20 @@ def _three_surfaces(third):
     return ac
 
 
+def _wrapped_aircraft():
+    """Make three surfaces at one root with directions 175, 165 and -165 deg."""
+    airfoil = vt.LinearAirfoil(alpha_L0=-0.035)
+    surfaces = []
+    for name, angle in (("Middle", 175.), ("Upper", 165.), ("Lower", -165.)):
+        surfaces.append(vt.LiftingSurface(
+            name=name, semi_span=0.8, is_symmetric=False, position=np.zeros(3),
+            dihedral=np.radians(angle),
+            sections=[vt.WingSection(0., 0.6, shape="2412", airfoil=airfoil),
+                      vt.WingSection(1., 0.6, shape="2412", airfoil=airfoil)],
+        ))
+    return vt.Aircraft(name="wrapped_joint", surfaces=surfaces)
+
+
 @pytest.mark.parametrize("flat", [False, True])
 def test_three_surfaces_with_an_interior_station(flat):
     """Use the interpolated profile where two ends meet a through surface."""
@@ -405,6 +457,84 @@ def test_three_surface_mean_direction():
     for frame in lat.camber_frames:
         assert np.all(np.isfinite(frame["normal"]))
     np.testing.assert_allclose(lat.camber_frames[0]["normal"][-1], [0., 0., 1.], atol=1.e-14)
+
+
+def test_wrapped_three_branch_direction_and_turns():
+    """Unwrap the branch angles across the angle cut at a three-branch root."""
+    from ventorum.geometry.lattice import CAMBER_FOLD_BLEND_FACTOR, _NumpyOps, camber_span_field
+
+    ac = _wrapped_aircraft()
+    lat = lattice.build_lattice(ac, _settings(8), n_chord=4)
+    for sf in lat.surfaces:
+        np.testing.assert_array_equal(sf.edge_le[0], lat.surfaces[0].edge_le[0])
+    angles = np.radians([175., 165., -165.])
+    mean = angles[0] + np.arctan2(np.sin(angles - angles[0]), np.cos(angles - angles[0])).mean()
+    expected_bis = np.array([0., np.cos(mean), np.sin(mean)])
+    expected_normal = np.cross([1., 0., 0.], expected_bis)
+    for frame in lat.camber_frames:
+        np.testing.assert_allclose(frame["normal"][0], expected_normal, rtol=0., atol=1.e-14)
+
+    # Check every branch turn and the shorter blend on a single synthetic fold.
+    turns = np.abs(angles[0] + np.arctan2(np.sin(angles - angles[0]),
+                                          np.cos(angles - angles[0])) - mean)
+    chord = 0.6
+    peak = 0.02
+    distance = 1.e-3
+    le, te, frac, folds = [], [], [], []
+    for index, angle in enumerate(angles):
+        direction = np.array([0., np.cos(angle), np.sin(angle)])
+        edge_le = np.array([[0., 0., 0.], distance * direction])
+        edge_te = edge_le + np.array([chord, 0., 0.])
+        le.append(edge_le)
+        te.append(edge_te)
+        frac.append(np.array([0.5]))
+        folds.append({"surface": index, "node": 0,
+                      "branches": [(0, 0), (1, 0), (2, 0)],
+                      "members": [(index, 0, peak)], "prev": None, "next": None})
+    s_node, s_cp, lengths = camber_span_field(_NumpyOps, le, te, frac, folds)
+    owned = chord * peak
+    for index, angle in enumerate(angles):
+        length = CAMBER_FOLD_BLEND_FACTOR * turns[index] * owned
+        np.testing.assert_allclose(lengths[index][0], length, rtol=1.e-12, atol=1.e-14)
+        direction = np.array([0., np.cos(angle), np.sin(angle)])
+        np.testing.assert_allclose(s_node[index][0], expected_bis, rtol=0., atol=1.e-14)
+        for point, d in ((s_node[index][1], distance), (s_cp[index][0], 0.5 * distance)):
+            t = np.clip(d / length, 0., 1.)
+            b = t * t * (3. - 2. * t)
+            expected = (np.sin((1. - b) * turns[index]) * expected_bis
+                        + np.sin(b * turns[index]) * direction)
+            expected /= np.linalg.norm(expected)
+            np.testing.assert_allclose(point, expected, rtol=0., atol=1.e-14)
+
+
+@pytest.mark.slow
+def test_wrapped_three_branch_gradient():
+    """Compare the adjoint with finite differences for each branch at the wrapped root."""
+    fc, st = _flow(5.), _settings(8)
+    outputs = ("CY", "CL", "Cm")
+    precision = gpu._precision
+    try:
+        gpu.set_precision("float64")
+        ac = _wrapped_aircraft()
+        jac = vt.gradients(ac, fc, st, wrt=("planform",), outputs=outputs).jacobian
+        step = 1.e-5
+
+        def loads(surface_name, delta):
+            other = _wrapped_aircraft()
+            for surf in other.surfaces:
+                if surf.name == surface_name:
+                    surf.dihedral += delta
+            t = vt.analyze(other, fc, st).totals
+            return np.array([getattr(t, o) for o in outputs])
+
+        for name in ("Middle", "Upper", "Lower"):
+            grad = np.array([jac[o]["planform"][name]["dihedral"] for o in outputs])
+            coarse = (loads(name, step) - loads(name, -step)) / (2. * step)
+            fine = (loads(name, 0.5 * step) - loads(name, -0.5 * step)) / step
+            reference = (4. * fine - coarse) / 3.
+            np.testing.assert_allclose(grad, reference, rtol=1.e-6, atol=1.e-10)
+    finally:
+        gpu.set_precision(precision)
 
 
 @pytest.mark.slow

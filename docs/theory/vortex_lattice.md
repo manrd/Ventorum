@@ -491,14 +491,27 @@ through the joint. Interpolate its profile at the shared station.
 Count the profile once and include both adjacent strips in the turn.
 The common profile is flat if any branch has no mean line.
 For a nonzero common height, use the span directions in lattice order
-from left to right. Let $\phi_i=\operatorname{atan2}(s_{iz},s_{iy})$
-[rad] be the angle of branch $i$ in the y-z plane. The angle that
-minimizes $\sum_i(\phi_i-\phi)^2$ is the arithmetic mean $\bar\phi$.
+from left to right. Let $\alpha_i=\operatorname{atan2}(s_{iz},s_{iy})$
+[rad] be the raw angle of branch $i$ in the y-z plane. Use the first
+branch as the reference angle $\phi_0=\alpha_0$. Lift every branch
+angle into the interval $[\phi_0-\pi,\phi_0+\pi]$ around this
+reference:
+$$
+\phi_i=\phi_0+\operatorname{atan2}\!\bigl(\sin(\alpha_i-\phi_0),
+\cos(\alpha_i-\phi_0)\bigr).
+$$
+The chosen branch interval is a half circle around the first branch:
+each branch takes its representative within $\pi$ of the reference.
+This unwrapping is continuous and differentiable inside the interval.
+A branch exactly opposite the first branch lies on the cut; change
+the branch order for that geometry. The angle that minimizes
+$\sum_i(\phi_i-\phi)^2$ is the arithmetic mean $\bar\phi$.
 This extends the two-sided bisector to several branches. On each
 branch use $\theta_h=|\phi_i-\bar\phi|$ in the turn length and
 interpolation above. On a through surface use the larger of its two
 turn angles for the length. A branch along the mean needs no turn. The
-adjoint differentiates the common direction and each turn length.
+adjoint differentiates the unwrapped angles, the common direction and
+each turn length.
 When a section moves, the interpolated peak on the lattice changes
 the turn length. The largest difference between the physical profiles
 changes the height blend length. The adjoint includes both effects for
@@ -821,8 +834,9 @@ straight branch is still part of a smooth sheet. At a separation of
 one strip width, round-off could put its legs into the kink group.
 This removed their force as the wing tip passed the winglet root.
 
-Use a strip tolerance factor of $1-0.1f_c$, where $f_c$ is the vortex
-core radius as a fraction of strip width. This leaves a tenth of a
+Use a strip tolerance factor of $1-0.1f_c=0.999$
+(`JOIN_TOL_STRIP_FRACTION`), where $f_c=0.01$ is the vortex core
+radius as a fraction of strip width. This leaves a tenth of a
 core radius for coordinate subtraction at one width. Keep the chord
 limits of the join test. For legs, measure width in the y-z plane.
 For the surface join, use the length of the quarter-chord segment.
@@ -851,10 +865,10 @@ confines the transition to the vicinity of the old switch. With
 several joined ends use the smallest weight. Both strips at the edge
 use the same rule, including the aft segments of curved legs. Use
 the chords before camber and flap motion. A rigid transform keeps
-the original strip widths. The adjoint includes the changes in
-the gap, width and chord. This is a Ventorum approximation for a
-fixed end connection. Opening a join or changing the mesh can still
-change the topology.
+the original strip widths. The adjoint differentiates the joint
+weight through the gap, width and chord. This is a Ventorum
+approximation for a fixed end connection. Opening a join or changing
+the mesh can still change the topology.
 
 ## Yaw due to aileron
 

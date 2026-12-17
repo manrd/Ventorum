@@ -2500,8 +2500,12 @@ def camber_span_field(
         si, e = f["surface"], f["node"]
         if "branches" in f:
             # The unit span directions follow the order of the edges
-            # (left to right). Their angles in the y-z plane do not wrap.
+            # (left to right). Unwrap each angle into the interval
+            # [reference - pi, reference + pi] around the first branch.
             angles = [ops.atan2(u[s][j, 2], u[s][j, 1]) for s, j in f["branches"]]
+            reference = angles[0]
+            angles = [reference + ops.atan2(ops.sin(a - reference), ops.cos(a - reference))
+                      for a in angles]
             mean = sum(angles) / len(angles)
             bis = ops.stack((0. * mean, ops.cos(mean), ops.sin(mean)))
             turns = [ops.abs(a - mean) for a, (s, j) in zip(angles, f["branches"])
