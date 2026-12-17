@@ -167,6 +167,23 @@ def test_panel_invalid_inputs(extra):
     assert out["status"] == "error" and out["error"]["type"] in ("invalid_input", "invalid_method"), out
 
 
+@pytest.mark.parametrize("invoke", [call_tool, _mcp])
+def test_panel_auto_fit_ignores_zero_displacements(monkeypatch, invoke):
+    """Fit the same mesh and give the same time response through both interfaces."""
+    monkeypatch.setattr(tools, "MAX_TOTAL_PANELS", 108)
+    settings = {"solver": "panel3d", "panel_backend": "numpy", "n_chord": 4}
+    args = dict(wing=WING, settings=settings, flight_condition=FC, n_steps=1)
+    ref = invoke("time_response", args)
+    assert ref["status"] == "success", ref
+    assert ref["settings_used"]["n_panels"] == 6
+    zeros = [[0.0, -0.0, 0.0]] * 81
+    wing = {**WING, "node_displacements": {"le_m": zeros, "te_m": zeros}}
+    result = invoke("time_response", {**args, "wing": wing})
+    for payload in (ref, result):
+        payload.pop("execution_time_ms")
+    assert result == ref
+
+
 def test_auto_fit_keeps_the_panel_count_and_step_tied(monkeypatch):
     """Use the full mesh for a fit. Refuse an explicit count above the same limit."""
     monkeypatch.setattr(tools, "MAX_TOTAL_PANELS", 108)

@@ -613,25 +613,80 @@ def test_backend_parity_gpu(precision, tol):
         assert abs(a - b) <= max(tol * abs(a), 1e-14)
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize("h", [None, 0.2])
-def test_thin_cambered_wing_against_panel3d(h):
+def _thin_panel_loads(ac, h, n_chord, n_span):
+    """Return the NACA 2402 loads and the panel contributions to Cm [-].
+
+    Use the pressure integral of Katz and Plotkin (2001), chapter 12.
+    The chord is 1 m. The quarter chord sets the moment origin and
+    the ground height h [m].
+    """
     from ventorum.panel3d.mesh import mesh_lifting_surface
     from ventorum.panel3d.solver import PanelSolver
 
-    ac = _aircraft("2402")
-    mesh = mesh_lifting_surface(ac.surfaces[0], airfoil("2402").coords, n_chord=32, n_span=24, half=True)
-    panel = PanelSolver(mesh, S_ref=8.0, b_ref=8.0, c_ref=1.0, ref_point=ac.ref_point,
+    wing = ac.surfaces[0]
+    span = 2.0 * wing.semi_span
+    mesh = mesh_lifting_surface(wing, airfoil("2402").coords, n_chord=n_chord, n_span=n_span, half=True)
+    panel = PanelSolver(mesh, S_ref=span, b_ref=span, c_ref=1.0, ref_point=ac.ref_point,
                         backend="numba", far_ratio=np.inf)
-    p = panel.solve(FlightCondition(V_inf=30.0, alpha=np.radians(5.0), h=h))
+    p = panel.solve(FlightCondition(V_inf=30.0, alpha=_ALPHA, h=h))
+
+    # Integrate the pressure directly on the rectangular strips. The
+    # tip cap has only a y force. Each skin panel is a parallelogram.
+    assert not np.any(mesh.kind == "base")
+    skin = mesh.kind == "surface"
+    corners = mesh.nodes[mesh.panels[skin]]
+    area_vector = np.cross(corners[:, 1] - corners[:, 0], corners[:, 3] - corners[:, 0])
+    fx, _, fz = (-p.cp[skin, None] * area_vector).T
+    x, _, z = corners.mean(axis=1).T
+    cm = (z * fx - (x - 0.25) * fz) / wing.semi_span
+    assert p.Cm == pytest.approx(cm.sum(), rel=1e-12, abs=1e-14)
+    return p, np.bincount(mesh.chord_index[skin], weights=cm)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("h", [None, 0.2])
+def test_thin_cambered_wing_against_panel3d(h):
+    """Compare the two finite wings at the same quarter-chord height [m]."""
+    ac = _aircraft("2402")
+    p, _ = _thin_panel_loads(ac, h, n_chord=32, n_span=24)
     v = _solve(ac, h=h, n_chord=32, n_span=24).totals
     print(f"panel h={h}: VLM CL={v.CL:.16g} Cm={v.Cm:.16g}; 3DP CL={p.CL:.16g} Cm={p.Cm:.16g}")
     assert abs(v.CL - p.CL) <= 0.03 * abs(p.CL)
-    # The 3DP moment of this thin cambered wing converges slowly with the
-    # chordwise panels, and in ground effect it differs from both 2D
-    # references, which the VLM moment matches (see the test below). It is
-    # reported here and checked against the 2D references instead.
-    print(f"panel h={h}: 3DP moment reported only, VLM/3DP Cm ratio {v.Cm / p.Cm:.4f}")
+    # Use the AR 8 lattice here. Only its large-AR limit should match
+    # the section references in test_high_aspect_ratio_moment_against_2d.
+    assert v.Cm < p.Cm < 0.0
+    assert abs(p.Cm - v.Cm) < 0.08 * abs(v.Cm)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("h", [None, 0.2])
+def test_thin_cambered_wing_chord_refinement(h):
+    """Separate the chord error at 5 deg from the effect of finite span."""
+    from ventorum.panel2d.solver import solve_inviscid
+
+    ac = _aircraft("2402")
+    reference = _solve(ac, h=h, n_chord=32, n_span=12).totals.Cm
+    moments, nose, rear = [], [], []
+    for count in (16, 32, 64):
+        p, rows = _thin_panel_loads(ac, h, n_chord=count, n_span=12)
+        moments.append(p.Cm)
+        # The same cosine angles delimit the same x/c intervals on all
+        # grids. Exclude the last eighth of the rows from the rear band.
+        nose.append(rows[:count // 8].sum())
+        rear.append(rows[count // 2:7 * count // 8].sum())
+    print(f"AR 8 h={h}: VLM Cm {reference:.8f}, 3DP Cm {moments}")
+    assert nose[0] > nose[1] > nose[2] > 0.0
+    assert 0.0 > rear[0] > rear[1] > rear[2]
+    errors = np.abs(np.asarray(moments) - reference)
+    assert errors[2] < errors[1] < errors[0]
+    assert errors[2] < 0.04 * abs(reference)
+
+    # Hold the panel counts fixed and increase the span. Check only the
+    # direction of the change toward the section reference.
+    high_ar, _ = _thin_panel_loads(_aircraft("2402", semi_span=40.0), h, n_chord=64, n_span=12)
+    section = solve_inviscid(airfoil("2402").coords, 5.0, height=h, backend="numpy")
+    assert section.Cm < high_ar.Cm < moments[2]
+    assert abs(moments[2] - reference) < abs(moments[2] - section.Cm)
 
 
 @pytest.mark.parametrize("h", [None, 0.2])

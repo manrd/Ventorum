@@ -515,9 +515,12 @@ def _wake_nodes(right: np.ndarray, left: np.ndarray, group: np.ndarray, surface:
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
 
+    # Import here because the panel operator imports the lattice core fraction.
+    from ventorum.panel3d.post import TREFFTZ_NODE_TOLERANCE
+
     ends = np.vstack((right, left))
     groups = np.tile(group, 2)
-    tol = 1e-9 * np.max(np.ptp(ends, axis=0))
+    tol = TREFFTZ_NODE_TOLERANCE * np.max(np.ptp(ends, axis=0))
     joined = np.unique(surface).size > np.unique(group).size
     radius = max(tol, CORE_RADIUS_FRACTION * np.max(width)) if joined else tol
     i, j = cKDTree(ends).query_pairs(radius, output_type="ndarray").T
@@ -531,38 +534,8 @@ def _wake_nodes(right: np.ndarray, left: np.ndarray, group: np.ndarray, surface:
     return connected_components(graph, directed=False)[1]
 
 
-class _LatticeCache(dict):
-    """Prepare the VLM Trefftz cores on the first request from the load kernels.
-
-    The load cache has a common source entry for full and half evaluations.
-    Keep the physical geometry here so images use the same nodes and a
-    lattice built only for geometry needs no Trefftz arrays.
-    """
-
-    def _trefftz_cores(self, images: bool) -> tuple:
-        """Give each node the core [m] of its narrowest strip, as in the panel operator.
-
-        With one denominator the signed terms give the circulation
-        jump (J. Katz and A. Plotkin, 2001, chapters 8 and 12).
-        """
-        from ventorum.aero.vortex import Targets, trefftz_prepare
-
-        right, left, group, surface, width = self.wake_geometry
-        node = _wake_nodes(right, left, group, surface, width)
-        shortest = np.full(node.max() + 1, np.inf)
-        np.minimum.at(shortest, node, np.tile(width, 2))
-        rc = CORE_RADIUS_FRACTION * shortest[node]
-        if images:
-            rc = np.tile(rc, 2)
-        targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * width)
-        return trefftz_prepare(width.size, rc.size, rc, np.tile(group, 4 if images else 2), targets)
-
-    def get(self, key, default=None):
-        """Return a cached value. Prepare the full source set before any symmetry fold."""
-        if key not in self and isinstance(key, tuple) and len(key) == 2 and key[0] == "trefftz_core_data":
-            prep = self._trefftz_cores(key[1])
-            self[key] = self[(*key, False)] = prep
-        return super().get(key, default)
+class _GeomCache(dict):
+    """Plain geometry cache dict that also supports private side-car attributes."""
 
 
 @dataclass
@@ -671,7 +644,7 @@ class VortexLattice:
     # Results that depend only on the lattice (airfoil groups, symmetry
     # geometry, Trefftz strip data). Shared by the shallow copies that the
     # lattice cache hands out, so they are computed once per geometry.
-    geom_cache: dict = field(default_factory=dict, repr=False, compare=False)
+    geom_cache: dict = field(default_factory=_GeomCache, repr=False, compare=False)
     control_info: list[dict] = field(default_factory=list)
     # Warnings about the mesh, the mean line and the section polar.
     # The cache issues them again when it returns a cached lattice. The
@@ -699,16 +672,25 @@ class VortexLattice:
     fixed_control_points: bool = False
 
     def __post_init__(self) -> None:
-        """Keep the wake geometry and restore joined legs after rigid motion."""
-        if self.collocation == "vlm" and not isinstance(self.geom_cache, _LatticeCache):
-            group = self.strip_surface if self.strip_core_group is None else self.strip_core_group
-            self.geom_cache = _LatticeCache(self.geom_cache)
-            self.geom_cache.wake_geometry = (self.te_right, self.te_left, group, self.strip_surface, self.width)
-            # A rigid copy has the join flags and a new geometry cache.
-            # New builds and the temporary segment lattices start empty.
-            if self.geom_cache and any(isinstance(sf, SurfaceSlice) and sf.edge_joined is not None
-                                       and (sf.edge_joined[0] or sf.edge_joined[-1]) for sf in self.surfaces):
-                _restore_joint_legs(self)
+        """Keep Trefftz and device data local and restore joined legs after rigid motion.
+
+        ``dataclasses.replace`` can pass the old cache with new trailing
+        edges. Each device lattice holds both the geometry and its wake.
+        Only shallow copies from the lattice cache can share these data.
+        """
+        from ventorum.gpu.memory import GPU_KEYS
+
+        local = ("trefftz_core_data", *GPU_KEYS)
+        self.geom_cache = _GeomCache({
+            key: value for key, value in self.geom_cache.items()
+            if not (isinstance(key, tuple) and key and key[0] in local)
+        })
+        # A rigid copy has the join flags and a new geometry cache.
+        # New builds and the temporary segment lattices start empty.
+        if self.collocation == "vlm" and self.geom_cache and any(
+                isinstance(sf, SurfaceSlice) and sf.edge_joined is not None
+                and (sf.edge_joined[0] or sf.edge_joined[-1]) for sf in self.surfaces):
+            _restore_joint_legs(self)
 
     @property
     def n_panels(self) -> int:
@@ -2969,6 +2951,57 @@ def _strip_join_terms(field: ControlJoinField, eta: np.ndarray, sections: list[W
     return terms
 
 
+def _has_node_motion(surf: LiftingSurface) -> bool:
+    """Return True if any displacement component [m] is non-zero."""
+    d = surf.node_displacements
+    return d is not None and bool(np.any(d.le) or np.any(d.te))
+
+
+def _check_displacement_grid(surf: LiftingSurface, eta_e: np.ndarray) -> None:
+    """Check both edge arrays [m] and the optional span stations [-]."""
+    d = surf.node_displacements
+    if d.eta is not None and (
+        d.eta.shape != eta_e.shape or float(np.max(np.abs(d.eta - eta_e))) > 1e-12
+    ):
+        raise ValueError(
+            f"[{surf.name}] node_displacements.eta does not match the spanwise stations of the "
+            f"mesh ({eta_e.size} edges). The displacements were made for another mesh or "
+            "solver. Use the same settings and solver for "
+            "ventorum.geometry.undeformed_nodes and for the analysis."
+        )
+    expected_shape = (len(eta_e), 3)
+    if d.le.shape != expected_shape:
+        raise ValueError(
+            f"[{surf.name}] node_displacements.le has shape {d.le.shape}, expected {expected_shape}. "
+            "Use ventorum.geometry.undeformed_nodes to get the node positions of the mesh."
+        )
+    if d.te.shape != expected_shape:
+        raise ValueError(
+            f"[{surf.name}] node_displacements.te has shape {d.te.shape}, expected {expected_shape}. "
+            "Use ventorum.geometry.undeformed_nodes to get the node positions of the mesh."
+        )
+
+
+def _clear_zero_displacements(aircraft: Aircraft, settings: SolverSettings) -> None:
+    """Check the original grid before a private copy changes mesh levels.
+
+    A zero vector field stays zero on every grid. Its arrays belong to the
+    original stations, so do not pass them to the next mesh.
+    """
+    from ventorum.solvers.factory import resolve_solver_type
+
+    for surf in aircraft.surfaces:
+        if surf.node_displacements is None or _has_node_motion(surf):
+            continue
+        solver = resolve_solver_type(settings.solver_type)
+        if solver in ("vlm", "linear", "nonlinear"):
+            collocation = "vlm" if solver == "vlm" else "llt"
+            ref_semi = max(s.semi_span for s in aircraft.surfaces)
+            eta_e, _ = _surface_mesh_eta(surf, settings, collocation, ref_semi)
+            _check_displacement_grid(surf, eta_e)
+        surf.node_displacements = None
+
+
 def _build_lattice(
     aircraft: Aircraft,
     settings: SolverSettings,
@@ -3029,6 +3062,7 @@ def _build_lattice(
 
     airfoils: list[AirfoilType] = []
     surfaces: list[SurfaceSlice] = []
+    displaced: set[int] = set()
     strip_offset = 0
     root_pairs = root_axis_pairs(aircraft)
 
@@ -3117,26 +3151,9 @@ def _build_lattice(
         geo = surface_edge_geometry(surf, eta_e, root_pairs[s_idx])
         d = getattr(surf, "node_displacements", None)
         if d is not None:
-            if d.eta is not None and (
-                d.eta.shape != eta_e.shape or float(np.max(np.abs(d.eta - eta_e))) > 1e-12
-            ):
-                raise ValueError(
-                    f"[{surf.name}] node_displacements.eta does not match the spanwise stations of the "
-                    f"mesh ({eta_e.size} edges). The displacements were made for another mesh or "
-                    "solver. Use the same settings and solver for "
-                    "ventorum.geometry.undeformed_nodes and for the analysis."
-                )
-            expected_shape = (len(eta_e), 3)
-            if d.le.shape != expected_shape:
-                raise ValueError(
-                    f"[{surf.name}] node_displacements.le has shape {d.le.shape}, expected {expected_shape}. "
-                    "Use ventorum.geometry.undeformed_nodes to get the node positions of the mesh."
-                )
-            if d.te.shape != expected_shape:
-                raise ValueError(
-                    f"[{surf.name}] node_displacements.te has shape {d.te.shape}, expected {expected_shape}. "
-                    "Use ventorum.geometry.undeformed_nodes to get the node positions of the mesh."
-                )
+            _check_displacement_grid(surf, eta_e)
+        if _has_node_motion(surf):
+            displaced.add(s_idx)
             if not np.all(np.isfinite(d.le)):
                 raise ValueError(f"[{surf.name}] node_displacements.le contains non-finite values.")
             if not np.all(np.isfinite(d.te)):
@@ -4048,8 +4065,7 @@ def _build_lattice(
         # chords to avoid round-off in their heights.
         for surface in surfaces:
             sl = surface.strips
-            if (aircraft.surfaces[surface.index].node_displacements is None
-                    and np.all(surface.strip_span_def[:, 2] == 0.0)):
+            if surface.index not in displaced and np.all(surface.strip_span_def[:, 2] == 0.0):
                 lattice.normal[sl] = cross3(cdir[sl], surface.strip_span_def)
     # The viscous panel method also builds its strip metadata here.
     # Trust uses the projected wing before deformation or control motion.

@@ -163,7 +163,7 @@ def test_transition_trends():
 
 
 def test_branch_continuity():
-    """Values and first derivatives are continuous at all branch points."""
+    """Check values and slopes at the H joins and values at the Re_theta join."""
     eps = 1e-9
     for fn, hb in ((cl.laminar_h_star, 4.0), (cl.laminar_cf_factor, 7.4), (cl.laminar_dissipation_factor, 4.0)):
         lo = fn(np.array([hb - eps]))
@@ -180,6 +180,21 @@ def test_branch_continuity():
         lo = cl.turbulent_h_star(np.array([h]), np.array([400.0 - 1e-7]))
         hi = cl.turbulent_h_star(np.array([h]), np.array([400.0 + 1e-7]))
         assert abs(lo[0][0] - hi[0][0]) < 1e-6 * abs(lo[0][0])
+
+
+def test_turbulent_energy_join_and_low_reynolds_number():
+    """Check the one-sided derivative at Re_theta = 400 and the sign of the lower branch."""
+    rt = np.array([400., np.nextafter(400., np.inf)])
+    h0, dr = cl.separation_shape_factor(rt)
+    np.testing.assert_allclose(h0, 4., rtol=1e-15)
+    np.testing.assert_allclose(dr, [0., -1. / 400.], rtol=1e-15)
+    values, _, slopes = cl.turbulent_h_star(np.full(2, 2.), rt)
+    assert values[0] == pytest.approx(values[1], abs=1e-14)
+    assert slopes[0] != pytest.approx(slopes[1])
+    for r, sign in [(50., -1), (200., 1)]:
+        hs, dh, _ = cl.turbulent_h_star(np.array([3., 4., 5.]), np.full(3, r))
+        assert dh[1] == 0. and hs[2] > hs[1]
+        assert np.sign(hs[0] - hs[1]) == sign
 
 
 def _all_values(xp, h, rt, th, values_only=False):

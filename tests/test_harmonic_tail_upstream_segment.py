@@ -20,6 +20,8 @@ from ventorum.aero.vortex_ring import steady_wake_velocity
 from ventorum.unsteady import tail
 from ventorum.unsteady.derivatives import K_ZERO_PROBE
 
+_PROBE_RTOL = 1e-12
+
 
 def _geometry(kind, ratio):
     """Set the minimum upstream distance to ratio times the larger radius."""
@@ -132,9 +134,9 @@ def _parts(case, kappa, monkeypatch):
 
 @pytest.mark.parametrize("kind", ["center", "edge", "outboard", "swept", "skew"])
 @pytest.mark.parametrize("ratio", [-1e-4, 0.0, 1e-4, 0.03, 0.5, 0.999, 1.0, 1.001])
-@pytest.mark.parametrize("kappa", [2 * K_ZERO_PROBE, 0.2, 20.0])
-def test_real_axis_parts(kind, ratio, kappa, monkeypatch):
-    """Check both routing boundaries and each vorticity part at fixed tolerance."""
+@pytest.mark.parametrize("kappa, rtol", [(2 * K_ZERO_PROBE, _PROBE_RTOL), (0.2, 1e-12), (20.0, 5e-9)])
+def test_real_axis_parts(kind, ratio, kappa, rtol, monkeypatch):
+    """Check both routing boundaries and each vorticity part at each wavenumber."""
     case = _geometry(kind, ratio)
     ref = _real_reference(case, kappa)
     refined = _real_reference(case, kappa, tol=1e-12, split_factor=2.0)
@@ -145,10 +147,12 @@ def test_real_axis_parts(kind, ratio, kappa, monkeypatch):
     errors = np.r_[np.linalg.norm(parts - refined, axis=1), np.linalg.norm(total - refined.sum(axis=0))]
     print("real_axis", kind, ratio, kappa, "uncertainty", uncertainty / scale,
           "relative_errors", (errors / scale).tolist())
-    # Owner decision 2026-12-08: 5e-6 of the velocity norm. The largest measured error is
-    # 2.6e-6 at the lowest frequency; it comes from the contour part beyond the graded segment,
-    # which this fix keeps unchanged (a separate item studies that residual).
-    assert np.all(errors <= max(5e-6 * scale, uncertainty)), (kind, ratio, kappa, errors / scale)
+    # The closing segment has no contour quadrature. At the probe, require
+    # round-off for all terms even if the coarser reference differs by more.
+    assert errors[0] <= 1e-12 * scale, (kind, ratio, kappa, errors[0] / scale)
+    if kappa == 2 * K_ZERO_PROBE:
+        assert np.all(errors <= _PROBE_RTOL * scale), (kind, ratio, kappa, errors / scale)
+    assert np.all(errors <= max(rtol * scale, uncertainty)), (kind, ratio, kappa, errors / scale)
 
 
 @pytest.mark.parametrize("kind", ["center", "edge", "outboard", "swept", "skew"])
@@ -223,10 +227,139 @@ def test_mixed_arrays_chunks_and_normals(monkeypatch, core_kind, budget):
     assert tail.harmonic_tail_velocity(points, left[:0], right[:0], directions[:0], 0.2).shape == (4, 0, 3)
 
 
+@pytest.fixture(params=["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def contour_backend(request):
+    """Return the kernel module, velocity function and node integrator name."""
+    if request.param == "cpu":
+        return tail, tail.harmonic_tail_velocity, "_integrate_contour_nodes"
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    from ventorum.gpu import ring_kernels as kernels
+
+    return kernels, kernels.harmonic_tail_velocity_gpu, "_integrate_contour_nodes_gpu"
+
+
+def test_contour_nodes_and_chunks(monkeypatch, contour_backend):
+    """Check the node budget and both contour scales in the same batch."""
+    module, velocity, name = contour_backend
+
+    # At kappa = 0.2 1/m the scale cap is 10 m. Mix direct and shifted
+    # rays on both sides of the cap. The repeated points force a second
+    # chunk. Each real-segment batch can contain both scales.
+    points = np.array([[-1.0, 0.0, 0.25], [-10.0, 0.0, 0.25], [-11.0, 0.0, 0.25],
+                       [-2.0, 0.0, 0.25], [-0.1, 0.0, 0.25], [-0.1, 11.0, 0.25],
+                       [0.1, 0.0, 0.25], [0.1, 11.0, 0.25]] + [[-3.0, 0.0, 0.25]] * 13)
+    left, right = np.array([[0.0, -0.5, 0.0]]), np.array([[0.0, 0.5, 0.0]])
+    args = (left, right, np.array([1.0, 0.0, 0.0]), 0.2)
+    expected = np.concatenate([tail.harmonic_tail_velocity(p[None], *args) for p in points])
+    budget = 13 * 216 * 16
+    counts = []
+    original = getattr(module, name)
+
+    def count(fields, scale, kappa, shift, tan, weights):
+        pairs = math.prod(scale.shape)
+        assert pairs * len(tan) * 16 <= budget
+        counts.extend([len(tan)] * pairs)
+        return original(fields, scale, kappa, shift, tan, weights)
+
+    monkeypatch.setattr(module, "_TAIL_CHUNK_BYTES", budget)
+    monkeypatch.setattr(module, name, count)
+    got = velocity(points, *args)
+    assert sorted(counts) == [32] * 4 + [216] * 17
+    np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("kappa, nodes, budget", [(0.002, 216, 4_000_000), (2.0, 32, 131_072)])
+def test_wide_contour_budget(monkeypatch, contour_backend, kappa, nodes, budget):
+    """One point can have more strips than one complex node array can hold."""
+    module, velocity, name = contour_backend
+    point = np.array([[-3.0, 0.0, 0.25]])
+    edges = np.zeros((1201, 3))
+    edges[:, 1] = np.linspace(-2.0, 2.0, len(edges))
+    left, right = edges[:-1], edges[1:]
+    direction = np.array([1.0, 0.0, 0.0])
+    rc = np.linspace(1e-5, 1e-3, len(left))[None, :]
+    expected = np.concatenate([
+        tail.harmonic_tail_velocity(point, left[s], right[s], direction, kappa, rc[:, s])
+        for s in (slice(0, 400), slice(400, 800), slice(800, None))
+    ], axis=1)
+    sizes = []
+    original = getattr(module, name)
+
+    def count(fields, scale, kappa, shift, tan, weights):
+        assert len(tan) == nodes
+        sizes.append(math.prod(scale.shape) * len(tan) * 16)
+        return original(fields, scale, kappa, shift, tan, weights)
+
+    monkeypatch.setattr(module, "_TAIL_CHUNK_BYTES", budget)
+    monkeypatch.setattr(module, name, count)
+    got = velocity(point, left, right, direction, kappa, rc)
+    print("contour_nodes", nodes, "largest_array_bytes", max(sizes), "budget", budget)
+    assert max(sizes) <= budget
+    assert sum(sizes) == len(left) * nodes * 16
+    np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-14)
+
+
+def test_contour_batches_keep_shifts(monkeypatch, contour_backend):
+    """Keep each aft ray with its shift and core radius [m] across batch cuts."""
+    module, velocity, _ = contour_backend
+    point = np.array([[0.3, 0.0, 0.25]])
+    edges = np.zeros((15, 3))
+    edges[:, 1] = np.arange(len(edges))
+    rc = np.linspace(1e-4, 0.01, 14)[None, :]
+    args = (point, edges[:-1], edges[1:], np.array([1.0, 0.0, 0.0]), 0.2, rc)
+    expected = tail.harmonic_tail_velocity(*args)
+    # Keep the real segment in one group. Limit the contour to three
+    # uncapped rays at a time, with capped rays in the same input.
+    name = "_contour_integrals" if module is tail else "_contour_integrals_gpu"
+    original = getattr(module, name)
+
+    def limited(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "_TAIL_CHUNK_BYTES", 3 * 216 * 16)
+            return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, limited)
+    np.testing.assert_allclose(velocity(*args), expected, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("x", [-0.2, 0.3], ids=["upstream", "aft"])
+def test_capped_wave_groups_keep_bits(monkeypatch, contour_backend, x):
+    """Keep the original wave cuts for unequal pads on both sides of a point boundary."""
+    module, velocity, _ = contour_backend
+    # Each strip is 1 m wide. At kappa = 2 1/m all scales reach the 1 m cap.
+    # Point 12 sets the longest real segment in the first group of 12 points.
+    points = np.tile([x, 0.0, 0.25], (13, 1))
+    points[-2:, 1] = [3.5, -1.0]
+    edges = np.zeros((9, 3))
+    edges[:, 1] = np.arange(-4, 5)
+    rc = np.arange(1, 105).reshape(13, 8) * 1e-5
+    args = (edges[:-1], edges[1:], np.array([1.0, 0.0, 0.0]), 2.0)
+    # This budget puts one pair in each real-segment batch. Keep that
+    # reduction shape on CUDA for the independent point calculations.
+    monkeypatch.setattr(module, "_TAIL_CHUNK_BYTES", 12 * 8 * 32 * 16)
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_n_wave_panels", lambda kappa, lengths: 8)
+        first = [velocity(p[None], *args, r[None]) for p, r in zip(points[:12], rc[:12], strict=True)]
+    expected = np.concatenate([*first, velocity(points[12:], *args, rc[12:])])
+    groups = []
+    original = module._n_wave_panels
+
+    def capture(kappa, lengths):
+        panels = original(kappa, lengths)
+        groups.append((lengths.size, panels))
+        return panels
+
+    monkeypatch.setattr(module, "_n_wave_panels", capture)
+    got = velocity(points, *args, rc)
+    assert got.tobytes() == expected.tobytes()
+    assert groups == [(12 * 8, 8), (8, 6)]
+
+
 def test_high_frequency_node_count(monkeypatch):
     """Count evaluated nodes and enforce the existing temporary-array budget."""
     original = tail._graded_segment_nodes
-    original_contour = tail._contour_integrals
+    original_contour = tail._integrate_contour_nodes
     sizes = []
     contour_sizes = []
     budget = 1_000_000
@@ -237,13 +370,13 @@ def test_high_frequency_node_count(monkeypatch):
         assert xi.size * 4 * 16 <= budget
         return xi, weights
 
-    def count_contour(*args, **kwargs):
-        contour_sizes.append(args[0].size * 32)
-        return original_contour(*args, **kwargs)
+    def count_contour(fields, scale, kappa, shift, tan, weights):
+        contour_sizes.append(scale.size * tan.size)
+        return original_contour(fields, scale, kappa, shift, tan, weights)
 
     monkeypatch.setattr(tail, "_TAIL_CHUNK_BYTES", budget)
     monkeypatch.setattr(tail, "_graded_segment_nodes", count)
-    monkeypatch.setattr(tail, "_contour_integrals", count_contour)
+    monkeypatch.setattr(tail, "_integrate_contour_nodes", count_contour)
     p, left, right, direction = _geometry("center", 0.03)
     result = tail.harmonic_tail_velocity(np.tile(p, (13, 1)), left[None], right[None], direction, 200.0)
     assert np.isfinite(result).all()
@@ -294,6 +427,23 @@ def test_public_wing_tail_wake_lengths():
     print("wake_chords=(5, 10, 20), Cm_alpha_dot(k0)=", values)
     for value in values[:2]:
         assert value == pytest.approx(values[-1], rel=0.05)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("ratio", [0.999, 1.0, 1.001])
+def test_gpu_low_frequency_outboard(ratio):
+    """Compare outboard velocity with the real axis on both sides of the routing boundary."""
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    from ventorum.gpu import ring_kernels as kernels
+
+    kappa = 2 * K_ZERO_PROBE
+    p, left, right, direction = case = _geometry("outboard", ratio)
+    reference = _real_reference(case, kappa, tol=1e-12, split_factor=2.0).sum(axis=0)
+    got = kernels.harmonic_tail_velocity_gpu(p[None], left[None], right[None], direction, kappa, 0.0)[0, 0]
+    scale = np.linalg.norm(reference)
+    assert np.linalg.norm(got - reference) <= _PROBE_RTOL * scale
+    assert np.linalg.norm(got - _velocity(case, kappa)) <= 1e-12 * scale
 
 
 @pytest.mark.gpu

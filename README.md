@@ -102,7 +102,14 @@ The coefficient differences are shown directly. The fixed panel counts do not es
 
 Use **Python 3.11 or later**. From a copy of this repository, run `python -m pip install -e .`.
 
-For the GPU pipelines, install the CUDA build of PyTorch (NVIDIA) or a ROCm build of PyTorch (AMD). On NVIDIA GPUs, `python -m pip install -e ".[gpu]"` adds the optional Warp kernels. Optional extras include `tables` for pandas export and `mdo` for OpenMDAO. The Cython kernels compile when a C compiler is present; Numba and NumPy remain available without one. See [installation](docs/user/installation.md) for CPU-only PyTorch and all extras.
+PyTorch (`torch`) is a required dependency because the hardware tuner can only select installed backends, and because the GPU pipelines and adjoint gradients use PyTorch. On a machine without a GPU, install the CPU-only PyTorch wheel from the PyTorch index first, then install Ventorum. This avoids the large CUDA download on Linux:
+
+```bash
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -e .
+```
+
+For the GPU pipelines, install the CUDA build of PyTorch (NVIDIA) or a ROCm build of PyTorch (AMD). On NVIDIA GPUs, `python -m pip install -e ".[gpu]"` adds the optional Warp kernels. Optional extras include `tables` for pandas export and `mdo` for OpenMDAO. The Cython kernels compile when a C compiler is present; Numba and NumPy remain available without one. See [installation](docs/user/installation.md) for all extras and build details.
 
 Run `ventorum-tune` on a quiet machine to create its performance profile. Ventorum also works without tuning. See [tuning](docs/user/how_to_tune.md).
 

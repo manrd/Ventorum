@@ -221,10 +221,11 @@ s = V S'\Delta x,\qquad
 \mathbf p = [(S+A_y)v\,\mathbf e_y + (S+A_z)u_z\,\mathbf e_z]\Delta x .
 $$
 
-The displaced area plus the added-mass area follows from Newman's
-two-dimensional dipole relation (2018, equation 129). For a circle the
-doublet density is $2S\mathbf v_\perp$. The long-cylinder limit on
-the horizontal diameter outside the cylinder gives upwash $V\alpha R^2/y^2$.
+Newman (2018, section 4.14) gives the two-dimensional dipole potential
+and strength in equations (129) and (130). The strength includes both
+the displaced area and the added-mass area. For a circle the doublet
+density is $2S\mathbf v_\perp$. In the long-cylinder limit, the horizontal
+diameter outside the cylinder gives upwash $V\alpha R^2/y^2$.
 The vertical diameter gives sidewash $-V\beta R^2/z^2$.
 
 Integrate on the full centre line with Gauss quadrature. Subdivide long
@@ -238,6 +239,8 @@ the section plane along a segment. If any point on such a segment
 satisfies $(y/a)^2+[(z-z_c)/b]^2<1$, exclude the whole surface from
 wash. This check includes crossings between lattice nodes. Contact
 at the skin alone permits wash. Evaluate the field at exterior points.
+The same rule applies to the [hinge moments](control_surfaces.md#hinge-moments)
+of controls on these surfaces.
 
 With $\delta\mathbf u_T$ the sum of these two-component perturbations,
 the onset at a tail point is

@@ -21,8 +21,8 @@ part is normal to the free stream and its induced-drag part is
 the reference point therefore gets a moment from both parts.
 
 Limitations: one symmetric, unswept, planar wing; linear section data; no
-ground effect; no node displacements (the solver refuses a surface with
-``node_displacements`` with ``ValueError``); no use of ``WingSection.shape``
+ground effect; no non-zero node displacements (the solver raises
+``ValueError`` for a displaced surface); no use of ``WingSection.shape``
 (the solver uses the section polar only, and a section with a shape gives
 a note in the trust warnings). The solver refuses a wing outside that model with
 ``ValidityError`` (see ``_check_geometry_in_model``): quarter-chord sweep
@@ -62,7 +62,9 @@ from ventorum.core.trust import (
 from ventorum.geometry import lattice_cache
 from ventorum.geometry.controls import validate_controls
 from ventorum.geometry.discretization import fourier_collocation_angles
-from ventorum.geometry.lattice import _AirfoilBlender, _sorted_sections, airfoil_linear_properties, surface_reference_line
+from ventorum.geometry.lattice import (
+    _AirfoilBlender, _has_node_motion, _sorted_sections, airfoil_linear_properties, surface_reference_line,
+)
 from ventorum.solvers.base import BaseSolver
 from ventorum.utils.parallel import blas_single_thread
 from ventorum.utils.validation import (
@@ -104,7 +106,7 @@ def _check_geometry_in_model(surf: LiftingSurface) -> None:
     Raises
     ------
     ValueError
-        If the surface has node displacements set.
+        If the surface has a non-zero node displacement [m].
     ValidityError
         If the quarter-chord line sweeps more than ``SWEEP_LIMIT_DEG`` on a
         spanwise interval between two sections, or if a section has a
@@ -112,7 +114,7 @@ def _check_geometry_in_model(surf: LiftingSurface) -> None:
         ``PLANAR_TOL_FRACTION`` times the semi-span. The message names the
         vortex lattice (``solver_type="vlm"``) as the solver to use.
     """
-    if getattr(surf, "node_displacements", None) is not None:
+    if _has_node_motion(surf):
         raise ValueError(
             f"The Fourier solver cannot model deformed geometry with node displacements "
             f"(surface '{surf.name}' has node_displacements set). "

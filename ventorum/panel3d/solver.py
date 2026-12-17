@@ -2520,6 +2520,29 @@ class PanelSolver:
             mu_w=None if res.mu_w is None else np.array(res.mu_w[:n_strips], copy=True),
         )
 
+    def solve_relaxed(self, condition: FlightCondition, ground=None, *, tol: float = 1e-5, max_iter: int = 200):
+        """Solve one condition with an experimental relaxed doublet wake.
+
+        Parameters
+        ----------
+        condition : FlightCondition
+            Flight condition to solve.
+        ground : GroundPlane or tuple or None, optional
+            Ground normal and offset [m]. None uses the condition height [m].
+        tol : float, optional
+            Limit on the undamped slope and path residuals [-].
+        max_iter : int, optional
+            Maximum number of wake updates [-].
+
+        Returns
+        -------
+        ventorum.panel3d.relaxation.RelaxedWakeResult
+            Last solved loads, full wake geometry [m] and convergence data.
+        """
+        from ventorum.panel3d.relaxation import solve_relaxed
+
+        return solve_relaxed(self, condition, ground, tol, max_iter)
+
     def solve(self, condition: FlightCondition, ground=None) -> PanelResult:
         """Solve potential flow for a given flight condition.
 

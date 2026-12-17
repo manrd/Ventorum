@@ -532,6 +532,132 @@ The left half of a symmetric surface and a mirror copy (`mirrored()`) get the mi
 
 The reference values $S_{\text{ref}}$, $b_{\text{ref}}$ and $c_{\text{ref}}$ stay on the undeformed geometry. In ground effect the height is measured from `Aircraft.ref_point` (the default), or from `Aircraft.root_point` (`height_ref='qc'` or `'te'`), which is computed on the undeformed geometry; with `height_ref='min'` it is the height of the lowest deformed node. The strip twist array keeps the undeformed (jig) twist; the displaced nodes and the normals hold the deformed shape. The wake leaves the deformed trailing edge along the free stream or the body axis, as for an undeformed surface.
 
+## Experimental steady wake
+
+The [optional wake calculation](../user/solvers.md#inspect-an-experimental-relaxed-wake)
+uses the horseshoes of J. Katz and A. Plotkin (2001). It also applies to
+the numerical forms of Lanchester–Prandtl lifting-line theory. It keeps
+the [section points and force points](numerical_lifting_line.md) of the
+selected lifting line. W. F. Phillips and D. O. Snyder (2000) give the
+local section equation. O. Sugar-Gabor (2018) describes wake relaxation
+with a nonlinear lifting line.
+
+### Attachment and induction
+
+Sum the panel circulations along each strip to obtain $G$ [m²/s].
+The right edge carries $+G$ downstream. The left edge carries $-G$.
+Thus interior paths carry circulation differences. Add the two signed
+fields separately if the source cores differ. At an edge with zero net
+strength keep the streamline as a tracer.
+
+Let $\mathbf e$ be the free-stream unit vector and $s=\mathbf e\cdot
+\mathbf X$ [m]. Put a common exit plane a distance `length` times the
+reference chord $c$ [m] past the last trailing edge in $s$. Use at least
+two segments per path. Each surface has enough rows to keep every
+$\Delta s$ at or below `step` times $c$. Use uniform stations along each
+path. Continue the last surface leg tangentially for the first segment.
+Pin both its ends. Start the remaining paths parallel to $\mathbf e$.
+Continue from the exit with analytic rays parallel to $\mathbf e$.
+
+For each path subtract the original ray once. Add all finite segments
+and the new ray. Apply this velocity difference in the bound system,
+at the load points and in wake convection. Use the same
+[finite cores](vortex_kernels.md) as the straight calculation. For
+cross-group induction at a wake node, the narrower adjacent strip
+sets the target radius. A straight segment gives zero induction on
+its own line. Keep the induction of the rest of that filament.
+W. Van Hoydonck, M. Gerritsma and M. van Tooren (2012) discuss limits
+of filament models for curved vortices. Splitting a straight ray can
+itself change the regularized field. Check this effect near a tail.
+
+In ground effect, reflect the evaluation point and then reflect the
+induced velocity back. Add it to the real field. This gives the field
+of the instantaneous mirror with opposite circulation. Each pair
+cancels normal velocity on the slip plane. B. Maskew (1973, section
+4.2) describes wake retracing with images.
+
+### Coupled iteration
+
+Rebuild the wake influence and solve for circulation. Use the total
+velocity $\mathbf V$ [m/s] at the midpoint of each free segment of
+the current state. For each path sum the following target steps from
+the pinned release point.
+
+$$
+\Delta\mathbf X^* = \Delta s\,\frac{\mathbf V}{\mathbf V\cdot\mathbf e},
+\qquad
+\mathbf X_{\rm next}=\mathbf X+\lambda(\mathbf X^*-\mathbf X).
+$$
+
+Stop if the downstream speed is nonpositive. Update all paths together.
+The default displacement fraction $\lambda$ is one half. S. C. Smith
+(1996, section 6) used this fraction in a hybrid wake method. Ventorum
+uses simultaneous midpoint updates and permits temporary residual
+growth. If a trial fails the solve or geometry checks, halve the
+fraction up to eight times. Check ground contact, local face orientation
+and possible contact with a different surface or sheet. Check the initial
+sheet and the region swept by each face during an update. For each strip
+of another surface, bound the leading and deflected trailing edges,
+bound and control points, both sets of leg nodes, flap hinges and any
+stored physical mean-line points. The convex hull of these points can
+include empty space, so the test can refuse a close pass. These tests
+cannot certify separation from the parent or exclude all self-contact.
+
+Use the largest undamped slope defect
+$\lVert(\Delta\mathbf X^*-\Delta\mathbf X)/\Delta s\rVert$
+and accumulated defect $\lVert\mathbf X^*-\mathbf X\rVert/c$.
+Require both and the largest change in $G/(V_\infty c)$ below $10^{-5}$.
+Require changes below $10^{-7}$ for total and component lift coefficients,
+side force coefficient, both induced drag coefficients and all three
+moment coefficients. Require three successive updates. The default
+limit is 200 updates. These are numerical controls in Ventorum.
+
+Only the real surfaces receive loads. For the VLM, keep the
+[leg force rules](forces_and_moments.md#leg-forces-derivation) of the
+rigid lattice. The leg type and scale come from the mesh before flap
+deflection. On shared legs aft of the hinge, use only the velocity
+tangent to the deflected flap. With the original rays and no finite
+wake segments, the strip forces and moments must match the rigid solve.
+
+Use the displaced exit trace for the [Trefftz sum](forces_and_moments.md).
+The rays and the pinned segment have no alignment test.
+At each free face centre, take the
+absolute normal component of the total velocity and divide by flight
+speed. `face_residual` is the maximum of these ratios. It measures local
+leakage between paths and does not enter the stopping test.
+
+In a VLM case with a raised tail in ground effect, the peak reached
+10.4% of flight speed with 8 main wing strips and 4 tail strips per
+half-span and 4 chordwise panels. It reached 30.5% with 16 and 8 strips
+per half-span and 8 chordwise panels. Both meshes met the stopping test.
+These peaks are local values for this case. Convergence of the paths
+alone does not establish a force-free sheet, a converged exit trace or
+better accuracy. Check sensitivity to spacing and free length independently.
+
+### Sensitivity to a deflected flap
+
+Consider a rectangular wing with 4 m span, 1 m chord and 45 deg sweep.
+The full-span flap has a hinge at 0.75 chord. Use 10 deg incidence and
+take moments about the point 1.25 m aft of the root leading edge.
+In ground effect, the height of this point is 0.6 m. Use 8 uniform
+strips per half-span, 4 chordwise panels and a free length of 2 chords.
+The changes below are relaxed minus rigid. Both runs met the stopping
+test. Peak leakage is a fraction of flight speed.
+
+| Condition | Flap [deg] | ΔCL | ΔCm | Peak leakage |
+| --- | ---: | ---: | ---: | ---: |
+| Ground effect | 10 | +0.0001724 | -0.0012014 | 49.3% |
+| Free air | 30 | -0.0020500 | -0.0010562 | 51.2% |
+
+With 12 strips per half-span, the peak in ground effect reached
+259.3% of flight speed.
+
+Only 10 of 21 flap comparisons converged.
+None of the 9 cases with a 30 deg flap in ground effect converged.
+The 4-chord run with the smaller flap deflection and the 1-chord run
+in free air also failed.
+The results do not establish a reliable load correction.
+
 ## Wake outflow in sideslip
 
 The bound legs follow the wing to the trailing edge. The free legs
@@ -805,6 +931,12 @@ C_{n,\mathrm{drag}}-C_{n,T}
 - [V8](../verification_report.md): camber and section pitching moment.
 
 ## References
+
+- B. Maskew, [*On the Influence of Camber and Non-Planar Vortex Wake on Wing Characteristics in Ground Effect*](https://reports.aerade.cranfield.ac.uk/bitstream/handle/1826.2/1277/arc-cp-1264.pdf?isAllowed=y&sequence=1), ARC CP 1264, 1973.
+- S. C. Smith, [*A Computational and Experimental Study of Nonlinear Aspects of Induced Drag*](https://ntrs.nasa.gov/citations/19960015887), NASA TP 3598, 1996.
+- W. Van Hoydonck, M. Gerritsma and M. van Tooren, [*On Core and Curvature Corrections used in Straight-Line Vortex Filament Methods*](https://arxiv.org/abs/1204.2699), 2012.
+- W. F. Phillips and D. O. Snyder, [*Modern Adaptation of Prandtl's Classic Lifting-Line Theory*](https://doi.org/10.2514/2.2649), 2000.
+- O. Sugar-Gabor, [*A general numerical unsteady non-linear lifting line model for engineering aerodynamics studies*](https://doi.org/10.1017/aer.2018.57), 2018.
 
 - L. R. Miranda, R. D. Elliot and W. M. Baker, [*A Generalized Vortex Lattice Method for Subsonic and Supersonic Flow Applications*](https://ntrs.nasa.gov/citations/19780008059), NASA CR-2865, 1977, figure 7.
 - V. M. Falkner, "The calculation of aerodynamic loading on surfaces of any shape", Aeronautical Research Council, R&M 1910, 1943.

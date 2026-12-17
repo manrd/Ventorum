@@ -2364,12 +2364,15 @@ def _has_nonzero_node_displacements(surf) -> bool:
 
 
 def _check_no_node_displacements(surf) -> None:
-    """Raise ValueError when the surface has non-zero node displacements."""
+    """Reject non-zero node displacements [m] before meshing or cache lookup."""
     if _has_nonzero_node_displacements(surf):
+        from ventorum.core.errors import InputError
+
         name = getattr(surf, "name", "surface")
-        raise ValueError(
-            f"Surface '{name}' has non-zero node displacements. The 3D panel method "
-            "does not yet support node displacements; the vortex lattice does."
+        raise InputError(
+            f"Surface '{name}' has non-zero values in node_displacements. "
+            "The 3D panel method does not yet support node displacements. "
+            "Use the vortex lattice method for the displaced surface."
         )
 
 
@@ -2458,7 +2461,8 @@ def mesh_lifting_surface(
     Raises
     ------
     InputError
-        If the nominal transitions of two separate controls overlap or
+        If the surface has non-zero node displacements [m], or if the
+        nominal transitions of two separate controls overlap or
         leave too narrow a strip between them.
     ValueError
         For bad inputs, and for ``half=True`` with an antisymmetric control
@@ -2711,6 +2715,12 @@ def mesh_aircraft(
         Combined mesh with one component index per surface. Strip indices
         are offset so that they are unique over the mesh; node stations
         stay per component.
+
+    Raises
+    ------
+    InputError
+        If any surface has non-zero node displacements [m], or if a
+        half mesh includes a surface without symmetry.
     """
     surfs = list(aircraft.surfaces)
     for s in surfs:

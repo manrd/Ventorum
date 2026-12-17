@@ -1496,6 +1496,29 @@ _PROFILE_DRAG_SCHEMA: dict[str, Any] = {
     ),
 }
 
+_GOMAN_PARAMS = {
+    "tau1": _num("Relaxation time in units of c/(2 V) [-].", minimum=0),
+    "tau2": _num("Delay time in units of c/(2 V) [-].", minimum=0),
+}
+
+_SHENG_PARAMS = {
+    "alpha_ss_deg": _num("Static stall angle from zero lift [deg].", exclusiveMinimum=0),
+    "alpha_ds0_deg": _num("Fast ramp intercept from zero lift [deg]. At least alpha_ss_deg.", exclusiveMinimum=0),
+    "r0": _num("Reduced pitch rate at the break in the onset fit [rad per semichord travel time].",
+               exclusiveMinimum=0),
+    "t_alpha": _num("Angle lag in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "t_f": _num("Separation lag before onset in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "t_v": _num("Time to peak vortex pulse and time scale for loss of attachment in units of c/(2 V) [-].",
+                exclusiveMinimum=0),
+    "t_vl": _num("Scale of the squared cosine decay in units of c/(2 V) [-]. The decay lasts t_vl / 2.",
+                 exclusiveMinimum=0),
+    "t_r": _num("Recovery lag in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "b1": _num("Vortex normal force gain [-].", minimum=0),
+    "b2": _num("Signed moment arm factor [-]. A negative value gives nose-down pitch at positive incidence."),
+}
+
+_STALL_PARAMS = {"goman_khrabrov": _GOMAN_PARAMS, "sheng_galbraith_coton": _SHENG_PARAMS}
+
 _MARCH_VISCOUS = {
     "polars": {
         "type": "object",
@@ -1519,13 +1542,20 @@ _MARCH_VISCOUS = {
     "dynamic_stall": {
         "type": "object",
         "description": (
-            "VLM only. Use the Goman-Khrabrov model with polars. Give {} for the published defaults. "
-            "The time constants apply to every case."
+            "VLM only. Requires polars. Give {} for Goman-Khrabrov or set model to sheng_galbraith_coton "
+            "for a leading-edge vortex. Only Goman-Khrabrov accepts tau1 and tau2. All other constants "
+            "require Sheng-Galbraith-Coton. Share the model and constants across all cases."
         ),
         "properties": {
-            "tau1": _num("Relaxation time in units of c/(2 V) [-].", minimum=0),
-            "tau2": _num("Delay time in units of c/(2 V) [-].", minimum=0),
+            "model": {"type": "string", "enum": list(_STALL_PARAMS), "default": "goman_khrabrov"},
+            **_GOMAN_PARAMS,
+            **_SHENG_PARAMS,
         },
+        # JSON Schema does not insert defaults. An absent model must
+        # take the Goman-Khrabrov branch even when no keys are present.
+        "if": {"required": ["model"], "properties": {"model": {"const": "sheng_galbraith_coton"}}},
+        "then": {"properties": dict.fromkeys(_GOMAN_PARAMS, False)},
+        "else": {"properties": dict.fromkeys(_SHENG_PARAMS, False)},
         "additionalProperties": False,
     },
 }
@@ -1553,13 +1583,27 @@ def parse_march_polars(polars: Any, dynamic_stall: Any) -> dict[str, Any]:
     validate_airfoil(polar, "polars")
     options: dict[str, Any] = {"polars": polar}
     if dynamic_stall is not None:
-        from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+        from ventorum.unsteady.dynamic_stall import GomanKhrabrov, ShengGalbraithCoton
 
         props = _MARCH_VISCOUS["dynamic_stall"]["properties"]
         params = check_keys(dynamic_stall, props, "dynamic_stall")
-        options["dynamic_stall"] = GomanKhrabrov(**{
-            key: _num_key(params, key, props, "dynamic_stall") for key in params
-        })
+        selector = props["model"]
+        model = string(params.pop("model", selector["default"]), "dynamic_stall.model", selector["enum"])
+        fields = _STALL_PARAMS[model]
+        values = {}
+        for key, value in params.items():
+            if key not in fields:
+                required = next(name for name, group in _STALL_PARAMS.items() if key in group)
+                raise InputError(f"'dynamic_stall.{key}' requires dynamic_stall.model='{required}'.")
+            v = number(value, f"dynamic_stall.{key}", **_limits(fields[key]))
+            values[key.removesuffix("_deg")] = math.radians(v) if key.endswith("_deg") else v
+        if model == "sheng_galbraith_coton":
+            defaults = ShengGalbraithCoton()
+            if values.get("alpha_ds0", defaults.alpha_ds0) < values.get("alpha_ss", defaults.alpha_ss):
+                raise InputError("dynamic_stall.alpha_ds0_deg must be at least dynamic_stall.alpha_ss_deg [deg].")
+            options["dynamic_stall"] = ShengGalbraithCoton(**values)
+        else:
+            options["dynamic_stall"] = GomanKhrabrov(**values)
     return options
 
 
@@ -1883,7 +1927,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": "Strip-edge stations and undeformed lattice nodes of each surface: the eta stations "
                        "[-] and the leading-edge and trailing-edge node coordinates [m] of the mesh that "
                        "the solver builds with these settings. Use them to build node_displacements. "
-                       "The Fourier solver takes no node displacements and is refused with invalid_method. "
+                       "The Fourier solver has no lattice nodes and is refused with invalid_method. "
                        "No solve runs, so the work budget does not apply.",
         "parameters": {
             "type": "object",
@@ -2661,6 +2705,9 @@ def get_tool_schemas(format: Literal["openai", "anthropic", "gemini", "mcp"] = "
         elif format == "gemini":
             decl = {"name": tool["name"], "description": description}
             if params.get("properties"):
+                # Gemini cannot express the conditional model rules.
+                if compact and "dynamic_stall" in params["properties"]:
+                    params["properties"]["dynamic_stall"]["description"] = _MARCH_VISCOUS["dynamic_stall"]["description"]
                 # Gemini refuses an OBJECT parameter schema with no properties.
                 decl["parameters"] = _to_gemini(params)
             out.append(decl)
