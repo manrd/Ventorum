@@ -300,7 +300,11 @@ Its normal component vanishes for each source and doublet separately.
 Apply the transverse projection **after** reflection. The same exposed
 tails receive the direct and reflected fields. The continuous wing
 receives neither. The surface equations and the surface force integral
-use the same plane.
+use the same plane. The hinge moments use the same plane and exposed-tail
+selection. The section hinge onset speed evaluates the body wash with the
+body model bound to the result plane. The chordwise bound-vortex force
+adds the direct and reflected body wash to its onset. A surface that
+crosses the body receives no direct or image wash in either mode.
 
 ### Image force and moment
 

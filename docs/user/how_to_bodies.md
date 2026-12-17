@@ -114,6 +114,12 @@ The [image model](../theory/bodies.md#slender-bodies-above-a-plane)
 uses one reflection. It cannot resolve flow in a narrow gap. Check
 clearance and mesh convergence before you use the result.
 
+Hinge moments use the ground plane of the result. Both the section and
+chordwise modes include the direct and reflected body wash on an exposed
+tail. A surface that crosses a body receives no hinge wash. The image
+uses the same one-reflection model and narrow-gap limits as the body
+loads. See [Control surfaces](../theory/control_surfaces.md#hinge-moments).
+
 `height_derivatives` uses the smaller of the surface probe clearance
 and the exact body skin clearance for `h_min_m`. The height step is
 `h_step` times this gap. Each change of attitude moves the lowest
