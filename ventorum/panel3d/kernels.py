@@ -22,11 +22,10 @@ Conventions
 * Doublet potential: Unit-strength doublet with axis along the panel unit normal.
   The potential approaching the panel centroid from the fluid side tends to -1/2,
   and from the body side tends to +1/2.
-* Targets on the panel plane: a target is on the plane when its distance from
-  the plane is at most a tolerance relative to the panel size and to the
-  coordinate magnitude (32 times the machine epsilon of the input dtype times
-  the sum of the panel diameter and the distance of the panel centroid from
-  the origin). The doublet potential there is the limit from the body side:
+* Targets on the panel plane: in float64 the tolerance is 32 times the
+  machine epsilon times the sum of the panel diameter and the distance
+  of the panel centroid from the origin. For float32 see
+  :func:`_local_band_factor`. The doublet potential there is the limit from the body side:
   +1/2 inside the panel, 0 outside the panel, +1/4 on an edge and
   theta / (4 pi) at a corner with the interior angle theta [rad]. The
   self-influence at the own centroid is therefore +1/2, consistent with the
@@ -59,13 +58,8 @@ Conventions
   :func:`pair_system` returns both from one pass over the targets.
 * Precision: the kernels accept float64 (and integer) inputs only, and the
   Warp kernels float64 arithmetic only (a float32 output dtype after float64
-  arithmetic is allowed). The on-plane band follows the input precision: with
-  float32 inputs it is about 1e-5 of the panel scale, so near a long panel
-  (a 50 m wake panel: about 0.3 mm) real off-plane targets count as on-plane
-  and their influence becomes zero. The kernels raise a ``ValueError`` for
-  float32 inputs and float32 arithmetic. The developer context manager
-  :func:`unsafe_float32_kernels` keeps the float32 behaviour runnable for the
-  investigation of this band (see ``docs/design/performance_architecture.md``).
+  arithmetic is allowed). The developer context manager
+  :func:`unsafe_float32_kernels` permits tests of the local float32 band.
 
 References
 ----------
@@ -75,7 +69,9 @@ References
 * J. L. Hess and A. M. O. Smith, "Calculation of potential flow about arbitrary
   bodies", Progress in Aeronautical Sciences 8 (1967) 1-138, Pergamon Press.
 * J. Katz and A. Plotkin, "Low-Speed Aerodynamics", 2nd ed., Cambridge University
-  Press, 2001, section 10.4 and chapter 12.
+  Press, 2001, section 10.4 and chapters 11 and 12.
+* B. Maskew, "Program VSAERO Theory Document", NASA CR-4023, 1987,
+  section 3.2.1.1 (near-field doublet and limiting values).
 * J. N. Newman, "Distributions of sources and normal dipoles over a quadrilateral
   panel", Journal of Engineering Mathematics 20 (1986) 113-126.
 * A. van Oosterom and J. Strackee, "The solid angle of a plane triangle", IEEE
@@ -113,6 +109,9 @@ _CHUNK_BUDGET = 2_000_000
 #: On-plane band: this factor times the input machine epsilon times the
 #: panel scale (diameter plus distance of the centroid from the origin).
 _PLANE_TOL_FACTOR = 32.0
+_EPS64 = float(np.finfo(np.float64).eps)
+_EPS32 = float(np.finfo(np.float32).eps)
+_BAND32 = _PLANE_TOL_FACTOR * _EPS32
 #: Edge length [-] (fraction of the panel diameter) below which an edge
 #: counts as degenerate (the closing edge of a triangle).
 _DEGENERATE_EDGE = 1e-12
@@ -124,6 +123,25 @@ _CORNER_ULP_FACTOR = 8.0
 #: Relative accuracy target [-] of the solid-angle arguments of van
 #: Oosterom and Strackee (see :func:`_angle_cancellation_ratio`).
 _ANGLE_TOLERANCE = 1.0e-12
+
+
+def _local_band_factor(eps: float) -> float:
+    """Return the factor of the local float32 band [-], else zero.
+
+    Hess and Smith (1967, equations 4.4.11 to 4.4.20) resolve the
+    projected distance to each side. Maskew (1987, section 3.2.1.1)
+    gives the doublet limit as the normal height tends to zero. The
+    angular change near an edge scales with height divided by distance
+    to that edge. Ventorum limits the band to 32 eps times the smaller
+    of the nearest segment distance and area / diameter [m]. A floor
+    for coordinate round-off protects the body-side self term.
+
+    Parameters
+    ----------
+    eps : float
+        Machine epsilon of the coarser of the inputs and arithmetic [-].
+    """
+    return _BAND32 if eps == _EPS32 else 0.0
 
 
 def _angle_cancellation_ratio(eps: float) -> float:
@@ -199,9 +217,8 @@ UNSAFE_FLOAT32_ENV = "VENTORUM_DEV_UNSAFE_FLOAT32_PANEL_KERNELS"
 _unsafe_float32 = contextvars.ContextVar("ventorum_unsafe_float32_panel_kernels", default=False)
 
 _FLOAT32_REFUSAL = (
-    "The 3D panel kernels refuse {what}. The on-plane tolerance of the kernels "
-    "follows the precision, and near long panels (for example the wake panels) "
-    "a float32 tolerance sets real influences to zero. Pass float64 arrays and "
+    "The 3D panel kernels refuse {what}. Float32 assembly can lose accuracy "
+    "near panel edges and long wakes. Pass float64 arrays and "
     "use float64 kernel arithmetic."
 )
 
@@ -210,12 +227,8 @@ _FLOAT32_REFUSAL = (
 def unsafe_float32_kernels(reason: str) -> Iterator[None]:
     """Run the panel kernels with float32 inputs or arithmetic (developer path).
 
-    The float32 kernels give wrong results: near a long panel the float32
-    on-plane band sets real influences to zero (a 50 m wake panel zeroes the
-    doublet potential at targets within about 0.3 mm of its plane). The
-    kernels refuse float32 for this reason. This context manager keeps the
-    float32 behaviour runnable for the investigation of that band; it is not
-    a user setting.
+    This path tests the local on-plane band. Rounding of the coordinates
+    and influence coefficients can still affect a float32 solve.
 
     It opens only when the environment variable ``UNSAFE_FLOAT32_ENV``
     (``VENTORUM_DEV_UNSAFE_FLOAT32_PANEL_KERNELS``) is ``"1"``, and it warns on
@@ -246,7 +259,7 @@ def unsafe_float32_kernels(reason: str) -> Iterator[None]:
     if not str(reason).strip():
         raise ValueError("unsafe_float32_kernels needs a reason.")
     warnings.warn(
-        f"Unsafe float32 panel kernels enabled ({reason}). Influences near long panels are wrong.",
+        f"Unsafe float32 panel kernels enabled ({reason}). Influences near long panels can lose accuracy.",
         RuntimeWarning,
         stacklevel=3,
     )
@@ -314,11 +327,24 @@ class _PanelGeometry:
     area: np.ndarray            # (M,) in m^2
     diameter: np.ndarray        # (M,) in m
     edge_active: np.ndarray     # (M, 4) bool, False for a degenerate edge
-    plane_tol: np.ndarray       # (M,) in m, on-plane band half width
+    band_active: np.ndarray     # (M, 4) bool, active sides in the plane test
+    segment_tol: np.ndarray     # (M,) in m, singular vortex segment cutoff
+    plane_tol: np.ndarray       # (M,) in m, upper bound on the band half width
+    plane_floor: np.ndarray | None  # (M,) in m, None for a fixed band
+    tangent_tol: np.ndarray | None  # (M, 6) vertex and midpoint bounds [m], then four cross product bounds [m^2]
     far_centre: np.ndarray      # (M, 3) in m, area centroid (centre of the far-field expansion)
     q_xx: np.ndarray            # (M,) in m^4, second moment of area about far_centre, x x
     q_xy: np.ndarray            # (M,) in m^4, second moment of area about far_centre, x y
     q_yy: np.ndarray            # (M,) in m^4, second moment of area about far_centre, y y
+
+    def plane_bounds(self) -> np.ndarray:
+        """Pack the height bounds [m] and the optional float64 frame for Warp."""
+        if self.plane_floor is None:
+            return np.column_stack((self.plane_tol, self.plane_tol))
+        # Keep the frame for the band test separate from the float32 integrals.
+        return np.column_stack((self.plane_tol, self.plane_floor, self.tangent_tol,
+                                self.centroid, self.l_axis, self.m_axis, self.normal, self.x_loc, self.y_loc,
+                                np.where(self.band_active, self.edge_len, 0.0)))
 
 
 def _corner_tolerance(diameter, scale, eps: float):
@@ -443,8 +469,31 @@ def _precompute_geometry(panels: np.ndarray, eps: float | None = None) -> _Panel
 
     edge_len = np.hypot(dx, dy)
     edge_active = edge_len > tiny[:, None]
+    band_active = edge_active
     area = 0.5 * n_norm[:, 0]
-    plane_tol = _PLANE_TOL_FACTOR * float(eps) * (np.linalg.norm(centroid, axis=-1) + diameter)
+    # The vortex core keeps the original cutoff, independent of the potential.
+    segment_tol = _PLANE_TOL_FACTOR * float(eps) * (np.linalg.norm(centroid, axis=-1) + diameter)
+    plane_tol = segment_tol
+    plane_floor = None
+    tangent_tol = None
+    if eps > _EPS64 and (factor := _local_band_factor(eps)):
+        # Only the normal floor depends on the position of the panel.
+        coord = np.max(np.abs(panels), axis=1)
+        scale = np.sum(coord * np.abs(normal), axis=1)
+        fixed = segment_tol * (_EPS64 / eps)
+        width = factor * area / np.maximum(diameter, 1e-300)
+        plane_floor = np.maximum(fixed, 2.0 * eps * scale)
+        plane_tol = np.maximum(plane_floor, width)
+        # Form the in-plane bounds from differences in the panel frame.
+        # A coordinate common to both endpoints cannot round independently
+        # along the side. Project only the other components on its normal.
+        span = np.max(np.abs(disp), axis=1)
+        local_tiny = _corner_tolerance(diameter, np.max(span, axis=1), eps)
+        band_active = edge_len > local_tiny[:, None]
+        side = np.roll(corners_p, -1, axis=1) - corners_p
+        perp = dx[:, :, None] * m_axis[:, None, :] - dy[:, :, None] * l_axis[:, None, :]
+        cross_tol = 2.0 * eps * np.sum(np.where(side != 0.0, np.abs(perp) * span[:, None, :], 0.0), axis=2)
+        tangent_tol = np.column_stack((_PLANE_TOL_FACTOR * _EPS64 * diameter, factor * diameter, cross_tol))
     far_centre, q_xx, q_xy, q_yy = _area_moments(x_loc, y_loc, centroid, l_axis, m_axis)
 
     return _PanelGeometry(
@@ -461,7 +510,11 @@ def _precompute_geometry(panels: np.ndarray, eps: float | None = None) -> _Panel
         area=area,
         diameter=diameter,
         edge_active=edge_active,
+        band_active=band_active,
+        segment_tol=segment_tol,
         plane_tol=plane_tol,
+        plane_floor=plane_floor,
+        tangent_tol=tangent_tol,
         far_centre=far_centre,
         q_xx=q_xx,
         q_xy=q_xy,
@@ -524,8 +577,10 @@ def _plane_winding(
 
     The limit equals the in-plane angle [rad] that the panel subtends at the
     target: 2 pi inside, 0 outside, pi on an edge and the interior angle at
-    a corner. An edge that holds the target (within the on-plane band) adds
-    nothing.
+    a corner. An edge that holds the target adds nothing. In the float32
+    band, test vertex coincidence in float64. Allow for independent
+    rounding of an edge midpoint only in the perpendicular test.
+    Use pi directly on a straight edge.
 
     Parameters
     ----------
@@ -541,7 +596,12 @@ def _plane_winding(
     numpy.ndarray
         Body-side limit of the solid angle with shape (K,) in steradians.
     """
-    tol = geom.plane_tol[j]
+    if geom.tangent_tol is None:
+        tol = geom.plane_tol[j]
+    else:
+        bounds = geom.tangent_tol[j]
+        vertex, midpoint = bounds[:, 0], bounds[:, 1]
+        straight = np.zeros_like(x, dtype=bool)
     total = np.zeros_like(x)
     for k in range(4):
         kn = (k + 1) % 4
@@ -551,12 +611,44 @@ def _plane_winding(
         by = geom.y_loc[j, kn] - y
         cr = ax * by - ay * bx
         dt = ax * bx + ay * by
-        ra = np.hypot(ax, ay)
-        rb = np.hypot(bx, by)
-        on_edge = ((np.abs(cr) <= tol * geom.edge_len[j, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
-        use = geom.edge_active[j, k] & ~on_edge
+        if geom.tangent_tol is None:
+            ra = np.hypot(ax, ay)
+            rb = np.hypot(bx, by)
+            on_edge = ((np.abs(cr) <= tol * geom.edge_len[j, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
+        else:
+            at_a = (np.abs(ax) <= vertex) & (np.abs(ay) <= vertex)
+            at_b = (np.abs(bx) <= vertex) & (np.abs(by) <= vertex)
+            mid = (np.abs(ax + bx) <= 2 * midpoint) & (np.abs(ay + by) <= 2 * midpoint)
+            bound = bounds[:, 2 + k] * np.where(mid, _PLANE_TOL_FACTOR / 2, 1.0)
+            bound = np.maximum(bound, vertex * geom.edge_len[j, k])
+            on_edge = ((np.abs(cr) <= bound) & (dt <= 0.0)) | at_a | at_b
+            straight |= geom.band_active[j, k] & on_edge & ~(at_a | at_b)
+        use = geom.band_active[j, k] & ~on_edge
         total += np.where(use, np.arctan2(cr, dt), 0.0)
+    if geom.tangent_tol is not None:
+        total[straight] = np.pi
     return total
+
+
+def _near_edge(x, y, height, j, geom):
+    """Test if the projected edge distance [m] is below height [m] / (32 eps).
+
+    Use the line distance only if the foot lies between the endpoints.
+    Otherwise use the nearer endpoint. Ignore the repeated triangle corner.
+    """
+    radius = height / _BAND32
+    near = np.zeros_like(x, dtype=bool)
+    for k in range(4):
+        kn = (k + 1) % 4
+        ax = geom.x_loc[j, k] - x
+        ay = geom.y_loc[j, k] - y
+        bx = geom.x_loc[j, kn] - x
+        by = geom.y_loc[j, kn] - y
+        end_sq = np.minimum(ax * ax + ay * ay, bx * bx + by * by)
+        between = ax * bx + ay * by <= end_sq
+        close = np.abs(ax * by - ay * bx) < radius * geom.edge_len[j, k]
+        near |= geom.band_active[j, k] & ((end_sq < radius * radius) | (between & close))
+    return near
 
 
 def _solid_angle_triangles(
@@ -637,6 +729,9 @@ def _solid_angle_triangles(
 
     # Targets in the on-plane band: body-side limit
     on_plane = np.abs(z_rel) <= geom.plane_tol[None, :]
+    if geom.plane_floor is not None:
+        i, j = np.nonzero(on_plane & (np.abs(z_rel) > geom.plane_floor[None, :]))
+        on_plane[i, j] = ~_near_edge(x_rel[i, j], y_rel[i, j], np.abs(z_rel[i, j]), j, geom)
     if np.any(on_plane):
         i_idx, j_idx = np.nonzero(on_plane)
         total_om[i_idx, j_idx] = _plane_winding(x_rel[i_idx, j_idx], y_rel[i_idx, j_idx], j_idx, geom)
@@ -1197,7 +1292,7 @@ def doublet_velocity(
             active = geom.edge_active[None, :, k]
             p_start = geom.corners_proj[None, :, k, :]
             p_end = geom.corners_proj[None, :, (k + 1) % 4, :]
-            v_seg = _segment_velocity_chunk(pts_chunk[:, None, :], p_start, p_end, geom.plane_tol[None, :])
+            v_seg = _segment_velocity_chunk(pts_chunk[:, None, :], p_start, p_end, geom.segment_tol[None, :])
             v_ring += np.where(active[..., None], v_seg, 0.0)
 
         # V_D = +grad Phi_D = v_ring

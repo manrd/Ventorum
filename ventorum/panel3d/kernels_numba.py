@@ -20,9 +20,9 @@ parity system ``C_a + sign * C_b`` and the source right-hand sides
 the source matrix.
 
 As in the reference, the computation runs in float64 and the outputs take
-the dtype of the inputs. The on-plane band uses the machine epsilon of the
-input dtype, so float32 inputs (for example collocation points rounded to
-float32) keep the body-side self term +1/2. The velocities are the gradient
+the dtype of the inputs. For float32 inputs the local band uses the nearest
+edge distance and a floor for coordinate round-off. See
+:func:`ventorum.panel3d.kernels._local_band_factor`. The velocities are the gradient
 of the potential, V = +grad(Phi).
 
 References
@@ -33,7 +33,9 @@ References
 * J. L. Hess and A. M. O. Smith, "Calculation of potential flow about arbitrary
   bodies", Progress in Aeronautical Sciences 8 (1967) 1-138, Pergamon Press.
 * J. Katz and A. Plotkin, "Low-Speed Aerodynamics", 2nd ed., Cambridge University
-  Press, 2001, section 10.4 and chapter 12.
+  Press, 2001, section 10.4 and chapters 11 and 12.
+* B. Maskew, "Program VSAERO Theory Document", NASA CR-4023, 1987,
+  section 3.2.1.1 (near-field doublet and limiting values).
 * J. N. Newman, "Distributions of sources and normal dipoles over a quadrilateral
   panel", Journal of Engineering Mathematics 20 (1986) 113-126.
 * A. van Oosterom and J. Strackee, "The solid angle of a plane triangle", IEEE
@@ -46,9 +48,12 @@ import math
 
 import numpy as np
 
+from ventorum.panel3d import kernels
 from ventorum.panel3d.kernels import (
+    _BAND32,
     _CORNER_ULP_FACTOR,
     _DEGENERATE_EDGE,
+    _EPS64,
     _PLANE_TOL_FACTOR,
     _angle_cancellation_ratio,
     _input_eps,
@@ -141,7 +146,8 @@ if HAVE_NUMBA:
         # Body-side limit in the on-plane band: in-plane angle of the panel.
         total = 0.0
         for k in range(4):
-            if act[k]:
+            active = act[k] if tol.size == 2 else elen[k] > tol[8]
+            if active:
                 kn = k + 1 if k < 3 else 0
                 ax = xl[k] - x
                 ay = yl[k] - y
@@ -149,19 +155,48 @@ if HAVE_NUMBA:
                 by = yl[kn] - y
                 cr = ax * by - ay * bx
                 dt = ax * bx + ay * by
-                ra = math.hypot(ax, ay)
-                rb = math.hypot(bx, by)
-                on_edge = (abs(cr) <= tol * elen[k] and dt <= 0.0) or ra <= tol or rb <= tol
+                if tol.size == 2:
+                    ra = math.hypot(ax, ay)
+                    rb = math.hypot(bx, by)
+                    on_edge = (abs(cr) <= tol[0] * elen[k] and dt <= 0.0) or ra <= tol[0] or rb <= tol[0]
+                else:
+                    vertex, midpoint = tol[2], tol[3]
+                    at_a = abs(ax) <= vertex and abs(ay) <= vertex
+                    at_b = abs(bx) <= vertex and abs(by) <= vertex
+                    on_edge = at_a or at_b
+                    bound = tol[4 + k]
+                    if abs(ax + bx) <= 2 * midpoint and abs(ay + by) <= 2 * midpoint:
+                        bound *= _PLANE_TOL_FACTOR / 2
+                    bound = max(bound, vertex * elen[k])
+                    if not on_edge and abs(cr) <= bound and dt <= 0.0:
+                        return math.pi
                 if not on_edge:
                     total += math.atan2(cr, dt)
         return total
 
     @njit(cache=True, inline="always")
+    def _near_edge(x, y, height, xl, yl, elen, local_tiny):
+        # Compare the distance to each finite segment with height / (32 eps).
+        radius = height / _BAND32
+        for k in range(4):
+            if elen[k] > local_tiny:
+                kn = k + 1 if k < 3 else 0
+                ax, ay = xl[k] - x, yl[k] - y
+                bx, by = xl[kn] - x, yl[kn] - y
+                end_sq = min(ax * ax + ay * ay, bx * bx + by * by)
+                if end_sq < radius * radius:
+                    return True
+                if ax * bx + ay * by <= end_sq and abs(ax * by - ay * bx) < radius * elen[k]:
+                    return True
+        return False
+
+    @njit(cache=True, inline="always")
     def _solid_angle(x, y, z, xl, yl, elen, act, tol):
         # Solid angle of the panel: triangles (0, 1, 2) and (0, 2, 3).
         # In the on-plane band the body-side limit holds.
-        if abs(z) <= tol:
-            return _plane_winding(x, y, xl, yl, elen, act, tol)
+        if abs(z) <= tol[0]:
+            if tol.size == 2 or abs(z) <= tol[1] or not _near_edge(x, y, abs(z), xl, yl, elen, tol[8]):
+                return _plane_winding(x, y, xl, yl, elen, act, tol)
         r0 = math.sqrt((x - xl[0]) ** 2 + (y - yl[0]) ** 2 + z * z)
         r1 = math.sqrt((x - xl[1]) ** 2 + (y - yl[1]) ** 2 + z * z)
         r2 = math.sqrt((x - xl[2]) ** 2 + (y - yl[2]) ** 2 + z * z)
@@ -488,7 +523,7 @@ if HAVE_NUMBA:
         return ringx, ringy, ringz
 
     @njit(cache=True)
-    def _geometry_nb(panels, eps):
+    def _geometry_nb(panels, eps, factor=0.0):
         # Geometry of all panels (serial loop, cheap next to the pair loop).
         nM = panels.shape[0]
         cen = np.empty((nM, 3), dtype=np.float64)
@@ -504,19 +539,46 @@ if HAVE_NUMBA:
         cor = np.empty((nM, 4, 3), dtype=np.float64)
         area = np.empty(nM, dtype=np.float64)
         diam = np.empty(nM, dtype=np.float64)
-        tol = np.empty(nM, dtype=np.float64)
+        # Height and point bounds [m], cross product bounds [m^2] and edge cutoff [m].
+        tol = np.empty((nM, 9 if factor else 2), dtype=np.float64)
         fc = np.empty((nM, 3), dtype=np.float64)
         qm = np.empty((nM, 3), dtype=np.float64)
         for j in range(nM):
-            area[j], diam[j], tol[j] = _geom_row(panels[j], cen[j], nor[j], lax[j], maxis[j], xl[j],
-                                                 yl[j], dx[j], dy[j], elen[j], act[j], cor[j], fc[j],
-                                                 qm[j], eps)
+            area[j], diam[j], limit = _geom_row(panels[j], cen[j], nor[j], lax[j], maxis[j], xl[j],
+                                                yl[j], dx[j], dy[j], elen[j], act[j], cor[j], fc[j],
+                                                qm[j], eps)
+            lower = limit
+            if factor:
+                scale = 0.0
+                tol[j, 2] = _PLANE_TOL_FACTOR * _EPS64 * diam[j]
+                tol[j, 3] = factor * diam[j]
+                tol[j, 8] = _DEGENERATE_EDGE * diam[j]
+                for k in range(4):
+                    tol[j, 4 + k] = 0.0
+                for c in range(3):
+                    coord = 0.0
+                    span = 0.0
+                    for k in range(4):
+                        coord = max(coord, abs(panels[j, k, c]))
+                        span = max(span, abs(cor[j, k, c] - cen[j, c]))
+                    scale += coord * abs(nor[j, c])
+                    tol[j, 8] = max(tol[j, 8], _CORNER_ULP_FACTOR * eps * span)
+                    # A constant component along the edge has no rounding spread.
+                    for k in range(4):
+                        if cor[j, (k + 1) % 4, c] != cor[j, k, c]:
+                            perp = dx[j, k] * maxis[j, c] - dy[j, k] * lax[j, c]
+                            tol[j, 4 + k] += 2.0 * eps * abs(perp) * span
+                fixed = limit * (_EPS64 / eps)
+                width = factor * area[j] / max(diam[j], _FLOOR)
+                lower = max(fixed, 2.0 * eps * scale)
+                limit = max(lower, width)
+            tol[j, 0], tol[j, 1] = limit, lower
         return cen, nor, lax, maxis, xl, yl, dx, dy, elen, act, cor, area, diam, tol, fc, qm
 
     @njit(cache=True, parallel=True, fastmath=False)
-    def _influence_nb(P, panels, B, C, far_ratio, use_far, eps):
+    def _influence_nb(P, panels, B, C, far_ratio, use_far, eps, factor):
         # Influence matrices: prange over the target points.
-        geo = _geometry_nb(panels, eps)
+        geo = _geometry_nb(panels, eps, factor)
         cen, nor, lax, maxis, xl, yl, dx, dy, elen, act, cor, area, diam, tol, fc, qm = geo
         nM = panels.shape[0]
         for i in prange(P.shape[0]):
@@ -528,9 +590,9 @@ if HAVE_NUMBA:
                 C[i, j] = c
 
     @njit(cache=True, parallel=True, fastmath=False)
-    def _source_vel_nb(P, panels, V, far_ratio, use_far, eps):
+    def _source_vel_nb(P, panels, V, far_ratio, use_far, eps, factor):
         # Source velocities: prange over the target points.
-        geo = _geometry_nb(panels, eps)
+        geo = _geometry_nb(panels, eps, factor)
         cen, nor, lax, maxis, xl, yl, dx, dy, elen, act, cor, area, diam, tol, fc, qm = geo
         nM = panels.shape[0]
         for i in prange(P.shape[0]):
@@ -545,14 +607,14 @@ if HAVE_NUMBA:
 
     @njit(cache=True, parallel=True, fastmath=False)
     def _doublet_vel_nb(P, panels, V, far_ratio, use_far, eps):
-        # Doublet velocities: prange over the target points.
+        # The vortex segments use the original fixed cutoff in both precisions.
         geo = _geometry_nb(panels, eps)
         cen, nor, lax, maxis, xl, yl, dx, dy, elen, act, cor, area, diam, tol, fc, qm = geo
         nM = panels.shape[0]
         for i in prange(P.shape[0]):
             for j in range(nM):
                 gx, gy, gz = _pair_doublet_vel(P[i, 0], P[i, 1], P[i, 2], fc[j], qm[j], nor[j], lax[j],
-                                               maxis[j], act[j], cor[j], area[j], diam[j], tol[j],
+                                               maxis[j], act[j], cor[j], area[j], diam[j], tol[j, 0],
                                                far_ratio, use_far)
                 V[i, j, 0] = gx
                 V[i, j, 1] = gy
@@ -575,13 +637,13 @@ if HAVE_NUMBA:
         return _INV_4PI * om
 
     @njit(cache=True, parallel=True, fastmath=False)
-    def _pair_nb(P, pan_a, pan_b, sign, has_b, S, C, R, want_c, want_rhs, far_ratio, use_far, eps):
+    def _pair_nb(P, pan_a, pan_b, sign, has_b, S, C, R, want_c, want_rhs, far_ratio, use_far, eps, factor):
         # Pair kernel: C = C_a + sign * C_b and R = (B_a + sign * B_b) @ S.
         # prange over the target points; each row of R is private to one
         # target, so the sums need no atomic additions. With has_b False
         # the second panel set is not read.
-        ga = _geometry_nb(pan_a, eps)
-        gb = _geometry_nb(pan_b, eps)
+        ga = _geometry_nb(pan_a, eps, factor)
+        gb = _geometry_nb(pan_b, eps, factor)
         cen_a, nor_a, lax_a, max_a, xl_a, yl_a, dx_a, dy_a, el_a, act_a, cor_a, ar_a, di_a, tol_a = ga[:14]
         cen_b, nor_b, lax_b, max_b, xl_b, yl_b, dx_b, dy_b, el_b, act_b, cor_b, ar_b, di_b, tol_b = gb[:14]
         fc_a, qm_a = ga[14], ga[15]
@@ -756,7 +818,7 @@ def source_velocity_numba(
     if pts.shape[0] == 0 or pans.shape[0] == 0:
         return out.astype(target_dtype)
     use_far = not np.isinf(far_ratio)
-    _source_vel_nb(pts, pans, out, float(far_ratio), use_far, eps)
+    _source_vel_nb(pts, pans, out, float(far_ratio), use_far, eps, kernels._local_band_factor(eps))
     return out.astype(target_dtype)
 
 
@@ -828,7 +890,7 @@ def influence_matrices_numba(
     if pts.shape[0] == 0 or pans.shape[0] == 0:
         return mat_b.astype(target_dtype), mat_c.astype(target_dtype)
     use_far = not np.isinf(far_ratio)
-    _influence_nb(pts, pans, mat_b, mat_c, float(far_ratio), use_far, eps)
+    _influence_nb(pts, pans, mat_b, mat_c, float(far_ratio), use_far, eps, kernels._local_band_factor(eps))
     return mat_b.astype(target_dtype), mat_c.astype(target_dtype)
 
 
@@ -855,7 +917,7 @@ def _run_pair_numba(points, panels_a, panels_b, sign, sigma, far_ratio, want_c, 
     if n_p > 0 and n_m > 0:
         use_far = not np.isinf(far_ratio)
         _pair_nb(pts, pa, pb, float(sign), has_b, sig, mat, rhs, bool(want_c), bool(want_rhs),
-                 float(far_ratio), use_far, eps)
+                 float(far_ratio), use_far, eps, kernels._local_band_factor(eps))
     if want_rhs and flat:
         rhs = rhs.reshape(-1)
     return (mat if want_c else None), (rhs if want_rhs else None), target_dtype, rhs_dtype
