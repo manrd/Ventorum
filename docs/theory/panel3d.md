@@ -852,9 +852,14 @@ with $r_i=\|\mathbf v_i\|$. Each of the four terms of the denominator
 has magnitude at most $r_0 r_1 r_2$. The kernel compares their rounding
 scale $4\epsilon r_0 r_1 r_2$ with $10^{-12}$ times the larger
 absolute argument of the two-argument arctangent. Here $\epsilon$ is
-the machine epsilon of the kernel arithmetic. In float32 the rounding
-scale is always the larger, so a float32 kernel uses the regrouped form
-for each triangle with the sign pattern below.
+the machine epsilon of the arithmetic of the evaluation. The numpy and
+Numba kernels compute in float64 for both input precisions. The Warp
+kernel evaluates the triangle solid angles in float64 also in its
+float32 developer path (see below); it stores the results rounded to the
+output precision. The PyTorch kernel uses its kernel precision. In
+float32 the rounding scale is always the larger, so a PyTorch float32
+kernel uses the regrouped form for each triangle with the sign pattern
+below.
 
 If the rounding scale is larger and two dot products are negative,
 label their common corner 0 by cyclic permutation. The third dot
@@ -873,6 +878,19 @@ of large products for a target near the centre of a thin panel. The two
 forms are equal in exact arithmetic. This regrouping is our own
 derivation; it is not taken from a published source.
 The on-plane limit is unchanged.
+
+Near a long panel edge the exact dot product of the two residual vectors
+is of order $h^2$, with $h$ the target height in m. The rounding error of
+the residual vectors does not fall with $h$. In float32 it can be larger
+than this dot product, so the error in the solid angle grows as the height
+falls. The Warp float32 kernel therefore evaluates the two triangle solid
+angles in float64. It uses the original float64 target coordinates and the
+float64 panel frame (centroid, axes and local corners) that the band test
+already stores. It keeps the cancellation test with the float64 machine
+epsilon, the same regrouped form and the same sign branches. It rounds the
+solid angle to float32. The source edge sums and the far-field formulas
+stay in the kernel precision. The numpy, Numba and PyTorch arithmetic is
+unchanged.
 
 The float32 GPU solve uses one step of mixed-precision iterative refinement
 (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., 2002,

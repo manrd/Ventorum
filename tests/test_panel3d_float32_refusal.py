@@ -15,6 +15,7 @@ from ventorum.panel3d.kernels import (
     unsafe_float32_kernels,
 )
 from ventorum.panel3d.kernels_numba import doublet_velocity_numba, influence_matrices_numba
+from ventorum.panel3d.kernels_warp import doublet_pair_matrix_warp, influence_matrices_warp
 
 #: One long wake-like panel: 50 m streamwise, 0.05 m wide [m].
 _LONG_PANEL = np.array([[[1.0, 0.0, 0.0], [51.0, 0.0, 0.0], [51.0, 0.05, 0.0], [1.0, 0.05, 0.0]]])
@@ -321,9 +322,8 @@ def test_float32_tangential_rounding(unsafe_float32_kernels, backend):
     assert got[0, 0] > 0.25
     assert got[1, 0] < 0
     np.testing.assert_array_equal(got, expected)
-    # Check the plane limit and the off-plane formula away from the diagonal.
-    _, expected = influence_matrices(points[::2], panel)
-    got = got[::2]
+    # Check the plane limit and the off-plane formula, including the diagonal.
+    _, expected = influence_matrices(points, panel)
     _check(got, expected)
 
 
@@ -402,3 +402,201 @@ def test_float64_band_unchanged(backend):
     assert c.dtype == np.float64
     assert c[0, 0] == 0.5
     assert c[1, 0] < 0
+
+
+def _warp_cuda():
+    """Skip the test when CUDA or Warp is not available."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("A GPU of PyTorch is not available.")
+    pytest.importorskip("warp")
+
+
+def _rectangle_doublet(x0, x1, y0, y1, points):
+    """Return the analytic doublet potential C [-] of a rectangle in z = 0 [m].
+
+    The rectangle spans x0..x1 and y0..y1 in m. The points are in m.
+    Include and exclude four corner primitives; the result is exact off the
+    panel plane.
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+
+    def corner(xc, yc):
+        r = np.hypot(np.hypot(xc - x, yc - y), z)
+        return np.arctan((xc - x) * (yc - y) / (z * r))
+
+    omega = corner(x1, y1) - corner(x0, y1) - corner(x1, y0) + corner(x0, y0)
+    return -omega / (4.0 * np.pi)
+
+
+def _warp_doublet(points, panel, dtype):
+    """Return the Warp doublet potential C [-] as a numpy array."""
+    _, values = influence_matrices_warp(points, panel, dtype=dtype)
+    return values.cpu().numpy()
+
+
+def _assert_warp_float64(actual, expected):
+    """Check float64 parity to 1e-9 of the largest entry, with a 1e-12 floor."""
+    scale = float(np.max(np.abs(expected)))
+    assert float(np.max(np.abs(actual - expected))) <= max(1e-12, 1e-9 * scale)
+
+
+def _check_warp_doublet(points, panel, exact=None):
+    """Check Warp float64 and float32 C against numpy and an optional exact C."""
+    points = np.asarray(points, dtype=np.float64)
+    panel = np.asarray(panel, dtype=np.float64)
+    _, reference = influence_matrices(points, panel)
+    got64 = _warp_doublet(points, panel, "float64")
+    assert got64.dtype == np.float64
+    _assert_warp_float64(got64, reference)
+    if exact is not None:
+        exact = np.asarray(exact, dtype=np.float64)
+        _assert_warp_float64(reference, exact)
+        _assert_warp_float64(got64, exact)
+    # Float32 inputs become float32 values. Compare with numpy on those values.
+    x32 = points.astype(np.float32)
+    p32 = panel.astype(np.float32)
+    _, reference32 = influence_matrices(x32.astype(np.float64), p32.astype(np.float64))
+    got32 = _warp_doublet(x32, p32, "float32")
+    assert got32.dtype == np.float32
+    _check(got32, reference32)
+
+
+@pytest.mark.gpu
+def test_warp_doublet_above_shared_diagonal(unsafe_float32_kernels):
+    """Long narrow panel above and below its shared diagonal [m].
+
+    The target points are (26, 0.025, +-2**-19) m. The float64 check uses an
+    absolute bound of 1e-12 against numpy and the rectangle integral. The
+    float32 developer path uses the array bound of _check: 1e-5 of the
+    largest reference entry.
+    """
+    _warp_cuda()
+    panel = _LONG_PANEL
+    points = np.array([[26.0, 0.025, 2.0**-19], [26.0, 0.025, -2.0**-19]])
+    _, expected = influence_matrices(points, panel)
+    exact = _rectangle_doublet(1.0, 51.0, 0.0, 0.05, points)[:, None]
+    np.testing.assert_allclose(expected, exact, rtol=0.0, atol=1e-12)
+    got64 = _warp_doublet(points, panel, "float64")
+    assert got64.dtype == np.float64
+    np.testing.assert_allclose(got64, expected, rtol=0.0, atol=1e-12)
+    shift = np.array([256.0, 0.0, 0.0])
+    moved64 = _warp_doublet(points + shift, panel + shift, "float64")
+    assert moved64.dtype == np.float64
+    np.testing.assert_allclose(moved64, expected, rtol=0.0, atol=1e-12)
+    x32 = points.astype(np.float32)
+    p32 = panel.astype(np.float32)
+    _, reference32 = influence_matrices(x32.astype(np.float64), p32.astype(np.float64))
+    got32 = _warp_doublet(x32, p32, "float32")
+    moved32 = _warp_doublet((points + shift).astype(np.float32), (panel + shift).astype(np.float32),
+                            "float32")
+    pair32 = doublet_pair_matrix_warp(x32, p32, None, dtype="float32").cpu().numpy()
+    assert got32.dtype == np.float32
+    assert moved32.dtype == np.float32
+    _check(got32, reference32)
+    _check(moved32, reference32)
+    _check(pair32, reference32)
+    np.testing.assert_array_equal(got32, moved32)
+    wide32 = _warp_doublet(points, panel, "float32")
+    assert wide32.dtype == np.float32
+    _check(wide32, expected)
+
+
+@pytest.mark.gpu
+def test_warp_doublet_long_panel_geometry(unsafe_float32_kernels):
+    """Targets around a long narrow panel, both signs, small heights and a translation [m].
+
+    The float64 parity bound is 1e-9 of the largest reference entry. The
+    float32 bound is the _check array bound: 1e-5 of the largest entry.
+    """
+    _warp_cuda()
+    panel = _LONG_PANEL
+    heights = (2.0**-21, 2.0**-19, 2.0**-16, 1e-3, 0.05)
+    points = []
+    # The shared diagonal runs from (1, 0) to (51, 0.05) m. Add both sides.
+    for x in (16.0, 26.0, 36.0):
+        y = 0.001 * (x - 1.0)
+        for dy in (0.0, 0.002, -0.002, 2.0**-17, -2.0**-17):
+            for h in heights:
+                points.append([x, y + dy, h])
+                points.append([x, y + dy, -h])
+    # Edge midpoints, near-edge points, corners and outside points.
+    around = [[26.0, 0.0], [26.0, 0.05], [26.0, 0.001], [26.0, -0.001],
+              [26.0, 0.049], [26.0, 0.051], [1.0, 0.025], [51.0, 0.025],
+              [0.999, 0.025], [1.001, 0.025], [50.999, 0.025], [51.001, 0.025],
+              [1.0, 0.0], [51.0, 0.05], [1.0, 0.05], [51.0, 0.0],
+              [-0.001, -0.0005], [51.001, 0.0505], [1.0, -0.001], [51.0, 0.051]]
+    for x, y in around:
+        for h in heights:
+            points.append([x, y, h])
+            points.append([x, y, -h])
+    points = np.array(points)
+    exact = _rectangle_doublet(1.0, 51.0, 0.0, 0.05, points)[:, None]
+    _check_warp_doublet(points, panel, exact)
+    shift = np.array([256.0, 20.0, 0.0])
+    moved = points + shift
+    moved_panel = panel + shift
+    _, reference = influence_matrices(moved, moved_panel)
+    got64 = _warp_doublet(moved, moved_panel, "float64")
+    _assert_warp_float64(got64, reference)
+    x32 = moved.astype(np.float32)
+    p32 = moved_panel.astype(np.float32)
+    _, reference32 = influence_matrices(x32.astype(np.float64), p32.astype(np.float64))
+    _check(_warp_doublet(x32, p32, "float32"), reference32)
+
+
+@pytest.mark.gpu
+def test_warp_doublet_width_shear_and_rotation(unsafe_float32_kernels):
+    """Other long narrow panels, a shear and a rotation, above and below the plane [m]."""
+    _warp_cuda()
+    heights = (2.0**-21, 2.0**-19, 2.0**-16, 1e-3)
+    # Width 1/16 m.
+    panel1 = np.array([[[1.0, 0.0, 0.0], [51.0, 0.0, 0.0], [51.0, 0.0625, 0.0],
+                         [1.0, 0.0625, 0.0]]])
+    pts1 = []
+    for off in (0.0, 0.002, -0.002, 2.0**-17, -2.0**-17):
+        for h in heights:
+            pts1 += [[26.0, 0.03125 + off, h], [26.0, 0.03125 + off, -h]]
+    for x, y in [[26.0, 0.0], [26.0, 0.0625], [1.0, 0.03125], [51.0, 0.03125],
+                 [1.0, 0.0], [51.0, 0.0625], [26.0, 0.001], [26.0, 0.0615]]:
+        for h in heights:
+            pts1 += [[x, y, h], [x, y, -h]]
+    pts1 = np.array(pts1)
+    _check_warp_doublet(pts1, panel1)
+    # A sheared long panel with exact binary corners.
+    shear = np.array([[[1.0, 0.0, 0.0], [51.0, 1.0, 0.0], [51.0, 1.0625, 0.0],
+                       [1.0, 0.0625, 0.0]]])
+    pts2 = []
+    for x in (16.0, 26.0, 36.0):
+        y = (x - 1.0) * (1.0625 / 50.0)
+        for dy in (0.0, 0.001, -0.001, 2.0**-17, -2.0**-17):
+            for h in heights:
+                pts2 += [[x, y + dy, h], [x, y + dy, -h]]
+    for x, y in [[26.0, 0.5], [26.0, 0.5625], [1.0, 0.03125], [51.0, 1.03125],
+                 [1.0, 0.0], [51.0, 1.0625]]:
+        for h in heights:
+            pts2 += [[x, y, h], [x, y, -h]]
+    pts2 = np.array(pts2)
+    _check_warp_doublet(pts2, shear)
+    shift = np.array([256.0, 64.0, 0.0])
+    _check_warp_doublet(pts2 + shift, shear + shift)
+    # A panel rotated by 0.35 rad about z and moved by (300, 50, 0) m.
+    angle = 0.35
+    c, s = np.cos(angle), np.sin(angle)
+    rotation = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    centre = np.array([26.0, 0.025, 0.0])
+    rotated_heights = (2.0**-19, 2.0**-16, 1e-3)
+    local = []
+    for off in (0.0, 0.002, -0.002, 2.0**-17, -2.0**-17):
+        for h in rotated_heights:
+            local += [[0.0, off, h], [0.0, off, -h], [10.0, 0.01 + off, h], [10.0, 0.01 + off, -h]]
+    for x, y in [[0.0, 0.0], [0.0, -0.025], [0.0, 0.025], [-25.0, 0.0], [25.0, 0.0],
+                 [-25.0, -0.025], [25.0, 0.025], [5.0, 0.005]]:
+        for h in rotated_heights:
+            local += [[x, y, h], [x, y, -h]]
+    local = np.array(local)
+    moved_centre = centre + np.array([300.0, 50.0, 0.0])
+    panel_rot = (_LONG_PANEL - centre) @ rotation.T + moved_centre
+    points_rot = local @ rotation.T + moved_centre
+    _check_warp_doublet(points_rot, panel_rot)
