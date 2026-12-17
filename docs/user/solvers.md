@@ -325,8 +325,12 @@ for the whole aircraft. This includes symmetric sections with a flat
 mean line. At the same spanwise counts, 16 instead of the free-air
 default of 4 gives 4 times as many panels. The dense matrix needs about
 16 times as much memory. A smaller explicit count can give a poor
-pitching moment. Check the moment on a finer mesh. With one panel the
-VLM uses the section polar.
+pitching moment. Check the moment on a finer mesh. On a main surface with
+geometric camber (a mean line or cambered section data), an explicit
+count from 2 to 15 gives a trust warning without a penalty: a coarse
+chordwise grid can change the sign of the pitching moment. Repeat the
+case with at least 16 chord rows. With one panel the VLM uses the section
+polar.
 
 The lattice keeps the section angle and uses the reference chord of the
 shape. The zero-lift angle now depends much less on the section point

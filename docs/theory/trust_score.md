@@ -141,7 +141,7 @@ The penalty values and the thresholds of the caps are in the code; they are desi
 
 The following checks add a warning without a penalty.
 
-- On a [vortex lattice](vortex_lattice.md) with a mean line, an explicit count of 2 to 15 chordwise panels gives a note about the camber moment. The panel loads supply the moment in place of the polar `Cm0`. The automatic count is at least 16.
+- On a [vortex lattice](vortex_lattice.md) with geometric camber on the main surface (a mean line or cambered section data), an explicit count of 2 to 15 chordwise panels per side gives a trust warning without a penalty. The panel loads supply the camber moment in place of the polar `Cm0`. A chordwise mesh study on cambered sections found that an explicit coarse grid can change the sign of the pitching moment: NACA 23012 at aspect ratio 40 with 4 uniform chord rows gave a pitching moment of opposite sign to the 2D panel reference and to finer grids. Repeat the case with at least 16 chord rows. The automatic count is at least 16. The score and the factors do not change.
 - On a surface with a mean line or a chordwise control, a strip with $|a_0/(2\pi)-1| > 0.05$ gives a note about the control point shift. This shift can change camber lift, flap effectiveness and the aerodynamic centre.
 
 - The near-field side force and yawing moment are compared with the far-field values of the Trefftz plane (`CY_farfield`, `Cn_trefftz`). The rule and its reason are in [Forces and moments](forces_and_moments.md) (section *Far-field lateral diagnostics*).
