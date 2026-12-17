@@ -141,7 +141,13 @@ def mesh_probe_conditions(
     rp = np.asarray(ref_point, dtype=float)
     # The clearance of the solve geometry, as in height_derivatives.
     probe = ground_probe_lattice(ac, settings, fingerprint=fingerprint)
-    h_min = float(np.min(ground_plane_from_condition(probe, condition, rp).height(probe.all_points())))
+    plane = ground_plane_from_condition(probe, condition, rp)
+    h_min = float(np.min(plane.height(probe.all_points())))
+    if ac.bodies:
+        from ventorum.bodies.clearance import probe_gap
+
+        # The level support points can overestimate the gap on a tilted plane.
+        h_min = probe_gap(probe, plane, h_min)
     if h_min <= 0.0:
         # The solve refuses this state with its own message.
         return [condition]

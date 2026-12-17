@@ -264,6 +264,48 @@ def test_truncated_spheroid_image_force_and_moment():
 
 
 @pytest.mark.parametrize("method", METHODS)
+def test_tail_axial_force_matches_source_and_mirror_line(method):
+    from copy import copy
+
+    A, B, h = 2., 0.2, 3.
+    fc = vt.FlightCondition(alpha=0., h=h, rho=1.2, V_inf=30.)
+    tail = vt.LiftingSurface(name="Tail", position=[2.5, 0., 0.35], semi_span=1.5,
+                             sections=[vt.WingSection(y_frac=y, chord=0.6) for y in (0., 1.)])
+    ac = vt.Aircraft(
+        surfaces=[vt.LiftingSurface(), tail],
+        bodies=[SlenderBody([-A, 0., A], [0., 2*B, 0.], [0., 2*B, 0.], profile="spheroid")])
+    x, w = np.polynomial.legendre.leggauss(96)
+    q = -2 * np.pi * B**2 * fc.V_inf * x * w
+
+    def wash(points, z):
+        r = points[:, None, :] - np.column_stack([A*x, 0*x, 0*x + z])[None, :, :]
+        return (r[:, :, 2] / np.linalg.norm(r, axis=2)**3) @ q / (4 * np.pi)
+
+    settings = vt.SolverSettings(solver_type=method, n_panels=6,
+                                 n_chord=3 if method == "vlm" else 1, tolerance=1e-13)
+    result = vt.analyze(ac, fc, settings)
+    d = result.details
+    lattice = d["lattice"]
+    blank = copy(lattice)
+    blank.geom_cache = copy(lattice.geom_cache)
+    blank.geom_cache.pop("body_model")
+
+    def loads(lat):
+        return vt.compute_loads(lat, d["gamma"], fc, ac.S_ref, ac.b_ref, ac.c_ref,
+                                ground=d["ground"], ref_point=d["ref_point"], wake_dir=d["wake_dir"],
+                                alpha_eff_strip=d["loads"].alpha_eff)
+
+    with_body = loads(lattice)
+    delta = (with_body.strip_force - loads(blank).strip_force)[:, 0]
+    factor = -fc.rho * d["gamma"] * (lattice.b - lattice.a)[:, 1]
+    factor[lattice.strip_surface[lattice.panel_strip] == 0] = 0.
+    real, image = [(factor * wash(lattice.force_points, z)).reshape(
+        lattice.n_strips, lattice.n_chord).sum(axis=1) for z in (0., -2 * h)]
+    assert np.max(np.abs(image)) > 1e-6
+    np.testing.assert_allclose(delta, real + image, rtol=1e-10, atol=1e-16)
+
+
+@pytest.mark.parametrize("method", METHODS)
 def test_surface_selection_and_load_sum(method):
     ac = _aircraft(0.)
     st = _settings(method)
@@ -385,9 +427,6 @@ def test_mixed_body_loads_on_ground_result(method):
     assert lattice.geom_cache["body_model"].ground is None
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "Cold body lattices use strip cores. Remove this mark when the explicit VLM wake node cores merge."
-))
 @pytest.mark.parametrize("prior", ["free", "ground", "both"])
 @pytest.mark.parametrize("tail_z", [0., 0.45])
 def test_vlm_body_ground_cache_order(tail_z, prior):
@@ -508,6 +547,57 @@ def test_tilted_spheroid_height_step(near):
     if near:
         with pytest.raises(GroundStrikeError, match="case 'alpha \\+"):
             vt.height_derivatives(ac, fc, _settings(), alpha_step_deg=0.5)
+
+
+def test_tilted_spheroid_uncertainty_uses_true_gap():
+    from ventorum.core.input_uncertainty import _smallest_clearance
+
+    ac = vt.Aircraft(bodies=[_body(profile="spheroid", position=[0., 0., -0.4])])
+    alpha = np.radians(5.)
+    contact = 0.4 * np.cos(alpha) + np.hypot(2 * np.sin(alpha), 0.2 * np.cos(alpha))
+    st = vt.SolverSettings(solver_type="vlm", n_panels=6, n_chord=3)
+    gap = 0.002
+    fc = vt.FlightCondition(alpha=alpha, h=contact + gap)
+    assert _smallest_clearance(ac, fc, st) == pytest.approx(gap, abs=1e-14)
+    sigma = 1e-5
+    bars = vt.input_error_bars(ac, fc, st, uncertainties={"h": sigma})
+    assert bars.bars["CL"].status == "input_only"
+    assert bars.bars["CL"].gradient_methods == {"h": "central differences"}
+    # The central-difference step is 5 % of the true clearance.
+    step = 0.05 * gap
+    plus = vt.analyze(ac, replace(fc, h=fc.h + step), st)
+    minus = vt.analyze(ac, replace(fc, h=fc.h - step), st)
+    expected = (plus.totals.CL - minus.totals.CL) / (2 * step)
+    half = bars.bars["CL"].layers["input"].half_width
+    assert half / (2 * sigma) == pytest.approx(abs(expected), rel=1e-10, abs=1e-12)
+    with pytest.raises(GroundStrikeError):
+        vt.input_error_bars(ac, replace(fc, h=contact - 0.002), st, uncertainties={"h": sigma})
+
+
+@pytest.mark.parametrize("gap", [0.266, 0.302])
+def test_tilted_spheroid_derivative_mesh_and_height_column(gap):
+    from ventorum.solvers.derivative_matrix import mesh_probe_conditions
+
+    ac = vt.Aircraft(bodies=[_body(profile="spheroid", position=[0., 0., -0.4])])
+    ac.compute_reference_values()
+    alpha = np.radians(5.)
+    contact = 0.4 * np.cos(alpha) + np.hypot(2 * np.sin(alpha), 0.2 * np.cos(alpha))
+    fc = vt.FlightCondition(alpha=alpha, h=contact + gap)
+    auto = vt.SolverSettings(solver_type="vlm", n_panels=6, n_chord=None)
+    rp = np.asarray(ac.moment_reference(), dtype=float)
+    cases = mesh_probe_conditions(ac, fc, auto, ["height"], rp)
+    assert fc.h - cases[-1].h == pytest.approx(0.05 * gap, abs=1e-14)
+    hd = vt.height_derivatives(ac, fc, auto)
+    solver = make_solver("vlm")
+    assert max(solver.resolve_n_chord(ac, auto, c, None, rp) for c in cases) == hd.n_chord
+    dm = vt.derivative_matrix(ac, fc, auto, groups=["height"])
+    assert hd.h_min_m == pytest.approx(gap, abs=1e-13)
+    assert dm.base.details["lattice"].n_chord == hd.base.details["lattice"].n_chord == hd.n_chord
+    np.testing.assert_allclose(dm.matrix[:, 1], hd.matrix[:, 3], rtol=1e-12, atol=1e-14)
+    if gap == 0.266:
+        assert hd.n_chord == 8
+    else:
+        assert hd.n_chord == 7
 
 
 def test_minimum_and_sweep():
