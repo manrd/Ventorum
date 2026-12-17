@@ -1,0 +1,309 @@
+"""Check the free-air GPU and adjoint equations against the CPU lattice solves."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum import gpu
+from ventorum.bodies import SlenderBody
+from ventorum.geometry import lattice_cache
+from ventorum.solvers.factory import make_solver
+
+_METHODS = ("linear", "nonlinear", "vlm")
+_OUTPUTS = ("CL", "CY", "Cl", "Cm", "Cn", "CDi")
+_TOTAL_KEYS = (*_OUTPUTS, "CDp", "CD_total", "e", "CDi_nearfield")
+# Absolute floors of the scalar totals. In float32 a moment coefficient can
+# be a near cancellation of large panel loads, so its round-off has the lift
+# coefficient scale and not its small value. Cl therefore has the floor 1e-8.
+# The float64 totals and the other float32 totals use the floor 1e-14.
+_FLOAT32_FLOOR = {"Cl": 1e-8}
+
+
+def _case(method):
+    tail = vt.LiftingSurface(
+        name="Tail", semi_span=1.7, position=np.array([4., 0., 0.64]), dihedral=0.1,
+        sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=vt.LinearAirfoil(Cd0=0.01, Cm0=-0.02))
+                  for y in (0, 1)],
+    )
+    body = SlenderBody(
+        [-3, -1, 5, 7], [0, 0.55, 0.48, 0.25], [0, 0.4, 0.32, 0.2],
+        centerline_z=[0., 0., 0.08, 0.04], position=[0., 0.25, 0.02],
+        roll=0.07, pitch=0.012, yaw=0.018, mirror_y=True, separation_x=6.5,
+    )
+    pod = SlenderBody([-2, 1, 4], [0, 0.3, 0], [0, 0.3, 0], profile="spheroid", position=[0., 1., 0.])
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), tail], bodies=[body, pod], ref_point=[0.3, 0., -0.2])
+    fc = vt.FlightCondition(V_inf=35., alpha=0.06, beta=0.035, p=0.12, q=-0.08, r=0.13)
+    st = vt.SolverSettings(solver_type=method, n_panels=5, n_chord=2 if method == "vlm" else 1,
+                           tolerance=1e-13, wake_alignment="body")
+    return ac, fc, st
+
+
+@pytest.fixture
+def settings():
+    """Restore the requested precision, device and kernel backend."""
+    device, precision, backend = gpu.get_device(), gpu._precision, gpu.get_kernel_backend()
+    try:
+        gpu.set_precision("float64")
+        yield
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(precision)
+        gpu.set_kernel_backend(backend)
+
+
+def _close(actual, expected, tol):
+    scale = max(1e-14, tol * np.max(np.abs(expected)))
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=scale)
+
+
+def _close_totals(actual, expected, precision, tol):
+    """Check each scalar total with its own relative tolerance and floor."""
+    for key in _TOTAL_KEYS:
+        floor = _FLOAT32_FLOOR.get(key, 1e-14) if precision == "float32" else 1e-14
+        np.testing.assert_allclose(getattr(actual, key), getattr(expected, key), rtol=tol, atol=floor,
+                                   err_msg=f"Total {key} ({precision})")
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("method", _METHODS)
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
+def test_body_gpu_batch(settings, method, backend, precision, tol):
+    if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
+        pytest.skip("This CUDA backend is unavailable.")
+    ac, fc, st = _case(method)
+    solver = make_solver(method)
+    ac.compute_reference_values()
+    lattice = solver.build(ac, st, fc)
+    conditions = [fc, replace(fc, alpha=0.04, beta=0.02, p=0., q=0., r=0.),
+                  vt.FlightCondition(alpha=0.05)]
+
+    def solve(device):
+        gpu.set_device(device)
+        return solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                  ref_point=ac.moment_reference(), continuation=False)
+
+    gpu.set_kernel_backend(backend)
+    gpu.set_precision(precision)
+    cpu = solve("cpu")
+    for actual, ref in zip(solve("gpu"), cpu, strict=True):
+        assert actual.details["device"] == "gpu" and actual.details["precision"] == precision
+        assert actual.converged and not actual.symmetry_used
+        assert "Body wash on Tail." in actual.details["notes"]
+        _close(actual.details["gamma"], ref.details["gamma"], tol)
+        for key in ("strip_force", "alpha_eff"):
+            _close(getattr(actual.details["loads"], key), getattr(ref.details["loads"], key), tol)
+        for key in ("force_total_body", "moment_total_geometry_axes"):
+            _close(actual.details["loads"].extras[key], ref.details["loads"].extras[key], tol)
+        for a, b in zip(actual.spanwise, ref.spanwise, strict=True):
+            for key in ("local_lift", "Cl", "alpha_i", "Cm_section"):
+                _close(getattr(a, key), getattr(b, key), tol)
+        _close_totals(actual.totals, ref.totals, precision, tol)
+        for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
+            _close(a.force, b.force, 1e-12)
+            _close(a.moment, b.moment, 1e-12)
+            for key in _OUTPUTS[:-1]:
+                _close(getattr(a, key), getattr(b, key), 1e-12)
+
+
+def test_body_total_checks_are_per_quantity():
+    """A small total keeps its own tolerance and does not use the largest coefficient."""
+    base = {key: 0.1 for key in _TOTAL_KEYS}
+    base.update(CL=0.2, CDi=0.003, Cl=4e-6)
+    reference = SimpleNamespace(**base)
+    shifted = SimpleNamespace(**{**base, "CDi": 0.003 + 1e-13})
+    with pytest.raises(AssertionError):
+        _close_totals(shifted, reference, "float64", 1e-12)
+    roll = SimpleNamespace(**{**base, "Cl": 4e-6 + 2e-9})
+    _close_totals(roll, reference, "float32", 1e-5)
+    too_far = SimpleNamespace(**{**base, "Cl": 4e-6 + 2e-8})
+    with pytest.raises(AssertionError):
+        _close_totals(too_far, reference, "float32", 1e-5)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("method", _METHODS)
+def test_body_gradients(settings, method):
+    pytest.importorskip("torch")
+    ac, fc, st = _case(method)
+    wrt = ("alpha", "beta", "V_inf", "rho", "p", "q", "r", "nodes")
+    check = vt.check_gradients(ac, fc, st, outputs=_OUTPUTS, wrt=wrt, rtol=1e-6, n_directions=2)
+    assert check["pass"], check["reasons"]
+    assert all(check["groups"][key]["compared"] > 0 for key in wrt), check["groups"]
+
+
+def test_body_reference_and_vjp(settings):
+    pytest.importorskip("torch")
+    ac, fc, st = _case("vlm")
+    fc = replace(fc, p=0., q=0., r=0., beta=0.)
+    wrt = ("alpha", "beta", "q")
+    grad = vt.gradients(ac, fc, st, outputs=("CY", "Cm"), wrt=wrt, method="reference")
+    vjp = vt.gradient_vjp(ac, fc, st, seeds={"CY": 0.5, "Cm": -1.}, wrt=wrt)
+    for key in wrt:
+        expected = 0.5 * grad.jacobian["CY"][key] - grad.jacobian["Cm"][key]
+        _close(vjp[key], expected, 1e-12)
+
+
+def test_body_free_gradients(settings):
+    pytest.importorskip("torch")
+    ac, fc, st = _case("linear")
+    inputs = dict(outputs=("CL", "Cm"), wrt=("alpha", "nodes"))
+    first = vt.gradients(vt.Aircraft(surfaces=ac.surfaces), fc, st, **inputs)
+    vt.gradients(ac, fc, st, **inputs)
+    second = vt.gradients(vt.Aircraft(surfaces=ac.surfaces, bodies=[]), fc, st, **inputs)
+    assert first.to_dict() == second.to_dict()
+
+
+def test_body_gradients_after_surface_solve(settings):
+    """Use the wake cores of the production case when the surface cache is warm."""
+    pytest.importorskip("torch")
+    ac, fc, st = _case("vlm")
+    st = replace(st, n_panels=7)
+    vt.analyze(replace(ac, bodies=[]), fc, st)
+    check = vt.check_gradients(ac, fc, st, outputs=("CDi", "Cm"), wrt=("alpha",), rtol=1e-6)
+    assert check["pass"] and check["groups"]["alpha"]["compared"] == 2, check["reasons"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("warm", [False, True])
+def test_body_drag_node_gradients(settings, warm):
+    """Check the flight and mesh derivatives together after either cache history."""
+    pytest.importorskip("torch")
+    ac, fc, st = _case("vlm")
+    lattice_cache.clear()
+    if warm:
+        vt.analyze(replace(ac, bodies=[]), fc, st)
+    result = vt.analyze(ac, fc, st)
+    inputs = dict(outputs=("CDi", "Cm"), wrt=("alpha", "nodes"))
+    grad = vt.gradients(ac, fc, st, **inputs)
+    assert grad.values["CDi"] == result.totals.CDi
+    vjp = vt.gradient_vjp(ac, fc, st, seeds={"CD": 1., "CDp": -1.}, wrt=inputs["wrt"], method="reference")
+    _close(vjp["alpha"], grad.jacobian["CDi"]["alpha"], 1e-12)
+    for surface in ac.surfaces:
+        for edge in ("le", "te"):
+            _close(vjp["nodes"][surface.name][edge], grad.jacobian["CDi"]["nodes"][surface.name][edge], 1e-12)
+    check = vt.check_gradients(ac, fc, st, **inputs, rtol=1e-6, n_directions=2)
+    assert check["pass"], check["reasons"]
+    assert check["groups"]["alpha"]["compared"] == 2
+    for i in range(2):
+        assert check["details"][f"CDi:nodes.dir{i}"]["compared"], check["details"]
+
+
+@pytest.mark.slow
+def test_body_warm_displaced_node_gradients(settings):
+    """Match a central difference when the base and both displaced meshes are warm."""
+    pytest.importorskip("torch")
+    from ventorum.core.datatypes import NodeDisplacements
+    from ventorum.geometry.deformation import undeformed_nodes
+
+    ac, fc, st = _case("vlm")
+
+    def displaced(dx):
+        moved = ac.clone()
+        surface = moved.surfaces[1]
+        eta = undeformed_nodes(moved, st, solver="vlm")[surface.name]["eta"].copy()
+        le = np.zeros((len(eta), 3))
+        le[2, 1] = dx
+        surface.node_displacements = NodeDisplacements(le=le, te=np.zeros_like(le), eta=eta)
+        return moved
+
+    def drag(aircraft):
+        lattice_cache.clear()
+        vt.analyze(replace(aircraft, bodies=[]), fc, st)
+        return vt.analyze(aircraft, fc, st).totals.CDi
+
+    lattice_cache.clear()
+    vt.analyze(replace(ac, bodies=[]), fc, st)
+    result = vt.analyze(ac, fc, st)
+    grad = vt.gradients(ac, fc, st, outputs=("CDi",), wrt=("nodes", "alpha"), method="reference")
+    assert grad.values["CDi"] == result.totals.CDi
+    derivative = float(grad.jacobian["CDi"]["nodes"]["Tail"]["le"][2, 1])
+    middles = []
+    for h in (1e-4, 1e-5):
+        plus, minus = drag(displaced(h)), drag(displaced(-h))
+        central = (plus - minus) / (2 * h)
+        assert abs(derivative - central) <= 1e-6 * abs(central), (h, derivative, central)
+        middles.append(0.5 * (plus + minus) - result.totals.CDi)
+    assert abs(middles[0]) <= 1e-8 * abs(result.totals.CDi), middles
+    assert abs(middles[1]) <= 0.1 * abs(middles[0]), middles
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("warm", [False, True])
+def test_body_uniform_shared_wake_gradients(settings, warm):
+    """A closed body without a tail leaves the shared-core drag derivative unchanged."""
+    pytest.importorskip("torch")
+    wing = vt.LiftingSurface(name="Wing", semi_span=4.,
+                             sections=[vt.WingSection(y, 1.) for y in (0., 1.)])
+    body = SlenderBody([-3., 0., 3.], [0., 0.2, 0.], [0., 0.2, 0.])
+    ac = vt.Aircraft(surfaces=[wing], bodies=[body])
+    fc = vt.FlightCondition(V_inf=30., alpha=0.093, beta=0.03)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=2, spacing="uniform")
+    inputs = dict(outputs=("CDi",), wrt=("nodes",))
+    lattice_cache.clear()
+    bare = vt.gradients(replace(ac, bodies=[]), fc, st, **inputs)
+    if not warm:
+        lattice_cache.clear()
+    actual = vt.gradients(ac, fc, st, **inputs)
+    for edge in ("le", "te"):
+        _close(actual.jacobian["CDi"]["nodes"]["Wing"][edge],
+               bare.jacobian["CDi"]["nodes"]["Wing"][edge], 1e-12)
+    check = vt.check_gradients(ac, fc, st, **inputs, rtol=1e-6, n_directions=2)
+    assert check["pass"], check["reasons"]
+    assert check["groups"]["nodes"]["compared"] > 0
+
+
+def test_body_gradient_scope(settings):
+    pytest.importorskip("torch")
+    ac, fc, st = _case("linear")
+    with pytest.raises(vt.GradientScopeError, match="bodies"):
+        vt.gradients(ac, fc, st, outputs=("Cm",), wrt=("planform",))
+
+
+def test_body_field_with_interior_targets(settings):
+    torch = pytest.importorskip("torch")
+    from ventorum.aero.system import freestream_direction, rotation_vector
+    from ventorum.gpu.bodies import BodyFlow
+
+    ac, fc, st = _case("linear")
+    lattice = make_solver("linear").build(ac, st, fc)
+    model = lattice.geom_cache["body_model"]
+    flow = BodyFlow(model, torch.tensor(freestream_direction(fc.alpha, fc.beta))[None],
+                    torch.tensor([fc.V_inf], dtype=torch.float64), torch.tensor(rotation_vector(fc))[None],
+                    torch.tensor(ac.moment_reference()))
+    points = np.stack((ac.bodies[0].centers()[1], ac.bodies[1].centers()[1]))
+    tail = lattice.surfaces[1].strips.start
+    for strips in ([0, 0], [tail, tail], [0, tail]):
+        _close(flow.wash(points, strips)[0].numpy(), model.wash(points, strips, fc, ac.moment_reference()), 1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("warm", [False, True])
+def test_body_cuda_adjoint(settings, warm):
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    ac, fc, st = _case("vlm")
+    args = dict(outputs=_OUTPUTS, wrt=("alpha", "beta", "nodes"))
+    gpu.set_device("cpu")
+    lattice_cache.clear()
+    if warm:
+        vt.analyze(replace(ac, bodies=[]), fc, st)
+    cpu = vt.gradients(ac, fc, st, **args)
+    gpu.set_device("gpu")
+    lattice_cache.clear()
+    if warm:
+        vt.analyze(replace(ac, bodies=[]), fc, st)
+    actual = vt.gradients(ac, fc, st, **args)
+    assert actual.device == "cuda"
+    for out in _OUTPUTS:
+        for key in ("alpha", "beta"):
+            _close(actual.jacobian[out][key], cpu.jacobian[out][key], 1e-12)
+        for surface in ac.surfaces:
+            for edge in ("le", "te"):
+                _close(actual.jacobian[out]["nodes"][surface.name][edge],
+                       cpu.jacobian[out]["nodes"][surface.name][edge], 1e-12)

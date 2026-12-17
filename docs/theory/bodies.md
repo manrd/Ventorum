@@ -420,6 +420,24 @@ the force and moment up to separation, the finite cylinder image,
 the tail equations, the free-air drag limit and ground strikes.
 `tests/test_body_lattice.py` checks the free-air
 solutions, including the two carry-over bands and the finite line field.
+`ventorum.gpu.bodies` evaluates the same Munk momentum and the line field
+of Katz and Plotkin in PyTorch. The host selects the exposed surfaces
+and the quadrature intervals. The GPU computes the strengths and sums
+the transverse velocities for each flight condition. The lattice uses
+this wash at the control and force points and at the strip stations for
+the local dynamic pressure and angle. The solver adds the isolated forces
+and moments after it computes the surface drag and span efficiency.
+
+The discrete adjoint differentiates the source and doublet field at
+the moving targets. The wash enters both the circulation residual and
+the surface loads. The isolated loads depend directly on the flight
+condition. The body stations, exposure tests and quadrature subdivision
+stay fixed during differentiation. The derivative applies while the
+same surfaces receive wash. The wake core radii use the shared
+trailing-edge node rule of the load code, including the equal-width
+derivative at a shared node. `tests/test_body_tensors.py` compares the
+GPU and CPU solutions and checks derivatives by finite differences.
+
 For an independent free-air sum with reference values already set, use
 
 ```python

@@ -119,8 +119,6 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         return (None, gpu._REASON_DEVICE_CPU) if return_reason else None
     if solver.name not in ("linear", "nonlinear", "vlm"):
         return (None, f"solver '{solver.name}' is not supported on GPU") if return_reason else None
-    if "body_model" in getattr(lattice, "geom_cache", {}):
-        return (None, "Slender bodies require the CPU lattice solver.") if return_reason else None
     from ventorum.utils.parallel import _local as _par_local
 
     if gpu.get_device() == "auto" and getattr(_par_local, "worker_threads", None) is not None:
@@ -134,6 +132,8 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     use_gpu_dec, use_gpu_reason = gpu.use_gpu(work, solver.name, len(conditions),
                                               lattice.n_panels, return_reason=True)
     if not use_gpu_dec:
+        if "body_model" in getattr(lattice, "geom_cache", {}):
+            use_gpu_reason += ". The CPU solves the lifting surfaces and slender bodies together."
         return (None, use_gpu_reason) if return_reason else None
     from ventorum.aero.system import is_symmetric_condition
     from ventorum.solvers.core import _unknown_map
@@ -293,6 +293,21 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     Dfs, V, rho, alpha, WD = bd["D"], bd["V"], bd["rho"], bd["alpha"], bd["WD"]
     # The host flag avoids a device-to-host sync per solve in rate-free cases.
     omega = bd["omega"] if bd["has_rates"] else None
+    model = lattice.geom_cache.get("body_model")
+    flow = None
+    if model is not None:
+        from ventorum.gpu.bodies import BodyFlow
+
+        rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
+        flow = BodyFlow(model, Dfs, V, bd["omega"], engine._f64(rp))
+        if model.tail.any():
+            up = umap.unknown_panels
+            strips = lattice.panel_strip[up]
+            targets = lattice.cp[up]
+            if solver.name != "vlm":
+                targets = targets + 0.5 * lattice.chord[strips, None] * lattice.chord_dir[strips]
+            # Keep the batch onset out of the cached device map.
+            md = {**md, "body_wash": flow.wash(targets, strips)}
     if has_mach:
         # The wake of each case in the stretched axes, as on the CPU
         # (stretched_wake_direction): (1, 0, 0) for a free-stream wake.
@@ -324,6 +339,8 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
                 "angle from a fit). Stall is not modelled; for the start of stall on an unswept wing use solver='nonlinear'.",
                 RuntimeWarning, stacklevel=6)
         symmetric = all(is_symmetric_condition(c, gr) for c, gr in zip(conditions, grounds))
+        if model is not None:
+            symmetric = symmetric and model.symmetric
         # The check of the float32 direct solves waits until the loads are on
         # the host (one sync instead of two), so the host queues the load
         # kernels while the GPU factorises.
@@ -335,7 +352,7 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     def solve_loads(G, v_points):
         return engine.loads(dl_phys, lattice, G, v_points, Dfs, V, rho, alpha, WD, grounds, S_ref, b_ref, c_ref,
                             ref_point, alpha_eff, use_leg=solver.name == "vlm", extra={"gamma": G},
-                            symmetric=symmetric, GK=bd["GK"], GO=bd["GO"], omega=omega,
+                            symmetric=symmetric, GK=bd["GK"], GO=bd["GO"], omega=omega, body_flow=flow,
                             pg_beta=math.sqrt(1.0 - float(conditions[0].mach) ** 2) if has_mach else 1.0)
 
     arrays = solve_loads(G, v_points)
@@ -545,6 +562,11 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
         "reason": dispatch_reason,
     }
     totals = arrays["totals"].tolist()
+    if "body_loads" in arrays:
+        from ventorum.bodies.aerodynamics import BodyLoads
+
+        dispatch["backends"]["bodies"] = "torch"
+        body_rows = arrays["body_loads"].reshape(len(conditions), -1, 11)
     span = arrays["span"]
     gammas = arrays["gamma"]
     K = len(conditions)
@@ -573,8 +595,11 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
         hp = t[10] != 0.0
         # Local lift rho |U_qc| Gamma [N/m] with body rates (the onset of the
         # strip Cl, as the CPU loads), else rho V_inf Gamma.
-        lift_factor = (float(cond.rho) * strip_onset_speed(lattice, cond, ref_point) if has_rates(cond)
-                       else float(cond.rho) * float(cond.V_inf))
+        if "body_speed" in arrays:
+            lift_factor = float(cond.rho) * arrays["body_speed"][k]
+        else:
+            lift_factor = (float(cond.rho) * strip_onset_speed(lattice, cond, ref_point) if has_rates(cond)
+                           else float(cond.rho) * float(cond.V_inf))
         ld = loads_result(
             lattice, CL=t[0], CDi=t[1], CDp=t[2] if hp else None, CD_total=t[3] if hp else None, e=t[4],
             AR=t[11], Cl=t[5], Cm=t[6], Cn=t[7], CY=t[8], CDi_nearfield=t[9],
@@ -586,6 +611,10 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
             force_total=arrays["F_total"][k], moment_total=arrays["M"][k],
             CY_farfield=cy_ff[k], Cn_trefftz=cn_tr[k],
         )
+        if "body_loads" in arrays:
+            ld.extras["body_loads"] = [
+                BodyLoads(row[:3].copy(), row[3:6].copy(), *row[6:].tolist()) for row in body_rows[k]
+            ]
         info = (infos[k] if infos is not None
                 else direct_solve_info(None, converged=finite[k], symmetric=umap.symmetric))
         cpu_record = cpu_cases.get(k) if cpu_cases else None

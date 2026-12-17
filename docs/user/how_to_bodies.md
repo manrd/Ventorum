@@ -133,8 +133,18 @@ including when it checks the final surface mesh.
 - Fourier, 3D panel, viscous and unsteady analyses raise `ValidityError`
   for aircraft with bodies. Agent tools report `invalid_method` for
   this error.
-- Body cases run on the CPU. Check `result.details["dispatch"]` for the
-  reason. Adjoint gradients raise `GradientScopeError`.
+- The lattice solvers support bodies on the CPU and GPU. Check
+  `result.details["dispatch"]` for the selected device and precision.
+  The GPU computes the body loads and wash in double precision with
+  either lattice kernel backend. In `float32` the lattice system is
+  single precision. A moment coefficient near a cancellation of large
+  panel loads then has that round-off size. Compare it with an
+  absolute floor or use `float64`.
+- Use `gradients`, `gradient_vjp` or `check_gradients` for flight inputs
+  and lifting-surface nodes. Keep the body geometry fixed. Check that
+  a small node displacement keeps the same surfaces clear of the body.
+  A change in the set of exposed tails can cause a jump in the loads.
+  Other gradient input groups raise `GradientScopeError`.
 
 Run `python examples/16_wing_body.py` to compare the same lifting
 surfaces with and without the fuselage.

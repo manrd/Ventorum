@@ -606,17 +606,30 @@ class TorchReference:
             wd = d
 
         # --- body rates: quasi-steady rotation about the reference point ------
+        model = b.get("body_model")
+        washed = model is not None and model.tail.any()
         rated = bool(b.get("rates", False))
-        if rated:
+        if rated or model is not None:
             # Rates p, q, r in the flight-dynamics body axes; the geometry axes
             # are x aft, y right, z up, so the angular velocity is (-p, q, -r).
             omega = torch.stack((-t["p"], t["q"], -t["r"]))
+        if model is not None:
+            from ventorum.gpu.bodies import BodyFlow
 
-            def _w_rot(pts: torch.Tensor) -> torch.Tensor:
-                return -torch.linalg.cross(omega.expand_as(pts), pts - rp)
+            flow = BodyFlow(model, d[None], V[None], omega[None], t["ref_point"])
+        if rated or washed:
+            def _perturbation(pts: torch.Tensor, strips) -> torch.Tensor:
+                velocity = -torch.linalg.cross(omega.expand_as(pts), pts - rp)
+                if washed:
+                    physical = pts if origin is None else pts + origin
+                    velocity = velocity + flow.wash(physical, strips)[0]
+                return velocity
 
-            def _onset(pts: torch.Tensor) -> torch.Tensor:
-                return V * d + _w_rot(pts)
+            def _onset(pts: torch.Tensor, strips=slice(None)) -> torch.Tensor:
+                return V * d + _perturbation(pts, strips)
+
+            def _unknown_onset(pts: torch.Tensor) -> torch.Tensor:
+                return _onset(pts, b.get("body_unknowns"))
 
         # --- lattice from the edge nodes ------------------------------------
         le_l, le_r, te_l, te_r, V_all, N_cp, z_cp = self._strips(t)
@@ -1104,17 +1117,17 @@ class TorchReference:
             rhs = -V * (n_bc_u * d).sum(-1)
             with torch.no_grad():
                 rhs_terms = torch.abs(V) * (torch.abs(n_bc_u) * torch.abs(d)).sum(-1)
-            if rated:
-                w_rot = _w_rot(cp_u)
-                rhs = rhs - (n_bc_u * w_rot).sum(-1)
+            if rated or washed:
+                change = _perturbation(cp_u, b.get("body_unknowns"))
+                rhs = rhs - (n_bc_u * change).sum(-1)
                 with torch.no_grad():
-                    rhs_terms = rhs_terms + (torch.abs(n_bc_u) * torch.abs(w_rot)).sum(-1)
+                    rhs_terms = rhs_terms + (torch.abs(n_bc_u) * torch.abs(change)).sum(-1)
         elif b.get("solver") == "nonlinear":
             rhs_terms = None
             A, rhs, alpha_u_nl = self._nonlinear_system(
                 t, g_unknown, d, V, cp_u, p34, correction, dl, area, normal, cdir, a0, aL0, shift_strip,
                 s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, s_sign, s_col, n_u,
-                tg_group, tg_rc, h, _onset if rated else None)
+                tg_group, tg_rc, h, _unknown_onset if rated or washed else None)
         else:
             dl_u = dl[b["strip_of_unknown"]]
             area_u = area[b["strip_of_unknown"]]
@@ -1133,10 +1146,10 @@ class TorchReference:
                                            tg_group, tg_rc, own=b["llt_own"])
                 a_ind = torch.einsum("ijk,ik->ij", Vt, normal_u)
             a_ind = a_ind + torch.diag((correction * normal_u).sum(-1))
-            if rated:
+            if rated or washed:
                 # Local onset at the three-quarter chord of each strip, at
                 # the span fraction of the control point (as llt_onset).
-                onset_u = _onset(p34)
+                onset_u = _unknown_onset(p34)
                 speed = torch.linalg.norm(onset_u, dim=1)
                 unit = onset_u / speed[:, None]
                 diag = 2.0 * torch.linalg.norm(torch.linalg.cross(unit, dl_u), dim=1) / (a0_u * area_u)
@@ -1208,7 +1221,7 @@ class TorchReference:
             v_ind[left] = v_e[pos_all[pm[left]]] * mir
         else:
             v_ind = v_e
-        U = _onset(mid) if rated else (V * d).expand_as(v_ind)
+        U = _onset(mid, b.get("body_panels")) if rated or washed else (V * d).expand_as(v_ind)
         f_panel = rho * g_panel[:, None] * torch.linalg.cross(U + v_ind, l_vec)
         m_geo = torch.linalg.cross(mid - rp, f_panel).sum(0)
         if use_leg:
@@ -1288,7 +1301,8 @@ class TorchReference:
                     v_leg = self._induced(leg_mid, s_a, s_b, s_ate, s_bte, s_wd, rc2_src,
                                           s_group, g_leg_src, leg_tgt_group, leg_tgt_rc,
                                           edge=ledge)
-            U_leg = _onset(leg_mid) if rated else (V * d).expand_as(v_leg)
+            leg_strips = np.tile(b["body_panels"], n_sets) if washed else None
+            U_leg = _onset(leg_mid, leg_strips) if rated or washed else (V * d).expand_as(v_leg)
             V_leg = U_leg + v_leg
             Vn = (V_leg * leg_normal).sum(-1)
             V_leg = V_leg - Vn[:, None] * leg_normal
@@ -1303,7 +1317,7 @@ class TorchReference:
         f_strip = f_panel.reshape(n_s, n_chord, 3).sum(1)
         strip_gamma = g_panel.reshape(n_s, n_chord).sum(1)
 
-        if rated:
+        if rated or washed:
             # Section lift coefficient on the local dynamic pressure, at the
             # onset of the quarter-chord mid-point (production:
             # loads.compute_loads_batch).
@@ -1337,8 +1351,8 @@ class TorchReference:
         b_ref = t["b_ref"]
         c_ref = t["c_ref"]
         qS = q_inf * S_ref
-        if rated:
-            if n_chord == 1:
+        if rated or washed:
+            if rated and n_chord == 1:
                 # One chordwise panel: the thin-airfoil moment of the
                 # chordwise change of the rotation velocity, at the
                 # three-quarter chord of the strip mid-point.
@@ -1367,6 +1381,10 @@ class TorchReference:
         f_near = f_panel.sum(0)
         f_prof_sum = f_prof.sum(0)
         f_total = f_near + f_prof_sum
+        if model is not None:
+            force, moment = flow.loads(rho[None])
+            f_total = f_total + force[0].sum(0)
+            m_geo = m_geo + moment[0].sum(0)
         lift_dir = torch.stack((-sa, torch.zeros_like(sa), ca))
         side_dir = torch.linalg.cross(lift_dir, d)
         CL = (f_total * lift_dir).sum() / qS
