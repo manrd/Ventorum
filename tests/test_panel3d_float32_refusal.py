@@ -113,11 +113,17 @@ def test_developer_path_reproduces_the_float32_band_zeroing(kernel, monkeypatch)
     assert abs(float(c32_far[0, 0]) - float(c64_far[0, 0])) <= 1e-5 * abs(float(c64_far[0, 0]))
 
 
-@pytest.fixture(params=[
+@pytest.fixture(name="backend", params=[
     "numpy", "numba", pytest.param("torch", marks=pytest.mark.gpu), pytest.param("warp", marks=pytest.mark.gpu),
 ])
-def backend(request):
-    """Return the panel kernels with the requested backend and precision."""
+def _backend_fixture(request):
+    """Return the panel kernels with the requested backend and precision.
+
+    The fixture name is ``backend``. Keep the fixture function under a
+    private name so the static marker scan does not mistake its returned
+    callable for a module helper called by the tests. The torch and warp
+    parameters carry the gpu marker themselves.
+    """
     name = request.param
     suffix = "" if name == "numpy" else "_" + name
     device = name in ("torch", "warp")
