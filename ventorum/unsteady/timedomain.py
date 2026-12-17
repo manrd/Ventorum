@@ -762,6 +762,13 @@ def _wake_velocity_at_gpu(
     return v_out_g
 
 
+def _pack_wake_nodes_gpu(corners: Any, left: Any, right: Any, rows: int) -> None:
+    """Pack all active CUDA wake corners [m] in ring order."""
+    import torch
+
+    torch.stack((left[1:rows + 1], right[1:rows + 1], right[:rows], left[:rows]), dim=2, out=corners[:rows])
+
+
 def _advect_wake_nodes_rk4_gpu(
     wake_l_g: Any,
     wake_r_g: Any,
@@ -787,14 +794,13 @@ def _advect_wake_nodes_rk4_gpu(
         [wake_l_g[:n_lines].reshape(half, 3), wake_r_g[:n_lines].reshape(half, 3)],
         dim=0,
     )
-    v_base_tile_g = v_base_g.repeat(2 * n_lines, 1)
 
     def _vel(p_g: torch.Tensor, ts: float) -> torch.Tensor:
         vg_host = _eval_gust(gust_fn, p_g.cpu().numpy(), ts)
         vg_g = engine._f64(vg_host)
         if g_norm_g is not None:
             vg_g = vg_g - (vg_g @ g_norm_g)[:, None] * g_norm_g[None, :]
-        return v_base_tile_g + vg_g
+        return (v_base_g + vg_g.view(-1, n_s, 3)).view(-1, 3)
 
     half_dt = 0.5 * dt
     k1 = _vel(pts_g, t0)
@@ -3353,20 +3359,23 @@ class _TimeDomainStepper:
             st["side_nodes_b"] = None
 
         st["P_load_u_b"] = engine._f64(self.P_load_u_b)
-        st["arm_b"] = engine._f64(self.arm_b)
-        st["arm_u_b"] = engine._f64(self.arm_u_b)
-        st["seg_vec_b"] = engine._f64(self.seg_vec_b)
-        st["seg_normal_b"] = engine._f64(self.seg_normal_b)
-        st["load_unique_idx"] = torch.as_tensor(self.load_unique_idx, dtype=torch.int64, device=dev)
         st["load_inv_idx"] = torch.as_tensor(self.load_inv_idx, dtype=torch.int64, device=dev)
         st["rc_load_u_ring"] = _to_gpu_rc(self.rc_load_u_ring)
         st["rc_load_u_wake"] = _to_gpu_rc(self.rc_load_u_wake)
         st["p_te_b"] = engine._f64(self.p_te_b)
-        st["l_te_b"] = engine._f64(self.l_te_b)
-        st["arm_te_b"] = engine._f64(self.arm_te_b)
-        st["area_vec_b"] = engine._f64(self.area_vec_b)
-        st["arm_ring_b"] = engine._f64(self.arm_ring_b)
-        st["area_moment_vec_b"] = None if self.area_moment_vec_b is None else engine._f64(self.area_moment_vec_b)
+
+        # All load vectors use the same rotation. Split the buffers once
+        # so a moving step needs only one matrix product.
+        vectors = (self.arm_b, self.arm_u_b, self.seg_vec_b, self.seg_normal_b, self.arm_te_b,
+                   self.l_te_b, self.area_vec_b, self.arm_ring_b, self.lattice.normal)
+        if self.area_moment_vec_b is not None:
+            vectors += (self.area_moment_vec_b,)
+        sizes = [len(v) for v in vectors]
+        tail = (None,) if self.area_moment_vec_b is None else ()
+        st["load_vectors"] = engine._f64(np.concatenate(vectors))
+        st["load_views"] = st["load_vectors"].split(sizes) + tail
+        st["rotated"] = torch.empty_like(st["load_vectors"])
+        st["rotated_views"] = st["rotated"].split(sizes) + tail
 
     def _init_gpu(self) -> None:
         """Assemble GPU bound influence matrix, caches and device wake buffers."""
@@ -3388,9 +3397,9 @@ class _TimeDomainStepper:
         st = self._gpu_state.tensors
 
         st["rp"] = engine._f64(self.rp)
+        st["pose"] = st["rp"].new_empty((6, 3))
         st["V_0"] = engine._f64(self.V_0)
         st["L_0"] = engine._f64(self.L_0)
-        st["strip_normal"] = engine._f64(self.lattice.normal)
         st["f_te"] = engine._f64(self.f_te)
         st["wake_conv"] = engine._f64(self.wake_conv)
         st["v_base_wake"] = engine._f64(self.v_base_wake)
@@ -3812,10 +3821,12 @@ class _TimeDomainStepper:
             return _StepperState(
                 step=s,
                 viscous=None if st.get("viscous") is None else tuple(v.clone() for v in st["viscous"]),
-                prev_base_l=None if pbl is None else pbl.clone(),
-                prev_base_r=None if pbr is None else pbr.clone(),
-                prev_gamma=None if pg is None else pg.clone(),
-                prev2_gamma=None if p2g is None else p2g.clone(),
+                # A trial replaces these tensors. Only the convected nodes
+                # and the viscous state can change in place.
+                prev_base_l=pbl,
+                prev_base_r=pbr,
+                prev_gamma=pg,
+                prev2_gamma=p2g,
                 wake_l_nodes=None if (wl is None or n_lines == 0) else wl[:n_lines].clone(),
                 wake_r_nodes=None if (wr is None or n_lines == 0) else wr[:n_lines].clone(),
             )
@@ -3853,10 +3864,10 @@ class _TimeDomainStepper:
                 st["viscous"] = None if saved.viscous is None else tuple(v.clone() for v in saved.viscous)
             st["V_bound_img_load_stat"] = None
             st["V_bound_img_te_stat"] = None
-            st["prev_base_l"] = None if saved.prev_base_l is None else saved.prev_base_l.clone()
-            st["prev_base_r"] = None if saved.prev_base_r is None else saved.prev_base_r.clone()
-            st["prev_gamma"] = None if saved.prev_gamma is None else saved.prev_gamma.clone()
-            st["prev2_gamma"] = None if saved.prev2_gamma is None else saved.prev2_gamma.clone()
+            st["prev_base_l"] = saved.prev_base_l
+            st["prev_base_r"] = saved.prev_base_r
+            st["prev_gamma"] = saved.prev_gamma
+            st["prev2_gamma"] = saved.prev2_gamma
             wl = st.get("wake_l_nodes")
             wr = st.get("wake_r_nodes")
             wcc = st["wake_corners_cur"]
@@ -3865,13 +3876,12 @@ class _TimeDomainStepper:
                 wl[:n_lines] = saved.wake_l_nodes
                 wr[:n_lines] = saved.wake_r_nodes
                 if s >= 1 and n_w >= 1:
-                    wcc[:n_w, :, 0, :] = wl[1 : n_w + 1]
-                    wcc[:n_w, :, 1, :] = wr[1 : n_w + 1]
-                    wcc[:n_w, :, 2, :] = wr[:n_w]
-                    wcc[:n_w, :, 3, :] = wl[:n_w]
+                    _pack_wake_nodes_gpu(wcc, wl, wr, n_w)
             elif self.gust_fn is None and s >= 1 and n_w >= 1:
                 shift_prev_g = float(s - 1) * st["wake_conv"]
-                wcc[:n_w] = st["wake_corners_earth"][:n_w] + shift_prev_g[None, :, None, :]
+                import torch
+
+                torch.add(st["wake_corners_earth"][:n_w], shift_prev_g[None, :, None, :], out=wcc[:n_w])
             return
         if self._viscous is not None:
             self._viscous.cpu["viscous"] = None if saved.viscous is None else tuple(v.copy() for v in saved.viscous)
@@ -4915,16 +4925,14 @@ class _TimeDomainStepper:
         v_trans = xd * e_x + yd * e_y + zd * e_z
         omega_g = _angular_velocity_321(pitch_n, yaw_n, roll_d, pitch_d, yaw_d)
 
-        if roll_n == 0.0 and pitch_n == 0.0 and yaw_n == 0.0:
-            R: np.ndarray | None = None
-            R_g: torch.Tensor | None = None
-        else:
-            R = _rotation_matrix_321(roll_n, pitch_n, yaw_n)
-            R_g = engine._f64(R)
-
-        x_ref_g = engine._f64(x_ref)
-        v_trans_g = engine._f64(v_trans)
-        omega_g_g = engine._f64(omega_g)
+        # Upload the pose, translation and rates in one transfer.
+        pose = st["pose"]
+        R = None if roll_n == pitch_n == yaw_n == 0.0 else _rotation_matrix_321(roll_n, pitch_n, yaw_n)
+        data = (x_ref, v_trans, omega_g) if R is None else (x_ref, v_trans, omega_g, R)
+        packed = torch.from_numpy(np.vstack(data))
+        pose[:len(packed)].copy_(packed, non_blocking=True)
+        x_ref_g, v_trans_g, omega_g_g = pose[:3]
+        R_g = None if R is None else pose[3:]
         sc_g = st["side_counts"]
 
         ctrl_changed = False
@@ -5064,12 +5072,8 @@ class _TimeDomainStepper:
             if step > 0:
                 row_idx = n0 + step - 1
                 wce = st["wake_corners_earth"]
-                wce[row_idx, :, 0, :] = base_l_g
-                wce[row_idx, :, 1, :] = base_r_g
-                wce[row_idx, :, 2, :] = st["prev_base_r"]
-                wce[row_idx, :, 3, :] = st["prev_base_l"]
-                st["wake_gamma_buf"][row_idx] = st["prev_gamma"][st["te_idx"]]
-                st["wake_corners_cur"][:n_active] = wce[:n_active] + shift_conv_g[None, :, None, :]
+                torch.stack((base_l_g, base_r_g, st["prev_base_r"], st["prev_base_l"]), dim=1, out=wce[row_idx])
+                torch.add(wce[:n_active], shift_conv_g[None, :, None, :], out=st["wake_corners_cur"][:n_active])
         else:
             wl_g = st["wake_l_nodes"]
             wr_g = st["wake_r_nodes"]
@@ -5091,14 +5095,11 @@ class _TimeDomainStepper:
                 )
                 wl_g[n_active] = te_left_g
                 wr_g[n_active] = te_right_g
-                wcc = st["wake_corners_cur"]
-                wcc[:n_active, :, 0, :] = wl_g[1 : n_active + 1]
-                wcc[:n_active, :, 1, :] = wr_g[1 : n_active + 1]
-                wcc[:n_active, :, 2, :] = wr_g[:n_active]
-                wcc[:n_active, :, 3, :] = wl_g[:n_active]
-                st["wake_gamma_buf"][n_active - 1] = st["prev_gamma"][st["te_idx"]]
+                _pack_wake_nodes_gpu(st["wake_corners_cur"], wl_g, wr_g, n_active)
             base_l_g = None
             base_r_g = None
+        if step > 0:
+            torch.index_select(st["prev_gamma"], 0, st["te_idx"], out=st["wake_gamma_buf"][n_active - 1])
 
         seal = None if self._seal_b is None else self._seal_b.moved(rp, x_ref, R)
         if ground is not None:
@@ -5134,10 +5135,9 @@ class _TimeDomainStepper:
             v_onset_cp_g = st["V_0"][None, :]
         else:
             v_onset_cp_g = st["V_0"][None, :] + engine._f64(_eval_gust(gust_fn, cp_g.cpu().numpy(), t_now))
-        self._record_local_mach(step, float(torch.linalg.vector_norm(
-            v_onset_cp_g - v_surf_cp_g, dim=1,
-        ).max().item()))
-        rhs_g = torch.sum((v_surf_cp_g - v_onset_cp_g) * normal_bc_g, dim=1)
+        relative_g = v_surf_cp_g - v_onset_cp_g
+        peak_g = torch.linalg.vector_norm(relative_g, dim=1).max()
+        rhs_g = torch.sum(relative_g * normal_bc_g, dim=1)
 
         if n_active > 0:
             A_wake_stat_g = st["A_wake_stat"]
@@ -5174,29 +5174,12 @@ class _TimeDomainStepper:
         ).squeeze(-1)
 
         if R_g is None:
-            arm_all_g = st["arm_b"]
-            arm_u_g = st["arm_u_b"]
-            seg_vec_g = st["seg_vec_b"]
-            seg_normal_g = st["seg_normal_b"]
-            arm_te_g = st["arm_te_b"]
-            l_te_g = st["l_te_b"]
-            area_vec_g = st["area_vec_b"]
-            arm_ring_g = st["arm_ring_b"]
-            area_moment_vec_g = st["area_moment_vec_b"]
+            vectors = st["load_views"]
         else:
-            arm_all_g = _rotate_vecs_gpu(st["arm_b"], R_g)
-            arm_u_g = arm_all_g[st["load_unique_idx"]]
-            seg_vec_g = _rotate_vecs_gpu(st["seg_vec_b"], R_g)
-            seg_normal_g = _rotate_vecs_gpu(st["seg_normal_b"], R_g)
-            arm_te_g = _rotate_vecs_gpu(st["arm_te_b"], R_g)
-            l_te_g = _rotate_vecs_gpu(st["l_te_b"], R_g)
-            area_vec_g = _rotate_vecs_gpu(st["area_vec_b"], R_g)
-            arm_ring_g = _rotate_vecs_gpu(st["arm_ring_b"], R_g)
-            area_moment_vec_g = (
-                None
-                if st["area_moment_vec_b"] is None
-                else _rotate_vecs_gpu(st["area_moment_vec_b"], R_g)
-            )
+            torch.mm(st["load_vectors"], R_g.T, out=st["rotated"])
+            vectors = st["rotated_views"]
+        (arm_all_g, arm_u_g, seg_vec_g, seg_normal_g, arm_te_g, l_te_g,
+         area_vec_g, arm_ring_g, normal_g, area_moment_vec_g) = vectors
         P_load_u_g = x_ref_g[None, :] + arm_u_g
         p_te_g = x_ref_g[None, :] + arm_te_g
         arm_qc, onset, speed, gust_load = self._section_flow(
@@ -5444,14 +5427,14 @@ class _TimeDomainStepper:
             s_lift_g = s_lift_g + (F_te_g @ st["L_0"])
             strip_force_g += F_te_g
 
-        # Copy the normal force with the reported loads in one transfer.
-        normal_g = _rotate_vecs_gpu(st["strip_normal"], R_g)
-        outputs = [F_tot_g, M_tot_g, s_lift_g, (strip_force_g * normal_g).sum(dim=1)]
+        # Copy the peak speed and normal force with the loads in one transfer.
+        outputs = [F_tot_g, M_tot_g, s_lift_g, (strip_force_g * normal_g).sum(dim=1), peak_g[None]]
         loads_host = torch.cat(outputs, dim=0).cpu().numpy()
         F_tot = loads_host[:3].copy()
         M_tot = loads_host[3:6].copy()
         s_lift = loads_host[6:6 + self.n_strips]
-        self._record_stall(loads_host[6 + self.n_strips:], speed)
+        self._record_local_mach(step, float(loads_host[-1]))
+        self._record_stall(loads_host[6 + self.n_strips:-1], speed)
 
         CL_step = float((F_tot @ self.L_0) / self.qS)
         CD_step = float((F_tot @ self.d_0) / self.qS)

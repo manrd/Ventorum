@@ -266,10 +266,10 @@ print(json.dumps({
     base_env = os.environ.copy()
     base_env["PYTHONPATH"] = str(ROOT)
     base_env["MPLBACKEND"] = "Agg"
-    base_env["NUMBA_NUM_THREADS"] = "4"
-    base_env["OMP_NUM_THREADS"] = "4"
-    base_env["MKL_NUM_THREADS"] = "4"
-    base_env["OPENBLAS_NUM_THREADS"] = "4"
+    base_env["NUMBA_NUM_THREADS"] = "2"
+    base_env["OMP_NUM_THREADS"] = "2"
+    base_env["MKL_NUM_THREADS"] = "2"
+    base_env["OPENBLAS_NUM_THREADS"] = "2"
     base_env["CUDA_VISIBLE_DEVICES"] = "-1"
 
     proc_gpu = subprocess.run(
