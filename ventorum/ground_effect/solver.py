@@ -115,6 +115,16 @@ def plane_reference(aircraft: Aircraft, ref_point: np.ndarray, height_ref: str) 
     return np.asarray(ref_point, dtype=float), height_ref
 
 
+def _probe_plane(probe, h, alpha, beta, phi, ref_point, height_ref):
+    """Place the ground at height h [m]. Include the skin for minimum height."""
+    gp = make_ground_plane(probe, h, alpha, beta, phi, ref_point=ref_point, height_ref=height_ref)
+    if height_ref == "min" and "probe_bodies" in probe.geom_cache:
+        from ventorum.bodies.clearance import probe_gap
+
+        gp.offset += probe_gap(probe, gp, h) - h
+    return gp
+
+
 def place_ground(
     aircraft: Aircraft,
     settings: SolverSettings,
@@ -157,7 +167,7 @@ def place_ground(
     """
     probe = ground_probe_lattice(aircraft, settings)
     p, mode = _probe_reference(aircraft, ref_point, height_ref, probe)
-    gp = make_ground_plane(probe, h, alpha, beta, phi, ref_point=p, height_ref=mode)
+    gp = _probe_plane(probe, h, alpha, beta, phi, p, mode)
     if settings.n_chord is None and ground_probe_count(aircraft, settings) > 1:
         # Controls and mean lines put points between the edges: place the
         # ground again on the lattice of the solve (its automatic count).
@@ -260,8 +270,13 @@ def clearance_info(
             nodes.append(hinge[side])
         return float(np.min(gp.height(np.vstack(nodes))))
 
+    h_min = float(np.min(heights))
+    if "probe_bodies" in probe.geom_cache:
+        from ventorum.bodies.clearance import probe_gap
+
+        h_min = probe_gap(probe, gp, h_min)
     return {
-        "h_min": float(np.min(heights)),
+        "h_min": h_min,
         "h_ref": float(gp.height(np.asarray(ref_point, dtype=float)[None, :])[0]),
         "h_tip_left": tip_height(i_l),
         "h_tip_right": tip_height(i_r),
@@ -340,7 +355,11 @@ def find_bank_strike_limit(
     # closed form; an earlier contact than the search result is returned.
     first = _first_sinusoid_contact(probe, pts, h_rp, alpha, beta, rp, float(max_bank_deg))
     if first is not None and (not found or first < phi - tol_deg):
-        return first
+        phi = first
+    if aircraft.bodies:
+        from ventorum.bodies.clearance import first_body_contact
+
+        return first_body_contact(aircraft.bodies, h_rp, alpha, beta, rp, phi)
     return phi
 
 
@@ -457,7 +476,7 @@ def analyze_ground_effect(
         None), the same point that :func:`ventorum.analyze` uses.
     height_ref : {'ref', 'min', 'qc', 'te'}
         * ``'ref'``: height of *ref_point*.
-        * ``'min'``: smallest clearance of any leading- or trailing-edge node.
+        * ``'min'``: smallest clearance of the lifting surfaces and body skins.
         * ``'qc'`` and ``'te'`` use the root quarter chord and the root trailing
           edge of the main surface, respectively. The main surface has the
           largest projected planform area. The point turns with the root
@@ -544,7 +563,7 @@ def prepare_ground_case(
         gp, probe = place_ground(aircraft, sett, h, alpha, beta, phi, rp, height_ref)
     else:
         p, mode = _probe_reference(aircraft, rp, height_ref, probe)
-        gp = make_ground_plane(probe, h, alpha, beta, phi, ref_point=p, height_ref=mode)
+        gp = _probe_plane(probe, h, alpha, beta, phi, p, mode)
     if sett.n_chord is None and ground_probe_count(aircraft, sett) > 1:
         # The probe is the lattice of the solve: the clearance below and the
         # solve use one geometry.

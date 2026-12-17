@@ -86,6 +86,7 @@ a minor version can change a public interface.
 
 ### Added
 
+- Slender bodies in ground effect for the vortex lattice and the linear and nonlinear lifting lines: ground images of the body sources and doublets, image-source suction, the pitched-body ground moment, the image-doublet added-mass change and the wash of the image body on surfaces clear of the body. Body skin clearance and ground-strike checks apply to ground placement, sweeps, height derivatives, uncertainty trials and derivative-mesh probes with the exact tilted-plane support. Bodies stay refused in Fourier, the 3D panel solver, the viscous coupling and the unsteady entry points; cases without bodies do not change.
 - Tests of the flap ground factor of the V1 coupling against Ventorum-2D in ground effect and the VLM, with the comparison in the theory manual.
 - A trust warning and a theory note for the pitch-moment change with height of low-aspect-ratio wings at high incidence, where the VLM and the 3D panel solver disagree in sign with the Fink and Lastinger data (NASA TN D-926).
 - An experimental relaxed wake for the 3D panel solver (PanelSolver.solve_relaxed), with both Kutta conditions, ground images, convergence checks and the wake geometry for plots. It is a sensitivity tool: the effect depends on where the wake sheet ends. The rigid wake stays the default.

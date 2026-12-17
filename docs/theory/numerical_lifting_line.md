@@ -199,6 +199,7 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 - `ventorum.solvers.linear.LinearLLTSolver` and `ventorum.solvers.nonlinear.NonlinearLLTSolver` (both on `ventorum.solvers.lattice_base.LatticeSolver`).
 - `ventorum.solvers.core`: `assemble_llt_linear`, `solve_llt_linear`, `solve_llt_linear_batch` (all angles of a sweep in one kernel call and one call of the dense solver), `solve_llt_nonlinear`.
 - The lattice keeps `collocation="llt"`, one panel per strip and the physical point $Q_i$ in `lattice.cp`. The solver builds the section points separately. To assemble a matrix for a fixed rule, pass `LLTSettings` to `LinearLLTSolver.build` and pass its lattice to `assemble_llt_linear`. The generic `assemble_system_matrix` diagnostic uses the default section rule.
+- For a slender body in ground effect, use `assemble_system_matrix` or the solver methods `solve`, `solve_lattice` and `solve_batch`. These calls apply the image wash for each case. Direct core assembly and `solve_circulation` on a lattice with bodies accept free air only.
 - The GPU pipelines (`ventorum.gpu`) solve the same equations in float32 or float64.
 
 ## Verification
