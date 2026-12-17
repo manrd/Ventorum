@@ -86,6 +86,7 @@ a minor version can change a public interface.
 
 ### Added
 
+- Slender bodies on the GPU path of the vortex lattice and lifting-line solvers, in the discrete adjoint gradients for flight inputs and wing nodes in free air, and in the agent tools, which accept strict body station tables and report per-body loads and the surfaces that receive wash. The body terms use float64 with either lattice precision, and the derivative uses the shared trailing-edge wake-core rule. Cases without bodies do not change; ground effect keeps its gradient refusal.
 - Tests of the flap ground factor of the V1 coupling against Ventorum-2D in ground effect and the VLM, with the comparison in the theory manual.
 - A trust warning and a theory note for the pitch-moment change with height of low-aspect-ratio wings at high incidence, where the VLM and the 3D panel solver disagree in sign with the Fink and Lastinger data (NASA TN D-926).
 - An experimental relaxed wake for the 3D panel solver (PanelSolver.solve_relaxed), with both Kutta conditions, ground images, convergence checks and the wake geometry for plots. It is a sensitivity tool: the effect depends on where the wake sheet ends. The rigid wake stays the default.
