@@ -726,12 +726,20 @@ the relative cutoff of the trust check as active, including steps
 within the margin below it. Keep the same integer run limit.
 Within the angular margin of an interior lift extremum, use the
 post-stall flag at the knot, where the interpolated slope is zero.
-Primary results retain their original flags and trust checks. Thus
-at an exact tie with an interior lift-extremum knot, a restart root
-can have a post-stall flag that the primary rule does not set. The
-comparison with the adjacent mask can then set a false
-`branch_change`. This needs an angle within the margin of the knot,
-so the risk is low.
+Primary results keep their original stall flags. The trust score
+applies the same strip-spike test to each converged lifting-line
+result, including the primary Newton root, and adds the numerical
+penalty 0.40 (`STRIP_SPIKE_PENALTY`, the same value as the saw-tooth
+penalty) with a warning that names the full-span strip indices at the
+centre of each spike. See `details["strip_spike"]` and
+`details["strip_spike_strips"]`. The saw-tooth and strip-spike
+penalties are independent numerical indicators: both add to the
+`numerical` factor if both rules apply. The check changes no load and
+no convergence flag. Thus at an exact tie with an interior
+lift-extremum knot, a restart root can have a post-stall flag that the
+primary rule does not set. The comparison with the adjacent mask can
+then set a false `branch_change`. This needs an angle within the margin
+of the knot, so the risk is low.
 
 **One-strip regions.** Let $s_j$ be the final post-stall flag, either
 zero or one. Reject the root if
@@ -770,7 +778,13 @@ These are Ventorum resolution checks. They can reject a real narrow
 stall region. They give no proof of physical accuracy. Apply them
 to restart candidates, their continuation and the selection of a
 clean start. After a rejection, try the next candidate. Keep the
-original equations and primary roots.
+original equations and primary roots. The trust score also applies
+the same strip-spike test to each converged lifting-line result. A
+spike gives the penalty 0.40 in the `numerical` factor and a warning
+that names the centre strip indices. It changes no load or
+convergence flag. A restart root cannot have a spike because the
+restart rejects it. A root that also trips the saw-tooth rule gets
+both independent numerical penalties.
 
 ### Continuation at a restart
 
