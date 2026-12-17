@@ -368,6 +368,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Classify the float32 3D panel edge and near-wake influence tests in panel-local coordinates on the NumPy, Numba, PyTorch and Warp backends, so a translated mesh keeps straight edges straight. The public float32 assembly refusal stays, and float64 results stay bit-identical.
 - Ventorum-2D: a free-air section whose coupled solve stalls just above the
   tolerance at full coupling (a flat residual window or an alternating
   transition interval) gets one retry with the last straight panel split at
