@@ -57,6 +57,8 @@ def _build():
         edges: wp.array3d(dtype=T),
         active: wp.array2d(dtype=int),
         scales: wp.array2d(dtype=T),
+        tolerance: wp.array2d(dtype=T),
+        image_tolerance: wp.array2d(dtype=T),
     ):
         # One thread per panel. Match _precompute_geometry, including
         # the planar projection when the convected corners twist.
@@ -132,8 +134,13 @@ def _build():
         frame[5, j] = m_axis
         scales[0, j] = T(0.5) * wp.length(raw)
         scales[1, j] = diameter
-        scales[2, j] = T(_PLANE_ROUNDOFF) * (wp.length(centre) + diameter)
-        scales[3, j] = T(_PLANE_ROUNDOFF) * (wp.length(reflect(centre, ground, offset)) + diameter)
+        # The fixed-band pair kernel reads two tolerance columns.
+        tol = T(_PLANE_ROUNDOFF) * (wp.length(centre) + diameter)
+        image_tol = T(_PLANE_ROUNDOFF) * (wp.length(reflect(centre, ground, offset)) + diameter)
+        tolerance[j, 0] = tol
+        tolerance[j, 1] = tol
+        image_tolerance[j, 0] = image_tol
+        image_tolerance[j, 1] = image_tol
 
     @wp.kernel(module=module)
     def potentials(
@@ -150,8 +157,8 @@ def _build():
         active: wp.array2d(dtype=int),
         area: wp.array(dtype=T),
         diameter: wp.array(dtype=T),
-        tolerance: wp.array(dtype=T),
-        image_tolerance: wp.array(dtype=T),
+        tolerance: wp.array2d(dtype=T),
+        image_tolerance: wp.array2d(dtype=T),
         ground: V,
         offset: T,
         sides: int,
@@ -200,7 +207,9 @@ def _wake_workspace(points, shed, attached):
         points.new_empty((6, m, 3)),
         points.new_empty((3, m, 4)),
         points.new_empty((m, 4), dtype=torch.int32),
-        points.new_empty((4, m)),
+        points.new_empty((2, m)),
+        points.new_empty((m, 2)),
+        points.new_empty((m, 2)),
         points.new_empty((chunks + attached, len(points))),
     )
 
@@ -222,15 +231,16 @@ def _block(points, panels, strengths, half, plane, far_ratio, work=None):
     chunks = -(-shed // RHS_CHUNK)
     if work is None:
         work = _wake_workspace(points, shed, m - shed)
-    frame, edges, active, scales, output = work
+    frame, edges, active, scales, tolerance, image_tolerance, output = work
     wp.launch(geometry, dim=m, inputs=[
         wp.from_torch(panels, dtype=wp.vec3d), ground, float(level), wp.from_torch(frame, dtype=wp.vec3d),
         wp.from_torch(edges), wp.from_torch(active), wp.from_torch(scales),
+        wp.from_torch(tolerance), wp.from_torch(image_tolerance),
     ], **launch)
     partial = output[:chunks + m - shed]
     # The single-column mode does not read the strength argument.
     weights = scales[0] if strengths is None else strengths
-    fields = [wp.from_torch(a) for a in (*frame, *edges, active, *scales)]
+    fields = [wp.from_torch(a) for a in (*frame, *edges, active, *scales, tolerance, image_tolerance)]
     wp.launch(potentials, dim=tuple(partial.shape), inputs=[
         wp.from_torch(points, dtype=wp.vec3d), *fields, ground, float(level), sides, images, float(far_ratio),
         wp.from_torch(weights), shed, chunks, wp.from_torch(partial),
