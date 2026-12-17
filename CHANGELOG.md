@@ -86,6 +86,7 @@ a minor version can change a public interface.
 
 ### Added
 
+- Add a trust note without a penalty for an explicit vortex-lattice grid with fewer than 16 chordwise panels per side on a cambered main surface, and keep the camber-moment warning for cambered non-main surfaces. Flat symmetric mean lines such as NACA 0012 do not warn, and all scores, ratings and results stay unchanged.
 - Tests of the flap ground factor of the V1 coupling against Ventorum-2D in ground effect and the VLM, with the comparison in the theory manual.
 - A trust warning and a theory note for the pitch-moment change with height of low-aspect-ratio wings at high incidence, where the VLM and the 3D panel solver disagree in sign with the Fink and Lastinger data (NASA TN D-926).
 - An experimental relaxed wake for the 3D panel solver (PanelSolver.solve_relaxed), with both Kutta conditions, ground images, convergence checks and the wake geometry for plots. It is a sensitivity tool: the effect depends on where the wake sheet ends. The rigid wake stays the default.
