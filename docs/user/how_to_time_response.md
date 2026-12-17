@@ -204,8 +204,14 @@ The two inputs also apply to `indicial_response`, `free_flight` and
 both batch calls. Set them once for the batch. Each case has its own
 separation history. The panel solver refuses both inputs. The steady
 base result and the indicial steady derivatives remain references
-without the strip correction. The work estimate counts the lattice
-work and excludes the strip iterations.
+without the strip correction. The Python work estimate excludes the
+strip iterations. The agent tools also budget for the strip response,
+polar lookups and both Newton attempts, including line search trials.
+They count each case, both indicial histories and the free-flight
+coupling trials. The strip solves at time zero, for a steady starting
+wake and for a possible trim probe occur before the coupling loop.
+Only later steps can repeat their strip solves. With `dofs=[]`, each
+later step runs once.
 
 `GomanKhrabrov(tau1=1.04, tau2=9.0)` uses the NACA 0015 ramp constants
 in units of local semichord travel time. Supply nonnegative values
@@ -245,9 +251,24 @@ A linear polar or a table without an interior peak on the relevant
 side of zero lift cannot trigger a vortex. Supply section moment data
 to include the static couple. The vortex adds its own couple in both modes.
 
-The defaults use NACA 0012 data and empirical vortex constants. Set
+The defaults use NACA 0012 data and empirical time and force constants. Set
 `alpha_ss` and `alpha_ds0` in rad from the section zero-lift angle.
-Set `t_alpha`, `t_v`, `t_vl` and `t_r` in local semichord travel times.
+Set `r0` in rad per semichord travel time. Set `t_alpha`, `t_f`,
+`t_v`, `t_vl` and `t_r` in local semichord travel times.
+Before onset the separation point lags the polar value at the delayed
+angle. The default `t_f=3` comes from Dyachuk and Goude (2015).
+This lag can change the loads before a vortex forms. A fully attached
+linear section still gives the static polar response. After onset,
+`t_v` controls the loss of attachment and `t_r` controls recovery.
+The separation lag uses `t_f` again when the trigger rearms.
+
+The vortex pulse reaches its peak at `t_v`. The moment arm then stays
+fixed while the pulse decays to zero over `t_vl / 2`. The numerical
+defaults come from Melani et al. (2024), Table 5. In that model the
+first constant controls vortex decay and the second gives the time
+for the vortex to cross the chord. Use the Ventorum definitions above
+when you set these parameters.
+
 A warning tells you when `alpha_ss` is more than 1 deg above the static
 lift peak of your polar. Use below Mach 0.3. When the peak local Mach
 number is above 0.3, a warning tells you and the trust score gets the
@@ -256,11 +277,37 @@ with a vortex and the calibration warning. In ground effect, supply a
 `PolarTable` with `h_over_c` and `Cl_circulation`. The time constants
 still come from free air.
 
-Know these limits before you use a result. The model can underestimate
+The earlier comparisons with measurements predate the change to the
+separation lag before onset. The model can underestimate
 the nose-down moment peak in deep stall. Reattachment on the return
-stroke can occur late. The light-stall phase is not verified. On a
-finite wing the lift near a round tip can be too low. See the
+stroke can occur late. The light-stall phase and reattachment are
+unverified. On a finite wing the lift near a round tip can be too low. See the
 {ref}`model limits <leading-edge-vortex-model>`.
+
+### Select a stall model in an agent tool
+
+Give one top-level `polars` object for all strips and cases. Omit
+`dynamic_stall` for the static polar. Give `{}` or set `model` to
+`goman_khrabrov` for Goman-Khrabrov. Only this model accepts `tau1`
+and `tau2`. To include a leading-edge vortex, use this input.
+
+```json
+{
+  "dynamic_stall": {
+    "model": "sheng_galbraith_coton",
+    "alpha_ss_deg": 14.95,
+    "alpha_ds0_deg": 18.73
+  }
+}
+```
+
+The agent takes both angle magnitudes in deg. Set `alpha_ds0_deg` at
+least as high as `alpha_ss_deg`. The other optional keys are `r0`,
+`t_alpha`, `t_f`, `t_v`, `t_vl`, `t_r`, `b1` and `b2`. They use
+the Python units above. The angles, rate and time constants must be
+positive. The force gain `b1` [-] must be nonnegative. The moment factor
+`b2` [-] is signed. A negative value gives a nose-down vortex moment
+at positive incidence. Omit a key to use its Python default.
 
 ## Ground effect
 
