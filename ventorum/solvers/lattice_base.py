@@ -54,12 +54,12 @@ from ventorum.core.trust import (
     lattice_error_inputs,
     lattice_convergence_notes,
     lattice_spanwise_stats,
-    main_surface_has_geometric_camber,
     mean_line_lattice,
     mean_line_strip_jump,
     polar_limits,
     polar_stats,
     spanwise_stats_batch,
+    surface_has_geometric_camber,
     tip_edge_suction_note,
     trailing_edge_clearance,
 )
@@ -185,15 +185,24 @@ def _chordwise_notes(lattice: VortexLattice, main_surface: int = 0) -> list[str]
     if lattice.collocation != "vlm" or lattice.n_chord < 2:
         return []
     controls = {info["surface_index"] for info in lattice.control_info if info["mode"] == "chordwise"}
-    cambered_main = main_surface_has_geometric_camber(lattice, main_surface)
+    main_index = int(main_surface)
     notes = []
     for surface in lattice.surfaces:
         strips = surface.strips
         shaped = lattice.geometric_camber is not None and np.any(lattice.geometric_camber[strips])
+        cambered = surface_has_geometric_camber(lattice, surface.index)
         # The automatic count is at least 16 on a surface with a mean line,
-        # so a smaller count on the cambered main surface is explicit.
-        if surface.index == int(main_surface) and cambered_main and lattice.n_chord < VLM_CAMBER_MIN_N_CHORD:
-            notes.append(camber_chord_note(lattice.n_chord, surface.name))
+        # so a smaller count on a cambered surface is explicit.
+        if cambered:
+            if surface.index == main_index:
+                if lattice.n_chord < VLM_CAMBER_MIN_N_CHORD:
+                    notes.append(camber_chord_note(lattice.n_chord, surface.name))
+            elif lattice.n_chord < CONTROL_MIN_AUTO_N_CHORD:
+                notes.append(
+                    f"[{surface.name}] The mean line has {lattice.n_chord} chordwise panels. "
+                    f"Use at least {CONTROL_MIN_AUTO_N_CHORD} to resolve the camber moment. "
+                    "The lattice replaces the polar Cm0 with the moment of the panel loads."
+                )
         if not lattice.fixed_control_points and (shaped or surface.index in controls):
             claf = lattice.a0[strips] / (2.0 * np.pi)
             if np.any((claf < 1.0 - _CLAF_NOTE_DEVIATION) | (claf > 1.0 + _CLAF_NOTE_DEVIATION)):

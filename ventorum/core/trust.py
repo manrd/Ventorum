@@ -747,8 +747,9 @@ def camber_chord_note(n_chord: int, surface: str | None = None) -> str:
 
     The chordwise mesh study of cambered sections found that an explicit grid
     with fewer than ``VLM_CAMBER_MIN_N_CHORD`` chord panels per side can change
-    the sign of the pitching moment. The note adds no penalty: the score, the
-    rating and the factors do not change.
+    the sign of the pitching moment. The note applies only to a main surface
+    with nonzero geometric camber, not to a flat symmetric mean line. The note
+    adds no penalty: the score, the rating and the factors do not change.
 
     Parameters
     ----------
@@ -773,14 +774,55 @@ def camber_chord_note(n_chord: int, surface: str | None = None) -> str:
     )
 
 
-def main_surface_has_geometric_camber(lattice: VortexLattice | None, main_surface: int = 0) -> bool:
-    """Return True when the main surface of a lattice lies on a cambered mean line.
+def surface_has_geometric_camber(lattice: VortexLattice | None, surface_index: int = 0) -> bool:
+    """Return True when a lattice surface lies on a cambered mean line.
 
     The lattice marks every surface with a section mean line in
     ``geometric_camber``, including symmetric mean lines with zero camber. This
-    check also reads the mean-line ordinates of the main surface. It uses the
+    check also reads the mean-line ordinates of the surface. It uses the
     mean-line frames when the lattice has them, and the lattice camber flag
     otherwise.
+
+    Parameters
+    ----------
+    lattice : VortexLattice or None
+        Vortex lattice geometry.
+    surface_index : int, optional
+        Index of the surface in ``lattice.surfaces``.
+
+    Returns
+    -------
+    bool
+        True when the surface has a mean line with nonzero camber. A surface
+        with a flat symmetric mean line, or without a mean line, gives False.
+    """
+    if lattice is None:
+        return False
+    camber = getattr(lattice, "geometric_camber", None)
+    strip_surface = getattr(lattice, "strip_surface", None)
+    if camber is None or strip_surface is None:
+        return False
+    index = int(surface_index)
+    on_surface = np.asarray(strip_surface) == index
+    if not np.any(on_surface & np.asarray(camber, dtype=bool)):
+        return False
+    frames = getattr(lattice, "camber_frames", None)
+    if frames and 0 <= index < len(frames):
+        lines = frames[index].get("lines") or ()
+        for line in lines:
+            if line is None:
+                continue
+            z = np.asarray(getattr(line, "z", ()), dtype=float)
+            if z.size and np.any(np.abs(z) > 1e-12):
+                return True
+        return False
+    return bool(getattr(lattice, "has_camber_offset", False))
+
+
+def main_surface_has_geometric_camber(lattice: VortexLattice | None, main_surface: int = 0) -> bool:
+    """Return True when the main surface of a lattice lies on a cambered mean line.
+
+    This is the main-surface form of :func:`surface_has_geometric_camber`.
 
     Parameters
     ----------
@@ -796,26 +838,7 @@ def main_surface_has_geometric_camber(lattice: VortexLattice | None, main_surfac
         surface with a flat symmetric mean line, or without a mean line, gives
         False.
     """
-    if lattice is None:
-        return False
-    camber = getattr(lattice, "geometric_camber", None)
-    strip_surface = getattr(lattice, "strip_surface", None)
-    if camber is None or strip_surface is None:
-        return False
-    on_main = np.asarray(strip_surface) == int(main_surface)
-    if not np.any(on_main & np.asarray(camber, dtype=bool)):
-        return False
-    frames = getattr(lattice, "camber_frames", None)
-    if frames and 0 <= int(main_surface) < len(frames):
-        lines = frames[int(main_surface)].get("lines") or ()
-        for line in lines:
-            if line is None:
-                continue
-            z = np.asarray(getattr(line, "z", ()), dtype=float)
-            if z.size and np.any(np.abs(z) > 1e-12):
-                return True
-        return False
-    return bool(getattr(lattice, "has_camber_offset", False))
+    return surface_has_geometric_camber(lattice, main_surface)
 
 
 def control_chord_note(n_chord: int) -> str:
