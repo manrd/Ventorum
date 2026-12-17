@@ -1962,6 +1962,52 @@ def _restart_boundaries(tables, angles, post):
     return post, edge
 
 
+def _strip_spike_result_indices(
+    angles: np.ndarray,
+    post_stall: np.ndarray,
+    tables: Sequence[tuple[np.ndarray, np.ndarray] | None],
+    angle_scale: np.ndarray,
+    lattice: VortexLattice,
+    full: Callable,
+) -> list[int]:
+    """Return full-span strip-spike centres for a converged lifting-line result.
+
+    Resolve post-stall boundary ties as the restart checks do, then apply
+    :func:`_strip_spike_strips` to the full span. The angles [rad], post-stall
+    mask, lift tables and equivalent linear-section angle range [rad] are for
+    the solved strips before *full* expands them to the full span.
+
+    Parameters
+    ----------
+    angles : numpy.ndarray
+        Section angles [rad] of the solved strips before expansion.
+    post_stall : numpy.ndarray
+        Boolean post-stall mask of the solved strips before expansion.
+    tables : sequence of tuple or None
+        Lift tables of the solved strips (see :func:`_polar_lift_table`).
+    angle_scale : numpy.ndarray
+        Equivalent angle range [rad] of the linear section of each solved
+        strip: the lift range of its table divided by its section lift slope
+        [1/rad], or infinity without a table.
+    lattice : VortexLattice
+        Lattice geometry. Lengths in m.
+    full : callable
+        Map an array of the solved strips to the full span (keyword *dtype*
+        gives the output dtype).
+
+    Returns
+    -------
+    list of int
+        Sorted full-span strip indices [0 to n_strips - 1] at the centre of
+        each spike.
+    """
+    post, _ = _restart_boundaries(tables, angles, post_stall)
+    return [
+        int(s) for s in _strip_spike_strips(
+            full(angles), full(post, dtype=bool), full(angle_scale), lattice)
+    ]
+
+
 def _clean_restart_start(result):
     """Test a converged root before it can supply tags or a continuation start."""
     data = result.details
@@ -2743,13 +2789,11 @@ def _solve_condition(
         spike_strips: list[int] = []
         if model == "llt" and sol["converged"]:
             lift_tables = [_polar_lift_table(p, circ) for p, circ in zip(polars, use_circ)]
-            spike_scale = full(np.array([
+            spike_scale = np.array([
                 np.ptp(t[1]) if t is not None else np.inf for t in lift_tables
-            ]) / a_sec)
-            spike_strips = [
-                int(s) for s in _strip_spike_strips(
-                    full(sol["alpha_v"]), full(sol_post, dtype=bool), spike_scale, lattice)
-            ]
+            ]) / a_sec
+            spike_strips = _strip_spike_result_indices(
+                sol["alpha_v"], sol_post, lift_tables, spike_scale, lattice, full)
             if spike_strips:
                 res_notes.append(strip_spike_note(spike_strips))
         change = (model == "llt" and is_primary and sol["converged"] and neighbour is not None

@@ -41,6 +41,27 @@ def test_strip_spike_strips_returns_the_centres_of_the_restart_rule():
         _strip_spike_strips(peak, flat, scale, lattice).size)
 
 
+def test_strip_spike_result_mask_resolves_restart_boundary_ties():
+    """The primary spike test resolves a post-stall flag at an interior lift extremum."""
+    from ventorum.viscous.alpha_correction import _strip_spike_result_indices
+
+    shift = 4 * np.finfo(float).eps
+    table = (np.array([-0.5, 0.0, 0.5]), np.array([0.0, 1.0, 0.0]))
+    tables = [None, None, table, None, None]
+    angles = np.zeros(5)
+    angles[2] = shift
+    post_stall = np.zeros(5, bool)
+    angle_scale = np.array([np.inf, np.inf, 0.3, np.inf, np.inf])
+    lattice = SimpleNamespace(width=np.ones(5), chord=np.ones(5), strip_surface=np.zeros(5, int),
+                              control_edge_step=None)
+
+    def full(values, dtype=float):
+        return np.asarray(values, dtype=dtype).copy()
+
+    assert _strip_spike_result_indices(
+        angles, post_stall, tables, angle_scale, lattice, full) == [2]
+
+
 def test_strip_spike_penalty_names_strips_and_adds_to_saw_tooth():
     """One call adds the independent numerical penalties once each."""
     kwargs = dict(AR=100.0, CL=0.2, CDi=0.002, solver_type="linear")
@@ -139,6 +160,29 @@ def test_clean_post_stall_lifting_line_root_is_unchanged_bit_for_bit(monkeypatch
     assert result.residual_history == baseline.residual_history
     for name in ("gamma", "alpha_eff", "delta"):
         np.testing.assert_array_equal(result.details[name], baseline.details[name])
+
+
+def test_non_converged_lifting_line_spike_gets_no_strip_spike_trust():
+    """The strip-spike trust rule applies to converged lifting-line results only."""
+    from ventorum.viscous.alpha_correction import _polar_lift_table, _strip_spike_strips
+
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        result, = _lifting_line("weissinger", [26], n=10, max_iter=12)
+    assert not result.converged
+    data = result.details
+    assert data.get("recovery_runs")
+    lattice = data["lattice"]
+    tables = [_polar_lift_table(p, bool(c))
+              for p, c in zip(lattice.airfoils, data["strip_circulation_lift"])]
+    scale = np.array([np.ptp(t[1]) if t is not None else np.inf for t in tables]) / data["lift_slope_section"]
+    strips = _strip_spike_strips(data["alpha_eff"], data["post_stall_strips"], scale, lattice)
+    assert strips.tolist() == [8, 11]
+    assert data["strip_spike"] is False
+    assert data["strip_spike_strips"] == []
+    trust = result.totals.trust
+    assert trust.factors["numerical"] == pytest.approx(0.95)
+    assert not any("Strip spike" in w for w in trust.warnings)
+    assert not any("Strip spike" in note for note in data["notes"])
 
 
 def test_vlm_post_stall_result_keeps_its_trust_without_the_strip_spike_rule():
