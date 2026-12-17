@@ -7,7 +7,7 @@ import pytest
 
 import ventorum as vt
 from ventorum.agent import call_tool, tools
-from ventorum.agent.schemas import AIRCRAFT_PROPS, build_aircraft_from_spec
+from ventorum.agent.schemas import AIRCRAFT_PROPS, BODY_PROPS, build_aircraft_from_spec
 from ventorum.bodies import SlenderBody, isolated_loads
 
 _WING = {"span_m": 10., "chord_m": 1.}
@@ -225,8 +225,24 @@ def test_body_summaries_for_steady_tools():
 
 
 def test_body_station_budget_and_automatic_span(monkeypatch):
-    spec = dict(_AC, bodies=[dict(_BODY, x_m=list(range(51)))])
-    assert tools.wing_analysis(aircraft=spec, settings=_SETTINGS)["error"]["type"] == "invalid_input"
+    limit = BODY_PROPS["x_m"]["maxItems"]
+    stations = list(range(limit + 1))
+    widths = np.linspace(0.0, 0.6, limit + 1).tolist()
+    heights = np.linspace(0.0, 0.5, limit + 1).tolist()
+    centres = np.linspace(0.0, 0.03, limit + 1).tolist()
+    over = dict(_BODY, x_m=stations, width_m=widths, height_m=heights, z_center_m=centres)
+    result = tools.wing_analysis(aircraft=dict(_AC, bodies=[over]), settings=_SETTINGS)
+    assert result["error"]["type"] == "invalid_input"
+    assert f"must have 2 to {limit} items, got {limit + 1}" in result["error"]["message"]
+    assert "x_m" in result["error"]["message"]
+    accepted = build_aircraft_from_spec(aircraft=dict(_AC, bodies=[
+        dict(over, x_m=stations[:-1], width_m=widths[:-1], height_m=heights[:-1],
+             z_center_m=centres[:-1])]))
+    assert len(accepted.bodies[0].x) == limit
+    mismatch = tools.wing_analysis(aircraft=dict(_AC, bodies=[dict(_BODY, height_m=[0., 1.])]),
+                                   settings=_SETTINGS)
+    assert mismatch["error"]["type"] == "invalid_input"
+    assert "height [m] must have shape (3,); got (2,)" in mismatch["error"]["message"]
     ac = build_aircraft_from_spec(aircraft=_AC)
     mesh = vt.SolverSettings(n_panels=25, n_chord=2)
     monkeypatch.setattr(tools, "MAX_CALL_WORK", tools._lattice_work(ac, 200, mesh))

@@ -323,7 +323,9 @@ the moving targets. The wash enters both the circulation residual and
 the surface loads. The isolated loads depend directly on the flight
 condition. The body stations, exposure tests and quadrature subdivision
 stay fixed during differentiation. The derivative applies while the
-same surfaces receive wash. `tests/test_body_tensors.py` compares the
+same surfaces receive wash. The wake core radii use the shared
+trailing-edge node rule of the load code, including the equal-width
+derivative at a shared node. `tests/test_body_tensors.py` compares the
 GPU and CPU solutions and checks derivatives by finite differences.
 
 For an independent sum with reference values already set, use

@@ -1,6 +1,7 @@
 """Check the free-air GPU and adjoint equations against the CPU lattice solves."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,6 +14,12 @@ from ventorum.solvers.factory import make_solver
 
 _METHODS = ("linear", "nonlinear", "vlm")
 _OUTPUTS = ("CL", "CY", "Cl", "Cm", "Cn", "CDi")
+_TOTAL_KEYS = (*_OUTPUTS, "CDp", "CD_total", "e", "CDi_nearfield")
+# Absolute floors of the scalar totals. In float32 a moment coefficient can
+# be a near cancellation of large panel loads, so its round-off has the lift
+# coefficient scale and not its small value. Cl therefore has the floor 1e-8.
+# The float64 totals and the other float32 totals use the floor 1e-14.
+_FLOAT32_FLOOR = {"Cl": 1e-8}
 
 
 def _case(method):
@@ -52,6 +59,14 @@ def _close(actual, expected, tol):
     np.testing.assert_allclose(actual, expected, rtol=0, atol=scale)
 
 
+def _close_totals(actual, expected, precision, tol):
+    """Check each scalar total with its own relative tolerance and floor."""
+    for key in _TOTAL_KEYS:
+        floor = _FLOAT32_FLOOR.get(key, 1e-14) if precision == "float32" else 1e-14
+        np.testing.assert_allclose(getattr(actual, key), getattr(expected, key), rtol=tol, atol=floor,
+                                   err_msg=f"Total {key} ({precision})")
+
+
 @pytest.mark.gpu
 @pytest.mark.slow
 @pytest.mark.parametrize("method", _METHODS)
@@ -87,13 +102,27 @@ def test_body_gpu_batch(settings, method, backend, precision, tol):
         for a, b in zip(actual.spanwise, ref.spanwise, strict=True):
             for key in ("local_lift", "Cl", "alpha_i", "Cm_section"):
                 _close(getattr(a, key), getattr(b, key), tol)
-        keys = (*_OUTPUTS, "CDp", "CD_total", "e", "CDi_nearfield")
-        _close([getattr(actual.totals, k) for k in keys], [getattr(ref.totals, k) for k in keys], tol)
+        _close_totals(actual.totals, ref.totals, precision, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)
             for key in _OUTPUTS[:-1]:
                 _close(getattr(a, key), getattr(b, key), 1e-12)
+
+
+def test_body_total_checks_are_per_quantity():
+    """A small total keeps its own tolerance and does not use the largest coefficient."""
+    base = {key: 0.1 for key in _TOTAL_KEYS}
+    base.update(CL=0.2, CDi=0.003, Cl=4e-6)
+    reference = SimpleNamespace(**base)
+    shifted = SimpleNamespace(**{**base, "CDi": 0.003 + 1e-13})
+    with pytest.raises(AssertionError):
+        _close_totals(shifted, reference, "float64", 1e-12)
+    roll = SimpleNamespace(**{**base, "Cl": 4e-6 + 2e-9})
+    _close_totals(roll, reference, "float32", 1e-5)
+    too_far = SimpleNamespace(**{**base, "Cl": 4e-6 + 2e-8})
+    with pytest.raises(AssertionError):
+        _close_totals(too_far, reference, "float32", 1e-5)
 
 
 @pytest.mark.slow
@@ -165,14 +194,49 @@ def test_body_drag_node_gradients(settings, warm):
 
 
 @pytest.mark.slow
+def test_body_warm_displaced_node_gradients(settings):
+    """Match a central difference when the base and both displaced meshes are warm."""
+    pytest.importorskip("torch")
+    from ventorum.core.datatypes import NodeDisplacements
+    from ventorum.geometry.deformation import undeformed_nodes
+
+    ac, fc, st = _case("vlm")
+
+    def displaced(dx):
+        moved = ac.clone()
+        surface = moved.surfaces[1]
+        eta = undeformed_nodes(moved, st, solver="vlm")[surface.name]["eta"].copy()
+        le = np.zeros((len(eta), 3))
+        le[2, 1] = dx
+        surface.node_displacements = NodeDisplacements(le=le, te=np.zeros_like(le), eta=eta)
+        return moved
+
+    def drag(aircraft):
+        lattice_cache.clear()
+        vt.analyze(replace(aircraft, bodies=[]), fc, st)
+        return vt.analyze(aircraft, fc, st).totals.CDi
+
+    lattice_cache.clear()
+    vt.analyze(replace(ac, bodies=[]), fc, st)
+    result = vt.analyze(ac, fc, st)
+    grad = vt.gradients(ac, fc, st, outputs=("CDi",), wrt=("nodes", "alpha"), method="reference")
+    assert grad.values["CDi"] == result.totals.CDi
+    derivative = float(grad.jacobian["CDi"]["nodes"]["Tail"]["le"][2, 1])
+    middles = []
+    for h in (1e-4, 1e-5):
+        plus, minus = drag(displaced(h)), drag(displaced(-h))
+        central = (plus - minus) / (2 * h)
+        assert abs(derivative - central) <= 1e-6 * abs(central), (h, derivative, central)
+        middles.append(0.5 * (plus + minus) - result.totals.CDi)
+    assert abs(middles[0]) <= 1e-8 * abs(result.totals.CDi), middles
+    assert abs(middles[1]) <= 0.1 * abs(middles[0]), middles
+
+
+@pytest.mark.slow
 @pytest.mark.parametrize("warm", [False, True])
 def test_body_uniform_shared_wake_gradients(settings, warm):
     """A closed body without a tail leaves the shared-core drag derivative unchanged."""
     pytest.importorskip("torch")
-    from ventorum.geometry import lattice
-
-    if hasattr(lattice, "_LatticeCache"):
-        pytest.skip("The explicit Trefftz core rule for plain body snapshots is absent.")
     wing = vt.LiftingSurface(name="Wing", semi_span=4.,
                              sections=[vt.WingSection(y, 1.) for y in (0., 1.)])
     body = SlenderBody([-3., 0., 3.], [0., 0.2, 0.], [0., 0.2, 0.])

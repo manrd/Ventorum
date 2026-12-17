@@ -99,7 +99,10 @@ bodies. Build again after a geometry change. The low-level mesh builder
 - The lattice solvers support bodies on the CPU and GPU. Check
   `result.details["dispatch"]` for the selected device and precision.
   The GPU computes the body loads and wash in double precision with
-  either lattice kernel backend.
+  either lattice kernel backend. In `float32` the lattice system is
+  single precision. A moment coefficient near a cancellation of large
+  panel loads then has that round-off size. Compare it with an
+  absolute floor or use `float64`.
 - Use `gradients`, `gradient_vjp` or `check_gradients` for flight inputs
   and lifting-surface nodes. Keep the body geometry fixed. Check that
   a small node displacement keeps the same surfaces clear of the body.
