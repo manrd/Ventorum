@@ -119,6 +119,15 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         return (None, gpu._REASON_DEVICE_CPU) if return_reason else None
     if solver.name not in ("linear", "nonlinear", "vlm"):
         return (None, f"solver '{solver.name}' is not supported on GPU") if return_reason else None
+    body_model = getattr(lattice, "geom_cache", {}).get("body_model")
+    if body_model is not None and (
+        getattr(body_model, "ground", None) is not None
+        or any(getattr(c, "h", None) is not None for c in conditions)
+        or (grounds is not None and any(g is not None for g in grounds))
+    ):
+        # The GPU body terms cover free air only. Keep the image plane and
+        # the body wash of a ground case together on the CPU path.
+        return (None, "Slender bodies in ground effect require the CPU lattice solver.") if return_reason else None
     from ventorum.utils.parallel import _local as _par_local
 
     if gpu.get_device() == "auto" and getattr(_par_local, "worker_threads", None) is not None:
