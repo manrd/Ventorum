@@ -250,6 +250,18 @@ PANEL3D_CD_PRESSURE_COARSE_NOTE = (
     "Use the Trefftz-plane CDi as the induced drag."
 )
 
+#: Smallest chordwise panel count per side [-] of an explicit vortex-lattice
+#: grid on a cambered main surface before the trust warning. A chordwise mesh
+#: study on cambered sections found that an explicit coarse grid can change
+#: the sign of the pitching moment: NACA 23012 at aspect ratio 40 with 4
+#: uniform chord rows gave a pitching moment of opposite sign to the 2D panel
+#: reference and to finer grids. The study starts at 16 uniform rows and
+#: repeats at 32 with the same control option. The automatic count is at
+#: least 16 when a surface has a mean line (``CONTROL_MIN_AUTO_N_CHORD``).
+#: The note has no penalty: the score, the rating and the factors do not
+#: change.
+VLM_CAMBER_MIN_N_CHORD = 16
+
 #: Far-field kernel trust note in ground effect [-].
 PANEL3D_FAR_FIELD_GROUND_NOTE = (
     "The default far-field kernel (second-moment expansion about the panel centroid) agreed with "
@@ -728,6 +740,105 @@ def _error_model_messages(
             "spanwise": "Increase the spanwise panel count (n_panels).",
         }[dominant])
     return warnings, recs
+
+
+def camber_chord_note(n_chord: int, surface: str | None = None) -> str:
+    """Return the trust warning of an explicit coarse chordwise VLM grid on a cambered main surface.
+
+    The chordwise mesh study of cambered sections found that an explicit grid
+    with fewer than ``VLM_CAMBER_MIN_N_CHORD`` chord panels per side can change
+    the sign of the pitching moment. The note applies only to a main surface
+    with nonzero geometric camber, not to a flat symmetric mean line. The note
+    adds no penalty: the score, the rating and the factors do not change.
+
+    Parameters
+    ----------
+    n_chord : int
+        Chordwise panels per side [-], from 2 to
+        ``VLM_CAMBER_MIN_N_CHORD - 1``.
+    surface : str or None, optional
+        Name of the main surface.
+
+    Returns
+    -------
+    str
+        The warning text. It tells the user to repeat the case with at least
+        ``VLM_CAMBER_MIN_N_CHORD`` chord rows.
+    """
+    where = f"[{surface}] " if surface else ""
+    return (
+        f"{where}Explicit chordwise grid with {int(n_chord)} chordwise panels per side on a cambered "
+        f"main surface (below {VLM_CAMBER_MIN_N_CHORD}). The panel loads supply the camber moment in place "
+        "of the polar Cm0. A coarse chordwise grid can change the sign of the pitching moment. "
+        f"Repeat the case with at least {VLM_CAMBER_MIN_N_CHORD} chord rows."
+    )
+
+
+def surface_has_geometric_camber(lattice: VortexLattice | None, surface_index: int = 0) -> bool:
+    """Return True when a lattice surface lies on a cambered mean line.
+
+    The lattice marks every surface with a section mean line in
+    ``geometric_camber``, including symmetric mean lines with zero camber. This
+    check also reads the mean-line ordinates of the surface. It uses the
+    mean-line frames when the lattice has them, and the lattice camber flag
+    otherwise.
+
+    Parameters
+    ----------
+    lattice : VortexLattice or None
+        Vortex lattice geometry.
+    surface_index : int, optional
+        Index of the surface in ``lattice.surfaces``.
+
+    Returns
+    -------
+    bool
+        True when the surface has a mean line with nonzero camber. A surface
+        with a flat symmetric mean line, or without a mean line, gives False.
+    """
+    if lattice is None:
+        return False
+    camber = getattr(lattice, "geometric_camber", None)
+    strip_surface = getattr(lattice, "strip_surface", None)
+    if camber is None or strip_surface is None:
+        return False
+    index = int(surface_index)
+    on_surface = np.asarray(strip_surface) == index
+    if not np.any(on_surface & np.asarray(camber, dtype=bool)):
+        return False
+    frames = getattr(lattice, "camber_frames", None)
+    if frames and 0 <= index < len(frames):
+        lines = frames[index].get("lines") or ()
+        for line in lines:
+            if line is None:
+                continue
+            z = np.asarray(getattr(line, "z", ()), dtype=float)
+            if z.size and np.any(np.abs(z) > 1e-12):
+                return True
+        return False
+    return bool(getattr(lattice, "has_camber_offset", False))
+
+
+def main_surface_has_geometric_camber(lattice: VortexLattice | None, main_surface: int = 0) -> bool:
+    """Return True when the main surface of a lattice lies on a cambered mean line.
+
+    This is the main-surface form of :func:`surface_has_geometric_camber`.
+
+    Parameters
+    ----------
+    lattice : VortexLattice or None
+        Vortex lattice geometry.
+    main_surface : int, optional
+        Index of the main surface in ``lattice.surfaces``.
+
+    Returns
+    -------
+    bool
+        True when the main surface has a mean line with nonzero camber. A
+        surface with a flat symmetric mean line, or without a mean line, gives
+        False.
+    """
+    return surface_has_geometric_camber(lattice, main_surface)
 
 
 def control_chord_note(n_chord: int) -> str:

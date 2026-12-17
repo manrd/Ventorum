@@ -456,7 +456,9 @@ def test_automatic_count_resolves_mean_line(shape, h):
     assert not any("camber moment" in note for note in auto.totals.trust.warnings)
     coarse = _solve(_aircraft(shape), h=h, n_chord=4, n_span=5)
     assert coarse.details["lattice"].n_chord == 4
-    assert any("camber moment" in note and "16" in note for note in coarse.totals.trust.warnings)
+    # The note needs geometric camber: 23012 has it, 0012 has a flat mean line.
+    has_note = any("camber moment" in note and "16" in note for note in coarse.totals.trust.warnings)
+    assert has_note == (shape == "23012")
     partial = _aircraft(shape)
     partial.surfaces[0].sections[1].shape = None
     assert _solve(partial, h=h, n_chord=None, n_span=5).details["lattice"].n_chord == 4
