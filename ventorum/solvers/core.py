@@ -395,6 +395,11 @@ def solve_vlm_batch(
 ) -> list[tuple[np.ndarray, SolveInfo]] | None:
     """Solve the vortex lattice for K cases on the same lattice.
 
+    The cases are put into groups by their unknown map: the symmetric map
+    has about half the unknowns of the full map (for example a case with
+    sideslip, or with a roll or yaw rate, has the full map). Each group is
+    solved as below, and the results keep the order of the cases.
+
     Each system is assembled as in :func:`assemble_vlm` (with the kernel
     cache of the lattice out of ground effect). The cases whose matrices
     have the same inputs (:func:`_vlm_matrix_key`: the same wake direction
@@ -417,13 +422,25 @@ def solve_vlm_batch(
     -------
     list of (gamma, SolveInfo) or None
         Circulation of every panel [m^2/s] and the information of each
-        case. None if the cases do not have the same unknown map (the
-        caller then solves them one by one).
+        case, in the order of *conditions*. The function does not give
+        None: the cases of different unknown maps are solved in groups. The
+        type keeps None, so that the callers that test for it stay valid.
     """
     umaps = [_unknown_map(lattice, c, g, use_symmetry) for c, g in zip(conditions, grounds)]
     umap = umaps[0]
     if any(u is not umap for u in umaps):
-        return None
+        # One group per unknown map, in the order of the first case of each map.
+        members: dict[int, list[int]] = {}
+        for k, u in enumerate(umaps):
+            members.setdefault(id(u), []).append(k)
+        wake_dirs = np.asarray(wake_dirs, dtype=float)
+        out: list = [None] * len(conditions)
+        for ks in members.values():
+            part = solve_vlm_batch(lattice, [conditions[k] for k in ks], [grounds[k] for k in ks], use_symmetry,
+                                   wake_dirs[ks], ref_point, report_condition)
+            for k, sol in zip(ks, part):
+                out[k] = sol
+        return out
     K, n = len(conditions), umap.n
     rhs = np.empty((K, n))
     groups: dict[tuple, list[int]] = {}
