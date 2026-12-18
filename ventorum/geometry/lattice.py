@@ -60,6 +60,7 @@ mean-plane boundary condition near the ground).
 from __future__ import annotations
 
 import bisect
+import math
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -124,6 +125,12 @@ CROSS_SURFACE_CORE_FRACTION = 0.5  # owner decision of 2026-10-03, from the core
 #: of its width at every chord station, for every mesh. K = 3 keeps half of
 #: it. The factor is a code setting with no published source.
 CAMBER_FOLD_BLEND_FACTOR = 3.0
+#: Smallest length [-] of the mean unit vector of the branch directions at a
+#: joint of three or more branches. Below it the branches have no clear mean
+#: direction (for example three branches 120 deg apart), and the unwrap keeps
+#: the first branch as its reference (with a mesh note). It is a code setting
+#: with no published source, well above the round-off of the sum.
+JOINT_MEAN_RESULTANT_FLOOR = 1.e-9
 #: Smallest fold angle [rad] of the geometry definition that gets a blend.
 CAMBER_FOLD_TOL_RAD = 1e-8
 
@@ -2431,6 +2438,34 @@ def _blend_span(ops: Any, s_half: Any, d: Any, lo: Any, hi: Any, bis: Any, theta
     return ops.where(inside[..., None], turned, s_half)
 
 
+def _branch_turns(lifted: list[float]) -> tuple[tuple[int, ...], bool]:
+    """Return the whole turns that put the branch angles around their circular mean.
+
+    *lifted* holds the branch angles [rad] relative to the first branch,
+    each in [-pi, pi]. The reference is the circular mean of these angles,
+    the direction of the resultant of the unit vectors (K. V. Mardia and
+    P. E. Jupp, Directional Statistics, 2000, chapter 2). The whole turns
+    ``k_i`` put each angle ``lifted_i + 2 pi k_i`` in [reference - pi,
+    reference + pi].
+
+    Returns
+    -------
+    turns : tuple of int
+        Whole turns [-] of each branch.
+    no_mean : bool
+        True when the resultant length is not more than
+        ``JOINT_MEAN_RESULTANT_FLOOR`` times the number of branches. The
+        branches then have no mean direction, the reference stays at the
+        first branch and all turns are zero.
+    """
+    c_sum = sum(math.cos(d) for d in lifted)
+    s_sum = sum(math.sin(d) for d in lifted)
+    if math.hypot(c_sum, s_sum) <= JOINT_MEAN_RESULTANT_FLOOR * len(lifted):
+        return (0,) * len(lifted), True
+    reference = math.atan2(s_sum, c_sum)
+    return tuple(int(round((reference - d) / (2. * math.pi))) for d in lifted), False
+
+
 def camber_span_field(
     ops: Any, le: list, te: list, frac: list, folds: list[dict],
     factor: float | None = None,
@@ -2443,6 +2478,11 @@ def camber_span_field(
     quarter-chord line: the central difference of the nodes at an edge
     node, the strip direction at a control point. At a fold (see
     ``CAMBER_FOLD_BLEND_FACTOR``) ``s`` is the bisector of the two sides.
+    At a joint of three or more branches ``s`` points along the mean of
+    the branch angles, unwrapped around their circular mean (K. V. Mardia
+    and P. E. Jupp, Directional Statistics, 2000, chapter 2), so it
+    does not depend on the order of the surfaces (see
+    ``JOINT_MEAN_RESULTANT_FLOOR`` for branches without a mean direction).
     Over the blend length ``L`` it turns to the direction of each side
     with the smoothstep ``b = 3 t^2 - 2 t^3``, ``t = d / L``, where ``d``
     is the span distance [m] from the fold in the y-z plane (a spherical
@@ -2466,7 +2506,11 @@ def camber_span_field(
         Per surface, the span fraction of the control point in each strip
         [-], shape (n_edges - 1,).
     folds : list of dict
-        Fold descriptions from :func:`_camber_folds`.
+        Fold descriptions from :func:`_camber_folds`. At a joint of three
+        or more branches the function stores the whole turns of the
+        branches (``"branch_turns"``) and the flag ``"branch_no_mean"``
+        (see :func:`_branch_turns`) in the fold when they are not there.
+        A later call with the same folds uses the stored values.
     factor : float or None
         Blend length factor K [-]; None for ``CAMBER_FOLD_BLEND_FACTOR``.
 
@@ -2501,11 +2545,22 @@ def camber_span_field(
         if "branches" in f:
             # The unit span directions follow the order of the edges
             # (left to right). Unwrap each angle into the interval
-            # [reference - pi, reference + pi] around the first branch.
+            # [reference - pi, reference + pi] around the circular mean
+            # of the branch angles, so that the result does not depend on
+            # the order of the surfaces. First unwrap around the first
+            # branch, then shift each angle by a whole turn. The shifts
+            # are constants, so the adjoint is the same. The production
+            # build (float64) decides the shifts once and stores them in
+            # the fold; a later copy (the gradient reference, which can be
+            # float32) uses the same shifts.
             angles = [ops.atan2(u[s][j, 2], u[s][j, 1]) for s, j in f["branches"]]
-            reference = angles[0]
-            angles = [reference + ops.atan2(ops.sin(a - reference), ops.cos(a - reference))
-                      for a in angles]
+            first = angles[0]
+            lifted = [ops.atan2(ops.sin(a - first), ops.cos(a - first)) for a in angles]
+            if "branch_turns" not in f:
+                f["branch_turns"], f["branch_no_mean"] = _branch_turns(
+                    [float(ops.detach(d)) for d in lifted])
+            angles = [first + d + 2. * math.pi * k if k else first + d
+                      for d, k in zip(lifted, f["branch_turns"])]
             mean = sum(angles) / len(angles)
             bis = ops.stack((0. * mean, ops.cos(mean), ops.sin(mean)))
             turns = [ops.abs(a - mean) for a, (s, j) in zip(angles, f["branches"])
@@ -2721,7 +2776,7 @@ def _store_profile_points(frame: dict) -> None:
 
 def _camber_edge_frames(
     surfaces: list[SurfaceSlice], mean_surfaces: list[tuple], aircraft: Aircraft, strip_frac: np.ndarray,
-) -> tuple[list[dict] | None, list[str]]:
+) -> tuple[list[dict] | None, list[str], list[str]]:
     """Build chord frames and shared-edge groups for mean-line offsets [m].
 
     The surface join rule defines the geometric groups. Each incident
@@ -2730,10 +2785,12 @@ def _camber_edge_frames(
     offset normals of the edge nodes (``"normal"``) and of the control
     points of the strips (``"cp_normal"``) come from one span field with a
     blend at the folds (:func:`camber_span_field`); ``"folds"`` holds the
-    folds of the surface, for the gradient reference.
+    folds of the surface, for the gradient reference. The function also
+    returns the join notes and the mesh notes (a joint without a mean
+    direction, see :func:`_branch_turns`).
     """
     if not any(all(line is not None for line in lines) for _, lines, _ in mean_surfaces):
-        return None, []
+        return None, [], []
     frames = []
     warnings_out = []
     parent = {}
@@ -2800,6 +2857,17 @@ def _camber_edge_frames(
     frac = [np.asarray(strip_frac[sf.strips], dtype=float) for sf in surfaces]
     s_node, s_cp, lengths = camber_span_field(
         _NumpyOps, [f["le"] for f in frames], [f["te"] for f in frames], frac, folds)
+    mesh_notes = []
+    for fold in folds:
+        # Only a nonzero common height turns with the common direction.
+        if not fold.get("branch_no_mean") or all(z == 0.0 for _, _, z in fold["members"]):
+            continue
+        names = ", ".join(repr(surfaces[s].name) for s in dict.fromkeys(s for s, _ in fold["branches"]))
+        note = (f"The branches of the joint of surfaces {names} have no mean direction (their unit "
+                "vectors add to almost zero). The common direction of the mean-line offset uses the "
+                "first branch in the order of the surfaces. The loads depend on this order.")
+        if note not in mesh_notes:
+            mesh_notes.append(note)
     for si, frame in enumerate(frames):
         edge_vec = frame["te"] - frame["le"]
         edge_dir = edge_vec / np.maximum(frame["chord"][:, None], 1e-300)
@@ -2867,7 +2935,7 @@ def _camber_edge_frames(
                 f"Shared-edge camber offsets of surfaces {names} differ by {gap:.6g} m. "
                 "The joined edge uses their mean offset."
             )
-    return frames, warnings_out
+    return frames, warnings_out, mesh_notes
 
 
 def build_lattice(
@@ -3590,7 +3658,11 @@ def _build_lattice(
     # Mean-surface node of the leg of each panel between its bound point and
     # the bound point of the next panel of its strip [m] (see _leg_nodes).
     mid_a = mid_b = None
-    camber_frames, offset_warnings = _camber_edge_frames(surfaces, mean_surfaces, aircraft, cat["frac"])
+    camber_frames, offset_warnings, offset_notes = _camber_edge_frames(
+        surfaces, mean_surfaces, aircraft, cat["frac"])
+    for msg in offset_notes:
+        mesh_warnings.append(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
     # Keep the old arithmetic for sections without a mean line and for
     # symmetric mean lines. This preserves the uncambered results in bits.
     for si, (sf, (secs, lines, _eta_e)) in enumerate(zip(surfaces, mean_surfaces)):

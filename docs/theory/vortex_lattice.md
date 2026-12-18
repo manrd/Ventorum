@@ -492,19 +492,49 @@ Count the profile once and include both adjacent strips in the turn.
 The common profile is flat if any branch has no mean line.
 For a nonzero common height, use the span directions in lattice order
 from left to right. Let $\alpha_i=\operatorname{atan2}(s_{iz},s_{iy})$
-[rad] be the raw angle of branch $i$ in the y-z plane. Use the first
-branch as the reference angle $\phi_0=\alpha_0$. Lift every branch
-angle into the interval $[\phi_0-\pi,\phi_0+\pi]$ around this
+[rad] be the raw angle of branch $i$ in the y-z plane, and $N$ the
+number of branches. Use the circular mean of the branch angles as the
+reference angle,
+$$
+\phi_0=\operatorname{atan2}\!\Bigl(\sum_i\sin\alpha_i,\;\sum_i\cos\alpha_i\Bigr),
+$$
+the direction of the resultant of the branch unit vectors
+([K. V. Mardia and P. E. Jupp, *Directional Statistics*, Wiley (2000),
+chapter 2](https://doi.org/10.1002/9780470316979)). Lift every
+branch angle into the interval $[\phi_0-\pi,\phi_0+\pi]$ around this
 reference:
 $$
 \phi_i=\phi_0+\operatorname{atan2}\!\bigl(\sin(\alpha_i-\phi_0),
 \cos(\alpha_i-\phi_0)\bigr).
 $$
-The chosen branch interval is a half circle around the first branch:
-each branch takes its representative within $\pi$ of the reference.
-This unwrapping is continuous and differentiable inside the interval.
-A branch exactly opposite the first branch lies on the cut; change
-the branch order for that geometry. The angle that minimizes
+Each branch takes its representative within $\pi$ of the reference.
+The sums do not depend on the order of the branches, so the common
+direction does not depend on the order of the surfaces in the
+aircraft. A reference at one of the branches does: for a wing with
+branches at $+100$ and $-100$ deg, the reference at the upper branch
+puts the lower branch at $260$ deg and the mean at $120$ deg, not at
+$0$ deg. The code first lifts the angles around the first branch,
+$d_i=\operatorname{atan2}\bigl(\sin(\alpha_i-\alpha_0),\cos(\alpha_i-\alpha_0)\bigr)$,
+and finds the circular mean $r$ of the $d_i$. It then adds whole turns,
+$\phi_i=\alpha_0+d_i+2\pi k_i$ with
+$k_i=\operatorname{round}\bigl((r-d_i)/(2\pi)\bigr)$. These are the
+angles above, up to a common whole turn that does not change the common
+direction. The production lattice (float64) finds the $k_i$ once and
+stores them with the joint. The gradient reference uses the same $k_i$,
+also in float32. The $k_i$ are constants, so the adjoint differentiates
+the lifted angles alone.
+When the resultant length is not more than $10^{-9}N$
+(`JOINT_MEAN_RESULTANT_FLOOR`, for example three branches $120$ deg
+apart), the branches have no mean direction. The reference then is the
+first branch, and the common direction depends on the order of the
+surfaces. When the joint has a nonzero common height, a mesh note
+names the surfaces of the joint. The trust score shows the note. A
+branch with $|\alpha_i-\phi_0|=\pi$ (modulo $2\pi$) lies on the cut:
+its lifted angle can be $\phi_0+\pi$ or $\phi_0-\pi$, which depends on
+the round-off and so on the order of the surfaces. The common
+direction can then change by $2\pi/N$ between two orders. The
+unwrapping is continuous and
+differentiable inside the interval. The angle that minimizes
 $\sum_i(\phi_i-\phi)^2$ is the arithmetic mean $\bar\phi$.
 This extends the two-sided bisector to several branches. On each
 branch use $\theta_h=|\phi_i-\bar\phi|$ in the turn length and
