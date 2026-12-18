@@ -223,6 +223,10 @@ def line_velocity(
     points = _check_array("points [m]", points, (None, 3))
     sources = _check_array("sources [m^3/s]", sources, (len(points),))
     doublets = _check_array("doublets [m^4/s]", doublets, (len(points), 3))
+    # Use C-ordered target rows. Then the sum over the points runs in the
+    # same order for every memory layout of the input, as in a loop over
+    # the targets.
+    targets = np.ascontiguousarray(targets)
     velocity = np.empty_like(targets)
     # One temporary of about _PAIR_CHUNK entries holds a target chunk.
     step = max(1, min(len(targets), _PAIR_CHUNK // max(1, len(points))))

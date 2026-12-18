@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
-from ventorum.bodies import aerodynamics, lattice
+from ventorum.bodies import aerodynamics, ground, lattice
 from ventorum.bodies.aerodynamics import line_velocity
 from ventorum.bodies.geometry import SlenderBody
 from ventorum.bodies.ground import _image_field
@@ -223,13 +223,13 @@ def test_line_velocity_keeps_the_validation():
         line_velocity(np.zeros((2, 3)), points, np.array([1.0, 2.0]), np.zeros((1, 3)))
 
 
-def _image_case(size=17):
+def _image_case(size=17, n_images=13):
     rng = np.random.default_rng(11)
     targets = rng.normal(size=(size, 3)) * np.array([2.0, 1.5, 1.0])
-    images = rng.normal(size=(13, 3)) * np.array([2.0, 1.5, -1.0])
+    images = rng.normal(size=(n_images, 3)) * np.array([2.0, 1.5, -1.0])
     directions = rng.normal(size=(size, 3))
-    sources = rng.normal(size=13)
-    doublets = rng.normal(size=(13, 3))
+    sources = rng.normal(size=n_images)
+    doublets = rng.normal(size=(n_images, 3))
     return targets, directions, images, sources, doublets
 
 
@@ -239,6 +239,115 @@ def test_image_field_matches_the_loop():
     loop_velocity, loop_gradient = _loop_image_field(*case)
     assert np.array_equal(velocity, loop_velocity)
     assert np.array_equal(gradient, loop_gradient)
+
+
+# --- row chunks and memory layout --------------------------------------------
+
+
+class _EinsumCounter:
+    """Forward the numpy namespace and count the einsum calls.
+
+    Both vectorised kernels call einsum two times in each row chunk.
+    """
+
+    def __init__(self):
+        self.calls = 0
+
+    def __getattr__(self, name):
+        return getattr(np, name)
+
+    def einsum(self, *args, **kwargs):
+        self.calls += 1
+        return np.einsum(*args, **kwargs)
+
+
+def _count_chunks(monkeypatch, module, function, *args):
+    """Return the result of function(*args) and its number of row chunks."""
+    counter = _EinsumCounter()
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "np", counter)
+        value = function(*args)
+    assert counter.calls % 2 == 0
+    return value, counter.calls // 2
+
+
+# 23 targets and 9 points: the chunk has max(1, size // 9) targets.
+@pytest.mark.parametrize("pair_chunk, chunks", [(1, 23), (20, 12), (50, 5), (200, 2)])
+def test_line_velocity_chunks_match_the_loop(monkeypatch, pair_chunk, chunks):
+    case = _line_case()
+    whole, whole_chunks = _count_chunks(monkeypatch, aerodynamics, line_velocity, *case)
+    assert whole_chunks == 1
+    monkeypatch.setattr(aerodynamics, "_PAIR_CHUNK", pair_chunk)
+    chunked, count = _count_chunks(monkeypatch, aerodynamics, line_velocity, *case)
+    assert count == chunks
+    assert np.array_equal(chunked, whole)
+    assert np.array_equal(chunked, _loop_line_velocity(*case))
+
+
+# 17 targets and 13 images. The image field reads the chunk size of the
+# aerodynamics module at call time.
+@pytest.mark.parametrize("pair_chunk, chunks", [(1, 17), (30, 9), (100, 3), (200, 2)])
+def test_image_field_chunks_match_the_loop(monkeypatch, pair_chunk, chunks):
+    case = _image_case()
+    whole, whole_chunks = _count_chunks(monkeypatch, ground, _image_field, *case)
+    assert whole_chunks == 1
+    monkeypatch.setattr(aerodynamics, "_PAIR_CHUNK", pair_chunk)
+    chunked, count = _count_chunks(monkeypatch, ground, _image_field, *case)
+    assert count == chunks
+    loop = _loop_image_field(*case)
+    for got, single, want in zip(chunked, whole, loop, strict=True):
+        assert np.array_equal(got, single)
+        assert np.array_equal(got, want)
+
+
+def _target_layouts(targets):
+    """Return the same targets [m] in memory layouts that are not C-ordered."""
+    return {
+        "fortran": np.asfortranarray(targets),
+        "row_strided": np.repeat(targets, 2, axis=0)[::2],
+        "column_strided": np.repeat(targets, 2, axis=1)[:, ::2],
+    }
+
+
+def _layout_line_case():
+    rng = np.random.default_rng(5)
+    count = 33
+    points = np.column_stack((np.linspace(-2.0, 2.0, count), 0.01 * rng.normal(size=count),
+                              0.01 * rng.normal(size=count)))
+    sources = rng.normal(size=count)
+    doublets = rng.normal(size=(count, 3))
+    targets = rng.normal(size=(23, 3)) * np.array([3.0, 2.0, 2.0]) + np.array([0.0, 0.0, 3.0])
+    return targets, points, sources, doublets
+
+
+@pytest.mark.parametrize("layout", ["fortran", "row_strided", "column_strided"])
+@pytest.mark.parametrize("pair_chunk", [None, 200])
+def test_line_velocity_does_not_depend_on_the_target_layout(monkeypatch, layout, pair_chunk):
+    targets, points, sources, doublets = _layout_line_case()
+    if pair_chunk is not None:
+        monkeypatch.setattr(aerodynamics, "_PAIR_CHUNK", pair_chunk)
+    view = _target_layouts(targets)[layout]
+    assert not view.flags.c_contiguous
+    got = line_velocity(view, points, sources, doublets)
+    # The loop is the code before the vectorisation.
+    assert np.array_equal(got, _loop_line_velocity(view, points, sources, doublets))
+    assert np.array_equal(got, line_velocity(targets, points, sources, doublets))
+
+
+@pytest.mark.parametrize("layout", ["fortran", "row_strided", "column_strided"])
+@pytest.mark.parametrize("pair_chunk", [None, 200])
+def test_image_field_does_not_depend_on_the_target_layout(monkeypatch, layout, pair_chunk):
+    targets, directions, images, sources, doublets = _image_case(size=23, n_images=33)
+    if pair_chunk is not None:
+        monkeypatch.setattr(aerodynamics, "_PAIR_CHUNK", pair_chunk)
+    view = _target_layouts(targets)[layout]
+    assert not view.flags.c_contiguous
+    got = _image_field(view, directions, images, sources, doublets)
+    loop = _loop_image_field(view, directions, images, sources, doublets)
+    contiguous = _image_field(targets, directions, images, sources, doublets)
+    for value, want, same in zip(got, loop, contiguous, strict=True):
+        assert np.array_equal(value, want)
+        assert np.array_equal(value, same)
 
 
 # --- full result parity (slow) -----------------------------------------------

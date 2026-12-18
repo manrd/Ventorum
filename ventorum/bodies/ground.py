@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 
 from ventorum.aero.system import GroundPlane, freestream_direction
-from ventorum.bodies.aerodynamics import _PAIR_CHUNK
+from ventorum.bodies import aerodynamics
 from ventorum.bodies.geometry import SlenderBody, check_body_clearance
 from ventorum.bodies.lattice import _line_elements
 from ventorum.core.datatypes import FlightCondition
@@ -20,13 +20,16 @@ def _image_field(targets, directions, images, sources, doublets):
     """Return image velocity [m/s] and its derivative along each doublet [m^4/s].
 
     Differentiate the Katz and Plotkin (2001) line kernel with respect
-    to the target [m]. Sum by target to bound the temporary storage.
-    Evaluate row chunks of targets to bound the temporary storage of
-    the chunk as well.
+    to the target [m]. Evaluate row chunks of targets to bound the
+    temporary storage. Calculate the derivative one target at a time.
     """
+    # C-ordered target rows give the same sum order for every input layout.
+    targets = np.ascontiguousarray(targets)
     velocity = np.empty_like(targets)
     gradient = np.empty_like(targets)
-    step = max(1, min(len(targets), _PAIR_CHUNK // max(1, len(images))))
+    # Read the chunk size at call time, so that a change of the value in
+    # the aerodynamics module also applies here.
+    step = max(1, min(len(targets), aerodynamics._PAIR_CHUNK // max(1, len(images))))
     for start in range(0, len(targets), step):
         stop = min(len(targets), start + step)
         r = targets[start:stop, None, :] - images[None, :, :]
