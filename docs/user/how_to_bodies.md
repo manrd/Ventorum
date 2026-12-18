@@ -139,7 +139,8 @@ including when it checks the final surface mesh.
 - Fourier, 3D panel, viscous and unsteady analyses raise `ValidityError`
   for aircraft with bodies. Agent tools report `invalid_method` for
   this error.
-- The lattice solvers support bodies on the CPU and GPU. Check
+- The lattice solvers support bodies on the CPU and GPU in free air.
+  A body case in ground effect runs on the CPU. Check
   `result.details["dispatch"]` for the selected device and precision.
   The GPU computes the body loads and wash in double precision with
   either lattice kernel backend. In `float32` the lattice system is
