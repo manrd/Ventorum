@@ -385,6 +385,41 @@ def test_deduplicate_fast_path_matches_loop():
     assert _deduplicate_load_points_fast(near) is None
 
 
+def test_gust_cache_bit_equal_and_invalidated():
+    """The cached flow basis gives the same gust field, and a changed condition renews it."""
+    from ventorum.core.errors import InputError
+
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(8.0))
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.5, 0.2], [-2.0, 1.0, -0.3], [3.0, -1.0, 0.4]])
+    builders = (
+        lambda: vt.sharp_edged(1.0, "vertical", x_front=0.0, condition=cond),
+        lambda: vt.one_minus_cosine(1.0, 4.0, "vertical", x_front=0.0, condition=cond),
+    )
+    for build in builders:
+        gust = build()
+        first = gust(pts, 0.3)
+        # A cache hit gives the same field as the first call and as a fresh object.
+        np.testing.assert_array_equal(gust(pts, 0.3), first)
+        np.testing.assert_array_equal(build()(pts, 0.3), first)
+        # A changed condition invalidates the cached basis.
+        old_alpha = cond.alpha
+        cond.alpha = np.radians(20.0)
+        try:
+            changed = gust(pts, 0.3)
+            fresh_changed = build()(pts, 0.3)
+        finally:
+            cond.alpha = old_alpha
+        np.testing.assert_array_equal(changed, fresh_changed)
+        assert not np.array_equal(changed, first)
+        # An invalid changed condition is still validated.
+        cond.alpha = np.nan
+        try:
+            with pytest.raises(InputError):
+                gust(pts, 0.3)
+        finally:
+            cond.alpha = old_alpha
+
+
 @pytest.mark.slow
 def test_flap_march_parity():
     """The flap march keeps its base results bit for bit."""

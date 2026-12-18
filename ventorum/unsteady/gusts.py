@@ -117,6 +117,66 @@ def _validate_direction(
     return (vec / norm).copy()
 
 
+def _flow_cache_key(
+    condition: FlightCondition | None,
+    ground: GroundPlane | None,
+) -> tuple[tuple, tuple | None]:
+    """Return the fields of *condition* and *ground* that change a flow basis.
+
+    A bound gust reuses its flow basis between calls. ``FlightCondition`` is
+    mutable, so the key holds every validated field: a changed condition gives
+    a new key and a new basis.
+    """
+    if condition is None:
+        cond: tuple = ()
+    else:
+        cond = (
+            float(condition.V_inf),
+            float(condition.alpha),
+            float(condition.beta),
+            float(condition.phi),
+            float(condition.rho),
+            None if condition.h is None else float(condition.h),
+            None if condition.p is None else float(condition.p),
+            None if condition.q is None else float(condition.q),
+            None if condition.r is None else float(condition.r),
+            None if condition.mach is None else float(condition.mach),
+        )
+    if ground is None:
+        gnd = None
+    else:
+        gnd = (id(ground), tuple(np.asarray(ground.normal, dtype=np.float64)))
+    return cond, gnd
+
+
+def _cached_flow(
+    cache: tuple | None,
+    condition: FlightCondition | None,
+    ground: GroundPlane | None,
+    direction: str | np.ndarray,
+) -> tuple[tuple, np.ndarray, np.ndarray]:
+    """Return ``(cache, e_x, u_dir)``, reusing the flow basis of an unchanged condition.
+
+    The condition is validated when the cache is filled, not on every call.
+    """
+    key = _flow_cache_key(condition, ground)
+    if cache is not None and cache[0] == key:
+        return cache, cache[1], cache[2]
+    if condition is not None:
+        check_flight_condition_values(condition)
+    e_x, e_y, e_z = _flow_basis(condition, ground)
+    if isinstance(direction, np.ndarray):
+        u_dir = direction
+    elif direction == "vertical":
+        u_dir = e_z
+    elif direction == "head":
+        u_dir = e_x
+    else:
+        u_dir = e_y
+    new = (key, e_x, u_dir)
+    return new, e_x, u_dir
+
+
 def _flow_basis(
     condition: FlightCondition | None,
     ground: GroundPlane | None,
@@ -190,6 +250,7 @@ class _SharpEdgedGust:
         self._V_inf = V_inf
         self._condition = condition
         self._ground = ground
+        self._flow_cache: tuple | None = None
 
     def _bind_flow(
         self,
@@ -209,8 +270,6 @@ class _SharpEdgedGust:
         )
 
     def __call__(self, points: np.ndarray, t: float) -> np.ndarray:
-        if self._condition is not None:
-            check_flight_condition_values(self._condition)
         pts = _check_points(points)
         t_val = _validate_finite_float(t, "t")
         if self._V_inf is not None:
@@ -221,8 +280,9 @@ class _SharpEdgedGust:
             raise InputError(
                 "sharp_edged needs V_inf or condition when called outside time_response."
             )
-        e_x, _, _ = _flow_basis(self._condition, self._ground)
-        u_dir = _resolve_direction_vector(self.direction, self._condition, self._ground)
+        self._flow_cache, e_x, u_dir = _cached_flow(
+            self._flow_cache, self._condition, self._ground, self.direction
+        )
         xi = (self.x_front + v_inf * t_val) - (pts @ e_x)
         out = np.zeros_like(pts, dtype=np.float64)
         mask = xi >= 0.0
@@ -254,6 +314,7 @@ class _OneMinusCosineGust:
         self._V_inf = V_inf
         self._condition = condition
         self._ground = ground
+        self._flow_cache: tuple | None = None
 
     def _bind_flow(
         self,
@@ -274,8 +335,6 @@ class _OneMinusCosineGust:
         )
 
     def __call__(self, points: np.ndarray, t: float) -> np.ndarray:
-        if self._condition is not None:
-            check_flight_condition_values(self._condition)
         pts = _check_points(points)
         t_val = _validate_finite_float(t, "t")
         if self._V_inf is not None:
@@ -286,8 +345,9 @@ class _OneMinusCosineGust:
             raise InputError(
                 "one_minus_cosine needs V_inf or condition when called outside time_response."
             )
-        e_x, _, _ = _flow_basis(self._condition, self._ground)
-        u_dir = _resolve_direction_vector(self.direction, self._condition, self._ground)
+        self._flow_cache, e_x, u_dir = _cached_flow(
+            self._flow_cache, self._condition, self._ground, self.direction
+        )
         xi = (self.x_front + v_inf * t_val) - (pts @ e_x)
         out = np.zeros_like(pts, dtype=np.float64)
         mask = (xi >= 0.0) & (xi <= self.length)
