@@ -225,10 +225,10 @@ def test_body_ttail_sweep_serial_and_parallel_orders_are_identical(cpu_orders):
     serial = vt.GroundEffectSweep(aircraft, settings=settings, backend="serial")
     parallel = vt.GroundEffectSweep(aircraft, settings=settings, backend="thread", n_jobs=2)
     reference = _snapshot(serial.run_sweep(heights, alphas, height_ref="min"))
-    _assert_same_snapshot(_snapshot(parallel.run_sweep(heights, alphas, height_ref="min")), reference)
+    res = parallel.run_sweep(heights, alphas, height_ref="min")
+    _assert_same_snapshot(_snapshot(res), reference)
     # The exact body contact path must equal the reference search too.
     rp = aircraft.moment_reference()
-    res = parallel.run_sweep(heights, alphas, height_ref="min")
     for hi, h in enumerate(heights):
         for ai, alpha in enumerate(alphas):
             expected = _reference_limit(aircraft, settings, float(h), float(alpha), 0.0, rp, "min")
@@ -244,3 +244,22 @@ def test_search_matches_the_reference_for_every_height_convention(height_ref):
     for h, alpha, beta in ((1.0, 4.0, -3.0), (1.6, -2.0, 2.5)):
         expected = _reference_limit(aircraft, settings, h, alpha, beta, rp, height_ref)
         assert find_bank_strike_limit(aircraft, settings, h, alpha, beta, rp, height_ref) == expected
+
+
+def test_sweep_runs_the_searches_in_the_case_pool(cpu_orders, monkeypatch):
+    """The thread backend sends the (height, angle) searches through run_cases; the serial one does not."""
+    calls = []
+    orig = ge_sweep.run_cases
+
+    def spy(func, items, n_panels=None, n_jobs="auto"):
+        items = list(items)
+        calls.append((func.__name__, len(items)))
+        return orig(func, items, n_panels, n_jobs)
+
+    monkeypatch.setattr(ge_sweep, "run_cases", spy)
+    aircraft = vt.Aircraft(name="Wing", surfaces=[_rect_wing()])
+    settings = _settings(16, n_chord=2)
+    vt.GroundEffectSweep(aircraft, settings=settings, backend="serial").run_sweep([0.5, 1.0], [0.0, 4.0])
+    assert calls == []
+    vt.GroundEffectSweep(aircraft, settings=settings, backend="thread", n_jobs=2).run_sweep([0.5, 1.0], [0.0, 4.0])
+    assert calls == [("search", 4)]

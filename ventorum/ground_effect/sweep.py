@@ -707,6 +707,10 @@ class GroundEffectSweep:
         if sett.n_chord is None:
             sett.n_chord = _fixed_n_chord(ac, sett, h_arr, a_arr, p_arr, rp, height_ref)
 
+        backend = "thread" if self.backend == "auto" else self.backend
+        if backend not in ("thread", "serial"):
+            raise ValueError(f"backend={self.backend!r}: use 'auto', 'thread' or 'serial'.")
+
         grids = {k: np.full(shape, np.nan) for k in
                  ("CL", "CDi", "CD", "CY", "Cl", "Cm", "Cn", "L_over_D", "e", "h_min", "h_ref", "phi_strike_limit")}
         strike = np.zeros(shape, dtype=bool)
@@ -716,10 +720,22 @@ class GroundEffectSweep:
         found = np.zeros(shape, dtype=bool)
         limits: dict[tuple[int, int], float] = {}
         if compute_strike_limit:
-            for hi, hv in enumerate(h_arr):
-                for ai, av in enumerate(a_arr):
-                    limits[(hi, ai)] = find_bank_strike_limit(
-                        ac, sett, float(hv), float(av), 0.0, rp, height_ref, max_bank_deg=MAX_BANK_DEG)
+            pairs = [(hi, ai) for hi in range(shape[0]) for ai in range(shape[1])]
+
+            def search(pair: tuple[int, int]) -> tuple[tuple[int, int], float]:
+                hi, ai = pair
+                return pair, find_bank_strike_limit(
+                    ac, sett, float(h_arr[hi]), float(a_arr[ai]), 0.0, rp, height_ref,
+                    max_bank_deg=MAX_BANK_DEG)
+
+            # The searches are independent cases like the solves: run them with
+            # the same plan (the same worker pool and n_jobs). Each search keeps
+            # its own arithmetic, so its limit does not depend on the order.
+            if backend == "serial":
+                searched = [search(pair) for pair in pairs]
+            else:
+                searched = run_cases(search, pairs, estimate_panels(ac, sett), self.n_jobs)
+            limits = dict(searched)
 
         cases = [(hi, ai, pi) for hi in range(shape[0]) for ai in range(shape[1]) for pi in range(shape[2])]
         gpu_reason: list[str] = []
@@ -738,9 +754,6 @@ class GroundEffectSweep:
             except (GroundStrikeError, ValidityError) as exc:
                 return case, None, exc
 
-        backend = "thread" if self.backend == "auto" else self.backend
-        if backend not in ("thread", "serial"):
-            raise ValueError(f"backend={self.backend!r}: use 'auto', 'thread' or 'serial'.")
         if batch is None:
             batch = _cpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref, backend=backend,
                                gpu_reason=gpu_reason[0] if gpu_reason else None)
