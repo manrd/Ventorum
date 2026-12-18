@@ -48,165 +48,9 @@ from ventorum.core.error_bars import (  # noqa: F401
     numerical_error_bars,
 )
 from ventorum.core.input_uncertainty import input_error_bars  # noqa: F401
-from ventorum.solvers import (  # noqa: F401
-    BaseSolver,
-    FourierSolver,
-    VortexLatticeSolver,
-    LinearLLTSolver,
-    NonlinearLLTSolver,
-)
-from ventorum.solvers.vlm_settings import VLMSettings  # noqa: F401
-from ventorum.solvers.linear import LLTSettings  # noqa: F401
-from ventorum.solvers.trimming import (  # noqa: F401
-    TrimResult,
-    trim,
-)
-from ventorum.solvers.control_derivatives import (  # noqa: F401
-    ControlDerivatives,
-    ControlDerivativesResult,
-    HingeMomentDerivatives,
-    control_derivatives,
-)
-from ventorum.aero.hinge import (  # noqa: F401
-    HingeMoment,
-    hinge_moments,
-)
-from ventorum.solvers.rate_derivatives import (  # noqa: F401
-    RateDerivativesResult,
-    rate_axes_transform,
-    rate_derivatives,
-)
-from ventorum.solvers.height_derivatives import (  # noqa: F401
-    HeightDerivativesResult,
-    height_derivatives,
-)
-from ventorum.solvers.static_derivatives import (  # noqa: F401
-    StaticDerivativesResult,
-    static_derivatives,
-)
-from ventorum.solvers.derivative_matrix import (  # noqa: F401
-    DerivativeMatrixAllDict,
-    DerivativeMatrixResult,
-    derivative_matrix,
-)
-from ventorum.unsteady import (  # noqa: F401
-    DynamicDerivativesResult,
-    FlightState,
-    FreeFlightResult,
-    IndicialResult,
-    TimeResponseResult,
-    dynamic_derivatives,
-    free_flight,
-    free_flight_batch,
-    indicial_response,
-    linear_shear,
-    logarithmic_shear,
-    one_minus_cosine,
-    sharp_edged,
-    time_response,
-    time_response_batch,
-    wind_shear,
-)
-# The gradient functions load PyTorch: the module __getattr__ (end of this
-# file) gives them on first access, so that ``import ventorum`` stays light.
 from ventorum.sensitivity.errors import GradientScopeError  # noqa: F401
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError, VentorumError
-from ventorum.aero.polars import (  # noqa: F401
-    load_xfoil_polar,
-    load_csv_polar,
-    blend_tabulated,
-)
-from ventorum.aero.loads import (  # noqa: F401
-    compute_loads,
-    trefftz_induced_drag,
-)
-from ventorum.aero.system import (  # noqa: F401
-    GroundPlane,
-    make_ground_plane,
-    freestream_direction,
-    ground_normal,
-)
-from ventorum.geometry.deformation import displacements_from_section_motion, undeformed_nodes
-from ventorum.geometry.lattice import (  # noqa: F401
-    VortexLattice,
-    build_lattice,
-)
-from ventorum.solvers.lattice_base import assemble_system_matrix  # noqa: F401
-from ventorum.geometry.processing import (  # noqa: F401
-    discretize_surface,
-    discretize_aircraft_surfaces,
-)
-from ventorum.geometry.discretization import (  # noqa: F401
-    get_spacing,
-    cosine_spacing,
-    half_cosine_spacing,
-    root_cosine_spacing,
-    uniform_spacing,
-    power_spacing,
-    determine_optimal_spacing,
-    compute_surface_n_panels,
-)
-from ventorum.aero.xfoil_runner import run_xfoil  # noqa: F401
-from ventorum.visualization.distributions import (  # noqa: F401
-    plot_lift_distribution,
-    plot_cl_distribution,
-    plot_alpha_distribution,
-    plot_induced_drag_distribution,
-    plot_all_distributions,
-    plot_fourier_spectrum,
-    plot_component_breakdown,
-)
-from ventorum.visualization.drag_polar import (  # noqa: F401
-    alpha_sweep,
-    plot_drag_polar,
-    plot_cl_vs_alpha,
-    plot_sweep_summary,
-)
-from ventorum.visualization.geometry_plot import (  # noqa: F401
-    plot_geometry,
-    plot_surface_results,
-    plot_panel_results,
-)
-from ventorum.visualization.convergence import (  # noqa: F401
-    plot_convergence,
-    plot_mesh_convergence,
-)
-from ventorum.geometry.mesh_convergence import (  # noqa: F401
-    run_mesh_convergence_study,
-    MeshConvergenceResult,
-    MeshConvergencePoint,
-    GeneralizationGuideline,
-)
-from ventorum.visualization.wake_plot import (  # noqa: F401
-    plot_vortex_wake,
-    plot_trefftz_plane,
-)
-from ventorum.visualization.planform_plot import (  # noqa: F401
-    plot_planform_2d,
-    plot_span_loading,
-)
-from ventorum.visualization.performance_plot import (  # noqa: F401
-    plot_efficiency_curves,
-    plot_pitching_moment,
-    plot_airfoil_polar,
-)
-from ventorum.visualization.dashboard import plot_aircraft_dashboard  # noqa: F401
-from ventorum.instance import (  # noqa: F401
-    Ventorum,
-    VentorumInstance,
-    VentorumCaseManager,
-    run_parallel_instances,
-)
-from ventorum.hardware import tune_machine  # noqa: F401
-from ventorum.agent import (  # noqa: F401
-    call_tool,
-    get_tool_schemas,
-    wing_analysis,
-    polar_sweep,
-    ground_effect,
-    stability_derivatives,
-    batch_evaluate,
-)
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Top-level convenience function
@@ -468,32 +312,83 @@ def analyze_sweep(
 
     settings = canonical_settings(settings)
 
+    from ventorum.visualization.drag_polar import alpha_sweep
+
     return alpha_sweep(
         aircraft, condition, settings, alpha_range,
         n_jobs=n_jobs, backend=backend, progress=progress,
     )
 
-from ventorum.ground_effect import (  # noqa: F401, E402
-    GroundEffectCondition,
-    GroundEffectResult,
-    analyze_ground_effect,
-    GroundEffectSweep,
-    GroundEffectSweepResult,
-    sweep_height,
-    sweep_roll,
-    sweep_alpha,
-    plot_height_sweep,
-    plot_roll_effect,
-    plot_pitch_stability,
-    plot_asymmetric_distributions,
-    plot_ground_effect_matrix,
-    plot_clearance_envelope,
-)
-
 __version__ = "0.7.2"
 
 # Names of ventorum.sensitivity that load PyTorch (given by __getattr__).
 _LAZY_SENSITIVITY = ("GradientResult", "check_gradients", "gradient_vjp", "gradients")
+
+# Public re-exports that load on the first access of their name (PEP 562), so
+# that ``import ventorum`` stays light. Each entry is (module, names): the
+# module that the eager import took the names from. __getattr__ (below) does
+# the import and keeps the value in the module globals.
+_LAZY_IMPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("ventorum.solvers", ("BaseSolver", "FourierSolver", "VortexLatticeSolver", "LinearLLTSolver",
+                          "NonlinearLLTSolver")),
+    ("ventorum.solvers.vlm_settings", ("VLMSettings",)),
+    ("ventorum.solvers.linear", ("LLTSettings",)),
+    ("ventorum.solvers.trimming", ("TrimResult", "trim")),
+    ("ventorum.solvers.control_derivatives", ("ControlDerivatives", "ControlDerivativesResult",
+                                             "HingeMomentDerivatives", "control_derivatives")),
+    ("ventorum.aero.hinge", ("HingeMoment", "hinge_moments")),
+    ("ventorum.solvers.rate_derivatives", ("RateDerivativesResult", "rate_axes_transform", "rate_derivatives")),
+    ("ventorum.solvers.height_derivatives", ("HeightDerivativesResult", "height_derivatives")),
+    ("ventorum.solvers.static_derivatives", ("StaticDerivativesResult", "static_derivatives")),
+    ("ventorum.solvers.derivative_matrix", ("DerivativeMatrixAllDict", "DerivativeMatrixResult",
+                                            "derivative_matrix")),
+    ("ventorum.unsteady", ("DynamicDerivativesResult", "FlightState", "FreeFlightResult", "IndicialResult",
+                           "TimeResponseResult", "dynamic_derivatives", "free_flight", "free_flight_batch",
+                           "indicial_response", "linear_shear", "logarithmic_shear", "one_minus_cosine",
+                           "sharp_edged", "time_response", "time_response_batch", "wind_shear")),
+    ("ventorum.aero.polars", ("load_xfoil_polar", "load_csv_polar", "blend_tabulated")),
+    ("ventorum.aero.loads", ("compute_loads", "trefftz_induced_drag")),
+    ("ventorum.aero.system", ("GroundPlane", "make_ground_plane", "freestream_direction", "ground_normal")),
+    ("ventorum.geometry.deformation", ("displacements_from_section_motion", "undeformed_nodes")),
+    ("ventorum.geometry.lattice", ("VortexLattice", "build_lattice")),
+    ("ventorum.solvers.lattice_base", ("assemble_system_matrix",)),
+    ("ventorum.geometry.processing", ("discretize_surface", "discretize_aircraft_surfaces")),
+    ("ventorum.geometry.discretization", ("get_spacing", "cosine_spacing", "half_cosine_spacing",
+                                          "root_cosine_spacing", "uniform_spacing", "power_spacing",
+                                          "determine_optimal_spacing", "compute_surface_n_panels")),
+    ("ventorum.aero.xfoil_runner", ("run_xfoil",)),
+    ("ventorum.visualization.distributions", ("plot_lift_distribution", "plot_cl_distribution",
+                                              "plot_alpha_distribution", "plot_induced_drag_distribution",
+                                              "plot_all_distributions", "plot_fourier_spectrum",
+                                              "plot_component_breakdown")),
+    ("ventorum.visualization.drag_polar", ("alpha_sweep", "plot_drag_polar", "plot_cl_vs_alpha",
+                                           "plot_sweep_summary")),
+    ("ventorum.visualization.geometry_plot", ("plot_geometry", "plot_surface_results", "plot_panel_results")),
+    ("ventorum.visualization.convergence", ("plot_convergence", "plot_mesh_convergence")),
+    ("ventorum.geometry.mesh_convergence", ("run_mesh_convergence_study", "MeshConvergenceResult",
+                                            "MeshConvergencePoint", "GeneralizationGuideline")),
+    ("ventorum.visualization.wake_plot", ("plot_vortex_wake", "plot_trefftz_plane")),
+    ("ventorum.visualization.planform_plot", ("plot_planform_2d", "plot_span_loading")),
+    ("ventorum.visualization.performance_plot", ("plot_efficiency_curves", "plot_pitching_moment",
+                                                 "plot_airfoil_polar")),
+    ("ventorum.visualization.dashboard", ("plot_aircraft_dashboard",)),
+    ("ventorum.instance", ("Ventorum", "VentorumInstance", "VentorumCaseManager", "run_parallel_instances")),
+    ("ventorum.hardware", ("tune_machine",)),
+    ("ventorum.agent", ("call_tool", "get_tool_schemas", "wing_analysis", "polar_sweep", "ground_effect",
+                        "stability_derivatives", "batch_evaluate")),
+    ("ventorum.ground_effect", ("GroundEffectCondition", "GroundEffectResult", "analyze_ground_effect",
+                                "GroundEffectSweep", "GroundEffectSweepResult", "sweep_height", "sweep_roll",
+                                "sweep_alpha", "plot_height_sweep", "plot_roll_effect", "plot_pitch_stability",
+                                "plot_asymmetric_distributions", "plot_ground_effect_matrix",
+                                "plot_clearance_envelope")),
+)
+_LAZY_EXPORTS: dict[str, str] = {name: module for module, names in _LAZY_IMPORTS for name in names}
+
+# Direct submodules of ventorum, given on the first access too.
+_SUBMODULES = ("aero", "agent", "airfoil", "bodies", "core", "geometry", "gpu", "ground_effect",
+               "hardware", "ibl2d", "instance", "mdo", "panel2d", "panel3d", "reference",
+               "sensitivity", "solvers", "unsteady", "utils", "viscous", "visualization")
+
 
 
 __all__ = [
@@ -653,8 +548,37 @@ __all__ = [
 ]
 
 
+def _lazy_import(name: str, module: str):
+    """Import *module* and return its public *name*, kept in the module globals.
+
+    An import also sets the submodule as an attribute of its package. When a
+    public name has the same name as a submodule (the agent tool
+    ``ground_effect`` and the package ``ventorum.ground_effect``), the public
+    name is set again, as the eager imports left it.
+    """
+    from importlib import import_module
+
+    value = getattr(import_module(module), name)
+    globals()[name] = value
+    sub = module.rpartition(".")[2]
+    if sub != name and sub in _LAZY_EXPORTS:
+        globals()[sub] = getattr(import_module(_LAZY_EXPORTS[sub]), sub)
+    return value
+
+
 def __getattr__(name: str):
     """Load a public name on first access or warn about an old solver name."""
+    module = _LAZY_EXPORTS.get(name)
+    if module is not None:
+        return _lazy_import(name, module)
+
+    if name in _SUBMODULES:
+        from importlib import import_module
+
+        value = import_module(f"{__name__}.{name}")
+        globals()[name] = value
+        return value
+
     if name == "PanelMethodSolver":
         from ventorum.solvers import PanelMethodSolver
 
@@ -680,4 +604,4 @@ def __getattr__(name: str):
 
 def __dir__() -> list[str]:
     """Include the lazy exports without loading their modules."""
-    return sorted(set(globals()) | set(__all__))
+    return sorted(set(globals()) | set(__all__) | set(_SUBMODULES))
