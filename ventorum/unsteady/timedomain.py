@@ -2432,6 +2432,38 @@ def _deduplicate_load_points(
     return np.asarray(unique_idx, dtype=np.int64), inv_idx
 
 
+def _wake_age_contraction(V: np.ndarray, gamma: np.ndarray) -> np.ndarray:
+    """Contract a wake-influence tensor with the shed strengths by wake age.
+
+    Equivalent to ``np.einsum("rmsi,rs->mi", V, gamma)`` but one three-index
+    contraction per last-axis component. numpy uses a fast path for the
+    three-index pattern and a generic loop for the four-index one, and the
+    generic loop dominates the stationary time march. Each output element is
+    the sum of the same products in the same order (over ``r`` then ``s``),
+    so the result differs only by floating-point round-off.
+
+    Parameters
+    ----------
+    V : numpy.ndarray
+        Wake influence of shape ``(n_age, n_points, n_strips, 3)``
+        [m/s per (m^2/s)].
+    gamma : numpy.ndarray
+        Shed ring strength of each wake row, shape ``(n_age, n_strips)``
+        [m^2/s].
+
+    Returns
+    -------
+    numpy.ndarray
+        Induced velocity of shape ``(n_points, 3)`` [m/s].
+    """
+    n_points = V.shape[1]
+    n_comp = V.shape[3]
+    out = np.empty((n_points, n_comp), dtype=np.result_type(V.dtype, gamma.dtype))
+    for i in range(n_comp):
+        out[:, i] = np.einsum("rms,rs->m", V[..., i], gamma)
+    return out
+
+
 def _bound_velocity_at(
     P: np.ndarray,
     corners: np.ndarray,
@@ -4700,7 +4732,7 @@ class _TimeDomainStepper:
                         )
                     self.V_wake_load_stat[age] = v_row
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
-                v_ind_u = v_ind_u + np.einsum("rmsi,rs->mi", self.V_wake_load_stat[:n_active], gamma_by_age)
+                v_ind_u = v_ind_u + _wake_age_contraction(self.V_wake_load_stat[:n_active], gamma_by_age)
             else:
                 v_ind_u = v_ind_u + _wake_velocity_at(
                     P_load_u,
@@ -4818,7 +4850,7 @@ class _TimeDomainStepper:
                         )
                     self.V_wake_te_stat[age] = v_row_te
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
-                v_ind_te = v_ind_te + np.einsum("rmsi,rs->mi", self.V_wake_te_stat[:n_active], gamma_by_age)
+                v_ind_te = v_ind_te + _wake_age_contraction(self.V_wake_te_stat[:n_active], gamma_by_age)
             else:
                 v_ind_te = v_ind_te + _wake_velocity_at(
                     p_te,

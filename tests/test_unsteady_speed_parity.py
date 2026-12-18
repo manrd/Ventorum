@@ -1,0 +1,404 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Parity tests for the unsteady CPU speed changes.
+
+Each case runs one unsteady solver path and compares its load history with
+values pinned at the base commit of the change, stored in
+``tests/data/unsteady_speed_parity.json``. The cases follow the workloads of
+the unsteady profiling study, with fewer time steps where the full march is
+long, so that the test suite stays quick.
+
+A change that keeps the order of the floating-point operations must match
+the pinned values bit for bit. A change that reorders a sum must stay inside
+a relative tolerance that the change documents.
+
+Set ``VENTORUM_WRITE_PARITY_GOLDEN=1`` and run the module to regenerate the
+pinned values after an approved result change.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+
+_GOLDEN_PATH = Path(__file__).resolve().parent / "data" / "unsteady_speed_parity.json"
+
+
+# ---------------------------------------------------------------------------
+# Geometry helpers (the same objects as the study workloads)
+# ---------------------------------------------------------------------------
+
+
+def _dynstall_case(alpha=8.0, span=10.0, panels=5, chordwise=2, height=None):
+    """Return a rectangular wing, its flight condition and solver settings."""
+    wing = vt.LiftingSurface(
+        name="wing",
+        semi_span=span / 2,
+        n_panels=panels,
+        spacing="uniform",
+        sections=[vt.WingSection(y, 1.0) for y in (0.0, 1.0)],
+    )
+    ac = vt.Aircraft(surfaces=[wing], ref_point=np.array([0.25, 0.0, 0.0]))
+    ac.compute_reference_values()
+    condition = vt.FlightCondition(V_inf=20.0, alpha=np.radians(alpha), h=height)
+    settings = vt.SolverSettings(solver_type="vlm", n_chord=chordwise, chord_spacing="uniform")
+    return ac, condition, settings
+
+
+def _rect_wing(semi_span=3.0, chord=1.0, n_panels=8, ref_x=0.25):
+    """Return a flat rectangular wing with a quarter-chord reference point."""
+    wing = vt.LiftingSurface(
+        name="wing",
+        semi_span=semi_span,
+        n_panels=n_panels,
+        sections=[vt.WingSection(y_frac=0.0, chord=chord), vt.WingSection(y_frac=1.0, chord=chord)],
+    )
+    ac = vt.Aircraft(surfaces=[wing], ref_point=np.array([ref_x * chord, 0.0, 0.0]))
+    ac.compute_reference_values()
+    return ac
+
+
+def _flapped_rect_wing(deflection_deg=0.0, *, semi_span=3.0, chord=1.0, n_panels=6, hinge_x_c=0.75):
+    """Return a rectangular wing with one full-span trailing-edge flap."""
+    ctrl = vt.ControlSurface(
+        name="flap",
+        eta_start=0.0,
+        eta_end=1.0,
+        hinge_x_c=hinge_x_c,
+        deflection=np.radians(deflection_deg),
+        symmetric=True,
+    )
+    wing = vt.LiftingSurface(
+        name="wing",
+        semi_span=semi_span,
+        n_panels=n_panels,
+        controls=[ctrl],
+        sections=[vt.WingSection(y_frac=0.0, chord=chord), vt.WingSection(y_frac=1.0, chord=chord)],
+    )
+    ac = vt.Aircraft(surfaces=[wing], ref_point=np.array([0.25 * chord, 0.0, 0.0]))
+    ac.compute_reference_values()
+    return ac
+
+
+def _wing_tail():
+    """Return a wing plus tail with an elevator for free-flight cases."""
+    wing = vt.LiftingSurface(
+        name="wing",
+        semi_span=3.0,
+        n_panels=4,
+        sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)],
+    )
+    tail = vt.LiftingSurface(
+        name="tail",
+        semi_span=1.0,
+        n_panels=4,
+        position=np.array([1.8, 0.0, 0.0]),
+        controls=[vt.ControlSurface(name="elevator", eta_start=0.0, eta_end=1.0, hinge_x_c=0.5, deflection=0.0)],
+        sections=[vt.WingSection(y_frac=0.0, chord=0.5), vt.WingSection(y_frac=1.0, chord=0.5)],
+    )
+    ac = vt.Aircraft(surfaces=[wing, tail], ref_point=np.array([-0.15, 0.0, 0.0]))
+    ac.compute_reference_values()
+    return ac
+
+
+# ---------------------------------------------------------------------------
+# Cases
+# ---------------------------------------------------------------------------
+
+
+def _run_td(n_steps, motion=None, height=None, **kwargs):
+    """Run one prescribed time march on the study wing."""
+    ac, cond, _ = _dynstall_case(height=height)
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=10, n_chord=4)
+    if motion is None:
+        motion = {"pitch": lambda t: 0.05 * np.sin(8 * t)}
+    return vt.time_response(ac, cond, settings, n_steps=n_steps, motion=motion, **kwargs)
+
+
+def _run_td_vlm():
+    return _run_td(20)
+
+
+def _run_td_vlm_stationary():
+    return _run_td(30, motion=None)
+
+
+def _run_td_vlm_ground_stationary():
+    return _run_td(20, motion=None, height=2.0)
+
+
+def _run_td_vlm_gust():
+    return _run_td(20, gust=vt.sharp_edged(1.0, "vertical", x_front=0.0))
+
+
+def _run_td_vlm_flap():
+    ac = _flapped_rect_wing(0.0)
+    settings = vt.SolverSettings(
+        solver_type="vlm", n_panels=6, n_chord=4, spacing="half-cosine", chord_spacing="uniform"
+    )
+    cond = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=np.radians(2.0))
+    return vt.time_response(ac, cond, settings, n_steps=16, controls={"flap": lambda t: np.radians(5.0) * np.sin(20.0 * t)})
+
+
+def _run_td_vlm_ground():
+    return _run_td(8, motion={"pitch": lambda t: 0.02 * np.sin(8 * t), "z": lambda t: 0.05 * np.sin(8 * t)}, height=2.0)
+
+
+def _run_harmonic_dd():
+    ac = _rect_wing()
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(5.0))
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4)
+    return vt.dynamic_derivatives(ac, cond, settings, k=(0.0, 0.2))
+
+
+def _run_free_flight():
+    ac = _wing_tail()
+    cond = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=0.0)
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=4, chord_spacing="uniform")
+    return vt.free_flight(
+        ac,
+        cond,
+        settings,
+        mass=400.0,
+        inertia=np.diag([80.0, 120.0, 180.0]),
+        dofs=("z", "pitch"),
+        n_steps=6,
+        controls={"elevator": lambda t: 0.01 * math.sin(20.0 * t)},
+    )
+
+
+def _run_relaxed_wake():
+    from ventorum.solvers.relaxed_wake import relax_wake
+
+    wing = vt.LiftingSurface(
+        name="Wing",
+        semi_span=3.0,
+        sections=[vt.WingSection(y, 1.0) for y in (0.0, 1.0)],
+    )
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=5, spacing="uniform", tolerance=1e-12, n_chord=4)
+    flow = vt.FlightCondition(V_inf=21.0, alpha=np.deg2rad(3.0))
+    rigid = vt.analyze(vt.Aircraft(surfaces=[wing]), flow, settings)
+    return relax_wake(rigid, length=1.0)
+
+
+_CASES = {
+    "td_vlm": _run_td_vlm,
+    "td_vlm_stationary": _run_td_vlm_stationary,
+    "td_vlm_ground_stationary": _run_td_vlm_ground_stationary,
+    "td_vlm_gust": _run_td_vlm_gust,
+    "td_vlm_flap": _run_td_vlm_flap,
+    "td_vlm_ground": _run_td_vlm_ground,
+    "harmonic_dd": _run_harmonic_dd,
+    "free_flight": _run_free_flight,
+    "relaxed_wake": _run_relaxed_wake,
+}
+
+
+def _td_parts(res):
+    """Return the pinned parts of a time-domain response."""
+    return {
+        "CL": np.asarray(res.CL),
+        "CD": np.asarray(res.CD),
+        "Cm": np.asarray(res.Cm),
+        "strip_cl": np.asarray(res.strip_cl),
+        "gamma_bound": np.asarray(res.gamma_bound),
+    }
+
+
+def _harmonic_parts(res):
+    """Return the pinned parts of a dynamic-derivatives result."""
+    parts = {"k": np.asarray(res.k, dtype=np.float64)}
+    for key in sorted(res.k0):
+        parts[f"k0_{key}"] = np.asarray(res.k0[key], dtype=np.float64).reshape(-1)
+    for key in sorted(res.derivatives):
+        parts[f"d_{key}"] = np.asarray(res.derivatives[key], dtype=np.float64)
+    for tag, table in (("Ht", res.H_theta), ("Hz", res.H_z), ("Hq", res.H_pureq)):
+        for key in sorted(table):
+            arr = np.asarray(table[key])
+            parts[f"{tag}_{key}_re"] = arr.real
+            parts[f"{tag}_{key}_im"] = arr.imag
+    for key in sorted(res.mean_state):
+        parts[f"ms_{key}"] = np.asarray(res.mean_state[key], dtype=np.float64).reshape(-1)
+    return parts
+
+
+def _free_flight_parts(res):
+    """Return the pinned parts of a free-flight response."""
+    return {
+        "CL": np.asarray(res.CL),
+        "CD": np.asarray(res.CD),
+        "Cm": np.asarray(res.Cm),
+        "strip_cl": np.asarray(res.strip_cl),
+        "z": np.asarray(res.z),
+        "pitch": np.asarray(res.pitch),
+        "pitch_dot": np.asarray(res.pitch_dot),
+    }
+
+
+def _relaxed_wake_parts(res):
+    """Return the pinned parts of a relaxed-wake solution."""
+    return {
+        "CL": np.array([res.totals.CL]),
+        "CDi": np.array([res.totals.CDi]),
+        "Cm": np.array([res.totals.Cm]),
+        "gamma": np.asarray(res.gamma),
+        "strip_force": np.asarray(res.strip_force).reshape(-1),
+        "nodes": np.concatenate([np.asarray(node).reshape(-1) for node in res.nodes]),
+        "iterations": np.array([float(res.iterations)]),
+    }
+
+
+_PARTS = {
+    "td_vlm": _td_parts,
+    "td_vlm_stationary": _td_parts,
+    "td_vlm_ground_stationary": _td_parts,
+    "td_vlm_gust": _td_parts,
+    "td_vlm_flap": _td_parts,
+    "td_vlm_ground": _td_parts,
+    "harmonic_dd": _harmonic_parts,
+    "free_flight": _free_flight_parts,
+    "relaxed_wake": _relaxed_wake_parts,
+}
+
+_CACHE: dict[str, dict[str, np.ndarray]] = {}
+
+
+def _case_parts(case: str) -> dict[str, np.ndarray]:
+    """Run one case once and return its parts."""
+    if case not in _CACHE:
+        _CACHE[case] = _PARTS[case](_CASES[case]())
+    return _CACHE[case]
+
+
+def _all_parts() -> dict[str, dict[str, np.ndarray]]:
+    """Run every case and return all parts."""
+    return {case: _case_parts(case) for case in _CASES}
+
+
+def _write_golden() -> None:
+    """Run every case and write the pinned values (maintenance, not a test)."""
+    data = {
+        case: {key: np.asarray(value, dtype=np.float64).tolist() for key, value in parts.items()}
+        for case, parts in _all_parts().items()
+    }
+    _GOLDEN_PATH.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+
+
+def _load_golden() -> dict[str, dict[str, list]]:
+    """Return the pinned values of the base commit."""
+    return json.loads(_GOLDEN_PATH.read_text(encoding="utf-8"))
+
+
+def _assert_case(case: str, *, exact: bool = False, rtol: float = 0.0) -> None:
+    """Compare one case with its pinned values.
+
+    ``exact`` requires bit equality. Otherwise the largest absolute
+    difference must be below ``rtol`` times the largest value of the field,
+    which is a relative tolerance that stays meaningful near zero.
+    """
+    golden = _load_golden()[case]
+    parts = _case_parts(case)
+    assert set(parts) == set(golden), f"{case}: part names differ: {set(parts) ^ set(golden)}"
+    for key in sorted(parts):
+        want = np.asarray(golden[key], dtype=np.float64)
+        got = np.asarray(parts[key], dtype=np.float64)
+        msg = f"{case}:{key}"
+        assert got.shape == want.shape, f"{msg}: shape {got.shape} != {want.shape}"
+        if exact:
+            np.testing.assert_array_equal(got, want, err_msg=msg)
+        else:
+            scale = max(float(np.max(np.abs(want))), 1e-300)
+            np.testing.assert_allclose(got, want, rtol=rtol, atol=rtol * scale, err_msg=msg)
+
+
+# ---------------------------------------------------------------------------
+# Item tests
+# ---------------------------------------------------------------------------
+
+
+def test_wake_age_contraction_equals_einsum():
+    """The three-index loop gives the same contraction as the four-index einsum."""
+    from ventorum.unsteady.timedomain import _wake_age_contraction
+
+    rng = np.random.default_rng(5)
+    for shape in ((1, 1, 1, 3), (7, 5, 3, 3), (31, 9, 4, 3)):
+        V = rng.normal(size=shape)
+        gamma = rng.normal(size=(shape[0], shape[2]))
+        want = np.einsum("rmsi,rs->mi", V, gamma)
+        got = _wake_age_contraction(V, gamma)
+        assert got.dtype == want.dtype
+        np.testing.assert_allclose(got, want, rtol=1e-13, atol=1e-13 * float(np.max(np.abs(want))))
+
+
+def test_wake_age_contraction_zero_rows():
+    """No wake rows give a zero contraction with the right shape."""
+    from ventorum.unsteady.timedomain import _wake_age_contraction
+
+    V = np.empty((0, 4, 2, 3))
+    gamma = np.empty((0, 2))
+    got = _wake_age_contraction(V, gamma)
+    np.testing.assert_array_equal(got, np.zeros((4, 3)))
+
+
+def test_stationary_march_parity():
+    """The stationary and ground-stationary marches keep their base results at round-off."""
+    _assert_case("td_vlm_stationary", rtol=1e-12)
+    _assert_case("td_vlm_ground_stationary", rtol=1e-12)
+
+
+def test_cross3_equals_np_cross_bitwise():
+    """The direct 3-vector cross product is bit-identical to numpy.cross."""
+    from ventorum.utils.vec import cross3
+
+    rng = np.random.default_rng(11)
+    for shape in ((3,), (5, 3), (2, 4, 3)):
+        u = rng.normal(size=shape)
+        v = rng.normal(size=shape)
+        np.testing.assert_array_equal(cross3(u, v), np.cross(u, v))
+
+
+@pytest.mark.slow
+def test_flap_march_parity():
+    """The flap march keeps its base results bit for bit."""
+    _assert_case("td_vlm_flap", exact=True)
+
+
+@pytest.mark.slow
+def test_harmonic_parity():
+    """The harmonic derivatives keep their base results bit for bit."""
+    _assert_case("harmonic_dd", exact=True)
+
+
+@pytest.mark.slow
+def test_free_flight_parity():
+    """The free-flight response keeps its base results bit for bit."""
+    _assert_case("free_flight", exact=True)
+
+
+@pytest.mark.slow
+def test_relaxed_wake_parity():
+    """The relaxed-wake solution keeps its base results bit for bit."""
+    _assert_case("relaxed_wake", exact=True)
+
+
+@pytest.mark.slow
+def test_pitch_march_parity():
+    """The pitch march keeps its base results bit for bit."""
+    _assert_case("td_vlm", exact=True)
+
+
+@pytest.mark.slow
+def test_ground_march_parity():
+    """The ground march keeps its base results at round-off."""
+    _assert_case("td_vlm_ground", rtol=1e-13)
+
+
+@pytest.mark.slow
+def test_gust_march_parity():
+    """The gust march keeps its base results bit for bit."""
+    _assert_case("td_vlm_gust", exact=True)
