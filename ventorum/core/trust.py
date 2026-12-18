@@ -143,9 +143,9 @@ _SAW_TOOTH_RUN = 3
 #: A code setting, not calibrated.
 _SAW_TOOTH_PENALTY = 0.40
 
-#: Numerical-health penalty [-] of a strip spike in a converged lifting-line
-#: viscous result: the rule ``numerical`` adds it when the strip angles have a
-#: sharp turn or a one-strip stall region (see
+#: Numerical-health penalty [-] of a strip spike in the converged primary
+#: post-stall root of the viscous lifting line: the rule ``numerical`` adds
+#: it when the strip angles have a sharp turn or a one-strip stall region (see
 #: :func:`ventorum.viscous.alpha_correction._strip_spike_strips`). The value
 #: is the same as :data:`_SAW_TOOTH_PENALTY`. These two numerical indicators
 #: are independent and their penalties add. A code setting, not calibrated.

@@ -3310,9 +3310,11 @@ def solve_viscous(
         ``strip_circulation_lift`` (lattice models only: True on a strip
         whose residual reads the circulation lift of its polar),
         ``post_stall_strips``, ``strip_spike`` and ``strip_spike_strips``
-        (lifting line only: True when a converged result has a one-strip
-        stall region or a sharp turn of the strip angles, and the full-span
-        strip indices at the centre of each spike),
+        (lifting line only: True when the converged primary post-stall
+        root has a one-strip stall region or a sharp turn of the strip
+        angles, and the full-span strip indices at the centre of each
+        spike; an alternative branch or an attached-flow result gives
+        False and an empty list),
         ``outside_table_strips`` (the table holds an end value),
         ``polar_gap_strips`` (the read bridges a failed angle),
         ``polar_coverage`` (fractions of span and absolute lift [-] in
