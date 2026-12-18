@@ -15,10 +15,11 @@ import pytest
 
 from test_post_stall_polar import _complete, _lifting_line, _section, _solve
 from ventorum.core.trust import (
-    STRIP_SPIKE_PENALTY,
+    _STRIP_SPIKE_PENALTY,
     _evaluate_aerodynamic_trust_batch,
+    _evaluate_aerodynamic_trust_case,
+    _strip_spike_note,
     evaluate_aerodynamic_trust,
-    strip_spike_note,
 )
 
 
@@ -68,30 +69,30 @@ def test_strip_spike_penalty_names_strips_and_adds_to_saw_tooth():
     base = evaluate_aerodynamic_trust(**kwargs)
     assert base.score > 0.6
     assert base.factors["numerical"] == 0.0
-    spiked = evaluate_aerodynamic_trust(**kwargs, strip_spike_strips=[5, 7])
-    assert STRIP_SPIKE_PENALTY == 0.40
-    assert spiked.factors["numerical"] == STRIP_SPIKE_PENALTY
-    assert spiked.score == pytest.approx(1.0 - STRIP_SPIKE_PENALTY, abs=1e-12)
-    note = strip_spike_note([5, 7])
+    spiked = _evaluate_aerodynamic_trust_case(**kwargs, strip_spike_strips=[5, 7])
+    assert _STRIP_SPIKE_PENALTY == 0.40
+    assert spiked.factors["numerical"] == _STRIP_SPIKE_PENALTY
+    assert spiked.score == pytest.approx(1.0 - _STRIP_SPIKE_PENALTY, abs=1e-12)
+    note = _strip_spike_note([5, 7])
     assert "strips 5, 7" in note
     assert sum(w == note for w in spiked.warnings) == 1
     # The saw-tooth rule and the strip-spike rule are independent indicators.
-    both = evaluate_aerodynamic_trust(
+    both = _evaluate_aerodynamic_trust_case(
         **kwargs,
         spanwise_stats={"max_local_cl": 0.2, "max_alpha_eff_deg": 0.2, "sign_change_run": 3},
         strip_spike_strips=[5, 7],
     )
-    assert both.factors["numerical"] == 2.0 * STRIP_SPIKE_PENALTY
+    assert both.factors["numerical"] == 2.0 * _STRIP_SPIKE_PENALTY
     assert both.factors["numerical"] == 0.80
     assert sum("Spanwise circulation oscillates" in w for w in both.warnings) == 1
     assert sum(w == note for w in both.warnings) == 1
-    assert both.score == pytest.approx(1.0 - 2.0 * STRIP_SPIKE_PENALTY, abs=1e-12)
+    assert both.score == pytest.approx(1.0 - 2.0 * _STRIP_SPIKE_PENALTY, abs=1e-12)
 
 
 def test_strip_spike_trust_batch_matches_scalar():
     """The batch path uses the same strip-spike rule and message."""
     case = dict(AR=100.0, CL=0.2, CDi=0.002, solver_type="linear", strip_spike_strips=[5, 7])
-    assert _evaluate_aerodynamic_trust_batch([case])[0].to_dict() == evaluate_aerodynamic_trust(
+    assert _evaluate_aerodynamic_trust_batch([case])[0].to_dict() == _evaluate_aerodynamic_trust_case(
         **case).to_dict()
 
 
@@ -112,14 +113,14 @@ def test_spiked_primary_lifting_line_root_gets_warning_and_penalty():
     assert result.details["strip_spike"] is True
     assert result.details["strip_spike_strips"] == [7, 32]
     trust = result.totals.trust
-    assert trust.factors["numerical"] == STRIP_SPIKE_PENALTY
+    assert trust.factors["numerical"] == _STRIP_SPIKE_PENALTY
     assert not any("Spanwise circulation oscillates" in w for w in trust.warnings)
     warnings = [w for w in trust.warnings if "Strip spike" in w]
-    assert warnings == [strip_spike_note([7, 32])]
+    assert warnings == [_strip_spike_note([7, 32])]
     assert "strips 7, 32" in warnings[0]
     assert sum(note == warnings[0] for note in result.details["notes"]) == 1
     totals_dict = result.totals.to_dict()
-    assert totals_dict["trust"]["factors"]["numerical"] == STRIP_SPIKE_PENALTY
+    assert totals_dict["trust"]["factors"]["numerical"] == _STRIP_SPIKE_PENALTY
     assert warnings[0] in totals_dict["trust"]["warnings"]
     if result.details["non_unique"]:
         assert result.details["branches"][0] is result
@@ -131,7 +132,7 @@ def test_lifting_line_saw_tooth_and_strip_spike_penalties_add():
     assert result.converged and not result.details.get("recovery_runs")
     assert result.details["strip_spike"] is True
     trust = result.totals.trust
-    assert trust.factors["numerical"] == pytest.approx(2.0 * STRIP_SPIKE_PENALTY)
+    assert trust.factors["numerical"] == pytest.approx(2.0 * _STRIP_SPIKE_PENALTY)
     assert trust.factors["numerical"] == pytest.approx(0.80)
     assert sum("Spanwise circulation oscillates" in w for w in trust.warnings) == 1
     assert sum("Strip spike" in w for w in trust.warnings) == 1
@@ -203,3 +204,41 @@ def test_trust_without_the_strip_spike_condition_adds_no_penalty(solver):
     )
     assert trust.factors["numerical"] == 0.0
     assert not any("Strip spike" in w for w in trust.warnings)
+
+
+def test_public_trust_signature_matches_parent():
+    """The public trust entry keeps the parent signature without a strip-spike parameter."""
+    import inspect
+
+    from ventorum.core import trust
+
+    signature = inspect.signature(trust.evaluate_aerodynamic_trust)
+    assert tuple(signature.parameters) == (
+        "AR", "surfaces", "condition", "spanwise_list", "CL", "CDi", "CD_total",
+        "converged", "n_panels", "max_sweep_rad", "solver_type", "h_over_c",
+        "n_chord", "notes", "max_chord_over_c", "spanwise_stats", "polar",
+        "CY", "CY_farfield", "Cn_stability", "Cn_trefftz", "mesh_stats",
+        "CD_nearfield", "post_stall_branch", "te_clearance", "mean_line_jump",
+        "taper", "n_span", "controls", "condition_number", "float32_residuals",
+        "CDp", "Cl", "Cm", "Cn", "kutta", "kutta_residual", "reverse_flow_strips",
+        "local_speed_max", "section_feedback_margin",
+    )
+    assert "strip_spike_strips" not in signature.parameters
+    kinds = [parameter.kind for parameter in signature.parameters.values()]
+    assert kinds[:10] == [inspect.Parameter.POSITIONAL_OR_KEYWORD] * 10
+    assert kinds[10:] == [inspect.Parameter.KEYWORD_ONLY] * (len(kinds) - 10)
+    with pytest.raises(TypeError):
+        trust.evaluate_aerodynamic_trust(AR=8.0, strip_spike_strips=[1])
+
+
+def test_trust_module_adds_no_public_names():
+    """The strip-spike constants and helper stay private in ventorum.core.trust."""
+    from ventorum.core import trust
+    from ventorum.viscous import alpha_correction
+
+    public = {name for name in vars(trust) if not name.startswith("_")}
+    assert not public.intersection({"SAW_TOOTH_PENALTY", "STRIP_SPIKE_PENALTY", "strip_spike_note"})
+    assert hasattr(trust, "_SAW_TOOTH_PENALTY")
+    assert hasattr(trust, "_STRIP_SPIKE_PENALTY")
+    assert hasattr(trust, "_strip_spike_note")
+    assert not hasattr(alpha_correction, "strip_spike_note")

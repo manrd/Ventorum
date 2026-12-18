@@ -732,8 +732,8 @@ strip-spike test to each converged lifting-line result, including the
 primary Newton root. For that test it resolves a post-stall flag
 within the angular margin of an interior lift-extremum knot to the flag
 at the knot, as the restart checks do. It adds the numerical penalty
-0.40 (`STRIP_SPIKE_PENALTY`, the same value as the saw-tooth penalty)
-with a warning that names the full-span strip indices at the centre of
+0.40 (the same value as the saw-tooth penalty) with a warning that names
+the full-span strip indices at the centre of
 each spike. See `details["strip_spike"]` and
 `details["strip_spike_strips"]`. The saw-tooth and strip-spike
 penalties are independent numerical indicators: both add to the

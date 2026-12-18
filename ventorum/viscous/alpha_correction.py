@@ -191,6 +191,8 @@ from ventorum.core.trust import (
     REFINEMENT_RESIDUAL_UNRELIABLE,
     _SAW_TOOTH_RUN,
     _sign_change_run,
+    _evaluate_aerodynamic_trust_case,
+    _strip_spike_note,
     cap_refinement_trust,
     _llt_sweep_notes,
     evaluate_aerodynamic_trust,
@@ -200,7 +202,6 @@ from ventorum.core.trust import (
     polar_gap_note,
     polar_limits,
     polar_stats,
-    strip_spike_note,
     trailing_edge_clearance,
 )
 from ventorum.geometry.controls import deflected_airfoil, flap_effectiveness, flap_moment_derivative
@@ -2795,7 +2796,7 @@ def _solve_condition(
             spike_strips = _strip_spike_result_indices(
                 sol["alpha_v"], sol_post, lift_tables, spike_scale, lattice, full)
             if spike_strips:
-                res_notes.append(strip_spike_note(spike_strips))
+                res_notes.append(_strip_spike_note(spike_strips))
         change = (model == "llt" and is_primary and sol["converged"] and neighbour is not None
                   and neighbour.converged and not np.array_equal(neighbour.details["post_stall_strips"],
                                                                  full(sol_post, dtype=bool)))
@@ -2819,7 +2820,7 @@ def _solve_condition(
             polar = polar_stats(limits, cl_strip, ae_strip)
             if polar is not None:
                 polar["coverage"] = coverage
-        totals.trust = evaluate_aerodynamic_trust(
+        trust_inputs = dict(
             AR=lattice.geom_cache["main_aspect_ratio"],
             surfaces=None,
             condition=condition,
@@ -2841,7 +2842,6 @@ def _solve_condition(
             CY_farfield=totals.CY_farfield,
             Cn_trefftz=totals.Cn_trefftz,
             post_stall_branch=non_unique,
-            strip_spike_strips=spike_strips or None,
             CDp=totals.CDp,
             Cl=totals.Cl,
             Cm=totals.Cm,
@@ -2851,6 +2851,10 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
+        if spike_strips:
+            totals.trust = _evaluate_aerodynamic_trust_case(**trust_inputs, strip_spike_strips=spike_strips)
+        else:
+            totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
         flags = _strip_flag_names(sol_post, sol_outside)
         res = SolverResult(
             spanwise=loads.spanwise,
