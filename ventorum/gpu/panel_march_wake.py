@@ -227,6 +227,7 @@ def _build():
                 p = reflect(p, ground, offset)
                 band = image_tolerance
             for j in range(start, stop):
+                # Keep these arguments in step with _PAIR_C_ARGUMENTS.
                 c = pair_c(p[0], p[1], p[2], j, centre, far, moments, normal, l_axis, m_axis, x, y,
                            length, active, area, diameter, band, ratio, 1)
                 if q < chunks:
