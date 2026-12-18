@@ -16,6 +16,15 @@ The band test uses float64 panel coordinates. The float32 band follows
 the nearest edge and keeps a round-off floor
 for the self term (see :func:`ventorum.panel3d.kernels._local_band_factor`).
 
+In the float32 developer path the triangle solid angles use float64
+arithmetic. They take the original float64 target coordinates and the
+float64 panel frame stored for the band test. This removes the near-edge
+cancellation of the float32 residual vectors, which is amplified as the
+height falls. The kernel uses the float64 cancellation test, the same
+regrouped form and the same sign branches. It stores the result rounded to
+float32. The source edge sums and the far-field formulas stay in the kernel
+precision.
+
 The pair kernels evaluate a panel and its mirror (or image) for the same
 target: :func:`doublet_pair_matrix_warp` returns ``C_a + sign * C_b`` and
 :func:`source_pair_rhs_warp` returns ``(B_a + sign * B_b) @ sigma``
@@ -106,6 +115,7 @@ def _kernels(precision: str):
         floor = 1e-300 if precision == "float64" else 1e-30
         # Cancellation threshold of the triangle solid angle in this precision.
         cancellation = _angle_cancellation_ratio(np.finfo(precision).eps)
+        cancellation64 = _angle_cancellation_ratio(np.finfo(np.float64).eps)
         module = f"ventorum_panel3d_{precision}"
         wp.set_module_options({"enable_backward": False}, wp.get_module(module))
 
@@ -157,6 +167,48 @@ def _kernels(precision: str):
                 if d02 < T(0.0) and d12 < T(0.0) and d01 >= T(0.0):
                     return opposed_angle(num, z, x2 - x, y2 - y, x0 - x, y0 - y, x1 - x, y1 - y, r2, r0, r1)
             return T(2.0) * wp.atan2(num, den)
+
+        @wp.func(module=module)
+        def opposed_angle64(
+            num: wp.float64, z: wp.float64, ax: wp.float64, ay: wp.float64,
+            bx: wp.float64, by: wp.float64, cx: wp.float64, cy: wp.float64,
+            ra: wp.float64, rb: wp.float64, rc: wp.float64,
+        ):
+            # Float64 regrouped denominator: see opposed_angle.
+            inv = wp.float64(1.0) / ra
+            ux = ax * inv
+            uy = ay * inv
+            uz = z * inv
+            den = ((bx + rb * ux) * (cx + rc * ux)
+                   + (by + rb * uy) * (cy + rc * uy)
+                   + (z + rb * uz) * (z + rc * uz))
+            return wp.float64(2.0) * wp.atan2(num * inv, den)
+
+        @wp.func(module=module)
+        def tri_omega64(
+            x: wp.float64, y: wp.float64, z: wp.float64,
+            x0: wp.float64, y0: wp.float64, x1: wp.float64, y1: wp.float64,
+            x2: wp.float64, y2: wp.float64,
+            r0: wp.float64, r1: wp.float64, r2: wp.float64,
+        ):
+            # Float64 van Oosterom and Strackee triangle solid angle.
+            area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+            num = wp.float64(0.0) - area2 * z
+            d01 = (x0 - x) * (x1 - x) + (y0 - y) * (y1 - y) + z * z
+            d02 = (x0 - x) * (x2 - x) + (y0 - y) * (y2 - y) + z * z
+            d12 = (x1 - x) * (x2 - x) + (y1 - y) * (y2 - y) + z * z
+            den = r0 * r1 * r2 + d01 * r2 + d02 * r1 + d12 * r0
+            if wp.max(wp.abs(num), wp.abs(den)) < wp.float64(cancellation64) * r0 * r1 * r2:
+                if d01 < wp.float64(0.0) and d02 < wp.float64(0.0) and d12 >= wp.float64(0.0):
+                    return opposed_angle64(num, z, x0 - x, y0 - y, x1 - x, y1 - y, x2 - x, y2 - y,
+                                           r0, r1, r2)
+                if d01 < wp.float64(0.0) and d12 < wp.float64(0.0) and d02 >= wp.float64(0.0):
+                    return opposed_angle64(num, z, x1 - x, y1 - y, x2 - x, y2 - y, x0 - x, y0 - y,
+                                           r1, r2, r0)
+                if d02 < wp.float64(0.0) and d12 < wp.float64(0.0) and d01 >= wp.float64(0.0):
+                    return opposed_angle64(num, z, x2 - x, y2 - y, x0 - x, y0 - y, x1 - x, y1 - y,
+                                           r2, r0, r1)
+            return wp.float64(2.0) * wp.atan2(num, den)
 
         @wp.func(module=module)
         def plane_winding(
@@ -256,6 +308,53 @@ def _kernels(precision: str):
             act: wp.array2d(dtype=int),
             ptol: wp.array2d(dtype=wp.float64),
         ):
+            if wp.static(single):
+                # Float32 arithmetic cannot resolve the small residual vectors
+                # of the regrouped denominator near a long panel edge. Evaluate
+                # the same van Oosterom and Strackee formula in float64 from the
+                # original float64 target and the float64 panel frame in ptol.
+                if ptol.shape[1] == 2:
+                    if wp.abs(z) <= T(ptol[j, 0]):
+                        return plane_winding(x, y, j, xloc, yloc, elen, act, T(ptol[j, 0]))
+                    r0s = wp.sqrt((x - xloc[j, 0]) * (x - xloc[j, 0])
+                                  + (y - yloc[j, 0]) * (y - yloc[j, 0]) + z * z)
+                    r1s = wp.sqrt((x - xloc[j, 1]) * (x - xloc[j, 1])
+                                  + (y - yloc[j, 1]) * (y - yloc[j, 1]) + z * z)
+                    r2s = wp.sqrt((x - xloc[j, 2]) * (x - xloc[j, 2])
+                                  + (y - yloc[j, 2]) * (y - yloc[j, 2]) + z * z)
+                    r3s = wp.sqrt((x - xloc[j, 3]) * (x - xloc[j, 3])
+                                  + (y - yloc[j, 3]) * (y - yloc[j, 3]) + z * z)
+                    oms = tri_omega(x, y, z, xloc[j, 0], yloc[j, 0], xloc[j, 1], yloc[j, 1],
+                                    xloc[j, 2], yloc[j, 2], r0s, r1s, r2s)
+                    if act[j, 2] != 0 and act[j, 3] != 0:
+                        oms = oms + tri_omega(x, y, z, xloc[j, 0], yloc[j, 0], xloc[j, 2], yloc[j, 2],
+                                              xloc[j, 3], yloc[j, 3], r0s, r2s, r3s)
+                    return oms
+                on_plane, om_band = local_band(px, py, pz, j, ptol)
+                if on_plane:
+                    return T(om_band)
+                rx = px - ptol[j, 8]
+                ry = py - ptol[j, 9]
+                rz = pz - ptol[j, 10]
+                xf = rx * ptol[j, 11] + ry * ptol[j, 12] + rz * ptol[j, 13]
+                yf = rx * ptol[j, 14] + ry * ptol[j, 15] + rz * ptol[j, 16]
+                zf = rx * ptol[j, 17] + ry * ptol[j, 18] + rz * ptol[j, 19]
+                x0f = ptol[j, 20]
+                x1f = ptol[j, 21]
+                x2f = ptol[j, 22]
+                x3f = ptol[j, 23]
+                y0f = ptol[j, 24]
+                y1f = ptol[j, 25]
+                y2f = ptol[j, 26]
+                y3f = ptol[j, 27]
+                rf0 = wp.sqrt((xf - x0f) * (xf - x0f) + (yf - y0f) * (yf - y0f) + zf * zf)
+                rf1 = wp.sqrt((xf - x1f) * (xf - x1f) + (yf - y1f) * (yf - y1f) + zf * zf)
+                rf2 = wp.sqrt((xf - x2f) * (xf - x2f) + (yf - y2f) * (yf - y2f) + zf * zf)
+                rf3 = wp.sqrt((xf - x3f) * (xf - x3f) + (yf - y3f) * (yf - y3f) + zf * zf)
+                omf = tri_omega64(xf, yf, zf, x0f, y0f, x1f, y1f, x2f, y2f, rf0, rf1, rf2)
+                if act[j, 2] != 0 and act[j, 3] != 0:
+                    omf = omf + tri_omega64(xf, yf, zf, x0f, y0f, x2f, y2f, x3f, y3f, rf0, rf2, rf3)
+                return T(omf)
             om = T(0.0)
             on_plane = False
             if ptol.shape[1] == 2:
