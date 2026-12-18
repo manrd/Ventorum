@@ -34,10 +34,12 @@ solves the circulation and loads again as the wake moves.
 The relaxed wake is experimental. Use it to inspect geometry and load
 sensitivity. The rigid trust score and uncertainty estimates do not apply.
 Even a converged path can give a poor estimate of induced drag.
-Flow can still cross the sheet between paths. In a case with a raised
-tail in ground effect, peak leakage rose from 10.4% to 30.5% of flight
-speed on a finer mesh. Both runs converged. Check `wake.face_residual`
-on each mesh before you interpret a load change.
+Flow can still cross the sheet between paths. `wake.face_residual`
+gives the peak leakage as a fraction of flight speed. If it is above
+`FACE_LEAKAGE_LIMIT` (0.25) in `ventorum.solvers.relaxed_wake`,
+`wake.converged` is False and a warning gives the leakage. Peak leakage
+can increase on a finer mesh, also when the paths converge. Check
+`wake.face_residual` on each mesh before you interpret a load change.
 :::
 
 ```python
@@ -73,8 +75,10 @@ lattice on the CPU, also for a GPU input. See `wake.dispatch` for the
 reason. Start with a small mesh. The number of wake interactions grows
 with the square of the number of wake segments.
 
-1. Inspect `wake.converged` first. On failure the function issues a warning
-   and returns the last solved iterate for diagnosis. An invalid initial
+1. Inspect `wake.converged` first. It is False when the paths and loads
+   do not meet the iteration test, or when the peak face leakage is above
+   the limit. On failure the function issues a warning and returns the
+   last solved iterate for diagnosis. An invalid initial
    sheet or an unsolvable initial system can raise an error before there
    is an iterate. For example, the initial sheet can touch a flap hinge
    even when the bound points and the trailing edge are clear.
@@ -90,14 +94,31 @@ with the square of the number of wake segments.
    `max_iterations` can help if the residual still decreases. Neither
    control corrects a poor mesh or an invalid wake direction.
 
-Check the sign of each change when you vary the free length. In a
+Check the sign of each change when you vary the free length. Take the
 [swept wing example](../theory/vortex_lattice.md#sensitivity-to-a-deflected-flap)
-with a 30 deg flap in free air, the change in `Cm` from the rigid value
-was -0.0010562 at 2 chords and +0.0004162 at 4 chords.
-Both runs converged. The sign of the pitch change is unresolved.
+with a 30 deg flap in free air.
 
-Only 10 of 21 flap comparisons converged.
-None of the 9 cases with a 30 deg flap in ground effect converged.
+:::{include} ../_measured.inc
+:start-after: <!-- relaxed-wake-length:start -->
+:end-before: <!-- relaxed-wake-length:end -->
+:::
+
+In a study of flap comparisons, many runs did not meet the iteration
+test of the paths and loads. No case with a 30 deg flap in ground
+effect met it.
+
+Low ground clearance can stop the retrace with reverse flow. Near the
+ground the induced velocity at a wake segment can turn against the free
+stream. The retrace then refuses the update and returns the last iterate
+with a warning.
+
+:::{include} ../_measured.inc
+:start-after: <!-- relaxed-wake-clearance:start -->
+:end-before: <!-- relaxed-wake-clearance:end -->
+:::
+
+With uniform spacing, the same wing can converge. Treat a result close
+to the ground as unverified until it converges on more than one mesh.
 
 See the [wake equations and stopping rules](../theory/vortex_lattice.md#experimental-steady-wake).
 

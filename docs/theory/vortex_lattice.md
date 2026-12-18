@@ -637,38 +637,57 @@ The rays and the pinned segment have no alignment test.
 At each free face centre, take the
 absolute normal component of the total velocity and divide by flight
 speed. `face_residual` is the maximum of these ratios. It measures local
-leakage between paths and does not enter the stopping test.
+leakage between paths. It does not enter the iteration test, which stops
+the updates. After the last update, compare it with `FACE_LEAKAGE_LIMIT`
+(0.25). If it is above this limit, `converged` is False and a warning
+gives the leakage and the limit. The paths and loads are unchanged. The
+limit is a numerical control in Ventorum. It comes from the study cases:
+plain wings and a coarse raised-tail mesh stayed below it, and the swept
+flap cases below were above it.
 
-In a VLM case with a raised tail in ground effect, the peak reached
-10.4% of flight speed with 8 main wing strips and 4 tail strips per
-half-span and 4 chordwise panels. It reached 30.5% with 16 and 8 strips
-per half-span and 8 chordwise panels. Both meshes met the stopping test.
-These peaks are local values for this case. Convergence of the paths
-alone does not establish a force-free sheet, a converged exit trace or
-better accuracy. Check sensitivity to spacing and free length independently.
+In a VLM case with a raised tail in ground effect, the peak leakage
+increased with mesh refinement, while the paths met the iteration test
+on each mesh. The peaks are local values for this case. Convergence of
+the paths alone does not establish a force-free sheet, a converged exit
+trace or better accuracy. Check sensitivity to spacing and free length
+independently.
+
+### Low ground clearance
+
+Close to the ground the induced velocity at a wake segment can turn
+against the free stream. The retrace then finds a nonpositive downstream
+speed. It stops and returns the last iterate with a warning. The method
+does not continue a path that turns upstream.
+
+:::{include} ../_measured.inc
+:start-after: <!-- relaxed-wake-clearance:start -->
+:end-before: <!-- relaxed-wake-clearance:end -->
+:::
+
+A different spanwise spacing can let the same wing converge. Such a result is not verified. Treat it as a sensitivity
+check only.
 
 ### Sensitivity to a deflected flap
 
 Consider a rectangular wing with 4 m span, 1 m chord and 45 deg sweep.
-The full-span flap has a hinge at 0.75 chord. Use 10 deg incidence and
-take moments about the point 1.25 m aft of the root leading edge.
-In ground effect, the height of this point is 0.6 m. Use 8 uniform
+The full-span flap has a hinge at 0.75 chord. Use an angle of attack of
+10 deg and take moments about the point 1.25 m aft of the root leading
+edge. In ground effect, the height of this point is 0.6 m. Use 8 uniform
 strips per half-span, 4 chordwise panels and a free length of 2 chords.
-The changes below are relaxed minus rigid. Both runs met the stopping
-test. Peak leakage is a fraction of flight speed.
+The changes below are relaxed minus rigid. Peak leakage is a fraction
+of flight speed. The script `validation/document_numbers.py` computes
+these values.
 
-| Condition | Flap [deg] | ΔCL | ΔCm | Peak leakage |
-| --- | ---: | ---: | ---: | ---: |
-| Ground effect | 10 | +0.0001724 | -0.0012014 | 49.3% |
-| Free air | 30 | -0.0020500 | -0.0010562 | 51.2% |
+:::{include} ../_measured.inc
+:start-after: <!-- relaxed-wake-flap:start -->
+:end-before: <!-- relaxed-wake-flap:end -->
+:::
 
-With 12 strips per half-span, the peak in ground effect reached
-259.3% of flight speed.
-
-Only 10 of 21 flap comparisons converged.
-None of the 9 cases with a 30 deg flap in ground effect converged.
-The 4-chord run with the smaller flap deflection and the 1-chord run
-in free air also failed.
+In a study of flap comparisons with more deflections, heights and free
+lengths, many runs did not meet the iteration test of the paths and
+loads. No case with a 30 deg flap in ground effect met it. A run with
+the smaller flap deflection and a long free length also failed, and so
+did a run in free air with a short free length.
 The results do not establish a reliable load correction.
 
 ## Wake outflow in sideslip

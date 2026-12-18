@@ -31,3 +31,20 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 | swept 30 deg, AR 5 | 0.0057129 / 0.0053103 / 0.0051355 / 0.0050786 | 1.20, 1.62 |
 | tapered 0.5, AR 8 | 0.0051525 / 0.0049087 / 0.0047972 / 0.0047509 | 1.13, 1.27 |
 <!-- span-convergence:end -->
+
+<!-- relaxed-wake-flap:start -->
+| Condition | Flap [deg] | ΔCL | ΔCm | Peak leakage | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Ground effect | 10 | +0.0001724 | -0.0012014 | 49.3% | leakage above the limit |
+| Free air | 30 | -0.0020500 | -0.0010562 | 51.2% | leakage above the limit |
+
+The limit of the peak leakage is 25% of flight speed. A result with "leakage above the limit" met the iteration test of the paths and loads, but `converged` is False. With 12 strips per half-span, the peak in ground effect reached 259.3% of flight speed (leakage above the limit).
+<!-- relaxed-wake-flap:end -->
+
+<!-- relaxed-wake-length:start -->
+The change in `Cm` from the rigid value was -0.0010562 at 2 chords and +0.0004162 at 4 chords. The peak leakage was 51.2% and 99.6% of flight speed, against the limit of 25%. The results are "leakage above the limit" at 2 chords and "leakage above the limit" at 4 chords. The sign of the pitch change is unresolved.
+<!-- relaxed-wake-length:end -->
+
+<!-- relaxed-wake-clearance:start -->
+For example, take a plain rectangular wing with 1 m chord and aspect ratio 6 at alpha = 8 deg and h/c = 0.25. Use 8 strips per half-span on the default spacing and 4 chordwise panels. The wake stopped after 13 updates with the message "Nonpositive or invalid downstream velocity."
+<!-- relaxed-wake-clearance:end -->

@@ -12,6 +12,7 @@ import argparse
 import importlib.util
 import math
 import os
+import warnings
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from ventorum.panel3d.mesh import mesh_lifting_surface
 from ventorum.panel3d.solver import PanelSolver
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.rate_derivatives import rate_axes_transform
+from ventorum.solvers.relaxed_wake import FACE_LEAKAGE_LIMIT, relax_wake
 from ventorum.utils.parallel import blas_single_thread
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -295,6 +297,97 @@ def _span_convergence() -> str:
     return "\n".join(rows)
 
 
+def _relaxed(aircraft, condition, settings, length: float = 2.0):
+    """Return the rigid VLM result and its relaxed wake for a free length in chords."""
+    with warnings.catch_warnings():
+        # The wake status goes into the text. Do not print the warnings.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        rigid = vt.analyze(aircraft, condition, settings)
+        return rigid, relax_wake(rigid, length=length)
+
+
+def _swept_flap_wake(flap_deg: float, h: float | None, n_panels: int = 8, length: float = 2.0):
+    """Relax the wake of the swept flapped wing of the theory manual.
+
+    The wing has 4 m span, 1 m chord, 45 deg sweep and a full-span flap
+    hinged at 0.75 chord. The angle of attack is 10 deg. Moments are about
+    the point 1.25 m aft of the root leading edge. h [m] is the height
+    of that point, or None for free air.
+    """
+    wing = vt.LiftingSurface(semi_span=2.0, sweep_le=math.radians(45.0), sections=[
+        vt.WingSection(eta, 1.0) for eta in (0.0, 1.0)
+    ], controls=[vt.ControlSurface(hinge_x_c=0.75, deflection=math.radians(flap_deg))])
+    aircraft = vt.Aircraft(surfaces=[wing], ref_point=np.array([1.25, 0.0, 0.0]))
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=n_panels, n_chord=4,
+                                 spacing="uniform", use_symmetry=False)
+    condition = vt.FlightCondition(V_inf=50.0, alpha=math.radians(10.0), h=h)
+    return _relaxed(aircraft, condition, settings, length)
+
+
+def _wake_status(wake) -> str:
+    """Return the result of the wake iteration in a few words."""
+    if wake.converged:
+        return "converged"
+    if "met the iteration test" in wake.trust_note:
+        return "leakage above the limit"
+    return "paths not converged"
+
+
+def _wake_reason(wake) -> str:
+    """Return the reason [text] why the paths stopped, without the leakage sentence."""
+    reason = wake.trust_note.split("Wake did not converge. ", 1)[1]
+    return reason.split(" The peak face leakage", 1)[0].split(" Returning", 1)[0]
+
+
+def relaxed_wake_sections() -> dict[str, str]:
+    """Return the measured relaxed-wake sections of the user and theory manuals."""
+    limit = f"{100 * FACE_LEAKAGE_LIMIT:.3g}%"
+    rows = [
+        "| Condition | Flap [deg] | ΔCL | ΔCm | Peak leakage | Result |",
+        "| --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for name, flap, h in (("Ground effect", 10.0, 0.6), ("Free air", 30.0, None)):
+        rigid, wake = _swept_flap_wake(flap, h)
+        rows.append(
+            f"| {name} | {flap:g} | {wake.totals.CL - rigid.totals.CL:+.7f} | {wake.totals.Cm - rigid.totals.Cm:+.7f} "
+            f"| {100 * wake.face_residual:.1f}% | {_wake_status(wake)} |"
+        )
+    _, fine = _swept_flap_wake(10.0, 0.6, n_panels=12)
+    flap = "\n".join(rows) + (
+        f"\n\nThe limit of the peak leakage is {limit} of flight speed. A result with "
+        "\"leakage above the limit\" met the iteration test of the paths and loads, "
+        "but `converged` is False. With 12 strips per half-span, the peak in ground effect reached "
+        f"{100 * fine.face_residual:.1f}% of flight speed ({_wake_status(fine)})."
+    )
+
+    pitch = []
+    for length in (2.0, 4.0):
+        rigid, wake = _swept_flap_wake(30.0, None, length=length)
+        pitch.append((wake.totals.Cm - rigid.totals.Cm, wake))
+    (short, near), (long, far) = pitch
+    sign = "The sign of the pitch change is unresolved." if short * long < 0 else "The sign of the pitch change is the same."
+    free_length = (
+        f"The change in `Cm` from the rigid value was {short:+.7f} at 2 chords and {long:+.7f} at 4 chords. "
+        f"The peak leakage was {100 * near.face_residual:.1f}% and {100 * far.face_residual:.1f}% of flight speed, "
+        f"against the limit of {limit}. The results are \"{_wake_status(near)}\" at 2 chords "
+        f"and \"{_wake_status(far)}\" at 4 chords. {sign}"
+    )
+
+    # A plain rectangular wing of aspect ratio 6 at low clearance.
+    wing = vt.LiftingSurface(semi_span=3.0, sections=[vt.WingSection(eta, 1.0) for eta in (0.0, 1.0)])
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4)
+    _, low = _relaxed(wing, vt.FlightCondition(alpha=math.radians(8.0), h=0.25), settings)
+    clearance = (
+        "For example, take a plain rectangular wing with 1 m chord and aspect ratio 6 at alpha = 8 deg "
+        "and h/c = 0.25. Use 8 strips per half-span on the default spacing and 4 chordwise panels. "
+    )
+    if low.converged:
+        clearance += f"The wake converged after {low.iterations} updates."
+    else:
+        clearance += f"The wake stopped after {low.iterations} updates with the message \"{_wake_reason(low)}\""
+    return {"relaxed-wake-flap": flap, "relaxed-wake-length": free_length, "relaxed-wake-clearance": clearance}
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     return {
@@ -303,6 +396,7 @@ def measurements() -> dict[str, str]:
         "row-speed": _row_speed(),
         "yaw-damping": _yaw_damping(),
         "span-convergence": _span_convergence(),
+        **relaxed_wake_sections(),
     }
 
 
