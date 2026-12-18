@@ -11,7 +11,9 @@ The tests run the solvers with these functions in place (reference) and
 without them, and compare every output exactly. The bounded cache of the
 system matrix must return the matrix of a new assembly bit for bit and
 must miss when an input changes. The wake velocities of the coupling
-setup agree with the former single contraction to round-off.
+setup agree with the former single contraction to round-off. The lift-only
+probe of the viscous cold start and the deflected shapes of the flap
+continuation give the values of the full computation bit for bit.
 """
 
 from __future__ import annotations
@@ -622,3 +624,50 @@ def test_viscous_results_agree_with_the_former_contraction(monkeypatch, case):
         for x, y in zip(a, b):
             np.testing.assert_allclose(x, y, rtol=TOL_REL, atol=TOL_ABS * max(1.0, float(np.max(np.abs(y)))),
                                        err_msg=name)
+
+
+# ---------------------------------------------------------------------------
+# Lift-only probe and deflected shapes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("height", [None, 0.3])
+def test_lift_only_probe_equals_the_full_solve(height):
+    """The lift-only inviscid solve and the zero-lift angle equal the values of the full solve bit for bit."""
+    from ventorum.panel2d import viscous as vs
+
+    shape = AirfoilShape.naca("4412", n_points=161).coords
+    opts = {} if height is None else {"height": height}
+    full = solve_inviscid(shape, list(vs.ZERO_LIFT_PROBE_ANGLES), **opts)
+    cl_circulation, cl_pressure = sv._solve_inviscid(shape, list(vs.ZERO_LIFT_PROBE_ANGLES), _lift_only=True,
+                                                     **opts)
+    _assert_identical(cl_circulation, full.Cl_circulation)
+    _assert_identical(cl_pressure, full.Cl_pressure)
+    cl = full.Cl_circulation if height is None else full.Cl_pressure
+    a_hi = vs.ZERO_LIFT_PROBE_ANGLES[1]
+    expected = float(-a_hi * cl[0] / (cl[1] - cl[0]))
+    assert vs.zero_lift_angle(shape, dict(height=height, chord_ref=None)) == expected
+    if height is None:
+        # The torch path in free air (one matrix, not batched). The batched torch CPU solve of the
+        # ground path can give wrong values after a change of the torch thread count in the same
+        # process (torch 2.6.0), so this test does not use it.
+        t_circ, t_pres = sv._solve_inviscid(shape, [0.0, 4.0], _lift_only=True, backend="torch")
+        t_full = solve_inviscid(shape, [0.0, 4.0], backend="torch")
+        _assert_identical((t_circ, t_pres), (t_full.Cl_circulation, t_full.Cl_pressure))
+
+
+def test_flapped_continuation_deflects_each_deflection_once(monkeypatch):
+    """solve_viscous_flapped makes the deflected shape of each deflection value once per call."""
+    calls = []
+    real = AirfoilShape.with_flap
+
+    def counted(self, *args, **kwargs):
+        calls.append(kwargs.get("deflection", args[1] if len(args) > 1 else None))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(AirfoilShape, "with_flap", counted)
+    res = solve_viscous_flapped(AirfoilShape.naca("2412", n_points=121), [2.0, 4.0], 1e6, x_hinge=0.75,
+                                deflection_deg=5.0, step_deg=2.5)
+    assert len(calls) == len(set(calls))
+    used = {0.0, 5.0} | {d for details in res.details for d, _, _ in details["step_history"]}
+    assert set(calls) == used

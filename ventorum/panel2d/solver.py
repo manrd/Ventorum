@@ -1124,11 +1124,13 @@ def _sigma_vector(sigma, n_panels, xp, like=None):
     return None if not bool(xp.any(v != 0.0)) else v
 
 
-def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, ground):
+def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, ground, lift_only=False):
     """Return Cl_circulation, Cl_pressure, Cd_pressure, Cm, circulation per body and Cp.
 
     ``gamma`` has shape (..., N). ``nodes`` are the solved coordinates,
     ``nodes_ref`` the body-frame coordinates before rotation (moment).
+    With ``lift_only`` return only (Cl_circulation, Cl_pressure), from the
+    same expressions.
     """
     ps, pe = panel_ends(nodes, layout)
     i1 = layout.idx1 if xp is np else xp.as_tensor(layout.idx1, device=gamma.device)
@@ -1149,7 +1151,6 @@ def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, gro
         pb = xp.as_tensor(pb, dtype=gamma.dtype, device=gamma.device)
     circ = dcirc @ pb
     cl = 2.0 * circ.sum(-1) / chord_ref
-    cp = 1.0 - gamma * gamma
     # Panel mean of Cp = 1 - gamma^2 for gamma linear on the panel (exact
     # integral of the pressure of the linear-vorticity solution).
     cpp = 1.0 - (g1 * g1 + g1 * g2 + g2 * g2) / 3.0
@@ -1172,6 +1173,9 @@ def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, gro
         ca, sa = xp.cos(alpha_rad), xp.sin(alpha_rad)
         cl_p = sy * ca - sx * sa
         cd_p = sy * sa + sx * ca
+    if lift_only:
+        return cl, cl_p
+    cp = 1.0 - gamma * gamma
     qs, qe = panel_ends(nodes_ref, layout)
     rdx = qe[..., 0] - qs[..., 0]
     rdy = qe[..., 1] - qs[..., 1]
@@ -1274,8 +1278,13 @@ def solve_inviscid(
 
 def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot", pivot=None,
                     sigma=None, x_ref=None, chord_ref=None, moment_ref=None,
-                    backend="numpy", device=None, dtype=None, _allow_clockwise=False):
-    """Solve after input checks; allow clockwise image bodies only for internal checks."""
+                    backend="numpy", device=None, dtype=None, _allow_clockwise=False, _lift_only=False):
+    """Solve after input checks; allow clockwise image bodies only for internal checks.
+
+    With ``_lift_only`` return only the arrays (Cl_circulation, Cl_pressure)
+    of the angles [-], from the same expressions as the full result (for the
+    zero-lift probe of the viscous solver).
+    """
     if backend not in ("numpy", "torch"):
         raise ValueError(f"Unknown backend '{backend}'. Supported backends: 'numpy', 'torch'.")
     blist = _body_list(bodies)
@@ -1348,6 +1357,8 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
             sols = sols + sol[None, :, 2]
         gamma = sols[:, :nn]
         alpha_r = ca * 0.0 + (a_rad if xp is np else a_t)
+        if _lift_only:
+            return _loads(xp, gamma, nodes[0], ref, layout, chord_ref, x_ref, alpha_r, False, lift_only=True)
         cl, clp, cdp, cm, circ, cp = _loads(xp, gamma, nodes[0], ref, layout, chord_ref, x_ref, alpha_r, False)
         coords_out = [nodes_ref[s:e] for s, e in layout.node_ranges] if xp is np else \
             [ref[s:e] for s, e in layout.node_ranges]
@@ -1364,6 +1375,8 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         else:
             sol = xp.linalg.solve(A, rhs.unsqueeze(-1)).squeeze(-1)
         gamma = sol[:, :nn]
+        if _lift_only:
+            return _loads(xp, gamma, nodes, ref, layout, chord_ref, x_ref, None, True, lift_only=True)
         cl, clp, cdp, cm, circ, cp = _loads(xp, gamma, nodes, ref, layout, chord_ref, x_ref, None, True)
         coords_per_alpha = [[nodes[k, s:e] for s, e in layout.node_ranges] for k in range(len(alphas))]
         coords_per_alpha = [c[0] if layout.n_bodies == 1 else c for c in coords_per_alpha]

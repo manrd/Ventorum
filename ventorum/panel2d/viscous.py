@@ -1988,14 +1988,16 @@ def zero_lift_angle(body, kw) -> float:
         If the section touches the ground at a probe angle (see
         :func:`ground_contact`).
     """
-    from ventorum.panel2d.solver import solve_inviscid
+    from ventorum.panel2d.solver import _solve_inviscid
 
     h = kw.get("height")
     opts = {} if h is None else {"height": h, "height_reference": kw.get("height_reference", "pivot"),
                                  "pivot": kw.get("pivot")}
     a_hi = ZERO_LIFT_PROBE_ANGLES[1]
-    probe = solve_inviscid(body, list(ZERO_LIFT_PROBE_ANGLES), chord_ref=kw.get("chord_ref"), **opts)
-    cl = probe.Cl_circulation if h is None else probe.Cl_pressure
+    # The probe needs the lift only: the solver does not compute Cp, Cd and Cm.
+    cl_circulation, cl_pressure = _solve_inviscid(body, list(ZERO_LIFT_PROBE_ANGLES), chord_ref=kw.get("chord_ref"),
+                                                  _lift_only=True, **opts)
+    cl = cl_circulation if h is None else cl_pressure
     # The first probe angle is 0 deg.
     return float(-a_hi * cl[0] / (cl[1] - cl[0]))
 
@@ -2640,18 +2642,24 @@ def solve_viscous_flapped(
               base_drag=bool(base_drag))
 
     yh = 0.5 if y_hinge is None else float(y_hinge)
+    # Deflected shapes of this call, by the exact deflection value. The continuation of each
+    # angle steps through the same deflections; the shape of a deflection does not change.
+    shapes: dict = {}
 
     def _deflect(d: float) -> AirfoilShape:
         # Also at a zero deflection: "repanel" and "merge" then add the hinge
         # node of each surface, so the geometry is continuous in the deflection.
-        return base_shape.with_flap(
-            x_hinge=x_hinge,
-            deflection=d,
-            y_hinge=yh,
-            hinge_treatment=hinge_treatment,
-            n_arc=n_arc,
-            n_panels=n_panels,
-        )
+        key = float(d).hex()
+        if key not in shapes:
+            shapes[key] = base_shape.with_flap(
+                x_hinge=x_hinge,
+                deflection=d,
+                y_hinge=yh,
+                hinge_treatment=hinge_treatment,
+                n_arc=n_arc,
+                n_panels=n_panels,
+            )
+        return shapes[key]
 
     def _continue_deflection(alpha: float) -> tuple[dict, tuple | None]:
         total_iterations = 0
