@@ -475,6 +475,34 @@ def test_custom_inverse_distinguishes_a_falling_law_from_a_limited_domain():
     np.testing.assert_array_equal(change, 0.)
 
 
+def test_custom_lift_plateau_is_not_stall():
+    """A flat segment of a custom lift law stops the search, but it does not fall."""
+
+    class Plateau(LinearAirfoil):
+        def Cl(self, alpha):
+            # Rising, exactly flat from 0.03 to 0.05 rad, then rising again.
+            if alpha < 0.03:
+                return 5 * alpha
+            return 0.15 if alpha <= 0.05 else 0.15 + 5 * (alpha - 0.05)
+
+    polars = [Plateau(), Plateau()]
+    clear = np.zeros(2, dtype=bool)
+    # Force angles on the flat segment and above it. Both searches meet the plateau.
+    angles, flags, change = _fixed_lift_read(
+        polars, [[p] for p in polars], np.array([0.4, 0.05]), np.array([0.04, 0.08]), clear,
+        np.zeros(2), clear, clear, clear,
+    )
+    assert np.isnan(angles).all()
+    assert list(flags) == ["inverse unavailable"] * 2
+    np.testing.assert_array_equal(change, 0.)
+    # A target on the rising part below the plateau keeps the attached inverse.
+    angles, stalled, outside = _fixed_lift_angles(
+        polars[:1], np.array([0.1]), np.array([0.02]), np.array([False]),
+    )
+    assert not stalled[0] and not outside[0]
+    assert angles[0] == pytest.approx(0.02, abs=1e-14)
+
+
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("kind", ["linear", "pressure", "circulation"])
 def test_inverse_uses_the_public_lift_law(model, kind):
