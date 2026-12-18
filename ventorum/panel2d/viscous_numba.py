@@ -15,6 +15,11 @@ code on the host (numpy float64):
 * :func:`newton_matrix` gives the Newton matrix in the station variables
   from the Jacobians of :func:`evaluate` (the chain rule of
   :func:`ventorum.panel2d.vii._residual_m`);
+* :func:`shape_and_edge` and :func:`limit_step` give the step control of
+  the Newton and Levenberg-Marquardt steps (the work of
+  :func:`ventorum.panel2d.vii._shape_and_edge` and
+  :func:`ventorum.panel2d.vii._limit_step`, with the rank-2 edge solve of
+  :func:`ventorum.panel2d.vii._rank2_solver`);
 * :func:`sheet_velocity` gives the velocity of the vortex sheet of the
   airfoil at one point (the wake trace of
   :func:`ventorum.panel2d.coupling.build_coupling_system`; linear-vortex
@@ -62,7 +67,8 @@ except ImportError:  # pragma: no cover - numba is a dependency
         return lambda f: f
 
 __all__ = ["HAVE_NUMBA", "evaluate", "evaluate_residuals", "evaluate_coo", "coo_indices", "newton_matrix", "march_side",
-           "march_wake", "flat_lists", "sheet_velocity"]
+           "march_wake", "flat_lists", "sheet_velocity", "shape_and_edge",
+           "limit_step"]
 
 #: Interval kind codes, the same as in :mod:`ventorum.ibl2d.equations`.
 LAMINAR, TURBULENT, WAKE, TRANSITION, POST = 0, 1, 2, 3, 4
@@ -1248,6 +1254,175 @@ def newton_matrix(J, Ju, dd_dx, dd_du, M):
                     p[j] += gk * M[b, k, j]
             for j in range(n):
                 J[b, r, 3 * j + 1] = J[b, r, 3 * j + 1] * dd_dx[b, j] + p[j]
+
+
+
+# ---------------------------------------------------------------------------
+# Newton step limit (the numpy reference: vii._shape_and_edge and vii._limit_step)
+# ---------------------------------------------------------------------------
+
+
+@njit(cache=True, inline="always", error_model="numpy")
+def _rank2_stations(S):
+    """Return the first and the last position of the largest value of S (as numpy.argmax)."""
+    n = S.shape[0]
+    k0 = 0
+    for i in range(1, n):
+        if S[i] > S[k0]:
+            k0 = i
+    k1 = n - 1
+    for i in range(n - 2, -1, -1):
+        if S[i] > S[k1]:
+            k1 = i
+    return k0, k1
+
+
+@njit(cache=True, inline="always", error_model="numpy")
+def _solve2(c00, c01, c10, c11, b0, b1):
+    """Solve a 2 x 2 system by Gaussian elimination with partial pivoting; return (z0, z1, singular).
+
+    G. H. Golub and C. F. Van Loan, "Matrix Computations", 4th ed., 2013,
+    algorithm 3.4.1. A zero pivot is a singular matrix, as in LAPACK.
+    """
+    if abs(c10) > abs(c00):
+        c00, c01, c10, c11 = c10, c11, c00, c01
+        b0, b1 = b1, b0
+    if c00 == 0.0:
+        return 0.0, 0.0, True
+    f = c10 / c00
+    u11 = c11 - f * c01
+    if u11 == 0.0:
+        return 0.0, 0.0, True
+    z1 = (b1 - f * b0) / u11
+    z0 = (b0 - c01 * z1) / c00
+    return z0, z1, False
+
+
+@njit(cache=True, inline="always", error_model="numpy")
+def _shape_edge(x, ui, D, S, mask, k0, k1, v, u, h):
+    """Fill the edge velocities u [-] and the shape factors h [-] of station values x; return a singular flag.
+
+    The same formulas as :func:`ventorum.panel2d.vii._shape_and_edge`: ue
+    solves (I - D diag(S x2)) ue = ui + D ((1 - S) x2) by the rank-2 form
+    (Sherman-Morrison-Woodbury formula; W. W. Hager, SIAM Review 31(2),
+    1989, pp. 221-239; see :func:`ventorum.panel2d.vii._rank2_solver`), and
+    H = delta_star / theta with delta_star = m / ue at the mass-defect
+    stations (1 instead of ue where mask is False). The sums run in another
+    order than the BLAS product of numpy (round-off only).
+    """
+    n = x.shape[0]
+    for j in range(n):
+        v[j] = (1.0 - S[j]) * x[j, 1]
+    a0 = x[k0, 1]
+    a1 = x[k1, 1]
+    for i in range(n):
+        s = 0.0
+        for j in range(n):
+            s += D[i, j] * v[j]
+        u[i] = ui[i] + s
+    c00 = 1.0 - D[k0, k0] * a0
+    c01 = 0.0 - D[k0, k1] * a1
+    c10 = 0.0 - D[k1, k0] * a0
+    c11 = 1.0 - D[k1, k1] * a1
+    z0, z1, bad = _solve2(c00, c01, c10, c11, u[k0], u[k1])
+    if bad:
+        return True
+    for i in range(n):
+        u[i] = u[i] + (D[i, k0] * a0 * z0 + D[i, k1] * a1 * z1)
+        us = u[i] if mask[i] else 1.0
+        h[i] = (S[i] * x[i, 1] + (1.0 - S[i]) * x[i, 1] / us) / x[i, 0]
+    return False
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def shape_and_edge(x, ui, D, S, mask):
+    """Return the edge velocities [-], the shape factors [-] and a singular flag of station values (one case).
+
+    See :func:`ventorum.panel2d.vii._shape_and_edge`.
+    """
+    n = x.shape[0]
+    k0, k1 = _rank2_stations(S)
+    v = np.empty(n)
+    u = np.empty(n)
+    h = np.empty(n)
+    bad = _shape_edge(x, ui, D, S, mask, k0, k1, v, u, h)
+    return u, h, bad
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def limit_step(x0, d, ui, D, S, mask, third):
+    """Return the step factor of a Newton or Levenberg-Marquardt step and a singular flag (one case).
+
+    The rule of :func:`ventorum.panel2d.vii._limit_step`: theta and the
+    second variable at the stations of ``mask`` and the third variable at
+    the stations ``third`` fall by at most 50 % and rise by at most 200 %;
+    then the factor is halved (at most 60 times) until theta and the second
+    variable stay positive, ue stays positive and H - 1 falls by at most
+    50 %. A step that is not finite gives 0.
+    """
+    n = x0.shape[0]
+    for i in range(n):
+        for j in range(3):
+            if not math.isfinite(d[i, j]):
+                return 0.0, False
+    dec = 0.0
+    inc = 0.0
+    nan = False
+    for col in range(2):
+        for i in range(n):
+            if mask[i]:
+                r = d[i, col] / x0[i, col]
+                if r != r:
+                    nan = True
+                else:
+                    if -r > dec:
+                        dec = -r
+                    if r > inc:
+                        inc = r
+    for t in range(third.shape[0]):
+        i = third[t]
+        r = d[i, 2] / x0[i, 2]
+        if r != r:
+            nan = True
+        else:
+            if -r > dec:
+                dec = -r
+            if r > inc:
+                inc = r
+    lam = 1.0
+    if not nan:
+        if dec > 0.0 and 0.5 / dec < lam:
+            lam = 0.5 / dec
+        if inc > 0.0 and 2.0 / inc < lam:
+            lam = 2.0 / inc
+    k0, k1 = _rank2_stations(S)
+    v = np.empty(n)
+    u = np.empty(n)
+    h0 = np.empty(n)
+    h = np.empty(n)
+    xt = np.empty((n, 3))
+    if _shape_edge(x0, ui, D, S, mask, k0, k1, v, u, h0):
+        return 0.0, True
+    for _ in range(60):
+        for i in range(n):
+            for j in range(3):
+                xt[i, j] = x0[i, j] + lam * d[i, j]
+        ok = True
+        for i in range(n):
+            if mask[i] and not (xt[i, 0] > 0.0 and xt[i, 1] > 0.0):
+                ok = False
+                break
+        if ok:
+            if _shape_edge(xt, ui, D, S, mask, k0, k1, v, u, h):
+                return 0.0, True
+            for i in range(n):
+                if mask[i] and not (u[i] > 0.0 and h[i] > 1.0 + 0.5 * (h0[i] - 1.0)):
+                    ok = False
+                    break
+            if ok:
+                return lam, False
+        lam *= 0.5
+    return 0.0, False
 
 
 # ---------------------------------------------------------------------------

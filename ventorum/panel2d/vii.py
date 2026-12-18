@@ -1780,7 +1780,17 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
 
 
 def _shape_and_edge(x, ui, D, S, mask):
-    """Return the edge velocities and shape factors of station values (numpy)."""
+    """Return the edge velocities and shape factors of station values (numpy).
+
+    With ``_FAST`` the compiled kernel
+    :func:`ventorum.panel2d.viscous_numba.shape_and_edge` computes the same
+    formulas (the sums run in a different order: round-off only).
+    """
+    if _FAST and _vnb.HAVE_NUMBA:
+        u, h, singular = _vnb.shape_and_edge(x, ui, D, S, mask)
+        if singular:
+            raise np.linalg.LinAlgError("Singular matrix")
+        return u, h
     rhs = ui + D @ ((1.0 - S) * x[:, 1])
     if _FAST:
         u = _rank2_solver(_NUMPY_BE, D[None], S[None], x[None, :, 1])(rhs[None])[0]
@@ -1796,7 +1806,16 @@ def _limit_step(setup, st, x0, d, ui, D, S, mask):
 
     theta, m (or delta_star) and sqrt(Ctau) fall by at most 50 % and rise
     by at most 200 %, H - 1 falls by at most 50 % and ue stays positive.
+    With ``_FAST`` the whole backtracking loop runs in the compiled kernel
+    :func:`ventorum.panel2d.viscous_numba.limit_step` (the same rule; the
+    edge velocities agree to round-off). A singular edge system raises
+    numpy.linalg.LinAlgError, as the numpy code.
     """
+    if _FAST and _vnb.HAVE_NUMBA:
+        lam, singular = _vnb.limit_step(x0, d, ui, D, S, mask, _third_turbulent(setup, st))
+        if singular:
+            raise np.linalg.LinAlgError("Singular matrix")
+        return float(lam)
     if not np.all(np.isfinite(d)):
         return 0.0
     third = _third_turbulent(setup, st)

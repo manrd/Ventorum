@@ -133,3 +133,80 @@ def test_lm_direction_equals_the_dense_diagonal_sum(monkeypatch, mu):
     assert len(seen) == 2
     np.testing.assert_array_equal(seen[0], ref0)
     np.testing.assert_array_equal(seen[1], ref1)
+
+
+# ---------------------------------------------------------------------------
+# Step limit
+# ---------------------------------------------------------------------------
+
+
+def _edge_system(seed=0, nbat=2, n=40):
+    rng = np.random.default_rng(seed)
+    D = 0.05 * rng.standard_normal((nbat, n, n))
+    S = np.zeros((nbat, n))
+    for b in range(nbat):
+        S[b, [3 + b, n - 5 - b]] = 1.0
+    x2 = rng.uniform(1e-3, 2.0, (nbat, n))
+    return D, S, x2
+
+
+def test_compiled_shape_factors_raise_for_a_singular_edge_system(monkeypatch):
+    """A singular edge system raises numpy.linalg.LinAlgError, as the LAPACK solve of the reference."""
+    D, S, x2 = _edge_system(nbat=1)
+    k0, k1 = np.flatnonzero(S[0])
+    # The first column of the 2 x 2 matrix is exactly zero: D[k0, k0] x2[k0] = 1, D[k1, k0] = 0.
+    x2[0, k0] = 0.5
+    D[0, :, k0] = 0.0
+    D[0, k0, k0] = 2.0
+    n = x2.shape[1]
+    x = np.column_stack([np.ones(n), x2[0], np.ones(n)])
+    mask = np.ones(n, dtype=bool)
+    with pytest.raises(np.linalg.LinAlgError):
+        vii._shape_and_edge(x, np.ones(n), D[0], S[0], mask)
+    # This synthetic system has no setup: no station carries sqrt(Ctau).
+    monkeypatch.setattr(vii, "_third_turbulent", lambda setup, st: np.zeros(0, dtype=np.int64))
+    with pytest.raises(np.linalg.LinAlgError):
+        vii._limit_step(None, None, x, 0.1 * x, np.ones(n), D[0], S[0], mask)
+
+
+def _reference(monkeypatch):
+    """Select the numpy reference code of vii in this test."""
+    monkeypatch.setattr(vii, "_FAST", False)
+
+
+def _real_state():
+    # A 121-point section: its free-air cache entry is not that of a 161-point workload of the parity set.
+    su = _setup("2412", 4.0, n_points=121, n_wake=30)
+    st = vii.initial_state(su, sweeps=3)
+    ui, D = vii._coupling_matrices(su, st)
+    return su, st, ui, D, vii._dstar_mask(su, st).astype(float), vii._station_mask(su, st)
+
+
+def test_compiled_shape_factors_agree_with_the_reference(monkeypatch):
+    """The compiled edge velocities and shape factors agree with the numpy reference to round-off."""
+    su, st, ui, D, S, mask = _real_state()
+    u, h = vii._shape_and_edge(st.x, ui, D, S, mask)
+    _reference(monkeypatch)
+    u_ref, h_ref = vii._shape_and_edge(st.x, ui, D, S, mask)
+    np.testing.assert_allclose(u[mask], u_ref[mask], rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(h[mask], h_ref[mask], rtol=1e-12)
+
+
+def test_compiled_step_limit_equals_the_reference(monkeypatch):
+    """The compiled backtracking loop gives the same step factors as the numpy reference.
+
+    The factors are powers of one half times the first factor, so round-off in the edge velocities
+    changes a factor only at an exact tie of a test; the random directions here have none.
+    """
+    su, st, ui, D, S, mask = _real_state()
+    rng = np.random.default_rng(3)
+    steps = [st.x * scale * rng.standard_normal(st.x.shape) for scale in (0.05, 0.3, 1.0, 4.0, 30.0) for _ in range(8)]
+    bad = st.x * 0.1
+    bad[5, 1] = np.nan
+    steps.append(bad)
+    fast = [vii._limit_step(su, st, st.x, d, ui, D, S, mask) for d in steps]
+    _reference(monkeypatch)
+    ref = [vii._limit_step(su, st, st.x, d, ui, D, S, mask) for d in steps]
+    assert fast == ref
+    assert fast[-1] == 0.0
+    assert len(set(fast)) > 3
