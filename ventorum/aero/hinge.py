@@ -191,7 +191,8 @@ def _bound_forces(result: SolverResult, panels: np.ndarray) -> tuple[np.ndarray,
         U = U + w_rot   # body rates: the onset at each force point
     model = lattice.geom_cache.get("body_model")
     if model is not None and model.tail.any():
-        U = U + model.wash(P, lattice.panel_strip[panels], cond, d.get("ref_point"))
+        U = U + model.for_ground(d.get("ground")).wash(
+            P, lattice.panel_strip[panels], cond, d.get("ref_point"))
     l_vec = lattice.b[panels] - lattice.a[panels]
     F = float(cond.rho) * gamma[panels, None] * cross3(U + v, l_vec)
     return P, F
@@ -253,13 +254,14 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     Chordwise mode: the force on the bound vortex of each flap panel is
     ``rho Gamma (U + v) x l``. The onset ``U`` [m/s] includes the free stream,
     rotation about the moment reference point and body wash on the tails
-    selected by the solver. Evaluate the wash and the induced velocity
-    ``v`` [m/s] at the flap force points. The vortex kernel uses the
-    ground images, the wake and, at Mach > 0, the Goethert mapping of the
-    case. Omit the forces on the chordwise legs. The two legs of one
-    horseshoe carry opposite vorticity over the same chordwise interval.
-    Their moments about the hinge cancel except for the difference of
-    the induced velocity at the two legs. The hinge moment converges slowly
+    selected by the solver. With a ground plane, the ground-bound body model
+    adds the direct and image wash of each exposed tail. Evaluate the wash
+    and the induced velocity ``v`` [m/s] at the flap force points. The vortex
+    kernel uses the ground images, the wake and, at Mach > 0, the Goethert
+    mapping of the case. Omit the forces on the chordwise legs. The two legs
+    of one horseshoe carry opposite vorticity over the same chordwise
+    interval. Their moments about the hinge cancel except for the difference
+    of the induced velocity at the two legs. The hinge moment converges slowly
     with the number of chordwise panels. The thin-airfoil load is
     logarithmic at the hinge.
 
@@ -273,7 +275,8 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     with ``alpha_L0`` the zero-lift angle of the deflected strip section and
     ``tau`` the flap effectiveness. With body rates or body wash, each strip
     uses the local onset dynamic pressure ``0.5 rho |U_qc|^2`` [Pa] at the
-    quarter chord, as in the section loads. In the linear range ``alpha_fp`` is
+    quarter chord, as in the section loads. The body wash uses the body model
+    bound to the ground plane of the result. In the linear range ``alpha_fp`` is
     ``Cl beta / a0 - tau delta``. The Prandtl-Glauert pressure rule
     (H. Glauert, Proc. R. Soc. Lond. A 118, 1928) scales the section
     hinge moment by ``1 / beta`` at that angle. The camber of the base
@@ -333,7 +336,13 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
         model = lattice.geom_cache.get("body_model")
         rated = has_rates(cond)
         if rated or (model is not None and model.tail.any()):
-            speed = strip_onset_speed(lattice, cond, d.get("ref_point"))
+            ground = d.get("ground")
+            onset_lattice = lattice
+            if model is not None and ground is not None:
+                from ventorum.bodies.coupling import case_lattice
+
+                onset_lattice = case_lattice(lattice, ground)
+            speed = strip_onset_speed(onset_lattice, cond, d.get("ref_point"))
             q_strip = 0.5 * float(cond.rho) * speed * speed
             if not rated:
                 # Keep the exact free-stream pressure on strips without wash.

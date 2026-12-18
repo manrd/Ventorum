@@ -11,12 +11,20 @@ import numpy as np
 import pytest
 
 import ventorum as vt
-from ventorum.aero.hinge import _hinge_line, hinge_moments
+from ventorum.aero.hinge import _copies, _hinge_line, hinge_moments
 from ventorum.aero.loads import _near_field_velocity, strip_onset_speed
-from ventorum.aero.system import UnknownMap, build_sources, freestream_direction, make_ground_plane, panel_targets
+from ventorum.aero.system import (
+    UnknownMap,
+    build_sources,
+    freestream_direction,
+    make_ground_plane,
+    panel_targets,
+    rotation_velocity,
+)
 from ventorum.aero.vortex import induced_velocity
 from ventorum.airfoil import airfoil
 from ventorum.bodies import SlenderBody
+from ventorum.bodies.coupling import case_lattice
 from ventorum.core.errors import InputError
 from ventorum.geometry.controls import flap_effectiveness, hinge_moment_derivatives
 from ventorum.geometry.lattice import build_lattice
@@ -114,8 +122,10 @@ def test_ground_effect_qc_antisymmetric_root_hinge_ahead_of_qc():
 # Defect 2: section-mode hinge moments with body rates use local dynamic pressure
 # ---------------------------------------------------------------------------
 
-def _section_hinge_from_q_loc(res: vt.SolverResult, item) -> tuple[float, float]:
-    lat = res.details["lattice"]
+def _section_hinge_from_q_loc(
+    res: vt.SolverResult, item, onset_lattice=None,
+) -> tuple[float, float]:
+    lat = res.details["lattice"] if onset_lattice is None else onset_lattice
     cond = res.condition
     alpha_eff = np.asarray(res.details["loads"].alpha_eff, dtype=float)
     speed = strip_onset_speed(lat, cond, res.details.get("ref_point"))
@@ -305,6 +315,205 @@ def test_elevator_wash_preserves_wing_flap_pressure():
             assert item == ref
         else:
             assert item.H != ref.H
+
+
+# ---------------------------------------------------------------------------
+# Ground-effect body image wash and result plane in hinge moments
+# ---------------------------------------------------------------------------
+
+def _ground_reviewer_aircraft(height: float, *, wing_controls=()) -> vt.Aircraft:
+    """Return the reviewer ground case: slender hull, clear tail and full-span elevator."""
+    tail = vt.LiftingSurface(
+        name="Tail", position=np.array([4.0, 0.0, height]), semi_span=1.5,
+        controls=[vt.ControlSurface("elevator", 0.0, 1.0, hinge_x_c=0.75, deflection=0.09, symmetric=True)],
+        sections=[vt.WingSection(y_frac=y, chord=0.6) for y in (0.0, 1.0)],
+    )
+    wing = vt.LiftingSurface(controls=list(wing_controls))
+    body = SlenderBody(
+        x=[-3.0, 1.0, 6.0], width=[0.0, 0.4, 0.0], height=[0.0, 0.4, 0.0], name="Hull",
+    )
+    return vt.Aircraft(surfaces=[wing, tail], bodies=[body])
+
+
+def _solve_ground_reviewer(
+    method: str, n_chord: int, pitch_rate: float, *, height: float = 0.45,
+    bodies: bool = True, wing_controls=(),
+) -> vt.SolverResult:
+    """Solve the reviewer ground case with the given method, mesh, rate and tail height."""
+    ac = _ground_reviewer_aircraft(height, wing_controls=wing_controls)
+    if not bodies:
+        ac = replace(ac, bodies=[])
+    cond = vt.FlightCondition(
+        V_inf=30.0, rho=1.2, alpha=0.06, beta=0.02, q=pitch_rate, phi=0.04, h=3.0,
+    )
+    settings = vt.SolverSettings(
+        solver_type=method, n_panels=10, n_chord=n_chord, tolerance=1e-13, wake_alignment="freestream",
+    )
+    return _quiet(vt.analyze, ac, cond, settings)
+
+
+def _chordwise_hinge_reference(result: vt.SolverResult, side: str, wash_mode: str) -> float:
+    """Integrate the bound-vortex hinge moment [N m] with the selected body wash."""
+    d = result.details
+    lat = d["lattice"]
+    cond = result.condition
+    rp = d.get("ref_point")
+    ground = d.get("ground")
+    gamma = np.asarray(d["gamma"], dtype=float)
+    info = lat.control_info[0]
+    h = float(info["hinge_x_c_eff"])
+    strips = next(idx for name, idx in _copies(lat, info, None) if name == side)
+    panel_rows = []
+    chunks = []
+    for s in strips:
+        row = int(s) * lat.n_chord + np.arange(lat.n_chord)
+        x0 = np.concatenate([[0.0], np.cumsum(lat.panel_length[row])[:-1]]) / lat.chord[int(s)]
+        sel = row[x0 >= h - 1e-9]
+        panel_rows.append((int(s), sel, sum(len(c) for c in chunks)))
+        chunks.append(sel)
+    flat = np.concatenate(chunks)
+    P = lat.force_points[flat]
+    U = float(cond.V_inf) * freestream_direction(cond.alpha, cond.beta)[None, :]
+    w_rot = rotation_velocity(cond, P, rp)
+    if w_rot is not None:
+        U = U + w_rot
+    if wash_mode != "none":
+        model = lat.geom_cache["body_model"]
+        if wash_mode == "direct":
+            wash = model.wash(P, lat.panel_strip[flat], cond, rp)
+        elif wash_mode == "ground":
+            wash = model.for_ground(ground).wash(P, lat.panel_strip[flat], cond, rp)
+        else:
+            raise ValueError(f"Unknown wash mode {wash_mode!r}.")
+        U = U + wash
+    umap = UnknownMap(unknown_panels=np.arange(lat.n_panels), panel_column=np.arange(lat.n_panels), symmetric=False)
+    src = build_sources(lat, np.asarray(d["wake_dir"], dtype=float), umap, ground)
+    v = induced_velocity(P, src, gamma, panel_targets(lat, flat))
+    F = float(cond.rho) * gamma[flat, None] * cross3(U + v, lat.b[flat] - lat.a[flat])
+    H = 0.0
+    for s, sel, offset in panel_rows:
+        mid, axis = _hinge_line(lat, s, h)
+        rows = slice(offset, offset + len(sel))
+        H += float(np.sum(cross3(P[rows] - mid, F[rows]) @ axis))
+    return H
+
+
+@pytest.mark.parametrize("rate", [0.0, 0.12])
+@pytest.mark.parametrize("method", ["linear", "nonlinear", "vlm"])
+def test_ground_clear_tail_section_hinge_uses_result_plane(method, rate):
+    """Use the result ground plane for the body wash of the section onset speed."""
+    result = _solve_ground_reviewer(method, 1, rate)
+    assert "Body wash on Tail." in result.details["notes"]
+    lat = result.details["lattice"]
+    cond = result.condition
+    rp = result.details["ref_point"]
+    ground = result.details["ground"]
+    on = case_lattice(lat, ground)
+    tail = lat.surfaces[1].strips
+    span = result.spanwise[1]
+    local = span.local_lift / (cond.rho * span.gamma)
+    plane_speed = strip_onset_speed(on, cond, rp)
+    no_plane_speed = strip_onset_speed(lat, cond, rp)
+    np.testing.assert_allclose(plane_speed[tail], local, rtol=1e-11, atol=1e-12)
+    assert np.max(np.abs(no_plane_speed[tail] - local)) > 1e-5
+    items = hinge_moments(result)
+    assert {item.mode for item in items} == {"section"}
+    for item in items:
+        H_plane, Ch_plane = _section_hinge_from_q_loc(result, item, on)
+        H_direct, _ = _section_hinge_from_q_loc(result, item)
+        assert item.H == pytest.approx(H_plane, rel=1e-12, abs=1e-12)
+        assert item.Ch == pytest.approx(Ch_plane, rel=1e-12, abs=1e-14)
+        image_delta = H_plane - H_direct
+        assert image_delta > 0.0
+        assert abs(image_delta) > 1e-6
+        assert item.H - H_direct == pytest.approx(image_delta, rel=1e-12, abs=1e-14)
+    if method == "linear" and rate == 0.12:
+        right = next(item for item in items if item.side == "right")
+        assert right.H == pytest.approx(-1.63947325946, rel=0.0, abs=1e-9)
+        H_direct, _ = _section_hinge_from_q_loc(result, right)
+        assert H_direct == pytest.approx(-1.63949118727, rel=0.0, abs=1e-9)
+
+
+@pytest.mark.parametrize("rate", [0.0, 0.12])
+def test_ground_clear_tail_chordwise_vlm_hinge(rate):
+    """Include direct and image body wash in the chordwise bound-vortex force."""
+    result = _solve_ground_reviewer("vlm", 4, rate)
+    assert "Body wash on Tail." in result.details["notes"]
+    cond = result.condition
+    lat = result.details["lattice"]
+    rp = result.details["ref_point"]
+    ground = result.details["ground"]
+    model = lat.geom_cache["body_model"]
+    direct_wash = model.wash(lat.force_points, lat.panel_strip, cond, rp)
+    ground_wash = model.for_ground(ground).wash(lat.force_points, lat.panel_strip, cond, rp)
+    assert np.max(np.abs(ground_wash - direct_wash)) > 1e-6
+    items = {item.side: item for item in hinge_moments(result)}
+    assert {item.mode for item in items.values()} == {"chordwise"}
+    for side in ("right", "left"):
+        H_bare = _chordwise_hinge_reference(result, side, "none")
+        H_direct = _chordwise_hinge_reference(result, side, "direct")
+        H_ground = _chordwise_hinge_reference(result, side, "ground")
+        assert H_direct - H_bare < 0.0
+        assert H_ground - H_direct < 0.0
+        assert abs(H_ground - H_direct) > 1e-8
+        assert items[side].H == pytest.approx(H_ground, rel=1e-12, abs=1e-14)
+        if rate == 0.12 and side == "right":
+            assert H_bare == pytest.approx(-1.75867998318, rel=0.0, abs=1e-9)
+            assert H_direct == pytest.approx(-1.75901257601, rel=0.0, abs=1e-9)
+            assert H_ground == pytest.approx(-1.75902561486, rel=0.0, abs=1e-9)
+
+
+@pytest.mark.parametrize("rate", [0.0, 0.12])
+@pytest.mark.parametrize(
+    "method,n_chord", [("linear", 1), ("nonlinear", 1), ("vlm", 1), ("vlm", 4)],
+)
+def test_ground_crossing_tail_gets_no_hinge_wash(method, n_chord, rate):
+    """A tail through the body has no direct or image hinge wash in ground effect."""
+    result = _solve_ground_reviewer(method, n_chord, rate, height=0.0)
+    assert "Body wash on no surfaces." in result.details["notes"]
+    lat = result.details["lattice"]
+    model = lat.geom_cache["body_model"]
+    assert not model.tail.any()
+    cond = result.condition
+    ground = result.details["ground"]
+    wash = model.for_ground(ground).wash(
+        lat.force_points, lat.panel_strip, cond, result.details["ref_point"],
+    )
+    assert np.array_equal(wash, np.zeros_like(wash))
+    clean = _solve_ground_reviewer(method, n_chord, rate, height=0.0, bodies=False)
+    fixed = replace(result, details={**result.details, "lattice": clean.details["lattice"]})
+    assert hinge_moments(result) == hinge_moments(fixed)
+
+
+@pytest.mark.parametrize("rate", [0.0, 0.12])
+@pytest.mark.parametrize("method,n_chord", [("linear", 1), ("vlm", 4)])
+def test_ground_wing_control_has_no_body_wash(method, n_chord, rate):
+    """A wing flap keeps its hinge moments when only the clear tail gets body wash."""
+    wing_controls = [vt.ControlSurface("flap", 0.0, 0.5, deflection=0.05)]
+    result = _solve_ground_reviewer(method, n_chord, rate, wing_controls=wing_controls)
+    clean = _solve_ground_reviewer(method, n_chord, rate, bodies=False, wing_controls=wing_controls)
+    fixed = replace(result, details={**result.details, "lattice": clean.details["lattice"]})
+    actual = {(item.control, item.side): item for item in hinge_moments(result)}
+    reference = {(item.control, item.side): item for item in hinge_moments(fixed)}
+    assert {key[0] for key in actual} == {"flap", "elevator"}
+    for key, item in actual.items():
+        if key[0] == "flap":
+            assert item == reference[key]
+        else:
+            assert item.H != reference[key].H
+
+
+@pytest.mark.parametrize("method,n_chord", [("linear", 1), ("vlm", 4)])
+def test_ground_no_body_hinge_moments_bit_identical(method, n_chord):
+    """A ground case without bodies keeps its previous hinge moments bit for bit."""
+    result = _solve_ground_reviewer(method, n_chord, 0.12, bodies=False)
+    items = hinge_moments(result)
+    if method == "linear":
+        fixed = replace(result, details={**result.details, "ground": None})
+        assert items == hinge_moments(fixed)
+    else:
+        for item in items:
+            assert item.H == _chordwise_hinge_reference(result, item.side, "none")
 
 
 # ---------------------------------------------------------------------------
