@@ -327,6 +327,7 @@ def solve_pressure_kutta(
     rates: bool = False,
     *,
     edge: _EdgeGradient | None = None,
+    g_z: np.ndarray | None = None,
 ) -> PressureKuttaResult:
     """Iterate the wake strengths to zero trailing-edge pressure jump.
 
@@ -374,6 +375,12 @@ def solve_pressure_kutta(
     edge : _EdgeGradient or None, optional
         Common edge fit for the field and all sensitivity columns.
         Without a common edge, use the independent panel gradients.
+    g_z : numpy.ndarray or None, optional
+        Surface gradients of the columns of *z_full* before the edge fit,
+        ``surface_gradient(grad_op, z_full)``, with shape (Nf, 3, Nu) in
+        1/m. They depend only on the configuration, so a sweep of
+        conditions can compute them once. The function does not change
+        this array. None computes them here.
 
     Returns
     -------
@@ -398,17 +405,19 @@ def solve_pressure_kutta(
         )
 
     return _iterate_pressure(
-        mu_f, z_f, grad_op, up_idx, lo_idx, normals_full, v_on, v_inf_f, rates, max_iter, tol, edge,
+        mu_f, z_f, grad_op, up_idx, lo_idx, normals_full, v_on, v_inf_f, rates, max_iter, tol, edge, g_z,
     )
 
 
 def _iterate_pressure(
     mu_f, z_f, grad_op, up_idx, lo_idx, normals_full, v_on, v_inf_f, rates,
-    max_iter=MAX_ITERATIONS, tol=TOLERANCE, edge=None,
+    max_iter=MAX_ITERATIONS, tol=TOLERANCE, edge=None, g_z=None,
 ):
     """Start Newton at Morino, with an optional auxiliary edge potential.
 
     Body doublets are in m^2/s. Onset and free-stream speeds are in m/s.
+    *g_z* holds the surface gradients of the columns of *z_f* [1/m], or
+    None to compute them.
     """
     def evaluate(mu, correction):
         if edge is None:
@@ -418,7 +427,11 @@ def _iterate_pressure(
         return compute_surface_velocity_and_cp(v_on, normals_full, grad, v_inf_f, rates)
 
     # Gradients of all sensitivity columns: shape (Nf, 3, Nu).
-    g_z = surface_gradient(grad_op, z_f)
+    if g_z is None:
+        g_z = surface_gradient(grad_op, z_f)
+    elif edge is not None:
+        # The edge fit changes the gradients in place. Keep the input.
+        g_z = np.array(g_z, copy=True)
     if edge is not None:
         edge.apply(g_z, np.eye(z_f.shape[1]))
     return _newton_pressure(mu_f, z_f, evaluate, g_z, up_idx, lo_idx, v_inf_f, max_iter, tol, edge)

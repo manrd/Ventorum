@@ -152,3 +152,112 @@ def test_gradient_superposition_keeps_einsum_bits(n_conditions):
     grad = rng.standard_normal((50, 6, 3))
     weights = rng.standard_normal((n_conditions, 6))
     _bits(_gradient_superposition(weights, grad), np.einsum("ck,nkd->cnd", weights, grad, order="C"))
+
+
+# ----------------------------------------------------------------------
+# Pressure Kutta sweeps: kept wake response gradients and Trefftz factors
+# ----------------------------------------------------------------------
+
+
+def _old_trefftz_pair(self, cfg, mu_full, condition, coeffs, wake_gamma=None):
+    """Return the Trefftz terms with the functions of each condition (the earlier path)."""
+    from ventorum.panel3d.post import _trefftz_drag_and_yaw, _trefftz_side_force
+    from ventorum.panel3d.solver import _ASYM_COLS
+
+    cdi, cn = _trefftz_drag_and_yaw(
+        cfg.full_wake, mu_full, float(condition.V_inf), float(condition.rho), self.S_ref,
+        wake_dir=cfg.wake_dir, ground=cfg.ground, wake_gamma=wake_gamma,
+        yaw=(condition, self.b_ref, self.ref_point),
+    )
+    cy = _trefftz_side_force(
+        cfg.full_wake, mu_full, condition, self.S_ref, wake_dir=cfg.wake_dir, wake_gamma=wake_gamma,
+    )
+    if (self.mesh.half and not np.any(np.asarray(coeffs)[list(_ASYM_COLS)] != 0.0)
+            and float(self.ref_point[1]) == 0.0):
+        cn = 0.0
+        cy = 0.0
+    return cdi, cn, cy
+
+
+@pytest.mark.parametrize("half", [True, False])
+def test_trefftz_pair_keeps_bits(half):
+    """The free-air Trefftz terms from kept factors have the bits of the functions of each condition."""
+    kwargs = {} if half else {"dihedral_deg": 5.0, "sweep_deg": 12.0}
+    solver = PanelSolver(_mesh(half=half, **kwargs), backend="numpy", cpu_lu="scipy",
+                         ref_point=np.array([0.25, 0.0, 0.02]))
+    conditions = (_conditions([-3.0, 2.0, 7.0]) + [replace(c, beta=0.04, p=0.03, r=-0.02, q=0.01)
+                                                   for c in _conditions([1.0, 5.0])]
+                  + [replace(c, V_inf=0.0) for c in _conditions([2.0])])
+    solver.solve_conditions(conditions[:-1])
+    cfg = solver._configs[("free",)]
+    rng = np.random.default_rng(3)
+    for condition in conditions:
+        coeffs = solver._condition_coeffs(condition)
+        mu_full = solver._reconstruct_full_mu(cfg.unit_mu, coeffs)
+        strips = len(cfg.full_wake.wake_up)
+        for gamma in (None, rng.standard_normal(strips)):
+            new = solver._trefftz_pair(cfg, mu_full, condition, coeffs, wake_gamma=gamma)
+            old = _old_trefftz_pair(solver, cfg, mu_full, condition, coeffs, wake_gamma=gamma)
+            for a, b in zip(new, old, strict=True):
+                assert type(a) is type(b) or isinstance(a, float)
+                _bits(np.float64(a), np.float64(b))
+
+
+@pytest.mark.parametrize("half", [True, False])
+def test_pressure_sweep_keeps_bits(half, monkeypatch):
+    """A pressure Kutta sweep with kept gradients and factors keeps every result bit."""
+    from ventorum.panel3d import solver as solver_module
+
+    kwargs = {} if half else {"dihedral_deg": 5.0}
+    mesh = _mesh(half=half, **kwargs)
+    conditions = (_conditions([0.0, 2.0, 4.0, 6.0]) + [replace(c, beta=0.03) for c in _conditions([3.0, 5.0])]
+                  + [replace(c, q=0.05) for c in _conditions([1.0])])
+    new = PanelSolver(mesh, backend="numpy", cpu_lu="scipy", kutta="pressure")
+    res_new = new.solve_conditions(conditions)
+    assert all(not cfg.pressure_grad for cfg in new._configs.values())
+
+    old = PanelSolver(mesh, backend="numpy", cpu_lu="scipy", kutta="pressure")
+    old._trefftz_pair = types.MethodType(_old_trefftz_pair, old)
+    original = solver_module.solve_pressure_kutta
+    calls = []
+
+    def without_kept_gradients(*args, g_z=None, **kwargs):
+        calls.append(g_z is not None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(solver_module, "solve_pressure_kutta", without_kept_gradients)
+    res_old = old.solve_conditions(conditions)
+    assert calls and all(calls)
+    _results_bits(res_new, res_old)
+
+
+def test_pressure_gradients_follow_the_wake_response():
+    """Kept gradients follow a new wake response and refuse a change in place."""
+    solver = PanelSolver(_mesh(), backend="numpy", cpu_lu="scipy", kutta="pressure")
+    condition = _conditions([3.0])[0]
+    first = solver.solve(condition)
+    cfg = solver._configs[("free",)]
+    z_solve, z_full, up, lo, expand = cfg.pressure_wake["sym"]
+    with pytest.raises(ValueError):
+        z_full[0, 0] += 1.0
+    solver._evaluate_pressure_result(cfg, condition)
+    kept_z, kept_g = cfg.pressure_grad["sym"]
+    assert kept_z is z_full and not kept_g.flags.writeable
+    # A new wake response (here the same values in a new array, then a
+    # scaled one) gets new gradients.
+    cfg.pressure_wake["sym"] = (z_solve, np.array(z_full), up, lo, expand)
+    _results_bits([solver._evaluate_pressure_result(cfg, condition)], [first])
+    assert cfg.pressure_grad["sym"][0] is cfg.pressure_wake["sym"][1]
+    scaled = (1.5 * z_solve, 1.5 * z_full, up, lo, expand)
+    cfg.pressure_wake["sym"] = scaled
+    changed = solver._evaluate_pressure_result(cfg, condition)
+    fresh = PanelSolver(_mesh(), backend="numpy", cpu_lu="scipy", kutta="pressure")
+    fresh.solve(condition)
+    fresh_cfg = fresh._configs[("free",)]
+    fresh_cfg.pressure_wake["sym"] = scaled
+    fresh_cfg.pressure_grad.clear()
+    _results_bits([changed], [fresh._evaluate_pressure_result(fresh_cfg, condition)])
+    # The scaled response changes the wake corrections and the loads.
+    assert changed.CL != first.CL
+    solver._drop_factors(cfg)
+    assert not cfg.pressure_grad

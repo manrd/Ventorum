@@ -374,6 +374,10 @@ class _Configuration:
     # Pressure Kutta wake response per symmetry case ("sym" or "asym").
     # Its bytes count in the factor pool; it is dropped with the factors.
     pressure_wake: dict = field(default_factory=dict)
+    # Surface gradients [1/m] of the full-mesh wake response per symmetry
+    # case, with the response that they belong to. The solve keeps them for
+    # the conditions of one group only, as the strips.
+    pressure_grad: dict = field(default_factory=dict)
 
 
 def _standardize_panels(panels: np.ndarray, nodes: np.ndarray | None = None) -> np.ndarray:
@@ -876,6 +880,7 @@ class PanelSolver:
                 self._factors_dropped += 1
         cfg.ground_anchor = False
         cfg.pressure_wake.clear()
+        cfg.pressure_grad.clear()
         if self._viscous_strips is not None:
             cfg.viscous_units = None
             cfg.viscous_wake = None
@@ -2117,21 +2122,78 @@ class PanelSolver:
         (:func:`ventorum.panel3d.post.compute_trefftz_side_force`). A
         symmetric flow on a half mesh (no asymmetric onset in *coeffs*)
         gives 0 exactly for both, as in the vortex lattice.
+
+        In free air (body-axis wake, no ground) the configuration keeps the
+        Trefftz factors, arms and segments of its wake for all conditions.
+        These give the same floating-point operations as
+        :func:`ventorum.panel3d.post._trefftz_drag_and_yaw` and
+        :func:`ventorum.panel3d.post._trefftz_side_force`, and therefore
+        the same bits, without the trace geometry of each condition. In
+        ground effect the plane basis of the two paths rounds differently,
+        so the configuration uses the functions of each condition.
         """
-        cdi, cn = _trefftz_drag_and_yaw(
-            cfg.full_wake, mu_full, float(condition.V_inf), float(condition.rho), self.S_ref,
-            wake_dir=cfg.wake_dir, ground=cfg.ground, wake_gamma=wake_gamma,
-            yaw=(condition, self.b_ref, self.ref_point),
-        )
-        cy = _trefftz_side_force(
-            cfg.full_wake, mu_full, condition, self.S_ref, wake_dir=cfg.wake_dir, wake_gamma=wake_gamma,
-        )
+        wake = cfg.full_wake
+        if cfg.wake_dir is None and cfg.ground is None and len(wake.wake_up):
+            cdi, cn, cy = self._trefftz_pair_cached(cfg, mu_full, condition, wake_gamma)
+        else:
+            cdi, cn = _trefftz_drag_and_yaw(
+                wake, mu_full, float(condition.V_inf), float(condition.rho), self.S_ref,
+                wake_dir=cfg.wake_dir, ground=cfg.ground, wake_gamma=wake_gamma,
+                yaw=(condition, self.b_ref, self.ref_point),
+            )
+            cy = _trefftz_side_force(
+                wake, mu_full, condition, self.S_ref, wake_dir=cfg.wake_dir, wake_gamma=wake_gamma,
+            )
         # A symmetric flow has no yaw moment only about a reference point on
         # the plane y = 0 (off it, the drag has the arm y_ref).
         if (self.mesh.half and not np.any(np.asarray(coeffs)[list(_ASYM_COLS)] != 0.0)
                 and float(self.ref_point[1]) == 0.0):
             cn = 0.0
             cy = 0.0
+        return cdi, cn, cy
+
+    def _trefftz_geometry(self, cfg: _Configuration) -> None:
+        """Compute the Trefftz factors, arms and segments of a configuration once."""
+        wake = cfg.full_wake
+        if len(wake.wake_up) and cfg.trefftz_factors is None:
+            cfg.trefftz_factors = _trefftz_factors(wake, cfg.wake_dir, cfg.ground)
+        if cfg.trefftz_arms is None:
+            cfg.trefftz_arms = _trefftz_arms(wake, cfg.wake_dir, self.ref_point)
+        if cfg.trefftz_segments is None:
+            cfg.trefftz_segments = _trefftz_segments(wake, cfg.wake_dir)
+
+    def _trefftz_pair_cached(self, cfg: _Configuration, mu_full, condition, wake_gamma):
+        """Return the free-air Trefftz drag, yawing moment and side force [-] from cached factors.
+
+        The strip terms come from :func:`ventorum.panel3d.post._trefftz_batch`
+        with one condition. The drag coefficient then uses the expressions
+        of :func:`ventorum.panel3d.post._trefftz_drag_and_yaw` (speed in
+        m/s, density in kg/m^3, S_ref in m^2).
+        """
+        wake = cfg.full_wake
+        self._trefftz_geometry(cfg)
+        n_strips = len(wake.wake_up)
+        if wake_gamma is None:
+            gamma = mu_full[wake.wake_up] - mu_full[wake.wake_lo]
+        else:
+            gamma = np.asarray(wake_gamma, dtype=float).reshape(n_strips)
+        v_inf, rho = float(condition.V_inf), float(condition.rho)
+        _, speed, _, lift, drag = _condition_arrays([condition])
+        if v_inf <= 1.0e-12 or self.S_ref <= 1.0e-12:
+            cdi, cn = 0.0, 0.0
+        else:
+            _, strip = _trefftz_batch(
+                gamma[None, :], speed, np.array([rho]), self.S_ref, cfg.trefftz_factors, False,
+                return_strips=True,
+            )
+            d_ind = -0.5 * rho * float(np.sum(strip[0]))
+            q_inf = 0.5 * rho * v_inf**2
+            cdi = float(d_ind / (q_inf * self.S_ref))
+            cn = float(_trefftz_yaw_batch(
+                strip, np.array([v_inf]), np.array([rho]), lift, drag, self.S_ref, self.b_ref,
+                cfg.trefftz_arms,
+            )[0])
+        cy = float(_trefftz_side_batch(gamma[None, :], speed, lift, drag, self.S_ref, cfg.trefftz_segments)[0])
         return cdi, cn, cy
 
     def _evaluate_result(self, cfg: _Configuration, condition: FlightCondition) -> PanelResult:
@@ -2237,12 +2299,7 @@ class PanelSolver:
         _, speed, rho, lift, drag = _condition_arrays(conditions)
         n = len(self.centroids)
         wake = cfg.full_wake
-        if len(wake.wake_up) and cfg.trefftz_factors is None:
-            cfg.trefftz_factors = _trefftz_factors(wake, cfg.wake_dir, cfg.ground)
-        if cfg.trefftz_arms is None:
-            cfg.trefftz_arms = _trefftz_arms(wake, cfg.wake_dir, self.ref_point)
-        if cfg.trefftz_segments is None:
-            cfg.trefftz_segments = _trefftz_segments(wake, cfg.wake_dir)
+        self._trefftz_geometry(cfg)
         if self.backend == "gpu":
             import torch
 
@@ -2423,6 +2480,9 @@ class PanelSolver:
             cached = cfg.pressure_wake.get(case)
             if cached is None:
                 cached = self._pressure_sensitivity(cfg, coeffs)
+                # The surface gradients of z_full below belong to this
+                # array. A change in place must not make them old.
+                cached[1].flags.writeable = False
                 cfg.pressure_wake[case] = cached
                 self._pressure_solve_count += 1
             z_solve, z_full, up, lo, expand = cached
@@ -2440,6 +2500,17 @@ class PanelSolver:
             if pairs is None:
                 return self._pressure_refusal(condition)
         edge = pairs if isinstance(pairs, _EdgeGradient) else None
+        g_z = None
+        if len(up):
+            # The surface gradients of the wake response depend only on the
+            # configuration and the symmetry case. Compute them once for
+            # the conditions of a group (one sparse product with Nu columns).
+            kept = cfg.pressure_grad.get(case)
+            if kept is None or kept[0] is not z_full:
+                g_z = surface_gradient(self._grad_op, z_full)
+                g_z.flags.writeable = False
+                cfg.pressure_grad[case] = (z_full, g_z)
+            g_z = cfg.pressure_grad[case][1]
         kres = solve_pressure_kutta(
             mu_full0,
             z_full,
@@ -2449,7 +2520,7 @@ class PanelSolver:
             self._full_geom.normal,
             v_onset_full,
             v_inf,
-            rates=rates, edge=edge,
+            rates=rates, edge=edge, g_z=g_z,
         )
         if not kres.converged:
             return self._pressure_refusal(condition, kres.n_iters, kres.residual, kres.lstsq_steps)
@@ -2713,8 +2784,10 @@ class PanelSolver:
             else:
                 for idx in indices:
                     results[idx] = self._evaluate_pressure_result(cfg, conds[idx])
-                # Keep the strips for all conditions of the group, then drop them.
+                # Keep the strips and the wake response gradients for all
+                # conditions of the group, then drop them.
                 cfg.strips.clear()
+                cfg.pressure_grad.clear()
 
             self._protected_factors.clear()
             self._trim_factors()
