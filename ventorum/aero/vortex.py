@@ -1470,6 +1470,186 @@ def induced_velocity(
     return _induced(P[keep], hs, gamma_unknowns, tg_keep, None, None, False)[inverse]
 
 
+# Batched kernels of the sweeps. The cases of a sweep can share their
+# source geometry (or the core data of their Trefftz-plane vortices) and
+# differ only in the wake direction and the circulation. One Numba call then
+# evaluates all cases (vortex_numba.induced_velocity_batch_kernel and
+# trefftz_normalwash_batch_kernel). Each (case, point) row has the
+# operations of the kernel of one case in the same order, so each case keeps
+# its bits. The batched kernel replaces the per-case calls where the
+# selected backend of the kernel is a compiled CPU backend (Numba or Cython:
+# their kernels give the same bits, see tests/test_batched_sweep_kernels.py).
+# The numpy reference and the torch backend keep one call per case. Test
+# hook: False gives one call of the single-case kernel per case.
+_BATCH_KERNELS_ENABLED = True
+
+
+def _batch_kernel_ok(kernel: str, n: int) -> bool:
+    """Return True if one batched Numba call replaces the per-case calls of *kernel* for *n* sources.
+
+    Parameters
+    ----------
+    kernel : str
+        ``"induced"`` or ``"trefftz"`` (see :data:`KERNELS`).
+    n : int
+        Number of sources (horseshoes or Trefftz-plane vortices) of one case.
+        It selects the size class when no thread-local hint is set (see
+        :func:`kernel_backend_for`).
+
+    Returns
+    -------
+    bool
+        True when the batch is enabled, Numba is available and the backend
+        of *kernel* for this size is ``"numba"``, or ``"cython"`` from the
+        automatic selection. A forced Cython backend (``set_kernel_backend``
+        or ``VENTORUM_KERNEL``) keeps one Cython call per case, because a
+        forced backend applies to all kernels. The batched Numba rows give
+        the same values as the Cython kernel, bit for bit.
+    """
+    if not (_BATCH_KERNELS_ENABLED and _nb.HAVE_NUMBA):
+        return False
+    backend = kernel_backend_for(kernel, n)
+    if backend == "cython":
+        return _kernel_backend == "auto"
+    return backend == "numba"
+
+
+def _case_directions(wake_dirs: np.ndarray, n: int) -> np.ndarray:
+    """Return the wake direction [-] of each source of each case, shape (K, n, 3), from *wake_dirs* (K, 3)."""
+    wd = np.asarray(wake_dirs, dtype=float).reshape(-1, 3)
+    return np.ascontiguousarray(np.broadcast_to(wd[:, None, :], (wd.shape[0], n, 3)))
+
+
+def _case_sources(hs: HorseshoeSet, wake_dir: np.ndarray) -> HorseshoeSet:
+    """Return *hs* with the wake direction *wake_dir* [-] (3,) for every source."""
+    return replace(hs, wake_dir=np.tile(np.asarray(wake_dir, dtype=float), (hs.n, 1)))
+
+
+def _induced_kernel_batch(P, hs: HorseshoeSet, wake_dirs, g_src, targets, parts: int) -> np.ndarray:
+    """Call the batched induced-velocity kernel: velocity [m/s] (K, m, 3).
+
+    *g_src* (K, n) holds the source strengths [m^2/s] of each case, sign
+    included, and *wake_dirs* (K, 3) the wake direction of each case.
+    """
+    m, n = P.shape[0], hs.n
+    a, b, a_te, b_te, _, rc2, grp, _ = _nb.pack_sources(hs)
+    tg_group, tg_rc2, use_tg = _nb.pack_targets(m, hs, targets)
+    return _nb.induced_velocity_batch_kernel(
+        np.ascontiguousarray(P, dtype=float), a, b, a_te, b_te, _case_directions(wake_dirs, n), rc2, grp,
+        np.ascontiguousarray(g_src, dtype=float), tg_group, tg_rc2, use_tg, parts, *_nb.pack_kinks(hs))
+
+
+def induced_velocity_batch(
+    P: np.ndarray, hs: HorseshoeSet, gammas: np.ndarray, wake_dirs: np.ndarray, targets: Targets | None = None,
+    cache: dict | None = None, cache_key: object = None,
+    repeat: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray | None:
+    """Return the induced velocity [m/s] at *P* of K cases that differ only in the wake direction: (K, m, 3).
+
+    The sources of case ``k`` are *hs* with the wake direction
+    ``wake_dirs[k]`` for every source; ``gammas[k]`` is the circulation
+    [m^2/s] of its unknowns. Each case gets the bits of
+    :func:`induced_velocity` for its own sources with the same *targets*,
+    *cache*, *cache_key* and *repeat*: the steps are the same, and one
+    batched kernel call evaluates each kernel part for all cases.
+
+    Parameters
+    ----------
+    P : numpy.ndarray
+        Evaluation points [m], shape (m, 3).
+    hs : HorseshoeSet
+        Source horseshoes. Their wake directions are replaced by those of
+        the cases.
+    gammas : numpy.ndarray
+        Circulation of the unknowns [m^2/s], shape (K, n_unknowns).
+    wake_dirs : numpy.ndarray
+        Unit wake direction [-] of each case, shape (K, 3).
+    targets, cache, cache_key, repeat
+        As in :func:`induced_velocity`.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        The velocities, shape (K, m, 3). None when the backend of the
+        induced-velocity kernel has no batched kernel (the numpy reference
+        and torch) or the batch is disabled: the caller then calls
+        :func:`induced_velocity` for each case.
+    """
+    if not _batch_kernel_ok("induced", hs.n):
+        return None
+    gammas = np.asarray(gammas, dtype=float)
+    wake_dirs = np.asarray(wake_dirs, dtype=float).reshape(-1, 3)
+    # Uniform directions: the shared wake pairs are then those of every case.
+    hs = _case_sources(hs, wake_dirs[0])
+    if repeat is None:
+        return _induced_batch(P, hs, gammas, wake_dirs, targets, cache, cache_key, False)
+    keep, inverse = repeat
+    tg_keep = None if targets is None else Targets(group=targets.group[keep], rc=targets.rc[keep])
+    if cache is not None and cache_key is not None:
+        fixed = _induced_batch(P, hs, gammas, wake_dirs, targets, cache, cache_key, True)
+        if fixed is None:   # no cache for this size
+            return _induced_batch(P, hs, gammas, wake_dirs, targets, cache, cache_key, False)
+        return fixed + _induced_parts_batch(P[keep], hs, gammas, wake_dirs, tg_keep, 2, cache, cache_key)[:, inverse]
+    return _induced_batch(P[keep], hs, gammas, wake_dirs, tg_keep, None, None, False)[:, inverse]
+
+
+def _induced_batch(P, hs, gammas, wake_dirs, targets, cache, cache_key, fixed_only: bool) -> np.ndarray | None:
+    """Return :func:`_induced` for K cases (see :func:`induced_velocity_batch`): (K, m, 3), or None."""
+    m, n = P.shape[0], hs.n
+    K = gammas.shape[0]
+    backend = kernel_backend_for("induced", n)
+    Pc = np.ascontiguousarray(P, dtype=float)
+    if cache is not None and cache_key is not None and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES:
+        T = cache.get(("T", cache_key))
+        if T is None:
+            a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
+            tg_group, tg_rc2, use_tg = _nb.pack_targets(m, hs, targets)
+            T3 = _kernel_call("velocity_tensor_kernel", backend,
+                              (Pc, a, b, a_te, b_te, d, rc2, grp, sign, tg_group, tg_rc2, use_tg), 1,
+                              _nb.pack_kinks(hs))
+            T = np.ascontiguousarray(T3.transpose(0, 2, 1).reshape(m * 3, n))
+            cache[("T", cache_key)] = T
+        v = np.empty((K, m, 3))
+        for k in range(K):
+            # One matrix-vector product per case, as in _induced.
+            g_col = np.ascontiguousarray(gammas[k][hs.column], dtype=float)
+            v[k] = (T @ g_col).reshape(m, 3)
+        if fixed_only:
+            return v
+        return v + _induced_parts_batch(Pc, hs, gammas, wake_dirs, targets, 2, cache, cache_key)
+    if fixed_only:
+        return None
+    g_src = gammas[:, hs.column] * hs.sign
+    grouped = _wake_pair_groups(hs)
+    if grouped is None:
+        return _induced_kernel_batch(Pc, hs, wake_dirs, g_src, targets, 0)
+    rep, inverse = grouped
+    # The representative set has unique pairs, so its call takes the direct path.
+    merged = np.stack([np.bincount(inverse, weights=g_src[k], minlength=rep.n) for k in range(K)])
+    return (_induced_parts_batch(Pc, hs, gammas, wake_dirs, targets, 1)
+            + _induced_parts_batch(Pc, rep, merged, wake_dirs, targets, 2))
+
+
+def _induced_parts_batch(P, hs, gammas, wake_dirs, targets, parts: int, cache=None, cache_key=None) -> np.ndarray:
+    """Return :func:`_induced_parts` for K cases: velocity [m/s] (K, m, 3).
+
+    The steps are those of :func:`_induced_parts` (the shared wake pairs
+    with ``parts == 2``). A backend without a batched kernel for the size of
+    the call gets one call of :func:`_induced_parts` per case.
+    """
+    K = gammas.shape[0]
+    grouped = _sweep_wake_pairs(hs, cache, ("T_wake", cache_key)) if parts == 2 else None
+    if grouped is not None:
+        rep, inverse = grouped
+        g_src = gammas[:, np.asarray(hs.column)] * np.asarray(hs.sign, dtype=float)
+        gammas = np.stack([np.bincount(inverse, weights=g_src[k], minlength=rep.n) for k in range(K)])
+        hs = rep
+    if not _batch_kernel_ok("induced", hs.n):
+        return np.stack([_induced_parts(P, _case_sources(hs, wake_dirs[k]), gammas[k], targets, parts)
+                         for k in range(K)])
+    return _induced_kernel_batch(P, hs, wake_dirs, gammas[:, hs.column] * hs.sign, targets, parts)
+
+
 def _induced_uniform_batch(P, hs, wake_dirs, gamma, targets) -> np.ndarray | None:
     """Return induced velocities [m/s] for uniform free-air wakes on one source set.
 
@@ -1477,6 +1657,8 @@ def _induced_uniform_batch(P, hs, wake_dirs, gamma, targets) -> np.ndarray | Non
     that can merge are the same in every case. Use the single-case path
     for merged wakes and for the numpy reference. The compiled kernels
     keep their source order and get the same packed arrays in each case.
+    With a Numba or Cython backend, one batched kernel call evaluates all
+    cases (see :func:`_batch_kernel_ok`), with the bits of one call per case.
     """
     m, n = P.shape[0], hs.n
     backend = kernel_backend_for("induced", n)
@@ -1486,6 +1668,10 @@ def _induced_uniform_batch(P, hs, wake_dirs, gamma, targets) -> np.ndarray | Non
     tg = _nb.pack_targets(m, hs, targets)
     kin = _nb.pack_kinks(hs)
     points = np.ascontiguousarray(P, dtype=float)
+    if _batch_kernel_ok("induced", n):
+        strength = np.ascontiguousarray(np.asarray(gamma, dtype=float)[:, hs.column] * sign)
+        return _nb.induced_velocity_batch_kernel(points, a, b, a_te, b_te, _case_directions(wake_dirs, n), rc2,
+                                                 grp, strength, *tg, 0, *kin)
     direction = np.empty((n, 3))
     out = np.empty((len(gamma), m, 3))
     for k, wd in enumerate(wake_dirs):
@@ -1724,3 +1910,47 @@ def trefftz_normalwash_prepared(
     k = _INV_2PI * gamma[None, :] / (_dot(r, r) + rc2)
     wn = _dot(v, q_normal[:, None, :]) * k
     return wn.sum(axis=1)
+
+
+def trefftz_normalwash_batch(
+    q: np.ndarray,
+    q_normal: np.ndarray,
+    p: np.ndarray,
+    gamma: np.ndarray,
+    d: np.ndarray,
+    prep: tuple,
+) -> np.ndarray | None:
+    """Compute :func:`trefftz_normalwash_prepared` for K cases with the same core data *prep*.
+
+    One batched kernel call evaluates all cases. Each case gets the bits of
+    :func:`trefftz_normalwash_prepared` with its own inputs.
+
+    Parameters
+    ----------
+    q : numpy.ndarray
+        Evaluation points [m] of each case, shape (K, m, 3).
+    q_normal : numpy.ndarray
+        Unit normals at the evaluation points, shape (K, m, 3).
+    p : numpy.ndarray
+        Vortex positions [m] of each case, shape (K, n, 3).
+    gamma : numpy.ndarray
+        Circulation [m^2/s] of each vortex of each case, shape (K, n).
+    d : numpy.ndarray
+        Unit normal of the Trefftz plane of each case, shape (K, 3).
+    prep : tuple
+        Core data of :func:`trefftz_prepare` for m points and n vortices.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Normal wash [m/s], shape (K, m). None when the backend of the
+        Trefftz kernel has no batched kernel (the numpy reference and torch)
+        or the batch is disabled: the caller then evaluates each case alone.
+    """
+    rc2_arr, src_group, tg_group, tg_rc2, use_tg = prep
+    if not _batch_kernel_ok("trefftz", p.shape[1]):
+        return None
+    return _nb.trefftz_normalwash_batch_kernel(
+        np.ascontiguousarray(q, dtype=float), np.ascontiguousarray(q_normal, dtype=float),
+        np.ascontiguousarray(p, dtype=float), np.ascontiguousarray(gamma, dtype=float),
+        np.ascontiguousarray(d, dtype=float), rc2_arr, src_group, tg_group, tg_rc2, use_tg)
