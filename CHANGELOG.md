@@ -392,6 +392,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- A body lattice keeps the geometry cache type of its surface lattice, so the trust wake-row cache is reused. Results do not change. New tests cover the GPU body cache history and a plateau in a custom lift curve of the fixed-lift option.
 - Correct the common direction of multi-surface vortex-lattice joints when the branch angles cross the angle cut by unwrapping them around the first branch. The wrapped three-branch case gets the corrected root normal and loads; the 47 earlier joint cases stay bit-identical, and the verification numbers do not change.
 - Evaluate the triangle solid angles of the float32 Warp 3D panel kernel in float64 from the float64 target and panel coordinates, rounding the output to float32, so targets near panel edges and the shared diagonal agree with the NumPy reference and the analytic rectangle integral. The on-plane band, source sums and far-field formulas keep the kernel precision. The public float32 assembly refusal stays, float64 results are unchanged, and no verification number changes.
 - Correct the hinge moments of controls on surfaces clear of a slender body in ground effect: pass the result ground plane to the hinge onset speeds with rates and include the direct and image body wash in the section and chordwise vortex-lattice hinge loads. Surfaces that cross the body get no wash, and cases without bodies or ground stay bit-identical.
