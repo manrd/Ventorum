@@ -314,13 +314,41 @@ def _profile_integrals(surf: LiftingSurface) -> np.ndarray:
     return 2.0 * surf.semi_span * scale * integral
 
 
+def _station_data(b, theta, st, sin_n_theta, theta_q) -> dict:
+    """Return the angle-independent spanwise data of the Fourier result.
+
+    It depends only on the Fourier system (span, collocation and quadrature
+    angles, section data), not on the angle of attack, so it is cached with
+    the system and shared by every solve and every angle of a sweep. The
+    arrays are read-only.
+    """
+    order = np.argsort(np.cos(theta))
+    th = theta[order]
+    Cd0 = st["Cd0"][order]
+    return {
+        "th": th,
+        "sin_th": np.sin(th),
+        "y": 0.5 * b * np.cos(th),
+        "sin_n": sin_n_theta[order],
+        "chord": st["chord"][order],
+        "twist": st["twist"][order],
+        "Cd0": Cd0,
+        "Cm0": st["Cm0"][order],
+        "has_profile": bool(np.any(Cd0 != 0.0)),
+        "dy_dth": 0.5 * b * np.sin(theta_q),
+        "sin_th_q": np.sin(theta_q),
+    }
+
+
 def _fourier_system(fingerprint, surf: LiftingSurface, N: int):
     """Return the Fourier system of one surface with N terms, cached by the surfaces fingerprint.
 
     Returns ``(b, theta, st, mu, n_idx, lhs, theta_q, q_geo, sin_n_theta,
-    sin_n_theta_q)``; the arrays are read-only. *q_geo* holds the quadrature
-    weights, the section data at the quadrature points, the station polar
-    limits and the span integrals of ``c^2 Cm0`` and ``c Cd0``.
+    sin_n_theta_q, stations)``; the arrays are read-only. *q_geo* holds the
+    quadrature weights, the section data at the quadrature points, the
+    station polar limits and the span integrals of ``c^2 Cm0`` and ``c Cd0``.
+    *stations* is the angle-independent spanwise data of the result
+    (:func:`_station_data`).
     """
     key = (fingerprint, int(N), _section_data, surface_reference_line)
     with _SYSTEM_LOCK:
@@ -348,7 +376,11 @@ def _fourier_system(fingerprint, surf: LiftingSurface, N: int):
     q_geo.update(zip(keys, map(float, _profile_integrals(surf)), strict=True))
     for arr in [mu, lhs, *st.values(), *(v for v in q_geo.values() if isinstance(v, np.ndarray))]:
         arr.flags.writeable = False
-    hit = (b, theta, st, mu, n_idx, lhs, theta_q, q_geo, sin_n_theta, sin_n_theta_q)
+    stations = _station_data(b, theta, st, sin_n_theta, theta_q)
+    for arr in stations.values():
+        if isinstance(arr, np.ndarray):
+            arr.flags.writeable = False
+    hit = (b, theta, st, mu, n_idx, lhs, theta_q, q_geo, sin_n_theta, sin_n_theta_q, stations)
     with _SYSTEM_LOCK:
         _SYSTEM_CACHE[key] = hit
         while len(_SYSTEM_CACHE) > 16:
@@ -418,7 +450,8 @@ class FourierSolver(BaseSolver):
         main_ar = refs["b_ref"] ** 2 / refs["S_ref"]
         surf = aircraft.surfaces[0]
         N = self._n_terms(surf, settings)
-        b, theta, st, mu, n_idx, lhs, theta_q, q_geo, sin_n_theta, sin_n_theta_q = _fourier_system(fp, surf, N)
+        (b, theta, st, mu, n_idx, lhs, theta_q, q_geo, sin_n_theta, sin_n_theta_q,
+         stations) = _fourier_system(fp, surf, N)
         # The term-count warning is also a run-time warning (once per call);
         # without a surface the function gives only that warning.
         for msg in fourier_convergence_notes(None, main_ar, N):
@@ -430,27 +463,8 @@ class FourierSolver(BaseSolver):
         q_data["y_ref"] = float(ref[1])
         q_data["z_ref"] = float(ref[2])
         q_data["y_surface"] = float(np.asarray(surf.position, dtype=float)[1])
-        return aircraft, surf, N, b, theta, st, mu, n_idx, lhs, theta_q, q_data, sin_n_theta, sin_n_theta_q
-
-    @staticmethod
-    def _stations(b, theta, st, sin_n_theta, theta_q) -> dict:
-        """Return the angle-independent spanwise data of :meth:`_result` (computed once per sweep)."""
-        order = np.argsort(np.cos(theta))
-        th = theta[order]
-        Cd0 = st["Cd0"][order]
-        return {
-            "th": th,
-            "sin_th": np.sin(th),
-            "y": 0.5 * b * np.cos(th),
-            "sin_n": sin_n_theta[order],
-            "chord": st["chord"][order],
-            "twist": st["twist"][order],
-            "Cd0": Cd0,
-            "Cm0": st["Cm0"][order],
-            "has_profile": bool(np.any(Cd0 != 0.0)),
-            "dy_dth": 0.5 * b * np.sin(theta_q),
-            "sin_th_q": np.sin(theta_q),
-        }
+        return (aircraft, surf, N, b, theta, st, mu, n_idx, lhs, theta_q, q_data, sin_n_theta, sin_n_theta_q,
+                stations)
 
     def _result(self, aircraft, surf, N, b, theta, st, mu, n_idx, A, theta_q, q_data,
                 sin_n_theta, sin_n_theta_q, alpha, condition, stations: dict | None = None) -> SolverResult:
@@ -467,7 +481,7 @@ class FourierSolver(BaseSolver):
         e = CL ** 2 / (np.pi * AR_ref * CDi) if CDi > 1e-14 else float("nan")
 
         # Spanwise output at the collocation stations (left tip to right tip).
-        sta = self._stations(b, theta, st, sin_n_theta, theta_q) if stations is None else stations
+        sta = _station_data(b, theta, st, sin_n_theta, theta_q) if stations is None else stations
         sin_n = sta["sin_n"]
         gamma = 2.0 * b * V * (sin_n @ A)
         alpha_i = (sin_n @ (n_idx * A)) / sta["sin_th"]
@@ -568,13 +582,13 @@ class FourierSolver(BaseSolver):
         SolverResult
             Spanwise and integrated results, with the Fourier coefficients.
         """
-        aircraft, surf, N, b, theta, st, mu, n_idx, lhs, theta_q, q_data, sin_n, sin_n_q = self._prepare(
-            aircraft, condition, settings)
+        (aircraft, surf, N, b, theta, st, mu, n_idx, lhs, theta_q, q_data, sin_n, sin_n_q,
+         stations) = self._prepare(aircraft, condition, settings)
         rhs = mu * (condition.alpha + st["twist"] - st["alpha_L0"])
         with blas_single_thread():
             A = np.linalg.solve(lhs, rhs)
         return self._result(aircraft, surf, N, b, theta, st, mu, n_idx, A, theta_q, q_data,
-                            sin_n, sin_n_q, condition.alpha, condition)
+                            sin_n, sin_n_q, condition.alpha, condition, stations=stations)
 
     def solve_sweep(
         self,
@@ -592,12 +606,11 @@ class FourierSolver(BaseSolver):
         conditions = [dataclasses.replace(condition, alpha=float(a)) for a in alphas]
         for cond in conditions:
             check_flight_condition_values(cond)
-        aircraft, surf, N, b, theta, st, mu, n_idx, lhs, theta_q, q_data, sin_n, sin_n_q = self._prepare(
-            aircraft, condition, settings)
+        (aircraft, surf, N, b, theta, st, mu, n_idx, lhs, theta_q, q_data, sin_n, sin_n_q,
+         stations) = self._prepare(aircraft, condition, settings)
         rhs = mu[:, None] * (alphas[None, :] + st["twist"][:, None] - st["alpha_L0"][:, None])
         with blas_single_thread():
             A_all = np.linalg.solve(lhs, rhs)
-        stations = self._stations(b, theta, st, sin_n, theta_q)
         out = []
         for i, cond in enumerate(conditions):
             out.append(self._result(aircraft, surf, N, b, theta, st, mu, n_idx, A_all[:, i], theta_q, q_data,
