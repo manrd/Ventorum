@@ -10,6 +10,13 @@ the linear-solve counters.
 ``ROUNDOFF_TOL`` is zero: every result must stay bit-identical. Where a change
 permits round-off, the tolerance is set from the measured largest difference
 and the counters and flags must stay identical.
+
+The pinned values come from one machine; other BLAS builds can differ in the
+last digits. Each workload starts with an empty free-air matrix cache of
+:mod:`ventorum.panel2d.coupling`: an entry made earlier in the process outside
+the one-thread BLAS context of the solver (for example by
+``prepare_case`` in another test) holds an LU factorization from a
+multi-threaded BLAS, and the results then differ at round-off level.
 """
 
 from __future__ import annotations
@@ -19,9 +26,18 @@ import warnings
 import numpy as np
 import pytest
 
+from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import viscous_numba as vnb
 
 pytestmark = pytest.mark.skipif(not vnb.HAVE_NUMBA, reason="Numba is not available")
+
+
+@pytest.fixture(autouse=True)
+def _empty_free_air_cache():
+    """Start each workload with an empty free-air matrix cache (see the module text)."""
+    with cp._free_air_lock:
+        cp._free_air.clear()
+    yield
 
 #: Largest allowed absolute difference of Cl, Cd, Cm and transition x/c [-] beyond round-off.
 #: Zero enforces bit-identical results.
