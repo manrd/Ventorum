@@ -888,10 +888,10 @@ def influence_matrices_numba(
     mat_b = np.empty((pts.shape[0], pans.shape[0]), dtype=np.float64)
     mat_c = np.empty((pts.shape[0], pans.shape[0]), dtype=np.float64)
     if pts.shape[0] == 0 or pans.shape[0] == 0:
-        return mat_b.astype(target_dtype), mat_c.astype(target_dtype)
+        return mat_b.astype(target_dtype, copy=False), mat_c.astype(target_dtype, copy=False)
     use_far = not np.isinf(far_ratio)
     _influence_nb(pts, pans, mat_b, mat_c, float(far_ratio), use_far, eps, kernels._local_band_factor(eps))
-    return mat_b.astype(target_dtype), mat_c.astype(target_dtype)
+    return mat_b.astype(target_dtype, copy=False), mat_c.astype(target_dtype, copy=False)
 
 
 def _run_pair_numba(points, panels_a, panels_b, sign, sigma, far_ratio, want_c, want_rhs):
