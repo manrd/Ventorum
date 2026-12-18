@@ -449,6 +449,35 @@ def _standardize_panels_reference(panels: np.ndarray, nodes: np.ndarray | None =
     return pans
 
 
+def _gradient_superposition(coeffs: np.ndarray, unit_grad: np.ndarray) -> np.ndarray:
+    """Return the surface gradients of a set of conditions from the unit gradients.
+
+    Each condition uses its own ``einsum`` call with one row of weights.
+    The call of all rows together gives the same bits, but its iteration
+    order made it about ten times slower per condition (0.165 s against
+    0.016 s for 33 conditions on 12880 panels).
+
+    Parameters
+    ----------
+    coeffs : numpy.ndarray
+        Unit onset weights with shape (C, 6) in m/s and rad/s.
+    unit_grad : numpy.ndarray
+        Surface gradients of the six unit solutions with shape (Nf, 6, 3),
+        in m/s per m/s of a velocity onset and in m/s per rad/s of a rate
+        onset.
+
+    Returns
+    -------
+    numpy.ndarray
+        Gradients with shape (C, Nf, 3) in m/s.
+    """
+    coeffs = np.ascontiguousarray(coeffs)
+    out = np.empty((len(coeffs), unit_grad.shape[0], unit_grad.shape[2]))
+    for i in range(len(coeffs)):
+        np.einsum("ck,nkd->cnd", coeffs[i:i + 1], unit_grad, out=out[i:i + 1], order="C")
+    return out
+
+
 def _fold_wake(mat_a, d_strip, wake: PanelWake):
     """Add the wake strip influences to the trailing-edge columns of A.
 
@@ -2254,7 +2283,7 @@ class PanelSolver:
             # Fixed contractions keep each result independent of chunk size.
             mu = np.einsum("nk,ck->cn", cfg.unit_mu, coeffs, order="C")
             sigma = np.einsum("nk,ck->cn", self._unit_sigma, coeffs, order="C")
-            gradient = np.einsum("ck,nkd->cnd", coeffs, cfg.unit_grad, order="C")
+            gradient = _gradient_superposition(coeffs, cfg.unit_grad)
             omega = coeffs[:, 3:] * np.array([-1.0, 1.0, -1.0])
             onset = coeffs[:, None, :3] - np.cross(
                 omega[:, None, :], self._full_geom.centroid - self.ref_point,

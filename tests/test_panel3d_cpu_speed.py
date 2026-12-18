@@ -126,3 +126,29 @@ def test_unit_solutions_match_column_solves(backend, cpu_lu):
             ref = old._configs[key].unit_mu
             scale = np.max(np.abs(ref), axis=0)
             assert np.all(np.abs(cfg.unit_mu - ref) <= _UNIT_SOLVE_RTOL * scale)
+
+
+# ----------------------------------------------------------------------
+# Surface gradients of a batch of conditions
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("n_conditions", [1, 2, 9, 33])
+def test_gradient_superposition_keeps_einsum_bits(n_conditions):
+    """One einsum call per condition gives the bits of one call for all conditions."""
+    from ventorum.panel3d.solver import _gradient_superposition
+
+    solver = PanelSolver(_mesh(), backend="numpy", cpu_lu="scipy")
+    conditions = [replace(c, beta=0.02 * (i % 3), p=0.01 * (i % 2), r=-0.01 * (i % 4 == 1))
+                  for i, c in enumerate(_conditions(np.linspace(-4.0, 12.0, n_conditions)))]
+    solver.solve_conditions(conditions)
+    cfg = solver._configs[("free",)]
+    coeffs = np.array([solver._condition_coeffs(c) for c in conditions])
+    expected = np.einsum("ck,nkd->cnd", coeffs, cfg.unit_grad, order="C")
+    _bits(_gradient_superposition(coeffs, cfg.unit_grad), expected)
+    for i in range(n_conditions):
+        _bits(_gradient_superposition(coeffs[i:i + 1], cfg.unit_grad), expected[i:i + 1])
+    rng = np.random.default_rng(7)
+    grad = rng.standard_normal((50, 6, 3))
+    weights = rng.standard_normal((n_conditions, 6))
+    _bits(_gradient_superposition(weights, grad), np.einsum("ck,nkd->cnd", weights, grad, order="C"))
