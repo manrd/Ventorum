@@ -109,6 +109,15 @@ projected corners to the panel frame in float64. This preserves a
 resolved displacement when the centroid lies between float32 values.
 Only the height floor uses absolute positions. The in-plane tests use
 differences from the panel centroid $\mathbf c$.
+The floor is $f=2\varepsilon\sum_i |n_i|\max_k |p_{ki}|$ in m, with
+$\varepsilon$ the float32 machine epsilon, $\mathbf n$ the unit normal
+and $\mathbf p_k$ the corners. It weights the largest absolute corner
+coordinate on each axis by the matching normal component. Thus, when the
+normal lies on a coordinate axis, the band does not change when the panel
+and the target move in the panel plane, and it changes when they move
+along the normal. For an inclined panel, a move in the panel plane also
+changes the absolute coordinates on the axes that the normal has
+components on, so the band changes too.
 
 Let $s_i=\max_k |p'_{ki}-c_i|$ in m, where $\mathbf p'_k$ is a
 projected corner. The band test uses $\max_i s_i$ as the coordinate
@@ -854,12 +863,11 @@ scale $4\epsilon r_0 r_1 r_2$ with $10^{-12}$ times the larger
 absolute argument of the two-argument arctangent. Here $\epsilon$ is
 the machine epsilon of the arithmetic of the evaluation. The numpy and
 Numba kernels compute in float64 for both input precisions. The Warp
-kernel evaluates the triangle solid angles in float64 also in its
-float32 developer path (see below); it stores the results rounded to the
-output precision. The PyTorch kernel uses its kernel precision. In
-float32 the rounding scale is always the larger, so a PyTorch float32
-kernel uses the regrouped form for each triangle with the sign pattern
-below.
+and PyTorch kernels evaluate the triangle solid angles in float64 also in
+their float32 developer paths (see below); they store the results rounded
+to the output precision. A float32 kernel evaluates the solid angle in
+float32 arithmetic only for an input coarser than float32, such as
+float16, because such inputs have no float64 panel frame for the band.
 
 If the rounding scale is larger and two dot products are negative,
 label their common corner 0 by cyclic permutation. The third dot
@@ -883,14 +891,20 @@ Near a long panel edge the exact dot product of the two residual vectors
 is of order $h^2$, with $h$ the target height in m. The rounding error of
 the residual vectors does not fall with $h$. In float32 it can be larger
 than this dot product, so the error in the solid angle grows as the height
-falls. The Warp float32 kernel therefore evaluates the two triangle solid
-angles in float64. It uses the original float64 target coordinates and the
-float64 panel frame (centroid, axes and local corners) that the band test
-already stores. It keeps the cancellation test with the float64 machine
-epsilon, the same regrouped form and the same sign branches. It rounds the
-solid angle to float32. The source edge sums and the far-field formulas
-stay in the kernel precision. The numpy, Numba and PyTorch arithmetic is
-unchanged.
+falls. The Warp and PyTorch float32 kernels therefore evaluate the two
+triangle solid angles in float64. They use the original float64 target
+coordinates and the float64 panel frame (centroid, axes and local corners)
+that the band test already stores. They keep the cancellation test with the
+float64 machine epsilon, the same regrouped form and the same sign branches.
+They round the sum of the two triangle solid angles to float32. The source
+edge sums and the far-field formulas stay in the kernel precision. The
+numpy and Numba arithmetic is unchanged, and the float64 results of all
+four backends are unchanged. The float32 tests of these kernels
+(`tests/test_panel3d_float32_refusal.py`) check targets $2^{-21}$ m above
+and below the corners, the edge midpoints and the centre of a 50 m by
+1/16 m rectangle moved 123.456 m along its long side. On each GPU backend
+the float32 doublet potential must agree with the float64 reference on the
+same float32 input values to $10^{-5}$ of the largest entry.
 
 The float32 GPU solve uses one step of mixed-precision iterative refinement
 (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., 2002,

@@ -313,6 +313,13 @@ def _kernels(precision: str):
                 # of the regrouped denominator near a long panel edge. Evaluate
                 # the same van Oosterom and Strackee formula in float64 from the
                 # original float64 target and the float64 panel frame in ptol.
+                # ptol has only two columns when the geometry has no local
+                # band (plane_floor is None). Float32 and float64 inputs to
+                # this float32 kernel always give the local band, so they
+                # cannot reach the branch below. Only an input dtype coarser
+                # than float32, such as float16, reaches it. That table has
+                # no float64 frame, so the branch uses the fixed band, the
+                # in-plane winding and the float32 solid angles.
                 if ptol.shape[1] == 2:
                     if wp.abs(z) <= T(ptol[j, 0]):
                         return plane_winding(x, y, j, xloc, yloc, elen, act, T(ptol[j, 0]))
