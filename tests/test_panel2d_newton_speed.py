@@ -210,3 +210,68 @@ def test_compiled_step_limit_equals_the_reference(monkeypatch):
     assert fast == ref
     assert fast[-1] == 0.0
     assert len(set(fast)) > 3
+
+
+# ---------------------------------------------------------------------------
+# Source matrix cache and output memo
+# ---------------------------------------------------------------------------
+
+
+def test_source_matrix_cache_follows_edited_lengths(monkeypatch):
+    """The stored source matrix is read-only, and an edited panel or wake length gives a new matrix."""
+    su = _setup("0012", 0.0)
+    st = vii.initial_state(su)
+    B = vii._source_matrix(su, st)
+    assert not B.flags.writeable
+    assert vii._source_matrix(su, st) is B
+    su.sys.panel_len[3] *= 1.5
+    su.sys.wake_len[2] *= 0.5
+    B2 = vii._source_matrix(su, st)
+    monkeypatch.setattr(vii, "_FAST", False)
+    ref = vii._source_matrix(su, st)
+    np.testing.assert_array_equal(B2, ref)
+    assert not np.array_equal(B2, B)
+    for drop in (-1, st.i_s, st.i_s + 1):
+        other = st.copy()
+        other.drop = drop
+        monkeypatch.setattr(vii, "_FAST", True)
+        fast = vii._source_matrix(su, other)
+        monkeypatch.setattr(vii, "_FAST", False)
+        np.testing.assert_array_equal(fast, vii._source_matrix(su, other))
+
+
+def test_output_memo_gives_the_same_change_and_follows_the_state(monkeypatch):
+    """The memo of _output_change gives the same value as two new evaluations; an edited state is evaluated again."""
+    su = _setup("2412", 2.0)
+    with blas_single_thread():
+        st = vii.initial_state(su, sweeps=vii.QS_SWEEPS)
+        res = vii.newton_solve([su], [st], omega0=[1.0])[0]
+    assert res.converged
+    calls = []
+    outputs = vii.case_outputs
+
+    def counted(setup, state, ue, x_ref=None):
+        calls.append(state.x.copy())
+        return outputs(setup, state, ue, x_ref)
+
+    monkeypatch.setattr(vii, "case_outputs", counted)
+    a = res.state.copy()
+    b = res.state.copy()
+    b.x = b.x.copy()
+    b.x[5, 0] *= 1.0 + 1e-9
+    c = res.state.copy()
+    c.x = c.x.copy()
+    c.x[7, 1] *= 1.0 - 1e-9
+    memo = {}
+    first = vii._output_change(su, b, res.ue, (a.x, res.ue, 1.0), memo=memo)
+    assert len(calls) == 2
+    second = vii._output_change(su, c, res.ue, (b.x, res.ue, 1.0), memo=memo)
+    assert len(calls) == 3
+    assert first == vii._output_change(su, b, res.ue, (a.x, res.ue, 1.0))
+    assert second == vii._output_change(su, c, res.ue, (b.x, res.ue, 1.0))
+    # The stored state edited in place: the memo key holds the values, so the outputs are evaluated again.
+    b.x[5, 0] *= 1.0 + 1e-9
+    calls.clear()
+    third = vii._output_change(su, c, res.ue, (b.x, res.ue, 1.0), memo=memo)
+    assert len(calls) == 2
+    assert third == vii._output_change(su, c, res.ue, (b.x, res.ue, 1.0))

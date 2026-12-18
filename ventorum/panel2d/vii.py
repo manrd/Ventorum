@@ -167,6 +167,8 @@ STALL_FACTOR = 0.5
 STALL_FLOOR = 1e3
 #: Growth of the residual over its smallest value at omega = 1 that stops a solve as divergent [-] (0: off).
 DIVERGENCE_FACTOR = 1e4
+#: Largest number of source matrices (one per stagnation structure) kept on a setup (see :func:`_source_matrix`).
+SOURCE_CACHE_SIZE = 16
 #: Use the fast paths (True): the compiled equations and marches of :mod:`ventorum.panel2d.viscous_numba`
 #: for host float64 arrays, the LU solves of torch on the CPU and the reuse of unchanged matrices. False
 #: selects the numpy reference code (for the parity tests); both agree to round-off.
@@ -432,7 +434,33 @@ def _source_matrix(setup: CaseSetup, st: CaseState):
     trailing-edge gap panel carries no viscous source: the gap thickness of
     the wake start is the displacement of its inviscid gap source. On a wake
     panel sigma L = m_downstream - m_upstream.
+
+    With ``_FAST`` the matrix of each structure is kept on the setup and
+    returned read-only. The key holds the stagnation panel, the dropped node
+    and the bytes of the panel and wake lengths and of the panel node
+    indices, so a changed array gives a new matrix. At most
+    SOURCE_CACHE_SIZE matrices are kept per setup.
     """
+    if not _FAST:
+        return _new_source_matrix(setup, st)
+    s = setup.sys
+    lay = s.layout
+    key = (st.i_s, st.drop, setup.n, setup.nw, setup.n_src, lay.n_panels, tuple(int(p) for p in lay.te_panel),
+           np.asarray(s.panel_len).tobytes(), np.asarray(s.wake_len).tobytes(), np.asarray(lay.idx1).tobytes(),
+           np.asarray(lay.idx2).tobytes())
+    cache = setup.__dict__.setdefault("_source_cache", {})
+    B = cache.get(key)
+    if B is None:
+        B = _new_source_matrix(setup, st)
+        B.setflags(write=False)
+        if len(cache) >= SOURCE_CACHE_SIZE:
+            cache.clear()
+        cache[key] = B
+    return B
+
+
+def _new_source_matrix(setup: CaseSetup, st: CaseState):
+    """Return a new source matrix of :func:`_source_matrix` (writable)."""
     n, nw = setup.n, setup.nw
     s = setup.sys
     sg = _signs(setup, st)
@@ -1950,7 +1978,7 @@ def _early_stop(res, level_min, smallest, no_step, at_one, stall_window, stall_f
     return None
 
 
-def _output_change(setup, state, ue, previous):
+def _output_change(setup, state, ue, previous, memo=None):
     """Estimate the output changes of one full Newton step on a fixed structure.
 
     P. C. Bavitz (1975, NASA TN D-7718, pp. 10-11) checks lift between
@@ -1974,6 +2002,12 @@ def _output_change(setup, state, ue, previous):
         Previous station variables ([m], [m], [-]), edge speed ratios [-]
         and the step scale [-], at least 1 (1 for a full Newton step).
         None means that no accepted step at full coupling is available.
+    memo : dict, optional
+        Outputs of the last state of this case in this solve (changed in
+        place). The outputs before a step are those after the step before
+        when the structure, the station variables and the edge speeds are
+        the same bit for bit; the memo then gives them without a new
+        evaluation. Only the solve of one case may use a memo.
 
     Returns
     -------
@@ -1988,12 +2022,33 @@ def _output_change(setup, state, ue, previous):
     with np.errstate(all="ignore"):
         prior = replace(state, x=x0)
         prior._onset = state._onset
-        before = case_outputs(setup, prior, ue0)
-        after = case_outputs(setup, state, ue)
+        before = _memo_outputs(setup, prior, ue0, memo)
+        after = _memo_outputs(setup, state, ue, memo)
         changes = [after[key] - before[key] for key in ("Cl", "Cd", "Cm")]
         changes.extend(np.subtract(after["xtr"], before["xtr"]))
         largest = scale * np.max(np.abs(changes))
     return float(largest) if np.isfinite(largest) else np.inf
+
+
+def _memo_outputs(setup, st, ue, memo):
+    """Return :func:`case_outputs` of a state; reuse the entry of ``memo`` for the same state and edge speeds.
+
+    The key holds the structure (stagnation panel, dropped node, transition
+    intervals and onset flags) and the bytes of the station variables and
+    edge speeds. The memo keeps the last entry only.
+    """
+    if memo is None:
+        return case_outputs(setup, st, ue)
+    x = np.ascontiguousarray(st.x)
+    u = np.ascontiguousarray(ue)
+    key = (st.i_s, st.drop, tuple(int(v) for v in st.itr), st._onset, x.shape, x.dtype.str, x.tobytes(), u.shape,
+           u.dtype.str, u.tobytes())
+    out = memo.get(key)
+    if out is None:
+        out = case_outputs(setup, st, ue)
+        memo.clear()
+        memo[key] = out
+    return out
 
 
 def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, dtype=None, verbose=False,
@@ -2221,6 +2276,8 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
     n_lin = np.zeros(nb, dtype=int)
     first_stop = [""] * nb
     intervals = [[] for _ in states]
+    # The outputs of the last state of each case (see _output_change).
+    output_memo = [{} for _ in range(nb)]
     predict = np.zeros(nb, dtype=bool)
 
     sens = {}
@@ -2417,7 +2474,8 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                     # and state consistent if another step is necessary.
                     predict[i] = True
                     candidate = not update(setups[i], states[i].copy(), pre=(pre_ue[k], pre_ds[k], pre_gam[k]))
-                change = _output_change(setups[i], states[i], ue_h[k], previous[i]) if candidate else np.inf
+                change = (_output_change(setups[i], states[i], ue_h[k], previous[i], memo=output_memo[i]) if candidate
+                          else np.inf)
                 if change < tol:
                     reason = _sharp_branch_reason(setups[i], states[i], ue_h[k])
                     results[i] = NewtonResult(states[i], ue_h[k], reason is None, it, float(res[k]),
