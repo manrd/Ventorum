@@ -21,8 +21,9 @@ def surface_lattice(lattice):
 def case_lattice(lattice, ground):
     """Keep the image plane local to a case, including in mixed batches."""
     model = lattice.geom_cache["body_model"]
-    # Preserve the free-air wake cores. The VLM initializer would
-    # select a different core at the join of two unequal strips.
+    # Use a shallow copy and not dataclasses.replace. The lattice
+    # initializer removes the cached wake cores and device data and
+    # restores the joined legs. The copy keeps the cache type and entries.
     case = copy(lattice)
     case.geom_cache = copy(lattice.geom_cache)
     case.geom_cache["body_model"] = model.for_ground(ground)
