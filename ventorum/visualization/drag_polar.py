@@ -138,7 +138,15 @@ def alpha_sweep(
                                         ref_point=rp, main_surface=aircraft.main_surface_index())
 
     with kernel_cache_scope(lattice), case_executor(plan) as ex:
-        results = list(ex.map(one, alpha_range))
+        # The first angle runs alone in a worker and fills the kernel cache:
+        # the fixed influence matrix and the fixed load velocity tensor.
+        # Otherwise each worker that starts before the first case ends finds
+        # an empty cache and computes the same fixed part again. The cached
+        # part has the same value for every case, and each angle runs in a
+        # worker with the kernel threads of the pool, so the results and
+        # their dispatch records do not change.
+        results = [ex.submit(one, alpha_range[0]).result()]
+        results += ex.map(one, alpha_range[1:])
     if pb:
         pb.update(len(alpha_range))
         pb.finish("Sweep complete")
