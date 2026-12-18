@@ -17,7 +17,9 @@ Cases:
 Targets: own centroids, near field (0.05 to 1 diameter), far field
 (8 and 40 diameters), points on the panel plane, edge midpoints and
 corners. Both the float64 path and the float32 developer path of the
-on-plane band are checked.
+on-plane band are checked. The results must not depend on the target
+block size of the kernel, and the kernel must not read an empty second
+panel set.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from numba import njit, prange
+from numba import get_num_threads, njit, prange, set_num_threads
 
 from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import LiftingSurface, WingSection
@@ -344,3 +346,49 @@ def test_pair_kernel_does_not_read_an_empty_second_set():
         _assert_parity(mat, exp_c, 1e-12, f"py_func C want_rhs={want_rhs}")
         if want_rhs:
             _assert_parity(rhs, exp_b @ sigma, 1e-12, "py_func R")
+
+
+def test_pair_results_do_not_depend_on_the_block_size(monkeypatch):
+    """The pair kernel gives the same bits for every target block size.
+
+    The block size follows from the target count and the thread count,
+    so it changes from one machine to the next. Each target has its own
+    sums, so every block size must give the bits of the frozen kernel.
+    """
+    for kind in ("wing", "ground"):
+        panels_a, panels_b, sign = _pair_sets(kind)
+        points = _targets(panels_a)
+        sigma = _sigma(len(panels_a))
+        with monkeypatch.context() as patch:
+            patch.setattr(nb, "_pair_nb", _pair_nb_frozen)
+            frozen = _entry_results(points, panels_a, panels_b, sign, sigma, 5.0)
+        for tile in (1, 3, 32, 64, len(points) + 5):
+            with monkeypatch.context() as patch:
+                patch.setattr(nb, "_pair_tile", lambda n_points, tile=tile: tile)
+                new = _entry_results(points, panels_a, panels_b, sign, sigma, 5.0)
+            for name in new:
+                got, expected = new[name], frozen[name]
+                if isinstance(got, tuple):
+                    for part, got_part, exp_part in zip(("C", "R"), got, expected):
+                        _assert_same_bits(got_part, exp_part, f"{name} {part} {kind} tile={tile}")
+                else:
+                    _assert_same_bits(got, expected, f"{name} {kind} tile={tile}")
+
+
+def test_pair_block_size_gives_work_to_all_threads():
+    """A call with few targets has at least one target block per thread.
+
+    A call with many targets uses the largest block size.
+    """
+    old = get_num_threads()
+    try:
+        for n_threads in sorted({1, old}):
+            set_num_threads(n_threads)
+            for n_points in (1, 2, 31, 32, 33, 102, 1000, 6440):
+                tile = nb._pair_tile(n_points)
+                assert 1 <= tile <= nb._PAIR_TILE
+                n_blocks = -(-n_points // tile)
+                assert n_blocks >= min(n_points, n_threads), (n_points, n_threads, tile)
+            assert nb._pair_tile(10**6) == nb._PAIR_TILE
+    finally:
+        set_num_threads(old)

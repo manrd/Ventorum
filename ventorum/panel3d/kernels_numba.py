@@ -7,17 +7,24 @@ the corners, the van Oosterom and Strackee solid angle of the two panel
 triangles, the body-side limit in the on-plane band, the analytic edge sums,
 the vortex-ring velocity of the doublet, and the far-field multipole
 expansions about the area centroid (area and second moments of area)
-beyond ``far_ratio`` panel diameters. The outer loop runs over the target
-points in parallel (``prange``), and no temporary array of target-panel
-pairs is built. The numpy kernels stay the reference: the tests require
-both paths to agree to round-off.
+beyond ``far_ratio`` panel diameters. The outer loop runs in parallel
+(``prange``) over the target points, or over blocks of target points in
+the pair kernels, and no temporary array of target-panel pairs is built.
+The numpy kernels stay the reference: the tests require both paths to
+agree to round-off.
 
 The pair kernels (:func:`doublet_pair_matrix_numba`,
 :func:`source_pair_rhs_numba`, :func:`pair_system_numba`) evaluate a panel
 and its mirror (or image) for the same target in one pass. They return the
 parity system ``C_a + sign * C_b`` and the source right-hand sides
 ``(B_a + sign * B_b) @ sigma`` without storing the separate matrices or
-the source matrix.
+the source matrix. They run in parallel over blocks of target points. In
+a block, the kernel loads the scalars of each panel once and decides the
+far-field branch of a pair once for the source and the doublet
+potential. The block size follows from the number of targets and the
+Numba thread count, so that a call with few targets also gives work to
+all threads. Each target has its own sums, so the block size does not
+change the results.
 
 As in the reference, the computation runs in float64 and the outputs take
 the dtype of the inputs. For float32 inputs the local band uses the nearest
@@ -60,7 +67,7 @@ from ventorum.panel3d.kernels import (
 )
 
 try:
-    from numba import njit, prange
+    from numba import get_num_threads, njit, prange
 
     HAVE_NUMBA = True
 except ImportError:  # pragma: no cover - numba is an allowed dependency
@@ -81,10 +88,12 @@ __all__ = [
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _FLOOR = 1e-300
 _FORTRAN_TILE_SIZE = 64
-#: Targets per tile of the pair kernel. The tile keeps the panel scalars in
-#: registers and gives each thread a private block of accumulators. It does
-#: not change the results.
+#: Largest number of targets per block (tile) of the pair kernel. The block
+#: keeps the panel scalars in registers and has private accumulators. The
+#: block size does not change the results.
 _PAIR_TILE = 32
+#: Smallest number of target blocks per Numba thread of the pair kernel [-].
+_PAIR_TILES_PER_THREAD = 4
 #: Cancellation threshold of the float64 triangle solid angle [-].
 _ANGLE_RATIO = _angle_cancellation_ratio(np.finfo(np.float64).eps)
 
@@ -645,12 +654,15 @@ if HAVE_NUMBA:
                      far_ratio, use_far):
         # Far-field source (b) and doublet (c) potentials of one pair from ONE
         # far frame. The panel scalars come in registers. Returns
-        # (is_far, b, c); the near branch stays with the caller.
+        # (is_far, b, c); the near branch stays with the caller. The far
+        # test is the same as the test in _pair_bc.
+        if not use_far:
+            return False, 0.0, 0.0
         rx = tx - fx
         ry = ty - fy
         rz = tz - fz
         r = math.sqrt(rx * rx + ry * ry + rz * rz)
-        if use_far and r > far_ratio * diam:
+        if r > far_ratio * diam:
             if r < _FLOOR:
                 r = _FLOOR
             x = rx * l0 + ry * l1 + rz * l2
@@ -671,12 +683,15 @@ if HAVE_NUMBA:
     def _far_pair_c(tx, ty, tz, fx, fy, fz, q0, q1, q2, n0, n1, n2, l0, l1, l2, m0, m1, m2, area, diam,
                     far_ratio, use_far):
         # Far-field doublet potential of one pair from ONE far frame.
-        # Returns (is_far, c); the near branch stays with the caller.
+        # Returns (is_far, c); the near branch stays with the caller. The
+        # far test is the same as the test in _pair_c.
+        if not use_far:
+            return False, 0.0
         rx = tx - fx
         ry = ty - fy
         rz = tz - fz
         r = math.sqrt(rx * rx + ry * ry + rz * rz)
-        if use_far and r > far_ratio * diam:
+        if r > far_ratio * diam:
             if r < _FLOOR:
                 r = _FLOOR
             x = rx * l0 + ry * l1 + rz * l2
@@ -694,11 +709,13 @@ if HAVE_NUMBA:
     def _pair_nb(P, pan_a, pan_b, sign, has_b, S, C, R, want_c, want_rhs, far_ratio, use_far, eps, factor,
                  tile=_PAIR_TILE):
         # Pair kernel: C = C_a + sign * C_b and R = (B_a + sign * B_b) @ S.
-        # prange over tiles of targets; each tile has a private block of
+        # prange over blocks (tiles) of targets; each block has private
         # accumulators, so the sums need no atomic additions. The panel
-        # scalars load once per tile, the far branch of a pair decides once
-        # and serves B and C from the same frame. With has_b False the
-        # second panel set is not read.
+        # scalars load once per block, the far branch of a pair decides
+        # once and serves B and C from the same frame. A near pair then
+        # calls _pair_bc or _pair_c with use_far False, so that the far
+        # test does not run again. With has_b False the second panel set
+        # is not read.
         ga = _geometry_nb(pan_a, eps, factor)
         gb = _geometry_nb(pan_b, eps, factor)
         cen_a, nor_a, lax_a, max_a, xl_a, yl_a, dx_a, dy_a, el_a, act_a, cor_a, ar_a, di_a, tol_a = ga[:14]
@@ -780,14 +797,14 @@ if HAVE_NUMBA:
                         if not far:
                             b, c = _pair_bc(px, py, pz, cen_a[j], fc_a[j], qm_a[j], nor_a[j], lax_a[j], max_a[j],
                                             xl_a[j], yl_a[j], dx_a[j], dy_a[j], el_a[j], act_a[j], ar_a[j],
-                                            di_a[j], tol_a[j], far_ratio, use_far)
+                                            di_a[j], tol_a[j], far_ratio, False)
                         if has_b:
                             far2, b2, c2 = _far_pair_bc(px, py, pz, fxb, fyb, fzb, qb0, qb1, qb2, nb0, nb1, nb2,
                                                        lb0, lb1, lb2, mb0, mb1, mb2, arb, dib, far_ratio, use_far)
                             if not far2:
                                 b2, c2 = _pair_bc(px, py, pz, cen_b[j], fc_b[j], qm_b[j], nor_b[j], lax_b[j],
                                                  max_b[j], xl_b[j], yl_b[j], dx_b[j], dy_b[j], el_b[j], act_b[j],
-                                                 ar_b[j], di_b[j], tol_b[j], far_ratio, use_far)
+                                                 ar_b[j], di_b[j], tol_b[j], far_ratio, False)
                             b = b + sign * b2
                             c = c + sign * c2
                         for k in range(nK):
@@ -798,14 +815,14 @@ if HAVE_NUMBA:
                         if not far:
                             c = _pair_c(px, py, pz, cen_a[j], fc_a[j], qm_a[j], nor_a[j], lax_a[j], max_a[j], xl_a[j],
                                         yl_a[j], el_a[j], act_a[j], ar_a[j], di_a[j], tol_a[j], far_ratio,
-                                        use_far)
+                                        False)
                         if has_b:
                             far2, c2 = _far_pair_c(px, py, pz, fxb, fyb, fzb, qb0, qb1, qb2, nb0, nb1, nb2,
                                                    lb0, lb1, lb2, mb0, mb1, mb2, arb, dib, far_ratio, use_far)
                             if not far2:
                                 c2 = _pair_c(px, py, pz, cen_b[j], fc_b[j], qm_b[j], nor_b[j], lax_b[j], max_b[j],
                                              xl_b[j], yl_b[j], el_b[j], act_b[j], ar_b[j], di_b[j], tol_b[j],
-                                             far_ratio, use_far)
+                                             far_ratio, False)
                             c = c + sign * c2
                     if want_c:
                         C[i, j] = c
@@ -1025,6 +1042,31 @@ def influence_matrices_numba(
     return mat_b.astype(target_dtype, copy=False), mat_c.astype(target_dtype, copy=False)
 
 
+def _pair_tile(n_points):
+    """Return the number of targets per block of the pair kernel.
+
+    The pair kernel runs in parallel over blocks of targets. A large
+    block reuses the panel scalars for more targets. A call with few
+    targets needs enough blocks to give work to all Numba threads of the
+    calling thread (``numba.get_num_threads()``). The block size is the
+    target count divided by ``_PAIR_TILES_PER_THREAD`` blocks per thread,
+    rounded up, and limited to the range 1 to ``_PAIR_TILE``. Each target
+    has its own sums, so the block size does not change the results.
+
+    Parameters
+    ----------
+    n_points : int
+        Number of target points [-].
+
+    Returns
+    -------
+    int
+        Number of targets per block [-].
+    """
+    n_blocks = _PAIR_TILES_PER_THREAD * get_num_threads()
+    return max(1, min(_PAIR_TILE, -(-n_points // n_blocks)))
+
+
 def _run_pair_numba(points, panels_a, panels_b, sign, sigma, far_ratio, want_c, want_rhs):
     """Run the compiled pair kernel and return (C, R, target dtype, R dtype)."""
     from ventorum.panel3d.kernels import _pair_inputs, _triangle_layout
@@ -1048,7 +1090,7 @@ def _run_pair_numba(points, panels_a, panels_b, sign, sigma, far_ratio, want_c, 
     if n_p > 0 and n_m > 0:
         use_far = not np.isinf(far_ratio)
         _pair_nb(pts, pa, pb, float(sign), has_b, sig, mat, rhs, bool(want_c), bool(want_rhs),
-                 float(far_ratio), use_far, eps, kernels._local_band_factor(eps), _PAIR_TILE)
+                 float(far_ratio), use_far, eps, kernels._local_band_factor(eps), _pair_tile(n_p))
     if want_rhs and flat:
         rhs = rhs.reshape(-1)
     return (mat if want_c else None), (rhs if want_rhs else None), target_dtype, rhs_dtype
