@@ -106,6 +106,9 @@ GEOMETRIES = {
     "flat": lambda: vt.Aircraft(surfaces=[_wing()]),
     "tapered": lambda: vt.Aircraft(surfaces=[_tapered_wing()]),
     "dihedral": lambda: vt.Aircraft(surfaces=[_wing(dihedral_deg=10.0)]),
+    # A very small dihedral: the span directions differ by about 2e-6, so a
+    # tolerance-based "all directions equal" exit would wrongly give 0 deg.
+    "small_dihedral": lambda: vt.Aircraft(surfaces=[_wing(dihedral_deg=1e-4)]),
     "gull": lambda: vt.Aircraft(surfaces=[_wing(sections=_gull_sections())]),
     "joined": _joined_aircraft,
     "winglet": _winglet_aircraft,

@@ -1601,7 +1601,7 @@ def _fold_deg_rows(span: np.ndarray) -> np.ndarray | None:
     Parameters
     ----------
     span : np.ndarray
-        Spanwise directions of the strips of one surface, shape (n, 3) [m].
+        Spanwise unit directions of the strips of one surface, shape (n, 3) [-].
 
     Returns
     -------
