@@ -1834,10 +1834,19 @@ def _lm_step(be, setup, st, x0, J, R, r0, ui, D, S, mask, mu, trials=LM_TRIALS):
         drop_g = np.array([st.drop] if st.drop >= 0 else [], dtype=int)
         one = be.arr(np.array([setup.re_l]))
         n_solves = 0
+        # G + mu diag(dg) without a dense diagonal matrix: the off-diagonal entries are G + 0 (this
+        # also gives +0 for -0, as the dense sum), the diagonal entries G_ii + mu dg_i. The matrix
+        # and the solution are the same floats as those of the dense sum.
+        base = G + 0.0
+        diag = np.arange(G.shape[0])
+        A = np.empty_like(base)
+        rhs = -g
         for _ in range(int(trials)):
             n_solves += 1
+            np.copyto(A, base)
+            A[diag, diag] += mu * dg
             try:
-                d = np.linalg.solve(G + mu * np.diag(dg), -g).reshape(-1, 3)
+                d = np.linalg.solve(A, rhs).reshape(-1, 3)
             except np.linalg.LinAlgError:
                 mu *= 10.0
                 continue
