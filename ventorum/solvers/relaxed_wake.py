@@ -19,10 +19,10 @@ from ventorum.solvers import core
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import _dense_matrix_limit
 
-# Largest accepted peak face leakage, as a fraction of flight speed.
-# The value comes from the study cases of the theory manual. Plain wing
-# and coarse raised-tail cases stay below it. The swept flap cases with
-# leakage near one half of flight speed and more are above it.
+#: Largest accepted peak face leakage, as a fraction of flight speed.
+#: The value comes from the study cases of the theory manual. Plain wing
+#: and coarse raised-tail cases stay below it. The swept flap cases with
+#: leakage near one half of flight speed and more are above it.
 FACE_LEAKAGE_LIMIT = 0.25
 
 
