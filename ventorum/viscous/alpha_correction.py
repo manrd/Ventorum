@@ -191,6 +191,8 @@ from ventorum.core.trust import (
     REFINEMENT_RESIDUAL_UNRELIABLE,
     _SAW_TOOTH_RUN,
     _sign_change_run,
+    _evaluate_aerodynamic_trust_case,
+    _strip_spike_note,
     cap_refinement_trust,
     _llt_sweep_notes,
     evaluate_aerodynamic_trust,
@@ -1866,14 +1868,37 @@ class _SectionTrajectory:
                 or (self.upper is not None and angle > self.upper + _RESTART_EPS))
 
 
-def _has_strip_spike(
+def _strip_spike_strips(
     angles: np.ndarray, stalled: np.ndarray, angle_scale: np.ndarray, lattice: VortexLattice,
-) -> bool:
-    """Check for a one-strip stall region or a sharp turn in the strip angles [rad].
+) -> np.ndarray:
+    """Return the centre strip indices of a one-strip stall region or sharp turn [rad].
 
     Use the full span. Ignore steps across surfaces and at control edges.
     At a turn, compare both angle gradients [rad/m] with the angle range
-    of the linear section [rad] per local chord [m].
+    of the linear section [rad] per local chord [m]. Each returned index is
+    the centre strip of a three-strip stencil: an isolated stalled strip, an
+    attached strip between stalled strips, or a sharp turn of the strip
+    angles. Index 0 is the first strip in the spanwise order of the lattice
+    [0 to n_strips - 1].
+
+    Parameters
+    ----------
+    angles : numpy.ndarray
+        Strip section angles [rad] for the full span of the lattice.
+    stalled : numpy.ndarray
+        Boolean post-stall mask for the full span of the lattice.
+    angle_scale : numpy.ndarray
+        Equivalent angle range [rad] of the linear section of each strip:
+        the lift range of the strip lift table divided by its section lift
+        slope [1/rad], or infinity without a table.
+    lattice : VortexLattice
+        Lattice geometry. Lengths in m.
+
+    Returns
+    -------
+    numpy.ndarray
+        Sorted full-span strip indices [0 to n_strips - 1] at the centre of
+        each spike, or an empty integer array when there is no spike.
     """
     valid = np.diff(lattice.strip_surface) == 0
     if lattice.control_edge_step is not None:
@@ -1887,7 +1912,19 @@ def _has_strip_spike(
     # Reject an unresolved turn even if round-off puts it just below the limit.
     magnitude = np.abs(step) + _RESTART_EPS
     sharp = (magnitude[:-1] >= spacing[:-1] * limit) & (magnitude[1:] >= spacing[1:] * limit)
-    return bool(np.any(interior & (isolated | (turn & sharp))))
+    return np.flatnonzero(interior & (isolated | (turn & sharp))) + 1
+
+
+def _has_strip_spike(
+    angles: np.ndarray, stalled: np.ndarray, angle_scale: np.ndarray, lattice: VortexLattice,
+) -> bool:
+    """Check for a one-strip stall region or a sharp turn in the strip angles [rad].
+
+    Use the full span. Ignore steps across surfaces and at control edges.
+    At a turn, compare both angle gradients [rad/m] with the angle range
+    of the linear section [rad] per local chord [m].
+    """
+    return bool(_strip_spike_strips(angles, stalled, angle_scale, lattice).size)
 
 
 def _restart_oscillates(lattice, spanwise):
@@ -1924,6 +1961,52 @@ def _restart_boundaries(tables, angles, post):
             if (lift[j] - lift[j - 1]) * (lift[j + 1] - lift[j]) <= 0.:
                 post[i] = True
     return post, edge
+
+
+def _strip_spike_result_indices(
+    angles: np.ndarray,
+    post_stall: np.ndarray,
+    tables: Sequence[tuple[np.ndarray, np.ndarray] | None],
+    angle_scale: np.ndarray,
+    lattice: VortexLattice,
+    full: Callable,
+) -> list[int]:
+    """Return full-span strip-spike centres for a converged lifting-line result.
+
+    Resolve post-stall boundary ties as the restart checks do, then apply
+    :func:`_strip_spike_strips` to the full span. The angles [rad], post-stall
+    mask, lift tables and equivalent linear-section angle range [rad] are for
+    the solved strips before *full* expands them to the full span.
+
+    Parameters
+    ----------
+    angles : numpy.ndarray
+        Section angles [rad] of the solved strips before expansion.
+    post_stall : numpy.ndarray
+        Boolean post-stall mask of the solved strips before expansion.
+    tables : sequence of tuple or None
+        Lift tables of the solved strips (see :func:`_polar_lift_table`).
+    angle_scale : numpy.ndarray
+        Equivalent angle range [rad] of the linear section of each solved
+        strip: the lift range of its table divided by its section lift slope
+        [1/rad], or infinity without a table.
+    lattice : VortexLattice
+        Lattice geometry. Lengths in m.
+    full : callable
+        Map an array of the solved strips to the full span (keyword *dtype*
+        gives the output dtype).
+
+    Returns
+    -------
+    list of int
+        Sorted full-span strip indices [0 to n_strips - 1] at the centre of
+        each spike.
+    """
+    post, _ = _restart_boundaries(tables, angles, post_stall)
+    return [
+        int(s) for s in _strip_spike_strips(
+            full(angles), full(post, dtype=bool), full(angle_scale), lattice)
+    ]
 
 
 def _clean_restart_start(result):
@@ -2704,6 +2787,16 @@ def _solve_condition(
             )
         sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
         sol_post = sol.get("restart_post", sol_post)
+        spike_strips: list[int] = []
+        if model == "llt" and sol["converged"]:
+            lift_tables = [_polar_lift_table(p, circ) for p, circ in zip(polars, use_circ)]
+            spike_scale = np.array([
+                np.ptp(t[1]) if t is not None else np.inf for t in lift_tables
+            ]) / a_sec
+            spike_strips = _strip_spike_result_indices(
+                sol["alpha_v"], sol_post, lift_tables, spike_scale, lattice, full)
+            if spike_strips:
+                res_notes.append(_strip_spike_note(spike_strips))
         change = (model == "llt" and is_primary and sol["converged"] and neighbour is not None
                   and neighbour.converged and not np.array_equal(neighbour.details["post_stall_strips"],
                                                                  full(sol_post, dtype=bool)))
@@ -2727,7 +2820,7 @@ def _solve_condition(
             polar = polar_stats(limits, cl_strip, ae_strip)
             if polar is not None:
                 polar["coverage"] = coverage
-        totals.trust = evaluate_aerodynamic_trust(
+        trust_inputs = dict(
             AR=lattice.geom_cache["main_aspect_ratio"],
             surfaces=None,
             condition=condition,
@@ -2758,6 +2851,10 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
+        if spike_strips:
+            totals.trust = _evaluate_aerodynamic_trust_case(**trust_inputs, strip_spike_strips=spike_strips)
+        else:
+            totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
         flags = _strip_flag_names(sol_post, sol_outside)
         res = SolverResult(
             spanwise=loads.spanwise,
@@ -2803,6 +2900,8 @@ def _solve_condition(
         }
         if model == "llt":
             res.details["branch_change"] = change
+            res.details["strip_spike"] = bool(spike_strips)
+            res.details["strip_spike_strips"] = spike_strips
         if "recovery_residual_histories" in sol:
             histories = sol["recovery_residual_histories"]
             res.details.update(recovery_runs=len(histories), recovery_residual_histories=histories,
@@ -3208,8 +3307,12 @@ def solve_viscous(
         a deflected control), ``strip_h_over_c`` [-],
         ``strip_circulation_lift`` (lattice models only: True on a strip
         whose residual reads the circulation lift of its polar),
-        ``post_stall_strips``, ``outside_table_strips`` (the table holds an
-        end value), ``polar_gap_strips`` (the read bridges a failed angle),
+        ``post_stall_strips``, ``strip_spike`` and ``strip_spike_strips``
+        (lifting line only: True when a converged result has a one-strip
+        stall region or a sharp turn of the strip angles, and the full-span
+        strip indices at the centre of each spike),
+        ``outside_table_strips`` (the table holds an end value),
+        ``polar_gap_strips`` (the read bridges a failed angle),
         ``polar_coverage`` (fractions of span and absolute lift [-] in
         ``held_span``, ``held_lift``, ``gap_span`` and ``gap_lift``),
         ``polar_extended`` (one dict for each live section polar that the

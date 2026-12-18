@@ -135,6 +135,20 @@ FLOAT32_RESIDUAL_WARNING = 1.0e-4
 #: :func:`ventorum.geometry.lattice.control_edge_steps`).
 _SAW_TOOTH_RUN = 3
 
+#: Numerical-health penalty [-] of a saw-tooth in the spanwise circulation:
+#: the rule ``numerical`` adds it when a surface has at least
+#: :data:`_SAW_TOOTH_RUN` consecutive sign changes of the strip-to-strip step.
+#: A code setting, not calibrated.
+_SAW_TOOTH_PENALTY = 0.40
+
+#: Numerical-health penalty [-] of a strip spike in a converged lifting-line
+#: viscous result: the rule ``numerical`` adds it when the strip angles have a
+#: sharp turn or a one-strip stall region (see
+#: :func:`ventorum.viscous.alpha_correction._strip_spike_strips`). The value
+#: is the same as :data:`_SAW_TOOTH_PENALTY`. These two numerical indicators
+#: are independent and their penalties add. A code setting, not calibrated.
+_STRIP_SPIKE_PENALTY = _SAW_TOOTH_PENALTY
+
 #: Thresholds of the low-aspect-ratio vortex-lift rule (vortex lattice).
 LOW_AR_SIDE_EDGE_AR = 2.0
 LOW_AR_SIDE_EDGE_ALPHA_DEG = 10.0
@@ -909,6 +923,33 @@ def polar_gap_note(n_reads: int, n_strips: int, n_dropped: int, n_polars: int) -
         f"the polar bridges across a failed angle of its source ({int(n_polars)} polars with gaps; "
         f"last_dropped: {int(n_dropped)} angles dropped in total). The polar values in a bridged interval "
         "are interpolated, not solutions."
+    )
+
+
+def _strip_spike_note(strip_indices: Sequence[int]) -> str:
+    """Return the trust warning of a strip spike in the strip angles [rad].
+
+    Parameters
+    ----------
+    strip_indices : sequence of int
+        Full-span strip indices [0 to n_strips - 1] at the centre of each
+        spike. The warning names them when the sequence is not empty.
+
+    Returns
+    -------
+    str
+        The warning text.
+    """
+    indices = [int(i) for i in strip_indices]
+    if indices:
+        label = ", ".join(str(i) for i in indices)
+        head = f"Strip spike at strip {label}" if len(indices) == 1 else f"Strip spike at strips {label}"
+    else:
+        head = "Strip spike"
+    return (
+        f"{head}: the strip angles have a sharp turn or one strip has a different stall state from its "
+        "neighbours. This is a probable numerical problem. Check the strip angles and repeat with a finer "
+        "spanwise mesh."
     )
 
 
@@ -3675,6 +3716,7 @@ def _evaluate_aerodynamic_trust_case(
     reverse_flow_strips: Sequence[int] | None = None,
     local_speed_max: float | None = None,
     section_feedback_margin: float | None = None,
+    strip_spike_strips: Sequence[int] | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation."""
@@ -3953,11 +3995,15 @@ def _evaluate_aerodynamic_trust_case(
             case_scale = float(np.abs(np.concatenate(gammas)).max()) if sizes else None
             n_run = max((_sign_change_run(g, case_scale=case_scale) for g in gammas), default=0)
         if n_run >= _SAW_TOOTH_RUN:
-            num_pen += 0.40
+            num_pen += _SAW_TOOTH_PENALTY
             warnings.append(
                 f"Spanwise circulation oscillates ({n_run} consecutive sign changes of the strip-to-strip "
                 "step): probable numerical problem."
             )
+    spike_strips = () if strip_spike_strips is None else tuple(int(s) for s in strip_spike_strips)
+    if spike_strips:
+        num_pen += _STRIP_SPIKE_PENALTY
+        warnings.append(_strip_spike_note(spike_strips))
     penalties["numerical"] = num_pen
 
     # 6b. Condition number of the system matrix ----------------------------------------------
