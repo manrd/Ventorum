@@ -1,0 +1,400 @@
+"""Check the prefilter of the VLM wake-core trust note against the full scan.
+
+The prefilter may only skip the full scan when no control point can lie
+inside a wake core. The reference below is a copy of the full scan before
+the prefilter, so every note must be the same string, or None in both.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum import gpu
+from ventorum.aero.system import freestream_direction
+from ventorum.core import trust
+from ventorum.solvers import lattice_base
+from ventorum.solvers.factory import make_solver
+
+
+def _reference_rows(lattice, forward, groups):
+    """Return the row selection of the full scan (copy of the code before the prefilter)."""
+    from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
+
+    source2 = lattice.rc.reshape(-1, lattice.n_chord).max(axis=1)**2
+    target2 = (CROSS_SURFACE_CORE_FRACTION * lattice.width)**2
+    batches = []
+    if forward:
+        gap = min(lattice.te_left[:, 0].min(), lattice.te_right[:, 0].min()) - lattice.cp[:, 0].max()
+        limit2 = source2.max()
+        if (groups != groups[0]).any():
+            limit2 += target2.max()
+        if gap > 0.0 and gap * gap >= limit2:
+            return source2, target2, batches
+    block = max(1, 65536 // lattice.n_strips)
+    for start in range(0, lattice.n_panels, block):
+        rows = np.arange(start, min(start + block, lattice.n_panels))
+        if forward:
+            strips = lattice.panel_strip[rows]
+            radius2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
+            points = lattice.cp[rows]
+        for side, origins in enumerate((lattice.te_left, lattice.te_right)):
+            if forward:
+                dx = np.minimum(points[:, None, 0] - origins[:, 0], 0.0)
+                dy = points[:, None, 1] - origins[:, 1]
+                keep = ((dx * dx < radius2) & (dy * dy < radius2)).any(axis=1)
+                if keep.any():
+                    batches.append((rows[keep], side))
+            else:
+                batches.append((rows, side))
+    return source2, target2, batches
+
+
+def _reference_warning(lattice, direction):
+    """Return the note of the full scan (copy of the code before the prefilter)."""
+    forward = direction[0] >= 0.0 and direction[1] == 0.0
+    groups = lattice.strip_core_group
+    if groups is None:
+        groups = lattice.strip_surface
+    source2, target2, batches = _reference_rows(lattice, forward, groups)
+    edges = (lattice.te_left, lattice.te_right)
+    for rows, side in batches:
+        strips = lattice.panel_strip[rows]
+        rc2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
+        delta = lattice.cp[rows, None] - edges[side]
+        delta -= np.maximum(delta @ direction, 0.0)[..., None] * direction
+        distance2 = np.einsum("ijk,ijk->ij", delta, delta)
+        hit = distance2 < rc2
+        if hit.any():
+            i, j = np.unravel_index(hit.argmax(), hit.shape)
+            return (
+                f"VLM wake ray from strip {j} passes within one core radius of control point "
+                f"{rows[i]}. The gap is {math.sqrt(distance2[i, j]):.4g} m and the core "
+                f"radius is {math.sqrt(rc2[i, j]):.4g} m. Check the loads on a second mesh."
+            )
+    return None
+
+
+def _surface(name, span, chord, position=(0.0, 0.0, 0.0), taper=1.0, **kwargs):
+    return vt.LiftingSurface(name=name, semi_span=span, position=np.array(position, dtype=float),
+                             sections=[vt.WingSection(0.0, chord), vt.WingSection(1.0, chord * taper)],
+                             **kwargs)
+
+
+def _wing():
+    return _surface("wing", 4.0, 1.0)
+
+
+def _configuration(name):
+    """Return a small aircraft: lengths in m, angles in rad."""
+    if name == "wing":
+        return vt.Aircraft(surfaces=[_wing()])
+    if name == "wing_tail_low":
+        # The tail is 5 mm above the wing plane: the wing rays hit its control points.
+        return vt.Aircraft(surfaces=[_wing(), _surface("tail", 1.5, 0.6, (3.0, 0.0, 0.005))])
+    if name == "wing_tail":
+        return vt.Aircraft(surfaces=[_wing(), _surface("tail", 1.5, 0.6, (3.0, 0.0, 0.3))])
+    if name == "t_tail":
+        fin = _surface("fin", 0.8, 0.7, (3.0, 0.0, 0.0), taper=0.8, is_symmetric=False, dihedral=np.pi / 2.0)
+        tail = _surface("tail", 1.4, 0.5, (3.25, 0.0, 0.8))
+        return vt.Aircraft(surfaces=[_wing(), fin, tail])
+    if name == "swept_dihedral":
+        wing = _surface("wing", 4.0, 1.4, taper=0.5, sweep_le=np.radians(25.0), dihedral=np.radians(6.0))
+        tail = _surface("tail", 1.5, 0.6, (3.6, 0.0, 0.25), sweep_le=np.radians(15.0), dihedral=np.radians(-4.0))
+        return vt.Aircraft(surfaces=[wing, tail])
+    if name == "bodies":
+        from ventorum.bodies import SlenderBody
+
+        body = SlenderBody(name="F", x=[-2.0, 0.0, 2.5, 4.5], width=[0.0, 0.6, 0.6, 0.0],
+                           height=[0.0, 0.7, 0.7, 0.0])
+        tail = _surface("tail", 1.5, 0.6, (3.2, 0.0, 0.6))
+        return vt.Aircraft(surfaces=[_wing(), tail], ref_point=[0.3, 0.0, 0.0], bodies=[body])
+    raise ValueError(name)
+
+
+CONFIGURATIONS = ("wing", "wing_tail_low", "wing_tail", "t_tail", "swept_dihedral", "bodies")
+
+
+def _recorded_cases(aircraft, conditions, settings):
+    """Return the (lattice, wake direction) pairs that the solver checks."""
+    seen = []
+    original = lattice_base._wake_core_warning
+
+    def record(lattice, direction):
+        seen.append((lattice, np.array(direction, dtype=float)))
+        return original(lattice, direction)
+
+    lattice_base._wake_core_warning = record
+    try:
+        for condition in conditions:
+            vt.analyze(aircraft, condition, settings)
+    finally:
+        lattice_base._wake_core_warning = original
+    assert len(seen) == len(conditions)
+    return seen
+
+
+def _directions(seed):
+    """Return free-stream rays on an alpha and beta grid [rad], the body axis and random rays."""
+    out = [np.array([1.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])]
+    for alpha in np.radians([-8.0, -2.0, 0.0, 3.0, 9.0, 16.0]):
+        for beta in np.radians([0.0, 2.0, -5.0, 12.0, -30.0, 50.0]):
+            out.append(freestream_direction(alpha, beta))
+    rng = np.random.default_rng(seed)
+    for vector in rng.normal(size=(8, 3)):
+        out.append(vector / np.linalg.norm(vector))
+    return out
+
+
+def _core_radius2(lattice, row, strip):
+    """Return the squared core radius [m^2] of one control point and one strip ray."""
+    from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
+
+    groups = lattice.strip_surface if lattice.strip_core_group is None else lattice.strip_core_group
+    source2 = lattice.rc.reshape(-1, lattice.n_chord).max(axis=1)**2
+    own = lattice.panel_strip[row]
+    other = groups[own] != groups[strip]
+    return source2[strip] + other * (CROSS_SURFACE_CORE_FRACTION * lattice.width[own])**2
+
+
+def _grazing_directions(lattice, seed, count=6):
+    """Return rays from trailing-edge points that pass a control point at the core radius.
+
+    Some rays pass through the point, the others at the core radius times
+    a factor very near 1, so the strict test of the scan decides the note.
+    """
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(count):
+        row = int(rng.integers(lattice.n_panels))
+        strip = int(rng.integers(lattice.n_strips))
+        origin = (lattice.te_left, lattice.te_right)[int(rng.integers(2))][strip]
+        delta = lattice.cp[row] - origin
+        length = float(np.linalg.norm(delta))
+        if length == 0.0:
+            continue
+        axis = delta / length
+        out.append(axis)
+        normal = np.cross(axis, rng.normal(size=3))
+        normal /= np.linalg.norm(normal)
+        radius = math.sqrt(_core_radius2(lattice, row, strip))
+        for factor in (1.0 - 1e-9, 1.0 - 1e-15, 1.0, 1.0 + 1e-15, 1.0 + 1e-9):
+            ratio = min(1.0, radius * factor / length)
+            angle = math.asin(ratio)
+            direction = math.cos(angle) * axis + math.sin(angle) * normal
+            out.append(direction / np.linalg.norm(direction))
+    return out
+
+
+def _check(lattice, directions):
+    """Compare the note with the full scan; return the number of notes."""
+    hits = 0
+    for direction in directions:
+        expected = _reference_warning(lattice, direction)
+        assert trust._wake_core_warning(lattice, direction) == expected
+        hits += expected is not None
+    return hits
+
+
+@pytest.mark.parametrize("name", CONFIGURATIONS)
+def test_wake_note_equals_the_full_scan(name):
+    """Check solver lattices on alpha and beta grids, random rays and grazing rays."""
+    aircraft = _configuration(name)
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=10, n_chord=3)
+    conditions = [vt.FlightCondition(alpha=np.radians(a), beta=np.radians(b))
+                  for a, b in ((0.0, 0.0), (6.0, 0.0), (4.0, 5.0), (-3.0, -8.0))]
+    hits = 0
+    for k, (lattice, direction) in enumerate(_recorded_cases(aircraft, conditions, settings)):
+        hits += _check(lattice, [direction] + _directions(k) + _grazing_directions(lattice, k))
+    assert hits > 0
+
+
+@pytest.mark.parametrize("h", [0.15, 0.6])
+def test_wake_note_equals_the_full_scan_in_ground_effect(h):
+    """Check the lattices of solves in ground effect (h in m), also in sideslip."""
+    aircraft = _configuration("wing_tail")
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=10, n_chord=3)
+    conditions = [vt.FlightCondition(alpha=np.radians(a), beta=np.radians(b), h=h)
+                  for a, b in ((2.0, 0.0), (5.0, 4.0))]
+    for k, (lattice, direction) in enumerate(_recorded_cases(aircraft, conditions, settings)):
+        _check(lattice, [direction] + _directions(10 + k) + _grazing_directions(lattice, 10 + k))
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("lateral", [False, True])
+def test_wake_note_at_the_core_boundary(side, lateral):
+    """Put a control point at, below and above the core radius [m] of one ray."""
+    lat = make_solver("vlm").build(_configuration("wing_tail"), vt.SolverSettings(n_panels=8, n_chord=4),
+                                   vt.FlightCondition())
+    hits = 0
+    for angle in np.radians([0.0, 4.0]):
+        for beta in ((0.0, np.radians(3.0)) if lateral else (0.0,)):
+            direction = freestream_direction(angle, beta)
+            for row, strip in ((lat.n_panels - 1, 0), (0, lat.n_strips - 1), (lat.n_panels // 2, 3)):
+                radius = math.sqrt(_core_radius2(lat, row, strip))
+                origin = (lat.te_left, lat.te_right)[side][strip]
+                normal = np.cross(direction, [0.0, 1.0, 0.0] if lateral else [0.3, 0.2, 1.0])
+                normal /= np.linalg.norm(normal)
+                for gap in (np.nextafter(radius, 0.0), radius, np.nextafter(radius, np.inf),
+                            radius * (1.0 - 1e-12), radius * (1.0 + 1e-12), 0.5 * radius):
+                    points = lat.cp.copy()
+                    points[row] = origin + 1.5 * direction + gap * normal
+                    moved = replace(lat, cp=points, geom_cache={})
+                    hits += _check(moved, [direction])
+    assert hits > 0
+
+
+def test_wake_note_with_unusual_inputs():
+    """Check rays that are not unit vectors and points that are not finite."""
+    lat = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=8, n_chord=3),
+                                   vt.FlightCondition())
+    directions = []
+    for direction in _directions(3):
+        directions += [direction, 2.0 * direction, 0.5 * direction, direction * (1.0 + 1e-7)]
+    assert _check(lat, directions) > 0
+    for value in (np.nan, np.inf):
+        points = lat.cp.copy()
+        points[5, 1] = value
+        _check(replace(lat, cp=points, geom_cache={}), _directions(4))
+        edge = lat.te_left.copy()
+        edge[2, 2] = value
+        _check(replace(lat, te_left=edge, geom_cache={}), _directions(5))
+
+
+def test_wake_note_over_several_row_blocks():
+    """Keep the block, side, row and strip order of the scan on a large lattice."""
+    lat = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=48, n_chord=4),
+                                   vt.FlightCondition())
+    assert lat.n_panels * lat.n_strips > 2 * 65536
+    directions = [freestream_direction(np.radians(a), np.radians(b))
+                  for a in (-1.0, 0.0, 0.2, 5.0) for b in (0.0, 0.5, -4.0)]
+    assert _check(lat, directions + _grazing_directions(lat, 7, count=3)) > 0
+
+
+@pytest.mark.parametrize("edit", ["owner", "replace", "copy", "groups", "width", "fraction"])
+@pytest.mark.parametrize("beta", [0.0, 0.05])
+def test_stored_band_follows_the_inputs(monkeypatch, edit, beta):
+    """An edit of an input after the first check must change the note [rad, m]."""
+    from copy import copy
+
+    from ventorum.geometry import lattice as lattice_module
+
+    lat = make_solver("vlm").build(_configuration("wing_tail"), vt.SolverSettings(n_panels=8, n_chord=3),
+                                   vt.FlightCondition())
+    direction = freestream_direction(0.0, beta)
+    # A tail point near the right ray of a wing strip.
+    row, strip = lat.n_panels - 1, 2
+    radius = math.sqrt(_core_radius2(lat, row, strip))
+    ray = lat.te_right[strip] + 1.5 * direction
+    points = lat.cp.copy()
+    makes_hit = edit in ("owner", "replace", "copy")
+    if not makes_hit:
+        # 4 mm from the ray: inside the cross-sheet core, outside the source core.
+        points[row] = ray + [0.0, 0.0, 0.004]
+    view = points.view()
+    view.flags.writeable = False
+    first = replace(lat, cp=view, geom_cache=type(lat.geom_cache)())
+    assert hasattr(first.geom_cache, "__dict__")
+    before = _reference_warning(first, direction)
+    assert (before is None) == makes_hit
+    assert trust._wake_core_warning(first, direction) == before
+    near = ray + [0.0, 0.0, 0.5 * radius]
+    if edit == "owner":
+        points[row] = near
+        changed = first
+    elif edit == "replace":
+        moved = points.copy()
+        moved[row] = near
+        changed = replace(first, cp=moved)
+    elif edit == "copy":
+        changed = copy(first)
+        changed.cp = points.copy()
+        changed.cp[row] = near
+    elif edit == "groups":
+        # A shallow copy shares the geometry cache, as in the lattice cache.
+        changed = copy(first)
+        changed.strip_core_group = np.zeros_like(first.strip_surface)
+    elif edit == "width":
+        changed = copy(first)
+        changed.width = np.full_like(first.width, 1e-4)
+    else:
+        monkeypatch.setattr(lattice_module, "CROSS_SURFACE_CORE_FRACTION", 1e-3)
+        changed = first
+    assert (changed.geom_cache is first.geom_cache) == (edit != "replace")
+    expected = _reference_warning(changed, direction)
+    assert (expected is not None) == makes_hit
+    assert trust._wake_core_warning(changed, direction) == expected
+    if changed is not first:
+        assert trust._wake_core_warning(first, direction) == before
+
+
+def _scan_counter(monkeypatch):
+    """Count the calls of the full scan."""
+    calls = []
+    original = trust._wake_core_scan
+
+    def scan(*args):
+        calls.append(len(args[-1]))
+        return original(*args)
+
+    monkeypatch.setattr(trust, "_wake_core_scan", scan)
+    return calls
+
+
+def test_prefilter_skips_the_scan_in_a_forward_sweep(monkeypatch):
+    """Only the cases with a hit run the full scan in an alpha sweep [rad]."""
+    lat = make_solver("vlm").build(_configuration("wing_tail"), vt.SolverSettings(n_panels=12, n_chord=4),
+                                   vt.FlightCondition())
+    calls = _scan_counter(monkeypatch)
+    hits = 0
+    for alpha in np.radians(np.linspace(-4.0, 12.0, 33)):
+        direction = freestream_direction(alpha, 0.0)
+        expected = _reference_warning(lat, direction)
+        assert trust._wake_core_warning(lat, direction) == expected
+        hits += expected is not None
+    assert 0 < hits < 33
+    assert len(calls) == hits
+
+
+def _result_record(results):
+    """Return the totals in hex, the notes and the trust of each result."""
+    out = []
+    for result in results:
+        totals = {k: (v.hex() if isinstance(v, float) else v) for k, v in result.totals.to_dict().items()}
+        out.append((totals, list(result.details["notes"]), result.totals.trust))
+    return out
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_sweep_results_equal_the_full_scan(monkeypatch, device):
+    """Alpha and beta sweeps keep every total, note and trust value of the full scan."""
+    if device == "gpu":
+        if not gpu.available():
+            pytest.skip("No GPU.")
+        monkeypatch.setattr(gpu, "_device", "gpu")
+    aircraft = _configuration("wing_tail_low")
+    aircraft.compute_reference_values()
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=3)
+    solver = make_solver("vlm")
+    lat = solver.build(aircraft, settings, vt.FlightCondition())
+    conditions = [vt.FlightCondition(alpha=np.radians(a), beta=np.radians(b))
+                  for a in (-2.0, 0.0, 0.5, 4.0) for b in (0.0, 3.0)]
+
+    def run():
+        return solver.solve_batch(lat, conditions, settings, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                                  ref_point=aircraft.moment_reference(), main_surface=0, continuation=False)
+
+    def sweep():
+        return _result_record(vt.analyze_sweep(_configuration("wing_tail"), np.linspace(-4.0, 12.0, 9),
+                                               settings=settings))
+
+    new, sweep_new = _result_record(run()), sweep()
+    monkeypatch.setattr(lattice_base, "_wake_core_warning", _reference_warning)
+    old, sweep_old = _result_record(run()), sweep()
+    assert new == old
+    assert sweep_new == sweep_old
+    assert any(any("VLM wake ray" in note for note in notes) for _, notes, _ in old)
