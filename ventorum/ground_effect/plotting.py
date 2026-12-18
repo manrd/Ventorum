@@ -78,12 +78,8 @@ def _slice_derivatives(
     alphas = sweep.alphas_deg[a]
     phis = sweep.phis_deg[p]
     results = []
-    if sweep.results:
-        shape = (len(sweep.heights), len(sweep.alphas_deg), len(sweep.phis_deg))
-        count = np.prod(shape)
-        if len(sweep.results) != count:
-            raise ValueError(f"Expected {count} solver records for grid {shape}, got {len(sweep.results)}.")
-        records = np.asarray(sweep.results, dtype=object).reshape(shape)
+    records = sweep._solver_records()
+    if records is not None:
         results = records[:, a, p].ravel().tolist()
     selected = replace(sweep, alphas_deg=alphas, phis_deg=phis, results=results,
                        grid_shape=(len(sweep.heights), len(alphas), len(phis)), **arrays)
