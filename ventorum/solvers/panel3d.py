@@ -2046,10 +2046,12 @@ class PanelMethodSolver(BaseSolver):
             ``details["dispatch"]["float64_relative_residuals"]`` gives
             ``||b - A64 x|| / ||b||`` [-] per unit onset index (0 to 5
             for u, v, w, p, q, r): the float32 unit solutions against the
-            float64 system matrix, which the solver assembles again block
-            by block after the solve (about one more assembly pass of the
-            doublet kernel). The dict is empty on the other paths. No
-            trust rule reads it yet.
+            float64 system matrix. The product uses the float64 blocks
+            that the assembly kept when they fit in the device memory,
+            else one more pass of the doublet kernel, block by block. The
+            dict is empty on the other paths. A value above 1e-4 (or not
+            finite) gives a trust warning (``FLOAT32_RESIDUAL_WARNING`` of
+            :mod:`ventorum.core.trust`).
             ``details["panel"]`` holds the panel options used (Kutta option,
             chordwise spacing and count, wake length in m, half mesh,
             root-thickness scaling, trailing-edge closure, control side

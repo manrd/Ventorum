@@ -328,6 +328,22 @@ def resolve_dtype(dtype=None):
     return torch.float32 if name == "float32" else torch.float64
 
 
+def _release_kept() -> bool:
+    """Drop the kept float64 matrices of the Warp kernels; return True when some were kept."""
+    import sys
+
+    kmod = sys.modules.get("ventorum.panel3d.kernels_warp")
+    return kmod is not None and kmod.release_kept_matrices() > 0
+
+
+def _usable_bytes(dev, need: int) -> int:
+    """Return the usable device memory [bytes]; drop the kept float64 matrices first when *need* does not fit."""
+    free = free_device_bytes(dev)
+    if need > free and _release_kept():
+        free = free_device_bytes(dev)
+    return free
+
+
 def free_device_bytes(device=None) -> int:
     """Return the device bytes that PyTorch can still use.
 
@@ -402,7 +418,8 @@ def check_device_memory(
         body_cached=body_cached,
         assembly=assembly,
     )
-    free = free_device_bytes(dev)
+    # The kept float64 matrices of the residuals give way to a new system.
+    free = _usable_bytes(dev, need)
     if need > int(free):
         raise MemoryError(
             f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
@@ -513,7 +530,7 @@ def _check_pair_memory(dev, n_targets: int, n_sources: int, item: int, item_asse
     if item_assembly != item:
         need += min(kmod.BLOCK_BYTES, n_targets * n_sources * item_assembly)
     need += 8 * n_targets * N_ONSETS * (-(-n_sources // kmod.RHS_CHUNK))
-    free = free_device_bytes(dev)
+    free = _usable_bytes(dev, need)
     if need > free:
         raise MemoryError(
             f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
@@ -690,7 +707,7 @@ def doublet_pair_matvec_device(
     # The product and the float64 copy of x have K columns each (any K).
     n_cols = 1 if x.ndim == 1 else int(x.shape[1])
     need = min(kmod.BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * (n_targets + n_sources) * n_cols
-    free = free_device_bytes(dev)
+    free = _usable_bytes(dev, need)
     if need > free:
         raise MemoryError(
             f"The gpu panel backend needs about {need / 2**20:.1f} MiB for the float64 "
