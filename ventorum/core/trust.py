@@ -2851,6 +2851,9 @@ def _sign_change_run_rows(G: np.ndarray, rel_tol: float = 1e-6, skip: np.ndarray
         keep &= ~np.broadcast_to(np.asarray(skip, dtype=bool), d.shape)
     s = np.where(keep, np.sign(d), 0.0)
     change = s[:, 1:] * s[:, :-1] < 0.0
+    if not change.any():
+        # No adjacent steps of opposite sign: every run is 0, and the quiet mask also gives 0.
+        return np.zeros(K, dtype=int)
     # Length of the run that ends at each step: the distance to the last step that is not a change.
     j = np.arange(change.shape[1])
     last_break = np.maximum.accumulate(np.where(change, -1, j[None, :]), axis=1)
