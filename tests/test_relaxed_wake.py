@@ -1,6 +1,9 @@
 """Checks for the experimental steady wake and the unchanged rigid solve."""
 
+import re
+import warnings
 from dataclasses import replace
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -11,6 +14,7 @@ from ventorum import gpu
 from ventorum.aero import loads, system, vortex
 from ventorum.aero._wake_paths import Paths
 from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
+from ventorum.solvers import relaxed_wake as relaxed_module
 from ventorum.solvers.relaxed_wake import _Iteration, _edges, _relax, relax_wake
 from ventorum.visualization import plot_relaxed_wake
 
@@ -46,7 +50,10 @@ def test_default_bits_and_opt_in(solver):
     before = _solve(solver)
     gamma = before.details["gamma"].copy()
     totals = before.totals.to_dict()
-    wake = relax_wake(before, length=1.0)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        wake = relax_wake(before, length=1.0)
+    assert not [w for w in record if "leakage" in str(w.message)]
     after = _solve(solver)
     assert totals == before.totals.to_dict() == after.totals.to_dict()
     assert np.array_equal(gamma, before.details["gamma"])
@@ -55,7 +62,11 @@ def test_default_bits_and_opt_in(solver):
     assert wake.dispatch["device"] == "cpu" and "curved" in wake.dispatch["reason"]
     assert "experimental" in wake.trust_note.lower()
     assert f"leakage in this run is {100 * wake.face_residual:.3g}% of flight speed" in wake.trust_note
-    assert "10.4% to 30.5%" in wake.trust_note
+    limit = relaxed_module.FACE_LEAKAGE_LIMIT
+    assert wake.face_residual <= limit
+    assert f"at or below {100 * limit:.3g}% of flight speed" in wake.trust_note
+    # The note gives numbers from this run and the limit only.
+    assert re.findall(r"[\d.]+%", wake.trust_note) == [f"{100 * limit:.3g}%", f"{100 * wake.face_residual:.3g}%"]
     assert np.max(abs(wake.gamma - gamma)) > 1e-6
     assert wake.totals.CL != before.totals.CL
     assert np.all(wake.nodes[0][:2, :, 2] == 0)
@@ -577,6 +588,128 @@ def test_sheet_contact_and_bad_release():
     rigid.details["lattice"] = replace(lat, a=lat.a + [2.0, 0.0, 0.0], b=lat.b + [2.0, 0.0, 0.0])
     with pytest.raises(ValueError, match="downstream"):
         relax_wake(rigid)
+
+
+def _swept_flap(flap, h=None):
+    # The swept flapped wing of the theory manual, free air or h = 0.6 m.
+    wing = vt.LiftingSurface(
+        semi_span=2.0,
+        sweep_le=np.deg2rad(45.0),
+        sections=[vt.WingSection(y, 1.0) for y in (0.0, 1.0)],
+        controls=[vt.ControlSurface(hinge_x_c=0.75, deflection=np.deg2rad(flap))],
+    )
+    aircraft = vt.Aircraft(surfaces=[wing], ref_point=np.array([1.25, 0.0, 0.0]))
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="uniform", use_symmetry=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return vt.analyze(aircraft, vt.FlightCondition(V_inf=50.0, alpha=np.deg2rad(10.0), h=h), settings)
+
+
+def _leakage_warnings(record):
+    return [str(w.message) for w in record if issubclass(w.category, RuntimeWarning) and "leakage" in str(w.message)]
+
+
+def test_large_face_leakage_is_not_converged():
+    rigid = _swept_flap(30.0)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        wake = relax_wake(rigid)
+    limit = relaxed_module.FACE_LEAKAGE_LIMIT
+    # The paths and loads meet the iteration test. Only the leakage fails.
+    assert wake.iterations < 200 and wake.residual_history[-1] < 1e-5
+    assert wake.face_residual > limit
+    assert wake.converged is False
+    (message,) = _leakage_warnings(record)
+    assert f"peak face leakage {100 * wake.face_residual:.3g}%" in message
+    assert f"above the limit of {100 * limit:.3g}% of flight speed" in message
+    assert message == wake.trust_note
+
+
+@pytest.mark.parametrize("above", [False, True])
+def test_face_leakage_limit_boundary(monkeypatch, above):
+    limit = relaxed_module.FACE_LEAKAGE_LIMIT
+    assert limit == 0.25
+    value = float(np.nextafter(limit, 1.0)) if above else limit
+    rigid = _solve()
+    reference = relax_wake(rigid, length=1.0)
+    trial = _Iteration(rigid, 1.0, 0.125)
+    original = trial.retrace
+
+    def leakage(state, *, faces=False):
+        target, error = original(state, faces=faces)
+        return (target, value) if faces else (target, error)
+
+    monkeypatch.setattr(trial, "retrace", leakage)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        wake = _relax(trial, 0.5, 200)
+    assert wake.face_residual == value
+    assert wake.converged is (not above)
+    messages = _leakage_warnings(record)
+    assert len(messages) == above
+    if above:
+        assert "above the limit of 25% of flight speed" in messages[0]
+    # The limit changes the flag, the note and the warning only.
+    assert wake.iterations == reference.iterations
+    assert wake.residual_history == reference.residual_history
+    np.testing.assert_array_equal(wake.gamma, reference.gamma)
+    np.testing.assert_array_equal(wake.strip_force, reference.strip_force)
+    for mine, theirs in zip(wake.nodes, reference.nodes, strict=True):
+        np.testing.assert_array_equal(mine, theirs)
+    assert wake.totals.to_dict() == reference.totals.to_dict()
+
+
+def test_path_failure_with_large_leakage_gives_one_warning(monkeypatch):
+    rigid = _solve()
+    trial = _Iteration(rigid, 1.0, 0.125)
+    original = trial.retrace
+
+    def leakage(state, *, faces=False):
+        return (original(state)[0], 0.5) if faces else original(state)
+
+    monkeypatch.setattr(trial, "retrace", leakage)
+    with pytest.warns(RuntimeWarning) as record:
+        wake = _relax(trial, 0.5, 1)
+    (message,) = [str(w.message) for w in record]
+    assert not wake.converged
+    assert "Iteration limit." in message and "above the limit of 25%" in message
+
+
+DOCS = Path(__file__).resolve().parents[1] / "docs"
+SECTIONS = {
+    "theory/vortex_lattice": ("relaxed-wake-flap", "relaxed-wake-clearance"),
+    "user/solvers": ("relaxed-wake-length", "relaxed-wake-clearance"),
+}
+
+
+@pytest.mark.parametrize("page", sorted(SECTIONS))
+def test_wake_pages_use_generated_numbers(page):
+    text = (DOCS / f"{page}.md").read_text(encoding="utf-8")
+    values = (DOCS / "_measured.inc").read_text(encoding="utf-8")
+    for section in SECTIONS[page]:
+        directive = (
+            f":::{{include}} ../_measured.inc\n:start-after: <!-- {section}:start -->\n"
+            f":end-before: <!-- {section}:end -->\n:::"
+        )
+        assert text.count(directive) == 1
+        assert values.count(f"<!-- {section}:start -->") == values.count(f"<!-- {section}:end -->") == 1
+    # These study values came from runs that the repository cannot repeat
+    # or that the generated sections now give.
+    for typed in ("10.4%", "30.5%", "259.3%", "10 of 21", "51.2%", "49.3%", "-0.0010562"):
+        assert typed not in text
+
+
+@pytest.mark.slow
+def test_generated_wake_numbers_are_current():
+    from validation import document_numbers as numbers
+
+    values = (DOCS / "_measured.inc").read_text(encoding="utf-8")
+    sections = numbers.relaxed_wake_sections()
+    assert set(sections) == {"relaxed-wake-flap", "relaxed-wake-length", "relaxed-wake-clearance"}
+    for key, body in sections.items():
+        assert f"<!-- {key}:start -->\n{body}\n<!-- {key}:end -->" in values
+    assert "downstream velocity" in sections["relaxed-wake-clearance"]
+    assert "False" in sections["relaxed-wake-flap"]
 
 
 @pytest.mark.gpu

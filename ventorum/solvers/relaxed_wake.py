@@ -19,6 +19,12 @@ from ventorum.solvers import core
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import _dense_matrix_limit
 
+# Largest accepted peak face leakage, as a fraction of flight speed.
+# The value comes from the study cases of the theory manual. Plain wing
+# and coarse raised-tail cases stay below it. The swept flap cases with
+# leakage near one half of flight speed and more are above it.
+FACE_LEAKAGE_LIMIT = 0.25
+
 
 @dataclass
 class RelaxedWake:
@@ -36,7 +42,8 @@ class RelaxedWake:
     totals : IntegratedResult
         Dimensionless coefficients. CDi uses the displaced exit trace.
     converged : bool
-        True if the free segments and loads met the iteration test.
+        True if the free segments and loads met the iteration test and
+        face_residual is at or below FACE_LEAKAGE_LIMIT.
     iterations : int
         Number of accepted updates.
     residual_history : list of float
@@ -395,6 +402,12 @@ def relax_wake(
     RelaxedWake
         Last solved state. Inspect its convergence flag and trust note.
 
+    Warns
+    -----
+    RuntimeWarning
+        If the wake does not converge. A peak face leakage above
+        FACE_LEAKAGE_LIMIT also counts as no convergence.
+
     Notes
     -----
     This experimental calculation does not change the input. The rigid
@@ -448,15 +461,23 @@ def _relax(trial, damping, max_iterations):
             break
         reason = "Iteration limit."
     leakage = trial.retrace(state, faces=True)[1]
+    limit = 100 * FACE_LEAKAGE_LIMIT
     note = (
         "Experimental relaxed wake. Check mesh, step, free length and face leakage. "
-        "Convergence tests the free paths and loads only. "
+        "Convergence tests the free paths and loads and requires a peak face leakage "
+        f"at or below {limit:.3g}% of flight speed. "
         f"Peak face leakage in this run is {100 * leakage:.3g}% of flight speed. "
-        "In a converged case with a raised tail in ground effect, peak leakage rose "
-        "from 10.4% to 30.5% of flight speed with mesh refinement. The rigid trust score does not apply."
+        "Peak leakage can increase with mesh refinement. The rigid trust score does not apply."
     )
+    converged = good >= 3 and leakage <= FACE_LEAKAGE_LIMIT
     if good < 3:
-        note += f" Wake did not converge. {reason} Returning the last iterate."
+        note += f" Wake did not converge. {reason}"
+    elif not converged:
+        note += " Wake did not converge. The free paths and loads met the iteration test."
+    if leakage > FACE_LEAKAGE_LIMIT:
+        note += f" The peak face leakage {100 * leakage:.3g}% is above the limit of {limit:.3g}% of flight speed."
+    if not converged:
+        note += " Returning the last iterate."
         warnings.warn(note, RuntimeWarning, stacklevel=3)
     dispatch = dict(
         device="cpu",
@@ -468,7 +489,7 @@ def _relax(trial, damping, max_iterations):
         state.gamma,
         state.strip_force,
         state.totals,
-        good >= 3,
+        bool(converged),
         len(history) - 1,
         history,
         leakage,
