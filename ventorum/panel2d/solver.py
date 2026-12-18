@@ -658,13 +658,19 @@ def vortex_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bool = 
         a2 = a2 - b2
     out = panel_to_node(a1, a2, layout)
     if any(p >= 0 for p in layout.te_panel):
-        src = _te_source_stream_matrix(xp, nodes, layout, field, xi, eta, L, ground, field_is_nodes=field_is_nodes)
+        if xp is np and layout.n_bodies == 1:
+            # One body: the gap panel needs only its own column of the source matrix.
+            src_cols = [_body_source_column(field, ps, pe, layout.te_panel[0], ground)]
+        else:
+            src = _te_source_stream_matrix(xp, nodes, layout, field, xi, eta, L, ground,
+                                           field_is_nodes=field_is_nodes)
+            src_cols = [src[..., :, p] for p in layout.te_panel]
         out = out * 1.0
         for b, p in enumerate(layout.te_panel):
             if p < 0:
                 continue
             s, e = layout.node_ranges[b]
-            col = layout.te_kv[b] * (a1[..., :, p] + a2[..., :, p]) + layout.te_ks[b] * src[..., :, p]
+            col = layout.te_kv[b] * (a1[..., :, p] + a2[..., :, p]) + layout.te_ks[b] * src_cols[b]
             out[..., :, s] = out[..., :, s] + col
             out[..., :, e - 1] = out[..., :, e - 1] - col
     return out
@@ -704,6 +710,38 @@ def body_source_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bo
     if ground:
         out = out + image_source_stream_influence(field, _mirror(ps), _mirror(pe))
     return out
+
+
+def _body_source_column(field, ps, pe, p: int, ground: bool):
+    """Return column p of :func:`body_source_stream_matrix` for numpy arrays, shape (..., Nc) [m].
+
+    The trailing-edge gap panel of one body needs only its own column.
+    The expressions are those of the full matrix applied to panel p
+    alone, so the values are the same bit for bit.
+
+    Parameters
+    ----------
+    field : np.ndarray
+        Field points, shape (..., Nc, 2) [m].
+    ps, pe : np.ndarray
+        Start and end points of all panels, shape (..., Np, 2) [m].
+    p : int
+        Panel index.
+    ground : bool
+        Add the mirror image about y = 0.
+
+    Returns
+    -------
+    np.ndarray
+        Stream function per unit source strength of panel p [m].
+    """
+    psp = ps[..., p:p + 1, :]
+    pep = pe[..., p:p + 1, :]
+    xi, eta, L, _ = _local(np, field, psp, pep)
+    out = source_panel_stream_influence(xi, eta, L)
+    if ground:
+        out = out + image_source_stream_influence(field, _mirror(psp), _mirror(pep))
+    return out[..., :, 0]
 
 
 def wake_source_stream_matrix(field, wake_nodes, ground: bool = False):
