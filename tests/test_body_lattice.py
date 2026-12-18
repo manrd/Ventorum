@@ -448,6 +448,31 @@ def test_spheroid_source_and_doublet_field():
     np.testing.assert_allclose(actual, [0, side, up], rtol=1e-12, atol=1e-14)
 
 
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("warm", [False, True])
+def test_body_lattice_keeps_the_geometry_cache_type(method, warm):
+    """Keep the side-car attributes of the cache on a body lattice, cold or warm."""
+    from ventorum.geometry import lattice_cache
+    from ventorum.geometry.lattice import _GeomCache
+
+    st = _settings(method)
+    fc = vt.FlightCondition(alpha=0.05)
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), _tail()], bodies=[_body()])
+    ac.compute_reference_values()
+    lattice_cache.clear()
+    if warm:
+        vt.analyze(replace(ac, bodies=[]), fc, st)
+    solver = make_solver(method)
+    lattice = solver.build(ac, st, fc)
+    assert type(lattice.geom_cache) is _GeomCache
+    assert "body_model" in lattice.geom_cache
+    # A side-car value of the body lattice must not reach the surface lattice.
+    lattice.geom_cache._probe = True
+    clean = solver.build(replace(ac, bodies=[]), st, fc)
+    assert type(clean.geom_cache) is _GeomCache
+    assert "body_model" not in clean.geom_cache and not hasattr(clean.geom_cache, "_probe")
+
+
 def test_forward_surface_and_prebuilt_body_snapshot():
     st = _settings("linear")
     fc = vt.FlightCondition(alpha=0.06)

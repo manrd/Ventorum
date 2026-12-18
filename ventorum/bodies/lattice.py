@@ -294,10 +294,10 @@ def bind_bodies(lattice: VortexLattice, aircraft: Aircraft) -> None:
     symmetric = not tail.any() or all(b.position[1] == b.roll == b.yaw == 0 for b in bodies)
     note = "Body wash on " + (", ".join(names) or "no surfaces") + "."
     model = _BodyModel(bodies, tail, symmetric, tuple(warnings), note)
-    # A surface solve can supply node cores with or without images.
-    # Keep the corresponding cache so both wakes use those cores.
-    # A fresh body lattice keeps its free-air strip cores in both cases.
-    cache = lattice.geom_cache
-    prepared = ("trefftz_core_data", False) in cache or ("trefftz_core_data", True) in cache
-    lattice.geom_cache = copy(cache) if prepared else dict(cache)
+    # Give the body lattice its own shallow copy of the geometry cache.
+    # The copy keeps the cache type, so the side-car attributes (for
+    # example the wake rows of the trust check) stay available. It also
+    # keeps the wake cores of an earlier surface solve, with or without
+    # images. The cache of the surface lattice does not change.
+    lattice.geom_cache = copy(lattice.geom_cache)
     lattice.geom_cache["body_model"] = model
