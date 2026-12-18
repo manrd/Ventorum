@@ -20,7 +20,10 @@ import ventorum as vt
 from ventorum.aero.system import GroundPlane, ground_normal
 from ventorum.bodies import SlenderBody
 from ventorum.ground_effect import sweep as ge_sweep
-from ventorum.ground_effect.solver import MAX_BANK_DEG, find_bank_strike_limit, place_ground
+from ventorum.ground_effect.solver import (
+    MAX_BANK_DEG, _bank_strike_limit, find_bank_strike_limit, place_ground,
+)
+from ventorum.solvers.lattice_base import ground_probe_lattice
 
 pytestmark = pytest.mark.filterwarnings("ignore:Lifting line in ground effect:RuntimeWarning")
 
@@ -244,6 +247,17 @@ def test_search_matches_the_reference_for_every_height_convention(height_ref):
     for h, alpha, beta in ((1.0, 4.0, -3.0), (1.6, -2.0, 2.5)):
         expected = _reference_limit(aircraft, settings, h, alpha, beta, rp, height_ref)
         assert find_bank_strike_limit(aircraft, settings, h, alpha, beta, rp, height_ref) == expected
+
+
+def test_shared_probe_search_equals_the_public_search():
+    """The search with the probe of a sweep gives the same limit as the public search."""
+    aircraft = _ttail_body_aircraft()
+    settings = _settings(12)
+    rp = aircraft.moment_reference()
+    probe = ground_probe_lattice(aircraft, settings)
+    for h, alpha, beta in ((1.0, 4.0, 0.0), (1.6, -2.0, 0.0)):
+        shared = _bank_strike_limit(aircraft, settings, h, alpha, beta, rp, "min", probe=probe)
+        assert shared == find_bank_strike_limit(aircraft, settings, h, alpha, beta, rp, "min")
 
 
 def test_sweep_runs_the_searches_in_the_case_pool(cpu_orders, monkeypatch):

@@ -77,14 +77,15 @@ from ventorum.core.constants import MIN_CENTRE_SLOPE, RHO_SL
 from ventorum.ground_effect.solver import (
     MAX_BANK_DEG,
     _as_aircraft,
+    _bank_strike_limit,
     _probe_plane,
     _probe_reference,
     _refuse_panel3d,
     analyze_ground_effect,
     check_height,
-    find_bank_strike_limit,
 )
 from ventorum.solvers.factory import make_solver, resolve_solver_type
+from ventorum.solvers.lattice_base import ground_probe_lattice
 from ventorum.ground_effect.state import GroundEffectResult
 
 #: Largest height step of the grid differences, as a fraction of the smallest
@@ -721,12 +722,14 @@ class GroundEffectSweep:
         limits: dict[tuple[int, int], float] = {}
         if compute_strike_limit:
             pairs = [(hi, ai) for hi in range(shape[0]) for ai in range(shape[1])]
+            # One clearance probe for all the searches (None keeps the lookup of each search).
+            probe = ground_probe_lattice(ac, sett) if sett.n_chord is not None else None
 
             def search(pair: tuple[int, int]) -> tuple[tuple[int, int], float]:
                 hi, ai = pair
-                return pair, find_bank_strike_limit(
+                return pair, _bank_strike_limit(
                     ac, sett, float(h_arr[hi]), float(a_arr[ai]), 0.0, rp, height_ref,
-                    max_bank_deg=MAX_BANK_DEG)
+                    max_bank_deg=MAX_BANK_DEG, probe=probe)
 
             # The searches are independent cases like the solves: run them with
             # the same plan (the same worker pool and n_jobs). Each search keeps

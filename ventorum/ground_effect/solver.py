@@ -318,10 +318,39 @@ def find_bank_strike_limit(
     up to the search limit, so the true limit is larger), and 0 if the level
     attitude already touches.
     """
+    return _bank_strike_limit(aircraft, settings, h, alpha_deg, beta_deg, ref_point, height_ref,
+                              max_bank_deg=max_bank_deg, tol_deg=tol_deg, probe=None)
+
+
+def _bank_strike_limit(
+    aircraft: Aircraft,
+    settings: SolverSettings,
+    h: float,
+    alpha_deg: float,
+    beta_deg: float,
+    ref_point: np.ndarray,
+    height_ref: str,
+    max_bank_deg: float = MAX_BANK_DEG,
+    tol_deg: float = 0.02,
+    probe: VortexLattice | None = None,
+) -> float:
+    """Return the bank limit [deg] of :func:`find_bank_strike_limit`, with a given clearance lattice.
+
+    *probe* is used when it is given: it must be the lattice that
+    :func:`place_ground` gets from
+    :func:`ventorum.solvers.lattice_base.ground_probe_lattice` for the same
+    aircraft and settings. A sweep builds it once for all its searches. With
+    None, or with an unresolved chordwise count of a geometry that needs one,
+    each search places the ground itself.
+    """
     alpha, beta = np.radians(alpha_deg), np.radians(beta_deg)
     rp = np.asarray(ref_point, dtype=float)
-    # Height of the reference point at zero bank, in this height convention.
-    gp0, probe = place_ground(aircraft, settings, h, alpha, beta, 0.0, rp, height_ref)
+    if probe is None or (settings.n_chord is None and ground_probe_count(aircraft, settings) > 1):
+        # Height of the reference point at zero bank, in this height convention.
+        gp0, probe = place_ground(aircraft, settings, h, alpha, beta, 0.0, rp, height_ref)
+    else:
+        p, mode = _probe_reference(aircraft, rp, height_ref, probe)
+        gp0 = _probe_plane(probe, h, alpha, beta, 0.0, p, mode)
     # The nodes of the chordwise vortex legs (cambered and flapped strips)
     # count as geometry, as in the strike check of the solve.
     pts = np.vstack([probe.all_points()] + [np.asarray(n).reshape(-1, 3)
