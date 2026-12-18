@@ -38,6 +38,20 @@ kernels once per process. Warp and PyTorch are imported lazily inside the
 functions, so importing this module never loads them. The outputs are
 PyTorch tensors on the CUDA device (``wp.to_torch``).
 
+Device geometry reuse: a solve calls the pair kernels many times with the
+same panel sets (the body, its mirror, the ground images, the wakes) and
+the same targets. The pair kernels keep the device arrays of the host
+precompute of each panel set and of each point set, and use them again in
+the next call with the same array. A kept entry serves a call only when
+the array is the same object, it has the same bits as when the entry was
+made (an array edited in place gets new device arrays), and the epsilon,
+the kernel precision, the device and the geometry functions and constants
+of :mod:`ventorum.panel3d.kernels` are the same. An entry goes when its
+array goes. At most :data:`GEOMETRY_CACHE_ENTRIES` entries and
+:data:`GEOMETRY_CACHE_BYTES` bytes of device memory are kept. The kept
+arrays are the arrays that each call made before, so the results do not
+change.
+
 References
 ----------
 * J. L. Hess and A. M. O. Smith, "Calculation of non-lifting potential flow
@@ -57,8 +71,11 @@ References
 
 from __future__ import annotations
 
+import functools
 import math
 import threading
+import weakref
+from collections import OrderedDict
 
 import numpy as np
 
@@ -81,6 +98,13 @@ BLOCK_BYTES = 64 * 2**20
 
 #: Panels summed by one GPU thread of the source pair kernel [-].
 RHS_CHUNK = 128
+
+#: Largest number of panel sets and point sets whose device arrays the
+#: pair kernels keep between calls [-]. Zero turns the reuse off.
+GEOMETRY_CACHE_ENTRIES = 64
+
+#: Largest device memory of the kept arrays [bytes] (256 MiB).
+GEOMETRY_CACHE_BYTES = 256 * 2**20
 
 _lock = threading.Lock()
 _built: dict[str, object] = {}
@@ -980,6 +1004,125 @@ def _geometry_arrays(pans: np.ndarray, eps: float, numpy_dtype, dev_str: str) ->
     }
 
 
+class _Kept:
+    """Device arrays of one host array, kept while the host array exists and keeps its bits."""
+
+    __slots__ = ("ref", "bits", "arrays", "nbytes")
+
+    def __init__(self, ref, bits: np.ndarray, arrays, nbytes: int):
+        self.ref = ref
+        self.bits = bits
+        self.arrays = arrays
+        self.nbytes = nbytes
+
+
+_kept: OrderedDict[tuple, _Kept] = OrderedDict()
+_kept_bytes = 0
+# A weak reference callback can run in the thread that holds the lock.
+_kept_lock = threading.RLock()
+
+
+def _bit_view(data: np.ndarray) -> np.ndarray:
+    """Return the bits of a C-contiguous array as unsigned integers (one per item when possible)."""
+    size = data.dtype.itemsize
+    kind = {8: np.uint64, 4: np.uint32, 2: np.uint16}.get(size, np.uint8)
+    return data.reshape(-1).view(kind)
+
+
+def _same_bits(kept: np.ndarray, source: np.ndarray) -> bool:
+    """Return True when *source* has the shape, dtype and bits of the kept copy."""
+    if kept.shape != source.shape or kept.dtype != source.dtype:
+        return False
+    return bool(np.array_equal(_bit_view(kept), _bit_view(np.ascontiguousarray(source))))
+
+
+def _forget(key: tuple, ref) -> None:
+    """Drop the kept entry of *key* when its host array goes (weak reference callback)."""
+    global _kept_bytes
+    with _kept_lock:
+        entry = _kept.get(key)
+        if entry is not None and entry.ref is ref:
+            del _kept[key]
+            _kept_bytes -= entry.nbytes
+
+
+def _warp_bytes(arrays) -> int:
+    """Return the device bytes of one Warp array or of a dict of Warp arrays [bytes]."""
+    items = arrays.values() if isinstance(arrays, dict) else (arrays,)
+    return int(sum(getattr(a, "capacity", 0) for a in items))
+
+
+def _kept_arrays(source: np.ndarray, params: tuple, build):
+    """Return the device arrays of *source*: kept arrays when possible, else ``build()``.
+
+    Parameters
+    ----------
+    source : numpy.ndarray
+        Host array (panel corners in m or target points in m).
+    params : tuple
+        The other inputs of *build* (hashable): epsilon, precision,
+        device and the geometry functions and constants.
+    build : callable
+        Function without arguments that makes the device arrays.
+
+    Returns
+    -------
+    object
+        The device arrays that *build* gives for *source*.
+    """
+    global _kept_bytes
+    if GEOMETRY_CACHE_ENTRIES <= 0:
+        return build()
+    key = (id(source), source.shape, source.dtype.str, params)
+    with _kept_lock:
+        entry = _kept.get(key)
+        if entry is not None and entry.ref() is source and _same_bits(entry.bits, source):
+            _kept.move_to_end(key)
+            return entry.arrays
+    arrays = build()
+    nbytes = _warp_bytes(arrays)
+    if nbytes > GEOMETRY_CACHE_BYTES:
+        return arrays
+    try:
+        ref = weakref.ref(source, functools.partial(_forget, key))
+    except TypeError:
+        return arrays
+    bits = np.array(source, order="C", copy=True)
+    bits.flags.writeable = False
+    with _kept_lock:
+        old = _kept.pop(key, None)
+        if old is not None:
+            _kept_bytes -= old.nbytes
+        _kept[key] = _Kept(ref, bits, arrays, nbytes)
+        _kept_bytes += nbytes
+        while _kept and (len(_kept) > GEOMETRY_CACHE_ENTRIES or _kept_bytes > GEOMETRY_CACHE_BYTES):
+            _, oldest = _kept.popitem(last=False)
+            _kept_bytes -= oldest.nbytes
+    return arrays
+
+
+def _geometry_signature() -> tuple:
+    """Return the geometry functions and constants of the host precompute (part of each key)."""
+    from ventorum.panel3d import kernels as k
+
+    return (k._precompute_geometry, k._triangle_layout, k._corner_tolerance, k._local_band_factor,
+            k._area_moments, k._PanelGeometry.plane_bounds, k._DEGENERATE_EDGE, k._CORNER_ULP_FACTOR,
+            k._PLANE_TOL_FACTOR, k._EPS64, k._EPS32, k._BAND32)
+
+
+def _device_geometry(pans: np.ndarray, eps: float, numpy_dtype, dev_str: str) -> dict:
+    """Return the device geometry of a panel set (see :func:`_geometry_arrays`), kept between calls."""
+    params = ("geometry", float(eps), np.dtype(numpy_dtype).str, dev_str, _geometry_signature())
+    return _kept_arrays(pans, params, lambda: _geometry_arrays(pans, eps, numpy_dtype, dev_str))
+
+
+def _device_points(pts: np.ndarray, dev_str: str):
+    """Return the float64 device array of target points with shape (P, 3) in m, kept between calls."""
+    import warp as wp
+
+    return _kept_arrays(pts, ("points", dev_str), lambda: wp.array(pts, dtype=wp.float64, device=dev_str))
+
+
 def _doublet_args(g: dict) -> list:
     """Return the geometry arguments of the doublet pair kernel."""
     return [g["cen"], g["fc"], g["qm"], g["nor"], g["lax"], g["max"], g["xl"], g["yl"], g["el"],
@@ -1029,13 +1172,11 @@ class _PairSetup:
         self.empty = self.n_targets == 0 or self.n_panels == 0
         if self.empty:
             return
-        import warp as wp
-
         # The on-plane band follows the coarser of the input and the kernel precision.
         eps = max(in_eps, float(np.finfo(self.numpy_dtype).eps))
-        self.w_pts = wp.array(self.pts, dtype=wp.float64, device=self.dev_str)
-        self.geom_a = _geometry_arrays(pa, eps, self.numpy_dtype, self.dev_str)
-        self.geom_b = _geometry_arrays(pb, eps, self.numpy_dtype, self.dev_str) if self.has_b else self.geom_a
+        self.w_pts = _device_points(self.pts, self.dev_str)
+        self.geom_a = _device_geometry(pa, eps, self.numpy_dtype, self.dev_str)
+        self.geom_b = _device_geometry(pb, eps, self.numpy_dtype, self.dev_str) if self.has_b else self.geom_a
 
 
 def _doublet_pair(setup: _PairSetup, sign, far_ratio, out_dtype, block_rows):
