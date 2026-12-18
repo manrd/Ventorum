@@ -156,6 +156,51 @@ def test_wake_selection_follows_core_size(sign, editable, field):
     assert trust._wake_core_warning(changed, direction) is None
 
 
+def test_wake_selection_follows_the_core_radius_fraction(monkeypatch):
+    """A changed source core fraction must not reuse the stored rows."""
+    from ventorum.geometry import lattice as lattice_module
+
+    st = vt.SolverSettings(n_panels=8, n_chord=4, spacing="uniform")
+    lat = make_solver("vlm").build(vt.Aircraft(surfaces=[_wing()]), st, vt.FlightCondition())
+    direction = np.array([1., 0., 0.])
+    points = lat.cp.copy()
+    points[-1] = lat.te_left[0] + direction + [0., 0., 0.001]
+    points.flags.writeable = False
+    first = replace(lat, cp=points, geom_cache={})
+    expected = _dense_warning(first, direction)
+    assert expected is not None
+    assert trust._wake_core_warning(first, direction) == expected
+    monkeypatch.setattr(lattice_module, "CORE_RADIUS_FRACTION", 1e-6)
+    assert _dense_warning(first, direction) is None
+    assert trust._wake_core_warning(first, direction) is None
+    monkeypatch.undo()
+    assert trust._wake_core_warning(first, direction) == expected
+
+
+@pytest.mark.parametrize("name", ["CORE_RADIUS_FRACTION", "CROSS_SURFACE_CORE_FRACTION"])
+@pytest.mark.parametrize("forward", [True, False])
+def test_wake_selection_key_includes_the_core_fractions(monkeypatch, name, forward):
+    """The stored rows must agree with a new selection after a constant changes."""
+    from ventorum.geometry import lattice as lattice_module
+
+    lat = make_solver("vlm").build(_aircraft(), vt.SolverSettings(n_panels=11, n_chord=3), vt.FlightCondition())
+    groups = lat.strip_surface if lat.strip_core_group is None else lat.strip_core_group
+    before = trust._wake_core_selection(lat, forward, groups)
+    monkeypatch.setattr(lattice_module, name, 4.0 * getattr(lattice_module, name))
+    after = trust._wake_core_selection(lat, forward, groups)
+    fresh = trust._wake_core_rows(lat, forward, groups)
+    for got, want in zip(after[:2], fresh[:2]):
+        np.testing.assert_array_equal(got, want)
+    assert not np.array_equal(after[0 if name == "CORE_RADIUS_FRACTION" else 1],
+                              before[0 if name == "CORE_RADIUS_FRACTION" else 1])
+    assert len(after[2]) == len(fresh[2])
+    for (rows, side), (rows_ref, side_ref) in zip(after[2], fresh[2]):
+        assert side == side_ref
+        np.testing.assert_array_equal(rows, rows_ref)
+    # The same constants reuse the stored rows.
+    assert trust._wake_core_selection(lat, forward, groups) is after
+
+
 @pytest.mark.parametrize("lateral", [0., 0.01])
 def test_wake_selection_follows_both_edges_and_groups(lateral):
     """Check both ray origins and the target core when the sheet changes."""
