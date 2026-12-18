@@ -40,7 +40,7 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
-    VLM_CAMBER_MIN_N_CHORD,
+    _VLM_CAMBER_MIN_N_CHORD,
     _CAMBER_JOINT_NOTE,
     _CAMBER_MISMATCH_NOTE,
     _WAKE_CORE_PREFIX,
@@ -48,7 +48,7 @@ from ventorum.core.trust import (
     _evaluate_aerodynamic_trust_batch,
     _wake_core_warning,
     body_rate_note,
-    camber_chord_note,
+    _camber_chord_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
     lattice_error_inputs,
@@ -59,7 +59,7 @@ from ventorum.core.trust import (
     polar_limits,
     polar_stats,
     spanwise_stats_batch,
-    surface_has_geometric_camber,
+    _surface_has_geometric_camber,
     tip_edge_suction_note,
     trailing_edge_clearance,
 )
@@ -194,13 +194,13 @@ def _chordwise_notes(lattice: VortexLattice, main_surface: int = 0) -> list[str]
     for surface in lattice.surfaces:
         strips = surface.strips
         shaped = lattice.geometric_camber is not None and np.any(lattice.geometric_camber[strips])
-        cambered = surface_has_geometric_camber(lattice, surface.index)
+        cambered = _surface_has_geometric_camber(lattice, surface.index)
         # The automatic count is at least 16 on a surface with a mean line,
         # so a smaller count on a cambered surface is explicit.
         if cambered:
             if surface.index == main_index:
-                if lattice.n_chord < VLM_CAMBER_MIN_N_CHORD:
-                    notes.append(camber_chord_note(lattice.n_chord, surface.name))
+                if lattice.n_chord < _VLM_CAMBER_MIN_N_CHORD:
+                    notes.append(_camber_chord_note(lattice.n_chord, surface.name))
             elif lattice.n_chord < CONTROL_MIN_AUTO_N_CHORD:
                 notes.append(
                     f"[{surface.name}] The mean line has {lattice.n_chord} chordwise panels. "

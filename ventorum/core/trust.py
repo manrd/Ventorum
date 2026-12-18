@@ -274,7 +274,7 @@ PANEL3D_CD_PRESSURE_COARSE_NOTE = (
 #: least 16 when a surface has a mean line (``CONTROL_MIN_AUTO_N_CHORD``).
 #: The note has no penalty: the score, the rating and the factors do not
 #: change.
-VLM_CAMBER_MIN_N_CHORD = 16
+_VLM_CAMBER_MIN_N_CHORD = 16
 
 #: Far-field kernel trust note in ground effect [-].
 PANEL3D_FAR_FIELD_GROUND_NOTE = (
@@ -756,11 +756,11 @@ def _error_model_messages(
     return warnings, recs
 
 
-def camber_chord_note(n_chord: int, surface: str | None = None) -> str:
+def _camber_chord_note(n_chord: int, surface: str | None = None) -> str:
     """Return the trust warning of an explicit coarse chordwise VLM grid on a cambered main surface.
 
     The chordwise mesh study of cambered sections found that an explicit grid
-    with fewer than ``VLM_CAMBER_MIN_N_CHORD`` chord panels per side can change
+    with fewer than ``_VLM_CAMBER_MIN_N_CHORD`` chord panels per side can change
     the sign of the pitching moment. The note applies only to a main surface
     with nonzero geometric camber, not to a flat symmetric mean line. The note
     adds no penalty: the score, the rating and the factors do not change.
@@ -769,7 +769,7 @@ def camber_chord_note(n_chord: int, surface: str | None = None) -> str:
     ----------
     n_chord : int
         Chordwise panels per side [-], from 2 to
-        ``VLM_CAMBER_MIN_N_CHORD - 1``.
+        ``_VLM_CAMBER_MIN_N_CHORD - 1``.
     surface : str or None, optional
         Name of the main surface.
 
@@ -777,18 +777,18 @@ def camber_chord_note(n_chord: int, surface: str | None = None) -> str:
     -------
     str
         The warning text. It tells the user to repeat the case with at least
-        ``VLM_CAMBER_MIN_N_CHORD`` chord rows.
+        ``_VLM_CAMBER_MIN_N_CHORD`` chord rows.
     """
     where = f"[{surface}] " if surface else ""
     return (
         f"{where}Explicit chordwise grid with {int(n_chord)} chordwise panels per side on a cambered "
-        f"main surface (below {VLM_CAMBER_MIN_N_CHORD}). The panel loads supply the camber moment in place "
+        f"main surface (below {_VLM_CAMBER_MIN_N_CHORD}). The panel loads supply the camber moment in place "
         "of the polar Cm0. A coarse chordwise grid can change the sign of the pitching moment. "
-        f"Repeat the case with at least {VLM_CAMBER_MIN_N_CHORD} chord rows."
+        f"Repeat the case with at least {_VLM_CAMBER_MIN_N_CHORD} chord rows."
     )
 
 
-def surface_has_geometric_camber(lattice: VortexLattice | None, surface_index: int = 0) -> bool:
+def _surface_has_geometric_camber(lattice: VortexLattice | None, surface_index: int = 0) -> bool:
     """Return True when a lattice surface lies on a cambered mean line.
 
     The lattice marks every surface with a section mean line in
@@ -833,10 +833,10 @@ def surface_has_geometric_camber(lattice: VortexLattice | None, surface_index: i
     return bool(getattr(lattice, "has_camber_offset", False))
 
 
-def main_surface_has_geometric_camber(lattice: VortexLattice | None, main_surface: int = 0) -> bool:
+def _main_surface_has_geometric_camber(lattice: VortexLattice | None, main_surface: int = 0) -> bool:
     """Return True when the main surface of a lattice lies on a cambered mean line.
 
-    This is the main-surface form of :func:`surface_has_geometric_camber`.
+    This is the main-surface form of :func:`_surface_has_geometric_camber`.
 
     Parameters
     ----------
@@ -852,7 +852,7 @@ def main_surface_has_geometric_camber(lattice: VortexLattice | None, main_surfac
         surface with a flat symmetric mean line, or without a mean line, gives
         False.
     """
-    return surface_has_geometric_camber(lattice, main_surface)
+    return _surface_has_geometric_camber(lattice, main_surface)
 
 
 def control_chord_note(n_chord: int) -> str:
