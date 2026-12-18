@@ -208,8 +208,9 @@ def test_pair_entry_points_match_frozen_kernel(kind, far_ratio, monkeypatch):
     points = _targets(panels_a)
     sigma = _sigma(len(panels_a))
     new = _entry_results(points, panels_a, panels_b, sign, sigma, far_ratio)
-    monkeypatch.setattr(nb, "_pair_nb", _pair_nb_frozen)
-    frozen = _entry_results(points, panels_a, panels_b, sign, sigma, far_ratio)
+    with monkeypatch.context() as patch:
+        patch.setattr(nb, "_pair_nb", _pair_nb_frozen)
+        frozen = _entry_results(points, panels_a, panels_b, sign, sigma, far_ratio)
     for name in new:
         got, expected = new[name], frozen[name]
         if isinstance(got, tuple):
@@ -268,8 +269,12 @@ def test_pair_float32_developer_path(unsafe_float32_kernels, monkeypatch):
         pts32 = points.astype(np.float32)
         sig32 = sigma.astype(np.float32)
         new = _entry_results(pts32, pans_a32, pans_b32, sign, sig32, 5.0)
-        monkeypatch.setattr(nb, "_pair_nb", _pair_nb_frozen)
-        frozen = _entry_results(pts32, pans_a32, pans_b32, sign, sig32, 5.0)
+        # Restore the new kernel after each kind, so that every kind
+        # compares the new kernel with the frozen one.
+        with monkeypatch.context() as patch:
+            patch.setattr(nb, "_pair_nb", _pair_nb_frozen)
+            frozen = _entry_results(pts32, pans_a32, pans_b32, sign, sig32, 5.0)
+        assert nb._pair_nb is not _pair_nb_frozen
         for name in new:
             got, expected = new[name], frozen[name]
             if isinstance(got, tuple):
@@ -310,3 +315,32 @@ def test_pair_targets_on_plane_edges_and_corners():
     assert np.all(np.isfinite(got_c)) and np.all(np.isfinite(got_r))
     _assert_parity(got_c, exp_c, 1e-12, "on-plane C")
     _assert_parity(got_r, exp_r, 1e-12, "on-plane R")
+
+
+def test_pair_kernel_does_not_read_an_empty_second_set():
+    """Without a second panel set the pair kernel does not read that set.
+
+    The entry points pass an empty (0, 4, 3) array when there is no
+    second set. The compiled kernel has no bounds checks, so a read of
+    that array can stop the process with an access violation. The pure
+    Python form of the kernel (``py_func``) indexes numpy arrays, which
+    check the bounds: a read of the empty set raises IndexError there.
+    The targets are one near-field and one far-field point.
+    """
+    panels = np.zeros((3, 4, 3))
+    for j in range(3):
+        panels[j] = [[j, 0.0, 0.0], [j, 1.0, 0.0], [j + 1.0, 1.0, 0.0], [j + 1.0, 0.0, 0.0]]
+    points = np.array([[0.5, 0.5, 0.2], [20.0, 0.0, 1.0]])
+    sigma = np.ones((3, 1))
+    eps = float(np.finfo(np.float64).eps)
+    factor = ref._local_band_factor(eps)
+    exp_b, exp_c = ref.influence_matrices(points, panels, far_ratio=5.0)
+    for want_rhs in (True, False):
+        mat = np.empty((2, 3))
+        sig = sigma if want_rhs else np.zeros((1, 0))
+        rhs = np.zeros((2, 1)) if want_rhs else np.zeros((1, 0))
+        nb._pair_nb.py_func(points, panels, np.empty((0, 4, 3)), 1.0, False, sig, mat, rhs, True, want_rhs,
+                            5.0, True, eps, factor, 1)
+        _assert_parity(mat, exp_c, 1e-12, f"py_func C want_rhs={want_rhs}")
+        if want_rhs:
+            _assert_parity(rhs, exp_b @ sigma, 1e-12, "py_func R")

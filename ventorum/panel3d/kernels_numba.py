@@ -732,24 +732,44 @@ if HAVE_NUMBA:
                 ma2 = max_a[j, 2]
                 ara = ar_a[j]
                 dia = di_a[j]
-                # Scalars of panel b.
-                fxb = fc_b[j, 0]
-                fyb = fc_b[j, 1]
-                fzb = fc_b[j, 2]
-                qb0 = qm_b[j, 0]
-                qb1 = qm_b[j, 1]
-                qb2 = qm_b[j, 2]
-                nb0 = nor_b[j, 0]
-                nb1 = nor_b[j, 1]
-                nb2 = nor_b[j, 2]
-                lb0 = lax_b[j, 0]
-                lb1 = lax_b[j, 1]
-                lb2 = lax_b[j, 2]
-                mb0 = max_b[j, 0]
-                mb1 = max_b[j, 1]
-                mb2 = max_b[j, 2]
-                arb = ar_b[j]
-                dib = di_b[j]
+                # Scalars of panel b. With has_b False the second set is
+                # empty: the kernel does not read it, and the zeros are
+                # not used.
+                fxb = 0.0
+                fyb = 0.0
+                fzb = 0.0
+                qb0 = 0.0
+                qb1 = 0.0
+                qb2 = 0.0
+                nb0 = 0.0
+                nb1 = 0.0
+                nb2 = 0.0
+                lb0 = 0.0
+                lb1 = 0.0
+                lb2 = 0.0
+                mb0 = 0.0
+                mb1 = 0.0
+                mb2 = 0.0
+                arb = 0.0
+                dib = 0.0
+                if has_b:
+                    fxb = fc_b[j, 0]
+                    fyb = fc_b[j, 1]
+                    fzb = fc_b[j, 2]
+                    qb0 = qm_b[j, 0]
+                    qb1 = qm_b[j, 1]
+                    qb2 = qm_b[j, 2]
+                    nb0 = nor_b[j, 0]
+                    nb1 = nor_b[j, 1]
+                    nb2 = nor_b[j, 2]
+                    lb0 = lax_b[j, 0]
+                    lb1 = lax_b[j, 1]
+                    lb2 = lax_b[j, 2]
+                    mb0 = max_b[j, 0]
+                    mb1 = max_b[j, 1]
+                    mb2 = max_b[j, 2]
+                    arb = ar_b[j]
+                    dib = di_b[j]
                 for i in range(i0, i1):
                     px = P[i, 0]
                     py = P[i, 1]
