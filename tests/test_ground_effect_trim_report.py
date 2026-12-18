@@ -128,6 +128,28 @@ def test_failed_sample_excludes_only_its_difference_stencils(failure, index, rem
         assert f"{key} < 0 at {remaining} of {remaining} " in after["note"]
 
 
+def test_missing_solver_record_cannot_hide_a_failed_solve():
+    """A short record list must raise, not shift the records onto other grid points."""
+    sweep = _grid(shift=0.5)
+    sweep.results = [
+        GroundEffectResult(GroundEffectCondition(), solver_result=SolverResult()) for _ in range(9)
+    ]
+    sweep.results[4].solver_result.converged = False
+    assert "Local slopes at 4 of 9 grid points" in sweep.compute_stability_derivatives()["note"]
+    del sweep.results[0]
+    with pytest.raises(ValueError, match=r"Expected 9 solver records for grid \(3, 3, 1\), got 8"):
+        sweep.compute_stability_derivatives()
+
+
+def test_extra_solver_record_gives_a_clear_error():
+    sweep = _grid(shift=0.5)
+    sweep.results = [
+        GroundEffectResult(GroundEffectCondition(), solver_result=SolverResult()) for _ in range(10)
+    ]
+    with pytest.raises(ValueError, match=r"Expected 9 solver records for grid \(3, 3, 1\), got 10"):
+        sweep.compute_stability_derivatives()
+
+
 def test_nonfinite_moment_excludes_the_centre_and_its_neighbours():
     sweep = _grid()
     sweep.Cm[1, 1, 0] = np.nan
