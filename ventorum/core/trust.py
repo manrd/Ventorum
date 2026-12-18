@@ -1589,6 +1589,41 @@ def _fold_deg(u_a: np.ndarray, u_b: np.ndarray) -> float:
     return float(np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b)), float(a @ b))))
 
 
+def _fold_deg_rows(span: np.ndarray) -> np.ndarray | None:
+    """Return the fold angles [deg] between neighbouring span directions, or None if one is not finite.
+
+    Entry ``e - 1`` is the fold of edges ``e - 1`` and ``e``: the same
+    formula and the same arguments as :func:`_fold_deg`, with one cross,
+    norm and arctan2 for all edges of the surface. When every span direction
+    is the same finite vector, every fold is exactly 0 deg
+    (``arctan2(0, |v|^2)``) and no per-edge work is done.
+
+    Parameters
+    ----------
+    span : np.ndarray
+        Spanwise unit directions of the strips of one surface, shape (n, 3) [-].
+
+    Returns
+    -------
+    np.ndarray or None
+        The fold angles [deg], shape (n - 1,); None when a fold is not
+        finite, so that the caller can use the scalar path (the Python max
+        order of a NaN).
+    """
+    n = span.shape[0]
+    if n < 2:
+        return np.zeros(0)
+    if np.all(np.isfinite(span)) and np.all(span == span[:1]):
+        return np.zeros(n - 1)
+    a = -span[:-1]
+    b = -span[1:]
+    cross = np.cross(a, b)
+    ang = np.degrees(np.arctan2(np.linalg.norm(cross, axis=1), np.sum(a * b, axis=1)))
+    if not np.all(np.isfinite(ang)):
+        return None
+    return ang
+
+
 def lattice_fold_angles(lattice: VortexLattice | None) -> dict[str, float]:
     """Return the largest fold angles of a lattice at the symmetry plane, at junctions and inside surfaces.
 
@@ -1632,9 +1667,10 @@ def lattice_fold_angles(lattice: VortexLattice | None) -> dict[str, float]:
         span = np.asarray(span, dtype=float)
         n = span.shape[0]
         root_edge = n // 2 if (sf.is_symmetric and n % 2 == 0) else -1
+        folds = _fold_deg_rows(span)
         for e in range(1, n):
-            fold = _fold_deg(-span[e - 1], span[e])
             key = "root" if e == root_edge else "interior"
+            fold = _fold_deg(-span[e - 1], span[e]) if folds is None else float(folds[e - 1])
             out[key] = max(out[key], fold)
         joined = getattr(sf, "edge_joined", None)
         if joined is None:
@@ -2815,6 +2851,9 @@ def _sign_change_run_rows(G: np.ndarray, rel_tol: float = 1e-6, skip: np.ndarray
         keep &= ~np.broadcast_to(np.asarray(skip, dtype=bool), d.shape)
     s = np.where(keep, np.sign(d), 0.0)
     change = s[:, 1:] * s[:, :-1] < 0.0
+    if not change.any():
+        # No adjacent steps of opposite sign: every run is 0, and the quiet mask also gives 0.
+        return np.zeros(K, dtype=int)
     # Length of the run that ends at each step: the distance to the last step that is not a change.
     j = np.arange(change.shape[1])
     last_break = np.maximum.accumulate(np.where(change, -1, j[None, :]), axis=1)

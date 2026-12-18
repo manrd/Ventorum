@@ -11,6 +11,7 @@ a minor version can change a public interface.
 ### Performance
 
 - Evaluate the slender-body line velocity and the ground image field for blocks of targets at once instead of one target at a time (about 1.3 to 1.6 times faster on CPU body batches, measured on a loaded machine). Results do not change, for any memory layout of the inputs.
+- Compute the fold angles of the trust check for all spanwise edges of a surface at once (about 50 to 100 times faster; a cold solve of a new geometry saves about 8 to 9 ms at 80 panels per semi-span), reuse the station data of the cached Fourier system (warm single solve about 7 % faster), and skip the sign-change run search of the trust check when no step changes sign. Results, notes and trust scores do not change.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
