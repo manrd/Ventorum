@@ -18,6 +18,7 @@ import json
 import os
 import platform
 import subprocess
+import sys
 import uuid
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -295,6 +296,36 @@ def _get_physical_cpu_cores(logical_cores: int) -> int:
     return max(1, logical_cores)
 
 
+def _nvidia_smi_gpu_info() -> dict[str, Any] | None:
+    """Return the GPU data that nvidia-smi gives, or None.
+
+    The query is a black-box call of nvidia-smi: its output gives the name,
+    the memory and the count of the GPUs. It needs no PyTorch import, which
+    is slow.
+    """
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+        lines = out.strip().splitlines()
+        if not lines:
+            return None
+        parts = lines[0].split(",")
+        mem_mb = float(parts[1].strip()) if len(parts) > 1 and parts[1].strip() else 0.0
+    except Exception:
+        return None
+    return {
+        "available": True,
+        "vendor": "nvidia",
+        "name": parts[0].strip(),
+        "count": len(lines),
+        "vram_gb": round(mem_mb / 1024.0, 2),
+    }
+
+
 def _detect_gpu_capabilities() -> dict[str, Any]:
     """Detect a GPU that PyTorch can use (NVIDIA CUDA, AMD ROCm or Apple MPS) and its specifications.
 
@@ -303,6 +334,11 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
     ``"arch"`` is the gfx architecture (for example ``"gfx1101"``) and
     ``"cuda_version"`` is None. ``"compute_capability"`` is the value that
     PyTorch gives for the device.
+
+    nvidia-smi is asked first: it gives the GPU name without importing
+    PyTorch, and the machine fingerprint needs the name only. PyTorch is
+    imported for the other fields when it is loaded already, and when
+    nvidia-smi gives nothing (AMD, Apple or no NVIDIA driver).
     """
     gpu_info: dict[str, Any] = {
         "available": False,
@@ -315,6 +351,12 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
         "hip_version": None,
         "arch": None,
     }
+
+    smi_info = _nvidia_smi_gpu_info()
+    if smi_info is not None:
+        gpu_info.update(smi_info)
+        if "torch" not in sys.modules:
+            return gpu_info
 
     try:
         import torch
@@ -336,27 +378,6 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
             cap = torch.cuda.get_device_capability(0)
             gpu_info["compute_capability"] = (int(cap[0]), int(cap[1]))
             return gpu_info
-    except Exception:
-        pass
-
-    # Check via nvidia-smi if torch CUDA failed or not installed
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=3,
-        )
-        lines = out.strip().splitlines()
-        if lines:
-            parts = lines[0].split(",")
-            name = parts[0].strip()
-            mem_mb = float(parts[1].strip()) if len(parts) > 1 else 0.0
-            gpu_info["available"] = True
-            gpu_info["vendor"] = "nvidia"
-            gpu_info["name"] = name
-            gpu_info["count"] = len(lines)
-            gpu_info["vram_gb"] = round(mem_mb / 1024.0, 2)
     except Exception:
         pass
 
