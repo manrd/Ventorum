@@ -264,6 +264,78 @@ def test_pressure_gradients_follow_the_wake_response():
 
 
 # ----------------------------------------------------------------------
+# Setup helpers
+# ----------------------------------------------------------------------
+
+
+def _chord_reference(nodes, panels, wake_edges, component=None):
+    """Return the largest streamwise chord [m] with one station plane at a time (earlier loop)."""
+    pts = np.asarray(nodes, dtype=float)
+    pan = np.asarray(panels, dtype=int)
+    x_extent = float(np.max(pts[:, 0]) - np.min(pts[:, 0])) if pts.size else 0.0
+    w_edges = np.empty((0, 4), dtype=int) if wake_edges is None else np.asarray(wake_edges, dtype=int).reshape(-1, 4)
+    if w_edges.shape[0] == 0 or pan.shape[0] == 0:
+        return x_extent
+    comp = (np.zeros(pan.shape[0], dtype=int)
+            if component is None or np.asarray(component).size != pan.shape[0]
+            else np.asarray(component, dtype=int).reshape(-1))
+    comp_nodes = {int(c): np.unique(pan[comp == c].reshape(-1)) for c in np.unique(comp)}
+    best = 0.0
+    for up_idx, _lo_idx, na, nb in w_edges:
+        sec = pts[comp_nodes[int(comp[int(up_idx)])]]
+        pa, pb = pts[int(na)], pts[int(nb)]
+        span = np.array([0.0, pb[1] - pa[1], pb[2] - pa[2]])
+        width = float(np.linalg.norm(span))
+        if width <= 1.0e-12:
+            continue
+        s_hat = span / width
+        for te in (pa, pb):
+            dist = (sec - te[None, :]) @ s_hat
+            on_plane = sec[np.abs(dist) <= 0.25 * width]
+            if on_plane.shape[0] >= 2:
+                best = max(best, float(np.max(on_plane[:, 0]) - np.min(on_plane[:, 0])))
+    return best if best > 0.0 else x_extent
+
+
+def _aircraft_mesh():
+    """Return a wing, tail and fin panel mesh with several components."""
+    from ventorum.core.datatypes import Aircraft
+    from ventorum.panel3d.mesh import mesh_aircraft
+
+    wing = _wing(dihedral_deg=6.0, sweep_deg=15.0)
+    tail = LiftingSurface(
+        name="Tail", semi_span=1.2, is_symmetric=True, position=np.array([4.0, 0.0, 0.4]),
+        sections=[WingSection(y_frac=0.0, chord=0.6, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.4, shape="0012")],
+    )
+    fin = LiftingSurface(
+        name="Fin", semi_span=0.9, is_symmetric=False, position=np.array([4.1, 0.0, 0.45]),
+        dihedral=np.radians(90.0),
+        sections=[WingSection(y_frac=0.0, chord=0.7, shape="0010"),
+                  WingSection(y_frac=1.0, chord=0.4, shape="0010")],
+    )
+    coords = [airfoil(name).coords for name in ("2412", "0012", "0010")]
+    return mesh_aircraft(Aircraft(name="A", surfaces=[wing, tail, fin]), coords, n_chord=6, n_span=5)
+
+
+def test_largest_streamwise_chord_matches_station_loop():
+    """Shared trailing-edge nodes reuse their distances and give the chord of the earlier loop."""
+    from ventorum.panel3d import wake as wake_module
+
+    meshes = [_mesh(), _mesh(half=False, dihedral_deg=8.0, sweep_deg=25.0),
+              _mesh(n_chord=12, n_span=20, sweep_deg=40.0), _aircraft_mesh()]
+    for mesh in meshes:
+        args = (mesh.nodes, mesh.panels, mesh.wake_edges, mesh.component)
+        assert wake_module.largest_streamwise_chord(*args) == _chord_reference(*args)
+        assert wake_module.largest_streamwise_chord(*args[:3]) == _chord_reference(*args[:3])
+        # Reversed edge order with swapped end nodes.
+        reverse = (mesh.nodes, mesh.panels, mesh.wake_edges[::-1, [0, 1, 3, 2]], mesh.component)
+        assert wake_module.largest_streamwise_chord(*reverse) == _chord_reference(*reverse)
+        no_wake = (mesh.nodes, mesh.panels, mesh.wake_edges[:0], mesh.component)
+        assert wake_module.largest_streamwise_chord(*no_wake) == _chord_reference(*no_wake)
+
+
+# ----------------------------------------------------------------------
 # Ground GMRES in lockstep
 # ----------------------------------------------------------------------
 

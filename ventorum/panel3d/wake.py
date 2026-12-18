@@ -187,13 +187,17 @@ def largest_streamwise_chord(
         if component is None or np.asarray(component).size != pan.shape[0]
         else np.asarray(component, dtype=int).reshape(-1)
     )
-    comp_nodes: dict[int, np.ndarray] = {}
-    for c in np.unique(comp):
-        comp_nodes[int(c)] = np.unique(pan[comp == c].reshape(-1))
+    sections: dict[int, np.ndarray] = {}
     best = 0.0
+    # Neighbour strips share a trailing-edge node. With the same station
+    # normal the distances of that node are the same array: keep the
+    # distances of the previous edge and do not compute them again.
+    previous: dict[tuple, np.ndarray] = {}
     for up_idx, _lo_idx, na, nb in w_edges:
-        ids = comp_nodes[int(comp[int(up_idx)])]
-        sec = pts[ids]
+        c = int(comp[int(up_idx)])
+        if c not in sections:
+            sections[c] = pts[np.unique(pan[comp == c].reshape(-1))]
+        sec = sections[c]
         pa = pts[int(na)]
         pb = pts[int(nb)]
         span = np.array([0.0, pb[1] - pa[1], pb[2] - pa[2]])
@@ -201,11 +205,17 @@ def largest_streamwise_chord(
         if width <= 1.0e-12:
             continue
         s_hat = span / width
-        for te in (pa, pb):
-            dist = (sec - te[None, :]) @ s_hat
-            on_plane = sec[np.abs(dist) <= 0.25 * width]
-            if on_plane.shape[0] >= 2:
-                best = max(best, float(np.max(on_plane[:, 0]) - np.min(on_plane[:, 0])))
+        current = {}
+        for node, te in ((int(na), pa), (int(nb), pb)):
+            key = (c, node, s_hat.tobytes())
+            dist = previous.get(key)
+            if dist is None:
+                dist = np.abs((sec - te[None, :]) @ s_hat)
+            current[key] = dist
+            x_on = sec[dist <= 0.25 * width, 0]
+            if x_on.shape[0] >= 2:
+                best = max(best, float(np.max(x_on) - np.min(x_on)))
+        previous = current
     return best if best > 0.0 else x_extent
 
 
