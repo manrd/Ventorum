@@ -19,7 +19,10 @@ source sums ``(B_a + sign * B_b) @ sigma`` are a product of each block
 with *sigma* (no atomic additions), so the result does not change from
 run to run.
 
-The integrals use the kernel precision. The band test uses float64
+The integrals use the kernel precision, except the triangle solid
+angles of the float32 path: they use float64 arithmetic from the float64
+targets and the float64 panel frame of the band test, and the kernel
+rounds their sum to float32. The band test uses float64
 panel coordinates. It uses the machine epsilon of the coarser of the input dtype
 and the kernel precision. The float32 band follows the nearest edge
 (see :func:`ventorum.panel3d.kernels._local_band_factor`).
@@ -256,7 +259,6 @@ def _solid_angle(x, y, z, g: _Geometry, points=None):
     import torch
 
     tol = g.tol[None, :]
-    zero = torch.zeros_like(x)
     frame = g
     u, v, h = x, y, z
     if g.plane_floor is not None:
@@ -300,15 +302,34 @@ def _solid_angle(x, y, z, g: _Geometry, points=None):
         wind = wind + torch.where(use, torch.atan2(cr, dt), zero_w)
     if g.plane_floor is not None:
         wind = torch.where(straight, math.pi, wind).to(x.dtype)
+    if g.plane_floor is not None and x.dtype == torch.float32:
+        # Float32 arithmetic cannot resolve the small residual vectors of the
+        # regrouped denominator near a long panel edge. Evaluate the same van
+        # Oosterom and Strackee formula in float64 from the original float64
+        # targets and the float64 panel frame of the band test. Round the sum
+        # of the two triangles to float32.
+        om = _quad_omega(u, v, h, frame, g.act).to(x.dtype)
+    else:
+        om = _quad_omega(x, y, z, g, g.act)
+    return torch.where(on_plane, wind, om)
+
+
+def _quad_omega(x, y, z, frame: _Frame, act):
+    """Return the solid angle (R, M) of the two triangles of each panel [sr].
+
+    The arithmetic is the dtype of the local coordinates (x, y, z) [m] and
+    of the panel frame.
+    """
+    import torch
+
     z2 = z * z
-    r = [torch.sqrt((x - g.xl[None, :, k]) * (x - g.xl[None, :, k])
-                    + (y - g.yl[None, :, k]) * (y - g.yl[None, :, k]) + z2) for k in range(4)]
-    xl = [g.xl[None, :, k] for k in range(4)]
-    yl = [g.yl[None, :, k] for k in range(4)]
+    r = [torch.sqrt((x - frame.xl[None, :, k]) * (x - frame.xl[None, :, k])
+                    + (y - frame.yl[None, :, k]) * (y - frame.yl[None, :, k]) + z2) for k in range(4)]
+    xl = [frame.xl[None, :, k] for k in range(4)]
+    yl = [frame.yl[None, :, k] for k in range(4)]
     om = _tri_omega(x, y, z, xl[0], yl[0], xl[1], yl[1], xl[2], yl[2], r[0], r[1], r[2])
     om4 = _tri_omega(x, y, z, xl[0], yl[0], xl[2], yl[2], xl[3], yl[3], r[0], r[2], r[3])
-    om = om + torch.where(g.act[None, :, 2] & g.act[None, :, 3], om4, zero)
-    return torch.where(on_plane, wind, om)
+    return om + torch.where(act[None, :, 2] & act[None, :, 3], om4, torch.zeros_like(om4))
 
 
 def _edge_sum(x, y, z, g: _Geometry, floor: float):

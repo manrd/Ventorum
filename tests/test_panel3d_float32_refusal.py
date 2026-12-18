@@ -606,3 +606,55 @@ def test_warp_doublet_width_shear_and_rotation(unsafe_float32_kernels):
     panel_rot = (_LONG_PANEL - centre) @ rotation.T + moved_centre
     points_rot = local @ rotation.T + moved_centre
     _check_warp_doublet(points_rot, panel_rot)
+
+
+def _translated_narrow_rectangle():
+    """Return the 50 m by 1/16 m rectangle moved by (123.456, 0, 0) m and its targets [m].
+
+    The targets are 2**-21 m above and below the four corners, the four
+    edge midpoints and the centre.
+    """
+    shift = np.array([123.456, 0.0, 0.0])
+    panel = np.array([[[-25.0, 0.0, 0.0], [25.0, 0.0, 0.0], [25.0, 0.0625, 0.0],
+                       [-25.0, 0.0625, 0.0]]]) + shift
+    h = 2.0**-21
+    plane = [[-25.0, 0.0], [25.0, 0.0], [25.0, 0.0625], [-25.0, 0.0625],
+             [0.0, 0.0], [25.0, 0.03125], [0.0, 0.0625], [-25.0, 0.03125], [0.0, 0.03125]]
+    points = np.array([[x, y, z] for x, y in plane for z in (h, -h)]) + shift
+    return points, panel
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kb", ["torch", "warp"])
+def test_gpu_doublet_translated_corner_edge_and_centre(unsafe_float32_kernels, kb):
+    """Corner, edge and centre targets 2**-21 m off a translated narrow rectangle.
+
+    The float32 developer path of each GPU backend must meet the array bound
+    of _check: 1e-5 of the largest float64 reference entry on the float32
+    input values. The float64 path must agree with numpy to 1e-9 of the
+    largest entry and with the rectangle integral.
+    """
+    _warp_cuda()
+    from ventorum.panel3d import kernels_torch, kernels_warp
+
+    module = kernels_torch if kb == "torch" else kernels_warp
+    influence = getattr(module, "influence_matrices_" + kb)
+    pair_matrix = getattr(module, "doublet_pair_matrix_" + kb)
+    points, panel = _translated_narrow_rectangle()
+    _, reference = influence_matrices(points, panel)
+    corners = panel[0]
+    exact = _rectangle_doublet(corners[0, 0], corners[1, 0], 0.0, 0.0625, points)[:, None]
+    _assert_warp_float64(reference, exact)
+    got64 = influence(points, panel, dtype="float64")[1].cpu().numpy()
+    assert got64.dtype == np.float64
+    _assert_warp_float64(got64, reference)
+    x32 = points.astype(np.float32)
+    p32 = panel.astype(np.float32)
+    _, reference32 = influence_matrices(x32.astype(np.float64), p32.astype(np.float64))
+    _check(influence(x32, p32, dtype="float32")[1].cpu().numpy(), reference32)
+    _check(pair_matrix(x32, p32, None, dtype="float32").cpu().numpy(), reference32)
+    mirror = p32.copy()
+    mirror[..., 2] = -mirror[..., 2]
+    _, mirror32 = influence_matrices(x32.astype(np.float64), mirror.astype(np.float64))
+    pair32 = pair_matrix(x32, p32, mirror, sign=-1.0, dtype="float32").cpu().numpy()
+    _check(pair32, reference32 - mirror32)
