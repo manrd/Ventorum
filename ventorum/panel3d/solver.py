@@ -1914,8 +1914,11 @@ class PanelSolver:
             # products then round as in every earlier version.
             cfg.unit_mu = self._lu_solve(lu_info, -np.ascontiguousarray(rhs))
             return
-        for idx, k in enumerate(cols):
-            cfg.unit_mu[:, k] = self._lu_solve(lu_info, -rhs[:, idx])
+        # Solve all unit onsets of the system in one call, as the full
+        # system does. A PyTorch CPU solve of one column on several threads
+        # was up to 100 times slower than a solve of three columns. One
+        # call changes the order of the triangular solve operations only.
+        cfg.unit_mu[:, list(cols)] = self._lu_solve(lu_info, -np.ascontiguousarray(rhs))
 
     @property
     def _float32_gpu(self) -> bool:
