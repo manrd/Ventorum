@@ -24,6 +24,9 @@ from ventorum.utils.validation import (
     check_flight_condition_values,
 )
 
+#: Largest number of (target, point) pairs in one chunk of :func:`line_velocity`.
+_PAIR_CHUNK = 200_000
+
 
 @dataclass(frozen=True, slots=True)
 class BodyLoads:
@@ -198,6 +201,7 @@ def line_velocity(
     Use the free-space potential of J. Katz and A. Plotkin, Low-Speed
     Aerodynamics (2001). Include each axial quadrature weight in the
     strength. A circular cylinder has doublet density 2 S v_perp [m^3/s].
+    Evaluate row chunks of targets to bound the temporary storage.
 
     Parameters
     ----------
@@ -219,12 +223,22 @@ def line_velocity(
     points = _check_array("points [m]", points, (None, 3))
     sources = _check_array("sources [m^3/s]", sources, (len(points),))
     doublets = _check_array("doublets [m^4/s]", doublets, (len(points), 3))
+    # Use C-ordered target rows. Then the sum over the points runs in the
+    # same order for every memory layout of the input, as in a loop over
+    # the targets.
+    targets = np.ascontiguousarray(targets)
     velocity = np.empty_like(targets)
-    for i, target in enumerate(targets):
-        delta = target - points
-        r2 = np.einsum("ij,ij->i", delta, delta)
+    # One temporary of about _PAIR_CHUNK entries holds a target chunk.
+    step = max(1, min(len(targets), _PAIR_CHUNK // max(1, len(points))))
+    for start in range(0, len(targets), step):
+        stop = min(len(targets), start + step)
+        delta = targets[start:stop, None, :] - points[None, :, :]
+        r2 = np.einsum("ijk,ijk->ij", delta, delta)
         if np.any(r2 == 0):
             raise InputError("A velocity target coincides with a line singularity.")
-        radial = sources - 3 * np.einsum("ij,ij->i", doublets, delta) / r2
-        velocity[i] = np.sum((radial[:, None] * delta + doublets) / (r2 * np.sqrt(r2))[:, None], axis=0)
+        radial = sources[None, :] - 3 * np.einsum("ijk,jk->ij", delta, doublets) / r2
+        velocity[start:stop] = np.sum(
+            (radial[:, :, None] * delta + doublets[None, :, :]) / (r2 * np.sqrt(r2))[:, :, None],
+            axis=1,
+        )
     return velocity / (4 * np.pi)
