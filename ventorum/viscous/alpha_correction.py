@@ -2788,7 +2788,9 @@ def _solve_condition(
         sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
         sol_post = sol.get("restart_post", sol_post)
         spike_strips: list[int] = []
-        if model == "llt" and sol["converged"]:
+        # The strip-spike rule applies to the converged primary post-stall root only.
+        # Alternative branches and attached flow get no strip-spike warning.
+        if model == "llt" and is_primary and sol["converged"] and np.any(sol_post):
             lift_tables = [_polar_lift_table(p, circ) for p, circ in zip(polars, use_circ)]
             spike_scale = np.array([
                 np.ptp(t[1]) if t is not None else np.inf for t in lift_tables
