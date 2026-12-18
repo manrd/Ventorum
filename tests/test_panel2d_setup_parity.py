@@ -8,13 +8,17 @@ this file are that former assembly: they evaluate the near and the far
 form of each influence on all points and keep the one that applies, and
 they take the trailing-edge gap column from the full body source matrix.
 The tests run the solvers with these functions in place (reference) and
-without them, and compare every output exactly.
+without them, and compare every output exactly. The bounded cache of the
+system matrix must return the matrix of a new assembly bit for bit and
+must miss when an input changes.
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import math
+import threading
 from collections import OrderedDict
 
 import numpy as np
@@ -330,3 +334,212 @@ def test_flapped_continuation_equals_the_reference():
     new, new_details = run()
     _assert_identical(new, ref)
     assert new_details == ref_details
+
+
+# ---------------------------------------------------------------------------
+# Cache of the system matrix
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def empty_cache(monkeypatch):
+    """Give the test an empty matrix cache and zero work counters."""
+    monkeypatch.setattr(sv, "_matrices", OrderedDict())
+    monkeypatch.setattr(sv, "_matrix_counts", {"hits": 0, "builds": 0})
+    return sv._matrix_counts
+
+
+def _case(ground=False, n_points=161):
+    coords = AirfoilShape.naca("2412", n_points=n_points).coords
+    layout = sv.panel_layout([coords])
+    if ground:
+        coords = sv.place_in_ground_effect([coords], 4.0, 0.3, "pivot", (0.25, 0.0))[0]
+    return coords, layout
+
+
+@pytest.mark.parametrize("ground", [False, True])
+def test_cache_hit_equals_a_new_assembly_and_returns_copies(empty_cache, ground):
+    """A hit is the matrix of a new assembly; the caller gets a new writeable array each time."""
+    nodes, layout = _case(ground)
+    direct = sv.system_matrix(nodes, layout, ground=ground)
+    first = sv._cached_system_matrix(nodes, layout, ground=ground)
+    second = sv._cached_system_matrix(nodes, layout, ground=ground)
+    assert empty_cache == {"hits": 1, "builds": 1}
+    _assert_identical(first, direct)
+    _assert_identical(second, direct)
+    assert first.flags.writeable and second.flags.writeable and first.flags.c_contiguous
+    stored = next(iter(sv._matrices.values()))
+    assert not stored.flags.writeable
+    assert not np.shares_memory(second, stored) and not np.shares_memory(first, stored)
+    second[:] = 7.0
+    first[0, 0] = np.nan
+    _assert_identical(sv._cached_system_matrix(nodes, layout, ground=ground), direct)
+
+
+def test_cache_misses_when_an_input_changes(empty_cache):
+    """Edited and copied nodes, the ground setting and the layout are in the key; results follow the inputs."""
+    nodes, layout = _case()
+    nodes = nodes.copy()
+    base = sv._cached_system_matrix(nodes, layout)
+    # Edit the node array in place.
+    nodes[40, 1] += 1e-3
+    edited = sv._cached_system_matrix(nodes, layout)
+    assert empty_cache["builds"] == 2
+    _assert_identical(edited, sv.system_matrix(nodes, layout))
+    assert not np.array_equal(edited, base)
+    # A copy holds the same values: the result is the matrix of the copy.
+    copy = nodes.copy()
+    _assert_identical(sv._cached_system_matrix(copy, layout), sv.system_matrix(copy, layout))
+    # An edited copy misses and does not change the result of the original.
+    copy[10, 0] -= 2e-3
+    builds = empty_cache["builds"]
+    _assert_identical(sv._cached_system_matrix(copy, layout), sv.system_matrix(copy, layout))
+    assert empty_cache["builds"] == builds + 1
+    _assert_identical(sv._cached_system_matrix(nodes, layout), edited)
+    # Ground on and off.
+    lifted = nodes + np.array([0.0, 0.5])
+    builds = empty_cache["builds"]
+    free = sv._cached_system_matrix(lifted, layout)
+    ground = sv._cached_system_matrix(lifted, layout, ground=True)
+    assert empty_cache["builds"] == builds + 2
+    _assert_identical(free, sv.system_matrix(lifted, layout))
+    _assert_identical(ground, sv.system_matrix(lifted, layout, ground=True))
+    # Another layout of the same nodes: other trailing-edge coefficients, a sharp edge.
+    builds = empty_cache["builds"]
+    other = dataclasses.replace(layout, te_kv=[0.5 * layout.te_kv[0]])
+    _assert_identical(sv._cached_system_matrix(nodes, other), sv.system_matrix(nodes, other))
+    sharp = sv.panel_layout([nodes])
+    sharp.sharp = [True]
+    sharp.te_panel, sharp.te_kv, sharp.te_ks = [-1], [0.0], [0.0]
+    sharp.idx1, sharp.idx2, sharp.panel_body = sharp.idx1[:-1], sharp.idx2[:-1], sharp.panel_body[:-1]
+    _assert_identical(sv._cached_system_matrix(nodes, sharp), sv.system_matrix(nodes, sharp))
+    assert empty_cache["builds"] == builds + 2
+    # The same values in a replaced layout hit.
+    hits = empty_cache["hits"]
+    _assert_identical(sv._cached_system_matrix(nodes, dataclasses.replace(layout)), edited)
+    assert empty_cache["hits"] == hits + 1
+
+
+def test_cache_key_follows_the_sharp_edge_setting(empty_cache, monkeypatch):
+    """A changed SHARP_TE_GAP gives another layout of the same section and another matrix."""
+    nodes, _ = _case()
+    blunt = sv.panel_layout([nodes])
+    monkeypatch.setattr(sv, "SHARP_TE_GAP", 1.0)
+    sharp = sv.panel_layout([nodes])
+    assert blunt.sharp == [False] and sharp.sharp == [True]
+    a = sv._cached_system_matrix(nodes, blunt)
+    b = sv._cached_system_matrix(nodes, sharp)
+    assert empty_cache == {"hits": 0, "builds": 2}
+    _assert_identical(a, sv.system_matrix(nodes, blunt))
+    _assert_identical(b, sv.system_matrix(nodes, sharp))
+
+
+def test_batched_call_stores_each_member(empty_cache):
+    """A batch stores the matrix of each member; a member alone then hits with its own matrix."""
+    coords = AirfoilShape.naca("4412", n_points=161).coords
+    layout = sv.panel_layout([coords])
+    nodes = np.stack([sv.place_in_ground_effect([coords], a, 0.2, "pivot", (0.25, 0.0))[0] for a in (0.0, 4.0)])
+    batched = sv._cached_system_matrix(nodes, layout, ground=True)
+    assert empty_cache == {"hits": 0, "builds": 2}
+    single = sv._cached_system_matrix(nodes[1], layout, ground=True)
+    assert empty_cache == {"hits": 1, "builds": 2}
+    _assert_identical(single, sv.system_matrix(nodes[1], layout, ground=True))
+    _assert_identical(batched, sv.system_matrix(nodes, layout, ground=True))
+    again = sv._cached_system_matrix(nodes, layout, ground=True)
+    assert empty_cache == {"hits": 3, "builds": 2}
+    _assert_identical(again, batched)
+    # A batch with one new member is assembled again as a whole.
+    more = np.concatenate([nodes, nodes[:1] + np.array([0.0, 0.1])])
+    _assert_identical(sv._cached_system_matrix(more, layout, ground=True), sv.system_matrix(more, layout, ground=True))
+    assert empty_cache == {"hits": 3, "builds": 5}
+
+
+def test_cache_is_bounded(empty_cache, monkeypatch):
+    """The cache keeps at most the set number of matrices and bytes and drops the least recently used first."""
+    nodes, layout = _case(n_points=81)
+    variants = [nodes + np.array([0.0, 0.01 * k]) for k in range(5)]
+    monkeypatch.setattr(sv, "_MATRIX_CACHE_SIZE", 3)
+    for v in variants[:3]:
+        sv._cached_system_matrix(v, layout)
+    sv._cached_system_matrix(variants[0], layout)
+    sv._cached_system_matrix(variants[3], layout)
+    assert len(sv._matrices) == 3
+    kept = {k[2] for k in sv._matrices}
+    assert kept == {variants[k].tobytes() for k in (0, 2, 3)}
+    size = next(iter(sv._matrices.values())).nbytes
+    monkeypatch.setattr(sv, "_MATRIX_CACHE_BYTES", int(2.5 * size))
+    sv._cached_system_matrix(variants[4], layout)
+    assert len(sv._matrices) == 2
+    assert sum(a.nbytes for a in sv._matrices.values()) <= 2.5 * size
+
+
+def test_replaced_assembly_or_torch_does_not_use_the_cache(empty_cache, monkeypatch):
+    """A replaced assembly function, a disabled cache or torch nodes assemble the matrix each time."""
+    nodes, layout = _case()
+    direct = sv.system_matrix(nodes, layout)
+    calls = []
+    real = sv.panel_to_node
+
+    def counted(a1, a2, lay):
+        calls.append(1)
+        return real(a1, a2, lay)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sv, "panel_to_node", counted)
+        for _ in range(2):
+            _assert_identical(sv._cached_system_matrix(nodes, layout), direct)
+        mp.setattr(sv, "system_matrix", lambda *args, **kwargs: "replaced")
+        assert sv._cached_system_matrix(nodes, layout) == "replaced"
+    assert len(calls) == 2 and len(sv._matrices) == 0 and empty_cache == {"hits": 0, "builds": 0}
+    monkeypatch.setattr(sv, "_MATRIX_CACHE", False)
+    _assert_identical(sv._cached_system_matrix(nodes, layout), direct)
+    assert len(sv._matrices) == 0
+    monkeypatch.setattr(sv, "_MATRIX_CACHE", True)
+    t = sv._cached_system_matrix(torch.as_tensor(nodes), layout)
+    assert isinstance(t, torch.Tensor) and len(sv._matrices) == 0
+    # The reference assembly of these tests replaces assembly functions: it never stores a matrix.
+    with reference_assembly():
+        solve_inviscid(AirfoilShape.naca("2412", n_points=161), ANGLES, height=0.4)
+    assert len(sv._matrices) == 0
+
+
+def test_solvers_share_the_cached_matrices(empty_cache):
+    """The zero-lift probe and the coupling setup share matrices; results equal those without the cache."""
+    shape = AirfoilShape.naca("4412", n_points=161)
+
+    def run():
+        cp._free_air.clear()
+        return [_viscous_values(solve_viscous(shape, 4.0, 1e6, height=0.2)),
+                _viscous_values(solve_viscous(shape, [2.0, 4.0], 1e6))]
+
+    cached = run()
+    assert empty_cache["hits"] >= 2
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sv, "_MATRIX_CACHE", False)
+        counts = dict(empty_cache)
+        uncached = run()
+        assert empty_cache == counts
+    _assert_identical(cached, uncached)
+
+
+def test_cache_is_safe_with_threads(empty_cache):
+    """Calls from several threads give the matrix of a new assembly."""
+    nodes, layout = _case(n_points=81)
+    variants = [nodes + np.array([0.0, 0.01 * k]) for k in range(3)]
+    direct = [sv.system_matrix(v, layout) for v in variants]
+    errors = []
+
+    def work(seed):
+        rng = np.random.default_rng(seed)
+        for _ in range(12):
+            k = int(rng.integers(3))
+            if not np.array_equal(sv._cached_system_matrix(variants[k], layout), direct[k]):
+                errors.append(k)
+
+    threads = [threading.Thread(target=work, args=(s,)) for s in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors
+    assert empty_cache["hits"] + empty_cache["builds"] == 48

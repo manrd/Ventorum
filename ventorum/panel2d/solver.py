@@ -34,6 +34,8 @@ reference chord of a flapped section).
 from __future__ import annotations
 
 import sys
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -41,6 +43,7 @@ import numpy as np
 import scipy.linalg
 
 from ventorum.airfoil.geometry import AirfoilShape, SectionReference, leading_edge_index
+from ventorum.panel2d import influence as _influence
 from ventorum.panel2d.influence import (
     _is_tensor,
     compute_panel_local_coordinates_numpy,
@@ -61,6 +64,19 @@ __all__ = ["Panel2DResult", "solve_inviscid", "section_chord", "section_referenc
 #: A code setting, not from a source; no measurement in the code or its tests
 #: supports the value.
 SHARP_TE_GAP = 1e-4
+
+#: Use the bounded cache of the system matrix in :func:`_cached_system_matrix` (True), or
+#: assemble every matrix again (False, for the parity tests).
+_MATRIX_CACHE = True
+#: Largest number of matrices in the cache [-]. A code setting, not from a measurement: it holds
+#: the probe and setup matrices of a few sections in free air or of a ground-effect polar.
+_MATRIX_CACHE_SIZE = 32
+#: Largest total size of the cached matrices [bytes] (one 321-node matrix is 0.8 MB).
+_MATRIX_CACHE_BYTES = 64 * 2**20
+_matrices: OrderedDict = OrderedDict()
+_matrix_lock = threading.Lock()
+#: Work counters of the cache: matrices returned from it ("hits") and matrices assembled ("builds").
+_matrix_counts = {"hits": 0, "builds": 0}
 
 
 @dataclass
@@ -825,6 +841,96 @@ def system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     return A
 
 
+def _layout_key(layout: PanelLayout) -> tuple:
+    """Return a key of every field of a panel layout (exact values)."""
+    arrays = (np.asarray(layout.idx1), np.asarray(layout.idx2), np.asarray(layout.panel_body))
+    return (tuple(tuple(int(i) for i in r) for r in layout.node_ranges), tuple(bool(s) for s in layout.sharp),
+            tuple((a.dtype.str, a.shape, a.tobytes()) for a in arrays), tuple(int(p) for p in layout.te_panel),
+            np.asarray(layout.te_kv, dtype=np.float64).tobytes(), np.asarray(layout.te_ks, dtype=np.float64).tobytes())
+
+
+def _assembly_functions() -> tuple:
+    """Return (namespace, name, function) of the functions that the matrix assembly calls."""
+    own = ("system_matrix", "vortex_stream_matrix", "_te_source_stream_matrix", "_body_source_column",
+           "body_source_stream_matrix", "panel_ends", "panel_to_node", "_local", "_mirror", "_xp",
+           "linear_vortex_stream_influence", "source_panel_stream_influence", "image_source_stream_influence",
+           "compute_panel_local_coordinates_numpy")
+    other = ("linear_vortex_stream_influence", "_linear_vortex_stream_masked", "source_panel_stream_influence",
+             "image_source_stream_influence", "compute_panel_local_coordinates_numpy", "_source_standard",
+             "_source_standard_masked", "_far_terms", "_far_angle_terms", "_far", "_split_far", "_masked_form",
+             "_f0", "_f1", "_tiny", "_clean_eta", "_as", "_xp_of", "_scalar_out")
+    g, h = globals(), vars(_influence)
+    return tuple((g, n, g[n]) for n in own) + tuple((h, n, h[n]) for n in other)
+
+
+def _assembly_unchanged() -> bool:
+    """Return True when no function of the matrix assembly is replaced (for example by a test)."""
+    return all(ns[name] is fn for ns, name, fn in _ASSEMBLY)
+
+
+def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
+    """Return :func:`system_matrix`, from a bounded cache for numpy float64 nodes.
+
+    The key of a matrix is the exact bytes of its node coordinates, every
+    field of the layout and the ground setting: an edited node array or
+    another section misses, and a hit is the matrix of the same input bit
+    for bit. The cache keeps read-only copies and returns new arrays, so a
+    caller can change a result without changing the cache. A batch of
+    nodes, shape (..., N, 2), stores the matrix of each member (the matrix
+    of a batch member is the matrix of that member alone, bit for bit), so
+    a later call for one member hits; a batch hits only when all members
+    hit. The cache holds at most :data:`_MATRIX_CACHE_SIZE` matrices and
+    :data:`_MATRIX_CACHE_BYTES` bytes and drops the least recently used
+    matrix first. Torch tensors, other data types, ``_MATRIX_CACHE =
+    False`` and a replaced assembly function (a test can replace one) call
+    :func:`system_matrix` directly.
+
+    Parameters
+    ----------
+    nodes : array
+        Node coordinates, shape (..., N, 2) [m].
+    layout : PanelLayout
+        Index structure.
+    ground : bool
+        Ground effect by mirror images.
+
+    Returns
+    -------
+    array
+        Matrix of shape (..., N + n_bodies, N + n_bodies), a new array.
+    """
+    if not (_MATRIX_CACHE and isinstance(nodes, np.ndarray) and nodes.dtype == np.float64 and nodes.ndim >= 2
+            and _assembly_unchanged()):
+        return system_matrix(nodes, layout, ground=ground)
+    ground = bool(ground)
+    lay = _layout_key(layout)
+    batch = nodes.shape[:-2]
+    members = nodes.reshape((-1,) + nodes.shape[-2:])
+    keys = [(ground, m.shape, m.tobytes(), lay) for m in members]
+    with _matrix_lock:
+        found = [_matrices.get(k) for k in keys]
+        hit = all(f is not None for f in found)
+        if hit:
+            for k in keys:
+                _matrices.move_to_end(k)
+            _matrix_counts["hits"] += len(keys)
+        else:
+            _matrix_counts["builds"] += len(keys)
+    if hit:
+        return np.stack(found).reshape(batch + found[0].shape)
+    A = system_matrix(nodes, layout, ground=ground)
+    copies = [a.copy() for a in A.reshape((-1,) + A.shape[-2:])]
+    with _matrix_lock:
+        for k, a in zip(keys, copies):
+            a.setflags(write=False)
+            _matrices[k] = a
+            _matrices.move_to_end(k)
+        while _matrices and (len(_matrices) > _MATRIX_CACHE_SIZE
+                             or sum(a.nbytes for a in _matrices.values()) > _MATRIX_CACHE_BYTES):
+            _matrices.popitem(last=False)
+    return A
+
+
 def condition_rows(layout: PanelLayout) -> np.ndarray:
     """Return a 0/1 mask of the node rows that hold a stream-function condition.
 
@@ -1220,7 +1326,7 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         sig = _sigma_vector(sigma, layout.n_panels, xp, like=nodes)
     nn = layout.n_nodes
     if not ground:
-        A = system_matrix(nodes[0], layout)
+        A = _cached_system_matrix(nodes[0], layout)
         rhs = xp.stack([-nodes[0, :, 1], nodes[0, :, 0]], -1)
         if sig is not None:
             src = body_source_stream_matrix(nodes[0], layout) @ sig
@@ -1248,7 +1354,7 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         coords_out = coords_out[0] if layout.n_bodies == 1 else coords_out
         coords_per_alpha = None
     else:
-        A = system_matrix(nodes, layout, ground=True)
+        A = _cached_system_matrix(nodes, layout, ground=True)
         psi = -nodes[..., 1]
         if sig is not None:
             psi = psi - body_source_stream_matrix(nodes, layout, ground=True) @ sig
@@ -1312,3 +1418,7 @@ def _pack(xp, alphas, is_scalar, layout, cl, clp, cdp, cm, circ, cp, gamma, coor
         coordinates=coords,
         circulation=circ if nb > 1 else circ[:, 0],
     )
+
+
+# The assembly functions as defined here; the matrix cache is not used when one of them is replaced.
+_ASSEMBLY = _assembly_functions()
