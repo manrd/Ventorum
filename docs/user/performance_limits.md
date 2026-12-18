@@ -207,11 +207,14 @@ The fallback still cannot fit every GPU. The dispatch reason states whether
 the panel profile or the fixed default decided.
 
 A full tuner run on a machine with a usable GPU (and Numba) also measures the
-dense LU factorization of the 3D panel method on the CPU with SciPy and
-PyTorch at the panel workload sizes. This CPU step is part of the panel
-step, so a run without a usable GPU skips it and SciPy stays the default. The
-tuner writes the faster backend to `settings.gpu.panel3d.cpu_lu` (or
-`settings.panel3d.cpu_lu`). Without a profile entry, SciPy is the default.
+dense LU step of the 3D panel method on the CPU with SciPy and PyTorch at the
+panel workload sizes: the work copy, the factorization and the solve of the
+three symmetric unit onsets of a real panel system, with the default thread
+count and with 4 threads. This CPU step is part of the panel step, so a run
+without a usable GPU skips it and SciPy stays the default. The tuner writes
+PyTorch to `settings.gpu.panel3d.cpu_lu` (or `settings.panel3d.cpu_lu`) only
+if it is faster at the largest size with both thread counts; otherwise it
+writes SciPy. Without a profile entry, SciPy is the default.
 The PyTorch path uses `torch.linalg.lu_factor` and `torch.linalg.lu_solve`
 on CPU float64 tensors that share memory with the numpy work matrix where
 possible. The Krylov ground preconditioner and pressure Kutta support both
