@@ -15,11 +15,13 @@ from ventorum.solvers.factory import make_solver
 _METHODS = ("linear", "nonlinear", "vlm")
 _OUTPUTS = ("CL", "CY", "Cl", "Cm", "Cn", "CDi")
 _TOTAL_KEYS = (*_OUTPUTS, "CDp", "CD_total", "e", "CDi_nearfield")
-# Absolute floors of the scalar totals. In float32 a moment coefficient can
-# be a near cancellation of large panel loads, so its round-off has the lift
-# coefficient scale and not its small value. Cl therefore has the floor 1e-8.
-# The float64 totals and the other float32 totals use the floor 1e-14.
-_FLOAT32_FLOOR = {"Cl": 1e-8}
+# Absolute floors of the scalar totals. In float32 a lateral coefficient
+# (CY, Cl, Cn) can be a near cancellation of large panel loads, so its
+# round-off has the lift coefficient scale and not its small value. These
+# totals therefore have the floor of one float32 unit round-off (2**-24)
+# times |CL|. The float64 totals and the other float32 totals use 1e-14.
+_FLOAT32_LATERAL = ("CY", "Cl", "Cn")
+_FLOAT32_UNIT_ROUNDOFF = 2.0**-24
 
 
 def _case(method):
@@ -61,8 +63,9 @@ def _close(actual, expected, tol):
 
 def _close_totals(actual, expected, precision, tol):
     """Check each scalar total with its own relative tolerance and floor."""
+    lateral = max(1e-14, _FLOAT32_UNIT_ROUNDOFF * abs(expected.CL))
     for key in _TOTAL_KEYS:
-        floor = _FLOAT32_FLOOR.get(key, 1e-14) if precision == "float32" else 1e-14
+        floor = lateral if precision == "float32" and key in _FLOAT32_LATERAL else 1e-14
         np.testing.assert_allclose(getattr(actual, key), getattr(expected, key), rtol=tol, atol=floor,
                                    err_msg=f"Total {key} ({precision})")
 
@@ -110,6 +113,53 @@ def test_body_gpu_batch(settings, method, backend, precision, tol):
                 _close(getattr(a, key), getattr(b, key), 1e-12)
 
 
+def _same_body_results(actual, expected):
+    """Check that two body solves give bit-identical results."""
+    assert actual.totals == expected.totals
+    assert np.array_equal(actual.details["gamma"], expected.details["gamma"])
+    for a, b in zip(actual.spanwise, expected.spanwise, strict=True):
+        for key in ("local_lift", "Cl", "alpha_i", "Cm_section"):
+            assert np.array_equal(getattr(a, key), getattr(b, key)), key
+    loads = (actual.details.get("body_loads"), expected.details.get("body_loads"))
+    assert (loads[0] is None) == (loads[1] is None)
+    for a, b in zip(*(load or () for load in loads), strict=True):
+        assert np.array_equal(a.force, b.force) and np.array_equal(a.moment, b.moment)
+        for key in _OUTPUTS[:-1]:
+            assert getattr(a, key) == getattr(b, key), key
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("method", _METHODS)
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_body_gpu_cache_history(settings, method, backend, precision):
+    """Cold and warm caches and both solve orders give the same GPU bits."""
+    if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
+        pytest.skip("This CUDA backend is unavailable.")
+    ac, fc, st = _case(method)
+    bare = replace(ac, bodies=[])
+    gpu.set_device("gpu")
+    gpu.set_kernel_backend(backend)
+    gpu.set_precision(precision)
+
+    lattice_cache.clear()
+    body_cold = vt.analyze(ac, fc, st)
+    bare_after = vt.analyze(bare, fc, st)
+    body_again = vt.analyze(ac, fc, st)
+    lattice_cache.clear()
+    bare_cold = vt.analyze(bare, fc, st)
+    body_warm = vt.analyze(ac, fc, st)
+    lattice_cache.clear()
+    for result in (body_cold, bare_after, body_again, bare_cold, body_warm):
+        assert result.details["dispatch"]["device"] == "gpu", result.details["dispatch"]
+        assert result.details["precision"] == precision
+    assert "body_loads" in body_cold.details and "body_loads" not in bare_cold.details
+    _same_body_results(body_warm, body_cold)
+    _same_body_results(body_again, body_cold)
+    _same_body_results(bare_after, bare_cold)
+
+
 def test_body_total_checks_are_per_quantity():
     """A small total keeps its own tolerance and does not use the largest coefficient."""
     base = {key: 0.1 for key in _TOTAL_KEYS}
@@ -123,6 +173,20 @@ def test_body_total_checks_are_per_quantity():
     too_far = SimpleNamespace(**{**base, "Cl": 4e-6 + 2e-8})
     with pytest.raises(AssertionError):
         _close_totals(too_far, reference, "float32", 1e-5)
+    # Small side force and yaw moment: float32 round-off on the lift scale.
+    small = {**base, "CY": 1.37e-5, "Cn": 3.2e-6}
+    reference = SimpleNamespace(**small)
+    _close_totals(SimpleNamespace(**{**small, "CY": 1.37e-5 + 9.6e-10, "Cn": 3.2e-6 + 1.4e-10}),
+                  reference, "float32", 1e-5)
+    for key in ("CY", "Cn"):
+        with pytest.raises(AssertionError):
+            _close_totals(SimpleNamespace(**{**small, key: small[key] + 2e-8}), reference, "float32", 1e-5)
+        with pytest.raises(AssertionError):
+            _close_totals(SimpleNamespace(**{**small, key: small[key] + 1e-12}), reference, "float64", 1e-12)
+    # The floor follows the lift scale.
+    low = SimpleNamespace(**{**small, "CL": 1e-3})
+    with pytest.raises(AssertionError):
+        _close_totals(SimpleNamespace(**{**small, "CL": 1e-3, "CY": 1.37e-5 + 9.6e-10}), low, "float32", 1e-5)
 
 
 @pytest.mark.slow
