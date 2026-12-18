@@ -15,9 +15,11 @@ from dataclasses import fields, replace
 
 import numpy as np
 import pytest
+import scipy.linalg
 
 from ventorum import FlightCondition, LiftingSurface, WingSection
 from ventorum.airfoil import airfoil
+from ventorum.panel3d import solver as solver_module
 from ventorum.panel3d.mesh import mesh_lifting_surface
 from ventorum.panel3d.solver import PanelSolver
 
@@ -206,8 +208,6 @@ def test_trefftz_pair_keeps_bits(half):
 @pytest.mark.parametrize("half", [True, False])
 def test_pressure_sweep_keeps_bits(half, monkeypatch):
     """A pressure Kutta sweep with kept gradients and factors keeps every result bit."""
-    from ventorum.panel3d import solver as solver_module
-
     kwargs = {} if half else {"dihedral_deg": 5.0}
     mesh = _mesh(half=half, **kwargs)
     conditions = (_conditions([0.0, 2.0, 4.0, 6.0]) + [replace(c, beta=0.03) for c in _conditions([3.0, 5.0])]
@@ -261,3 +261,158 @@ def test_pressure_gradients_follow_the_wake_response():
     assert changed.CL != first.CL
     solver._drop_factors(cfg)
     assert not cfg.pressure_grad
+
+
+# ----------------------------------------------------------------------
+# Ground GMRES in lockstep
+# ----------------------------------------------------------------------
+
+
+def _lockstep_reference(self, mat_a, lu_info, rhs, initial):
+    """Run the lockstep GMRES of the earlier version (bit reference)."""
+    n, k = rhs.shape
+    solution = np.array(initial, dtype=np.float64, copy=True)
+    counts = np.zeros(k, dtype=int)
+    residuals = np.zeros(k)
+    inner_done = np.zeros(k, dtype=bool)
+    norm_b = np.linalg.norm(rhs, axis=0)
+    nonzero = np.flatnonzero(norm_b != 0.0)
+    solution[:, norm_b == 0.0] = 0.0
+    inner_done[norm_b == 0.0] = True
+    if not len(nonzero):
+        return solution, counts, residuals, inner_done, 0
+
+    residual = np.zeros_like(solution)
+    residual[:, nonzero] = rhs[:, nonzero] - mat_a @ solution[:, nonzero]
+    matrix_passes = 1
+    # Match the reference correction solve: its RHS is b - A x_anchor.
+    limit = solver_module._GROUND_GMRES_INNER_RTOL * np.linalg.norm(residual, axis=0)
+    inner_done[nonzero] = np.linalg.norm(residual[:, nonzero], axis=0) == 0.0
+    active = np.flatnonzero(~inner_done)
+    restart = min(50, n)
+    for start in range(0, solver_module._GROUND_GMRES_MAXITER, restart):
+        if not len(active):
+            break
+        steps = min(restart, solver_module._GROUND_GMRES_MAXITER - start)
+        basis = np.zeros((k, n, steps + 1))
+        preconditioned = np.zeros((k, n, steps))
+        hessenberg = np.zeros((k, steps + 1, steps))
+        cosine = np.zeros((k, steps))
+        sine = np.zeros((k, steps))
+        projected = np.zeros((k, steps + 1))
+        for col in active:
+            beta = float(np.linalg.norm(residual[:, col]))
+            basis[col, :, 0] = residual[:, col] / beta
+            projected[col, 0] = beta
+        remaining = []
+        for step in range(steps):
+            # The only dense inverse and matrix passes of this iteration.
+            vectors = basis[active, :, step].T
+            z = self._lu_solve(lu_info, vectors)
+            work = mat_a @ z
+            matrix_passes += 1
+            next_active = []
+            for j, col in enumerate(active):
+                counts[col] += 1
+                preconditioned[col, :, step] = z[:, j]
+                w = work[:, j].copy()
+                before = float(np.linalg.norm(w))
+                h = hessenberg[col]
+                for row in range(step + 1):
+                    h[row, step] = np.dot(basis[col, :, row], w)
+                    w -= h[row, step] * basis[col, :, row]
+                h[step + 1, step] = np.linalg.norm(w)
+                breakdown = h[step + 1, step] <= np.finfo(float).eps * before
+                if not breakdown:
+                    basis[col, :, step + 1] = w / h[step + 1, step]
+                for row in range(step):
+                    upper, lower = h[row:row + 2, step].copy()
+                    h[row, step] = cosine[col, row] * upper + sine[col, row] * lower
+                    h[row + 1, step] = -sine[col, row] * upper + cosine[col, row] * lower
+                diagonal = float(np.hypot(h[step, step], h[step + 1, step]))
+                if diagonal == 0.0 or not np.isfinite(diagonal):
+                    # No valid correction exists in this column's space.
+                    continue
+                cosine[col, step] = h[step, step] / diagonal
+                sine[col, step] = h[step + 1, step] / diagonal
+                h[step, step] = diagonal
+                h[step + 1, step] = 0.0
+                projected[col, step + 1] = -sine[col, step] * projected[col, step]
+                projected[col, step] *= cosine[col, step]
+                inner_done[col] = abs(projected[col, step + 1]) <= limit[col]
+                if inner_done[col] or breakdown or step + 1 == steps:
+                    size = step + 1
+                    weights = scipy.linalg.solve_triangular(h[:size, :size], projected[col, :size])
+                    solution[:, col] += preconditioned[col, :, :size] @ weights
+                    if not inner_done[col] and not breakdown:
+                        remaining.append(col)
+                else:
+                    next_active.append(col)
+            active = np.asarray(next_active, dtype=int)
+            if not len(active):
+                break
+        active = np.asarray(remaining, dtype=int)
+        if len(active) and start + steps < solver_module._GROUND_GMRES_MAXITER:
+            residual[:, active] = rhs[:, active] - mat_a @ solution[:, active]
+            matrix_passes += 1
+            inner_done[active] = np.linalg.norm(residual[:, active], axis=0) <= limit[active]
+            active = active[~inner_done[active]]
+
+    final = rhs[:, nonzero] - mat_a @ solution[:, nonzero]
+    matrix_passes += 1
+    residuals[nonzero] = np.linalg.norm(final, axis=0) / norm_b[nonzero]
+    accepted = inner_done & np.isfinite(residuals) & (residuals <= solver_module._GROUND_GMRES_RTOL)
+    return solution, counts, residuals, accepted, matrix_passes
+
+
+def _lockstep_system(n=24, k=3, seed=5):
+    """Return a matrix, an anchor matrix and right-hand sides of a lockstep test (no units)."""
+    rng = np.random.default_rng(seed)
+    mat = np.eye(n) * 2.0 + 0.3 * rng.standard_normal((n, n))
+    anchor = mat + 0.4 * rng.standard_normal((n, n))
+    rhs = rng.standard_normal((n, k))
+    if k > 1:
+        # A zero right-hand side has no iterations.
+        rhs[:, 1] = 0.0
+    return np.asfortranarray(mat), anchor, rhs
+
+
+@pytest.mark.parametrize("cpu_lu", ["scipy", "torch"])
+@pytest.mark.parametrize("n, maxiter", [(24, None), (24, 30), (60, None), (9, 4)])
+def test_lockstep_gmres_keeps_bits(cpu_lu, n, maxiter, monkeypatch):
+    """The lockstep GMRES keeps every bit of the earlier loop, with restarts and early stops."""
+    if cpu_lu == "torch":
+        pytest.importorskip("torch")
+    if maxiter is not None:
+        monkeypatch.setattr(solver_module, "_GROUND_GMRES_MAXITER", maxiter)
+    solver = PanelSolver(_mesh(), backend="numpy", cpu_lu=cpu_lu)
+    for k, seed in ((3, 5), (6, 8), (1, 2)):
+        mat, anchor, rhs = _lockstep_system(n, k, seed)
+        lu_info = solver._factorize(np.array(anchor, order="F"))
+        initial = solver._lu_solve(lu_info, np.ascontiguousarray(rhs))
+        for start in (initial, np.zeros_like(initial)):
+            new = solver._ground_gmres_lockstep(mat, lu_info, rhs, start)
+            old = _lockstep_reference(solver, mat, lu_info, rhs, start)
+            for a, b in zip(new, old, strict=True):
+                _bits(a, b)
+
+
+@pytest.mark.parametrize("cpu_lu", ["scipy", "torch"])
+def test_ground_krylov_solve_keeps_bits(cpu_lu):
+    """A ground Krylov sweep gives the bits of the earlier lockstep loop."""
+    if cpu_lu == "torch":
+        pytest.importorskip("torch")
+    mesh = _mesh()
+    conditions = _conditions([0.0, 1.5, 3.0, 4.5], h=0.6) + [replace(c, beta=0.0, p=0.02)
+                                                             for c in _conditions([2.0], h=0.6)]
+    new = PanelSolver(mesh, backend="numba", cpu_lu=cpu_lu, ground_solver="krylov")
+    old = PanelSolver(mesh, backend="numba", cpu_lu=cpu_lu, ground_solver="krylov")
+    old._ground_gmres_lockstep = types.MethodType(_lockstep_reference, old)
+    _results_bits(new.solve_conditions(conditions), old.solve_conditions(conditions))
+    for key, cfg in new._configs.items():
+        other = old._configs[key]
+        _bits(cfg.unit_mu, other.unit_mu)
+        assert cfg.iterations == other.iterations
+        assert cfg.relative_residuals == other.relative_residuals
+        assert cfg.matrix_passes == other.matrix_passes
+    assert any(cfg.ground_solver == "krylov" for cfg in new._configs.values())

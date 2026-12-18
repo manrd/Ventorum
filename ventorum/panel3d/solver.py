@@ -184,6 +184,9 @@ _FACTOR_BUDGET_HOST_FRACTION = 0.25
 #: Maximum number of solved configurations, including free air [-].
 _MAX_CONFIGURATIONS = 256
 
+#: Machine epsilon of float64 [-].
+_EPS = float(np.finfo(float).eps)
+
 #: Ground GMRES relative true-residual limit [-] and inner iteration cap [-].
 _GROUND_GMRES_RTOL = 1e-10
 _GROUND_GMRES_MAXITER = 100
@@ -1718,23 +1721,34 @@ class PanelSolver:
                 work = mat_a @ z
                 matrix_passes += 1
                 next_active = []
+                counts[active] += 1
                 for j, col in enumerate(active):
-                    counts[col] += 1
                     preconditioned[col, :, step] = z[:, j]
                     w = work[:, j].copy()
                     before = float(np.linalg.norm(w))
                     h = hessenberg[col]
+                    v = basis[col]
+                    # Modified Gram-Schmidt: the same dot products of the
+                    # strided basis columns as before, one row at a time.
                     for row in range(step + 1):
-                        h[row, step] = np.dot(basis[col, :, row], w)
-                        w -= h[row, step] * basis[col, :, row]
+                        coefficient = np.dot(v[:, row], w)
+                        h[row, step] = coefficient
+                        w -= coefficient * v[:, row]
                     h[step + 1, step] = np.linalg.norm(w)
-                    breakdown = h[step + 1, step] <= np.finfo(float).eps * before
+                    breakdown = h[step + 1, step] <= _EPS * before
                     if not breakdown:
-                        basis[col, :, step + 1] = w / h[step + 1, step]
-                    for row in range(step):
-                        upper, lower = h[row:row + 2, step].copy()
-                        h[row, step] = cosine[col, row] * upper + sine[col, row] * lower
-                        h[row + 1, step] = -sine[col, row] * upper + cosine[col, row] * lower
+                        v[:, step + 1] = w / h[step + 1, step]
+                    if step:
+                        # Earlier rotations on Python floats: the same IEEE
+                        # double operations as on NumPy scalars, faster.
+                        column = h[:step + 1, step].tolist()
+                        c_rot = cosine[col, :step].tolist()
+                        s_rot = sine[col, :step].tolist()
+                        for row in range(step):
+                            upper, lower = column[row], column[row + 1]
+                            column[row] = c_rot[row] * upper + s_rot[row] * lower
+                            column[row + 1] = -s_rot[row] * upper + c_rot[row] * lower
+                        h[:step + 1, step] = column
                     diagonal = float(np.hypot(h[step, step], h[step + 1, step]))
                     if diagonal == 0.0 or not np.isfinite(diagonal):
                         # No valid correction exists in this column's space.
