@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -21,6 +22,11 @@ from ventorum.utils.validation import (
     _check_length,
     _check_type,
 )
+
+#: Body frames of :meth:`SlenderBody._frame`, keyed by every input value.
+_FRAME_CACHE: OrderedDict = OrderedDict()
+#: Largest number of body frames in the cache.
+_FRAME_CACHE_ENTRIES = 128
 
 
 def _length_array(label: str, value) -> np.ndarray:
@@ -102,7 +108,23 @@ class SlenderBody:
     def _frame(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the origin [m] and right-handed local axes as columns."""
         sign = -1 if self.mirror_y else 1
-        return self.position * np.array([1, sign, 1]), rotation_matrix(sign * self.roll, self.pitch, sign * self.yaw)
+        # The body is mutable: key the cache on every value that changes
+        # the frame, including the bytes of the position array, so an
+        # in-place edit or a copy with other values cannot hit.
+        key = (rotation_matrix, self.position.tobytes(), self.roll, self.pitch, self.yaw,
+               self.mirror_y)
+        entry = _FRAME_CACHE.get(key)
+        if entry is not None:
+            _FRAME_CACHE.move_to_end(key)
+            return entry
+        origin = self.position * np.array([1, sign, 1])
+        axes = rotation_matrix(sign * self.roll, self.pitch, sign * self.yaw)
+        origin.flags.writeable = False
+        axes.flags.writeable = False
+        _FRAME_CACHE[key] = (origin, axes)
+        if len(_FRAME_CACHE) > _FRAME_CACHE_ENTRIES:
+            _FRAME_CACHE.popitem(last=False)
+        return origin, axes
 
     def centers(self) -> np.ndarray:
         """Return section centres [m] in geometry axes, shape (n, 3)."""
