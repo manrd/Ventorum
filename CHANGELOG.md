@@ -392,6 +392,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The GPU 3D panel time march checks the argument types of the shared Warp doublet function when it builds its kernels, so a signature change gives an error instead of wrong loads. The GPU memory estimate of the march now uses the allocated wake workspace (304 B per wake panel instead of 288 B). Results do not change.
 - Correct the common direction of multi-surface vortex-lattice joints when the branch angles cross the angle cut by unwrapping them around the first branch. The wrapped three-branch case gets the corrected root normal and loads; the 47 earlier joint cases stay bit-identical, and the verification numbers do not change.
 - Evaluate the triangle solid angles of the float32 Warp 3D panel kernel in float64 from the float64 target and panel coordinates, rounding the output to float32, so targets near panel edges and the shared diagonal agree with the NumPy reference and the analytic rectangle integral. The on-plane band, source sums and far-field formulas keep the kernel precision. The public float32 assembly refusal stays, float64 results are unchanged, and no verification number changes.
 - Correct the hinge moments of controls on surfaces clear of a slender body in ground effect: pass the result ground plane to the hinge onset speeds with rates and include the direct and image body wash in the section and chordwise vortex-lattice hinge loads. Surfaces that cross the body get no wash, and cases without bodies or ground stay bit-identical.
