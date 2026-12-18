@@ -18,7 +18,7 @@ import torch
 
 from ventorum.core.errors import GroundStrikeError
 from ventorum.gpu.panel_march_solve import PanelMarchSolve
-from ventorum.gpu.panel_march_wake import _CHUNKS_PER_BLOCK, RHS_CHUNK, _march_wake, _wake_workspace
+from ventorum.gpu.panel_march_wake import _march_wake, _wake_workspace, _wake_workspace_bytes
 from ventorum.panel3d import gpu as panel_gpu
 from ventorum.panel3d._moving_controls import _move_geometry, _proposed_geometry
 from ventorum.panel3d.images import mirror_points_y, reflect_panels_plane
@@ -67,11 +67,11 @@ def _check_memory(solver, rows, dense, ground, gust):
     size = panel_gpu.required_bytes(n, torch.float64, half=solver.mesh.half, ground=ground,
                                     assembly="parts" if dense else "fused")
     count = rows * ns
-    chunks = min(_CHUNKS_PER_BLOCK, -(-count // RHS_CHUNK))
     # Corners, trial copy, body transform and RK4 work vectors.
     size += 8 * count * (4 * 12 + 2 + (8 * 12 if gust else 0))
     # The final block also holds the attached row and its influence columns.
-    size += 288 * (min(count, _CHUNKS_PER_BLOCK * RHS_CHUNK) + ns) + 8 * n * (chunks + ns)
+    # Use the same buffers as the march allocates in _initialize_system.
+    size += _wake_workspace_bytes(n, count, ns)
     size += 8 * (8 * ns + 18)
     size += 8 * (n * (4 * ns + 128) + 3 * ns * ns) + 16 * solver._grad_op.nnz
     if solver.kutta == "pressure":

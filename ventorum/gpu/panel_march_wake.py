@@ -21,6 +21,44 @@ _BUILD_LOCK = threading.Lock()
 _CORNER_ROUNDOFF = _CORNER_ULP_FACTOR * float_info.epsilon
 _PLANE_ROUNDOFF = _PLANE_TOL_FACTOR * float_info.epsilon
 
+# Arguments that the potentials kernel passes to pair_c, in call order:
+# name, scalar type and array dimension (0 for a scalar).
+_PAIR_C_ARGUMENTS = (
+    ("px", "float64", 0), ("py", "float64", 0), ("pz", "float64", 0), ("j", "int", 0),
+    ("cen", "float64", 2), ("fc", "float64", 2), ("qm", "float64", 2), ("nor", "float64", 2),
+    ("lax", "float64", 2), ("maxis", "float64", 2), ("xloc", "float64", 2), ("yloc", "float64", 2),
+    ("elen", "float64", 2), ("act", "int32", 2), ("area", "float64", 1), ("diam", "float64", 1),
+    ("ptol", "float64", 2), ("far_ratio", "float64", 0), ("use_far", "int", 0),
+)
+
+
+def _signature(func):
+    """Return the name, scalar type and array dimension of each Warp argument."""
+    found = []
+    for name, kind in func.input_types.items():
+        dtype = getattr(kind, "dtype", kind)
+        found.append((name, getattr(dtype, "__name__", str(dtype)), getattr(kind, "ndim", 0)))
+    return tuple(found)
+
+
+def _check_signature(func, name, expected):
+    """Raise TypeError when a shared device function does not take the march arguments.
+
+    Warp does not always refuse an array of the wrong dimension at launch.
+    It can read out of range and give wrong loads with no error.
+    """
+    found = _signature(func)
+    if found == expected:
+        return
+    changes = [f"argument {k}: march passes {e}, function takes {f}"
+               for k, (e, f) in enumerate(zip(expected, found)) if e != f]
+    if len(found) != len(expected):
+        changes.append(f"march passes {len(expected)} arguments, function takes {len(found)}")
+    raise TypeError(
+        f"The shared Warp device function {name} does not take the arguments of the panel march wake "
+        f"kernel ({'; '.join(changes)}). Update the march call and its expected signature together."
+    )
+
 
 @cache
 def _build():
@@ -29,8 +67,10 @@ def _build():
 
     # The steady factory defines pair_c inside its precision closure.
     # Take that same device function from the Ventorum kernel that uses it.
+    # Check its arguments now: a mismatch must not reach a launch.
     pair_kernel = _kernels("float64")["doublet_pair"]
     pair_c = getclosurevars(pair_kernel.func).nonlocals["pair_c"]
+    _check_signature(pair_c, "pair_c", _PAIR_C_ARGUMENTS)
     module = "ventorum_panel_march_wake"
     wp.set_module_options({"enable_backward": False}, wp.get_module(module))
     T = wp.float64
@@ -187,6 +227,7 @@ def _build():
                 p = reflect(p, ground, offset)
                 band = image_tolerance
             for j in range(start, stop):
+                # Keep these arguments in step with _PAIR_C_ARGUMENTS.
                 c = pair_c(p[0], p[1], p[2], j, centre, far, moments, normal, l_axis, m_axis, x, y,
                            length, active, area, diameter, band, ratio, 1)
                 if q < chunks:
@@ -212,6 +253,18 @@ def _wake_workspace(points, shed, attached):
         points.new_empty((m, 2)),
         points.new_empty((chunks + attached, len(points))),
     )
+
+
+def _wake_workspace_bytes(n_points, shed, attached):
+    """Return the size [B] of the workspace that _wake_workspace allocates.
+
+    Allocate the same float64 buffers on the meta device, which has no
+    storage, and add their sizes. The estimate follows the allocation.
+    """
+    import torch
+
+    points = torch.empty((n_points, 3), dtype=torch.float64, device="meta")
+    return sum(a.nelement() * a.element_size() for a in _wake_workspace(points, shed, attached))
 
 
 def _block(points, panels, strengths, half, plane, far_ratio, work=None):
