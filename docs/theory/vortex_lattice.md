@@ -492,19 +492,39 @@ Count the profile once and include both adjacent strips in the turn.
 The common profile is flat if any branch has no mean line.
 For a nonzero common height, use the span directions in lattice order
 from left to right. Let $\alpha_i=\operatorname{atan2}(s_{iz},s_{iy})$
-[rad] be the raw angle of branch $i$ in the y-z plane. Use the first
-branch as the reference angle $\phi_0=\alpha_0$. Lift every branch
-angle into the interval $[\phi_0-\pi,\phi_0+\pi]$ around this
+[rad] be the raw angle of branch $i$ in the y-z plane, and $N$ the
+number of branches. Use the circular mean of the branch angles as the
+reference angle,
+$$
+\phi_0=\operatorname{atan2}\!\Bigl(\sum_i\sin\alpha_i,\;\sum_i\cos\alpha_i\Bigr),
+$$
+the direction of the resultant of the branch unit vectors
+([K. V. Mardia and P. E. Jupp, *Directional Statistics*, Wiley (2000),
+section 2.2.1](https://doi.org/10.1002/9780470316979)). Lift every
+branch angle into the interval $[\phi_0-\pi,\phi_0+\pi]$ around this
 reference:
 $$
 \phi_i=\phi_0+\operatorname{atan2}\!\bigl(\sin(\alpha_i-\phi_0),
 \cos(\alpha_i-\phi_0)\bigr).
 $$
-The chosen branch interval is a half circle around the first branch:
-each branch takes its representative within $\pi$ of the reference.
-This unwrapping is continuous and differentiable inside the interval.
-A branch exactly opposite the first branch lies on the cut; change
-the branch order for that geometry. The angle that minimizes
+Each branch takes its representative within $\pi$ of the reference.
+The sums do not depend on the order of the branches, so the common
+direction does not depend on the order of the surfaces in the
+aircraft. A reference at one of the branches does: for a wing with
+branches at $+100$ and $-100$ deg, the reference at the upper branch
+puts the lower branch at $260$ deg and the mean at $120$ deg, not at
+$0$ deg. The code first lifts the angles around the first branch and
+then adds a whole number of turns to each angle. This gives the same
+angles, and the angles at a joint that does not cross the cut keep
+their former values to the last bit. The reference only selects the
+whole turns, so the adjoint differentiates the lifted angles alone.
+When the resultant length is not more than $10^{-9}N$
+(`JOINT_MEAN_RESULTANT_FLOOR`, for example three branches $120$ deg
+apart), the branches have no mean direction. The reference then is the
+first branch, the common direction depends on the order of the
+surfaces, and a warning tells the user. A branch exactly opposite the
+reference lies on the cut. The unwrapping is continuous and
+differentiable inside the interval. The angle that minimizes
 $\sum_i(\phi_i-\phi)^2$ is the arithmetic mean $\bar\phi$.
 This extends the two-sided bisector to several branches. On each
 branch use $\theta_h=|\phi_i-\bar\phi|$ in the turn length and

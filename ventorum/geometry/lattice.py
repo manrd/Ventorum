@@ -60,6 +60,7 @@ mean-plane boundary condition near the ground).
 from __future__ import annotations
 
 import bisect
+import math
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -124,6 +125,12 @@ CROSS_SURFACE_CORE_FRACTION = 0.5  # owner decision of 2026-10-03, from the core
 #: of its width at every chord station, for every mesh. K = 3 keeps half of
 #: it. The factor is a code setting with no published source.
 CAMBER_FOLD_BLEND_FACTOR = 3.0
+#: Smallest length [-] of the mean unit vector of the branch directions at a
+#: joint of three or more branches. Below it the branches have no clear mean
+#: direction (for example three branches 120 deg apart), and the unwrap keeps
+#: the first branch as its reference (with a warning). It is a code setting
+#: with no published source, well above the round-off of the sum.
+JOINT_MEAN_RESULTANT_FLOOR = 1.e-9
 #: Smallest fold angle [rad] of the geometry definition that gets a blend.
 CAMBER_FOLD_TOL_RAD = 1e-8
 
@@ -2443,6 +2450,11 @@ def camber_span_field(
     quarter-chord line: the central difference of the nodes at an edge
     node, the strip direction at a control point. At a fold (see
     ``CAMBER_FOLD_BLEND_FACTOR``) ``s`` is the bisector of the two sides.
+    At a joint of three or more branches ``s`` points along the mean of
+    the branch angles, unwrapped around their circular mean (K. V. Mardia
+    and P. E. Jupp, Directional Statistics, 2000, section 2.2.1), so it
+    does not depend on the order of the surfaces (see
+    ``JOINT_MEAN_RESULTANT_FLOOR`` for branches without a mean direction).
     Over the blend length ``L`` it turns to the direction of each side
     with the smoothstep ``b = 3 t^2 - 2 t^3``, ``t = d / L``, where ``d``
     is the span distance [m] from the fold in the y-z plane (a spherical
@@ -2501,11 +2513,28 @@ def camber_span_field(
         if "branches" in f:
             # The unit span directions follow the order of the edges
             # (left to right). Unwrap each angle into the interval
-            # [reference - pi, reference + pi] around the first branch.
+            # [reference - pi, reference + pi] around the circular mean
+            # of the branch angles, so that the result does not depend on
+            # the order of the surfaces. First unwrap around the first
+            # branch, then shift each angle by a whole turn. The shifts
+            # are constants, so the adjoint is the same.
             angles = [ops.atan2(u[s][j, 2], u[s][j, 1]) for s, j in f["branches"]]
-            reference = angles[0]
-            angles = [reference + ops.atan2(ops.sin(a - reference), ops.cos(a - reference))
+            first = angles[0]
+            angles = [first + ops.atan2(ops.sin(a - first), ops.cos(a - first))
                       for a in angles]
+            values = [float(ops.detach(a)) for a in angles]
+            c_sum = sum(math.cos(v) for v in values)
+            s_sum = sum(math.sin(v) for v in values)
+            if math.hypot(c_sum, s_sum) > JOINT_MEAN_RESULTANT_FLOOR * len(values):
+                reference = math.atan2(s_sum, c_sum)
+                angles = [a + 2. * math.pi * round((reference - v) / (2. * math.pi))
+                          for a, v in zip(angles, values)]
+            else:
+                warnings.warn(
+                    f"The {len(values)} branches at a joint of surface {si} have no mean direction "
+                    "(their unit vectors add to almost zero). The common direction of the "
+                    "mean-line offset uses the first branch as its reference and depends on "
+                    "the order of the surfaces.", RuntimeWarning, stacklevel=3)
             mean = sum(angles) / len(angles)
             bis = ops.stack((0. * mean, ops.cos(mean), ops.sin(mean)))
             turns = [ops.abs(a - mean) for a, (s, j) in zip(angles, f["branches"])
