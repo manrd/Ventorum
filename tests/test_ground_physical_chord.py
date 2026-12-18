@@ -31,6 +31,28 @@ def test_thickness_warning_uses_the_ground_model(model, gap, penalty, prefix):
     assert any("Drag rating UNRELIABLE" in w for w in trust.warnings) == (gap <= 0.1)
 
 
+@pytest.mark.parametrize("model", ["vlm", "panel3d", "3dp"])
+def test_extreme_proximity_note_fits_the_ground_model(model):
+    """The thickness statement below h/c 0.1 applies only to the thin-wing methods."""
+    trust = evaluate_aerodynamic_trust(AR=8., CL=0.5, CDi=0.012, solver_type=model, h_over_c=0.05)
+    note, = [w for w in trust.warnings if w.startswith("Extreme ground proximity")]
+    if model == "vlm":
+        assert note.endswith("Real thick sections can lose lift here.")
+    else:
+        assert "lose lift" not in note
+        assert note.endswith("Viscous effects in the gap, which this method does not model, "
+                             "can change the loads here.")
+
+
+def test_trust_module_text_names_the_thickness_model():
+    """The module text must not say that the 3D panel method uses thin-wing theory."""
+    from ventorum.core import trust
+
+    text = " ".join(trust.__doc__.split())
+    assert "All methods are inviscid and incompressible and use thin-wing theory" not in text
+    assert "The 3D panel method models the section thickness" in text
+
+
 def _wing(c_ref):
     sections = [vt.WingSection(y, 1.0, shape="0012", airfoil=vt.LinearAirfoil()) for y in (0, 1)]
     return vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=4.0, sections=sections)],

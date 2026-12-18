@@ -728,8 +728,9 @@ Within the angular margin of an interior lift extremum, use the
 post-stall flag at the knot, where the interpolated slope is zero.
 Primary results keep their original stall flags in
 `details["post_stall_strips"]`. The trust score applies the same
-strip-spike test to each converged lifting-line result, including the
-primary Newton root. For that test it resolves a post-stall flag
+strip-spike test to the converged primary lifting-line root when it has
+at least one post-stall strip. Alternative branches and attached-flow
+results get no strip-spike test. For that test it resolves a post-stall flag
 within the angular margin of an interior lift-extremum knot to the flag
 at the knot, as the restart checks do. It adds the numerical penalty
 0.40 (the same value as the saw-tooth penalty) with a warning that names
@@ -782,7 +783,7 @@ stall region. They give no proof of physical accuracy. Apply them
 to restart candidates, their continuation and the selection of a
 clean start. After a rejection, try the next candidate. Keep the
 original equations and primary roots. The trust score also applies
-the same strip-spike test to each converged lifting-line result, with
+the same strip-spike test to the converged primary post-stall root, with
 the same post-stall tie rule at an interior lift extremum. A spike
 gives the penalty 0.40 in the `numerical` factor and a warning that
 names the centre strip indices. It changes no load or convergence

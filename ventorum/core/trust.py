@@ -11,9 +11,11 @@ prediction. Envelope rules for conditions where the method in use is known
 to be weak add penalties; these rules are caps on the score (they are not
 calibrated):
 
-* All methods are inviscid and incompressible and use thin-wing theory. In
-  ground effect, thickness and viscous effects grow when the gap is small
-  compared with the chord; the limits below are stated in h/c.
+* All methods are inviscid and incompressible. The lifting line and the
+  vortex lattice use thin-wing theory. The 3D panel method models the
+  section thickness. In ground effect, viscous effects (and thickness
+  effects for the thin-wing methods) grow when the gap is small compared
+  with the chord; the limits below are stated in h/c.
 * With tabulated section polars, the stall limits come from each polar
   (its maximum Cl and the angle of that maximum), and a section angle
   outside the table (where the end values are used) lowers the score.
@@ -141,9 +143,9 @@ _SAW_TOOTH_RUN = 3
 #: A code setting, not calibrated.
 _SAW_TOOTH_PENALTY = 0.40
 
-#: Numerical-health penalty [-] of a strip spike in a converged lifting-line
-#: viscous result: the rule ``numerical`` adds it when the strip angles have a
-#: sharp turn or a one-strip stall region (see
+#: Numerical-health penalty [-] of a strip spike in the converged primary
+#: post-stall root of the viscous lifting line: the rule ``numerical`` adds
+#: it when the strip angles have a sharp turn or a one-strip stall region (see
 #: :func:`ventorum.viscous.alpha_correction._strip_spike_strips`). The value
 #: is the same as :data:`_SAW_TOOTH_PENALTY`. These two numerical indicators
 #: are independent and their penalties add. A code setting, not calibrated.
@@ -1152,6 +1154,8 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -
 
 def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarray) -> tuple:
     """Reuse a row selection only while all its inputs have the same values."""
+    from ventorum.geometry import lattice as lattice_module
+
     cache = lattice.geom_cache
     if not hasattr(cache, "__dict__"):
         return _wake_core_rows(lattice, forward, groups)
@@ -1160,7 +1164,10 @@ def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarr
     # exact bytes in logical order, including the type and shape of each array.
     inputs = (lattice.cp, lattice.te_left, lattice.te_right, lattice.panel_strip,
               lattice.panel_length, lattice.width, groups)
+    # The source core radii (lattice.rc) and the target core radii use the
+    # module core fractions when this function runs. Keep them in the key.
     geometry = (lattice.n_chord, lattice.n_panels, lattice.n_strips,
+                lattice_module.CORE_RADIUS_FRACTION, lattice_module.CROSS_SURFACE_CORE_FRACTION,
                 [(a.shape, a.dtype, a.tobytes()) for a in inputs])
     # Keep the selection outside stored histories. A clear of the mapping
     # leaves these attributes in place, so check the contents on every use.
@@ -3906,13 +3913,15 @@ def _evaluate_aerodynamic_trust_case(
             ground_pen = 0.20
             proximity = f"Strong ground effect (h_min/c_max={hc:.3f} < 0.3)."
         if ground_pen:
-            if solver in ("panel3d", "3dp"):
+            panel = solver in ("panel3d", "3dp")
+            if panel:
                 limit = ("The 3D panel method includes section thickness. It does not model viscous flow "
                          "in the gap. Check the loads with a finer mesh near the ground.")
             else:
                 limit = "The ground model uses thin-wing theory without thickness or viscous effects in the gap."
             if hc < 0.1:
-                limit += " Real thick sections can lose lift here."
+                limit += (" Viscous effects in the gap, which this method does not model, can change the loads here."
+                          if panel else " Real thick sections can lose lift here.")
             warnings.append(f"{proximity} {limit}")
         if (hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):

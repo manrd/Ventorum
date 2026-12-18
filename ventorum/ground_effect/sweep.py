@@ -398,16 +398,44 @@ class GroundEffectSweepResult:
                 "(for height_ref='min', heights below the lowest height), or use height_ref='ref'.")
         return moved
 
+    def _solver_records(self) -> np.ndarray | None:
+        """Return the solver records on the grid axes, or None for a data-only grid.
+
+        Returns
+        -------
+        numpy.ndarray or None
+            Object array of shape (n_h, n_alpha, n_phi). None when the
+            result has no solver records.
+
+        Raises
+        ------
+        ValueError
+            If the number of records is not the number of grid points. A
+            missing or an extra record would move the records onto other
+            grid points.
+        """
+        if not self.results:
+            return None
+        shape = (len(self.heights), len(self.alphas_deg), len(self.phis_deg))
+        count = int(np.prod(shape))
+        if len(self.results) != count:
+            raise ValueError(f"Expected {count} solver records for grid {shape}, got {len(self.results)}.")
+        records = np.empty(count, dtype=object)
+        for i, result in enumerate(self.results):
+            records[i] = result
+        return records.reshape(shape)
+
     def _valid_stencils(self, p0: int) -> np.ndarray:
         """Select points with valid samples for both differences in the grid summary."""
         sample = np.isfinite(self.CL[:, :, p0]) & np.isfinite(self.Cm[:, :, p0])
         # Data-only grids have no solver records. In a sweep, a missing
         # record or a failed solve invalidates even a finite load.
-        if self.results:
+        records = self._solver_records()
+        if records is not None:
             converged = np.zeros_like(sample)
-            for i, result in enumerate(self.results[p0::len(self.phis_deg)]):
+            for index, result in np.ndenumerate(records[:, :, p0]):
                 if result is not None and result.solver_result is not None:
-                    converged.flat[i] = result.solver_result.converged
+                    converged[index] = result.solver_result.converged
             sample &= converged
 
         # numpy.gradient uses adjacent samples on each axis and one

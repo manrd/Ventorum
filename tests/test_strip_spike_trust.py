@@ -206,6 +206,54 @@ def test_clean_post_stall_lifting_line_root_is_unchanged_bit_for_bit(monkeypatch
         np.testing.assert_array_equal(result.details[name], baseline.details[name])
 
 
+def _forced_spike(monkeypatch):
+    """Report a strip spike at strip 3 for every root that the rule checks."""
+    import ventorum.viscous.alpha_correction as coupling
+
+    calls = []
+
+    def spike(*args):
+        calls.append(1)
+        return [3]
+
+    monkeypatch.setattr(coupling, "_strip_spike_result_indices", spike)
+    return calls
+
+
+def test_strip_spike_rule_skips_alternative_branches(monkeypatch):
+    """Only the primary post-stall root gets the strip-spike warning and penalty."""
+    calls = _forced_spike(monkeypatch)
+    result, = _lifting_line("quarter_chord", [20], n=10)
+    assert result.converged and result.details["post_stall"]
+    assert result.details["non_unique"]
+    branches = result.details["branches"]
+    assert branches[0] is result and len(branches) >= 2
+    assert len(calls) == 1
+    assert result.details["strip_spike"] is True
+    assert result.details["strip_spike_strips"] == [3]
+    assert any("Strip spike at strip 3" in w for w in result.totals.trust.warnings)
+    for branch in branches[1:]:
+        assert branch.converged and branch.details["post_stall"]
+        assert branch.details["strip_spike"] is False
+        assert branch.details["strip_spike_strips"] == []
+        trust = branch.totals.trust
+        assert not any("Strip spike" in w for w in trust.warnings)
+        assert not any("Strip spike" in note for note in branch.details["notes"])
+        assert trust.factors["post_stall_branch"] > 0
+
+
+def test_strip_spike_rule_skips_attached_flow(monkeypatch):
+    """A converged attached-flow root gets no strip-spike check."""
+    calls = _forced_spike(monkeypatch)
+    result, = _lifting_line("quarter_chord", [2], n=10)
+    assert result.converged and not result.details["post_stall"]
+    assert calls == []
+    assert result.details["strip_spike"] is False
+    assert result.details["strip_spike_strips"] == []
+    assert result.totals.trust.factors["numerical"] == 0.0
+    assert not any("Strip spike" in w for w in result.totals.trust.warnings)
+
+
 def test_non_converged_lifting_line_spike_gets_no_strip_spike_trust():
     """The strip-spike trust rule applies to converged lifting-line results only."""
     from ventorum.viscous.alpha_correction import _polar_lift_table, _strip_spike_strips

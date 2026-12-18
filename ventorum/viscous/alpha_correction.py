@@ -2788,7 +2788,9 @@ def _solve_condition(
         sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
         sol_post = sol.get("restart_post", sol_post)
         spike_strips: list[int] = []
-        if model == "llt" and sol["converged"]:
+        # The strip-spike rule applies to the converged primary post-stall root only.
+        # Alternative branches and attached flow get no strip-spike warning.
+        if model == "llt" and is_primary and sol["converged"] and np.any(sol_post):
             lift_tables = [_polar_lift_table(p, circ) for p, circ in zip(polars, use_circ)]
             spike_scale = np.array([
                 np.ptp(t[1]) if t is not None else np.inf for t in lift_tables
@@ -3308,9 +3310,11 @@ def solve_viscous(
         ``strip_circulation_lift`` (lattice models only: True on a strip
         whose residual reads the circulation lift of its polar),
         ``post_stall_strips``, ``strip_spike`` and ``strip_spike_strips``
-        (lifting line only: True when a converged result has a one-strip
-        stall region or a sharp turn of the strip angles, and the full-span
-        strip indices at the centre of each spike),
+        (lifting line only: True when the converged primary post-stall
+        root has a one-strip stall region or a sharp turn of the strip
+        angles, and the full-span strip indices at the centre of each
+        spike; an alternative branch or an attached-flow result gives
+        False and an empty list),
         ``outside_table_strips`` (the table holds an end value),
         ``polar_gap_strips`` (the read bridges a failed angle),
         ``polar_coverage`` (fractions of span and absolute lift [-] in
