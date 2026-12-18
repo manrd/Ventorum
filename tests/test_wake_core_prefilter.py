@@ -360,6 +360,23 @@ def test_prefilter_skips_the_scan_in_a_forward_sweep(monkeypatch):
     assert len(calls) == hits
 
 
+@pytest.mark.parametrize("name", ["wing", "wing_tail_low", "t_tail"])
+def test_prefilter_skips_the_scan_in_a_sideslip_sweep(monkeypatch, name):
+    """Only the rays with a hit run the full scan in a beta sweep [rad]."""
+    lat = make_solver("vlm").build(_configuration(name), vt.SolverSettings(n_panels=12, n_chord=4),
+                                   vt.FlightCondition())
+    calls = _scan_counter(monkeypatch)
+    hits = 0
+    for alpha in np.radians([0.0, 4.0]):
+        for beta in np.radians(np.linspace(-10.0, 10.0, 21)):
+            direction = freestream_direction(alpha, beta)
+            expected = _reference_warning(lat, direction)
+            assert trust._wake_core_warning(lat, direction) == expected
+            hits += expected is not None
+    assert (hits > 0) == (name != "wing")
+    assert len(calls) == hits
+
+
 def _result_record(results):
     """Return the totals in hex, the notes and the trust of each result."""
     out = []

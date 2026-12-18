@@ -1188,6 +1188,12 @@ def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarr
 #: that the scan can find inside a core.
 _WAKE_CORE_MARGIN = 1e-12
 
+#: Largest y component [-] of a unit ray for the wake-core prefilter. The
+#: band axis is the y axis minus its component along the ray, so its length
+#: before the normalisation is at least 0.71 and its rounding stays small.
+#: A ray with a larger y component uses the full scan.
+_WAKE_CORE_MAX_LATERAL = 0.7
+
 
 def _wake_core_band(lattice: VortexLattice, groups: np.ndarray, selection: tuple) -> tuple | None:
     """Return the direction-free bounds of the prefilter, or None if an input is not finite.
@@ -1299,15 +1305,17 @@ def _wake_core_first_batch(lattice: VortexLattice, direction: np.ndarray, groups
     ``rc2`` [m^2]. The gap to the ray is at least the gap to the
     infinite line along the ray, and that gap is at least the
     component of the offset along a unit vector ``u`` normal to the
-    ray. For a ray with zero y component, ``u`` is the y axis. Each
-    row has an upper bound of ``rc2``: the largest source core plus
-    the target core of its strip. A binary search on the sorted
-    ``u`` components of the ray origins keeps only the pairs inside
-    that bound (:func:`_wake_core_pairs`). The kept pairs get the
+    ray. For a ray with zero y component, ``u`` is the y axis.
+    Otherwise ``u`` is the y axis minus its component along the ray,
+    normalised (up to :data:`_WAKE_CORE_MAX_LATERAL`). Each row has
+    an upper bound of ``rc2``: the largest source core plus the
+    target core of its strip. A binary search on the sorted ``u``
+    components of the ray origins keeps only the pairs inside that
+    bound (:func:`_wake_core_pairs`). The kept pairs get the
     projection of the scan, and the test adds the margin
-    :data:`_WAKE_CORE_MARGIN`. For the y axis the kept pairs do not
-    depend on the ray, so ``lattice.geom_cache`` keeps them while it
-    keeps the same row selection.
+    :data:`_WAKE_CORE_MARGIN`. ``lattice.geom_cache`` keeps the
+    direction-free bounds, and for the y axis the kept pairs, while
+    it keeps the same row selection.
 
     Parameters
     ----------
@@ -1328,28 +1336,37 @@ def _wake_core_first_batch(lattice: VortexLattice, direction: np.ndarray, groups
         pair can be inside a core.
     """
     d = np.asarray(direction, dtype=float)
-    if d.shape != (3,) or not np.isfinite(d).all() or abs(float(d @ d) - 1.0) > 1e-6:
+    if d.shape != (3,) or not np.isfinite(d).all():
         return 0
-    # Only the forward free stream (zero y component) uses the prefilter.
-    if not (d[0] >= 0.0 and d[1] == 0.0):
+    norm2 = float(d @ d)
+    if abs(norm2 - 1.0) > 1e-6 or abs(d[1]) > _WAKE_CORE_MAX_LATERAL:
         return 0
     cache = lattice.geom_cache
     stored = hasattr(cache, "__dict__")
-    # The same selection object means equal inputs (see _wake_core_selection).
-    entry = getattr(cache, "_wake_band_forward", None) if stored else None
-    if entry is not None and entry[0] is selection:
-        pairs = entry[1]
-    else:
-        band = _wake_core_band(lattice, groups, selection)
-        pairs = None
-        if band is not None:
-            keys = (lattice.te_left[:, 1], lattice.te_right[:, 1])
-            pairs = band[0], _wake_core_pairs(lattice, groups, selection, band[1], lattice.cp[:, 1], keys)
+    # One entry for each row selection of _wake_core_warning. The same
+    # selection object means equal inputs (see _wake_core_selection).
+    name = "_wake_band_forward" if d[0] >= 0.0 and d[1] == 0.0 else "_wake_band_general"
+    entry = getattr(cache, name, None) if stored else None
+    if entry is None or entry[0] is not selection:
+        entry = [selection, _wake_core_band(lattice, groups, selection), None]
         if stored:
-            cache._wake_band_forward = (selection, pairs)
-    if pairs is None:
+            setattr(cache, name, entry)
+    if entry[1] is None:
         return 0
-    margin2, (batch, offset, rc2) = pairs
+    margin2, half = entry[1]
+    edges = (lattice.te_left, lattice.te_right)
+    if d[1] == 0.0:
+        # The y axis is normal to the ray, and the pairs do not depend on the ray.
+        if entry[2] is None:
+            entry[2] = _wake_core_pairs(lattice, groups, selection, half, lattice.cp[:, 1],
+                                        (edges[0][:, 1], edges[1][:, 1]))
+        batch, offset, rc2 = entry[2]
+    else:
+        axis = d * (-d[1] / norm2)
+        axis[1] += 1.0
+        axis /= math.sqrt(float(axis @ axis))
+        batch, offset, rc2 = _wake_core_pairs(lattice, groups, selection, half, lattice.cp @ axis,
+                                              (edges[0] @ axis, edges[1] @ axis))
     if batch.size == 0:
         return None
     gap = offset - np.maximum(offset @ d, 0.0)[:, None] * d
