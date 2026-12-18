@@ -334,3 +334,78 @@ def test_held_edge_solve_needs_the_same_inputs():
         out = vii._held_edge(be, *args)
         assert out is not marker
         np.testing.assert_array_equal(out[0], vii._edge(be, *args)[0])
+
+
+# ---------------------------------------------------------------------------
+# Residual values without derivatives
+# ---------------------------------------------------------------------------
+
+
+def _batch_equations():
+    """Equation lists, station values and edge speeds of two cases (laminar, transition, turbulent, wake)."""
+    setups = [_setup("2412", 4.0), _setup("0012", 0.0)]
+    states = [vii.initial_state(s, sweeps=3) for s in setups]
+    lists = vii._build_lists(setups, states)
+    flat = vnb.flat_lists(lists)
+    X = np.stack([s.x for s in states])
+    ui = np.stack([vii._coupling_matrices(su, st)[0] for su, st in zip(setups, states)])
+    D = np.stack([vii._coupling_matrices(su, st)[1] for su, st in zip(setups, states)])
+    S = np.stack([vii._dstar_mask(su, st) for su, st in zip(setups, states)]).astype(float)
+    UE = vii._edge(vii._Backend(np), ui, D, X, S)[0]
+    Xd = X.copy()
+    Xd[:, :, 1] = np.where(S > 0, X[:, :, 1], X[:, :, 1] / np.where(np.abs(UE) > 0, UE, 1.0))
+    re_b = np.array([su.re_l for su in setups])
+    return flat, Xd, UE, re_b
+
+
+def _both(flat, Xd, UE, re_b):
+    nb, n, _ = Xd.shape
+    out = []
+    for f in (lambda R: vnb.evaluate_residuals(*flat, Xd, UE, re_b, R),
+              lambda R: vnb.evaluate(*flat, Xd, UE, re_b, R, np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), False)):
+        R = np.zeros((nb, 3 * n))
+        try:
+            f(R)
+            out.append(R)
+        except ZeroDivisionError:
+            out.append(ZeroDivisionError)
+    return out
+
+
+def test_residual_values_equal_the_dual_values():
+    """The value kernel gives the same floats as the value parts of the dual-number equations (all kinds)."""
+    flat, Xd, UE, re_b = _batch_equations()
+    kinds = set(flat[0][0].tolist())
+    assert {vnb.LAMINAR, vnb.TURBULENT, vnb.WAKE, vnb.TRANSITION, vnb.POST} <= kinds
+    rng = np.random.default_rng(5)
+    for trial in range(40):
+        scale = 0.0 if trial == 0 else rng.choice([1e-3, 0.05, 0.3])
+        Xt = Xd * (1.0 + scale * rng.standard_normal(Xd.shape))
+        Ut = UE * (1.0 + scale * rng.standard_normal(UE.shape))
+        values, dual = _both(flat, Xt, Ut, re_b)
+        if values is ZeroDivisionError or dual is ZeroDivisionError:
+            assert values is dual
+        else:
+            np.testing.assert_array_equal(values, dual)
+            assert np.array_equal(np.isnan(values), np.isnan(dual))
+
+
+@pytest.mark.parametrize("edit", ["theta_zero", "c_zero", "h_one", "ue_zero"])
+def test_residual_values_raise_where_the_dual_values_raise(edit):
+    """A zero divisor in a derivative of the dual equations raises the same ZeroDivisionError in the value kernel."""
+    flat, Xd, UE, re_b = _batch_equations()
+    kind, ib, ig0, ig1, ig2 = flat[0][:5]
+    lam = np.flatnonzero((kind == vnb.LAMINAR) & (ib == 0))[3]
+    turb = np.flatnonzero((kind == vnb.TURBULENT) & (ib == 0))[3]
+    Xt, Ut = Xd.copy(), UE.copy()
+    if edit == "theta_zero":
+        Xt[0, ig2[lam], 0] = 0.0
+    elif edit == "c_zero":
+        Xt[0, ig2[turb], 2] = 0.0
+    elif edit == "h_one":
+        Xt[0, ig2[turb], 1] = Xt[0, ig2[turb], 0]
+    else:
+        Ut[0, ig2[lam]] = 0.0
+    values, dual = _both(flat, Xt, Ut, re_b)
+    assert dual is ZeroDivisionError
+    assert values is ZeroDivisionError

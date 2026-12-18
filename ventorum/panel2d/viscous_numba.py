@@ -1047,16 +1047,205 @@ def evaluate_tail(sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
                 Ju[b, row, gl] += d[7]
 
 
+
+
+# ---------------------------------------------------------------------------
+# Residual values only (the value parts of the dual-number equations above)
+# ---------------------------------------------------------------------------
+# The line search and the Levenberg-Marquardt trials need the residuals
+# only. These functions compute the value component of each dual operation
+# of the laminar, turbulent and wake intervals in the same order: a / b is
+# a * (1 / b) as in _div, a constant is like * 0 + value as in _const. A
+# dual operation that divides by a value in its derivative part (log and
+# sqrt) raises the same ZeroDivisionError here. The transition and the
+# post-transition intervals, the similarity stations and the trailing edge
+# use the dual functions (a few rows per case).
+
+
+@njit(cache=True, inline="always")
+def _vdiv(a, b):
+    """Return the value of _div(a, b): a * (1 / b)."""
+    return a * (1.0 / b)
+
+
+@njit(cache=True, inline="always")
+def _vlog(a):
+    """Return the value of _log(a); a zero argument raises ZeroDivisionError as the derivative of _log."""
+    if a == 0.0:
+        raise ZeroDivisionError("float division by zero")
+    return math.log(a)
+
+
+@njit(cache=True, inline="always")
+def _vsqrt(a):
+    """Return the value of _sqrt(a); a zero result raises ZeroDivisionError as the derivative of _sqrt."""
+    v = math.sqrt(a)
+    if v == 0.0:
+        raise ZeroDivisionError("float division by zero")
+    return v
+
+
+@njit(cache=True)
+def _inv_log_mean_value(u1, u2):
+    """Return the value of :func:`_inv_log_mean`.
+
+    The derivatives of :func:`_inv_log_mean` divide by 1 + x, x^2 and
+    u1^2. A zero divisor raises the same ZeroDivisionError here.
+    """
+    a = u1
+    x = u2 / a - 1.0
+    if abs(x) < 1e-3:
+        phi = 1.0 - x / 2.0 + x * x / 3.0 - x**3.0 / 4.0 + x**4.0 / 5.0
+    else:
+        xs = x
+        lg = math.log(1.0 + xs)
+        phi = lg / xs
+        if 1.0 + xs == 0.0 or xs * xs == 0.0:
+            raise ZeroDivisionError("float division by zero")
+    if a * a == 0.0:
+        raise ZeroDivisionError("float division by zero")
+    return phi / a
+
+
+@njit(cache=True)
+def laminar_values(th, ds, ue, re):
+    """Return the values of :func:`laminar_terms` (H, H*, amom, ake, rate, rtil, exc)."""
+    h = _vdiv(ds, th)
+    rt = (ue * th) * re
+    hs = laminar_h_star(h)[0]
+    f = laminar_cf_factor(h)[0]
+    g = laminar_dissipation_factor(h)[0]
+    den = (th * th) * re
+    rate = transition_growth_rate(h, th, rt)[0]
+    dndr = amplification_rate(h)[0]
+    rho = growth_factor(h)[0]
+    r0 = critical_re_theta(h)[0]
+    amom = _vdiv(f, den)
+    ake = _vdiv(g - f, den)
+    rtil = _vdiv(dndr * rho, th)
+    exc = rt - r0
+    return h, hs, amom, ake, rate, rtil, exc
+
+
+@njit(cache=True)
+def turbulent_values(th, ds, c, ue, re, wake):
+    """Return the values of :func:`turbulent_terms` (H, H*, amom, ake, src3)."""
+    h = _vdiv(ds, th)
+    rt = (ue * th) * re
+    hs = turbulent_h_star(h, rt)[0]
+    us = slip_velocity(h, hs)[0]
+    ct = c * c
+    if wake:
+        cf = th * 0.0 + 0.0
+        cd = (ct * (1.0 - us)) * 2.0
+    else:
+        cf = turbulent_cf(h, rt)[0]
+        cd = turbulent_dissipation(cf, us, ct)[0]
+    ceq = _vsqrt(equilibrium_shear_coefficient(h, hs, us)[0])
+    delta = layer_thickness(th, h)[0]
+    g = _vdiv(h - 1.0, h * EQUILIBRIUM_A)
+    lag = _vdiv((ceq - c) * LAG_CONSTANT, delta * 2.0) + _vdiv(((cf * 0.5) - g * g) * (4.0 / 3.0), ds)
+    amom = _vdiv(ue * cf, th * 2.0)
+    ake = _vdiv(ue * (_vdiv(cd * 2.0, hs) - cf * 0.5), th)
+    return h, hs, amom, ake, lag
+
+
+@njit(cache=True)
+def _pair_common_value(ta, tb, tha, ua, thb, ub, dxi):
+    """Return the values of r1, r2 and lu of :func:`_pair_common` with the trapezoidal weights."""
+    lu = _vlog(_vdiv(ub, ua))
+    q = _inv_log_mean_value(ua, ub)
+    hbar = ta[0] * 0.5 + tb[0] * 0.5
+    dq = q * dxi
+    r1 = (_vlog(_vdiv(thb, tha)) + (hbar + 2.0) * lu) - dq * (ta[2] * 0.5 + tb[2] * 0.5)
+    r2 = (_vlog(_vdiv(tb[1], ta[1])) + (1.0 - hbar) * lu) - dq * (ta[3] * 0.5 + tb[3] * 0.5)
+    return r1, r2, lu
+
+
+@njit(cache=True)
+def _amplification_increase_value(ta, tb, dxi):
+    """Return the value of :func:`_amplification_increase` (dxi a scalar)."""
+    e1 = ta[6]
+    e2 = tb[6]
+    p1 = e1 > 0.0
+    p2 = e2 > 0.0
+    den = e2 - e1
+    if not abs(den) > 1e-300:
+        den = den * 0.0 + 1.0
+    if p1 and p2:
+        phi = e1 * 0.0 + 1.0
+    elif p2:
+        phi = _vdiv(e2, den)
+    elif p1:
+        phi = -_vdiv(e1, den)
+    else:
+        phi = e1 * 0.0 + 0.0
+    return (phi * ta[5]) * dxi
+
+
+@njit(cache=True)
+def _interval_values(interval, Xd, UE, re_b, R):
+    """Fill the residuals of all intervals of a batch (the values of :func:`_interval_rows`)."""
+    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc, onset = interval
+    lam = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    turb = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for e in range(kind.shape[0]):
+        b = ib[e]
+        g1 = ig1[e]
+        g2 = ig2[e]
+        re = re_b[b]
+        k = kind[e]
+        shared = e > 0 and k == kind[e - 1] and b == ib[e - 1] and g1 == ig2[e - 1]
+        if k == POST or k == TRANSITION:
+            s1 = _station(Xd, UE, b, g1, 0)
+            s2 = _station(Xd, UE, b, g2, 4)
+            if k == POST:
+                s0 = _station(Xd, UE, b, ig0[e], 8)
+                d1, d2, d3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e], onset[e])
+            else:
+                d1, d2, d3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e], onset[e])
+            r1 = d1[0]
+            r2 = d2[0]
+            r3 = d3[0]
+        else:
+            tha = Xd[b, g1, 0]
+            dsa = Xd[b, g1, 1]
+            ca = Xd[b, g1, 2]
+            ua = UE[b, g1]
+            thb = Xd[b, g2, 0]
+            dsb = Xd[b, g2, 1]
+            cb = Xd[b, g2, 2]
+            ub = UE[b, g2]
+            dxi = idxi[e]
+            if k == LAMINAR:
+                left = lam if shared else laminar_values(tha, dsa, ua, re)
+                lam = laminar_values(thb, dsb, ub, re)
+                r1, r2, _lu = _pair_common_value(left, lam, tha, ua, thb, ub, dxi)
+                r3 = (cb - ca) - _amplification_increase_value(left, lam, dxi)
+            else:
+                wake = k == WAKE
+                up = turb if shared else turbulent_values(tha, dsa, ca, ua, re, wake)
+                turb = turbulent_values(thb, dsb, cb, ub, re, wake)
+                r1, r2, lu = _pair_common_value(up, turb, tha, ua, thb, ub, dxi)
+                src = up[4] * 0.5 + turb[4] * 0.5
+                r3 = (_vlog(_vdiv(cb, ca)) + lu) - src * dxi
+        R[b, 3 * g2] = r1
+        R[b, 3 * g2 + 1] = r2
+        R[b, 3 * g2 + 2] = r3
+
+
 @njit(cache=True, nogil=True)
 def evaluate_residuals(interval, sim, te, Xd, UE, re_b, R):
     """Fill the residuals of all equations of a batch (no Jacobian).
 
     The same equations and the same values as :func:`evaluate`, without
     the Jacobian (the line search and the Levenberg-Marquardt trials need
-    the residuals only).
+    the residuals only). The laminar, turbulent and wake intervals use the
+    value functions (:func:`_interval_values`): the same floats as the
+    value parts of the dual numbers, with no derivative work.
     """
     dummy = np.zeros((1, 1, 1))
-    _interval_rows(interval, Xd, UE, re_b, R, dummy, dummy, False, False)
+    _interval_values(interval, Xd, UE, re_b, R)
     evaluate_tail(sim, te, Xd, UE, re_b, R, dummy, dummy, False)
 
 
