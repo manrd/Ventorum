@@ -403,6 +403,7 @@ def test_kept_float64_blocks_give_the_kernel_product(monkeypatch, block_bytes) -
     sigma = np.linspace(0.5, 1.5, 3 * len(panels)).reshape(-1, 3)
     x = torch.linspace(-1.0, 1.0, 3 * len(panels), dtype=torch.float64, device="cuda").reshape(-1, 3)
     launches = _launch_counter(monkeypatch)
+    budget = kernels_warp.MATRIX_CACHE_BYTES
     for sign in (1.0, -1.0):
         mat32, _ = pair_system_warp(points, panels, mirror, sign, sigma, device="cuda", dtype="float64",
                                     out_dtype="float32")
@@ -414,7 +415,7 @@ def test_kept_float64_blocks_give_the_kernel_product(monkeypatch, block_bytes) -
         assert not launches, "the kept blocks need no kernel launch"
         monkeypatch.setattr(kernels_warp, "MATRIX_CACHE_BYTES", 0)
         again = doublet_pair_matvec_warp(points, panels, mirror, sign, x, device="cuda")
-        monkeypatch.setattr(kernels_warp, "MATRIX_CACHE_BYTES", 2**30)
+        monkeypatch.setattr(kernels_warp, "MATRIX_CACHE_BYTES", budget)
         assert launches, "without the kept blocks the kernel runs"
         np.testing.assert_array_equal(kept.cpu().numpy(), again.cpu().numpy())
     # Another block size, far-field ratio or panel pair does not use a kept matrix.

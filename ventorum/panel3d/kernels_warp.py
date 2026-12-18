@@ -120,8 +120,10 @@ GEOMETRY_CACHE_ENTRIES = 64
 GEOMETRY_CACHE_BYTES = 256 * 2**20
 
 #: Largest device memory of the kept float64 doublet pair matrices [bytes]
-#: (1 GiB). Zero turns the reuse off.
-MATRIX_CACHE_BYTES = 2**30
+#: (512 MiB, a matrix of about 8190 panels). Larger systems are close to the
+#: device memory limit, where the GPU LU itself can need much more memory
+#: than its matrices. Zero turns the reuse off.
+MATRIX_CACHE_BYTES = 512 * 2**20
 
 #: Largest share of the usable device memory that one kept float64 matrix
 #: can take when it is kept [-].
