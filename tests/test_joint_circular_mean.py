@@ -24,7 +24,7 @@ def float64():
 
 
 def _section(eta, chord, shape):
-    polar = vt.LinearAirfoil(alpha_L0={"4412": -0.07, "2412": -0.035}[shape])
+    polar = vt.LinearAirfoil(alpha_L0={"4412": -0.07, "2412": -0.035, "0012": 0.}[shape])
     return vt.WingSection(eta, chord, shape=shape, airfoil=polar)
 
 
@@ -90,11 +90,20 @@ def test_joint_loads_do_not_depend_on_surface_order(case, float64):
             assert loads[0][_NAMES.index(name)] == value
 
 
-def test_degenerate_joint_keeps_first_branch_reference():
-    """Branches at 0, 120 and -120 deg have no mean direction; keep the first branch and warn."""
+def _fins(dihedrals, shape="2412"):
+    """Return separate surfaces from one root at the given dihedral angles [deg]."""
+    return vt.Aircraft(surfaces=[
+        vt.LiftingSurface(f"F{k}", semi_span=0.8, is_symmetric=False, dihedral=np.radians(d),
+                          position=np.zeros(3), sections=[_section(0., 0.6, shape), _section(1., 0.4, shape)])
+        for k, d in enumerate(dihedrals)])
+
+
+@pytest.mark.parametrize("first_deg", [120., 0.])
+def test_degenerate_joint_keeps_first_branch_reference(first_deg):
+    """Branches 120 deg apart have no mean direction; the common direction is the first branch."""
     from ventorum.geometry.lattice import _NumpyOps, camber_span_field
 
-    angles = np.radians([0., 120., -120.])
+    angles = np.radians(first_deg + np.array([0., 120., -120.]))
     chord, peak, distance = 0.6, 0.02, 1.e-3
     le, te, frac, folds = [], [], [], []
     for index, angle in enumerate(angles):
@@ -105,11 +114,93 @@ def test_degenerate_joint_keeps_first_branch_reference():
         frac.append(np.array([0.5]))
         folds.append({"surface": index, "node": 0, "branches": [(0, 0), (1, 0), (2, 0)],
                       "members": [(index, 0, peak)], "prev": None, "next": None})
-    with pytest.warns(RuntimeWarning, match="no mean direction"):
-        s_node, _, _ = camber_span_field(_NumpyOps, le, te, frac, folds)
-    # Unwrapped around the first branch: 0, 120 and -120 deg, mean 0 deg.
+    s_node, _, _ = camber_span_field(_NumpyOps, le, te, frac, folds)
+    for fold in folds:
+        assert fold["branch_no_mean"]
+        assert fold["branch_turns"] == (0, 0, 0)
+    # Unwrapped around the first branch, the mean is the first branch.
+    first = np.radians(first_deg)
     for index in range(3):
-        np.testing.assert_allclose(s_node[index][0], [0., 1., 0.], rtol=0., atol=1.e-14)
+        np.testing.assert_allclose(s_node[index][0], [0., np.cos(first), np.sin(first)], rtol=0., atol=1.e-14)
+
+
+def test_branch_turns_below_the_floor_ignore_the_resultant_direction():
+    """A resultant below the floor does not select the turns, whatever its direction."""
+    from ventorum.geometry.lattice import JOINT_MEAN_RESULTANT_FLOOR, _branch_turns
+
+    eps = 1.e-12
+    # The resultant (about eps) points at -90 deg. Turns around that
+    # direction would move the branch at +120 deg by one turn.
+    lifted = [0., 2. * np.pi / 3. + eps, -2. * np.pi / 3. + eps]
+    assert np.hypot(np.sum(np.cos(lifted)), np.sum(np.sin(lifted))) < JOINT_MEAN_RESULTANT_FLOOR
+    assert _branch_turns(lifted) == ((0, 0, 0), True)
+    # Above the floor the circular mean selects the turns.
+    eps = 1.e-3
+    lifted = [0., 2. * np.pi / 3. + eps, -2. * np.pi / 3. + eps]
+    assert _branch_turns(lifted) == ((0, -1, 0), False)
+
+
+def _note_count(records):
+    return sum("no mean direction" in str(w.message) for w in records)
+
+
+@pytest.mark.parametrize("dihedrals", [(90., -30., -150.), (0., 90., 180., -90.)])
+def test_degenerate_joint_mesh_note(dihedrals):
+    """A cambered joint without a mean direction gives one mesh note per solve, also from the cache."""
+    cond = vt.FlightCondition(V_inf=30., alpha=np.radians(6.), beta=np.radians(4.))
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="cosine")
+    names = ", ".join(f"'F{k}'" for k in range(len(dihedrals)))
+    for _ in range(2):
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter("always")
+            result = vt.analyze(_fins(dihedrals), cond, st)
+        assert _note_count(records) == 1
+        notes = [m for m in result.details["lattice"].mesh_warnings if "no mean direction" in m]
+        assert len(notes) == 1
+        assert names in notes[0]
+        assert any("no mean direction" in w for w in result.totals.trust.warnings)
+
+
+def test_degenerate_joint_without_height_has_no_note():
+    """Symmetric sections have no common offset, so the order of the surfaces does not matter."""
+    cond = vt.FlightCondition(V_inf=30., alpha=np.radians(6.), beta=np.radians(4.))
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="cosine")
+    with warnings.catch_warnings(record=True) as records:
+        warnings.simplefilter("always")
+        result = vt.analyze(_fins((90., -30., -150.), "0012"), cond, st)
+    assert _note_count(records) == 0
+    assert not any("no mean direction" in m for m in result.details["lattice"].mesh_warnings)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dihedrals", [(90., -30., -150.), (0., 90., 180., -90.)])
+def test_degenerate_joint_float32_gpu_gradient(dihedrals):
+    """The float32 gradient reference uses the whole turns of the float64 production lattice.
+
+    In float32 the resultant of an exactly symmetric joint is at the
+    float32 round-off (about 1e-7), above the floor. A reference copy that
+    decides again takes another reference than the production lattice,
+    and the gradient call stops with a mismatch of the reference copy.
+    """
+    if not gpu.available():
+        pytest.skip("No CUDA GPU.")
+    cond = vt.FlightCondition(V_inf=30., alpha=np.radians(6.), beta=np.radians(4.))
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="cosine")
+    outputs = ("CL", "CY")
+    old, precision = gpu.get_device(), gpu._precision
+    grads = []
+    try:
+        for device, dtype in (("cpu", "float64"), ("gpu", "float32")):
+            gpu.set_device(device)
+            gpu.set_precision(dtype)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                jac = vt.gradients(_fins(dihedrals), cond, st, wrt=("planform",), outputs=outputs).jacobian
+            grads.append([jac[o]["planform"][f"F{k}"]["dihedral"] for o in outputs for k in range(len(dihedrals))])
+    finally:
+        gpu.set_device(old)
+        gpu.set_precision(precision)
+    np.testing.assert_allclose(grads[1], grads[0], rtol=1.e-3, atol=1.e-4)
 
 
 def test_y_joint_has_no_degenerate_warning():
@@ -150,4 +241,7 @@ def test_wide_y_joint_gradient(float64):
         grad = np.array([jac[o]["planform"][name]["dihedral"] for o in outputs])
         coarse = (loads(name, step) - loads(name, -step)) / (2. * step)
         fine = (loads(name, 0.5 * step) - loads(name, -0.5 * step)) / step
-        np.testing.assert_allclose(grad, (4. * fine - coarse) / 3., rtol=1.e-6, atol=1.e-10)
+        # Measured: worst relative difference 6.9e-7 (Lower, CY); the
+        # finite differences have a noise of about 1e-6. An adjoint without
+        # the joint angle terms differs by 4e-2.
+        np.testing.assert_allclose(grad, (4. * fine - coarse) / 3., rtol=1.e-5, atol=1.e-10)
