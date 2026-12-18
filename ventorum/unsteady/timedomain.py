@@ -1627,11 +1627,11 @@ def _physical_ring_areas_from_arrays(
                 tris = ((L[il], L[il + 1], R[ir]),)
                 il += 1
             for t0, t1, t2 in tris:
-                at = 0.5 * np.cross(t1 - t0, t2 - t0)
+                at = 0.5 * cross3(t1 - t0, t2 - t0)
                 ct = (t0 + t1 + t2) / 3.0
                 mt = float(np.linalg.norm(at))
                 a_sum += at
-                m_sum += np.cross(ct - ref_point, at)
+                m_sum += cross3(ct - ref_point, at)
                 c_num += mt * ct
                 w_sum += mt
         area_vec[p] = a_sum
@@ -2314,25 +2314,25 @@ def _compute_flap_velocities(
         if r_f != 0.0:
             w_f = r_f * st.ax_f
             for p in st.cp_rot_panels:
-                v_cp_b[p] = np.cross(w_f, cp_b[p] - st.H_f)
+                v_cp_b[p] = cross3(w_f, cp_b[p] - st.H_f)
         if r_l != 0.0:
             w_l = r_l * st.ax_l
             v_a_b[st.a_rot_panels] = cross3(w_l[None, :], a_b[st.a_rot_panels] - st.H_l[None, :])
-            v_te_l_b[s] = np.cross(w_l, te_l_phys_b[s] - st.H_l)
+            v_te_l_b[s] = cross3(w_l, te_l_phys_b[s] - st.H_l)
             if not st.is_chain:
                 v_a_kink_b[st.akink_rot_panels] = v_te_l_b[s]
             else:
                 for p in st.akink_rot_panels:
-                    v_a_kink_b[p] = np.cross(w_l, a_kink_b[p] - st.H_l)
+                    v_a_kink_b[p] = cross3(w_l, a_kink_b[p] - st.H_l)
         if r_r != 0.0:
             w_r = r_r * st.ax_r
             v_b_b[st.b_rot_panels] = cross3(w_r[None, :], b_b[st.b_rot_panels] - st.H_r[None, :])
-            v_te_r_b[s] = np.cross(w_r, te_r_phys_b[s] - st.H_r)
+            v_te_r_b[s] = cross3(w_r, te_r_phys_b[s] - st.H_r)
             if not st.is_chain:
                 v_b_kink_b[st.bkink_rot_panels] = v_te_r_b[s]
             else:
                 for p in st.bkink_rot_panels:
-                    v_b_kink_b[p] = np.cross(w_r, b_kink_b[p] - st.H_r)
+                    v_b_kink_b[p] = cross3(w_r, b_kink_b[p] - st.H_r)
 
     p_strip = rings.panel_strip
     f_p = np.asarray(lattice.cp_frac, dtype=np.float64)[p_strip][:, None]
