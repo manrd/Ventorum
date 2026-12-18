@@ -86,6 +86,7 @@ a minor version can change a public interface.
 
 ### Added
 
+- Add a strip-spike trust warning and the same 0.40 numerical penalty as the saw-tooth rule for converged lifting-line viscous roots whose strip angles have a sharp turn or a one-strip stall region, and record the spike strip indices in the result details. The saw-tooth and strip-spike penalties are independent and add when both apply. Loads, convergence, verification numbers and stored expected values do not change.
 - Tests of the flap ground factor of the V1 coupling against Ventorum-2D in ground effect and the VLM, with the comparison in the theory manual.
 - A trust warning and a theory note for the pitch-moment change with height of low-aspect-ratio wings at high incidence, where the VLM and the 3D panel solver disagree in sign with the Fink and Lastinger data (NASA TN D-926).
 - An experimental relaxed wake for the 3D panel solver (PanelSolver.solve_relaxed), with both Kutta conditions, ground images, convergence checks and the wake geometry for plots. It is a sensitivity tool: the effect depends on where the wake sheet ends. The rigid wake stays the default.
