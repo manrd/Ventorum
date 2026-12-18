@@ -395,7 +395,7 @@ The bound-vortex endpoints and the control points move from their chord-plane po
 
 The chord direction $\hat{\mathbf c}$ comes from the rotated and displaced section frame. Thus the camber rotates with incidence, twist and dihedral. The span direction $\hat{\mathbf s}(\eta)$ is in the y-z plane. It is one continuous field along the span, and every point of the lattice uses it: the edge nodes (leading edge, trailing edge, bound points, leg nodes and hinge points) and the control points. Thus the mean surface is the same surface at every mesh. Away from a fold, $\hat{\mathbf s}$ is the direction of the quarter-chord line (the central difference of the nodes at an edge node, the strip direction at a control point).
 
-A fold is a node where the span direction of the geometry definition changes: the root of a symmetric surface with dihedral, a change of dihedral between two sections, or the common end of two joined surfaces at an angle (`geometry.lattice._camber_folds`). A junction of three or more surfaces has no fold blend. At the fold, $\hat{\mathbf s}$ is the bisector of the two sides. On each side it turns to the direction of that side over the span length
+A fold is a node where the span direction of the geometry definition changes. Examples are a symmetric root with dihedral, a dihedral break and the common end of joined surfaces (`geometry.lattice._camber_folds`). At a two-sided fold, $\hat{\mathbf s}$ bisects the angle between the sides. On each side it turns to the direction of that side over the span length
 
 ```{math}
 L = K\,\theta_h \max_\xi |c\, z_c|,
@@ -439,7 +439,14 @@ A difference greater than 0.5 deg gives one warning per defining section. The sh
 
 A surface with a missing section shape retains the zero-lift-line approximation over the whole surface. Its boundary-condition normal is the geometric normal of the strip turned nose up by $-\alpha_{L0}$ about the spanwise axis in the y-z plane. Its section pitching moment is still added. A mix of supplied and missing shapes adds a result note in free air and in ground effect. Lifting-line collocation and a vortex lattice with one chordwise panel retain this model, including their section-mode controls.
 
-At a joined edge, each distinct incident edge contributes its camber offset to one arithmetic mean. Vortex endpoints and the hinge line use that shared offset. For equal end profiles the offsets are equal. For different end profiles, the blend below first makes the end offsets equal, so the mean is the offset of the smaller profile. A difference above the lower geometric join tolerance adds a warning. The chord reference points keep the existing join rule. Node displacements change the chord length and the local frame before the offset is applied. The control-point offset uses the chord at its span station.
+At a common end chord, blend the profiles and directions before taking
+the mean of the end offsets. Use this offset for the vortex endpoints,
+leg nodes and hinge line. An interior edge on a branch can also lie
+within the geometric tolerance. Keep its local height and direction.
+Including this sample in the mean would move the common end when the
+sample enters or leaves the group. Node displacements change the chord
+length and the local frame before the offset is applied. The control
+point uses the chord at its span station.
 
 **Different mean lines at a joint.** Consider a cambered wing and a
 winglet with less camber. An average at the joint alone leaves a step from the shared
@@ -476,6 +483,45 @@ height. Apply the blend to vortex endpoints, leg nodes, hinge points and
 control points. Keep the full section slope for tangency and the physical
 mean line for clearance. The adjoint differentiates the span distances,
 the end chord and the offsets of both profiles.
+
+**Three or more branches.** Use the profile with the smallest absolute
+peak as $z_2$. Apply the same difference and height blend to each
+branch. At a junction of three or more surfaces, a surface can pass
+through the joint. Interpolate its profile at the shared station.
+Count the profile once and include both adjacent strips in the turn.
+The common profile is flat if any branch has no mean line.
+For a nonzero common height, use the span directions in lattice order
+from left to right. Let $\alpha_i=\operatorname{atan2}(s_{iz},s_{iy})$
+[rad] be the raw angle of branch $i$ in the y-z plane. Use the first
+branch as the reference angle $\phi_0=\alpha_0$. Lift every branch
+angle into the interval $[\phi_0-\pi,\phi_0+\pi]$ around this
+reference:
+$$
+\phi_i=\phi_0+\operatorname{atan2}\!\bigl(\sin(\alpha_i-\phi_0),
+\cos(\alpha_i-\phi_0)\bigr).
+$$
+The chosen branch interval is a half circle around the first branch:
+each branch takes its representative within $\pi$ of the reference.
+This unwrapping is continuous and differentiable inside the interval.
+A branch exactly opposite the first branch lies on the cut; change
+the branch order for that geometry. The angle that minimizes
+$\sum_i(\phi_i-\phi)^2$ is the arithmetic mean $\bar\phi$.
+This extends the two-sided bisector to several branches. On each
+branch use $\theta_h=|\phi_i-\bar\phi|$ in the turn length and
+interpolation above. On a through surface use the larger of its two
+turn angles for the length. A branch along the mean needs no turn. The
+adjoint differentiates the unwrapped angles, the common direction and
+each turn length.
+When a section moves, the interpolated peak on the lattice changes
+the turn length. The largest difference between the physical profiles
+changes the height blend length. The adjoint includes both effects for
+a fixed set of branches and a fixed choice of common profile.
+
+Refine the span and chord grids separately. Check the changes in
+rolling and yawing moment against the scale of each coefficient.
+A small absolute change can still be a large fraction of the moment.
+A common geometric offset alone does not verify the load model at a
+sharp junction.
 
 [W. H. Mason, *Applied Computational Aerodynamics* (1998), section 6.7,
 equations 6-91 to 6-97](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=27)
@@ -778,6 +824,51 @@ angle ahead of the hinge is $\alpha_{\mathrm{fp}}=\beta c_l/a_0-\tau\delta$
 effectiveness $\tau$. This angle changes with the induced velocity.
 For two or more rows, the forces from the stretched lattice of
 B. H. Goethert (1946) already include the pressure correction.
+
+## Leg forces near a joined tip
+
+The lattice applies the [leg force rules](forces_and_moments.md) to
+the segment loads of J. Katz and A. Plotkin (2001, chapter 12).
+Two matching ends can form a kink. The first interior edge of a
+straight branch is still part of a smooth sheet. At a separation of
+one strip width, round-off could put its legs into the kink group.
+This removed their force as the wing tip passed the winglet root.
+
+Use a strip tolerance factor of $1-0.1f_c=0.999$
+(`JOIN_TOL_STRIP_FRACTION`), where $f_c=0.01$ is the vortex core
+radius as a fraction of strip width. This leaves a tenth of a
+core radius for coordinate subtraction at one width. Keep the chord
+limits of the join test. For legs, measure width in the y-z plane.
+For the surface join, use the length of the quarter-chord segment.
+
+For a straight interior edge next to a joined end, let $D$ [m] be the
+larger of the distances from its leading and trailing chord points
+to the corresponding points on the other end. Linear interpolation
+of the two difference vectors bounds the distance at every common
+chord fraction by $D$. Let $w$ [m] be the least width beside the two
+edges and $c$ [m] the shorter chord. Use
+
+$$
+T=\max(10^{-6}c,\min((1-0.1f_c)w,0.1c)),\qquad
+u=\operatorname{clip}\left(\frac{D/T-0.9}{0.1},0,1\right).
+$$
+
+While the ends stay joined, multiply the tangential force of every
+leg on this straight interior edge by $b(u)=3u^2-2u^3$. The chord
+distance does not bound the separation of the cambered legs. A test
+of individual segment matches could switch inside the blend and
+cause a load step. Select the whole edge from the joined ends for
+both upward and downward branches. Keep the fold rule at a real
+change of span direction. The cubic joins zero force to full force
+with zero slope at both limits. The last tenth of the tolerance
+confines the transition to the vicinity of the old switch. With
+several joined ends use the smallest weight. Both strips at the edge
+use the same rule, including the aft segments of curved legs. Use
+the chords before camber and flap motion. A rigid transform keeps
+the original strip widths. The adjoint differentiates the joint
+weight through the gap, width and chord. This is a Ventorum
+approximation for a fixed end connection. Opening a join or changing
+the mesh can still change the topology.
 
 ## Yaw due to aileron
 

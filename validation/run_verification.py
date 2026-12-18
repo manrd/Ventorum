@@ -503,7 +503,8 @@ def case_split_surfaces() -> str:
          "distance between the two trailing-edge nodes at the break, and the strip width is 0.1 m. The "
          "reference is the same geometry with the two surfaces forced into one core group. \"Separate\" "
          "is the same geometry with every surface in its own group: it shows what the cross-surface core "
-         "costs at the join. The join tolerance is one strip width, with an upper limit of 0.1 chord.", "",
+         "costs at the join. The join tolerance is 0.999 times the smaller local strip width, with limits "
+         "of 1e-6 times the longer edge segment and 0.1 times the shorter edge segment.", "",
          table(["incidence step [deg]", "gap [mm]", "gap / strip width", "joined by the rule",
                 "CL, rule vs forced join", "CL, separate vs forced join"], rows2), ""]
     return "\n".join(s)

@@ -131,11 +131,22 @@ def test_tail_close_behind_wing_gives_no_warning():
 
 
 def test_gap_above_the_tolerance_is_not_joined():
-    """A gap of 1.5 strip widths is not a join (the tolerance is one strip width)."""
+    """A gap of 1.5 strip widths is outside the join tolerance."""
     inner = _surface("inner", 2.0, N // 2)
     outer = _surface("outer", 2.0, N // 2, is_symmetric=False, position=np.array([0.0, 2.15, 0.0]))
     groups, _ = _groups(_aircraft([inner, outer, outer.mirrored()]))
     assert groups["inner"] != groups["outer"]
+
+
+@pytest.mark.parametrize("fraction, joined", [(0.998, True), (0.9995, False), (1., False)])
+def test_join_margin_below_one_strip(fraction, joined):
+    """Keep a margin below one width on both sides of a split wing."""
+    inner = _surface("inner", 2., N // 2)
+    gap = fraction * 2. / (N // 2)
+    outer = _surface("outer", 2., N // 2, is_symmetric=False, position=np.array([0., 2. + gap, 0.]))
+    groups, lat = _groups(_aircraft([inner, outer, outer.mirrored()]))
+    for sf in lat.surfaces[1:]:
+        assert (groups["inner"] == groups[sf.name]) == joined
 
 
 def test_small_overlap_is_not_joined():

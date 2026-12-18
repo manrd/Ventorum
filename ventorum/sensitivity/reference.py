@@ -58,6 +58,14 @@ class _TorchOps:
     """Array operations of ``geometry.lattice.camber_span_field`` for torch tensors."""
 
     @staticmethod
+    def cos(x):  # type: ignore[no-untyped-def]
+        return torch.cos(x)
+
+    @staticmethod
+    def stack(values):  # type: ignore[no-untyped-def]
+        return torch.stack(values)
+
+    @staticmethod
     def cross(u, v):  # type: ignore[no-untyped-def]
         u, v = torch.broadcast_tensors(u, v)
         return torch.linalg.cross(u, v, dim=-1)
@@ -632,7 +640,7 @@ class TorchReference:
                 return _onset(pts, b.get("body_unknowns"))
 
         # --- lattice from the edge nodes ------------------------------------
-        le_l, le_r, te_l, te_r, V_all, N_cp, z_cp = self._strips(t)
+        le_l, le_r, te_l, te_r, V_all, N_cp, z_cp, leg_scale = self._strips(t)
         cd = t.get("camber_data", b.get("camber_data"))
         chord_le_l, chord_le_r = le_l, le_r
         chord_te_l, chord_te_r = te_l, te_r
@@ -1309,7 +1317,7 @@ class TorchReference:
             # On a chain the own leg segments of a panel carry the circulation
             # of every panel before them (production: loads.leg_strength).
             g_own = g_panel if chain_geom is None else _chain_prefix(g_panel, nxt_p)
-            g_leg_only = torch.cat([g_own] * n_sets, dim=0) * b["leg_scale"]
+            g_leg_only = torch.cat([g_own] * n_sets, dim=0) * leg_scale
             f_leg = rho * g_leg_only[:, None] * torch.linalg.cross(V_leg, leg_vec)
             m_geo = m_geo + torch.linalg.cross(leg_mid - rp, f_leg).sum(0)
             for k in range(n_sets):
@@ -1403,8 +1411,8 @@ class TorchReference:
         return outputs, A, rhs
 
     def _strips(self, t: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                                        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        """Return the strip edges and camber data from the node inputs.
+                                        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+        """Return strip edges, camber data and leg force scales from the node inputs.
 
         With mean lines, ``V_all`` holds the chord times the unit offset
         normal of each edge node [m], shape (n_edges, 3), and ``N_cp`` the
@@ -1431,6 +1439,13 @@ class TorchReference:
                 full_le, full_te = le, te
             le_parts.append(full_le)
             te_parts.append(full_te)
+        leg_scale = b["leg_scale"]
+        for edge, ends, rows in b["leg_blends"]:
+            from ventorum.geometry.lattice import _interior_leg_weight
+
+            weights = [_interior_leg_weight(_TorchOps, le_parts, te_parts, edge, end) for end in ends]
+            weight = torch.stack(weights).min()
+            leg_scale = leg_scale.index_copy(0, rows, weight.expand_as(rows))
         edge_le = torch.cat(le_parts, dim=0)
         edge_te = torch.cat(te_parts, dim=0)
         origin = b.get("origin")
@@ -1455,7 +1470,7 @@ class TorchReference:
             for fle in le_parts:
                 frac_parts.append(b["frac"][start:start + fle.shape[0] - 1])
                 start += fle.shape[0] - 1
-            folds = b.get("camber_folds") or []
+            folds = cd["folds"]
             s_node, s_cp, _ = camber_span_field(_TorchOps, le_parts, te_parts, frac_parts, folds)
             V_parts, N_parts, V_targets = [], [], []
             z_cp = cd["z_c"]
@@ -1487,7 +1502,8 @@ class TorchReference:
                 N_parts.append(n_cp / torch.clamp_min(torch.linalg.norm(n_cp, dim=1, keepdim=True), 1e-300))
             V_all = torch.cat(V_parts + V_targets, dim=0)
             N_cp = torch.cat(N_parts, dim=0)
-        return edge_le[idx[:, 0]], edge_le[idx[:, 1]], edge_te[idx[:, 0]], edge_te[idx[:, 1]], V_all, N_cp, z_cp
+        return (edge_le[idx[:, 0]], edge_le[idx[:, 1]], edge_te[idx[:, 0]], edge_te[idx[:, 1]],
+                V_all, N_cp, z_cp, leg_scale)
 
     def _control_increments(self, t: dict) -> torch.Tensor | None:
         """Return the deflection changes [rad] per control name, or None without controls."""
