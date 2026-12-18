@@ -1127,6 +1127,11 @@ def _control_chords(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
     return le, chord, slope
 
 
+#: Section relations kept per lattice by :func:`_vlm_section_lines` [-]. A sweep
+#: reads one entry; a ground sweep or other outputs add entries. A code setting.
+_SECTION_LINE_ENTRIES = 8
+
+
 def _vlm_section_lines(
     lattice: VortexLattice,
     strips: np.ndarray,
@@ -1157,6 +1162,12 @@ def _vlm_section_lines(
     quarter-chord moment at zero lift [-], its slope with lift [-] and
     its slope with the second mode at fixed lift [1/rad].
 
+    Strips with the same section get one solve (see
+    :func:`_section_line_values`). The lattice keeps the values in its
+    ``geom_cache`` under a digest of all inputs (see
+    :func:`_section_line_key`), so the conditions of a sweep solve the
+    sections once. The values are the same bits as the solve of each strip.
+
     Returns
     -------
     tuple of numpy.ndarray
@@ -1171,13 +1182,120 @@ def _vlm_section_lines(
         panel angles follow the camber, and a third right-hand side gives
         the zero-lift angle of the clean section.
     """
-    a_out = np.empty(len(strips))
-    a0_out = np.empty(len(strips))
-    clean_out = np.empty(len(strips))
+    n = len(strips)
     second_mode = mode2_shift is not None or section_moment is not None
     # Use the points before the flap turn. The boundary normals supply the turn.
     pa, pb, pc = _clean_section_points(lattice)
     le, chord_at_cp, slope = _control_chords(lattice)
+    images = np.zeros(n, dtype=bool)
+    if ground is not None:
+        images[:] = [bool(with_images[i]) for i in range(n)]
+    outputs = (flap_cm is not None, second_mode, section_moment is not None)
+    key = _section_line_key(lattice, strips, ground, images, outputs, (pa, pb, pc, le, chord_at_cp, slope))
+    store = None if key is None else lattice.geom_cache.setdefault("vlm_section_lines", {})
+    values = None if store is None else store.get(key)
+    if values is None:
+        values = _section_line_values(lattice, strips, ground, images, outputs, pa, pb, pc, le, chord_at_cp, slope)
+        if store is not None:
+            store[key] = values
+            for old in list(store)[:-_SECTION_LINE_ENTRIES]:
+                store.pop(old, None)
+    a_out, a0_out, clean_out, flap, shift, moment = values
+    if flap_cm is not None:
+        flap_cm[:n] = flap
+    if mode2_shift is not None:
+        mode2_shift[:n] = shift
+    if section_moment is not None:
+        section_moment[:n] = moment
+    # Copies: a caller can change its arrays without a change of the stored values.
+    return a_out.copy(), a0_out.copy(), clean_out.copy()
+
+
+def _section_line_key(
+    lattice: VortexLattice,
+    strips: np.ndarray,
+    ground: GroundPlane | None,
+    images: np.ndarray,
+    outputs: tuple[bool, bool, bool],
+    arrays: tuple[np.ndarray, ...],
+) -> bytes | None:
+    """Return a digest of every input of the strip section relation, or None for no cache.
+
+    The digest holds the contents, shapes and types of the lattice arrays
+    that :func:`_section_line_values` reads, the clean section points and
+    control chords (*arrays*), the strips, the image flags, the ground plane
+    and the requested outputs. A changed array, an array edited in place, a
+    copy with other points or another ground plane thus gives another key.
+    A subclass of :class:`GroundPlane` can change the image rule, so it
+    gives None (no cache).
+    """
+    if ground is not None and type(ground) is not GroundPlane:
+        return None
+    digest = hashlib.blake2b(digest_size=32)
+
+    def add(value: Any) -> None:
+        if value is None:
+            digest.update(b"None;")
+            return
+        data = np.ascontiguousarray(value)
+        digest.update(f"{data.dtype.str}{data.shape};".encode())
+        digest.update(data)
+
+    add(np.asarray(strips, dtype=np.int64))
+    add(images)
+    add(np.array(outputs, dtype=bool))
+    for name in ("panel_strip", "cp_frac", "chord", "chord_dir", "normal", "normal_bc", "normal_bc_strip",
+                 "qc_mid", "normal_bc_clean", "geometric_camber"):
+        add(getattr(lattice, name))
+    for data in arrays:
+        add(data)
+    if ground is None:
+        add(None)
+    else:
+        add(ground.normal)
+        add(np.float64(ground.offset))
+    return digest.digest()
+
+
+def _section_line_values(
+    lattice: VortexLattice,
+    strips: np.ndarray,
+    ground: GroundPlane | None,
+    images: np.ndarray,
+    outputs: tuple[bool, bool, bool],
+    pa: np.ndarray,
+    pb: np.ndarray,
+    pc: np.ndarray,
+    le: np.ndarray,
+    chord_at_cp: np.ndarray,
+    slope: np.ndarray,
+) -> tuple[np.ndarray, ...]:
+    """Return the section relation of each strip (see :func:`_vlm_section_lines`).
+
+    Strips with the same section points, image points, panel angles and
+    chord have the same 2D system and the same right-hand sides (for
+    example the strips of an untwisted wing with a constant chord). The
+    function solves each such group once and gives the values to all its
+    strips, so each strip gets the bits of its own solve.
+
+    Returns
+    -------
+    tuple
+        Lift slope [1/rad], zero-lift angle [rad], clean zero-lift angle
+        [rad], the flap moment change [-] (or None), the mode ratio [-]
+        (or None) and the three section moment values (or None), one row
+        per strip of *strips*.
+    """
+    want_flap, second_mode, want_moment = outputs
+    n = len(strips)
+    a_out = np.empty(n)
+    a0_out = np.empty(n)
+    clean_out = np.empty(n)
+    flap_out = np.empty(n) if want_flap else None
+    shift_out = np.empty(n) if second_mode else None
+    moment_out = np.empty((n, 3)) if want_moment else None
+    sections = []
+    groups: dict[tuple, list[int]] = {}
     for i, s in enumerate(strips):
         pidx = np.flatnonzero(lattice.panel_strip == s)
         cdir = lattice.chord_dir[s]
@@ -1196,58 +1314,69 @@ def _vlm_section_lines(
         zp = (zp - xp * slope[s]) * scale
         xq *= scale
         xp *= scale
-        rx = xp[:, None] - xq[None, :]
-        rz = zp[:, None] - zq[None, :]
-        M = -rx / (2.0 * np.pi * (rx * rx + rz * rz))
-        if ground is not None and with_images[i]:
+        xi = zi = None
+        if ground is not None and images[i]:
             origin = lattice.qc_mid[s] - 0.25 * chord * cdir
             q = origin + xq[:, None] * cdir + zq[:, None] * nrm
             xi, zi = _section_frame(_section_images(ground, q, cdir, nrm), origin, cdir, nrm)
-            rxi = xp[:, None] - xi[None, :]
-            rzi = zp[:, None] - zi[None, :]
-            M = M + rxi / (2.0 * np.pi * (rxi * rxi + rzi * rzi))
         nb = lattice.normal_bc[pidx]
         theta = np.arctan2(-(nb @ cdir), nb @ nrm)
-        rhs = [-np.ones(len(pidx)), theta]
         on_mean_line = (
             lattice.normal_bc_clean is not None
             and lattice.geometric_camber is not None
             and bool(lattice.geometric_camber[s])
         )
+        theta_clean = clean = None
         if on_mean_line:
             nb_c = lattice.normal_bc_clean[pidx]
-            rhs.append(np.arctan2(-(nb_c @ cdir), nb_c @ nrm))
+            theta_clean = np.arctan2(-(nb_c @ cdir), nb_c @ nrm)
+        else:
+            nb_clean = lattice.normal_bc_strip[s]
+            clean = float(np.arctan2(-(nb_clean @ cdir), nb_clean @ nrm))
+        sections.append((chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean))
+        signature = tuple(
+            None if v is None else np.asarray(v, dtype=float).tobytes()
+            for v in (chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean)
+        )
+        groups.setdefault(signature, []).append(i)
+    for members in groups.values():
+        chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean = sections[members[0]]
+        rx = xp[:, None] - xq[None, :]
+        rz = zp[:, None] - zq[None, :]
+        M = -rx / (2.0 * np.pi * (rx * rx + rz * rz))
+        if xi is not None:
+            rxi = xp[:, None] - xi[None, :]
+            rzi = zp[:, None] - zi[None, :]
+            M = M + rxi / (2.0 * np.pi * (rxi * rxi + rzi * rzi))
+        rhs = [-np.ones(len(xq)), theta]
+        if theta_clean is not None:
+            rhs.append(theta_clean)
         if second_mode:
             # Apply x/c - 1/2 to the unit incidence column.
             rhs.append(0.5 - xp / chord)
         # One factorization for all right-hand sides.
         g = np.linalg.solve(M, np.column_stack(rhs))
         g_alpha, g_theta = g[:, 0].sum(), g[:, 1].sum()
+        a = 2.0 * g_alpha / chord
+        a0 = -g_theta / g_alpha
         if second_mode:
             shift = g[:, -1].sum() / g_alpha
-            if mode2_shift is not None:
-                mode2_shift[i] = shift
-        a_out[i] = 2.0 * g_alpha / chord
-        a0_out[i] = -g_theta / g_alpha
-        if section_moment is not None:
+            shift_out[members] = shift
+        if want_moment:
             # At fixed lift a uniform turn cancels. The second mode
             # includes the incidence that restores the same lift.
             arm = -2.0 / chord * (xq / chord - 0.25)
             moments = arm @ g
-            section_moment[i] = (
-                moments[1] + a0_out[i] * moments[0],
-                moments[0] / a_out[i],
-                shift * moments[0] - moments[-1],
-            )
-        if on_mean_line:
-            clean_out[i] = -g[:, 2].sum() / g_alpha
-        else:
-            nb_clean = lattice.normal_bc_strip[s]
-            clean_out[i] = float(np.arctan2(-(nb_clean @ cdir), nb_clean @ nrm))
-        if flap_cm is not None:
-            g_clean = g[:, 2] if on_mean_line else -clean_out[i] * g[:, 0]
-            flap_cm[i] = -2.0 / chord * ((xq / chord - 0.25) @ (g[:, 1] - g_clean))
-    return a_out, a0_out, clean_out
+            moment_out[members] = (moments[1] + a0 * moments[0], moments[0] / a, shift * moments[0] - moments[-1])
+        if theta_clean is not None:
+            clean = -g[:, 2].sum() / g_alpha
+        if want_flap:
+            g_clean = g[:, 2] if theta_clean is not None else -clean * g[:, 0]
+            flap_out[members] = -2.0 / chord * ((xq / chord - 0.25) @ (g[:, 1] - g_clean))
+        a_out[members] = a
+        a0_out[members] = a0
+        clean_out[members] = clean
+    return a_out, a0_out, clean_out, flap_out, shift_out, moment_out
 
 
 def _section_flap_shift(

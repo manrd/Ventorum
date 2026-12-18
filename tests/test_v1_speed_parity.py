@@ -352,6 +352,174 @@ def test_results_match_the_pinned_results(pinned, name):
     _compare(_columns(_records(_solve(name))), pinned[name], name)
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Strip section relation: one solve per group of equal strips, kept per lattice
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _lattice(aircraft) -> object:
+    """Return a new lattice (own arrays, empty cache) with 4 chordwise panels."""
+    from ventorum.geometry.lattice import build_lattice
+
+    if isinstance(aircraft, dt.LiftingSurface):
+        aircraft = dt.Aircraft(surfaces=[aircraft])
+    return build_lattice(aircraft, dt.SolverSettings(n_panels=10), n_chord=4)
+
+
+def _ground() -> object:
+    from ventorum.aero.system import GroundPlane
+
+    return GroundPlane(np.array([np.sin(0.05), 0.0, np.cos(0.05)]), -0.6)
+
+
+def _lines(lattice, ground=None, images=None, outputs=False):
+    """Return all outputs of the section relation of all strips as one list of arrays."""
+    from ventorum.viscous.alpha_correction import _vlm_section_lines
+
+    n = lattice.n_strips
+    strips = np.arange(n)
+    images = np.ones(n, dtype=bool) if images is None else images
+    extra = (np.full(n, np.nan), np.full(n, np.nan), np.full((n, 3), np.nan)) if outputs else (None, None, None)
+    out = _vlm_section_lines(lattice, strips, ground, images, *extra)
+    return [*out, *(e for e in extra if e is not None)]
+
+
+def _assert_same_bits(got, want):
+    assert len(got) == len(want)
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(g, w)
+        assert np.asarray(g).tobytes() == np.asarray(w).tobytes()
+
+
+@pytest.mark.parametrize("case", ["rectangular", "flapped_fin", "flapped_fin_ground", "mixed_images"])
+@pytest.mark.parametrize("outputs", [False, True])
+def test_section_lines_equal_one_solve_per_strip(case, outputs):
+    """The grouped solve gives each strip the bits of its own solve, with and without images."""
+    from ventorum.viscous.alpha_correction import _vlm_section_lines
+
+    lattice = _lattice(_rectangular_wing() if case == "rectangular" else _flapped_aircraft())
+    n = lattice.n_strips
+    ground = None if case in ("rectangular", "flapped_fin") else _ground()
+    images = np.ones(n, dtype=bool)
+    if case == "mixed_images":
+        images[::3] = False
+    got = _lines(lattice, ground, images, outputs)
+    for s in range(n):
+        one = np.array([s])
+        extra = (np.empty(1), np.empty(1), np.empty((1, 3))) if outputs else (None, None, None)
+        alone = [*_vlm_section_lines(_lattice(_rectangular_wing() if case == "rectangular" else _flapped_aircraft()),
+                                     one, ground, images[one], *extra), *(e for e in extra if e is not None)]
+        _assert_same_bits([g[s:s + 1] for g in got], alone)
+    if case == "rectangular":
+        # Equal strips: one group, so the values of all strips are equal.
+        assert np.unique(got[0]).size == 1
+
+
+def test_section_lines_cache_hit_gives_copies(monkeypatch):
+    """A second call reads the kept values; changing the returned arrays does not change them."""
+    import ventorum.viscous.alpha_correction as ac
+
+    lattice = _lattice(_flapped_aircraft())
+    first = _lines(lattice, _ground(), outputs=True)
+    calls = []
+    original = ac._section_line_values
+    monkeypatch.setattr(ac, "_section_line_values", lambda *a, **k: calls.append(1) or original(*a, **k))
+    second = _lines(lattice, _ground(), outputs=True)
+    assert not calls
+    _assert_same_bits(second, first)
+    for values in second:
+        values[...] = 0.0
+    _assert_same_bits(_lines(lattice, _ground(), outputs=True), first)
+    assert not calls
+
+
+def _edits():
+    """Return in-place edits of a lattice: name -> function(lattice)."""
+
+    def turn_normals(lat):
+        rows = lat.panel_strip == 3
+        lat.normal_bc[rows] = lat.normal_bc[rows] + np.array([0.01, 0.0, 0.0])
+
+    def move_points(lat):
+        lat.cp[lat.panel_strip == 2, 2] += 0.002
+
+    def chord(lat):
+        lat.chord[4] *= 1.05
+
+    def strip_normal(lat):
+        lat.normal_bc_strip[1] = lat.normal_bc_strip[1] + np.array([0.02, 0.0, 0.0])
+
+    def quarter_chord(lat):
+        lat.qc_mid[5, 2] += 0.05
+
+    return {"normals": turn_normals, "points": move_points, "chord": chord, "strip_normal": strip_normal,
+            "quarter_chord": quarter_chord}
+
+
+@pytest.mark.parametrize("edit", list(_edits()))
+def test_section_lines_follow_an_array_edited_in_place(edit):
+    """An array edited in place gives the values of a new lattice with the same edit."""
+    lattice = _lattice(_rectangular_wing())
+    before = _lines(lattice, _ground(), outputs=True)
+    _edits()[edit](lattice)
+    after = _lines(lattice, _ground(), outputs=True)
+    fresh = _lattice(_rectangular_wing())
+    _edits()[edit](fresh)
+    _assert_same_bits(after, _lines(fresh, _ground(), outputs=True))
+    assert any(a.tobytes() != b.tobytes() for a, b in zip(after, before))
+
+
+def test_section_lines_follow_a_copy_ground_images_and_outputs():
+    """A changed copy, another ground plane, other image flags and other outputs give new values."""
+    from ventorum.aero.system import GroundPlane
+
+    lattice = _lattice(_flapped_aircraft())
+    n = lattice.n_strips
+    base = _lines(lattice, _ground())
+    # A copy with other chords shares the cache dict of the lattice.
+    longer = dataclasses.replace(lattice, chord=lattice.chord * 1.1)
+    want = _lines(dataclasses.replace(_lattice(_flapped_aircraft()), chord=lattice.chord * 1.1), _ground())
+    _assert_same_bits(_lines(longer, _ground()), want)
+    # Another ground plane, other image flags, no ground.
+    other = GroundPlane(np.array([np.sin(0.1), 0.0, np.cos(0.1)]), -0.9)
+    images = np.zeros(n, dtype=bool)
+    images[: n // 2] = True
+    for ground, flags in ((other, None), (_ground(), images), (None, None)):
+        _assert_same_bits(_lines(lattice, ground, flags), _lines(_lattice(_flapped_aircraft()), ground, flags))
+    # Other outputs after a call without them.
+    _assert_same_bits(_lines(lattice, _ground(), outputs=True)[:3], base)
+    _assert_same_bits(_lines(lattice, _ground(), outputs=True),
+                      _lines(_lattice(_flapped_aircraft()), _ground(), outputs=True))
+    store = lattice.geom_cache["vlm_section_lines"]
+    from ventorum.viscous.alpha_correction import _SECTION_LINE_ENTRIES
+
+    assert 0 < len(store) <= _SECTION_LINE_ENTRIES
+
+
+def test_section_lines_ground_subclass_is_not_kept():
+    """A subclass of the ground plane can change the images: no kept values, the same results."""
+    from ventorum.aero.system import GroundPlane
+
+    class Ground(GroundPlane):
+        __slots__ = ()
+
+    lattice = _lattice(_rectangular_wing())
+    plain = _ground()
+    sub = Ground(plain.normal.copy(), plain.offset)
+    _assert_same_bits(_lines(lattice, sub), _lines(_lattice(_rectangular_wing()), plain))
+    assert "vlm_section_lines" not in lattice.geom_cache
+
+
+def test_section_lines_keep_a_bounded_number_of_entries():
+    """A ground sweep on one lattice keeps at most the last entries."""
+    from ventorum.aero.system import GroundPlane
+    from ventorum.viscous.alpha_correction import _SECTION_LINE_ENTRIES
+
+    lattice = _lattice(_rectangular_wing())
+    for h in np.linspace(0.3, 2.0, _SECTION_LINE_ENTRIES + 4):
+        _lines(lattice, GroundPlane(np.array([0.0, 0.0, 1.0]), -float(h)))
+    assert len(lattice.geom_cache["vlm_section_lines"]) == _SECTION_LINE_ENTRIES
+
+
 if __name__ == "__main__":
     import os
     import tempfile
