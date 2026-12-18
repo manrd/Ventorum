@@ -774,7 +774,7 @@ def linalg_errors(xp=np) -> tuple:
     return (np.linalg.LinAlgError, xp.linalg.LinAlgError)
 
 
-def _station_steps(be, jac, rhs, split, wall):
+def _station_steps(be, jac, rhs, split, wall, reduction=None):
     """Solve for the mixed second variables and recover the other two.
 
     Parameters
@@ -788,17 +788,29 @@ def _station_steps(be, jac, rhs, split, wall):
         Upper node index of each stagnation panel, shape (B,).
     wall : int
         Number of surface nodes per case.
+    reduction : tuple, optional
+        The reduction of the same matrices from an earlier call, as returned
+        (the refinement step). Only the right sides are reduced again
+        (:func:`ventorum.panel2d._elimination.reduce_right_side`): the result
+        is the same as that of a new reduction.
 
     Returns
     -------
-    tuple of np.ndarray
-        Station increments ([m], [m], [-]), shape (B, 3 n), and a mask
-        of failed cases, shape (B,). A failed case needs the full solve.
+    tuple
+        Station increments ([m], [m], [-]), shape (B, 3 n), a mask of
+        failed cases, shape (B,), and the reduction (a, b, bad, pivot rows,
+        factors). A failed case needs the full solve.
     """
-    a, b, bad = _elimination.reduce_stations(jac, rhs, split, wall)
+    if reduction is None:
+        a, b, bad, pivots, scale = _elimination.reduce_stations_steps(jac, rhs, split, wall)
+    else:
+        a, b0, bad0, pivots, scale = reduction
+        b = _elimination.reduce_right_side(jac, rhs, split, wall, b0, bad0, pivots, scale)
+        bad = bad0.copy()
+    reduced = (a, b, bad.copy(), pivots, scale)
     mass, singular = _newton_steps(be, be.arr(a[2]), be.arr(-b[2]))
     bad |= singular
-    return _elimination.recover(rhs, a, b, mass, bad), bad
+    return _elimination.recover(rhs, a, b, mass, bad), bad, reduced
 
 
 def _newton_steps(be, J, R, split=None, wall=None):
@@ -831,15 +843,18 @@ def _newton_steps(be, J, R, split=None, wall=None):
         # M. Drela (1989), section 3.3. Only the second station variable
         # has dense columns. Keep the original system for the damping step.
         jac, rhs = be.host(J), -be.host(R)
-        out, bad = _station_steps(be, jac, rhs, split, wall)
+        out, bad, reduced = _station_steps(be, jac, rhs, split, wall)
         check = _elimination.check_parallel if _panel2d_parallel_rows() else _elimination.check_serial
         ok = check(jac, rhs, out)
         # Local pivots do not bound growth along a side. Try one step of
         # iterative refinement before full LU (Golub and Van Loan, 2013).
+        # The matrix is the same: reduce only the right side again.
         for k in np.flatnonzero(~ok & ~bad):
             row = slice(k, k + 1)
             defect = rhs[row] - (jac[row] @ out[row, :, None])[..., 0]
-            delta, failed = _station_steps(be, jac[row], defect, split[row], wall)
+            a, b, bad0, pivots, scale = reduced
+            case = (a[:, row], b[:, row], bad0[row], pivots[row], scale[row])
+            delta, failed, _ = _station_steps(be, jac[row], defect, split[row], wall, case)
             out[row] += delta
             bad[row] = failed | ~check(jac[row], rhs[row], out[row])
         if bad.any():

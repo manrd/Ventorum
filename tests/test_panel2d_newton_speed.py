@@ -409,3 +409,66 @@ def test_residual_values_raise_where_the_dual_values_raise(edit):
     values, dual = _both(flat, Xt, Ut, re_b)
     assert dual is ZeroDivisionError
     assert values is ZeroDivisionError
+
+
+# ---------------------------------------------------------------------------
+# Refinement of the station elimination
+# ---------------------------------------------------------------------------
+
+
+def test_reduced_right_side_equals_a_new_reduction():
+    """The stored row operations give the same right sides as a new reduction of the same matrices."""
+    setups = [_setup("0012", 0.0), _setup("2412", 4.0)]
+    with blas_single_thread():
+        states = [vii.initial_state(s) for s in setups]
+        j, r = (np.stack(a) for a in zip(*(_matrix(s, x) for s, x in zip(setups, states))))
+    split = np.array([x.i_s for x in states])
+    wall = setups[0].n
+    a, b, bad, pivots, scale = vii._elimination.reduce_stations_steps(j, -r, split, wall)
+    assert not bad.any()
+    a0, b0, bad0 = vii._elimination.reduce_stations(j, -r, split, wall)
+    np.testing.assert_array_equal(a, a0)
+    np.testing.assert_array_equal(b, b0)
+    rng = np.random.default_rng(4)
+    rhs = rng.standard_normal(r.shape) * np.abs(r).max()
+    _, b_new, _ = vii._elimination.reduce_stations(j, rhs, split, wall)
+    np.testing.assert_array_equal(vii._elimination.reduce_right_side(j, rhs, split, wall, b, bad, pivots, scale), b_new)
+
+
+def test_refinement_reuses_the_reduction(monkeypatch):
+    """A refinement step reduces only the right side again and gives the same step as a full new reduction."""
+    setups = [_setup("2412", 4.0)]
+    with blas_single_thread():
+        states = [vii.initial_state(s) for s in setups]
+        j, r = (np.stack(a) for a in zip(*(_matrix(s, x) for s, x in zip(setups, states))))
+    split = np.array([x.i_s for x in states])
+    solve = vii._host_solve
+    perturbed = []
+
+    def perturb(a, b):
+        step = solve(a, b)
+        if not perturbed:
+            perturbed.append(True)
+            step = step * (1.0 + 1e-6)
+        return step
+
+    calls = []
+    reduce = vii._elimination.reduce_stations_steps
+
+    def counted(*args):
+        calls.append(True)
+        return reduce(*args)
+
+    monkeypatch.setattr(vii, "_host_solve", perturb)
+    monkeypatch.setattr(vii._elimination, "reduce_stations_steps", counted)
+    step, bad = vii._newton_steps(vii._Backend(np), j, r, split, setups[0].n)
+    assert len(calls) == 1 and not bad.any()
+    # The same refinement with a new reduction of the defect (the former rule).
+    perturbed.clear()
+    rhs = -r
+    out, bad1, _ = vii._station_steps(vii._Backend(np), j, rhs, split, setups[0].n)
+    defect = rhs - (j @ out[..., None])[..., 0]
+    a, b, bad0 = vii._elimination.reduce_stations(j, defect, split, setups[0].n)
+    mass, _ = vii._newton_steps(vii._Backend(np), a[2], -b[2])
+    ref = out + vii._elimination.recover(defect, a, b, mass, bad0)
+    np.testing.assert_array_equal(step, ref)
