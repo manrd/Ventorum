@@ -388,6 +388,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Correct the common direction of multi-surface vortex-lattice joints when the branch angles cross the angle cut by unwrapping them around the first branch. The wrapped three-branch case gets the corrected root normal and loads; the 47 earlier joint cases stay bit-identical, and the verification numbers do not change.
 - solve_viscous_batch solves blunt and sharp sections of the same panel count in one batch on the CPU and the GPU. The theory manual states the branch ambiguity of closed sharp trailing edges.
 - The harmonic lattice derivatives resolve the wake-tail integrand near the contour endpoint on the CPU and the GPU: the low-frequency tail error falls from 2.6e-6 to 1.1e-13, and derivatives above 1e-6 change by at most 1.1e-3 relative. Wide batches are split by the memory budget.
 - Classify the float32 3D panel edge and near-wake influence tests in panel-local coordinates on the NumPy, Numba, PyTorch and Warp backends, so a translated mesh keeps straight edges straight. The public float32 assembly refusal stays, and float64 results stay bit-identical.
