@@ -624,12 +624,13 @@ def _kernels(precision: str):
             elen: wp.array2d(dtype=T),
             act: wp.array2d(dtype=int),
             area: wp.array(dtype=T),
-            diam: wp.array(dtype=T),
+            far_lim: wp.array(dtype=T),
             ptol: wp.array2d(dtype=wp.float64),
-            far_ratio: T,
             use_far: int,
         ):
             # Source potential of one target-panel pair (the B part of bc_kernel).
+            # far_lim holds far_ratio * diameter of each panel in the kernel
+            # precision, the product that pair_c forms for each pair.
             rx = T(px) - cen[j, 0]
             ry = T(py) - cen[j, 1]
             rz = T(pz) - cen[j, 2]
@@ -639,7 +640,7 @@ def _kernels(precision: str):
                 fx = T(px) - fc[j, 0]
                 fy = T(py) - fc[j, 1]
                 fz = T(pz) - fc[j, 2]
-                if wp.sqrt(fx * fx + fy * fy + fz * fz) > far_ratio * diam[j]:
+                if wp.sqrt(fx * fx + fy * fy + fz * fz) > far_lim[j]:
                     is_far = True
             b = T(0.0)
             if is_far:
@@ -732,7 +733,7 @@ def _kernels(precision: str):
             el_a: wp.array2d(dtype=T),
             act_a: wp.array2d(dtype=int),
             ar_a: wp.array(dtype=T),
-            di_a: wp.array(dtype=T),
+            fl_a: wp.array(dtype=T),
             tol_a: wp.array2d(dtype=wp.float64),
             cen_b: wp.array2d(dtype=T),
             fc_b: wp.array2d(dtype=T),
@@ -747,21 +748,23 @@ def _kernels(precision: str):
             el_b: wp.array2d(dtype=T),
             act_b: wp.array2d(dtype=int),
             ar_b: wp.array(dtype=T),
-            di_b: wp.array(dtype=T),
+            fl_b: wp.array(dtype=T),
             tol_b: wp.array2d(dtype=wp.float64),
             has_b: int,
             sign: T,
             sigma: wp.array2d(dtype=T),
+            n_k: int,
             chunk: int,
             n_panels: int,
-            far_ratio: T,
             use_far: int,
             partial: wp.array3d(dtype=T),
         ):
             # One thread per (panel chunk, target): the partial sum over the
             # panels of one chunk. The chunk index is the slow index, so the
             # threads of a warp read the same panel at the same time. A
-            # deterministic sum over the chunks follows on the device.
+            # deterministic sum over the chunks follows on the device. Only
+            # the first n_k columns of sigma are used; the other columns of
+            # the partial sums stay zero.
             q, i = wp.tid()
             px = P[i, 0]
             py = P[i, 1]
@@ -778,17 +781,22 @@ def _kernels(precision: str):
             s5 = T(0.0)
             for j in range(j0, j1):
                 b = pair_b(px, py, pz, j, cen_a, fc_a, qm_a, nor_a, lax_a, max_a, xl_a, yl_a, dx_a, dy_a, el_a, act_a,
-                           ar_a, di_a, tol_a, far_ratio, use_far)
+                           ar_a, fl_a, tol_a, use_far)
                 if has_b != 0:
                     b2 = pair_b(px, py, pz, j, cen_b, fc_b, qm_b, nor_b, lax_b, max_b, xl_b, yl_b, dx_b, dy_b, el_b,
-                                act_b, ar_b, di_b, tol_b, far_ratio, use_far)
+                                act_b, ar_b, fl_b, tol_b, use_far)
                     b = b + sign * b2
                 s0 = s0 + b * sigma[j, 0]
-                s1 = s1 + b * sigma[j, 1]
-                s2 = s2 + b * sigma[j, 2]
-                s3 = s3 + b * sigma[j, 3]
-                s4 = s4 + b * sigma[j, 4]
-                s5 = s5 + b * sigma[j, 5]
+                if n_k > 1:
+                    s1 = s1 + b * sigma[j, 1]
+                if n_k > 2:
+                    s2 = s2 + b * sigma[j, 2]
+                if n_k > 3:
+                    s3 = s3 + b * sigma[j, 3]
+                if n_k > 4:
+                    s4 = s4 + b * sigma[j, 4]
+                if n_k > 5:
+                    s5 = s5 + b * sigma[j, 5]
             partial[q, i, 0] = s0
             partial[q, i, 1] = s1
             partial[q, i, 2] = s2
@@ -1001,6 +1009,8 @@ def _geometry_arrays(pans: np.ndarray, eps: float, numpy_dtype, dev_str: str) ->
         "area": _move(geom.area),
         "diam": _move(geom.diameter),
         "tol": wp.array(geom.plane_bounds(), dtype=wp.float64, device=dev_str),
+        # Host copy of the diameters [m] in the kernel precision (far-field limits).
+        "diam_host": np.array(geom.diameter, dtype=numpy_dtype),
     }
 
 
@@ -1129,10 +1139,25 @@ def _doublet_args(g: dict) -> list:
             g["act"], g["area"], g["diam"], g["tol"]]
 
 
-def _source_args(g: dict) -> list:
-    """Return the geometry arguments of the source pair kernel."""
+def _source_args(g: dict, far_lim) -> list:
+    """Return the geometry arguments of the source pair kernel (*far_lim*: see :func:`_far_limit`)."""
     return [g["cen"], g["fc"], g["qm"], g["nor"], g["lax"], g["max"], g["xl"], g["yl"], g["dx"],
-            g["dy"], g["el"], g["act"], g["area"], g["diam"], g["tol"]]
+            g["dy"], g["el"], g["act"], g["area"], far_lim, g["tol"]]
+
+
+def _far_limit(g: dict, far_ratio: float, numpy_dtype, dev_str: str):
+    """Return ``far_ratio * diameter`` [m] of each panel as a device array of the kernel precision.
+
+    The product is formed on the host in the kernel precision, with the
+    operands of the per-pair product of the doublet kernel, so the far-field
+    test of the source kernel takes the same branch.
+    """
+    import warp as wp
+
+    diam = np.asarray(g["diam_host"], dtype=numpy_dtype)
+    limit = np.asarray(far_ratio, dtype=numpy_dtype) * diam
+    warp_type = wp.float32 if numpy_dtype == np.float32 else wp.float64
+    return wp.array(np.ascontiguousarray(limit, dtype=numpy_dtype), dtype=warp_type, device=dev_str)
 
 
 def _torch_dtype(dtype, default):
@@ -1237,12 +1262,14 @@ def _source_pair(setup: _PairSetup, sign, far_ratio):
     n_chunks = -(-n_m // RHS_CHUNK)
     w_part = wp.zeros((n_chunks, n_p, MAX_RHS_COLUMNS), dtype=warp_type, device=setup.dev_str)
     use_far = 0 if np.isinf(far_ratio) else 1
-    geo = _source_args(setup.geom_a) + _source_args(setup.geom_b)
+    lim_a = _far_limit(setup.geom_a, far_ratio, setup.numpy_dtype, setup.dev_str)
+    lim_b = _far_limit(setup.geom_b, far_ratio, setup.numpy_dtype, setup.dev_str) if setup.has_b else lim_a
+    geo = _source_args(setup.geom_a, lim_a) + _source_args(setup.geom_b, lim_b)
     wp.launch(
         setup.kernels["source_pair"],
         dim=(n_chunks, n_p),
-        inputs=[setup.w_pts, *geo, 1 if setup.has_b else 0, float(sign), w_sigma, RHS_CHUNK, n_m,
-                float(far_ratio), use_far, w_part],
+        inputs=[setup.w_pts, *geo, 1 if setup.has_b else 0, float(sign), w_sigma, int(n_k), RHS_CHUNK, n_m,
+                use_far, w_part],
         device=setup.dev_str,
     )
     wp.synchronize()

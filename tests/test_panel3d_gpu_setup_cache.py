@@ -14,7 +14,9 @@ the results. These tests check:
 * kept device geometry follows in-place edits, the geometry constants,
   the epsilon and the precision, obeys its bounds and goes with its array;
 * the joined strip matrices of a configuration have the bits of separate
-  calls, and the device strip copies follow new host arrays.
+  calls, and the device strip copies follow new host arrays;
+* the source sums of fewer than six columns have the bits of a call with
+  zero-padded columns (the kernel skips the unused columns).
 
 Published sources
 -----------------
@@ -344,3 +346,24 @@ def test_device_strips_follow_new_host_arrays(monkeypatch) -> None:
     wake.wake_up[1] = 7
     up, lo = solver._wake_index_device(wake)
     assert up.tolist() == [3, 7, 5] and lo.dtype == torch.int64
+
+
+@pytest.mark.gpu
+def test_source_sums_skip_the_unused_columns() -> None:
+    """The source sums of K < 6 columns have the bits of a call with zero-padded columns."""
+    torch = _need_warp()
+    from ventorum.panel3d.kernels_warp import source_pair_rhs_warp
+
+    points, panels, mirror = _kernel_inputs()
+    rng = np.random.default_rng(5)
+    sigma = rng.standard_normal((len(panels), 6))
+    for k in (1, 3, 6):
+        padded = np.zeros((len(panels), 6))
+        padded[:, :k] = sigma[:, :k]
+        for sign, other in ((-1.0, mirror), (1.0, None)):
+            part = source_pair_rhs_warp(points, panels, other, sign, sigma[:, :k], device="cuda", dtype="float64")
+            full = source_pair_rhs_warp(points, panels, other, sign, padded, device="cuda", dtype="float64")
+            np.testing.assert_array_equal(part.cpu().numpy(), full[:, :k].cpu().numpy())
+            np.testing.assert_array_equal(full[:, k:].cpu().numpy(), 0.0)
+    flat = source_pair_rhs_warp(points, panels, mirror, 1.0, sigma[:, 0], device="cuda", dtype="float64")
+    assert flat.shape == (len(points),) and flat.dtype == torch.float64
