@@ -362,6 +362,29 @@ def test_cross3_equals_np_cross_bitwise():
         np.testing.assert_array_equal(cross3(u, v), np.cross(u, v))
 
 
+def test_deduplicate_fast_path_matches_loop():
+    """The vectorized grouping returns the same index arrays as the tolerance loop."""
+    from ventorum.unsteady.timedomain import (
+        _deduplicate_load_points,
+        _deduplicate_load_points_fast,
+        _deduplicate_load_points_loop,
+    )
+
+    rng = np.random.default_rng(3)
+    base = rng.normal(size=(40, 3))
+    exact = np.vstack([base, base[:15], base[:5]])
+    near = np.vstack([base, base[:15] + 1e-15, base[:5] + 3e-12])
+    far = np.vstack([base, base[:15] + 1e-3])
+    for pts in (exact, near, far):
+        u_new, i_new = _deduplicate_load_points(pts, 0.01, 0.02)
+        u_old, i_old = _deduplicate_load_points_loop(pts)
+        np.testing.assert_array_equal(u_new, u_old)
+        np.testing.assert_array_equal(i_new, i_old)
+    # Exact duplicate sets take the fast path; the near duplicates do not.
+    assert _deduplicate_load_points_fast(exact) is not None
+    assert _deduplicate_load_points_fast(near) is None
+
+
 @pytest.mark.slow
 def test_flap_march_parity():
     """The flap march keeps its base results bit for bit."""

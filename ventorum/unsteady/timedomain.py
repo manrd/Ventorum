@@ -2403,6 +2403,65 @@ def _deduplicate_load_points(
         idx = np.arange(n_eval, dtype=np.int64)
         return idx, idx
 
+    fast = _deduplicate_load_points_fast(P_load_b)
+    if fast is not None:
+        return fast
+    return _deduplicate_load_points_loop(P_load_b)
+
+
+def _deduplicate_load_points_fast(P_load_b: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return merged load-point indices when every integer bucket holds one point value.
+
+    The loop merges a point only with a candidate of its own integer
+    bucket. When all points of a bucket are equal, every pair passes its
+    tolerance test, so the merged classes are exactly the buckets, in first
+    occurrence order. Return None when any bucket holds two different
+    points, so that the caller keeps the loop and its tolerance test.
+
+    Parameters
+    ----------
+    P_load_b : numpy.ndarray
+        Load-point coordinates [m], shape ``(n, 3)``.
+
+    Returns
+    -------
+    tuple of numpy.ndarray or None
+        ``(unique_idx, inv_idx)``, or None when the fast path does not apply.
+    """
+    if not np.all(np.isfinite(P_load_b)):
+        return None
+    scale = max(float(np.max(np.abs(P_load_b))), 1.0)
+    keys = np.rint(P_load_b * (1.0 / (1.0e-11 * scale))).astype(np.int64)
+    _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    inverse = np.asarray(inverse).reshape(-1)
+    if first.size != P_load_b.shape[0]:
+        order = np.lexsort((np.arange(inverse.size), inverse))
+        points = P_load_b[order]
+        buckets = inverse[order]
+        same_bucket = buckets[1:] == buckets[:-1]
+        bit_same = np.all(points[1:] == points[:-1], axis=1)
+        if np.any(same_bucket & ~bit_same):
+            return None
+    by_first = np.argsort(first)
+    rank = np.empty(by_first.size, dtype=np.int64)
+    rank[by_first] = np.arange(by_first.size, dtype=np.int64)
+    return first[by_first].astype(np.int64), rank[inverse]
+
+
+def _deduplicate_load_points_loop(P_load_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return merged load-point indices with the tolerance loop of one integer bucket.
+
+    Parameters
+    ----------
+    P_load_b : numpy.ndarray
+        Load-point coordinates [m], shape ``(n, 3)``.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        ``(unique_idx, inv_idx)``.
+    """
+    n_eval = P_load_b.shape[0]
     unique_idx: list[int] = []
     inv_idx = np.empty(n_eval, dtype=np.int64)
     buckets: dict[tuple[int, int, int], list[int]] = {}
