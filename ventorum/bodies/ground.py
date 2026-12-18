@@ -10,6 +10,7 @@ from __future__ import annotations
 import numpy as np
 
 from ventorum.aero.system import GroundPlane, freestream_direction
+from ventorum.bodies.aerodynamics import _PAIR_CHUNK
 from ventorum.bodies.geometry import SlenderBody, check_body_clearance
 from ventorum.bodies.lattice import _line_elements
 from ventorum.core.datatypes import FlightCondition
@@ -20,22 +21,33 @@ def _image_field(targets, directions, images, sources, doublets):
 
     Differentiate the Katz and Plotkin (2001) line kernel with respect
     to the target [m]. Sum by target to bound the temporary storage.
+    Evaluate row chunks of targets to bound the temporary storage of
+    the chunk as well.
     """
     velocity = np.empty_like(targets)
     gradient = np.empty_like(targets)
-    for i, (point, p) in enumerate(zip(targets, directions)):
-        r = point - images
-        d2 = np.einsum("ij,ij->i", r, r)
+    step = max(1, min(len(targets), _PAIR_CHUNK // max(1, len(images))))
+    for start in range(0, len(targets), step):
+        stop = min(len(targets), start + step)
+        r = targets[start:stop, None, :] - images[None, :, :]
+        d2 = np.einsum("cnk,cnk->cn", r, r)
         factor = 1 / (4 * np.pi * d2 * np.sqrt(d2))
-        projection = np.einsum("ij,ij->i", doublets, r) / d2
-        radial = sources - 3 * projection
-        field = (radial[:, None] * r + doublets) * factor[:, None]
-        velocity[i] = field.sum(axis=0)
+        projection = np.einsum("nk,cnk->cn", doublets, r) / d2
+        radial = sources[None, :] - 3 * projection
+        field = (radial[:, :, None] * r + doublets[None, :, :]) * factor[:, :, None]
+        velocity[start:stop] = field.sum(axis=1)
         # Product rule for (s - 3 m.r / D^2) r / D^3 + m / D^3.
-        shift = r @ p
-        change = -3 * (doublets @ p - 2 * projection * shift) / d2
-        gradient[i] = np.sum(factor * radial) * p
-        gradient[i] += (factor * change) @ r - (3 * shift / d2) @ field
+        # Keep the per-target dot products: the BLAS order of a dot is
+        # part of the bit-identical result and no batched reduction
+        # reproduces it.
+        for i in range(stop - start):
+            p = directions[start + i]
+            r_i, d2_i, factor_i, projection_i = r[i], d2[i], factor[i], projection[i]
+            field_i = field[i]
+            shift = r_i @ p
+            change = -3 * (doublets @ p - 2 * projection_i * shift) / d2_i
+            gradient[start + i] = np.sum(factor_i * radial[i]) * p
+            gradient[start + i] += (factor_i * change) @ r_i - (3 * shift / d2_i) @ field_i
     return velocity, gradient
 
 
