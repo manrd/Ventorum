@@ -1,8 +1,7 @@
-"""Pin the slender-body results of the vectorised and cached paths.
+"""Pin the slender-body results of the vectorised paths.
 
 The tests in this file compare the production code with direct reference
-implementations written from the same formulas, and they check that a
-cached value follows every edit of its inputs. They pass with the direct
+implementations written from the same formulas. They pass with the direct
 loops and with the vectorised paths.
 
 The full batch comparisons are marked slow. Run them with
@@ -18,11 +17,10 @@ import numpy as np
 import pytest
 
 import ventorum as vt
-from ventorum.bodies import aerodynamics, geometry, lattice
+from ventorum.bodies import aerodynamics, lattice
 from ventorum.bodies.aerodynamics import line_velocity
 from ventorum.bodies.geometry import SlenderBody
 from ventorum.bodies.ground import _image_field
-from ventorum.bodies.lattice import _quadrature
 from ventorum.core.errors import InputError
 from ventorum.utils.validation import _check_array
 
@@ -135,14 +133,6 @@ def _direct_paths(ground=False):
             ground_module._image_field = old_image
 
 
-def _clear_body_caches():
-    """Clear the module-level body caches (no-op when a cache does not exist)."""
-    for module, name in ((lattice, "_QUADRATURE_CACHE"), (geometry, "_FRAME_CACHE")):
-        cache = getattr(module, name, None)
-        if cache is not None:
-            cache.clear()
-
-
 # --- shared workloads --------------------------------------------------------
 
 
@@ -191,7 +181,6 @@ def _run_batch(solver_type, ground_h, capture):
 
 
 def _batch_signature(solver_type, ground_h):
-    _clear_body_caches()
     wash = []
     results = _run_batch(solver_type, ground_h, wash)
     return results, wash
@@ -277,7 +266,6 @@ def test_body_gradient_is_unchanged():
     settings = vt.SolverSettings(solver_type="vlm", n_panels=16, n_chord=4)
 
     def run():
-        _clear_body_caches()
         return vt.gradients(aircraft, condition, settings, wrt=("alpha", "nodes"),
                             outputs=("CL", "Cm"))
 
@@ -315,116 +303,3 @@ def test_bodies_free_air_gpu_case():
                                cpu.details["body_loads"][0].force, rtol=1e-9, atol=1e-12)
     for left, right in zip(first.spanwise, cpu.spanwise, strict=True):
         np.testing.assert_allclose(left.Cl, right.Cl, rtol=1e-9, atol=1e-12)
-
-
-# --- cache invalidation ------------------------------------------------------
-
-
-def _targets():
-    return np.array([[4.5, 0.2, 1.4], [5.0, -0.3, 1.5], [5.6, 0.1, 1.3], [6.1, 0.4, 1.6]])
-
-
-def _quad_body(**changes):
-    values = dict(x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0], height=[0.0, 1.0, 1.0, 0.0])
-    values.update(changes)
-    return SlenderBody(**values)
-
-
-def test_quadrature_follows_body_edits():
-    body = _quad_body()
-    targets = _targets()
-    z = np.zeros_like(body.x)
-    first = _quadrature(body, targets, z)
-    body.x[1] = -0.5
-    edited = _quadrature(body, targets, z)
-    _clear_body_caches()
-    expected = _quadrature(_quad_body(x=[-2.5, -0.5, 3.0, 5.8]), targets, z)
-    for got, want in zip(edited, expected, strict=True):
-        assert np.array_equal(got, want)
-    assert any(not np.array_equal(a, b) for a, b in zip(first, expected, strict=True))
-
-
-def test_quadrature_follows_target_edits():
-    body = _quad_body()
-    targets = _targets()
-    z = np.zeros_like(body.x)
-    _quadrature(body, targets, z)
-    targets[0, 0] += 0.5
-    edited = _quadrature(body, targets, z)
-    _clear_body_caches()
-    expected = _quadrature(_quad_body(), targets.copy(), z)
-    for got, want in zip(edited, expected, strict=True):
-        assert np.array_equal(got, want)
-
-
-def test_quadrature_follows_a_replaced_body():
-    body = _quad_body()
-    targets = _targets()
-    z = np.zeros_like(body.x)
-    _quadrature(body, targets, z)
-    changed = dataclasses.replace(body, centerline_z=np.linspace(0.0, 0.3, len(body.x)))
-    got = _quadrature(changed, targets, z)
-    _clear_body_caches()
-    expected = _quadrature(_quad_body(centerline_z=np.linspace(0.0, 0.3, 4)), targets, z)
-    for a, b in zip(got, expected, strict=True):
-        assert np.array_equal(a, b)
-
-
-def test_quadrature_follows_a_ground_change():
-    body = _quad_body()
-    z = np.zeros_like(body.x)
-    low = vt.GroundPlane([0.0, 0.0, 1.0], -1.0)
-    high = vt.GroundPlane([0.0, 0.0, 1.0], -3.0)
-    first = _quadrature(body, None, z, low)
-    second = _quadrature(body, None, z, high)
-    _clear_body_caches()
-    fresh = _quadrature(_quad_body(), None, z, high)
-    for got, want in zip(second, fresh, strict=True):
-        assert np.array_equal(got, want)
-    for got, want in zip(first, second, strict=True):
-        assert not np.array_equal(got, want)
-
-
-def test_quadrature_follows_a_module_constant(monkeypatch):
-    body = _quad_body()
-    targets = _targets()
-    z = np.zeros_like(body.x)
-    before = _quadrature(body, targets, z)
-    monkeypatch.setattr(lattice, "_NODES", 2 * lattice._NODES)
-    cached = _quadrature(body, targets, z)
-    _clear_body_caches()
-    cleared = _quadrature(body, targets, z)
-    for got, want in zip(cached, cleared, strict=True):
-        assert np.array_equal(got, want)
-    assert not np.array_equal(before[0], cleared[0])
-    monkeypatch.undo()
-    _clear_body_caches()
-
-
-def test_frame_follows_body_edits():
-    body = _quad_body(position=[1.0, 2.0, 3.0], roll=0.1, pitch=0.2, yaw=0.3)
-    origin, _ = body._frame()
-    body.position[1] = 7.0
-    edited_origin, edited_axes = body._frame()
-    fresh = _quad_body(position=[1.0, 7.0, 3.0], roll=0.1, pitch=0.2, yaw=0.3)
-    np.testing.assert_array_equal(edited_origin, fresh._frame()[0])
-    np.testing.assert_array_equal(edited_axes, fresh._frame()[1])
-    assert not np.array_equal(edited_origin, origin)
-    body.pitch = 0.5
-    pitched = body._frame()
-    fresh = _quad_body(position=[1.0, 7.0, 3.0], roll=0.1, pitch=0.5, yaw=0.3)
-    np.testing.assert_array_equal(pitched[1], fresh._frame()[1])
-    body.mirror_y = True
-    mirrored = body._frame()
-    fresh = _quad_body(position=[1.0, 7.0, 3.0], roll=0.1, pitch=0.5, yaw=0.3, mirror_y=True)
-    np.testing.assert_array_equal(mirrored[0], fresh._frame()[0])
-    np.testing.assert_array_equal(mirrored[1], fresh._frame()[1])
-    assert not np.array_equal(mirrored[0], pitched[0])
-
-
-def test_frame_of_a_copy_matches():
-    body = _quad_body(position=[1.0, 2.0, 3.0], pitch=0.2)
-    origin, axes = body._frame()
-    clone = body.clone()
-    np.testing.assert_array_equal(clone._frame()[0], origin)
-    np.testing.assert_array_equal(clone._frame()[1], axes)

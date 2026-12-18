@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, replace
 
@@ -16,11 +15,6 @@ from ventorum.bodies.geometry import SlenderBody, validate_body
 from ventorum.core.datatypes import Aircraft, FlightCondition
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.utils.validation import _check_type
-
-#: Quadrature results, keyed by every input value (bounded LRU).
-_QUADRATURE_CACHE: OrderedDict = OrderedDict()
-#: Largest number of quadrature results in the cache.
-_QUADRATURE_CACHE_ENTRIES = 64
 
 _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(16)
 
@@ -103,40 +97,15 @@ def _crosses_body(surface, body):
 
 
 def _quadrature(body, targets, z, ground=None):
-    """Return local stations, weights [m] and centre slopes [-] for exterior targets [m].
-
-    Reuse the result while every input keeps the same values. Do not edit
-    the returned arrays: the cache shares them.
-    """
-    heights = None if ground is None else ground.height(body.centers())
-    # Key on the exact bytes of every input, so an in-place edit, a copy
-    # with other values or a replaced body cannot hit. The module nodes
-    # and weights are inputs too.
-    key = (body.x.shape, body.x.tobytes(), z.shape, z.tobytes(),
-           None if targets is None else (targets.shape, targets.dtype.str, targets.tobytes()),
-           None if heights is None else (heights.shape, heights.tobytes()),
-           body.separation_x, _NODES.tobytes(), _WEIGHTS.tobytes())
-    entry = _QUADRATURE_CACHE.get(key)
-    if entry is not None:
-        _QUADRATURE_CACHE.move_to_end(key)
-        return entry
-    value = _quadrature_build(body, targets, z, ground, heights)
-    for array in value:
-        array.flags.writeable = False
-    _QUADRATURE_CACHE[key] = value
-    if len(_QUADRATURE_CACHE) > _QUADRATURE_CACHE_ENTRIES:
-        _QUADRATURE_CACHE.popitem(last=False)
-    return value
-
-
-def _quadrature_build(body, targets, z, ground, heights):
-    """Build the quadrature of :func:`_quadrature` without the cache."""
+    """Return local stations, weights [m] and centre slopes [-] for exterior targets [m]."""
     # Resolve the line kernel even on a long interval beside a small tail.
     # Bisect until the interval is shorter than the nearest target distance.
     tree = cKDTree(targets) if targets is not None else None
     edges = body.x
-    if ground is not None and body.separation_x is not None:
-        edges = np.union1d(edges, [body.separation_x])
+    if ground is not None:
+        heights = ground.height(body.centers())
+        if body.separation_x is not None:
+            edges = np.union1d(edges, [body.separation_x])
     while True:
         mid = (edges[1:] + edges[:-1]) / 2
         height = np.interp(mid, body.x, z)
