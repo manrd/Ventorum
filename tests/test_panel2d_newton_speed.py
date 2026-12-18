@@ -472,3 +472,41 @@ def test_refinement_reuses_the_reduction(monkeypatch):
     mass, _ = vii._newton_steps(vii._Backend(np), a[2], -b[2])
     ref = out + vii._elimination.recover(defect, a, b, mass, bad0)
     np.testing.assert_array_equal(step, ref)
+
+
+# ---------------------------------------------------------------------------
+# Transition rates of the structure update
+# ---------------------------------------------------------------------------
+
+
+def _numpy_rates(x, ds, ue, stop, re, ncrit, dx):
+    """The numpy rule of the structure update (the reference)."""
+    from ventorum.ibl2d import transition as tr
+
+    with np.errstate(all="ignore"):
+        th = x[:stop, 0]
+        h = ds[:stop] / th
+        growth = tr.amplification_rate(h)[0] * tr.growth_factor(h)[0] / th
+        active = ue[:stop] * th * re > tr.critical_re_theta(h)[0]
+        return np.where(active, growth, 0.0), ~active & (growth > 0.0) & (x[:stop, 2] + dx[:stop] * growth >= ncrit)
+
+
+def test_compiled_transition_rates_agree_with_numpy():
+    """The compiled rates agree with the numpy closures to round-off, with the same onset marks and NaN rule."""
+    rng = np.random.default_rng(7)
+    m = 4000
+    th = rng.uniform(1e-5, 2e-3, m)
+    h = np.concatenate([rng.uniform(1.02, 7.0, m - 6), [1.0, 0.0, np.nan, 2.5, 4.0, 1.5]])
+    x = np.column_stack([th, h * th, rng.uniform(0.0, 9.5, m)])
+    x[-2, 0] = 0.0
+    ds = h * th
+    ue = rng.uniform(0.2, 2.0, m)
+    dx = rng.uniform(1e-3, 3e-2, m)
+    for re in (1e5, 1e6, 3e6):
+        rate, possible = vnb.transition_rates(x, ds, ue, m - 1, re, 9.0, dx)
+        ref_rate, ref_possible = _numpy_rates(x, ds, ue, m - 1, re, 9.0, dx)
+        np.testing.assert_array_equal(possible, ref_possible)
+        np.testing.assert_array_equal(np.isnan(rate), np.isnan(ref_rate))
+        np.testing.assert_allclose(rate, ref_rate, rtol=1e-13, atol=0.0)
+        assert possible.any() and (~possible).any() and (rate > 0).any()
+    assert vnb.transition_rates(x, ds, ue, 0, 1e6, 9.0, dx)[0].size == 0

@@ -68,7 +68,7 @@ except ImportError:  # pragma: no cover - numba is a dependency
 
 __all__ = ["HAVE_NUMBA", "evaluate", "evaluate_residuals", "evaluate_coo", "coo_indices", "newton_matrix", "march_side",
            "march_wake", "flat_lists", "sheet_velocity", "shape_and_edge",
-           "limit_step"]
+           "limit_step", "transition_rates"]
 
 #: Interval kind codes, the same as in :mod:`ventorum.ibl2d.equations`.
 LAMINAR, TURBULENT, WAKE, TRANSITION, POST = 0, 1, 2, 3, 4
@@ -554,6 +554,59 @@ def ctau_start(th, ds, ue, re):
     us = slip_velocity(h, hs)[0]
     ceq = equilibrium_shear_coefficient(h, hs, us)[0]
     return math.sqrt(TRANSITION_CTAU_FACTOR * ceq)
+
+
+# The three envelope closures again, inlined with the numpy error model: a zero divisor gives inf or
+# NaN as in numpy (the closures above raise ZeroDivisionError, as Python).
+_amplification_rate_ieee = njit(inline="always", error_model="numpy")(amplification_rate.py_func)
+_growth_factor_ieee = njit(inline="always", error_model="numpy")(growth_factor.py_func)
+_critical_re_theta_ieee = njit(inline="always", error_model="numpy")(critical_re_theta.py_func)
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def transition_rates(x, ds, ue, stop, re, ncrit, dx):
+    """Return the laminar growth rates and the possible-onset marks of the first stations of a side.
+
+    The values of the structure update of :func:`ventorum.panel2d.vii._update_structure`:
+    with H = delta_star / theta, the growth is (dN/dRe_theta) rho / theta
+    (E2, E3 of :mod:`ventorum.ibl2d.transition`; Drela and Giles 1987).
+    The rate is the growth where Re_theta > Re_theta0 (E1), else 0. A
+    station is a possible onset where Re_theta <= Re_theta0, the growth is
+    positive and N + dx growth reaches ncrit. NaN values give no rate and
+    no onset, as the numpy code.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Station variables of the side (theta [m], second variable, N [-]), shape (m, 3).
+    ds : np.ndarray
+        Displacement thicknesses of the side [m], shape (m,).
+    ue : np.ndarray
+        Edge velocities of the side [-], shape (m,).
+    stop : int
+        Number of stations to evaluate.
+    re : float
+        Reynolds number per unit length [1/m].
+    ncrit : float
+        Critical amplification exponent [-].
+    dx : np.ndarray
+        Interval lengths of the side [m], shape (m - 1,).
+
+    Returns
+    -------
+    tuple of np.ndarray
+        Rates [1/m] and possible-onset marks, shape (stop,).
+    """
+    rate = np.empty(stop)
+    possible = np.empty(stop, dtype=np.bool_)
+    for j in range(stop):
+        th = x[j, 0]
+        h = ds[j] / th
+        growth = _amplification_rate_ieee(h)[0] * _growth_factor_ieee(h)[0] / th
+        active = ue[j] * th * re > _critical_re_theta_ieee(h)[0]
+        rate[j] = growth if active else 0.0
+        possible[j] = (not active) and growth > 0.0 and x[j, 2] + dx[j] * growth >= ncrit
+    return rate, possible
 
 
 # ---------------------------------------------------------------------------

@@ -1795,13 +1795,18 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
         stop = min(itr + 1, m - 1)
         check = predict or onset[side]
         onset[side] = False
-        with np.errstate(all="ignore"):  # A station out of the closure range gives NaN: no transition there.
-            th = xs[:stop, 0]
-            h = ds[nodes_idx[:stop]] / th
-            growth = tr.amplification_rate(h)[0] * tr.growth_factor(h)[0] / th
-            active = us[:stop] * th * setup.re_l > tr.critical_re_theta(h)[0]
-            rate = np.where(active, growth, 0.0)
-            possible = ~active & (growth > 0.0) & (xs[:stop, 2] + dxi[:stop] * growth >= setup.ncrit)
+        if _FAST and _vnb.HAVE_NUMBA:
+            # The same values in one compiled loop (the closures agree with numpy to round-off).
+            rate, possible = _vnb.transition_rates(xs, ds[nodes_idx], us, stop, float(setup.re_l), float(setup.ncrit),
+                                                   dxi)
+        else:
+            with np.errstate(all="ignore"):  # A station out of the closure range gives NaN: no transition there.
+                th = xs[:stop, 0]
+                h = ds[nodes_idx[:stop]] / th
+                growth = tr.amplification_rate(h)[0] * tr.growth_factor(h)[0] / th
+                active = us[:stop] * th * setup.re_l > tr.critical_re_theta(h)[0]
+                rate = np.where(active, growth, 0.0)
+                possible = ~active & (growth > 0.0) & (xs[:stop, 2] + dxi[:stop] * growth >= setup.ncrit)
         jf, _ = _forced_interval(setup, side, nodes_idx)
         new = m - 1
         first = 0
