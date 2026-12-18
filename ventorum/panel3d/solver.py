@@ -772,6 +772,11 @@ class PanelSolver:
                 dtype=self._gpu_dtype,
                 device=self._gpu_device,
             )
+        # Float64 device copies of the read-only host strip matrices of the
+        # configuration in work, by strip name: (host array, device tensor).
+        # Wake index tensors of that configuration: (wake_up, up, wake_lo, lo).
+        self._gpu_strips: dict = {}
+        self._gpu_wake_index: tuple | None = None
 
     # ------------------------------------------------------------------
     # Small helpers
@@ -1506,6 +1511,8 @@ class PanelSolver:
 
         The keys are "self" (the wake), "m" (its mirror on a half mesh),
         "g" (its ground image) and "yg" (the ground image of the mirror).
+        The gpu backend computes the missing matrices of the configuration
+        with one kernel launch (see :meth:`_strip_matrices`).
         """
         if len(cfg.wake.panels) == 0 or "self" in cfg.strips:
             return
@@ -1513,28 +1520,139 @@ class PanelSolver:
         shared = self._attitude_cache.get(attitude_key)
         if shared is not None:
             self._attitude_cache.move_to_end(attitude_key)
+        sets = {}
         if shared is not None and shared.strips:
             cfg.strips.update(shared.strips)
         else:
-            cfg.strips["self"] = self._strip_matrix(cfg.wake.panels, cfg.wake)[0]
+            sets["self"] = cfg.wake.panels
             if self.mesh.half:
-                cfg.strips["m"] = self._strip_matrix(cfg.wake_panels_m, cfg.wake)[0]
-            if shared is not None:
-                shared.strips.update(cfg.strips)
-                total = sum(a.nbytes for entry in self._attitude_cache.values()
-                            for a in entry.strips.values())
-                while total > _ATTITUDE_CACHE_BYTES:
-                    _, oldest = self._attitude_cache.popitem(last=False)
-                    total -= sum(a.nbytes for a in oldest.strips.values())
+                sets["m"] = cfg.wake_panels_m
         if cfg.ground is not None:
             normal, offset = cfg.ground
-            cfg.strips["g"] = self._strip_matrix(
-                reflect_panels_plane(cfg.wake.panels, normal, offset), cfg.wake
-            )[0]
+            sets["g"] = reflect_panels_plane(cfg.wake.panels, normal, offset)
             if self.mesh.half:
-                cfg.strips["yg"] = self._strip_matrix(
-                    reflect_panels_plane(cfg.wake_panels_m, normal, offset), cfg.wake
-                )[0]
+                sets["yg"] = reflect_panels_plane(cfg.wake_panels_m, normal, offset)
+        computed = self._strip_matrices(sets, cfg.wake)
+        own = {name: computed[name] for name in ("self", "m") if name in computed}
+        cfg.strips.update(own)
+        if own and shared is not None:
+            # The attitude entry shares the wake and its mirror, not the images.
+            shared.strips.update(own)
+            total = sum(a.nbytes for entry in self._attitude_cache.values()
+                        for a in entry.strips.values())
+            while total > _ATTITUDE_CACHE_BYTES:
+                _, oldest = self._attitude_cache.popitem(last=False)
+                total -= sum(a.nbytes for a in oldest.strips.values())
+        for name in ("g", "yg"):
+            if name in computed:
+                cfg.strips[name] = computed[name]
+
+    def _strip_matrices(self, sets: dict, wake: PanelWake) -> dict:
+        """Return the summed wake strip potentials of panel sets (host float64, by set name).
+
+        The CPU backends call :meth:`_strip_matrix` for each set. The gpu
+        backend joins the sets into one panel array, so one launch of the
+        doublet kernel gives the potentials of all of them, and sums each
+        column block per strip as :func:`ventorum.panel3d.gpu.strip_sum`
+        does. A (target, panel) value does not depend on the other panels
+        of the launch, so each matrix has the bits of a separate call. The
+        gpu host arrays are read-only. Their float64 device copies stay for
+        the strip systems of the configuration (see
+        :meth:`_strip_system_device`).
+
+        Parameters
+        ----------
+        sets : dict
+            Wake panel corners with shape (Nw, 4, 3) in m, by strip name.
+            All sets have the strips of *wake*.
+        wake : PanelWake
+            Wake that gives the panel indices of each strip.
+
+        Returns
+        -------
+        dict
+            Strip influence matrices with shape (N, Ns) [-], by strip name.
+        """
+        shapes = {np.shape(panels) for panels in sets.values()}
+        joinable = (len(shapes) == 1 and len(wake.strip_panel_indices) > 0
+                    and all(np.asarray(p).dtype == np.float64 for p in sets.values()))
+        if self.backend != "gpu" or not sets or not joinable:
+            return {name: self._strip_matrix(panels, wake)[0] for name, panels in sets.items()}
+        import torch
+
+        from ventorum.panel3d import gpu as gpu_mod
+
+        names = list(sets)
+        joined = np.concatenate([sets[name] for name in names]) if len(names) > 1 else sets[names[0]]
+        mat_cw = gpu_mod.doublet_potential_device(
+            self.centroids,
+            joined,
+            device=self._gpu_device,
+            dtype=torch.float64,
+            far_ratio=self.far_ratio,
+        )
+        sums = gpu_mod._strip_sums(mat_cw, wake.strip_panel_indices, len(names))
+        del mat_cw
+        host = torch.stack(sums).cpu().numpy()
+        host.flags.writeable = False
+        out = {}
+        for k, name in enumerate(names):
+            # One view object per set: the device copy is found by its identity.
+            out[name] = host[k]
+            self._gpu_strips[name] = (out[name], sums[k])
+        return out
+
+    def _strip_system_device(self, cfg: _Configuration, parity: str):
+        """Return the float64 strip influence matrix of one system on the device [-].
+
+        Same operations in the same order as :meth:`_strip_system`, on the
+        device. A read-only host strip matrix gets one device copy, which
+        serves while the configuration keeps that host array. The device
+        copies of one configuration only are kept.
+        """
+        import torch
+
+        sign = -1.0 if parity == "asym" else 1.0
+
+        def device(name):
+            host = cfg.strips[name]
+            kept = self._gpu_strips.get(name)
+            if kept is not None and kept[0] is host:
+                return kept[1]
+            frozen = isinstance(host, np.ndarray) and not host.flags.writeable
+            # PyTorch does not wrap a read-only array: upload a writeable copy.
+            data = np.array(host, dtype=np.float64, copy=True) if frozen else np.asarray(host, dtype=np.float64)
+            copy = torch.as_tensor(data, dtype=torch.float64, device=self._gpu_device)
+            if frozen:
+                self._gpu_strips[name] = (host, copy)
+            return copy
+
+        d_mat = device("self")
+        if "m" in cfg.strips:
+            d_mat = d_mat + sign * device("m")
+        if "g" in cfg.strips:
+            d_mat = d_mat + device("g")
+        if "yg" in cfg.strips:
+            d_mat = d_mat + sign * device("yg")
+        return d_mat
+
+    def _wake_index_device(self, wake: PanelWake) -> tuple:
+        """Return the upper and lower trailing-edge panel indices of *wake* as device int64 tensors.
+
+        The tensors of the last wake are kept with a copy of its index
+        arrays; they serve while the index values stay the same.
+        """
+        import torch
+
+        wake_up = np.asarray(wake.wake_up, dtype=np.int64)
+        wake_lo = np.asarray(wake.wake_lo, dtype=np.int64)
+        kept = self._gpu_wake_index
+        if kept is not None and np.array_equal(kept[0], wake_up) and np.array_equal(kept[2], wake_lo):
+            return kept[1], kept[3]
+        up = torch.as_tensor(wake_up, device=self._gpu_device)
+        lo = torch.as_tensor(wake_lo, device=self._gpu_device)
+        self._gpu_wake_index = (wake_up.copy(), up, wake_lo.copy(), lo)
+        return up, lo
 
     def _uses_ground_krylov(self, cfg: _Configuration) -> bool:
         """Return whether this configuration can use CPU float64 GMRES."""
@@ -1852,11 +1970,10 @@ class PanelSolver:
             else:
                 mat_a = self._copy(a_body)
             if has_wake:
-                d_mat = self._strip_system(cfg, parity)
                 if self.backend == "gpu":
-                    import torch
-
-                    d_mat = torch.as_tensor(d_mat, dtype=self._gpu_dtype, device=self._gpu_device)
+                    d_mat = self._strip_system_device(cfg, parity).to(self._gpu_dtype)
+                else:
+                    d_mat = self._strip_system(cfg, parity)
                 _fold_wake(mat_a, d_mat, cfg.wake)
             lu_info = self._factorize(mat_a)
             del mat_a
@@ -1978,9 +2095,8 @@ class PanelSolver:
                 device=self._gpu_device, far_ratio=self.far_ratio,
             )
         if len(cfg.wake.panels) > 0:
-            d64 = torch.as_tensor(self._strip_system(cfg, parity), dtype=torch.float64, device=self._gpu_device)
-            up = torch.as_tensor(np.asarray(cfg.wake.wake_up, dtype=np.int64), device=self._gpu_device)
-            lo = torch.as_tensor(np.asarray(cfg.wake.wake_lo, dtype=np.int64), device=self._gpu_device)
+            d64 = self._strip_system_device(cfg, parity)
+            up, lo = self._wake_index_device(cfg.wake)
             # The fold adds strip s to column up_s and subtracts it from column lo_s.
             ax += d64 @ (x64.index_select(0, up) - x64.index_select(0, lo))
         return -rhs.to(torch.float64) - ax

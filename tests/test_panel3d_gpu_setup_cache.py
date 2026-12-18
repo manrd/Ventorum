@@ -8,9 +8,13 @@ the results. These tests check:
 * a float32 GPU solve (free air and two ground configurations, half
   mesh, both parities) gives the same bits with the reuse turned on and
   turned off, and in a second solve of the same process;
-* the same for the Morino and the pressure Kutta in ground effect;
+* the same for the Morino and the pressure Kutta in ground effect, also
+  against the earlier path (one kernel call per wake strip matrix and
+  a host strip system uploaded for each use);
 * kept device geometry follows in-place edits, the geometry constants,
-  the epsilon and the precision, obeys its bounds and goes with its array.
+  the epsilon and the precision, obeys its bounds and goes with its array;
+* the joined strip matrices of a configuration have the bits of separate
+  calls, and the device strip copies follow new host arrays.
 
 Published sources
 -----------------
@@ -80,6 +84,18 @@ def _conditions():
     ]
 
 
+def _separate_strip_matrices(self, sets, wake):
+    """Compute each strip matrix with its own kernel call (the earlier path)."""
+    return {name: self._strip_matrix(panels, wake)[0] for name, panels in sets.items()}
+
+
+def _host_strip_system(self, cfg, parity):
+    """Upload the host strip system of one system for each use (the earlier path)."""
+    import torch
+
+    return torch.as_tensor(self._strip_system(cfg, parity), dtype=torch.float64, device=self._gpu_device)
+
+
 def _solve(mesh, kutta: str, conditions):
     """Solve on the GPU in float32; return the results and the solve records per configuration."""
     solver = PanelSolver(mesh, backend="gpu", dtype="float32", kutta=kutta)
@@ -123,9 +139,13 @@ def test_gpu_solve_bits_do_not_depend_on_setup_reuse(monkeypatch, kutta: str) ->
     mesh = _wing_mesh()
     conditions = _conditions() if kutta == "morino" else _conditions()[1:]
     with monkeypatch.context() as patch:
-        # The earlier path: no kept device geometry. The switch exists from
-        # the version with the reuse on; on an older version it changes nothing.
+        # The earlier path: no kept device geometry, one kernel call per
+        # strip matrix and a host strip system uploaded for each use. The
+        # names exist from the version with the reuse on; on an older
+        # version these settings change nothing.
         patch.setattr(kernels_warp, "GEOMETRY_CACHE_ENTRIES", 0, raising=False)
+        patch.setattr(PanelSolver, "_strip_matrices", _separate_strip_matrices, raising=False)
+        patch.setattr(PanelSolver, "_strip_system_device", _host_strip_system, raising=False)
         cold = _solve(mesh, kutta, conditions)
     first = _solve(mesh, kutta, conditions)
     second = _solve(mesh, kutta, conditions)
@@ -251,3 +271,76 @@ def test_kept_geometry_is_bounded_and_goes_with_its_array(monkeypatch) -> None:
     _matrix(points, extra, None)
     assert id(extra) not in {key[0] for key in kernels_warp._kept}
 
+
+def _ground_config(solver):
+    """Return the ground configuration of one condition at h = 0.6 m with its strips."""
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(3.0), h=0.6)
+    key, wake_dir, gp = solver._config_key(cond, None)
+    cfg = solver._new_config(key, wake_dir, gp)
+    return cfg
+
+
+@pytest.mark.gpu
+def test_joined_strip_matrices_have_the_bits_of_separate_calls(monkeypatch) -> None:
+    """One launch for the wake, its mirror and their images gives the bits of four launches."""
+    torch = _need_warp()
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    solver = PanelSolver(_wing_mesh(), backend="gpu", dtype="float32")
+    cfg = _ground_config(solver)
+    solver._config_strips(cfg)
+    assert set(cfg.strips) == {"self", "m", "g", "yg"}
+    normal, offset = cfg.ground
+    from ventorum.panel3d.solver import reflect_panels_plane
+
+    sets = {"self": cfg.wake.panels, "m": cfg.wake_panels_m,
+            "g": reflect_panels_plane(cfg.wake.panels, normal, offset),
+            "yg": reflect_panels_plane(cfg.wake_panels_m, normal, offset)}
+    for name, panels in sets.items():
+        separate = solver._strip_matrix(panels, cfg.wake)[0]
+        np.testing.assert_array_equal(cfg.strips[name], separate, err_msg=name)
+        assert not cfg.strips[name].flags.writeable
+    for parity in ("sym", "asym"):
+        host = solver._strip_system(cfg, parity)
+        device = solver._strip_system_device(cfg, parity)
+        np.testing.assert_array_equal(device.cpu().numpy(), host, err_msg=parity)
+        # The fold of the float32 system rounds on the device; the earlier
+        # path rounded during the upload. Both round to nearest.
+        rounded = torch.as_tensor(host, dtype=torch.float32, device=device.device)
+        np.testing.assert_array_equal(device.to(torch.float32).cpu().numpy(), rounded.cpu().numpy())
+
+
+@pytest.mark.gpu
+def test_device_strips_follow_new_host_arrays(monkeypatch) -> None:
+    """A new or writeable host strip matrix gets a new device copy; the wake indices follow edits."""
+    torch = _need_warp()
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    solver = PanelSolver(_wing_mesh(), backend="gpu", dtype="float32")
+    cfg = _ground_config(solver)
+    solver._config_strips(cfg)
+    first = solver._strip_system_device(cfg, "sym").cpu().numpy()
+    # A new writeable array replaces the wake strips: the device result follows it, and every
+    # later edit of that array too (a writeable array is never kept).
+    changed = np.array(cfg.strips["self"], copy=True)
+    cfg.strips["self"] = changed
+    changed *= 2.0
+    second = solver._strip_system_device(cfg, "sym").cpu().numpy()
+    np.testing.assert_array_equal(second, solver._strip_system(cfg, "sym"))
+    assert not np.array_equal(second, first)
+    changed += 1.0
+    np.testing.assert_array_equal(solver._strip_system_device(cfg, "sym").cpu().numpy(),
+                                  solver._strip_system(cfg, "sym"))
+
+    class _Wake:
+        wake_up = np.array([3, 4, 5])
+        wake_lo = np.array([0, 1, 2])
+
+    wake = _Wake()
+    up, lo = solver._wake_index_device(wake)
+    assert up.tolist() == [3, 4, 5] and lo.tolist() == [0, 1, 2]
+    wake.wake_up[1] = 7
+    up, lo = solver._wake_index_device(wake)
+    assert up.tolist() == [3, 7, 5] and lo.dtype == torch.int64

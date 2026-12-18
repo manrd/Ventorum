@@ -786,6 +786,47 @@ def strip_sum(mat_cw, strip_panel_indices):
     return out
 
 
+def _strip_sums(mat_cw, strip_panel_indices, n_sets: int) -> list:
+    """Apply :func:`strip_sum` to each of *n_sets* equal column blocks of *mat_cw*.
+
+    The column blocks hold the potentials of panel sets with the same wake
+    strips (for example a wake, its mirror and their ground images). Each
+    block gets the operations of :func:`strip_sum` on a matrix of its own,
+    so each result has the same bits; the column indices go to the device
+    once for all blocks.
+
+    Parameters
+    ----------
+    mat_cw : torch.Tensor
+        Doublet potentials of the joined wake panels with shape
+        (N, n_sets * Nw) [-].
+    strip_panel_indices : list of list of int
+        Wake panel indices of each strip, in one block.
+    n_sets : int
+        Number of column blocks [-].
+
+    Returns
+    -------
+    list of torch.Tensor
+        Strip influence matrices with shape (N, Ns) [-], one per block.
+    """
+    import torch
+
+    n_targets = int(mat_cw.shape[0])
+    n_w = int(mat_cw.shape[1]) // n_sets
+    blocks = [mat_cw.narrow(1, k * n_w, n_w) for k in range(n_sets)]
+    n_strips = len(strip_panel_indices)
+    lengths = np.fromiter(map(len, strip_panel_indices), dtype=np.int64, count=n_strips)
+    if n_strips == 0 or not np.any(lengths) or not np.all(lengths == lengths[0]):
+        return [strip_sum(block, strip_panel_indices) for block in blocks]
+    cols = torch.as_tensor(
+        np.concatenate(strip_panel_indices).astype(np.int64, copy=False), device=mat_cw.device
+    )
+    # The gathered columns of each block are a contiguous matrix, as in strip_sum.
+    return [block.index_select(1, cols).reshape(n_targets, n_strips, int(lengths[0])).sum(dim=2)
+            for block in blocks]
+
+
 def lu_factor_device(mat_a):
     """Return the LU factors of A on the device.
 
