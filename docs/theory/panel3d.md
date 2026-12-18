@@ -109,10 +109,15 @@ projected corners to the panel frame in float64. This preserves a
 resolved displacement when the centroid lies between float32 values.
 Only the height floor uses absolute positions. The in-plane tests use
 differences from the panel centroid $\mathbf c$.
-Thus the float32 band does not change when the panel and the target move
-in the panel plane. It changes when they move along the panel normal,
-because the floor $f$ scales with the absolute coordinates along the
-normal.
+The floor is $f=2\varepsilon\sum_i |n_i|\max_k |p_{ki}|$ in m, with
+$\varepsilon$ the float32 machine epsilon, $\mathbf n$ the unit normal
+and $\mathbf p_k$ the corners. It weights the largest absolute corner
+coordinate on each axis by the matching normal component. Thus, when the
+normal lies on a coordinate axis, the band does not change when the panel
+and the target move in the panel plane, and it changes when they move
+along the normal. For an inclined panel, a move in the panel plane also
+changes the absolute coordinates on the axes that the normal has
+components on, so the band changes too.
 
 Let $s_i=\max_k |p'_{ki}-c_i|$ in m, where $\mathbf p'_k$ is a
 projected corner. The band test uses $\max_i s_i$ as the coordinate
