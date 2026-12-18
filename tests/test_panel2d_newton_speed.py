@@ -275,3 +275,62 @@ def test_output_memo_gives_the_same_change_and_follows_the_state(monkeypatch):
     third = vii._output_change(su, c, res.ue, (b.x, res.ue, 1.0), memo=memo)
     assert len(calls) == 2
     assert third == vii._output_change(su, c, res.ue, (b.x, res.ue, 1.0))
+
+
+# ---------------------------------------------------------------------------
+# Edge solve before the structure update
+# ---------------------------------------------------------------------------
+
+
+def _solve_counting_edges(monkeypatch, hand_over):
+    su = _setup("2412", 2.0)
+    with blas_single_thread():
+        st = vii.initial_state(su, sweeps=vii.QS_SWEEPS)
+    calls = []
+    edge = vii._edge
+
+    def counted(be, ue_inv, D, X, S):
+        calls.append(True)
+        return edge(be, ue_inv, D, X, S)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vii, "_edge", counted)
+        if not hand_over:
+            patch.setattr(vii, "_held_edge", lambda be, ue_inv, D, X, S: vii._edge(be, ue_inv, D, X, S))
+        with blas_single_thread():
+            res = vii.newton_solve([su], [st], omega0=[1.0])[0]
+    return res, len(calls)
+
+
+def test_held_edge_solve_gives_the_same_solve_with_fewer_edge_solves(monkeypatch):
+    """The edge solve before the structure update is used again when nothing changes; the result is bit-identical."""
+    new, n_new = _solve_counting_edges(monkeypatch, True)
+    ref, n_ref = _solve_counting_edges(monkeypatch, False)
+    assert new.converged and ref.converged
+    assert (new.iterations, new.linear_solves) == (ref.iterations, ref.linear_solves)
+    np.testing.assert_array_equal(new.state.x, ref.state.x)
+    np.testing.assert_array_equal(new.ue, ref.ue)
+    assert n_new < n_ref
+    assert vii._edge_hand.held is None
+
+
+def test_held_edge_solve_needs_the_same_inputs():
+    """A held solve applies only to the same ue_inv, D and S objects and the same station values, and only once."""
+    su = _setup("0012", 0.0)
+    st = vii.initial_state(su)
+    be = vii._Backend(np)
+    ui, D = vii._coupling_matrices(su, st)
+    S = vii._dstar_mask(su, st).astype(float)[None]
+    X = st.x[None].copy()
+    ui, D = ui[None], D[None]
+    marker = (np.zeros(1), None)
+    vii._edge_hand.held = (ui, D, S, X, marker)
+    assert vii._held_edge(be, ui, D, X.copy(), S) is marker
+    assert vii._edge_hand.held is None
+    Y = X.copy()
+    Y[0, 4, 1] *= 1.0 + 1e-12
+    for args in ((ui, D, Y, S), (ui, D * 1.0, X, S), (ui.copy(), D, X, S), (ui, D, X, S.copy())):
+        vii._edge_hand.held = (ui, D, S, X, marker)
+        out = vii._held_edge(be, *args)
+        assert out is not marker
+        np.testing.assert_array_equal(out[0], vii._edge(be, *args)[0])

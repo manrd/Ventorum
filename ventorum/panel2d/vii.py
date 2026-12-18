@@ -1277,6 +1277,39 @@ def _edge(be: _Backend, ue_inv, D, X, S):
     return be.solve(A, rhs), (lambda b: be.solve_mat(A, b) if b.ndim == 3 else be.solve(A, b))
 
 
+#: The edge solve that the Newton loop hands to the next :func:`_residual_m` call of the same thread (see
+#: :func:`_held_edge`).
+_edge_hand = threading.local()
+
+
+def _same_values(be: _Backend, a, b) -> bool:
+    """Return True when two arrays of a backend have the same shape and the same values (NaN never matches)."""
+    if a.shape != b.shape:
+        return False
+    if be.torch:
+        return bool(be.xp.equal(a, b))
+    return bool(np.array_equal(a, b))
+
+
+def _held_edge(be: _Backend, ue_inv, D, X, S):
+    """Return the result of :func:`_edge`, or the result that the Newton loop holds for the same inputs.
+
+    Before the structure update of an iteration the Newton loop solves the
+    edge velocities of the current state. When the update changes nothing,
+    the residual evaluation that follows has the same inputs: the same
+    ue_inv, D and S objects (the loop keeps them while the structure and
+    omega do not change) and the same station values. The held result is
+    then the same as a new solve. The hand-over is used once.
+    """
+    held = getattr(_edge_hand, "held", None)
+    if held is not None:
+        _edge_hand.held = None
+        ui0, D0, S0, X0, result = held
+        if ui0 is ue_inv and D0 is D and S0 is S and _same_values(be, X0, X):
+            return result
+    return _edge(be, ue_inv, D, X, S)
+
+
 def _residual_m(be: _Backend, lists: _Lists, X, ue_inv, D, re_b, S, drop_b, drop_g, need_jac: bool):
     """Return R, the Jacobian in the station variables and ue.
 
@@ -1284,9 +1317,10 @@ def _residual_m(be: _Backend, lists: _Lists, X, ue_inv, D, re_b, S, drop_b, drop
     ue solves (I - D diag(S delta_star)) ue = ue_inv + D ((1 - S) m) and
     delta_star = m / ue at the mass-defect stations. The rows of a dropped
     stagnation node hold the identity (its variables do not change).
+    The edge solve comes from :func:`_held_edge`.
     """
     x2 = X[:, :, 1]
-    UE, a_solve = _edge(be, ue_inv, D, X, S)
+    UE, a_solve = _held_edge(be, ue_inv, D, X, S)
     safe = UE * 1.0
     if drop_b.size:
         db = be.arr(drop_b, True)
@@ -2390,9 +2424,12 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                         # omega or the structure can change here: the failed-step count starts again.
                         no_step[i] = 0
             changed = np.zeros(len(active), dtype=bool)
+            edge0 = None
             if it > 0:
                 ue_inv, D, X, re_b, masks, _, _, S = assemble(active)
-                UE0, _ = _edge(be, ue_inv, D, X, S)
+                UE0, solve0 = _edge(be, ue_inv, D, X, S)
+                # Hand this solve to the residual evaluation below (it applies when nothing changes).
+                edge0 = (ue_inv, D, S, X, (UE0, solve0))
                 x2 = X[:, :, 1]
                 # A dropped stagnation node has no edge velocity (zero) and no
                 # mass defect: divide by 1 there, as host_edge does.
@@ -2429,7 +2466,11 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
             # closure (non-finite values). The test below handles a non-finite
             # residual, so numpy must not warn about it.
             with np.errstate(all="ignore"):
-                R, J, UE = _residual_m(be, lists, X, ue_inv, D, re_b, S, drop_b, drop_g, True)
+                _edge_hand.held = edge0
+                try:
+                    R, J, UE = _residual_m(be, lists, X, ue_inv, D, re_b, S, drop_b, drop_g, True)
+                finally:
+                    _edge_hand.held = None
             R_h, ue_h = be.host_fields(R, UE)
             res = np.max(np.abs(R_h), axis=1)
             res = np.where(np.isfinite(res), res, np.inf)
