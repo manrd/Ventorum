@@ -22,6 +22,49 @@ from ventorum.core.trust import (
     evaluate_aerodynamic_trust,
 )
 
+# Public module-level names of ventorum.core.trust at parent commit 593a6d64.
+_PARENT_TRUST_PUBLIC_NAMES = frozenset({
+    "A_SL", "CONDITION_NUMBER_WARNING", "DEFAULT_LLT_SECTION_POINT", "DIHEDRAL_BREAK_NOTE_DEG",
+    "DiscretizedSurface", "ERROR_BAND_HIGH", "ERROR_BAND_LOW", "ERROR_BAND_MODERATE",
+    "ERROR_K_LIFTING_LINE", "ERROR_K_PANEL3D", "ERROR_K_VLM", "ERROR_LL_AR_EXP", "ERROR_LL_LOG_C",
+    "ERROR_LL_SWEEP_DEG", "ERROR_LL_TAPER", "ERROR_P3D_CHORD", "ERROR_P3D_SPAN", "ERROR_SCORE_ONE",
+    "ERROR_VLM_CHORD", "ERROR_VLM_CONTROL_CHORD", "ERROR_VLM_CONTROL_SPAN", "ERROR_VLM_GROUND",
+    "ERROR_VLM_SPAN", "FINITE_TIP_CHORD_RATIO", "FLOAT32_RESIDUAL_WARNING", "FOURIER_MIN_TERMS",
+    "FOURIER_TERMS_AR", "FlightCondition", "LIFTING_LINE_SOLVERS", "LLT_MESH_SWEEP_DEG",
+    "LLT_MESH_SWEEP_NOTE", "LOW_AR_SIDE_EDGE_ALPHA_DEG", "LOW_AR_SIDE_EDGE_AR", "LiftingSurface",
+    "MACH_LIMIT_INCOMPRESSIBLE", "MACH_LIMIT_REFUSED", "MACH_SPEED_TOLERANCE", "NEAR_FAR_FLOOR_CN",
+    "NEAR_FAR_FLOOR_CY", "NEAR_FAR_RELATIVE", "NEGATIVE_DRAG_TOLERANCE", "NONCONVERGENCE_PENALTY",
+    "NONCONVERGENCE_RECOMMENDATION", "NONCONVERGENCE_WARNING", "NOT_CONVERGED_PENALTY",
+    "PANEL3D_ADJACENT_CONTROLS_NOTE", "PANEL3D_ASPECT_RATIO_PERCENTILE",
+    "PANEL3D_CD_PRESSURE_COARSE_NOTE", "PANEL3D_CD_PRESSURE_MIN_N_CHORD",
+    "PANEL3D_CHORD_BIAS_COEFFICIENTS", "PANEL3D_DRAG_ABSOLUTE_FLOOR", "PANEL3D_DRAG_STRONG_REL",
+    "PANEL3D_DRAG_WARN_REL", "PANEL3D_FAR_FIELD_FREE_AIR_NOTE", "PANEL3D_FAR_FIELD_GROUND_NOTE",
+    "PANEL3D_MAX_ASPECT_RATIO", "PANEL3D_MAX_SKEW", "PANEL3D_MAX_WARP", "PANEL3D_N_CHORD_STRONG",
+    "PANEL3D_N_CHORD_WARN", "PANEL3D_OUTER_STRIP_GROUND_NOTE", "PANEL3D_PENALTY_ASPECT_RATIO",
+    "PANEL3D_PENALTY_NONCONVEX", "PANEL3D_PENALTY_RESOLUTION_STRONG",
+    "PANEL3D_PENALTY_RESOLUTION_WARN", "PANEL3D_PENALTY_SKEW",
+    "PANEL3D_PENALTY_STEEP_ROOT_UNSCALED", "PANEL3D_PENALTY_WARP", "PANEL3D_PENALTY_WATERTIGHT",
+    "PANEL3D_ROOT_NOSE_OFFSET_RATIO", "PANEL3D_ROOT_SCALE_WARNING", "PANEL3D_SKEW_PERCENTILE",
+    "PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE", "PANEL3D_STEEP_ROOT_UNSCALED_WARNING",
+    "POST_STALL_BRANCH_PENALTY", "RATING_SCORE_HIGH", "RATING_SCORE_LOW", "RATING_SCORE_MODERATE",
+    "REFINEMENT_RESIDUAL_UNRELIABLE", "RHO_SL", "SECTION_FEEDBACK_PENALTY", "Sequence",
+    "SpanwiseResult", "TRUST_RATING_ORDER", "TYPE_CHECKING", "TabulatedAirfoil", "TrustScore",
+    "WINGLET_KINK_NOTE_DEG", "annotations", "body_rate_note", "cap_nonconvergence_trust",
+    "cap_refinement_trust", "check_mach_scope", "control_chord_note", "dataclasses", "error_band",
+    "error_score", "evaluate_aerodynamic_trust", "finite_tip_note", "float32_residual_warnings",
+    "fourier_convergence_notes", "functools", "isa_speed_of_sound", "lattice_convergence_notes",
+    "lattice_error_inputs", "lattice_fold_angles", "lattice_max_quarter_chord_sweep_deg",
+    "lattice_spanwise_stats", "lattice_tip_chord_ratio", "lifting_line_error",
+    "mach_speed_mismatch", "math", "mean_line_lattice", "mean_line_strip_jump", "morino_kutta_note",
+    "near_far_lateral_warnings", "np", "panel3d_convergence_notes", "panel3d_error_terms",
+    "panel3d_mesh_checks", "panel3d_root_nose_offset", "panel3d_swept_nose_notes",
+    "polar_coverage_note", "polar_gap_note", "polar_limits", "polar_stats", "predicted_error",
+    "spanwise_stats_batch", "stepped_trust_minimum", "stepped_trust_note",
+    "surface_dihedral_break_deg", "surface_has_adjacent_deflected_controls",
+    "surface_max_quarter_chord_sweep_deg", "surface_tip_chord_ratio", "tip_edge_suction_note",
+    "trailing_edge_clearance", "uncertainty_bands", "vlm_error_terms",
+})
+
 
 def test_strip_spike_strips_returns_the_centres_of_the_restart_rule():
     """The helper names the centre strip of each spike without a restart."""
@@ -237,6 +280,7 @@ def test_trust_module_adds_no_public_names():
     from ventorum.viscous import alpha_correction
 
     public = {name for name in vars(trust) if not name.startswith("_")}
+    assert public == _PARENT_TRUST_PUBLIC_NAMES
     assert not public.intersection({"SAW_TOOTH_PENALTY", "STRIP_SPIKE_PENALTY", "strip_spike_note"})
     assert hasattr(trust, "_SAW_TOOTH_PENALTY")
     assert hasattr(trust, "_STRIP_SPIKE_PENALTY")
