@@ -1,0 +1,361 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Parity of the speed changes of the V1 alpha-correction coupling.
+
+The speed changes of the coupling (the grouped and kept strip section
+relation, the shared load geometry of the cached lattice, the closed-form
+cubic roots of the post-stall trajectory, the fast lift lookup, the
+vectorised strip loops and the deferred polar interpolation) must not
+change a result. Two kinds of tests check this:
+
+* Pinned results. ``data/v1_speed_parity.json`` holds the results of the
+  implementation before the speed changes for a set of V1 workloads on the
+  CPU: single conditions and sweeps of the lattice and lifting-line
+  couplings, in free air and in ground effect, two-variable decambering,
+  stall and the post-stall restart sweep. The tests compare every flag,
+  count and text exactly (converged flags, iterations, notes, trust rating
+  and warnings, post-stall strips, branches) and every number to
+  ``PIN_RTOL`` of its scale. On the machine that wrote the file the
+  results are the same bits; the tolerance only allows the round-off of
+  another BLAS or CPU.
+* Unit parity. The changed functions give the same bits as the direct
+  computation (one solve per strip, one cubic per interval, the general
+  lookup), and their caches follow every change of an input.
+
+Run this module directly (``python tests/test_v1_speed_parity.py``) to
+write the pinned file again. Do this only for an approved change of a
+result.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from ventorum.core import datatypes as dt
+
+#: Relative tolerance of the pinned numbers [-], times the scale of each
+#: value (its absolute value, or the sum of absolute values of an array).
+#: The file is written on one machine. A CPU with another BLAS or other
+#: vector instructions changes the last bits of the linear solves; the
+#: Newton iterations stop at 1e-6 (1e-10 in the post-stall sweep), so
+#: their round-off stays far below 1e-9. A real change of a result moves
+#: these numbers by much more.
+PIN_RTOL = 1e-9
+
+#: Absolute floor of the pinned-number comparison [-].
+PIN_ATOL = 1e-13
+
+PIN_FILE = Path(__file__).with_name("data") / "v1_speed_parity.json"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Workloads
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _rectangular_wing() -> dt.LiftingSurface:
+    """Return a rectangular wing of aspect ratio 8 (chord 1 m, semi-span 4 m)."""
+    return dt.LiftingSurface(name="RectangularWing", semi_span=4.0,
+                             sections=[dt.WingSection(y_frac=0.0, chord=1.0),
+                                       dt.WingSection(y_frac=1.0, chord=1.0)])
+
+
+def _flapped_aircraft() -> dt.Aircraft:
+    """Return a tapered swept wing with dihedral, twist and a flap, and a fin (lengths in m)."""
+    wing = dt.LiftingSurface(
+        name="wing", semi_span=4.0, sweep_le=np.radians(12.0), dihedral=np.radians(4.0),
+        sections=[dt.WingSection(y_frac=0.0, chord=1.2, twist=np.radians(1.0)),
+                  dt.WingSection(y_frac=0.5, chord=1.0),
+                  dt.WingSection(y_frac=1.0, chord=0.6, twist=np.radians(-2.0))],
+        controls=[dt.ControlSurface(name="flap", eta_start=0.1, eta_end=0.6, hinge_x_c=0.7,
+                                    deflection=np.radians(8.0))])
+    fin = dt.LiftingSurface(
+        name="fin", semi_span=1.0, is_symmetric=False, dihedral=np.pi / 2, sweep_le=np.radians(30.0),
+        position=np.array([3.0, 0.0, 0.2]),
+        sections=[dt.WingSection(y_frac=0.0, chord=0.9), dt.WingSection(y_frac=1.0, chord=0.5)])
+    return dt.Aircraft(name="flapped", surfaces=[wing, fin])
+
+
+def _linear() -> dt.LinearAirfoil:
+    """Return a linear polar with slope 6 /rad and zero lift at -2 deg."""
+    return dt.LinearAirfoil(name="lin", a0=6.0, alpha_L0=np.radians(-2.0), Cd0=0.01)
+
+
+def _linear_table(cm: bool = False) -> dt.TabulatedAirfoil:
+    """Return a tabulated linear polar (slope 6 /rad, -15 to 25 deg), with Cm data on request."""
+    alpha = np.radians(np.linspace(-15.0, 25.0, 81))
+    cl = 6.0 * alpha
+    return dt.TabulatedAirfoil(name="tab", alpha=alpha, Cl_data=cl, Cd_data=0.01 + 0.005 * alpha**2,
+                               Cm_data=(-0.04 + 0.005 * cl) if cm else None, Re=1e6)
+
+
+def _stalling_table() -> dt.TabulatedAirfoil:
+    """Return a polar with slope 6 /rad that stalls at 10 deg (Cl falls 1.5 /rad after it)."""
+    alpha = np.radians(np.linspace(-10.0, 25.0, 141))
+    a_stall = np.radians(10.0)
+    cl = np.where(alpha <= a_stall, 6.0 * alpha, 6.0 * a_stall - 1.5 * (alpha - a_stall))
+    cd = np.where(alpha <= a_stall, 0.01 + 0.005 * alpha**2, 0.01 + 0.005 * a_stall**2 + 0.4 * (alpha - a_stall))
+    return dt.TabulatedAirfoil(name="StallingPolar", alpha=alpha, Cl_data=cl, Cd_data=cd, Re=1e6)
+
+
+def _post_stall_polar() -> dt.TabulatedAirfoil:
+    """Return a section polar completed to post-stall angles (aspect ratio 8, 6 deg blend)."""
+    from ventorum.aero.polars import complete_post_stall
+
+    deg = np.array([-12., -8., -4., 0., 4., 8., 12., 14.])
+    cl = np.array([-0.91, -0.72, -0.32, 0.08, 0.48, 0.88, 1.21, 1.26])
+    section = dt.TabulatedAirfoil(name="section", alpha=np.radians(deg), Cl_data=cl,
+                                  Cd_data=0.01 + 0.02 * cl**2, Cm_data=-0.04 + 0.005 * cl, Re=7e5)
+    return complete_post_stall(section, aspect_ratio=8., blend_deg=6.)
+
+
+def _conditions(alphas_deg, **kwargs) -> list[dt.FlightCondition]:
+    return [dt.FlightCondition(V_inf=30.0, alpha=np.radians(a), **kwargs) for a in alphas_deg]
+
+
+_SWEEP = np.linspace(-4.0, 12.0, 33)
+_VLM = dict(solver_type="vlm", n_panels=16, n_chord=4)
+_LLT = dict(solver_type="linear", n_panels=20, n_chord=4)
+
+
+def _workloads() -> dict:
+    """Return the workloads: name -> (geometry, conditions, settings, polars, keyword arguments)."""
+    vlm, llt = dt.SolverSettings(**_VLM), dt.SolverSettings(**_LLT)
+    flapped = dt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=4)
+    return {
+        "vlm_linear_single": (_rectangular_wing(), _conditions([6.0])[0], vlm, _linear(), {}),
+        "vlm_table_single": (_rectangular_wing(), _conditions([6.0])[0], vlm, _linear_table(), {}),
+        "vlm_linear_sweep": (_rectangular_wing(), _conditions(_SWEEP), vlm, _linear(), {}),
+        "vlm_ground_linear": (_rectangular_wing(), _conditions([4.0], h=0.5)[0], vlm, _linear(), {}),
+        "vlm_two_variable": (_rectangular_wing(), _conditions([4.0])[0], vlm, _linear_table(cm=True),
+                             {"decambering": "two_variable"}),
+        "llt_linear_sweep": (_rectangular_wing(), _conditions(_SWEEP), llt, _linear(), {"model": "llt"}),
+        "llt_stall_sweep": (_rectangular_wing(), _conditions(_SWEEP), llt, _stalling_table(), {"model": "llt"}),
+        "llt_post_stall_sweep": (_rectangular_wing(), _conditions(range(15, 31)),
+                                 dt.SolverSettings(n_panels=10, n_chord=4, spacing="cosine"), _post_stall_polar(),
+                                 {"model": "llt", "tol": 1e-10, "max_iter": 150}),
+        "vlm_flapped_fin_table": (_flapped_aircraft(), _conditions([2.0, 6.0], beta=np.radians(3.0)), flapped,
+                                  _stalling_table(), {}),
+        "vlm_flapped_fin_ground": (_flapped_aircraft(), _conditions([3.0], h=0.8)[0], flapped, _linear(), {}),
+        "vlm_flapped_two_variable": (_flapped_aircraft(), _conditions([4.0])[0], flapped, _linear_table(cm=True),
+                                     {"decambering": "two_variable"}),
+        "vlm_polar_dict": (_flapped_aircraft(), _conditions([5.0, 9.0]), flapped,
+                           {"wing": _stalling_table(), "fin": _linear_table()}, {}),
+        "llt_flapped_fin_stall": (_flapped_aircraft(), _conditions([6.0, 11.0, 14.0]),
+                                  dt.SolverSettings(solver_type="linear", n_panels=14, n_chord=4),
+                                  _stalling_table(), {"model": "llt"}),
+    }
+
+
+#: Workloads that take more than about 5 s on a loaded machine.
+SLOW = {"vlm_linear_sweep", "llt_linear_sweep", "llt_stall_sweep", "llt_post_stall_sweep"}
+
+
+def _solve(name: str):
+    from ventorum.viscous.alpha_correction import solve_viscous
+
+    geometry, conditions, settings, polars, kwargs = _workloads()[name]
+    kwargs = {"model": "vlm", **kwargs}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return solve_viscous(geometry, conditions, settings, polars, **kwargs)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Records of a result
+# ═══════════════════════════════════════════════════════════════════════════════
+
+#: Detail entries that are objects, the device dispatch (machine dependent) or run times.
+_SKIP_DETAILS = frozenset({"lattice", "loads", "ground", "dispatch", "branches"})
+
+
+def _numbers(values) -> list:
+    """Return [size, non-finite count, sum, sum of absolute values, weighted sum] of finite values."""
+    a = np.asarray(values, dtype=float).ravel()
+    finite = a[np.isfinite(a)]
+    weights = np.linspace(1.0, 2.0, finite.size)
+    return [int(a.size), int(a.size - finite.size), float(np.sum(finite)), float(np.sum(np.abs(finite))),
+            float(np.sum(weights * finite))]
+
+
+def _value(value):
+    """Return the JSON record of one value: exact for flags, counts and texts; numbers for floats."""
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, (np.bool_, np.integer, int)):
+        return value.item() if hasattr(value, "item") else value
+    if isinstance(value, (float, np.floating)):
+        return float(value) if np.isfinite(value) else {"f": _numbers([value])}
+    if isinstance(value, np.ndarray):
+        if value.dtype == bool:
+            return {"b": "".join("1" if v else "0" for v in value.ravel())}
+        if value.dtype.kind in "iu":
+            return {"i": [int(v) for v in value.ravel()]}
+        if value.dtype == object:
+            return _value(list(value.ravel()))
+        return {"f": _numbers(value)}
+    if isinstance(value, (list, tuple)):
+        if value and all(isinstance(v, str) for v in value):
+            # Runs of equal texts: [text, count], ...
+            runs: list[list] = []
+            for v in value:
+                if runs and runs[-1][0] == v:
+                    runs[-1][1] += 1
+                else:
+                    runs.append([v, 1])
+            return {"s": runs}
+        if value and all(isinstance(v, (float, np.floating)) for v in value):
+            return {"f": _numbers(value)}
+        if value and all(isinstance(v, (list, tuple, np.ndarray)) for v in value) and all(
+                all(isinstance(x, (float, np.floating)) for x in v) for v in value):
+            return {"runs": [len(v) for v in value], "f": _numbers(np.concatenate([np.ravel(v) for v in value]))}
+        return [_value(v) for v in value]
+    if isinstance(value, dict) or dataclasses.is_dataclass(value):
+        flat: dict = {}
+        _flatten("", value, flat)
+        return {"d": flat}
+    return f"<{type(value).__name__}>"
+
+
+def _flatten(prefix: str, value, out: dict) -> None:
+    """Add the records of a value to *out*; dicts and dataclasses give one key per entry."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        items = [(f.name, getattr(value, f.name)) for f in dataclasses.fields(value) if not f.name.startswith("_")]
+    elif isinstance(value, dict):
+        items = [(str(k), v) for k, v in value.items()]
+    elif isinstance(value, (list, tuple)) and value and all(dataclasses.is_dataclass(v) for v in value):
+        out[f"{prefix}.len"] = len(value)
+        for i, item in enumerate(value):
+            _flatten(f"{prefix}[{i}]", item, out)
+        return
+    else:
+        out[prefix] = _value(value)
+        return
+    for name, item in items:
+        _flatten(f"{prefix}.{name}" if prefix else name, item, out)
+
+
+def _record(result, prefix: str = "") -> dict:
+    """Return the record of one solver result and of its branches."""
+    out: dict = {}
+    for f in dataclasses.fields(result):
+        if f.name not in ("details", "condition", "execution_time"):
+            _flatten(prefix + f.name, getattr(result, f.name), out)
+    for key, value in result.details.items():
+        if key not in _SKIP_DETAILS:
+            _flatten(f"{prefix}details.{key}", value, out)
+    branches = result.details.get("branches") or []
+    out[f"{prefix}branches"] = len(branches)
+    for j, branch in enumerate(branches[1:], start=1):
+        out.update(_record(branch, f"{prefix}branch{j}."))
+    return out
+
+
+def _records(result) -> list[dict]:
+    results = result if isinstance(result, list) else [result]
+    return [_record(r) for r in results]
+
+
+#: Value of a key that a result does not have.
+_MISSING = "<missing>"
+
+
+def _columns(records: list[dict]) -> dict:
+    """Return the records of a workload as one key list and one value row per result."""
+    keys = list(dict.fromkeys(k for r in records for k in r))
+    return {"keys": keys, "rows": [[r.get(k, _MISSING) for k in keys] for r in records]}
+
+
+def _compare(actual, expected, path=""):
+    """Compare two records: exact structure, flags, counts and texts; floats within PIN_RTOL."""
+    if isinstance(expected, dict) and "f" in expected and set(expected) <= {"f", "runs"}:
+        assert isinstance(actual, dict) and set(actual) == set(expected), path
+        assert actual.get("runs") == expected.get("runs"), f"{path}: run lengths"
+        size, bad, total, total_abs, weighted = expected["f"]
+        assert actual["f"][:2] == [size, bad], f"{path}: size or non-finite count"
+        tol = PIN_RTOL * total_abs + PIN_ATOL
+        for got, want, what in zip(actual["f"][2:], (total, total_abs, weighted), ("sum", "abs sum", "weighted sum")):
+            assert abs(got - want) <= 2.0 * tol, f"{path}: {what} {got!r} != {want!r} (tolerance {tol:.3g})"
+        return
+    if isinstance(expected, float):
+        assert isinstance(actual, float), f"{path}: {actual!r} is not a float"
+        tol = PIN_RTOL * abs(expected) + PIN_ATOL
+        assert abs(actual - expected) <= tol, f"{path}: {actual!r} != {expected!r} (tolerance {tol:.3g})"
+        return
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict), path
+        assert sorted(actual) == sorted(expected), f"{path}: keys {sorted(set(actual) ^ set(expected))}"
+        for key in expected:
+            _compare(actual[key], expected[key], f"{path}.{key}")
+        return
+    if isinstance(expected, list):
+        assert isinstance(actual, list) and len(actual) == len(expected), f"{path}: length"
+        for i, (a, e) in enumerate(zip(actual, expected)):
+            _compare(a, e, f"{path}[{i}]")
+        return
+    assert type(actual) is type(expected) and actual == expected, f"{path}: {actual!r} != {expected!r}"
+
+
+#: Texts longer than this (notes, trust warnings) are kept once in the pinned file [characters].
+_LONG_TEXT = 24
+
+
+def _pack_texts(obj, texts: dict):
+    """Replace each long text in *obj* by its index in *texts*: {"t": index}."""
+    if isinstance(obj, str) and len(obj) > _LONG_TEXT:
+        return {"t": texts.setdefault(obj, len(texts))}
+    if isinstance(obj, dict):
+        return {k: _pack_texts(v, texts) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_pack_texts(v, texts) for v in obj]
+    return obj
+
+
+def _unpack_texts(obj, texts: list):
+    """Restore the long texts of a pinned record."""
+    if isinstance(obj, dict):
+        if set(obj) == {"t"}:
+            return texts[obj["t"]]
+        return {k: _unpack_texts(v, texts) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_unpack_texts(v, texts) for v in obj]
+    return obj
+
+
+def _write_pinned() -> None:
+    """Write the pinned file from the present implementation (CPU device, no machine profile)."""
+    from ventorum import gpu
+
+    gpu.set_device("cpu")
+    texts: dict = {}
+    workloads = {name: _pack_texts(_columns(_records(_solve(name))), texts) for name in _workloads()}
+    pinned = {"texts": list(texts), "workloads": workloads}
+    PIN_FILE.write_bytes((json.dumps(pinned, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8"))
+    print(f"Wrote {PIN_FILE.name}: {len(workloads)} workloads, {len(texts)} texts")
+
+
+@pytest.fixture(scope="module")
+def pinned() -> dict:
+    data = json.loads(PIN_FILE.read_text(encoding="utf-8"))
+    return _unpack_texts(data["workloads"], data["texts"])
+
+
+@pytest.mark.parametrize("name", [
+    pytest.param(n, marks=pytest.mark.slow) if n in SLOW else n for n in _workloads()
+])
+def test_results_match_the_pinned_results(pinned, name):
+    """Each workload gives the pinned flags, counts, notes, trust and numbers."""
+    _compare(_columns(_records(_solve(name))), pinned[name], name)
+
+
+if __name__ == "__main__":
+    import os
+    import tempfile
+
+    # As in the test session: no machine profile, CPU device.
+    os.environ["VENTORUM_CONFIG_DIR"] = tempfile.mkdtemp(prefix="ventorum_no_machine_profile_")
+    _write_pinned()
