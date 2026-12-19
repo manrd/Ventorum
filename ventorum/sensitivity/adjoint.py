@@ -181,8 +181,11 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
     """
     from ventorum.core.datatypes import TabulatedAirfoil
 
-    if ac.bodies:
-        raise GradientScopeError("Adjoint gradients do not support slender bodies.")
+    if ac.bodies and condition.h is not None:
+        raise GradientScopeError("Adjoint gradients with slender bodies require free air.")
+    if ac.bodies and any(key not in (*SCALAR_INPUTS, "nodes") for key in wrt):
+        raise GradientScopeError(
+            "Adjoint gradients with slender bodies support flight conditions and lifting-surface nodes only.")
 
     names = [surface.name for surface in ac.surfaces]
     if len(set(names)) != len(names):
@@ -649,7 +652,7 @@ def _camber_matrices(
 
     import torch
 
-    from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, _ChordPlaneLine
+    from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, _ChordPlaneLine, _joint_profile
     from ventorum.sensitivity.reference import _clamp_closed
 
     n_s = int(lattice.n_strips)
@@ -703,11 +706,12 @@ def _camber_matrices(
                 tip_factor[si] = _tip_camber_factors_torch(tr, pt.params[name],
                                                            camber_frames[si]["lines"])
 
-    def _mean_at(si: int, eta: Any, xi_val: Any, *, derivative: bool = False, dxi: Any = None) -> Any:
+    def _mean_at(si: int, eta: Any, xi_val: Any, *, derivative: bool = False, dxi: Any = None,
+                 physical: bool = False) -> Any:
         xi_arr = np.asarray(xi_val, dtype=float)
         lines = camber_frames[si]["lines"]
-        factor = tip_factor.get(si)
-        if factor is not None and not derivative:
+        factor = None if physical else tip_factor.get(si)
+        if physical or (factor is not None and not derivative):
             # Use the physical profile and the differentiable height factor.
             lines = [getattr(line, "profile", line) for line in lines]
         values = _tensor(np.array([
@@ -735,6 +739,34 @@ def _camber_matrices(
         hi = torch.gather(values, 0, (j + 1)[None])[0]
         return (1.0 - w) * lo + w * hi
 
+    def _moving_fold(fold: dict) -> dict:
+        """Differentiate the profile peaks [chord units] at a fold or junction."""
+        if planform is None:
+            return fold
+        # Keep the choice of common profile. Its peak on the lattice
+        # sets the turn length. A through section moves with the planform.
+        members = []
+        for s, e, peak in fold["members"]:
+            if peak:
+                lines = camber_frames[s]["lines"]
+                knots = np.unique(np.concatenate([[0., 1.], *[line.x for line in lines]]))
+                peak = _mean_at(s, edge_eta[s][e], knots).abs().max()
+            members.append((s, e, peak))
+        moving = dict(fold, members=members)
+        if "joint_height" in fold:
+            # The height transition uses physical profiles before the
+            # tip correction. Sample the same knots as _camber_folds.
+            s, e = fold["surface"], fold["node"]
+            knots = _joint_profile(camber_frames[s], e, physical=True).x
+            target = 0.
+            if "target" in fold:
+                r, j = fold["target"]
+                knots = np.union1d(knots, _joint_profile(camber_frames[r], j, physical=True).x)
+                target = _mean_at(r, edge_eta[r][j], knots, physical=True)
+            own = _mean_at(s, edge_eta[s][e], knots, physical=True)
+            moving["joint_height"] = (own - target).abs().max()
+        return moving
+
     def _joined_offset_weights(si: int, e: int, xi_val: np.ndarray | float) -> Any:
         xi_arr = np.asarray(xi_val, dtype=float)
         single = xi_arr.ndim == 0
@@ -742,18 +774,10 @@ def _camber_matrices(
             xi_arr = xi_arr[None]
         K = xi_arr.shape[0]
         w = _zeros((K, E_total))
-        members = camber_frames[si]["joined"].get(e, [(si, e)])
+        members = camber_frames[si]["offset_group"].get(e, [(si, e)])
         scale = 1.0 / len(members)
         for s_m, e_m in members:
             z_m = _mean_at(s_m, edge_eta[s_m][e_m], xi_arr)
-            target = camber_frames[s_m].get("interior_target", {}).get(e_m)
-            if target is not None:
-                # Keep the excess height on this interior edge only.
-                joint, s, end = target
-                excess = _mean_at(s_m, edge_eta[s_m][joint], xi_arr) - _mean_at(s, edge_eta[s][end], xi_arr)
-                if (s_m, e_m) == (si, e):
-                    w[:, edge_start[s_m] + e_m] += excess
-                z_m = z_m - excess
             w[:, edge_start[s_m] + e_m] += scale * z_m
             for (s, end), start in targets.get(s_m, ()):
                 w[:, start + e_m] += scale * _mean_at(s, edge_eta[s][end], xi_arr)
@@ -882,6 +906,7 @@ def _camber_matrices(
         "W_hfar1": W_hfar1,
         "z_c": torch.as_tensor(z_c, dtype=dtype, device=device),
         "z_target": z_target,
+        "folds": [_moving_fold(f) for frame in camber_frames for f in frame["folds"]],
         "slope": torch.as_tensor(slope, dtype=dtype, device=device),
         "strip_camber": torch.as_tensor(strip_camber, dtype=torch.bool, device=device),
         "camber_panel_mask": torch.as_tensor(camber_panel_mask, dtype=torch.bool, device=device),
@@ -984,8 +1009,8 @@ def build_reference(
 
     # Leg-force rule of each chordwise leg (a-legs, then b-legs), as in the
     # production loads (ventorum.aero.loads.leg_force_rules). The rule is a
-    # property of the mesh topology; it does not change with the geometry
-    # inputs of the gradient.
+    # property of the mesh topology. At a joined tip the interior leg
+    # weights also depend on the moving chords and strip widths.
     from ventorum.aero.loads import LEG_FREE, leg_force_rules
 
     _, leg_scale, leg_kind = leg_force_rules(lattice)
@@ -1033,12 +1058,17 @@ def build_reference(
         "left_panels": _l(left_panels),
         "leg_keep_normal": _t("lkn", leg_keep_normal),
         "leg_scale": _t("lsc", np.asarray(leg_scale, dtype=float)),
+        "leg_blends": [(edge, ends, _l(rows)) for edge, ends, rows in lattice.geom_cache.get("leg_blends", ())],
         # Leg chains of the strips with geometric camber (VortexLattice.leg_next).
         "leg_next": (None if getattr(lattice, "leg_next", None) is None or not np.any(lattice.leg_next)
                      else torch.as_tensor(np.asarray(lattice.leg_next, dtype=bool), device=device)),
         "accum": accum,
         "origin": None,
     }
+    if "body_model" in lattice.geom_cache:
+        build["body_model"] = lattice.geom_cache["body_model"]
+        build["body_panels"] = panel_strip
+        build["body_unknowns"] = strip_of_unknown
     if collocation == "llt":
         from ventorum.core.trust import _llt_weissinger_mask
 
@@ -1079,10 +1109,6 @@ def build_reference(
     build["ctrl_chord"] = chord_map
     camber_data = _camber_matrices(lattice, xi, chord_map, device, dtype)
     build["camber_data"] = camber_data
-    # Folds of the reference surfaces for the blend of the mean-line offset
-    # (geometry.lattice.camber_span_field); a property of the mesh.
-    frames = getattr(lattice, "camber_frames", None) or lattice.geom_cache.get("camber_frames") or []
-    build["camber_folds"] = [f for frame in frames for f in frame.get("folds", [])]
     if camber_data is not None:
         build["strip_camber"] = camber_data["strip_camber"]
     tables, lin_mask = _airfoil_tables(lattice, unknown_panels, device, dtype)
@@ -1427,6 +1453,9 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         raise ValueError(f"Flight condition has a non-finite height {condition.h!r}.")
     validate_aircraft(ac)
     solver = make_solver(canonical)
+    # The VLM reference model keeps the shared trailing-edge node map of the
+    # load code. The flight and node derivatives use the same wake cores as
+    # the solves, also at equal strip widths.
     result = solver.solve(ac, condition, st)
     if canonical == "nonlinear" and not bool(result.converged):
         last = result.residual_history[-1] if result.residual_history else float("nan")
@@ -2206,6 +2235,8 @@ def _case_notes(prep: dict, ins: tuple[str, ...]) -> list[str]:
                 "antisymmetric control moves the opposite way.")
     notes.extend(_nonlinear_notes(model))
     notes.extend(_table_notes(model))
+    if "body_model" in model.b:
+        notes.append("The body geometry and the set of surfaces that receive body wash stay fixed.")
     if prep["canonical"] in ("linear", "nonlinear") and ("nodes" in ins or "planform" in ins):
         notes.append(LLT_NODE_NOTE)
     return notes

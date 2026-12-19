@@ -1,6 +1,6 @@
 # Add a slender body to a wing and tail
 
-Use `vlm`, `linear` or `nonlinear` in free air. Keep the wing continuous
+Use `vlm`, `linear` or `nonlinear` in free air or above flat ground. Keep the wing continuous
 to the symmetry plane. A gap at the fuselage would put free vortex ends
 at the wing roots.
 
@@ -71,7 +71,7 @@ Each `BodyLoads` entry gives the direct contribution in input order.
 Its `force` [N] and `moment` [N m] use geometry axes. The moment is about
 the solver reference point. The coefficients use the same axes and
 reference values as the totals. Positive `Cm` is nose up. Positive `Cn`
-is nose right. A closed, straight body in uniform flow can have a moment
+is nose right. In free air a closed, straight body in uniform flow can have a moment
 with zero net lift and side force. A finite base can give both forces.
 The change in tail lift appears in the surface results.
 The solver uses the Munk moment with Multhopp's elliptic-section weighting,
@@ -81,6 +81,50 @@ Use `analyze_sweep` for several angles. With `solve_batch`, first call
 the solver's `build` method with the aircraft. It takes a copy of the
 bodies. Build again after a geometry change. The low-level mesh builder
 `build_lattice` makes only the lifting surfaces.
+
+## Check ground clearance and image loads
+
+Set `FlightCondition.h` to the height of the moment reference point
+in m. For other height conventions use `analyze_ground_effect`.
+This example uses the aircraft above.
+
+```python
+from ventorum.ground_effect import analyze_ground_effect
+
+near = analyze_ground_effect(aircraft, h=1.5, alpha_deg=4.0,
+                             phi_deg=2.0, height_ref="ref", solver="vlm")
+print(near.h_min, near.h_tip_left, near.h_tip_right)
+print(near.phi_strike_limit)
+for load in near.solver_result.details["body_loads"]:
+    print(load.force, load.moment)
+```
+
+The minimum clearance includes each body skin. The tip heights still
+refer to the main wing. Use `height_ref="min"` to specify the gap to
+the lowest part. A belly, a float or a tail cone can touch first.
+The strike check includes the part aft of `separation_x`.
+Contact raises `GroundStrikeError`. A `GroundEffectSweep` marks that
+case in `is_strike` and keeps the other cases. The lifting-line
+clearance limit also uses the smallest gap.
+
+The direct body load includes suction toward the ground and the
+change in moment. An exposed tail also receives the reflected body
+wash. Use `isolated_loads` only for the free-air contribution.
+The [image model](../theory/bodies.md#slender-bodies-above-a-plane)
+uses one reflection. It cannot resolve flow in a narrow gap. Check
+clearance and mesh convergence before you use the result.
+
+Hinge moments use the ground plane of the result. Both the section and
+chordwise modes include the direct and reflected body wash on an exposed
+tail. A surface that crosses a body receives no hinge wash. The image
+uses the same one-reflection model and narrow-gap limits as the body
+loads. See [Control surfaces](../theory/control_surfaces.md#hinge-moments).
+
+`height_derivatives` uses the smaller of the surface probe clearance
+and the exact body skin clearance for `h_min_m`. The height step is
+`h_step` times this gap. Each change of attitude moves the lowest
+point on the skin. The solver checks the skin against each new plane,
+including when it checks the final surface mesh.
 
 ## Limits
 
@@ -92,12 +136,22 @@ bodies. Build again after a geometry change. The low-level mesh builder
   `e` uses the lift of the surfaces only, including the effect of wash.
   Compute
   [parasite drag](../theory/parasite_drag.md) separately.
-- Use free air only. The lattice solvers reject ground effect with bodies.
-  Fourier, 3D panel, viscous and unsteady analyses raise `ValidityError`
+- Fourier, 3D panel, viscous and unsteady analyses raise `ValidityError`
   for aircraft with bodies. Agent tools report `invalid_method` for
   this error.
-- Body cases run on the CPU. Check `result.details["dispatch"]` for the
-  reason. Adjoint gradients raise `GradientScopeError`.
+- The lattice solvers support bodies on the CPU and GPU in free air.
+  A body case in ground effect runs on the CPU. Check
+  `result.details["dispatch"]` for the selected device and precision.
+  The GPU computes the body loads and wash in double precision with
+  either lattice kernel backend. In `float32` the lattice system is
+  single precision. A lateral coefficient (`CY`, `Cl` or `Cn`) near a
+  cancellation of large panel loads then has that round-off size.
+  Compare it with a floor that scales with `CL`, or use `float64`.
+- Use `gradients`, `gradient_vjp` or `check_gradients` for flight inputs
+  and lifting-surface nodes. Keep the body geometry fixed. Check that
+  a small node displacement keeps the same surfaces clear of the body.
+  A change in the set of exposed tails can cause a jump in the loads.
+  Other gradient input groups raise `GradientScopeError`.
 
 Run `python examples/16_wing_body.py` to compare the same lifting
 surfaces with and without the fuselage.

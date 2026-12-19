@@ -166,6 +166,12 @@ vertical components. It is zero on the main wing, its joined surfaces
 and any tail that crosses a body. The tail can still change the wing
 circulation through the induced flow. The [body rates](rotation_rates.md)
 give the velocity $\mathbf v_\Omega$ (m/s) about the moment reference point.
+With a ground plane, both modes use the ground plane of the result for the
+body wash. They bind the body model to that plane, so an exposed tail
+receives the direct and reflected body fields. Surfaces that cross the body
+receive no wash. The reflected body field uses the one-reflection model
+described in [Slender bodies above a plane](bodies.md#slender-bodies-above-a-plane),
+including its narrow-gap limits.
 
 ### Thin-airfoil section hinge moment
 
@@ -197,7 +203,8 @@ of the camber line itself.
 
 The solved effective angle already includes the effect of body wash.
 For the strip dynamic pressure, evaluate the onset at the quarter-chord
-midpoint $P_i$ of each strip, even at zero body rates.
+midpoint $P_i$ of each strip, even at zero body rates. In ground effect,
+the body wash uses the result ground plane, as in the surface loads.
 
 $$
 \mathbf U_{\mathrm{qc},i} = \mathbf V_\infty + \mathbf v_\Omega(P_i)
@@ -225,6 +232,10 @@ Here $\Gamma$ is the panel circulation in m$^2$/s and $\mathbf l$ is the
 deflected bound segment vector in m. The induced velocity $\mathbf v(P)$
 in m/s includes all horseshoes, the ground images and the wake of the case.
 At Mach > 0 it uses the Goethert mapping, as in the near-field loads.
+In ground effect the body wash $\delta\mathbf u_T(P)$ includes both the
+direct and reflected body fields of the result ground plane. Surfaces that
+cross the body receive no wash. The direct body field and its ground image
+use the same one-reflection model as the surface loads.
 
 Sum the moments of these forces about the hinge axis of each strip to
 get $H$. The flap turns about this axis on the undeflected mean surface.

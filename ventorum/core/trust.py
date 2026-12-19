@@ -11,12 +11,17 @@ prediction. Envelope rules for conditions where the method in use is known
 to be weak add penalties; these rules are caps on the score (they are not
 calibrated):
 
-* All methods are inviscid and incompressible and use thin-wing theory. In
-  ground effect, thickness and viscous effects grow when the gap is small
-  compared with the chord; the limits below are stated in h/c.
+* All methods are inviscid and incompressible. The lifting line and the
+  vortex lattice use thin-wing theory. The 3D panel method models the
+  section thickness. In ground effect, viscous effects (and thickness
+  effects for the thin-wing methods) grow when the gap is small compared
+  with the chord; the limits below are stated in h/c.
 * With tabulated section polars, the stall limits come from each polar
   (its maximum Cl and the angle of that maximum), and a section angle
   outside the table (where the end values are used) lowers the score.
+* Sideslip above 5 deg in magnitude limits the score. The calibration
+  excludes side force, roll, yaw and their derivatives, even at zero
+  sideslip. See :func:`_sideslip_outcome`.
 * A wing of low aspect ratio at a high angle of attack can get vortex lift
   from its side edges or leading edges. Potential flow omits this lift.
   E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings
@@ -132,6 +137,20 @@ FLOAT32_RESIDUAL_WARNING = 1.0e-4
 #: :func:`ventorum.geometry.lattice.control_edge_steps`).
 _SAW_TOOTH_RUN = 3
 
+#: Numerical-health penalty [-] of a saw-tooth in the spanwise circulation:
+#: the rule ``numerical`` adds it when a surface has at least
+#: :data:`_SAW_TOOTH_RUN` consecutive sign changes of the strip-to-strip step.
+#: A code setting, not calibrated.
+_SAW_TOOTH_PENALTY = 0.40
+
+#: Numerical-health penalty [-] of a strip spike in the converged primary
+#: post-stall root of the viscous lifting line: the rule ``numerical`` adds
+#: it when the strip angles have a sharp turn or a one-strip stall region (see
+#: :func:`ventorum.viscous.alpha_correction._strip_spike_strips`). The value
+#: is the same as :data:`_SAW_TOOTH_PENALTY`. These two numerical indicators
+#: are independent and their penalties add. A code setting, not calibrated.
+_STRIP_SPIKE_PENALTY = _SAW_TOOTH_PENALTY
+
 #: Thresholds of the low-aspect-ratio vortex-lift rule (vortex lattice).
 LOW_AR_SIDE_EDGE_AR = 2.0
 LOW_AR_SIDE_EDGE_ALPHA_DEG = 10.0
@@ -246,6 +265,18 @@ PANEL3D_CD_PRESSURE_COARSE_NOTE = (
     "with {n_chord} chordwise panels (below " + str(PANEL3D_CD_PRESSURE_MIN_N_CHORD) + "). "
     "Use the Trefftz-plane CDi as the induced drag."
 )
+
+#: Smallest chordwise panel count per side [-] of an explicit vortex-lattice
+#: grid on a cambered main surface before the trust warning. A chordwise mesh
+#: study on cambered sections found that an explicit coarse grid can change
+#: the sign of the pitching moment: NACA 23012 at aspect ratio 40 with 4
+#: uniform chord rows gave a pitching moment of opposite sign to the 2D panel
+#: reference and to finer grids. The study starts at 16 uniform rows and
+#: repeats at 32 with the same control option. The automatic count is at
+#: least 16 when a surface has a mean line (``CONTROL_MIN_AUTO_N_CHORD``).
+#: The note has no penalty: the score, the rating and the factors do not
+#: change.
+_VLM_CAMBER_MIN_N_CHORD = 16
 
 #: Far-field kernel trust note in ground effect [-].
 PANEL3D_FAR_FIELD_GROUND_NOTE = (
@@ -727,6 +758,105 @@ def _error_model_messages(
     return warnings, recs
 
 
+def _camber_chord_note(n_chord: int, surface: str | None = None) -> str:
+    """Return the trust warning of an explicit coarse chordwise VLM grid on a cambered main surface.
+
+    The chordwise mesh study of cambered sections found that an explicit grid
+    with fewer than ``_VLM_CAMBER_MIN_N_CHORD`` chord panels per side can change
+    the sign of the pitching moment. The note applies only to a main surface
+    with nonzero geometric camber, not to a flat symmetric mean line. The note
+    adds no penalty: the score, the rating and the factors do not change.
+
+    Parameters
+    ----------
+    n_chord : int
+        Chordwise panels per side [-], from 2 to
+        ``_VLM_CAMBER_MIN_N_CHORD - 1``.
+    surface : str or None, optional
+        Name of the main surface.
+
+    Returns
+    -------
+    str
+        The warning text. It tells the user to repeat the case with at least
+        ``_VLM_CAMBER_MIN_N_CHORD`` chord rows.
+    """
+    where = f"[{surface}] " if surface else ""
+    return (
+        f"{where}Explicit chordwise grid with {int(n_chord)} chordwise panels per side on a cambered "
+        f"main surface (below {_VLM_CAMBER_MIN_N_CHORD}). The panel loads supply the camber moment in place "
+        "of the polar Cm0. A coarse chordwise grid can change the sign of the pitching moment. "
+        f"Repeat the case with at least {_VLM_CAMBER_MIN_N_CHORD} chord rows."
+    )
+
+
+def _surface_has_geometric_camber(lattice: VortexLattice | None, surface_index: int = 0) -> bool:
+    """Return True when a lattice surface lies on a cambered mean line.
+
+    The lattice marks every surface with a section mean line in
+    ``geometric_camber``, including symmetric mean lines with zero camber. This
+    check also reads the mean-line ordinates of the surface. It uses the
+    mean-line frames when the lattice has them, and the lattice camber flag
+    otherwise.
+
+    Parameters
+    ----------
+    lattice : VortexLattice or None
+        Vortex lattice geometry.
+    surface_index : int, optional
+        Index of the surface in ``lattice.surfaces``.
+
+    Returns
+    -------
+    bool
+        True when the surface has a mean line with nonzero camber. A surface
+        with a flat symmetric mean line, or without a mean line, gives False.
+    """
+    if lattice is None:
+        return False
+    camber = getattr(lattice, "geometric_camber", None)
+    strip_surface = getattr(lattice, "strip_surface", None)
+    if camber is None or strip_surface is None:
+        return False
+    index = int(surface_index)
+    on_surface = np.asarray(strip_surface) == index
+    if not np.any(on_surface & np.asarray(camber, dtype=bool)):
+        return False
+    frames = getattr(lattice, "camber_frames", None)
+    if frames and 0 <= index < len(frames):
+        lines = frames[index].get("lines") or ()
+        for line in lines:
+            if line is None:
+                continue
+            z = np.asarray(getattr(line, "z", ()), dtype=float)
+            if z.size and np.any(np.abs(z) > 1e-12):
+                return True
+        return False
+    return bool(getattr(lattice, "has_camber_offset", False))
+
+
+def _main_surface_has_geometric_camber(lattice: VortexLattice | None, main_surface: int = 0) -> bool:
+    """Return True when the main surface of a lattice lies on a cambered mean line.
+
+    This is the main-surface form of :func:`_surface_has_geometric_camber`.
+
+    Parameters
+    ----------
+    lattice : VortexLattice or None
+        Vortex lattice geometry.
+    main_surface : int, optional
+        Index of the main surface in ``lattice.surfaces``.
+
+    Returns
+    -------
+    bool
+        True when the main surface has a mean line with nonzero camber. A
+        surface with a flat symmetric mean line, or without a mean line, gives
+        False.
+    """
+    return _surface_has_geometric_camber(lattice, main_surface)
+
+
 def control_chord_note(n_chord: int) -> str:
     """Return the trust note of a deflected control with too few chordwise panels.
 
@@ -798,12 +928,79 @@ def polar_gap_note(n_reads: int, n_strips: int, n_dropped: int, n_polars: int) -
     )
 
 
+def _strip_spike_note(strip_indices: Sequence[int]) -> str:
+    """Return the trust warning of a strip spike in the strip angles [rad].
+
+    Parameters
+    ----------
+    strip_indices : sequence of int
+        Full-span strip indices [0 to n_strips - 1] at the centre of each
+        spike. The warning names them when the sequence is not empty.
+
+    Returns
+    -------
+    str
+        The warning text.
+    """
+    indices = [int(i) for i in strip_indices]
+    if indices:
+        label = ", ".join(str(i) for i in indices)
+        head = f"Strip spike at strip {label}" if len(indices) == 1 else f"Strip spike at strips {label}"
+    else:
+        head = "Strip spike"
+    return (
+        f"{head}: the strip angles have a sharp turn or one strip has a different stall state from its "
+        "neighbours. This is a probable numerical problem. Check the strip angles and repeat with a finer "
+        "spanwise mesh."
+    )
+
+
 def _negligible_side_force(CY: float | None, CY_farfield: float | None) -> bool:
     """Return True when the near-field and far-field side forces are below the CY floor."""
     for v in (CY, CY_farfield):
         if v is not None and _is_finite(v) and abs(float(v)) > NEAR_FAR_FLOOR_CY:
             return False
     return True
+
+
+def _sideslip_outcome(beta: float, solver: str, ground: bool) -> tuple[float, str]:
+    """Return the envelope penalty and warning for nonzero sideslip [rad].
+
+    Goodman and Brewer (1948, NACA TN 1669) measured local roll slopes.
+    Poland et al. (2026, Figs. 11 and 13) and DeVoria and Mohseni (2017,
+    Fig. 10) show how the discrepancies depend on the load and the wing.
+    The steps are conservative rating limits. No experiment calibrates
+    these penalties.
+    """
+    angle = abs(beta)
+    # Select the interval in radians before rounding the displayed angle.
+    if angle > math.radians(10):
+        penalty, interval = 0.40, "|beta| > 10 deg"
+    elif angle > math.radians(5):
+        penalty, interval = 0.20, "5 < |beta| <= 10 deg"
+    else:
+        penalty, interval = 0.0, "0 < |beta| <= 5 deg"
+    message = (
+        f"Sideslip (beta {math.degrees(beta):.6g} deg, rounded). The rating uses {interval}. "
+        "Errors in side force CY, roll Cl, "
+        "yaw Cn and their sideslip derivatives are uncalibrated. "
+    )
+    if penalty > 0:
+        message += (
+            f"Outside the local comparison range of +/-5 deg, the score is at most {1 - penalty:.2f}. "
+            "Check for flow separation. Compare the loads with measurements. "
+        )
+    if solver in LIFTING_LINE_SOLVERS:
+        message += "The roll response of a planar wing can have the wrong sign. "
+    elif solver in ("panel3d", "3dp"):
+        message += ("The wake follows the flow parallel to the ground. " if ground else
+                    "The wake follows the body x axis. Check roll, yaw and induced drag. ")
+    elif solver == "vlm":
+        message += ("The wake follows the free stream. " if ground else
+                    "Check sensitivity to wake direction with the body and free-stream options. ")
+    if ground:
+        message += "Sideslip in ground effect has no separate validated range. Check bank and both tip gaps."
+    return penalty, message.rstrip()
 
 
 def near_far_lateral_warnings(
@@ -913,6 +1110,76 @@ _WAKE_FOLD_NOTE = (
 )
 
 
+def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -> tuple:
+    """Select possible target rows and keep the squared strip radii [m^2].
+
+    For a ray with non-negative x direction and zero y direction, the
+    y gap is constant. A negative x gap can only grow in magnitude.
+    Both give lower bounds on the distance. Keep complete rows so the
+    projection has the same shape along the strip axis as the full scan.
+    """
+    from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
+
+    source2 = lattice.rc.reshape(-1, lattice.n_chord).max(axis=1)**2
+    target2 = (CROSS_SURFACE_CORE_FRACTION * lattice.width)**2
+    batches = []
+    if forward:
+        # A straight wing often needs no pair tests at all.
+        gap = min(lattice.te_left[:, 0].min(), lattice.te_right[:, 0].min()) - lattice.cp[:, 0].max()
+        limit2 = source2.max()
+        if (groups != groups[0]).any():
+            limit2 += target2.max()
+        if gap > 0.0 and gap * gap >= limit2:
+            return source2, target2, batches
+
+    # Preserve the original block and side order even when rows drop out.
+    block = max(1, 65536 // lattice.n_strips)
+    for start in range(0, lattice.n_panels, block):
+        rows = np.arange(start, min(start + block, lattice.n_panels))
+        if forward:
+            strips = lattice.panel_strip[rows]
+            radius2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
+            points = lattice.cp[rows]
+        for side, origins in enumerate((lattice.te_left, lattice.te_right)):
+            if forward:
+                dx = np.minimum(points[:, None, 0] - origins[:, 0], 0.0)
+                dy = points[:, None, 1] - origins[:, 1]
+                keep = ((dx * dx < radius2) & (dy * dy < radius2)).any(axis=1)
+                if keep.any():
+                    batches.append((rows[keep], side))
+            else:
+                batches.append((rows, side))
+    return source2, target2, batches
+
+
+def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarray) -> tuple:
+    """Reuse a row selection only while all its inputs have the same values."""
+    from ventorum.geometry import lattice as lattice_module
+
+    cache = lattice.geom_cache
+    if not hasattr(cache, "__dict__"):
+        return _wake_core_rows(lattice, forward, groups)
+
+    # The owner of a read-only view can still edit its storage. Compare
+    # exact bytes in logical order, including the type and shape of each array.
+    inputs = (lattice.cp, lattice.te_left, lattice.te_right, lattice.panel_strip,
+              lattice.panel_length, lattice.width, groups)
+    # The source core radii (lattice.rc) and the target core radii use the
+    # module core fractions when this function runs. Keep them in the key.
+    geometry = (lattice.n_chord, lattice.n_panels, lattice.n_strips,
+                lattice_module.CORE_RADIUS_FRACTION, lattice_module.CROSS_SURFACE_CORE_FRACTION,
+                [(a.shape, a.dtype, a.tobytes()) for a in inputs])
+    # Keep the selection outside stored histories. A clear of the mapping
+    # leaves these attributes in place, so check the contents on every use.
+    key = "_wake_rows_forward" if forward else "_wake_rows_general"
+    entry = getattr(cache, key, None)
+    if entry is not None and entry[0] == geometry:
+        return entry[1]
+    rows = _wake_core_rows(lattice, forward, groups)
+    setattr(cache, key, (geometry, rows))
+    return rows
+
+
 def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | None:
     """Return the VLM trust note for a control point inside a wake core.
 
@@ -921,32 +1188,27 @@ def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | N
     two rays. Check the largest source core and add the target core in
     quadrature only between different sheets, as in the velocity kernel.
     """
-    from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
-
-    source = lattice.rc.reshape(-1, lattice.n_chord).max(axis=1)
+    forward = direction[0] >= 0.0 and direction[1] == 0.0
+    # Equal copies can share the rows. Always project with this copy's edges and groups.
     groups = lattice.strip_core_group
     if groups is None:
         groups = lattice.strip_surface
-    # Limit the temporary arrays even for a lattice with many strips.
-    block = max(1, 65536 // lattice.n_strips)
-    for start in range(0, lattice.n_panels, block):
-        rows = slice(start, start + block)
+    source2, target2, batches = _wake_core_selection(lattice, forward, groups)
+    edges = (lattice.te_left, lattice.te_right)
+    for rows, side in batches:
         strips = lattice.panel_strip[rows]
-        other = groups[strips, None] != groups
-        target = CROSS_SURFACE_CORE_FRACTION * lattice.width[strips, None]
-        rc2 = source**2 + other * target**2
-        for origins in (lattice.te_left, lattice.te_right):
-            delta = lattice.cp[rows, None] - origins
-            delta -= np.maximum(delta @ direction, 0.0)[..., None] * direction
-            distance2 = np.einsum("ijk,ijk->ij", delta, delta)
-            hit = distance2 < rc2
-            if hit.any():
-                i, j = np.unravel_index(hit.argmax(), hit.shape)
-                return (
-                    f"{_WAKE_CORE_PREFIX}{j} passes within one core radius of control point "
-                    f"{start + i}. The gap is {math.sqrt(distance2[i, j]):.4g} m and the core "
-                    f"radius is {math.sqrt(rc2[i, j]):.4g} m. Check the loads on a second mesh."
-                )
+        rc2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
+        delta = lattice.cp[rows, None] - edges[side]
+        delta -= np.maximum(delta @ direction, 0.0)[..., None] * direction
+        distance2 = np.einsum("ijk,ijk->ij", delta, delta)
+        hit = distance2 < rc2
+        if hit.any():
+            i, j = np.unravel_index(hit.argmax(), hit.shape)
+            return (
+                f"{_WAKE_CORE_PREFIX}{j} passes within one core radius of control point "
+                f"{rows[i]}. The gap is {math.sqrt(distance2[i, j]):.4g} m and the core "
+                f"radius is {math.sqrt(rc2[i, j]):.4g} m. Check the loads on a second mesh."
+            )
     return None
 
 
@@ -3105,11 +3367,11 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
         return []
     total_names = ("CL", "CY", "Cl", "Cm", "Cn", "Cn_stability", "CDi", "CDp", "CD_total")
     try:
-        values = np.array([[case.get(name, 0.0) for name in total_names] for case in cases], dtype=float)
-        # None has no check in the scalar path. Its conversion is NaN, so
-        # use a separate presence mask instead of dropping all NaNs.
-        present = np.array([[case.get(name) is not None for name in total_names] for case in cases])
-        finite = (np.isfinite(values) | ~present).all(axis=1)
+        # None has no scalar check. Replace only absent values, so a
+        # real NaN still selects the scalar diagnostic for its case.
+        values = np.array([[0.0 if (v := case.get(name)) is None else v for name in total_names]
+                           for case in cases], dtype=float)
+        finite = np.isfinite(values).all(axis=1)
     except (TypeError, ValueError, OverflowError):
         finite = np.zeros(len(cases), dtype=bool)
     geometry_cache: dict = {}
@@ -3132,10 +3394,12 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
         solver, _, sweep_deg, taper, control_values, _ = geometry
         condition = case.get("condition")
         local_speed = case.get("local_speed_max")
-        mach_values = (() if condition is None else
-                       (condition.V_inf, getattr(condition, "rho", RHO_SL), getattr(condition, "mach", None),
-                        local_speed))
-        mach_key = tuple((type(v), v) for v in mach_values)
+        mach_key = ()
+        if condition is not None:
+            speed = condition.V_inf
+            rho = getattr(condition, "rho", RHO_SL)
+            mach = getattr(condition, "mach", None)
+            mach_key = (type(speed), speed, type(rho), rho, type(mach), mach, type(local_speed), local_speed)
         if mach_key not in mach_cache:
             mach_cache[mach_key] = _compressibility_outcome(condition, local_speed)
         hc = case.get("h_over_c")
@@ -3145,8 +3409,9 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
             None if hc is None or not _is_finite(hc) else float(hc), control_values,
         )
         # Keep numpy scalar promotion rules for non-native inputs.
-        vector_bands = all(type(case.get(name, 0.0)) is float or case.get(name, 0.0) is None
-                           for name in ("CL", "CDi", "CD_total"))
+        cl, cdi, cd_total = case.get("CL"), case.get("CDi"), case.get("CD_total")
+        vector_bands = ((type(cl) is float or cl is None) and (type(cdi) is float or cdi is None)
+                        and (type(cd_total) is float or cd_total is None))
         context = {"geometry": geometry, "mach": mach_cache[mach_key], "model": model,
                    "finite_totals": bool(finite[k]), "defer_uncertainty": vector_bands}
         results.append(_evaluate_aerodynamic_trust_case(**case, _batch_context=context))
@@ -3458,6 +3723,7 @@ def _evaluate_aerodynamic_trust_case(
     reverse_flow_strips: Sequence[int] | None = None,
     local_speed_max: float | None = None,
     section_feedback_margin: float | None = None,
+    strip_spike_strips: Sequence[int] | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation."""
@@ -3642,15 +3908,21 @@ def _evaluate_aerodynamic_trust_case(
         hc = float(h_over_c)
         if hc < 0.1:
             ground_pen = 0.45
-            warnings.append(
-                f"Extreme ground proximity (h_min/c={hc:.3f} < 0.1): thin-wing theory without thickness "
-                "or viscous effects; real thick sections can lose lift here."
-            )
+            proximity = f"Extreme ground proximity (h_min/c_max={hc:.3f} < 0.1)."
         elif hc < 0.3:
             ground_pen = 0.20
-            warnings.append(
-                f"Strong ground effect (h_min/c={hc:.3f} < 0.3): thickness and viscous effects are not modelled."
-            )
+            proximity = f"Strong ground effect (h_min/c_max={hc:.3f} < 0.3)."
+        if ground_pen:
+            panel = solver in ("panel3d", "3dp")
+            if panel:
+                limit = ("The 3D panel method includes section thickness. It does not model viscous flow "
+                         "in the gap. Check the loads with a finer mesh near the ground.")
+            else:
+                limit = "The ground model uses thin-wing theory without thickness or viscous effects in the gap."
+            if hc < 0.1:
+                limit += (" Viscous effects in the gap, which this method does not model, can change the loads here."
+                          if panel else " Real thick sections can lose lift here.")
+            warnings.append(f"{proximity} {limit}")
         if (hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
             warnings.append(
@@ -3661,7 +3933,7 @@ def _evaluate_aerodynamic_trust_case(
         if not is_llt and n_chord is not None and n_chord > 0 and (max_chord_over_c / n_chord) > hc:
             warnings.append(
                 f"Chordwise panels ({n_chord} on the largest chord) are longer "
-                f"than the ground gap (h_min/c={hc:.3f})."
+                f"than the ground gap (h_min/c_max={hc:.3f})."
             )
             recommendations.append("Increase n_chord so that c/n_chord < h_min.")
     penalties["ground_proximity"] = ground_pen
@@ -3732,11 +4004,15 @@ def _evaluate_aerodynamic_trust_case(
             case_scale = float(np.abs(np.concatenate(gammas)).max()) if sizes else None
             n_run = max((_sign_change_run(g, case_scale=case_scale) for g in gammas), default=0)
         if n_run >= _SAW_TOOTH_RUN:
-            num_pen += 0.40
+            num_pen += _SAW_TOOTH_PENALTY
             warnings.append(
                 f"Spanwise circulation oscillates ({n_run} consecutive sign changes of the strip-to-strip "
                 "step): probable numerical problem."
             )
+    spike_strips = () if strip_spike_strips is None else tuple(int(s) for s in strip_spike_strips)
+    if spike_strips:
+        num_pen += _STRIP_SPIKE_PENALTY
+        warnings.append(_strip_spike_note(spike_strips))
     penalties["numerical"] = num_pen
 
     # 6b. Condition number of the system matrix ----------------------------------------------
@@ -3775,9 +4051,9 @@ def _evaluate_aerodynamic_trust_case(
         warnings.append(morino_kutta_note(kutta_residual))
 
     # 7. Near-field and far-field lateral values (a warning only, no penalty) -------------------
+    beta = getattr(condition, "beta", None)
     warnings.extend(near_far_lateral_warnings(
-        CY, CY_farfield, Cn_stability, Cn_trefftz,
-        beta=None if condition is None else getattr(condition, "beta", None),
+        CY, CY_farfield, Cn_stability, Cn_trefftz, beta=beta,
     ))
 
     # 8. 3D panel method: mesh adequacy and discretization-error indicators -------------------
@@ -3805,6 +4081,12 @@ def _evaluate_aerodynamic_trust_case(
         if float(section_feedback_margin) < WARN_MARGIN:
             penalties["section_slope_feedback"] = SECTION_FEEDBACK_PENALTY
             warnings.append(feedback_warning(float(section_feedback_margin)))
+
+    # The sideslip limit also applies when both lateral loads are below the comparison floors.
+    if beta is not None and beta != 0.0 and _is_finite(beta) and solver != "fourier":
+        ground = h_over_c is not None or getattr(condition, "h", None) is not None
+        penalties["sideslip"], message = _sideslip_outcome(float(beta), solver, ground)
+        warnings.append(message)
 
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))

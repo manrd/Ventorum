@@ -143,6 +143,16 @@ def view(t: torch.Tensor, dtype):
     return warp_view(t, dtype)
 
 
+def _torch_view(t: torch.Tensor, dtype):
+    """Pass the tensor directly to a PyTorch kernel."""
+    return t
+
+
+def _argument_view(k):
+    """Use the backend of the selected kernels for all their arguments."""
+    return _torch_view if getattr(k, "backend", "warp") == "torch" else warp_view
+
+
 def warp_view(t: torch.Tensor, dtype):
     """Return a Warp array view of the CUDA tensor *t* (no copy); the view keeps *t* alive.
 
@@ -596,6 +606,7 @@ class CaseData:
             img = "_i" if self.n_img else ""
             z2v = _const("z2v")
         self._views: dict = {}
+        view = self._argument_view = _argument_view(dl.k)
         self._w = {
             "D": view(self.D_T, dl.k.vec), "GK": view(self.GK, wp.vec3d), "GO": view(self.GO, wp.float64),
         }
@@ -615,7 +626,7 @@ class CaseData:
         key = (id(t), dtype)
         v = self._views.get(key)
         if v is None:
-            v = self._views[key] = view(t, dtype)
+            v = self._views[key] = self._argument_view(t, dtype)
         return v
 
     def struct(self, pts: PointSet):
@@ -635,6 +646,7 @@ class CaseData:
         v3 = {"dxTh": z3v, "dxTl": z3v, "dTh": z3s, "dTl": z3s}
         if self.pre:
             K, m = self.K, pts.m
+            view = self._argument_view
             sfx = ("", "_i") if self.n_img else ("",)
             for x in sfx:
                 for name in ("dxPh", "dxPl"):
@@ -697,6 +709,7 @@ def residual(MT: torch.Tensor, x: torch.Tensor, b: torch.Tensor, diag64: torch.T
     K, n = b.shape
     out = torch.empty((K, n), dtype=_F64, device=b.device)
     dg = diag64 if diag64 is not None else b
+    view = _argument_view(kern)
     T = wp.float64 if MT.dtype == torch.float64 else wp.float32
     launch(kern.residual, (K, n), [view(MT, T), view(x.contiguous(), wp.float64), view(b.contiguous(), wp.float64),
                                    view(dg.contiguous(), wp.float64), 0 if diag64 is None else 1, view(out, wp.float64)])
@@ -956,6 +969,7 @@ def llt_tensors(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, wan
 def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
     """Evaluate physical or Weissinger points [m]. Store row i, column j at [k, j, i]."""
     k = dl.k
+    view = _argument_view(k)
     K, n = k1 - k0, md["n"]
     pts = md["section"] if section else md["pts"]
     fv, fn = dl.fixed(md, want_v=True, section=section)
@@ -977,6 +991,7 @@ def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
 def llt_force_velocity(dl, md, cs, g):
     """Contract the physical tensor after a swept Newton solve. Return velocity [m/s]."""
     K, n = g.shape
+    view = _argument_view(dl.k)
     Vt, _ = _llt_influence(dl, md, cs, 0, K)
     v = torch.empty((K, n, 3), dtype=_F64, device=_dev())
     launch(dl.k.contract, (K, n), [view(Vt, dl.k.vec), view(g, wp.float64), view(v, wp.vec3d)])
@@ -997,6 +1012,7 @@ def _subset(self: CaseData, k0: int, k1: int) -> CaseData:
     new.arr = {name: t[k0:k1] for name, t in self.arr.items()}
     new._views = {}
     k = self.dl.k
+    view = new._argument_view = self._argument_view
     new._w = {"D": view(new.D_T, k.vec), "GK": view(new.GK, wp.vec3d), "GO": view(new.GO, wp.float64)}
     new._keep = []
     return new
@@ -1019,6 +1035,17 @@ def llt_terms(dl: DeviceLattice, md: dict, Dfs: torch.Tensor, V: torch.Tensor,
     sync is necessary here.
     """
     K, n = Dfs.shape[0], md["n"]
+    if "body_wash" in md:
+        onset = V[:, None, None] * Dfs[:, None, :] + md["body_wash"]
+        if omega is not None:
+            rp = _f64(np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float))
+            onset = onset - torch.linalg.cross(omega[:, None, :], (md["p34"] - rp)[None])
+        speed = torch.linalg.vector_norm(onset, dim=-1)
+        cross = torch.linalg.cross(onset / speed[..., None], md["dl"][None])
+        diag = 2 * torch.linalg.vector_norm(cross, dim=-1) / (md["a0"] * md["area"])
+        rhs = (onset * md["normal"]).sum(-1) - speed * md["alpha_L0"]
+        return diag, rhs, speed.square() * md["area"], onset
+    view = _argument_view(dl.k)
     diag = torch.empty((K, n), dtype=_F64, device=_dev())
     rhs = torch.empty((K, n), dtype=_F64, device=_dev())
     scale = torch.empty((K, n), dtype=_F64, device=_dev())
@@ -1050,6 +1077,7 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
     ``[2 |u x dl_i| / (a0_i dA_i)] G_i - sum_j (v_ij . n_i) G_j = V (u . n_i - alpha_L0_i)``.
     """
     K, n = cs.K, md["n"]
+    view = _argument_view(dl.k)
     g_all = torch.empty((K, n), dtype=_F64, device=_dev())
     v_all = torch.empty((K, n, 3), dtype=_F64, device=_dev())
     elem = 8 if dl.T == torch.float64 else 4
@@ -1252,6 +1280,7 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     """
     dl, md, K, n = prep["dl"], prep["md"], prep["K"], prep["n"]
     k = dl.k
+    view = _argument_view(k)
     dev = _dev()
     i32 = torch.int32
     Vt, An, Va, pol = prep["Vt"], prep["An"], prep["Va"], prep["pol"]
@@ -1430,6 +1459,7 @@ def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, 
     per wake group and point, :func:`_wake_groups`).
     """
     k = dl.k
+    view = _argument_view(k)
     K, n = k1 - k0, md["n"]
     _, fn = dl.fixed(md, want_v=False)
     sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
@@ -1480,6 +1510,8 @@ def vlm_solve(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Dfs: torch.Ten
         rel = cp - _f64(rp)
         w_rot = -torch.linalg.cross(omega[:, None, :], rel[None, :, :])
         rhs = rhs - torch.sum(nbc[None, :, :] * w_rot, dim=-1)
+    if "body_wash" in md:
+        rhs = rhs - (nbc * md["body_wash"]).sum(-1)
     g_all = torch.empty((K, n), dtype=_F64, device=_dev())
     elem = 8 if dl.T == torch.float64 else 4
     for k0, k1 in _chunks(K, n * n * elem * 3):
@@ -1583,6 +1615,7 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
     Without the cache (too large), one kernel computes all parts per panel.
     """
     k = dl.k
+    view = _argument_view(k)
     lp = load_points(dl, lattice, fold)
     pts = lp["pts"]
     K = G.shape[0]
@@ -1647,6 +1680,7 @@ def trefftz(dl: DeviceLattice, lattice, strip_gamma: torch.Tensor, WD: torch.Ten
     from ventorum.aero.loads import _trefftz_core_data
 
     k = dl.k
+    view = _argument_view(k)
     K, n_s = strip_gamma.shape
     with_img = all(g is not None for g in grounds) and K > 0
     key = ("trefftz", with_img)
@@ -1696,17 +1730,18 @@ def trefftz(dl: DeviceLattice, lattice, strip_gamma: torch.Tensor, WD: torch.Ten
         PVh, PVl = (torch.empty((K, nv, 3), dtype=f32, device=dev) for _ in range(2))
     else:
         Qh = Ql = PVh = PVl = _const("z2v")
+    # Both kernels use the same arrays. Keep their views for both launches.
+    q, qh, ql, qn = view(Q, wp.vec3d), view(Qh, wp.vec3f), view(Ql, wp.vec3f), view(QN, k.vec)
+    pv, pvh, pvl = view(PV, wp.vec3d), view(PVh, wp.vec3f), view(PVl, wp.vec3f)
+    gv, dn = view(GV, wp.float64), view(Dn, k.vec)
     launch(k.trefftz_prep, (K, n_s), [
         view(WD.contiguous(), wp.vec3d), cview(lt, "te_left", wp.vec3d), cview(lt, "te_right", wp.vec3d),
         cview(lt, "cp_frac", wp.float64), view(GK, wp.vec3d), view(GO, wp.float64), 1 if with_img else 0,
         view(strip_gamma.contiguous(), wp.float64), cview(tc, "eval_right" if half else "eval_all", wp.int32),
-        view(Q, wp.vec3d), view(Qh, wp.vec3f), view(Ql, wp.vec3f), view(QN, k.vec), view(seg_len, wp.float64),
-        view(PV, wp.vec3d), view(PVh, wp.vec3f), view(PVl, wp.vec3f), view(GV, wp.float64), view(Dn, k.vec)])
+        q, qh, ql, qn, view(seg_len, wp.float64), pv, pvh, pvl, gv, dn])
     tgroup, trc2 = ("tgroup_r", "trc2_r") if half else ("tgroup", "trc2")
     out = torch.empty((K, m), dtype=_F64, device=dev)
-    launch(k.trefftz, (K, m), [view(Qh, wp.vec3f), view(Ql, wp.vec3f), view(Q, wp.vec3d), view(QN, k.vec),
-                               view(PVh, wp.vec3f), view(PVl, wp.vec3f), view(PV, wp.vec3d),
-                               view(GV, wp.float64), view(Dn, k.vec),
+    launch(k.trefftz, (K, m), [qh, ql, q, qn, pvh, pvl, pv, gv, dn,
                                cview(tc, "rc2", k.T), cview(tc, "sgroup", wp.int32), cview(tc, tgroup, wp.int32),
                                cview(tc, trc2, k.T), tc["use_tg"], view(out, wp.float64)])
     if half:
@@ -1725,7 +1760,8 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
           V: torch.Tensor, rho: torch.Tensor, alpha: torch.Tensor, WD: torch.Tensor, grounds: list,
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
           use_leg: bool, extra: dict | None = None, symmetric: bool = False, GK: torch.Tensor | None = None,
-          GO: torch.Tensor | None = None, omega: torch.Tensor | None = None, pg_beta: float = 1.0) -> dict:
+          GO: torch.Tensor | None = None, omega: torch.Tensor | None = None, pg_beta: float = 1.0,
+          body_flow=None) -> dict:
     """Return all loads of the batch as host arrays (the equations of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Two kernels compute them: one per strip (forces, moments, section
@@ -1764,6 +1800,8 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         of a GPU group have the same Mach number), 1.0 without a Mach number.
         The section slope is ``a0 / pg_beta`` and the ``Cm0`` of a linear
         airfoil scales by ``1 / pg_beta``, as in the CPU loads.
+    body_flow : BodyFlow or None
+        Free-air body loads and tail wash [m/s] for the group.
 
     Returns
     -------
@@ -1775,6 +1813,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         of the circulation step), and the arrays of *extra* (2-D, (K, -1)).
     """
     k = dl.k
+    view = _argument_view(k)
     lt = dl.lat
     K = G.shape[0]
     n_s, n_c = lattice.n_strips, lattice.n_chord
@@ -1832,6 +1871,25 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
     strip_gamma = G.reshape(K, n_s, n_c).sum(dim=2) if n_c > 1 else G
     w_n, seg_len = trefftz(dl, lattice, strip_gamma, WD, grounds, symmetric=symmetric, GK=GK, GO=GO)
+    washed = body_flow is not None and body_flow.model.tail.any()
+    if washed:
+        from ventorum.aero.loads import leg_segments
+
+        mid_wash = body_flow.wash(lattice.force_points, lattice.panel_strip)
+        v_points = [v_points[0] + mid_wash, *v_points[1:]]
+        if use_leg:
+            start, end = leg_segments(lattice)
+            strips = np.tile(lattice.panel_strip, geo["n_sets"])
+            legs = body_flow.wash(0.5 * (start + end), strips)
+            for j, wash in enumerate(legs.split(lattice.n_panels, dim=1), start=1):
+                v_points[j] = v_points[j] + wash
+        qc_wash = body_flow.wash(lattice.qc_mid)
+        p34 = lattice.qc_mid + 0.5 * lattice.chord[:, None] * lattice.chord_dir
+        aft_wash = body_flow.wash(p34)
+        omega = body_flow.omega
+        onset = (V[:, None, None] * Dfs[:, None, :]
+                 - torch.linalg.cross(omega[:, None, :], (lt["qc_mid"] - _f64(rp))[None]) + qc_wash)
+        extra = {**(extra or {}), "body_speed": torch.linalg.vector_norm(onset, dim=-1)}
     v3 = wp.vec3d
     vm = v_points[0].contiguous()
     vla = v_points[1].contiguous() if use_leg else vm
@@ -1869,6 +1927,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     w_part = view(part, wp.float64)
     has_rates = omega is not None
     if has_rates:
+        wash_args = [int(washed), view(qc_wash if washed else vm, v3), view(aft_wash if washed else vm, v3)]
         launch(k.loads_strip_rates, (K, n_s), [
             view(G.contiguous(), wp.float64), view(vm, v3), view(vla, v3), view(vlb, v3), 1 if use_leg else 0,
             w_D, w_V, w_rho, view(omega.contiguous(), wp.vec3d), vec3(k, rp),
@@ -1879,7 +1938,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             cview(lt, "chord_dir", v3), cview(lt, "dl", v3), cview(lt, "qc_mid", v3), cview(lt, "a0", wp.float64),
             cview(lt, "alpha_L0", wp.float64), view(ae, wp.float64), 1 if alpha_eff is not None else 0, pol, float(pg_beta),
             view(w_n.contiguous(), wp.float64), view(seg_len.contiguous(), wp.float64),
-            w_span, view(sforce, v3), w_part] + aft_args)
+            w_span, view(sforce, v3), w_part] + aft_args + wash_args)
     else:
         launch(k.loads_strip, (K, n_s), [
             view(G.contiguous(), wp.float64), view(vm, v3), view(vla, v3), view(vlb, v3), 1 if use_leg else 0,
@@ -1897,6 +1956,21 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
                                   float(b_ref), float(c_ref), w_span, cview(geo, "surf0", wp.int32),
                                   cview(geo, "surf1", wp.int32), cview(geo, "edge", wp.int32),
                                   view(tot, wp.float64)])
+    if body_flow is not None:
+        # Add the Munk loads after the surface efficiency and drag calculation.
+        force, moment = body_flow.loads(rho)
+        lift = torch.stack((-torch.sin(alpha), torch.zeros_like(alpha), torch.cos(alpha)), dim=1)
+        side = torch.linalg.cross(lift, Dfs)
+        scale = (0.5 * rho * V.square() * S_ref)[:, None]
+        coefficients = torch.stack(((force * lift[:, None]).sum(-1) / scale,
+                                    (force * side[:, None]).sum(-1) / scale,
+                                    -moment[..., 0] / (scale * b_ref),
+                                    moment[..., 1] / (scale * c_ref),
+                                    -moment[..., 2] / (scale * b_ref)), dim=-1)
+        tot[:, [0, 8, 5, 6, 7]] += coefficients.sum(1)
+        tot[:, 12:15] += force.sum(1)
+        tot[:, 15:18] += moment.sum(1)
+        extra = {**(extra or {}), "body_loads": torch.cat((force, moment, coefficients), dim=-1)}
     parts = [tot, span.reshape(K, -1), sforce.reshape(K, -1), w_n]
     names = [("tot", 22), ("span", 8 * n_s), ("strip_force", 3 * n_s), ("w_n", n_s)]
     for name, t in (extra or {}).items():

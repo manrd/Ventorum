@@ -1,5 +1,8 @@
 """Check wake outflow at a curved trailing edge and core clearance."""
 
+from dataclasses import replace
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 
@@ -9,6 +12,7 @@ from ventorum.aero.system import wake_direction
 from ventorum.aero.vortex import _check_wake_outflow
 from ventorum.core.errors import ValidityError
 from ventorum.geometry.lattice import build_lattice
+from ventorum.solvers import lattice_base
 from ventorum.solvers.vlm_settings import VLMSettings
 
 
@@ -56,6 +60,21 @@ def _rounded_wing(kind):
     return vt.Aircraft(surfaces=[vt.LiftingSurface("Wing", semi_span=span, sections=sections)])
 
 
+def _solve_and_rate_wake(ac, flow, settings):
+    """Rate the same loads and wake again without the sideslip limit."""
+    evaluate = lattice_base.evaluate_aerodynamic_trust
+    with patch.object(lattice_base, "evaluate_aerodynamic_trust", wraps=evaluate) as call:
+        result = vt.analyze(ac, flow, settings)
+    call.assert_called_once()
+    inputs = call.call_args.kwargs.copy()
+    # Clear beta only for the second trust evaluation. Keep the solved wake.
+    inputs["condition"] = replace(inputs["condition"], beta=0.0)
+    wake = evaluate(**inputs)
+    combined = result.totals.trust
+    assert {k: v for k, v in combined.factors.items() if k != "sideslip"} == wake.factors
+    return result, wake
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("kind", ["ellipse5", "ellipse7", "round20", "trailing"])
 @pytest.mark.parametrize("beta", [5., 10., 20.])
@@ -68,17 +87,36 @@ def test_projected_wake_allows_smooth_tips(kind, beta):
     loads = []
     for n in (20, 30, 40, 50, 60, 80):
         settings = VLMSettings(n_panels=n, n_chord=4, spacing="cosine", report_condition=True)
-        result = vt.analyze(ac, flow, settings)
+        result, wake = _solve_and_rate_wake(ac, flow, settings)
         assert result.converged
         assert result.details["condition_number"] < 1.e10
         t = result.totals
+        assert t.trust.factors["sideslip"] == {5: 0.0, 10: 0.20, 20: 0.40}[beta]
         # Smooth totals can conceal a large local jump on the short tip chord.
         jump = mean_line_strip_jump(result.details["lattice"], result.spanwise)
+        for trust in (t.trust, wake):
+            assert any("strip lift changes" in w for w in trust.warnings) == (jump > 0.3)
+            assert any("strip lift jump" in w for w in trust.warnings) == (jump > 0.6)
+        if beta == 20:
+            folded = not (kind == "ellipse7" and n == 20)
+            for trust in (t.trust, wake):
+                assert any("crosses the planform" in w for w in trust.warnings) == folded
+            assert (jump > 0.6) == ((kind, n) in {("ellipse5", 30), ("ellipse7", 40)})
         if jump > 0.6:
             assert t.trust.rating == "UNRELIABLE"
             assert any("strip lift jump" in note for note in t.trust.warnings)
+            assert wake.rating == "UNRELIABLE"
+        elif beta == 20 and kind == "trailing" and n == 50:
+            # The numerical penalty and sideslip together reduce the score below 0.40.
+            assert wake.factors["numerical"] == 0.4
+            assert wake.rating == "LOW"
+            assert t.trust.rating == "UNRELIABLE"
         else:
+            assert wake.rating != "UNRELIABLE"
             assert t.trust.rating != "UNRELIABLE"
+            if beta == 20:
+                assert t.trust.rating == "LOW"
+                assert wake.rating == ("MODERATE" if folded else "HIGH")
         loads.append([t.CL, t.Cm, t.Cl, t.Cn])
     assert np.all(np.ptp(loads, axis=0) < 0.02)
 
@@ -189,10 +227,19 @@ def test_wake_fold_caps_the_rating_at_moderate():
 
 
 def test_wake_fold_rating_in_a_solve():
-    """The fold note sets MODERATE where the same mesh is HIGH with the body wake."""
+    """Sideslip limits both wakes to LOW. Only the folded wake limits HIGH to MODERATE."""
     ac, flow = _wing(1.7), _flow()
-    folded = vt.analyze(ac, flow, _settings(40)).totals.trust
-    body = vt.analyze(ac, flow, _settings(40, wake="body")).totals.trust
+    free_result, folded = _solve_and_rate_wake(ac, flow, _settings(40))
+    body_result, body = _solve_and_rate_wake(ac, flow, _settings(40, wake="body"))
+    for result, wake, has_fold in ((free_result, folded, True), (body_result, body, False)):
+        combined = result.totals.trust
+        assert combined.factors["sideslip"] == 0.40
+        assert combined.score == 0.60
+        assert combined.rating == "LOW"
+        for trust in (combined, wake):
+            assert any("crosses the planform" in w for w in trust.warnings) == has_fold
+            assert any("strip lift changes" in w for w in trust.warnings) == has_fold
+            assert not any("strip lift jump" in w for w in trust.warnings)
     assert body.rating == "HIGH"
     assert folded.rating == "MODERATE"
     assert any("crosses the planform" in w for w in folded.warnings)

@@ -58,6 +58,14 @@ class _TorchOps:
     """Array operations of ``geometry.lattice.camber_span_field`` for torch tensors."""
 
     @staticmethod
+    def cos(x):  # type: ignore[no-untyped-def]
+        return torch.cos(x)
+
+    @staticmethod
+    def stack(values):  # type: ignore[no-untyped-def]
+        return torch.stack(values)
+
+    @staticmethod
     def cross(u, v):  # type: ignore[no-untyped-def]
         u, v = torch.broadcast_tensors(u, v)
         return torch.linalg.cross(u, v, dim=-1)
@@ -606,20 +614,33 @@ class TorchReference:
             wd = d
 
         # --- body rates: quasi-steady rotation about the reference point ------
+        model = b.get("body_model")
+        washed = model is not None and model.tail.any()
         rated = bool(b.get("rates", False))
-        if rated:
+        if rated or model is not None:
             # Rates p, q, r in the flight-dynamics body axes; the geometry axes
             # are x aft, y right, z up, so the angular velocity is (-p, q, -r).
             omega = torch.stack((-t["p"], t["q"], -t["r"]))
+        if model is not None:
+            from ventorum.gpu.bodies import BodyFlow
 
-            def _w_rot(pts: torch.Tensor) -> torch.Tensor:
-                return -torch.linalg.cross(omega.expand_as(pts), pts - rp)
+            flow = BodyFlow(model, d[None], V[None], omega[None], t["ref_point"])
+        if rated or washed:
+            def _perturbation(pts: torch.Tensor, strips) -> torch.Tensor:
+                velocity = -torch.linalg.cross(omega.expand_as(pts), pts - rp)
+                if washed:
+                    physical = pts if origin is None else pts + origin
+                    velocity = velocity + flow.wash(physical, strips)[0]
+                return velocity
 
-            def _onset(pts: torch.Tensor) -> torch.Tensor:
-                return V * d + _w_rot(pts)
+            def _onset(pts: torch.Tensor, strips=slice(None)) -> torch.Tensor:
+                return V * d + _perturbation(pts, strips)
+
+            def _unknown_onset(pts: torch.Tensor) -> torch.Tensor:
+                return _onset(pts, b.get("body_unknowns"))
 
         # --- lattice from the edge nodes ------------------------------------
-        le_l, le_r, te_l, te_r, V_all, N_cp, z_cp = self._strips(t)
+        le_l, le_r, te_l, te_r, V_all, N_cp, z_cp, leg_scale = self._strips(t)
         cd = t.get("camber_data", b.get("camber_data"))
         chord_le_l, chord_le_r = le_l, le_r
         chord_te_l, chord_te_r = te_l, te_r
@@ -1104,17 +1125,17 @@ class TorchReference:
             rhs = -V * (n_bc_u * d).sum(-1)
             with torch.no_grad():
                 rhs_terms = torch.abs(V) * (torch.abs(n_bc_u) * torch.abs(d)).sum(-1)
-            if rated:
-                w_rot = _w_rot(cp_u)
-                rhs = rhs - (n_bc_u * w_rot).sum(-1)
+            if rated or washed:
+                change = _perturbation(cp_u, b.get("body_unknowns"))
+                rhs = rhs - (n_bc_u * change).sum(-1)
                 with torch.no_grad():
-                    rhs_terms = rhs_terms + (torch.abs(n_bc_u) * torch.abs(w_rot)).sum(-1)
+                    rhs_terms = rhs_terms + (torch.abs(n_bc_u) * torch.abs(change)).sum(-1)
         elif b.get("solver") == "nonlinear":
             rhs_terms = None
             A, rhs, alpha_u_nl = self._nonlinear_system(
                 t, g_unknown, d, V, cp_u, p34, correction, dl, area, normal, cdir, a0, aL0, shift_strip,
                 s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, s_sign, s_col, n_u,
-                tg_group, tg_rc, h, _onset if rated else None)
+                tg_group, tg_rc, h, _unknown_onset if rated or washed else None)
         else:
             dl_u = dl[b["strip_of_unknown"]]
             area_u = area[b["strip_of_unknown"]]
@@ -1133,10 +1154,10 @@ class TorchReference:
                                            tg_group, tg_rc, own=b["llt_own"])
                 a_ind = torch.einsum("ijk,ik->ij", Vt, normal_u)
             a_ind = a_ind + torch.diag((correction * normal_u).sum(-1))
-            if rated:
+            if rated or washed:
                 # Local onset at the three-quarter chord of each strip, at
                 # the span fraction of the control point (as llt_onset).
-                onset_u = _onset(p34)
+                onset_u = _unknown_onset(p34)
                 speed = torch.linalg.norm(onset_u, dim=1)
                 unit = onset_u / speed[:, None]
                 diag = 2.0 * torch.linalg.norm(torch.linalg.cross(unit, dl_u), dim=1) / (a0_u * area_u)
@@ -1208,7 +1229,7 @@ class TorchReference:
             v_ind[left] = v_e[pos_all[pm[left]]] * mir
         else:
             v_ind = v_e
-        U = _onset(mid) if rated else (V * d).expand_as(v_ind)
+        U = _onset(mid, b.get("body_panels")) if rated or washed else (V * d).expand_as(v_ind)
         f_panel = rho * g_panel[:, None] * torch.linalg.cross(U + v_ind, l_vec)
         m_geo = torch.linalg.cross(mid - rp, f_panel).sum(0)
         if use_leg:
@@ -1288,14 +1309,15 @@ class TorchReference:
                     v_leg = self._induced(leg_mid, s_a, s_b, s_ate, s_bte, s_wd, rc2_src,
                                           s_group, g_leg_src, leg_tgt_group, leg_tgt_rc,
                                           edge=ledge)
-            U_leg = _onset(leg_mid) if rated else (V * d).expand_as(v_leg)
+            leg_strips = np.tile(b["body_panels"], n_sets) if washed else None
+            U_leg = _onset(leg_mid, leg_strips) if rated or washed else (V * d).expand_as(v_leg)
             V_leg = U_leg + v_leg
             Vn = (V_leg * leg_normal).sum(-1)
             V_leg = V_leg - Vn[:, None] * leg_normal
             # On a chain the own leg segments of a panel carry the circulation
             # of every panel before them (production: loads.leg_strength).
             g_own = g_panel if chain_geom is None else _chain_prefix(g_panel, nxt_p)
-            g_leg_only = torch.cat([g_own] * n_sets, dim=0) * b["leg_scale"]
+            g_leg_only = torch.cat([g_own] * n_sets, dim=0) * leg_scale
             f_leg = rho * g_leg_only[:, None] * torch.linalg.cross(V_leg, leg_vec)
             m_geo = m_geo + torch.linalg.cross(leg_mid - rp, f_leg).sum(0)
             for k in range(n_sets):
@@ -1303,7 +1325,7 @@ class TorchReference:
         f_strip = f_panel.reshape(n_s, n_chord, 3).sum(1)
         strip_gamma = g_panel.reshape(n_s, n_chord).sum(1)
 
-        if rated:
+        if rated or washed:
             # Section lift coefficient on the local dynamic pressure, at the
             # onset of the quarter-chord mid-point (production:
             # loads.compute_loads_batch).
@@ -1337,8 +1359,8 @@ class TorchReference:
         b_ref = t["b_ref"]
         c_ref = t["c_ref"]
         qS = q_inf * S_ref
-        if rated:
-            if n_chord == 1:
+        if rated or washed:
+            if rated and n_chord == 1:
                 # One chordwise panel: the thin-airfoil moment of the
                 # chordwise change of the rotation velocity, at the
                 # three-quarter chord of the strip mid-point.
@@ -1367,6 +1389,10 @@ class TorchReference:
         f_near = f_panel.sum(0)
         f_prof_sum = f_prof.sum(0)
         f_total = f_near + f_prof_sum
+        if model is not None:
+            force, moment = flow.loads(rho[None])
+            f_total = f_total + force[0].sum(0)
+            m_geo = m_geo + moment[0].sum(0)
         lift_dir = torch.stack((-sa, torch.zeros_like(sa), ca))
         side_dir = torch.linalg.cross(lift_dir, d)
         CL = (f_total * lift_dir).sum() / qS
@@ -1385,8 +1411,8 @@ class TorchReference:
         return outputs, A, rhs
 
     def _strips(self, t: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                                        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        """Return the strip edges and camber data from the node inputs.
+                                        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+        """Return strip edges, camber data and leg force scales from the node inputs.
 
         With mean lines, ``V_all`` holds the chord times the unit offset
         normal of each edge node [m], shape (n_edges, 3), and ``N_cp`` the
@@ -1413,6 +1439,13 @@ class TorchReference:
                 full_le, full_te = le, te
             le_parts.append(full_le)
             te_parts.append(full_te)
+        leg_scale = b["leg_scale"]
+        for edge, ends, rows in b["leg_blends"]:
+            from ventorum.geometry.lattice import _interior_leg_weight
+
+            weights = [_interior_leg_weight(_TorchOps, le_parts, te_parts, edge, end) for end in ends]
+            weight = torch.stack(weights).min()
+            leg_scale = leg_scale.index_copy(0, rows, weight.expand_as(rows))
         edge_le = torch.cat(le_parts, dim=0)
         edge_te = torch.cat(te_parts, dim=0)
         origin = b.get("origin")
@@ -1437,7 +1470,7 @@ class TorchReference:
             for fle in le_parts:
                 frac_parts.append(b["frac"][start:start + fle.shape[0] - 1])
                 start += fle.shape[0] - 1
-            folds = b.get("camber_folds") or []
+            folds = cd["folds"]
             s_node, s_cp, _ = camber_span_field(_TorchOps, le_parts, te_parts, frac_parts, folds)
             V_parts, N_parts, V_targets = [], [], []
             z_cp = cd["z_c"]
@@ -1469,7 +1502,8 @@ class TorchReference:
                 N_parts.append(n_cp / torch.clamp_min(torch.linalg.norm(n_cp, dim=1, keepdim=True), 1e-300))
             V_all = torch.cat(V_parts + V_targets, dim=0)
             N_cp = torch.cat(N_parts, dim=0)
-        return edge_le[idx[:, 0]], edge_le[idx[:, 1]], edge_te[idx[:, 0]], edge_te[idx[:, 1]], V_all, N_cp, z_cp
+        return (edge_le[idx[:, 0]], edge_le[idx[:, 1]], edge_te[idx[:, 0]], edge_te[idx[:, 1]],
+                V_all, N_cp, z_cp, leg_scale)
 
     def _control_increments(self, t: dict) -> torch.Tensor | None:
         """Return the deflection changes [rad] per control name, or None without controls."""

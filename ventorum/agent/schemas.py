@@ -351,12 +351,41 @@ SURFACE_PROPS: dict[str, dict[str, Any]] = {
                              "The panel solver defaults to NACA 0012."},
 }
 
+def _body_stations(desc: str, *, dimension: bool = False) -> dict[str, Any]:
+    """Use the section table limits for the body station arrays [m]."""
+    sections = SURFACE_PROPS["sections"]
+    return {"type": "array", "minItems": sections["minItems"], "maxItems": sections["maxItems"],
+            "items": {"type": "number", **({"minimum": 0} if dimension else {})}, "description": desc}
+
+
+BODY_PROPS: dict[str, dict[str, Any]] = {
+    "name": {"type": "string", "description": "Body name. Default Body."},
+    "x_m": _body_stations("Strictly increasing local stations from nose to tail [m]."),
+    "width_m": _body_stations("Full width along local y at each station [m].", dimension=True),
+    "height_m": _body_stations("Full height along local z at each station [m].", dimension=True),
+    "z_center_m": _body_stations("Vertical offset of each section centre [m]. Default zero."),
+    "position_m": _vec3("Local origin in geometry axes [m]. Default [0, 0, 0]."),
+    "roll_deg": _num("Body roll [deg]. Default zero."),
+    "pitch_deg": _num("Body pitch [deg]. Default zero."),
+    "yaw_deg": _num("Body yaw [deg]. Default zero."),
+    "mirror_y": {"type": "boolean", "description": "Reflect this body across y = 0. Default false."},
+    "separation_x_m": _num("Last local station of the load integral [m]. Default tail."),
+    "profile": {"type": "string", "enum": ["linear", "spheroid"],
+                "description": "Linear dimensions (default) or a spheroid with tips and a circular middle section."},
+}
+_BODY_REQUIRED = ["x_m", "width_m", "height_m"]
+
 AIRCRAFT_PROPS: dict[str, dict[str, Any]] = {
     "name": {"type": "string", "description": "Configuration name."},
     "surfaces": {"type": "array", "minItems": 1, "maxItems": 20,
                  "items": {"type": "object", "properties": SURFACE_PROPS, "additionalProperties": False},
                  "description": "Lifting surfaces. The surface with the largest projected planform area "
                                 "is the main wing (reference values)."},
+    "bodies": {"type": "array", "maxItems": 20,
+               "items": {"type": "object", "properties": BODY_PROPS, "additionalProperties": False,
+                         "required": _BODY_REQUIRED},
+               "description": "Slender bodies for steady free-air lattice solves. Use equal station counts "
+                              "for all arrays and at least one section with positive width and height."},
     "ref_point_m": _vec3("Moment reference point [x, y, z] in metres, geometry axes. Default [0, 0, 0]."),
     "S_ref_m2": _num("Reference area [m^2]. Default: from the main wing.", minimum=MIN_AREA_M2),
     "b_ref_m": _num("Reference span [m]. Default: from the main wing.", minimum=MIN_SPAN_M),
@@ -995,6 +1024,43 @@ def _parse_sections(val: Any, where: str, default_af: LinearAirfoil, default_sha
     return out
 
 
+def _parse_bodies(value: Any, where: str) -> list:
+    """Read the body station tables [m] and convert the attitudes from deg to rad."""
+    from ventorum.bodies import SlenderBody
+
+    limit = AIRCRAFT_PROPS["bodies"]["maxItems"]
+    if not isinstance(value, list) or len(value) > limit:
+        raise InputError(f"'{where}' must be a list of at most {limit} body objects.")
+    bodies = []
+    for i, item in enumerate(value):
+        path = f"{where}[{i}]"
+        d = check_keys(item, BODY_PROPS, path)
+        for key in _BODY_REQUIRED:
+            if key not in d:
+                raise InputError(f"{path} requires '{key}'.")
+        arrays = {}
+        for key in (*_BODY_REQUIRED, "z_center_m"):
+            if key in d:
+                spec = BODY_PROPS[key]
+                arrays[key] = number_list(d[key], f"{path}.{key}", min_len=spec["minItems"],
+                                          max_len=spec["maxItems"], **_limits(spec["items"]))
+        angles = {axis: math.radians(_num_key(d, f"{axis}_deg", BODY_PROPS, path, 0.))
+                  for axis in ("roll", "pitch", "yaw")}
+        try:
+            bodies.append(SlenderBody(
+                x=arrays["x_m"], width=arrays["width_m"], height=arrays["height_m"],
+                centerline_z=arrays.get("z_center_m"), name=string(d.get("name", "Body"), f"{path}.name"),
+                position=vector3(d.get("position_m", [0., 0., 0.]), f"{path}.position_m"),
+                mirror_y=boolean(d.get("mirror_y", False), f"{path}.mirror_y"),
+                separation_x=_num_key(d, "separation_x_m", BODY_PROPS, path),
+                profile=string(d.get("profile", "linear"), f"{path}.profile", BODY_PROPS["profile"]["enum"]),
+                **angles,
+            ))
+        except InputError as exc:
+            raise InputError(f"{path} is invalid. {exc}") from exc
+    return bodies
+
+
 def build_aircraft_from_spec(
     wing: Any = None,
     aircraft: Any = None,
@@ -1033,6 +1099,7 @@ def build_aircraft_from_spec(
             ac = Aircraft(
                 name=string(d["name"], f"{w_name}.name") if "name" in d else "Aircraft",
                 surfaces=surfaces,
+                bodies=_parse_bodies(d["bodies"], f"{w_name}.bodies") if "bodies" in d else [],
                 S_ref=_num_key(d, "S_ref_m2", AIRCRAFT_PROPS, w_name),
                 b_ref=_num_key(d, "b_ref_m", AIRCRAFT_PROPS, w_name),
                 c_ref=_num_key(d, "c_ref_m", AIRCRAFT_PROPS, w_name),
@@ -1496,6 +1563,29 @@ _PROFILE_DRAG_SCHEMA: dict[str, Any] = {
     ),
 }
 
+_GOMAN_PARAMS = {
+    "tau1": _num("Relaxation time in units of c/(2 V) [-].", minimum=0),
+    "tau2": _num("Delay time in units of c/(2 V) [-].", minimum=0),
+}
+
+_SHENG_PARAMS = {
+    "alpha_ss_deg": _num("Static stall angle from zero lift [deg].", exclusiveMinimum=0),
+    "alpha_ds0_deg": _num("Fast ramp intercept from zero lift [deg]. At least alpha_ss_deg.", exclusiveMinimum=0),
+    "r0": _num("Reduced pitch rate at the break in the onset fit [rad per semichord travel time].",
+               exclusiveMinimum=0),
+    "t_alpha": _num("Angle lag in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "t_f": _num("Separation lag before onset in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "t_v": _num("Time to peak vortex pulse and time scale for loss of attachment in units of c/(2 V) [-].",
+                exclusiveMinimum=0),
+    "t_vl": _num("Scale of the squared cosine decay in units of c/(2 V) [-]. The decay lasts t_vl / 2.",
+                 exclusiveMinimum=0),
+    "t_r": _num("Recovery lag in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "b1": _num("Vortex normal force gain [-].", minimum=0),
+    "b2": _num("Signed moment arm factor [-]. A negative value gives nose-down pitch at positive incidence."),
+}
+
+_STALL_PARAMS = {"goman_khrabrov": _GOMAN_PARAMS, "sheng_galbraith_coton": _SHENG_PARAMS}
+
 _MARCH_VISCOUS = {
     "polars": {
         "type": "object",
@@ -1519,13 +1609,20 @@ _MARCH_VISCOUS = {
     "dynamic_stall": {
         "type": "object",
         "description": (
-            "VLM only. Use the Goman-Khrabrov model with polars. Give {} for the published defaults. "
-            "The time constants apply to every case."
+            "VLM only. Requires polars. Give {} for Goman-Khrabrov or set model to sheng_galbraith_coton "
+            "for a leading-edge vortex. Only Goman-Khrabrov accepts tau1 and tau2. All other constants "
+            "require Sheng-Galbraith-Coton. Share the model and constants across all cases."
         ),
         "properties": {
-            "tau1": _num("Relaxation time in units of c/(2 V) [-].", minimum=0),
-            "tau2": _num("Delay time in units of c/(2 V) [-].", minimum=0),
+            "model": {"type": "string", "enum": list(_STALL_PARAMS), "default": "goman_khrabrov"},
+            **_GOMAN_PARAMS,
+            **_SHENG_PARAMS,
         },
+        # JSON Schema does not insert defaults. An absent model must
+        # take the Goman-Khrabrov branch even when no keys are present.
+        "if": {"required": ["model"], "properties": {"model": {"const": "sheng_galbraith_coton"}}},
+        "then": {"properties": dict.fromkeys(_GOMAN_PARAMS, False)},
+        "else": {"properties": dict.fromkeys(_SHENG_PARAMS, False)},
         "additionalProperties": False,
     },
 }
@@ -1553,13 +1650,27 @@ def parse_march_polars(polars: Any, dynamic_stall: Any) -> dict[str, Any]:
     validate_airfoil(polar, "polars")
     options: dict[str, Any] = {"polars": polar}
     if dynamic_stall is not None:
-        from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+        from ventorum.unsteady.dynamic_stall import GomanKhrabrov, ShengGalbraithCoton
 
         props = _MARCH_VISCOUS["dynamic_stall"]["properties"]
         params = check_keys(dynamic_stall, props, "dynamic_stall")
-        options["dynamic_stall"] = GomanKhrabrov(**{
-            key: _num_key(params, key, props, "dynamic_stall") for key in params
-        })
+        selector = props["model"]
+        model = string(params.pop("model", selector["default"]), "dynamic_stall.model", selector["enum"])
+        fields = _STALL_PARAMS[model]
+        values = {}
+        for key, value in params.items():
+            if key not in fields:
+                required = next(name for name, group in _STALL_PARAMS.items() if key in group)
+                raise InputError(f"'dynamic_stall.{key}' requires dynamic_stall.model='{required}'.")
+            v = number(value, f"dynamic_stall.{key}", **_limits(fields[key]))
+            values[key.removesuffix("_deg")] = math.radians(v) if key.endswith("_deg") else v
+        if model == "sheng_galbraith_coton":
+            defaults = ShengGalbraithCoton()
+            if values.get("alpha_ds0", defaults.alpha_ds0) < values.get("alpha_ss", defaults.alpha_ss):
+                raise InputError("dynamic_stall.alpha_ds0_deg must be at least dynamic_stall.alpha_ss_deg [deg].")
+            options["dynamic_stall"] = ShengGalbraithCoton(**values)
+        else:
+            options["dynamic_stall"] = GomanKhrabrov(**values)
     return options
 
 
@@ -1883,7 +1994,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": "Strip-edge stations and undeformed lattice nodes of each surface: the eta stations "
                        "[-] and the leading-edge and trailing-edge node coordinates [m] of the mesh that "
                        "the solver builds with these settings. Use them to build node_displacements. "
-                       "The Fourier solver takes no node displacements and is refused with invalid_method. "
+                       "The Fourier solver has no lattice nodes and is refused with invalid_method. "
                        "No solve runs, so the work budget does not apply.",
         "parameters": {
             "type": "object",
@@ -2661,6 +2772,9 @@ def get_tool_schemas(format: Literal["openai", "anthropic", "gemini", "mcp"] = "
         elif format == "gemini":
             decl = {"name": tool["name"], "description": description}
             if params.get("properties"):
+                # Gemini cannot express the conditional model rules.
+                if compact and "dynamic_stall" in params["properties"]:
+                    params["properties"]["dynamic_stall"]["description"] = _MARCH_VISCOUS["dynamic_stall"]["description"]
                 # Gemini refuses an OBJECT parameter schema with no properties.
                 decl["parameters"] = _to_gemini(params)
             out.append(decl)

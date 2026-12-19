@@ -12,7 +12,8 @@ free air**. The vortex lattice and both numerical lifting lines add the
 loads of each body in `Aircraft.bodies`. They use the Munk moment with
 Multhopp's elliptic-section weighting, without the wing-induced upwash
 and downwash on the body. They also apply body wash to separate tails
-clear of the body. See [how to add a body](../user/how_to_bodies.md).
+clear of the body. In ground effect they include the first image of
+each body. See [how to add a body](../user/how_to_bodies.md).
 
 ## Geometry
 
@@ -278,11 +279,111 @@ the changes from 40 to 60 and from 50 to 60 panels to stay below 0.1%
 of the final increment. All three solvers meet this check without a
 blend at the skin. Check convergence again for a different geometry.
 
-### Isolated image check
+## Slender bodies above a plane
 
-For a flat wall, reflect the points and the doublet vectors. Keep the
-source signs. The tests also use the reflected sources to check the
-direction and far-field decay of Newman's suction force.
+### Reflection and tail flow
+
+Let $\mathbf n$ be the unit ground normal toward the aircraft. The
+plane has offset $d$ in m. Use the same plane as the vortex images,
+including bank and sideslip. For a source point $\mathbf x$ in m, let
+
+$$
+R=I-2\mathbf n\mathbf n^T,\qquad
+\mathbf x^*=\mathbf x-2(\mathbf n\cdot\mathbf x-d)\mathbf n,\qquad
+s^*=s,\qquad \mathbf p^*=R\mathbf p .
+$$
+
+The source sign stays the same (Katz and Plotkin, section 6.8).
+Equivalently, evaluate the real velocity at the reflected target and
+reflect that velocity. At a wall point the sum is $(I+R)\mathbf u$.
+Its normal component vanishes for each source and doublet separately.
+Apply the transverse projection **after** reflection. The same exposed
+tails receive the direct and reflected fields. The continuous wing
+receives neither. The surface equations and the surface force integral
+use the same plane. The hinge moments use the same plane and exposed-tail
+selection. The section hinge onset speed evaluates the body wash with the
+body model bound to the result plane. The chordwise bound-vortex force
+adds the direct and reflected body wash to its onset. A surface that
+crosses the body receives no direct or image wash in either mode.
+
+### Image force and moment
+
+The model uses the steady Lagally interaction of a slender body with
+its image. Fortson (1974, pp. 29 to 35) gives the line approximation
+and the force and moment of Cummins for sources and doublets. Use
+the unperturbed line strengths above for the incident image. Let
+$\mathbf u^*$ be its velocity in m/s on the real axis. In the sign
+convention of this chapter, a doublet has the source upstream of the
+sink along $\mathbf p$. Take the limit of the two source forces
+$-\rho s\mathbf u^*$ as their separation tends to zero. The force
+increment in N at a quadrature point is
+
+$$
+\delta\mathbf F=\rho\left[(\mathbf p\cdot\nabla)\mathbf u^*
+                         -s\mathbf u^*\right].
+$$
+
+Differentiate the velocity kernel in the target coordinates. The
+moment of the source pair includes the couple
+$\rho\mathbf p\times\mathbf u^*$. The incident image also changes
+the body dipole. Use Newman's dipole relation (2018, equations 128 to
+130) with zero axial added mass in the slender limit. In local axes
+the change in m$^4$/s is
+
+$$
+\delta\mathbf p=
+  \operatorname{diag}(S,S+A_y,S+A_z)\,\mathbf u^*\,\Delta x .
+$$
+
+The image doublets contribute to $\mathbf u^*$ as well as the image
+sources. For a long circular cylinder parallel to the plane, a
+transverse velocity $v$ normal to the wall gives image upwash
+$v R_b^2/(2H)^2$ at the axis. Here $R_b$ is radius and $H$ is axis
+height in m. The first increase of transverse added mass per unit
+length is $2\rho S R_b^2/(2H)^2$ in kg/m.
+
+Transform the vectors to geometry axes. With the reference arm
+$\mathbf r$ in m and the free stream $\mathbf U_\infty$ in m/s,
+the increment in N m is
+
+$$
+\delta\mathbf M=\mathbf r\times\delta\mathbf F+
+  \rho\left(\mathbf p\times\mathbf u^*
+            +\delta\mathbf p\times\mathbf U_\infty\right).
+$$
+
+Sum these increments up to the effective base. The field uses the
+full line, as in the free-air tail calculation. Add the increments
+to the free-air force and moment only once. For a pitched body the
+aft sections can be closer to the wall. Their suction gives a
+nose-up moment. The dipole couples also change the pitching moment.
+The body contributes no separate Trefftz drag.
+
+### Suction in the far field
+
+For a straight, closed body parallel to the ground at zero incidence
+and zero rates, the doublets vanish. With $D=2H$, the normal force is
+
+$$
+F_n=-\frac{\rho V^2 D}{4\pi}
+ \iint \frac{S'(x)S'(\xi)}{[D^2+(x-\xi)^2]^{3/2}}\,dx\,d\xi .
+$$
+
+The net source vanishes and $\int x S'(x)\,dx=-\mathcal V$.
+Expand the denominator for $D\gg L$. The constant term cancels.
+The integral of $(x-\xi)^2 S'(x)S'(\xi)$ is $-2\mathcal V^2$.
+Thus the first nonzero term is attractive,
+
+$$
+F_n \sim -\frac{3\rho V^2\mathcal V^2}{4\pi(2H)^4}.
+$$
+
+For the bank limit, each section centre height and each component
+of the ground normal depend linearly on the sine and cosine of bank
+apart from the constant pivot height. Equate centre height to support
+radius. Squaring and substituting the tangent of half the bank gives
+a quartic. The first contact in either direction can occur even if
+the skin clears the plane at both ends of the search interval.
 
 ## Assumptions and limits
 
@@ -293,7 +394,7 @@ exact for the complete body in uniform flow. Its use with rates or a
 prescribed separation station ahead of the tail is an approximation.
 The model excludes viscous cross-flow, base drag, a prediction of
 afterbody separation, direct body wash on the wing, wing wash on the
-body and ground loads. Later stages will address Multhopp's wing-induced
+body and interactions between bodies. Later stages will address Multhopp's wing-induced
 flow factor and the effect of wing downwash at the tail on the body
 cross-flow. The line field is singular on the axis. Treat
 values near the body surface with caution. A warning flags fineness
@@ -302,14 +403,46 @@ largest one in the carry-over check. The ratio uses the maximum width
 divided by the full geometric wing span. The checks do not set a new
 trust penalty.
 
+The wall calculation retains one reflection. It omits repeated
+scattering, the pressure in a narrow gap and viscous effects. Use
+it where the image velocity varies little across a section. Wang
+(2005, section IV) treats the close-wall problem for bodies of
+revolution with a different inner solution. The first image cannot
+give that contact limit. The suction asymptote requires a closed
+body. Treat the correction for a blunt or truncated body as an
+estimate. It does not include a base wake.
+
 ## Implementation and verification
 
 `ventorum.bodies.geometry` defines `SlenderBody` and checks the inputs.
 `ventorum.bodies.aerodynamics` computes the isolated loads and diagnostic
 velocities. `ventorum.bodies.lattice` supplies the tail flow and adds
-each body's loads. `tests/test_body_lattice.py` checks the combined
+each body's loads. `ventorum.bodies.ground` evaluates the interaction.
+`tests/test_body_ground.py` checks the wall condition, the analytic
+spheroid source integral, the far-field suction and pitch moment,
+the force and moment up to separation, the finite cylinder image,
+the tail equations, the free-air drag limit and ground strikes.
+`tests/test_body_lattice.py` checks the free-air
 solutions, including the two carry-over bands and the finite line field.
-For an independent sum with reference values already set, use
+`ventorum.gpu.bodies` evaluates the same Munk momentum and the line field
+of Katz and Plotkin in PyTorch. The host selects the exposed surfaces
+and the quadrature intervals. The GPU computes the strengths and sums
+the transverse velocities for each flight condition. The lattice uses
+this wash at the control and force points and at the strip stations for
+the local dynamic pressure and angle. The solver adds the isolated forces
+and moments after it computes the surface drag and span efficiency.
+
+The discrete adjoint differentiates the source and doublet field at
+the moving targets. The wash enters both the circulation residual and
+the surface loads. The isolated loads depend directly on the flight
+condition. The body stations, exposure tests and quadrature subdivision
+stay fixed during differentiation. The derivative applies while the
+same surfaces receive wash. The wake core radii use the shared
+trailing-edge node rule of the load code, including the equal-width
+derivative at a shared node. `tests/test_body_tensors.py` compares the
+GPU and CPU solutions and checks derivatives by finite differences.
+
+For an independent free-air sum with reference values already set, use
 
 ```python
 from ventorum.bodies import isolated_loads
@@ -339,5 +472,7 @@ do not establish accuracy against experiments.
 - L. H. Jorgensen (1977). *Prediction of Static Aerodynamic Characteristics for Slender Bodies Alone and with Lifting Surfaces to Very High Angles of Attack*. [NASA TR R-474](https://ntrs.nasa.gov/api/citations/19770026166/downloads/19770026166.pdf#page=16).
 - W. C. Pitts, J. N. Nielsen and G. E. Kaattari (1957). *Lift and Center of Pressure of Wing-Body-Tail Combinations at Subsonic, Transonic, and Supersonic Speeds*. [NACA Report 1307](https://ntrs.nasa.gov/citations/19930091008).
 - J. N. Newman (1965). *The Force and Moment on a Slender Body of Revolution Moving Near a Wall*. DTMB Report 2127.
+- R. M. Fortson III (1974). [*Interaction Forces Between Ships*](https://upload.wikimedia.org/wikipedia/commons/0/07/Interaction_forces_between_ships._%28IA_interactionforce00fort%29.pdf). MIT, sections 2.1 and 2.2. Includes the equations of W. E. Cummins (1953).
+- Q. X. Wang (2005). [*Analyses of a slender body moving near a curved ground*](https://doi.org/10.1063/1.2034867). Physics of Fluids 17, 097102.
 - J. N. Newman (2018). [*Marine Hydrodynamics*](https://mitpress.mit.edu/9780262534826/marine-hydrodynamics/), 40th anniversary edition, sections 4.14 and 4.15. MIT Press.
 - J. Katz and A. Plotkin (2001). [*Low-Speed Aerodynamics*](https://doi.org/10.1017/CBO9780511810329), second edition. Cambridge University Press.

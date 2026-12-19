@@ -395,7 +395,7 @@ The bound-vortex endpoints and the control points move from their chord-plane po
 
 The chord direction $\hat{\mathbf c}$ comes from the rotated and displaced section frame. Thus the camber rotates with incidence, twist and dihedral. The span direction $\hat{\mathbf s}(\eta)$ is in the y-z plane. It is one continuous field along the span, and every point of the lattice uses it: the edge nodes (leading edge, trailing edge, bound points, leg nodes and hinge points) and the control points. Thus the mean surface is the same surface at every mesh. Away from a fold, $\hat{\mathbf s}$ is the direction of the quarter-chord line (the central difference of the nodes at an edge node, the strip direction at a control point).
 
-A fold is a node where the span direction of the geometry definition changes: the root of a symmetric surface with dihedral, a change of dihedral between two sections, or the common end of two joined surfaces at an angle (`geometry.lattice._camber_folds`). A junction of three or more surfaces has no fold blend. At the fold, $\hat{\mathbf s}$ is the bisector of the two sides. On each side it turns to the direction of that side over the span length
+A fold is a node where the span direction of the geometry definition changes. Examples are a symmetric root with dihedral, a dihedral break and the common end of joined surfaces (`geometry.lattice._camber_folds`). At a two-sided fold, $\hat{\mathbf s}$ bisects the angle between the sides. On each side it turns to the direction of that side over the span length
 
 ```{math}
 L = K\,\theta_h \max_\xi |c\, z_c|,
@@ -439,7 +439,14 @@ A difference greater than 0.5 deg gives one warning per defining section. The sh
 
 A surface with a missing section shape retains the zero-lift-line approximation over the whole surface. Its boundary-condition normal is the geometric normal of the strip turned nose up by $-\alpha_{L0}$ about the spanwise axis in the y-z plane. Its section pitching moment is still added. A mix of supplied and missing shapes adds a result note in free air and in ground effect. Lifting-line collocation and a vortex lattice with one chordwise panel retain this model, including their section-mode controls.
 
-At a joined edge, each distinct incident edge contributes its camber offset to one arithmetic mean. Vortex endpoints and the hinge line use that shared offset. For equal end profiles the offsets are equal. For different end profiles, the blend below first makes the end offsets equal, so the mean is the offset of the smaller profile. A difference above the lower geometric join tolerance adds a warning. The chord reference points keep the existing join rule. Node displacements change the chord length and the local frame before the offset is applied. The control-point offset uses the chord at its span station.
+At a common end chord, blend the profiles and directions before taking
+the mean of the end offsets. Use this offset for the vortex endpoints,
+leg nodes and hinge line. An interior edge on a branch can also lie
+within the geometric tolerance. Keep its local height and direction.
+Including this sample in the mean would move the common end when the
+sample enters or leaves the group. Node displacements change the chord
+length and the local frame before the offset is applied. The control
+point uses the chord at its span station.
 
 **Different mean lines at a joint.** Consider a cambered wing and a
 winglet with less camber. An average at the joint alone leaves a step from the shared
@@ -477,6 +484,75 @@ control points. Keep the full section slope for tangency and the physical
 mean line for clearance. The adjoint differentiates the span distances,
 the end chord and the offsets of both profiles.
 
+**Three or more branches.** Use the profile with the smallest absolute
+peak as $z_2$. Apply the same difference and height blend to each
+branch. At a junction of three or more surfaces, a surface can pass
+through the joint. Interpolate its profile at the shared station.
+Count the profile once and include both adjacent strips in the turn.
+The common profile is flat if any branch has no mean line.
+For a nonzero common height, use the span directions in lattice order
+from left to right. Let $\alpha_i=\operatorname{atan2}(s_{iz},s_{iy})$
+[rad] be the raw angle of branch $i$ in the y-z plane, and $N$ the
+number of branches. Use the circular mean of the branch angles as the
+reference angle,
+$$
+\phi_0=\operatorname{atan2}\!\Bigl(\sum_i\sin\alpha_i,\;\sum_i\cos\alpha_i\Bigr),
+$$
+the direction of the resultant of the branch unit vectors
+([K. V. Mardia and P. E. Jupp, *Directional Statistics*, Wiley (2000),
+chapter 2](https://doi.org/10.1002/9780470316979)). Lift every
+branch angle into the interval $[\phi_0-\pi,\phi_0+\pi]$ around this
+reference:
+$$
+\phi_i=\phi_0+\operatorname{atan2}\!\bigl(\sin(\alpha_i-\phi_0),
+\cos(\alpha_i-\phi_0)\bigr).
+$$
+Each branch takes its representative within $\pi$ of the reference.
+The sums do not depend on the order of the branches, so the common
+direction does not depend on the order of the surfaces in the
+aircraft. A reference at one of the branches does: for a wing with
+branches at $+100$ and $-100$ deg, the reference at the upper branch
+puts the lower branch at $260$ deg and the mean at $120$ deg, not at
+$0$ deg. The code first lifts the angles around the first branch,
+$d_i=\operatorname{atan2}\bigl(\sin(\alpha_i-\alpha_0),\cos(\alpha_i-\alpha_0)\bigr)$,
+and finds the circular mean $r$ of the $d_i$. It then adds whole turns,
+$\phi_i=\alpha_0+d_i+2\pi k_i$ with
+$k_i=\operatorname{round}\bigl((r-d_i)/(2\pi)\bigr)$. These are the
+angles above, up to a common whole turn that does not change the common
+direction. The production lattice (float64) finds the $k_i$ once and
+stores them with the joint. The gradient reference uses the same $k_i$,
+also in float32. The $k_i$ are constants, so the adjoint differentiates
+the lifted angles alone.
+When the resultant length is not more than $10^{-9}N$
+(`JOINT_MEAN_RESULTANT_FLOOR`, for example three branches $120$ deg
+apart), the branches have no mean direction. The reference then is the
+first branch, and the common direction depends on the order of the
+surfaces. When the joint has a nonzero common height, a mesh note
+names the surfaces of the joint. The trust score shows the note. A
+branch with $|\alpha_i-\phi_0|=\pi$ (modulo $2\pi$) lies on the cut:
+its lifted angle can be $\phi_0+\pi$ or $\phi_0-\pi$, which depends on
+the round-off and so on the order of the surfaces. The common
+direction can then change by $2\pi/N$ between two orders. The
+unwrapping is continuous and
+differentiable inside the interval. The angle that minimizes
+$\sum_i(\phi_i-\phi)^2$ is the arithmetic mean $\bar\phi$.
+This extends the two-sided bisector to several branches. On each
+branch use $\theta_h=|\phi_i-\bar\phi|$ in the turn length and
+interpolation above. On a through surface use the larger of its two
+turn angles for the length. A branch along the mean needs no turn. The
+adjoint differentiates the unwrapped angles, the common direction and
+each turn length.
+When a section moves, the interpolated peak on the lattice changes
+the turn length. The largest difference between the physical profiles
+changes the height blend length. The adjoint includes both effects for
+a fixed set of branches and a fixed choice of common profile.
+
+Refine the span and chord grids separately. Check the changes in
+rolling and yawing moment against the scale of each coefficient.
+A small absolute change can still be a large fraction of the moment.
+A common geometric offset alone does not verify the load model at a
+sharp junction.
+
 [W. H. Mason, *Applied Computational Aerodynamics* (1998), section 6.7,
 equations 6-91 to 6-97](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=27)
 gives the general normal condition and the chord-plane approximation
@@ -498,6 +574,151 @@ The number and the stations of the edges depend on the mesh settings and on the 
 The left half of a symmetric surface and a mirror copy (`mirrored()`) get the mirror image (y to -y) of the displaced defining half. Thus a symmetric surface stays symmetric. An asymmetric deformation needs two surfaces with `is_symmetric=False`, each with its own displacements.
 
 The reference values $S_{\text{ref}}$, $b_{\text{ref}}$ and $c_{\text{ref}}$ stay on the undeformed geometry. In ground effect the height is measured from `Aircraft.ref_point` (the default), or from `Aircraft.root_point` (`height_ref='qc'` or `'te'`), which is computed on the undeformed geometry; with `height_ref='min'` it is the height of the lowest deformed node. The strip twist array keeps the undeformed (jig) twist; the displaced nodes and the normals hold the deformed shape. The wake leaves the deformed trailing edge along the free stream or the body axis, as for an undeformed surface.
+
+## Experimental steady wake
+
+The [optional wake calculation](../user/solvers.md#inspect-an-experimental-relaxed-wake)
+uses the horseshoes of J. Katz and A. Plotkin (2001). It also applies to
+the numerical forms of Lanchester–Prandtl lifting-line theory. It keeps
+the [section points and force points](numerical_lifting_line.md) of the
+selected lifting line. W. F. Phillips and D. O. Snyder (2000) give the
+local section equation. O. Sugar-Gabor (2018) describes wake relaxation
+with a nonlinear lifting line.
+
+### Attachment and induction
+
+Sum the panel circulations along each strip to obtain $G$ [m²/s].
+The right edge carries $+G$ downstream. The left edge carries $-G$.
+Thus interior paths carry circulation differences. Add the two signed
+fields separately if the source cores differ. At an edge with zero net
+strength keep the streamline as a tracer.
+
+Let $\mathbf e$ be the free-stream unit vector and $s=\mathbf e\cdot
+\mathbf X$ [m]. Put a common exit plane a distance `length` times the
+reference chord $c$ [m] past the last trailing edge in $s$. Use at least
+two segments per path. Each surface has enough rows to keep every
+$\Delta s$ at or below `step` times $c$. Use uniform stations along each
+path. Continue the last surface leg tangentially for the first segment.
+Pin both its ends. Start the remaining paths parallel to $\mathbf e$.
+Continue from the exit with analytic rays parallel to $\mathbf e$.
+
+For each path subtract the original ray once. Add all finite segments
+and the new ray. Apply this velocity difference in the bound system,
+at the load points and in wake convection. Use the same
+[finite cores](vortex_kernels.md) as the straight calculation. For
+cross-group induction at a wake node, the narrower adjacent strip
+sets the target radius. A straight segment gives zero induction on
+its own line. Keep the induction of the rest of that filament.
+W. Van Hoydonck, M. Gerritsma and M. van Tooren (2012) discuss limits
+of filament models for curved vortices. Splitting a straight ray can
+itself change the regularized field. Check this effect near a tail.
+
+In ground effect, reflect the evaluation point and then reflect the
+induced velocity back. Add it to the real field. This gives the field
+of the instantaneous mirror with opposite circulation. Each pair
+cancels normal velocity on the slip plane. B. Maskew (1973, section
+4.2) describes wake retracing with images.
+
+### Coupled iteration
+
+Rebuild the wake influence and solve for circulation. Use the total
+velocity $\mathbf V$ [m/s] at the midpoint of each free segment of
+the current state. For each path sum the following target steps from
+the pinned release point.
+
+$$
+\Delta\mathbf X^* = \Delta s\,\frac{\mathbf V}{\mathbf V\cdot\mathbf e},
+\qquad
+\mathbf X_{\rm next}=\mathbf X+\lambda(\mathbf X^*-\mathbf X).
+$$
+
+Stop if the downstream speed is nonpositive. Update all paths together.
+The default displacement fraction $\lambda$ is one half. S. C. Smith
+(1996, section 6) used this fraction in a hybrid wake method. Ventorum
+uses simultaneous midpoint updates and permits temporary residual
+growth. If a trial fails the solve or geometry checks, halve the
+fraction up to eight times. Check ground contact, local face orientation
+and possible contact with a different surface or sheet. Check the initial
+sheet and the region swept by each face during an update. For each strip
+of another surface, bound the leading and deflected trailing edges,
+bound and control points, both sets of leg nodes, flap hinges and any
+stored physical mean-line points. The convex hull of these points can
+include empty space, so the test can refuse a close pass. These tests
+cannot certify separation from the parent or exclude all self-contact.
+
+Use the largest undamped slope defect
+$\lVert(\Delta\mathbf X^*-\Delta\mathbf X)/\Delta s\rVert$
+and accumulated defect $\lVert\mathbf X^*-\mathbf X\rVert/c$.
+Require both and the largest change in $G/(V_\infty c)$ below $10^{-5}$.
+Require changes below $10^{-7}$ for total and component lift coefficients,
+side force coefficient, both induced drag coefficients and all three
+moment coefficients. Require three successive updates. The default
+limit is 200 updates. These are numerical controls in Ventorum.
+
+Only the real surfaces receive loads. For the VLM, keep the
+[leg force rules](forces_and_moments.md#leg-forces-derivation) of the
+rigid lattice. The leg type and scale come from the mesh before flap
+deflection. On shared legs aft of the hinge, use only the velocity
+tangent to the deflected flap. With the original rays and no finite
+wake segments, the strip forces and moments must match the rigid solve.
+
+Use the displaced exit trace for the [Trefftz sum](forces_and_moments.md).
+The rays and the pinned segment have no alignment test.
+At each free face centre, take the
+absolute normal component of the total velocity and divide by flight
+speed. `face_residual` is the maximum of these ratios. It measures local
+leakage between paths. It does not enter the iteration test, which stops
+the updates. After the last update, compare it with `FACE_LEAKAGE_LIMIT`
+(0.25). If it is above this limit, `converged` is False and a warning
+gives the leakage and the limit. The paths and loads are unchanged. The
+limit is a numerical control in Ventorum. It comes from the study cases:
+plain wings and a coarse raised-tail mesh stayed below it, and the swept
+flap cases below were above it.
+
+In a VLM case with a raised tail in ground effect, the peak leakage
+increased with mesh refinement, while the paths met the iteration test
+on each mesh. The peaks are local values for this case. Convergence of
+the paths alone does not establish a force-free sheet, a converged exit
+trace or better accuracy. Check sensitivity to spacing and free length
+independently.
+
+### Low ground clearance
+
+Close to the ground the induced velocity at a wake segment can turn
+against the free stream. The retrace then finds a nonpositive downstream
+speed. It stops and returns the last iterate with a warning. The method
+does not continue a path that turns upstream.
+
+:::{include} ../_measured.inc
+:start-after: <!-- relaxed-wake-clearance:start -->
+:end-before: <!-- relaxed-wake-clearance:end -->
+:::
+
+A different spanwise spacing can let the same wing converge. Such a result is not verified. Treat it as a sensitivity
+check only.
+
+### Sensitivity to a deflected flap
+
+Consider a rectangular wing with 4 m span, 1 m chord and 45 deg sweep.
+The full-span flap has a hinge at 0.75 chord. Use an angle of attack of
+10 deg and take moments about the point 1.25 m aft of the root leading
+edge. In ground effect, the height of this point is 0.6 m. Use 8 uniform
+strips per half-span, 4 chordwise panels and a free length of 2 chords.
+The changes below are relaxed minus rigid. Peak leakage is a fraction
+of flight speed. The script `validation/document_numbers.py` computes
+these values.
+
+:::{include} ../_measured.inc
+:start-after: <!-- relaxed-wake-flap:start -->
+:end-before: <!-- relaxed-wake-flap:end -->
+:::
+
+In a study of flap comparisons with more deflections, heights and free
+lengths, many runs did not meet the iteration test of the paths and
+loads. No case with a 30 deg flap in ground effect met it. A run with
+the smaller flap deflection and a long free length also failed, and so
+did a run in free air with a short free length.
+The results do not establish a reliable load correction.
 
 ## Wake outflow in sideslip
 
@@ -653,6 +874,51 @@ effectiveness $\tau$. This angle changes with the induced velocity.
 For two or more rows, the forces from the stretched lattice of
 B. H. Goethert (1946) already include the pressure correction.
 
+## Leg forces near a joined tip
+
+The lattice applies the [leg force rules](forces_and_moments.md) to
+the segment loads of J. Katz and A. Plotkin (2001, chapter 12).
+Two matching ends can form a kink. The first interior edge of a
+straight branch is still part of a smooth sheet. At a separation of
+one strip width, round-off could put its legs into the kink group.
+This removed their force as the wing tip passed the winglet root.
+
+Use a strip tolerance factor of $1-0.1f_c=0.999$
+(`JOIN_TOL_STRIP_FRACTION`), where $f_c=0.01$ is the vortex core
+radius as a fraction of strip width. This leaves a tenth of a
+core radius for coordinate subtraction at one width. Keep the chord
+limits of the join test. For legs, measure width in the y-z plane.
+For the surface join, use the length of the quarter-chord segment.
+
+For a straight interior edge next to a joined end, let $D$ [m] be the
+larger of the distances from its leading and trailing chord points
+to the corresponding points on the other end. Linear interpolation
+of the two difference vectors bounds the distance at every common
+chord fraction by $D$. Let $w$ [m] be the least width beside the two
+edges and $c$ [m] the shorter chord. Use
+
+$$
+T=\max(10^{-6}c,\min((1-0.1f_c)w,0.1c)),\qquad
+u=\operatorname{clip}\left(\frac{D/T-0.9}{0.1},0,1\right).
+$$
+
+While the ends stay joined, multiply the tangential force of every
+leg on this straight interior edge by $b(u)=3u^2-2u^3$. The chord
+distance does not bound the separation of the cambered legs. A test
+of individual segment matches could switch inside the blend and
+cause a load step. Select the whole edge from the joined ends for
+both upward and downward branches. Keep the fold rule at a real
+change of span direction. The cubic joins zero force to full force
+with zero slope at both limits. The last tenth of the tolerance
+confines the transition to the vicinity of the old switch. With
+several joined ends use the smallest weight. Both strips at the edge
+use the same rule, including the aft segments of curved legs. Use
+the chords before camber and flap motion. A rigid transform keeps
+the original strip widths. The adjoint differentiates the joint
+weight through the gap, width and chord. This is a Ventorum
+approximation for a fixed end connection. Opening a join or changing
+the mesh can still change the topology.
+
 ## Yaw due to aileron
 
 Use the near-field moment for yaw. The [Trefftz-plane diagnostic](forces_and_moments.md#far-field-lateral-diagnostics) `Cn_trefftz` gives the first moment of the wake drag distribution. Drela (2014, sections 6.4.4 and 6.5.5 to 6.5.6) uses the surface forces for moments and the wake for total forces. Katz and Plotkin (2001, section 12.1) give the two drag sums for a single lifting line. Two effects matter when the lattice has several chordwise rows.
@@ -728,6 +994,12 @@ C_{n,\mathrm{drag}}-C_{n,T}
 - [V8](../verification_report.md): camber and section pitching moment.
 
 ## References
+
+- B. Maskew, [*On the Influence of Camber and Non-Planar Vortex Wake on Wing Characteristics in Ground Effect*](https://reports.aerade.cranfield.ac.uk/bitstream/handle/1826.2/1277/arc-cp-1264.pdf?isAllowed=y&sequence=1), ARC CP 1264, 1973.
+- S. C. Smith, [*A Computational and Experimental Study of Nonlinear Aspects of Induced Drag*](https://ntrs.nasa.gov/citations/19960015887), NASA TP 3598, 1996.
+- W. Van Hoydonck, M. Gerritsma and M. van Tooren, [*On Core and Curvature Corrections used in Straight-Line Vortex Filament Methods*](https://arxiv.org/abs/1204.2699), 2012.
+- W. F. Phillips and D. O. Snyder, [*Modern Adaptation of Prandtl's Classic Lifting-Line Theory*](https://doi.org/10.2514/2.2649), 2000.
+- O. Sugar-Gabor, [*A general numerical unsteady non-linear lifting line model for engineering aerodynamics studies*](https://doi.org/10.1017/aer.2018.57), 2018.
 
 - L. R. Miranda, R. D. Elliot and W. M. Baker, [*A Generalized Vortex Lattice Method for Subsonic and Supersonic Flow Applications*](https://ntrs.nasa.gov/citations/19780008059), NASA CR-2865, 1977, figure 7.
 - V. M. Falkner, "The calculation of aerodynamic loading on surfaces of any shape", Aeronautical Research Council, R&M 1910, 1943.

@@ -52,7 +52,7 @@ The values of the model parameters come from the code (the API reference shows t
 | [Airfoil flaps](airfoil_flaps.md) | Plain-flap deflection of airfoil coordinates | H. Glauert (1926, 1927) |
 | [2D panel solver](panel2d.md) | Inviscid 2D panels with ground effect and several elements | Katz and Plotkin (2001); M. Drela (1989); L. M. Milne-Thomson (1958) |
 | [2D viscous solver](panel2d_viscous.md) | Viscous-inviscid interaction with a global Newton coupling, profile drag | M. J. Lighthill (1958); Drela and Giles (1987); H. B. Squire and A. D. Young (1938) |
-| [Boundary-layer closures](ibl2d_closure.md) | Integral boundary-layer closure relations and e^N transition | Drela and Giles (1987); M. Drela (1986); T. J. Swafford (1983) |
+| [Boundary-layer closures](ibl2d_closure.md) | Integral boundary-layer closure relations and e^N transition | Drela and Giles (1987), M. Drela (1986), T. W. Swafford (1983) |
 | [Boundary-layer march](ibl2d_march.md) | Integral boundary-layer equations and the direct march | Drela and Giles (1987); Drela (1986); H. Schlichting and K. Gersten (2017) |
 | [Viscous coupling](viscous_coupling.md) | Angle-of-attack correction with section polars, and parasite drag | S. Gallay and E. Laurendeau (2015); Glauert (1927); Katz and Plotkin (2001) |
 | [Viscous alpha-correction coupling](viscous_alpha_correction.md) | Alpha-correction coupling of the lattice, lifting-line and panel solvers with 2D polars | J. B. Tseng and C. E. Lan (1988) |

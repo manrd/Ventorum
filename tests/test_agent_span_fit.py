@@ -252,8 +252,53 @@ def test_polar_sweep_gpu_choice_counts_the_control_chord(monkeypatch):
     assert seen == [20 * CONTROL_MIN_AUTO_N_CHORD], seen
 
 
+def test_zero_displacements_allow_lattice_fit(monkeypatch):
+    """Check the original stations before the agent fits a smaller lattice."""
+    wing = {"span_m": 10.0, "chord_m": 1.0}
+    settings = {"n_chord": 2}
+    eta = undeformed_nodes(wing, settings)["surfaces"]["Wing"]["eta"]
+    monkeypatch.setattr(tools, "MAX_TOTAL_PANELS", 96)
+    zeros = [[0.0, 0.0, 0.0] for _ in eta]
+    disp = {"le_m": zeros, "te_m": zeros, "eta": eta}
+    ref = wing_analysis(wing, FC, settings)
+    result = wing_analysis({**wing, "node_displacements": disp}, FC, settings)
+    assert ref["status"] == result["status"] == "success", result
+    assert ref["settings_used"]["n_panels"] < len(eta) - 1
+    assert result["settings_used"] == ref["settings_used"]
+    assert result["metrics"] == ref["metrics"]
+
+    eta[1] += 0.001
+    bad = wing_analysis({**wing, "node_displacements": disp}, FC, settings)
+    assert bad["error"]["type"] == "invalid_input"
+    assert "node_displacements.eta" in bad["error"]["message"]
+
+
+def test_batch_fits_zero_displacements_with_other_candidates(monkeypatch):
+    """Fit both candidates to the same lattice even if only one gives zeros."""
+    monkeypatch.setattr(tools, "MAX_TOTAL_PANELS", 96)
+    wing = {"span_m": 10.0, "chord_m": 1.0}
+    zeros = [[0.0, 0.0, 0.0]] * 81
+    with_zeros = {**wing, "node_displacements": {"le_m": zeros, "te_m": zeros}}
+    result = batch_evaluate([{"wing": wing}, {"wing": with_zeros}], FC, "max_CL", n_jobs=1)
+    assert result["status"] == "success", result
+    a, b = result["rankings"]
+    assert a["mesh_note"] == b["mesh_note"]
+    assert a["CL"] == b["CL"]
+
+
+def test_zero_displacements_keep_lifting_line_stations():
+    """Check the lifting-line stations even when the size probe uses the vortex lattice."""
+    wing = {"span_m": 10.0, "chord_m": 1.0, "sweep_le_deg": 30.0}
+    settings = {"solver": "linear", "n_panels": 16}
+    ref = undeformed_nodes(wing, settings)
+    eta = ref["surfaces"]["Wing"]["eta"]
+    zeros = [[0.0, 0.0, 0.0] for _ in eta]
+    disp = {"le_m": zeros, "te_m": zeros, "eta": eta}
+    assert undeformed_nodes({**wing, "node_displacements": disp}, settings) == ref
+
+
 def test_node_displacements_keep_the_spanwise_count(small_limits):
-    """A surface with node_displacements keeps the spanwise count of its nodes.
+    """A surface with non-zero motion keeps the spanwise count of its nodes.
 
     The documented workflow takes the nodes from ventorum_undeformed_nodes
     and gives the displacements to wing_analysis with the same settings. The
@@ -265,8 +310,9 @@ def test_node_displacements_keep_the_spanwise_count(small_limits):
     assert u["status"] == "success", u
     n_span = u["settings_used"]["n_panels"]
     eta = u["surfaces"]["Wing"]["eta"]
-    zeros = [[0.0, 0.0, 0.0] for _ in eta]
-    p = wing_analysis(wing={**wing, "node_displacements": {"le_m": zeros, "te_m": zeros, "eta": eta}},
+    motion = [[0.0, 0.0, 0.0] for _ in eta]
+    motion[-1][2] = 1e-25
+    p = wing_analysis(wing={**wing, "node_displacements": {"le_m": motion, "te_m": motion, "eta": eta}},
                       flight_condition={"V_inf_m_s": 40.0, "alpha_deg": 6.0, "h_m": 0.12},
                       detail_level="summary")
     assert p["status"] == "success", p

@@ -24,6 +24,7 @@ from ventorum.visualization.geometry_plot import (
     plot_panel_results,
 )
 from ventorum.visualization.convergence import plot_convergence
+from ventorum.visualization.relaxed_wake import plot_relaxed_wake
 from ventorum.visualization.wake_plot import (
     plot_vortex_wake,
     plot_trefftz_plane,
@@ -61,6 +62,7 @@ __all__ = [
     "plot_convergence",
     # Wake & Trefftz Plane
     "plot_vortex_wake",
+    "plot_relaxed_wake",
     "plot_trefftz_plane",
     # Planform & Span Loading
     "plot_planform_2d",

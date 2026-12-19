@@ -62,7 +62,11 @@ both the gap between bodies and the path of each wake.
 
 ## Run in free air and in ground effect
 
-Run the analysis with `solver="panel3d"`. In free air, the solver factorizes the system matrix once for the geometry. It solves unit onset flow states and superposes them for arbitrary flight conditions.
+Run the analysis with `solver="panel3d"`. To call the same solver directly,
+use `vt.PanelMethodSolver().solve(aircraft, condition, settings)`.
+You can also import `PanelMethodSolver` from `ventorum.solvers`.
+
+In free air, the solver factorizes the system matrix once for the geometry. It solves unit onset flow states and superposes them for arbitrary flight conditions.
 
 The free-air wake is body-fixed. It leaves each trailing-edge point along
 the body +x axis (aft). Its direction stays fixed as the angle of attack
@@ -353,9 +357,17 @@ before a trip. The trip model omits the drag of the roughness itself.
 * Read `details["x_transition"]` and `details["separated"]` in strip
   order, with upper then lower columns. Each entry of `details["strip_ibl"]`
   gives the local skin friction `Cf`, wake data and solution status.
-  A negative friction coefficient at a station flags local reversal.
-  The `strip_separation` factor caps trust at MODERATE or lower.
-  This flag alone cannot identify wing stall.
+  A negative `Cf` at any station sets the local reversal flag. The
+  flag stays set even if the flow reattaches. It cannot identify
+  wing stall on its own.
+* Read `details["notes"]` for the strip indices. A positive `Cf` after
+  a negative value on the same side indicates a closed separation
+  bubble. A closed bubble gives a note only. If no positive value
+  follows the last reversal by the trailing edge, the note reports
+  open separation. Both notes can apply to one strip. Only open
+  separation adds the `strip_separation` factor. It caps wing trust
+  at MODERATE or lower and applies once, regardless of the number
+  of affected strips.
 * Check `te_speed_jump` in each strip entry. It gives the upper minus
   lower downstream speed at the last panel centres divided by `V_inf`.
   The layer uses a common speed at the edge. Both the centre difference

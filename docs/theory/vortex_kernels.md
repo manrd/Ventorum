@@ -92,12 +92,19 @@ strip width and $f_c$ is `CORE_RADIUS_FRACTION`. Equal circulations
 [m$^2$/s] give zero velocity [m/s]. Different radii would leave two
 different denominators, even for equal circulation.
 
-The minimum is the Ventorum rule used in the
-[3D panel method](ventorum_3dp.md). It keeps the core within the
-resolution of the narrower strip. At a free tip the only adjacent
-strip sets the radius. For a target in another core group the same
-target term enters both denominators. The near-field horseshoes retain
-the panel core given above.
+The VLM matches the trailing-edge points before projection. On one
+surface it uses the same relative position tolerance as the
+[3D panel method](ventorum_3dp.md),
+`ventorum.panel3d.post.TREFFTZ_NODE_TOLERANCE`. At a join between
+surfaces in the same core group, each end must lie within the core
+of the other strip. Points in different core groups stay separate.
+
+The load calculation uses the minimum width at each node. At a free
+tip the only adjacent strip sets the radius. Ground images use the
+same radii as the physical wake. For a target in another core group
+the same target term enters both denominators. The numerical lifting
+line uses each strip's own width at both ends. The near-field
+horseshoes retain the panel core given above.
 
 ## Cross-surface core
 
@@ -110,7 +117,7 @@ r_{c,\text{target}} = f_\text{cross}\, w_\text{target},
 
 with $w_\text{target}$ [m] the strip width at the target point and $f_\text{cross}$ = `ventorum.geometry.lattice.CROSS_SURFACE_CORE_FRACTION`. The owner chose the value of $f_\text{cross}$ from a core-size study; [V10](../verification_report.md) shows its effect on split surfaces. Points and vortices of the same surface use the source core only.
 
-Surfaces that share an edge (two halves of a V-tail, a split wing, a wing and its winglet) are one vortex sheet, so the cross-surface core must not act between them. The function `core_groups` puts two surfaces into one core group when an edge segment (the line from the leading-edge node to the trailing-edge node of one section) of one surface lies on an edge segment of the other within a tolerance, over at least half of the shorter segment, and the chordwise grids of the two edges match: along the edge line, the leading-edge and trailing-edge nodes of one edge are within the tolerance of the end nodes of the other. The tolerance is the smaller local strip width, between a lower and an upper limit that are fractions of the edge length. The leg force at a joined edge needs coincident legs (see [Forces and moments](forces_and_moments.md)), so edges whose grids do not match (for example a fin root offset along the chord of the tail tip) are not joined. Warnings (`near_miss_warnings`) are given for: nearly parallel edges that are near but not joined; edges that lie on each other but whose chordwise grids do not match; and a join only through an interior strip edge of a surface (for example a tail tip on the side of a fin that passes through the tail plane), because such a join depends on the mesh. The root edge of a symmetric surface is not an interior edge for this rule.
+Surfaces that share an edge (two halves of a V-tail, a split wing, a wing and its winglet) are one vortex sheet, so the cross-surface core must not act between them. The function `core_groups` puts two surfaces into one core group when an edge segment (the line from the leading-edge node to the trailing-edge node of one section) of one surface lies on an edge segment of the other within a tolerance, over at least half of the shorter segment, and the chordwise grids of the two edges match: along the edge line, the leading-edge and trailing-edge nodes of one edge are within the tolerance of the end nodes of the other. The tolerance is `JOIN_TOL_STRIP_FRACTION` = 0.999 times the smaller local strip width. It is at least `JOIN_TOL_CHORD_FRACTION` (1e-6) times the longer edge segment and at most `JOIN_TOL_CHORD_MAX_FRACTION` (0.1) times the shorter edge segment. The leg force at a joined edge needs coincident legs (see [Forces and moments](forces_and_moments.md)), so edges whose grids do not match (for example a fin root offset along the chord of the tail tip) are not joined. Warnings (`near_miss_warnings`) are given for: nearly parallel edges that are near but not joined; edges that lie on each other but whose chordwise grids do not match; and a join only through an interior strip edge of a surface (for example a tail tip on the side of a fin that passes through the tail plane), because such a join depends on the mesh. The root edge of a symmetric surface is not an interior edge for this rule.
 
 ## Assumptions
 

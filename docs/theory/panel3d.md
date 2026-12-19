@@ -60,6 +60,119 @@ Source panels exhibit continuous potential across the surface, giving a smooth s
 
 $$B_{ii} = \int_{S_i} -\frac{1}{4\pi \|\mathbf{c}_i - \mathbf{x}'\|} \, dS'$$
 
+#### On-plane limit of the influence kernels
+
+Let $z$ be the signed height of the target above the panel plane in m.
+Let $d$ be the distance in m from its projection to the nearest active
+edge. Use the perpendicular distance if the foot lies on the segment.
+Otherwise use the distance to the nearer endpoint. Ignore the zero-length
+edge of a triangle.
+
+[Hess and Smith (1967), equations 4.4.11 to 4.4.20](https://doi.org/10.1016/0376-0421(67)90003-6)
+use local edge coordinates and give the limiting normal influence.
+[Maskew (1987), NASA CR-4023, section 3.2.1.1](https://ntrs.nasa.gov/api/citations/19900004884/downloads/19900004884.pdf#page=49)
+gives the near-field doublet expression and its limits as the height
+tends to zero. See also Katz and Plotkin (2001) on
+[constant-strength panels](https://doi.org/10.1017/CBO9780511810329.012)
+and the [internal Dirichlet condition](https://doi.org/10.1017/CBO9780511810329.013).
+For the body-side limit Ventorum uses the in-plane angle divided by
+$4\pi$. This gives $1/2$ inside, $1/4$ on an edge, $\theta/(4\pi)$
+at a corner of interior angle $\theta$ in rad, and zero outside.
+
+Ventorum uses the following numerical test for this limit. Write $A$
+for projected area in m$^2$, $D$ for diameter in m and $\epsilon_p$
+for machine epsilon at precision $p$. The float64 band has half-width
+$t_{64}=32\epsilon_{64}(D+\|\mathbf c\|)$ in m.
+
+For float32 inputs or arithmetic, the developer path uses
+
+$$
+f = \max\left(t_{64},\;2\epsilon_{32}
+       \sum_{i=1}^{3}|n_i|\max_k |p_{ki}|\right),\qquad
+t_{32} = \max\left(f,\;32\epsilon_{32}\min(A/D,d)\right).
+$$
+
+Here $n_i$ is a component of the unit normal and $p_{ki}$ is the
+corresponding coordinate of corner $k$ in m. The floor $f$ allows for
+rounding of both the target and the panel in the normal direction.
+It protects the self term when the target and corners round separately.
+The length $A/D$ approaches the width of a long rectangular wake panel.
+Near an edge, the angle changes on the scale $|z|/d$. The factor $d$
+limits the error of replacing that angle by its plane value.
+These factors are Ventorum choices.
+
+For $|z|\le t_p$ the kernel uses the body-side limit. Otherwise it
+evaluates the solid angle at the signed height.
+
+For the float32 band, all backends transform the target and the
+projected corners to the panel frame in float64. This preserves a
+resolved displacement when the centroid lies between float32 values.
+Only the height floor uses absolute positions. The in-plane tests use
+differences from the panel centroid $\mathbf c$.
+The floor is $f=2\varepsilon\sum_i |n_i|\max_k |p_{ki}|$ in m, with
+$\varepsilon$ the float32 machine epsilon, $\mathbf n$ the unit normal
+and $\mathbf p_k$ the corners. It weights the largest absolute corner
+coordinate on each axis by the matching normal component. Thus, when the
+normal lies on a coordinate axis, the band does not change when the panel
+and the target move in the panel plane, and it changes when they move
+along the normal. For an inclined panel, a move in the panel plane also
+changes the absolute coordinates on the axes that the normal has
+components on, so the band changes too.
+
+Let $s_i=\max_k |p'_{ki}-c_i|$ in m, where $\mathbf p'_k$ is a
+projected corner. The band test uses $\max_i s_i$ as the coordinate
+scale in the repeated-corner test. A large translation along a long
+edge must not remove a short edge from the angle sum.
+
+Test for a vertex first. Both in-plane coordinate differences from
+that vertex must be at most $v=32\epsilon_{64}D$ in m. This test is
+independent of the uncertainty perpendicular to a side.
+
+Let $\mathbf l,\mathbf m$ be the local unit axes. For an active side
+with local components $(\Delta x,\Delta y)$ in m and length $L$ in m,
+let $\mathbf q=\Delta x\,\mathbf m-\Delta y\,\mathbf l$.
+Let $I$ contain the coordinate indices for which the projected ends
+of the side differ. A constant coordinate along the side has no
+rounding spread. For the vectors $\mathbf a,\mathbf b$ from the
+projected target to the two ends, use the straight-edge limit when
+
+$$
+\mathbf a\cdot\mathbf b\le 0,\qquad
+|\mathbf a\times\mathbf b|\le
+\max\left(vL,\;K\epsilon_{32}\sum_{i\in I}|q_i|s_i\right).
+$$
+
+The cross product bound has units of m$^2$. Ventorum uses $K=2$.
+It uses $K=32$ within $32\epsilon_{32}D$ in m of the midpoint on
+both local axes. This allows for independent rounding of the midpoint
+and both ends of an inclined side. A small perpendicular offset in
+this range can be indistinguishable from rounding. The wider bound
+does not affect the vertex test or the height band. On a straight
+edge use $\pi$ rad directly.
+
+For the doublet velocity the CPU kernels retain the vortex segment
+cutoff $32\epsilon_p(D+\|\mathbf c\|)$ in m. They omit the singular
+segment and keep the finite contributions from the other segments.
+
+Rounding can erase a displacement on input or during the change of frame.
+Float32 assembly remains restricted to developer tests. The solver uses
+float64 assembly even when it factors the matrix in float32.
+
+For the source integral a short edge of a long panel can give two nearly
+equal logarithms. Let $r_a$ and $r_b$ be the distances to its endpoints
+and $\ell$ its length, all in m. Write
+$2s=(r_a+r_b)^2-\ell^2$ in m$^2$. The float32 GPU kernels evaluate
+the logarithm in Hess and Smith (1967), equation 4.4.15, as
+
+$$
+\log\frac{r_a+r_b+\ell}{r_a+r_b-\ell}
+=\log(1+u),\qquad u=\ell(r_a+r_b+\ell)/s.
+$$
+
+PyTorch uses `log1p`. In Warp, let $v$ be the rounded sum $1+u$.
+Use $u$ when $v=1$. Otherwise multiply $\log(v)$ by $u/(v-1)$
+to correct for the rounding of the small increment.
+
 ### Far-Field Influence
 
 When a target is more than `far_ratio` panel diameters (default 5) from the area centroid of a panel, the influence of that panel comes from a multipole expansion about its area centroid instead of the exact integrals. The expansion keeps the area and the second moments of area of the panel (a Cartesian multipole expansion, Jackson 1999, section 4.1). Its relative error is $O((D / r)^3)$ for a general quadrilateral and $O((D / r)^4)$ for a parallelogram, with $D$ the panel diameter and $r$ the distance. The point source and point doublet alone have a relative error $O((D / r)^2)$, and $O(D / r)$ about the corner mean of a quadrilateral that is not a parallelogram; with them the lift did not converge with spanwise refinement. The collocation point stays at the corner mean. With `far_ratio = inf` the solver uses the exact integrals everywhere. The formulas and the error table are in the influence-kernel section of the [Ventorum-3DP chapter](ventorum_3dp.md).
@@ -748,9 +861,13 @@ with $r_i=\|\mathbf v_i\|$. Each of the four terms of the denominator
 has magnitude at most $r_0 r_1 r_2$. The kernel compares their rounding
 scale $4\epsilon r_0 r_1 r_2$ with $10^{-12}$ times the larger
 absolute argument of the two-argument arctangent. Here $\epsilon$ is
-the machine epsilon of the kernel arithmetic. In float32 the rounding
-scale is always the larger, so a float32 kernel uses the regrouped form
-for each triangle with the sign pattern below.
+the machine epsilon of the arithmetic of the evaluation. The numpy and
+Numba kernels compute in float64 for both input precisions. The Warp
+and PyTorch kernels evaluate the triangle solid angles in float64 also in
+their float32 developer paths (see below); they store the results rounded
+to the output precision. A float32 kernel evaluates the solid angle in
+float32 arithmetic only for an input coarser than float32, such as
+float16, because such inputs have no float64 panel frame for the band.
 
 If the rounding scale is larger and two dot products are negative,
 label their common corner 0 by cyclic permutation. The third dot
@@ -769,6 +886,25 @@ of large products for a target near the centre of a thin panel. The two
 forms are equal in exact arithmetic. This regrouping is our own
 derivation; it is not taken from a published source.
 The on-plane limit is unchanged.
+
+Near a long panel edge the exact dot product of the two residual vectors
+is of order $h^2$, with $h$ the target height in m. The rounding error of
+the residual vectors does not fall with $h$. In float32 it can be larger
+than this dot product, so the error in the solid angle grows as the height
+falls. The Warp and PyTorch float32 kernels therefore evaluate the two
+triangle solid angles in float64. They use the original float64 target
+coordinates and the float64 panel frame (centroid, axes and local corners)
+that the band test already stores. They keep the cancellation test with the
+float64 machine epsilon, the same regrouped form and the same sign branches.
+They round the sum of the two triangle solid angles to float32. The source
+edge sums and the far-field formulas stay in the kernel precision. The
+numpy and Numba arithmetic is unchanged, and the float64 results of all
+four backends are unchanged. The float32 tests of these kernels
+(`tests/test_panel3d_float32_refusal.py`) check targets $2^{-21}$ m above
+and below the corners, the edge midpoints and the centre of a 50 m by
+1/16 m rectangle moved 123.456 m along its long side. On each GPU backend
+the float32 doublet potential must agree with the float64 reference on the
+same float32 input values to $10^{-5}$ of the largest entry.
 
 The float32 GPU solve uses one step of mixed-precision iterative refinement
 (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., 2002,

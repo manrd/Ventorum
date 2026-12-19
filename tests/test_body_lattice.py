@@ -60,9 +60,11 @@ def _check_empty(method, device):
     # A solve on the same lifting surfaces must not change the cached clean lattice.
     with_body = _paths(vt.Aircraft(surfaces=legacy.surfaces, bodies=[_body()]), st)
     for case in with_body:
-        assert case.details["dispatch"]["device"] == "cpu"
         if device == "gpu":
-            assert "bodies" in case.details["dispatch"]["reason"]
+            assert case.details["dispatch"]["device"] == "gpu"
+            assert "bodies" not in case.details["dispatch"]["reason"]
+        else:
+            assert case.details["dispatch"]["device"] == "cpu"
         assert len(case.details["body_loads"]) == 1
     for a, b in zip(first, _paths(explicit, st), strict=True):
         assert a.details["dispatch"]["device"] == b.details["dispatch"]["device"] == device
@@ -337,14 +339,37 @@ def test_tail_with_several_bodies():
         assert "Body wash on no surfaces." in result.details["notes"]
 
 
+@pytest.mark.parametrize("method", METHODS)
+def test_body_ground_single_and_mixed_batch(method):
+    ac = vt.Aircraft(bodies=[_body()])
+    st = _settings(method)
+    fc = vt.FlightCondition(alpha=0.04)
+    plane = vt.GroundPlane([0, 0, 1], -6.)
+    tilted = vt.analyze(ac, replace(fc, h=6.), st)
+    assert tilted.converged
+    np.testing.assert_allclose(tilted.details["ground"].normal, lift_direction(fc.alpha), rtol=1e-12, atol=1e-14)
+    assert tilted.details["ground"].offset == plane.offset
+    assert tilted.details["body_loads"][0].CL < 0.
+
+    free, level = _batch(ac, st, [fc, fc], grounds=[None, plane])
+    assert free.details["ground"] is None
+    assert free.details["body_loads"][0].CL == 0.
+    np.testing.assert_array_equal(level.details["ground"].normal, plane.normal)
+    assert level.details["ground"].offset == plane.offset
+    assert level.details["body_loads"][0].CL < 0.
+    assert level.details["body_loads"][0].CL != tilted.details["body_loads"][0].CL
+    for result, ground in ((free, None), (level, plane)):
+        single = make_solver(method).solve(ac, fc, st, ground=ground)
+        assert single.converged and result.converged
+        np.testing.assert_allclose(result.details["gamma"], single.details["gamma"], rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(_values(result), _values(single), rtol=1e-12, atol=1e-14)
+        assert result.details["body_loads"][0].CL == single.details["body_loads"][0].CL
+
+
 def test_validity_and_trust():
     ac = vt.Aircraft(bodies=[_body()])
     st = _settings("vlm")
     fc = vt.FlightCondition(alpha=0.04)
-    with pytest.raises(ValidityError, match="free air"):
-        vt.analyze(ac, replace(fc, h=6.), st)
-    with pytest.raises(ValidityError, match="free air"):
-        _batch(ac, st, [fc, fc], grounds=[None, vt.GroundPlane([0, 0, 1], -6.)])
     ac.bodies[0].width[1] = -1
     with pytest.raises(InputError, match="width"):
         vt.analyze(ac, fc, st)
@@ -355,13 +380,35 @@ def test_validity_and_trust():
         assert any(label in note for note in result.totals.trust.warnings)
 
 
-def test_no_body_gradients():
+def test_no_body_gradients_in_ground_effect():
     pytest.importorskip("torch")
     ac = vt.Aircraft(bodies=[_body()])
     for fn in (vt.gradients, vt.check_gradients, vt.gradient_vjp):
         kwargs = {"seeds": {"CL": 1.}} if fn is vt.gradient_vjp else {"outputs": ("CL",)}
         with pytest.raises(vt.GradientScopeError, match="bodies"):
-            fn(ac, vt.FlightCondition(alpha=0.05), _settings("vlm"), wrt=("alpha",), **kwargs)
+            fn(ac, vt.FlightCondition(alpha=0.05, h=6.), _settings("vlm"), wrt=("alpha",), **kwargs)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_body_cpu_fallback(method):
+    if gpu.available():
+        pytest.skip("Run with CUDA hidden to check the CPU fallback.")
+    device = gpu.get_device()
+    try:
+        ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), replace(_tail(), position=[4., 0., 0.5])],
+                         bodies=[_body()])
+        fc = vt.FlightCondition(alpha=0.05)
+        expected = vt.analyze(ac, fc, _settings(method))
+        gpu.set_device("auto")
+        case = vt.analyze(ac, fc, _settings(method))
+        assert case.details["dispatch"]["device"] == "cpu"
+        assert "bodies" in case.details["dispatch"]["reason"]
+        assert "GPU is not available" in case.details["dispatch"]["reason"]
+        np.testing.assert_array_equal(case.details["gamma"], expected.details["gamma"])
+        np.testing.assert_array_equal(_values(case), _values(expected))
+        assert case.details["body_loads"][0].Cm == expected.details["body_loads"][0].Cm
+    finally:
+        gpu.set_device(device)
 
 
 def test_elliptic_line_field():
@@ -399,6 +446,31 @@ def test_spheroid_source_and_doublet_field():
     side = quad(lambda x: kernel(x) * y * (-np.pi * x / 18), -3, 3)[0]
     up = quad(lambda x: kernel(x) * fc.alpha * np.pi / 2 * (1-x**2/9), -3, 3)[0]
     np.testing.assert_allclose(actual, [0, side, up], rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("warm", [False, True])
+def test_body_lattice_keeps_the_geometry_cache_type(method, warm):
+    """Keep the side-car attributes of the cache on a body lattice, cold or warm."""
+    from ventorum.geometry import lattice_cache
+    from ventorum.geometry.lattice import _GeomCache
+
+    st = _settings(method)
+    fc = vt.FlightCondition(alpha=0.05)
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), _tail()], bodies=[_body()])
+    ac.compute_reference_values()
+    lattice_cache.clear()
+    if warm:
+        vt.analyze(replace(ac, bodies=[]), fc, st)
+    solver = make_solver(method)
+    lattice = solver.build(ac, st, fc)
+    assert type(lattice.geom_cache) is _GeomCache
+    assert "body_model" in lattice.geom_cache
+    # A side-car value of the body lattice must not reach the surface lattice.
+    lattice.geom_cache._probe = True
+    clean = solver.build(replace(ac, bodies=[]), st, fc)
+    assert type(clean.geom_cache) is _GeomCache
+    assert "body_model" not in clean.geom_cache and not hasattr(clean.geom_cache, "_probe")
 
 
 def test_forward_surface_and_prebuilt_body_snapshot():

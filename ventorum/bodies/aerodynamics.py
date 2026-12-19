@@ -148,6 +148,11 @@ def isolated_loads(
         force *= factor
         moment *= factor
 
+    return _body_loads(force, moment, condition, S_ref, b_ref, c_ref)
+
+
+def _body_loads(force, moment, condition, S_ref, b_ref, c_ref):
+    """Resolve force [N] and moment [N m] with aircraft area [m^2], span and chord [m]."""
     scale = 0.5 * condition.rho * condition.V_inf**2 * S_ref
     return BodyLoads(
         force=force, moment=moment,

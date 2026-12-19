@@ -40,6 +40,7 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
+    _VLM_CAMBER_MIN_N_CHORD,
     _CAMBER_JOINT_NOTE,
     _CAMBER_MISMATCH_NOTE,
     _WAKE_CORE_PREFIX,
@@ -47,6 +48,7 @@ from ventorum.core.trust import (
     _evaluate_aerodynamic_trust_batch,
     _wake_core_warning,
     body_rate_note,
+    _camber_chord_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
     lattice_error_inputs,
@@ -57,6 +59,7 @@ from ventorum.core.trust import (
     polar_limits,
     polar_stats,
     spanwise_stats_batch,
+    _surface_has_geometric_camber,
     tip_edge_suction_note,
     trailing_edge_clearance,
 )
@@ -171,27 +174,39 @@ def _section_margin(lattice: VortexLattice, condition, ground, wd, ref_point) ->
     value = lattice.geom_cache.get("section_feedback_margin", {}).get(key)
     if value is None:
         raw = dataclasses.replace(lattice, fixed_control_points=False)
+        if "body_model" in raw.geom_cache:
+            from ventorum.bodies.coupling import surface_lattice
+
+            raw = surface_lattice(raw)
         matrix = assemble_vlm(raw, condition, ground, False, wd, ref_point)[0]
         value = check_ground(matrix, steady_rows(lattice))
         lattice.geom_cache.setdefault("section_feedback_margin", {})[key] = value
     return float(value)
 
 
-def _chordwise_notes(lattice: VortexLattice) -> list[str]:
-    """Return trust notes for the mean-line mesh and the control-point shift."""
+def _chordwise_notes(lattice: VortexLattice, main_surface: int = 0) -> list[str]:
+    """Return trust notes for the coarse cambered mesh and the control-point shift."""
     if lattice.collocation != "vlm" or lattice.n_chord < 2:
         return []
     controls = {info["surface_index"] for info in lattice.control_info if info["mode"] == "chordwise"}
+    main_index = int(main_surface)
     notes = []
     for surface in lattice.surfaces:
         strips = surface.strips
         shaped = lattice.geometric_camber is not None and np.any(lattice.geometric_camber[strips])
-        if shaped and lattice.n_chord < CONTROL_MIN_AUTO_N_CHORD:
-            notes.append(
-                f"[{surface.name}] The mean line has {lattice.n_chord} chordwise panels. "
-                f"Use at least {CONTROL_MIN_AUTO_N_CHORD} to resolve the camber moment. "
-                "The lattice replaces the polar Cm0 with the moment of the panel loads."
-            )
+        cambered = _surface_has_geometric_camber(lattice, surface.index)
+        # The automatic count is at least 16 on a surface with a mean line,
+        # so a smaller count on a cambered surface is explicit.
+        if cambered:
+            if surface.index == main_index:
+                if lattice.n_chord < _VLM_CAMBER_MIN_N_CHORD:
+                    notes.append(_camber_chord_note(lattice.n_chord, surface.name))
+            elif lattice.n_chord < CONTROL_MIN_AUTO_N_CHORD:
+                notes.append(
+                    f"[{surface.name}] The mean line has {lattice.n_chord} chordwise panels. "
+                    f"Use at least {CONTROL_MIN_AUTO_N_CHORD} to resolve the camber moment. "
+                    "The lattice replaces the polar Cm0 with the moment of the panel loads."
+                )
         if not lattice.fixed_control_points and (shaped or surface.index in controls):
             claf = lattice.a0[strips] / (2.0 * np.pi)
             if np.any((claf < 1.0 - _CLAF_NOTE_DEVIATION) | (claf > 1.0 + _CLAF_NOTE_DEVIATION)):
@@ -277,9 +292,14 @@ def ground_probe_lattice(
     count = ground_probe_count(aircraft, settings, chordwise)
     chord_spacing = getattr(settings, "chord_spacing", "uniform")
     key = lattice_cache.lattice_key(aircraft, settings, "vlm", count, chord_spacing, fingerprint=fingerprint)
-    return lattice_cache.get_or_build(key, lambda: build_lattice(
+    probe = lattice_cache.get_or_build(key, lambda: build_lattice(
         aircraft, settings, collocation="vlm", n_chord=count, chord_spacing=chord_spacing,
     ))
+    if aircraft.bodies:
+        from ventorum.bodies.clearance import body_probe
+
+        return body_probe(probe, aircraft.bodies)
+    return probe
 
 
 def _out_of_memory_note(results: list, reason: str | None) -> list:
@@ -527,6 +547,10 @@ class LatticeSolver(BaseSolver):
         rp = aircraft.moment_reference() if ref_point is None else ref_point
         gp = ground if ground is not None else ground_plane_from_condition(probe, condition, rp)
         h_min = float(np.min(gp.height(probe.all_points())))
+        if aircraft.bodies:
+            from ventorum.bodies.clearance import probe_gap
+
+            h_min = probe_gap(probe, gp, h_min)
         if h_min <= 0.0:
             return floor  # the strike is reported later
         n = int(np.ceil(float(np.max(probe.chord)) / h_min))
@@ -650,11 +674,29 @@ class LatticeSolver(BaseSolver):
         )
         if gpu_results is not None:
             return _report_condition(gpu_results, None, settings)[0]
-        ground, h_min, notes, wd = self._case_setup(lattice, condition, settings, c_ref, ground, ref_point)
-        gamma, alpha_eff, info = self.solve_circulation(lattice, condition, settings, ground, wd, gamma0=gamma0,
-                                                        ref_point=ref_point)
+        setup = self._case_setup(lattice, condition, settings, c_ref, ground, ref_point)
+        return self._solve_prepared(lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
+                                    gamma0, main_surface, setup, t0, gpu_reason)
+
+    def _solve_prepared(self, lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
+                        gamma0, main_surface, setup, t0, gpu_reason):
+        """Solve one checked CPU case with its own image plane and body onset."""
+        ground, h_min, notes, wd = setup
+        model = lattice.geom_cache.get("body_model")
+        case = lattice
+        if model is not None and ground is not None:
+            from ventorum.bodies.coupling import case_lattice, ground_circulation
+
+            # Use the image for circulation and loads only. Keep the
+            # lattice in the result reusable for a direct free-air solve.
+            case = case_lattice(lattice, ground)
+            gamma, alpha_eff, info = ground_circulation(
+                self, case, condition, settings, ground, wd, gamma0, ref_point)
+        else:
+            gamma, alpha_eff, info = self.solve_circulation(lattice, condition, settings, ground, wd, gamma0=gamma0,
+                                                            ref_point=ref_point)
         loads = compute_loads(
-            lattice, gamma, condition, S_ref, b_ref, c_ref,
+            case, gamma, condition, S_ref, b_ref, c_ref,
             ground=ground, ref_point=ref_point, alpha_eff_strip=alpha_eff, wake_dir=wd,
             v_control=getattr(info, "v_control", None),
         )
@@ -691,8 +733,6 @@ class LatticeSolver(BaseSolver):
         if not condition_is_checked(condition):
             check_flight_condition_values(condition)
         model = lattice.geom_cache.get("body_model")
-        if model is not None and (ground is not None or condition.h is not None):
-            raise ValidityError("The lattice solvers support slender bodies only in free air.")
         if ground is None and condition.h is not None:
             ground = ground_plane_from_condition(lattice, condition, ref_point)
         if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
@@ -705,6 +745,11 @@ class LatticeSolver(BaseSolver):
                     "Compressibility correction (mach > 0) is not supported in ground effect."
                 )
         h_min = check_ground_clearance(lattice, ground)
+        if model is not None and ground is not None:
+            from ventorum.bodies import check_body_clearance
+
+            for body in model.bodies:
+                h_min = min(h_min, check_body_clearance(body, ground))
         hc = None
         if self.collocation == "llt" and h_min is not None:
             hc = h_min / _ground_chord(lattice)
@@ -796,7 +841,7 @@ class LatticeSolver(BaseSolver):
                 "straight leading edge also has it). Check lift and induced drag with more strips."
             )
         conv_notes, conv_warnings = lattice_convergence_notes(lattice, self.collocation == "llt", main_surface)
-        conv_notes.extend(_chordwise_notes(lattice))
+        conv_notes.extend(_chordwise_notes(lattice, main_surface))
         return {
             "sweep_deg": sweep_deg,
             "max_sweep_rad": np.radians(sweep_deg),
@@ -1036,11 +1081,14 @@ class LatticeSolver(BaseSolver):
         aircraft.compute_reference_values(auto=geo["auto_ref"])
         rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
         lattice = self.build(aircraft, settings, condition, ground, rp, fingerprint=fp)
-        return self.solve_lattice(
-            lattice, condition, settings,
-            aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
-            ground=ground, ref_point=rp, main_surface=geo["main"],
-        )
+        # This entry point or analyze already checked the condition.
+        # Share that check with case setup and loads as in a sweep.
+        with checked_conditions((condition,)):
+            return self.solve_lattice(
+                lattice, condition, settings,
+                aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                ground=ground, ref_point=rp, main_surface=geo["main"],
+            )
 
     def solve_sweep(
         self,
@@ -1180,6 +1228,18 @@ class LatticeSolver(BaseSolver):
         with solve_threads(lattice.n_panels, batch=len(conditions), family=self.name):
             setups = [self._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
             grounds = [st[0] for st in setups]
+            model = lattice.geom_cache.get("body_model")
+            if model is not None and (model.ground is not None or any(g is not None for g in grounds)):
+                # The same condition can occur with different explicit planes.
+                # Bind the image for both the circulation and the force points.
+                results = []
+                previous = None
+                for condition, setup in zip(conditions, setups):
+                    case = self._solve_prepared(lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
+                                                previous, main_surface, setup, time.perf_counter(), gpu_reason)
+                    results.append(case)
+                    previous = case.details["gamma"] if continuation and case.converged else None
+                return results
             wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
             sols = self.solve_circulation_batch(lattice, conditions, settings, grounds, wds, continuation,
                                                 ref_point=ref_point)
@@ -1368,6 +1428,10 @@ def assemble_system_matrix(
     wd = wake_direction(condition, ground, getattr(settings, "wake_alignment", "freestream"))
     use_sym = getattr(settings, "use_symmetry", True)
     if aircraft.bodies:
+        if ground is not None:
+            from ventorum.bodies.coupling import ground_matrix
+
+            return ground_matrix(lattice, condition, settings, ground, wd, aircraft.moment_reference())
         assemble = assemble_vlm if collocation == "vlm" else assemble_llt_linear
         return assemble(lattice, condition, ground, use_sym, wd, aircraft.moment_reference())[0]
     if collocation == "vlm":

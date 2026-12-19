@@ -1113,6 +1113,11 @@ def _wake_pair_groups(hs: HorseshoeSet) -> tuple[HorseshoeSet, np.ndarray] | Non
     n = hs.n
     if n < 2:
         return None
+    # Distinct adjacent span stations rule out a shared pair. This is
+    # usual for a lifting line and for an already merged wake.
+    y = np.asarray(hs.a_te, dtype=float)[:, 1]
+    if not (y[1:] == y[:-1]).any():
+        return None
     key = np.concatenate(
         [np.asarray(hs.a_te, dtype=float), np.asarray(hs.b_te, dtype=float),
          np.asarray(hs.wake_dir, dtype=float),
@@ -1163,7 +1168,28 @@ def _wake_pair_table(P: np.ndarray, rep: HorseshoeSet, tg: Targets | None = None
     return ray_velocity(P, rep.b_te, rep.wake_dir, rc) - ray_velocity(P, rep.a_te, rep.wake_dir, rc)
 
 
-def _wake_influence(backend: str, args: tuple, kin: tuple, hs: HorseshoeSet) -> np.ndarray:
+def _sweep_wake_pairs(hs: HorseshoeSet, cache: dict | None, key):
+    """Reuse the representative geometry of a uniform wake in one sweep.
+
+    The fixed kernel cache requires the same sources except for their
+    directions. Give each case its own direction array. The cache can
+    be shared by workers. Nonuniform directions can split a group.
+    """
+    if cache is None or not _WAKE_MERGE_ENABLED or not (hs.wake_dir == hs.wake_dir[:1]).all():
+        return _wake_pair_groups(hs)
+    cached = cache.get(key)
+    if cached is not None:
+        rep, inverse, first = cached
+        return replace(rep, wake_dir=hs.wake_dir[first]), inverse
+    grouped = _wake_pair_groups(hs)
+    if grouped is not None:
+        rep, inverse = grouped
+        first = np.flatnonzero(np.diff(inverse, prepend=-1))
+        cache[key] = rep, inverse, first
+    return grouped
+
+
+def _wake_influence(backend: str, args: tuple, kin: tuple, hs: HorseshoeSet, cache, cache_key) -> np.ndarray:
     """Return the wake influence [1/m], with each shared pair evaluated once.
 
     The representative kernel uses the same target cores and normal
@@ -1173,7 +1199,7 @@ def _wake_influence(backend: str, args: tuple, kin: tuple, hs: HorseshoeSet) -> 
     """
     if backend == "cython" and not hasattr(_cy, "fold_wake_kernel"):
         return _normal_influence(backend, args, 2, kin)
-    grouped = _wake_pair_groups(hs)
+    grouped = _sweep_wake_pairs(hs, cache, ("A_wake", cache_key))
     if grouped is None:
         return _normal_influence(backend, args, 2, kin)
     rep, inverse = grouped
@@ -1379,7 +1405,7 @@ def _normal_matrix(
             if fixed is None:
                 fixed = _normal_influence(backend, args, 1, kin)
                 cache[("A", cache_key)] = fixed
-            return fixed + _wake_influence(backend, args, kin, hs)
+            return fixed + _wake_influence(backend, args, kin, hs, cache, cache_key)
         return _normal_influence(backend, args, 0, kin)
     A_src = np.empty((m, n))
     step = _chunk_rows(m, n)
@@ -1440,11 +1466,37 @@ def induced_velocity(
         fixed = _induced(P, hs, gamma_unknowns, targets, cache, cache_key, True)
         if fixed is None:   # no cache for this case (numpy backend or too large)
             return _induced(P, hs, gamma_unknowns, targets, cache, cache_key, False)
-        return fixed + _induced_parts(P[keep], hs, gamma_unknowns, tg_keep, 2)[inverse]
+        return fixed + _induced_parts(P[keep], hs, gamma_unknowns, tg_keep, 2, cache, cache_key)[inverse]
     return _induced(P[keep], hs, gamma_unknowns, tg_keep, None, None, False)[inverse]
 
 
-def _induced_parts(P, hs, gamma_unknowns, targets, parts: int) -> np.ndarray:
+def _induced_uniform_batch(P, hs, wake_dirs, gamma, targets) -> np.ndarray | None:
+    """Return induced velocities [m/s] for uniform free-air wakes on one source set.
+
+    Each case has one direction [-] for all its sources. Thus the pairs
+    that can merge are the same in every case. Use the single-case path
+    for merged wakes and for the numpy reference. The compiled kernels
+    keep their source order and get the same packed arrays in each case.
+    """
+    m, n = P.shape[0], hs.n
+    backend = kernel_backend_for("induced", n)
+    if backend == "numpy" or _wake_pair_groups(hs) is not None:
+        return None
+    a, b, a_te, b_te, _, rc2, grp, sign = _nb.pack_sources(hs)
+    tg = _nb.pack_targets(m, hs, targets)
+    kin = _nb.pack_kinks(hs)
+    points = np.ascontiguousarray(P, dtype=float)
+    direction = np.empty((n, 3))
+    out = np.empty((len(gamma), m, 3))
+    for k, wd in enumerate(wake_dirs):
+        direction[:] = wd
+        strength = gamma[k, hs.column] * sign
+        out[k] = _kernel_call("induced_velocity_kernel", backend,
+                              (points, a, b, a_te, b_te, direction, rc2, grp, strength, *tg), 0, kin)
+    return out
+
+
+def _induced_parts(P, hs, gamma_unknowns, targets, parts: int, cache=None, cache_key=None) -> np.ndarray:
     """Return one part (1 fixed legs, 2 wake legs) of the induced velocity with a compiled backend.
 
     With ``parts == 2`` each shared wake-ray pair (see
@@ -1452,12 +1504,12 @@ def _induced_parts(P, hs, gamma_unknowns, targets, parts: int) -> np.ndarray:
     circulation of its sources. A representative set has unique pairs, so
     the merged call takes the direct path.
     """
-    grouped = _wake_pair_groups(hs) if parts == 2 else None
+    grouped = _sweep_wake_pairs(hs, cache, ("T_wake", cache_key)) if parts == 2 else None
     if grouped is not None:
         rep, inverse = grouped
         g_src = np.asarray(gamma_unknowns, dtype=float)[np.asarray(hs.column)] * np.asarray(hs.sign, dtype=float)
-        merged_gamma = np.bincount(inverse, weights=g_src, minlength=rep.n)
-        return _induced_parts(P, rep, merged_gamma, targets, 2)
+        gamma_unknowns = np.bincount(inverse, weights=g_src, minlength=rep.n)
+        hs = rep
     m, n = P.shape[0], hs.n
     g_src = gamma_unknowns[hs.column] * hs.sign
     backend = kernel_backend_for("induced", n)
@@ -1473,16 +1525,14 @@ def _induced_parts(P, hs, gamma_unknowns, targets, parts: int) -> np.ndarray:
 def _induced(P, hs, gamma_unknowns, targets, cache, cache_key, fixed_only: bool) -> np.ndarray | None:
     """Body of :func:`induced_velocity`. With *fixed_only*, return only the cached part (None if there is none)."""
     m, n = P.shape[0], hs.n
-    g_src = gamma_unknowns[hs.column] * hs.sign
     backend = kernel_backend_for("induced", n)
     if backend in ("numba", "cython", "torch"):
-        a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
-        tg_group, tg_rc2, use_tg = _nb.pack_targets(m, hs, targets)
         Pc = np.ascontiguousarray(P, dtype=float)
-        gc = np.ascontiguousarray(g_src, dtype=float)
         if cache is not None and cache_key is not None and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES:
             T = cache.get(("T", cache_key))
             if T is None:
+                a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
+                tg_group, tg_rc2, use_tg = _nb.pack_targets(m, hs, targets)
                 T3 = _kernel_call("velocity_tensor_kernel", backend,
                                   (Pc, a, b, a_te, b_te, d, rc2, grp, sign, tg_group, tg_rc2, use_tg), 1,
                                   _nb.pack_kinks(hs))
@@ -1493,11 +1543,15 @@ def _induced(P, hs, gamma_unknowns, targets, cache, cache_key, fixed_only: bool)
             v = (T @ g_col).reshape(m, 3)
             if fixed_only:
                 return v
-            return v + _induced_parts(Pc, hs, gamma_unknowns, targets, 2)
+            return v + _induced_parts(Pc, hs, gamma_unknowns, targets, 2, cache, cache_key)
         if fixed_only:
             return None
+        g_src = gamma_unknowns[hs.column] * hs.sign
         grouped = _wake_pair_groups(hs)
         if grouped is None:
+            a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
+            tg_group, tg_rc2, use_tg = _nb.pack_targets(m, hs, targets)
+            gc = np.ascontiguousarray(g_src, dtype=float)
             return _kernel_call("induced_velocity_kernel", backend,
                                 (Pc, a, b, a_te, b_te, d, rc2, grp, gc, tg_group, tg_rc2, use_tg), 0,
                                 _nb.pack_kinks(hs))
@@ -1508,6 +1562,7 @@ def _induced(P, hs, gamma_unknowns, targets, cache, cache_key, fixed_only: bool)
                 + _induced_parts(Pc, rep, merged_gamma, targets, 2))
     if fixed_only:
         return None
+    g_src = gamma_unknowns[hs.column] * hs.sign
     grouped = _wake_pair_groups(hs)
     if grouped is None:
         out = np.zeros((m, 3))

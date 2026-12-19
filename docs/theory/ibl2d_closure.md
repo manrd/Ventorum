@@ -33,7 +33,7 @@ Re_\theta \frac{2 C_D}{H^*} = 0.207 + 0.00205\,(4 - H)^{5.5} \quad (H < 4), \qqu
 Re_\theta \frac{2 C_D}{H^*} = 0.207 - \frac{0.003\,(H - 4)^2}{1 + 0.02\,(H - 4)^2} \quad (H \ge 4).
 ```
 
-All branch points are continuous in value and first derivative. $H^*$ has its minimum at $H = 4$. The fit (C2) gives $C_f = 0$ at $H \approx 4.14$, near the shape factor of the Falkner-Skan separation profile ($H \approx 4.03$).
+The laminar branches join with continuous values and first derivatives. $H^*$ has its minimum at $H = 4$. The fit (C2) gives $C_f = 0$ at $H \approx 4.14$, near the shape factor of the Falkner-Skan separation profile ($H \approx 4.03$).
 
 ## Turbulent closures
 
@@ -47,7 +47,18 @@ H^* = 1.505 + \frac{4}{Re_\theta} + \left(0.165 - \frac{1.6}{\sqrt{Re_\theta}}\r
 H^* = 1.505 + \frac{4}{Re_\theta} + (H - H_0)^2\left[\frac{0.04}{H} + \frac{0.007 \ln Re_\theta}{(H - H_0 + 4/\ln Re_\theta)^2}\right] \quad (H \ge H_0).
 ```
 
-$H^*$ has its minimum at $H = H_0$ (the separation shape factor of the direct march).
+Let $R = Re_\theta$. Both branches have zero slope in $H$ at $H_0$.
+The direct march uses this stationary point as its separation limit.
+It is a strict minimum only for $R > (1.6/0.165)^2$. At equality the
+lower branch is flat. Below this value its coefficient is negative
+and $H^*$ increases with $H$ on the lower branch. Check the local $R$
+at transition and at the turbulent stations before you use the loads.
+
+At $R=400$, $H_0$ is continuous. Its left derivative in $R$ is zero
+and its right derivative is $-400/R^2$. The solver uses the left
+derivative at the join. At fixed $H$, the value of $H^*$ is continuous
+there, but its derivative in $R$ can jump through the dependence on
+$H_0$. At $H=H_0$ the factor multiplying this derivative is zero.
 
 (C5) Skin friction, the fit of Drela and Giles (1987) to the profile family of Swafford (1983):
 
@@ -171,13 +182,14 @@ The relations are valid for $H > 1$ (all relations divide by $H - 1$), $Re_\thet
 
 `tests/test_ibl_closure.py`:
 
-- every partial derivative against central differences (step 1e-6 relative) on $H$ from 1.05 to 7 and $Re_\theta$ from 50 to 1e5, to 1e-6 relative;
+- every partial derivative away from the joins against central differences (step 1e-6 relative) on $H$ from 1.05 to 7 and $Re_\theta$ from 50 to 1e5, to 1e-6 relative;
 - Blasius ($H = 2.591$): $H^*$ and $Re_\theta C_f/2$ within 1 % of 1.5725 and 0.2205;
 - exact Falkner-Skan profiles, solved in the test for $\beta$ = 1, 0.3, 0, -0.1, -0.16: $H^*$ within 0.2 %, the dissipation factor within 1 %, the skin-friction factor within 0.01;
 - Ludwieg-Tillmann at $H = 1.4$, $Re_\theta = 10^4$: within 15 %;
 - $Re_{\theta 0}$, the amplification rate, $C_f$ and $H^*$ against independent values from E1, E2, C5 and C4 to 1e-12 relative accuracy.
 - $Re_{\theta 0}$ rises as $H$ falls from 3 to 2.2; the growth rate is zero below $Re_{\theta 0}$ and positive above;
-- continuity at all branch points; numpy and torch agree to 1e-12; CUDA float32 values within 1e-5 relative (marked gpu).
+- values and first derivatives at the joins in $H$, the one-sided derivatives of $H_0$ at $R=400$ and the sign of the lower branch of (C4).
+- numpy and torch agree to 1e-12. CUDA float32 values agree to 1e-5 relative (marked gpu).
 
 ## References
 
@@ -187,6 +199,6 @@ The relations are valid for $H > 1$ (all relations divide by $H - 1$), $Re_\thet
 - M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
 - M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
 - M. Drela, "Two-dimensional transonic aerodynamic design and analysis using the Euler equations", doctoral thesis, MIT Gas Turbine Laboratory Report 187, 1986.
-- T. J. Swafford, "Analytical approximation of two-dimensional separated turbulent boundary-layer velocity profiles", AIAA Journal 21(6), 1983, pp. 923-926.
+- T. W. Swafford, [Analytical approximation of two-dimensional separated turbulent boundary-layer velocity profiles](https://doi.org/10.2514/3.8177), AIAA Journal 21(6), 1983, pp. 923-926.
 - J. E. Green, D. J. Weeks and J. W. F. Brooman, "Prediction of turbulent boundary layers and wakes in compressible flow by a lag-entrainment method", ARC R and M 3791, 1977.
 - V. M. Falkner and S. W. Skan, "Some approximate solutions of the boundary layer equations", ARC R and M 1314, 1930.

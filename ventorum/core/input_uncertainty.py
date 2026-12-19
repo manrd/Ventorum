@@ -348,7 +348,13 @@ def _smallest_clearance(
     probe = ground_probe_lattice(ac, settings, fingerprint=fp)
     plane = ground_plane_from_condition(probe, condition, rp)
     assert plane is not None
-    return float(np.min(plane.height(probe.all_points())))
+    gap = float(np.min(plane.height(probe.all_points())))
+    if ac.bodies:
+        from ventorum.bodies.clearance import probe_gap
+
+        # The level support points can overestimate the gap on a tilted plane.
+        gap = probe_gap(probe, plane, gap)
+    return gap
 
 
 def _central_gradients(

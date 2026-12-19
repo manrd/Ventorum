@@ -9,7 +9,7 @@
 Every result carries a trust score from 0 to 1 and a rating (HIGH, MODERATE, LOW, UNRELIABLE), with the warnings and recommendations that caused it. Two parts give the score:
 
 1. The calibrated error model. For the lifting line, the vortex lattice and the 3D panel method, a fitted model predicts the error $E$ of the result from the geometry and the mesh. The score is a function of $k E$, a probable upper bound of the error (see below). The rating is the error band of $k E$: HIGH below 2 %, MODERATE below 5 %, LOW below 15 %, UNRELIABLE at 15 % and above.
-2. The envelope rules. Each rule adds a penalty when the case is near or outside a limit of the method that the error model does not cover (stall, Mach number, side edges, polar range, convergence, non-finite results, saw-tooth, thickness and viscous effects near the ground, panel validity, post-stall branches). The rules come from the envelopes in the chapters of this manual. Their penalties give a cap score $1 - \min(1, \sum \text{penalties})$. These rules are caps: they can lower the rating, but they cannot raise it. They are not calibrated.
+2. The envelope rules. Each rule adds a penalty when the case is near or outside a limit of the method that the error model does not cover (stall, Mach number, side edges, polar range, convergence, non-finite results, saw-tooth, strip spike, thickness and viscous effects near the ground, panel validity, post-stall branches). The rules come from the envelopes in the chapters of this manual. Their penalties give a cap score $1 - \min(1, \sum \text{penalties})$. These rules are caps: they can lower the rating, but they cannot raise it. They are not calibrated.
 
 The score is the smaller of the two, $\min(\text{score}(kE),\ 1 - \min(1, \sum \text{penalties}))$, and the rating follows from fixed bands of the score (HIGH from 0.85, MODERATE from 0.65, LOW from 0.40). A result of another solver has only the envelope rules.
 
@@ -123,13 +123,14 @@ still set the reported aspect ratio and the coefficient references.
 | --- | --- | --- | --- |
 | `error_model` | lifting line, vortex lattice, 3D panel method | The calibrated error model (see above): $1 - \text{score}(kE)$. It replaced the former rules of the aspect ratio and of the sweep of the lifting line, the slender-wing rule of the vortex lattice, the penalty of the coarse spanwise mesh, the penalty of "chordwise panels longer than the ground gap", the chordwise-count rule of the 3D panel method and the penalty of its elongated-panel rule | this chapter |
 | `aspect_ratio` | all | Cap: a non-positive or undefined aspect ratio gives the full penalty | |
+| `sideslip` | steady methods that support sideslip | The magnitude of sideslip limits the score. The calibration excludes lateral loads. | [Sideslip](#sideslip) |
 | `stall_proximity` | all | Cap: linear sections have no stall. With tabulated polars, each polar gives its own lift limit and stall angle. The fixed limits apply only to strips without a polar stall limit for their lift sign | [Numerical lifting line](numerical_lifting_line.md) |
 | `polar_range` | tabulated polars | An effective angle lies outside the table. Table lookups use the end values. The Fourier solver extrapolates its fitted lift law. Any held end value gives the full penalty 0.30. In the viscous coupling, reads inside failed intervals alone give 0.30 times the larger of their fractions of span and absolute lift. | [Numerical lifting line](numerical_lifting_line.md), [Viscous coupling](viscous_alpha_correction.md#coverage-of-the-section-angles) |
 | `polar_completion` | tabulated polars with post-stall completion | A strip reads a model value of `complete_post_stall`: a blend shaped by the Kirchhoff relation into the Viterna and Corrigan branch, past the input data. The penalty is 0.30 times the larger of the fractions of span and absolute lift on such reads. It replaces `polar_range` inside the completed table (to 90 deg); a hold beyond 90 deg also gives `polar_range`. The Fourier solver is exempt: it reads drag and moment at zero lift. | [Viscous coupling](viscous_alpha_correction.md#optional-post-stall-completion) |
 | `side_edge_vortex` | vortex lattice | For $0 < AR < 2$ and $\lvert\alpha\rvert > 10$ deg, the penalty is 0.25 at any sweep. Potential flow omits side-edge vortex lift (Lamar 1974) and leading-edge vortex lift on highly swept wings (Polhamus 1966). Above 55 deg of sweep only the warning text changes. | [Vortex-lattice method](vortex_lattice.md) |
 | `compressibility` | all | Cap: the methods are incompressible. The penalty starts above 0.3. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
-| `ground_proximity` | all in ground effect | Cap: thickness and viscous effects grow at small $h_\text{min}/c$ (penalty 0.20 below 0.3, 0.45 below 0.1). Chordwise panels longer than the gap (vortex lattice, 3D panel method) give a warning without a penalty; the ground term of the error model rates them for the vortex lattice | [Ground effect](ground_effect.md) |
-| `numerical` | all | The convergence penalty applies once if the solve fails or the numerical lifting line has a mesh limit (see above). A saw-tooth in the spanwise circulation adds a separate penalty. A coarse spanwise mesh (fewer than 8 panels) gives a warning without a penalty. | all |
+| `ground_proximity` | all in ground effect | The cap uses minimum clearance over the largest physical chord $h_\text{min}/c_\text{max}$ (penalty 0.20 below 0.3, 0.45 below 0.1). The 3D panel method includes section thickness. Thin-wing methods omit it. Neither ground model resolves viscous flow in the gap. Chordwise panels longer than the gap give a separate warning without a penalty. The ground term of the error model rates them for the vortex lattice. | [Ground effect](ground_effect.md) |
+| `numerical` | all | The convergence penalty applies once if the solve fails or the numerical lifting line has a mesh limit (see above). A saw-tooth in the spanwise circulation adds the penalty 0.40. A strip spike in the converged primary post-stall root of the viscous lifting line adds a separate penalty 0.40. The two penalties are independent numerical indicators and add if both rules apply. A coarse spanwise mesh (fewer than 8 panels) gives a warning without a penalty. | [Saw-tooth rule](#saw-tooth-rule), [Strip-spike rule](#strip-spike-rule-viscous-lifting-line) |
 | `mesh_adequacy` | 3D panel method | Cap: panel validity: skewed panels (the median panel), warped panels, a mesh that is not watertight, folded (non-convex) panels, a surface that intersects itself or its mirror image. Elongated panels give a warning without a penalty | [Ventorum-3DP](panel3d.md) |
 | `mesh_resolution` | 3D panel method | Cap: the near-field and far-field drag differ | [Ventorum-3DP](panel3d.md) |
 | `non_finite_result` | all | Cap: a total coefficient (`CL`, `CY`, `Cl`, `Cm`, `Cn`, `CDi`, `CDp`, `CD_total`) or a section value that is not a finite number gives the full penalty and the rating UNRELIABLE. The direct solves then also report `converged` False | |
@@ -140,12 +141,54 @@ The penalty values and the thresholds of the caps are in the code; they are desi
 
 The following checks add a warning without a penalty.
 
-- On a [vortex lattice](vortex_lattice.md) with a mean line, an explicit count of 2 to 15 chordwise panels gives a note about the camber moment. The panel loads supply the moment in place of the polar `Cm0`. The automatic count is at least 16.
+- On a [vortex lattice](vortex_lattice.md), an explicit count of 2 to 15 chordwise panels per side on a lifting surface with nonzero geometric camber (a mean line with nonzero ordinates or cambered section data) gives a trust warning without a penalty. A flat symmetric mean line such as NACA 0012 has no camber and gives no warning. On the main surface the warning says that a coarse chordwise grid can change the sign of the pitching moment: a chordwise mesh study on cambered sections found that NACA 23012 at aspect ratio 40 with 4 uniform chord rows gave a pitching moment of opposite sign to the 2D panel reference and to finer grids. Repeat the case with at least 16 chord rows. On another lifting surface the warning says that the mean line has too few chordwise panels to resolve the camber moment. In both cases the panel loads supply the camber moment in place of the polar `Cm0`. The automatic count is at least 16. The score and the factors do not change.
 - On a surface with a mean line or a chordwise control, a strip with $|a_0/(2\pi)-1| > 0.05$ gives a note about the control point shift. This shift can change camber lift, flap effectiveness and the aerodynamic centre.
 
 - The near-field side force and yawing moment are compared with the far-field values of the Trefftz plane (`CY_farfield`, `Cn_trefftz`). The rule and its reason are in [Forces and moments](forces_and_moments.md) (section *Far-field lateral diagnostics*).
 - Morino Kutta condition of the 3D panel method: the condition is linear, so the panel solve has no Kutta iteration (`kutta_converged` is always True and `kutta_iters` is 0) and the convergence flag refers only to the linear solve. The note gives the trailing-edge pressure jump (`kutta_residual`) when the result has it (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
 - Mean-line lattice conditioning: on a vortex lattice on a cambered section mean line, straight horseshoe legs would leave the curved mean surface; with narrow strips they passed close to control points of other strips, and the solve was near-singular. The legs now follow the mean surface (see [Vortex kernels](vortex_kernels.md)). The rule stays as a diagnostic: the vortex lattice warns when the strip lift changes by more than 0.3 between neighbouring strips of such a surface (strips at a deflected control are left out).
+
+## Sideslip
+
+The calibration covers lift, Trefftz induced drag and pitching moment.
+Even a HIGH rating gives no error estimate for side force $C_Y$, roll
+$C_l$, yaw $C_n$ or their sideslip derivatives. This also applies to
+analytical and finite-difference derivatives at zero sideslip. Check
+their signs and magnitudes against data for the same geometry and
+attitude. On a planar wing, a lifting line can give the wrong sign of
+the roll response.
+
+For a nonzero sideslip angle $\beta$ the steady score gives a warning.
+The following rule uses $B = \lvert\beta\rvert$ in degrees. The code
+compares angles in radians without wrapping them.
+
+| Range [deg] | Penalty | Maximum score | Highest rating |
+| --- | --- | --- | --- |
+| $0 < B \le 5$ | 0 | 1.00 | HIGH |
+| $5 < B \le 10$ | 0.20 | 0.80 | MODERATE |
+| $B > 10$ | 0.40 | 0.60 | LOW |
+
+Add the penalty once to the other envelope penalties. Keep the lower
+of the envelope score and the calibrated score. The same 0.60 limit and
+warning apply at and above 20 deg. Sideslip alone cannot give UNRELIABLE.
+Other checks can still give that rating. At zero sideslip the
+rule adds no factor or warning. The near-field and far-field comparison
+has its own warning. A small absolute load can pass that comparison at
+large sideslip. The comparison does not test roll.
+
+The limits are engineering judgements. Goodman and Brewer (1948) used
+local yaw increments of 5 deg. Shah et al. (2025, Fig. 13 and Table 5)
+found differences in yaw even within their fit over ±5 deg.
+Poland et al. (2026, Figs. 11 and 13) found different trends for roll,
+pitch and yaw on a kite. DeVoria and Mohseni (2017, Fig. 10) found
+increasing roll discrepancies above 20 deg for their vortex model.
+These comparisons establish no universal failure angle or error percentage.
+
+In free air, compare the body and free-stream wake directions for the
+vortex lattice. The steady panel wake follows the body x axis there.
+In ground effect the wake stays parallel to the ground. Check bank,
+both tip clearances and possible separation. The height limits still
+apply. There is no separate calibrated sideslip range in ground effect.
 
 ## Drag rating near the ground
 
@@ -196,6 +239,20 @@ Rationale. A smooth load has physical extrema: the maximum at the root, and two 
 Control edges. A control edge is a spanwise strip boundary inside one surface where the control changes: a control starts or ends there, or two controls with different names, hinges or deflections meet. This includes a control at zero deflection (for example the base case of the control derivatives): such a control still changes the lattice at its span edges (the hinge nodes and the legs of the control strips). The root of a symmetric surface with a deflected antisymmetric control is also a control edge. A jump of the deflection gives a jump of the spanwise slope of the load with a logarithmic shape, and the change of the lattice at the edge gives a small local change of the load. When the mesh resolves the edge, these features can give a small peak, a dip one strip wide and a bump next to the edge. An example is a swept wing (25 deg, taper 0.5, aspect ratio 8, NACA 2412 mean line) with a flap and an aileron at zero deflection, 96 spanwise and 32 chordwise panels, at alpha 6 deg: the inner flap edge gives a run of 3 (test `test_zero_deflection_control_edge_is_not_flagged`). This is three consecutive sign changes of a correct result, not a numerical problem. The measure therefore does not count the steps near a control edge: a step $d_j$ whose two strips $j$ and $j + 1$ are both within two strips of a control edge (`ventorum.geometry.lattice.CONTROL_EDGE_STRIPS`) has no sign, as a step below the tolerance. These are the three steps across the edge. A saw-tooth that starts at a control edge and continues beyond these steps still gives a run of 3 or more. The lattice keeps the masked steps in `VortexLattice.control_edge_step` (`ventorum.geometry.lattice.control_edge_steps`), from the controls of the strips. The threshold (3) and the penalty (0.40) do not change.
 
 The single path (`ventorum.core.trust.lattice_spanwise_stats`, used by the lattice solvers and by the angle-of-attack coupling on a lattice), the batch path (`spanwise_stats_batch`, with the entry `control_edge_step`) and the GPU loads kernel (with the mask as an input) compute the same measure; the tests check that the paths agree. A result without a lattice (for example the 3D panel method) gets the measure without the control-edge mask. A wing with two or more controls that are each about one strip wide and have alternating deflections can still give a run of 3 or more. Such a mesh does not resolve the controls; use more spanwise panels.
+
+## Strip-spike rule (viscous lifting line)
+
+The rule `numerical` also adds the penalty 0.40 when the converged primary post-stall root of the viscous lifting-line coupling has a strip spike. The coupling is the Lanchester–Prandtl lifting line with the angle-of-attack correction for the section polars. The rule applies only when the primary root has at least one post-stall strip. It does not apply to an alternative post-stall branch, an attached-flow result, the vortex lattice, the 3D panel method or an inviscid lifting-line result. The lifting-line restart rejects a candidate root with a strip spike. A converged primary root can still have one, so the trust score reports it. The physical test is the same test that the restart uses to reject a candidate root.
+
+Detection. Use the full span of the lattice. Ignore steps across surfaces and at control edges, as for the saw-tooth rule. A strip $j$ at the centre of three strips $j-1, j, j+1$ triggers the rule in either of two cases. The second difference of the binary post-stall mask $s_j$ is largest in magnitude, $\lvert s_{j-1}-2s_j+s_{j+1}\rvert=2$: one stalled strip between attached strips, or one attached strip between stalled strips. Alternatively, the strip angles $\alpha_{v,j}$ [rad] have a turn: adjacent centre gradients $g_{j+1/2}=(\alpha_{v,j+1}-\alpha_{v,j})/h_{j+1/2}$ [rad/m], with $h_{j+1/2}=(w_j+w_{j+1})/2$ [m], have opposite signs, and both steps exceed the local angle range of the linear section:
+
+$$
+G_j=\frac{\max P_j-\min P_j}{a_j c_{j,\mathrm{chord}}} \quad [\mathrm{rad/m}].
+$$
+
+Here $w_j$ is the strip width [m], $c_{j,\mathrm{chord}}$ the strip chord [m], $a_j$ the section lift slope [1/rad] and $P_j$ the lift table used in the residual. An unresolved turn within the round-off margin of the restart test counts as sharp. A strip without a lift table has an infinite angle range and does not trigger the angle-turn test. For the one-strip test, resolve a post-stall flag within the round-off margin of an interior lift-extremum knot to the flag at the knot, where the interpolated slope is zero, as the restart checks do. The stored `details["post_stall_strips"]` keeps the original flags. The warning names the full-span strip indices [0 to $n_\text{strips}-1$] at the centre of each spike.
+
+Penalty and messages. The trust score adds the penalty 0.40 to the `numerical` factor and adds a warning that names the strip indices to the trust warnings. The solver also writes the same warning to `details["notes"]` and records `details["strip_spike"]` and `details["strip_spike_strips"]`. The penalty is applied once for each result. Loads, convergence flags and the sweep continuation do not change. The saw-tooth rule and the strip-spike rule are independent numerical indicators: if both apply to one result, both penalties add to the `numerical` factor (0.80 in total). The rule is a cap and is not calibrated. The restart checks the same condition on each candidate, continuation and clean start, and rejects a candidate with a strip spike.
 
 ## 3D panel method
 
@@ -343,6 +400,11 @@ Until these layers exist, a result has only the trust score of this chapter plus
 The rules are tested in the test suite (for example the penalties at the limits of the polars and of the flow envelope). `tests/test_trust_error_model.py` checks the three formulas against hand-computed values, the score function, the continuity of the score, that every cap still lowers the rating, and that the GPU and the CPU paths give the same rating. The error model is calibrated against converged inviscid solutions; the score is not validated against experiments.
 
 ## References
+
+- A. Goodman and J. D. Brewer, [Investigation at low speeds of the effect of aspect ratio and sweep on static and yawing stability derivatives of untapered wings](https://ntrs.nasa.gov/citations/19930082295), NACA TN 1669, 1948.
+- H. Shah et al., [Aerodynamic performance evaluation of a small UAS using multi-fidelity numerical analyses](https://doi.org/10.2514/6.2025-0024), 2025.
+- J. A. W. Poland et al., [Wind tunnel load measurements of a leading-edge inflatable kite rigid-scale model](https://wes.copernicus.org/articles/11/911/2026/), *Wind Energy Science* 11, 2026.
+- A. C. DeVoria and K. Mohseni, [A vortex model for forces and moments on low-aspect-ratio wings in side-slip with experimental validation](https://doi.org/10.1098/rspa.2016.0760), *Proceedings of the Royal Society A* 473, 2017.
 
 - JCGM 100:2008 (GUM), *Evaluation of measurement data: Guide to the expression of uncertainty in measurement*, Joint Committee for Guides in Metrology, 2008.
 - W. L. Oberkampf and C. J. Roy, *Verification and Validation in Scientific Computing*, Cambridge University Press, 2010.

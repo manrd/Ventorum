@@ -24,6 +24,104 @@ and continuation from the preceding angle of a sweep. The nonlinear method
 must be selected explicitly. `auto` stays VLM when section data change from
 linear to tabulated.
 
+## Inspect an experimental relaxed wake
+
+Use `relax_wake` after a steady `vlm`, `linear` or `nonlinear` analysis.
+The original result keeps its straight wake. The separate calculation
+solves the circulation and loads again as the wake moves.
+
+:::{warning}
+The relaxed wake is experimental. Use it to inspect geometry and load
+sensitivity. The rigid trust score and uncertainty estimates do not apply.
+Even a converged path can give a poor estimate of induced drag.
+Flow can still cross the sheet between paths. `wake.face_residual`
+gives the peak leakage as a fraction of flight speed. If it is above
+`FACE_LEAKAGE_LIMIT` (0.25) in `ventorum.solvers.relaxed_wake`,
+`wake.converged` is False and a warning gives the leakage. Peak leakage
+can increase on a finer mesh, also when the paths converge. Check
+`wake.face_residual` on each mesh before you interpret a load change.
+:::
+
+```python
+import ventorum as vt
+from ventorum.solvers.relaxed_wake import relax_wake
+from ventorum.visualization import plot_relaxed_wake
+
+wing = vt.LiftingSurface(semi_span=3.0, sections=[
+    vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)
+])
+settings = vt.SolverSettings(solver_type="vlm", n_panels=8,
+                             n_chord=4, spacing="uniform")
+rigid = vt.analyze(wing, alpha_deg=3.0, settings=settings)
+wake = relax_wake(rigid, length=2.0, step=0.125)
+print(wake.trust_note, wake.converged, wake.face_residual)
+if wake.converged:
+    print(rigid.totals.CL, wake.totals.CL)
+figure = plot_relaxed_wake(wake)
+first_sheet = wake.nodes[0]
+```
+
+Each array in `wake.nodes` contains body coordinates [m] in surface
+order. Index it by downstream row, spanwise edge and coordinate.
+The first row is the trailing edge. The plot ends at the last row.
+Parallel rays continue from that row. Use `wake.strip_force` for the
+real vortex forces [N] in the original lattice strip order.
+
+Start with a converged freestream-aligned result. Use incompressible
+flow, zero body rates and separate lifting surfaces with continuous
+trailing edges. Slender bodies and joined edges are outside this model.
+The usual ground clearance limits apply. The iteration uses a full
+lattice on the CPU, also for a GPU input. See `wake.dispatch` for the
+reason. Start with a small mesh. The number of wake interactions grows
+with the square of the number of wake segments.
+
+1. Inspect `wake.converged` first. It is False when the paths and loads
+   do not meet the iteration test, or when the peak face leakage is above
+   the limit. On failure the function issues a warning and returns the
+   last solved iterate for diagnosis. An invalid initial
+   sheet or an unsolvable initial system can raise an error before there
+   is an iterate. For example, the initial sheet can touch a flap hinge
+   even when the bound points and the trailing edge are clear.
+2. Check `wake.residual_history` and `wake.face_residual`. The latter
+   measures the peak normal speed between free paths as a fraction of
+   flight speed. Inspect close passes and possible crossings in the plot.
+3. Increase the span and chord counts separately. Double `length` and
+   halve `step` in separate runs. Both inputs use the reference chord.
+   Compare the changes in component loads and moments as well as lift.
+   Compare `totals.CDi` from the exit trace with `totals.CDi_nearfield`
+   from the surface forces. Withhold a drag ranking if they disagree.
+4. Repeat with smaller `damping` if the paths oscillate. A larger
+   `max_iterations` can help if the residual still decreases. Neither
+   control corrects a poor mesh or an invalid wake direction.
+
+Check the sign of each change when you vary the free length. Take the
+[swept wing example](../theory/vortex_lattice.md#sensitivity-to-a-deflected-flap)
+with a 30 deg flap in free air.
+
+:::{include} ../_measured.inc
+:start-after: <!-- relaxed-wake-length:start -->
+:end-before: <!-- relaxed-wake-length:end -->
+:::
+
+In a study of flap comparisons, many runs did not meet the iteration
+test of the paths and loads. No case with a 30 deg flap in ground
+effect met it.
+
+Low ground clearance can stop the retrace with reverse flow. Near the
+ground the induced velocity at a wake segment can turn against the free
+stream. The retrace then refuses the update and returns the last iterate
+with a warning.
+
+:::{include} ../_measured.inc
+:start-after: <!-- relaxed-wake-clearance:start -->
+:end-before: <!-- relaxed-wake-clearance:end -->
+:::
+
+With uniform spacing, the same wing can converge. Treat a result close
+to the ground as unverified until it converges on more than one mesh.
+
+See the [wake equations and stopping rules](../theory/vortex_lattice.md#experimental-steady-wake).
+
 ## When to use the numerical lifting line
 
 Use `linear` for a linear section law. Use `nonlinear` for tabulated lift
@@ -248,8 +346,15 @@ for the whole aircraft. This includes symmetric sections with a flat
 mean line. At the same spanwise counts, 16 instead of the free-air
 default of 4 gives 4 times as many panels. The dense matrix needs about
 16 times as much memory. A smaller explicit count can give a poor
-pitching moment. Check the moment on a finer mesh. With one panel the
-VLM uses the section polar.
+pitching moment. Check the moment on a finer mesh. On a main surface with
+nonzero geometric camber (a mean line with nonzero ordinates or cambered
+section data; a flat symmetric mean line has no camber), an explicit
+count from 2 to 15 gives a trust warning without a penalty: a coarse
+chordwise grid can change the sign of the pitching moment. Repeat the
+case with at least 16 chord rows. On another lifting surface with nonzero
+geometric camber, an explicit count from 2 to 15 gives a warning that the
+mean line has too few chordwise panels to resolve the camber moment. With
+one panel the VLM uses the section polar.
 
 The lattice keeps the section angle and uses the reference chord of the
 shape. The zero-lift angle now depends much less on the section point
@@ -269,4 +374,4 @@ reference geometry. It checks the contents of a section file on each read.
 - Ventorum-2D in float32 (`solve_viscous_batch(..., dtype="float32")`): at the default tolerance 1e-6, only part of the angles converge, because the tolerance is near the float32 round-off of the residual. The converged angles agree with float64 (the parity tests require 1e-4 on Cl and Cm and 1e-3 relative on Cd). Use float64 (the default) for a full polar.
 - Thin lifting surfaces, except in the 3D panel method. In the other solvers, thickness enters only through the section polars.
 - Compressibility: only the vortex lattice has a correction (Prandtl-Glauert in the form of Goethert, in free air, with `FlightCondition.mach`). The lifting lines, the Fourier solver and the 3D panel method refuse `mach > 0`.
-- Not modelled: leading-edge and side-edge vortex lift, wake roll-up, a fuselage. Unsteady flow is modelled by the vortex-ring solvers only (`dynamic_derivatives`, `time_response`, `indicial_response`, `free_flight`), with a prescribed wake.
+- The standard lattice solve omits leading-edge and side-edge vortex lift, wake roll-up and a fuselage. The [experimental relaxed wake](#inspect-an-experimental-relaxed-wake) is a separate steady calculation. Only the vortex-ring solvers model unsteady flow (`dynamic_derivatives`, `time_response`, `indicial_response`, `free_flight`). They use a prescribed wake.

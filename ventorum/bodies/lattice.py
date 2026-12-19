@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 
 import numpy as np
 from numpy.polynomial import Polynomial
 from scipy.spatial import cKDTree
 
-from ventorum.aero.system import freestream_direction, rotation_velocity
-from ventorum.bodies.aerodynamics import isolated_loads, line_velocity
+from ventorum.aero.system import GroundPlane, freestream_direction, rotation_velocity
+from ventorum.bodies.aerodynamics import _body_loads, isolated_loads, line_velocity
 from ventorum.bodies.geometry import SlenderBody, validate_body
 from ventorum.core.datatypes import Aircraft, FlightCondition
 from ventorum.geometry.lattice import VortexLattice
@@ -95,16 +96,25 @@ def _crosses_body(surface, body):
     return False
 
 
-def _quadrature(body, targets, z):
+def _quadrature(body, targets, z, ground=None):
     """Return local stations, weights [m] and centre slopes [-] for exterior targets [m]."""
     # Resolve the line kernel even on a long interval beside a small tail.
     # Bisect until the interval is shorter than the nearest target distance.
-    tree = cKDTree(targets)
+    tree = cKDTree(targets) if targets is not None else None
     edges = body.x
+    if ground is not None:
+        heights = ground.height(body.centers())
+        if body.separation_x is not None:
+            edges = np.union1d(edges, [body.separation_x])
     while True:
         mid = (edges[1:] + edges[:-1]) / 2
         height = np.interp(mid, body.x, z)
-        distance, _ = tree.query(np.column_stack((mid, np.zeros_like(mid), height)))
+        if tree is not None:
+            distance, _ = tree.query(np.column_stack((mid, np.zeros_like(mid), height)))
+        else:
+            # All image points are below the wall. The height of each
+            # real point bounds its distance to the entire image line.
+            distance = np.interp(mid, body.x, heights)
         length = np.hypot(np.diff(edges), np.diff(np.interp(edges, body.x, z)))
         split = (length > distance) & (mid > edges[:-1]) & (mid < edges[1:])
         if not np.any(split):
@@ -118,6 +128,7 @@ def _quadrature(body, targets, z):
 
 def _transverse_velocity(
     body: SlenderBody, targets: np.ndarray, condition: FlightCondition, ref_point: np.ndarray | None,
+    ground: GroundPlane | None = None,
 ) -> np.ndarray:
     """Return the body sidewash and upwash [m/s] at tail points [m].
 
@@ -145,11 +156,25 @@ def _transverse_velocity(
     if not np.any(outside):
         return velocity
 
-    x, weight, slope = _quadrature(body, local[outside], centres)
+    velocity[outside] = _body_velocity(body, targets[outside], condition, ref_point, ground)
+    velocity[:, 0] = 0.
+    return velocity
+
+
+def _line_elements(body, condition, ref_point, targets=None, ground=None):
+    """Return weighted line elements in local axes for the tail or the image interaction.
+
+    Use the sources [m^3/s] of J. Katz and A. Plotkin (2001) and the
+    dipole areas [m^2] of J. N. Newman (2018, equations 129 and 130).
+    Include the local cross flow [m/s] and the rotation about ref_point [m].
+    """
+    origin, axes = body._frame()
+    centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
+    x, weight, slope = _quadrature(body, targets, centres, ground)
     points = np.column_stack((x, np.zeros_like(x), np.interp(x, body.x, centres)))
     area = body.area(x)
     if body.profile == "spheroid":
-        added = area[:, None]
+        added = np.column_stack((area, area))
     else:
         a = np.interp(x, body.x, body.width) / 2
         b = np.interp(x, body.x, body.height) / 2
@@ -164,9 +189,24 @@ def _transverse_velocity(
     sources = condition.V_inf * body.area_slope(x) * weight
     doublets = np.zeros_like(points)
     doublets[:, 1:] = cross[:, 1:] * (area[:, None] + added) * weight[:, None]
-    induced = line_velocity(local[outside], points, sources, doublets)
-    velocity[outside, 1:] = induced @ axes[1:].T
-    return velocity
+    return points, sources, doublets, weight[:, None] * np.column_stack((area, area[:, None] + added))
+
+
+def _body_velocity(body, targets, condition, ref_point, ground):
+    """Return the full exterior velocity perturbation [m/s] at targets [m].
+
+    Reflect the field point and then its velocity (Katz and Plotkin,
+    2001, section 6.8). This reflects each vector doublet and keeps
+    each source sign. Project onto the transverse axes only at a tail.
+    """
+    origin, axes = body._frame()
+    local = (targets - origin) @ axes
+    points, sources, doublets, _ = _line_elements(body, condition, ref_point, targets=local)
+    induced = line_velocity(local, points, sources, doublets) @ axes.T
+    if ground is not None:
+        mirror = (ground.reflect_points(targets) - origin) @ axes
+        induced += ground.reflect_directions(line_velocity(mirror, points, sources, doublets) @ axes.T)
+    return induced
 
 
 @dataclass(frozen=True)
@@ -178,6 +218,11 @@ class _BodyModel:
     symmetric: bool
     warnings: tuple[str, ...]
     wash_note: str
+    ground: GroundPlane | None = None
+
+    def for_ground(self, ground: GroundPlane | None) -> _BodyModel:
+        """Use the plane of one case. Keep the shared model unchanged."""
+        return self if ground is self.ground else replace(self, ground=ground)
 
     def wash(self, points, strips, condition, ref_point):
         """Return the wash [m/s] at points [m] with their lattice strip indices."""
@@ -185,11 +230,11 @@ class _BodyModel:
         velocity = np.zeros_like(points)
         targets = points[mask]
         for body in self.bodies:
-            velocity[mask] += _transverse_velocity(body, targets, condition, ref_point)
+            velocity[mask] += _transverse_velocity(body, targets, condition, ref_point, self.ground)
         return velocity
 
     def add_loads(self, loads, condition, S_ref, b_ref, c_ref, ref_point):
-        """Add the isolated loads about the same reference point [m].
+        """Add the body loads about the same reference point [m].
 
         Use the Munk moment with Multhopp's elliptic-section weighting,
         without the wing-induced upwash and downwash on the body.
@@ -197,6 +242,12 @@ class _BodyModel:
         span efficiency because the body adds no induced drag.
         """
         bodies = [isolated_loads(body, condition, S_ref, b_ref, c_ref, ref_point) for body in self.bodies]
+        if self.ground is not None:
+            from ventorum.bodies.ground import image_loads
+
+            for i, (body, free) in enumerate(zip(self.bodies, bodies)):
+                force, moment = image_loads(body, condition, ref_point, self.ground)
+                bodies[i] = _body_loads(free.force + force, free.moment + moment, condition, S_ref, b_ref, c_ref)
         loads.extras["body_loads"] = bodies
         totals = loads.totals
         for body in bodies:
@@ -243,4 +294,10 @@ def bind_bodies(lattice: VortexLattice, aircraft: Aircraft) -> None:
     symmetric = not tail.any() or all(b.position[1] == b.roll == b.yaw == 0 for b in bodies)
     note = "Body wash on " + (", ".join(names) or "no surfaces") + "."
     model = _BodyModel(bodies, tail, symmetric, tuple(warnings), note)
-    lattice.geom_cache = {**lattice.geom_cache, "body_model": model}
+    # Give the body lattice its own shallow copy of the geometry cache.
+    # The copy keeps the cache type, so the side-car attributes (for
+    # example the wake rows of the trust check) stay available. It also
+    # keeps the wake cores of an earlier surface solve, with or without
+    # images. The cache of the surface lattice does not change.
+    lattice.geom_cache = copy(lattice.geom_cache)
+    lattice.geom_cache["body_model"] = model

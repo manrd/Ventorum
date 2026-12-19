@@ -11,10 +11,17 @@ import subprocess
 import sys
 
 import numpy as np
-from Cython.Build import cythonize
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.errors import CCompilerError, ExecError, PlatformError
+
+
+try:
+    from Cython.Build import cythonize
+except ModuleNotFoundError as exc:
+    if exc.name not in {"Cython", "Cython.Build"}:
+        raise
+    cythonize = None
 
 
 class _OptionalBuildExt(build_ext):
@@ -118,7 +125,14 @@ if not cy_compile:
               "kernels on Python threads. On macOS, VENTORUM_MACOS_OPENMP=1 with libomp ('brew install libomp', "
               "or VENTORUM_LIBOMP_PREFIX) enables OpenMP; it fails in a process that also loads PyTorch.")
 
+if cythonize is None:
+    # The source distribution includes the generated C for both kernels.
+    for extension in extensions:
+        extension.sources = [os.path.splitext(source)[0] + ".c" for source in extension.sources]
+else:
+    extensions = cythonize(extensions, compiler_directives={"language_level": "3"}, quiet=True)
+
 setup(
-    ext_modules=cythonize(extensions, compiler_directives={"language_level": "3"}, quiet=True),
+    ext_modules=extensions,
     cmdclass={"build_ext": _OptionalBuildExt},
 )

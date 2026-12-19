@@ -346,6 +346,8 @@ class NewtonResult:
     _first_stop: str = field(default="", init=False, repr=False, compare=False)
     _window_stop: bool = field(default=False, init=False, repr=False, compare=False)
     _station_solves: int = field(default=0, init=False, repr=False, compare=False)
+    #: Absolute differences in Cl, Cd and Cm [-] between two converged station sets.
+    _station_gap: dict = field(default_factory=dict, init=False, repr=False, compare=False)
     #: True when the sharp-edge wake check rejected a candidate (see :func:`_sharp_branch_reason`).
     _rejected: bool = field(default=False, init=False, repr=False, compare=False)
     #: Side with a stalled energy equation in the sharp edge stencil, or None.
@@ -2132,7 +2134,8 @@ def _check_stations(setup, res, remaining, controls):
         res.converged = False
         res.status = "stagnation"
         res.reason = "no fixed point of the stagnation station rule"
-    gaps = ", ".join(f"|d{k}| = {abs(a[k] - b[k]):.6g}" for k in ("Cl", "Cd", "Cm"))
+    res._station_gap = {k: abs(a[k] - b[k]) for k in ("Cl", "Cd", "Cm")}
+    gaps = ", ".join(f"|d{k}| = {gap:.6g}" for k, gap in res._station_gap.items())
     choice = "both sets pass the distance test" if valid and other_valid else "constrained comparison"
     sets = " and ".join("all nodes" if d < 0 else f"node {d} omitted" for d in compared)
     res.reason += f". Local station discretization uncertainty for {sets} ({choice}, {gaps}). Refine the mesh."

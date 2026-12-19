@@ -45,6 +45,21 @@ The schema has no `anyOf` for `wing` and `aircraft`, because some clients drop i
 
 If you give both `wing` and `aircraft` or omit both, the tool returns `invalid_input`.
 
+For steady lattice solves in free air, add [slender bodies](../user/how_to_bodies.md)
+in `aircraft.bodies`. Each object requires increasing `x_m` stations and
+the full dimensions `width_m` and `height_m`. Use `z_center_m` for vertical
+offsets. All station arrays must have the same length. The limits on the
+body count and station count match those on surfaces and sections.
+Optional keys are `name`, `position_m`, `roll_deg`, `pitch_deg`, `yaw_deg`,
+`mirror_y`, `separation_x_m` and `profile` (`linear` or `spheroid`).
+
+`body_loads` gives the isolated loads in input order. Each row gives
+`force_N` and `moment_N_m` in geometry axes, `CL` and `CY` in wind axes,
+and `Cl`, `Cm` and `Cn` in body axes for every choice of `axes`.
+`body_wash` names the surfaces that receive wash. Sweeps and batches
+give this information in each successful row. An empty list gives the
+same output as an omitted list.
+
 Use `ventorum_wing_analysis` for the vortex-lattice and lifting-line solvers.
 Use `ventorum_panel_analysis` for the 3D panel method.
 Both tools accept `settings.spacing` for the spanwise panel distribution.
@@ -88,6 +103,15 @@ Example with `aircraft`:
 ```
 
 ## Work budget
+
+For bodies, each lattice solve also counts the momentum samples at
+the ends and middle of each interval. Before the solve, the tool uses
+the solver's adaptive quadrature to count the sources for each set of
+wash targets. These sets include the control points, bound segments,
+chordwise legs and both strip stations on exposed surfaces. The estimate
+uses both halves of the mesh and allows for repeated evaluations of
+the onset velocity. An angle sweep uses the same count at each angle.
+Trim projects the work from the initial geometry.
 
 - **Work units.** One unit is one evaluation of an influence kernel for one target and one source element. One solve of a lattice with N panels costs N^2 units. The work of a call is the sum over all solves that the call will run (sweep angles, heights, mesh levels, batch candidates, derivative steps). The unsteady tools also count the wake kernel evaluations and the LU factorisations (an LU factorisation of N unknowns counts N^3 / 600 units, about 200 floating-point operations per kernel evaluation).
 - **Budget.** A call whose estimated work is above 200000000 units is refused with `error.type` `invalid_input` before any solve. The message gives the estimate, the budget and how to reduce the work: fewer angles (smaller range or larger `alpha_step_deg`), fewer heights, fewer mesh levels or spacing schemes, fewer candidates, or fewer panels (smaller `n_panels` or `n_chord`).
@@ -149,8 +173,10 @@ Tuning blocks the agent server and is outside the work budget. The tool returns 
 
 ## Node displacements and undeformed nodes
 
+- Tools that use the 3D panel method return `invalid_input` if any value in `le_m` or `te_m` is non-zero. Use the vortex lattice method for a displaced surface.
 - A surface object takes an optional `node_displacements` key with `le_m` and `te_m` (leading-edge and trailing-edge node displacements in metres, one `[dx, dy, dz]` triple per strip edge of the defining half, from root to tip) and the optional key `eta` (span stations as fractions of the semi-span, no unit). `le_m` and `te_m` must have the same length. The number of items must equal the number of strip edges of the defining half for the solver and settings of the call.
-- `ventorum_undeformed_nodes` (`wing` or `aircraft`, `settings`): returns the `eta` stations (no unit) and the `le_m` and `te_m` node coordinates (metres) of each surface, with `n_edges`. Use it to build `node_displacements`. The Fourier solver takes no node displacements and is refused with `invalid_method`. No solve runs, so this tool is outside the work budget.
+- If both arrays contain only zeros, the tool uses the same mesh and gives the same results as when you omit `node_displacements`. Lattice tools check the array lengths and any supplied `eta` against the original mesh before automatic fitting. A non-zero displacement fixes the spanwise count because each vector belongs to one station.
+- `ventorum_undeformed_nodes` (`wing` or `aircraft`, `settings`): returns the `eta` stations (no unit) and the `le_m` and `te_m` node coordinates (metres) of each surface, with `n_edges`. Use it to build `node_displacements`. The Fourier solver has no lattice nodes, so this tool refuses it with `invalid_method`. No solve runs, so this tool is outside the work budget.
 
 ## Trim
 

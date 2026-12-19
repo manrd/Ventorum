@@ -86,6 +86,56 @@ def test_zero_displacements_match_undeformed(solver: str):
     assert np.isclose(tot_u.Cn, tot_d.Cn, atol=1e-14)
 
 
+@pytest.mark.parametrize("collocation", ["vlm", "llt"])
+def test_zero_displacements_keep_translated_strip_geometry(collocation):
+    """Keep chord lengths [m] and section normals [-] on a translated wing."""
+    wing = _sample_wing()
+    wing.position[0] = 12.0
+    wing.sections[1].chord = 0.7
+    wing.sections[1].twist = 0.03
+    ac = vt.Aircraft(surfaces=[wing])
+    settings = vt.SolverSettings(n_panels=4, spacing="uniform")
+    ref = vt.build_lattice(ac, settings, collocation=collocation)
+    zeros = vt.NodeDisplacements(le=np.zeros((5, 3)), te=np.zeros((5, 3)), eta=np.linspace(0, 1, 5))
+    wing.node_displacements = zeros
+    result = vt.build_lattice(ac, settings, collocation=collocation)
+    assert wing.node_displacements is zeros
+    np.testing.assert_array_equal(result.chord, ref.chord)
+    np.testing.assert_array_equal(result.normal, ref.normal)
+
+
+def test_zero_displacements_keep_error_bars():
+    """Use the same wing on all levels of the error bars."""
+    wing = _sample_wing()
+    wing.n_panels = 16
+    settings = vt.SolverSettings(n_panels=16, n_chord=2)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    ref = vt.numerical_error_bars(wing, cond, settings)
+    zeros = vt.NodeDisplacements(le=np.zeros((17, 3)), te=np.zeros((17, 3)))
+    wing.node_displacements = zeros
+    bars = vt.numerical_error_bars(wing, cond, settings)
+    assert bars.levels == ref.levels
+    for a, b in zip(bars.results, ref.results, strict=True):
+        assert a.totals == b.totals
+    assert wing.node_displacements is zeros
+
+
+def test_zero_displacements_keep_mesh_study():
+    """Check the mesh study when the surface has its own strip count."""
+    from ventorum.geometry.mesh_convergence import run_mesh_convergence_study
+
+    wing = _sample_wing()
+    wing.n_panels = 16
+    args = dict(panel_counts=[40, 60], ref_n_panels=80, spacing_schemes="uniform")
+    ref = run_mesh_convergence_study(wing, **args)
+    zeros = vt.NodeDisplacements(le=np.zeros((17, 3)), te=np.zeros((17, 3)))
+    wing.node_displacements = zeros
+    study = run_mesh_convergence_study(wing, **args)
+    assert len(study.points) == 2
+    assert [(p.CL, p.CDi) for p in study.points] == [(p.CL, p.CDi) for p in ref.points]
+    assert wing.node_displacements is zeros
+
+
 # 2. test_none_keeps_the_same_bits
 def test_none_keeps_the_same_bits():
     wing1 = _sample_wing()
@@ -605,6 +655,18 @@ def test_cache_key_follows_displacements():
     assert res1.totals.CDi == res3.totals.CDi
 
 
+def test_fourier_accepts_zero_displacements():
+    """A rectangular wing with no motion stays in the Fourier model."""
+    wing = _sample_wing()
+    wing.sections[1].chord = wing.sections[0].chord
+    ac = vt.Aircraft(surfaces=[wing])
+    st = vt.SolverSettings(solver_type="fourier", n_panels=10)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    ref = vt.analyze(ac, cond, st)
+    wing.node_displacements = vt.NodeDisplacements(le=np.zeros((11, 3)), te=np.zeros((11, 3)))
+    assert vt.analyze(ac, cond, st).totals == ref.totals
+
+
 # 11. test_fourier_refuses_displacements
 def test_fourier_refuses_displacements():
     wing = _sample_wing()
@@ -612,6 +674,7 @@ def test_fourier_refuses_displacements():
         le=np.zeros((10, 3)),
         te=np.zeros((10, 3)),
     )
+    wing.node_displacements.te[-1, 2] = -1e-25
     ac = vt.Aircraft(surfaces=[wing])
     cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
     st = vt.SolverSettings(solver_type="fourier")

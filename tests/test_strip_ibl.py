@@ -366,8 +366,29 @@ def test_swept_convergence():
     assert all(row["wake_join"] for row in r.details["strip_ibl"])
 
 
+@pytest.mark.parametrize("upper, lower, closed, open_tail", [
+    ([1, 0, 1], [1, 1, 1], False, False),
+    ([1, -1, 0, 1], [1, 1], True, False),
+    ([1, 1], [1, -1, 1, 0], True, False),
+    ([1, 1, -1], [1, 1], False, True),
+    ([1, 1], [-1, -1, 0], False, True),
+    ([1, -1, 1, -1, 0], [1, 1], True, True),
+    ([1, -1, 1], [1, -1], True, True),
+])
+def test_strip_separation(upper, lower, closed, open_tail):
+    """Check recovery in flow order on each side. Ignore the dropped node."""
+    from types import SimpleNamespace
+
+    from ventorum.viscous import strip_ibl
+
+    cf = np.r_[upper[::-1], -1., lower]
+    setup = SimpleNamespace(n=len(cf))
+    state = strip_ibl.vii.CaseState(np.zeros((len(cf), 3)), i_s=len(upper), drop=len(upper))
+    assert strip_ibl._strip_separation(setup, state, cf) == (closed, open_tail)
+
+
 def test_separation_cap():
-    """Apply one viscous penalty even when both sides have local reversal."""
+    """Apply one viscous penalty even when both sides have open separation."""
     from ventorum.core import trust
     from ventorum.core.datatypes import IntegratedResult, TrustScore
     from ventorum.viscous import strip_ibl
@@ -387,15 +408,22 @@ def test_separation_cap():
     assert totals.trust.rating == "UNRELIABLE"
 
 
+@pytest.mark.slow
 def test_separation_reaches_wing_trust(monkeypatch):
-    """Inject one local reversal in an otherwise converged strip report."""
+    """Open separation changes trust and keeps the converged loads."""
     from ventorum.core import trust
     from ventorum.viscous import strip_ibl
 
+    reference = _solve(ncrit=8.)
+    assert reference.converged
+    assert "strip_separation" not in reference.totals.trust.factors
     report = strip_ibl._diagnostics
 
     def separated(*args):
         row = report(*args)
+        # The first node is the upper trailing edge. Change only the report.
+        row["Cf"] = np.abs(row["Cf"])
+        row["Cf"][0] = -0.001
         row["separation_flags"] = (True, False)
         return row
 
@@ -405,6 +433,13 @@ def test_separation_reaches_wing_trust(monkeypatch):
     assert r.totals.trust.factors["strip_separation"] == trust.POST_STALL_BRANCH_PENALTY
     assert r.totals.trust.factors["post_stall_branch"] == 0
     assert any("negative skin friction" in note for note in r.totals.trust.warnings)
+    assert any("open separation" in note for note in r.details["notes"])
+    assert not any("closed separation bubble" in note for note in r.details["notes"])
+    assert replace(r.totals, trust=None) == replace(reference.totals, trust=None)
+    for key in ("cp", "cd_profile", "x_transition", "CD_friction"):
+        np.testing.assert_array_equal(r.details[key], reference.details[key])
+    for key in ("Cl", "Cm_section", "Cd_profile"):
+        np.testing.assert_array_equal(getattr(r.spanwise[0], key), getattr(reference.spanwise[0], key))
 
 
 def test_wake_source_and_aitken(monkeypatch):

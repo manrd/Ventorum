@@ -359,7 +359,21 @@ def height_derivatives(
     from ventorum.solvers.lattice_base import ground_probe_lattice
 
     probe = ground_probe_lattice(ac, settings, chordwise=solver.collocation == "vlm", fingerprint=fp)
-    h_min = float(np.min(ground_plane_from_condition(probe, condition, rp).height(probe.all_points())))
+
+    def clearance(mesh, case, points):
+        """Return the smallest gap [m] to this plane on either mesh."""
+        plane = ground_plane_from_condition(mesh, case, rp)
+        gap = float(np.min(plane.height(points)))
+        if ac.bodies:
+            from ventorum.bodies.clearance import probe_gap
+
+            # The probe holds the full skin. Its lowest point can move
+            # when an angular step turns the plane about the pivot.
+            gap = probe_gap(probe, plane, gap)
+        return gap
+
+    probe_points = probe.all_points()
+    h_min = clearance(probe, condition, probe_points)
     if h_min <= 0.0:
         raise GroundStrikeError(f"The base state touches the ground (minimum clearance {h_min:.4g} m at "
                                 f"h={h0:g} m). No result is computed for a ground strike.")
@@ -374,7 +388,7 @@ def height_derivatives(
             conds.append(dataclasses.replace(condition, **{name: base_val + sgn * d}))
             labels.append(f"{name} {'+' if sgn > 0 else '-'}{d:.4g} {unit}")
     for c, lab in zip(conds[1:], labels[1:]):
-        hm = float(np.min(ground_plane_from_condition(probe, c, rp).height(probe.all_points())))
+        hm = clearance(probe, c, probe_points)
         if hm <= 0.0:
             raise GroundStrikeError(
                 f"The case '{lab}' of the differences touches the ground (minimum clearance {hm:.4g} m). "
@@ -396,7 +410,7 @@ def height_derivatives(
     pts = lattice.all_points()
     h_solve = []
     for c, lab in zip(conds, labels):
-        hm = float(np.min(ground_plane_from_condition(lattice, c, rp).height(pts)))
+        hm = clearance(lattice, c, pts)
         if hm <= 0.0:
             what, hint = (("The base state", "Use a larger height.") if lab == "base" else
                           (f"The case '{lab}' of the differences",

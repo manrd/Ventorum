@@ -81,7 +81,7 @@ from ventorum.aero.system import (
     rotation_velocity,
     side_direction,
 )
-from ventorum.aero.vortex import HorseshoeSet, induced_velocity, trefftz_normalwash_prepared, trefftz_prepare
+from ventorum.aero.vortex import HorseshoeSet, Targets, induced_velocity, trefftz_normalwash_prepared, trefftz_prepare
 from ventorum.core.datatypes import (
     FlightCondition,
     IntegratedResult,
@@ -90,7 +90,9 @@ from ventorum.core.datatypes import (
 )
 from ventorum.geometry.lattice import (
     CORE_RADIUS_FRACTION,
+    CROSS_SURFACE_CORE_FRACTION,
     VortexLattice,
+    _wake_nodes,
     section_cd,
     section_cm,
 )
@@ -454,12 +456,12 @@ def trefftz_lateral_batch(
 def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bool = False) -> tuple:
     """Core data of the Trefftz-plane vortices (lattice-only, cached on the lattice).
 
-    The vortices are the right and left trailing-edge points of every strip
-    (and their ground images when *with_images*). Cross-surface core: the
-    same rule and size as the near field (panel_targets), so that a wake
-    that passes near another surface gives the same regularised velocity in
-    both places. One panel of each strip gives the core group and the core
-    radius of that strip.
+    The VLM uses the narrowest adjacent strip width [m] to set one
+    core radius [m] per physical wake node. The signed terms then give
+    the circulation jump (J. Katz and A. Plotkin, 2001, chapters 8 and 12).
+    The lifting line uses each strip's own width at both ends. Ground
+    images repeat the source cores. The cross-surface core at each
+    target follows the near-field rule of :func:`panel_targets`.
 
     Parameters
     ----------
@@ -487,13 +489,20 @@ def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bo
     base_key = ("trefftz_core_data", with_images)
     base_prep = lattice.geom_cache.get(base_key)
     if base_prep is None:
-        rc = CORE_RADIUS_FRACTION * lattice.width
-        first_panel = np.empty(lattice.n_strips, dtype=np.int64)
-        first_panel[lattice.panel_strip[::-1]] = np.arange(lattice.n_panels)[::-1]
-        targets = panel_targets(lattice, first_panel)
-        copies = 4 if with_images else 2
-        rc_vort = np.concatenate([rc] * copies)
-        g_src = np.concatenate([targets.group] * copies)
+        group = _core_group_of(lattice)
+        width = lattice.width
+        targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * width)
+        # Match the source order in trefftz_induced_drag_batch, right ends first.
+        if lattice.collocation == "vlm":
+            node = _wake_nodes(lattice.te_right, lattice.te_left, group, lattice.strip_surface, width)
+            shortest = np.full(node.max() + 1, np.inf)
+            np.minimum.at(shortest, node, np.tile(width, 2))
+            rc_vort = CORE_RADIUS_FRACTION * shortest[node]
+        else:
+            rc_vort = np.tile(CORE_RADIUS_FRACTION * width, 2)
+        if with_images:
+            rc_vort = np.tile(rc_vort, 2)
+        g_src = np.tile(group, 4 if with_images else 2)
         base_prep = trefftz_prepare(lattice.n_strips, rc_vort.size, rc_vort, group=g_src, targets=targets)
         lattice.geom_cache[base_key] = base_prep
         lattice.geom_cache[("trefftz_core_data", with_images, False)] = base_prep
@@ -1035,6 +1044,9 @@ def compute_loads(
         Reference span [m] (rolling and yawing moments).
     c_ref : float
         Reference chord [m] (pitching moment).
+    ground : GroundPlane or None, optional
+        Ground plane for the vortices, body wash and body loads.
+        Use None for free air.
     ref_point : (3,) or None
         Moment reference point [m], also the centre of the body rates.
         Default: the origin.
@@ -1197,7 +1209,10 @@ def compute_loads_batch(
     Vd = V[:, None, None] * D[:, None, :]
     rated = [k for k in range(K) if has_rates(conditions[k])]
     model = lattice.geom_cache.get("body_model")
-    wash = model if model is not None and model.tail.any() else None
+    # The same condition can have different planes in one batch. Use
+    # each plane for both the surface onset and the direct body loads.
+    models = [model.for_ground(g) for g in grounds] if model is not None else None
+    wash = models if model is not None and model.tail.any() else None
     local = range(K) if wash is not None else rated
     U_mid = Vd if not local else _onset_at(conditions, rated, Vd, mid, rp, wash, lattice.panel_strip)
     F_panel = rho[:, None, None] * G[:, :, None] * _cross(U_mid + v_ind, l_vec)
@@ -1358,8 +1373,8 @@ def compute_loads_batch(
             force_total=F_total, moment_total=M,
             CY_farfield=float(CY_ff[k]), Cn_trefftz=float(Cn_tr[k]),
         ))
-        if model is not None:
-            model.add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp)
+        if models is not None:
+            models[k].add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp)
     return out
 
 
@@ -1369,23 +1384,23 @@ def _onset_at(
     Vd: np.ndarray,
     points: np.ndarray,
     rp: np.ndarray,
-    model=None,
+    models=None,
     strips: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return the onset velocity [m/s] of K cases at *points* (m, 3), shape (K, m, 3).
 
     *Vd* (K, 1, 3) is the free-stream velocity of each case; the cases in
     *rated* (indices of the cases with body rates) add the rotation about *rp*.
-    With a body model, add the tail wash at the strip or panel points.
+    With body models, add the tail wash of each case at the strip or panel points.
     """
     U = np.broadcast_to(Vd, (Vd.shape[0], points.shape[0], 3)).copy()
     for k in rated:
         U[k] += rotation_velocity(conditions[k], points, rp)
-    if model is not None:
+    if models is not None:
         # Each set of leg points has the same panel order as the bound vortices.
         indices = slice(None) if strips is None else np.tile(strips, len(points) // len(strips))
         for k, condition in enumerate(conditions):
-            U[k] += model.wash(points, indices, condition, rp)
+            U[k] += models[k].wash(points, indices, condition, rp)
     return U
 
 
@@ -1418,7 +1433,8 @@ def strip_onset_speed(
     rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
     Vd = (float(condition.V_inf) * freestream_direction(condition.alpha, condition.beta)).reshape(1, 1, 3)
     model = lattice.geom_cache.get("body_model")
-    U = _onset_at([condition], [0] if has_rates(condition) else [], Vd, lattice.qc_mid, rp, model)
+    models = [model] if model is not None else None
+    U = _onset_at([condition], [0] if has_rates(condition) else [], Vd, lattice.qc_mid, rp, models)
     return np.linalg.norm(U[0], axis=-1)
 
 
