@@ -275,6 +275,33 @@ def test_output_memo_gives_the_same_change_and_follows_the_state(monkeypatch):
     third = vii._output_change(su, c, res.ue, (b.x, res.ue, 1.0), memo=memo)
     assert len(calls) == 2
     assert third == vii._output_change(su, c, res.ue, (b.x, res.ue, 1.0))
+    # Only the edge speeds change: the entry of the same state with other speeds is not reused.
+    memo = {}
+    vii._output_change(su, b, res.ue, (a.x, res.ue, 1.0), memo=memo)
+    calls.clear()
+    ue2 = res.ue * 1.001
+    fourth = vii._output_change(su, b, ue2, (b.x, res.ue, 1.0), memo=memo)
+    assert len(calls) == 1
+    assert fourth == vii._output_change(su, b, ue2, (b.x, res.ue, 1.0))
+    # Only the onset flags change: the pair takes the new structure, so both outputs are new.
+    memo = {}
+    vii._output_change(su, b, res.ue, (a.x, res.ue, 1.0), memo=memo)
+    calls.clear()
+    d = b.copy()
+    d._onset = (not b._onset[0], b._onset[1])
+    fifth = vii._output_change(su, d, res.ue, (b.x, res.ue, 1.0), memo=memo)
+    assert len(calls) == 1
+    assert fifth == vii._output_change(su, d, res.ue, (b.x, res.ue, 1.0))
+    # Only the transition intervals change.
+    memo = {}
+    vii._output_change(su, b, res.ue, (a.x, res.ue, 1.0), memo=memo)
+    calls.clear()
+    e = b.copy()
+    e.itr = [max(v - 1, 0) for v in b.itr]
+    assert e.itr != b.itr
+    sixth = vii._output_change(su, e, res.ue, (b.x, res.ue, 1.0), memo=memo)
+    assert len(calls) == 1
+    assert sixth == vii._output_change(su, e, res.ue, (b.x, res.ue, 1.0))
 
 
 # ---------------------------------------------------------------------------
