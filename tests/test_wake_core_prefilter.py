@@ -518,6 +518,69 @@ def test_wake_note_at_the_core_radius_in_rounding_steps(dtype):
     assert hits > 500 and misses > 500
 
 
+def _band_axis(ray):
+    """Return the axis of the prefilter band: the y axis minus its part along the ray, with length 1 [-]."""
+    axis = ray * (-ray[1] / float(ray @ ray))
+    axis[1] += 1.0
+    return axis / math.sqrt(float(axis @ axis))
+
+
+def test_wake_note_for_unit_rays_close_to_the_y_axis():
+    """A unit ray that is almost along the y axis has no safe band: the full scan gives the note [m].
+
+    The band axis of such a ray is the y axis minus its part along the ray. Its
+    length is near zero, and it is not exactly normal to the ray: it leans by
+    the angle ``tilt`` [rad]. The control point is 4 m along the ray, at a gap
+    below the core radius by half the lean over that length (4 m times
+    ``tilt``), on the side where the band axis leans. So the point is inside
+    the core, and it is outside the band of the prefilter.
+    """
+    lat = _unit_wing_tail_lattice()
+    rng = np.random.default_rng(11)
+    hits = 0
+    for small in (1e-9, 1e-7, 1e-6):
+        for sign in (1.0, -1.0):
+            ray = _unit(np.array([small, sign, -small]))
+            axis = _band_axis(ray)
+            tilt = float(axis @ ray)
+            assert abs(tilt) > 1e-11
+            across = _unit(axis - tilt * ray)
+            for k in range(30):
+                row, strip, side = int(rng.integers(lat.n_panels)), int(rng.integers(lat.n_strips)), int(rng.integers(2))
+                normal = math.copysign(1.0, tilt) * across if k < 10 else _unit(np.cross(ray, rng.normal(size=3)))
+                gap = math.sqrt(_core_radius2(lat, row, strip)) - 2.0 * abs(tilt)
+                points = lat.cp.copy()
+                points[row] = (lat.te_left, lat.te_right)[side][strip] + 4.0 * ray + gap * normal
+                moved = replace(lat, cp=points, geom_cache={})
+                expected = _reference_warning(moved, ray)
+                assert trust._wake_core_warning(moved, ray) == expected
+                hits += expected is not None
+    assert hits > 100
+
+
+@pytest.mark.parametrize("size", [0.3, 0.5, 0.69])
+def test_wake_note_for_rays_along_the_y_axis_that_are_not_unit_vectors(size):
+    """A ray along the y axis with a length below 1 has a y component below the lateral limit [-].
+
+    The band axis of such a ray is zero, so the prefilter must use the scan.
+    """
+    lat = _unit_wing_tail_lattice()
+    rng = np.random.default_rng(5)
+    hits = 0
+    for ray in (np.array([0.0, size, 0.0]), np.array([0.0, -size, 0.0]), np.array([1e-3, size, 0.0]),
+                np.array([0.0, size, -1e-3])):
+        for _ in range(60):
+            row, strip, side = int(rng.integers(lat.n_panels)), int(rng.integers(lat.n_strips)), int(rng.integers(2))
+            origin = (lat.te_left, lat.te_right)[side][strip]
+            points = lat.cp.copy()
+            points[row] = origin + 0.5 * math.sqrt(_core_radius2(lat, row, strip)) * _unit(rng.normal(size=3))
+            moved = replace(lat, cp=points, geom_cache={})
+            expected = _reference_warning(moved, ray)
+            assert trust._wake_core_warning(moved, ray) == expected
+            hits += expected is not None
+    assert hits > 100
+
+
 def _spy(monkeypatch, name):
     """Record the arguments and the result of each call of the function *name* of the module."""
     calls = []
@@ -634,6 +697,30 @@ def _prefilter_runs(monkeypatch, lattice, ray):
     possible = _spy(monkeypatch, "_wake_core_possible")
     assert trust._wake_core_warning(replace(lattice, geom_cache={}), ray) == _reference_warning(lattice, ray)
     return bool(possible)
+
+
+def test_prefilter_runs_only_for_finite_unit_rays_that_are_not_too_lateral(monkeypatch):
+    """Rays with a length other than 1 [-] or a y component above 0.7 [-] use the full scan.
+
+    The band axis of such rays is not safe: its length can be near zero.
+    A length within 1e-6 of 1 is a unit ray.
+    """
+    lat = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=12, n_chord=3),
+                                   vt.FlightCondition())
+    def with_y(y):
+        """Return a unit ray with the y component *y* [-]."""
+        across = math.sqrt(1.0 - y * y)
+        return np.array([0.8 * across, y, 0.6 * across])
+
+    unit = freestream_direction(np.radians(4.0), np.radians(3.0))
+    forward = freestream_direction(np.radians(4.0), 0.0)
+    for ray in (unit, forward, unit * (1.0 + 4e-7), unit * (1.0 - 4e-7), -forward, with_y(0.69), with_y(-0.69)):
+        assert _prefilter_runs(monkeypatch, lat, ray), ray
+    odd = [with_y(0.71), with_y(-0.71), with_y(0.99), unit * 0.5, unit * 2.0, unit * (1.0 + 4e-6),
+           unit * (1.0 - 4e-6), np.array([0.0, 0.5, 0.0]), np.array([0.0, 1.0, 0.0]), np.zeros(3),
+           np.array([np.nan, 0.0, 1.0]), np.array([np.inf, 0.0, 0.0])]
+    for ray in odd:
+        assert not _prefilter_runs(monkeypatch, lat, ray), ray
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float16])
