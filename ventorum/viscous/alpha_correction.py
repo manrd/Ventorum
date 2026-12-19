@@ -827,9 +827,14 @@ class _StripPolars:
         jobs: dict[Any, tuple[Any, Any, float, tuple | None, float | None]] = {}
         mapped: dict[int, tuple[Any, str]] = {}
         pending: list[tuple[int, list[tuple[Any, float]]]] = []
-        for i, s in enumerate(strips):
-            if ground is not None:
-                h_over_c[i] = float(ground.height(lattice.qc_mid[s][None, :])[0]) / float(lattice.chord[s])
+        if ground is not None and n > 0:
+            listed = np.asarray(strips)
+            points, normal = lattice.qc_mid[listed], ground.normal
+            # The explicit dot product keeps the bits of the row by row
+            # np.dot calls (a matrix-vector product adds them in another order).
+            heights = (points[:, 0] * normal[0] + points[:, 1] * normal[1] + points[:, 2] * normal[2]
+                       - ground.offset)
+            h_over_c[:] = heights / lattice.chord[listed]
         # The polar is read at the section-plane height (see _polar_read_heights).
         h_read = h_over_c if ground is None else _polar_read_heights(lattice, np.asarray(strips), ground, h_over_c)
         for i, s in enumerate(strips):
@@ -1093,13 +1098,23 @@ def _polar_read_heights(
         does not read a polar in ground effect.
     """
     out = np.array(h_over_c, dtype=float, copy=True)
-    for i, s in enumerate(strips):
-        cdir, nrm = lattice.chord_dir[s], lattice.normal[s]
-        axis = np.cross(nrm, cdir)
-        if abs(float(ground.normal @ axis)) <= 1e-12 * float(np.linalg.norm(axis)):
-            continue
-        ns2 = float(ground.normal @ cdir) ** 2 + float(ground.normal @ nrm) ** 2
-        out[i] = out[i] / np.sqrt(ns2) if ns2 >= 1e-24 else np.nan
+    listed = np.asarray(strips, dtype=int)
+    cdirs, nrms = lattice.chord_dir[listed], lattice.normal[listed]
+    normal = ground.normal
+    # The cross product and the norm of all rows at once give the bits of
+    # the row by row calls.
+    axes = np.cross(nrms, cdirs)
+    lengths = np.linalg.norm(axes, axis=1)
+    # The explicit dot products keep the bits of the row by row np.dot calls
+    # (a matrix-vector product adds them in another order).
+    axis_dot = axes[:, 0] * normal[0] + axes[:, 1] * normal[1] + axes[:, 2] * normal[2]
+    chord_dot = cdirs[:, 0] * normal[0] + cdirs[:, 1] * normal[1] + cdirs[:, 2] * normal[2]
+    normal_dot = nrms[:, 0] * normal[0] + nrms[:, 1] * normal[1] + nrms[:, 2] * normal[2]
+    in_plane = np.abs(axis_dot) <= 1e-12 * lengths
+    ns2 = chord_dot ** 2 + normal_dot ** 2
+    ok = ~in_plane & (ns2 >= 1e-24)
+    out[ok] = out[ok] / np.sqrt(ns2[ok])
+    out[~in_plane & ~ok] = np.nan
     return out
 
 
@@ -1627,10 +1642,38 @@ def _rhs_derivative(
         own = cols >= 0
         w[own] = sign * V_inf * np.sum(n_vec[own] * u_strip[cols[own]], axis=1)
     B = np.zeros((umap.n, len(strips)))
+    listed = np.asarray(strips, dtype=int)
+    if np.unique(listed).size == listed.size:
+        # One assignment: the column of each unknown of a listed strip.
+        col_of = np.full(lattice.n_strips, -1)
+        col_of[listed] = np.arange(listed.size)
+        cols = col_of[unk_strip]
+        rows = np.flatnonzero(cols >= 0)
+        B[rows, cols[rows]] = w[rows]
+        return B
     for col, s in enumerate(strips):
         mask = unk_strip == s
         B[mask, col] = w[mask]
     return B
+
+
+def _strip_sums(values: np.ndarray, unk_strip: np.ndarray, strips: np.ndarray) -> np.ndarray:
+    """Return the sum of the rows of *values* of each strip of *strips* (axis 0).
+
+    The rows of strip s are the rows with ``unk_strip == s``. When the rows
+    are in blocks of equal length in the order of *strips* (the unknowns of
+    a lattice are in strip order), one reduction over a reshaped array
+    gives the sums. It adds the rows of each block in the same order as a
+    sum over the rows of the block alone, so the values are the same bits.
+    Otherwise the function sums the rows of each strip in turn.
+    """
+    strips = np.asarray(strips, dtype=int)
+    n = strips.size
+    per = unk_strip.size // n if n else 0
+    if n and per and per * n == unk_strip.size and np.array_equal(unk_strip, np.repeat(strips, per)):
+        blocks = np.ascontiguousarray(values).reshape(n, per, *values.shape[1:])
+        return blocks.sum(axis=1)
+    return np.array([np.sum(values[unk_strip == s], axis=0) for s in strips])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2798,9 +2841,9 @@ def _solve_condition(
     n_ind = len(strips)
     unk_strip = lattice.panel_strip[umap.unknown_panels]
     scale = 2.0 / ((V_inf if speed is None else speed) * np.maximum(lattice.chord[strips], 1e-12))
-    cl0 = np.array([np.sum(gamma0[unk_strip == s]) for s in strips]) * scale
+    cl0 = _strip_sums(gamma0, unk_strip, strips) * scale
     # cl_inv(delta) = cl0 - D delta: a correction lowers the lift of the strips.
-    D = -np.array([np.sum(G[unk_strip == s, :], axis=0) for s in strips]) * scale[:, None]
+    D = -_strip_sums(G, unk_strip, strips) * scale[:, None]
     base = cl0
     if two_variable:
         base, D = _two_mode_response(lattice, umap.unknown_panels, strips, gamma0, G, scale, cl0, D)

@@ -696,6 +696,126 @@ def test_lift_lookup_general_groups_keep_their_bits():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Strip loops: the vectorised forms give the bits of the loops
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _read_heights_loop(lattice, strips, ground, h_over_c):
+    """Return the polar read heights [chord] strip by strip (reference)."""
+    out = np.array(h_over_c, dtype=float, copy=True)
+    for i, s in enumerate(strips):
+        cdir, nrm = lattice.chord_dir[s], lattice.normal[s]
+        axis = np.cross(nrm, cdir)
+        if abs(float(ground.normal @ axis)) <= 1e-12 * float(np.linalg.norm(axis)):
+            continue
+        ns2 = float(ground.normal @ cdir) ** 2 + float(ground.normal @ nrm) ** 2
+        out[i] = out[i] / np.sqrt(ns2) if ns2 >= 1e-24 else np.nan
+    return out
+
+
+def test_polar_read_heights_give_the_bits_of_the_loop():
+    """Dihedral, a fin and tilted ground planes: the same heights as the strip loop."""
+    from ventorum.aero.system import GroundPlane
+    from ventorum.viscous.alpha_correction import _polar_read_heights
+
+    lattice = _lattice(_flapped_aircraft())
+    strips = np.arange(lattice.n_strips)
+    h = np.linspace(0.2, 1.5, lattice.n_strips)
+    for normal in ([0.0, 0.0, 1.0], [np.sin(0.1), 0.0, np.cos(0.1)], [0.0, np.sin(0.2), np.cos(0.2)]):
+        ground = GroundPlane(np.array(normal), -0.7)
+        got = _polar_read_heights(lattice, strips, ground, h)
+        want = _read_heights_loop(lattice, strips, ground, h)
+        assert got.tobytes() == want.tobytes()
+        assert np.isnan(got).any() == np.isnan(want).any()
+
+
+def test_ground_heights_give_the_bits_of_the_loop():
+    """The vectorised height and chord read of the strip resolver gives the bits of the loop."""
+    from ventorum.aero.system import GroundPlane
+
+    lattice = _lattice(_flapped_aircraft())
+    strips = np.arange(lattice.n_strips)
+    for normal in ([0.0, 0.0, 1.0], [np.sin(0.1), 0.0, np.cos(0.1)], [0.0, np.sin(0.2), np.cos(0.2)]):
+        ground = GroundPlane(np.array(normal), -0.7)
+        points, direction = lattice.qc_mid[strips], ground.normal
+        got = (points[:, 0] * direction[0] + points[:, 1] * direction[1] + points[:, 2] * direction[2]
+               - ground.offset) / lattice.chord[strips]
+        want = np.array([float(ground.height(lattice.qc_mid[s][None, :])[0]) / float(lattice.chord[s])
+                         for s in strips])
+        assert got.tobytes() == want.tobytes()
+
+
+def _rhs_derivative_loop(lattice, model, umap, V_inf, u_strip, strips):
+    """Return the right-hand-side change per unit correction with the strip loop (reference)."""
+    from ventorum.solvers.core import _llt_strip_data
+
+    u_strip = np.atleast_2d(np.asarray(u_strip, dtype=float))
+    unk_strip = lattice.panel_strip[umap.unknown_panels]
+    if model == "vlm":
+        n_vec, sign = lattice.normal_bc[umap.unknown_panels], 1.0
+    else:
+        n_vec, sign = _llt_strip_data(lattice, umap)["normal"], -1.0
+    col_of = np.full(lattice.n_strips, -1)
+    col_of[strips] = np.arange(len(strips))
+    cols = col_of[unk_strip]
+    w = np.zeros(len(unk_strip))
+    own = cols >= 0
+    if np.ndim(V_inf) > 0:
+        w[own] = sign * np.asarray(V_inf)[cols[own]] * np.sum(n_vec[own] * u_strip[cols[own]], axis=1)
+    elif np.all(u_strip == u_strip[0]):
+        w = sign * V_inf * (n_vec @ u_strip[0])
+    else:
+        w[own] = sign * V_inf * np.sum(n_vec[own] * u_strip[cols[own]], axis=1)
+    B = np.zeros((umap.n, len(strips)))
+    for col, s in enumerate(strips):
+        mask = unk_strip == s
+        B[mask, col] = w[mask]
+    return B
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_rhs_derivative_gives_the_bits_of_the_loop(model):
+    """Symmetric and full systems, one speed and strip speeds: the bits of the strip loop."""
+    from ventorum.geometry.lattice import build_lattice
+    from ventorum.solvers.core import _unknown_map
+    from ventorum.viscous.alpha_correction import _rhs_derivative, _section_onset_derivative, _strip_span_axes
+
+    aircraft = _flapped_aircraft()
+    for geometry in (aircraft, dt.Aircraft(surfaces=[_rectangular_wing()])):
+        lattice = build_lattice(geometry, dt.SolverSettings(n_panels=10), collocation=model,
+                                n_chord=4 if model == "vlm" else 1)
+        for symmetric in (False, True):
+            umap = _unknown_map(lattice, dt.FlightCondition(V_inf=30.0, alpha=0.1), None, symmetric)
+            strips = np.flatnonzero(lattice.strip_is_right) if umap.symmetric else np.arange(lattice.n_strips)
+            axes = _strip_span_axes(lattice, strips)
+            u = _section_onset_derivative(np.array([np.cos(0.1), 0.0, np.sin(0.1)]), axes)
+            speeds = np.linspace(29.0, 31.0, strips.size)
+            for v_inf in (30.0, speeds):
+                got = _rhs_derivative(lattice, model, umap, v_inf, u, strips)
+                want = _rhs_derivative_loop(lattice, model, umap, v_inf, u, strips)
+                assert got.tobytes() == want.tobytes()
+
+
+@pytest.mark.parametrize("per", [1, 2, 4, 8, 9, 20, 33])
+def test_strip_sums_give_the_bits_of_the_masked_sums(per):
+    """C-order, F-order and column views (the GPU host arrays) give the masked sums."""
+    from ventorum.viscous.alpha_correction import _strip_sums
+
+    rng = np.random.default_rng(per)
+    strips = np.arange(3, 20)
+    unk_strip = np.repeat(strips, per)
+    host = rng.standard_normal((unk_strip.size, 12)) * 10.0 ** rng.uniform(-4, 4, (unk_strip.size, 12))
+    for values in (host, np.asfortranarray(host), host[:, 0], host[:, 1:]):
+        got = _strip_sums(values, unk_strip, strips)
+        want = np.array([np.sum(values[unk_strip == s], axis=0) for s in strips])
+        assert got.tobytes() == want.tobytes()
+    # Blocks of other lengths use the masked sums.
+    uneven = np.r_[np.repeat(strips[:-1], per), strips[-1]]
+    values = rng.standard_normal(uneven.size)
+    got = _strip_sums(values, uneven, strips)
+    assert got.tobytes() == np.array([np.sum(values[uneven == s]) for s in strips]).tobytes()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Crossings of the post-stall trajectory with the lift curve
 # ═══════════════════════════════════════════════════════════════════════════════
 
