@@ -27,9 +27,12 @@ from ventorum.unsteady import timedomain as td
 
 # Relative tolerances. The fused paths keep every product and change only the
 # order of the accumulation, so the difference is a few units of round-off
-# (the tests print the measured values).
+# (the tests print the measured values). Measured largest relative differences
+# of the pinned 120-step workloads against the base: moving wake CL 3.0e-16,
+# CD 2.6e-16, Cm 2.2e-15, strip Cl 1.5e-15; steady wake CL 1.5e-16, CD 9.7e-16,
+# Cm 6.0e-15, strip Cl 8.5e-16.
 KERNEL_RTOL = 1e-13
-MARCH_RTOL = 1e-12
+MARCH_RTOL = 1e-13
 
 
 def _td_case(steady_wake: bool = False, n_steps: int = 120):
