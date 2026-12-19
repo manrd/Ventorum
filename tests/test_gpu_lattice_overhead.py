@@ -200,8 +200,6 @@ def test_a_solve_reads_the_airfoils_once(gpu_device, monkeypatch, kind, expected
     assert len(calls) == expected
     assert not built          # the polar tables of an unchanged lattice are not made again
     assert all(r.details["device"] == "gpu" for r in out)
-    # The token of the solve is used once and then dropped.
-    assert not any(isinstance(key, tuple) and key == engine._SOLVE_TOKEN for key in lattice.geom_cache)
 
 
 @pytest.mark.gpu
@@ -274,35 +272,87 @@ def test_a_change_of_an_airfoil_reaches_the_camber_loads(gpu_device):
 
 
 @pytest.mark.gpu
-def test_the_solve_token_is_for_one_use_and_one_list_of_airfoils(gpu_device):
-    """The token of check_polars goes to one loads call, and only for the list of airfoils that it was made for."""
+def test_the_token_of_a_solve_is_for_one_list_of_airfoils(gpu_device, monkeypatch):
+    """check_polars returns the token of its solve, and loads uses it only for the list of airfoils that it is for."""
     from ventorum.gpu import engine
 
     lin = vt.LinearAirfoil(Cd0=0.008, Cm0=-0.04)
     lattice, batch = _retained("vlm", "float64", lin)
+    captured = []
+    real_loads = engine.loads
+    monkeypatch.setattr(engine, "loads", lambda *a, **k: captured.append((a, dict(k))) or real_loads(*a, **k))
     batch("gpu")
+    monkeypatch.setattr(engine, "loads", real_loads)
+    args, kwargs = captured[0]
     dl = engine.device_lattice(lattice, "float64")
-    engine.check_polars(dl, lattice)
-    assert engine._take_solve_token(lattice) is not None
-    assert engine._take_solve_token(lattice) is None
-    engine.check_polars(dl, lattice)
-    airfoils = lattice.airfoils
-    lattice.airfoils = [af.clone() for af in airfoils]
-    try:
-        assert engine._take_solve_token(lattice) is None
-    finally:
-        lattice.airfoils = airfoils
-    # A check that fails leaves no token.
-    engine.check_polars(dl, lattice)
-    engine._take_solve_token(lattice)
+    airfoils, token = engine.check_polars(dl, lattice)
+    assert airfoils is lattice.airfoils and token[0] == engine._airfoil_token(airfoils)[0]
+    assert kwargs["polar_token"][0] is lattice.airfoils
+
+    calls = []
+    real_token = engine._airfoil_token
+    monkeypatch.setattr(engine, "_airfoil_token", lambda a: calls.append(len(a)) or real_token(a))
+    engine.loads(*args, **{**kwargs, "polar_token": (airfoils, token)})
+    assert calls == []                                     # the token of the solve is used
+    engine.loads(*args, **{**kwargs, "polar_token": None})
+    assert len(calls) == 1                                 # without a token the airfoils are read
+    calls.clear()
+    engine.loads(*args, **{**kwargs, "polar_token": ([af.clone() for af in airfoils], token)})
+    assert len(calls) == 1                                 # a token for another list is not used
+    # A check that fails returns no token.
     lattice.airfoils = [object()] + list(airfoils[1:])
     try:
         with pytest.raises(TypeError):
             engine.check_polars(dl, lattice)
-        assert engine._take_solve_token(lattice) is None
     finally:
         lattice.airfoils = airfoils
 
+
+def _unique_airfoils(lattice):
+    return list({id(a): a for a in lattice.airfoils}.values())
+
+
+@pytest.mark.gpu
+def test_an_aborted_solve_leaves_no_token_for_a_later_loads_call(gpu_device, monkeypatch):
+    """The airfoil token of a solve ends with the solve: after an abort, an edit of an airfoil reaches loads.
+
+    The solve that aborts has passed check_polars. Then an airfoil is
+    changed in place (the list of airfoils is the same object), and loads is
+    called again on the same lattice, as a caller outside the pipeline can
+    do. It must read the airfoils, so its profile drag and moment are those
+    of the new values, as in a new solve.
+    """
+    from ventorum.gpu import engine
+
+    lin = vt.LinearAirfoil(Cd0=0.008, Cm0=-0.04)
+    lattice, batch = _retained("vlm", "float64", lin)
+    captured = []
+    real_loads = engine.loads
+    monkeypatch.setattr(engine, "loads", lambda *a, **k: captured.append((a, dict(k))) or real_loads(*a, **k))
+    first = batch("gpu")
+    monkeypatch.setattr(engine, "loads", real_loads)
+    args, kwargs = captured[0]
+    assert args[1] is lattice
+    kwargs.pop("polar_token", None)         # a call outside the pipeline has no token of a solve
+
+    def abort(*a, **k):
+        raise RuntimeError("the solve aborts after the check of the polars")
+
+    real_batch_data = engine.batch_data
+    monkeypatch.setattr(engine, "batch_data", abort)
+    try:
+        batch("gpu")
+    except RuntimeError:
+        pass
+    monkeypatch.setattr(engine, "batch_data", real_batch_data)
+    for af in _unique_airfoils(lattice):
+        af.Cd0, af.Cm0 = 0.03, -0.07
+    out = engine.loads(*args, **kwargs)
+    second = batch("gpu")
+    for k in range(len(second)):
+        assert out["totals"][k, 3] == pytest.approx(second[k].totals.CD_total, rel=1e-12)
+        assert out["totals"][k, 6] == pytest.approx(second[k].totals.Cm, rel=1e-12, abs=1e-14)
+        assert out["totals"][k, 3] != pytest.approx(first[k].totals.CD_total, rel=1e-6)
 
 # ----------------------------------------------------------------------------- Warp views
 def _cuda_tensor(*shape, dtype=None):

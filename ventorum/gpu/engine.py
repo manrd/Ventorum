@@ -1823,36 +1823,27 @@ def trefftz(dl: DeviceLattice, lattice, strip_gamma: torch.Tensor, WD: torch.Ten
 
 
 # --------------------------------------------------------------------------- section polars
-# Key of the airfoil token of the running solve in ``lattice.geom_cache``.
-_SOLVE_TOKEN = ("solve_airfoil_token",)
-
-
-def check_polars(dl: DeviceLattice, lattice) -> None:
+def check_polars(dl: DeviceLattice, lattice) -> tuple:
     """Raise TypeError if an airfoil of *lattice* is not supported by the GPU pipelines (linear or tabulated).
 
-    This is the first call of a solve. It reads the airfoils once: the
-    token of their values goes to the polar tables of *dl* and, once, to
-    :func:`loads` of the same solve (:func:`_take_solve_token`). The next
-    solve reads the airfoils again, so a change of an airfoil between two
-    solves reaches the polar tables.
+    This is the first call of a solve. It reads the airfoils once, and the
+    token of their values goes to the polar tables of *dl*. The next solve
+    reads the airfoils again, so a change of an airfoil between two solves
+    reaches the polar tables.
+
+    Returns
+    -------
+    tuple
+        ``(airfoils, token)``: the list ``lattice.airfoils`` that was read
+        and its token (the result of :func:`_airfoil_token`). The caller
+        keeps it for the solve and gives it as *polar_token* to
+        :func:`loads`, which then does not read the airfoils again. Nothing
+        else keeps it: it ends with the solve, also when the solve aborts.
     """
     airfoils = lattice.airfoils
     token = _airfoil_token(airfoils)
     polar_struct(dl, airfoils, role="all", token=token)
-    lattice.geom_cache[_SOLVE_TOKEN] = (airfoils, token)
-
-
-def _take_solve_token(lattice):
-    """Return and remove the token of ``lattice.airfoils`` that :func:`check_polars` made for this solve, or None.
-
-    The token is for one use (the loads of the solve). Without a check
-    before it, or for another list of airfoils, the result is None and the
-    caller reads the airfoils.
-    """
-    held = lattice.geom_cache.pop(_SOLVE_TOKEN, None)
-    if held is not None and held[0] is lattice.airfoils:
-        return held[1]
-    return None
+    return airfoils, token
 
 
 # --------------------------------------------------------------------------- loads
@@ -1861,7 +1852,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
           use_leg: bool, extra: dict | None = None, symmetric: bool = False, GK: torch.Tensor | None = None,
           GO: torch.Tensor | None = None, omega: torch.Tensor | None = None, pg_beta: float = 1.0,
-          body_flow=None) -> dict:
+          body_flow=None, polar_token: tuple | None = None) -> dict:
     """Return all loads of the batch as host arrays (the equations of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Two kernels compute them: one per strip (forces, moments, section
@@ -1902,6 +1893,10 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         airfoil scales by ``1 / pg_beta``, as in the CPU loads.
     body_flow : BodyFlow or None
         Free-air body loads and tail wash [m/s] for the group.
+    polar_token : tuple or None
+        The result of :func:`check_polars` of this solve. When it is for
+        ``lattice.airfoils`` (the same list object), the airfoils are not
+        read again. Without it, or for another list, they are read here.
 
     Returns
     -------
@@ -1943,8 +1938,8 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             geo["lmid" + c] = _f64(leg_mid[rows])
         dl._cache["loads_geo"] = geo
     airfoils = lattice.airfoils
-    solve_token = _take_solve_token(lattice)
-    polar_token = solve_token
+    solve_token = polar_token[1] if polar_token is not None and polar_token[0] is airfoils else None
+    airfoil_token = solve_token
     geometric = lattice.geometric_camber
     if geometric is not None and np.any(geometric):
         # CPU loads exclude the polar moment on the mean surface. Keep the
@@ -1971,9 +1966,9 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             hit = (key, refs, masked, _airfoil_token(masked))
             dl._cache["camber_load_airfoils"] = hit
         airfoils = hit[2]
-        polar_token = hit[3]
+        airfoil_token = hit[3]
     pol, _ = polar_struct(dl, airfoils, role="camber_loads" if airfoils is not lattice.airfoils else "all",
-                          token=polar_token)
+                          token=airfoil_token)
     rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
     strip_gamma = G.reshape(K, n_s, n_c).sum(dim=2) if n_c > 1 else G
     w_n, seg_len = trefftz(dl, lattice, strip_gamma, WD, grounds, symmetric=symmetric, GK=GK, GO=GO)
