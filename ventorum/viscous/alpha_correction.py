@@ -158,6 +158,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import math
 import re
 import time
 import warnings
@@ -826,9 +827,14 @@ class _StripPolars:
         jobs: dict[Any, tuple[Any, Any, float, tuple | None, float | None]] = {}
         mapped: dict[int, tuple[Any, str]] = {}
         pending: list[tuple[int, list[tuple[Any, float]]]] = []
-        for i, s in enumerate(strips):
-            if ground is not None:
-                h_over_c[i] = float(ground.height(lattice.qc_mid[s][None, :])[0]) / float(lattice.chord[s])
+        if ground is not None and n > 0:
+            listed = np.asarray(strips)
+            points, normal = lattice.qc_mid[listed], ground.normal
+            # The explicit dot product keeps the bits of the row by row
+            # np.dot calls (a matrix-vector product adds them in another order).
+            heights = (points[:, 0] * normal[0] + points[:, 1] * normal[1] + points[:, 2] * normal[2]
+                       - ground.offset)
+            h_over_c[:] = heights / lattice.chord[listed]
         # The polar is read at the section-plane height (see _polar_read_heights).
         h_read = h_over_c if ground is None else _polar_read_heights(lattice, np.asarray(strips), ground, h_over_c)
         for i, s in enumerate(strips):
@@ -1092,13 +1098,23 @@ def _polar_read_heights(
         does not read a polar in ground effect.
     """
     out = np.array(h_over_c, dtype=float, copy=True)
-    for i, s in enumerate(strips):
-        cdir, nrm = lattice.chord_dir[s], lattice.normal[s]
-        axis = np.cross(nrm, cdir)
-        if abs(float(ground.normal @ axis)) <= 1e-12 * float(np.linalg.norm(axis)):
-            continue
-        ns2 = float(ground.normal @ cdir) ** 2 + float(ground.normal @ nrm) ** 2
-        out[i] = out[i] / np.sqrt(ns2) if ns2 >= 1e-24 else np.nan
+    listed = np.asarray(strips, dtype=int)
+    cdirs, nrms = lattice.chord_dir[listed], lattice.normal[listed]
+    normal = ground.normal
+    # The cross product and the norm of all rows at once give the bits of
+    # the row by row calls.
+    axes = np.cross(nrms, cdirs)
+    lengths = np.linalg.norm(axes, axis=1)
+    # The explicit dot products keep the bits of the row by row np.dot calls
+    # (a matrix-vector product adds them in another order).
+    axis_dot = axes[:, 0] * normal[0] + axes[:, 1] * normal[1] + axes[:, 2] * normal[2]
+    chord_dot = cdirs[:, 0] * normal[0] + cdirs[:, 1] * normal[1] + cdirs[:, 2] * normal[2]
+    normal_dot = nrms[:, 0] * normal[0] + nrms[:, 1] * normal[1] + nrms[:, 2] * normal[2]
+    in_plane = np.abs(axis_dot) <= 1e-12 * lengths
+    ns2 = chord_dot ** 2 + normal_dot ** 2
+    ok = ~in_plane & (ns2 >= 1e-24)
+    out[ok] = out[ok] / np.sqrt(ns2[ok])
+    out[~in_plane & ~ok] = np.nan
     return out
 
 
@@ -1125,6 +1141,11 @@ def _control_chords(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
     chord = np.sum(cut * lattice.chord_dir, axis=1)
     slope = np.sum(cut * lattice.normal, axis=1) / chord
     return le, chord, slope
+
+
+#: Section relations kept per lattice by :func:`_vlm_section_lines` [-]. A sweep
+#: reads one entry; a ground sweep or other outputs add entries. A code setting.
+_SECTION_LINE_ENTRIES = 8
 
 
 def _vlm_section_lines(
@@ -1157,6 +1178,12 @@ def _vlm_section_lines(
     quarter-chord moment at zero lift [-], its slope with lift [-] and
     its slope with the second mode at fixed lift [1/rad].
 
+    Strips with the same section get one solve (see
+    :func:`_section_line_values`). The lattice keeps the values in its
+    ``geom_cache`` under a digest of all inputs (see
+    :func:`_section_line_key`), so the conditions of a sweep solve the
+    sections once. The values are the same bits as the solve of each strip.
+
     Returns
     -------
     tuple of numpy.ndarray
@@ -1171,13 +1198,120 @@ def _vlm_section_lines(
         panel angles follow the camber, and a third right-hand side gives
         the zero-lift angle of the clean section.
     """
-    a_out = np.empty(len(strips))
-    a0_out = np.empty(len(strips))
-    clean_out = np.empty(len(strips))
+    n = len(strips)
     second_mode = mode2_shift is not None or section_moment is not None
     # Use the points before the flap turn. The boundary normals supply the turn.
     pa, pb, pc = _clean_section_points(lattice)
     le, chord_at_cp, slope = _control_chords(lattice)
+    images = np.zeros(n, dtype=bool)
+    if ground is not None:
+        images[:] = [bool(with_images[i]) for i in range(n)]
+    outputs = (flap_cm is not None, second_mode, section_moment is not None)
+    key = _section_line_key(lattice, strips, ground, images, outputs, (pa, pb, pc, le, chord_at_cp, slope))
+    store = None if key is None else lattice.geom_cache.setdefault("vlm_section_lines", {})
+    values = None if store is None else store.get(key)
+    if values is None:
+        values = _section_line_values(lattice, strips, ground, images, outputs, pa, pb, pc, le, chord_at_cp, slope)
+        if store is not None:
+            store[key] = values
+            for old in list(store)[:-_SECTION_LINE_ENTRIES]:
+                store.pop(old, None)
+    a_out, a0_out, clean_out, flap, shift, moment = values
+    if flap_cm is not None:
+        flap_cm[:n] = flap
+    if mode2_shift is not None:
+        mode2_shift[:n] = shift
+    if section_moment is not None:
+        section_moment[:n] = moment
+    # Copies: a caller can change its arrays without a change of the stored values.
+    return a_out.copy(), a0_out.copy(), clean_out.copy()
+
+
+def _section_line_key(
+    lattice: VortexLattice,
+    strips: np.ndarray,
+    ground: GroundPlane | None,
+    images: np.ndarray,
+    outputs: tuple[bool, bool, bool],
+    arrays: tuple[np.ndarray, ...],
+) -> bytes | None:
+    """Return a digest of every input of the strip section relation, or None for no cache.
+
+    The digest holds the contents, shapes and types of the lattice arrays
+    that :func:`_section_line_values` reads, the clean section points and
+    control chords (*arrays*), the strips, the image flags, the ground plane
+    and the requested outputs. A changed array, an array edited in place, a
+    copy with other points or another ground plane thus gives another key.
+    A subclass of :class:`GroundPlane` can change the image rule, so it
+    gives None (no cache).
+    """
+    if ground is not None and type(ground) is not GroundPlane:
+        return None
+    digest = hashlib.blake2b(digest_size=32)
+
+    def add(value: Any) -> None:
+        if value is None:
+            digest.update(b"None;")
+            return
+        data = np.ascontiguousarray(value)
+        digest.update(f"{data.dtype.str}{data.shape};".encode())
+        digest.update(data)
+
+    add(np.asarray(strips, dtype=np.int64))
+    add(images)
+    add(np.array(outputs, dtype=bool))
+    for name in ("panel_strip", "cp_frac", "chord", "chord_dir", "normal", "normal_bc", "normal_bc_strip",
+                 "qc_mid", "normal_bc_clean", "geometric_camber"):
+        add(getattr(lattice, name))
+    for data in arrays:
+        add(data)
+    if ground is None:
+        add(None)
+    else:
+        add(ground.normal)
+        add(np.float64(ground.offset))
+    return digest.digest()
+
+
+def _section_line_values(
+    lattice: VortexLattice,
+    strips: np.ndarray,
+    ground: GroundPlane | None,
+    images: np.ndarray,
+    outputs: tuple[bool, bool, bool],
+    pa: np.ndarray,
+    pb: np.ndarray,
+    pc: np.ndarray,
+    le: np.ndarray,
+    chord_at_cp: np.ndarray,
+    slope: np.ndarray,
+) -> tuple[np.ndarray, ...]:
+    """Return the section relation of each strip (see :func:`_vlm_section_lines`).
+
+    Strips with the same section points, image points, panel angles and
+    chord have the same 2D system and the same right-hand sides (for
+    example the strips of an untwisted wing with a constant chord). The
+    function solves each such group once and gives the values to all its
+    strips, so each strip gets the bits of its own solve.
+
+    Returns
+    -------
+    tuple
+        Lift slope [1/rad], zero-lift angle [rad], clean zero-lift angle
+        [rad], the flap moment change [-] (or None), the mode ratio [-]
+        (or None) and the three section moment values (or None), one row
+        per strip of *strips*.
+    """
+    want_flap, second_mode, want_moment = outputs
+    n = len(strips)
+    a_out = np.empty(n)
+    a0_out = np.empty(n)
+    clean_out = np.empty(n)
+    flap_out = np.empty(n) if want_flap else None
+    shift_out = np.empty(n) if second_mode else None
+    moment_out = np.empty((n, 3)) if want_moment else None
+    sections = []
+    groups: dict[tuple, list[int]] = {}
     for i, s in enumerate(strips):
         pidx = np.flatnonzero(lattice.panel_strip == s)
         cdir = lattice.chord_dir[s]
@@ -1196,58 +1330,69 @@ def _vlm_section_lines(
         zp = (zp - xp * slope[s]) * scale
         xq *= scale
         xp *= scale
-        rx = xp[:, None] - xq[None, :]
-        rz = zp[:, None] - zq[None, :]
-        M = -rx / (2.0 * np.pi * (rx * rx + rz * rz))
-        if ground is not None and with_images[i]:
+        xi = zi = None
+        if ground is not None and images[i]:
             origin = lattice.qc_mid[s] - 0.25 * chord * cdir
             q = origin + xq[:, None] * cdir + zq[:, None] * nrm
             xi, zi = _section_frame(_section_images(ground, q, cdir, nrm), origin, cdir, nrm)
-            rxi = xp[:, None] - xi[None, :]
-            rzi = zp[:, None] - zi[None, :]
-            M = M + rxi / (2.0 * np.pi * (rxi * rxi + rzi * rzi))
         nb = lattice.normal_bc[pidx]
         theta = np.arctan2(-(nb @ cdir), nb @ nrm)
-        rhs = [-np.ones(len(pidx)), theta]
         on_mean_line = (
             lattice.normal_bc_clean is not None
             and lattice.geometric_camber is not None
             and bool(lattice.geometric_camber[s])
         )
+        theta_clean = clean = None
         if on_mean_line:
             nb_c = lattice.normal_bc_clean[pidx]
-            rhs.append(np.arctan2(-(nb_c @ cdir), nb_c @ nrm))
+            theta_clean = np.arctan2(-(nb_c @ cdir), nb_c @ nrm)
+        else:
+            nb_clean = lattice.normal_bc_strip[s]
+            clean = float(np.arctan2(-(nb_clean @ cdir), nb_clean @ nrm))
+        sections.append((chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean))
+        signature = tuple(
+            None if v is None else np.asarray(v, dtype=float).tobytes()
+            for v in (chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean)
+        )
+        groups.setdefault(signature, []).append(i)
+    for members in groups.values():
+        chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean = sections[members[0]]
+        rx = xp[:, None] - xq[None, :]
+        rz = zp[:, None] - zq[None, :]
+        M = -rx / (2.0 * np.pi * (rx * rx + rz * rz))
+        if xi is not None:
+            rxi = xp[:, None] - xi[None, :]
+            rzi = zp[:, None] - zi[None, :]
+            M = M + rxi / (2.0 * np.pi * (rxi * rxi + rzi * rzi))
+        rhs = [-np.ones(len(xq)), theta]
+        if theta_clean is not None:
+            rhs.append(theta_clean)
         if second_mode:
             # Apply x/c - 1/2 to the unit incidence column.
             rhs.append(0.5 - xp / chord)
         # One factorization for all right-hand sides.
         g = np.linalg.solve(M, np.column_stack(rhs))
         g_alpha, g_theta = g[:, 0].sum(), g[:, 1].sum()
+        a = 2.0 * g_alpha / chord
+        a0 = -g_theta / g_alpha
         if second_mode:
             shift = g[:, -1].sum() / g_alpha
-            if mode2_shift is not None:
-                mode2_shift[i] = shift
-        a_out[i] = 2.0 * g_alpha / chord
-        a0_out[i] = -g_theta / g_alpha
-        if section_moment is not None:
+            shift_out[members] = shift
+        if want_moment:
             # At fixed lift a uniform turn cancels. The second mode
             # includes the incidence that restores the same lift.
             arm = -2.0 / chord * (xq / chord - 0.25)
             moments = arm @ g
-            section_moment[i] = (
-                moments[1] + a0_out[i] * moments[0],
-                moments[0] / a_out[i],
-                shift * moments[0] - moments[-1],
-            )
-        if on_mean_line:
-            clean_out[i] = -g[:, 2].sum() / g_alpha
-        else:
-            nb_clean = lattice.normal_bc_strip[s]
-            clean_out[i] = float(np.arctan2(-(nb_clean @ cdir), nb_clean @ nrm))
-        if flap_cm is not None:
-            g_clean = g[:, 2] if on_mean_line else -clean_out[i] * g[:, 0]
-            flap_cm[i] = -2.0 / chord * ((xq / chord - 0.25) @ (g[:, 1] - g_clean))
-    return a_out, a0_out, clean_out
+            moment_out[members] = (moments[1] + a0 * moments[0], moments[0] / a, shift * moments[0] - moments[-1])
+        if theta_clean is not None:
+            clean = -g[:, 2].sum() / g_alpha
+        if want_flap:
+            g_clean = g[:, 2] if theta_clean is not None else -clean * g[:, 0]
+            flap_out[members] = -2.0 / chord * ((xq / chord - 0.25) @ (g[:, 1] - g_clean))
+        a_out[members] = a
+        a0_out[members] = a0
+        clean_out[members] = clean
+    return a_out, a0_out, clean_out, flap_out, shift_out, moment_out
 
 
 def _section_flap_shift(
@@ -1497,15 +1642,96 @@ def _rhs_derivative(
         own = cols >= 0
         w[own] = sign * V_inf * np.sum(n_vec[own] * u_strip[cols[own]], axis=1)
     B = np.zeros((umap.n, len(strips)))
+    listed = np.asarray(strips, dtype=int)
+    if np.unique(listed).size == listed.size:
+        # One assignment: the column of each unknown of a listed strip.
+        col_of = np.full(lattice.n_strips, -1)
+        col_of[listed] = np.arange(listed.size)
+        cols = col_of[unk_strip]
+        rows = np.flatnonzero(cols >= 0)
+        B[rows, cols[rows]] = w[rows]
+        return B
     for col, s in enumerate(strips):
         mask = unk_strip == s
         B[mask, col] = w[mask]
     return B
 
 
+def _strip_sums(values: np.ndarray, unk_strip: np.ndarray, strips: np.ndarray) -> np.ndarray:
+    """Return the sum of the rows of *values* of each strip of *strips* (axis 0).
+
+    The rows of strip s are the rows with ``unk_strip == s``. When the rows
+    are in blocks of equal length in the order of *strips* (the unknowns of
+    a lattice are in strip order), one reduction over a reshaped array
+    gives the sums. It adds the rows of each block in the same order as a
+    sum over the rows of the block alone, so the values are the same bits.
+    Otherwise the function sums the rows of each strip in turn.
+    """
+    strips = np.asarray(strips, dtype=int)
+    n = strips.size
+    per = unk_strip.size // n if n else 0
+    if n and per and per * n == unk_strip.size and np.array_equal(unk_strip, np.repeat(strips, per)):
+        blocks = np.ascontiguousarray(values).reshape(n, per, *values.shape[1:])
+        return blocks.sum(axis=1)
+    return np.array([np.sum(values[unk_strip == s], axis=0) for s in strips])
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # One condition
 # ═══════════════════════════════════════════════════════════════════════════════
+
+#: First names of the ``geom_cache`` keys of the loads that depend only on
+#: the lattice geometry: the Trefftz core data, the load points and
+#: segments, the symmetric fold and the full unknown map (see
+#: :mod:`ventorum.aero.loads`). The airfoil groups are not in the list.
+_LOADS_GEOMETRY_KEYS = frozenset({"trefftz_core_data", "loads_geom", "symmetric_fold_geometry", "loads_full_map",
+                                  "loads_points"})
+
+#: Lattice fields that do not set the load geometry: the airfoils, the
+#: caches, and lists that the lattice cache copies for each caller.
+_NOT_LOADS_GEOMETRY = frozenset({"airfoils", "geom_cache", "kernel_cache", "control_info", "mesh_warnings",
+                                 "join_warnings"})
+
+
+def _is_loads_geometry(key: Any) -> bool:
+    """Return True for a ``geom_cache`` key of the load geometry."""
+    name = key[0] if isinstance(key, tuple) and key else key
+    return isinstance(name, str) and name in _LOADS_GEOMETRY_KEYS
+
+
+def _shared_loads_geometry(lattice: VortexLattice) -> dict:
+    """Return the load geometry data that the V1 load lattices of *lattice* share.
+
+    The loads of each condition use a copy of *lattice* with the strip
+    polars as airfoils (``dataclasses.replace``). The copy has the same
+    geometry arrays, but a new ``geom_cache``. The geometry entries of the
+    loads (see :data:`_LOADS_GEOMETRY_KEYS`) depend only on these arrays,
+    so the copies of all conditions and calls can share them. The entries
+    that depend on the airfoils stay with each copy.
+
+    The store is in ``lattice.geom_cache`` with the field objects of
+    *lattice*. A lattice with other field objects (for example a copy with
+    new arrays) gets a new store. The arrays of a cached lattice are
+    read-only, so they cannot change in place.
+    """
+    fields = tuple(getattr(lattice, f.name) for f in dataclasses.fields(lattice)
+                   if f.name not in _NOT_LOADS_GEOMETRY)
+    held = lattice.geom_cache.get("v1_loads_geometry")
+    if held is not None and len(held[0]) == len(fields) and all(
+            a is b or (type(a) is type(b) and isinstance(a, (bool, int, float, str)) and a == b)
+            for a, b in zip(held[0], fields)):
+        return held[1]
+    store: dict = {}
+    lattice.geom_cache["v1_loads_geometry"] = (fields, store)
+    return store
+
+
+def _keep_loads_geometry(loads_lattice: VortexLattice, store: dict) -> None:
+    """Add the new load geometry entries of a V1 load lattice to the shared *store*."""
+    for key, value in list(loads_lattice.geom_cache.items()):
+        if key not in store and _is_loads_geometry(key):
+            store[key] = value
+
 
 @dataclasses.dataclass
 class _Factorization:
@@ -1821,6 +2047,126 @@ def _stall_tags(previous, multiple, single, surfaces):
     return tags
 
 
+#: Relative distance to a double root of a section cubic that uses the
+#: reference solver [-]. Below it the closed form loses digits.
+_CROSSING_DISC_EPS = 1e-12
+
+#: Distance to an interval end, in units of the interval, that uses the
+#: reference solver [-].
+_CROSSING_END_EPS = 64 * np.finfo(float).eps
+
+
+def _cubic_roots(k0: float, k1: float, k2: float, k3: float, width: float) -> tuple[list[float], bool]:
+    """Return the real roots in ``[0, width]`` of ``k0 s^3 + k1 s^2 + k2 s + k3``.
+
+    Scale the polynomial to ``t = s / width`` in [0, 1] and solve it in
+    closed form: the trigonometric form for three real roots, Cardano's
+    formula for one real root and for a double root at a zero
+    discriminant (Press et al. 2007, Numerical Recipes, 3rd ed.,
+    section 5.6). Two Newton steps on the scaled polynomial give each
+    root to round-off. A cubic or quadratic term that is below the
+    round-off of the other terms on the interval is dropped, so the
+    degree falls to the polynomial that the interval resolves.
+
+    Parameters
+    ----------
+    k0, k1, k2, k3 : float
+        Coefficients of the cubic in the offset s [rad] from the left
+        knot.
+    width : float
+        Width of the interval [rad].
+
+    Returns
+    -------
+    roots : list of float
+        Real roots in ``[0, width]`` [rad], ascending.
+    ambiguous : bool
+        True when a root is near a double root or near an interval end.
+        The closed form then loses digits, and the caller must use the
+        reference solver.
+    """
+    w2 = width * width
+    b0, b1, b2, b3 = k0 * w2 * width, k1 * w2, k2 * width, k3
+    a0, a1, a2, a3 = abs(b0), abs(b1), abs(b2), abs(b3)
+    if max(a0, a1, a2, a3) == 0.0:
+        return [], True
+    ambiguous = False
+    if a0 <= _CROSSING_END_EPS * max(a1, a2, a3):
+        # The cubic term is below the round-off of the others on [0, 1].
+        # The far roots can still move a close root, so use the reference.
+        b0 = 0.0
+        ambiguous = True
+    if b0 == 0.0:
+        if a1 <= _CROSSING_END_EPS * max(a2, a3):
+            b1 = 0.0
+            ambiguous = True
+        if b1 == 0.0:
+            roots = [0.0] if b2 == 0.0 and b3 == 0.0 else ([] if b2 == 0.0 else [-b3 / b2])
+            ambiguous = ambiguous or b2 == 0.0
+        else:
+            disc = b2 * b2 - 4.0 * b1 * b3
+            limit = _CROSSING_DISC_EPS * max(b2 * b2, abs(4.0 * b1 * b3))
+            if disc < 0.0:
+                roots = []
+                ambiguous = ambiguous or disc > -limit
+            elif disc == 0.0:
+                roots, ambiguous = [-b2 / (2.0 * b1)], True
+            else:
+                sq = math.sqrt(disc)
+                roots = sorted([(-b2 - sq) / (2.0 * b1), (-b2 + sq) / (2.0 * b1)])
+                ambiguous = ambiguous or disc <= limit
+    else:
+        a, b, c = b1 / b0, b2 / b0, b3 / b0
+        p = b - a * a / 3.0
+        q = 2.0 * a * a * a / 27.0 - a * b / 3.0 + c
+        half = 0.5 * q
+        cube = (p / 3.0) ** 3
+        disc = half * half + cube
+        ambiguous = ambiguous or abs(disc) <= _CROSSING_DISC_EPS * max(half * half, abs(cube))
+        if disc > 0.0:
+            sq = math.sqrt(disc)
+            u = math.cbrt(-half + sq)
+            v = math.cbrt(-half - sq)
+            roots = [u + v - a / 3.0]
+            # A critical point on the zero line is a grazing (double) root that
+            # the rounded coefficients can hide from the closed form.
+            qa, qb, qc = 3.0 * b0, 2.0 * b1, b2
+            turn_disc = qb * qb - 4.0 * qa * qc
+            if turn_disc >= 0.0:
+                sq = math.sqrt(turn_disc)
+                scale = abs(b0) + abs(b1) + abs(b2) + abs(b3)
+                for t in ((-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)):
+                    if 0.0 < t < 1.0 and abs(((b0 * t + b1) * t + b2) * t + b3) <= 1e-8 * scale:
+                        roots.append(t)
+        elif disc == 0.0:
+            u = math.cbrt(-half)
+            roots = [2.0 * u - a / 3.0, -u - a / 3.0]
+        else:
+            r = math.sqrt(-cube)
+            phi = math.acos(max(-1.0, min(1.0, -half / r)))
+            radius = 2.0 * math.sqrt(-p / 3.0)
+            roots = [radius * math.cos((phi + 2.0 * math.pi * k) / 3.0) - a / 3.0 for k in range(3)]
+        polished = []
+        for t in roots:
+            for _ in range(2):
+                f = ((b0 * t + b1) * t + b2) * t + b3
+                fp = (3.0 * b0 * t + 2.0 * b1) * t + b2
+                if fp == 0.0:
+                    break
+                step = f / fp
+                if step == 0.0:
+                    break
+                t -= step
+            polished.append(t)
+        roots = polished
+    for t in roots:
+        if -_CROSSING_END_EPS <= t <= 1.0 + _CROSSING_END_EPS and min(abs(t), abs(t - 1.0)) <= _CROSSING_END_EPS:
+            ambiguous = True
+            break
+    roots.sort()
+    return [t * width for t in roots if 0.0 <= t <= 1.0], ambiguous
+
+
 class _SectionTrajectory:
     """Intersect a strip trajectory with the PCHIP lift curve at every step.
 
@@ -1849,18 +2195,60 @@ class _SectionTrajectory:
         np.maximum.at(self.high, j, self.curve(extrema))
         self.lower = _alpha_cl_extremum(polar, circulation, negative=True)
         self.upper = _alpha_cl_extremum(polar, circulation)
+        self._pieces: dict[int, tuple[float, ...]] = {}
+
+    def _piece(self, j: int) -> tuple[float, ...]:
+        """Return the coefficients and bounds of interval *j*, kept after the first use.
+
+        The curve of a trajectory does not change, so an interval has the
+        same coefficients at every crossing call. The stored Python floats
+        avoid the extraction of the coefficients from the array per call.
+        """
+        data = self._pieces.get(j)
+        if data is None:
+            k0, k1, k2, k3 = (float(v) for v in self.curve.c[:, j])
+            lo, hi = float(self.curve.x[j]), float(self.curve.x[j + 1])
+            data = (k0, k1, k2, k3, lo, hi, hi - lo)
+            self._pieces[j] = data
+        return data
 
     def crossings(self, intercept):
-        """Return the crossing angles [rad] for the intercept Cl + d delta [-]."""
-        intervals = np.flatnonzero((self.low <= intercept) & (intercept <= self.high))
-        roots = []
-        for j in intervals:
-            part = PPoly.construct_fast(self.curve.c[:, j:j + 1], self.curve.x[j:j + 2], extrapolate=False)
-            roots.extend(part.solve(intercept, discontinuity=False))
-        roots = np.asarray(roots)
-        roots = roots[np.isfinite(roots)]
-        # Two adjacent segments can give the same root at a knot.
-        return roots[np.r_[True, np.diff(roots) > 1e-12]] if roots.size else roots
+        """Return the crossing angles [rad] for the intercept Cl + d delta [-].
+
+        Each piece of the curve is a cubic in the offset s [rad] from its
+        left knot. Solve it in closed form (see :func:`_cubic_roots`).
+        """
+        y = float(intercept)
+        indices = np.flatnonzero((self.low <= y) & (y <= self.high)).tolist()
+        if not indices:
+            return np.empty(0)
+        roots: list[float] = []
+        for j in indices:
+            k0, k1, k2, k3, lo, hi, width = self._piece(j)
+            found, ambiguous = _cubic_roots(k0, k1, k2, k3 - y, width)
+            if ambiguous:
+                # The reference solver: the closed form loses digits near a
+                # double root or an interval end.
+                part = PPoly.construct_fast(self.curve.c[:, j:j + 1], self.curve.x[j:j + 2], extrapolate=False)
+                found = [float(r) - lo for r in part.solve(y, discontinuity=False) if lo <= r <= hi]
+            for s in found:
+                r = lo + s
+                if math.isfinite(r):
+                    roots.append(lo if r < lo else (hi if r > hi else r))
+        if len(roots) <= 1:
+            return np.asarray(roots, dtype=float)
+        # The per-interval roots of PPoly.solve are not always sorted (a
+        # quadratic piece can give them in descending order). Sort before
+        # the deduplication, or it drops a real root of an unsorted pair.
+        roots.sort()
+        out = [roots[0]]
+        previous = roots[0]
+        for r in roots[1:]:
+            # Two adjacent segments can give the same root at a knot.
+            if r - previous > 1e-12:
+                out.append(r)
+            previous = r
+        return np.asarray(out, dtype=float)
 
     def stalled(self, angle):
         """Test the angle [rad] against both interior lift extrema."""
@@ -2456,9 +2844,9 @@ def _solve_condition(
     n_ind = len(strips)
     unk_strip = lattice.panel_strip[umap.unknown_panels]
     scale = 2.0 / ((V_inf if speed is None else speed) * np.maximum(lattice.chord[strips], 1e-12))
-    cl0 = np.array([np.sum(gamma0[unk_strip == s]) for s in strips]) * scale
+    cl0 = _strip_sums(gamma0, unk_strip, strips) * scale
     # cl_inv(delta) = cl0 - D delta: a correction lowers the lift of the strips.
-    D = -np.array([np.sum(G[unk_strip == s, :], axis=0) for s in strips]) * scale[:, None]
+    D = -_strip_sums(G, unk_strip, strips) * scale[:, None]
     base = cl0
     if two_variable:
         base, D = _two_mode_response(lattice, umap.unknown_panels, strips, gamma0, G, scale, cl0, D)
@@ -2657,6 +3045,10 @@ def _solve_condition(
         lattice, airfoils=list(lattice.airfoils),
         geom_cache={k: lattice.geom_cache[k] for k in keep if k in lattice.geom_cache}, kernel_cache=None,
     )
+    # The load geometry does not change with the airfoils: share it with
+    # the load lattices of the other conditions and calls.
+    shared_geometry = _shared_loads_geometry(lattice)
+    loads_lattice.geom_cache.update(shared_geometry)
     if two_variable or fixed_lift:
         # Omit the polar couple from the load integration. Two modes
         # carry it on the vortices. Fixed lift adds it after the solve.
@@ -2694,12 +3086,15 @@ def _solve_condition(
 
     def loads_of(sol: dict):
         if response is not None:
-            return response.loads(loads_lattice, sol["delta"], full(sol["alpha_v"]), S_ref, b_ref, c_ref)
-        gamma_unk = gamma0 + G @ sol["delta"]
-        return compute_loads(
-            loads_lattice, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
-            ground=ground, ref_point=ref_point, alpha_eff_strip=full(sol["alpha_v"]), wake_dir=wd,
-        ), gamma_unk
+            out = response.loads(loads_lattice, sol["delta"], full(sol["alpha_v"]), S_ref, b_ref, c_ref)
+        else:
+            gamma_unk = gamma0 + G @ sol["delta"]
+            out = compute_loads(
+                loads_lattice, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
+                ground=ground, ref_point=ref_point, alpha_eff_strip=full(sol["alpha_v"]), wake_dir=wd,
+            ), gamma_unk
+        _keep_loads_geometry(loads_lattice, shared_geometry)
+        return out
 
     if model == "llt" and not primary["converged"]:
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
