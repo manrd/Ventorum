@@ -411,7 +411,11 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         for p, rows in zip(plans, par._run_panel2d_cases(_cpu_sequence, plans, split)):
             p["rows"] = rows
     elif plans:
-        lu = par._panel2d_lu() if bk["xp"] is np else contextlib.nullcontext()
+        # The torch CPU paths use the same single-thread LU context as the
+        # numpy path: a multithreaded MKL LU can return invalid pivots for
+        # the float32 batch (see _panel2d_lu). The CUDA path does not use
+        # the CPU LU.
+        lu = par._panel2d_lu() if dev.type == "cpu" else contextlib.nullcontext()
         with lu, blas_single_thread():
             n_up = max(len(p["up"]) for p in plans)
             for k in range(n_up):
