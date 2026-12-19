@@ -9,12 +9,18 @@ batch case. Each test checks Cl, Cd, Cm, the transition x/c values, the
 convergence flags, the iteration counters, the linear-solve counters and the
 reason strings.
 
-The comparison is bitwise: ``ROUNDOFF_TOL`` is zero, so every result must stay
-bit-identical. A change that reorders floating-point operations is not part of
-this set.
+The comparison is bitwise on the platform that recorded the values
+(``PINNED_PLATFORM``, see ``parity_platform``): ``ROUNDOFF_TOL`` is zero, so
+every result must stay bit-identical. A change that reorders floating-point
+operations is not part of this set.
 
-The pinned values come from one machine; other BLAS builds can differ in the
-last digits. Each workload starts with an empty free-air matrix cache of
+The pinned values come from one platform; other CPUs, BLAS builds and
+compilers differ in the last digits (on the Linux and Windows runners of the
+CI, Cl of the single angle differs by about 2e-15 relative). On another
+platform the floating values have the relative tolerance ``PORTABLE_RTOL``
+with the absolute floor ``PORTABLE_ATOL``. The flags, the counters and the
+reason strings stay exact, except for the workloads of ``NEAR_FAILURE``
+(see there). Each workload starts with an empty free-air matrix cache of
 :mod:`ventorum.panel2d.coupling`: an entry made earlier in the process outside
 the one-thread BLAS context of the solver (for example by
 ``prepare_case`` in another test) holds an LU factorization from a
@@ -27,6 +33,7 @@ import warnings
 
 import numpy as np
 import pytest
+from parity_platform import on_recording_platform, platform_key
 
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import viscous_numba as vnb
@@ -54,6 +61,44 @@ def _cuda_available():
 #: Largest allowed absolute difference of Cl, Cd, Cm and transition x/c [-] beyond round-off.
 #: Zero enforces bit-identical results.
 ROUNDOFF_TOL = 0.0
+
+#: Platform key of the pinned values (see ``parity_platform.platform_key``).
+PINNED_PLATFORM = {
+    "blas": "scipy-openblas 0.3.34.0.0",
+    "isa": "avx2",
+    "machine": "amd64",
+    "numba": "0.68",
+    "numpy": "2.5",
+    "platform": "win32",
+    "python": "3.12",
+    "scipy": "1.18",
+}
+
+#: Relative tolerance of Cl, Cd, Cm and transition x/c [-] on another platform.
+#: The Newton solves stop at a residual far below 1e-9, and the last bits of the
+#: matrix move the solution by the condition number times 1e-16. The CI runners
+#: show 2e-15 for a converged angle. A sign flip or a dropped term moves a
+#: coefficient by 1e-3 or more.
+PORTABLE_RTOL = 1e-9
+
+#: Absolute floor of the floating values [-] on another platform.
+PORTABLE_ATOL = 1e-12
+
+#: Relative tolerance of the floating values of a workload of ``NEAR_FAILURE`` [-].
+#: Such a solve ends after many Newton iterations and fallbacks, and its last
+#: bits depend on the path, so its solution has only the accuracy of the stop
+#: criterion.
+NEAR_FAILURE_RTOL = 1e-6
+
+#: Workloads that end near the failure of the solver (Levenberg-Marquardt
+#: fallbacks, a failing angle, or 300 Newton iterations beside a failing
+#: neighbour). On another platform their counters and reason strings are not
+#: compared, and the entries that did not converge in the pinned set are not
+#: compared at all. The entries that converged must still converge.
+NEAR_FAILURE = frozenset({"visc_flapped", "visc_polar33_slice", "visc_high_alpha_235"})
+
+#: Relative tolerance of the single-precision CUDA workload on another platform [-].
+CUDA_FLOAT32_RTOL = 1e-3
 
 PINNED = {
     "visc_single": {
@@ -309,8 +354,16 @@ def run_workload(name):
     raise KeyError(name)
 
 
-def assert_parity(actual, expected, tol=ROUNDOFF_TOL):
-    """Check the summary against the pinned values; counters, flags and reasons are exact."""
+def assert_parity(actual, expected, tol=ROUNDOFF_TOL, name=None):
+    """Check the summary against the pinned values.
+
+    On the recording platform the counters, flags and reasons are exact and the
+    floats are bitwise (for ``tol`` zero). On another platform the floats have
+    ``PORTABLE_RTOL`` (see the module text for ``NEAR_FAILURE`` and the CUDA
+    workload).
+    """
+    if not on_recording_platform(PINNED_PLATFORM):
+        return _assert_portable(actual, expected, name)
     assert actual["converged"] == expected["converged"]
     assert actual["reason"] == expected["reason"]
     for key in INT_KEYS:
@@ -329,50 +382,148 @@ def assert_parity(actual, expected, tol=ROUNDOFF_TOL):
             assert np.max(np.abs(a[keep] - b[keep]), initial=0.0) <= tol, key
 
 
+def _assert_portable(actual, expected, name):
+    """Check the summary on a platform other than the recording platform.
+
+    Counters, flags and reasons are exact, except for a workload of
+    ``NEAR_FAILURE``. There the counters and the reasons are skipped, and the
+    floats of the entries that did not converge in the pinned set are skipped.
+    The pinned entries that converged must converge, and their floats have
+    ``NEAR_FAILURE_RTOL``. The float32 CUDA workload has ``CUDA_FLOAT32_RTOL``.
+    """
+    near = name in NEAR_FAILURE
+    rtol = PORTABLE_RTOL
+    if near:
+        rtol = NEAR_FAILURE_RTOL
+    elif name == "visc_batch_cuda32":
+        rtol = CUDA_FLOAT32_RTOL
+    pinned_ok = np.asarray(expected["converged"], dtype=bool)
+    got_ok = np.asarray(actual["converged"], dtype=bool)
+    assert got_ok.shape == pinned_ok.shape
+    if near:
+        assert np.all(got_ok[pinned_ok]), "an angle that converged in the pinned set did not converge"
+    else:
+        assert np.array_equal(got_ok, pinned_ok)
+        assert actual["reason"] == expected["reason"]
+        for key in INT_KEYS:
+            assert actual[key] == expected[key], key
+    n = pinned_ok.size
+    for key in FLOAT_KEYS:
+        a = np.asarray(actual[key], dtype=float)
+        b = np.asarray(expected[key], dtype=float)
+        assert a.shape == b.shape, key
+        a, b = a.ravel(), b.ravel()
+        # Entries run along the first axis (xtr has two values per angle).
+        if near:
+            rows = np.repeat(pinned_ok, a.size // n)
+            a, b = a[rows], b[rows]
+        assert np.array_equal(np.isnan(a), np.isnan(b)), key
+        keep = ~np.isnan(b)
+        err = np.abs(a[keep] - b[keep])
+        assert np.all(err <= rtol * np.abs(b[keep]) + PORTABLE_ATOL), (key, float(np.max(err, initial=0.0)))
+
+
 def test_workload_parity_single():
     """Single-angle parity at the base commit."""
-    assert_parity(run_workload("visc_single"), PINNED["visc_single"])
+    assert_parity(run_workload("visc_single"), PINNED["visc_single"], name="visc_single")
 
 
 def test_workload_parity_ground():
     """Ground-effect parity at the base commit."""
-    assert_parity(run_workload("visc_ground"), PINNED["visc_ground"])
+    assert_parity(run_workload("visc_ground"), PINNED["visc_ground"], name="visc_ground")
 
 
 def test_workload_parity_polar17():
     """17-angle polar parity at the base commit."""
-    assert_parity(run_workload("visc_polar17"), PINNED["visc_polar17"])
+    assert_parity(run_workload("visc_polar17"), PINNED["visc_polar17"], name="visc_polar17")
 
 
 def test_workload_parity_batch4():
     """4-case CPU float64 batch parity at the base commit."""
-    assert_parity(run_workload("visc_batch4"), PINNED["visc_batch4"])
+    assert_parity(run_workload("visc_batch4"), PINNED["visc_batch4"], name="visc_batch4")
 
 
 @pytest.mark.slow
 def test_workload_parity_flapped():
     """Flapped-section parity at the base commit (Levenberg-Marquardt fallbacks)."""
-    assert_parity(run_workload("visc_flapped"), PINNED["visc_flapped"])
+    assert_parity(run_workload("visc_flapped"), PINNED["visc_flapped"], name="visc_flapped")
 
 
 @pytest.mark.slow
 def test_workload_parity_polar33_slice():
     """Two-angle high-alpha slice with the failing 24 deg angle at the base commit."""
-    assert_parity(run_workload("visc_polar33_slice"), PINNED["visc_polar33_slice"])
+    assert_parity(run_workload("visc_polar33_slice"), PINNED["visc_polar33_slice"], name="visc_polar33_slice")
 
 
 def test_workload_parity_high_alpha_235():
     """The 23.5 deg angle of the live 121-point 2412 polar (the failing angle of V1)."""
-    assert_parity(run_workload("visc_high_alpha_235"), PINNED["visc_high_alpha_235"])
+    assert_parity(run_workload("visc_high_alpha_235"), PINNED["visc_high_alpha_235"], name="visc_high_alpha_235")
 
 
 def test_workload_parity_4412_re3e6():
     """NACA 4412 at Re 3e6 and 4 deg."""
-    assert_parity(run_workload("visc_4412_re3e6_4"), PINNED["visc_4412_re3e6_4"])
+    assert_parity(run_workload("visc_4412_re3e6_4"), PINNED["visc_4412_re3e6_4"], name="visc_4412_re3e6_4")
 
 
 @pytest.mark.slow
 @pytest.mark.skipif(not _cuda_available(), reason="CUDA is not available")
 def test_workload_parity_batch_cuda32():
     """CUDA float32 batch case: 0012 with a forced transition at 5 deg."""
-    assert_parity(run_workload("visc_batch_cuda32"), PINNED["visc_batch_cuda32"])
+    assert_parity(run_workload("visc_batch_cuda32"), PINNED["visc_batch_cuda32"], name="visc_batch_cuda32")
+
+
+def _perturbed(summary, rel):
+    """Return a copy of a pinned summary with every float moved by the relative amount *rel*."""
+    out = {k: (list(v) if isinstance(v, list) else v) for k, v in summary.items()}
+    for key in FLOAT_KEYS:
+        out[key] = [(x * (1.0 + rel) if isinstance(x, float) else x) for x in out[key]]
+    return out
+
+
+def test_portable_check_accepts_round_off_and_refuses_a_real_change(monkeypatch):
+    """Off the recording platform, round-off passes. A changed result, flag or counter fails.
+
+    The change of 1e-14 relative is the size of the difference of the CI
+    runners (2e-15 for Cl of the single angle). A changed sign of Cm, a
+    changed counter, a changed flag and a dropped term (Cd = 0) must fail.
+    """
+    monkeypatch.setattr("test_panel2d_speed_parity.PINNED_PLATFORM", {"platform": "other"})
+    for name in ("visc_single", "visc_polar17", "visc_batch4", "visc_flapped", "visc_polar33_slice"):
+        pinned = PINNED[name]
+        assert_parity(_perturbed(pinned, 1e-14), pinned, name=name)
+        changed = _perturbed(pinned, 0.0)
+        changed["Cm"] = [-x for x in changed["Cm"]]
+        with pytest.raises(AssertionError):
+            assert_parity(changed, pinned, name=name)
+        changed = _perturbed(pinned, 0.0)
+        changed["Cd"] = [0.0 for _ in changed["Cd"]]
+        with pytest.raises(AssertionError):
+            assert_parity(changed, pinned, name=name)
+    pinned = PINNED["visc_single"]
+    changed = _perturbed(pinned, 0.0)
+    changed["iterations"] = [pinned["iterations"][0] + 1]
+    with pytest.raises(AssertionError):
+        assert_parity(changed, pinned, name="visc_single")
+    changed = _perturbed(pinned, 0.0)
+    changed["converged"] = [False]
+    with pytest.raises(AssertionError):
+        assert_parity(changed, pinned, name="visc_single")
+    # A workload near a failure skips its counters and reasons and the angle that failed, not the others.
+    pinned = PINNED["visc_polar33_slice"]
+    changed = _perturbed(pinned, 1e-9)
+    changed["iterations"] = [x + 3 for x in changed["iterations"]]
+    changed["reason"] = ["other text", "other text"]
+    changed["Cl"] = [changed["Cl"][0], 123.0]    # the failed angle of the pinned set
+    assert_parity(changed, pinned, name="visc_polar33_slice")
+    changed["converged"] = [False, False]        # the angle that converged must converge
+    with pytest.raises(AssertionError):
+        assert_parity(changed, pinned, name="visc_polar33_slice")
+
+
+def test_recording_platform_keeps_the_bitwise_check(monkeypatch):
+    """On the recording platform, a change of the last bit fails."""
+    monkeypatch.setattr("test_panel2d_speed_parity.PINNED_PLATFORM", platform_key())
+    pinned = PINNED["visc_single"]
+    assert_parity(_perturbed(pinned, 0.0), pinned, name="visc_single")
+    with pytest.raises(AssertionError):
+        assert_parity(_perturbed(pinned, 1e-15), pinned, name="visc_single")

@@ -1,4 +1,14 @@
 {
+ "_platform": {
+  "blas": "scipy-openblas 0.3.34.0.0",
+  "isa": "avx2",
+  "machine": "amd64",
+  "numba": "0.68",
+  "numpy": "2.5",
+  "platform": "win32",
+  "python": "3.12",
+  "scipy": "1.18"
+ },
  "free_flight": {
   "CD": [
    -8.281670287642162e-09,

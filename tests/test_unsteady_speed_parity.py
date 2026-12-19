@@ -11,8 +11,19 @@ stationary and ground-stationary workloads the largest relative difference
 against the base commit is 2.9e-15.
 
 A change that keeps the order of the floating-point operations must match
-the pinned values bit for bit. A change that reorders a sum must stay inside
-a relative tolerance that the change documents.
+the pinned values bit for bit on the platform that recorded them (the key
+``_platform`` in the file, see ``parity_platform``). A change that reorders a
+sum must stay inside a relative tolerance that the change documents.
+
+On another platform (another CPU family, vector level, BLAS build or
+compiler) the last bits differ, and a march of 16 to 30 steps amplifies the
+difference. The Linux and Windows runners of the CI differ from the pinned
+values by up to 1.1e-10 (ground march) in absolute terms. The smallest field
+maximum of these marches is 0.036 (drag coefficient), so the difference is at
+most 3e-9 of the largest value of a field. There each field must stay
+within ``PORTABLE_RTOL`` of its largest pinned value, with the floor
+``PORTABLE_ATOL`` of the largest value of the case for fields that are zero by
+symmetry. A real change of the solver moves a field by 1e-3 or more.
 
 To regenerate the pinned values after an approved result change, call
 ``_write_golden()`` from this module, for example with
@@ -30,8 +41,17 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from parity_platform import on_recording_platform, platform_key
 
 import ventorum as vt
+
+#: Relative tolerance of a field, in units of its largest pinned value [-], on another platform.
+#: It is 33 times the largest difference measured on the CI runners (at most 3e-9).
+PORTABLE_RTOL = 1e-7
+
+#: Absolute floor on another platform, in units of the largest pinned value of the case [-].
+#: A field that is zero by symmetry has noise of 1e-16 to 1e-15 beside values of 1e-1 to 1.
+PORTABLE_ATOL = 1e-12
 
 _GOLDEN_PATH = Path(__file__).resolve().parent / "data" / "unsteady_speed_parity.json"
 
@@ -293,12 +313,20 @@ def _write_golden() -> None:
         case: {key: np.asarray(value, dtype=np.float64).tolist() for key, value in parts.items()}
         for case, parts in _all_parts().items()
     }
+    data["_platform"] = platform_key()
     _GOLDEN_PATH.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
 
 
 def _load_golden() -> dict[str, dict[str, list]]:
     """Return the pinned values of the base commit."""
     return json.loads(_GOLDEN_PATH.read_text(encoding="utf-8"))
+
+
+def _largest(values) -> float:
+    """Return the largest absolute value of the finite entries of *values* (0 when there is none)."""
+    a = np.asarray(values, dtype=np.float64)
+    a = a[np.isfinite(a)]
+    return float(np.max(np.abs(a))) if a.size else 0.0
 
 
 def _assert_case(
@@ -316,9 +344,23 @@ def _assert_case(
     zero. With ``atol`` None the floor is ``rtol`` times the largest value of
     the field, as before.
     """
-    golden = _load_golden()[case]
+    pinned = _load_golden()
+    golden = pinned[case]
     parts = _case_parts(case)
     assert set(parts) == set(golden), f"{case}: part names differ: {set(parts) ^ set(golden)}"
+    if not on_recording_platform(pinned.get("_platform")):
+        # Another platform: the bits differ. Compare each field to its largest value (see the module text).
+        case_scale = max(_largest(golden[key]) for key in golden)
+        for key in sorted(parts):
+            want = np.asarray(golden[key], dtype=np.float64)
+            got = np.asarray(parts[key], dtype=np.float64)
+            assert got.shape == want.shape, f"{case}:{key}: shape {got.shape} != {want.shape}"
+            assert np.array_equal(np.isnan(got), np.isnan(want)), f"{case}:{key}: NaN positions differ"
+            keep = ~np.isnan(want)
+            limit = PORTABLE_RTOL * _largest(want) + PORTABLE_ATOL * case_scale
+            err = float(np.max(np.abs(got[keep] - want[keep]), initial=0.0))
+            assert err <= limit, f"{case}:{key}: largest difference {err:.3g} above the limit {limit:.3g}"
+        return
     for key in sorted(parts):
         want = np.asarray(golden[key], dtype=np.float64)
         got = np.asarray(parts[key], dtype=np.float64)
@@ -564,3 +606,35 @@ def test_ground_march_parity():
 def test_gust_march_parity():
     """The gust march keeps its base results bit for bit."""
     _assert_case("td_vlm_gust", exact=True)
+
+
+def _assert_case_limits(case: str, parts: dict, monkeypatch, platform: dict) -> None:
+    """Run the comparison of ``_assert_case`` for *case* with the given *parts* and recording platform."""
+    monkeypatch.setitem(_CACHE, case, parts)
+    golden = dict(_load_golden())
+    golden["_platform"] = platform
+    monkeypatch.setitem(globals(), "_load_golden", lambda: golden)
+    _assert_case(case, exact=True)
+
+
+def test_portable_limits_accept_the_platform_spread_and_refuse_a_real_change(monkeypatch):
+    """On another platform, the spread of the CI runners passes. A sign flip or a dropped term fails.
+
+    The spread is a relative 3e-9 of the largest value of each field (the
+    largest difference measured on the CI runners). On the recording
+    platform the same spread fails the exact check.
+    """
+    golden = _load_golden()
+    for case in ("td_vlm_gust", "free_flight", "relaxed_wake"):
+        parts = {k: np.asarray(v, dtype=np.float64) for k, v in golden[case].items()}
+        spread = {k: v + 3e-9 * _largest(v) * np.sign(np.nan_to_num(v, nan=1.0)) for k, v in parts.items()}
+        _assert_case_limits(case, spread, monkeypatch, {"platform": "other"})
+        with pytest.raises(AssertionError):
+            _assert_case_limits(case, spread, monkeypatch, platform_key())
+        flipped = {k: (-v if k in ("CL", "CDi") else v) for k, v in parts.items()}
+        with pytest.raises(AssertionError):
+            _assert_case_limits(case, flipped, monkeypatch, {"platform": "other"})
+        dropped = {k: (v * 0.0 if k in ("CD", "Cm", "strip_force") else v) for k, v in parts.items()}
+        if any(k in parts for k in ("CD", "Cm", "strip_force")):
+            with pytest.raises(AssertionError):
+                _assert_case_limits(case, dropped, monkeypatch, {"platform": "other"})
