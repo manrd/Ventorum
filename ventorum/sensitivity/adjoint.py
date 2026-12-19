@@ -325,18 +325,26 @@ def _recover_xi(lattice: Any, aircraft: Any = None) -> np.ndarray:
             for k in np.flatnonzero(np.isfinite(field["hinge"])):
                 if hinge[int(k)] is None:
                     hinge[int(k)] = float(field["hinge"][k])
-    bases = [_chordwise_fractions(n_c, "uniform"), _chordwise_fractions(n_c, "cosine")]
-    for s in range(n_s):
-        for base in bases:
-            cand = base.copy()
-            if hinge[s] is not None and n_c >= 2:
-                kh = 1 + int(np.argmin(np.abs(base[1:n_c] - hinge[s])))
-                cand[kh] = hinge[s]
-            tol = _XI_NODE_RTOL * float(np.min(np.diff(cand)))
-            if tol > 0.0 and float(np.max(np.abs(cand - xi[s]))) <= tol:
-                xi[s] = cand
-                break
-    return xi
+    # Test the uniform base first, then the cosine base. One pass per base
+    # treats all strips together, with the candidates and the tolerance test
+    # of each strip unchanged: a strip takes the first base that matches its
+    # recovered fractions.
+    has_hinge = np.array([v is not None for v in hinge], dtype=bool) & (n_c >= 2)
+    hinge_rows = np.flatnonzero(has_hinge)
+    hinge_val = np.array([hinge[int(k)] for k in hinge_rows], dtype=float)
+    out = xi.copy()
+    open_rows = np.ones(n_s, dtype=bool)
+    for base in (_chordwise_fractions(n_c, "uniform"), _chordwise_fractions(n_c, "cosine")):
+        cand = np.repeat(base[None, :], n_s, axis=0)
+        if hinge_rows.size:
+            kh = 1 + np.argmin(np.abs(base[None, 1:n_c] - hinge_val[:, None]), axis=1)
+            cand[hinge_rows, kh] = hinge_val
+        tol = _XI_NODE_RTOL * np.min(np.diff(cand, axis=1), axis=1)
+        dev = np.max(np.abs(cand - xi), axis=1)
+        hit = open_rows & (tol > 0.0) & (dev <= tol)
+        out[hit] = cand[hit]
+        open_rows &= ~hit
+    return out
 
 
 def control_names(aircraft: Any) -> list[str]:
