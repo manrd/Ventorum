@@ -1,0 +1,231 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Parity tests of the specialized bent-horseshoe vortex kernel.
+
+The specialized kernel of ``ventorum.aero.vortex_numba`` handles a horseshoe
+with no leg node, no leg chain and one core group. It shares the norms of the
+trailing-edge points between the chordwise legs and the wake rays. Its output
+must be bit-identical to the generic kernel, and the dispatch must keep the
+generic kernel for a set with nodes, chains or several core groups.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum.aero import vortex as V
+from ventorum.aero import vortex_numba as nb
+from ventorum.aero.system import UnknownMap, build_sources, make_ground_plane, panel_targets
+from ventorum.geometry.lattice import build_lattice
+
+VLM_SETTINGS = vt.SolverSettings(n_panels=8, n_chord=3)
+
+
+@pytest.fixture
+def numpy_backend():
+    old = V._kernel_backend
+    yield
+    V.set_kernel_backend(old)
+
+
+def _wing() -> vt.LiftingSurface:
+    return vt.LiftingSurface(name="wing", semi_span=4.0,
+                             sections=[vt.WingSection(y_frac=0.0, chord=1.2),
+                                       vt.WingSection(y_frac=1.0, chord=0.6)])
+
+
+def _wing_and_tail() -> vt.Aircraft:
+    tail = vt.LiftingSurface(name="tail", semi_span=1.2, position=np.array([3.5, 0.0, 0.2]),
+                             sections=[vt.WingSection(y_frac=0.0, chord=0.5),
+                                       vt.WingSection(y_frac=1.0, chord=0.4)])
+    return vt.Aircraft(surfaces=[_wing(), tail])
+
+
+def _pack_case(lat, *, ground=None, targets=True, kink=False, chain=False):
+    """Pack one kernel case from a lattice: flat arrays, target data and leg data.
+
+    *kink* adds a synthetic node at the middle of each leg, and *chain* marks
+    every second leg as a chain, when the lattice has none.
+    """
+    n = lat.n_panels
+    umap = UnknownMap(np.arange(n), np.arange(n), False)
+    src = build_sources(lat, np.array([1.0, 0.0, 0.05]), umap, ground)
+    tg = panel_targets(lat, umap.unknown_panels) if targets else None
+    if kink and src.a_kink is None:
+        src = V.HorseshoeSet(
+            a=src.a, b=src.b, a_te=src.a_te, b_te=src.b_te, wake_dir=src.wake_dir,
+            rc=src.rc, sign=src.sign, column=src.column, group=src.group,
+            a_kink=0.5 * (src.a_te + src.a), b_kink=0.5 * (src.b + src.b_te))
+    if chain and src.leg_next is None:
+        flags = np.zeros(src.n, dtype=bool)
+        flags[::2] = True
+        src = V.HorseshoeSet(
+            a=src.a, b=src.b, a_te=src.a_te, b_te=src.b_te, wake_dir=src.wake_dir,
+            rc=src.rc, sign=src.sign, column=src.column, group=src.group,
+            a_kink=(src.a_kink if src.a_kink is not None else src.a_te),
+            b_kink=(src.b_kink if src.b_kink is not None else src.b_te),
+            leg_next=flags)
+    a, b, a_te, b_te, d, rc2, grp, sign = nb.pack_sources(src)
+    gamma = np.linspace(0.5, 2.0, int(umap.n))
+    return {
+        "P": np.ascontiguousarray(lat.cp, dtype=float),
+        "Pv": np.ascontiguousarray(lat.force_points, dtype=float),
+        "normals": np.ascontiguousarray(lat.normal_bc, dtype=float),
+        "a": a, "b": b, "a_te": a_te, "b_te": b_te, "d": d, "rc2": rc2, "grp": grp,
+        "sign": sign, "column": np.ascontiguousarray(src.column, dtype=np.int64),
+        "n_unknowns": int(umap.n), "gamma": gamma, "g_src": gamma[src.column] * src.sign,
+        "tg_group": nb.pack_targets(lat.cp.shape[0], src, tg)[0],
+        "tg_rc2": nb.pack_targets(lat.cp.shape[0], src, tg)[1],
+        "use_tg": bool(nb.pack_targets(lat.cp.shape[0], src, tg)[2]),
+        "kin": nb._kink_args(src.a_te, src.b_te, *nb.pack_kinks(src)),
+    }
+
+
+def _case_matrix() -> dict:
+    """Build the cases: direct, targets, ground, several groups, kink and chain."""
+    lat = build_lattice(vt.Aircraft(surfaces=[_wing()]), VLM_SETTINGS, collocation="vlm")
+    ground = make_ground_plane(lat, 0.8, np.radians(4.0), 0.0, np.radians(2.0), height_ref="min")
+    lat_wt = build_lattice(_wing_and_tail(), VLM_SETTINGS, collocation="vlm")
+    camber = build_lattice(vt.Aircraft(surfaces=[vt.LiftingSurface(
+        name="w", semi_span=4.0,
+        sections=[vt.WingSection(y_frac=0.0, chord=1.0, shape="6409"),
+                  vt.WingSection(y_frac=1.0, chord=1.0, shape="6409")])]),
+        vt.SolverSettings(n_panels=8, n_chord=5, chord_spacing="uniform"), n_chord=5)
+    return {
+        "direct": _pack_case(lat, targets=False),
+        "targets_one_group": _pack_case(lat, targets=True),
+        "ground_images": _pack_case(lat, ground=ground, targets=False),
+        "several_groups": _pack_case(lat_wt, targets=True),
+        "kink_and_chain": _pack_case(camber, targets=False),
+        "synthetic_kink": _pack_case(lat, targets=False, kink=True),
+        "synthetic_chain": _pack_case(lat, targets=False, chain=True),
+    }
+
+
+CASES = _case_matrix()
+
+
+def _run_single(name: str, case: dict, parts: int, force_generic: bool):
+    kin = case["kin"]
+    a, b, a_te, b_te, d, rc2, grp = (case["a"], case["b"], case["a_te"], case["b_te"],
+                                    case["d"], case["rc2"], case["grp"])
+    if name == "induced":
+        return nb._induced_velocity_kernel_k(
+            case["Pv"], a, b, a_te, b_te, d, rc2, grp, case["g_src"], case["tg_group"], case["tg_rc2"],
+            case["use_tg"], parts, *kin, force_generic)
+    if name == "normal":
+        return nb._normal_influence_kernel_k(
+            case["P"], case["normals"], a, b, a_te, b_te, d, rc2, grp, case["sign"], case["column"],
+            case["n_unknowns"], case["tg_group"], case["tg_rc2"], case["use_tg"], parts, *kin, force_generic)
+    if name == "tensor":
+        return nb._velocity_tensor_kernel_k(
+            case["P"], a, b, a_te, b_te, d, rc2, grp, case["sign"], case["tg_group"], case["tg_rc2"],
+            case["use_tg"], parts, *kin, force_generic)
+    if name == "unknowns":
+        return nb._velocity_unknowns_kernel_k(
+            case["P"], a, b, a_te, b_te, d, rc2, grp, case["sign"], case["column"], case["n_unknowns"],
+            case["tg_group"], case["tg_rc2"], case["use_tg"], parts, *kin, force_generic)
+    raise ValueError(name)
+
+
+def _run_batch(case: dict, parts: int, force_generic: bool):
+    ro = nb._read_only
+    kin = case["kin"]
+    d = np.ascontiguousarray(np.stack([case["d"], case["d"] + np.array([0.0, 0.1, 0.05])]))
+    d[1] /= np.linalg.norm(d[1], axis=1)[:, None]
+    g = np.ascontiguousarray(np.stack([case["g_src"], 2.0 * case["g_src"]]))
+    return nb._induced_velocity_batch_kernel_k(
+        ro(case["Pv"]), ro(case["a"]), ro(case["b"]), ro(case["a_te"]), ro(case["b_te"]), ro(d),
+        ro(case["rc2"]), ro(case["grp"], np.int64), ro(g), ro(case["tg_group"], np.int64),
+        ro(case["tg_rc2"]), case["use_tg"], parts, ro(kin[0]), ro(kin[1]), kin[2], ro(kin[3]),
+        ro(kin[4]), ro(kin[5], np.int8), kin[6], force_generic)
+
+
+@pytest.mark.parametrize("case_name", list(CASES))
+@pytest.mark.parametrize("parts", [0, 1, 2])
+@pytest.mark.parametrize("kernel", ["induced", "normal", "tensor", "unknowns"])
+def test_fast_path_is_bit_identical_to_the_generic_kernel(kernel, parts, case_name):
+    """The specialized path (when the conditions hold) gives the bits of the generic path."""
+    case = CASES[case_name]
+    fast = _run_single(kernel, case, parts, False)
+    generic = _run_single(kernel, case, parts, True)
+    assert fast.shape == generic.shape
+    assert np.array_equal(fast, generic)
+
+
+@pytest.mark.parametrize("case_name", list(CASES))
+@pytest.mark.parametrize("parts", [0, 1, 2])
+def test_batched_kernel_is_bit_identical_to_the_generic_kernel(parts, case_name):
+    """The batched specialized path gives the bits of the batched generic path."""
+    case = CASES[case_name]
+    assert np.array_equal(_run_batch(case, parts, False), _run_batch(case, parts, True))
+
+
+@pytest.mark.parametrize("case_name", ["direct", "targets_one_group", "ground_images",
+                                      "several_groups", "kink_and_chain"])
+def test_numba_backend_equals_numpy_on_the_cases(numpy_backend, case_name):
+    """The backend with the specialized path agrees with the numpy reference (1e-12)."""
+    case = CASES[case_name]
+    hs = _source_set(case)
+    tg = _targets(case)
+    out = {}
+    for name in ("numpy", "numba"):
+        V.set_kernel_backend(name)
+        out[name] = (
+            V.horseshoe_velocity_tensor(case["P"], hs, tg),
+            V.influence_matrix(case["P"], case["normals"], hs, case["n_unknowns"], tg),
+            V.induced_velocity(case["Pv"], hs, case["gamma"], tg),
+            V.velocity_tensor_unknowns(case["P"], hs, case["n_unknowns"], tg),
+        )
+    for ref, new in zip(out["numpy"], out["numba"]):
+        assert np.max(np.abs(new - ref)) <= 1e-12 * np.max(np.abs(ref))
+
+
+def _source_set(case: dict):
+    """Rebuild the HorseshoeSet of a packed case (the public functions take it)."""
+    a_k, b_k, kink, a_e, b_e, nxt, chain = case["kin"]
+    return V.HorseshoeSet(
+        a=case["a"], b=case["b"], a_te=case["a_te"], b_te=case["b_te"], wake_dir=case["d"],
+        rc=np.sqrt(case["rc2"]), sign=case["sign"], column=case["column"], group=case["grp"],
+        a_kink=a_k if kink else None, b_kink=b_k if kink else None,
+        leg_next=(np.asarray(nxt, dtype=bool) if chain else None))
+
+
+def _targets(case: dict):
+    if not case["use_tg"]:
+        return None
+    return V.Targets(group=case["tg_group"], rc=np.sqrt(case["tg_rc2"]))
+
+
+@pytest.mark.parametrize("parts", [0, 1, 2])
+def test_core_matches_the_generic_core_on_random_horseshoes(parts):
+    """The specialized core equals the generic core bit for bit, also with straight legs."""
+    rng = np.random.default_rng(7)
+    m, n = 6, 9
+    P = np.ascontiguousarray(rng.normal(size=(m, 3)))
+    a, b = (np.ascontiguousarray(rng.normal(size=(n, 3))) for _ in range(2))
+    a_te = a + 0.3 * rng.normal(size=(n, 3))
+    b_te = b + 0.3 * rng.normal(size=(n, 3))
+    a_te[:3] = a[:3]  # some straight legs (zero-length chordwise segments)
+    b_te[3:6] = b[3:6]
+    d = np.ascontiguousarray(rng.normal(size=(n, 3)))
+    d /= np.linalg.norm(d, axis=1)[:, None]
+    rc2 = rng.uniform(1e-6, 1e-2, size=n)
+    for i in range(m):
+        for j in range(n):
+            fast = nb._horseshoe_bent(P, i, a, b, a_te, b_te, d, j, rc2[j], parts)
+            generic = nb._horseshoe_generic(P, i, a, b, a_te, b_te, d, j, rc2[j], parts,
+                                            a_te, b_te, False, a_te, b_te)
+            assert np.array_equal(np.array(fast), np.array(generic[:3]))
+
+
+def test_one_core_group_condition():
+    """The core-group condition accepts one group only."""
+    one = np.zeros(7, dtype=np.int64)
+    two = np.array([0, 0, 1, 1, 0, 1, 0], dtype=np.int64)
+    assert nb._one_core_group(one, one, False)
+    assert nb._one_core_group(one, one, True)
+    assert not nb._one_core_group(two, one, True)
+    assert not nb._one_core_group(one, two, True)
+    assert nb._one_core_group(two, two, False)
