@@ -77,14 +77,15 @@ from ventorum.core.constants import MIN_CENTRE_SLOPE, RHO_SL
 from ventorum.ground_effect.solver import (
     MAX_BANK_DEG,
     _as_aircraft,
+    _bank_strike_limit,
     _probe_plane,
     _probe_reference,
     _refuse_panel3d,
     analyze_ground_effect,
     check_height,
-    find_bank_strike_limit,
 )
 from ventorum.solvers.factory import make_solver, resolve_solver_type
+from ventorum.solvers.lattice_base import ground_probe_lattice
 from ventorum.ground_effect.state import GroundEffectResult
 
 #: Largest height step of the grid differences, as a fraction of the smallest
@@ -707,6 +708,10 @@ class GroundEffectSweep:
         if sett.n_chord is None:
             sett.n_chord = _fixed_n_chord(ac, sett, h_arr, a_arr, p_arr, rp, height_ref)
 
+        backend = "thread" if self.backend == "auto" else self.backend
+        if backend not in ("thread", "serial"):
+            raise ValueError(f"backend={self.backend!r}: use 'auto', 'thread' or 'serial'.")
+
         grids = {k: np.full(shape, np.nan) for k in
                  ("CL", "CDi", "CD", "CY", "Cl", "Cm", "Cn", "L_over_D", "e", "h_min", "h_ref", "phi_strike_limit")}
         strike = np.zeros(shape, dtype=bool)
@@ -716,10 +721,15 @@ class GroundEffectSweep:
         found = np.zeros(shape, dtype=bool)
         limits: dict[tuple[int, int], float] = {}
         if compute_strike_limit:
+            # One clearance probe for all the searches (None keeps the lookup of each search).
+            probe = ground_probe_lattice(ac, sett) if sett.n_chord is not None else None
+            # The searches run one by one in this thread for every backend. A search is
+            # many small numpy calls that hold the GIL, so a worker pool is slower.
             for hi, hv in enumerate(h_arr):
                 for ai, av in enumerate(a_arr):
-                    limits[(hi, ai)] = find_bank_strike_limit(
-                        ac, sett, float(hv), float(av), 0.0, rp, height_ref, max_bank_deg=MAX_BANK_DEG)
+                    limits[(hi, ai)] = _bank_strike_limit(
+                        ac, sett, float(hv), float(av), 0.0, rp, height_ref,
+                        max_bank_deg=MAX_BANK_DEG, probe=probe)
 
         cases = [(hi, ai, pi) for hi in range(shape[0]) for ai in range(shape[1]) for pi in range(shape[2])]
         gpu_reason: list[str] = []
@@ -738,9 +748,6 @@ class GroundEffectSweep:
             except (GroundStrikeError, ValidityError) as exc:
                 return case, None, exc
 
-        backend = "thread" if self.backend == "auto" else self.backend
-        if backend not in ("thread", "serial"):
-            raise ValueError(f"backend={self.backend!r}: use 'auto', 'thread' or 'serial'.")
         if batch is None:
             batch = _cpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref, backend=backend,
                                gpu_reason=gpu_reason[0] if gpu_reason else None)
