@@ -18,6 +18,9 @@ Quick start
 
 from __future__ import annotations
 
+import sys
+import types
+
 import numpy as np
 
 # --- re-export public API ----------------------------------------------------
@@ -383,6 +386,25 @@ _LAZY_IMPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
                                 "plot_clearance_envelope")),
 )
 _LAZY_EXPORTS: dict[str, str] = {name: module for module, names in _LAZY_IMPORTS for name in names}
+
+
+class _PublicModule(types.ModuleType):
+    """Module that keeps a public name over a submodule of the same name.
+
+    An import sets the submodule as an attribute of its package. The public
+    name ``ground_effect`` (the agent tool) and the package
+    ``ventorum.ground_effect`` share a name, and the eager imports of the
+    past always gave the tool. This class refuses that one assignment, so
+    the result does not depend on which module was imported first.
+    """
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in _LAZY_EXPORTS and isinstance(value, types.ModuleType):
+            return
+        super().__setattr__(name, value)
+
+
+sys.modules[__name__].__class__ = _PublicModule
 
 # Direct submodules of ventorum, given on the first access too.
 _SUBMODULES = ("aero", "agent", "airfoil", "bodies", "core", "geometry", "gpu", "ground_effect",

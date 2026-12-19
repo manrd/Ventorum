@@ -132,6 +132,38 @@ def test_import_does_not_load_the_heavy_modules():
     _check(_run(_LAZY))
 
 
+_GROUND_EFFECT = r"""
+import importlib
+
+import ventorum as vt
+
+{setup}
+
+assert callable(vt.ground_effect), type(vt.ground_effect)
+assert vt.ground_effect is importlib.import_module("ventorum.agent").ground_effect
+assert importlib.import_module("ventorum.ground_effect").__name__ == "ventorum.ground_effect"
+print("OK")
+"""
+
+# Import orders that change which module sets the package attribute
+# ``ground_effect`` first. The public name must stay the agent tool in all.
+_GROUND_EFFECT_ORDERS = {
+    "plain": "",
+    "wing_first": "vt.wing_analysis",
+    "tool_first": "vt.call_tool",
+    "agent_first": "import ventorum.agent",
+    "submodule_first": "import ventorum.ground_effect",
+    "import_sub_after": "vt.wing_analysis\nimport ventorum.ground_effect",
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("order", sorted(_GROUND_EFFECT_ORDERS))
+def test_ground_effect_name_does_not_depend_on_the_import_order(order):
+    """The public ground_effect stays the agent tool after any import order."""
+    _check(_run(_GROUND_EFFECT.format(setup=_GROUND_EFFECT_ORDERS[order])))
+
+
 def test_public_instance_pickles():
     """Pickling a public instance keeps its class from the home module."""
     aircraft = vt.Aircraft(name="Pickle", surfaces=[
