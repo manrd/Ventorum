@@ -10,6 +10,15 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Speed up the unsteady CPU marches: contract the stationary wake ages
+  with 3-index products, use direct 3-vector cross products, vectorise the
+  load-point deduplication, cache the flow basis of the gust callables,
+  reuse temporaries in the harmonic tail contour, precompute the segment
+  vectors of the ring and relaxed-wake kernels, and evaluate the real
+  rings and the ground images in one kernel call (stationary time-domain
+  marches about 1.5 to 1.7 times faster in the wake contraction). Most
+  results are bit-identical; the stationary marches and the ground cases
+  change at round-off (at most about 5e-15 relative).
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
