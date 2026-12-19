@@ -87,6 +87,7 @@ from ventorum.aero.vortex import (
     _induced_velocity_batch,
     _trefftz_normalwash_batch,
     induced_velocity,
+    new_kernel_cache,
     trefftz_normalwash_prepared,
     trefftz_prepare,
 )
@@ -1659,11 +1660,15 @@ def _near_field_velocity(
     swap: list[int],
     leg_forces: bool,
     out: list[np.ndarray],
+    cache: dict | None = None,
 ) -> None:
     """Write the induced velocity at each point set of one case into *out* (one kernel evaluation).
 
     On a symmetric case only the right panels are evaluated; the left panels
-    get the mirror image of their mirror panel.
+    get the mirror image of their mirror panel. *cache* is the kernel cache of
+    the call: None uses ``lattice.kernel_cache``. In ground effect the fixed
+    part of the real sources is cached there (see
+    :func:`ventorum.aero.vortex.induced_velocity`).
     """
     n_p = lattice.n_panels
     if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
@@ -1729,9 +1734,10 @@ def _near_field_velocity(
     eval_panels = np.arange(n_p) if fold is None else fold[0]
     src = build_sources(lattice, wake_dir, _loads_full_map(lattice), ground)
     P, tgt, repeat = _loads_points_cached(lattice, eval_panels, points, fold is not None, leg_forces)
-    cache = lattice.kernel_cache if ground is None else None
+    cache = lattice.kernel_cache if cache is None else cache
     v_eval = induced_velocity(P, src, gamma_panel, tgt, cache=cache,
-                              cache_key=("loads", fold is not None, bool(leg_forces)), repeat=repeat)
+                              cache_key=("loads", fold is not None, bool(leg_forces)), repeat=repeat,
+                              split=ground is not None)
     _write_near_field(lattice, v_eval, eval_panels, fold, swap, out)
 
 
@@ -1807,6 +1813,12 @@ def _near_field_velocity_batch(
         One array (K, n_panels, 3) [m/s] per point set, written in place.
     """
     K = G.shape[0]
+    # The real fixed part of the load velocity tensor does not depend on the
+    # ground plane or the wake direction. When the lattice has no kernel
+    # cache, give this call one for its ground cases. It dies with the call.
+    local = lattice.kernel_cache
+    if local is None and sum(1 for g in grounds if g is not None) > 1:
+        local = new_kernel_cache()
     groups: dict[bool, list[tuple[int, Any]]] = {}
     for k in range(K):
         condition = conditions[k]
@@ -1818,7 +1830,8 @@ def _near_field_velocity_batch(
             groups.setdefault(fold is not None, []).append((k, fold))
         else:
             _near_field_velocity(lattice, G[k], condition, grounds[k], WD[k], points, swap, leg_forces,
-                                 [vk[k] for vk in v_all])
+                                 [vk[k] for vk in v_all],
+                                 cache=local if grounds[k] is not None else None)
     for folded, items in groups.items():
         ks = [k for k, _ in items]
         v_eval = None
@@ -1832,7 +1845,8 @@ def _near_field_velocity_batch(
         for j, (k, fold) in enumerate(items):
             if v_eval is None:
                 _near_field_velocity(lattice, G[k], conditions[k], grounds[k], WD[k], points, swap, leg_forces,
-                                     [vk[k] for vk in v_all])
+                                     [vk[k] for vk in v_all],
+                                     cache=local if grounds[k] is not None else None)
             else:
                 eval_panels = np.arange(lattice.n_panels) if fold is None else fold[0]
                 _write_near_field(lattice, v_eval[j], eval_panels, fold, swap, [vk[k] for vk in v_all])

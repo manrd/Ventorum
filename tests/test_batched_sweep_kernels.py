@@ -694,6 +694,48 @@ def _bits_equal(a, b, path="result"):
         assert a == b, path
 
 
+def _close_equal(a, b, path="result", scale=None):
+    """Like :func:`_bits_equal`, but numbers and arrays agree to a round-off tolerance.
+
+    The tolerance is 1e-12 relative to the largest magnitude of the array (or
+    of the number), or of *scale* when it is given (the scale of the result
+    that holds the value: a coefficient that is zero by symmetry carries
+    round-off of the size of the other coefficients). The fields that are
+    not numbers must be equal exactly.
+    """
+    if dataclasses.is_dataclass(a) and not isinstance(a, type):
+        assert type(a) is type(b), path
+        for f in dataclasses.fields(a):
+            x, y = getattr(a, f.name), getattr(b, f.name)
+            local = _totals_scale(y) if f.name == "totals" and y is not None else scale
+            _close_equal(x, y, f"{path}.{f.name}", scale=local)
+    elif isinstance(a, dict):
+        assert a.keys() == b.keys(), path
+        for key in a:
+            _close_equal(a[key], b[key], f"{path}[{key!r}]", scale=scale)
+    elif isinstance(a, (list, tuple)):
+        assert len(a) == len(b), path
+        for i, (x, y) in enumerate(zip(a, b)):
+            _close_equal(x, y, f"{path}[{i}]", scale=scale)
+    elif isinstance(a, (np.ndarray, float, np.floating)):
+        x, y = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+        assert x.shape == y.shape, path
+        assert np.array_equal(np.isnan(x), np.isnan(y)), path
+        ok = ~np.isnan(y)
+        ref = max(float(np.max(np.abs(y[ok]), initial=0.0)), np.finfo(float).tiny, 0.0 if scale is None else scale)
+        diff = float(np.max(np.abs(x[ok] - y[ok]), initial=0.0))
+        assert diff <= 1e-12 * ref, f"{path}: largest difference {diff:.3e} > 1e-12 * {ref:.3e}"
+    else:
+        assert a == b, path
+
+
+def _totals_scale(totals) -> float:
+    """Return the largest magnitude of the float coefficients of an integrated result."""
+    values = [abs(float(getattr(totals, f.name))) for f in dataclasses.fields(totals)
+              if isinstance(getattr(totals, f.name), (float, np.floating))]
+    return max(values + [np.finfo(float).tiny])
+
+
 def _mixed_batch(solver_name):
     """Return a lattice and 11 mixed cases on it: free air, ground effect, sideslip, rates and a Mach number.
 
@@ -741,6 +783,8 @@ def test_loads_batch_equals_single_case_loads(solver_name, backend, monkeypatch)
     ground-effect case in the batched near field) changes the loads. The
     far-field lateral diagnostics agree to round-off (``_ROUND_OFF_FIELDS``),
     and to the bit with one kernel call per case in a batch of the same size.
+    The ground-effect cases also agree to round-off only: the batch keeps the
+    real fixed part of their load velocity tensor in a kernel cache.
     """
     from ventorum import gpu
 
@@ -762,7 +806,12 @@ def test_loads_batch_equals_single_case_loads(solver_name, backend, monkeypatch)
     for k in range(len(conds)):
         one = loads_mod.compute_loads(lat, G[k], conds[k], ac.S_ref, ac.b_ref, ac.c_ref, ground=grounds[k],
                                       ref_point=rp, wake_dir=wds[k])
-        _bits_equal(batch[k], one, f"case {k}")
+        if grounds[k] is None:
+            _bits_equal(batch[k], one, f"case {k}")
+        else:
+            # In ground effect the batch keeps the real fixed part of the load
+            # velocity tensor in a kernel cache: round-off only.
+            _close_equal(batch[k], one, f"case {k}")
 
 
 def _trefftz_per_case(lat, strip_gammas, wake_dirs, rho, grounds):

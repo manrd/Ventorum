@@ -399,11 +399,15 @@ def test_vlm_batches_in_threads_on_one_lattice():
             assert r.details["lattice"] is lattice
 
 
-def test_ground_and_lifting_line_batches_open_no_kernel_cache(monkeypatch):
-    """The kernel cache is only for the free-air cases of the vortex lattice.
+def test_ground_and_lifting_line_batches_kernel_cache(monkeypatch):
+    """The vortex-lattice ground batch opens its kernel caches and frees them.
 
-    The lifting-line batches keep the bits of their single solves (see
-    tests/test_sweep_batch.py), and the cache does not act in ground effect.
+    It caches the real fixed part of its matrices and of its load velocity
+    tensors (see ``tests/test_ground_fixed_cache.py``): one cache for the
+    solve and one for the loads. The caches are on shallow copies of the
+    lattice, so the lattice of the caller does not change. The lifting-line
+    batches keep the bits of their single solves (see
+    ``tests/test_sweep_batch.py``) and open no cache.
     """
     made = []
 
@@ -412,7 +416,7 @@ def test_ground_and_lifting_line_batches_open_no_kernel_cache(monkeypatch):
 
         def __init__(self):
             super().__init__()
-            made.append(1)
+            made.append(weakref.ref(self))
 
     monkeypatch.setattr(V, "KernelCache", Tracked)
     V.set_kernel_backend("numba")
@@ -423,7 +427,10 @@ def test_ground_and_lifting_line_batches_open_no_kernel_cache(monkeypatch):
         solver, lattice, refs, rp = _setup(ac, st, conds[0])
         _batch(solver, lattice, conds, st, refs, rp, 0)
         assert lattice.kernel_cache is None
-    assert made == []
+    # The ground solve and the ground loads; nothing for the lifting line.
+    assert len(made) == 2
+    gc.collect()
+    assert all(ref() is None for ref in made), "a batch keeps its kernel cache alive"
 
 
 def test_static_derivatives_agree_with_single_solves():
@@ -501,6 +508,10 @@ def test_solve_vlm_batch_groups_mixed_unknown_maps(case, monkeypatch):
 
     Regression: the batch returned None for mixed maps, and the caller
     solved every case alone.
+
+    In ground effect the batch caches the real fixed part of the matrix (one
+    per unknown map), so its cases agree with the single solves to round-off,
+    not bit for bit (see ``tests/test_ground_fixed_cache.py``).
     """
     base_kw, kw_list = MIXED_OWN_MATRIX[case]
     lattice, conds, grounds, wds, rp = _vlm_inputs(kw_list, base_kw)
@@ -512,7 +523,10 @@ def test_solve_vlm_batch_groups_mixed_unknown_maps(case, monkeypatch):
     assert len(assembled) == len(conds)
     assert [s[0] for s in solved] == [len(conds[0::2]), len(conds[1::2])]   # one stack per map, in map order
     for (g_b, info_b), (g_1, info_1) in zip(batch, singles):
-        assert np.array_equal(g_b, g_1)
+        if case == "ground":
+            _check(g_b, g_1, _scale(g_1), RTOL, "gamma")
+        else:
+            assert np.array_equal(g_b, g_1)
         assert info_b.symmetric == info_1.symmetric
 
 
