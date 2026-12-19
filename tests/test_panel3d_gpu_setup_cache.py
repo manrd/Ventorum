@@ -635,6 +635,21 @@ def test_a_solve_call_keeps_blocks_only_within_the_memory_beyond_its_estimate(mo
 
 
 @pytest.mark.gpu
+def test_a_half_mesh_call_clears_the_full_solver_device_state(monkeypatch) -> None:
+    """The wake index tensors of the full-mesh sub-solver go at the end of the call too."""
+    _need_warp()
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    conditions = [FlightCondition(V_inf=30.0, alpha=np.radians(2.0), beta=np.radians(5.0), h=0.6)]
+    solver = PanelSolver(_wing_mesh(), backend="gpu", dtype="float32")
+    solver.solve_conditions(conditions)
+    sub = solver._full_solver
+    assert sub is not None, "a sideslip in ground effect uses the full-mesh sub-solver"
+    assert sub._gpu_wake_index is None and not sub._gpu_strips
+
+
+@pytest.mark.gpu
 def test_strips_go_with_their_configuration(monkeypatch) -> None:
     """Clearing the strips of a configuration drops their device copies; each set is its own array."""
     _need_warp()

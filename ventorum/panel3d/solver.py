@@ -2958,7 +2958,9 @@ class PanelSolver:
         holds the store while the call runs, so the panel cache counts it.
         At the end of the call it empties the store, drops the device
         geometry that the call used and the device strip copies: nothing
-        of it stays on the device after the call.
+        of it stays on the device after the call. The full-mesh sub-solver
+        of a half mesh runs inside this scope, so its device copies go
+        too.
         """
         if self.backend != "gpu" or self._float64_store is not None:
             yield
@@ -2973,8 +2975,12 @@ class PanelSolver:
         finally:
             store.close()
             self._float64_store = None
-            self._gpu_strips.clear()
-            self._gpu_wake_index = None
+            # Drop the device copies of the call also on the full-mesh
+            # sub-solver: it runs inside this scope and does not open one.
+            for solver in (self, self._full_solver):
+                if solver is not None:
+                    solver._gpu_strips.clear()
+                    solver._gpu_wake_index = None
 
     def _solve_conditions(self, conditions, grounds):
         """Keep pressure refusals in place, even in a one-case full-mesh group."""
