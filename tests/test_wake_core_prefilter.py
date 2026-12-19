@@ -866,3 +866,25 @@ def test_wake_note_far_from_the_origin_with_large_cores(monkeypatch):
             assert trust._wake_core_warning(moved, ray) == expected
             hits += expected is not None
     assert hits > 1000
+
+
+@pytest.mark.parametrize("beta", [0.0, 0.05])
+def test_stored_band_follows_the_margin(monkeypatch, beta):
+    """The kept band and the kept candidate pairs follow a change of the margin [-] on a warm cache.
+
+    With the default margin a batch has a few candidates. With a margin of 1e3 the
+    band of each row covers all strips, so every batch has too many candidates. The
+    note stays the one of the full scan.
+    """
+    lat = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=12, n_chord=3),
+                                   vt.FlightCondition())
+    lat = replace(lat, geom_cache={})
+    ray = freestream_direction(np.radians(4.0), beta)
+    expected = _reference_warning(lat, ray)
+    pairs = _spy(monkeypatch, "_wake_core_pairs")
+    assert trust._wake_core_warning(lat, ray) == expected
+    assert pairs and all(result is not None for _, result in pairs)
+    pairs.clear()
+    monkeypatch.setattr(trust, "_WAKE_CORE_MARGIN", 1e3)
+    assert trust._wake_core_warning(lat, ray) == expected
+    assert pairs and all(result is None for _, result in pairs)
