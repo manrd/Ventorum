@@ -411,6 +411,10 @@ _SUBMODULES = ("aero", "agent", "airfoil", "bodies", "core", "geometry", "gpu", 
                "hardware", "ibl2d", "instance", "mdo", "panel2d", "panel3d", "reference",
                "sensitivity", "solvers", "unsteady", "utils", "viscous", "visualization")
 
+# Submodules that need an optional package: submodule name -> import name of the package.
+# ``dir(ventorum)`` lists such a submodule only when the package can be found.
+_OPTIONAL_SUBMODULES = {"mdo": "openmdao"}
+
 
 
 __all__ = [
@@ -627,5 +631,20 @@ def __getattr__(name: str):
 
 
 def __dir__() -> list[str]:
-    """Include the lazy exports without loading their modules."""
-    return sorted(set(globals()) | set(__all__) | set(_SUBMODULES))
+    """Include the lazy exports without loading their modules.
+
+    A submodule that needs an optional package is listed only when that
+    package is installed. Explicit access (``ventorum.mdo``) still imports
+    the submodule and raises a clear error when the package is missing.
+    """
+    from importlib.util import find_spec
+
+    names = set(globals()) | set(__all__) | set(_SUBMODULES)
+    for sub, package in _OPTIONAL_SUBMODULES.items():
+        try:
+            found = find_spec(package) is not None
+        except (ImportError, ValueError):
+            found = False
+        if not found:
+            names.discard(sub)
+    return sorted(names)
