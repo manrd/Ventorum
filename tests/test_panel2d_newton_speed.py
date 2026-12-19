@@ -224,13 +224,17 @@ def test_source_matrix_cache_follows_edited_lengths(monkeypatch):
     B = vii._source_matrix(su, st)
     assert not B.flags.writeable
     assert vii._source_matrix(su, st) is B
+    # The panel length alone is part of the key.
     su.sys.panel_len[3] *= 1.5
+    B1 = vii._source_matrix(su, st)
+    assert not np.array_equal(B1, B)
+    # The wake length alone is part of the key.
     su.sys.wake_len[2] *= 0.5
     B2 = vii._source_matrix(su, st)
+    assert not np.array_equal(B2, B1)
     monkeypatch.setattr(vii, "_FAST", False)
     ref = vii._source_matrix(su, st)
     np.testing.assert_array_equal(B2, ref)
-    assert not np.array_equal(B2, B)
     for drop in (-1, st.i_s, st.i_s + 1):
         other = st.copy()
         other.drop = drop
