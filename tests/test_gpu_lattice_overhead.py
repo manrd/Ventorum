@@ -412,6 +412,45 @@ def test_a_view_follows_an_in_place_change_of_its_tensor(gpu_device):
         engine.warp_view(_cuda_tensor(4), wp.float64)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("change", ["set_other_storage", "set_offset_of_same_storage", "resize_smaller",
+                                    "resize_larger"])
+def test_a_view_follows_set_and_resize_of_its_tensor(gpu_device, change):
+    """A tensor can get other storage in place: the view of its old storage is not given again.
+
+    The first view stays alive, so the memo holds it. The new view must be
+    another object, and it must read the new data.
+    """
+    import torch
+
+    from ventorum.gpu import engine
+
+    wp = engine.wp
+    dev = engine._dev()
+    t = torch.arange(8.0, dtype=torch.float32, device=dev)
+    old = engine.warp_view(t, wp.float32)
+    assert np.array_equal(old.numpy(), np.arange(8.0))
+    keep = []       # the new storage lives as long as the test
+    if change == "set_other_storage":
+        keep.append(torch.arange(100.0, 108.0, dtype=torch.float32, device=dev))
+        t.set_(keep[0])             # the same dtype, shape and strides on other storage: only the pointer differs
+    elif change == "set_offset_of_same_storage":
+        keep.append(torch.arange(100.0, 120.0, dtype=torch.float32, device=dev))
+        t.set_(keep[0][4:12])
+    elif change == "resize_smaller":
+        t.resize_(4)                # the same storage and pointer: only the shape differs
+    else:
+        t.resize_(20)
+    assert t.data_ptr() != old.ptr or tuple(t.shape) != (8,)
+    new = engine.warp_view(t, wp.float32)
+    assert new is not old
+    assert new._ventorum_tensor is t and new.ptr == t.data_ptr() and new.shape == tuple(t.shape)
+    if change != "resize_larger":       # the new elements of a larger tensor are not defined
+        assert np.array_equal(new.numpy(), t.cpu().numpy())
+    if change == "set_other_storage":
+        assert np.array_equal(new.numpy(), np.arange(100.0, 108.0))
+
+
 class _NoMemo(dict):
     """A dict that stores nothing: every view is made again."""
 

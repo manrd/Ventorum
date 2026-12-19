@@ -200,6 +200,10 @@ def warp_view(t: torch.Tensor, dtype):
     ptr, tshape, tstride = t.data_ptr(), t.shape, t.stride()
     entry = _views.get(key)
     if entry is not None:
+        # The check "a._ventorum_tensor is t" is a guard only. A live view keeps its tensor alive, so the
+        # id of *t* cannot belong to another tensor, and the check cannot fail. The data pointer, the shape
+        # and the strides are the real conditions: a tensor can get other storage or another layout in place
+        # (set_, resize_, transpose_), and its old view must not be given again.
         a = entry[0]()
         if a is not None and a._ventorum_tensor is t and entry[1] == ptr and entry[2] == tshape                 and entry[3] == tstride:
             return a
