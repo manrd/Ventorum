@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import inspect
 import math
 import time
@@ -1872,7 +1873,143 @@ def _morino_section_ground_line(polygon, ground, step=GROUND_SECTION_STEP):
     return float(slope), float(attitude - lifts[1] / slope), moment
 
 
-def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_images=None):
+def _content_key(arrays):
+    """Return a content key of arrays.
+
+    The key hashes the dtype, the shape and the bytes of every array. An
+    in-place edit or a copy with other content gives another key, so a
+    cache keyed by it cannot go stale.
+
+    Parameters
+    ----------
+    arrays : iterable of numpy.ndarray
+        Arrays that the cached result depends on.
+
+    Returns
+    -------
+    bytes
+        A 16-byte digest [-].
+    """
+    digest = hashlib.blake2b(digest_size=16)
+    for array in arrays:
+        a = np.ascontiguousarray(array)
+        digest.update(str(a.dtype).encode())
+        digest.update(str(a.shape).encode())
+        digest.update(a.tobytes())
+    return digest.digest()
+
+
+def _polygon_cache_key(mesh, maps, lattice, strips, ground, with_images):
+    """Return the content key of one section polygon extraction.
+
+    Only the arrays that the extraction reads enter the key: the mesh
+    arrays, the strip maps, the strip frames of the reporting strips, the
+    ground plane and the image flags.
+    """
+    strips = np.asarray(strips, dtype=int)
+    arrays = [
+        mesh.nodes, mesh.panels, mesh.strip, mesh.side, mesh.chord_index, mesh.node_station,
+        strips, lattice.qc_mid[strips], lattice.normal[strips], lattice.chord_dir[strips],
+        lattice.le_left[strips], lattice.le_right[strips], lattice.chord[strips],
+    ]
+    arrays.extend(np.asarray(ids, dtype=int) for ids in maps)
+    if ground is not None:
+        arrays.extend([np.asarray(ground.normal, dtype=float), np.array([float(ground.offset)])])
+    if with_images is not None:
+        arrays.append(np.asarray(with_images, dtype=bool))
+    return _content_key(arrays)
+
+
+def _sorted_along(points, direction):
+    """Return point pairs sorted by their projection on *direction*.
+
+    Parameters
+    ----------
+    points : numpy.ndarray
+        Point pairs [m], shape (n, 2, 3).
+    direction : numpy.ndarray
+        Direction [m], shape (3,).
+
+    Returns
+    -------
+    numpy.ndarray
+        The pairs with the smaller projection first, shape (n, 2, 3).
+    """
+    projection = points @ direction
+    swap = projection[:, 1] < projection[:, 0]
+    return np.where(swap[:, None, None], points[:, ::-1], points)
+
+
+def _section_chain_direct(mesh, panels, target, axis, chord_direction):
+    """Return the chain points of one side with the direct per-panel loop."""
+    chain = []
+    for pid in panels:
+        vertices = mesh.panels[pid]
+        stations = mesh.node_station[vertices]
+        segments = []
+        for station in np.unique(stations):
+            p = mesh.nodes[vertices[stations == station]]
+            p = p[np.argsort(p @ chord_direction)]
+            segments.append(p)
+        mids = np.mean(segments, axis=1)
+        fraction = np.dot(target - mids[0], axis) / np.dot(mids[1] - mids[0], axis)
+        segment = segments[0] + fraction * (segments[1] - segments[0])
+        chain.append(segment[0])
+    chain.append(segment[-1])
+    return np.asarray(chain)
+
+
+def _section_chain(mesh, panels, target, axis, chord_direction):
+    """Return the chain points of one side of a reporting strip.
+
+    Each chordwise panel gives the two points of the section plane: the
+    linear interpolation between the midpoints of its two spanwise node
+    pairs at the target span position.
+
+    Parameters
+    ----------
+    mesh : PanelMesh
+        Mesh of the surface.
+    panels : numpy.ndarray
+        Panel indices of one side of the selected strip row, in chord
+        order [-].
+    target : numpy.ndarray
+        Midspan point [m] of the reporting strip.
+    axis : numpy.ndarray
+        Span axis [m] of the reporting strip (unit vector).
+    chord_direction : numpy.ndarray
+        Chord direction of the reporting strip in geometry axes [-].
+
+    Returns
+    -------
+    numpy.ndarray
+        The first section point of each panel and the last one of the last
+        panel [m], shape (len(panels) + 1, 3).
+    """
+    vertices = mesh.panels[panels]
+    stations = mesh.node_station[vertices]
+    order = np.argsort(stations, axis=1)
+    ordered = np.take_along_axis(stations, order, axis=1)
+    regular = (
+        (ordered[:, 0] == ordered[:, 1])
+        & (ordered[:, 2] == ordered[:, 3])
+        & (ordered[:, 1] != ordered[:, 2])
+    )
+    if not np.all(regular):
+        # Degenerate panels keep the direct path.
+        return _section_chain_direct(mesh, panels, target, axis, chord_direction)
+    first = np.take_along_axis(vertices, order[:, :2], axis=1)
+    second = np.take_along_axis(vertices, order[:, 2:], axis=1)
+    segment0 = _sorted_along(mesh.nodes[first], chord_direction)
+    segment1 = _sorted_along(mesh.nodes[second], chord_direction)
+    mid0 = (segment0[:, 0] + segment0[:, 1]) / 2.0
+    mid1 = (segment1[:, 0] + segment1[:, 1]) / 2.0
+    fraction = ((target - mid0) @ axis) / ((mid1 - mid0) @ axis)
+    segment = segment0 + fraction[:, None, None] * (segment1 - segment0)
+    return np.vstack([segment[:, 0], segment[-1, -1]])
+
+
+def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_images=None, cache=None):
     """Return the midspan section polygon and the section ground line of reporting strips.
 
     Panel metadata selects the upper and lower chordwise segments. The
@@ -1880,7 +2017,37 @@ def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_image
     Coordinates are projected into the clean section frame and divided by
     chord [m]. A strip with images has the ground line of its section
     plane (unit normal and offset [chord]); the other strips have None.
+
+    Parameters
+    ----------
+    mesh : PanelMesh
+        Mesh of the surface.
+    maps : list of numpy.ndarray
+        Panel indices of each reporting strip.
+    lattice : VortexLattice
+        Lattice that holds the strip frames.
+    strips : numpy.ndarray
+        Lattice strip index of each map.
+    ground : GroundPlane, optional
+        Ground plane.
+    with_images : numpy.ndarray, optional
+        True for each strip that has an image in the ground.
+    cache : dict, optional
+        Cache of the results, keyed by the content of every input array.
+        An edited input misses the cache. The cached arrays are read-only.
+
+    Returns
+    -------
+    list of tuple
+        The section coordinates [chord] and the section ground line
+        (unit normal, offset [chord]) or None of each strip.
     """
+    key = None
+    if cache is not None:
+        key = _polygon_cache_key(mesh, maps, lattice, strips, ground, with_images)
+        hit = cache.get(key)
+        if hit is not None:
+            return list(hit)
     out = []
     for index, (ids, strip) in enumerate(zip(maps, strips)):
         ids = np.asarray(ids, dtype=int)
@@ -1896,24 +2063,11 @@ def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_image
         row = rows[np.argmin(distances)]
         skin = skin[mesh.strip[skin] == row]
         chains = []
+        chord_direction = lattice.chord_dir[strip]
         for side in (1, -1):
             panels = skin[mesh.side[skin] == side]
             panels = panels[np.argsort(mesh.chord_index[panels])]
-            chain = []
-            for pid in panels:
-                vertices = mesh.panels[pid]
-                stations = mesh.node_station[vertices]
-                segments = []
-                for station in np.unique(stations):
-                    p = mesh.nodes[vertices[stations == station]]
-                    p = p[np.argsort(p @ lattice.chord_dir[strip])]
-                    segments.append(p)
-                mids = np.mean(segments, axis=1)
-                fraction = np.dot(target - mids[0], axis) / np.dot(mids[1] - mids[0], axis)
-                segment = segments[0] + fraction * (segments[1] - segments[0])
-                chain.append(segment[0])
-            chain.append(segment[-1])
-            chains.append(np.asarray(chain))
+            chains.append(_section_chain(mesh, panels, target, axis, chord_direction))
         polygon = np.vstack([chains[0][::-1], chains[1][1:]])
         origin = 0.5 * (lattice.le_left[strip] + lattice.le_right[strip])
         relative = (polygon - origin) / lattice.chord[strip]
@@ -1927,10 +2081,17 @@ def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_image
             offset = (ground.offset - ground.normal @ origin) / (lattice.chord[strip] * norm)
             section_ground = ng / norm, offset
         out.append((coords, section_ground))
+    if cache is not None:
+        for coords, section_ground in out:
+            coords.setflags(write=False)
+            if section_ground is not None:
+                section_ground[0].setflags(write=False)
+        cache[key] = tuple(out)
     return out
 
 
-def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=None, curves=False):
+def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=None, curves=False,
+                         cache=None):
     """Solve the actual midspan section polygons of reporting strips in 2D.
 
     The polygons come from :func:`_panel_section_polygons`. A strip with
@@ -1942,11 +2103,14 @@ def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=N
     strip: the pitch curve (:class:`_GroundPitchCurve`) of a strip with
     images, the free-air curve (:class:`_FreeSectionCurve`) of the other
     strips. Strips with the same polygon and ground line share one curve.
+    The optional *cache* is the polygon cache of
+    :func:`_panel_section_polygons`.
     """
     slopes, zeros, moments, pitch_curves = [], [], [], []
     memo = {}
     curve_memo = {}
-    for coords, section_ground in _panel_section_polygons(mesh, maps, lattice, strips, ground, with_images):
+    for coords, section_ground in _panel_section_polygons(mesh, maps, lattice, strips, ground, with_images,
+                                                          cache=cache):
         key = (np.round(coords, 12).tobytes(), None if section_ground is None
                else tuple(np.round(np.r_[section_ground[0], section_ground[1]], 12)))
         if key not in memo:

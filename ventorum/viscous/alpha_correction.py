@@ -3631,6 +3631,7 @@ class _PanelCoupling:
         self.first_positive = None
         self.negative_started = False
         self.last_factorization_count = 0
+        self._polygon_cache = {}
 
     @staticmethod
     def _metadata_lattice(aircraft, settings):
@@ -3791,7 +3792,8 @@ class _PanelCoupling:
         """
         from ventorum.solvers.panel3d import _ConvergedSectionCurve, _panel_section_polygons
 
-        polygons = _panel_section_polygons(self.reference_mesh, self.reference_maps, self.lattice, self.strips)
+        polygons = _panel_section_polygons(self.reference_mesh, self.reference_maps, self.lattice, self.strips,
+                                           cache=self._polygon_cache)
         out = []
         for (coords, _), curve, images in zip(polygons, curves, uses_height):
             height = getattr(curve, "height", None) if (ground is not None and images) else None
@@ -3818,6 +3820,7 @@ class _PanelCoupling:
         if np.any(uses_height):
             return _panel_section_lines(
                 self.geometry.mesh, self.maps, self.lattice, self.strips, ground, uses_height, curves=True,
+                cache=self._polygon_cache,
             )
         return self.slope, self.zero, self.moment, self.curves
 
