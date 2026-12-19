@@ -2678,10 +2678,12 @@ def _wake_normal_rhs(
         if ground is None:
             vn += ring_normal_influence(cp, normal_bc, wc, rc_c, backend=backend) @ wg
         else:
-            # One call for the real rings and the image rings with negated strengths.
+            # One call for the real rings and the image rings with negated
+            # strengths. The image rings have the same strip radii in the same
+            # order, so the prepared core of the real rings serves both.
             wc_all = np.concatenate([wc, ground.reflect_points(wc)], axis=0)
             wg_all = np.concatenate([wg, -wg])
-            vn += ring_normal_influence(cp, normal_bc, wc_all, _concat_ring_rc(rc_c, wc.shape[0]), backend=backend) @ wg_all
+            vn += ring_normal_influence(cp, normal_bc, wc_all, rc_c, backend=backend) @ wg_all
     return vn
 
 
@@ -2714,7 +2716,15 @@ def _wake_velocity_at(
             if wc_img is None:
                 v_out[i0:i1] += _ring_velocity_sum(Pc, wc, rc_c, wg, backend=backend)
             else:
-                v_out[i0:i1] += _ring_velocity_sum_pair(Pc, wc, wc_img, rc_c, wg, backend=backend)
+                # The image rings repeat the strip radii of the real rings, so
+                # the prepared core of the real rings serves the doubled set.
+                v_out[i0:i1] += _ring_velocity_sum(
+                    Pc,
+                    np.concatenate([wc, wc_img], axis=0),
+                    rc_c,
+                    np.concatenate([wg, -wg]),
+                    backend=backend,
+                )
     return v_out
 
 
