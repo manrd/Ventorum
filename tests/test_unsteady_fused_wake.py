@@ -310,3 +310,75 @@ def test_wake_velocity_calls_one_kernel_in_free_air(monkeypatch, real_wake):
     assert run(ground, "numba") == n_points * n_chunks
     assert run(None, "numpy") == n_points * n_chunks
 
+
+@pytest.mark.parametrize("rc_mode", ["scalar", "strip", "pair"])
+def test_fused_normal_sum_matches_influence(rc_mode):
+    """The fused normal sum equals the influence matrix product on random data."""
+    P, corners, gamma, normals = _random_wake()
+    rows, strips = corners.shape[:2]
+    m = P.shape[0]
+    flat = corners.reshape(-1, 4, 3)
+    g = gamma.ravel()
+    rng = np.random.default_rng(13)
+    if rc_mode == "scalar":
+        rc, rc_all = 0.012, 0.012
+    elif rc_mode == "strip":
+        rc = rng.uniform(1e-3, 5e-2, strips)
+        rc_all = np.tile(rc, rows)
+    else:
+        rc = rng.uniform(1e-3, 5e-2, (m, strips))
+        rc_all = np.tile(rc, (1, rows))
+    prepared = td._WakeCoreCache(strips, "numba").get(rc, rows, 0, m)
+    got = td._fused_normal_sum(P, normals, flat, g, prepared)
+    ref = VR.ring_normal_influence(P, normals, flat, rc_all, backend="numba") @ g
+    rel = float(np.max(np.abs(got - ref))) / max(float(np.max(np.abs(ref))), 1e-300)
+    print(f"fused normal sum against influence ({rc_mode}): {rel:.3e}")
+    assert rel <= KERNEL_RTOL
+
+
+def test_fused_normal_sum_matches_influence_real(real_wake):
+    """The fused normal sum equals the influence matrix product on real wake data."""
+    data = real_wake["n"]
+    rows, strips = data["wake_corners"].shape[:2]
+    flat = data["wake_corners"].reshape(-1, 4, 3)
+    g = data["wake_gamma"].ravel()
+    prepared = td._WakeCoreCache(strips, "numba").get(data["rc_wake"], rows, 0, data["cp"].shape[0])
+    got = td._fused_normal_sum(data["cp"], data["normal_bc"], flat, g, prepared)
+    rc = np.asarray(data["rc_wake"], dtype=np.float64)
+    rc_all = 0.01 if rc.ndim == 0 else (np.tile(rc, rows) if rc.ndim == 1 else np.tile(rc, (1, rows)))
+    ref = _chunked_normal_sum(data["cp"], data["normal_bc"], flat, g, rc_all)
+    rel = float(np.max(np.abs(got - ref))) / max(float(np.max(np.abs(ref))), 1e-300)
+    print(f"fused normal sum against chunked (real): {rel:.3e}")
+    assert rel <= KERNEL_RTOL
+
+
+def test_wake_normal_calls_one_kernel_in_free_air(monkeypatch, real_wake):
+    """Free air Numba makes one fused normal call; ground and numpy keep the chunks."""
+    data = real_wake["n"]
+    calls = {"matrix": 0, "fused": 0}
+    orig_matrix = td.ring_normal_influence
+    orig_fused = td._fused_normal_sum
+
+    def count_matrix(*args, **kwargs):
+        calls["matrix"] += 1
+        return orig_matrix(*args, **kwargs)
+
+    def count_fused(*args, **kwargs):
+        calls["fused"] += 1
+        return orig_fused(*args, **kwargs)
+
+    monkeypatch.setattr(td, "ring_normal_influence", count_matrix)
+    monkeypatch.setattr(td, "_fused_normal_sum", count_fused)
+    ground = GroundPlane(normal=np.array([0.0, 0.0, 1.0]), offset=-1.0)
+    n_chunks = len(range(0, data["n_active"], td._WAKE_ROW_CHUNK))
+    args = (data["cp"], data["normal_bc"], data["wake_corners"], data["wake_gamma"], data["n_active"], data["rc_wake"])
+
+    def run(ground_plane, backend):
+        calls.update(matrix=0, fused=0)
+        td._wake_normal_rhs(*args, ground=ground_plane, backend=backend)
+        return dict(calls)
+
+    assert run(None, "numba") == {"matrix": 0, "fused": 1}
+    assert run(ground, "numba") == {"matrix": n_chunks, "fused": 0}
+    assert run(None, "numpy") == {"matrix": n_chunks, "fused": 0}
+

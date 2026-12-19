@@ -120,6 +120,7 @@ from typing import Any
 import numpy as np
 from scipy import linalg as sl
 
+from ventorum.aero import vortex_ring_numba as _ring_nb
 from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
 from ventorum.aero.system import (
     GroundPlane,
@@ -2653,6 +2654,54 @@ def _bound_velocity_at(
     return v_out
 
 
+def _fused_normal_sum(
+    P: np.ndarray,
+    normals: np.ndarray,
+    corners: np.ndarray,
+    gamma: np.ndarray,
+    rc: _PreparedRingCore | np.ndarray | float,
+) -> np.ndarray:
+    """Return ``sum_j gamma_j (v_ij . n_i)`` with the fused Numba ring kernel.
+
+    Straight rings only. The kernel accumulates the normal influence per
+    evaluation point, so it never writes the ``(M, N)`` influence matrix.
+
+    Parameters
+    ----------
+    P : numpy.ndarray
+        Evaluation points [m], shape ``(M, 3)``.
+    normals : numpy.ndarray
+        Unit normal vectors at *P* [-], shape ``(M, 3)``.
+    corners : numpy.ndarray
+        Ring corner coordinates [m], shape ``(N, 4, 3)``.
+    gamma : numpy.ndarray
+        Ring circulations [m^2/s], shape ``(N,)``.
+    rc : _PreparedRingCore, numpy.ndarray or float
+        Core radius [m], scalar, shape ``(N,)`` or shape ``(M, N)``, or an
+        internal prepared core that reuses its packed squares [m^2].
+
+    Returns
+    -------
+    numpy.ndarray
+        Strength-weighted normal velocity [m/s], shape ``(M,)``.
+    """
+    m, n = P.shape[0], corners.shape[0]
+    if isinstance(rc, _PreparedRingCore):
+        if rc.packed is None:
+            rc.packed = _ring_nb.pack_rc2(rc.rc, m, n)
+        rc2, rc_is_2d = rc.packed
+    else:
+        rc2, rc_is_2d = _ring_nb.pack_rc2(rc, m, n)
+    return _ring_nb.ring_normal_sum_kernel(
+        np.ascontiguousarray(P),
+        np.ascontiguousarray(normals),
+        np.ascontiguousarray(corners),
+        np.ascontiguousarray(gamma),
+        rc2,
+        rc_is_2d,
+    )
+
+
 def _wake_normal_rhs(
     cp: np.ndarray,
     normal_bc: np.ndarray,
@@ -2669,6 +2718,15 @@ def _wake_normal_rhs(
     if core_cache is None:
         core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     vn = np.zeros(cp.shape[0], dtype=np.float64)
+    if n_active > 0 and ground is None and _ring_backend(backend) == "numba":
+        # Numba, straight rings, no ground: one fused kernel call over all
+        # active rows. It accumulates gamma_j (v_ij . n_i) per point, so the
+        # (M, N) influence matrix is never written.
+        wc = wake_corners[:n_active].reshape(-1, 4, 3)
+        wg = wake_gamma[:n_active].ravel()
+        rc_c = core_cache.get(rc_wake, n_active, 0, cp.shape[0])
+        vn += _fused_normal_sum(cp, normal_bc, wc, wg, rc_c)
+        return vn
     for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
         r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
         n_chunk = r1 - r0
