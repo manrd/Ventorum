@@ -158,6 +158,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import math
 import re
 import time
 import warnings
@@ -2003,6 +2004,126 @@ def _stall_tags(previous, multiple, single, surfaces):
     return tags
 
 
+#: Relative distance to a double root of a section cubic that uses the
+#: reference solver [-]. Below it the closed form loses digits.
+_CROSSING_DISC_EPS = 1e-12
+
+#: Distance to an interval end, in units of the interval, that uses the
+#: reference solver [-].
+_CROSSING_END_EPS = 64 * np.finfo(float).eps
+
+
+def _cubic_roots(k0: float, k1: float, k2: float, k3: float, width: float) -> tuple[list[float], bool]:
+    """Return the real roots in ``[0, width]`` of ``k0 s^3 + k1 s^2 + k2 s + k3``.
+
+    Scale the polynomial to ``t = s / width`` in [0, 1] and solve it in
+    closed form: the trigonometric form for three real roots, Cardano's
+    formula for one real root and for a double root at a zero
+    discriminant (Press et al. 2007, Numerical Recipes, 3rd ed.,
+    section 5.6). Two Newton steps on the scaled polynomial give each
+    root to round-off. A cubic or quadratic term that is below the
+    round-off of the other terms on the interval is dropped, so the
+    degree falls to the polynomial that the interval resolves.
+
+    Parameters
+    ----------
+    k0, k1, k2, k3 : float
+        Coefficients of the cubic in the offset s [rad] from the left
+        knot.
+    width : float
+        Width of the interval [rad].
+
+    Returns
+    -------
+    roots : list of float
+        Real roots in ``[0, width]`` [rad], ascending.
+    ambiguous : bool
+        True when a root is near a double root or near an interval end.
+        The closed form then loses digits, and the caller must use the
+        reference solver.
+    """
+    w2 = width * width
+    b0, b1, b2, b3 = k0 * w2 * width, k1 * w2, k2 * width, k3
+    a0, a1, a2, a3 = abs(b0), abs(b1), abs(b2), abs(b3)
+    if max(a0, a1, a2, a3) == 0.0:
+        return [], True
+    ambiguous = False
+    if a0 <= _CROSSING_END_EPS * max(a1, a2, a3):
+        # The cubic term is below the round-off of the others on [0, 1].
+        # The far roots can still move a close root, so use the reference.
+        b0 = 0.0
+        ambiguous = True
+    if b0 == 0.0:
+        if a1 <= _CROSSING_END_EPS * max(a2, a3):
+            b1 = 0.0
+            ambiguous = True
+        if b1 == 0.0:
+            roots = [0.0] if b2 == 0.0 and b3 == 0.0 else ([] if b2 == 0.0 else [-b3 / b2])
+            ambiguous = ambiguous or b2 == 0.0
+        else:
+            disc = b2 * b2 - 4.0 * b1 * b3
+            limit = _CROSSING_DISC_EPS * max(b2 * b2, abs(4.0 * b1 * b3))
+            if disc < 0.0:
+                roots = []
+                ambiguous = ambiguous or disc > -limit
+            elif disc == 0.0:
+                roots, ambiguous = [-b2 / (2.0 * b1)], True
+            else:
+                sq = math.sqrt(disc)
+                roots = sorted([(-b2 - sq) / (2.0 * b1), (-b2 + sq) / (2.0 * b1)])
+                ambiguous = ambiguous or disc <= limit
+    else:
+        a, b, c = b1 / b0, b2 / b0, b3 / b0
+        p = b - a * a / 3.0
+        q = 2.0 * a * a * a / 27.0 - a * b / 3.0 + c
+        half = 0.5 * q
+        cube = (p / 3.0) ** 3
+        disc = half * half + cube
+        ambiguous = ambiguous or abs(disc) <= _CROSSING_DISC_EPS * max(half * half, abs(cube))
+        if disc > 0.0:
+            sq = math.sqrt(disc)
+            u = math.cbrt(-half + sq)
+            v = math.cbrt(-half - sq)
+            roots = [u + v - a / 3.0]
+            # A critical point on the zero line is a grazing (double) root that
+            # the rounded coefficients can hide from the closed form.
+            qa, qb, qc = 3.0 * b0, 2.0 * b1, b2
+            turn_disc = qb * qb - 4.0 * qa * qc
+            if turn_disc >= 0.0:
+                sq = math.sqrt(turn_disc)
+                scale = abs(b0) + abs(b1) + abs(b2) + abs(b3)
+                for t in ((-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)):
+                    if 0.0 < t < 1.0 and abs(((b0 * t + b1) * t + b2) * t + b3) <= 1e-8 * scale:
+                        roots.append(t)
+        elif disc == 0.0:
+            u = math.cbrt(-half)
+            roots = [2.0 * u - a / 3.0, -u - a / 3.0]
+        else:
+            r = math.sqrt(-cube)
+            phi = math.acos(max(-1.0, min(1.0, -half / r)))
+            radius = 2.0 * math.sqrt(-p / 3.0)
+            roots = [radius * math.cos((phi + 2.0 * math.pi * k) / 3.0) - a / 3.0 for k in range(3)]
+        polished = []
+        for t in roots:
+            for _ in range(2):
+                f = ((b0 * t + b1) * t + b2) * t + b3
+                fp = (3.0 * b0 * t + 2.0 * b1) * t + b2
+                if fp == 0.0:
+                    break
+                step = f / fp
+                if step == 0.0:
+                    break
+                t -= step
+            polished.append(t)
+        roots = polished
+    for t in roots:
+        if -_CROSSING_END_EPS <= t <= 1.0 + _CROSSING_END_EPS and min(abs(t), abs(t - 1.0)) <= _CROSSING_END_EPS:
+            ambiguous = True
+            break
+    roots.sort()
+    return [t * width for t in roots if 0.0 <= t <= 1.0], ambiguous
+
+
 class _SectionTrajectory:
     """Intersect a strip trajectory with the PCHIP lift curve at every step.
 
@@ -2031,18 +2152,57 @@ class _SectionTrajectory:
         np.maximum.at(self.high, j, self.curve(extrema))
         self.lower = _alpha_cl_extremum(polar, circulation, negative=True)
         self.upper = _alpha_cl_extremum(polar, circulation)
+        self._pieces: dict[int, tuple[float, ...]] = {}
+
+    def _piece(self, j: int) -> tuple[float, ...]:
+        """Return the coefficients and bounds of interval *j*, kept after the first use.
+
+        The curve of a trajectory does not change, so an interval has the
+        same coefficients at every crossing call. The stored Python floats
+        avoid the extraction of the coefficients from the array per call.
+        """
+        data = self._pieces.get(j)
+        if data is None:
+            k0, k1, k2, k3 = (float(v) for v in self.curve.c[:, j])
+            lo, hi = float(self.curve.x[j]), float(self.curve.x[j + 1])
+            data = (k0, k1, k2, k3, lo, hi, hi - lo)
+            self._pieces[j] = data
+        return data
 
     def crossings(self, intercept):
-        """Return the crossing angles [rad] for the intercept Cl + d delta [-]."""
-        intervals = np.flatnonzero((self.low <= intercept) & (intercept <= self.high))
-        roots = []
-        for j in intervals:
-            part = PPoly.construct_fast(self.curve.c[:, j:j + 1], self.curve.x[j:j + 2], extrapolate=False)
-            roots.extend(part.solve(intercept, discontinuity=False))
-        roots = np.asarray(roots)
-        roots = roots[np.isfinite(roots)]
-        # Two adjacent segments can give the same root at a knot.
-        return roots[np.r_[True, np.diff(roots) > 1e-12]] if roots.size else roots
+        """Return the crossing angles [rad] for the intercept Cl + d delta [-].
+
+        Each piece of the curve is a cubic in the offset s [rad] from its
+        left knot. Solve it in closed form (see :func:`_cubic_roots`).
+        """
+        y = float(intercept)
+        indices = np.flatnonzero((self.low <= y) & (y <= self.high)).tolist()
+        if not indices:
+            return np.empty(0)
+        roots: list[float] = []
+        for j in indices:
+            k0, k1, k2, k3, lo, hi, width = self._piece(j)
+            found, ambiguous = _cubic_roots(k0, k1, k2, k3 - y, width)
+            if ambiguous:
+                # The reference solver: the closed form loses digits near a
+                # double root or an interval end.
+                part = PPoly.construct_fast(self.curve.c[:, j:j + 1], self.curve.x[j:j + 2], extrapolate=False)
+                found = [float(r) - lo for r in part.solve(y, discontinuity=False) if lo <= r <= hi]
+            for s in found:
+                r = lo + s
+                if math.isfinite(r):
+                    roots.append(lo if r < lo else (hi if r > hi else r))
+        if len(roots) <= 1:
+            return np.asarray(roots, dtype=float)
+        roots.sort()
+        out = [roots[0]]
+        previous = roots[0]
+        for r in roots[1:]:
+            # Two adjacent segments can give the same root at a knot.
+            if r - previous > 1e-12:
+                out.append(r)
+            previous = r
+        return np.asarray(out, dtype=float)
 
     def stalled(self, angle):
         """Test the angle [rad] against both interior lift extrema."""

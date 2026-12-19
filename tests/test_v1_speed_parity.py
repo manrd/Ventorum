@@ -609,6 +609,145 @@ def test_shared_load_geometry_needs_the_same_field_objects():
     assert _shared_loads_geometry(lattice) is store
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Crossings of the post-stall trajectory with the lift curve
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _scipy_crossings(line, intercept):
+    """Return the crossings from the roots of scipy.interpolate.PPoly, interval by interval (reference)."""
+    from scipy.interpolate import PPoly
+
+    intervals = np.flatnonzero((line.low <= intercept) & (intercept <= line.high))
+    roots = []
+    for j in intervals:
+        part = PPoly.construct_fast(line.curve.c[:, j:j + 1], line.curve.x[j:j + 2], extrapolate=False)
+        roots.extend(part.solve(intercept, discontinuity=False))
+    roots = np.asarray(roots)
+    roots = roots[np.isfinite(roots)]
+    return roots[np.r_[True, np.diff(roots) > 1e-12]] if roots.size else roots
+
+
+def _trajectories():
+    """Return trajectory lines of the post-stall polar and of the stalling polar [rad]."""
+    from ventorum.viscous.alpha_correction import _SectionTrajectory
+
+    lines = []
+    for polar in (_post_stall_polar(), _stalling_table()):
+        for d in (0.2, 1.0, 3.0, 6.0):
+            for slope in (2 * np.pi, 5.0):
+                lines.append(_SectionTrajectory(polar, False, np.radians(-1.0), slope, d))
+    return lines
+
+
+def test_crossings_match_the_roots_of_each_cubic():
+    """Generic intercepts: the same crossings as the reference roots, to round-off of the angle."""
+    rng = np.random.default_rng(7)
+    checked = 0
+    for line in _trajectories():
+        y_knots = line.curve(line.curve.x)
+        values = np.r_[y_knots, line.low, line.high]
+        for y in rng.uniform(np.min(line.low) - 0.1, np.max(line.high) + 0.1, 400):
+            # Leave out intercepts within 1e-9 of a knot or an extremum value: there a
+            # crossing at a knot or a grazing crossing depends on round-off.
+            if np.min(np.abs(values - y)) < 1e-9:
+                continue
+            got = line.crossings(y)
+            want = _scipy_crossings(line, y)
+            assert got.size == want.size, (y, got, want)
+            np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
+            # Each crossing is a root of the curve to round-off.
+            np.testing.assert_allclose(line.curve(got), y, rtol=0, atol=1e-12)
+            checked += got.size
+    assert checked > 1000
+
+
+def _crossing_clusters(roots, tol):
+    """Return the mean of each group of crossings closer than tol [rad]."""
+    groups = []
+    for r in np.sort(np.asarray(roots, dtype=float)):
+        if groups and r - groups[-1][-1] <= tol:
+            groups[-1].append(r)
+        else:
+            groups.append([r])
+    return np.array([np.mean(g) for g in groups]) if groups else np.empty(0)
+
+
+def test_crossings_at_knots_and_extrema():
+    """An intercept at a knot value or at an interior extremum gives the reference crossings.
+
+    A root at a knot or an extremum is ill-conditioned: the two methods can
+    give it once or twice, and its last digits depend on the rounding of the
+    coefficients. The test compares the groups of crossings (1e-5 rad).
+    """
+    for line in _trajectories():
+        x = line.curve.x
+        for k in range(1, x.size - 1, 7):
+            y = float(line.curve(x[k]))
+            got = line.crossings(y)
+            want = _scipy_crossings(line, y)
+            np.testing.assert_allclose(_crossing_clusters(got, 1e-5), _crossing_clusters(want, 1e-5),
+                                       rtol=0, atol=1e-9)
+            assert np.all(np.diff(got) > 1e-12)
+        turns = line.curve.derivative().roots(extrapolate=False)
+        for t in turns[np.isfinite(turns)]:
+            y = float(line.curve(t))
+            got = line.crossings(y)
+            want = _scipy_crossings(line, y)
+            np.testing.assert_allclose(_crossing_clusters(got, 1e-5), _crossing_clusters(want, 1e-5),
+                                       rtol=0, atol=1e-9)
+
+
+def test_crossings_of_special_cubics():
+    """One, two and three crossings, double and triple roots, near-tangent and degenerate cubics.
+
+    A root of multiplicity m has the round-off eps**(1/m) of the coefficients.
+    The reference solver (scipy PPoly.solve) can return such a root once,
+    twice or not at all. The test requires that no reference crossing is lost
+    and that an added crossing is a real one (the curve is at the intercept
+    there).
+    """
+    from scipy.interpolate import PPoly
+
+    from ventorum.viscous.alpha_correction import _SectionTrajectory
+
+    def line_of(coefficients, x):
+        line = object.__new__(_SectionTrajectory)
+        line.curve = PPoly(np.asarray(coefficients, dtype=float).reshape(4, -1), np.asarray(x, dtype=float))
+        y = line.curve(line.curve.x)
+        line.low, line.high = np.minimum(y[1:], y[:-1]) - 1.0, np.maximum(y[1:], y[:-1]) + 1.0
+        line._pieces = {}
+        return line
+
+    def cubic(roots, lead=1.0):
+        return lead * np.poly(roots)
+
+    # (coefficients, tolerance [rad]).
+    cases = [
+        (cubic([0.3, 0.5, 0.8]), 1e-15),                               # three simple roots
+        (cubic([0.3, 0.3, 0.8]), 1e-7),                                # double root
+        (cubic([0.5, 0.5, 0.5]), 2e-5),                                # triple root
+        (np.r_[0.0, np.poly([0.4, 0.7])], 1e-15),                      # quadratic
+        (np.r_[1e-14, np.poly([0.4, 0.7])], 1e-13),                    # nearly quadratic
+        ([0.0, 0.0, 2.0, -1.0], 0.0),                                  # linear
+        ([0.0, 0.0, 0.0, 1.0], 0.0),                                   # constant, no crossing
+        ([0.0, 0.0, 0.0, 0.0], 0.0),                                   # zero polynomial
+        (cubic([0.0, 0.5, 2.0]), 1e-15),                               # roots at the left end
+        (cubic([1.0, 0.25, -3.0]), 1e-15),                             # root at the right end
+        (cubic([0.3, 0.3, 0.8]) + [0, 0, 0, 1e-12], 1e-9),             # near tangent
+        (cubic([0.3, 0.3, 0.8]) - [0, 0, 0, 1e-12], 1e-15),            # near tangent, no crossing near 0.3
+    ]
+    for coefficients, tol in cases:
+        line = line_of(coefficients, [0.0, 1.0])
+        got = line.crossings(0.0)
+        want = _scipy_crossings(line, 0.0)
+        for w in want:
+            assert got.size and np.min(np.abs(got - w)) <= max(tol, 1e-12), (coefficients, w, got, want)
+        for g in got:
+            if not (want.size and np.min(np.abs(want - g)) <= max(tol, 1e-12)):
+                # An added crossing must be a root of the curve.
+                assert abs(float(line.curve(g))) <= 1e-6, (coefficients, g, got, want)
+
+
 if __name__ == "__main__":
     import os
     import tempfile
