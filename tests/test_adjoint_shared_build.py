@@ -176,6 +176,35 @@ def test_recover_xi_equals_the_strip_loop_on_synthetic_strips(n_c: int, monkeypa
         assert any(np.any(new[k] == hinges[k]) for k in hit)
 
 
+def test_recover_xi_takes_the_base_at_the_exact_tolerance_border(monkeypatch) -> None:
+    """A strip whose largest deviation from the base equals the tolerance takes the base, as in the strip loop."""
+    from ventorum.geometry.lattice import _chordwise_fractions
+
+    n_c = 4
+    base = _chordwise_fractions(n_c, "uniform")
+    xi = base.copy()
+    xi[2] += 3e-9
+    chord = np.array([1.0])
+    length = np.diff(xi)[None, :] * chord[:, None]
+    lattice = SimpleNamespace(geom_cache={}, n_strips=1, n_chord=n_c, chord=chord,
+                              panel_length=length.reshape(-1), collocation="vlm")
+    recovered = np.zeros(n_c + 1)
+    recovered[1:] = np.cumsum(length[0])
+    recovered[-1] = 1.0
+    dev = float(np.max(np.abs(base - recovered)))
+    step = float(np.min(np.diff(base)))
+    rtol = dev / step
+    for _ in range(64):
+        if rtol * step == dev:
+            break
+        rtol = float(np.nextafter(rtol, np.inf if rtol * step < dev else -np.inf))
+    assert dev > 0.0 and rtol * step == dev
+    monkeypatch.setattr(adjoint, "_XI_NODE_RTOL", rtol)
+    new = adjoint._recover_xi(lattice)
+    _assert_bitwise(new, _recover_xi_loop(lattice))
+    _assert_bitwise(new[0], base)
+
+
 def test_recover_xi_returns_a_copy_of_the_fitted_grid() -> None:
     """A lattice with stored fractions returns a copy of them (no recovery)."""
     lattice, _ = _synthetic_strips(4, 3)

@@ -1071,7 +1071,9 @@ def build_reference(
     float32 accuracy within the round-off and are slower; they stay here
     for comparisons only. *layout* is a result of :func:`_reference_layout`
     for the same aircraft, settings, lattice and symmetry flag; another
-    layout, or None, makes a new one.
+    layout, or None, makes a new one. A layout is a snapshot of these
+    objects: do not use it after an edit of one of them (the gradient
+    functions make it and use it in one call).
     """
     import torch
 
@@ -1153,7 +1155,7 @@ def build_reference(
     if "body_model" in lattice.geom_cache:
         build["body_model"] = lattice.geom_cache["body_model"]
         build["body_panels"] = panel_strip
-        build["body_unknowns"] = strip_of_unknown
+        build["body_unknowns"] = strip_of_unknown.copy()
     if collocation == "llt":
         build["llt_own"] = _l(layout["llt_own"])
     # Strip edges of the flap strips whose hinge point is not a leg node
@@ -1225,8 +1227,6 @@ def build_reference(
         "ref_point": ref_point.copy(),
     }
     return TorchReference(build), base
-
-
 
 
 def make_input_tensors(
