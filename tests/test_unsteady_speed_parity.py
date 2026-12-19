@@ -294,12 +294,20 @@ def _load_golden() -> dict[str, dict[str, list]]:
     return json.loads(_GOLDEN_PATH.read_text(encoding="utf-8"))
 
 
-def _assert_case(case: str, *, exact: bool = False, rtol: float = 0.0) -> None:
+def _assert_case(
+    case: str,
+    *,
+    exact: bool = False,
+    rtol: float = 0.0,
+    atol: float | None = None,
+) -> None:
     """Compare one case with its pinned values.
 
     ``exact`` requires bit equality. Otherwise the largest absolute
-    difference must be below ``rtol`` times the largest value of the field,
-    which is a relative tolerance that stays meaningful near zero.
+    difference must be below ``rtol`` times the largest value of the field
+    plus ``atol``, which is a relative tolerance that stays meaningful near
+    zero. With ``atol`` None the floor is ``rtol`` times the largest value of
+    the field, as before.
     """
     golden = _load_golden()[case]
     parts = _case_parts(case)
@@ -312,8 +320,12 @@ def _assert_case(case: str, *, exact: bool = False, rtol: float = 0.0) -> None:
         if exact:
             np.testing.assert_array_equal(got, want, err_msg=msg)
         else:
-            scale = max(float(np.max(np.abs(want))), 1e-300)
-            np.testing.assert_allclose(got, want, rtol=rtol, atol=rtol * scale, err_msg=msg)
+            if atol is None:
+                scale = max(float(np.max(np.abs(want))), 1e-300)
+                floor = rtol * scale
+            else:
+                floor = atol
+            np.testing.assert_allclose(got, want, rtol=rtol, atol=floor, err_msg=msg)
 
 
 # ---------------------------------------------------------------------------
@@ -489,8 +501,18 @@ def test_flap_march_parity():
 
 @pytest.mark.slow
 def test_harmonic_parity():
-    """The harmonic derivatives keep their base results bit for bit."""
-    _assert_case("harmonic_dd", exact=True)
+    """The harmonic derivatives keep their base results within a thread-independent tolerance.
+
+    The solver result of this case changes in the last bits with the number
+    of numba and BLAS threads; the base commit shows the same dependence.
+    Measured against the pinned values at 1, 2, 4 and 12 threads: the largest
+    relative difference of a field that is not numerically zero is 2.8e-10
+    (a field of magnitude 2.5e-7), the largest absolute difference is 3.6e-15,
+    and the largest absolute difference of a field below 1e-8 is 2.1e-16.
+    ``rtol=1e-9`` and ``atol=1e-15`` cover these with margin. Every other case
+    stays bit-exact.
+    """
+    _assert_case("harmonic_dd", rtol=1e-9, atol=1e-15)
 
 
 @pytest.mark.slow
