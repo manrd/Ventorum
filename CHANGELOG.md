@@ -10,6 +10,16 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Speed up the V1 viscous coupling of the vortex-lattice and lifting-line
+  paths: solve equal strip sections once and keep them per lattice, share
+  the load geometry of the V1 load lattices, find the crossings of the
+  post-stall sweep in closed form, read the lift lookup coefficients once
+  per column, vectorise the per-strip ground and polar loops, and build
+  the polar interpolation curves when they are read (post-stall
+  lifting-line sweep about 1.45 times faster on a quiet machine; the
+  section, load and lookup steps 1.3 to 50 times faster). Results are
+  bit-identical, except the Newton residual histories of the post-stall
+  restarts (round-off, at most 8.3e-12).
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
@@ -393,6 +403,11 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The post-stall sweep of the lifting-line V1 coupling no longer drops a
+  crossing of the lift curve when the roots of one curve interval come in
+  descending order (a quadratic piece). Before, the duplicate check on
+  the unsorted roots removed a genuine root, so a restart could miss a
+  branch.
 - The PyTorch float32 developer path of the 3D panel kernels computes the triangle solid angles in float64 and rounds them to float32, as the Warp path does. Near panel corners its error fell from about 0.1 to the size of the Warp error. The public float32 refusal and all float64 results do not change.
 - The GPU 3D panel time march checks the argument types of the shared Warp doublet function when it builds its kernels, so a signature change gives an error instead of wrong loads. The GPU memory estimate of the march now uses the allocated wake workspace (304 B per wake panel instead of 288 B). Results do not change.
 - A body lattice keeps the geometry cache type of its surface lattice, so the trust wake-row cache is reused. Results do not change. New tests cover the GPU body cache history and a plateau in a custom lift curve of the fixed-lift option.
