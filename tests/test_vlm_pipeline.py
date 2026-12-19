@@ -65,11 +65,12 @@ def _assert_same_result(r, s):
 
 
 def _assert_close_result(r, s, rtol=1e-12, atol=1e-14):
-    """Compare two results with a relative tolerance (torch in ground effect).
+    """Compare two results with a relative tolerance.
 
-    The torch backend is not reproducible to the bit from one run to the
-    next, so its sweep angles are compared with a tolerance instead of
-    with ``numpy.array_equal``.
+    The torch backend in ground effect is not reproducible to the bit from
+    one run to the next, so its sweep angles are compared with a tolerance
+    instead of with ``numpy.array_equal``. The agent polar test also uses
+    this comparison.
     """
     for name in TOTALS:
         a, b = getattr(r.totals, name), getattr(s.totals, name)

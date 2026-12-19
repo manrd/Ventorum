@@ -145,7 +145,7 @@ def alpha_sweep(
         # part has the same value for every case, and each angle runs in a
         # worker with the kernel threads of the pool, so the results and
         # their dispatch records do not change.
-        results = [ex.submit(one, alpha_range[0]).result()]
+        results = [ex.submit(one, alpha_range[0]).result()] if len(alpha_range) else []
         results += ex.map(one, alpha_range[1:])
     if pb:
         pb.update(len(alpha_range))
