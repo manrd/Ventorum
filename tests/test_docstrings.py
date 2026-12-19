@@ -88,7 +88,10 @@ def test_dir_skips_a_submodule_whose_optional_package_is_missing(monkeypatch):
 
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
     monkeypatch.delitem(sys.modules, "ventorum.mdo", raising=False)
-    monkeypatch.delattr(vt, "mdo", raising=False)
+    # Remove a loaded submodule from the namespace directly: ``monkeypatch.delattr``
+    # calls ``hasattr``, which runs the lazy ``__getattr__`` and imports the module.
+    # Without OpenMDAO that import raises ImportError instead of AttributeError.
+    monkeypatch.delitem(vt.__dict__, "mdo", raising=False)
     monkeypatch.setitem(sys.modules, "openmdao", None)  # an import of openmdao raises ImportError
 
     assert "mdo" not in dir(vt)
