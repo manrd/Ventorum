@@ -257,6 +257,29 @@ def test_morino_section_solution_is_shared(monkeypatch):
         assert ground is None
 
 
+def test_section_curve_key_is_exact(monkeypatch):
+    """A lift curve belongs to the exact polygon bytes, not the rounded key."""
+    base = airfoil("0012", n_points=41).coords
+    near = base.copy()
+    near[0, 0] += 1e-14
+    assert np.round(base, 12).tobytes() == np.round(near, 12).tobytes()
+    assert base.tobytes() != near.tobytes()
+    polygons = [(base.copy(), None), (near.copy(), None), (base.copy(), None)]
+    monkeypatch.setattr(panel3d, "_panel_section_polygons", lambda *args, **kwargs: polygons)
+    calls = []
+    original = panel3d._morino_section_solution
+
+    def count(polygon, ground=None):
+        calls.append(np.asarray(polygon).tobytes())
+        return original(polygon, ground)
+
+    monkeypatch.setattr(panel3d, "_morino_section_solution", count)
+    _, _, _, curves = panel3d._panel_section_lines(None, None, None, None, curves=True)
+    assert curves[0] is curves[2]
+    assert curves[0] is not curves[1]
+    assert calls == [base.tobytes(), near.tobytes()]
+
+
 @pytest.mark.parametrize("height", [None, 0.5])
 # 59 deg is near the 60 deg limit of the curve: it needs the last valid knot.
 @pytest.mark.parametrize("angle_deg", [-4.0, 0.0, 3.5, 8.0, 14.0, 59.0])

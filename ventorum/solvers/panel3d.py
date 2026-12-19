@@ -2119,32 +2119,49 @@ def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=N
     With *curves* True, also return a list with the lift curve of each
     strip: the pitch curve (:class:`_GroundPitchCurve`) of a strip with
     images, the free-air curve (:class:`_FreeSectionCurve`) of the other
-    strips. Strips with the same polygon and ground line share one curve.
+    strips. Strips with the same polygon bytes and ground line share one
+    curve; the slopes and the moments are shared when the polygons agree
+    to 12 decimals.
     The optional *cache* is the polygon cache of
     :func:`_panel_section_polygons`.
     """
     slopes, zeros, moments, pitch_curves = [], [], [], []
     memo = {}
     curve_memo = {}
+    solution_memo = {}
     for coords, section_ground in _panel_section_polygons(mesh, maps, lattice, strips, ground, with_images,
                                                           cache=cache):
+        # The base memo shares the slopes and the moments of sections that
+        # agree to 12 decimals.
         key = (np.round(coords, 12).tobytes(), None if section_ground is None
                else tuple(np.round(np.r_[section_ground[0], section_ground[1]], 12)))
+        # A lift curve belongs to the exact section geometry.
+        exact = (coords.tobytes(), None if section_ground is None
+                 else (section_ground[0].tobytes(), section_ground[1]))
         if key not in memo:
             if section_ground is None:
                 solution = _morino_section_solution(coords)
-                memo[key] = (_section_line_data(*solution), solution)
+                solution_memo[exact] = solution
+                memo[key] = _section_line_data(*solution)
             else:
-                memo[key] = (_morino_section_ground_line(coords, section_ground), None)
-        (a, a0, cm), solution = memo[key]
+                memo[key] = _morino_section_ground_line(coords, section_ground)
+        a, a0, cm = memo[key]
         slopes.append(a)
         zeros.append(a0)
         moments.append(cm)
         if curves:
-            if key not in curve_memo:
-                curve_memo[key] = (_FreeSectionCurve(coords, solution) if section_ground is None
-                                   else _GroundPitchCurve(coords, _section_attitude_height(section_ground)[1]))
-            pitch_curves.append(curve_memo[key])
+            if exact not in curve_memo:
+                if section_ground is None:
+                    solution = solution_memo.get(exact)
+                    if solution is None:
+                        # The rounded key shared another polygon's solution.
+                        solution = _morino_section_solution(coords)
+                        solution_memo[exact] = solution
+                    curve_memo[exact] = _FreeSectionCurve(coords, solution)
+                else:
+                    curve_memo[exact] = _GroundPitchCurve(
+                        coords, _section_attitude_height(section_ground)[1])
+            pitch_curves.append(curve_memo[exact])
     if curves:
         return np.asarray(slopes), np.asarray(zeros), np.asarray(moments), pitch_curves
     return np.asarray(slopes), np.asarray(zeros), np.asarray(moments)
