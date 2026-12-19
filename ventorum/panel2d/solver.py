@@ -864,7 +864,15 @@ def _assembly_functions() -> tuple:
 
 
 def _assembly_unchanged() -> bool:
-    """Return True when no function of the matrix assembly is replaced (for example by a test)."""
+    """Return True when no function of the matrix assembly is replaced (for example by a test).
+
+    The check compares each function with the one that the module defined at
+    import. It does not track module constants (for example
+    ``influence._TWO_PI``) or the values that a function reads from a global
+    name. A test that changes such a constant must set ``_MATRIX_CACHE =
+    False`` or empty ``_matrices``, because a cached matrix does not follow
+    the constant.
+    """
     return all(ns[name] is fn for ns, name, fn in _ASSEMBLY)
 
 

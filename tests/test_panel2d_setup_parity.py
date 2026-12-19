@@ -436,6 +436,35 @@ def test_cache_key_follows_the_sharp_edge_setting(empty_cache, monkeypatch):
     _assert_identical(b, sv.system_matrix(nodes, sharp))
 
 
+@pytest.mark.parametrize("field", ["idx1", "idx2", "panel_body"])
+def test_cache_key_follows_each_index_array_of_the_layout(empty_cache, field):
+    """A layout that differs from another one only in an index array has its own cache entry.
+
+    The index arrays idx1 and idx2 give the end nodes of each panel, so another array gives another
+    matrix: the result follows the layout. The matrix does not read panel_body, but the key holds
+    every field of the layout, so a layout that differs only in panel_body also misses.
+    """
+    nodes, layout = _case(n_points=81)
+    # Panel 40 runs from node 40 to node 41. Start it at node 39, end it at node 42, or give it another body.
+    changed = np.array(getattr(layout, field), copy=True)
+    changed[40] = {"idx1": 39, "idx2": 42, "panel_body": 1}[field]
+    other = dataclasses.replace(layout, **{field: changed})
+    assert not np.array_equal(getattr(other, field), getattr(layout, field))
+    for name in ("node_ranges", "sharp", "idx1", "idx2", "panel_body", "te_panel", "te_kv", "te_ks"):
+        if name != field:
+            assert np.array_equal(getattr(other, name), getattr(layout, name)), name
+    first = sv._cached_system_matrix(nodes, layout)
+    second = sv._cached_system_matrix(nodes, other)
+    assert empty_cache == {"hits": 0, "builds": 2}
+    _assert_identical(first, sv.system_matrix(nodes, layout))
+    _assert_identical(second, sv.system_matrix(nodes, other))
+    assert np.array_equal(first, second) == (field == "panel_body")
+    # Each layout hits its own entry.
+    _assert_identical(sv._cached_system_matrix(nodes, other), second)
+    _assert_identical(sv._cached_system_matrix(nodes, layout), first)
+    assert empty_cache == {"hits": 2, "builds": 2}
+
+
 def test_batched_call_stores_each_member(empty_cache):
     """A batch stores the matrix of each member; a member alone then hits with its own matrix."""
     coords = AirfoilShape.naca("4412", n_points=161).coords
@@ -592,3 +621,45 @@ def test_flapped_continuation_deflects_each_deflection_once(monkeypatch):
     assert len(calls) == len(set(calls))
     used = {0.0, 5.0} | {d for details in res.details for d, _, _ in details["step_history"]}
     assert set(calls) == used
+
+
+def _flap_shape_fields(shape):
+    """Return the fields of a deflected shape that must be equal bit for bit."""
+    ref = shape.reference
+    return (shape.name, shape.coords.shape, shape.coords.tobytes(), None if ref is None else repr(ref))
+
+
+def test_flapped_continuation_solves_the_shape_of_each_deflection(monkeypatch):
+    """Each deflected shape that the continuation solves equals a new with_flap result bit for bit.
+
+    The steps of 0.7 deg give deflections that differ by less than 1 deg (0.7 and 1.4 deg). A cache of
+    the shapes that merges such values (for example by a rounded key) would give the shape of 0.7 deg
+    at 1.4 deg. The test records every shape that the solver passes to the coupling setup and compares
+    it with the shape of a new with_flap call of the same exact deflection.
+    """
+    from ventorum.panel2d import viscous as vs
+
+    base = AirfoilShape.naca("2412", n_points=121)
+    flap = dict(x_hinge=0.75, y_hinge=0.5, hinge_treatment="repanel", n_arc=None, n_panels=None)
+    solved = []
+    real_prepare = vs.prepare_case
+
+    def spy(body, *args, **kwargs):
+        solved.append(body)
+        return real_prepare(body, *args, **kwargs)
+
+    monkeypatch.setattr(vs, "prepare_case", spy)
+    res = solve_viscous_flapped(base, [2.0, 4.0], 1e6, x_hinge=0.75, y_hinge=0.5, deflection_deg=2.1,
+                                step_deg=0.7, hinge_treatment="repanel")
+    deflections = {0.0, 2.1} | {d for details in res.details for d, _, _ in details["step_history"]}
+    assert len(deflections) >= 4
+    assert any(abs(a - b) < 1.0 for a in deflections for b in deflections if a < b)
+    fresh = {d: _flap_shape_fields(base.with_flap(deflection=d, **flap)) for d in sorted(deflections)}
+    assert len(set(f[2] for f in fresh.values())) == len(fresh)
+    used = {}
+    for body in solved:
+        fields = _flap_shape_fields(body)
+        matches = [d for d, f in fresh.items() if f == fields]
+        assert len(matches) == 1, "the solver used a shape that is not the shape of a deflection of the path"
+        used[matches[0]] = used.get(matches[0], 0) + 1
+    assert set(used) == deflections, sorted(deflections - set(used))
