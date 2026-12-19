@@ -49,6 +49,14 @@ for name in names:
     module = getattr(obj, "__module__", None)
     if module is not None:
         assert module == home or module.startswith(home + "."), (name, home, module)
+    # A name has one home. A second table entry for the same name is only
+    # valid as an alias that gives the same object: an entry for a module
+    # that re-exports another object under the same name (trim in
+    # ventorum.agent) must fail.
+    for entry, exported in vt._LAZY_IMPORTS:
+        if name in exported:
+            other = getattr(importlib.import_module(entry), name, None)
+            assert other is obj, (name, entry, home)
     if own != name:
         # An alias: the aliased name is public too and gives the same object.
         assert own in names and getattr(vt, own) is obj, (name, own)
