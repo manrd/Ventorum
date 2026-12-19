@@ -462,16 +462,22 @@ if HAVE_NUMBA:
 
     @njit(cache=True, parallel=True)
     def _induced_velocity_kernel_k(P, a, b, a_te, b_te, d, rc2_src, src_group, g_src, tg_group, tg_rc2, use_tg, parts,
-                                a_k, b_k, kink, a_e, b_e, nxt, chain, force_generic=False):
+                                a_k, b_k, kink, a_e, b_e, nxt, chain, force_generic=False, debug_counter=None):
         """Return the total induced velocity (m, 3) for the source strengths *g_src* (sign included).
 
         Straight horseshoes with one unknown per source take a short path with
         no fold; all other inputs use the general path. Both give the same
         result as the numpy kernel to round-off.
+
+        *debug_counter*, if an int64 array of shape (3,) is given, records the
+        path of this call: 0 straight, 1 specialized bent, 2 general. It is a
+        test hook only, and None does no work.
         """
         m = P.shape[0]
         n = a.shape[0]
         if not force_generic and parts == 0 and not use_tg and not kink and _is_straight(a, b, a_te, b_te, n):
+            if debug_counter is not None:
+                debug_counter[0] += 1
             out = np.empty((m, 3))
             for i in prange(m):
                 sx = 0.0
@@ -488,6 +494,8 @@ if HAVE_NUMBA:
                 out[i, 2] = sz
             return out
         if not force_generic and not kink and not chain and _one_core_group(src_group, tg_group, use_tg):
+            if debug_counter is not None:
+                debug_counter[1] += 1
             out = np.empty((m, 3))
             for i in prange(m):
                 sx = 0.0
@@ -503,6 +511,8 @@ if HAVE_NUMBA:
                 out[i, 1] = sy
                 out[i, 2] = sz
             return out
+        if debug_counter is not None:
+            debug_counter[2] += 1
         out = np.empty((m, 3))
         walk = chain and parts != 2
         for i in prange(m):
@@ -538,7 +548,8 @@ if HAVE_NUMBA:
 
     @njit(cache=True, parallel=True)
     def _induced_velocity_batch_kernel_k(P, a, b, a_te, b_te, d, rc2_src, src_group, g_src, tg_group, tg_rc2, use_tg,
-                                         parts, a_k, b_k, kink, a_e, b_e, nxt, chain, force_generic=False):
+                                         parts, a_k, b_k, kink, a_e, b_e, nxt, chain, force_generic=False,
+                                         debug_counter=None):
         """Return the induced velocity (K, m, 3) of K cases on one source set.
 
         Case ``k`` has the wake directions ``d[k]`` (n, 3) and the source
@@ -546,6 +557,10 @@ if HAVE_NUMBA:
         (case, point) rows. Each row runs the loop of
         ``_induced_velocity_kernel_k`` with the same operations in the same
         order, so each case has the bits of that kernel for the case.
+
+        *debug_counter*, if an int64 array of shape (3,) is given, records the
+        path of this call: 0 straight, 1 specialized bent, 2 general. It is a
+        test hook only, and None does no work.
         """
         n_cases = g_src.shape[0]
         m = P.shape[0]
@@ -554,6 +569,14 @@ if HAVE_NUMBA:
         straight = parts == 0 and not use_tg and not kink and _is_straight(a, b, a_te, b_te, n)
         bent = not kink and not chain and _one_core_group(src_group, tg_group, use_tg)
         walk = chain and parts != 2
+        if debug_counter is not None:
+            # The path of the row loop below; its conditions do not change.
+            if straight and not force_generic:
+                debug_counter[0] += 1
+            elif bent and not force_generic:
+                debug_counter[1] += 1
+            else:
+                debug_counter[2] += 1
         for r in prange(n_cases * m):
             k = r // m
             i = r - k * m
@@ -606,7 +629,7 @@ if HAVE_NUMBA:
     @njit(cache=True, parallel=True)
     def _normal_influence_kernel_k(P, normals, a, b, a_te, b_te, d, rc2_src, src_group, sign, column, n_unknowns,
                                 tg_group, tg_rc2, use_tg, parts, a_k, b_k, kink, a_e, b_e, nxt, chain,
-                                force_generic=False):
+                                force_generic=False, debug_counter=None):
         """Return the normal-velocity influence matrix (m, n_unknowns).
 
         The sources that map to the same unknown (mirror and ground images)
@@ -614,11 +637,17 @@ if HAVE_NUMBA:
         source and unit sign take a short path with no fold; all other inputs
         use the general path. Both give the same result as the numpy kernel
         to round-off.
+
+        *debug_counter*, if an int64 array of shape (3,) is given, records the
+        path of this call: 0 straight, 1 specialized bent, 2 general. It is a
+        test hook only, and None does no work.
         """
         m = P.shape[0]
         n = a.shape[0]
         if not force_generic and parts == 0 and not use_tg and not kink and _is_direct(column, sign, n_unknowns, n) \
                 and _is_straight(a, b, a_te, b_te, n):
+            if debug_counter is not None:
+                debug_counter[0] += 1
             out = np.empty((m, n_unknowns))
             for i in prange(m):
                 nx = normals[i, 0]
@@ -629,6 +658,8 @@ if HAVE_NUMBA:
                     out[i, j] = vx * nx + vy * ny + vz * nz
             return out
         if not force_generic and not kink and not chain and _one_core_group(src_group, tg_group, use_tg):
+            if debug_counter is not None:
+                debug_counter[1] += 1
             if _is_direct(column, sign, n_unknowns, n):
                 out = np.empty((m, n_unknowns))
                 for i in prange(m):
@@ -648,6 +679,8 @@ if HAVE_NUMBA:
                     vx, vy, vz = _horseshoe_bent(P, i, a, b, a_te, b_te, d, j, rc2_src[j], parts)
                     out[i, column[j]] += (vx * nx + vy * ny + vz * nz) * sign[j]
             return out
+        if debug_counter is not None:
+            debug_counter[2] += 1
         out = np.zeros((m, n_unknowns))
         walk = chain and parts != 2
         for i in prange(m):
@@ -676,12 +709,19 @@ if HAVE_NUMBA:
 
     @njit(cache=True, parallel=True)
     def _velocity_tensor_kernel_k(P, a, b, a_te, b_te, d, rc2_src, src_group, sign, tg_group, tg_rc2, use_tg, parts,
-                               a_k, b_k, kink, a_e, b_e, nxt, chain, force_generic=False):
-        """Return the velocity (m, n_sources, 3) per unit source circulation (sign included)."""
+                               a_k, b_k, kink, a_e, b_e, nxt, chain, force_generic=False, debug_counter=None):
+        """Return the velocity (m, n_sources, 3) per unit source circulation (sign included).
+
+        *debug_counter*, if an int64 array of shape (3,) is given, records the
+        path of this call: 1 specialized bent, 2 general. It is a test hook
+        only, and None does no work.
+        """
         m = P.shape[0]
         n = a.shape[0]
         out = np.empty((m, n, 3))
         if not force_generic and not kink and not chain and _one_core_group(src_group, tg_group, use_tg):
+            if debug_counter is not None:
+                debug_counter[1] += 1
             for i in prange(m):
                 for j in range(n):
                     vx, vy, vz = _horseshoe_bent(P, i, a, b, a_te, b_te, d, j, rc2_src[j], parts)
@@ -690,6 +730,8 @@ if HAVE_NUMBA:
                     out[i, j, 1] = vy * s
                     out[i, j, 2] = vz * s
             return out
+        if debug_counter is not None:
+            debug_counter[2] += 1
         walk = chain and parts != 2
         for i in prange(m):
             cx, cy, cz = 0.0, 0.0, 0.0
@@ -718,18 +760,24 @@ if HAVE_NUMBA:
     @njit(cache=True, parallel=True)
     def _velocity_unknowns_kernel_k(P, a, b, a_te, b_te, d, rc2_src, src_group, sign, column, n_unknowns,
                                  tg_group, tg_rc2, use_tg, parts, a_k, b_k, kink, a_e, b_e, nxt, chain,
-                                 force_generic=False):
+                                 force_generic=False, debug_counter=None):
         """Return the velocity (m, n_unknowns, 3) per unit circulation of each unknown.
 
         The same velocities as ``velocity_tensor_kernel``, added into the
         unknown of each source in source order while they are computed (each
         thread owns one row), so the tensor per source is never stored.
+
+        *debug_counter*, if an int64 array of shape (3,) is given, records the
+        path of this call: 1 specialized bent, 2 general. It is a test hook
+        only, and None does no work.
         """
         m = P.shape[0]
         n = a.shape[0]
         out = np.zeros((m, n_unknowns, 3))
         if not force_generic and not kink and not chain and _one_core_group(src_group, tg_group, use_tg) \
                 and _is_direct(column, sign, n_unknowns, n):
+            if debug_counter is not None:
+                debug_counter[1] += 1
             for i in prange(m):
                 for j in range(n):
                     vx, vy, vz = _horseshoe_bent(P, i, a, b, a_te, b_te, d, j, rc2_src[j], parts)
@@ -737,6 +785,8 @@ if HAVE_NUMBA:
                     out[i, j, 1] = vy
                     out[i, j, 2] = vz
             return out
+        if debug_counter is not None:
+            debug_counter[2] += 1
         walk = chain and parts != 2
         for i in prange(m):
             cx, cy, cz = 0.0, 0.0, 0.0

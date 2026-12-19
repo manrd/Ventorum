@@ -221,7 +221,7 @@ def induced_velocity_kernel(const double[:, ::1] P, const double[:, ::1] a, cons
                             const double[::1] rc2_src, const cnp.int64_t[::1] src_group, const double[::1] g_src,
                             const cnp.int64_t[::1] tg_group, const double[::1] tg_rc2, bint use_tg,
                             int parts, int num_threads, a_kink=None, b_kink=None,
-                            a_end=None, b_end=None, leg_next=None, force_generic=False):
+                            a_end=None, b_end=None, leg_next=None, force_generic=False, debug_counter=None):
     """Return the total induced velocity at the evaluation points.
 
     Parameters
@@ -261,6 +261,10 @@ def induced_velocity_kernel(const double[:, ::1] P, const double[:, ::1] a, cons
     Returns
     -------
     (m, 3) induced velocity [m/s].
+
+    ``debug_counter`` is a test hook only: if an int64 array of shape (3,)
+    is given, it records the path of this call (0 straight, 1 specialized
+    bent, 2 general). None does no work.
     """
     cdef Py_ssize_t m = P.shape[0]
     cdef Py_ssize_t n = a.shape[0]
@@ -295,6 +299,8 @@ def induced_velocity_kernel(const double[:, ::1] P, const double[:, ::1] a, cons
     cdef double ex, ey, ez, ecr2, edr, ek
     cdef double ux, uy, uz
     if parts == 0 and not use_tg and not kink and _is_straight(a, b, a_te, b_te, n):
+        if debug_counter is not None:
+            debug_counter[0] += 1
         out = np.empty((m, 3), dtype=np.float64)
         out_v = out
         for i in prange(m, num_threads=num_threads, nogil=True, schedule="static"):
@@ -376,6 +382,8 @@ def induced_velocity_kernel(const double[:, ::1] P, const double[:, ::1] a, cons
             out_v[i, 2] = sz
         return out
     if not force_generic and a_kink is None and leg_next is None and _one_core_group(src_group, tg_group, use_tg):
+        if debug_counter is not None:
+            debug_counter[1] += 1
         out = np.empty((m, 3), dtype=np.float64)
         out_v = out
         for i in prange(m, num_threads=num_threads, nogil=True, schedule="static"):
@@ -534,6 +542,8 @@ def induced_velocity_kernel(const double[:, ::1] P, const double[:, ::1] a, cons
             out_v[i, 1] = sy
             out_v[i, 2] = sz
         return out
+    if debug_counter is not None:
+        debug_counter[2] += 1
     out = np.empty((m, 3), dtype=np.float64)
     out_v = out
     for i in prange(m, num_threads=num_threads, nogil=True, schedule="static"):

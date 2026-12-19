@@ -106,6 +106,10 @@ def _case_matrix() -> dict:
 
 CASES = _case_matrix()
 
+# The cases that may take the specialized path (no node, no chain, one core
+# group). The other cases must keep the generic path.
+SPECIALIZED_CASES = ("direct", "targets_one_group", "ground_images", "ground_with_targets")
+
 
 def _same_bits(x, y) -> bool:
     """Return True if the two arrays have the same shape and the same bits.
@@ -118,30 +122,54 @@ def _same_bits(x, y) -> bool:
     return x.shape == y.shape and bool(np.array_equal(x.view(np.uint64), y.view(np.uint64)))
 
 
-def _run_single(name: str, case: dict, parts: int, force_generic: bool):
+def _is_direct_case(case: dict) -> bool:
+    """Return True if the sources map to their own unknowns with unit sign."""
+    n = case["a"].shape[0]
+    return (case["n_unknowns"] == n and np.array_equal(case["column"], np.arange(n))
+            and bool(np.all(case["sign"] == 1.0)))
+
+
+def _check_path(counter, specialized: bool):
+    """Assert the recorded path: the specialized bent path, or the generic path."""
+    assert counter[0] == 0  # no case of the matrix is straight
+    if specialized:
+        assert counter[1] == 1  # the specialized bent path ran
+        assert counter[2] == 0
+    else:
+        assert counter[1] == 0  # the specialized path did not run
+        assert counter[2] == 1
+
+
+def _counter():
+    """Return an int64 counter of the kernel paths: 0 straight, 1 specialized, 2 generic."""
+    return np.zeros(3, dtype=np.int64)
+
+
+def _run_single(name: str, case: dict, parts: int, force_generic: bool, counter=None):
     kin = case["kin"]
     a, b, a_te, b_te, d, rc2, grp = (case["a"], case["b"], case["a_te"], case["b_te"],
                                     case["d"], case["rc2"], case["grp"])
     if name == "induced":
         return nb._induced_velocity_kernel_k(
             case["Pv"], a, b, a_te, b_te, d, rc2, grp, case["g_src"], case["tg_group"], case["tg_rc2"],
-            case["use_tg"], parts, *kin, force_generic)
+            case["use_tg"], parts, *kin, force_generic, counter)
     if name == "normal":
         return nb._normal_influence_kernel_k(
             case["P"], case["normals"], a, b, a_te, b_te, d, rc2, grp, case["sign"], case["column"],
-            case["n_unknowns"], case["tg_group"], case["tg_rc2"], case["use_tg"], parts, *kin, force_generic)
+            case["n_unknowns"], case["tg_group"], case["tg_rc2"], case["use_tg"], parts, *kin, force_generic,
+            counter)
     if name == "tensor":
         return nb._velocity_tensor_kernel_k(
             case["P"], a, b, a_te, b_te, d, rc2, grp, case["sign"], case["tg_group"], case["tg_rc2"],
-            case["use_tg"], parts, *kin, force_generic)
+            case["use_tg"], parts, *kin, force_generic, counter)
     if name == "unknowns":
         return nb._velocity_unknowns_kernel_k(
             case["P"], a, b, a_te, b_te, d, rc2, grp, case["sign"], case["column"], case["n_unknowns"],
-            case["tg_group"], case["tg_rc2"], case["use_tg"], parts, *kin, force_generic)
+            case["tg_group"], case["tg_rc2"], case["use_tg"], parts, *kin, force_generic, counter)
     raise ValueError(name)
 
 
-def _run_batch(case: dict, parts: int, force_generic: bool):
+def _run_batch(case: dict, parts: int, force_generic: bool, counter=None):
     ro = nb._read_only
     kin = case["kin"]
     d = np.ascontiguousarray(np.stack([case["d"], case["d"] + np.array([0.0, 0.1, 0.05])]))
@@ -151,7 +179,22 @@ def _run_batch(case: dict, parts: int, force_generic: bool):
         ro(case["Pv"]), ro(case["a"]), ro(case["b"]), ro(case["a_te"]), ro(case["b_te"]), ro(d),
         ro(case["rc2"]), ro(case["grp"], np.int64), ro(g), ro(case["tg_group"], np.int64),
         ro(case["tg_rc2"]), case["use_tg"], parts, ro(kin[0]), ro(kin[1]), kin[2], ro(kin[3]),
-        ro(kin[4]), ro(kin[5], np.int8), kin[6], force_generic)
+        ro(kin[4]), ro(kin[5], np.int8), kin[6], force_generic, counter)
+
+
+def _run_cython(case: dict, parts: int, force_generic: bool, counter=None):
+    cy = pytest.importorskip("ventorum.aero.vortex_cython")
+    kin = case["kin"]
+    common = (case["a"], case["b"], case["a_te"], case["b_te"], case["d"], case["rc2"], case["grp"])
+    g_src = np.ascontiguousarray(case["g_src"], dtype=float)
+    kw = {}
+    if kin[2]:
+        kw.update(a_kink=kin[0], b_kink=kin[1])
+    if kin[6]:
+        kw.update(a_end=kin[3], b_end=kin[4], leg_next=kin[5])
+    return cy.induced_velocity_kernel(
+        case["Pv"], *common, g_src, case["tg_group"], case["tg_rc2"], case["use_tg"], parts, 1,
+        force_generic=force_generic, debug_counter=counter, **kw)
 
 
 @pytest.mark.parametrize("case_name", list(CASES))
@@ -178,17 +221,39 @@ def test_batched_kernel_is_bit_identical_to_the_generic_kernel(parts, case_name)
 @pytest.mark.parametrize("parts", [0, 1, 2])
 def test_cython_fast_path_is_bit_identical_to_the_generic_kernel(parts, case_name):
     """The specialized Cython induced-velocity path gives the bits of the generic path."""
-    cy = pytest.importorskip("ventorum.aero.vortex_cython")
     case = CASES[case_name]
-    common = (case["a"], case["b"], case["a_te"], case["b_te"], case["d"], case["rc2"], case["grp"])
-    g_src = np.ascontiguousarray(case["g_src"], dtype=float)
-    fast = cy.induced_velocity_kernel(
-        case["Pv"], *common, g_src, case["tg_group"], case["tg_rc2"], case["use_tg"], parts, 1,
-        force_generic=False)
-    generic = cy.induced_velocity_kernel(
-        case["Pv"], *common, g_src, case["tg_group"], case["tg_rc2"], case["use_tg"], parts, 1,
-        force_generic=True)
-    assert _same_bits(fast, generic)
+    assert _same_bits(_run_cython(case, parts, False), _run_cython(case, parts, True))
+
+
+@pytest.mark.parametrize("case_name", list(CASES))
+@pytest.mark.parametrize("parts", [0, 1, 2])
+@pytest.mark.parametrize("kernel", ["induced", "normal", "tensor", "unknowns"])
+def test_numba_takes_the_specialized_path_only_when_it_can(kernel, parts, case_name):
+    """The specialized path runs in the intended cases and not with nodes, chains or many groups."""
+    case = CASES[case_name]
+    counter = _counter()
+    _run_single(kernel, case, parts, False, counter)
+    # The unknowns kernel writes a direct column only; it folds otherwise.
+    expected = case_name in SPECIALIZED_CASES and (kernel != "unknowns" or _is_direct_case(case))
+    _check_path(counter, expected)
+
+
+@pytest.mark.parametrize("case_name", list(CASES))
+@pytest.mark.parametrize("parts", [0, 1, 2])
+def test_batched_kernel_takes_the_specialized_path_only_when_it_can(parts, case_name):
+    """The batched kernel records the same path decisions as the single kernel."""
+    counter = _counter()
+    _run_batch(CASES[case_name], parts, False, counter)
+    _check_path(counter, case_name in SPECIALIZED_CASES)
+
+
+@pytest.mark.parametrize("case_name", list(CASES))
+@pytest.mark.parametrize("parts", [0, 1, 2])
+def test_cython_takes_the_specialized_path_only_when_it_can(parts, case_name):
+    """The Cython specialized loop runs in the intended cases and not with nodes, chains or many groups."""
+    counter = _counter()
+    _run_cython(CASES[case_name], parts, False, counter)
+    _check_path(counter, case_name in SPECIALIZED_CASES)
 
 
 @pytest.mark.parametrize("case_name", ["direct", "targets_one_group", "ground_images",
