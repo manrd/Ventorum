@@ -149,17 +149,31 @@ def _flow_cache_key(
     return cond, gnd
 
 
+def _direction_cache_key(direction: str | np.ndarray) -> tuple:
+    """Return a hashable key of *direction*: its name or its vector contents.
+
+    A vector is stored by value, so an in-place edit of the array gives a new
+    key on the next call.
+    """
+    if isinstance(direction, str):
+        return ("name", direction)
+    return ("vector", tuple(np.asarray(direction, dtype=np.float64).ravel()))
+
+
 def _cached_flow(
     cache: tuple | None,
     condition: FlightCondition | None,
     ground: GroundPlane | None,
     direction: str | np.ndarray,
 ) -> tuple[tuple, np.ndarray, np.ndarray]:
-    """Return ``(cache, e_x, u_dir)``, reusing the flow basis of an unchanged condition.
+    """Return ``(cache, e_x, u_dir)``, reusing the flow basis of an unchanged input.
 
-    The condition is validated when the cache is filled, not on every call.
+    The key holds every input that the cached values read: the validated
+    condition fields, the ground identity and normal, and the direction (by
+    value). The condition is validated when the cache is filled, not on every
+    call.
     """
-    key = _flow_cache_key(condition, ground)
+    key = (_flow_cache_key(condition, ground), _direction_cache_key(direction))
     if cache is not None and cache[0] == key:
         return cache, cache[1], cache[2]
     if condition is not None:

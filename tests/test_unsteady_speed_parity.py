@@ -420,6 +420,35 @@ def test_gust_cache_bit_equal_and_invalidated():
             cond.alpha = old_alpha
 
 
+def test_gust_cache_invalidated_by_direction():
+    """A reassigned gust direction gives the field of a fresh object, bit for bit."""
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(8.0))
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.5, 0.2], [-2.0, 1.0, -0.3], [3.0, -1.0, 0.4]])
+
+    def sharp(direction):
+        return vt.sharp_edged(1.0, direction, x_front=0.0, condition=cond)
+
+    def cosine(direction):
+        return vt.one_minus_cosine(1.0, 4.0, direction, x_front=0.0, condition=cond)
+
+    for build in (sharp, cosine):
+        gust = build("vertical")
+        first = gust(pts, 0.3)
+        # A reassigned direction name invalidates the cache.
+        gust.direction = "head"
+        np.testing.assert_array_equal(gust(pts, 0.3), build("head")(pts, 0.3))
+        assert not np.array_equal(gust(pts, 0.3), first)
+        # A rebound direction vector invalidates the cache.
+        gust.direction = np.array([0.0, 0.0, 1.0])
+        np.testing.assert_array_equal(gust(pts, 0.3), build(np.array([0.0, 0.0, 1.0]))(pts, 0.3))
+        # An in-place edit of a direction vector invalidates the cache.
+        edited = np.array([0.0, 0.0, 1.0])
+        gust.direction = edited
+        gust(pts, 0.3)
+        edited[:] = [1.0, 0.0, 0.0]
+        np.testing.assert_array_equal(gust(pts, 0.3), build(np.array([1.0, 0.0, 0.0]))(pts, 0.3))
+
+
 def test_ring_velocity_sum_pair_matches_separate_calls():
     """The fused real-plus-image ring sum matches two separate kernel results at round-off."""
     from ventorum.aero.vortex_ring import _ring_velocity_sum
