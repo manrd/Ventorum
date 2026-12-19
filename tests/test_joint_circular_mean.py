@@ -63,7 +63,10 @@ def _loads(parts, order, n_panels, alpha_deg):
 
 
 # Loads of the wrapped joint in the first order (alpha 4 deg, beta 5 deg, 8
-# panels). The circular-mean reference keeps them bit-identical.
+# panels). The circular-mean reference keeps them; the values are from this
+# Windows build. Other BLAS builds give different last bits (Linux CI:
+# CL 0.1427984829957399 and 0.14279848299574457, about 4e-15 relative), so
+# compare to round-off.
 _WRAPPED_LOADS = {
     "CL": 0.14279848299574568,
     "CY": -0.7386641834086664,
@@ -87,7 +90,7 @@ def test_joint_loads_do_not_depend_on_surface_order(case, float64):
     np.testing.assert_allclose(loads, np.broadcast_to(loads[0], loads.shape), rtol=1.e-10, atol=1.e-12)
     if case == "wrapped":
         for name, value in _WRAPPED_LOADS.items():
-            assert loads[0][_NAMES.index(name)] == value
+            assert loads[0][_NAMES.index(name)] == pytest.approx(value, rel=1.e-12, abs=1.e-14)
 
 
 def _fins(dihedrals, shape="2412"):
