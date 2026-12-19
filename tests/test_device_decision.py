@@ -118,3 +118,35 @@ def test_cuda_hidden_cpu_decision_without_torch():
                           capture_output=True, text=True, env=env, timeout=600)
     assert proc.returncode == 0, proc.stderr[-4000:]
     assert proc.stdout.strip().endswith("OK"), proc.stdout[-4000:]
+
+
+_CPU_DECISION = r"""
+import sys
+
+from ventorum import gpu
+from ventorum.hardware import profile
+
+model = {
+    "n": [100, 1000],
+    "cpu": {"k": [1, 33], "t": [[1e-3, 33e-3], [1e-1, 3.3]]},
+    "gpu": {"k": [1, 33], "t": [[1e-2, 1.1e-2], [1e-2, 1.1e-2]]},
+}
+profile.active_profile = lambda: {"settings": {"gpu": {"name": "Fake GPU",
+                                                      "model": {"vlm": {"float32": model}}}}}
+gpu._device = "auto"
+use, reason = gpu.use_gpu(0.0, "vlm", 1, 100, return_reason=True)
+assert use is False and reason.startswith("auto: GPU cost model"), (use, reason)
+assert "torch" not in sys.modules, "the CPU decision imported PyTorch"
+print("OK")
+"""
+
+
+@pytest.mark.slow
+def test_cpu_decision_of_the_real_cost_model_without_torch():
+    """The cost model of the profile does not import PyTorch for a CPU decision."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run([sys.executable, "-c", textwrap.dedent(_CPU_DECISION)],
+                          capture_output=True, text=True, env=env, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    assert proc.stdout.strip().endswith("OK"), proc.stdout[-4000:]

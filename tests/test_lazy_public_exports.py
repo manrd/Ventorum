@@ -25,19 +25,6 @@ import ventorum as vt
 
 ROOT = Path(vt.__file__).resolve().parents[1]
 
-# Modules that ``import ventorum`` loaded eagerly before the lazy exports, and
-# one public name of each that loads it.
-LAZY_MODULES = {
-    "ventorum.visualization": "plot_geometry",
-    "ventorum.unsteady": "time_response",
-    "ventorum.agent": "call_tool",
-    "ventorum.aero.xfoil_runner": "run_xfoil",
-    "ventorum.solvers": "VortexLatticeSolver",
-    "ventorum.ground_effect": "sweep_height",
-    "ventorum.instance": "Ventorum",
-    "ventorum.hardware": "tune_machine",
-}
-
 _PARITY = r"""
 import importlib
 import pickle
@@ -51,13 +38,18 @@ assert set(names) <= set(dir(vt)), sorted(set(names) - set(dir(vt)))
 for name in names:
     obj = getattr(vt, name)
     assert vars(vt)[name] is obj, name
-    home = getattr(obj, "__module__", None)
+    # The home module comes from the lazy table, not from the object itself:
+    # a table entry that points to a module which re-exports another object
+    # under the same name must fail.
+    home = vt._LAZY_EXPORTS.get(name, getattr(obj, "__module__", None))
     own = getattr(obj, "__name__", None)
     if home is None:
         continue
-    if own == name:
-        assert getattr(importlib.import_module(home), name, None) is obj, (name, home)
-    else:
+    assert getattr(importlib.import_module(home), name, None) is obj, (name, home)
+    module = getattr(obj, "__module__", None)
+    if module is not None:
+        assert module == home or module.startswith(home + "."), (name, home, module)
+    if own != name:
         # An alias: the aliased name is public too and gives the same object.
         assert own in names and getattr(vt, own) is obj, (name, own)
 
@@ -162,6 +154,18 @@ _GROUND_EFFECT_ORDERS = {
 def test_ground_effect_name_does_not_depend_on_the_import_order(order):
     """The public ground_effect stays the agent tool after any import order."""
     _check(_run(_GROUND_EFFECT.format(setup=_GROUND_EFFECT_ORDERS[order])))
+
+
+def test_agent_reexports_do_not_replace_the_public_names():
+    """The agent package also re-exports other objects: the public API keeps its own.
+
+    ``tests/test_public_exports.py`` pins the same names. This test keeps the
+    check next to the lazy table, where a wrong table entry would show.
+    """
+    from ventorum import agent
+
+    for name in ("trim", "derivative_matrix", "time_response", "tune_machine", "undeformed_nodes"):
+        assert getattr(vt, name) is not getattr(agent, name), name
 
 
 def test_public_instance_pickles():
