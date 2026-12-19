@@ -378,15 +378,21 @@ def solve_pressure_kutta(
     g_z : numpy.ndarray or None, optional
         Surface gradients of the columns of *z_full* before the edge fit,
         ``surface_gradient(grad_op, z_full)``, with shape (Nf, 3, Nu) in
-        1/m. They depend only on the configuration, so a sweep of
-        conditions can compute them once. The function does not change
-        this array. None computes them here.
+        1/m, dtype float64. They depend only on the configuration, so a
+        sweep of conditions can compute them once. The function does not
+        change this array. None computes them here.
 
     Returns
     -------
     PressureKuttaResult
         Corrections, corrected doublets, step count, residual and the
         convergence flag.
+
+    Raises
+    ------
+    ValueError
+        If the number of residuals is not the number of unknowns, or if
+        *g_z* does not have the shape (Nf, 3, Nu) and the dtype float64.
     """
     mu_f = np.array(mu_full0, dtype=float, copy=True).reshape(-1)
     z_f = np.asarray(z_full, dtype=float)
@@ -403,6 +409,13 @@ def solve_pressure_kutta(
             f"The pressure Kutta system needs one residual per unknown: "
             f"{up_idx.shape[0]} residuals for {n_u} unknowns."
         )
+    if g_z is not None:
+        g_z = np.asarray(g_z)
+        if g_z.shape != (z_f.shape[0], 3, n_u) or g_z.dtype != np.float64:
+            raise ValueError(
+                f"The gradients g_z need the shape ({z_f.shape[0]}, 3, {n_u}) and the dtype float64. "
+                f"They have the shape {g_z.shape} and the dtype {g_z.dtype}."
+            )
 
     return _iterate_pressure(
         mu_f, z_f, grad_op, up_idx, lo_idx, normals_full, v_on, v_inf_f, rates, max_iter, tol, edge, g_z,

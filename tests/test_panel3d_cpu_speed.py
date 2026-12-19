@@ -320,6 +320,46 @@ def test_trefftz_arms_are_kept_for_an_unchanged_reference_point():
     assert np.array_equal(cfg.trefftz_ref, solver.ref_point)
 
 
+def test_pressure_kutta_checks_the_given_gradients():
+    """Given gradients give the bits of computed ones; a wrong shape or dtype is refused."""
+    from ventorum.panel3d.kutta import solve_pressure_kutta
+    from ventorum.panel3d.post import surface_gradient
+    from ventorum.panel3d.solver import _condition_arrays
+
+    solver = PanelSolver(_mesh(), backend="numpy", cpu_lu="scipy", kutta="pressure")
+    condition = _conditions([3.0])[0]
+    solver.solve(condition)
+    cfg = solver._configs[("free",)]
+    _, z_full, up, lo, _ = cfg.pressure_wake["sym"]
+    mu_full0 = solver._reconstruct_full_mu(cfg.unit_mu, _condition_arrays([condition])[0][0])
+    onset = solver._condition_velocity(condition, solver._full_geom.centroid)
+    args = (mu_full0, z_full, solver._grad_op, up, lo, solver._full_geom.normal, onset, float(condition.V_inf))
+    g_z = surface_gradient(solver._grad_op, z_full)
+    n_full, n_unknown = z_full.shape
+    assert g_z.shape == (n_full, 3, n_unknown)
+
+    reference = solve_pressure_kutta(*args)
+    kept = g_z.copy()
+    given = solve_pressure_kutta(*args, g_z=g_z)
+    assert np.array_equal(g_z, kept)
+    for name in ("delta", "mu_full", "residual"):
+        _bits(getattr(given, name), getattr(reference, name), name)
+    assert (given.n_iters, given.converged) == (reference.n_iters, reference.converged)
+
+    wrong = {
+        "transposed": np.ascontiguousarray(g_z.transpose(0, 2, 1)),
+        "one unknown less": g_z[:, :, :-1],
+        "one panel less": g_z[:-1],
+        "two axes": g_z[:, :, 0],
+        "float32": g_z.astype(np.float32),
+        "int": np.zeros(g_z.shape, dtype=int),
+    }
+    for name, bad in wrong.items():
+        with pytest.raises(ValueError, match="g_z"):
+            solve_pressure_kutta(*args, g_z=bad)
+        assert name
+
+
 # ----------------------------------------------------------------------
 # Setup helpers
 # ----------------------------------------------------------------------
