@@ -597,3 +597,36 @@ def test_strips_go_with_their_configuration(monkeypatch) -> None:
     assert set(solver._gpu_strips) == set(names), "the copies of another configuration stay"
     solver._clear_strips(cfg)
     assert not cfg.strips and not solver._gpu_strips
+
+
+@pytest.mark.gpu
+def test_gpu_post_arms_follow_the_reference_point(monkeypatch) -> None:
+    """An edit of the reference point rebuilds the cached geometry arms of the GPU post-processing."""
+    _need_warp()
+    from ventorum import gpu
+    from ventorum.panel3d.solver import _condition_arrays
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    mesh = _wing_mesh()
+    condition = _conditions()[0]
+    solver = PanelSolver(mesh, backend="gpu", dtype="float64")
+    solver.solve_conditions([condition])
+    cfg = next(iter(solver._configs.values()))
+    coeffs = _condition_arrays([condition])[0]
+    solver._evaluate_results_batch(cfg, [condition], coeffs)
+    geometry = cfg.gpu_post[0]
+    old_arm = geometry["arm"].clone()
+    # An unchanged reference point keeps the cached tensors.
+    solver._evaluate_results_batch(cfg, [condition], coeffs)
+    assert cfg.gpu_post[0] is geometry
+    # A new reference point rebuilds them, like the Trefftz arms.
+    new_point = np.array([0.3, 0.0, 0.2])
+    solver.ref_point = new_point.copy()
+    solver._evaluate_results_batch(cfg, [condition], coeffs)
+    fresh = PanelSolver(mesh, backend="gpu", dtype="float64", ref_point=new_point)
+    fresh.solve_conditions([condition])
+    fresh_cfg = next(iter(fresh._configs.values()))
+    np.testing.assert_array_equal(cfg.gpu_post[0]["arm"].cpu().numpy(), fresh_cfg.gpu_post[0]["arm"].cpu().numpy())
+    np.testing.assert_array_equal(cfg.gpu_post[0]["moment_arm"].cpu().numpy(),
+                                  fresh_cfg.gpu_post[0]["moment_arm"].cpu().numpy())
+    assert not np.array_equal(cfg.gpu_post[0]["arm"].cpu().numpy(), old_arm.cpu().numpy())

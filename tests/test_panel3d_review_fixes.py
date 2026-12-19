@@ -265,3 +265,42 @@ def test_retry_after_a_failed_call_matches_a_fresh_solver(backend, kutta, monkey
         with pytest.raises(RuntimeError, match="injected failure"):
             solver.solve_conditions(conditions)
     _assert_same_results(solver.solve_conditions(conditions), fresh)
+
+
+@pytest.mark.parametrize("edit", ["in_place", "new_array", "list"])
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_rate_onsets_follow_the_reference_point(backend, kutta, edit):
+    """An edit of the reference point between two solves gives the results of a fresh solver.
+
+    The p, q and r onsets turn about the reference point. The solver used to fix
+    them when it was built, so only the Trefftz arms followed an edit.
+    """
+    mesh = mesh_lifting_surface(_wing(), airfoil("2412").coords, n_chord=6, n_span=4, half=True)
+    conditions = [
+        FlightCondition(V_inf=20.0, alpha=np.radians(4.0), p=0.3, r=-0.2),
+        FlightCondition(V_inf=20.0, alpha=np.radians(2.0), q=0.15, beta=np.radians(2.0)),
+    ]
+    old_point, new_point = np.array([0.2, 0.0, 0.1]), np.array([0.35, 0.0, -0.15])
+
+    def solver_at(point):
+        return PanelSolver(mesh, ref_point=point.copy(), kutta=kutta, cpu_lu="scipy",
+                           backend=backend, dtype="float64")
+
+    solver = solver_at(old_point)
+    first = solver.solve_conditions(conditions)
+    _assert_same_results(first, solver_at(old_point).solve_conditions(conditions))
+    if edit == "in_place":
+        solver.ref_point[:] = new_point
+    elif edit == "new_array":
+        solver.ref_point = new_point.copy()
+    else:
+        solver.ref_point = new_point.tolist()
+    second = solver.solve_conditions(conditions)
+    fresh = solver_at(new_point)
+    _assert_same_results(second, fresh.solve_conditions(conditions))
+    # The edit moves the rate loads, so the check is not empty.
+    assert first[0].Cl != second[0].Cl
+    np.testing.assert_array_equal(solver._v_unit, fresh._v_unit)
+    np.testing.assert_array_equal(solver._unit_sigma, fresh._unit_sigma)
+    if backend == "gpu":
+        np.testing.assert_array_equal(solver._gpu_unit_sigma.cpu().numpy(), fresh._gpu_unit_sigma.cpu().numpy())
