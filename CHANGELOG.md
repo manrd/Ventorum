@@ -10,6 +10,12 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Cache the real fixed part (bound vortices and chordwise legs) of the
+  ground-effect influence and load kernels for one batch call; only the
+  images and the wake parts are evaluated per case (height derivatives
+  about 1.2 times faster on a quiet machine). The ground cases of a batch
+  change at round-off (at most about 1e-13 relative); the numpy reference
+  and single ground solves keep their bits.
 - Evaluate the slender-body line velocity and the ground image field for blocks of targets at once instead of one target at a time (about 1.3 to 1.6 times faster on CPU body batches, measured on a loaded machine). Results do not change, for any memory layout of the inputs.
 - Compute the fold angles of the trust check for all spanwise edges of a surface at once (about 50 to 100 times faster; a cold solve of a new geometry saves about 8 to 9 ms at 80 panels per semi-span), reuse the station data of the cached Fourier system (warm single solve about 7 % faster), and skip the sign-change run search of the trust check when no step changes sign. Results, notes and trust scores do not change.
 - Build the probe lattice of the ground-effect bank strike-limit search once per sweep and share it between the searches (the 54 searches of a 6 x 9 grid about 2.8 times faster; the whole sweep about 1.2 to 1.4 times faster at 4 workers, measured on a loaded machine). The strike limits and all results do not change.
