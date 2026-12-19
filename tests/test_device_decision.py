@@ -41,7 +41,8 @@ def _reason(device: str, n_panels: int, n_cases: int) -> tuple[float, float, str
     t_gpu = gpu.estimate_time(MODEL, "gpu", n_panels, n_cases)
     t_cpu = gpu.estimate_time(MODEL, "cpu", n_panels, n_cases)
     op = "<" if t_gpu < t_cpu else ">="
-    return t_gpu, t_cpu, f"auto: GPU cost model {t_gpu * 1e3:.1f} ms {op} CPU {t_cpu * 1e3:.1f} ms"
+    note = "; GPU availability not checked" if op == ">=" else ""
+    return t_gpu, t_cpu, f"auto: GPU cost model {t_gpu * 1e3:.1f} ms {op} CPU {t_cpu * 1e3:.1f} ms{note}"
 
 
 def test_cpu_decision_does_not_ask_the_gpu(auto_device, monkeypatch):

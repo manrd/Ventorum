@@ -23,7 +23,9 @@ a minor version can change a public interface.
   same as before; `ventorum.ground_effect` stays the agent function in
   every import order. The hardware scan asks nvidia-smi when PyTorch is
   not loaded or gives no usable GPU, so the machine fingerprint does not
-  depend on the import order. Results are unchanged.
+  depend on the import order. When the cost model keeps a solve on the
+  CPU, the dispatch reason adds "GPU availability not checked", because
+  PyTorch is not imported to ask for the GPU. Results are unchanged.
 - Speed up the V1 viscous coupling of the vortex-lattice and lifting-line
   paths: solve equal strip sections once and keep them per lattice, share
   the load geometry of the V1 load lattices, find the crossings of the

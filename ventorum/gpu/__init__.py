@@ -650,8 +650,9 @@ def use_gpu(
     reason : str
         One plain sentence that gives the reason of the decision, for
         example ``"auto: GPU cost model 3.1 ms < CPU 9.4 ms"`` or
-        ``"device setting is cpu"``. Returned only when *return_reason* is
-        True.
+        ``"device setting is cpu"``. A CPU decision of the cost model adds
+        ``"; GPU availability not checked"``: it does not import PyTorch to
+        ask for the GPU. Returned only when *return_reason* is True.
     """
     # The reason strings are formatted only when the caller asks for them.
     if _device == "cpu":
@@ -679,7 +680,8 @@ def use_gpu(
         if t_gpu >= t_cpu:
             if not return_reason:
                 return False
-            return False, f"auto: GPU cost model {t_gpu * 1e3:.1f} ms >= CPU {t_cpu * 1e3:.1f} ms"
+            return False, (f"auto: GPU cost model {t_gpu * 1e3:.1f} ms >= CPU {t_cpu * 1e3:.1f} ms; "
+                           "GPU availability not checked")
         if not available() or not has_kernels(kfam):
             why = unavailable_reason() or kernels_reason(kfam)
             return (False, f"GPU is not available: {why}") if return_reason else False
