@@ -373,8 +373,11 @@ def _batch_lattice(collocation: str, lattice: VortexLattice, grounds: list) -> I
     The cache is set on a shallow copy of *lattice*: the copy shares the
     arrays and ``geom_cache``, and the lattice of the caller does not
     change. The cache is freed at the end of the block. The lifting-line
-    batches keep the bits of their single solves, so they get no cache. In
-    ground effect the kernel cache has no effect.
+    batches keep the bits of their single solves, so they get no cache. A
+    batch whose cases are all in ground effect gets no cache here: the
+    ground cases take the cached real fixed part of the influence and load
+    kernels from the short-lived caches of ``core.solve_vlm_batch`` and of
+    the loads batch, and agree with a single solve to round-off.
 
     Parameters
     ----------

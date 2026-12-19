@@ -559,6 +559,54 @@ def chain_position(leg_next: np.ndarray) -> np.ndarray:
     return pos
 
 
+def _halves(hs: HorseshoeSet) -> tuple[HorseshoeSet, HorseshoeSet] | None:
+    """Split a ground source set (the real horseshoes, then their images) into its two halves.
+
+    The real half is the first ``n // 2`` horseshoes, the image half the rest
+    (see :func:`ventorum.aero.system.build_sources`). The fields of each half
+    are views of the fields of *hs*, so the split copies nothing.
+
+    Parameters
+    ----------
+    hs : HorseshoeSet
+        Source set with an even number of horseshoes: the real sources and
+        their ground images.
+
+    Returns
+    -------
+    tuple of (HorseshoeSet, HorseshoeSet) or None
+        The real half and the image half, or None when the split is not
+        valid: an odd number of horseshoes, or a leg chain that crosses from
+        the real half into the image half (a chain ends at a trailing edge,
+        so this does not occur for the lattice sets; the caller then keeps
+        the uncached path).
+    """
+    n = hs.n
+    if n < 2 or n % 2:
+        return None
+    half = n // 2
+    if hs.leg_next is not None and bool(np.any(np.asarray(hs.leg_next, dtype=bool)[half - 1:half])):
+        return None
+
+    def part(i0: int, i1: int) -> HorseshoeSet:
+        return HorseshoeSet(
+            a=hs.a[i0:i1],
+            b=hs.b[i0:i1],
+            a_te=hs.a_te[i0:i1],
+            b_te=hs.b_te[i0:i1],
+            wake_dir=hs.wake_dir[i0:i1],
+            rc=hs.rc[i0:i1],
+            sign=hs.sign[i0:i1],
+            column=hs.column[i0:i1],
+            group=None if hs.group is None else hs.group[i0:i1],
+            a_kink=None if hs.a_kink is None else hs.a_kink[i0:i1],
+            b_kink=None if hs.b_kink is None else hs.b_kink[i0:i1],
+            leg_next=None if hs.leg_next is None else hs.leg_next[i0:i1],
+        )
+
+    return part(0, half), part(half, n)
+
+
 def chain_suffix(x: np.ndarray, leg_next: np.ndarray, axis: int = 1) -> np.ndarray:
     """Return per horseshoe the sum of *x* over the horseshoes after it on its leg chain.
 
@@ -1261,6 +1309,15 @@ class KernelCache(dict):
     __slots__ = ("__weakref__",)
 
 
+def new_kernel_cache() -> KernelCache:
+    """Return a new kernel cache.
+
+    Use this instead of ``KernelCache()`` in the other modules: a test that
+    replaces :class:`KernelCache` to track the caches then sees them.
+    """
+    return KernelCache()
+
+
 @contextlib.contextmanager
 def kernel_cache_scope(lattice):
     """Give *lattice* a new kernel cache for the duration of the block.
@@ -1348,7 +1405,7 @@ def influence_matrix(
     Then the section correction is checked, and *margin*, if given, gets
     the smallest feedback margin [-] under the key ``"margin"``.
     """
-    matrix = _normal_matrix(P, normals, hs, n_unknowns, targets, cache, cache_key)
+    matrix = _normal_matrix(P, normals, hs, n_unknowns, targets, cache, cache_key, split=ground)
     if targets is None or targets.section is None or P.shape[0] != n_unknowns:
         return matrix
     from ventorum.aero.section_slope import check_ground
@@ -1373,6 +1430,39 @@ def influence_matrix(
     return matrix
 
 
+def _normal_args(
+    P: np.ndarray, normals: np.ndarray, hs: HorseshoeSet, n_unknowns: int, targets: Targets | None,
+) -> tuple[tuple, tuple]:
+    """Pack the arguments of one normal-influence kernel call.
+
+    Parameters
+    ----------
+    P : numpy.ndarray
+        Evaluation points [m], shape (m, 3).
+    normals : numpy.ndarray
+        Unit normals [-], shape (m, 3).
+    hs : HorseshoeSet
+        Source horseshoes.
+    n_unknowns : int
+        Number of unknowns.
+    targets : Targets or None
+        Target cores (and section rows, which the kernel does not use).
+
+    Returns
+    -------
+    args : tuple
+        The arguments of the kernel, as ``_kernel_call`` takes them.
+    kin : tuple
+        The leg nodes (:func:`ventorum.aero.vortex_numba.pack_kinks`).
+    """
+    a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
+    tg_group, tg_rc2, use_tg = _nb.pack_targets(P.shape[0], hs, targets)
+    args = (np.ascontiguousarray(P, dtype=float), np.ascontiguousarray(normals, dtype=float),
+            a, b, a_te, b_te, d, rc2, grp, sign,
+            np.ascontiguousarray(hs.column, dtype=np.int64), int(n_unknowns), tg_group, tg_rc2, use_tg)
+    return args, _nb.pack_kinks(hs)
+
+
 def _normal_matrix(
     P: np.ndarray,
     normals: np.ndarray,
@@ -1381,6 +1471,7 @@ def _normal_matrix(
     targets: Targets | None = None,
     cache: dict | None = None,
     cache_key: object = None,
+    split: bool = False,
 ) -> np.ndarray:
     """Normal-velocity influence matrix.
 
@@ -1395,17 +1486,34 @@ def _normal_matrix(
     direction can change). The compiled backends evaluate each shared
     wake-ray pair once per target, then add its signed contributions in
     source order. The numpy reference keeps the full horseshoe calculation.
+
+    With *split*, *hs* holds the real sources and then their ground images
+    (see :func:`_halves`). The fixed part of the real half is cached as
+    above, and the wake of the real half and the whole image half are added
+    for each case. The real fixed part does not depend on the ground plane,
+    the angle of attack or the height, so a sweep computes it once. The
+    order of the sums changes (real fixed part, then the other parts): the
+    result changes at round-off only. Without a valid split (an odd source
+    count or a crossing leg chain) the full set is evaluated uncached.
     """
     m, n = P.shape[0], hs.n
     backend = kernel_backend_for("influence", n)
     if backend in ("numba", "cython", "torch"):
-        a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
-        tg_group, tg_rc2, use_tg = _nb.pack_targets(m, hs, targets)
-        args = (np.ascontiguousarray(P, dtype=float), np.ascontiguousarray(normals, dtype=float),
-                a, b, a_te, b_te, d, rc2, grp, sign,
-                np.ascontiguousarray(hs.column, dtype=np.int64), int(n_unknowns), tg_group, tg_rc2, use_tg)
-        kin = _nb.pack_kinks(hs)
-        if cache is not None and cache_key is not None and m * n_unknowns * 8 <= _CACHE_LIMIT_BYTES:
+        cached = cache is not None and cache_key is not None and m * n_unknowns * 8 <= _CACHE_LIMIT_BYTES
+        if split and cached:
+            halves = _halves(hs)
+            if halves is not None:
+                real, image = halves
+                args, kin = _normal_args(P, normals, real, n_unknowns, targets)
+                fixed = cache.get(("A", cache_key))
+                if fixed is None:
+                    fixed = _normal_influence(backend, args, 1, kin)
+                    cache[("A", cache_key)] = fixed
+                wake = _wake_influence(backend, args, kin, real, cache, cache_key)
+                image_args, image_kin = _normal_args(P, normals, image, n_unknowns, targets)
+                return fixed + wake + _normal_influence(backend, image_args, 0, image_kin)
+        args, kin = _normal_args(P, normals, hs, n_unknowns, targets)
+        if cached:
             fixed = cache.get(("A", cache_key))
             if fixed is None:
                 fixed = _normal_influence(backend, args, 1, kin)
@@ -1449,6 +1557,7 @@ def induced_velocity(
     P: np.ndarray, hs: HorseshoeSet, gamma_unknowns: np.ndarray, targets: Targets | None = None,
     cache: dict | None = None, cache_key: object = None,
     repeat: tuple[np.ndarray, np.ndarray] | None = None,
+    split: bool = False,
 ) -> np.ndarray:
     """Return the total induced velocity at *P* for the circulation of the unknowns: (m, 3).
 
@@ -1462,7 +1571,28 @@ def induced_velocity(
     has the same bits as without *repeat*. With a cache, the cached part keeps
     all rows (its matrix-vector product can round differently when the rows
     change); only the wake legs use the points without repeats.
+
+    *split* works as in :func:`_normal_matrix`: *hs* holds the real sources
+    and then their ground images, the cached fixed part of the real half is
+    computed once, and the other parts are added per call. The result then
+    changes at round-off only (a different order of the sums).
     """
+    if split and cache is not None and cache_key is not None:
+        halves = _halves(hs)
+        if halves is not None:
+            real, image = halves
+            if repeat is None:
+                fixed = _induced(P, real, gamma_unknowns, targets, cache, cache_key, True)
+                if fixed is not None:
+                    return (fixed + _induced_parts(P, real, gamma_unknowns, targets, 2, cache, cache_key)
+                            + _induced(P, image, gamma_unknowns, targets, None, None, False))
+            else:
+                keep, inverse = repeat
+                fixed = _induced(P, real, gamma_unknowns, targets, cache, cache_key, True)
+                if fixed is not None:
+                    tg_keep = None if targets is None else Targets(group=targets.group[keep], rc=targets.rc[keep])
+                    v = fixed + _induced_parts(P[keep], real, gamma_unknowns, tg_keep, 2, cache, cache_key)[inverse]
+                    return v + _induced(P[keep], image, gamma_unknowns, tg_keep, None, None, False)[inverse]
     if repeat is None:
         return _induced(P, hs, gamma_unknowns, targets, cache, cache_key, False)
     keep, inverse = repeat
