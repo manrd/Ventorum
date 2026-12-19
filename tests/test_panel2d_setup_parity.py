@@ -10,10 +10,9 @@ they take the trailing-edge gap column from the full body source matrix.
 The tests run the solvers with these functions in place (reference) and
 without them, and compare every output exactly. The bounded cache of the
 system matrix must return the matrix of a new assembly bit for bit and
-must miss when an input changes. The wake velocities of the coupling
-setup agree with the former single contraction to round-off. The lift-only
-probe of the viscous cold start and the deflected shapes of the flap
-continuation give the values of the full computation bit for bit.
+must miss when an input changes. The lift-only probe of the viscous
+cold start and the deflected shapes of the flap continuation give the
+values of the full computation bit for bit.
 """
 
 from __future__ import annotations
@@ -546,84 +545,6 @@ def test_cache_is_safe_with_threads(empty_cache):
         th.join()
     assert not errors
     assert empty_cache["hits"] + empty_cache["builds"] == 48
-
-
-# ---------------------------------------------------------------------------
-# Tangential velocity of the wake (contraction order)
-# ---------------------------------------------------------------------------
-
-
-def _einsum_wake_velocity(tw, vg, vs, gamma_inv, gamma_src, v_inf):
-    """Return the former single contraction of all indices (reference)."""
-    q_inv = np.einsum("kc,kcn,n->k", tw, vg, gamma_inv) + tw @ v_inf
-    q_src = np.einsum("kc,kcn,nm->km", tw, vg, gamma_src) + np.einsum("kc,kcm->km", tw, vs)
-    return q_inv, q_src
-
-
-@pytest.mark.parametrize("height", [None, 0.2])
-def test_wake_velocities_agree_with_the_former_contraction(height):
-    """q_inv and q_src agree with the single contraction to a round-off bound.
-
-    The two forms sum the same 2 N + 2 products per entry (N nodes, two
-    components, the free stream) in another order. A sum of n terms in any
-    order has an error of at most (n - 1) eps times the sum of the term
-    magnitudes (N. J. Higham, Accuracy and Stability of Numerical
-    Algorithms, 2nd ed., SIAM, 2002, chapter 4), and each product adds two
-    roundings; the bound below takes twice (2 N + 4) eps times that sum,
-    once for each form.
-    """
-    shape = AirfoilShape.naca("2412", n_points=161)
-    sys_ = cp.build_coupling_system(shape, 4.0, height=height)
-    wake = sys_.wake_nodes
-    dw = wake[1:] - wake[:-1]
-    tw = dw / np.hypot(dw[:, 0], dw[:, 1])[:, None]
-    vg, vs = cp._velocity_matrices(0.5 * (wake[:-1] + wake[1:]), sys_.nodes, sys_.layout, wake, sys_.ground)
-    v_inf = sys_.e_drag
-    ref_inv, ref_src = _einsum_wake_velocity(tw, vg, vs, sys_.gamma_inv, sys_.gamma_src, v_inf)
-    mag_inv, mag_src = _einsum_wake_velocity(np.abs(tw), np.abs(vg), np.abs(vs), np.abs(sys_.gamma_inv),
-                                             np.abs(sys_.gamma_src), np.abs(v_inf))
-    n = len(sys_.gamma_inv)
-    eps = np.finfo(np.float64).eps
-    for new, ref, mag in ((sys_.q_inv, ref_inv, mag_inv), (sys_.q_src, ref_src, mag_src)):
-        bound = 2.0 * (2 * n + 4) * eps * mag
-        assert np.all(np.abs(new - ref) <= bound), np.max(np.abs(new - ref) / bound)
-        # The bound stays at the round-off level of the entries.
-        assert np.all(bound <= 1e-11 * np.maximum(mag, 1.0))
-
-
-#: Tolerances of the contraction-order test: 1e3 times the measured largest differences [-].
-TOL_REL = 1e-11
-TOL_ABS = 1e-12
-
-
-@pytest.mark.parametrize("case", sorted(VISCOUS_CASES))
-def test_viscous_results_agree_with_the_former_contraction(monkeypatch, case):
-    """The viscous results with the former contraction differ by round-off only.
-
-    The coupling data change by round-off (see the test above); the Newton
-    solution moves by the same order times the conditioning of the coupled
-    system. Measured on these cases: loads and distributions differ by at
-    most 1e-14 relative, transition x/c by 2e-15, counters not at all. The
-    tolerances are 1e3 times larger and stay far below the convergence
-    tolerance (1e-6) of the solver.
-    """
-    new = _viscous_values(VISCOUS_CASES[case]())
-    monkeypatch.setattr(cp, "_wake_tangential_velocity", _einsum_wake_velocity)
-    monkeypatch.setattr(cp, "_free_air", OrderedDict())
-    ref = _viscous_values(VISCOUS_CASES[case]())
-    for name in ("iterations", "newton_iterations", "linear_solves", "newton_solves", "converged",
-                 "separation_flags"):
-        _assert_identical(new[name], ref[name], name)
-    for name in ("Cl", "Cl_circulation", "Cl_pressure", "Cd", "Cd_friction", "Cd_pressure", "Cm"):
-        np.testing.assert_allclose(new[name], ref[name], rtol=TOL_REL, atol=TOL_ABS, err_msg=name)
-    np.testing.assert_allclose(np.asarray(new["transition_positions"], dtype=float),
-                               np.asarray(ref["transition_positions"], dtype=float), rtol=0.0, atol=TOL_ABS)
-    for name in ("Cp", "theta", "delta_star", "ue"):
-        a = new[name] if isinstance(new[name], list) else [new[name]]
-        b = ref[name] if isinstance(ref[name], list) else [ref[name]]
-        for x, y in zip(a, b):
-            np.testing.assert_allclose(x, y, rtol=TOL_REL, atol=TOL_ABS * max(1.0, float(np.max(np.abs(y)))),
-                                       err_msg=name)
 
 
 # ---------------------------------------------------------------------------

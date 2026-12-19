@@ -336,43 +336,6 @@ def _trace_wake(nodes, layout, gamma, ground, v_inf, lengths):
     return w
 
 
-def _wake_tangential_velocity(tw, vg, vs, gamma_inv, gamma_src, v_inf):
-    """Return the inviscid tangential velocity at the wake panel midpoints and its source sensitivities.
-
-    q_inv = t . (Vg gamma_inv + v_inf) and q_src = t . (Vg gamma_src + Vs),
-    with t the unit tangent of each wake panel. The tangent is contracted
-    with the velocity matrices first (two terms per entry), then one matrix
-    product per right-hand side gives the sums over the nodes (BLAS). This
-    changes only the order of the sums of the former single contraction of
-    all indices (round-off).
-
-    Parameters
-    ----------
-    tw : np.ndarray
-        Unit tangents of the wake panels, shape (K, 2) [-].
-    vg : np.ndarray
-        Velocity per unit nodal gamma, shape (K, 2, N) [-].
-    vs : np.ndarray
-        Velocity per unit source strength, shape (K, 2, n_src) [-].
-    gamma_inv : np.ndarray
-        Inviscid nodal vortex strengths, shape (N,) [-].
-    gamma_src : np.ndarray
-        d gamma / d sigma, shape (N, n_src) [-].
-    v_inf : np.ndarray
-        Free-stream velocity over its speed, shape (2,) [-].
-
-    Returns
-    -------
-    q_inv : np.ndarray
-        Tangential velocity [-], shape (K,).
-    q_src : np.ndarray
-        d q / d sigma [-], shape (K, n_src).
-    """
-    tg = tw[:, 0, None] * vg[:, 0, :] + tw[:, 1, None] * vg[:, 1, :]
-    ts = tw[:, 0, None] * vs[:, 0, :] + tw[:, 1, None] * vs[:, 1, :]
-    return tg @ gamma_inv + tw @ v_inf, tg @ gamma_src + ts
-
-
 def build_coupling_system(body, alpha_deg: float, *, height=None, height_reference="pivot", pivot=None,
                           chord_ref=None, wake_length: float = 1.0, n_wake: int = 30,
                           moment_ref=None) -> CouplingSystem:
@@ -475,7 +438,8 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
     wl = np.hypot(dw[:, 0], dw[:, 1])
     tw = dw / wl[:, None]
     vg, vs = _velocity_matrices(mids, nodes, layout, wake, ground)
-    q_inv, q_src = _wake_tangential_velocity(tw, vg, vs, gamma_inv, gamma_src, v_inf)
+    q_inv = np.einsum("kc,kcn,n->k", tw, vg, gamma_inv) + tw @ v_inf
+    q_src = np.einsum("kc,kcn,nm->km", tw, vg, gamma_src) + np.einsum("kc,kcm->km", tw, vs)
     tu = nodes[0] - nodes[1]
     tl = nodes[n - 1] - nodes[n - 2]
     bis = tu / np.hypot(*tu) + tl / np.hypot(*tl)
