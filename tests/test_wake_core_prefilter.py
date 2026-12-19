@@ -780,3 +780,48 @@ def test_rays_in_the_x_z_plane_keep_a_limited_number_of_candidate_pairs(monkeypa
         assert trust._wake_core_warning(lat, ray) == _reference_warning(lat, ray)
     assert pairs
     assert _kept_pairs(lat, "_wake_band_general") == 0
+
+
+def test_threads_share_one_lattice_without_errors():
+    """Threads that check rays on one lattice get the notes of the scan and no error.
+
+    A sweep runs the wake check of many cases in threads on one lattice. All the
+    threads fill and read the same kept pairs (rays with a zero y component). A
+    short switch interval of the threads makes a race between an insert and a loop
+    over the kept pairs likely.
+    """
+    import sys
+    import threading
+
+    lat0 = make_solver("vlm").build(_configuration("wing_tail"), vt.SolverSettings(n_panels=60, n_chord=4),
+                                    vt.FlightCondition())
+    rays = [np.array([-math.cos(a), 0.0, math.sin(a)]) for a in np.radians(np.linspace(-5.0, 15.0, 8))]
+    rays += [np.array([math.cos(a), 0.0, math.sin(a)]) for a in np.radians(np.linspace(-5.0, 15.0, 4))]
+    expected = [_reference_warning(lat0, ray) for ray in rays]
+    errors, wrong = [], []
+
+    def work(lattice, shift):
+        try:
+            for k in range(len(rays)):
+                i = (k + shift) % len(rays)
+                if trust._wake_core_warning(lattice, rays[i]) != expected[i]:
+                    wrong.append(i)
+        except Exception as error:
+            errors.append(repr(error))
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for _ in range(12):
+            lat = replace(lat0, geom_cache={})
+            threads = [threading.Thread(target=work, args=(lat, shift)) for shift in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            if errors or wrong:
+                break
+    finally:
+        sys.setswitchinterval(interval)
+    assert not errors, errors[:3]
+    assert not wrong

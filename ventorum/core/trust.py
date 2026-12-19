@@ -1433,9 +1433,13 @@ def _wake_core_pairs(lattice: VortexLattice, groups: np.ndarray, selection: tupl
         strips = lattice.panel_strip[pair_rows]
         offset = lattice.cp[pair_rows] - (lattice.te_left, lattice.te_right)[side][cand]
         result = offset, source2[cand] + (groups[cand] != groups[strips]) * target2[strips]
-    if store is not None and (result is None or total + sum(
-            len(kept[1]) for kept in store.values() if kept is not None) <= _WAKE_CORE_CACHE_PAIRS):
-        store[index] = result
+    if store is not None:
+        # Other threads can insert into the store of a shared lattice, and a loop over the
+        # dict would fail. The copy is atomic. The count is a bound for the memory only, so
+        # two threads that insert at the same time can exceed the limit by one batch each.
+        kept_pairs = sum(len(kept[1]) for kept in list(store.values()) if kept is not None)
+        if result is None or kept_pairs + total <= _WAKE_CORE_CACHE_PAIRS:
+            store[index] = result
     return result
 
 
