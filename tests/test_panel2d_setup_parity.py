@@ -12,7 +12,10 @@ without them, and compare every output exactly. The bounded cache of the
 system matrix must return the matrix of a new assembly bit for bit and
 must miss when an input changes. The lift-only probe of the viscous
 cold start and the deflected shapes of the flap continuation give the
-values of the full computation bit for bit.
+values of the full computation bit for bit. The wake velocities of the
+coupling setup keep the order of the sums of the former contraction, and
+the V1 coupling with live 2D polars keeps the bits of the former assembly:
+another order of the sums moves the Newton path of the 2D solves.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import math
+import os
 import threading
 from collections import OrderedDict
 
@@ -663,3 +667,106 @@ def test_flapped_continuation_solves_the_shape_of_each_deflection(monkeypatch):
         assert len(matches) == 1, "the solver used a shape that is not the shape of a deflection of the path"
         used[matches[0]] = used.get(matches[0], 0) + 1
     assert set(used) == deflections, sorted(deflections - set(used))
+
+
+# ---------------------------------------------------------------------------
+# Wake velocity of the coupling setup and the V1 coupling with live 2D polars
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("height", [None, 0.2])
+def test_wake_velocities_keep_the_single_contraction(height):
+    """q_inv and q_src of the coupling setup equal the single einsum contraction bit for bit.
+
+    A contraction in another order (for example one that contracts the wake tangent with the velocity
+    matrices first and then uses a matrix product) gives other last bits. These bits move the stopping
+    decisions of the Newton solver: a live polar of the V1 coupling took 15 % more Newton iterations.
+    The setup keeps the order of the sums of the einsum.
+    """
+    shape = AirfoilShape.naca("2412", n_points=161)
+    sys_ = cp.build_coupling_system(shape, 4.0, height=height)
+    wake = sys_.wake_nodes
+    dw = wake[1:] - wake[:-1]
+    tw = dw / np.hypot(dw[:, 0], dw[:, 1])[:, None]
+    vg, vs = cp._velocity_matrices(0.5 * (wake[:-1] + wake[1:]), sys_.nodes, sys_.layout, wake, sys_.ground)
+    q_inv = np.einsum("kc,kcn,n->k", tw, vg, sys_.gamma_inv) + tw @ sys_.e_drag
+    q_src = np.einsum("kc,kcn,nm->km", tw, vg, sys_.gamma_src) + np.einsum("kc,kcm->km", tw, vs)
+    _assert_identical(sys_.q_inv, q_inv, "q_inv")
+    _assert_identical(sys_.q_src, q_src, "q_src")
+
+
+#: Result of the small V1 case below with the code before the speed changes (the bits of the base tree).
+#: The last bits of a dense solve depend on the BLAS kernels of the CPU, so the test of these values runs
+#: only when the environment variable VENTORUM_BIT_PINS is 1 (on the machine that produced them).
+V1_SMALL_PIN = {
+    "CL": "0x1.514dd25576f31p-1",
+    "Cm": "-0x1.8f9890a048d64p-3",
+    "CD_total": "0x1.9329dfed0f1d2p-6",
+    "residual_history": ["0x1.05a21a8449ac0p-6", "0x1.34f5df44ca000p-14", "0x1.67d1780000000p-30"],
+    "newton_calls": 22,
+}
+
+
+def _v1_live_polar_small():
+    """Solve the V1 coupling of a rectangular wing with live 2D polars; return the values and the Newton calls.
+
+    The source angle grid is short (-4 to 12 deg in steps of 1 deg), so the case takes about 5 s. The wing
+    has aspect ratio 8 and a NACA 2412 section of 121 points; the speed is 30 m/s at 6 deg.
+    """
+    import ventorum as vt
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+    from ventorum.panel2d import vii
+    from ventorum.viscous import alpha_correction as ac
+
+    calls = {"newton": 0, "lm": 0}
+
+    def spy(mp, name, key):
+        real = getattr(vii, name)
+
+        def wrapped(*args, **kwargs):
+            calls[key] += 1
+            return real(*args, **kwargs)
+
+        mp.setattr(vii, name, wrapped)
+
+    shape = AirfoilShape.naca("2412", n_points=121)
+    wing = vt.LiftingSurface(name="RectangularWing", semi_span=4.0,
+                             sections=[vt.WingSection(y_frac=0.0, chord=1.0, shape=shape),
+                                       vt.WingSection(y_frac=1.0, chord=1.0, shape=shape)],
+                             sweep_le=0.0, dihedral=0.0)
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0))
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=2)
+    with pytest.MonkeyPatch.context() as mp:
+        spy(mp, "_newton_iterations", "newton")
+        spy(mp, "_lm_step", "lm")
+        mp.setattr(ac, "SOURCE_ALPHAS_DEG", np.arange(-4.0, 12.0 + 1e-9, 1.0))
+        res = ac.solve_viscous(wing, condition, settings, Ventorum2DPolarSource(cache=False), model="vlm")
+    values = {"totals": dataclasses.asdict(res.totals), "residual_history": [float(x) for x in res.residual_history],
+              "spanwise": [dataclasses.asdict(s) for s in res.spanwise]}
+    return values, dict(calls)
+
+
+@pytest.mark.slow
+def test_v1_live_polar_equals_the_former_assembly():
+    """The V1 coupling with live 2D polars gives the result of the former assembly bit for bit, with equal Newton work."""
+    with reference_assembly(), pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sv, "_MATRIX_CACHE", False)
+        ref, ref_calls = _v1_live_polar_small()
+    new, new_calls = _v1_live_polar_small()
+    assert new_calls == ref_calls
+    assert new_calls["newton"] > 0
+    _assert_identical(new, ref)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(os.environ.get("VENTORUM_BIT_PINS") != "1",
+                    reason="The last bits of a dense solve depend on the CPU; set VENTORUM_BIT_PINS=1 on the machine "
+                           "that produced the pinned values.")
+def test_v1_live_polar_keeps_the_bits_of_the_base_tree():
+    """The V1 coupling with live 2D polars gives the bits and the Newton work of the tree before the speed changes."""
+    values, calls = _v1_live_polar_small()
+    totals = values["totals"]
+    for name in ("CL", "Cm", "CD_total"):
+        assert float(totals[name]).hex() == float.fromhex(V1_SMALL_PIN[name]).hex(), name
+    assert [float(x).hex() for x in values["residual_history"]] ==         [float.fromhex(h).hex() for h in V1_SMALL_PIN["residual_history"]]
+    assert calls["newton"] == V1_SMALL_PIN["newton_calls"]
