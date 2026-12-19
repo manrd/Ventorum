@@ -116,9 +116,10 @@ def test_old_cpu_fingerprint_gives_one_retune_note(tmp_path, monkeypatch):
         profile.reset_profile_cache()
 
 
-def _run(code: str) -> subprocess.CompletedProcess:
+def _run(code: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     """Run *code* in a new process that imports this tree of ventorum."""
     env = dict(os.environ)
+    env.update(extra_env or {})
     env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     return subprocess.run([sys.executable, "-c", textwrap.dedent(code)],
                           capture_output=True, text=True, env=env, timeout=900)
@@ -209,6 +210,41 @@ def test_scan_fills_the_cuda_fields_from_torch():
     proc = _run(_CHILD_SCAN)
     assert proc.returncode == 0, proc.stderr[-4000:]
     assert proc.stdout.strip().endswith("OK"), proc.stdout[-4000:]
+
+
+# The same stand-in with a CUDA device that is not usable: a hidden device, a
+# CPU-only build or a failed init gives this.
+_FAKE_TORCH_NO_CUDA = _FAKE_TORCH.replace("is_available=lambda: True", "is_available=lambda: False")
+
+_CHILD_HIDDEN_CUDA = _FAKE_TORCH_NO_CUDA + r'''
+from ventorum.hardware import detector
+
+detector._nvidia_smi_gpu_info = lambda: {"available": True, "vendor": "nvidia", "name": "Fake GPU",
+                                        "count": 1, "vram_gb": 8.0}
+before = detector.get_machine_fingerprint()
+import torch
+assert torch.cuda.is_available() is False
+after = detector.get_machine_fingerprint()
+assert before == after, (before, after)
+hardware = detector.scan_hardware()
+assert hardware.gpu_available and hardware.gpu_name == "Fake GPU", (hardware.gpu_available, hardware.gpu_name)
+print(before)
+'''
+
+
+@pytest.mark.slow
+def test_fingerprint_is_stable_after_torch_without_a_usable_cuda_device():
+    """A loaded PyTorch without CUDA does not hide the GPU that nvidia-smi sees.
+
+    The fingerprint uses one source in every import order, so the tuned
+    profile stays active. The stand-in PyTorch makes the test run without a
+    GPU, and the stand-in nvidia-smi makes it run without an NVIDIA GPU.
+    """
+    hidden = _run(_CHILD_HIDDEN_CUDA, extra_env={"CUDA_VISIBLE_DEVICES": "-1"})
+    assert hidden.returncode == 0, hidden.stderr[-4000:]
+    visible = _run(_CHILD_HIDDEN_CUDA)
+    assert visible.returncode == 0, visible.stderr[-4000:]
+    assert hidden.stdout.strip() == visible.stdout.strip(), (hidden.stdout, visible.stdout)
 
 
 def test_no_nvidia_smi_when_torch_is_loaded(monkeypatch):

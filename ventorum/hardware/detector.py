@@ -343,8 +343,11 @@ def _detect_gpu_capabilities(load_torch: bool = True) -> dict[str, Any]:
         nvidia-smi is enough when it finds a GPU: the machine fingerprint
         needs the name only and must not load PyTorch.
 
-    nvidia-smi is asked only when PyTorch is not loaded. It gives the GPU
-    name without importing PyTorch.
+    nvidia-smi is asked when PyTorch is not loaded, and when PyTorch is
+    loaded but gives no usable GPU (CUDA hidden, a CPU-only build or a failed
+    init). It gives the GPU name that nvidia-smi sees in every import order,
+    so the machine fingerprint does not depend on whether PyTorch was
+    imported.
     """
     gpu_info: dict[str, Any] = {
         "available": False,
@@ -389,7 +392,10 @@ def _detect_gpu_capabilities(load_torch: bool = True) -> dict[str, Any]:
     except Exception:
         pass
 
-    if not asked_smi and "torch" not in sys.modules:
+    # PyTorch gave no usable GPU (it returns above when CUDA or MPS works) or
+    # it is not installed: nvidia-smi can still see the GPU. Ask it, so the
+    # scan and the fingerprint give the same GPU in every import order.
+    if not asked_smi:
         smi_info = _nvidia_smi_gpu_info()
         if smi_info is not None:
             gpu_info.update(smi_info)
@@ -500,8 +506,8 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
 def get_machine_fingerprint() -> str:
     """Return the current fingerprint with the same GPU name as a full scan.
 
-    The GPU name comes from nvidia-smi when PyTorch is not loaded, so this
-    path does not load PyTorch.
+    The GPU name comes from nvidia-smi when PyTorch is not loaded (and when
+    it is loaded without a usable GPU), so this path does not load PyTorch.
     """
     # Physical cores and the other display fields do not enter the hash.
     # Do not query them here: the Windows core query starts PowerShell.
