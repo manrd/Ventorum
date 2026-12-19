@@ -250,12 +250,50 @@ def test_cpu_lu_measure_uses_both_thread_counts(monkeypatch, slow_threads, expec
     assert all(shape == (n, 3) and r == tuner._PANEL3D_REPEATS for n, shape, _, _, r in calls)
 
 
+def _blas_thread_counts():
+    """Return the thread counts [-] of the BLAS libraries that are loaded now."""
+    from threadpoolctl import threadpool_info
+
+    return [lib["num_threads"] for lib in threadpool_info() if lib["user_api"] == "blas"]
+
+
+@pytest.mark.parametrize("controller", ["threadpoolctl", "none"])
+def test_lu_threads_limit_and_restore(monkeypatch, controller):
+    """The thread limit is in force inside the block and is restored after it, also after an error."""
+    torch = pytest.importorskip("torch")
+    if controller == "none":
+        # No BLAS controller: only the PyTorch threads are limited and restored.
+        monkeypatch.setattr("ventorum.utils.parallel._blas_controller", lambda: None)
+    default_threads = torch.get_num_threads()
+    default_blas = _blas_thread_counts()
+    threads = 1 if default_threads != 1 else 2
+    with tuner._lu_threads(None):
+        assert torch.get_num_threads() == default_threads
+        assert _blas_thread_counts() == default_blas
+    with tuner._lu_threads(threads):
+        assert torch.get_num_threads() == threads
+        if controller == "threadpoolctl":
+            assert all(n <= threads for n in _blas_thread_counts())
+    assert torch.get_num_threads() == default_threads
+    assert _blas_thread_counts() == default_blas
+    with pytest.raises(RuntimeError, match="step failed"), tuner._lu_threads(threads):
+        raise RuntimeError("step failed")
+    assert torch.get_num_threads() == default_threads
+    assert _blas_thread_counts() == default_blas
+
+
 def test_cpu_lu_step_times_copy_factor_and_solve(monkeypatch):
-    """One timed LU step copies, factorizes and solves three columns, as a cold solve."""
-    pytest.importorskip("torch")
+    """One timed LU step copies, factorizes and solves three columns, as a cold solve.
+
+    Each step uses the requested LU backend (the type of its factors) and
+    the requested thread limit (PyTorch and BLAS threads) while it runs;
+    the solver and the limits are as before afterwards.
+    """
+    torch = pytest.importorskip("torch")
     pytest.importorskip("numba")
     solver, mat, rhs = tuner._panel_lu_system(2, 2)
     events = []
+    seen = []
     clock = count()
 
     def perf_counter():
@@ -270,18 +308,39 @@ def test_cpu_lu_step_times_copy_factor_and_solve(monkeypatch):
             events.append(_name)
             if _name == "_lu_solve":
                 assert args[1].shape == (mat.shape[0], 3)
-            return _method(*args)
+            result = _method(*args)
+            seen.append((_name, solver.cpu_lu, torch.get_num_threads(), _blas_thread_counts(),
+                         type(result[0]) if _name == "_factorize" else None))
+            return result
 
         monkeypatch.setattr(solver, name, wrapped)
-    import torch
 
-    threads = torch.get_num_threads()
+    default_threads = torch.get_num_threads()
+    default_blas = _blas_thread_counts()
+    # A thread count that differs from the default: a step without the limit shows it.
+    threads = 1 if default_threads != 1 else 2
+    factor_types = {"scipy": np.ndarray, "torch": torch.Tensor}
     for backend in ("scipy", "torch"):
         events.clear()
-        seconds = tuner._cpu_lu_seconds(solver, mat, rhs, backend, 1, 3)
+        seen.clear()
+        seconds = tuner._cpu_lu_seconds(solver, mat, rhs, backend, threads, 3)
         # One warm-up step, then three timed steps of one clock tick each.
         step = ["_copy", "_factorize", "_lu_solve"]
         assert events == step + ["clock", *step, "clock"] * 3
         assert seconds == 1.0
+        assert len(seen) == 4 * len(step)
+        for name, cpu_lu, torch_threads, blas, factor_type in seen:
+            # The backend and the limits are in force during every step.
+            assert cpu_lu == backend
+            assert torch_threads == threads
+            assert all(n <= threads for n in blas)
+            if name == "_factorize":
+                assert factor_type is factor_types[backend]
         assert solver.cpu_lu == "scipy"
-        assert torch.get_num_threads() == threads
+        assert torch.get_num_threads() == default_threads
+        assert _blas_thread_counts() == default_blas
+
+    # The default thread count (None) sets no limit.
+    seen.clear()
+    tuner._cpu_lu_seconds(solver, mat, rhs, "torch", None, 1)
+    assert seen and all(entry[2] == default_threads and entry[3] == default_blas for entry in seen)
