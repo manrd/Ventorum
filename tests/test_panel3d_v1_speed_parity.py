@@ -183,15 +183,15 @@ def _panel_section_polygon_check(mesh, maps, lattice, strips, ground, images):
 @pytest.mark.parametrize("control,ground", [(False, False), (True, False), (False, True)])
 @pytest.mark.parametrize("n_panels,n_chord", [(3, 10), (5, 14)])
 def test_panel_section_polygons_parity(control, ground, n_panels, n_chord):
-    """The vectorized section polygons equal the direct loop polygons.
+    """The vectorized section polygons equal the direct loop polygons exactly.
 
-    The measured difference on this platform is exactly zero; the
-    tolerance covers a different BLAS order of the two dot products.
+    The vectorized chain keeps the arithmetic order of the direct loop, so
+    the polygons are bit-identical and the test pins exact equality.
     """
     mesh, maps, lattice, strips, plane, images = _section_case(n_panels, n_chord, control, ground)
     for new_coords, old_coords, new_ground, old_ground in _panel_section_polygon_check(
             mesh, maps, lattice, strips, plane, images):
-        np.testing.assert_allclose(new_coords, old_coords, rtol=1e-14, atol=1e-16)
+        np.testing.assert_array_equal(new_coords, old_coords)
         if old_ground is None:
             assert new_ground is None
         else:
