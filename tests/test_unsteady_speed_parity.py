@@ -11,8 +11,12 @@ A change that keeps the order of the floating-point operations must match
 the pinned values bit for bit. A change that reorders a sum must stay inside
 a relative tolerance that the change documents.
 
-Set ``VENTORUM_WRITE_PARITY_GOLDEN=1`` and run the module to regenerate the
-pinned values after an approved result change.
+To regenerate the pinned values after an approved result change, call
+``_write_golden()`` from this module, for example with
+``python -c "from tests.test_unsteady_speed_parity import _write_golden; _write_golden()"``.
+That function runs every case and rewrites
+``tests/data/unsteady_speed_parity.json``; review the diff of the file. The
+module reads no environment variable.
 """
 
 from __future__ import annotations
