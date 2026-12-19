@@ -10,6 +10,16 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Speed up the Ventorum-2D Newton loop of the viscous solver: compute
+  the similarity shape factors once, build the damping diagonal in place,
+  keep the source matrix per structure and the outputs of the last Newton
+  state, reuse the edge solve before a structure update when nothing
+  changed, compute the trial residuals without derivatives, reduce only
+  the right side in the refinement, and run the transition rates and the
+  Newton step limit in compiled loops (2D single, polar and strip cases
+  about 1.1 to 1.6 times faster; V1 live polars about 1.2 times faster).
+  Results, convergence flags, counters and reason texts are
+  bit-identical.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
