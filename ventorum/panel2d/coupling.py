@@ -51,6 +51,8 @@ __all__ = ["CouplingSystem", "build_coupling_system", "wake_spacing", "WakeGroun
 #: reuse the inviscid matrix of a section in free air for all angles (the nodes do not move with the
 #: angle, so the matrix, its LU factorization and the stream function of the airfoil sources are the
 #: same) and trace the wake with the compiled velocity of :func:`ventorum.panel2d.viscous_numba.sheet_velocity`.
+#: They also take the inviscid matrix from the bounded cache of the solver
+#: (:func:`ventorum.panel2d.solver._cached_system_matrix`).
 _FAST = True
 #: Largest number of sections kept in the free-air cache.
 _CACHE_SIZE = 16
@@ -71,7 +73,7 @@ def _free_air_matrices(b, layout):
             if hit is not None:
                 _free_air.move_to_end(key)
                 return hit
-    A = sv.system_matrix(b, layout, ground=False)
+    A = sv._cached_system_matrix(b, layout) if _FAST else sv.system_matrix(b, layout, ground=False)
     out = (scipy.linalg.lu_factor(A), sv.body_source_stream_matrix(b, layout, ground=False))
     for a in (out[0][0], out[0][1], out[1]):
         a.setflags(write=False)
@@ -406,7 +408,12 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
         e_drag = v_inf.copy()
     e_lift = np.array([-e_drag[1], e_drag[0]])
     if ground:
-        A = sv.system_matrix(nodes, layout, ground=ground)
+        # The fast path takes the matrix from the solver cache: the zero-lift probe of a cold
+        # start assembles the matrix of the same placed nodes.
+        if _FAST:
+            A = sv._cached_system_matrix(nodes, layout, ground=True)
+        else:
+            A = sv.system_matrix(nodes, layout, ground=ground)
         lu = scipy.linalg.lu_factor(A)
         psi_body = None
     else:

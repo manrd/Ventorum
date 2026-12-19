@@ -34,6 +34,8 @@ reference chord of a flapped section).
 from __future__ import annotations
 
 import sys
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -41,6 +43,7 @@ import numpy as np
 import scipy.linalg
 
 from ventorum.airfoil.geometry import AirfoilShape, SectionReference, leading_edge_index
+from ventorum.panel2d import influence as _influence
 from ventorum.panel2d.influence import (
     _is_tensor,
     compute_panel_local_coordinates_numpy,
@@ -61,6 +64,19 @@ __all__ = ["Panel2DResult", "solve_inviscid", "section_chord", "section_referenc
 #: A code setting, not from a source; no measurement in the code or its tests
 #: supports the value.
 SHARP_TE_GAP = 1e-4
+
+#: Use the bounded cache of the system matrix in :func:`_cached_system_matrix` (True), or
+#: assemble every matrix again (False, for the parity tests).
+_MATRIX_CACHE = True
+#: Largest number of matrices in the cache [-]. A code setting, not from a measurement: it holds
+#: the probe and setup matrices of a few sections in free air or of a ground-effect polar.
+_MATRIX_CACHE_SIZE = 32
+#: Largest total size of the cached matrices [bytes] (one 321-node matrix is 0.8 MB).
+_MATRIX_CACHE_BYTES = 64 * 2**20
+_matrices: OrderedDict = OrderedDict()
+_matrix_lock = threading.Lock()
+#: Work counters of the cache: matrices returned from it ("hits") and matrices assembled ("builds").
+_matrix_counts = {"hits": 0, "builds": 0}
 
 
 @dataclass
@@ -658,13 +674,19 @@ def vortex_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bool = 
         a2 = a2 - b2
     out = panel_to_node(a1, a2, layout)
     if any(p >= 0 for p in layout.te_panel):
-        src = _te_source_stream_matrix(xp, nodes, layout, field, xi, eta, L, ground, field_is_nodes=field_is_nodes)
+        if xp is np and layout.n_bodies == 1:
+            # One body: the gap panel needs only its own column of the source matrix.
+            src_cols = [_body_source_column(field, ps, pe, layout.te_panel[0], ground)]
+        else:
+            src = _te_source_stream_matrix(xp, nodes, layout, field, xi, eta, L, ground,
+                                           field_is_nodes=field_is_nodes)
+            src_cols = [src[..., :, p] for p in layout.te_panel]
         out = out * 1.0
         for b, p in enumerate(layout.te_panel):
             if p < 0:
                 continue
             s, e = layout.node_ranges[b]
-            col = layout.te_kv[b] * (a1[..., :, p] + a2[..., :, p]) + layout.te_ks[b] * src[..., :, p]
+            col = layout.te_kv[b] * (a1[..., :, p] + a2[..., :, p]) + layout.te_ks[b] * src_cols[b]
             out[..., :, s] = out[..., :, s] + col
             out[..., :, e - 1] = out[..., :, e - 1] - col
     return out
@@ -704,6 +726,38 @@ def body_source_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bo
     if ground:
         out = out + image_source_stream_influence(field, _mirror(ps), _mirror(pe))
     return out
+
+
+def _body_source_column(field, ps, pe, p: int, ground: bool):
+    """Return column p of :func:`body_source_stream_matrix` for numpy arrays, shape (..., Nc) [m].
+
+    The trailing-edge gap panel of one body needs only its own column.
+    The expressions are those of the full matrix applied to panel p
+    alone, so the values are the same bit for bit.
+
+    Parameters
+    ----------
+    field : np.ndarray
+        Field points, shape (..., Nc, 2) [m].
+    ps, pe : np.ndarray
+        Start and end points of all panels, shape (..., Np, 2) [m].
+    p : int
+        Panel index.
+    ground : bool
+        Add the mirror image about y = 0.
+
+    Returns
+    -------
+    np.ndarray
+        Stream function per unit source strength of panel p [m].
+    """
+    psp = ps[..., p:p + 1, :]
+    pep = pe[..., p:p + 1, :]
+    xi, eta, L, _ = _local(np, field, psp, pep)
+    out = source_panel_stream_influence(xi, eta, L)
+    if ground:
+        out = out + image_source_stream_influence(field, _mirror(psp), _mirror(pep))
+    return out[..., :, 0]
 
 
 def wake_source_stream_matrix(field, wake_nodes, ground: bool = False):
@@ -784,6 +838,112 @@ def system_matrix(nodes, layout: PanelLayout, ground: bool = False):
                 A[..., e - 1, end] += step
                 A[..., e - 1, near] -= step * (1.0 + ratio)
                 A[..., e - 1, far] += step * ratio
+    return A
+
+
+def _layout_key(layout: PanelLayout) -> tuple:
+    """Return a key of every field of a panel layout (exact values)."""
+    arrays = (np.asarray(layout.idx1), np.asarray(layout.idx2), np.asarray(layout.panel_body))
+    return (tuple(tuple(int(i) for i in r) for r in layout.node_ranges), tuple(bool(s) for s in layout.sharp),
+            tuple((a.dtype.str, a.shape, a.tobytes()) for a in arrays), tuple(int(p) for p in layout.te_panel),
+            np.asarray(layout.te_kv, dtype=np.float64).tobytes(), np.asarray(layout.te_ks, dtype=np.float64).tobytes())
+
+
+def _assembly_functions() -> tuple:
+    """Return (namespace, name, function) of the functions that the matrix assembly calls."""
+    own = ("system_matrix", "vortex_stream_matrix", "_te_source_stream_matrix", "_body_source_column",
+           "body_source_stream_matrix", "panel_ends", "panel_to_node", "_local", "_mirror", "_xp",
+           "linear_vortex_stream_influence", "source_panel_stream_influence", "image_source_stream_influence",
+           "compute_panel_local_coordinates_numpy")
+    other = ("linear_vortex_stream_influence", "_linear_vortex_stream_masked", "source_panel_stream_influence",
+             "image_source_stream_influence", "compute_panel_local_coordinates_numpy", "_source_standard",
+             "_source_standard_masked", "_far_terms", "_far_angle_terms", "_far", "_split_far", "_masked_form",
+             "_f0", "_f1", "_tiny", "_clean_eta", "_as", "_xp_of", "_scalar_out")
+    g, h = globals(), vars(_influence)
+    return tuple((g, n, g[n]) for n in own) + tuple((h, n, h[n]) for n in other)
+
+
+def _assembly_constants() -> tuple:
+    """Return (namespace, name, value) of the numeric constants of the influence module (for example ``_TWO_PI``)."""
+    h = vars(_influence)
+    return tuple((h, n, v) for n, v in sorted(h.items())
+                 if n.lstrip("_").isupper() and isinstance(v, (int, float)) and not isinstance(v, bool))
+
+
+def _assembly_unchanged() -> bool:
+    """Return True when no function or constant of the matrix assembly is changed (for example by a test).
+
+    The check compares each function with the one that the module defined at
+    import, and each numeric constant of the influence module (for example
+    ``influence._TWO_PI``) with its value at import. It does not track other
+    values that a function reads from a global name. A test that changes
+    such a value must set ``_MATRIX_CACHE = False`` or empty ``_matrices``,
+    because a cached matrix does not follow it.
+    """
+    return (all(ns[name] is fn for ns, name, fn in _ASSEMBLY)
+            and all(ns.get(name) == value for ns, name, value in _ASSEMBLY_CONSTANTS))
+
+
+def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
+    """Return :func:`system_matrix`, from a bounded cache for numpy float64 nodes.
+
+    The key of a matrix is the exact bytes of its node coordinates, every
+    field of the layout and the ground setting: an edited node array or
+    another section misses, and a hit is the matrix of the same input bit
+    for bit. The cache keeps read-only copies and returns new arrays, so a
+    caller can change a result without changing the cache. A batch of
+    nodes, shape (..., N, 2), stores the matrix of each member (the matrix
+    of a batch member is the matrix of that member alone, bit for bit), so
+    a later call for one member hits; a batch hits only when all members
+    hit. The cache holds at most :data:`_MATRIX_CACHE_SIZE` matrices and
+    :data:`_MATRIX_CACHE_BYTES` bytes and drops the least recently used
+    matrix first. Torch tensors, other data types, ``_MATRIX_CACHE =
+    False`` and a replaced assembly function (a test can replace one) call
+    :func:`system_matrix` directly.
+
+    Parameters
+    ----------
+    nodes : array
+        Node coordinates, shape (..., N, 2) [m].
+    layout : PanelLayout
+        Index structure.
+    ground : bool
+        Ground effect by mirror images.
+
+    Returns
+    -------
+    array
+        Matrix of shape (..., N + n_bodies, N + n_bodies) [m], a new array.
+    """
+    if not (_MATRIX_CACHE and isinstance(nodes, np.ndarray) and nodes.dtype == np.float64 and nodes.ndim >= 2
+            and _assembly_unchanged()):
+        return system_matrix(nodes, layout, ground=ground)
+    ground = bool(ground)
+    lay = _layout_key(layout)
+    batch = nodes.shape[:-2]
+    members = nodes.reshape((-1,) + nodes.shape[-2:])
+    keys = [(ground, m.shape, m.tobytes(), lay) for m in members]
+    with _matrix_lock:
+        found = [_matrices.get(k) for k in keys]
+        hit = all(f is not None for f in found)
+        if hit:
+            for k in keys:
+                _matrices.move_to_end(k)
+            _matrix_counts["hits"] += len(keys)
+        else:
+            _matrix_counts["builds"] += len(keys)
+    if hit:
+        return np.stack(found).reshape(batch + found[0].shape)
+    A = system_matrix(nodes, layout, ground=ground)
+    copies = [a.copy() for a in A.reshape((-1,) + A.shape[-2:])]
+    with _matrix_lock:
+        for k, a in zip(keys, copies):
+            a.setflags(write=False)
+            _matrices[k] = a
+            _matrices.move_to_end(k)
+        while _matrices and (len(_matrices) > _MATRIX_CACHE_SIZE
+                             or sum(a.nbytes for a in _matrices.values()) > _MATRIX_CACHE_BYTES):
+            _matrices.popitem(last=False)
     return A
 
 
@@ -980,11 +1140,13 @@ def _sigma_vector(sigma, n_panels, xp, like=None):
     return None if not bool(xp.any(v != 0.0)) else v
 
 
-def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, ground):
+def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, ground, lift_only=False):
     """Return Cl_circulation, Cl_pressure, Cd_pressure, Cm, circulation per body and Cp.
 
     ``gamma`` has shape (..., N). ``nodes`` are the solved coordinates,
     ``nodes_ref`` the body-frame coordinates before rotation (moment).
+    With ``lift_only`` return only (Cl_circulation, Cl_pressure), from the
+    same expressions.
     """
     ps, pe = panel_ends(nodes, layout)
     i1 = layout.idx1 if xp is np else xp.as_tensor(layout.idx1, device=gamma.device)
@@ -1005,7 +1167,6 @@ def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, gro
         pb = xp.as_tensor(pb, dtype=gamma.dtype, device=gamma.device)
     circ = dcirc @ pb
     cl = 2.0 * circ.sum(-1) / chord_ref
-    cp = 1.0 - gamma * gamma
     # Panel mean of Cp = 1 - gamma^2 for gamma linear on the panel (exact
     # integral of the pressure of the linear-vorticity solution).
     cpp = 1.0 - (g1 * g1 + g1 * g2 + g2 * g2) / 3.0
@@ -1028,6 +1189,9 @@ def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, gro
         ca, sa = xp.cos(alpha_rad), xp.sin(alpha_rad)
         cl_p = sy * ca - sx * sa
         cd_p = sy * sa + sx * ca
+    if lift_only:
+        return cl, cl_p
+    cp = 1.0 - gamma * gamma
     qs, qe = panel_ends(nodes_ref, layout)
     rdx = qe[..., 0] - qs[..., 0]
     rdy = qe[..., 1] - qs[..., 1]
@@ -1130,8 +1294,13 @@ def solve_inviscid(
 
 def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot", pivot=None,
                     sigma=None, x_ref=None, chord_ref=None, moment_ref=None,
-                    backend="numpy", device=None, dtype=None, _allow_clockwise=False):
-    """Solve after input checks; allow clockwise image bodies only for internal checks."""
+                    backend="numpy", device=None, dtype=None, _allow_clockwise=False, _lift_only=False):
+    """Solve after input checks; allow clockwise image bodies only for internal checks.
+
+    With ``_lift_only`` return only the arrays (Cl_circulation, Cl_pressure)
+    of the angles [-], from the same expressions as the full result (for the
+    zero-lift probe of the viscous solver).
+    """
     if backend not in ("numpy", "torch"):
         raise ValueError(f"Unknown backend '{backend}'. Supported backends: 'numpy', 'torch'.")
     blist = _body_list(bodies)
@@ -1182,7 +1351,7 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         sig = _sigma_vector(sigma, layout.n_panels, xp, like=nodes)
     nn = layout.n_nodes
     if not ground:
-        A = system_matrix(nodes[0], layout)
+        A = _cached_system_matrix(nodes[0], layout)
         rhs = xp.stack([-nodes[0, :, 1], nodes[0, :, 0]], -1)
         if sig is not None:
             src = body_source_stream_matrix(nodes[0], layout) @ sig
@@ -1204,13 +1373,15 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
             sols = sols + sol[None, :, 2]
         gamma = sols[:, :nn]
         alpha_r = ca * 0.0 + (a_rad if xp is np else a_t)
+        if _lift_only:
+            return _loads(xp, gamma, nodes[0], ref, layout, chord_ref, x_ref, alpha_r, False, lift_only=True)
         cl, clp, cdp, cm, circ, cp = _loads(xp, gamma, nodes[0], ref, layout, chord_ref, x_ref, alpha_r, False)
         coords_out = [nodes_ref[s:e] for s, e in layout.node_ranges] if xp is np else \
             [ref[s:e] for s, e in layout.node_ranges]
         coords_out = coords_out[0] if layout.n_bodies == 1 else coords_out
         coords_per_alpha = None
     else:
-        A = system_matrix(nodes, layout, ground=True)
+        A = _cached_system_matrix(nodes, layout, ground=True)
         psi = -nodes[..., 1]
         if sig is not None:
             psi = psi - body_source_stream_matrix(nodes, layout, ground=True) @ sig
@@ -1220,6 +1391,8 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         else:
             sol = xp.linalg.solve(A, rhs.unsqueeze(-1)).squeeze(-1)
         gamma = sol[:, :nn]
+        if _lift_only:
+            return _loads(xp, gamma, nodes, ref, layout, chord_ref, x_ref, None, True, lift_only=True)
         cl, clp, cdp, cm, circ, cp = _loads(xp, gamma, nodes, ref, layout, chord_ref, x_ref, None, True)
         coords_per_alpha = [[nodes[k, s:e] for s, e in layout.node_ranges] for k in range(len(alphas))]
         coords_per_alpha = [c[0] if layout.n_bodies == 1 else c for c in coords_per_alpha]
@@ -1274,3 +1447,9 @@ def _pack(xp, alphas, is_scalar, layout, cl, clp, cdp, cm, circ, cp, gamma, coor
         coordinates=coords,
         circulation=circ if nb > 1 else circ[:, 0],
     )
+
+
+# The assembly functions and the influence constants as defined here; the
+# matrix cache is not used when one of them is replaced or changed.
+_ASSEMBLY = _assembly_functions()
+_ASSEMBLY_CONSTANTS = _assembly_constants()

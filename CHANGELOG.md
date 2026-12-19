@@ -78,6 +78,13 @@ a minor version can change a public interface.
   without a ground plane (1 to 3.5 % on single and sweep solves, up to
   6 % on large meshes, float32). Results are bit-identical. The first
   call in a cold Warp kernel cache compiles the extra kernels once.
+- Speed up the Ventorum-2D inviscid setup: compute only the gap-panel
+  source column of a one-body section, evaluate each panel influence form
+  only where it applies, keep a bounded cache of the system matrix (keyed
+  on the exact node bytes, the layout and the ground setting), reuse the
+  deflected flap shapes, and compute only the lift in the zero-lift probe
+  (2D ground case about 1.55 times faster and 2D single case about 1.1
+  times faster on a quiet machine). Results are bit-identical.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
