@@ -432,6 +432,64 @@ def test_largest_streamwise_chord_matches_station_loop():
         assert wake_module.largest_streamwise_chord(*no_wake) == _chord_reference(*no_wake)
 
 
+def _three_section_mesh(shape: str, half: bool, twist_deg: float = 0.0, z_tip: float = 0.0,
+                        n_span: int = 30, n_chord: int = 8):
+    """Return a wing mesh with chords 0.3, 1.0 and 0.3 m at y/s = 0, 0.5 and 1.
+
+    The middle section has a twist in deg and the tip section a height
+    *z_tip* in m (z_le), so that the trailing edge has a kink in the plane
+    of the wake.
+    """
+    wing = LiftingSurface(
+        name="Three", semi_span=3.0, is_symmetric=True,
+        sections=[WingSection(y_frac=0.0, chord=0.3, shape=shape),
+                  WingSection(y_frac=0.5, chord=1.0, shape=shape, twist=np.radians(twist_deg)),
+                  WingSection(y_frac=1.0, chord=0.3, shape=shape, z_le=z_tip)],
+    )
+    return mesh_lifting_surface(wing, airfoil(shape).coords, n_chord=n_chord, n_span=n_span, half=half)
+
+
+@pytest.mark.parametrize("half", [True, False])
+def test_largest_streamwise_chord_of_a_kinked_trailing_edge(half):
+    """Neighbour strips with other station normals do not reuse the distances of a shared node.
+
+    The middle section is twisted by 25 deg and the tip is 1.2 m higher, so
+    the station normal changes along the span and the largest chord is not
+    at the first station planes.
+    """
+    from ventorum.panel3d import wake as wake_module
+
+    mesh = _three_section_mesh("2412", half, twist_deg=25.0, z_tip=1.2)
+    args = (mesh.nodes, mesh.panels, mesh.wake_edges, mesh.component)
+    expected = _chord_reference(*args)
+    assert wake_module.largest_streamwise_chord(*args) == expected
+    assert wake_module.largest_streamwise_chord(*args[:3]) == _chord_reference(*args[:3])
+    # The chord of the station planes is not the extent of the whole mesh.
+    assert expected != float(np.max(mesh.nodes[:, 0]) - np.min(mesh.nodes[:, 0]))
+
+
+@pytest.mark.parametrize("half", [True, False])
+def test_largest_streamwise_chord_of_a_planar_trailing_edge(half):
+    """Strips with equal station normals reuse the distances of the shared node only.
+
+    The wing is flat and its section is symmetric, so every strip has the
+    same station normal, and the largest chord (1 m) is at the middle of
+    the span. The test also splits the panels into three components: a
+    node shared by two strips of different components has other section
+    nodes in each.
+    """
+    from ventorum.panel3d import wake as wake_module
+
+    mesh = _three_section_mesh("0012", half)
+    centers = mesh.nodes[mesh.panels].mean(axis=1)[:, 1]
+    split = np.digitize(centers, np.quantile(centers, [1.0 / 3.0, 2.0 / 3.0]))
+    for component in (mesh.component, split, None):
+        args = (mesh.nodes, mesh.panels, mesh.wake_edges, component)
+        expected = _chord_reference(*args)
+        assert expected == pytest.approx(1.0, rel=1e-9)
+        assert wake_module.largest_streamwise_chord(*args) == expected
+
+
 # ----------------------------------------------------------------------
 # Ground GMRES in lockstep
 # ----------------------------------------------------------------------
