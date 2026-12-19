@@ -14,9 +14,11 @@ change a result. Two kinds of tests check this:
   stall and the post-stall restart sweep. The tests compare every flag,
   count and text exactly (converged flags, iterations, notes, trust rating
   and warnings, post-stall strips, branches) and every number to
-  ``PIN_RTOL`` of its scale. On the machine that wrote the file the
-  results are the same bits; the tolerance only allows the round-off of
-  another BLAS or CPU.
+  ``PIN_RTOL`` of its scale. On the platform that wrote the file (the
+  platform key in the file, see ``parity_platform``) the results are the
+  same bits. On another platform the numbers have the tolerance of
+  ``_portable_limits``, and three workloads near a stall border have
+  looser limits (see ``SENSITIVE``).
 * Unit parity. The changed functions give the same bits as the direct
   computation (one solve per strip, one cubic per interval, the general
   lookup), and their caches follow every change of an input.
@@ -30,12 +32,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import warnings
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from parity_platform import on_recording_platform, platform_key
 from ventorum.core import datatypes as dt
 
 #: Relative tolerance of the pinned numbers [-], times the scale of each
@@ -51,6 +55,47 @@ PIN_RTOL = 1e-9
 PIN_ATOL = 1e-13
 
 PIN_FILE = Path(__file__).with_name("data") / "v1_speed_parity.json"
+
+#: Workloads whose solution sits near a stall border or restarts on a post-stall
+#: trajectory. A change of the last bits moves the stop of the Newton iteration
+#: (tolerance 1e-6, or 1e-10 in the post-stall sweep), so on another platform
+#: the numbers move by far more than round-off and the iteration counts and
+#: the counts inside the notes change. Measured on the Linux runners of the CI
+#: (Python 3.11 to 3.13) against the values of the recording platform: the sum
+#: of the circulation of ``vlm_polar_dict`` differs by 1.1e-4 (relative), the
+#: sum of the lift of the fin of ``llt_flapped_fin_stall`` (zero by symmetry)
+#: by 1.1e-12 (absolute), and the post-stall sweep needs 39 iterations instead
+#: of 44.
+SENSITIVE = frozenset({"vlm_polar_dict", "llt_flapped_fin_stall", "llt_post_stall_sweep"})
+
+#: Relative tolerance of the numbers of a workload in SENSITIVE on another platform [-].
+#: It is 18 times the largest difference measured on the CI runners (1.1e-4).
+SENSITIVE_RTOL = 2e-3
+
+#: Absolute floor of the numbers on another platform [-]. A number that is zero by
+#: symmetry (the lift of the fin in a symmetric case) has round-off noise of
+#: 1e-12 beside circulations of 1e2.
+PORTABLE_ATOL = 1e-9
+
+#: Platform key of the pinned file, or None when the file has no key.
+_RECORDED_PLATFORM = json.loads(PIN_FILE.read_text(encoding="utf-8")).get("platform")
+
+
+def _portable_limits(name: str) -> tuple[float, float, bool]:
+    """Return (relative tolerance, absolute floor, loose discrete values) for workload *name*.
+
+    On the recording platform the limits are ``PIN_RTOL``, ``PIN_ATOL`` and
+    exact flags, counts and texts. On another platform the numbers of a
+    well-conditioned workload keep ``PIN_RTOL`` with the floor
+    ``PORTABLE_ATOL``. A workload in ``SENSITIVE`` gets ``SENSITIVE_RTOL``;
+    its integers and booleans are not compared, and its texts are compared
+    with the digits masked (the iteration counts in the notes change).
+    """
+    if on_recording_platform(_RECORDED_PLATFORM):
+        return PIN_RTOL, PIN_ATOL, False
+    if name in SENSITIVE:
+        return SENSITIVE_RTOL, PORTABLE_ATOL, True
+    return PIN_RTOL, PORTABLE_ATOL, False
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -270,32 +315,59 @@ def _columns(records: list[dict]) -> dict:
     return {"keys": keys, "rows": [[r.get(k, _MISSING) for k in keys] for r in records]}
 
 
-def _compare(actual, expected, path=""):
-    """Compare two records: exact structure, flags, counts and texts; floats within PIN_RTOL."""
+def _mask_digits(text: str) -> str:
+    """Return *text* with every number replaced by ``#`` (the iteration counts in a note change)."""
+    return re.sub(r"\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", "#", text)
+
+
+def _compare(actual, expected, path="", limits=None):
+    """Compare two records: exact structure, flags, counts and texts; floats within the limits.
+
+    *limits* is ``(rtol, atol, loose)`` (see ``_portable_limits``). With ``loose``,
+    integers and booleans only need the same type and size, and texts need
+    the same wording with the digits masked.
+    """
+    rtol, atol, loose = (PIN_RTOL, PIN_ATOL, False) if limits is None else limits
     if isinstance(expected, dict) and "f" in expected and set(expected) <= {"f", "runs"}:
         assert isinstance(actual, dict) and set(actual) == set(expected), path
         assert actual.get("runs") == expected.get("runs"), f"{path}: run lengths"
         size, bad, total, total_abs, weighted = expected["f"]
         assert actual["f"][:2] == [size, bad], f"{path}: size or non-finite count"
-        tol = PIN_RTOL * total_abs + PIN_ATOL
+        tol = rtol * total_abs + atol
         for got, want, what in zip(actual["f"][2:], (total, total_abs, weighted), ("sum", "abs sum", "weighted sum")):
             assert abs(got - want) <= 2.0 * tol, f"{path}: {what} {got!r} != {want!r} (tolerance {tol:.3g})"
         return
     if isinstance(expected, float):
         assert isinstance(actual, float), f"{path}: {actual!r} is not a float"
-        tol = PIN_RTOL * abs(expected) + PIN_ATOL
+        tol = rtol * abs(expected) + atol
         assert abs(actual - expected) <= tol, f"{path}: {actual!r} != {expected!r} (tolerance {tol:.3g})"
+        return
+    if loose and isinstance(expected, dict) and set(expected) in ({"i"}, {"b"}):
+        (key,) = expected
+        assert isinstance(actual, dict) and set(actual) == {key} and len(actual[key]) == len(expected[key]), path
+        return
+    if loose and isinstance(expected, dict) and set(expected) == {"s"}:
+        assert isinstance(actual, dict) and set(actual) == {"s"}, path
+        got = {_mask_digits(t) for t, _ in actual["s"]}
+        want = {_mask_digits(t) for t, _ in expected["s"]}
+        assert got == want, f"{path}: texts differ beyond their numbers"
         return
     if isinstance(expected, dict):
         assert isinstance(actual, dict), path
         assert sorted(actual) == sorted(expected), f"{path}: keys {sorted(set(actual) ^ set(expected))}"
         for key in expected:
-            _compare(actual[key], expected[key], f"{path}.{key}")
+            _compare(actual[key], expected[key], f"{path}.{key}", limits)
         return
     if isinstance(expected, list):
         assert isinstance(actual, list) and len(actual) == len(expected), f"{path}: length"
         for i, (a, e) in enumerate(zip(actual, expected)):
-            _compare(a, e, f"{path}[{i}]")
+            _compare(a, e, f"{path}[{i}]", limits)
+        return
+    if loose and isinstance(expected, str):
+        assert isinstance(actual, str) and _mask_digits(actual) == _mask_digits(expected), f"{path}: {actual!r}"
+        return
+    if loose and isinstance(expected, (bool, int)):
+        assert type(actual) is type(expected), f"{path}: {actual!r} is not a {type(expected).__name__}"
         return
     assert type(actual) is type(expected) and actual == expected, f"{path}: {actual!r} != {expected!r}"
 
@@ -333,7 +405,7 @@ def _write_pinned() -> None:
     gpu.set_device("cpu")
     texts: dict = {}
     workloads = {name: _pack_texts(_columns(_records(_solve(name))), texts) for name in _workloads()}
-    pinned = {"texts": list(texts), "workloads": workloads}
+    pinned = {"platform": platform_key(), "texts": list(texts), "workloads": workloads}
     PIN_FILE.write_bytes((json.dumps(pinned, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8"))
     print(f"Wrote {PIN_FILE.name}: {len(workloads)} workloads, {len(texts)} texts")
 
@@ -348,8 +420,60 @@ def pinned() -> dict:
     pytest.param(n, marks=pytest.mark.slow) if n in SLOW else n for n in _workloads()
 ])
 def test_results_match_the_pinned_results(pinned, name):
-    """Each workload gives the pinned flags, counts, notes, trust and numbers."""
-    _compare(_columns(_records(_solve(name))), pinned[name], name)
+    """Each workload gives the pinned flags, counts, notes, trust and numbers.
+
+    On the recording platform the flags, counts and texts are exact and the
+    numbers have ``PIN_RTOL``. On another platform the numbers have the limits
+    of ``_portable_limits``; the three workloads of ``SENSITIVE`` near a stall
+    border skip the counts and the digits of the texts, because the stop of
+    their iteration depends on the last bits.
+    """
+    _compare(_columns(_records(_solve(name))), pinned[name], name, _portable_limits(name))
+
+
+def _f(total, total_abs=None):
+    """Return the record of an array of 4 numbers with the given sums (a test helper)."""
+    return {"f": [4, 0, total, abs(total) if total_abs is None else total_abs, 1.5 * total]}
+
+
+def test_portable_limits_accept_the_platform_spread_and_refuse_a_real_change(monkeypatch):
+    """On another platform, the limits accept the spread of the CI runners and refuse a changed result.
+
+    The spread values are the ones measured on the Linux runners: the
+    circulation sum of ``vlm_polar_dict`` (1.1e-4 relative) and a fin lift
+    that is zero by symmetry (1e-12 absolute).
+    """
+    monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", {"platform": "other"})
+    pinned_gamma = _f(233.63038307256159)
+    spread = {"f": [4, 0, 233.65628460827816, 233.65628460827816, 1.5 * 233.65628460827816]}
+    _compare(spread, pinned_gamma, "gamma", _portable_limits("vlm_polar_dict"))
+    with pytest.raises(AssertionError):    # the well-conditioned limit refuses that spread
+        _compare(spread, pinned_gamma, "gamma", _portable_limits("vlm_linear_single"))
+    changed = {"f": [4, 0, 233.63038307256159 * 1.01, 233.63038307256159 * 1.01, 0.0]}
+    with pytest.raises(AssertionError):    # a one percent change fails also in the loose limit
+        _compare(changed, pinned_gamma, "gamma", _portable_limits("vlm_polar_dict"))
+    zero_lift = _f(-1.1764048471823897e-12, 1.372782212761052e-12)
+    noisy = _f(-2.2804909849773636e-12, 1.372782212761052e-12)
+    _compare(noisy, zero_lift, "lift", _portable_limits("llt_flapped_fin_stall"))
+    with pytest.raises(AssertionError):
+        _compare(_f(1e-6, 1e-6), zero_lift, "lift", _portable_limits("llt_flapped_fin_stall"))
+    # Integers, booleans and the digits of the texts are loose only for a workload of SENSITIVE.
+    note = "converged in 39 iterations across all passes"
+    _compare(note, note.replace("39", "44"), "note", _portable_limits("llt_post_stall_sweep"))
+    _compare(3, 4, "count", _portable_limits("llt_post_stall_sweep"))
+    with pytest.raises(AssertionError):
+        _compare(note, note.replace("39", "44"), "note", _portable_limits("vlm_linear_single"))
+    with pytest.raises(AssertionError):
+        _compare(note, "did not converge in 44 iterations across all passes", "note",
+                 _portable_limits("llt_post_stall_sweep"))
+
+
+def test_recording_platform_keeps_the_exact_limits(monkeypatch):
+    """On the recording platform, the flags and counts are exact and the numbers have PIN_RTOL."""
+    monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", platform_key())
+    assert _portable_limits("llt_post_stall_sweep") == (PIN_RTOL, PIN_ATOL, False)
+    with pytest.raises(AssertionError):
+        _compare(3, 4, "count", _portable_limits("llt_post_stall_sweep"))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -381,6 +505,26 @@ def _lines(lattice, ground=None, images=None, outputs=False):
     extra = (np.full(n, np.nan), np.full(n, np.nan), np.full((n, 3), np.nan)) if outputs else (None, None, None)
     out = _vlm_section_lines(lattice, strips, ground, images, *extra)
     return [*out, *(e for e in extra if e is not None)]
+
+
+def _same_heights(got, want):
+    """Assert that two arrays of heights have the same bits, or the same values to 1e-13 off the recording platform.
+
+    The vectorised form and the loop use other numpy routines (an array
+    product against a scalar dot product, an array square root against a
+    scalar one). On the recording platform they give the same bits. Another
+    CPU or numpy build can round them differently by one unit in the last
+    place, so there the values must agree to a relative 1e-13 of the largest
+    value, and the NaN positions must be the same.
+    """
+    if on_recording_platform(_RECORDED_PLATFORM):
+        assert got.tobytes() == want.tobytes()
+        return
+    assert got.shape == want.shape
+    assert np.array_equal(np.isnan(got), np.isnan(want))
+    keep = ~np.isnan(want)
+    scale = float(np.max(np.abs(want[keep]), initial=0.0))
+    assert np.max(np.abs(got[keep] - want[keep]), initial=0.0) <= 1e-13 * scale
 
 
 def _assert_same_bits(got, want):
@@ -766,7 +910,7 @@ def test_polar_read_heights_give_the_bits_of_the_loop():
         ground = GroundPlane(np.array(normal), -0.7)
         got = _polar_read_heights(lattice, strips, ground, h)
         want = _read_heights_loop(lattice, strips, ground, h)
-        assert got.tobytes() == want.tobytes()
+        _same_heights(got, want)
         assert np.isnan(got).any() == np.isnan(want).any()
 
 
@@ -783,7 +927,7 @@ def test_ground_heights_give_the_bits_of_the_loop():
                - ground.offset) / lattice.chord[strips]
         want = np.array([float(ground.height(lattice.qc_mid[s][None, :])[0]) / float(lattice.chord[s])
                          for s in strips])
-        assert got.tobytes() == want.tobytes()
+        _same_heights(got, want)
 
 
 def _rhs_derivative_loop(lattice, model, umap, V_inf, u_strip, strips):
