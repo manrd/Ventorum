@@ -364,6 +364,8 @@ class _Configuration:
     trefftz_ref: object = None
     trefftz_segments: object = None
     gpu_post: object = None
+    # Reference point [m] that the arms of gpu_post belong to.
+    gpu_post_ref: object = None
     ground_solver: str = "direct"
     ground_solver_reason: str = ""
     iterations: dict = field(default_factory=dict)
@@ -757,26 +759,10 @@ class PanelSolver:
             self.c_ref = self.S_ref / self.b_ref
 
         # Unit onset flow definitions: 6 onsets (u, v, w, p, q, r)
-        n_panels = len(self.centroids)
-        r_rel = self.centroids - self.ref_point[None, :]
-        rx = r_rel[:, 0]
-        ry = r_rel[:, 1]
-        rz = r_rel[:, 2]
-
-        v_unit = np.zeros((6, n_panels, 3), dtype=np.float64)
-        v_unit[0, :, 0] = 1.0
-        v_unit[1, :, 1] = 1.0
-        v_unit[2, :, 2] = 1.0
-        v_unit[3, :, 1] = -rz
-        v_unit[3, :, 2] = ry
-        v_unit[4, :, 0] = -rz
-        v_unit[4, :, 2] = rx
-        v_unit[5, :, 0] = -ry
-        v_unit[5, :, 1] = rx
-        self._v_unit = v_unit
-
-        # Unit onset source strengths on body panels: sigma_j = -n_j . V_onset
-        self._unit_sigma = -np.sum(self.normals[None, :, :] * v_unit, axis=-1).T
+        self._v_unit, self._unit_sigma = self._unit_onsets(self.ref_point)
+        # The reference point that the unit onsets belong to [m]. An edit of
+        # the point of the solver rebuilds them (see _sync_unit_onsets).
+        self._unit_ref = np.array(self.ref_point, copy=True)
 
         # Mirrored body geometry for the half mesh (backend independent)
         if self.mesh.half:
@@ -866,6 +852,95 @@ class PanelSolver:
                 host += int(array.nbytes)
                 seen.add(id(array))
         return host, device
+
+    def _unit_onsets(self, ref_point) -> tuple[np.ndarray, np.ndarray]:
+        """Return the six unit onset velocities [m/s] and their source strengths [-].
+
+        Onsets are (u, v, w, p, q, r) in body axes: unit translations in m/s
+        and unit angular velocities in rad/s about the reference point in m.
+        The source strengths on the body panels are ``sigma_j = -n_j . V_onset``.
+
+        Parameters
+        ----------
+        ref_point : array-like
+            Moment reference center with shape (3,) in m.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            Velocities with shape (6, N, 3) in (m/s or 1/s) and source
+            strengths with shape (N, 6) in (1 or m).
+        """
+        n_panels = len(self.centroids)
+        r_rel = self.centroids - np.asarray(ref_point, dtype=np.float64).reshape(3)[None, :]
+        rx = r_rel[:, 0]
+        ry = r_rel[:, 1]
+        rz = r_rel[:, 2]
+        v_unit = np.zeros((6, n_panels, 3), dtype=np.float64)
+        v_unit[0, :, 0] = 1.0
+        v_unit[1, :, 1] = 1.0
+        v_unit[2, :, 2] = 1.0
+        v_unit[3, :, 1] = -rz
+        v_unit[3, :, 2] = ry
+        v_unit[4, :, 0] = -rz
+        v_unit[4, :, 2] = rx
+        v_unit[5, :, 0] = -ry
+        v_unit[5, :, 1] = rx
+        unit_sigma = -np.sum(self.normals[None, :, :] * v_unit, axis=-1).T
+        return v_unit, unit_sigma
+
+    def _sync_unit_onsets(self) -> None:
+        """Rebuild the unit onsets when the reference point of the solver changed [m].
+
+        The rate onsets (p, q, r) and the source strengths of the unit onsets
+        turn about the reference point. The solver keeps a copy of the point
+        that they belong to and rebuilds them when the point of the solver is
+        not equal to that copy (an edit in place or a new array). The solved
+        unit systems and the caches of the configurations hold the old
+        onsets, so they are reset too (see :meth:`_reset_unit_state`).
+        """
+        ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
+        if np.array_equal(self._unit_ref, ref_point):
+            return
+        self._v_unit, self._unit_sigma = self._unit_onsets(ref_point)
+        if self.backend == "gpu":
+            import torch
+
+            self._gpu_unit_sigma = torch.as_tensor(
+                np.asarray(self._unit_sigma, dtype=np.float64),
+                dtype=self._gpu_dtype,
+                device=self._gpu_device,
+            )
+        self._reset_unit_state()
+        # Keep the new point only when the rebuild is complete. If a step above
+        # fails, the old point stays, and the next call rebuilds again.
+        self._unit_ref = np.array(ref_point, copy=True)
+
+    def _reset_unit_state(self) -> None:
+        """Drop the solved unit systems and the caches that hold the unit onsets.
+
+        The configurations keep their geometry, wake and strips, but a later
+        call solves their unit systems again with the current onsets.
+        """
+        for cfg in self._configs.values():
+            cfg.systems.clear()
+            cfg.unit_mu = None
+            cfg.unit_mu_t = None
+            cfg.unit_grad = None
+            cfg.unit_grad_t = None
+            cfg.gpu_post = None
+            cfg.gpu_post_ref = None
+            cfg.pressure_wake.clear()
+            cfg.pressure_grad.clear()
+            cfg.viscous_units = None
+            cfg.viscous_wake = None
+            cfg.ground_anchor = False
+            cfg.iterations.clear()
+            cfg.relative_residuals.clear()
+            cfg.float64_residuals.clear()
+            cfg.fallbacks.clear()
+            cfg.matrix_passes = 0
+        self._body_parts = None
 
     def _read_factor_budgets(self) -> None:
         """Read the factor pool limits [bytes] at the start of a solve call."""
@@ -2468,12 +2543,13 @@ class PanelSolver:
             def device_array(a, dtype=torch.float64):
                 return torch.as_tensor(a, dtype=dtype, device=self._gpu_device)
 
-            if cfg.gpu_post is None:
+            ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
+            if cfg.gpu_post is None or not np.array_equal(cfg.gpu_post_ref, ref_point):
                 geometry = {
                     "normal": device_array(self._full_geom.normal),
                     "area": device_array(self._full_geom.area),
-                    "arm": device_array(self._full_geom.centroid - self.ref_point),
-                    "moment_arm": device_array(self._moment_points - self.ref_point),
+                    "arm": device_array(self._full_geom.centroid - ref_point),
+                    "moment_arm": device_array(self._moment_points - ref_point),
                     "unit_mu": device_array(cfg.unit_mu),
                     "half": self.mesh.half,
                 }
@@ -2485,6 +2561,9 @@ class PanelSolver:
                         device_array(wake.wake_lo, torch.int64), self.S_ref, cfg.ground is not None,
                     )
                 cfg.gpu_post = geometry, trefftz
+                # The arms belong to this point [m]. An edit of the point
+                # (in place or a new array) rebuilds them, as the Trefftz arms.
+                cfg.gpu_post_ref = np.array(ref_point, copy=True)
             else:
                 # An antisymmetric solve can fill new unit columns on a
                 # later call. Refresh only this small linear field.
@@ -2768,6 +2847,10 @@ class PanelSolver:
                 cpu_lu=self.cpu_lu,
                 _reuse_full_from=self,
             )
+        else:
+            # Follow an edit of the reference point of this solver (its own
+            # unit onsets and caches are reset by the next solve call).
+            self._full_solver.ref_point = self.ref_point
         return self._full_solver
 
     def _to_half(self, res: PanelResult) -> PanelResult:
@@ -2877,7 +2960,9 @@ class PanelSolver:
         holds the store while the call runs, so the panel cache counts it.
         At the end of the call it empties the store, drops the device
         geometry that the call used and the device strip copies: nothing
-        of it stays on the device after the call.
+        of it stays on the device after the call. The full-mesh sub-solver
+        of a half mesh runs inside this scope, so its device copies go
+        too.
         """
         if self.backend != "gpu" or self._float64_store is not None:
             yield
@@ -2892,11 +2977,16 @@ class PanelSolver:
         finally:
             store.close()
             self._float64_store = None
-            self._gpu_strips.clear()
-            self._gpu_wake_index = None
+            # Drop the device copies of the call also on the full-mesh
+            # sub-solver: it runs inside this scope and does not open one.
+            for solver in (self, self._full_solver):
+                if solver is not None:
+                    solver._gpu_strips.clear()
+                    solver._gpu_wake_index = None
 
     def _solve_conditions(self, conditions, grounds):
         """Keep pressure refusals in place, even in a one-case full-mesh group."""
+        self._sync_unit_onsets()
         conds = list(conditions)
         self._factors_dropped = 0
         self._configurations_evicted = 0
@@ -2924,62 +3014,73 @@ class PanelSolver:
             meta[key] = (wake_dir, gp)
 
         results: list[PanelResult | None] = [None] * len(conds)
-        for key, indices in groups.items():
-            wake_dir, gp = meta[key]
-            full_indices = []
-            if self.mesh.half:
-                if not self._symmetric_config(wake_dir, gp):
-                    full_indices = indices
-                elif float(self.ref_point[1]) != 0.0:
-                    # Offset roll and yaw onsets contain both parities.
-                    # Use the existing full solve for these conditions only.
-                    full_indices = [i for i in indices if conds[i].p != 0.0 or conds[i].r != 0.0]
-            if full_indices:
-                sub = self._full_mesh_solver()
-                sub_res = sub._solve_conditions(
-                    [conds[i] for i in full_indices], grounds=[gp] * len(full_indices)
-                )
-                self._factors_dropped += sub._factors_dropped
-                self._configurations_evicted += sub._configurations_evicted
-                for idx, res in zip(full_indices, sub_res):
-                    results[idx] = self._to_half(res)
-                full_set = set(full_indices)
-                indices = [i for i in indices if i not in full_set]
-                if not indices:
-                    continue
-            cfg = self._configs.get(key)
-            if cfg is None:
-                cfg = self._new_config(key, wake_dir, gp)
-                self._configs[key] = cfg
-            self._configs.move_to_end(key)
-            self._protected_factors = {key}
-            self._touch_factors(cfg)
-            group_conditions = [conds[i] for i in indices]
-            coeff_rows = _condition_arrays(group_conditions)[0]
-            self._ensure(cfg, self._parities_needed(coeff_rows))
-            if self._viscous_evaluator is not None:
-                for idx in indices:
-                    results[idx] = self._viscous_evaluator(self, cfg, conds[idx])
-                self._clear_strips(cfg)
-            elif self.kutta == "morino":
-                size = max(1, _CONDITION_BATCH_BYTES // self._condition_bytes())
-                for start in range(0, len(indices), size):
-                    chunk = indices[start:start + size]
-                    evaluated = self._evaluate_results_batch(
-                        cfg, group_conditions[start:start + size], coeff_rows[start:start + size],
+        start_clock = self._factor_clock
+        try:
+            for key, indices in groups.items():
+                wake_dir, gp = meta[key]
+                full_indices = []
+                if self.mesh.half:
+                    if not self._symmetric_config(wake_dir, gp):
+                        full_indices = indices
+                    elif float(self.ref_point[1]) != 0.0:
+                        # Offset roll and yaw onsets contain both parities.
+                        # Use the existing full solve for these conditions only.
+                        full_indices = [i for i in indices if conds[i].p != 0.0 or conds[i].r != 0.0]
+                if full_indices:
+                    sub = self._full_mesh_solver()
+                    sub_res = sub._solve_conditions(
+                        [conds[i] for i in full_indices], grounds=[gp] * len(full_indices)
                     )
-                    for idx, res in zip(chunk, evaluated):
-                        results[idx] = res
-            else:
-                for idx in indices:
-                    results[idx] = self._evaluate_pressure_result(cfg, conds[idx])
-                # Keep the strips and the wake response gradients for all
-                # conditions of the group, then drop them.
-                self._clear_strips(cfg)
-                cfg.pressure_grad.clear()
+                    self._factors_dropped += sub._factors_dropped
+                    self._configurations_evicted += sub._configurations_evicted
+                    for idx, res in zip(full_indices, sub_res):
+                        results[idx] = self._to_half(res)
+                    full_set = set(full_indices)
+                    indices = [i for i in indices if i not in full_set]
+                    if not indices:
+                        continue
+                cfg = self._configs.get(key)
+                if cfg is None:
+                    cfg = self._new_config(key, wake_dir, gp)
+                    self._configs[key] = cfg
+                self._configs.move_to_end(key)
+                self._protected_factors = {key}
+                self._touch_factors(cfg)
+                group_conditions = [conds[i] for i in indices]
+                coeff_rows = _condition_arrays(group_conditions)[0]
+                self._ensure(cfg, self._parities_needed(coeff_rows))
+                if self._viscous_evaluator is not None:
+                    for idx in indices:
+                        results[idx] = self._viscous_evaluator(self, cfg, conds[idx])
+                    self._clear_strips(cfg)
+                elif self.kutta == "morino":
+                    size = max(1, _CONDITION_BATCH_BYTES // self._condition_bytes())
+                    for start in range(0, len(indices), size):
+                        chunk = indices[start:start + size]
+                        evaluated = self._evaluate_results_batch(
+                            cfg, group_conditions[start:start + size], coeff_rows[start:start + size],
+                        )
+                        for idx, res in zip(chunk, evaluated):
+                            results[idx] = res
+                else:
+                    for idx in indices:
+                        results[idx] = self._evaluate_pressure_result(cfg, conds[idx])
+                    # Keep the strips and the wake response gradients for all
+                    # conditions of the group, then drop them.
+                    self._clear_strips(cfg)
+                    cfg.pressure_grad.clear()
 
+                self._protected_factors.clear()
+                self._trim_factors()
+        except BaseException:
+            # A configuration that did not finish holds partial unit solutions,
+            # factors and post-processing caches. Do not serve them to a later
+            # call: drop every configuration touched by this call, so that a
+            # retry gives the result of a fresh solver.
+            for unfinished in [k for k, c in self._configs.items() if c.factor_use > start_clock]:
+                del self._configs[unfinished]
             self._protected_factors.clear()
-            self._trim_factors()
+            raise
 
         missing = [i for i, r in enumerate(results) if r is None]
         if missing:

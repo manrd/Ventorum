@@ -23,7 +23,8 @@ the results. These tests check:
   does not fit; outside a solve call nothing is kept;
 * a solve call holds its kept blocks, kept geometry and strip copies
   during the call only (the blocks on the solver, within the memory
-  beyond its estimate), and the strips of a configuration go with their
+  beyond its estimate), the solver-level budget keeps at most the margin
+  beyond the estimate, and the strips of a configuration go with their
   device copies.
 
 Published sources
@@ -576,6 +577,79 @@ def test_a_solve_call_holds_no_device_memory_after_it_ends(monkeypatch, kutta: s
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("margin_blocks", [0.5, 1.5], ids=["below_one", "one_and_a_half"])
+def test_a_solve_call_keeps_blocks_only_within_the_memory_beyond_its_estimate(monkeypatch, margin_blocks) -> None:
+    """The budget of the kept blocks is free memory minus the estimate at each check.
+
+    The measured free memory is replaced by the estimate plus a margin at the
+    check (the same idea as the reviewer's budget probe). A margin below one
+    8 N^2 block keeps nothing; a margin of one and a half blocks keeps one block.
+    The bits equal the solve without a constrained memory.
+    """
+    _need_warp()
+    from ventorum import gpu
+    from ventorum.panel3d import gpu as gpu_mod
+    from ventorum.panel3d import kernels_warp
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    mesh = _wing_mesh()
+    conditions = [FlightCondition(V_inf=30.0, alpha=np.radians(4.0), p=0.2)]
+    solver = PanelSolver(mesh, backend="gpu", dtype="float32")
+    block = 8 * len(solver.centroids) ** 2
+    reference = PanelSolver(mesh, backend="gpu", dtype="float32").solve_conditions(conditions)
+    margin = int(margin_blocks * block)
+    kept = []
+    real_store = kernels_warp._store_matrix
+
+    def store(store_, *args, **kwargs):
+        kept.append(sum(b.numel() * b.element_size() for b in args[-1]))
+        return real_store(store_, *args, **kwargs)
+
+    monkeypatch.setattr(kernels_warp, "_store_matrix", store)
+    armed, current = [False], [0]
+    real_check = gpu_mod.check_device_memory
+    real_free = gpu_mod.free_device_bytes
+
+    def checked(n_panels, dtype, device=None, **options):
+        current[0] = gpu_mod.required_bytes(n_panels, dtype, **options)
+        out = real_check(n_panels, dtype, device, **options)
+        # The next free-memory reading is the one of the budget in the solver.
+        armed[0] = True
+        return out
+
+    def free(device=None):
+        if armed[0]:
+            armed[0] = False
+            return current[0] + margin
+        return real_free(device)
+
+    monkeypatch.setattr(gpu_mod, "check_device_memory", checked)
+    monkeypatch.setattr(gpu_mod, "free_device_bytes", free)
+    constrained = solver.solve_conditions(conditions)
+    if margin_blocks < 1.0:
+        assert not kept, "a margin below one block keeps nothing"
+    else:
+        assert kept == [block], "a margin of one and a half blocks keeps one 8 N^2 block"
+    assert sum(kept) <= margin
+    _assert_same_bits((constrained, {}), (reference, {}))
+
+
+@pytest.mark.gpu
+def test_a_half_mesh_call_clears_the_full_solver_device_state(monkeypatch) -> None:
+    """The wake index tensors of the full-mesh sub-solver go at the end of the call too."""
+    _need_warp()
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    conditions = [FlightCondition(V_inf=30.0, alpha=np.radians(2.0), beta=np.radians(5.0), h=0.6)]
+    solver = PanelSolver(_wing_mesh(), backend="gpu", dtype="float32")
+    solver.solve_conditions(conditions)
+    sub = solver._full_solver
+    assert sub is not None, "a sideslip in ground effect uses the full-mesh sub-solver"
+    assert sub._gpu_wake_index is None and not sub._gpu_strips
+
+
+@pytest.mark.gpu
 def test_strips_go_with_their_configuration(monkeypatch) -> None:
     """Clearing the strips of a configuration drops their device copies; each set is its own array."""
     _need_warp()
@@ -597,3 +671,36 @@ def test_strips_go_with_their_configuration(monkeypatch) -> None:
     assert set(solver._gpu_strips) == set(names), "the copies of another configuration stay"
     solver._clear_strips(cfg)
     assert not cfg.strips and not solver._gpu_strips
+
+
+@pytest.mark.gpu
+def test_gpu_post_arms_follow_the_reference_point(monkeypatch) -> None:
+    """An edit of the reference point rebuilds the cached geometry arms of the GPU post-processing."""
+    _need_warp()
+    from ventorum import gpu
+    from ventorum.panel3d.solver import _condition_arrays
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    mesh = _wing_mesh()
+    condition = _conditions()[0]
+    solver = PanelSolver(mesh, backend="gpu", dtype="float64")
+    solver.solve_conditions([condition])
+    cfg = next(iter(solver._configs.values()))
+    coeffs = _condition_arrays([condition])[0]
+    solver._evaluate_results_batch(cfg, [condition], coeffs)
+    geometry = cfg.gpu_post[0]
+    old_arm = geometry["arm"].clone()
+    # An unchanged reference point keeps the cached tensors.
+    solver._evaluate_results_batch(cfg, [condition], coeffs)
+    assert cfg.gpu_post[0] is geometry
+    # A new reference point rebuilds them, like the Trefftz arms.
+    new_point = np.array([0.3, 0.0, 0.2])
+    solver.ref_point = new_point.copy()
+    solver._evaluate_results_batch(cfg, [condition], coeffs)
+    fresh = PanelSolver(mesh, backend="gpu", dtype="float64", ref_point=new_point)
+    fresh.solve_conditions([condition])
+    fresh_cfg = next(iter(fresh._configs.values()))
+    np.testing.assert_array_equal(cfg.gpu_post[0]["arm"].cpu().numpy(), fresh_cfg.gpu_post[0]["arm"].cpu().numpy())
+    np.testing.assert_array_equal(cfg.gpu_post[0]["moment_arm"].cpu().numpy(),
+                                  fresh_cfg.gpu_post[0]["moment_arm"].cpu().numpy())
+    assert not np.array_equal(cfg.gpu_post[0]["arm"].cpu().numpy(), old_arm.cpu().numpy())
