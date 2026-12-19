@@ -420,6 +420,38 @@ def test_gust_cache_bit_equal_and_invalidated():
             cond.alpha = old_alpha
 
 
+def test_ring_velocity_sum_pair_matches_separate_calls():
+    """The fused real-plus-image ring sum matches two separate kernel results at round-off."""
+    from ventorum.aero.vortex_ring import _ring_velocity_sum
+    from ventorum.unsteady.timedomain import _ring_velocity_sum_pair
+
+    rng = np.random.default_rng(7)
+    m, n = 12, 9
+    P = 2.0 * rng.normal(size=(m, 3))
+    corners = rng.normal(size=(n, 4, 3))
+    img_corners = rng.normal(size=(n, 4, 3))
+    gamma = rng.normal(size=n)
+    for rc in (0.05, rng.uniform(0.01, 0.1, size=n), rng.uniform(0.01, 0.1, size=(m, n))):
+        want = _ring_velocity_sum(P, corners, rc, gamma) - _ring_velocity_sum(P, img_corners, rc, gamma)
+        got = _ring_velocity_sum_pair(P, corners, img_corners, rc, gamma)
+        scale = max(float(np.max(np.abs(want))), 1e-300)
+        np.testing.assert_allclose(got, want, rtol=1e-13, atol=1e-13 * scale)
+    # Bent side polylines: the image side nodes are concatenated with the real ones.
+    side_nodes = rng.normal(size=(n, 2, 2, 3))
+    img_side_nodes = rng.normal(size=(n, 2, 2, 3))
+    side_counts = np.full((n, 2), 2, dtype=np.int64)
+    want = _ring_velocity_sum(
+        P, corners, 0.05, gamma, side_nodes=side_nodes, side_counts=side_counts
+    ) - _ring_velocity_sum(
+        P, img_corners, 0.05, gamma, side_nodes=img_side_nodes, side_counts=side_counts
+    )
+    got = _ring_velocity_sum_pair(
+        P, corners, img_corners, 0.05, gamma,
+        side_nodes=side_nodes, img_side_nodes=img_side_nodes, side_counts=side_counts,
+    )
+    np.testing.assert_allclose(got, want, rtol=1e-13, atol=1e-13 * max(float(np.max(np.abs(want))), 1e-300))
+
+
 @pytest.mark.slow
 def test_flap_march_parity():
     """The flap march keeps its base results bit for bit."""

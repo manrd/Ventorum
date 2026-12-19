@@ -2523,6 +2523,91 @@ def _wake_age_contraction(V: np.ndarray, gamma: np.ndarray) -> np.ndarray:
     return out
 
 
+def _concat_ring_rc(rc: np.ndarray | float, n_rings: int) -> np.ndarray | float:
+    """Return core radii [m] of a ring set followed by its ground images.
+
+    The image rings use the same cores as the real rings, so the radii are
+    repeated along the ring axis. A prepared core expands its strip block to
+    *n_rings* columns first.
+
+    Parameters
+    ----------
+    rc : numpy.ndarray or float
+        Core radius [m], scalar, 1-D or 2-D, or a prepared core.
+    n_rings : int
+        Number of real rings in the call.
+
+    Returns
+    -------
+    numpy.ndarray or float
+        Core radius for the doubled ring set.
+    """
+    if isinstance(rc, _PreparedRingCore):
+        rc = rc.numpy_radii(n_rings)
+    if np.ndim(rc) == 0:
+        return rc
+    arr = np.asarray(rc, dtype=np.float64)
+    return np.concatenate([arr, arr], axis=-1)
+
+
+def _ring_velocity_sum_pair(
+    P: np.ndarray,
+    corners: np.ndarray,
+    img_corners: np.ndarray,
+    rc: np.ndarray | float,
+    gamma: np.ndarray,
+    *,
+    side_nodes: np.ndarray | None = None,
+    img_side_nodes: np.ndarray | None = None,
+    side_counts: np.ndarray | None = None,
+    backend: str | None = None,
+) -> np.ndarray:
+    """Sum real ring velocities minus ground-image ring velocities in one kernel call.
+
+    Concatenate the real corners and the image corners and give the image
+    rings the negated strengths. One kernel call then returns the same sum
+    as the subtraction of the two separate kernel results, up to the order
+    of the accumulation (floating-point round-off).
+
+    Parameters
+    ----------
+    P : numpy.ndarray
+        Evaluation points [m], shape ``(M, 3)``.
+    corners : numpy.ndarray
+        Real ring corners [m], shape ``(N, 4, 3)``.
+    img_corners : numpy.ndarray
+        Ground-image ring corners [m], shape ``(N, 4, 3)``.
+    rc : numpy.ndarray or float
+        Core radius [m], scalar, shape ``(N,)`` or shape ``(M, N)``.
+    gamma : numpy.ndarray
+        Ring circulations [m^2/s], shape ``(N,)``.
+    side_nodes : numpy.ndarray or None, optional
+        Intermediate side-edge nodes of the real rings [m], shape ``(N, 2, K, 3)``.
+    img_side_nodes : numpy.ndarray or None, optional
+        Intermediate side-edge nodes of the image rings [m], same shape.
+    side_counts : numpy.ndarray or None, optional
+        Active node counts [-], shape ``(N, 2)``.
+    backend : str or None, optional
+        ``"auto"``, ``"numba"`` or ``"numpy"``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Real-minus-image induced velocity [m/s], shape ``(M, 3)``.
+    """
+    side_all = None if side_nodes is None else np.concatenate([side_nodes, img_side_nodes], axis=0)
+    counts_all = None if side_counts is None else np.concatenate([side_counts, side_counts], axis=0)
+    return _ring_velocity_sum(
+        P,
+        np.concatenate([corners, img_corners], axis=0),
+        _concat_ring_rc(rc, corners.shape[0]),
+        np.concatenate([gamma, -gamma]),
+        side_nodes=side_all,
+        side_counts=counts_all,
+        backend=backend,
+    )
+
+
 def _bound_velocity_at(
     P: np.ndarray,
     corners: np.ndarray,
@@ -2544,13 +2629,26 @@ def _bound_velocity_at(
         i1 = min(m, i0 + _LOAD_POINT_CHUNK)
         Pc = P[i0:i1]
         rc_c = _slice_rc_rows(rc_ring, i0, i1)
-        if not image_only:
-            v_out[i0:i1] += _ring_velocity_sum(
-                Pc, corners, rc_c, gamma, side_nodes=side_nodes, side_counts=side_counts, backend=backend,
-            )
-        if img_corners is not None:
+        if img_corners is None:
+            if not image_only:
+                v_out[i0:i1] += _ring_velocity_sum(
+                    Pc, corners, rc_c, gamma, side_nodes=side_nodes, side_counts=side_counts, backend=backend,
+                )
+        elif image_only:
             v_out[i0:i1] -= _ring_velocity_sum(
                 Pc, img_corners, rc_c, gamma, side_nodes=img_sn, side_counts=side_counts, backend=backend,
+            )
+        else:
+            v_out[i0:i1] += _ring_velocity_sum_pair(
+                Pc,
+                corners,
+                img_corners,
+                rc_c,
+                gamma,
+                side_nodes=side_nodes,
+                img_side_nodes=img_sn,
+                side_counts=side_counts,
+                backend=backend,
             )
     return v_out
 
@@ -2577,10 +2675,13 @@ def _wake_normal_rhs(
         wc = wake_corners[r0:r1].reshape(-1, 4, 3)
         wg = wake_gamma[r0:r1].ravel()
         rc_c = core_cache.get(rc_wake, n_chunk, 0, cp.shape[0])
-        vn += ring_normal_influence(cp, normal_bc, wc, rc_c, backend=backend) @ wg
-        if ground is not None:
-            wc_img = ground.reflect_points(wc)
-            vn -= ring_normal_influence(cp, normal_bc, wc_img, rc_c, backend=backend) @ wg
+        if ground is None:
+            vn += ring_normal_influence(cp, normal_bc, wc, rc_c, backend=backend) @ wg
+        else:
+            # One call for the real rings and the image rings with negated strengths.
+            wc_all = np.concatenate([wc, ground.reflect_points(wc)], axis=0)
+            wg_all = np.concatenate([wg, -wg])
+            vn += ring_normal_influence(cp, normal_bc, wc_all, _concat_ring_rc(rc_c, wc.shape[0]), backend=backend) @ wg_all
     return vn
 
 
@@ -2610,9 +2711,10 @@ def _wake_velocity_at(
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
             Pc = P[i0:i1]
             rc_c = core_cache.get(rc_wake, n_chunk, i0, i1)
-            v_out[i0:i1] += _ring_velocity_sum(Pc, wc, rc_c, wg, backend=backend)
-            if wc_img is not None:
-                v_out[i0:i1] -= _ring_velocity_sum(Pc, wc_img, rc_c, wg, backend=backend)
+            if wc_img is None:
+                v_out[i0:i1] += _ring_velocity_sum(Pc, wc, rc_c, wg, backend=backend)
+            else:
+                v_out[i0:i1] += _ring_velocity_sum_pair(Pc, wc, wc_img, rc_c, wg, backend=backend)
     return v_out
 
 
