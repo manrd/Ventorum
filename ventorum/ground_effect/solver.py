@@ -39,7 +39,7 @@ import numpy as np
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
-    ground_normal,
+    lift_direction,
     make_ground_plane,
 )
 from ventorum.core.datatypes import (
@@ -55,6 +55,7 @@ from ventorum.ground_effect.state import GroundEffectCondition, GroundEffectResu
 from ventorum.solvers.factory import make_solver, resolve_solver_type
 from ventorum.core.errors import GroundStrikeError, ValidityError
 from ventorum.utils.validation import validate_aircraft
+from ventorum.utils.vec import cross3
 
 from ventorum.solvers.lattice_base import (  # noqa: E402
     LLT_GE_MIN_H_OVER_C, _ground_chord, ground_probe_count, ground_probe_lattice,
@@ -317,22 +318,65 @@ def find_bank_strike_limit(
     up to the search limit, so the true limit is larger), and 0 if the level
     attitude already touches.
     """
+    return _bank_strike_limit(aircraft, settings, h, alpha_deg, beta_deg, ref_point, height_ref,
+                              max_bank_deg=max_bank_deg, tol_deg=tol_deg, probe=None)
+
+
+def _bank_strike_limit(
+    aircraft: Aircraft,
+    settings: SolverSettings,
+    h: float,
+    alpha_deg: float,
+    beta_deg: float,
+    ref_point: np.ndarray,
+    height_ref: str,
+    max_bank_deg: float = MAX_BANK_DEG,
+    tol_deg: float = 0.02,
+    probe: VortexLattice | None = None,
+) -> float:
+    """Return the bank limit [deg] of :func:`find_bank_strike_limit`, with a given clearance lattice.
+
+    *probe* is used when it is given: it must be the lattice that
+    :func:`place_ground` gets from
+    :func:`ventorum.solvers.lattice_base.ground_probe_lattice` for the same
+    aircraft and settings. A sweep builds it once for all its searches. With
+    None, or with an unresolved chordwise count of a geometry that needs one,
+    each search places the ground itself.
+    """
     alpha, beta = np.radians(alpha_deg), np.radians(beta_deg)
     rp = np.asarray(ref_point, dtype=float)
-    # Height of the reference point at zero bank, in this height convention.
-    gp0, probe = place_ground(aircraft, settings, h, alpha, beta, 0.0, rp, height_ref)
+    if probe is None or (settings.n_chord is None and ground_probe_count(aircraft, settings) > 1):
+        # Height of the reference point at zero bank, in this height convention.
+        gp0, probe = place_ground(aircraft, settings, h, alpha, beta, 0.0, rp, height_ref)
+    else:
+        p, mode = _probe_reference(aircraft, rp, height_ref, probe)
+        gp0 = _probe_plane(probe, h, alpha, beta, 0.0, p, mode)
     # The nodes of the chordwise vortex legs (cambered and flapped strips)
     # count as geometry, as in the strike check of the solve.
     pts = np.vstack([probe.all_points()] + [np.asarray(n).reshape(-1, 3)
                                             for n in (getattr(probe, "a_kink", None), getattr(probe, "b_kink", None))
                                             if n is not None and np.size(n)])
     h_rp = float(gp0.height(rp[None, :])[0])
+    # The ground normal turns about the free stream with the bank angle
+    # (ground_normal): its two fixed directions are built once, and the
+    # height below has the same arithmetic as one GroundPlane per angle.
+    free = freestream_direction(alpha, beta)
+    lift = lift_direction(alpha)
+    side = cross3(free, lift)
+
+    def height(phi: float) -> np.ndarray:
+        """Height [m] of the points above the ground banked by *phi* [rad]."""
+        k = lift * np.cos(phi) + side * np.sin(phi)
+        # sqrt(k @ k) is the value of np.linalg.norm(k) for a real vector (the
+        # same dot product and square root), without the generic dispatch.
+        k = k / np.sqrt(k @ k)
+        return pts @ k - float(rp @ k - h_rp)
 
     def margin(phi_deg: float) -> float:
         best = np.inf
         for sgn in (1.0, -1.0):  # either wing down
-            gp = _bank_plane(h_rp, alpha, beta, sgn * np.radians(phi_deg), rp)
-            best = min(best, float(np.min(gp.height(pts))))
+            # hh.min() is np.min(hh) without the dispatch wrapper.
+            best = min(best, float(height(sgn * np.radians(phi_deg)).min()))
         return best
 
     def bisect(lo: float, hi: float) -> float:
@@ -353,7 +397,7 @@ def find_bank_strike_limit(
     # miss an earlier contact. The height of each point is a sinusoid of the
     # bank angle, h_rp + a cos(phi) + b sin(phi), so its first contact has a
     # closed form; an earlier contact than the search result is returned.
-    first = _first_sinusoid_contact(probe, pts, h_rp, alpha, beta, rp, float(max_bank_deg))
+    first = _first_sinusoid_contact(h_rp, height, float(max_bank_deg))
     if first is not None and (not found or first < phi - tol_deg):
         phi = first
     if aircraft.bodies:
@@ -363,30 +407,19 @@ def find_bank_strike_limit(
     return phi
 
 
-def _bank_plane(h_rp: float, alpha: float, beta: float, phi: float, rp: np.ndarray) -> GroundPlane:
-    """Return the ground plane banked by *phi* [rad] with the reference point *rp* at the height *h_rp* [m].
-
-    The same plane as ``make_ground_plane(..., height_ref="ref")``, but
-    *h_rp* may be zero or negative: the reference point (for example the
-    centre of gravity) may lie below the ground while the aircraft clears it.
-    """
-    k = ground_normal(alpha, beta, phi)
-    return GroundPlane(normal=k, offset=float(np.asarray(rp, dtype=float) @ k - h_rp))
-
-
-def _first_sinusoid_contact(probe, pts: np.ndarray, h_rp: float, alpha: float, beta: float,
-                            rp: np.ndarray, max_bank_deg: float) -> float | None:
-    """Return the first bank angle [deg] in (0, max_bank_deg] at which a point of *pts* touches the ground.
+def _first_sinusoid_contact(h_rp: float, height, max_bank_deg: float) -> float | None:
+    """Return the first bank angle [deg] in (0, max_bank_deg] at which a point touches the ground.
 
     The ground turns about the free stream with the reference point at the
     height *h_rp* [m], so the height of each point is ``h_rp + a cos(phi) +
     b sin(phi)`` [m] for each bank direction; *a* and *b* come from the
-    heights at 0 and 90 deg. Returns None when no point touches in the
-    range, or when the heights are not of this form (checked at 37 deg).
+    heights at 0 and 90 deg (*height* gives the height [m] of the points for
+    a bank angle [rad]). Returns None when no point touches in the range, or
+    when the heights are not of this form (checked at 37 deg).
     """
     best = None
     for sgn in (1.0, -1.0):
-        h_of = [_bank_plane(h_rp, alpha, beta, sgn * np.radians(d), rp).height(pts) for d in (0.0, 90.0, 37.0)]
+        h_of = [height(sgn * np.radians(d)) for d in (0.0, 90.0, 37.0)]
         a = h_of[0] - h_rp
         b = h_of[1] - h_rp
         t = np.radians(37.0)

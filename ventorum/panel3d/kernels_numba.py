@@ -7,17 +7,24 @@ the corners, the van Oosterom and Strackee solid angle of the two panel
 triangles, the body-side limit in the on-plane band, the analytic edge sums,
 the vortex-ring velocity of the doublet, and the far-field multipole
 expansions about the area centroid (area and second moments of area)
-beyond ``far_ratio`` panel diameters. The outer loop runs over the target
-points in parallel (``prange``), and no temporary array of target-panel
-pairs is built. The numpy kernels stay the reference: the tests require
-both paths to agree to round-off.
+beyond ``far_ratio`` panel diameters. The outer loop runs in parallel
+(``prange``) over the target points, or over blocks of target points in
+the pair kernels, and no temporary array of target-panel pairs is built.
+The numpy kernels stay the reference: the tests require both paths to
+agree to round-off.
 
 The pair kernels (:func:`doublet_pair_matrix_numba`,
 :func:`source_pair_rhs_numba`, :func:`pair_system_numba`) evaluate a panel
 and its mirror (or image) for the same target in one pass. They return the
 parity system ``C_a + sign * C_b`` and the source right-hand sides
 ``(B_a + sign * B_b) @ sigma`` without storing the separate matrices or
-the source matrix.
+the source matrix. They run in parallel over blocks of target points. In
+a block, the kernel loads the scalars of each panel once and decides the
+far-field branch of a pair once for the source and the doublet
+potential. The block size follows from the number of targets and the
+Numba thread count, so that a call with few targets also gives work to
+all threads. Each target has its own sums, so the block size does not
+change the results.
 
 As in the reference, the computation runs in float64 and the outputs take
 the dtype of the inputs. For float32 inputs the local band uses the nearest
@@ -60,7 +67,7 @@ from ventorum.panel3d.kernels import (
 )
 
 try:
-    from numba import njit, prange
+    from numba import get_num_threads, njit, prange
 
     HAVE_NUMBA = True
 except ImportError:  # pragma: no cover - numba is an allowed dependency
@@ -81,6 +88,12 @@ __all__ = [
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _FLOOR = 1e-300
 _FORTRAN_TILE_SIZE = 64
+#: Largest number of targets per block (tile) of the pair kernel. The block
+#: keeps the panel scalars in registers and has private accumulators. The
+#: block size does not change the results.
+_PAIR_TILE = 32
+#: Smallest number of target blocks per Numba thread of the pair kernel [-].
+_PAIR_TILES_PER_THREAD = 4
 #: Cancellation threshold of the float64 triangle solid angle [-].
 _ANGLE_RATIO = _angle_cancellation_ratio(np.finfo(np.float64).eps)
 
@@ -636,52 +649,187 @@ if HAVE_NUMBA:
         om = _solid_angle(x, y, z, xl, yl, elen, act, tol)
         return _INV_4PI * om
 
+    @njit(cache=True, inline="always")
+    def _far_pair_bc(tx, ty, tz, fx, fy, fz, q0, q1, q2, n0, n1, n2, l0, l1, l2, m0, m1, m2, area, diam,
+                     far_ratio, use_far):
+        # Far-field source (b) and doublet (c) potentials of one pair from ONE
+        # far frame. The panel scalars come in registers. Returns
+        # (is_far, b, c); the near branch stays with the caller. The far
+        # test is the same as the test in _pair_bc.
+        if not use_far:
+            return False, 0.0, 0.0
+        rx = tx - fx
+        ry = ty - fy
+        rz = tz - fz
+        r = math.sqrt(rx * rx + ry * ry + rz * rz)
+        if r > far_ratio * diam:
+            if r < _FLOOR:
+                r = _FLOOR
+            x = rx * l0 + ry * l1 + rz * l2
+            y = rx * m0 + ry * m1 + rz * m2
+            z = rx * n0 + ry * n1 + rz * n2
+            a = q0 * x * x + 2.0 * q1 * x * y + q2 * y * y
+            q = q0 + q2
+            inv_r2 = 1.0 / (r * r)
+            r3 = r * r * r
+            t = (1.5 * a * inv_r2 - 0.5 * q) / (r * r * r)
+            b = -_INV_4PI * (area / r + t)
+            f = (1.5 * q - 7.5 * a * inv_r2) * inv_r2 / r3
+            c = _INV_4PI * z * (f - area / r3)
+            return True, b, c
+        return False, 0.0, 0.0
+
+    @njit(cache=True, inline="always")
+    def _far_pair_c(tx, ty, tz, fx, fy, fz, q0, q1, q2, n0, n1, n2, l0, l1, l2, m0, m1, m2, area, diam,
+                    far_ratio, use_far):
+        # Far-field doublet potential of one pair from ONE far frame.
+        # Returns (is_far, c); the near branch stays with the caller. The
+        # far test is the same as the test in _pair_c.
+        if not use_far:
+            return False, 0.0
+        rx = tx - fx
+        ry = ty - fy
+        rz = tz - fz
+        r = math.sqrt(rx * rx + ry * ry + rz * rz)
+        if r > far_ratio * diam:
+            if r < _FLOOR:
+                r = _FLOOR
+            x = rx * l0 + ry * l1 + rz * l2
+            y = rx * m0 + ry * m1 + rz * m2
+            z = rx * n0 + ry * n1 + rz * n2
+            a = q0 * x * x + 2.0 * q1 * x * y + q2 * y * y
+            q = q0 + q2
+            inv_r2 = 1.0 / (r * r)
+            r3 = r * r * r
+            f = (1.5 * q - 7.5 * a * inv_r2) * inv_r2 / r3
+            return True, _INV_4PI * z * (f - area / r3)
+        return False, 0.0
+
     @njit(cache=True, parallel=True, fastmath=False)
-    def _pair_nb(P, pan_a, pan_b, sign, has_b, S, C, R, want_c, want_rhs, far_ratio, use_far, eps, factor):
+    def _pair_nb(P, pan_a, pan_b, sign, has_b, S, C, R, want_c, want_rhs, far_ratio, use_far, eps, factor,
+                 tile=_PAIR_TILE):
         # Pair kernel: C = C_a + sign * C_b and R = (B_a + sign * B_b) @ S.
-        # prange over the target points; each row of R is private to one
-        # target, so the sums need no atomic additions. With has_b False
-        # the second panel set is not read.
+        # prange over blocks (tiles) of targets; each block has private
+        # accumulators, so the sums need no atomic additions. The panel
+        # scalars load once per block, the far branch of a pair decides
+        # once and serves B and C from the same frame. A near pair then
+        # calls _pair_bc or _pair_c with use_far False, so that the far
+        # test does not run again. With has_b False the second panel set
+        # is not read.
         ga = _geometry_nb(pan_a, eps, factor)
         gb = _geometry_nb(pan_b, eps, factor)
         cen_a, nor_a, lax_a, max_a, xl_a, yl_a, dx_a, dy_a, el_a, act_a, cor_a, ar_a, di_a, tol_a = ga[:14]
         cen_b, nor_b, lax_b, max_b, xl_b, yl_b, dx_b, dy_b, el_b, act_b, cor_b, ar_b, di_b, tol_b = gb[:14]
         fc_a, qm_a = ga[14], ga[15]
         fc_b, qm_b = gb[14], gb[15]
+        n_points = P.shape[0]
         nM = pan_a.shape[0]
         nK = S.shape[1]
-        for i in prange(P.shape[0]):
-            px = P[i, 0]
-            py = P[i, 1]
-            pz = P[i, 2]
-            acc = np.zeros(nK, dtype=np.float64)
+        n_tiles = (n_points + tile - 1) // tile
+        for t in prange(n_tiles):
+            i0 = t * tile
+            i1 = min(i0 + tile, n_points)
+            acc = np.zeros((tile, nK), dtype=np.float64)
             for j in range(nM):
-                if want_rhs:
-                    b, c = _pair_bc(px, py, pz, cen_a[j], fc_a[j], qm_a[j], nor_a[j], lax_a[j], max_a[j], xl_a[j],
-                                    yl_a[j], dx_a[j], dy_a[j], el_a[j], act_a[j], ar_a[j], di_a[j],
-                                    tol_a[j], far_ratio, use_far)
-                    if has_b:
-                        b2, c2 = _pair_bc(px, py, pz, cen_b[j], fc_b[j], qm_b[j], nor_b[j], lax_b[j], max_b[j],
-                                          xl_b[j], yl_b[j], dx_b[j], dy_b[j], el_b[j], act_b[j],
-                                          ar_b[j], di_b[j], tol_b[j], far_ratio, use_far)
-                        b = b + sign * b2
-                        c = c + sign * c2
-                    for k in range(nK):
-                        acc[k] += b * S[j, k]
-                else:
-                    c = _pair_c(px, py, pz, cen_a[j], fc_a[j], qm_a[j], nor_a[j], lax_a[j], max_a[j], xl_a[j],
-                                yl_a[j], el_a[j], act_a[j], ar_a[j], di_a[j], tol_a[j], far_ratio,
-                                use_far)
-                    if has_b:
-                        c2 = _pair_c(px, py, pz, cen_b[j], fc_b[j], qm_b[j], nor_b[j], lax_b[j], max_b[j], xl_b[j],
-                                     yl_b[j], el_b[j], act_b[j], ar_b[j], di_b[j], tol_b[j],
-                                     far_ratio, use_far)
-                        c = c + sign * c2
-                if want_c:
-                    C[i, j] = c
+                # Scalars of panel a, loaded once per tile.
+                fxa = fc_a[j, 0]
+                fya = fc_a[j, 1]
+                fza = fc_a[j, 2]
+                qa0 = qm_a[j, 0]
+                qa1 = qm_a[j, 1]
+                qa2 = qm_a[j, 2]
+                na0 = nor_a[j, 0]
+                na1 = nor_a[j, 1]
+                na2 = nor_a[j, 2]
+                la0 = lax_a[j, 0]
+                la1 = lax_a[j, 1]
+                la2 = lax_a[j, 2]
+                ma0 = max_a[j, 0]
+                ma1 = max_a[j, 1]
+                ma2 = max_a[j, 2]
+                ara = ar_a[j]
+                dia = di_a[j]
+                # Scalars of panel b. With has_b False the second set is
+                # empty: the kernel does not read it, and the zeros are
+                # not used.
+                fxb = 0.0
+                fyb = 0.0
+                fzb = 0.0
+                qb0 = 0.0
+                qb1 = 0.0
+                qb2 = 0.0
+                nb0 = 0.0
+                nb1 = 0.0
+                nb2 = 0.0
+                lb0 = 0.0
+                lb1 = 0.0
+                lb2 = 0.0
+                mb0 = 0.0
+                mb1 = 0.0
+                mb2 = 0.0
+                arb = 0.0
+                dib = 0.0
+                if has_b:
+                    fxb = fc_b[j, 0]
+                    fyb = fc_b[j, 1]
+                    fzb = fc_b[j, 2]
+                    qb0 = qm_b[j, 0]
+                    qb1 = qm_b[j, 1]
+                    qb2 = qm_b[j, 2]
+                    nb0 = nor_b[j, 0]
+                    nb1 = nor_b[j, 1]
+                    nb2 = nor_b[j, 2]
+                    lb0 = lax_b[j, 0]
+                    lb1 = lax_b[j, 1]
+                    lb2 = lax_b[j, 2]
+                    mb0 = max_b[j, 0]
+                    mb1 = max_b[j, 1]
+                    mb2 = max_b[j, 2]
+                    arb = ar_b[j]
+                    dib = di_b[j]
+                for i in range(i0, i1):
+                    px = P[i, 0]
+                    py = P[i, 1]
+                    pz = P[i, 2]
+                    if want_rhs:
+                        far, b, c = _far_pair_bc(px, py, pz, fxa, fya, fza, qa0, qa1, qa2, na0, na1, na2,
+                                                 la0, la1, la2, ma0, ma1, ma2, ara, dia, far_ratio, use_far)
+                        if not far:
+                            b, c = _pair_bc(px, py, pz, cen_a[j], fc_a[j], qm_a[j], nor_a[j], lax_a[j], max_a[j],
+                                            xl_a[j], yl_a[j], dx_a[j], dy_a[j], el_a[j], act_a[j], ar_a[j],
+                                            di_a[j], tol_a[j], far_ratio, False)
+                        if has_b:
+                            far2, b2, c2 = _far_pair_bc(px, py, pz, fxb, fyb, fzb, qb0, qb1, qb2, nb0, nb1, nb2,
+                                                       lb0, lb1, lb2, mb0, mb1, mb2, arb, dib, far_ratio, use_far)
+                            if not far2:
+                                b2, c2 = _pair_bc(px, py, pz, cen_b[j], fc_b[j], qm_b[j], nor_b[j], lax_b[j],
+                                                 max_b[j], xl_b[j], yl_b[j], dx_b[j], dy_b[j], el_b[j], act_b[j],
+                                                 ar_b[j], di_b[j], tol_b[j], far_ratio, False)
+                            b = b + sign * b2
+                            c = c + sign * c2
+                        for k in range(nK):
+                            acc[i - i0, k] += b * S[j, k]
+                    else:
+                        far, c = _far_pair_c(px, py, pz, fxa, fya, fza, qa0, qa1, qa2, na0, na1, na2,
+                                             la0, la1, la2, ma0, ma1, ma2, ara, dia, far_ratio, use_far)
+                        if not far:
+                            c = _pair_c(px, py, pz, cen_a[j], fc_a[j], qm_a[j], nor_a[j], lax_a[j], max_a[j], xl_a[j],
+                                        yl_a[j], el_a[j], act_a[j], ar_a[j], di_a[j], tol_a[j], far_ratio,
+                                        False)
+                        if has_b:
+                            far2, c2 = _far_pair_c(px, py, pz, fxb, fyb, fzb, qb0, qb1, qb2, nb0, nb1, nb2,
+                                                   lb0, lb1, lb2, mb0, mb1, mb2, arb, dib, far_ratio, use_far)
+                            if not far2:
+                                c2 = _pair_c(px, py, pz, cen_b[j], fc_b[j], qm_b[j], nor_b[j], lax_b[j], max_b[j],
+                                             xl_b[j], yl_b[j], el_b[j], act_b[j], ar_b[j], di_b[j], tol_b[j],
+                                             far_ratio, False)
+                            c = c + sign * c2
+                    if want_c:
+                        C[i, j] = c
             if want_rhs:
-                for k in range(nK):
-                    R[i, k] = acc[k]
+                for i in range(i0, i1):
+                    for k in range(nK):
+                        R[i, k] = acc[i - i0, k]
 
 
 def _work_arrays(collocation, panels):
@@ -888,10 +1036,35 @@ def influence_matrices_numba(
     mat_b = np.empty((pts.shape[0], pans.shape[0]), dtype=np.float64)
     mat_c = np.empty((pts.shape[0], pans.shape[0]), dtype=np.float64)
     if pts.shape[0] == 0 or pans.shape[0] == 0:
-        return mat_b.astype(target_dtype), mat_c.astype(target_dtype)
+        return mat_b.astype(target_dtype, copy=False), mat_c.astype(target_dtype, copy=False)
     use_far = not np.isinf(far_ratio)
     _influence_nb(pts, pans, mat_b, mat_c, float(far_ratio), use_far, eps, kernels._local_band_factor(eps))
-    return mat_b.astype(target_dtype), mat_c.astype(target_dtype)
+    return mat_b.astype(target_dtype, copy=False), mat_c.astype(target_dtype, copy=False)
+
+
+def _pair_tile(n_points):
+    """Return the number of targets per block of the pair kernel.
+
+    The pair kernel runs in parallel over blocks of targets. A large
+    block reuses the panel scalars for more targets. A call with few
+    targets needs enough blocks to give work to all Numba threads of the
+    calling thread (``numba.get_num_threads()``). The block size is the
+    target count divided by ``_PAIR_TILES_PER_THREAD`` blocks per thread,
+    rounded up, and limited to the range 1 to ``_PAIR_TILE``. Each target
+    has its own sums, so the block size does not change the results.
+
+    Parameters
+    ----------
+    n_points : int
+        Number of target points [-].
+
+    Returns
+    -------
+    int
+        Number of targets per block [-].
+    """
+    n_blocks = _PAIR_TILES_PER_THREAD * get_num_threads()
+    return max(1, min(_PAIR_TILE, -(-n_points // n_blocks)))
 
 
 def _run_pair_numba(points, panels_a, panels_b, sign, sigma, far_ratio, want_c, want_rhs):
@@ -917,7 +1090,7 @@ def _run_pair_numba(points, panels_a, panels_b, sign, sigma, far_ratio, want_c, 
     if n_p > 0 and n_m > 0:
         use_far = not np.isinf(far_ratio)
         _pair_nb(pts, pa, pb, float(sign), has_b, sig, mat, rhs, bool(want_c), bool(want_rhs),
-                 float(far_ratio), use_far, eps, kernels._local_band_factor(eps))
+                 float(far_ratio), use_far, eps, kernels._local_band_factor(eps), _pair_tile(n_p))
     if want_rhs and flat:
         rhs = rhs.reshape(-1)
     return (mat if want_c else None), (rhs if want_rhs else None), target_dtype, rhs_dtype

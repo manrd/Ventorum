@@ -1,4 +1,8 @@
-"""Regressions for panel force points, offset rates and narrow wake contact."""
+"""Regressions for panel force points, offset rates, narrow wake contact and retries.
+
+A solve call that raises must not leave a configuration that a later call
+reuses with partial unit solutions.
+"""
 
 from dataclasses import fields
 from types import SimpleNamespace
@@ -214,3 +218,118 @@ def test_coplanar_wake_overlap(kind):
     assert out["crossing_pairs"][0][:2] == (0, 1)
     wake.panels = sheet + [0., 0., 0.01]
     assert check_wake_crossing(nodes, panels, np.array([0, 1]), wake)["crossing_pairs"] == []
+
+
+#: Fields of PanelResult compared bit for bit after a retry.
+_RESULT_FIELDS = ("CL", "CD_pressure", "CDi_trefftz", "CY", "Cl", "Cm", "Cn", "cp", "mu", "sigma",
+                  "velocity", "mu_w", "kutta_residual", "Cn_trefftz", "CY_farfield")
+
+
+def _assert_same_results(actual, expected) -> None:
+    """Compare two lists of PanelResult bit for bit on the fields of _RESULT_FIELDS."""
+    assert len(actual) == len(expected)
+    for got, want in zip(actual, expected, strict=True):
+        for name in _RESULT_FIELDS:
+            a, b = getattr(got, name), getattr(want, name)
+            if a is None or b is None:
+                assert a is b, name
+                continue
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b), err_msg=name)
+
+
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_retry_after_a_failed_call_matches_a_fresh_solver(backend, kutta, monkeypatch):
+    """A configuration that did not finish is not reused: the next call starts fresh.
+
+    A failure in the middle of the unit solutions leaves the factorized system and
+    a partial unit solution set in the configuration. A second call on the same
+    solver used to return a wrong result (pressure Kutta) or raise (Morino Kutta).
+    """
+    mesh = mesh_lifting_surface(_wing(), airfoil("2412").coords, n_chord=6, n_span=4, half=True)
+    conditions = [FlightCondition(V_inf=20.0, alpha=np.radians(4.0), p=0.2),
+                  FlightCondition(V_inf=20.0, alpha=np.radians(2.0), h=0.6)]
+    options = dict(kutta=kutta, cpu_lu="scipy", backend=backend, dtype="float64")
+    fresh = PanelSolver(mesh, **options).solve_conditions(conditions)
+    solver = PanelSolver(mesh, **options)
+    real = PanelSolver._unit_solutions
+    calls = [0]
+
+    def failing(self, *args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("injected failure")
+        return real(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PanelSolver, "_unit_solutions", failing)
+        with pytest.raises(RuntimeError, match="injected failure"):
+            solver.solve_conditions(conditions)
+    _assert_same_results(solver.solve_conditions(conditions), fresh)
+
+
+@pytest.mark.parametrize("step", ["_unit_onsets", "_reset_unit_state"])
+def test_retry_after_a_failed_reference_point_rebuild_matches_a_fresh_solver(monkeypatch, step):
+    """A failure while the unit onsets follow an edited reference point does not leave stale onsets."""
+    mesh = mesh_lifting_surface(_wing(), airfoil("2412").coords, n_chord=6, n_span=4, half=True)
+    conditions = [
+        FlightCondition(V_inf=20.0, alpha=np.radians(4.0), p=0.3, r=-0.2),
+        FlightCondition(V_inf=20.0, alpha=np.radians(2.0), q=0.15),
+    ]
+    old_point, new_point = np.array([0.2, 0.0, 0.1]), np.array([0.35, 0.0, -0.15])
+
+    def solver_at(point):
+        return PanelSolver(mesh, ref_point=point.copy(), kutta="morino", cpu_lu="scipy",
+                           backend="numpy", dtype="float64")
+
+    fresh = solver_at(new_point).solve_conditions(conditions)
+    solver = solver_at(old_point)
+    solver.solve_conditions(conditions)
+    solver.ref_point = new_point.copy()
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("injected failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PanelSolver, step, failing)
+        with pytest.raises(RuntimeError, match="injected failure"):
+            solver.solve_conditions(conditions)
+    _assert_same_results(solver.solve_conditions(conditions), fresh)
+
+
+@pytest.mark.parametrize("edit", ["in_place", "new_array", "list"])
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_rate_onsets_follow_the_reference_point(backend, kutta, edit):
+    """An edit of the reference point between two solves gives the results of a fresh solver.
+
+    The p, q and r onsets turn about the reference point. The solver used to fix
+    them when it was built, so only the Trefftz arms followed an edit.
+    """
+    mesh = mesh_lifting_surface(_wing(), airfoil("2412").coords, n_chord=6, n_span=4, half=True)
+    conditions = [
+        FlightCondition(V_inf=20.0, alpha=np.radians(4.0), p=0.3, r=-0.2),
+        FlightCondition(V_inf=20.0, alpha=np.radians(2.0), q=0.15, beta=np.radians(2.0)),
+    ]
+    old_point, new_point = np.array([0.2, 0.0, 0.1]), np.array([0.35, 0.0, -0.15])
+
+    def solver_at(point):
+        return PanelSolver(mesh, ref_point=point.copy(), kutta=kutta, cpu_lu="scipy",
+                           backend=backend, dtype="float64")
+
+    solver = solver_at(old_point)
+    first = solver.solve_conditions(conditions)
+    _assert_same_results(first, solver_at(old_point).solve_conditions(conditions))
+    if edit == "in_place":
+        solver.ref_point[:] = new_point
+    elif edit == "new_array":
+        solver.ref_point = new_point.copy()
+    else:
+        solver.ref_point = new_point.tolist()
+    second = solver.solve_conditions(conditions)
+    fresh = solver_at(new_point)
+    _assert_same_results(second, fresh.solve_conditions(conditions))
+    # The edit moves the rate loads, so the check is not empty.
+    assert first[0].Cl != second[0].Cl
+    np.testing.assert_array_equal(solver._v_unit, fresh._v_unit)
+    np.testing.assert_array_equal(solver._unit_sigma, fresh._unit_sigma)
+    if backend == "gpu":
+        np.testing.assert_array_equal(solver._gpu_unit_sigma.cpu().numpy(), fresh._gpu_unit_sigma.cpu().numpy())

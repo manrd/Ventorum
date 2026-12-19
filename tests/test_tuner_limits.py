@@ -207,7 +207,7 @@ def test_quick_cpu_run_caps_the_work_and_flushes(monkeypatch):
 
     original = par.cpu_cores(), par.kernel_threads(), torch.get_num_threads(), gpu.get_device()
     monkeypatch.setenv("VENTORUM_TORCH_DEVICE", "cuda:1")
-    monkeypatch.setattr(detector, "_detect_gpu_capabilities", lambda: {
+    monkeypatch.setattr(detector, "_detect_gpu_capabilities", lambda *args, **kwargs: {
         "name": "Test GPU", "available": True, "count": 1, "vram_gb": 8,
         "compute_capability": None, "cuda_version": None,
     })

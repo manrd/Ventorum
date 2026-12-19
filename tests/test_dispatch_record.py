@@ -225,7 +225,8 @@ def test_fallback_reason_cost_model(monkeypatch):
         t_gpu = gpu.estimate_time(fake_model, "gpu", lat.n_panels, 1)
         t_cpu = gpu.estimate_time(fake_model, "cpu", lat.n_panels, 1)
         assert t_gpu >= t_cpu
-        expected = f"auto: GPU cost model {t_gpu * 1e3:.1f} ms >= CPU {t_cpu * 1e3:.1f} ms"
+        expected = (f"auto: GPU cost model {t_gpu * 1e3:.1f} ms >= CPU {t_cpu * 1e3:.1f} ms; "
+                    "GPU availability not checked")
         assert res.details["dispatch"]["reason"] == expected
     finally:
         gpu.set_device(old_dev)

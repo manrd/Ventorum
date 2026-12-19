@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import inspect
 import math
 import time
@@ -1456,27 +1457,22 @@ SECTION_ZERO_TOL = 1e-14
 SECTION_ZERO_MAX_ITER = 10
 
 
-def _morino_section_line(polygon, ground=None):
-    """Return the lift line and moment quadratic of a unit-chord polygon.
+def _section_line_data(lift, moment):
+    """Return the lift slope, zero-lift angle and moment quadratic of a 2D solution.
 
-    The lift slope is the derivative of the lift curve at 0 deg from one
-    factorization of :func:`_morino_section_solution` (the exact slope
-    method of the lift callable when present, else a central difference
-    with half step ``GROUND_CURVE_STEP`` [rad]). The zero-lift angle is
-    the Newton root of that lift curve starting from ``-Cl(0) / slope``
-    to a step tolerance of ``SECTION_ZERO_TOL`` [rad]. With a fixed ground
-    line these onsets cross the ground unless the ground is parallel to
-    the chord; :func:`_morino_section_ground_line` gives the reference of
-    a section in ground effect.
+    Parameters
+    ----------
+    lift : callable
+        Lift coefficient [-] as a function of the onset angle [rad].
+    moment : numpy.ndarray
+        Moment quadratic coefficients [-] about the clean quarter chord.
 
     Returns
     -------
     tuple
-        Lift slope [1/rad], zero-lift angle [rad], and coefficients [-]
-        of Cm = c0 + cxx cos(alpha)^2 + cxz cos(alpha) sin(alpha)
-        + czz sin(alpha)^2. The moment reference is the clean quarter chord.
+        Lift slope [1/rad], zero-lift angle [rad], and the moment
+        coefficients.
     """
-    lift, moment = _morino_section_solution(polygon, ground)
     slope_fn = getattr(lift, "slope", None)
 
     def deriv(angle: float) -> float:
@@ -1500,6 +1496,29 @@ def _morino_section_line(polygon, ground=None):
         if abs(step) <= SECTION_ZERO_TOL:
             break
     return float(slope), float(alpha0), moment
+
+
+def _morino_section_line(polygon, ground=None):
+    """Return the lift line and moment quadratic of a unit-chord polygon.
+
+    The lift slope is the derivative of the lift curve at 0 deg from one
+    factorization of :func:`_morino_section_solution` (the exact slope
+    method of the lift callable when present, else a central difference
+    with half step ``GROUND_CURVE_STEP`` [rad]). The zero-lift angle is
+    the Newton root of that lift curve starting from ``-Cl(0) / slope``
+    to a step tolerance of ``SECTION_ZERO_TOL`` [rad]. With a fixed ground
+    line these onsets cross the ground unless the ground is parallel to
+    the chord; :func:`_morino_section_ground_line` gives the reference of
+    a section in ground effect.
+
+    Returns
+    -------
+    tuple
+        Lift slope [1/rad], zero-lift angle [rad], and coefficients [-]
+        of Cm = c0 + cxx cos(alpha)^2 + cxz cos(alpha) sin(alpha)
+        + czz sin(alpha)^2. The moment reference is the clean quarter chord.
+    """
+    return _section_line_data(*_morino_section_solution(polygon, ground))
 
 #: Chordwise panels per side of the cut section of the converged inviscid
 #: 2D reference of the viscous coupling [-]. With the second-order
@@ -1650,11 +1669,17 @@ class _FreeSectionCurve(_SectionCurve):
     ----------
     polygon : numpy.ndarray
         Section coordinates in chord units, upper-TE, LE, lower-TE order.
+    solution : tuple, optional
+        An existing ``(lift, moment)`` of :func:`_morino_section_solution`
+        for the same *polygon*. The call then reuses its factorization
+        instead of solving again.
     """
 
-    def __init__(self, polygon):
+    def __init__(self, polygon, solution=None):
         self.polygon = np.asarray(polygon, dtype=float)
-        self._lift = _morino_section_solution(self.polygon)[0]
+        if solution is None:
+            solution = _morino_section_solution(self.polygon)
+        self._lift = solution[0]
 
     def lift(self, angle):
         """Return Cl [-] at the onset angle *angle* [rad]."""
@@ -1713,9 +1738,26 @@ class _ConvergedSectionCurve:
         if k not in self._knots:
             from ventorum.panel2d.solver import solve_inviscid
 
-            result = solve_inviscid(self.polygon, [np.degrees(k * self.step)], height=self.height,
+            if self.height is None:
+                # In free air the system matrix does not depend on the angle:
+                # solve every valid knot from one LU factorization and a
+                # linear combination of the two unit-onset solutions (Katz
+                # and Plotkin 2001).
+                half = int(np.floor(self.MAX_ANGLE / self.step))
+                while self._valid(half + 1):
+                    half += 1
+                while half > 0 and not self._valid(half):
+                    half -= 1
+                ks = np.arange(-half, half + 1)
+            else:
+                # In ground effect each attitude has its own images and geometry.
+                ks = np.array([k])
+            angles = [np.degrees(int(j) * self.step) for j in ks]
+            result = solve_inviscid(self.polygon, angles, height=self.height,
                                     pivot=(0.25, 0.0), chord_ref=1.0, moment_ref=(0.25, 0.0))
-            self._knots[k] = float(np.ravel(np.asarray(result.Cl, dtype=float))[0])
+            values = np.ravel(np.asarray(result.Cl, dtype=float))
+            for j, value in zip(ks, values):
+                self._knots[int(j)] = float(value)
         return self._knots[k]
 
     def _intervals(self):
@@ -1848,7 +1890,143 @@ def _morino_section_ground_line(polygon, ground, step=GROUND_SECTION_STEP):
     return float(slope), float(attitude - lifts[1] / slope), moment
 
 
-def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_images=None):
+def _content_key(arrays):
+    """Return a content key of arrays.
+
+    The key hashes the dtype, the shape and the bytes of every array. An
+    in-place edit or a copy with other content gives another key, so a
+    cache keyed by it cannot go stale.
+
+    Parameters
+    ----------
+    arrays : iterable of numpy.ndarray
+        Arrays that the cached result depends on.
+
+    Returns
+    -------
+    bytes
+        A 16-byte digest [-].
+    """
+    digest = hashlib.blake2b(digest_size=16)
+    for array in arrays:
+        a = np.ascontiguousarray(array)
+        digest.update(str(a.dtype).encode())
+        digest.update(str(a.shape).encode())
+        digest.update(a.tobytes())
+    return digest.digest()
+
+
+def _polygon_cache_key(mesh, maps, lattice, strips, ground, with_images):
+    """Return the content key of one section polygon extraction.
+
+    Only the arrays that the extraction reads enter the key: the mesh
+    arrays, the strip maps, the strip frames of the reporting strips, the
+    ground plane and the image flags.
+    """
+    strips = np.asarray(strips, dtype=int)
+    arrays = [
+        mesh.nodes, mesh.panels, mesh.strip, mesh.side, mesh.chord_index, mesh.node_station,
+        strips, lattice.qc_mid[strips], lattice.normal[strips], lattice.chord_dir[strips],
+        lattice.le_left[strips], lattice.le_right[strips], lattice.chord[strips],
+    ]
+    arrays.extend(np.asarray(ids, dtype=int) for ids in maps)
+    if ground is not None:
+        arrays.extend([np.asarray(ground.normal, dtype=float), np.array([float(ground.offset)])])
+    if with_images is not None:
+        arrays.append(np.asarray(with_images, dtype=bool))
+    return _content_key(arrays)
+
+
+def _sorted_along(points, direction):
+    """Return point pairs sorted by their projection on *direction*.
+
+    Parameters
+    ----------
+    points : numpy.ndarray
+        Point pairs [m], shape (n, 2, 3).
+    direction : numpy.ndarray
+        Direction [-], shape (3,).
+
+    Returns
+    -------
+    numpy.ndarray
+        The pairs with the smaller projection first, shape (n, 2, 3).
+    """
+    projection = points @ direction
+    swap = projection[:, 1] < projection[:, 0]
+    return np.where(swap[:, None, None], points[:, ::-1], points)
+
+
+def _section_chain_direct(mesh, panels, target, axis, chord_direction):
+    """Return the chain points of one side with the direct per-panel loop."""
+    chain = []
+    for pid in panels:
+        vertices = mesh.panels[pid]
+        stations = mesh.node_station[vertices]
+        segments = []
+        for station in np.unique(stations):
+            p = mesh.nodes[vertices[stations == station]]
+            p = p[np.argsort(p @ chord_direction)]
+            segments.append(p)
+        mids = np.mean(segments, axis=1)
+        fraction = np.dot(target - mids[0], axis) / np.dot(mids[1] - mids[0], axis)
+        segment = segments[0] + fraction * (segments[1] - segments[0])
+        chain.append(segment[0])
+    chain.append(segment[-1])
+    return np.asarray(chain)
+
+
+def _section_chain(mesh, panels, target, axis, chord_direction):
+    """Return the chain points of one side of a reporting strip.
+
+    Each chordwise panel gives the two points of the section plane: the
+    linear interpolation between the midpoints of its two spanwise node
+    pairs at the target span position.
+
+    Parameters
+    ----------
+    mesh : PanelMesh
+        Mesh of the surface.
+    panels : numpy.ndarray
+        Panel indices of one side of the selected strip row, in chord
+        order [-].
+    target : numpy.ndarray
+        Midspan point [m] of the reporting strip.
+    axis : numpy.ndarray
+        Span axis [-] of the reporting strip (unit vector).
+    chord_direction : numpy.ndarray
+        Chord direction of the reporting strip in geometry axes [-].
+
+    Returns
+    -------
+    numpy.ndarray
+        The first section point of each panel and the last one of the last
+        panel [m], shape (len(panels) + 1, 3).
+    """
+    vertices = mesh.panels[panels]
+    stations = mesh.node_station[vertices]
+    order = np.argsort(stations, axis=1)
+    ordered = np.take_along_axis(stations, order, axis=1)
+    regular = (
+        (ordered[:, 0] == ordered[:, 1])
+        & (ordered[:, 2] == ordered[:, 3])
+        & (ordered[:, 1] != ordered[:, 2])
+    )
+    if not np.all(regular):
+        # Degenerate panels keep the direct path.
+        return _section_chain_direct(mesh, panels, target, axis, chord_direction)
+    first = np.take_along_axis(vertices, order[:, :2], axis=1)
+    second = np.take_along_axis(vertices, order[:, 2:], axis=1)
+    segment0 = _sorted_along(mesh.nodes[first], chord_direction)
+    segment1 = _sorted_along(mesh.nodes[second], chord_direction)
+    mid0 = (segment0[:, 0] + segment0[:, 1]) / 2.0
+    mid1 = (segment1[:, 0] + segment1[:, 1]) / 2.0
+    fraction = ((target - mid0) @ axis) / ((mid1 - mid0) @ axis)
+    segment = segment0 + fraction[:, None, None] * (segment1 - segment0)
+    return np.vstack([segment[:, 0], segment[-1, -1]])
+
+
+def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_images=None, cache=None):
     """Return the midspan section polygon and the section ground line of reporting strips.
 
     Panel metadata selects the upper and lower chordwise segments. The
@@ -1856,7 +2034,37 @@ def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_image
     Coordinates are projected into the clean section frame and divided by
     chord [m]. A strip with images has the ground line of its section
     plane (unit normal and offset [chord]); the other strips have None.
+
+    Parameters
+    ----------
+    mesh : PanelMesh
+        Mesh of the surface.
+    maps : list of numpy.ndarray
+        Panel indices of each reporting strip.
+    lattice : VortexLattice
+        Lattice that holds the strip frames.
+    strips : numpy.ndarray
+        Lattice strip index of each map.
+    ground : GroundPlane, optional
+        Ground plane.
+    with_images : numpy.ndarray, optional
+        True for each strip that has an image in the ground.
+    cache : dict, optional
+        Cache of the results, keyed by the content of every input array.
+        An edited input misses the cache. The cached arrays are read-only.
+
+    Returns
+    -------
+    list of tuple
+        The section coordinates [chord] and the section ground line
+        (unit normal, offset [chord]) or None of each strip.
     """
+    key = None
+    if cache is not None:
+        key = _polygon_cache_key(mesh, maps, lattice, strips, ground, with_images)
+        hit = cache.get(key)
+        if hit is not None:
+            return list(hit)
     out = []
     for index, (ids, strip) in enumerate(zip(maps, strips)):
         ids = np.asarray(ids, dtype=int)
@@ -1872,24 +2080,11 @@ def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_image
         row = rows[np.argmin(distances)]
         skin = skin[mesh.strip[skin] == row]
         chains = []
+        chord_direction = lattice.chord_dir[strip]
         for side in (1, -1):
             panels = skin[mesh.side[skin] == side]
             panels = panels[np.argsort(mesh.chord_index[panels])]
-            chain = []
-            for pid in panels:
-                vertices = mesh.panels[pid]
-                stations = mesh.node_station[vertices]
-                segments = []
-                for station in np.unique(stations):
-                    p = mesh.nodes[vertices[stations == station]]
-                    p = p[np.argsort(p @ lattice.chord_dir[strip])]
-                    segments.append(p)
-                mids = np.mean(segments, axis=1)
-                fraction = np.dot(target - mids[0], axis) / np.dot(mids[1] - mids[0], axis)
-                segment = segments[0] + fraction * (segments[1] - segments[0])
-                chain.append(segment[0])
-            chain.append(segment[-1])
-            chains.append(np.asarray(chain))
+            chains.append(_section_chain(mesh, panels, target, axis, chord_direction))
         polygon = np.vstack([chains[0][::-1], chains[1][1:]])
         origin = 0.5 * (lattice.le_left[strip] + lattice.le_right[strip])
         relative = (polygon - origin) / lattice.chord[strip]
@@ -1903,10 +2098,17 @@ def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_image
             offset = (ground.offset - ground.normal @ origin) / (lattice.chord[strip] * norm)
             section_ground = ng / norm, offset
         out.append((coords, section_ground))
+    if cache is not None:
+        for coords, section_ground in out:
+            coords.setflags(write=False)
+            if section_ground is not None:
+                section_ground[0].setflags(write=False)
+        cache[key] = tuple(out)
     return out
 
 
-def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=None, curves=False):
+def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=None, curves=False,
+                         cache=None):
     """Solve the actual midspan section polygons of reporting strips in 2D.
 
     The polygons come from :func:`_panel_section_polygons`. A strip with
@@ -1917,26 +2119,49 @@ def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=N
     With *curves* True, also return a list with the lift curve of each
     strip: the pitch curve (:class:`_GroundPitchCurve`) of a strip with
     images, the free-air curve (:class:`_FreeSectionCurve`) of the other
-    strips. Strips with the same polygon and ground line share one curve.
+    strips. Strips with the same polygon bytes and ground line share one
+    curve; the slopes and the moments are shared when the polygons agree
+    to 12 decimals.
+    The optional *cache* is the polygon cache of
+    :func:`_panel_section_polygons`.
     """
     slopes, zeros, moments, pitch_curves = [], [], [], []
     memo = {}
     curve_memo = {}
-    for coords, section_ground in _panel_section_polygons(mesh, maps, lattice, strips, ground, with_images):
+    solution_memo = {}
+    for coords, section_ground in _panel_section_polygons(mesh, maps, lattice, strips, ground, with_images,
+                                                          cache=cache):
+        # The base memo shares the slopes and the moments of sections that
+        # agree to 12 decimals.
         key = (np.round(coords, 12).tobytes(), None if section_ground is None
                else tuple(np.round(np.r_[section_ground[0], section_ground[1]], 12)))
+        # A lift curve belongs to the exact section geometry.
+        exact = (coords.tobytes(), None if section_ground is None
+                 else (section_ground[0].tobytes(), section_ground[1]))
         if key not in memo:
-            memo[key] = (_morino_section_line(coords) if section_ground is None
-                         else _morino_section_ground_line(coords, section_ground))
+            if section_ground is None:
+                solution = _morino_section_solution(coords)
+                solution_memo[exact] = solution
+                memo[key] = _section_line_data(*solution)
+            else:
+                memo[key] = _morino_section_ground_line(coords, section_ground)
         a, a0, cm = memo[key]
         slopes.append(a)
         zeros.append(a0)
         moments.append(cm)
         if curves:
-            if key not in curve_memo:
-                curve_memo[key] = (_FreeSectionCurve(coords) if section_ground is None
-                                   else _GroundPitchCurve(coords, _section_attitude_height(section_ground)[1]))
-            pitch_curves.append(curve_memo[key])
+            if exact not in curve_memo:
+                if section_ground is None:
+                    solution = solution_memo.get(exact)
+                    if solution is None:
+                        # The rounded key shared another polygon's solution.
+                        solution = _morino_section_solution(coords)
+                        solution_memo[exact] = solution
+                    curve_memo[exact] = _FreeSectionCurve(coords, solution)
+                else:
+                    curve_memo[exact] = _GroundPitchCurve(
+                        coords, _section_attitude_height(section_ground)[1])
+            pitch_curves.append(curve_memo[exact])
     if curves:
         return np.asarray(slopes), np.asarray(zeros), np.asarray(moments), pitch_curves
     return np.asarray(slopes), np.asarray(zeros), np.asarray(moments)
@@ -2046,10 +2271,13 @@ class PanelMethodSolver(BaseSolver):
             ``details["dispatch"]["float64_relative_residuals"]`` gives
             ``||b - A64 x|| / ||b||`` [-] per unit onset index (0 to 5
             for u, v, w, p, q, r): the float32 unit solutions against the
-            float64 system matrix, which the solver assembles again block
-            by block after the solve (about one more assembly pass of the
-            doublet kernel). The dict is empty on the other paths. No
-            trust rule reads it yet.
+            float64 system matrix. The product uses the float64 blocks
+            that the assembly kept during the call when they fit in the
+            free device memory, else one more pass of the doublet kernel,
+            block by block. The
+            dict is empty on the other paths. A value above 1e-4 (or not
+            finite) gives a trust warning (``FLOAT32_RESIDUAL_WARNING`` of
+            :mod:`ventorum.core.trust`).
             ``details["panel"]`` holds the panel options used (Kutta option,
             chordwise spacing and count, wake length in m, half mesh,
             root-thickness scaling, trailing-edge closure, control side

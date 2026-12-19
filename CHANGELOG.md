@@ -10,6 +10,104 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Evaluate the slender-body line velocity and the ground image field for blocks of targets at once instead of one target at a time (about 1.3 to 1.6 times faster on CPU body batches, measured on a loaded machine). Results do not change, for any memory layout of the inputs.
+- Compute the fold angles of the trust check for all spanwise edges of a surface at once (about 50 to 100 times faster; a cold solve of a new geometry saves about 8 to 9 ms at 80 panels per semi-span), reuse the station data of the cached Fourier system (warm single solve about 7 % faster), and skip the sign-change run search of the trust check when no step changes sign. Results, notes and trust scores do not change.
+- Build the probe lattice of the ground-effect bank strike-limit search once per sweep and share it between the searches (the 54 searches of a 6 x 9 grid about 2.8 times faster; the whole sweep about 1.2 to 1.4 times faster at 4 workers, measured on a loaded machine). The strike limits and all results do not change.
+- Compute the 3D panel pair influences of the Numba kernel for blocks of target points, with the panel values loaded once per block and one far-field frame for both influence matrices (about 1.4 to 1.7 times faster per pair-kernel call from about 1500 panels, measured at 1 to 4 threads on a loaded machine). Results do not change.
+- Speed up the GPU path of the 3D panel method: reuse the uploaded panel geometry within a solve call, evaluate the wake strips of a configuration in one launch on the device, sum only the used source columns, and reuse the float64 blocks of the float32 assembly in the refinement products within a memory budget (single solve about 1.5 times and ground sweeps about 2 to 3.5 times faster, measured on a loaded machine). Nothing stays on the device after a call; results do not change.
+- Solve all unit onsets of a 3D panel parity system in one multi-column LU solve, compute the gradients of all conditions in one superposition, reuse the wake-response gradients and the Trefftz factors of a pressure-Kutta group, and reuse the trailing-edge distances in the streamwise chord search (sweeps and pressure sweeps about 6 to 11 % faster; much faster with the PyTorch LU under CPU load). The CPU LU tuner step now times a real solve at two thread counts. Results change only at round-off (at most 3e-14).
+- Load the public names of `ventorum` on first access and import PyTorch
+  only when a device decision or a GPU path needs it. `import ventorum`
+  is about 12 to 20 times faster, and a first CPU solve no longer pays the
+  PyTorch import. The public names, `__all__` and `dir(ventorum)` are the
+  same as before; `ventorum.ground_effect` stays the agent function in
+  every import order. The hardware scan asks nvidia-smi when PyTorch is
+  not loaded or gives no usable GPU, so the machine fingerprint does not
+  depend on the import order. When the cost model keeps a solve on the
+  CPU, the dispatch reason adds "GPU availability not checked", because
+  PyTorch is not imported to ask for the GPU. Results are unchanged.
+- Speed up the V1 viscous coupling of the vortex-lattice and lifting-line
+  paths: solve equal strip sections once and keep them per lattice, share
+  the load geometry of the V1 load lattices, find the crossings of the
+  post-stall sweep in closed form, read the lift lookup coefficients once
+  per column, vectorise the per-strip ground and polar loops, and build
+  the polar interpolation curves when they are read (post-stall
+  lifting-line sweep about 1.45 times faster on a quiet machine; the
+  section, load and lookup steps 1.3 to 50 times faster). Results are
+  bit-identical, except the Newton residual histories of the post-stall
+  restarts (round-off, at most 8.3e-12).
+- Share the fixed part of the vortex-lattice kernels between the cases of
+  a sweep: the parallel angle sweep fills the kernel cache once before the
+  workers start, `solve_vlm_batch` solves the cases of one unknown map in
+  one group, and the lattice batch shares the kernel cache (sideslip and
+  mixed batches 1.4 to 2.2 times faster, static and rate derivatives 1.1 to
+  1.25 times faster, wing-tail alpha sweep about 1.09 times faster). The
+  alpha sweeps stay bit-identical; batched sideslip and derivative cases
+  change at round-off (at most about 2e-15 relative).
+- Speed up the V1 viscous coupling of the 3D panel method: share the 2D
+  Morino solution between the section line and the section curve,
+  vectorise and cache the cut section polygons of one coupling call, and
+  solve all inviscid knots of a reference section in one multi-angle
+  call (single condition about 2.5 times faster, a three-angle sweep about
+  5 times faster on a quiet machine). The section polygons and lines are
+  bit-identical; the batched knot solves change the totals at round-off
+  (at most about 1.5e-15 relative).
+- Evaluate the induced velocities and the Trefftz-plane normal wash of all
+  cases of a lattice or lifting-line sweep in one batched parallel Numba
+  kernel call when a machine profile is active (vortex-lattice and linear
+  lifting-line sweeps about 1.15 times faster on a quiet machine). The
+  dispatch record says "numba-batch" for a kernel that ran batched.
+  Results are bit-identical. Without a machine profile the sweeps keep
+  one kernel call per case, so they do not pay the one-time compile of
+  the batched kernels.
+- Resolve the reference values of a Ventorum-2D batch sequence (a
+  geometry check of the points) once per coordinate object and reference
+  settings instead of once per angle. Results do not change.
+- Speed up the Ventorum-2D Newton loop of the viscous solver: compute
+  the similarity shape factors once, build the damping diagonal in place,
+  keep the source matrix per structure and the outputs of the last Newton
+  state, reuse the edge solve before a structure update when nothing
+  changed, compute the trial residuals without derivatives, reduce only
+  the right side in the refinement, and run the transition rates and the
+  Newton step limit in compiled loops (2D single, polar and strip cases
+  about 1.1 to 1.6 times faster; V1 live polars about 1.2 times faster).
+  Results, convergence flags, counters and reason texts are
+  bit-identical.
+- Reduce the per-solve overhead of the GPU lattice solvers: read the
+  airfoils once per solve for the polar tables, find the Warp views of
+  tensors that are still in use again instead of making them anew, and
+  compile the influence kernels without the ground-image code for batches
+  without a ground plane (1 to 3.5 % on single and sweep solves, up to
+  6 % on large meshes, float32). Results are bit-identical. The first
+  call in a cold Warp kernel cache compiles the extra kernels once.
+- Speed up the Ventorum-2D inviscid setup: compute only the gap-panel
+  source column of a one-body section, evaluate each panel influence form
+  only where it applies, keep a bounded cache of the system matrix (keyed
+  on the exact node bytes, the layout and the ground setting), reuse the
+  deflected flap shapes, and compute only the lift in the zero-lift probe
+  (2D ground case about 1.55 times faster and 2D single case about 1.1
+  times faster on a quiet machine). Results are bit-identical.
+- Skip the wake-core trust scan for rays and batches that cannot reach a
+  core: a band prefilter on the sorted ray origins finds the candidate
+  pairs, dense batches keep the full scan, and lattices below a size limit
+  and non-float64 inputs keep the scan only (alpha and sideslip sweeps of
+  large lattices about 6 to 36 times faster in this check). The trust
+  notes are the same as before for every lattice and ray.
+- Speed up the unsteady CPU marches: contract the stationary wake ages
+  with 3-index products, use direct 3-vector cross products, vectorise the
+  load-point deduplication, cache the flow basis of the gust callables,
+  reuse temporaries in the harmonic tail contour, precompute the segment
+  vectors of the ring and relaxed-wake kernels, and evaluate the real
+  rings and the ground images in one kernel call (stationary time-domain
+  marches about 1.5 to 1.7 times faster in the wake contraction). Most
+  results are bit-identical; the stationary marches and the ground cases
+  change at round-off (at most about 5e-15 relative).
+- Recover the chordwise fractions of all strips of an adjoint gradient
+  call in one vectorized pass per spacing base, and make the
+  precision-independent reference data (unknown map, core groups, edges,
+  leg rules, wake nodes, lattice values) once per gradient call for both
+  reference builds and the float64 check (gradient calls about 1 to 6 %
+  faster on a quiet machine). Jacobians are bit-identical.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
@@ -393,6 +491,25 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The post-stall sweep of the lifting-line V1 coupling no longer drops a
+  crossing of the lift curve when the roots of one curve interval come in
+  descending order (a quadratic piece). Before, the duplicate check on
+  the unsorted roots removed a genuine root, so a restart could miss a
+  branch.
+- The CPU torch path of `solve_viscous_batch` (Ventorum-2D) now runs its
+  LU solves under the same single-thread context as the numpy path. A
+  multithreaded MKL LU returned invalid pivots for the float32 batch and
+  stopped it with a RuntimeError. Results of the other paths do not
+  change.
+- A 3D panel solver object that raised in the middle of
+  `solve_conditions` gave wrong results on the next call (pressure Kutta)
+  or failed with an AttributeError (Morino). A failed call now drops the
+  configurations that it did not finish, so a retry gives the result of a
+  fresh solver.
+- An edit of `ref_point` on a `PanelSolver` now also moves the rate
+  onsets (p, q, r) and the cached GPU post-processing arms, as a fresh
+  solver with that point does. Before, only the Trefftz arms followed the
+  edit.
 - The PyTorch float32 developer path of the 3D panel kernels computes the triangle solid angles in float64 and rounds them to float32, as the Warp path does. Near panel corners its error fell from about 0.1 to the size of the Warp error. The public float32 refusal and all float64 results do not change.
 - The GPU 3D panel time march checks the argument types of the shared Warp doublet function when it builds its kernels, so a signature change gives an error instead of wrong loads. The GPU memory estimate of the march now uses the allocated wake workspace (304 B per wake panel instead of 288 B). Results do not change.
 - A body lattice keeps the geometry cache type of its surface lattice, so the trust wake-row cache is reused. Results do not change. New tests cover the GPU body cache history and a plateau in a custom lift curve of the fixed-lift option.

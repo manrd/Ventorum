@@ -88,6 +88,7 @@ from ventorum.unsteady.timedomain import (
     _TimeDomainStepper,
     _validate_initial_wake_args,
 )
+from ventorum.utils.vec import cross3
 
 if TYPE_CHECKING:
     from ventorum.unsteady.dynamic_stall import GomanKhrabrov, ShengGalbraithCoton
@@ -692,7 +693,7 @@ def _steady_imbalance(
     force_for_arm = F_aero_g
     if "CD_nearfield" in vals:
         force_for_arm = qS * (vals["CD_nearfield"] * d_0 + vals["CY"] * S_0 + vals["CL"] * L_0)
-    M_cg_g = M_ref_g - np.cross(r_cg_rel_b, force_for_arm)
+    M_cg_g = M_ref_g - cross3(r_cg_rel_b, force_for_arm)
     F_net_g = F_aero_g + F_grav_g
     return (E_mat.T @ F_net_g, E_mat.T @ M_cg_g, F_net_g.copy(), M_cg_g.copy())
 
@@ -1316,7 +1317,7 @@ def _run_free_flight_march(
                 dtype=np.float64,
             )
         r_cg_g = R @ r_cg_rel_b
-        M_aero_cg_g = M_aero_ref_g - np.cross(r_cg_g, F_aero_g)
+        M_aero_cg_g = M_aero_ref_g - cross3(r_cg_g, F_aero_g)
         F_aero_I = E_mat.T @ F_aero_g
         M_aero_cg_I = E_mat.T @ M_aero_cg_g
         M_aero_cg_b = R.T @ M_aero_cg_g
@@ -1324,7 +1325,7 @@ def _run_free_flight_march(
         # Body-axes thrust force and moment about the centre of gravity.
         st_now = _make_state(float(time[step_idx]), q_vec, qd_vec, c_vals)
         F_th_b, M_th_raw_b = _eval_thrust(thrust, thrust_takes_state, float(time[step_idx]), st_now)
-        M_th_cg_b = M_th_raw_b + np.cross(r_thrust_cg_b, F_th_b)
+        M_th_cg_b = M_th_raw_b + cross3(r_thrust_cg_b, F_th_b)
         F_th_g = R @ F_th_b
         F_th_I = E_mat.T @ F_th_g
 
@@ -1357,11 +1358,11 @@ def _run_free_flight_march(
         D_mat[:3, :3] = mass_val * np.eye(3)
         D_mat[3:, 3:] = I_b
         Sd_eta = S_dot @ eta_dot
-        a_cg_vel = RE @ (np.cross(Sd_eta, r_cg_rel_b) + np.cross(omega_b, np.cross(omega_b, r_cg_rel_b)))
+        a_cg_vel = RE @ (cross3(Sd_eta, r_cg_rel_b) + cross3(omega_b, cross3(omega_b, r_cg_rel_b)))
         f_gen = np.concatenate(
             [
                 F_net_I - mass_val * a_cg_vel,
-                M_net_cg_b - np.cross(omega_b, I_b @ omega_b) - I_b @ Sd_eta,
+                M_net_cg_b - cross3(omega_b, I_b @ omega_b) - I_b @ Sd_eta,
             ]
         )
         M_gen = G_mat.T @ D_mat @ G_mat

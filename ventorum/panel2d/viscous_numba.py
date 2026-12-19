@@ -15,6 +15,11 @@ code on the host (numpy float64):
 * :func:`newton_matrix` gives the Newton matrix in the station variables
   from the Jacobians of :func:`evaluate` (the chain rule of
   :func:`ventorum.panel2d.vii._residual_m`);
+* :func:`shape_and_edge` and :func:`limit_step` give the step control of
+  the Newton and Levenberg-Marquardt steps (the work of
+  :func:`ventorum.panel2d.vii._shape_and_edge` and
+  :func:`ventorum.panel2d.vii._limit_step`, with the rank-2 edge solve of
+  :func:`ventorum.panel2d.vii._rank2_solver`);
 * :func:`sheet_velocity` gives the velocity of the vortex sheet of the
   airfoil at one point (the wake trace of
   :func:`ventorum.panel2d.coupling.build_coupling_system`; linear-vortex
@@ -62,7 +67,8 @@ except ImportError:  # pragma: no cover - numba is a dependency
         return lambda f: f
 
 __all__ = ["HAVE_NUMBA", "evaluate", "evaluate_residuals", "evaluate_coo", "coo_indices", "newton_matrix", "march_side",
-           "march_wake", "flat_lists", "sheet_velocity"]
+           "march_wake", "flat_lists", "sheet_velocity", "shape_and_edge",
+           "limit_step", "transition_rates"]
 
 #: Interval kind codes, the same as in :mod:`ventorum.ibl2d.equations`.
 LAMINAR, TURBULENT, WAKE, TRANSITION, POST = 0, 1, 2, 3, 4
@@ -548,6 +554,59 @@ def ctau_start(th, ds, ue, re):
     us = slip_velocity(h, hs)[0]
     ceq = equilibrium_shear_coefficient(h, hs, us)[0]
     return math.sqrt(TRANSITION_CTAU_FACTOR * ceq)
+
+
+# The three envelope closures again, inlined with the numpy error model: a zero divisor gives inf or
+# NaN as in numpy (the closures above raise ZeroDivisionError, as Python).
+_amplification_rate_ieee = njit(inline="always", error_model="numpy")(amplification_rate.py_func)
+_growth_factor_ieee = njit(inline="always", error_model="numpy")(growth_factor.py_func)
+_critical_re_theta_ieee = njit(inline="always", error_model="numpy")(critical_re_theta.py_func)
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def transition_rates(x, ds, ue, stop, re, ncrit, dx):
+    """Return the laminar growth rates and the possible-onset marks of the first stations of a side.
+
+    The values of the structure update of :func:`ventorum.panel2d.vii._update_structure`:
+    with H = delta_star / theta, the growth is (dN/dRe_theta) rho / theta
+    (E2, E3 of :mod:`ventorum.ibl2d.transition`; Drela and Giles 1987).
+    The rate is the growth where Re_theta > Re_theta0 (E1), else 0. A
+    station is a possible onset where Re_theta <= Re_theta0, the growth is
+    positive and N + dx growth reaches ncrit. NaN values give no rate and
+    no onset, as the numpy code.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Station variables of the side (theta [m], second variable, N [-]), shape (m, 3).
+    ds : np.ndarray
+        Displacement thicknesses of the side [m], shape (m,).
+    ue : np.ndarray
+        Edge velocities of the side [-], shape (m,).
+    stop : int
+        Number of stations to evaluate.
+    re : float
+        Reynolds number per unit length [1/m].
+    ncrit : float
+        Critical amplification exponent [-].
+    dx : np.ndarray
+        Interval lengths of the side [m], shape (m - 1,).
+
+    Returns
+    -------
+    tuple of np.ndarray
+        Rates [1/m] and possible-onset marks, shape (stop,).
+    """
+    rate = np.empty(stop)
+    possible = np.empty(stop, dtype=np.bool_)
+    for j in range(stop):
+        th = x[j, 0]
+        h = ds[j] / th
+        growth = _amplification_rate_ieee(h)[0] * _growth_factor_ieee(h)[0] / th
+        active = ue[j] * th * re > _critical_re_theta_ieee(h)[0]
+        rate[j] = growth if active else 0.0
+        possible[j] = (not active) and growth > 0.0 and x[j, 2] + dx[j] * growth >= ncrit
+    return rate, possible
 
 
 # ---------------------------------------------------------------------------
@@ -1041,16 +1100,205 @@ def evaluate_tail(sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
                 Ju[b, row, gl] += d[7]
 
 
+
+
+# ---------------------------------------------------------------------------
+# Residual values only (the value parts of the dual-number equations above)
+# ---------------------------------------------------------------------------
+# The line search and the Levenberg-Marquardt trials need the residuals
+# only. These functions compute the value component of each dual operation
+# of the laminar, turbulent and wake intervals in the same order: a / b is
+# a * (1 / b) as in _div, a constant is like * 0 + value as in _const. A
+# dual operation that divides by a value in its derivative part (log and
+# sqrt) raises the same ZeroDivisionError here. The transition and the
+# post-transition intervals, the similarity stations and the trailing edge
+# use the dual functions (a few rows per case).
+
+
+@njit(cache=True, inline="always")
+def _vdiv(a, b):
+    """Return the value of _div(a, b): a * (1 / b)."""
+    return a * (1.0 / b)
+
+
+@njit(cache=True, inline="always")
+def _vlog(a):
+    """Return the value of _log(a); a zero argument raises ZeroDivisionError as the derivative of _log."""
+    if a == 0.0:
+        raise ZeroDivisionError("float division by zero")
+    return math.log(a)
+
+
+@njit(cache=True, inline="always")
+def _vsqrt(a):
+    """Return the value of _sqrt(a); a zero result raises ZeroDivisionError as the derivative of _sqrt."""
+    v = math.sqrt(a)
+    if v == 0.0:
+        raise ZeroDivisionError("float division by zero")
+    return v
+
+
+@njit(cache=True)
+def _inv_log_mean_value(u1, u2):
+    """Return the value of :func:`_inv_log_mean`.
+
+    The derivatives of :func:`_inv_log_mean` divide by 1 + x, x^2 and
+    u1^2. A zero divisor raises the same ZeroDivisionError here.
+    """
+    a = u1
+    x = u2 / a - 1.0
+    if abs(x) < 1e-3:
+        phi = 1.0 - x / 2.0 + x * x / 3.0 - x**3.0 / 4.0 + x**4.0 / 5.0
+    else:
+        xs = x
+        lg = math.log(1.0 + xs)
+        phi = lg / xs
+        if 1.0 + xs == 0.0 or xs * xs == 0.0:
+            raise ZeroDivisionError("float division by zero")
+    if a * a == 0.0:
+        raise ZeroDivisionError("float division by zero")
+    return phi / a
+
+
+@njit(cache=True)
+def laminar_values(th, ds, ue, re):
+    """Return the values of :func:`laminar_terms` (H, H*, amom, ake, rate, rtil, exc)."""
+    h = _vdiv(ds, th)
+    rt = (ue * th) * re
+    hs = laminar_h_star(h)[0]
+    f = laminar_cf_factor(h)[0]
+    g = laminar_dissipation_factor(h)[0]
+    den = (th * th) * re
+    rate = transition_growth_rate(h, th, rt)[0]
+    dndr = amplification_rate(h)[0]
+    rho = growth_factor(h)[0]
+    r0 = critical_re_theta(h)[0]
+    amom = _vdiv(f, den)
+    ake = _vdiv(g - f, den)
+    rtil = _vdiv(dndr * rho, th)
+    exc = rt - r0
+    return h, hs, amom, ake, rate, rtil, exc
+
+
+@njit(cache=True)
+def turbulent_values(th, ds, c, ue, re, wake):
+    """Return the values of :func:`turbulent_terms` (H, H*, amom, ake, src3)."""
+    h = _vdiv(ds, th)
+    rt = (ue * th) * re
+    hs = turbulent_h_star(h, rt)[0]
+    us = slip_velocity(h, hs)[0]
+    ct = c * c
+    if wake:
+        cf = th * 0.0 + 0.0
+        cd = (ct * (1.0 - us)) * 2.0
+    else:
+        cf = turbulent_cf(h, rt)[0]
+        cd = turbulent_dissipation(cf, us, ct)[0]
+    ceq = _vsqrt(equilibrium_shear_coefficient(h, hs, us)[0])
+    delta = layer_thickness(th, h)[0]
+    g = _vdiv(h - 1.0, h * EQUILIBRIUM_A)
+    lag = _vdiv((ceq - c) * LAG_CONSTANT, delta * 2.0) + _vdiv(((cf * 0.5) - g * g) * (4.0 / 3.0), ds)
+    amom = _vdiv(ue * cf, th * 2.0)
+    ake = _vdiv(ue * (_vdiv(cd * 2.0, hs) - cf * 0.5), th)
+    return h, hs, amom, ake, lag
+
+
+@njit(cache=True)
+def _pair_common_value(ta, tb, tha, ua, thb, ub, dxi):
+    """Return the values of r1, r2 and lu of :func:`_pair_common` with the trapezoidal weights."""
+    lu = _vlog(_vdiv(ub, ua))
+    q = _inv_log_mean_value(ua, ub)
+    hbar = ta[0] * 0.5 + tb[0] * 0.5
+    dq = q * dxi
+    r1 = (_vlog(_vdiv(thb, tha)) + (hbar + 2.0) * lu) - dq * (ta[2] * 0.5 + tb[2] * 0.5)
+    r2 = (_vlog(_vdiv(tb[1], ta[1])) + (1.0 - hbar) * lu) - dq * (ta[3] * 0.5 + tb[3] * 0.5)
+    return r1, r2, lu
+
+
+@njit(cache=True)
+def _amplification_increase_value(ta, tb, dxi):
+    """Return the value of :func:`_amplification_increase` (dxi a scalar)."""
+    e1 = ta[6]
+    e2 = tb[6]
+    p1 = e1 > 0.0
+    p2 = e2 > 0.0
+    den = e2 - e1
+    if not abs(den) > 1e-300:
+        den = den * 0.0 + 1.0
+    if p1 and p2:
+        phi = e1 * 0.0 + 1.0
+    elif p2:
+        phi = _vdiv(e2, den)
+    elif p1:
+        phi = -_vdiv(e1, den)
+    else:
+        phi = e1 * 0.0 + 0.0
+    return (phi * ta[5]) * dxi
+
+
+@njit(cache=True)
+def _interval_values(interval, Xd, UE, re_b, R):
+    """Fill the residuals of all intervals of a batch (the values of :func:`_interval_rows`)."""
+    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc, onset = interval
+    lam = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    turb = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for e in range(kind.shape[0]):
+        b = ib[e]
+        g1 = ig1[e]
+        g2 = ig2[e]
+        re = re_b[b]
+        k = kind[e]
+        shared = e > 0 and k == kind[e - 1] and b == ib[e - 1] and g1 == ig2[e - 1]
+        if k == POST or k == TRANSITION:
+            s1 = _station(Xd, UE, b, g1, 0)
+            s2 = _station(Xd, UE, b, g2, 4)
+            if k == POST:
+                s0 = _station(Xd, UE, b, ig0[e], 8)
+                d1, d2, d3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e], onset[e])
+            else:
+                d1, d2, d3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e], onset[e])
+            r1 = d1[0]
+            r2 = d2[0]
+            r3 = d3[0]
+        else:
+            tha = Xd[b, g1, 0]
+            dsa = Xd[b, g1, 1]
+            ca = Xd[b, g1, 2]
+            ua = UE[b, g1]
+            thb = Xd[b, g2, 0]
+            dsb = Xd[b, g2, 1]
+            cb = Xd[b, g2, 2]
+            ub = UE[b, g2]
+            dxi = idxi[e]
+            if k == LAMINAR:
+                left = lam if shared else laminar_values(tha, dsa, ua, re)
+                lam = laminar_values(thb, dsb, ub, re)
+                r1, r2, _lu = _pair_common_value(left, lam, tha, ua, thb, ub, dxi)
+                r3 = (cb - ca) - _amplification_increase_value(left, lam, dxi)
+            else:
+                wake = k == WAKE
+                up = turb if shared else turbulent_values(tha, dsa, ca, ua, re, wake)
+                turb = turbulent_values(thb, dsb, cb, ub, re, wake)
+                r1, r2, lu = _pair_common_value(up, turb, tha, ua, thb, ub, dxi)
+                src = up[4] * 0.5 + turb[4] * 0.5
+                r3 = (_vlog(_vdiv(cb, ca)) + lu) - src * dxi
+        R[b, 3 * g2] = r1
+        R[b, 3 * g2 + 1] = r2
+        R[b, 3 * g2 + 2] = r3
+
+
 @njit(cache=True, nogil=True)
 def evaluate_residuals(interval, sim, te, Xd, UE, re_b, R):
     """Fill the residuals of all equations of a batch (no Jacobian).
 
     The same equations and the same values as :func:`evaluate`, without
     the Jacobian (the line search and the Levenberg-Marquardt trials need
-    the residuals only).
+    the residuals only). The laminar, turbulent and wake intervals use the
+    value functions (:func:`_interval_values`): the same floats as the
+    value parts of the dual numbers, with no derivative work.
     """
     dummy = np.zeros((1, 1, 1))
-    _interval_rows(interval, Xd, UE, re_b, R, dummy, dummy, False, False)
+    _interval_values(interval, Xd, UE, re_b, R)
     evaluate_tail(sim, te, Xd, UE, re_b, R, dummy, dummy, False)
 
 
@@ -1248,6 +1496,175 @@ def newton_matrix(J, Ju, dd_dx, dd_du, M):
                     p[j] += gk * M[b, k, j]
             for j in range(n):
                 J[b, r, 3 * j + 1] = J[b, r, 3 * j + 1] * dd_dx[b, j] + p[j]
+
+
+
+# ---------------------------------------------------------------------------
+# Newton step limit (the numpy reference: vii._shape_and_edge and vii._limit_step)
+# ---------------------------------------------------------------------------
+
+
+@njit(cache=True, inline="always", error_model="numpy")
+def _rank2_stations(S):
+    """Return the first and the last position of the largest value of S (as numpy.argmax)."""
+    n = S.shape[0]
+    k0 = 0
+    for i in range(1, n):
+        if S[i] > S[k0]:
+            k0 = i
+    k1 = n - 1
+    for i in range(n - 2, -1, -1):
+        if S[i] > S[k1]:
+            k1 = i
+    return k0, k1
+
+
+@njit(cache=True, inline="always", error_model="numpy")
+def _solve2(c00, c01, c10, c11, b0, b1):
+    """Solve a 2 x 2 system by Gaussian elimination with partial pivoting; return (z0, z1, singular).
+
+    G. H. Golub and C. F. Van Loan, "Matrix Computations", 4th ed., 2013,
+    algorithm 3.4.1. A zero pivot is a singular matrix, as in LAPACK.
+    """
+    if abs(c10) > abs(c00):
+        c00, c01, c10, c11 = c10, c11, c00, c01
+        b0, b1 = b1, b0
+    if c00 == 0.0:
+        return 0.0, 0.0, True
+    f = c10 / c00
+    u11 = c11 - f * c01
+    if u11 == 0.0:
+        return 0.0, 0.0, True
+    z1 = (b1 - f * b0) / u11
+    z0 = (b0 - c01 * z1) / c00
+    return z0, z1, False
+
+
+@njit(cache=True, inline="always", error_model="numpy")
+def _shape_edge(x, ui, D, S, mask, k0, k1, v, u, h):
+    """Fill the edge velocities u [-] and the shape factors h [-] of station values x; return a singular flag.
+
+    The same formulas as :func:`ventorum.panel2d.vii._shape_and_edge`: ue
+    solves (I - D diag(S x2)) ue = ui + D ((1 - S) x2) by the rank-2 form
+    (Sherman-Morrison-Woodbury formula; W. W. Hager, SIAM Review 31(2),
+    1989, pp. 221-239; see :func:`ventorum.panel2d.vii._rank2_solver`), and
+    H = delta_star / theta with delta_star = m / ue at the mass-defect
+    stations (1 instead of ue where mask is False). The sums run in another
+    order than the BLAS product of numpy (round-off only).
+    """
+    n = x.shape[0]
+    for j in range(n):
+        v[j] = (1.0 - S[j]) * x[j, 1]
+    a0 = x[k0, 1]
+    a1 = x[k1, 1]
+    for i in range(n):
+        s = 0.0
+        for j in range(n):
+            s += D[i, j] * v[j]
+        u[i] = ui[i] + s
+    c00 = 1.0 - D[k0, k0] * a0
+    c01 = 0.0 - D[k0, k1] * a1
+    c10 = 0.0 - D[k1, k0] * a0
+    c11 = 1.0 - D[k1, k1] * a1
+    z0, z1, bad = _solve2(c00, c01, c10, c11, u[k0], u[k1])
+    if bad:
+        return True
+    for i in range(n):
+        u[i] = u[i] + (D[i, k0] * a0 * z0 + D[i, k1] * a1 * z1)
+        us = u[i] if mask[i] else 1.0
+        h[i] = (S[i] * x[i, 1] + (1.0 - S[i]) * x[i, 1] / us) / x[i, 0]
+    return False
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def shape_and_edge(x, ui, D, S, mask):
+    """Return the edge velocities [-], the shape factors [-] and a singular flag of station values (one case).
+
+    See :func:`ventorum.panel2d.vii._shape_and_edge`.
+    """
+    n = x.shape[0]
+    k0, k1 = _rank2_stations(S)
+    v = np.empty(n)
+    u = np.empty(n)
+    h = np.empty(n)
+    bad = _shape_edge(x, ui, D, S, mask, k0, k1, v, u, h)
+    return u, h, bad
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def limit_step(x0, d, ui, D, S, mask, third):
+    """Return the step factor of a Newton or Levenberg-Marquardt step and a singular flag (one case).
+
+    The rule of :func:`ventorum.panel2d.vii._limit_step`: theta and the
+    second variable at the stations of ``mask`` and the third variable at
+    the stations ``third`` fall by at most 50 % and rise by at most 200 %;
+    then the factor is halved (at most 60 times) until theta and the second
+    variable stay positive, ue stays positive and H - 1 falls by at most
+    50 %. A step that is not finite gives 0.
+    """
+    n = x0.shape[0]
+    for i in range(n):
+        for j in range(3):
+            if not math.isfinite(d[i, j]):
+                return 0.0, False
+    dec = 0.0
+    inc = 0.0
+    nan = False
+    for col in range(2):
+        for i in range(n):
+            if mask[i]:
+                r = d[i, col] / x0[i, col]
+                if r != r:
+                    nan = True
+                else:
+                    if -r > dec:
+                        dec = -r
+                    if r > inc:
+                        inc = r
+    for t in range(third.shape[0]):
+        i = third[t]
+        r = d[i, 2] / x0[i, 2]
+        if r != r:
+            nan = True
+        else:
+            if -r > dec:
+                dec = -r
+            if r > inc:
+                inc = r
+    lam = 1.0
+    if not nan:
+        if dec > 0.0 and 0.5 / dec < lam:
+            lam = 0.5 / dec
+        if inc > 0.0 and 2.0 / inc < lam:
+            lam = 2.0 / inc
+    k0, k1 = _rank2_stations(S)
+    v = np.empty(n)
+    u = np.empty(n)
+    h0 = np.empty(n)
+    h = np.empty(n)
+    xt = np.empty((n, 3))
+    if _shape_edge(x0, ui, D, S, mask, k0, k1, v, u, h0):
+        return 0.0, True
+    for _ in range(60):
+        for i in range(n):
+            for j in range(3):
+                xt[i, j] = x0[i, j] + lam * d[i, j]
+        ok = True
+        for i in range(n):
+            if mask[i] and not (xt[i, 0] > 0.0 and xt[i, 1] > 0.0):
+                ok = False
+                break
+        if ok:
+            if _shape_edge(xt, ui, D, S, mask, k0, k1, v, u, h):
+                return 0.0, True
+            for i in range(n):
+                if mask[i] and not (u[i] > 0.0 and h[i] > 1.0 + 0.5 * (h0[i] - 1.0)):
+                    ok = False
+                    break
+            if ok:
+                return lam, False
+        lam *= 0.5
+    return 0.0, False
 
 
 # ---------------------------------------------------------------------------

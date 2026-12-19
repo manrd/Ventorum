@@ -127,24 +127,79 @@ def _far_terms(xp, x, e, L):
     relative precision of float32 arithmetic.
     """
     tiny = _tiny(xp, x)
-    xc = x - 0.5 * L
-    b = x - L
+    xc, rb2, i0, lam = _far_angle_terms(xp, x, e, L)
     ra2 = x * x + e * e
-    rb2 = b * b + e * e
-    rb2 = xp.where(rb2 > tiny, rb2, tiny + 0.0 * rb2)
     ra2 = xp.where(ra2 > tiny, ra2, tiny + 0.0 * ra2)
-    arg = 2.0 * xc * L / rb2
-    lam = xp.log1p(xp.where(arg > -1.0, arg, 0.0 * arg))
-    i0 = xp.arctan2(e * L, e * e + x * b)
     p0 = 0.5 * L * (xp.log(ra2) + xp.log(rb2)) + xc * lam - 2.0 * L + 2.0 * e * i0
     p1 = 0.5 * lam * (xc * xc - 0.25 * L * L - e * e) - xc * L + 2.0 * xc * e * i0
     return p0, p1, i0, lam
+
+
+def _far_angle_terms(xp, x, e, L):
+    """Return (xc, rb^2, I0, Lam) of :func:`_far_terms` without P0 and P1.
+
+    The source integral needs only I0 and Lam, so it does not compute the
+    two logarithms of P0. The expressions are those of
+    :func:`_far_terms`; rb^2 is limited below by the tiny number.
+    """
+    tiny = _tiny(xp, x)
+    xc = x - 0.5 * L
+    b = x - L
+    rb2 = b * b + e * e
+    rb2 = xp.where(rb2 > tiny, rb2, tiny + 0.0 * rb2)
+    arg = 2.0 * xc * L / rb2
+    lam = xp.log1p(xp.where(arg > -1.0, arg, 0.0 * arg))
+    i0 = xp.arctan2(e * L, e * e + x * b)
+    return xc, rb2, i0, lam
 
 
 def _far(x, e, L):
     """Return a mask of field points farther than two panel lengths from the panel middle."""
     xc = x - 0.5 * L
     return xc * xc + e * e > 4.0 * L * L
+
+
+def _masked_form(xp, *args) -> bool:
+    """Return True when the numpy path that evaluates each form only on its points applies.
+
+    The masked path is for numpy arrays. Scalars and torch tensors keep
+    the evaluation of both forms on all points.
+    """
+    return xp is np and any(np.ndim(a) > 0 for a in args)
+
+
+def _split_far(x, e, L):
+    """Return x, eta and L broadcast to one shape [m], and the mask of the far points (numpy)."""
+    shape = np.broadcast_shapes(np.shape(x), np.shape(e), np.shape(L))
+    x, e, L = (np.broadcast_to(a, shape) for a in (x, e, L))
+    return x, e, L, _far(x, e, L)
+
+
+def _linear_vortex_stream_masked(x, e, L):
+    """Return (psi_1, psi_2) of :func:`linear_vortex_stream_influence` for numpy arrays [m].
+
+    Each point gets only the form that applies to it: the far form of
+    :func:`_far_terms` farther than two panel lengths from the panel
+    middle, else the antiderivatives at the panel ends. The expressions
+    are those of the evaluation of both forms on all points, so the
+    values are the same bit for bit; only the unused form is not computed.
+    """
+    k = 1.0 / (4.0 * math.pi)
+    x, e, L, far = _split_far(x, e, L)
+    dtype = np.result_type(x, e, L)
+    psi1 = np.empty(far.shape, dtype=dtype)
+    psi2 = np.empty(far.shape, dtype=dtype)
+    xf, ef, Lf = x[far], e[far], L[far]
+    p0, p1, _, _ = _far_terms(np, xf, ef, Lf)
+    psi1[far] = k * (0.5 * p0 - p1 / Lf)
+    psi2[far] = k * (0.5 * p0 + p1 / Lf)
+    near = ~far
+    xn, en, Ln = x[near], e[near], L[near]
+    i0 = _f0(np, xn, en) - _f0(np, xn - Ln, en)
+    df1 = _f1(np, xn, en) - _f1(np, xn - Ln, en)
+    psi1[near] = k * ((1.0 - xn / Ln) * i0 + df1 / Ln)
+    psi2[near] = k * ((xn / Ln) * i0 - df1 / Ln)
+    return psi1, psi2
 
 
 def linear_vortex_stream_influence(xi, eta, length):
@@ -174,6 +229,8 @@ def linear_vortex_stream_influence(xi, eta, length):
     x = _as(xp, xi)
     e = _as(xp, eta, x if xp is not np else None)
     L = _as(xp, length, x if xp is not np else None)
+    if _masked_form(xp, x, e, L):
+        return _linear_vortex_stream_masked(x, e, L)
     k = 1.0 / (4.0 * math.pi)
     i0 = _f0(xp, x, e) - _f0(xp, x - L, e)
     df1 = _f1(xp, x, e) - _f1(xp, x - L, e)
@@ -194,7 +251,11 @@ def _source_standard(xp, x, e, L):
     Near the panel the antiderivative u atan2(eta, u) + (eta/2) ln(u^2 +
     eta^2) at the two ends is used; far from it the equivalent form
     L (phi_a + phi_b)/2 - xc I0 + eta Lam / 2 (see :func:`_far_terms`).
+    For numpy arrays each point gets only the form that applies to it
+    (:func:`_source_standard_masked`); the values are the same.
     """
+    if _masked_form(xp, x, e, L):
+        return _source_standard_masked(x, e, L)
     t1 = x
     t2 = x - L
     r1 = t1 * t1 + e * e
@@ -208,6 +269,33 @@ def _source_standard(xp, x, e, L):
     _, _, i0, lam = _far_terms(xp, x, e, L)
     far = 0.5 * L * (pa + pb) - (x - 0.5 * L) * i0 + 0.5 * e * lam
     return xp.where(_far(x, e, L), far, near)
+
+
+def _source_standard_masked(x, e, L):
+    """Return :func:`_source_standard` for numpy arrays [m].
+
+    The far points use only I0 and Lam (:func:`_far_angle_terms`), the
+    near points only the antiderivative at the panel ends. The expressions
+    are those of :func:`_source_standard`, so the values are the same bit
+    for bit.
+    """
+    x, e, L, far = _split_far(x, e, L)
+    t2 = x - L
+    pa = np.arctan2(e, x)
+    pb = np.arctan2(e, t2)
+    out = np.empty(far.shape, dtype=np.result_type(x, e, L))
+    xf, ef, Lf = x[far], e[far], L[far]
+    xc, _, i0, lam = _far_angle_terms(np, xf, ef, Lf)
+    out[far] = 0.5 * Lf * (pa[far] + pb[far]) - xc * i0 + 0.5 * ef * lam
+    near = ~far
+    t1n, t2n, en = x[near], t2[near], e[near]
+    r1 = t1n * t1n + en * en
+    r2 = t2n * t2n + en * en
+    tiny = _tiny(np, x)
+    r1 = np.where(r1 > tiny, r1, tiny + 0.0 * r1)
+    r2 = np.where(r2 > tiny, r2, tiny + 0.0 * r2)
+    out[near] = t1n * pa[near] + 0.5 * en * np.log(r1) - (t2n * pb[near] + 0.5 * en * np.log(r2))
+    return out
 
 
 def source_panel_stream_influence(xi, eta, length, theta_panel=0.0):

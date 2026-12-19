@@ -117,6 +117,80 @@ def _validate_direction(
     return (vec / norm).copy()
 
 
+def _flow_cache_key(
+    condition: FlightCondition | None,
+    ground: GroundPlane | None,
+) -> tuple[tuple, tuple | None]:
+    """Return the fields of *condition* and *ground* that change a flow basis.
+
+    A bound gust reuses its flow basis between calls. ``FlightCondition`` is
+    mutable, so the key holds every validated field: a changed condition gives
+    a new key and a new basis.
+    """
+    if condition is None:
+        cond: tuple = ()
+    else:
+        try:
+            # The type is part of the key, so a value of another type (for
+            # example the text "5") misses and gets the validation again.
+            cond = tuple(
+                None if v is None else (type(v), float(v))
+                for v in (condition.V_inf, condition.alpha, condition.beta, condition.phi, condition.rho,
+                          condition.h, condition.p, condition.q, condition.r, condition.mach)
+            )
+        except (TypeError, ValueError):
+            # Give the error of the validation, which names the field.
+            check_flight_condition_values(condition)
+            raise
+    if ground is None:
+        gnd = None
+    else:
+        gnd = (id(ground), tuple(np.asarray(ground.normal, dtype=np.float64)))
+    return cond, gnd
+
+
+def _direction_cache_key(direction: str | np.ndarray) -> tuple:
+    """Return a hashable key of *direction*: its name or its vector contents.
+
+    A vector is stored by value, so an in-place edit of the array gives a new
+    key on the next call.
+    """
+    if isinstance(direction, str):
+        return ("name", direction)
+    return ("vector", tuple(np.asarray(direction, dtype=np.float64).ravel()))
+
+
+def _cached_flow(
+    cache: tuple | None,
+    condition: FlightCondition | None,
+    ground: GroundPlane | None,
+    direction: str | np.ndarray,
+) -> tuple[tuple, np.ndarray, np.ndarray]:
+    """Return ``(cache, e_x, u_dir)``, reusing the flow basis of an unchanged input.
+
+    The key holds every input that the cached values read: the validated
+    condition fields, the ground identity and normal, and the direction (by
+    value). The condition is validated when the cache is filled, not on every
+    call.
+    """
+    key = (_flow_cache_key(condition, ground), _direction_cache_key(direction))
+    if cache is not None and cache[0] == key:
+        return cache, cache[1], cache[2]
+    if condition is not None:
+        check_flight_condition_values(condition)
+    e_x, e_y, e_z = _flow_basis(condition, ground)
+    if isinstance(direction, np.ndarray):
+        u_dir = direction
+    elif direction == "vertical":
+        u_dir = e_z
+    elif direction == "head":
+        u_dir = e_x
+    else:
+        u_dir = e_y
+    new = (key, e_x, u_dir)
+    return new, e_x, u_dir
+
+
 def _flow_basis(
     condition: FlightCondition | None,
     ground: GroundPlane | None,
@@ -190,6 +264,7 @@ class _SharpEdgedGust:
         self._V_inf = V_inf
         self._condition = condition
         self._ground = ground
+        self._flow_cache: tuple | None = None
 
     def _bind_flow(
         self,
@@ -209,8 +284,11 @@ class _SharpEdgedGust:
         )
 
     def __call__(self, points: np.ndarray, t: float) -> np.ndarray:
-        if self._condition is not None:
-            check_flight_condition_values(self._condition)
+        # The flow basis first: it validates a changed condition before the
+        # points and before V_inf is read, as an uncached call does.
+        self._flow_cache, e_x, u_dir = _cached_flow(
+            self._flow_cache, self._condition, self._ground, self.direction
+        )
         pts = _check_points(points)
         t_val = _validate_finite_float(t, "t")
         if self._V_inf is not None:
@@ -221,8 +299,6 @@ class _SharpEdgedGust:
             raise InputError(
                 "sharp_edged needs V_inf or condition when called outside time_response."
             )
-        e_x, _, _ = _flow_basis(self._condition, self._ground)
-        u_dir = _resolve_direction_vector(self.direction, self._condition, self._ground)
         xi = (self.x_front + v_inf * t_val) - (pts @ e_x)
         out = np.zeros_like(pts, dtype=np.float64)
         mask = xi >= 0.0
@@ -254,6 +330,7 @@ class _OneMinusCosineGust:
         self._V_inf = V_inf
         self._condition = condition
         self._ground = ground
+        self._flow_cache: tuple | None = None
 
     def _bind_flow(
         self,
@@ -274,8 +351,11 @@ class _OneMinusCosineGust:
         )
 
     def __call__(self, points: np.ndarray, t: float) -> np.ndarray:
-        if self._condition is not None:
-            check_flight_condition_values(self._condition)
+        # The flow basis first: it validates a changed condition before the
+        # points and before V_inf is read, as an uncached call does.
+        self._flow_cache, e_x, u_dir = _cached_flow(
+            self._flow_cache, self._condition, self._ground, self.direction
+        )
         pts = _check_points(points)
         t_val = _validate_finite_float(t, "t")
         if self._V_inf is not None:
@@ -286,8 +366,6 @@ class _OneMinusCosineGust:
             raise InputError(
                 "one_minus_cosine needs V_inf or condition when called outside time_response."
             )
-        e_x, _, _ = _flow_basis(self._condition, self._ground)
-        u_dir = _resolve_direction_vector(self.direction, self._condition, self._ground)
         xi = (self.x_front + v_inf * t_val) - (pts @ e_x)
         out = np.zeros_like(pts, dtype=np.float64)
         mask = (xi >= 0.0) & (xi <= self.length)
