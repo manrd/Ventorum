@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from parity_platform import on_recording_platform
 
 import ventorum as vt
 from ventorum.aero import vortex_ring as VR
@@ -33,6 +34,16 @@ from ventorum.unsteady import timedomain as td
 # Cm 6.0e-15, strip Cl 8.5e-16.
 KERNEL_RTOL = 1e-13
 MARCH_RTOL = 1e-13
+
+#: Platform on which the pinned values below were recorded (see ``parity_platform``).
+#: On another platform the march differs by up to about 3e-9 relative (the CI
+#: runners); the pins then use ``PORTABLE_MARCH_RTOL``, as the unsteady parity
+#: tests do.
+PINNED_PLATFORM = {
+    "blas": "scipy-openblas 0.3.34.0.0", "isa": "avx2", "machine": "amd64", "numba": "0.68",
+    "numpy": "2.5", "platform": "win32", "python": "3.12", "scipy": "1.18",
+}
+PORTABLE_MARCH_RTOL = 1e-7
 
 
 def _td_case(steady_wake: bool = False, n_steps: int = 120):
@@ -105,19 +116,24 @@ def _pin_values(resp) -> dict:
 
 
 def _assert_pinned(name: str, resp) -> None:
-    """Compare one response with its pinned values to the march tolerance."""
+    """Compare one response with its pinned values to the march tolerance.
+
+    On the recording platform the limit is ``MARCH_RTOL``; on another platform
+    it is ``PORTABLE_MARCH_RTOL`` (the bits of the march differ there).
+    """
     got = _pin_values(resp)
     want = _PINS[name]
+    limit = MARCH_RTOL if on_recording_platform(PINNED_PLATFORM) else PORTABLE_MARCH_RTOL
     for key in ("CL", "CD", "Cm", "strip_cl"):
         a = np.asarray(got[key])
         b = np.asarray(want[key])
         scale = max(float(np.max(np.abs(b))), 1e-12)
         rel = float(np.max(np.abs(a - b))) / scale
         print(f"{name} {key}: max relative difference {rel:.3e}")
-        assert rel <= MARCH_RTOL, f"{name} {key} changed beyond round-off: {rel:.3e}"
+        assert rel <= limit, f"{name} {key} changed beyond round-off: {rel:.3e}"
     rel = abs(got["CL_max"] - want["CL_max"]) / max(abs(want["CL_max"]), 1e-12)
     print(f"{name} CL_max: max relative difference {rel:.3e}")
-    assert rel <= MARCH_RTOL, f"{name} CL_max changed beyond round-off: {rel:.3e}"
+    assert rel <= limit, f"{name} CL_max changed beyond round-off: {rel:.3e}"
 
 
 @pytest.mark.parametrize("name,steady", [("moving", False), ("steady_wake", True)])
