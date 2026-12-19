@@ -216,7 +216,8 @@ def warp_view(t: torch.Tensor, dtype):
         # and the strides are the real conditions: a tensor can get other storage or another layout in place
         # (set_, resize_, transpose_), and its old view must not be given again.
         a = entry[0]()
-        if a is not None and a._ventorum_tensor is t and entry[1] == ptr and entry[2] == tshape                 and entry[3] == tstride:
+        if (a is not None and a._ventorum_tensor is t and entry[1] == ptr and entry[2] == tshape
+                and entry[3] == tstride):
             return a
     if width == 1:
         shape = tuple(tshape)
