@@ -658,17 +658,8 @@ if HAVE_NUMBA:
         return out
 
     @njit(cache=True, parallel=True)
-    def trefftz_normalwash_batch_kernel(q, q_normal, p, gamma, d, rc2, src_group, tg_group, tg_rc2, use_tg):
-        """Return the normal wash [m/s] (K, m) of K cases of 2-D point vortices in the Trefftz plane.
-
-        Case ``k`` has the points ``q[k]`` [m] and unit normals ``q_normal[k]`` (m, 3),
-        the vortex positions ``p[k]`` (n, 3) [m], the circulations
-        ``gamma[k]`` (n,) [m^2/s] and the plane normal ``d[k]`` (3,). The core
-        data (*rc2*, the groups and *tg_rc2*) are the same for all cases. Each
-        (case, point) row uses the operations of
-        :func:`trefftz_normalwash_kernel` in the same order, so each case has
-        the bits of that kernel for the case.
-        """
+    def _trefftz_normalwash_batch_kernel_k(q, q_normal, p, gamma, d, rc2, src_group, tg_group, tg_rc2, use_tg):
+        """Return the normal wash (K, m) of K cases (see :func:`trefftz_normalwash_batch_kernel`)."""
         n_cases = q.shape[0]
         m = q.shape[1]
         n = p.shape[1]
@@ -724,6 +715,14 @@ if HAVE_NUMBA:
         return _induced_velocity_kernel_k(P, a, b, a_te, b_te, d, rc2_src, src_group, g_src, tg_group, tg_rc2,
                                           use_tg, parts, *_kink_args(a_te, b_te, a_k, b_k, kink, a_e, b_e, nxt, chain))
 
+    def _read_only(x, dtype=np.float64):
+        # One array layout for the batched kernels: C order and read-only.
+        # Numba compiles one specialization per layout, and lattice arrays
+        # are read-only while new arrays are not. A view copies no data.
+        v = np.ascontiguousarray(x, dtype=dtype).view()
+        v.flags.writeable = False
+        return v
+
     def induced_velocity_batch_kernel(P, a, b, a_te, b_te, d, rc2_src, src_group, g_src, tg_group, tg_rc2, use_tg,
                                       parts=0, a_k=None, b_k=None, kink=False, a_e=None, b_e=None, nxt=None,
                                       chain=False):
@@ -733,11 +732,33 @@ if HAVE_NUMBA:
         *d* (K, n, 3), the unit wake directions [-] of each case, and *g_src*
         (K, n), the source strengths [m^2/s] of each case (sign included).
         Each case gets the bits of :func:`induced_velocity_kernel` with
-        ``d[k]`` and ``g_src[k]``.
+        ``d[k]`` and ``g_src[k]``. The arrays go to the compiled kernel as
+        read-only C-order arrays (float64, int64 groups, int8 chain flags),
+        so the kernel is compiled once for all inputs.
         """
-        return _induced_velocity_batch_kernel_k(P, a, b, a_te, b_te, d, rc2_src, src_group, g_src, tg_group,
-                                                tg_rc2, use_tg, parts,
-                                                *_kink_args(a_te, b_te, a_k, b_k, kink, a_e, b_e, nxt, chain))
+        a_k, b_k, kink, a_e, b_e, nxt, chain = _kink_args(a_te, b_te, a_k, b_k, kink, a_e, b_e, nxt, chain)
+        ro = _read_only
+        return _induced_velocity_batch_kernel_k(
+            ro(P), ro(a), ro(b), ro(a_te), ro(b_te), ro(d), ro(rc2_src), ro(src_group, np.int64), ro(g_src),
+            ro(tg_group, np.int64), ro(tg_rc2), bool(use_tg), int(parts), ro(a_k), ro(b_k), bool(kink), ro(a_e),
+            ro(b_e), ro(nxt, np.int8), bool(chain))
+
+    def trefftz_normalwash_batch_kernel(q, q_normal, p, gamma, d, rc2, src_group, tg_group, tg_rc2, use_tg):
+        """Return the normal wash [m/s] (K, m) of K cases of 2-D point vortices in the Trefftz plane.
+
+        Case ``k`` has the points ``q[k]`` [m] and unit normals ``q_normal[k]`` (m, 3),
+        the vortex positions ``p[k]`` (n, 3) [m], the circulations
+        ``gamma[k]`` (n,) [m^2/s] and the plane normal ``d[k]`` (3,). The core
+        data (*rc2*, the groups and *tg_rc2*) are the same for all cases. Each
+        (case, point) row uses the operations of
+        :func:`trefftz_normalwash_kernel` in the same order, so each case has
+        the bits of that kernel for the case. The arrays go to the compiled
+        kernel as read-only C-order arrays, so it is compiled once.
+        """
+        ro = _read_only
+        return _trefftz_normalwash_batch_kernel_k(
+            ro(q), ro(q_normal), ro(p), ro(gamma), ro(d), ro(rc2), ro(src_group, np.int64), ro(tg_group, np.int64),
+            ro(tg_rc2), bool(use_tg))
 
     def normal_influence_kernel(P, normals, a, b, a_te, b_te, d, rc2_src, src_group, sign, column, n_unknowns,
                                 tg_group, tg_rc2, use_tg, parts=0, a_k=None, b_k=None, kink=False,

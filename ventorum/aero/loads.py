@@ -84,9 +84,9 @@ from ventorum.aero.system import (
 from ventorum.aero.vortex import (
     HorseshoeSet,
     Targets,
+    _induced_velocity_batch,
+    _trefftz_normalwash_batch,
     induced_velocity,
-    induced_velocity_batch,
-    trefftz_normalwash_batch,
     trefftz_normalwash_prepared,
     trefftz_prepare,
 )
@@ -263,7 +263,7 @@ def trefftz_induced_drag_batch(
         wn_all = None
         if len(items) > 1:
             q_c, qn_c = (q[ks][:, right], qn[ks][:, right]) if use_half else (q[ks], qn[ks])
-            wn_all = trefftz_normalwash_batch(q_c, qn_c, np.stack([p for _, p, _ in items]),
+            wn_all = _trefftz_normalwash_batch(q_c, qn_c, np.stack([p for _, p, _ in items]),
                                               np.stack([g for _, _, g in items]), d[ks], prep)
         for j, (k, p_vort, g_vort) in enumerate(items):
             if use_half:
@@ -1792,7 +1792,7 @@ def _near_field_velocity_batch(
 
     The free-air cases without a Mach number that have the same symmetric
     fold share their evaluation points and their sources (except the wake
-    direction). One call of :func:`ventorum.aero.vortex.induced_velocity_batch`
+    direction). One call of :func:`ventorum.aero.vortex._induced_velocity_batch`
     gives their velocities, with the bits of :func:`_near_field_velocity` for
     each case. The other cases, and all cases when the kernel backend has
     no batched kernel, are evaluated one by one.
@@ -1827,11 +1827,11 @@ def _near_field_velocity_batch(
             eval_panels = np.arange(lattice.n_panels) if fold is None else fold[0]
             src = build_sources(lattice, WD[ks[0]], _loads_full_map(lattice), None)
             P, tgt, repeat = _loads_points_cached(lattice, eval_panels, points, folded, leg_forces)
-            v_eval = induced_velocity_batch(P, src, G[ks], WD[ks], tgt, cache=lattice.kernel_cache,
-                                            cache_key=("loads", folded, bool(leg_forces)), repeat=repeat)
+            v_eval = _induced_velocity_batch(P, src, G[ks], WD[ks], tgt, cache=lattice.kernel_cache,
+                                             cache_key=("loads", folded, bool(leg_forces)), repeat=repeat)
         for j, (k, fold) in enumerate(items):
             if v_eval is None:
-                _near_field_velocity(lattice, G[k], conditions[k], None, WD[k], points, swap, leg_forces,
+                _near_field_velocity(lattice, G[k], conditions[k], grounds[k], WD[k], points, swap, leg_forces,
                                      [vk[k] for vk in v_all])
             else:
                 eval_panels = np.arange(lattice.n_panels) if fold is None else fold[0]

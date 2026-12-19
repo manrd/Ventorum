@@ -13,10 +13,19 @@ batched kernels and with one kernel call per case (the test hook
 ``vortex._BATCH_KERNELS_ENABLED``). The results must be equal to the bit.
 The kernel tests compare the batched kernels with the kernels of one case
 (Numba and Cython: to the bit) and with the numpy reference (to round-off).
+The loads and Trefftz-plane tests compare mixed batches (free air and
+ground effect, symmetric and asymmetric cases, a Mach number, rates) with
+each case alone and with the steps of the per-case evaluation.
+
+The batched kernels run only with an active machine profile. The tests run
+with an empty profile of this machine (no tuned entries, so the kernel
+backends are the defaults of the platform); one test checks the path
+without a profile.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import warnings
 
@@ -45,6 +54,33 @@ def _restore_kernel_backend():
     old = V._kernel_backend
     yield
     V._kernel_backend = old
+
+
+_FINGERPRINT: list[str] = []
+
+
+def _activate_profile(folder, monkeypatch, active=True):
+    """Point the profile folder to *folder*; with *active*, write an empty profile of this machine there."""
+    from ventorum.hardware import detector, profile
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(folder))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    if active:
+        if not _FINGERPRINT:
+            _FINGERPRINT.append(detector.get_machine_fingerprint())
+        profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": _FINGERPRINT[0], "settings": {}})
+    assert (profile.active_profile() is not None) == active
+
+
+@pytest.fixture(autouse=True)
+def _machine_profile(tmp_path, monkeypatch):
+    """Activate an empty machine profile of this machine: the batched kernels need an active profile."""
+    from ventorum.hardware import profile
+
+    _activate_profile(tmp_path / "profile", monkeypatch)
+    yield
+    profile.reset_profile_cache()
 
 
 def _rect_wing(semi_span=5.0, chord=1.25):
@@ -363,7 +399,7 @@ def test_batched_induced_velocity_equals_numpy_reference(kind):
     tg = panel_targets(lat, np.arange(n))
     P = lat.force_points
     V.set_kernel_backend("numba")
-    out = V.induced_velocity_batch(P, build_sources(lat, wds[0], umap), gammas, wds, tg)
+    out = V._induced_velocity_batch(P, build_sources(lat, wds[0], umap), gammas, wds, tg)
     assert out is not None and out.shape == (len(wds), P.shape[0], 3)
     V.set_kernel_backend("numpy")
     for k in range(len(wds)):
@@ -376,7 +412,7 @@ def test_batched_induced_velocity_equals_numpy_reference(kind):
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("repeat", [False, True])
 def test_induced_velocity_batch_equals_induced_velocity(backend, kind, cached, repeat):
-    """:func:`induced_velocity_batch` gives each case the bits of :func:`induced_velocity` (cache, repeats)."""
+    """:func:`_induced_velocity_batch` gives each case the bits of :func:`induced_velocity` (cache, repeats)."""
     lat = _lattice(kind)
     n = lat.n_panels
     wds, gammas = _cases(lat)
@@ -392,7 +428,7 @@ def test_induced_velocity_batch_equals_induced_velocity(backend, kind, cached, r
     cache_b = V.KernelCache() if cached else None
     cache_s = V.KernelCache() if cached else None
     key = ("loads", True, False) if cached else None
-    out = V.induced_velocity_batch(P, build_sources(lat, wds[0], umap), gammas, wds, tg, cache=cache_b,
+    out = V._induced_velocity_batch(P, build_sources(lat, wds[0], umap), gammas, wds, tg, cache=cache_b,
                                    cache_key=key, repeat=rep)
     assert out is not None
     V.set_kernel_backend(backend)
@@ -414,11 +450,11 @@ def test_batch_functions_leave_other_backends_to_the_single_case_path(backend):
     V.set_kernel_backend(backend)
     src = build_sources(lat, wds[0], umap)
     tg = panel_targets(lat, np.arange(n))
-    assert V.induced_velocity_batch(lat.force_points, src, gammas, wds, tg) is None
+    assert V._induced_velocity_batch(lat.force_points, src, gammas, wds, tg) is None
     assert V._induced_uniform_batch(lat.force_points, src, wds, gammas, tg) is None
     prep = V.trefftz_prepare(4, 6, 0.01)
     q = np.zeros((2, 4, 3))
-    assert V.trefftz_normalwash_batch(q, q, np.zeros((2, 6, 3)), np.ones((2, 6)), np.tile([1.0, 0.0, 0.0], (2, 1)),
+    assert V._trefftz_normalwash_batch(q, q, np.zeros((2, 6, 3)), np.ones((2, 6)), np.tile([1.0, 0.0, 0.0], (2, 1)),
                                       prep) is None
 
 
@@ -446,7 +482,7 @@ def test_batched_trefftz_kernel_equals_single_case_kernel(backend, use_tg):
     """Each case of the batched Trefftz-plane kernel has the bits of the single-case kernel of the backend."""
     q, qn, p, g, d, prep = _trefftz_inputs(use_tg=use_tg)
     V.set_kernel_backend("numba")   # a forced Cython backend keeps one call per case
-    out = V.trefftz_normalwash_batch(q, qn, p, g, d, prep)
+    out = V._trefftz_normalwash_batch(q, qn, p, g, d, prep)
     assert out is not None and out.shape == g.shape[:1] + q.shape[1:2]
     V.set_kernel_backend(backend)
     for k in range(q.shape[0]):
@@ -457,7 +493,7 @@ def test_batched_trefftz_kernel_equals_numpy_reference():
     """The batched Trefftz-plane kernel equals the numpy reference of each case to round-off."""
     q, qn, p, g, d, prep = _trefftz_inputs()
     V.set_kernel_backend("numba")
-    out = V.trefftz_normalwash_batch(q, qn, p, g, d, prep)
+    out = V._trefftz_normalwash_batch(q, qn, p, g, d, prep)
     V.set_kernel_backend("numpy")
     for k in range(q.shape[0]):
         ref = V.trefftz_normalwash_prepared(q[k], qn[k], p[k], g[k], d[k], prep)
@@ -569,3 +605,264 @@ def test_single_case_paths_do_not_use_the_batched_kernels(monkeypatch):
         vt.analyze(_rect_wing(), alpha_deg=4.0, settings=vt.SolverSettings(solver_type="linear", n_panels=20))
         vt.analyze(_rect_wing(), alpha_deg=4.0, settings=vt.SolverSettings(solver_type="vlm", n_panels=10))
     assert not induced and not trefftz
+
+
+def test_no_profile_keeps_one_call_per_case(tmp_path, monkeypatch):
+    """Without a machine profile a sweep makes no batched call (auto and forced Numba) and names no batch."""
+    from ventorum import gpu
+    from ventorum.aero import vortex_numba as nb
+
+    _activate_profile(tmp_path / "empty", monkeypatch, active=False)
+    gpu.set_device("cpu")
+    induced = _count_calls(monkeypatch, nb, "induced_velocity_batch_kernel")
+    trefftz = _count_calls(monkeypatch, nb, "trefftz_normalwash_batch_kernel")
+    for backend in ("auto", "numba"):
+        V.set_kernel_backend(backend)
+        for st, n_jobs in ((vt.SolverSettings(solver_type="linear", n_panels=20), "auto"),
+                           (vt.SolverSettings(solver_type="vlm", n_panels=10, n_chord=4), 1)):
+            res = vt.analyze_sweep(_rect_wing(), np.linspace(-4.0, 12.0, 5), settings=st, n_jobs=n_jobs)
+            assert V.BATCH_BACKEND not in res[0].details["dispatch"]["backends"].values()
+    assert not induced and not trefftz
+
+
+@pytest.mark.parametrize("backend", ["auto", "cython"])
+def test_dispatch_record_names_the_batched_kernels(backend, monkeypatch):
+    """A sweep that ran the batched kernels records "numba-batch"; per-case kernels keep their backend."""
+    from ventorum import gpu
+
+    if backend == "cython" and not HAVE_CYTHON:
+        pytest.skip("no compiled Cython kernels")
+    gpu.set_device("cpu")
+    V.set_kernel_backend(backend)
+    for st, n_jobs in ((vt.SolverSettings(solver_type="linear", n_panels=20), "auto"),
+                       (vt.SolverSettings(solver_type="vlm", n_panels=10, n_chord=4), 1)):
+        monkeypatch.setattr(V, "_BATCH_KERNELS_ENABLED", True)
+        batched = vt.analyze_sweep(_rect_wing(), np.linspace(-4.0, 12.0, 5), settings=st, n_jobs=n_jobs)
+        monkeypatch.setattr(V, "_BATCH_KERNELS_ENABLED", False)
+        per_case = vt.analyze_sweep(_rect_wing(), np.linspace(-4.0, 12.0, 5), settings=st, n_jobs=n_jobs)
+        rec_b = batched[0].details["dispatch"]["backends"]
+        rec_s = per_case[0].details["dispatch"]["backends"]
+        assert V.BATCH_BACKEND not in rec_s.values()
+        for kernel in ("induced", "trefftz"):
+            expected = V.BATCH_BACKEND if backend == "auto" else rec_s[kernel]
+            assert rec_b[kernel] == expected, (st.solver_type, kernel)
+        assert all(rec_b[k] == rec_s[k] for k in ("tensor", "influence"))
+    with V._batch_kernel_record() as outer:
+        with V._batch_kernel_record() as inner:
+            V._note_batch_kernel("trefftz")
+        assert inner == {"trefftz"}
+    assert outer == {"trefftz"}
+
+
+# --- mixed batches of the loads: each case against the same case alone ---------------
+
+
+# The far-field lateral diagnostics of loads.trefftz_lateral_batch use matrix
+# products over all cases of the call, so their rounding depends on the
+# number of cases (with and without the batched kernels; for example
+# Cn_trefftz of a sideslip case differs by 1.3e-15 relative between a batch
+# of 11 cases and the case alone). The test compares them to round-off.
+_ROUND_OFF_FIELDS = ("CY_farfield", "Cn_trefftz")
+
+
+def _bits_equal(a, b, path="result"):
+    """Assert that two load results are equal to the bit (dataclasses, lists, dicts, arrays, floats).
+
+    The fields of ``_ROUND_OFF_FIELDS`` must agree to a relative 1e-12.
+    """
+    if dataclasses.is_dataclass(a) and not isinstance(a, type):
+        assert type(a) is type(b), path
+        for f in dataclasses.fields(a):
+            x, y = getattr(a, f.name), getattr(b, f.name)
+            if f.name in _ROUND_OFF_FIELDS and x is not None and y is not None:
+                assert abs(x - y) <= 1e-12 * max(abs(x), abs(y)), f"{path}.{f.name}"
+                continue
+            _bits_equal(x, y, f"{path}.{f.name}")
+    elif isinstance(a, dict):
+        assert a.keys() == b.keys(), path
+        for key in a:
+            _bits_equal(a[key], b[key], f"{path}[{key!r}]")
+    elif isinstance(a, (list, tuple)):
+        assert len(a) == len(b), path
+        for i, (x, y) in enumerate(zip(a, b)):
+            _bits_equal(x, y, f"{path}[{i}]")
+    elif isinstance(a, (np.ndarray, float, np.floating)):
+        x, y = np.asarray(a), np.asarray(b)
+        nan = x.dtype.kind in "fc"
+        assert x.shape == y.shape and np.array_equal(x, y, equal_nan=nan), path
+    else:
+        assert a == b, path
+
+
+def _mixed_batch(solver_name):
+    """Return a lattice and 11 mixed cases on it: free air, ground effect, sideslip, rates and a Mach number.
+
+    The circulation [m^2/s] of a symmetric case is symmetric, so its loads use the half evaluation.
+    """
+    from ventorum.aero.system import ground_plane_from_condition, wake_direction
+
+    rad = np.radians
+    conds = [
+        vt.FlightCondition(V_inf=30.0, alpha=rad(2.0)),
+        vt.FlightCondition(V_inf=30.0, alpha=rad(5.0), rho=1.1),
+        vt.FlightCondition(V_inf=30.0, alpha=rad(4.0), beta=rad(3.0)),
+        vt.FlightCondition(V_inf=30.0, alpha=rad(3.0), q=0.2),
+        vt.FlightCondition(V_inf=30.0, alpha=rad(3.0), p=0.3, r=-0.1),
+        vt.FlightCondition(V_inf=30.0, alpha=rad(4.0), h=1.0),
+        vt.FlightCondition(V_inf=30.0, alpha=rad(6.0), h=2.0),
+        vt.FlightCondition(V_inf=30.0, alpha=rad(4.0), beta=rad(2.0), h=1.5),
+        vt.FlightCondition(V_inf=60.0, alpha=rad(3.0), mach=0.25),
+        vt.FlightCondition(V_inf=60.0, alpha=rad(5.0), mach=0.25),
+        vt.FlightCondition(V_inf=30.0, alpha=rad(7.0)),
+    ]
+    ac = vt.Aircraft(name="SingleWing", surfaces=[_rect_wing()])
+    ac.compute_reference_values()
+    rp = ac.moment_reference()
+    st = vt.SolverSettings(solver_type=solver_name, n_panels=12, n_chord=4 if solver_name == "vlm" else None)
+    lat = make_solver(solver_name).build(ac, st, conds[0], None, rp)
+    grounds = [ground_plane_from_condition(lat, c, rp) for c in conds]
+    wds = np.array([wake_direction(c, g) for c, g in zip(conds, grounds)])
+    rng = np.random.default_rng(17)
+    G = rng.uniform(0.5, 2.0, size=(len(conds), lat.n_panels))
+    left = np.flatnonzero(~lat.strip_is_right[lat.panel_strip])
+    for k, c in enumerate(conds):
+        if c.beta == 0.0 and c.p == 0.0 and c.r == 0.0:
+            G[k, left] = G[k, lat.panel_mirror[left]]
+    return ac, rp, lat, conds, grounds, wds, G
+
+
+@pytest.mark.parametrize("solver_name", ["vlm", "linear"])
+@pytest.mark.parametrize("backend", ["auto", "numba"])
+def test_loads_batch_equals_single_case_loads(solver_name, backend, monkeypatch):
+    """compute_loads_batch on a mixed batch gives each case the bits of compute_loads of the case alone.
+
+    A batch of one case evaluates its near field and its Trefftz plane on
+    the per-case path, so a wrong grouping of the batch (for example a
+    ground-effect case in the batched near field) changes the loads. The
+    far-field lateral diagnostics agree to round-off (``_ROUND_OFF_FIELDS``),
+    and to the bit with one kernel call per case in a batch of the same size.
+    """
+    from ventorum import gpu
+
+    gpu.set_device("cpu")
+    V.set_kernel_backend(backend)
+    ac, rp, lat, conds, grounds, wds, G = _mixed_batch(solver_name)
+    induced = _count_calls(monkeypatch, V._nb, "induced_velocity_batch_kernel")
+    trefftz = _count_calls(monkeypatch, V._nb, "trefftz_normalwash_batch_kernel")
+    batch = loads_mod.compute_loads_batch(lat, G, conds, ac.S_ref, ac.b_ref, ac.c_ref, grounds=grounds,
+                                          ref_point=rp, wake_dirs=wds)
+    assert induced and trefftz   # the mixed batch uses the batched kernels
+    monkeypatch.setattr(V, "_BATCH_KERNELS_ENABLED", False)
+    per_case = loads_mod.compute_loads_batch(lat, G, conds, ac.S_ref, ac.b_ref, ac.c_ref, grounds=grounds,
+                                             ref_point=rp, wake_dirs=wds)
+    for k in range(len(conds)):
+        for name in _ROUND_OFF_FIELDS:   # the same number of cases: to the bit
+            assert getattr(batch[k].totals, name) == getattr(per_case[k].totals, name), (k, name)
+        _bits_equal(batch[k], per_case[k], f"case {k}, one kernel call per case")
+    for k in range(len(conds)):
+        one = loads_mod.compute_loads(lat, G[k], conds[k], ac.S_ref, ac.b_ref, ac.c_ref, ground=grounds[k],
+                                      ref_point=rp, wake_dir=wds[k])
+        _bits_equal(batch[k], one, f"case {k}")
+
+
+def _trefftz_per_case(lat, strip_gammas, wake_dirs, rho, grounds):
+    """Return the Trefftz-plane drag [N], normal wash [m/s] and strip lengths [m] with the per-case steps.
+
+    These are the steps of the evaluation of one case before the batched
+    kernels: a symmetric case evaluates the right half with the core data of
+    the right half and mirrors it; any other case evaluates all strips.
+    """
+    K, n_s = strip_gammas.shape
+    d, pl, pr, seg, seg_len, q = loads_mod._trefftz_trace(lat, wake_dirs)
+    qn = loads_mod._cross(d[:, None, :], seg)
+    qn /= np.maximum(np.linalg.norm(qn, axis=-1, keepdims=True), 1e-300)
+    right = np.flatnonzero(lat.strip_is_right)
+    left = np.flatnonzero(~lat.strip_is_right)
+    mirror = lat.strip_mirror
+    has_half = bool(lat.can_fold_symmetry() and right.size > 0 and left.size > 0)
+    pos = np.full(n_s, -1, dtype=np.int64)
+    pos[right] = np.arange(right.size)
+    w_n = np.empty((K, n_s))
+    halves = 0
+    for k in range(K):
+        sg = strip_gammas[k]
+        p_vort = np.vstack([pr[k], pl[k]])
+        g_vort = np.concatenate([sg, -sg])
+        ground = grounds[k]
+        if ground is not None:
+            pts = ground.reflect_points(np.vstack([lat.te_right, lat.te_left]))
+            p_img = pts - (pts @ d[k])[:, None] * d[k]
+            p_vort = np.vstack([p_vort, p_img])
+            g_vort = np.concatenate([g_vort, -g_vort])
+        if has_half and loads_mod._trefftz_case_symmetric(sg, wake_dirs[k], ground, left, mirror):
+            halves += 1
+            prep = loads_mod._trefftz_core_data(lat, ground is not None, right_only=True)
+            wn_r = V.trefftz_normalwash_prepared(q[k][right], qn[k][right], p_vort, g_vort, d[k], prep)
+            w_n[k, right] = wn_r
+            w_n[k, left] = wn_r[pos[mirror[left]]]
+        else:
+            prep = loads_mod._trefftz_core_data(lat, ground is not None)
+            w_n[k] = V.trefftz_normalwash_prepared(q[k], qn[k], p_vort, g_vort, d[k], prep)
+    D_i = -0.5 * rho * np.sum(strip_gammas * w_n * seg_len, axis=1)
+    return D_i, w_n, seg_len, halves
+
+
+@pytest.mark.parametrize("solver_name", ["vlm", "linear"])
+def test_trefftz_batch_equals_per_case_steps(solver_name, monkeypatch):
+    """The Trefftz plane of a mixed batch has the bits of the per-case steps (half span for symmetric cases)."""
+    _, _, lat, conds, grounds, wds, G = _mixed_batch(solver_name)
+    sg = G.reshape(len(conds), lat.n_strips, lat.n_chord).sum(axis=2)
+    rho = np.array([c.rho for c in conds])
+    trefftz = _count_calls(monkeypatch, V._nb, "trefftz_normalwash_batch_kernel")
+    D, w, s = loads_mod.trefftz_induced_drag_batch(lat, sg, wds, rho, grounds)
+    assert trefftz   # the batch ran
+    D_ref, w_ref, s_ref, halves = _trefftz_per_case(lat, sg, wds, rho, grounds)
+    assert halves >= 4   # symmetric cases in free air and in ground effect
+    assert np.array_equal(D, D_ref) and np.array_equal(w, w_ref) and np.array_equal(s, s_ref)
+    for k in range(len(conds)):
+        d1, w1, s1 = loads_mod.trefftz_induced_drag(lat, sg[k], wds[k], rho[k], grounds[k])
+        assert D[k] == d1 and np.array_equal(w[k], w1) and np.array_equal(s[k], s1), k
+
+
+def test_induced_batch_rejects_per_source_wake_directions():
+    """The batched induced velocity refuses sources with more than one wake direction (ground images)."""
+    from ventorum.aero.system import make_ground_plane
+
+    lat = _lattice("plain")
+    n = lat.n_panels
+    wds, gammas = _cases(lat)
+    umap = UnknownMap(np.arange(n), np.arange(n), False)
+    ground = make_ground_plane(lat, 1.0, np.radians(4.0), 0.0, 0.0)
+    src = build_sources(lat, wds[1], umap, ground)
+    with pytest.raises(ValueError, match="one wake direction"):
+        V._induced_velocity_batch(lat.force_points, src, gammas, wds, None)
+
+
+def test_batched_kernels_compile_one_specialization():
+    """Read-only, writable and non-contiguous inputs use the same compiled batched kernels."""
+    from ventorum.aero import vortex_numba as nb
+
+    rng = np.random.default_rng(23)
+    n, m, K = 8, 6, 2
+    a = rng.normal(size=(n, 3))
+    b = a + np.array([0.0, 0.4, 0.0])
+    d = np.ascontiguousarray(np.broadcast_to([1.0, 0.0, 0.05], (K, n, 3)))
+    args = [rng.normal(size=(m, 3)), a, b, a + 0.3, b + 0.3, d, np.full(n, 1e-4), np.zeros(n, dtype=np.int64),
+            rng.normal(size=(K, n)), np.zeros(m, dtype=np.int64), np.zeros(m)]
+    first = nb.induced_velocity_batch_kernel(*args, False, 0)
+    count = len(nb._induced_velocity_batch_kernel_k.signatures)
+    frozen = []
+    for x in args:
+        y = x.copy()
+        y.flags.writeable = False
+        frozen.append(y)
+    frozen[1] = np.asfortranarray(a)   # another layout
+    for inputs in (frozen, args):
+        assert np.array_equal(nb.induced_velocity_batch_kernel(*inputs, False, 0), first)
+        assert len(nb._induced_velocity_batch_kernel_k.signatures) == count
+    q, qn, p, g, dt, prep = _trefftz_inputs()
+    first = nb.trefftz_normalwash_batch_kernel(q, qn, p, g, dt, *prep)
+    count = len(nb._trefftz_normalwash_batch_kernel_k.signatures)
+    q.flags.writeable = False
+    assert np.array_equal(nb.trefftz_normalwash_batch_kernel(q, qn, np.asfortranarray(p), g, dt, *prep), first)
+    assert len(nb._trefftz_normalwash_batch_kernel_k.signatures) == count

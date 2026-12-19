@@ -22,7 +22,7 @@ import numpy as np
 
 from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
-from ventorum.aero.vortex import kernel_cache_scope
+from ventorum.aero.vortex import _batch_kernel_record, kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
     check_ground_clearance,
@@ -313,7 +313,7 @@ def _out_of_memory_note(results: list, reason: str | None) -> list:
     return results
 
 
-def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None) -> dict:
+def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None, batched=()) -> dict:
     """Return the dispatch record of a CPU solve, for all cases of one batch.
 
     Call it inside :func:`ventorum.utils.parallel.solve_threads`, so that the
@@ -332,6 +332,10 @@ def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | N
         Solver family (``"vlm"``, ``"linear"`` or ``"nonlinear"``); it selects
         the tuned ``batch_threads`` entry with the size class. None uses all
         cores.
+    batched : collection of str, optional
+        The kernels that ran as one batched Numba call for several cases of
+        the solve (see :func:`ventorum.aero.vortex._batch_kernel_record`).
+        Their backend in the record is ``"numba-batch"``.
 
     Returns
     -------
@@ -348,7 +352,7 @@ def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | N
     return {
         "device": "cpu",
         "precision": "float64",
-        "backends": _kernel_backends_for(n_panels),
+        "backends": _kernel_backends_for(n_panels, batched),
         "threads": threads,
         "workers": workers,
         "plan_source": plan_source,
@@ -1241,17 +1245,19 @@ class LatticeSolver(BaseSolver):
                     previous = case.details["gamma"] if continuation and case.converged else None
                 return results
             wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
-            sols = self.solve_circulation_batch(lattice, conditions, settings, grounds, wds, continuation,
-                                                ref_point=ref_point)
-            gammas = np.array([g for g, _, _ in sols], dtype=float)
-            alpha_effs = None if any(a is None for _, a, _ in sols) else np.array([a for _, a, _ in sols])
-            vcs = [getattr(info, "v_control", None) for _, _, info in sols]
-            loads = compute_loads_batch(
-                lattice, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
-                alpha_eff_strips=alpha_effs, wake_dirs=wds,
-                v_controls=None if any(v is None for v in vcs) else np.array(vcs),
-            )
-            dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name)
+            # The record names the kernels that ran as one batched Numba call.
+            with _batch_kernel_record() as batched:
+                sols = self.solve_circulation_batch(lattice, conditions, settings, grounds, wds, continuation,
+                                                    ref_point=ref_point)
+                gammas = np.array([g for g, _, _ in sols], dtype=float)
+                alpha_effs = None if any(a is None for _, a, _ in sols) else np.array([a for _, a, _ in sols])
+                vcs = [getattr(info, "v_control", None) for _, _, info in sols]
+                loads = compute_loads_batch(
+                    lattice, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
+                    alpha_eff_strips=alpha_effs, wake_dirs=wds,
+                    v_controls=None if any(v is None for v in vcs) else np.array(vcs),
+                )
+            dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched)
             share = (time.perf_counter() - t0) / len(conditions)
             stats = _batch_spanwise_stats(lattice, loads)
             trust_batch = _TrustBatch(self)

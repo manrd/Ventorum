@@ -84,6 +84,7 @@ import numpy as np
 
 from ventorum.aero import vortex_numba as _nb
 from ventorum.core.errors import ValidityError
+from ventorum.hardware.profile import active_profile as _active_profile
 from ventorum.hardware.profile import size_class as _size_class
 from ventorum.hardware.profile import tuned_setting as _tuned_setting
 from ventorum.utils.parallel import _local as _parallel_local
@@ -262,7 +263,7 @@ def kernel_backend_for(kernel: str, n_panels: int | None = None) -> str:
     return backend
 
 
-def _kernel_backends_for(n_panels: int | None = None) -> dict[str, str]:
+def _kernel_backends_for(n_panels: int | None = None, batched=()) -> dict[str, str]:
     """Return the backend of each vortex kernel, for the dispatch record of a result.
 
     Parameters
@@ -271,15 +272,19 @@ def _kernel_backends_for(n_panels: int | None = None) -> dict[str, str]:
         Panel count that selects the size class (see
         :func:`kernel_backend_for`). None means the thread-local value of
         ``ventorum.utils.parallel.solve_threads``, else small.
+    batched : collection of str, optional
+        The kernels that ran as one batched Numba call for several cases of
+        the solve (see :func:`_batch_kernel_record`). They get the name
+        ``"numba-batch"`` (:data:`BATCH_BACKEND`).
 
     Returns
     -------
     dict of str to str
         Each kernel name of ``KERNELS`` (``"tensor"``, ``"influence"``,
         ``"induced"``, ``"trefftz"``) mapped to its backend (``"numba"``,
-        ``"cython"``, ``"torch"`` or ``"numpy"``).
+        ``"cython"``, ``"torch"``, ``"numpy"`` or ``"numba-batch"``).
     """
-    return {k: kernel_backend_for(k, n_panels) for k in KERNELS}
+    return {k: BATCH_BACKEND if k in batched else kernel_backend_for(k, n_panels) for k in KERNELS}
 
 
 def _kernel_threads() -> int:
@@ -1478,10 +1483,16 @@ def induced_velocity(
 # operations of the kernel of one case in the same order, so each case keeps
 # its bits. The batched kernel replaces the per-case calls where the
 # selected backend of the kernel is a compiled CPU backend (Numba or Cython:
-# their kernels give the same bits, see tests/test_batched_sweep_kernels.py).
-# The numpy reference and the torch backend keep one call per case. Test
-# hook: False gives one call of the single-case kernel per case.
+# their kernels give the same bits, see tests/test_batched_sweep_kernels.py)
+# and a machine profile is active. The numpy reference and the torch backend
+# keep one call per case. Test hook: False gives one call of the single-case
+# kernel per case.
 _BATCH_KERNELS_ENABLED = True
+
+#: Dispatch-record name of a kernel that ran as one batched Numba call.
+BATCH_BACKEND = "numba-batch"
+
+_batch_local = threading.local()
 
 
 def _batch_kernel_ok(kernel: str, n: int) -> bool:
@@ -1499,19 +1510,54 @@ def _batch_kernel_ok(kernel: str, n: int) -> bool:
     Returns
     -------
     bool
-        True when the batch is enabled, Numba is available and the backend
-        of *kernel* for this size is ``"numba"``, or ``"cython"`` from the
-        automatic selection. A forced Cython backend (``set_kernel_backend``
-        or ``VENTORUM_KERNEL``) keeps one Cython call per case, because a
-        forced backend applies to all kernels. The batched Numba rows give
-        the same values as the Cython kernel, bit for bit.
+        True when the batch is enabled, Numba is available, a machine
+        profile is active, and the backend of *kernel* for this size is
+        ``"numba"``, or ``"cython"`` from the automatic selection. A forced
+        Cython backend (``set_kernel_backend`` or ``VENTORUM_KERNEL``) keeps
+        one Cython call per case, because a forced backend applies to all
+        kernels. The batched Numba rows give the same values as the Cython
+        kernel, bit for bit. Without a machine profile the default backend
+        keeps one call per case: the first call of a batched kernel compiles
+        it, and the tuner has not measured the kernels on this machine (see
+        PL-20 in ``docs/user/performance_limits.md``).
     """
-    if not (_BATCH_KERNELS_ENABLED and _nb.HAVE_NUMBA):
+    if not (_BATCH_KERNELS_ENABLED and _nb.HAVE_NUMBA) or _active_profile() is None:
         return False
     backend = kernel_backend_for(kernel, n)
     if backend == "cython":
         return _kernel_backend == "auto"
     return backend == "numba"
+
+
+def _note_batch_kernel(kernel: str) -> None:
+    """Record in the calling thread that *kernel* ran as one batched Numba call (see :func:`_batch_kernel_record`)."""
+    used = getattr(_batch_local, "used", None)
+    if used is not None:
+        used.add(kernel)
+
+
+@contextlib.contextmanager
+def _batch_kernel_record():
+    """Collect the kernels that run as one batched Numba call in the calling thread.
+
+    The solve of a batch of cases uses it for its dispatch record (see
+    :func:`_kernel_backends_for`). A record inside another record also adds
+    its kernels to the outer record.
+
+    Yields
+    ------
+    set of str
+        The kernel names (``"induced"``, ``"trefftz"``) that ran as a batch.
+    """
+    outer = getattr(_batch_local, "used", None)
+    used: set[str] = set()
+    _batch_local.used = used
+    try:
+        yield used
+    finally:
+        _batch_local.used = outer
+        if outer is not None:
+            outer.update(used)
 
 
 def _case_directions(wake_dirs: np.ndarray, n: int) -> np.ndarray:
@@ -1534,12 +1580,13 @@ def _induced_kernel_batch(P, hs: HorseshoeSet, wake_dirs, g_src, targets, parts:
     m, n = P.shape[0], hs.n
     a, b, a_te, b_te, _, rc2, grp, _ = _nb.pack_sources(hs)
     tg_group, tg_rc2, use_tg = _nb.pack_targets(m, hs, targets)
+    _note_batch_kernel("induced")
     return _nb.induced_velocity_batch_kernel(
         np.ascontiguousarray(P, dtype=float), a, b, a_te, b_te, _case_directions(wake_dirs, n), rc2, grp,
         np.ascontiguousarray(g_src, dtype=float), tg_group, tg_rc2, use_tg, parts, *_nb.pack_kinks(hs))
 
 
-def induced_velocity_batch(
+def _induced_velocity_batch(
     P: np.ndarray, hs: HorseshoeSet, gammas: np.ndarray, wake_dirs: np.ndarray, targets: Targets | None = None,
     cache: dict | None = None, cache_key: object = None,
     repeat: tuple[np.ndarray, np.ndarray] | None = None,
@@ -1558,8 +1605,9 @@ def induced_velocity_batch(
     P : numpy.ndarray
         Evaluation points [m], shape (m, 3).
     hs : HorseshoeSet
-        Source horseshoes. Their wake directions are replaced by those of
-        the cases.
+        Source horseshoes with one wake direction for all sources (for
+        example free-air sources of :func:`ventorum.aero.system.build_sources`).
+        The direction is replaced by the direction of each case.
     gammas : numpy.ndarray
         Circulation of the unknowns [m^2/s], shape (K, n_unknowns).
     wake_dirs : numpy.ndarray
@@ -1572,9 +1620,19 @@ def induced_velocity_batch(
     numpy.ndarray or None
         The velocities, shape (K, m, 3). None when the backend of the
         induced-velocity kernel has no batched kernel (the numpy reference
-        and torch) or the batch is disabled: the caller then calls
-        :func:`induced_velocity` for each case.
+        and torch), no machine profile is active, or the batch is disabled:
+        the caller then calls :func:`induced_velocity` for each case.
+
+    Raises
+    ------
+    ValueError
+        If the sources of *hs* do not all have the same wake direction (for
+        example ground images): the function would replace these directions.
     """
+    wd = np.asarray(hs.wake_dir, dtype=float).reshape(-1, 3)
+    if not bool(np.all(wd == wd[:1])):
+        raise ValueError("The batched induced velocity needs one wake direction for all sources; "
+                         "the sources have different directions (for example ground images).")
     if not _batch_kernel_ok("induced", hs.n):
         return None
     gammas = np.asarray(gammas, dtype=float)
@@ -1594,7 +1652,7 @@ def induced_velocity_batch(
 
 
 def _induced_batch(P, hs, gammas, wake_dirs, targets, cache, cache_key, fixed_only: bool) -> np.ndarray | None:
-    """Return :func:`_induced` for K cases (see :func:`induced_velocity_batch`): (K, m, 3), or None."""
+    """Return :func:`_induced` for K cases (see :func:`_induced_velocity_batch`): (K, m, 3), or None."""
     m, n = P.shape[0], hs.n
     K = gammas.shape[0]
     backend = kernel_backend_for("induced", n)
@@ -1670,6 +1728,7 @@ def _induced_uniform_batch(P, hs, wake_dirs, gamma, targets) -> np.ndarray | Non
     points = np.ascontiguousarray(P, dtype=float)
     if _batch_kernel_ok("induced", n):
         strength = np.ascontiguousarray(np.asarray(gamma, dtype=float)[:, hs.column] * sign)
+        _note_batch_kernel("induced")
         return _nb.induced_velocity_batch_kernel(points, a, b, a_te, b_te, _case_directions(wake_dirs, n), rc2,
                                                  grp, strength, *tg, 0, *kin)
     direction = np.empty((n, 3))
@@ -1912,7 +1971,7 @@ def trefftz_normalwash_prepared(
     return wn.sum(axis=1)
 
 
-def trefftz_normalwash_batch(
+def _trefftz_normalwash_batch(
     q: np.ndarray,
     q_normal: np.ndarray,
     p: np.ndarray,
@@ -1944,12 +2003,14 @@ def trefftz_normalwash_batch(
     -------
     numpy.ndarray or None
         Normal wash [m/s], shape (K, m). None when the backend of the
-        Trefftz kernel has no batched kernel (the numpy reference and torch)
-        or the batch is disabled: the caller then evaluates each case alone.
+        Trefftz kernel has no batched kernel (the numpy reference and torch),
+        no machine profile is active, or the batch is disabled: the caller
+        then evaluates each case alone.
     """
     rc2_arr, src_group, tg_group, tg_rc2, use_tg = prep
     if not _batch_kernel_ok("trefftz", p.shape[1]):
         return None
+    _note_batch_kernel("trefftz")
     return _nb.trefftz_normalwash_batch_kernel(
         np.ascontiguousarray(q, dtype=float), np.ascontiguousarray(q_normal, dtype=float),
         np.ascontiguousarray(p, dtype=float), np.ascontiguousarray(gamma, dtype=float),

@@ -29,6 +29,8 @@ The resolver uses this order:
 
 The size class comes from the panel count of the solve. One solve can mix backends (hybrid mode, for example Cython for one kernel and Numba for another).
 
+With `"auto"` and an active profile, a solve of several cases on one lattice (for example a sweep) can evaluate the `induced` and `trefftz` kernels of these cases in one batched Numba call, also where the profile selects Cython. Each case gets the same bits as one Cython call per case. The dispatch record then gives `"numba-batch"` (see [Results and trust](results.md)). A forced Numba backend with an active profile can also use the batched kernels; another forced backend keeps one call per case. See PL-20 in [Known performance limits](performance_limits).
+
 ## The PyTorch backend
 
 `VENTORUM_KERNEL=torch` forces the PyTorch kernels (float64 only) for all kernel functions. `VENTORUM_TORCH_DEVICE` selects the device (`cpu`, `cuda` or `cuda:N`; default is `cuda` when a CUDA GPU is available, else `cpu`). Apple `mps` is not used because it has no float64 support. `VENTORUM_TORCH_CHUNK` sets the target number of float64 values in the largest temporary of one chunk; the results do not depend on it. On the CPU each call uses the kernel thread count and restores the previous count after it.
