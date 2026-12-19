@@ -394,10 +394,13 @@ def test_workload_parity(name):
 @pytest.mark.gpu
 def test_workload_gpu_parity():
     """One workload on the GPU gives the same results through both paths."""
+    torch = pytest.importorskip("torch")
     from ventorum import gpu
 
-    if gpu.get_device() == "cpu":
-        pytest.skip("No GPU device available.")
+    if not gpu.has_kernels("panel3d"):
+        pytest.skip(gpu.kernels_reason("panel3d"))
+    if not torch.cuda.is_available():
+        pytest.skip("A CUDA GPU is not available.")
     workload = _workload_tab_single("gpu")
     workload()
     new = _snapshot(workload())
