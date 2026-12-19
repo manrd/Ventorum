@@ -380,7 +380,10 @@ def _assert_snapshot(new, old, name):
                 assert list(value) == list(reference) or key == "strip_flags", (name, key)
 
 
-@pytest.mark.parametrize("name", sorted(WORKLOADS))
+@pytest.mark.parametrize("name", [
+    pytest.param(name, marks=pytest.mark.slow) if name == "v2_strip" else name
+    for name in sorted(WORKLOADS)
+])
 def test_workload_parity(name):
     """Each workload gives the same results through the reference path and the solver path."""
     workload = WORKLOADS[name]()
