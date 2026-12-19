@@ -1945,7 +1945,7 @@ def _sorted_along(points, direction):
     points : numpy.ndarray
         Point pairs [m], shape (n, 2, 3).
     direction : numpy.ndarray
-        Direction [m], shape (3,).
+        Direction [-], shape (3,).
 
     Returns
     -------
@@ -1993,7 +1993,7 @@ def _section_chain(mesh, panels, target, axis, chord_direction):
     target : numpy.ndarray
         Midspan point [m] of the reporting strip.
     axis : numpy.ndarray
-        Span axis [m] of the reporting strip (unit vector).
+        Span axis [-] of the reporting strip (unit vector).
     chord_direction : numpy.ndarray
         Chord direction of the reporting strip in geometry axes [-].
 
