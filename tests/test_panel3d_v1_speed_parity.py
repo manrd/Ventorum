@@ -258,7 +258,8 @@ def test_morino_section_solution_is_shared(monkeypatch):
 
 
 @pytest.mark.parametrize("height", [None, 0.5])
-@pytest.mark.parametrize("angle_deg", [-4.0, 0.0, 3.5, 8.0, 14.0])
+# 59 deg is near the 60 deg limit of the curve: it needs the last valid knot.
+@pytest.mark.parametrize("angle_deg", [-4.0, 0.0, 3.5, 8.0, 14.0, 59.0])
 def test_converged_section_curve_parity(height, angle_deg):
     """The batched reference knots equal the single-angle knots."""
     polygon = airfoil("2412", n_points=121).coords
