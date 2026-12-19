@@ -122,6 +122,21 @@ def test_wake_matrix_matches_base(kind, monkeypatch):
     _same_bits(got, expected, f"wake matrix {kind}")
 
 
+@pytest.mark.parametrize("kind", ["symmetry", "ground", "ground_symmetry"])
+def test_wake_matrix_follows_the_far_ratio_of_the_solver(kind, monkeypatch):
+    """A non-default far-field ratio of the solver reaches the stacked wake matrix."""
+    march, _ = _case(kind)
+    panels = np.concatenate(march._rows) if march._rows else march._sheet
+    default = march._wake_matrix(panels)
+    march.solver.far_ratio = np.inf
+    with monkeypatch.context() as patch:
+        patch.setattr(_PanelStepper, "_wake_matrix", _wake_matrix_frozen)
+        expected = march._wake_matrix(panels)
+    got = march._wake_matrix(panels)
+    _same_bits(got, expected, f"wake matrix {kind} far=inf")
+    assert not np.array_equal(got, default)
+
+
 @pytest.mark.parametrize("kind", _KINDS)
 def test_march_loads_and_wake_match_base(kind, monkeypatch):
     """Every step load and the final wake give the bits of the base march."""

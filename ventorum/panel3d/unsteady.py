@@ -592,7 +592,7 @@ class _PanelStepper:
                 sets.append(image)
                 if half:
                     sets.append(mirror_panels_y(image))
-            return doublet_pair_sets_numba(solver.centroids, sets)
+            return doublet_pair_sets_numba(solver.centroids, sets, far_ratio=solver.far_ratio)
         d = solver._doublet(solver.centroids, panels)
         if half:
             d += solver._doublet(solver.centroids, mirror_panels_y(panels))
