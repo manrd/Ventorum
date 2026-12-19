@@ -21,6 +21,8 @@ dist/
 # Private material (owner rule): task cards, backlog and studies never go to this public repository.
 /tasks/
 /studies/
+# Local instructions of the owner's checkout (private workflow).
+CLAUDE.local.md
 TASK_CARD.md
 
 # Agent audit log (only written when VENTORUM_AGENT_AUDIT_LOG is set)
