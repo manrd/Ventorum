@@ -323,15 +323,30 @@ def _resolve(device, dtype):
     raise InputError(f"dtype must be float32 or float64, got {dtype!r}.")
 
 
-def _seq_key(c: ViscousCase):
-    """Return the key of the sequence of a case (with the resolved reference chord, moment point and pivot)."""
-    body, chord, moment, pivot = _reference(c)
+def _seq_key(c: ViscousCase, reference=None):
+    """Return the key of the sequence of a case (with the resolved reference chord, moment point and pivot).
+
+    ``reference`` is the resolved ``(body, chord, moment, pivot)`` of the case
+    when the caller already has it (the same values for every angle of a
+    sequence).
+    """
+    body, chord, moment, pivot = _reference(c) if reference is None else reference
     coords = np.ascontiguousarray(body)
     xtr = (float(c.xtr[0]), float(c.xtr[1]))
     return (coords.tobytes(), coords.shape, float(c.Re), c.height, float(c.ncrit), xtr, float(c.wake_length),
             int(c.n_wake), int(c.max_iter), float(c.tol), int(c.stall_window), float(c.stall_factor),
             float(c.divergence_factor), int(c.work_budget), int(c.lm_trials), chord, moment, pivot,
             c.height_reference, _reference_key(c), bool(c.check_input), bool(c.base_drag))
+
+
+def _resolve_key(c: ViscousCase):
+    """Return the cache key of the resolved reference values of a case.
+
+    The reference resolution checks the points again, and it gives the same
+    values for every angle of a sequence with the same coordinates and the
+    same reference settings.
+    """
+    return (id(c.coordinates), c.chord_ref, repr(c.moment_ref))
 
 
 def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=None) -> ViscousBatchResult:
@@ -376,13 +391,19 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         # (compiled equations, LU solves of torch), without the overhead of small torch operations.
         bk = {"xp": np, "device": None, "dtype": None}
     seqs: dict = {}
+    refs: dict = {}
     for i, c in enumerate(parsed):
-        seqs.setdefault(_seq_key(c), []).append(i)
+        # Resolve the reference values (a geometry check of the points) once
+        # per coordinate object and reference settings, not once per angle.
+        key = _resolve_key(c)
+        if key not in refs:
+            refs[key] = _reference(c)
+        seqs.setdefault(_seq_key(c, refs[key]), []).append(i)
     plans = []
     for idx in seqs.values():
         c0 = parsed[idx[0]]
         up, dn = vs.sweep_order([parsed[i].alpha for i in idx])
-        original, chord, moment, pivot = _reference(c0)
+        original, chord, moment, pivot = refs[_resolve_key(c0)]
         reference = _stored_reference(c0)
         body, input_note = vs._viscous_input(original, reference, check=c0.check_input)
         if input_note is not None:
