@@ -150,7 +150,8 @@ def required_bytes(
 
     The estimate is the peak of the new allocations while the solver
     assembles and factorizes the systems of one configuration (free air,
-    or one attitude and height in ground effect). Let ``N`` be the number
+    or one attitude and height in ground effect), without the optional
+    kept float64 blocks (see below). Let ``N`` be the number
     of solved panels and ``s`` the bytes of the solve dtype (4 or 8).
 
     For both assemblies the PyTorch kernels also need one block of
@@ -174,6 +175,18 @@ def required_bytes(
     * the float64 partial sums of the source kernel,
       ``8 N 6 ceil(N / RHS_CHUNK)``, and the right-hand sides and
       solutions, ``2 N 6 s`` per system.
+
+    Kept blocks: in a solve call of the solver the float32 Warp assembly
+    can also keep float64 copies of the assembled blocks, ``8 N^2`` per
+    matrix, for the float64 residual products (see
+    :mod:`ventorum.panel3d.kernels_warp`). They are optional and not in
+    this estimate, so the check never refuses a solve for them: the solver
+    keeps them only in the
+    device memory that is free beyond the estimate when it checks a
+    configuration, at most ``MATRIX_CACHE_BYTES`` of that module, and
+    drops them before a check that does not fit and at the end of the
+    call. So the estimate and the kept blocks fit together in the memory
+    that the check measured.
 
     With ``assembly="parts"`` (the default; separate source and doublet
     matrices B and C of the body, ``n_body`` of them: two for a full mesh
@@ -329,7 +342,7 @@ def resolve_dtype(dtype=None):
 
 
 def _release_kept() -> bool:
-    """Drop the kept float64 matrices of the Warp kernels; return True when some were kept."""
+    """Drop the kept float64 matrices of the solve call in work; return True when some were kept."""
     import sys
 
     kmod = sys.modules.get("ventorum.panel3d.kernels_warp")

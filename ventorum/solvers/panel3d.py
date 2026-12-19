@@ -2047,8 +2047,9 @@ class PanelMethodSolver(BaseSolver):
             ``||b - A64 x|| / ||b||`` [-] per unit onset index (0 to 5
             for u, v, w, p, q, r): the float32 unit solutions against the
             float64 system matrix. The product uses the float64 blocks
-            that the assembly kept when they fit in the device memory,
-            else one more pass of the doublet kernel, block by block. The
+            that the assembly kept during the call when they fit in the
+            free device memory, else one more pass of the doublet kernel,
+            block by block. The
             dict is empty on the other paths. A value above 1e-4 (or not
             finite) gives a trust warning (``FLOAT32_RESIDUAL_WARNING`` of
             :mod:`ventorum.core.trust`).

@@ -19,7 +19,12 @@ the results. These tests check:
   zero-padded columns (the kernel skips the unused columns);
 * the float64 residual products with the kept float64 blocks of the
   float32 assembly have the bits of the kernel pass, follow edits, go
-  with their arrays, and give way when a memory check does not fit.
+  with their arrays, obey the budget, and give way when a memory check
+  does not fit; outside a solve call nothing is kept;
+* a solve call holds its kept blocks, kept geometry and strip copies
+  during the call only (the blocks on the solver, within the memory
+  beyond its estimate), and the strips of a configuration go with their
+  device copies.
 
 Published sources
 -----------------
@@ -388,6 +393,14 @@ def _launch_counter(monkeypatch):
     return launches
 
 
+def _scope():
+    """Return (store, context manager) of a float64 matrix scope as a solve call opens it."""
+    from ventorum.panel3d import kernels_warp
+
+    store = kernels_warp._MatrixStore()
+    return store, kernels_warp._matrix_scope(store)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("block_bytes", [None, 2048], ids=["one_block", "many_blocks"])
 def test_kept_float64_blocks_give_the_kernel_product(monkeypatch, block_bytes) -> None:
@@ -398,41 +411,42 @@ def test_kept_float64_blocks_give_the_kernel_product(monkeypatch, block_bytes) -
 
     if block_bytes is not None:
         monkeypatch.setattr(kernels_warp, "BLOCK_BYTES", block_bytes)
-    kernels_warp.release_kept_matrices()
     points, panels, mirror = _kernel_inputs()
     sigma = np.linspace(0.5, 1.5, 3 * len(panels)).reshape(-1, 3)
     x = torch.linspace(-1.0, 1.0, 3 * len(panels), dtype=torch.float64, device="cuda").reshape(-1, 3)
     launches = _launch_counter(monkeypatch)
-    budget = kernels_warp.MATRIX_CACHE_BYTES
-    for sign in (1.0, -1.0):
-        mat32, _ = pair_system_warp(points, panels, mirror, sign, sigma, device="cuda", dtype="float64",
-                                    out_dtype="float32")
-        assert mat32.dtype == torch.float32
-        entry = next(reversed(kernels_warp._kept_matrices.values()))
-        assert len(entry.blocks) == (1 if block_bytes is None else -(-len(points) // entry.rows))
-        launches.clear()
-        kept = doublet_pair_matvec_warp(points, panels, mirror, sign, x, device="cuda")
-        assert not launches, "the kept blocks need no kernel launch"
-        monkeypatch.setattr(kernels_warp, "MATRIX_CACHE_BYTES", 0)
-        again = doublet_pair_matvec_warp(points, panels, mirror, sign, x, device="cuda")
-        monkeypatch.setattr(kernels_warp, "MATRIX_CACHE_BYTES", budget)
-        assert launches, "without the kept blocks the kernel runs"
-        np.testing.assert_array_equal(kept.cpu().numpy(), again.cpu().numpy())
-    # Another block size, far-field ratio or panel pair does not use a kept matrix.
+    store, scope = _scope()
+    with scope:
+        for sign in (1.0, -1.0):
+            mat32, _ = pair_system_warp(points, panels, mirror, sign, sigma, device="cuda", dtype="float64",
+                                        out_dtype="float32")
+            assert mat32.dtype == torch.float32
+            entry = next(reversed(store.entries.values()))
+            assert len(entry.blocks) == (1 if block_bytes is None else -(-len(points) // entry.rows))
+            launches.clear()
+            kept = doublet_pair_matvec_warp(points, panels, mirror, sign, x, device="cuda")
+            assert not launches, "the kept blocks need no kernel launch"
+            with kernels_warp._matrix_scope(kernels_warp._MatrixStore()):
+                again = doublet_pair_matvec_warp(points, panels, mirror, sign, x, device="cuda")
+            assert launches, "without the kept blocks the kernel runs"
+            np.testing.assert_array_equal(kept.cpu().numpy(), again.cpu().numpy())
+        # Another block size, far-field ratio or panel pair does not use a kept matrix.
+        for kwargs, other in (({"block_rows": 5}, mirror), ({"far_ratio": 4.0}, mirror), ({}, None)):
+            launches.clear()
+            doublet_pair_matvec_warp(points, panels, other, 1.0, x, device="cuda", **kwargs)
+            assert launches
+    # Outside a scope the products run the kernel, and the assembly keeps nothing.
     launches.clear()
-    doublet_pair_matvec_warp(points, panels, mirror, 1.0, x, device="cuda", block_rows=5)
-    assert len(launches) >= 1
-    launches.clear()
-    doublet_pair_matvec_warp(points, panels, mirror, 1.0, x, device="cuda", far_ratio=4.0)
-    assert len(launches) >= 1
-    launches.clear()
-    doublet_pair_matvec_warp(points, panels, None, 1.0, x, device="cuda")
-    assert len(launches) >= 1
+    doublet_pair_matvec_warp(points, panels, mirror, 1.0, x, device="cuda")
+    assert launches
+    assert kernels_warp._active_matrix_store() is None and kernels_warp.release_kept_matrices() == 0
+    pair_system_warp(points, panels, mirror, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
+    assert kernels_warp._active_matrix_store() is None
 
 
 @pytest.mark.gpu
 def test_kept_float64_blocks_follow_edits_and_go_with_their_arrays(monkeypatch) -> None:
-    """An edited array, a release or a freed array gives a new kernel pass."""
+    """An edited array, a release, a freed array or a small budget gives a new kernel pass."""
     _need_warp()
     import gc
 
@@ -441,58 +455,145 @@ def test_kept_float64_blocks_follow_edits_and_go_with_their_arrays(monkeypatch) 
     from ventorum.panel3d import kernels_warp
     from ventorum.panel3d.kernels_warp import doublet_pair_matvec_warp, pair_system_warp
 
-    kernels_warp.release_kept_matrices()
     points, panels, mirror = _kernel_inputs()
     sigma = np.ones((len(panels), 3))
     x = torch.linspace(-1.0, 1.0, len(panels), dtype=torch.float64, device="cuda")
-    pair_system_warp(points, panels, mirror, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
-    assert len(kernels_warp._kept_matrices) == 1
-    before = doublet_pair_matvec_warp(points, panels, mirror, 1.0, x, device="cuda").cpu().numpy()
-    mirror[2] += np.array([0.01, -0.03, 0.02])
-    launches = _launch_counter(monkeypatch)
-    edited = doublet_pair_matvec_warp(points, panels, mirror, 1.0, x, device="cuda").cpu().numpy()
-    assert launches
-    fresh = doublet_pair_matvec_warp(points.copy(), panels.copy(), mirror.copy(), 1.0, x, device="cuda")
-    np.testing.assert_array_equal(edited, fresh.cpu().numpy())
-    assert not np.array_equal(edited, before)
-    monkeypatch.undo()
-    # A release drops the kept matrix; a freed array drops it too.
-    pair_system_warp(points, panels, mirror, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
-    assert kernels_warp._kept_matrices and kernels_warp.release_kept_matrices() > 0
-    assert not kernels_warp._kept_matrices and kernels_warp._kept_matrix_bytes == 0
-    pair_system_warp(points, panels, mirror, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
-    assert kernels_warp._kept_matrices
-    del mirror
-    gc.collect()
-    assert not kernels_warp._kept_matrices and kernels_warp._kept_matrix_bytes == 0
-    # A float64 output (no float32 solve) and a zero budget keep nothing.
-    pair_system_warp(points, panels, None, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float64")
-    assert not kernels_warp._kept_matrices
-    monkeypatch.setattr(kernels_warp, "MATRIX_CACHE_BYTES", 0)
-    pair_system_warp(points, panels, None, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
-    assert not kernels_warp._kept_matrices
+    store, scope = _scope()
+    with scope:
+        pair_system_warp(points, panels, mirror, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
+        assert len(store.entries) == 1
+        before = doublet_pair_matvec_warp(points, panels, mirror, 1.0, x, device="cuda").cpu().numpy()
+        mirror[2] += np.array([0.01, -0.03, 0.02])
+        launches = _launch_counter(monkeypatch)
+        edited = doublet_pair_matvec_warp(points, panels, mirror, 1.0, x, device="cuda").cpu().numpy()
+        assert launches
+        fresh = doublet_pair_matvec_warp(points.copy(), panels.copy(), mirror.copy(), 1.0, x, device="cuda")
+        np.testing.assert_array_equal(edited, fresh.cpu().numpy())
+        assert not np.array_equal(edited, before)
+        monkeypatch.undo()
+        # A release empties the store of the scope; a freed array drops its matrix too.
+        pair_system_warp(points, panels, mirror, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
+        assert store.entries and kernels_warp.release_kept_matrices() > 0
+        assert not store.entries and store.nbytes == 0
+        pair_system_warp(points, panels, mirror, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
+        assert store.entries
+        del mirror
+        gc.collect()
+        assert not store.entries and store.nbytes == 0
+        # A float64 output (no float32 solve), a zero cap and a small budget keep nothing.
+        pair_system_warp(points, panels, None, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float64")
+        assert not store.entries
+        monkeypatch.setattr(kernels_warp, "MATRIX_CACHE_BYTES", 0)
+        pair_system_warp(points, panels, None, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
+        assert not store.entries
+        monkeypatch.undo()
+        store.budget = 8 * len(points) * len(panels) - 1
+        pair_system_warp(points, panels, None, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
+        assert not store.entries
+        store.budget = 8 * len(points) * len(panels)
+        pair_system_warp(points, panels, None, 1.0, sigma, device="cuda", dtype="float64", out_dtype="float32")
+        assert len(store.entries) == 1 and store.budget == 0
 
 
 @pytest.mark.gpu
 def test_memory_checks_drop_the_kept_matrices_before_a_refusal(monkeypatch) -> None:
-    """A memory check that does not fit drops the kept float64 matrices and measures again."""
+    """A memory check that does not fit empties the store of the call and measures again."""
     _need_warp()
     from ventorum.panel3d import gpu as gpu_mod
-    from ventorum.panel3d import kernels_warp
     from ventorum.panel3d.kernels_warp import pair_system_warp
 
-    kernels_warp.release_kept_matrices()
     points, panels, mirror = _kernel_inputs()
-    pair_system_warp(points, panels, mirror, 1.0, np.ones((len(panels), 3)), device="cuda", dtype="float64",
-                     out_dtype="float32")
-    assert kernels_warp._kept_matrices
-    sizes = iter([100, 10**12])
-    monkeypatch.setattr(gpu_mod, "free_device_bytes", lambda device=None: next(sizes))
-    assert gpu_mod._usable_bytes("cuda:0", 1000) == 10**12
-    assert not kernels_warp._kept_matrices
-    # Enough memory: nothing is dropped.
-    pair_system_warp(points, panels, mirror, 1.0, np.ones((len(panels), 3)), device="cuda", dtype="float64",
-                     out_dtype="float32")
-    monkeypatch.setattr(gpu_mod, "free_device_bytes", lambda device=None: 10**12)
-    assert gpu_mod._usable_bytes("cuda:0", 1000) == 10**12
-    assert kernels_warp._kept_matrices
+    store, scope = _scope()
+    with scope:
+        pair_system_warp(points, panels, mirror, 1.0, np.ones((len(panels), 3)), device="cuda", dtype="float64",
+                         out_dtype="float32")
+        assert store.entries
+        sizes = iter([100, 10**12])
+        monkeypatch.setattr(gpu_mod, "free_device_bytes", lambda device=None: next(sizes))
+        assert gpu_mod._usable_bytes("cuda:0", 1000) == 10**12
+        assert not store.entries
+        # Enough memory: nothing is dropped.
+        pair_system_warp(points, panels, mirror, 1.0, np.ones((len(panels), 3)), device="cuda", dtype="float64",
+                         out_dtype="float32")
+        monkeypatch.setattr(gpu_mod, "free_device_bytes", lambda device=None: 10**12)
+        assert gpu_mod._usable_bytes("cuda:0", 1000) == 10**12
+        assert store.entries
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_a_solve_call_holds_no_device_memory_after_it_ends(monkeypatch, kutta: str) -> None:
+    """The kept float64 matrices and strip copies live on the solver during the call only.
+
+    During the call the solver holds the store (the panel cache counts it);
+    after the call the solver holds the device memory of the earlier path.
+    The kept blocks take only memory beyond the estimate of the configuration.
+    """
+    _need_warp()
+    from ventorum import gpu
+    from ventorum.panel3d import gpu as gpu_mod
+    from ventorum.panel3d import kernels_warp
+    from ventorum.panel3d.cache import solver_bytes
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    mesh = _wing_mesh()
+    conditions = _conditions() if kutta == "morino" else _conditions()[1:]
+    seen = []
+    real_defect = PanelSolver._unit_defect
+
+    def recorded(self, cfg, parity, *args, **kwargs):
+        store = self._float64_store
+        seen.append((store is not None and store is kernels_warp._active_matrix_store(),
+                     0 if store is None else store.nbytes, solver_bytes(self)[1]))
+        return real_defect(self, cfg, parity, *args, **kwargs)
+
+    checks = []
+    real_check = gpu_mod.check_device_memory
+
+    def checked(n_panels, dtype, device=None, **options):
+        checks.append(gpu_mod.free_device_bytes(device) - gpu_mod.required_bytes(n_panels, dtype, **options))
+        return real_check(n_panels, dtype, device, **options)
+
+    monkeypatch.setattr(PanelSolver, "_unit_defect", recorded)
+    monkeypatch.setattr(gpu_mod, "check_device_memory", checked)
+    solver = PanelSolver(mesh, backend="gpu", dtype="float32", kutta=kutta)
+    with_reuse = solver.solve_conditions(conditions)
+    assert seen and all(active for active, _, _ in seen)
+    kept = [held for _, held, _ in seen]
+    assert max(kept) > 0, "the float32 assembly keeps its float64 blocks"
+    assert all(device >= held for _, held, device in seen), "solver_bytes counts the store"
+    assert max(kept) <= max(checks), "the kept blocks fit in the memory beyond the estimate"
+    assert solver._float64_store is None and not solver._gpu_strips
+    # The device geometry that the call used goes with the call too.
+    own = {id(solver.centroids), id(solver.body_verts), id(solver._body_verts_m)}
+    assert not own & {key[0] for key in kernels_warp._kept}
+    after = solver_bytes(solver)[1]
+    monkeypatch.setattr(kernels_warp, "MATRIX_CACHE_BYTES", 0)
+    plain = PanelSolver(mesh, backend="gpu", dtype="float32", kutta=kutta)
+    without = plain.solve_conditions(conditions)
+    assert solver_bytes(plain)[1] == after
+    _assert_same_bits((with_reuse, {}), (without, {}))
+
+
+@pytest.mark.gpu
+def test_strips_go_with_their_configuration(monkeypatch) -> None:
+    """Clearing the strips of a configuration drops their device copies; each set is its own array."""
+    _need_warp()
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    solver = PanelSolver(_wing_mesh(), backend="gpu", dtype="float32")
+    cfg = _ground_config(solver)
+    solver._config_strips(cfg)
+    names = ("self", "m", "g", "yg")
+    assert set(solver._gpu_strips) == set(names)
+    for i, a in enumerate(names):
+        assert cfg.strips[a].base is None or cfg.strips[a].base.shape == cfg.strips[a].shape
+        for b in names[i + 1:]:
+            assert not np.shares_memory(cfg.strips[a], cfg.strips[b])
+    other = _ground_config(solver)
+    other.strips["self"] = np.zeros_like(cfg.strips["self"])
+    solver._clear_strips(other)
+    assert set(solver._gpu_strips) == set(names), "the copies of another configuration stay"
+    solver._clear_strips(cfg)
+    assert not cfg.strips and not solver._gpu_strips

@@ -55,15 +55,22 @@ change.
 Float64 matrix reuse: the float32 solve assembles the doublet pair matrix
 in float64 blocks of rows and rounds each block to float32. The float64
 residuals of the solve (:func:`doublet_pair_matvec_warp`) need the same
-float64 blocks again. The assembly keeps a copy of its float64 blocks when
-they fit (:data:`MATRIX_CACHE_BYTES`, and at most
-:data:`MATRIX_CACHE_FRACTION` of the usable device memory), and the
-product uses them, block by block in the same order, instead of a second
-kernel pass. A kept matrix serves only the same target and panel arrays
-with the same device geometry (see above), the same sign, far-field ratio,
-kernel and block rows. It goes when one of its arrays goes.
-:func:`release_kept_matrices` drops all of them; the memory checks of
-:mod:`ventorum.panel3d.gpu` call it before they refuse a solve.
+float64 blocks again. Inside a matrix scope (:func:`_matrix_scope`, which
+the solver opens for each solve call and empties at its end) the assembly
+keeps a copy of its float64 blocks in the store of the scope when they
+fit: at most :data:`MATRIX_CACHE_BYTES` in the store, at most
+:data:`MATRIX_CACHE_FRACTION` of the usable device memory for one matrix,
+and at most the budget of the store (the solver sets it to the device
+memory that is free beyond its memory estimate). The product then uses
+them, block by block in the same order, instead of a second kernel pass.
+A kept matrix serves only the same target and panel arrays with the same
+device geometry (see above), the same sign, far-field ratio, kernel and
+block rows. It goes when one of its arrays goes. Outside a scope nothing
+is kept. At the end of the call the solver also drops the device geometry
+that the call used, so the solver holds none of these arrays after the
+call. :func:`release_kept_matrices` empties the store of the scope; the
+memory checks of :mod:`ventorum.panel3d.gpu` call it before they refuse a
+solve.
 
 References
 ----------
@@ -84,6 +91,8 @@ References
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import math
 import threading
@@ -119,8 +128,8 @@ GEOMETRY_CACHE_ENTRIES = 64
 #: Largest device memory of the kept arrays [bytes] (256 MiB).
 GEOMETRY_CACHE_BYTES = 256 * 2**20
 
-#: Largest device memory of the kept float64 doublet pair matrices [bytes]
-#: (512 MiB, a matrix of about 8190 panels). Larger systems are close to the
+#: Largest device memory of the kept float64 doublet pair matrices of one
+#: store [bytes] (512 MiB, a matrix of about 8190 panels). Larger systems are close to the
 #: device memory limit, where the GPU LU itself can need much more memory
 #: than its matrices. Zero turns the reuse off.
 MATRIX_CACHE_BYTES = 512 * 2**20
@@ -1107,6 +1116,11 @@ def _kept_arrays(source: np.ndarray, params: tuple, build):
     if GEOMETRY_CACHE_ENTRIES <= 0:
         return build()
     key = (id(source), source.shape, source.dtype.str, params)
+    store = _active_store.get()
+    if store is not None:
+        # The solve call in work owns this entry: it goes when the call ends.
+        with store.lock:
+            store.geometry_keys.add(key)
     with _kept_lock:
         entry = _kept.get(key)
         if entry is not None and entry.ref() is source and _same_bits(entry.bits, source):
@@ -1147,34 +1161,104 @@ class _KeptMatrix:
         self.nbytes = nbytes
 
 
-_kept_matrices: OrderedDict[tuple, _KeptMatrix] = OrderedDict()
-_kept_matrix_bytes = 0
+class _MatrixStore:
+    """Float64 doublet pair matrices kept for the residual products of one solve call.
+
+    Attributes
+    ----------
+    entries : collections.OrderedDict
+        Kept matrices by key (arrays, sign, far-field ratio, device).
+    nbytes : int
+        Device memory of the kept matrices [bytes].
+    budget : int or None
+        Device memory [bytes] that new kept matrices can still take, or
+        None for no budget. The solver sets it after each memory check.
+    geometry_keys : set
+        Keys of the kept device geometry that the call used; :meth:`close`
+        drops these entries.
+    """
+
+    def __init__(self):
+        self.entries: OrderedDict[tuple, _KeptMatrix] = OrderedDict()
+        self.nbytes = 0
+        self.budget: int | None = None
+        self.geometry_keys: set = set()
+        self.lock = threading.RLock()
+
+    def clear(self) -> int:
+        """Drop every kept matrix; return their device memory [bytes]."""
+        with self.lock:
+            freed = self.nbytes
+            self.entries.clear()
+            self.nbytes = 0
+        return int(freed)
+
+    def close(self) -> int:
+        """Drop the kept matrices and the kept device geometry of the call; return the bytes [bytes]."""
+        global _kept_bytes
+        freed = self.clear()
+        with self.lock:
+            keys, self.geometry_keys = self.geometry_keys, set()
+        with _kept_lock:
+            for key in keys:
+                entry = _kept.pop(key, None)
+                if entry is not None:
+                    _kept_bytes -= entry.nbytes
+                    freed += entry.nbytes
+        return int(freed)
 
 
-def _forget_matrix(key: tuple, ref) -> None:
+_active_store: contextvars.ContextVar = contextvars.ContextVar("ventorum_panel3d_float64_store", default=None)
+
+
+@contextlib.contextmanager
+def _matrix_scope(store: _MatrixStore):
+    """Keep float64 assembly matrices in *store* while the block runs (this thread and context).
+
+    Parameters
+    ----------
+    store : _MatrixStore
+        Store of the kept matrices. The caller owns it and empties it.
+
+    Yields
+    ------
+    _MatrixStore
+        The store.
+    """
+    token = _active_store.set(store)
+    try:
+        yield store
+    finally:
+        _active_store.reset(token)
+
+
+def _active_matrix_store() -> _MatrixStore | None:
+    """Return the store of the matrix scope of this thread and context, or None."""
+    return _active_store.get()
+
+
+def _forget_matrix(store_ref, key: tuple, ref) -> None:
     """Drop the kept matrix of *key* when one of its arrays goes (weak reference callback)."""
-    global _kept_matrix_bytes
-    with _kept_lock:
-        entry = _kept_matrices.get(key)
+    store = store_ref()
+    if store is None:
+        return
+    with store.lock:
+        entry = store.entries.get(key)
         if entry is not None and any(r is ref for r in entry.refs):
-            del _kept_matrices[key]
-            _kept_matrix_bytes -= entry.nbytes
+            del store.entries[key]
+            store.nbytes -= entry.nbytes
 
 
 def release_kept_matrices() -> int:
-    """Drop every kept float64 doublet pair matrix.
+    """Drop the kept float64 doublet pair matrices of the active matrix scope.
 
     Returns
     -------
     int
-        Device memory of the dropped matrices [bytes].
+        Device memory of the dropped matrices [bytes]. Zero outside a scope.
     """
-    global _kept_matrix_bytes
-    with _kept_lock:
-        freed = _kept_matrix_bytes
-        _kept_matrices.clear()
-        _kept_matrix_bytes = 0
-    return int(freed)
+    store = _active_store.get()
+    return 0 if store is None else store.clear()
 
 
 def _matrix_key(setup, sign, far_ratio) -> tuple:
@@ -1188,48 +1272,52 @@ def _matrix_inputs(setup) -> tuple:
     return (setup.w_pts, setup.geom_a, setup.geom_b, setup.kernels["doublet_pair"])
 
 
-def _keep_matrix(setup, n_p: int, n_m: int, block_rows) -> bool:
-    """Return True when the float64 blocks of this assembly are to be kept (see the module notes)."""
+def _keep_matrix(setup, n_p: int, n_m: int, block_rows):
+    """Return the store that keeps the float64 blocks of this assembly, or None (see the module notes)."""
     import torch
 
-    if block_rows is not None or GEOMETRY_CACHE_ENTRIES <= 0 or setup.precision != "float64":
-        return False
+    store = _active_store.get()
+    if (store is None or block_rows is not None or GEOMETRY_CACHE_ENTRIES <= 0
+            or setup.precision != "float64"):
+        return None
     need = 8 * n_p * n_m
-    if need > MATRIX_CACHE_BYTES:
-        return False
+    with store.lock:
+        if store.nbytes + need > MATRIX_CACHE_BYTES:
+            return None
+        if store.budget is not None and need > store.budget:
+            return None
     free, _ = torch.cuda.mem_get_info(setup.dev)
     usable = int(free) + max(int(torch.cuda.memory_reserved(setup.dev)) - int(torch.cuda.memory_allocated(setup.dev)), 0)
-    return need <= MATRIX_CACHE_FRACTION * usable
+    return store if need <= MATRIX_CACHE_FRACTION * usable else None
 
 
-def _store_matrix(setup, sign, far_ratio, rows: int, blocks: list) -> None:
-    """Keep the float64 blocks of one assembly (bounded by :data:`MATRIX_CACHE_BYTES`, LRU)."""
-    global _kept_matrix_bytes
+def _store_matrix(store: _MatrixStore, setup, sign, far_ratio, rows: int, blocks: list) -> None:
+    """Keep the float64 blocks of one assembly in *store* (see :func:`_keep_matrix`)."""
     key = _matrix_key(setup, sign, far_ratio)
-    callback = functools.partial(_forget_matrix, key)
+    callback = functools.partial(_forget_matrix, weakref.ref(store), key)
     try:
         refs = tuple(weakref.ref(a, callback) for a in setup.sources if a is not None)
     except TypeError:
         return
     nbytes = int(sum(b.numel() * b.element_size() for b in blocks))
-    with _kept_lock:
-        old = _kept_matrices.pop(key, None)
+    with store.lock:
+        old = store.entries.pop(key, None)
         if old is not None:
-            _kept_matrix_bytes -= old.nbytes
-        _kept_matrices[key] = _KeptMatrix(refs, _matrix_inputs(setup), rows, blocks, nbytes)
-        _kept_matrix_bytes += nbytes
-        while _kept_matrices and _kept_matrix_bytes > MATRIX_CACHE_BYTES:
-            _, oldest = _kept_matrices.popitem(last=False)
-            _kept_matrix_bytes -= oldest.nbytes
+            store.nbytes -= old.nbytes
+        store.entries[key] = _KeptMatrix(refs, _matrix_inputs(setup), rows, blocks, nbytes)
+        store.nbytes += nbytes
+        if store.budget is not None:
+            store.budget = max(store.budget - nbytes, 0)
 
 
 def _find_matrix(setup, sign, far_ratio, rows: int):
-    """Return the kept float64 blocks of a set-up, or None (see the module notes)."""
-    if MATRIX_CACHE_BYTES <= 0:
+    """Return the kept float64 blocks of a set-up in the active store, or None (see the module notes)."""
+    store = _active_store.get()
+    if store is None or MATRIX_CACHE_BYTES <= 0:
         return None
     key = _matrix_key(setup, sign, far_ratio)
-    with _kept_lock:
-        entry = _kept_matrices.get(key)
+    with store.lock:
+        entry = store.entries.get(key)
         if entry is None or entry.rows != rows:
             return None
         sources = [a for a in setup.sources if a is not None]
@@ -1237,7 +1325,7 @@ def _find_matrix(setup, sign, far_ratio, rows: int):
             return None
         if any(x is not y for x, y in zip(entry.inputs, _matrix_inputs(setup))):
             return None
-        _kept_matrices.move_to_end(key)
+        store.entries.move_to_end(key)
         return entry.blocks
 
 
@@ -1285,7 +1373,11 @@ def _far_limit(g: dict, far_ratio: float, numpy_dtype, dev_str: str):
     import warp as wp
 
     diam = np.asarray(g["diam_host"], dtype=numpy_dtype)
-    limit = np.asarray(far_ratio, dtype=numpy_dtype) * diam
+    if np.isinf(far_ratio):
+        # No far-field test (use_far = 0): the limits are not read.
+        limit = np.full_like(diam, np.inf)
+    else:
+        limit = np.asarray(far_ratio, dtype=numpy_dtype) * diam
     warp_type = wp.float32 if numpy_dtype == np.float32 else wp.float64
     return wp.array(np.ascontiguousarray(limit, dtype=numpy_dtype), dtype=warp_type, device=dev_str)
 
@@ -1365,7 +1457,8 @@ def _doublet_pair(setup: _PairSetup, sign, far_ratio, out_dtype, block_rows):
     rows = int(block_rows) if block_rows is not None else max(1, BLOCK_BYTES // (n_m * item))
     rows = max(1, min(rows, n_p))
     out = torch.empty((n_p, n_m), dtype=out_t, device=setup.dev)
-    kept = [] if _keep_matrix(setup, n_p, n_m, block_rows) else None
+    store = _keep_matrix(setup, n_p, n_m, block_rows)
+    kept = [] if store is not None else None
     w_block = wp.empty((rows, n_m), dtype=warp_type, device=setup.dev_str)
     block_t = wp.to_torch(w_block)
     for r0 in range(0, n_p, rows):
@@ -1379,7 +1472,7 @@ def _doublet_pair(setup: _PairSetup, sign, far_ratio, out_dtype, block_rows):
         torch.cuda.synchronize(setup.dev)
     del block_t, w_block
     if kept is not None:
-        _store_matrix(setup, sign, far_ratio, rows, kept)
+        _store_matrix(store, setup, sign, far_ratio, rows, kept)
     return out
 
 
