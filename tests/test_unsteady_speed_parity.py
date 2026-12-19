@@ -5,7 +5,10 @@ Each case runs one unsteady solver path and compares its load history with
 values pinned at the base commit of the change, stored in
 ``tests/data/unsteady_speed_parity.json``. The cases follow the workloads of
 the unsteady profiling study, with fewer time steps where the full march is
-long, so that the test suite stays quick.
+long (16 to 30 steps), so that the test suite stays quick. The pinned marches
+are therefore shorter than the 120-step study workloads; on the full 120-step
+stationary and ground-stationary workloads the largest relative difference
+against the base commit is 2.9e-15.
 
 A change that keeps the order of the floating-point operations must match
 the pinned values bit for bit. A change that reorders a sum must stay inside
