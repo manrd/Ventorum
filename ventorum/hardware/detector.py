@@ -326,7 +326,7 @@ def _nvidia_smi_gpu_info() -> dict[str, Any] | None:
     }
 
 
-def _detect_gpu_capabilities() -> dict[str, Any]:
+def _detect_gpu_capabilities(load_torch: bool = True) -> dict[str, Any]:
     """Detect a GPU that PyTorch can use (NVIDIA CUDA, AMD ROCm or Apple MPS) and its specifications.
 
     With ROCm, PyTorch shows the AMD GPU through ``torch.cuda``: then
@@ -335,10 +335,16 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
     ``"cuda_version"`` is None. ``"compute_capability"`` is the value that
     PyTorch gives for the device.
 
-    nvidia-smi is asked first: it gives the GPU name without importing
-    PyTorch, and the machine fingerprint needs the name only. PyTorch is
-    imported for the other fields when it is loaded already, and when
-    nvidia-smi gives nothing (AMD, Apple or no NVIDIA driver).
+    Parameters
+    ----------
+    load_torch : bool, optional
+        If True (default), PyTorch gives the CUDA version, the compute
+        capability and the ROCm or MPS data. If False, the name from
+        nvidia-smi is enough when it finds a GPU: the machine fingerprint
+        needs the name only and must not load PyTorch.
+
+    nvidia-smi is asked only when PyTorch is not loaded. It gives the GPU
+    name without importing PyTorch.
     """
     gpu_info: dict[str, Any] = {
         "available": False,
@@ -352,10 +358,12 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
         "arch": None,
     }
 
-    smi_info = _nvidia_smi_gpu_info()
-    if smi_info is not None:
-        gpu_info.update(smi_info)
-        if "torch" not in sys.modules:
+    asked_smi = False
+    if "torch" not in sys.modules and not load_torch:
+        asked_smi = True
+        smi_info = _nvidia_smi_gpu_info()
+        if smi_info is not None:
+            gpu_info.update(smi_info)
             return gpu_info
 
     try:
@@ -381,6 +389,10 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
     except Exception:
         pass
 
+    if not asked_smi and "torch" not in sys.modules:
+        smi_info = _nvidia_smi_gpu_info()
+        if smi_info is not None:
+            gpu_info.update(smi_info)
     return gpu_info
 
 
@@ -486,7 +498,11 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
 
 
 def get_machine_fingerprint() -> str:
-    """Return the current fingerprint with the same GPU name as a full scan."""
+    """Return the current fingerprint with the same GPU name as a full scan.
+
+    The GPU name comes from nvidia-smi when PyTorch is not loaded, so this
+    path does not load PyTorch.
+    """
     # Physical cores and the other display fields do not enter the hash.
     # Do not query them here: the Windows core query starts PowerShell.
     sys_name = platform.system()
@@ -500,5 +516,5 @@ def get_machine_fingerprint() -> str:
         cpu_processor=cpu_proc,
         logical_cores=log_cores,
         total_ram_gb=ram_gb,
-        gpu_name=_detect_gpu_capabilities()["name"],
+        gpu_name=_detect_gpu_capabilities(load_torch=False)["name"],
     )

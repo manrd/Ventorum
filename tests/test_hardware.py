@@ -62,7 +62,7 @@ def test_disabled_tuner_refuses_before_measurements(config_dir, monkeypatch, cap
 def test_tuner_and_profile_check_use_the_same_gpu(config_dir, monkeypatch):
     from ventorum.hardware import detector, tuner
 
-    monkeypatch.setattr(detector, "_detect_gpu_capabilities", lambda: {
+    monkeypatch.setattr(detector, "_detect_gpu_capabilities", lambda *args, **kwargs: {
         "available": True, "name": "Test GPU", "count": 1, "vram_gb": 8.0,
         "cuda_version": None, "compute_capability": None,
     })
