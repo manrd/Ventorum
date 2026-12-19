@@ -167,6 +167,8 @@ STALL_FACTOR = 0.5
 STALL_FLOOR = 1e3
 #: Growth of the residual over its smallest value at omega = 1 that stops a solve as divergent [-] (0: off).
 DIVERGENCE_FACTOR = 1e4
+#: Largest number of source matrices (one per stagnation structure) kept on a setup (see :func:`_source_matrix`).
+SOURCE_CACHE_SIZE = 16
 #: Use the fast paths (True): the compiled equations and marches of :mod:`ventorum.panel2d.viscous_numba`
 #: for host float64 arrays, the LU solves of torch on the CPU and the reuse of unchanged matrices. False
 #: selects the numpy reference code (for the parity tests); both agree to round-off.
@@ -432,7 +434,33 @@ def _source_matrix(setup: CaseSetup, st: CaseState):
     trailing-edge gap panel carries no viscous source: the gap thickness of
     the wake start is the displacement of its inviscid gap source. On a wake
     panel sigma L = m_downstream - m_upstream.
+
+    With ``_FAST`` the matrix of each structure is kept on the setup and
+    returned read-only. The key holds the stagnation panel, the dropped node
+    and the bytes of the panel and wake lengths and of the panel node
+    indices, so a changed array gives a new matrix. At most
+    SOURCE_CACHE_SIZE matrices are kept per setup.
     """
+    if not _FAST:
+        return _new_source_matrix(setup, st)
+    s = setup.sys
+    lay = s.layout
+    key = (st.i_s, st.drop, setup.n, setup.nw, setup.n_src, lay.n_panels, tuple(int(p) for p in lay.te_panel),
+           np.asarray(s.panel_len).tobytes(), np.asarray(s.wake_len).tobytes(), np.asarray(lay.idx1).tobytes(),
+           np.asarray(lay.idx2).tobytes())
+    cache = setup.__dict__.setdefault("_source_cache", {})
+    B = cache.get(key)
+    if B is None:
+        B = _new_source_matrix(setup, st)
+        B.setflags(write=False)
+        if len(cache) >= SOURCE_CACHE_SIZE:
+            cache.clear()
+        cache[key] = B
+    return B
+
+
+def _new_source_matrix(setup: CaseSetup, st: CaseState):
+    """Return a new source matrix of :func:`_source_matrix` (writable)."""
     n, nw = setup.n, setup.nw
     s = setup.sys
     sg = _signs(setup, st)
@@ -746,7 +774,7 @@ def linalg_errors(xp=np) -> tuple:
     return (np.linalg.LinAlgError, xp.linalg.LinAlgError)
 
 
-def _station_steps(be, jac, rhs, split, wall):
+def _station_steps(be, jac, rhs, split, wall, reduction=None):
     """Solve for the mixed second variables and recover the other two.
 
     Parameters
@@ -760,17 +788,29 @@ def _station_steps(be, jac, rhs, split, wall):
         Upper node index of each stagnation panel, shape (B,).
     wall : int
         Number of surface nodes per case.
+    reduction : tuple, optional
+        The reduction of the same matrices from an earlier call, as returned
+        (the refinement step). Only the right sides are reduced again
+        (:func:`ventorum.panel2d._elimination.reduce_right_side`): the result
+        is the same as that of a new reduction.
 
     Returns
     -------
-    tuple of np.ndarray
-        Station increments ([m], [m], [-]), shape (B, 3 n), and a mask
-        of failed cases, shape (B,). A failed case needs the full solve.
+    tuple
+        Station increments ([m], [m], [-]), shape (B, 3 n), a mask of
+        failed cases, shape (B,), and the reduction (a, b, bad, pivot rows,
+        factors). A failed case needs the full solve.
     """
-    a, b, bad = _elimination.reduce_stations(jac, rhs, split, wall)
+    if reduction is None:
+        a, b, bad, pivots, scale = _elimination.reduce_stations_steps(jac, rhs, split, wall)
+    else:
+        a, b0, bad0, pivots, scale = reduction
+        b = _elimination.reduce_right_side(jac, rhs, split, wall, b0, bad0, pivots, scale)
+        bad = bad0.copy()
+    reduced = (a, b, bad.copy(), pivots, scale)
     mass, singular = _newton_steps(be, be.arr(a[2]), be.arr(-b[2]))
     bad |= singular
-    return _elimination.recover(rhs, a, b, mass, bad), bad
+    return _elimination.recover(rhs, a, b, mass, bad), bad, reduced
 
 
 def _newton_steps(be, J, R, split=None, wall=None):
@@ -803,15 +843,18 @@ def _newton_steps(be, J, R, split=None, wall=None):
         # M. Drela (1989), section 3.3. Only the second station variable
         # has dense columns. Keep the original system for the damping step.
         jac, rhs = be.host(J), -be.host(R)
-        out, bad = _station_steps(be, jac, rhs, split, wall)
+        out, bad, reduced = _station_steps(be, jac, rhs, split, wall)
         check = _elimination.check_parallel if _panel2d_parallel_rows() else _elimination.check_serial
         ok = check(jac, rhs, out)
         # Local pivots do not bound growth along a side. Try one step of
         # iterative refinement before full LU (Golub and Van Loan, 2013).
+        # The matrix is the same: reduce only the right side again.
         for k in np.flatnonzero(~ok & ~bad):
             row = slice(k, k + 1)
             defect = rhs[row] - (jac[row] @ out[row, :, None])[..., 0]
-            delta, failed = _station_steps(be, jac[row], defect, split[row], wall)
+            a, b, bad0, pivots, scale = reduced
+            case = (a[:, row], b[:, row], bad0[row], pivots[row], scale[row])
+            delta, failed, _ = _station_steps(be, jac[row], defect, split[row], wall, case)
             out[row] += delta
             bad[row] = failed | ~check(jac[row], rhs[row], out[row])
         if bad.any():
@@ -1249,6 +1292,39 @@ def _edge(be: _Backend, ue_inv, D, X, S):
     return be.solve(A, rhs), (lambda b: be.solve_mat(A, b) if b.ndim == 3 else be.solve(A, b))
 
 
+#: The edge solve that the Newton loop hands to the next :func:`_residual_m` call of the same thread (see
+#: :func:`_held_edge`).
+_edge_hand = threading.local()
+
+
+def _same_values(be: _Backend, a, b) -> bool:
+    """Return True when two arrays of a backend have the same shape and the same values (NaN never matches)."""
+    if a.shape != b.shape:
+        return False
+    if be.torch:
+        return bool(be.xp.equal(a, b))
+    return bool(np.array_equal(a, b))
+
+
+def _held_edge(be: _Backend, ue_inv, D, X, S):
+    """Return the result of :func:`_edge`, or the result that the Newton loop holds for the same inputs.
+
+    Before the structure update of an iteration the Newton loop solves the
+    edge velocities of the current state. When the update changes nothing,
+    the residual evaluation that follows has the same inputs: the same
+    ue_inv, D and S objects (the loop keeps them while the structure and
+    omega do not change) and the same station values. The held result is
+    then the same as a new solve. The hand-over is used once.
+    """
+    held = getattr(_edge_hand, "held", None)
+    if held is not None:
+        _edge_hand.held = None
+        ui0, D0, S0, X0, result = held
+        if ui0 is ue_inv and D0 is D and S0 is S and _same_values(be, X0, X):
+            return result
+    return _edge(be, ue_inv, D, X, S)
+
+
 def _residual_m(be: _Backend, lists: _Lists, X, ue_inv, D, re_b, S, drop_b, drop_g, need_jac: bool):
     """Return R, the Jacobian in the station variables and ue.
 
@@ -1256,9 +1332,10 @@ def _residual_m(be: _Backend, lists: _Lists, X, ue_inv, D, re_b, S, drop_b, drop
     ue solves (I - D diag(S delta_star)) ue = ue_inv + D ((1 - S) m) and
     delta_star = m / ue at the mass-defect stations. The rows of a dropped
     stagnation node hold the identity (its variables do not change).
+    The edge solve comes from :func:`_held_edge`.
     """
     x2 = X[:, :, 1]
-    UE, a_solve = _edge(be, ue_inv, D, X, S)
+    UE, a_solve = _held_edge(be, ue_inv, D, X, S)
     safe = UE * 1.0
     if drop_b.size:
         db = be.arr(drop_b, True)
@@ -1718,13 +1795,18 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
         stop = min(itr + 1, m - 1)
         check = predict or onset[side]
         onset[side] = False
-        with np.errstate(all="ignore"):  # A station out of the closure range gives NaN: no transition there.
-            th = xs[:stop, 0]
-            h = ds[nodes_idx[:stop]] / th
-            growth = tr.amplification_rate(h)[0] * tr.growth_factor(h)[0] / th
-            active = us[:stop] * th * setup.re_l > tr.critical_re_theta(h)[0]
-            rate = np.where(active, growth, 0.0)
-            possible = ~active & (growth > 0.0) & (xs[:stop, 2] + dxi[:stop] * growth >= setup.ncrit)
+        if _FAST and _vnb.HAVE_NUMBA:
+            # The same values in one compiled loop (the closures agree with numpy to round-off).
+            rate, possible = _vnb.transition_rates(xs, ds[nodes_idx], us, stop, float(setup.re_l), float(setup.ncrit),
+                                                   dxi)
+        else:
+            with np.errstate(all="ignore"):  # A station out of the closure range gives NaN: no transition there.
+                th = xs[:stop, 0]
+                h = ds[nodes_idx[:stop]] / th
+                growth = tr.amplification_rate(h)[0] * tr.growth_factor(h)[0] / th
+                active = us[:stop] * th * setup.re_l > tr.critical_re_theta(h)[0]
+                rate = np.where(active, growth, 0.0)
+                possible = ~active & (growth > 0.0) & (xs[:stop, 2] + dxi[:stop] * growth >= setup.ncrit)
         jf, _ = _forced_interval(setup, side, nodes_idx)
         new = m - 1
         first = 0
@@ -1780,7 +1862,17 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
 
 
 def _shape_and_edge(x, ui, D, S, mask):
-    """Return the edge velocities and shape factors of station values (numpy)."""
+    """Return the edge velocities and shape factors of station values (numpy).
+
+    With ``_FAST`` the compiled kernel
+    :func:`ventorum.panel2d.viscous_numba.shape_and_edge` computes the same
+    formulas (the sums run in a different order: round-off only).
+    """
+    if _FAST and _vnb.HAVE_NUMBA:
+        u, h, singular = _vnb.shape_and_edge(x, ui, D, S, mask)
+        if singular:
+            raise np.linalg.LinAlgError("Singular matrix")
+        return u, h
     rhs = ui + D @ ((1.0 - S) * x[:, 1])
     if _FAST:
         u = _rank2_solver(_NUMPY_BE, D[None], S[None], x[None, :, 1])(rhs[None])[0]
@@ -1796,7 +1888,16 @@ def _limit_step(setup, st, x0, d, ui, D, S, mask):
 
     theta, m (or delta_star) and sqrt(Ctau) fall by at most 50 % and rise
     by at most 200 %, H - 1 falls by at most 50 % and ue stays positive.
+    With ``_FAST`` the whole backtracking loop runs in the compiled kernel
+    :func:`ventorum.panel2d.viscous_numba.limit_step` (the same rule; the
+    edge velocities agree to round-off). A singular edge system raises
+    numpy.linalg.LinAlgError, as the numpy code.
     """
+    if _FAST and _vnb.HAVE_NUMBA:
+        lam, singular = _vnb.limit_step(x0, d, ui, D, S, mask, _third_turbulent(setup, st))
+        if singular:
+            raise np.linalg.LinAlgError("Singular matrix")
+        return float(lam)
     if not np.all(np.isfinite(d)):
         return 0.0
     third = _third_turbulent(setup, st)
@@ -1834,10 +1935,19 @@ def _lm_step(be, setup, st, x0, J, R, r0, ui, D, S, mask, mu, trials=LM_TRIALS):
         drop_g = np.array([st.drop] if st.drop >= 0 else [], dtype=int)
         one = be.arr(np.array([setup.re_l]))
         n_solves = 0
+        # G + mu diag(dg) without a dense diagonal matrix: the off-diagonal entries are G + 0 (this
+        # also gives +0 for -0, as the dense sum), the diagonal entries G_ii + mu dg_i. The matrix
+        # and the solution are the same floats as those of the dense sum.
+        base = G + 0.0
+        diag = np.arange(G.shape[0])
+        A = np.empty_like(base)
+        rhs = -g
         for _ in range(int(trials)):
             n_solves += 1
+            np.copyto(A, base)
+            A[diag, diag] += mu * dg
             try:
-                d = np.linalg.solve(G + mu * np.diag(dg), -g).reshape(-1, 3)
+                d = np.linalg.solve(A, rhs).reshape(-1, 3)
             except np.linalg.LinAlgError:
                 mu *= 10.0
                 continue
@@ -1922,7 +2032,7 @@ def _early_stop(res, level_min, smallest, no_step, at_one, stall_window, stall_f
     return None
 
 
-def _output_change(setup, state, ue, previous):
+def _output_change(setup, state, ue, previous, memo=None):
     """Estimate the output changes of one full Newton step on a fixed structure.
 
     P. C. Bavitz (1975, NASA TN D-7718, pp. 10-11) checks lift between
@@ -1946,6 +2056,12 @@ def _output_change(setup, state, ue, previous):
         Previous station variables ([m], [m], [-]), edge speed ratios [-]
         and the step scale [-], at least 1 (1 for a full Newton step).
         None means that no accepted step at full coupling is available.
+    memo : dict, optional
+        Outputs of the last state of this case in this solve (changed in
+        place). The outputs before a step are those after the step before
+        when the structure, the station variables and the edge speeds are
+        the same bit for bit; the memo then gives them without a new
+        evaluation. Only the solve of one case may use a memo.
 
     Returns
     -------
@@ -1960,12 +2076,33 @@ def _output_change(setup, state, ue, previous):
     with np.errstate(all="ignore"):
         prior = replace(state, x=x0)
         prior._onset = state._onset
-        before = case_outputs(setup, prior, ue0)
-        after = case_outputs(setup, state, ue)
+        before = _memo_outputs(setup, prior, ue0, memo)
+        after = _memo_outputs(setup, state, ue, memo)
         changes = [after[key] - before[key] for key in ("Cl", "Cd", "Cm")]
         changes.extend(np.subtract(after["xtr"], before["xtr"]))
         largest = scale * np.max(np.abs(changes))
     return float(largest) if np.isfinite(largest) else np.inf
+
+
+def _memo_outputs(setup, st, ue, memo):
+    """Return :func:`case_outputs` of a state; reuse the entry of ``memo`` for the same state and edge speeds.
+
+    The key holds the structure (stagnation panel, dropped node, transition
+    intervals and onset flags) and the bytes of the station variables and
+    edge speeds. The memo keeps the last entry only.
+    """
+    if memo is None:
+        return case_outputs(setup, st, ue)
+    x = np.ascontiguousarray(st.x)
+    u = np.ascontiguousarray(ue)
+    key = (st.i_s, st.drop, tuple(int(v) for v in st.itr), st._onset, x.shape, x.dtype.str, x.tobytes(), u.shape,
+           u.dtype.str, u.tobytes())
+    out = memo.get(key)
+    if out is None:
+        out = case_outputs(setup, st, ue)
+        memo.clear()
+        memo[key] = out
+    return out
 
 
 def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, dtype=None, verbose=False,
@@ -2193,6 +2330,8 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
     n_lin = np.zeros(nb, dtype=int)
     first_stop = [""] * nb
     intervals = [[] for _ in states]
+    # The outputs of the last state of each case (see _output_change).
+    output_memo = [{} for _ in range(nb)]
     predict = np.zeros(nb, dtype=bool)
 
     sens = {}
@@ -2305,9 +2444,12 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                         # omega or the structure can change here: the failed-step count starts again.
                         no_step[i] = 0
             changed = np.zeros(len(active), dtype=bool)
+            edge0 = None
             if it > 0:
                 ue_inv, D, X, re_b, masks, _, _, S = assemble(active)
-                UE0, _ = _edge(be, ue_inv, D, X, S)
+                UE0, solve0 = _edge(be, ue_inv, D, X, S)
+                # Hand this solve to the residual evaluation below (it applies when nothing changes).
+                edge0 = (ue_inv, D, S, X, (UE0, solve0))
                 x2 = X[:, :, 1]
                 # A dropped stagnation node has no edge velocity (zero) and no
                 # mass defect: divide by 1 there, as host_edge does.
@@ -2344,7 +2486,11 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
             # closure (non-finite values). The test below handles a non-finite
             # residual, so numpy must not warn about it.
             with np.errstate(all="ignore"):
-                R, J, UE = _residual_m(be, lists, X, ue_inv, D, re_b, S, drop_b, drop_g, True)
+                _edge_hand.held = edge0
+                try:
+                    R, J, UE = _residual_m(be, lists, X, ue_inv, D, re_b, S, drop_b, drop_g, True)
+                finally:
+                    _edge_hand.held = None
             R_h, ue_h = be.host_fields(R, UE)
             res = np.max(np.abs(R_h), axis=1)
             res = np.where(np.isfinite(res), res, np.inf)
@@ -2389,7 +2535,8 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                     # and state consistent if another step is necessary.
                     predict[i] = True
                     candidate = not update(setups[i], states[i].copy(), pre=(pre_ue[k], pre_ds[k], pre_gam[k]))
-                change = _output_change(setups[i], states[i], ue_h[k], previous[i]) if candidate else np.inf
+                change = (_output_change(setups[i], states[i], ue_h[k], previous[i], memo=output_memo[i]) if candidate
+                          else np.inf)
                 if change < tol:
                     reason = _sharp_branch_reason(setups[i], states[i], ue_h[k])
                     results[i] = NewtonResult(states[i], ue_h[k], reason is None, it, float(res[k]),
