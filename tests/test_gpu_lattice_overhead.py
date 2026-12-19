@@ -15,6 +15,7 @@ a change of the overhead code cannot change a result, and test each change:
 from __future__ import annotations
 
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -96,7 +97,9 @@ def _pinned_case(name):
         "vlm_free": (vt.Aircraft(surfaces=[_wing(lin)]), "vlm", {}),
         "vlm_ground": (vt.Aircraft(surfaces=[_wing(lin)]), "vlm", {"h": 1.5}),
         "linear_free": (vt.Aircraft(surfaces=[_wing(lin)]), "linear", {}),
+        "linear_ground": (vt.Aircraft(surfaces=[_wing(lin)]), "linear", {"h": 1.5}),
         "nonlinear_free": (vt.Aircraft(surfaces=[_wing(_tabulated())]), "nonlinear", {}),
+        "nonlinear_ground": (vt.Aircraft(surfaces=[_wing(_tabulated())]), "nonlinear", {"h": 1.5}),
         "vlm_flap_free": (vt.Aircraft(surfaces=[_wing(lin, flap=True)]), "vlm", {}),
         "vlm_flap_ground": (vt.Aircraft(surfaces=[_wing(lin, flap=True)]), "vlm", {"h": 1.5}),
         "vlm_camber": (vt.Aircraft(surfaces=[_wing(camber=True)]), "vlm", {}),
@@ -105,14 +108,16 @@ def _pinned_case(name):
     return table[name]
 
 
-def _sweep(name, precision):
+def _sweep(name, precision, device="gpu"):
     ac, kind, cond = _pinned_case(name)
     solver_cls, st = SOLVERS[kind]
     gpu.set_precision(precision)
+    gpu.set_device(device)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         out = solver_cls().solve_sweep(ac, vt.FlightCondition(V_inf=25.0, **cond), vt.SolverSettings(**st), ALPHAS)
-    assert all(r.details["device"] == "gpu" for r in out)
+    if device == "gpu":
+        assert all(r.details["device"] == "gpu" for r in out)
     return out
 
 
@@ -494,3 +499,181 @@ def test_the_residual_loop_makes_the_views_of_its_matrix_once(gpu_device, monkey
     assert count["made"] == 5 + 2 + 5
     assert np.array_equal(first, want) and np.array_equal(third, want)
     assert not np.array_equal(second.cpu().numpy(), want)
+
+
+# ----------------------------------------------------------------------------- kernels without the image code
+def _influence_set(ns):
+    """Return the influence kernels of the kernel namespace *ns* that have a version without the image code."""
+    return [ns.tensors[2], ns.normals[2], ns.induced, ns.normal_from_table, ns.induced_wakes]
+
+
+def _results_equal_bitwise(a, b):
+    for r, s in zip(a, b):
+        for field in ("CL", "CDi", "Cm", "CY", "Cl", "Cn", "CDi_nearfield", "CD_total", "e"):
+            assert getattr(r.totals, field) == getattr(s.totals, field), field
+        assert np.array_equal(r.details["gamma"], s.details["gamma"])
+        for sa, sb in zip(r.spanwise, s.spanwise):
+            for field in ("gamma", "Cl", "Cd_i", "alpha_eff", "alpha_i", "Cm_section"):
+                assert np.array_equal(getattr(sa, field), getattr(sb, field)), field
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("name", ["vlm_free", "vlm_flap_free", "linear_free", "nonlinear_free", "vlm_camber",
+                                  "vlm_mach"])
+def test_free_air_batches_use_the_kernels_without_image_code(gpu_device, monkeypatch, precision, name):
+    """A batch without ground images launches the kernels without the image code, and no others of their kind."""
+    from ventorum.gpu import engine
+
+    launched = []
+    real = engine.launch
+    monkeypatch.setattr(engine, "launch", lambda kernel, dim, inputs: launched.append(kernel) or real(kernel, dim, inputs))
+    _sweep(name, precision)
+    with_images = [k for ns in (engine.kernels(precision, False), engine.kernels(precision, True))
+                   for k in _influence_set(ns)]
+    without = [k for ns in (engine.kernels(precision, False), engine.kernels(precision, True))
+               for k in _influence_set(ns.free)]
+    assert not any(k is w for k in launched for w in with_images)
+    assert any(k is w for k in launched for w in without)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("name", ["vlm_ground", "vlm_flap_ground", "linear_ground", "nonlinear_ground"])
+def test_ground_batches_use_the_kernels_with_the_image_code(gpu_device, monkeypatch, precision, name):
+    """A batch with ground images launches the kernels with the image code only."""
+    from ventorum.gpu import engine
+
+    launched = []
+    real = engine.launch
+    monkeypatch.setattr(engine, "launch", lambda kernel, dim, inputs: launched.append(kernel) or real(kernel, dim, inputs))
+    _sweep(name, precision)
+    without = [k for ns in (engine.kernels(precision, False), engine.kernels(precision, True))
+               for k in _influence_set(ns.free)]
+    assert not any(k is w for k in launched for w in without)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("name", ["vlm_free", "vlm_flap_free", "linear_free", "nonlinear_free", "vlm_camber",
+                                  "vlm_mach"])
+@pytest.mark.parametrize("cached_fixed", [True, False])
+def test_kernels_without_image_code_give_the_same_bits(gpu_device, monkeypatch, precision, name, cached_fixed):
+    """For a batch without images the two sets of kernels give the same bits (the same code on the branch taken)."""
+    from ventorum.gpu import engine
+
+    if not cached_fixed:
+        # No cached matrix of the fixed legs at the load points: the load velocities come from the induced kernel.
+        monkeypatch.setattr(engine, "FIXED_POINTS_BYTES", 0)
+    new = _sweep(name, precision)
+    monkeypatch.setattr(engine, "influence_kernels", lambda k, cs: k)
+    old = _sweep(name, precision)
+    _results_equal_bitwise(old, new)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("name", ["vlm_free", "vlm_ground", "vlm_flap_free", "vlm_flap_ground", "linear_free",
+                                  "linear_ground", "nonlinear_free", "nonlinear_ground", "vlm_camber", "vlm_mach"])
+def test_kernels_with_and_without_image_code_equal_the_cpu_reference(gpu_device, precision, name):
+    """Cases with a kink (a flap), with ground images and without both agree with the CPU (numpy) reference."""
+    gpu_result = _sweep(name, precision)
+    cpu_result = _sweep(name, "float64", device="cpu")
+    scale = max(float(np.max(np.abs([r.totals.CL for r in cpu_result]))), 1e-3)
+    for field in ("CL", "CDi", "Cm", "CY", "Cl", "Cn", "CDi_nearfield", "CD_total"):
+        a = np.array([getattr(r.totals, field) or 0.0 for r in cpu_result])
+        b = np.array([getattr(r.totals, field) or 0.0 for r in gpu_result])
+        tol = {"float64": 1e-11, "float32": 2e-5}[precision]
+        assert np.max(np.abs(a - b)) <= tol * max(float(np.max(np.abs(a))), scale if field not in ("CDi", "CD_total")
+                                                  else 1e-3), field
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_one_lattice_serves_batches_with_and_without_images(gpu_device, precision):
+    """The kernels without image code share the data of the device lattice: free air and ground on one lattice."""
+    from ventorum.gpu import engine
+
+    lin = vt.LinearAirfoil(Cd0=0.008, Cm0=-0.04)
+    ac = vt.Aircraft(surfaces=[_wing(lin, flap=True)])
+    ac.compute_reference_values()
+    settings = vt.SolverSettings(**SOLVERS["vlm"][1])
+    solver = vt.VortexLatticeSolver()
+    free = [vt.FlightCondition(V_inf=25.0, alpha=np.radians(a)) for a in (0.0, 4.0)]
+    ground = [vt.FlightCondition(V_inf=25.0, alpha=np.radians(a), h=1.2) for a in (0.0, 4.0)]
+    lattice = solver.build(ac, settings, free[0])
+    gpu.set_precision(precision)
+
+    def batch(device, conds):
+        gpu.set_device(device)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return solver.solve_batch(lattice, conds, settings, ac.S_ref, ac.b_ref, ac.c_ref)
+
+    tol = {"float64": 1e-11, "float32": 2e-5}[precision]
+    batch("gpu", free)
+    dl = engine.device_lattice(lattice, precision)
+    for conds in (free, ground, free):
+        ref, new = batch("cpu", conds), batch("gpu", conds)
+        assert all(r.details["device"] == "gpu" for r in new)
+        for r, s in zip(ref, new):
+            for field in ("CL", "CDi", "Cm"):
+                a, b = getattr(r.totals, field), getattr(s.totals, field)
+                assert abs(a - b) <= tol * max(abs(r.totals.CL), 1e-3), field
+    assert engine.device_lattice(lattice, precision) is dl
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_the_wake_leg_kernel_without_image_code_equals_numpy(gpu_device, precision):
+    """The wake-leg part of the influence matrix (mode 2) from the kernel without image code equals the numpy rays."""
+    import torch
+
+    from ventorum.aero.vortex import ray_velocity
+    from ventorum.gpu import engine
+
+    rng = np.random.default_rng(5)
+    n, m = 6, 40
+    a_te = np.column_stack([np.full(n, 4.0), np.linspace(-2.5, 2.5, n), np.zeros(n)])
+    b_te = a_te + np.array([0.0, 0.8, 0.0])
+    a, b = a_te - np.array([4.0, 0.0, 0.0]), b_te - np.array([4.0, 0.0, 0.0])
+    P = np.column_stack([rng.uniform(-1.0, 6.0, m), rng.uniform(-3.0, 3.0, m), rng.uniform(-0.5, 0.5, m)])
+    rc = np.full(n, 0.03)
+    D = np.array([[1.0, 0.0, 0.0], [np.cos(0.1), 0.0, np.sin(0.1)]])
+    K = D.shape[0]
+    k = engine.kernels(precision, False)
+    T = engine.torch_dtype(precision)
+    t = {"A": engine._f64(a), "B": engine._f64(b), "ATE": engine._f64(a_te), "BTE": engine._f64(b_te),
+         "r0b": engine._f64(b - a).to(T).contiguous(), "r0a": engine._f64(a - a_te).to(T).contiguous(),
+         "r0t": engine._f64(b_te - b).to(T).contiguous(), "rc2": engine._f64(rc ** 2).to(T).contiguous(),
+         "group": engine._i32(np.zeros(n))}
+    t["Ah"], t["Al"] = engine.split2(t["A"])
+    src = k.Sources()
+    for name in ("A", "B", "ATE", "BTE"):
+        setattr(src, name, engine.view(t[name], engine.wp.vec3d))
+    src.Ah, src.Al = engine.view(t["Ah"], engine.wp.vec3f), engine.view(t["Al"], engine.wp.vec3f)
+    for name in ("r0b", "r0a", "r0t"):
+        setattr(src, name, engine.view(t[name], k.vec))
+    src.rc2 = engine.view(t["rc2"], k.T)
+    src.group = engine.view(t["group"], engine.wp.int32)
+    dl = SimpleNamespace(k=k, T=T, precision=precision, n_panels=n, t=t, sources=src)
+    pts = engine.PointSet(dl, P, np.tile([0.0, 0.0, 1.0], (m, 1)), np.zeros(m), np.zeros(m), 0)
+    cs = engine.CaseData(dl, engine._f64(D), [None] * K)
+    assert engine.influence_kernels(k, cs) is k.free
+    src_of = engine._i32(np.arange(n).reshape(n, 1))
+    fixed = torch.zeros((n, m), dtype=T, device=engine._dev())
+    out = torch.zeros((K, n, m), dtype=T, device=engine._dev())
+    engine.launch(k.free.normals[2], (K, n, m), [src, pts.struct, cs.struct(pts), engine.view(src_of, engine.wp.int32),
+                                                 engine.view(fixed, k.T), engine.view(out, k.T)])
+    out_image = torch.zeros((K, n, m), dtype=T, device=engine._dev())
+    engine.launch(k.normals[2], (K, n, m), [src, pts.struct, cs.struct(pts), engine.view(src_of, engine.wp.int32),
+                                            engine.view(fixed, k.T), engine.view(out_image, k.T)])
+    assert torch.equal(out, out_image)
+    got = out.double().cpu().numpy()      # [k, j, i]
+    nrm = np.array([0.0, 0.0, 1.0])
+    tol = {"float64": 1e-11, "float32": 2e-5}[precision]
+    for kk in range(K):
+        dd = np.broadcast_to(D[kk], a_te.shape)
+        want = (ray_velocity(P, b_te, dd, rc) - ray_velocity(P, a_te, dd, rc)) @ nrm       # (m, n)
+        scale = float(np.max(np.abs(want)))
+        assert np.max(np.abs(got[kk].T - want)) <= tol * scale

@@ -121,6 +121,18 @@ def launch(kernel, dim, inputs) -> None:
     wp.launch(kernel, dim=dim, inputs=inputs, device=DEVICE, stream=_wp_stream())
 
 
+def influence_kernels(k, cs):
+    """Return the kernels that evaluate the influence of the legs for the batch *cs*.
+
+    A batch without ground images (``cs.n_img == 0``) uses the kernels
+    without the code of the images (``k.free``): for such a batch they run
+    the same code as the kernels with the images, and they need fewer
+    registers. The kernels of the PyTorch backend have no such set.
+    """
+    free = getattr(k, "free", None)
+    return k if free is None or cs.n_img else free
+
+
 def vec3(k, x):
     """Return the 3-vector *x* as a kernel argument of the kernels *k* (a Warp vec3d or a float tuple)."""
     if getattr(k, "backend", "warp") == "torch":
@@ -1028,8 +1040,9 @@ def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
     Vt = torch.empty((K, n, n, 3) if want_v else (1, 1, 1, 3), dtype=dl.T, device=_dev())
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
     st = sub.struct(pts)
-    launch(k.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
-                                     view(fv, k.vec), 1 if want_v else 0, view(Vt, k.vec), view(An, k.T)])
+    launch(influence_kernels(k, cs).tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
+                                                             view(fv, k.vec), 1 if want_v else 0, view(Vt, k.vec),
+                                                             view(An, k.T)])
     if section:
         # Cayon, Gaunaa and Schmehl (2023), eq. 3. Only the direct
         # diagonal contains the two-dimensional section contribution.
@@ -1520,22 +1533,23 @@ def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, 
     st = sub.struct(md["pts"])
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
     wg = _wake_groups(dl, lattice) if lattice is not None else None
+    ki = influence_kernels(k, cs)
     if wg is None or wg["n"] * 2 > lattice.n_panels:
-        launch(k.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T), view(An, k.T)])
+        launch(ki.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T), view(An, k.T)])
         return An
     nw = wg["n"]
     table = torch.empty((K, nw, n), dtype=dl.T, device=_dev())
-    launch(k.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 0, view(table, k.T)])
+    launch(ki.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 0, view(table, k.T)])
     table_img = table
     if cs.n_img:
         table_img = torch.empty((K, nw, n), dtype=dl.T, device=_dev())
-        launch(k.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 1,
-                                          view(table_img, k.T)])
+        launch(ki.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 1,
+                                           view(table_img, k.T)])
     wgroup = wg.get("panel_group32")
     if wgroup is None:
         wgroup = wg["panel_group32"] = wg["inverse"].to(torch.int32).contiguous()
-    launch(k.normal_from_table, (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(wgroup, wp.int32),
-                                            view(fn, k.T), view(table, k.T), view(table_img, k.T), view(An, k.T)])
+    launch(ki.normal_from_table, (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(wgroup, wp.int32),
+                                             view(fn, k.T), view(table, k.T), view(table_img, k.T), view(An, k.T)])
     return An
 
 
@@ -1669,6 +1683,7 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
     Without the cache (too large), one kernel computes all parts per panel.
     """
     k = dl.k
+    ki = influence_kernels(k, cs)
     view = _argument_view(k)
     lp = load_points(dl, lattice, fold)
     pts = lp["pts"]
@@ -1686,8 +1701,8 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
             sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
             st = sub.struct(pts)
             o = out[k0:k1]
-            launch(k.induced_wakes, (k1 - k0, pts.m), [dl.sources, pts.struct, st, view(wg["rep"], wp.int32),
-                                                       view(Gw[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
+            launch(ki.induced_wakes, (k1 - k0, pts.m), [dl.sources, pts.struct, st, view(wg["rep"], wp.int32),
+                                                        view(Gw[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
             if cs.n_img:
                 launch(k.induced_img_fixed, (k1 - k0, pts.m), [dl.sources, pts.struct, st,
                                                               view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
@@ -1695,8 +1710,8 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
         for k0, k1 in _chunks(K, pts.m * elem * 64):
             sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
             o = out[k0:k1]
-            launch(k.induced, (k1 - k0, pts.m), [dl.sources, pts.struct, sub.struct(pts),
-                                                view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
+            launch(ki.induced, (k1 - k0, pts.m), [dl.sources, pts.struct, sub.struct(pts),
+                                                 view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
     n_e, n_p = lp["n_e"], lattice.n_panels
     sets = []
     for j in range(len(lp["swap"])):
