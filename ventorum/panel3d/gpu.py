@@ -150,7 +150,8 @@ def required_bytes(
 
     The estimate is the peak of the new allocations while the solver
     assembles and factorizes the systems of one configuration (free air,
-    or one attitude and height in ground effect). Let ``N`` be the number
+    or one attitude and height in ground effect), without the optional
+    kept float64 blocks (see below). Let ``N`` be the number
     of solved panels and ``s`` the bytes of the solve dtype (4 or 8).
 
     For both assemblies the PyTorch kernels also need one block of
@@ -174,6 +175,18 @@ def required_bytes(
     * the float64 partial sums of the source kernel,
       ``8 N 6 ceil(N / RHS_CHUNK)``, and the right-hand sides and
       solutions, ``2 N 6 s`` per system.
+
+    Kept blocks: in a solve call of the solver the float32 Warp assembly
+    can also keep float64 copies of the assembled blocks, ``8 N^2`` per
+    matrix, for the float64 residual products (see
+    :mod:`ventorum.panel3d.kernels_warp`). They are optional and not in
+    this estimate, so the check never refuses a solve for them: the solver
+    keeps them only in the
+    device memory that is free beyond the estimate when it checks a
+    configuration, at most ``MATRIX_CACHE_BYTES`` of that module, and
+    drops them before a check that does not fit and at the end of the
+    call. So the estimate and the kept blocks fit together in the memory
+    that the check measured.
 
     With ``assembly="parts"`` (the default; separate source and doublet
     matrices B and C of the body, ``n_body`` of them: two for a full mesh
@@ -328,6 +341,22 @@ def resolve_dtype(dtype=None):
     return torch.float32 if name == "float32" else torch.float64
 
 
+def _release_kept() -> bool:
+    """Drop the kept float64 matrices of the solve call in work; return True when some were kept."""
+    import sys
+
+    kmod = sys.modules.get("ventorum.panel3d.kernels_warp")
+    return kmod is not None and kmod.release_kept_matrices() > 0
+
+
+def _usable_bytes(dev, need: int) -> int:
+    """Return the usable device memory [bytes]; drop the kept float64 matrices first when *need* does not fit."""
+    free = free_device_bytes(dev)
+    if need > free and _release_kept():
+        free = free_device_bytes(dev)
+    return free
+
+
 def free_device_bytes(device=None) -> int:
     """Return the device bytes that PyTorch can still use.
 
@@ -402,7 +431,8 @@ def check_device_memory(
         body_cached=body_cached,
         assembly=assembly,
     )
-    free = free_device_bytes(dev)
+    # The kept float64 matrices of the residuals give way to a new system.
+    free = _usable_bytes(dev, need)
     if need > int(free):
         raise MemoryError(
             f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
@@ -513,7 +543,7 @@ def _check_pair_memory(dev, n_targets: int, n_sources: int, item: int, item_asse
     if item_assembly != item:
         need += min(kmod.BLOCK_BYTES, n_targets * n_sources * item_assembly)
     need += 8 * n_targets * N_ONSETS * (-(-n_sources // kmod.RHS_CHUNK))
-    free = free_device_bytes(dev)
+    free = _usable_bytes(dev, need)
     if need > free:
         raise MemoryError(
             f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
@@ -690,7 +720,7 @@ def doublet_pair_matvec_device(
     # The product and the float64 copy of x have K columns each (any K).
     n_cols = 1 if x.ndim == 1 else int(x.shape[1])
     need = min(kmod.BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * (n_targets + n_sources) * n_cols
-    free = free_device_bytes(dev)
+    free = _usable_bytes(dev, need)
     if need > free:
         raise MemoryError(
             f"The gpu panel backend needs about {need / 2**20:.1f} MiB for the float64 "
@@ -784,6 +814,47 @@ def strip_sum(mat_cw, strip_panel_indices):
             col_idx = torch.as_tensor(np.asarray(cols, dtype=np.int64), device=mat_cw.device)
             out[:, s] = mat_cw.index_select(1, col_idx).sum(dim=1)
     return out
+
+
+def _strip_sums(mat_cw, strip_panel_indices, n_sets: int) -> list:
+    """Apply :func:`strip_sum` to each of *n_sets* equal column blocks of *mat_cw*.
+
+    The column blocks hold the potentials of panel sets with the same wake
+    strips (for example a wake, its mirror and their ground images). Each
+    block gets the operations of :func:`strip_sum` on a matrix of its own,
+    so each result has the same bits; the column indices go to the device
+    once for all blocks.
+
+    Parameters
+    ----------
+    mat_cw : torch.Tensor
+        Doublet potentials of the joined wake panels with shape
+        (N, n_sets * Nw) [-].
+    strip_panel_indices : list of list of int
+        Wake panel indices of each strip, in one block.
+    n_sets : int
+        Number of column blocks [-].
+
+    Returns
+    -------
+    list of torch.Tensor
+        Strip influence matrices with shape (N, Ns) [-], one per block.
+    """
+    import torch
+
+    n_targets = int(mat_cw.shape[0])
+    n_w = int(mat_cw.shape[1]) // n_sets
+    blocks = [mat_cw.narrow(1, k * n_w, n_w) for k in range(n_sets)]
+    n_strips = len(strip_panel_indices)
+    lengths = np.fromiter(map(len, strip_panel_indices), dtype=np.int64, count=n_strips)
+    if n_strips == 0 or not np.any(lengths) or not np.all(lengths == lengths[0]):
+        return [strip_sum(block, strip_panel_indices) for block in blocks]
+    cols = torch.as_tensor(
+        np.concatenate(strip_panel_indices).astype(np.int64, copy=False), device=mat_cw.device
+    )
+    # The gathered columns of each block are a contiguous matrix, as in strip_sum.
+    return [block.index_select(1, cols).reshape(n_targets, n_strips, int(lengths[0])).sum(dim=2)
+            for block in blocks]
 
 
 def lu_factor_device(mat_a):

@@ -96,6 +96,7 @@ Backends
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import inspect
 import warnings
@@ -772,6 +773,13 @@ class PanelSolver:
                 dtype=self._gpu_dtype,
                 device=self._gpu_device,
             )
+        # Float64 device copies of the read-only host strip matrices of the
+        # configuration in work, by strip name: (host array, device tensor).
+        # Wake index tensors of that configuration: (wake_up, up, wake_lo, lo).
+        self._gpu_strips: dict = {}
+        self._gpu_wake_index: tuple | None = None
+        # Kept float64 matrices of the gpu solve call in work (see _device_scope).
+        self._float64_store = None
 
     # ------------------------------------------------------------------
     # Small helpers
@@ -1257,21 +1265,24 @@ class PanelSolver:
         return np.add(mat_a, mat_b, order="F")
 
     def _check_gpu_memory(self, half: bool, ground: bool, n_systems: int, body_cached: bool) -> None:
-        """Refuse a configuration that does not fit in the device memory."""
+        """Refuse a configuration that does not fit in the device memory.
+
+        In a solve call (see :meth:`solve_conditions`) the float32 assembly
+        can keep float64 blocks for the residual products. Their budget is
+        the device memory that is free beyond the estimate of this
+        configuration, so the estimate and the kept blocks fit together.
+        """
         if self.backend != "gpu":
             return
         from ventorum.panel3d import gpu as gpu_mod
+        from ventorum.panel3d.kernels_warp import _active_matrix_store
 
-        gpu_mod.check_device_memory(
-            len(self.centroids),
-            self._gpu_dtype,
-            self._gpu_device,
-            n_systems=n_systems,
-            half=half,
-            ground=ground,
-            body_cached=body_cached,
-            assembly="fused",
-        )
+        options = dict(n_systems=n_systems, half=half, ground=ground, body_cached=body_cached, assembly="fused")
+        gpu_mod.check_device_memory(len(self.centroids), self._gpu_dtype, self._gpu_device, **options)
+        store = _active_matrix_store()
+        if store is not None:
+            need = gpu_mod.required_bytes(len(self.centroids), self._gpu_dtype, **options)
+            store.budget = max(int(gpu_mod.free_device_bytes(self._gpu_device)) - int(need), 0)
 
     @staticmethod
     def _parity_sign_cols(parity: str) -> tuple[float, tuple[int, ...]]:
@@ -1506,6 +1517,8 @@ class PanelSolver:
 
         The keys are "self" (the wake), "m" (its mirror on a half mesh),
         "g" (its ground image) and "yg" (the ground image of the mirror).
+        The gpu backend computes the missing matrices of the configuration
+        with one kernel launch (see :meth:`_strip_matrices`).
         """
         if len(cfg.wake.panels) == 0 or "self" in cfg.strips:
             return
@@ -1513,28 +1526,152 @@ class PanelSolver:
         shared = self._attitude_cache.get(attitude_key)
         if shared is not None:
             self._attitude_cache.move_to_end(attitude_key)
+        sets = {}
         if shared is not None and shared.strips:
             cfg.strips.update(shared.strips)
         else:
-            cfg.strips["self"] = self._strip_matrix(cfg.wake.panels, cfg.wake)[0]
+            sets["self"] = cfg.wake.panels
             if self.mesh.half:
-                cfg.strips["m"] = self._strip_matrix(cfg.wake_panels_m, cfg.wake)[0]
-            if shared is not None:
-                shared.strips.update(cfg.strips)
-                total = sum(a.nbytes for entry in self._attitude_cache.values()
-                            for a in entry.strips.values())
-                while total > _ATTITUDE_CACHE_BYTES:
-                    _, oldest = self._attitude_cache.popitem(last=False)
-                    total -= sum(a.nbytes for a in oldest.strips.values())
+                sets["m"] = cfg.wake_panels_m
         if cfg.ground is not None:
             normal, offset = cfg.ground
-            cfg.strips["g"] = self._strip_matrix(
-                reflect_panels_plane(cfg.wake.panels, normal, offset), cfg.wake
-            )[0]
+            sets["g"] = reflect_panels_plane(cfg.wake.panels, normal, offset)
             if self.mesh.half:
-                cfg.strips["yg"] = self._strip_matrix(
-                    reflect_panels_plane(cfg.wake_panels_m, normal, offset), cfg.wake
-                )[0]
+                sets["yg"] = reflect_panels_plane(cfg.wake_panels_m, normal, offset)
+        computed = self._strip_matrices(sets, cfg.wake)
+        own = {name: computed[name] for name in ("self", "m") if name in computed}
+        cfg.strips.update(own)
+        if own and shared is not None:
+            # The attitude entry shares the wake and its mirror, not the images.
+            shared.strips.update(own)
+            total = sum(a.nbytes for entry in self._attitude_cache.values()
+                        for a in entry.strips.values())
+            while total > _ATTITUDE_CACHE_BYTES:
+                _, oldest = self._attitude_cache.popitem(last=False)
+                total -= sum(a.nbytes for a in oldest.strips.values())
+        for name in ("g", "yg"):
+            if name in computed:
+                cfg.strips[name] = computed[name]
+
+    def _strip_matrices(self, sets: dict, wake: PanelWake) -> dict:
+        """Return the summed wake strip potentials of panel sets (host float64, by set name).
+
+        The CPU backends call :meth:`_strip_matrix` for each set. The gpu
+        backend joins the sets into one panel array, so one launch of the
+        doublet kernel gives the potentials of all of them, and sums each
+        column block per strip as :func:`ventorum.panel3d.gpu.strip_sum`
+        does. A (target, panel) value does not depend on the other panels
+        of the launch, so each matrix has the bits of a separate call. The
+        gpu host arrays are read-only, one array per set. Their float64
+        device copies stay for the strip systems of the configuration until
+        its strips are cleared or the solve call ends (see
+        :meth:`_strip_system_device`).
+
+        Parameters
+        ----------
+        sets : dict
+            Wake panel corners with shape (Nw, 4, 3) in m, by strip name.
+            All sets have the strips of *wake*.
+        wake : PanelWake
+            Wake that gives the panel indices of each strip.
+
+        Returns
+        -------
+        dict
+            Strip influence matrices with shape (N, Ns) [-], by strip name.
+        """
+        shapes = {np.shape(panels) for panels in sets.values()}
+        joinable = (len(shapes) == 1 and len(wake.strip_panel_indices) > 0
+                    and all(np.asarray(p).dtype == np.float64 for p in sets.values()))
+        if self.backend != "gpu" or not sets or not joinable:
+            return {name: self._strip_matrix(panels, wake)[0] for name, panels in sets.items()}
+        import torch
+
+        from ventorum.panel3d import gpu as gpu_mod
+
+        names = list(sets)
+        joined = np.concatenate([sets[name] for name in names]) if len(names) > 1 else sets[names[0]]
+        mat_cw = gpu_mod.doublet_potential_device(
+            self.centroids,
+            joined,
+            device=self._gpu_device,
+            dtype=torch.float64,
+            far_ratio=self.far_ratio,
+        )
+        sums = gpu_mod._strip_sums(mat_cw, wake.strip_panel_indices, len(names))
+        del mat_cw
+        # One copy to the host for all sets, then one array of its own per
+        # set: an attitude entry that keeps the wake strips keeps no image data.
+        stacked = torch.stack(sums).cpu().numpy()
+        out = {}
+        for k, name in enumerate(names):
+            host = np.array(stacked[k], copy=True)
+            host.flags.writeable = False
+            out[name] = host
+            # The device copy is found by the identity of its host array.
+            self._gpu_strips[name] = (host, sums[k])
+        return out
+
+    def _strip_system_device(self, cfg: _Configuration, parity: str):
+        """Return the float64 strip influence matrix of one system on the device [-].
+
+        Same operations in the same order as :meth:`_strip_system`, on the
+        device. A read-only host strip matrix gets one device copy, which
+        serves while the configuration keeps that host array. The copies go
+        with :meth:`_clear_strips` or at the end of the solve call, and the
+        copies of one configuration only are kept.
+        """
+        import torch
+
+        sign = -1.0 if parity == "asym" else 1.0
+
+        def device(name):
+            host = cfg.strips[name]
+            kept = self._gpu_strips.get(name)
+            if kept is not None and kept[0] is host:
+                return kept[1]
+            frozen = isinstance(host, np.ndarray) and not host.flags.writeable
+            # PyTorch does not wrap a read-only array: upload a writeable copy.
+            data = np.array(host, dtype=np.float64, copy=True) if frozen else np.asarray(host, dtype=np.float64)
+            copy = torch.as_tensor(data, dtype=torch.float64, device=self._gpu_device)
+            if frozen:
+                self._gpu_strips[name] = (host, copy)
+            return copy
+
+        d_mat = device("self")
+        if "m" in cfg.strips:
+            d_mat = d_mat + sign * device("m")
+        if "g" in cfg.strips:
+            d_mat = d_mat + device("g")
+        if "yg" in cfg.strips:
+            d_mat = d_mat + sign * device("yg")
+        return d_mat
+
+    def _wake_index_device(self, wake: PanelWake) -> tuple:
+        """Return the upper and lower trailing-edge panel indices of *wake* as device int64 tensors.
+
+        The tensors of the last wake are kept with a copy of its index
+        arrays; they serve while the index values stay the same.
+        """
+        import torch
+
+        wake_up = np.asarray(wake.wake_up, dtype=np.int64)
+        wake_lo = np.asarray(wake.wake_lo, dtype=np.int64)
+        kept = self._gpu_wake_index
+        if kept is not None and np.array_equal(kept[0], wake_up) and np.array_equal(kept[2], wake_lo):
+            return kept[1], kept[3]
+        up = torch.as_tensor(wake_up, device=self._gpu_device)
+        lo = torch.as_tensor(wake_lo, device=self._gpu_device)
+        self._gpu_wake_index = (wake_up.copy(), up, wake_lo.copy(), lo)
+        return up, lo
+
+    def _clear_strips(self, cfg: _Configuration) -> None:
+        """Drop the strip matrices of a configuration and their device copies (gpu backend)."""
+        held = list(cfg.strips.values())
+        cfg.strips.clear()
+        for name, kept in list(self._gpu_strips.items()):
+            if any(kept[0] is host for host in held):
+                del self._gpu_strips[name]
 
     def _uses_ground_krylov(self, cfg: _Configuration) -> bool:
         """Return whether this configuration can use CPU float64 GMRES."""
@@ -1758,13 +1895,13 @@ class PanelSolver:
                 cfg.systems.clear()
                 cfg.ground_solver = "direct"
             self._ensure_direct(cfg, missing)
-            cfg.strips.clear()
+            self._clear_strips(cfg)
             return
         self._protected_factors.add(anchor.key)
         self._touch_factors(anchor)
         # An onset added on a later call also needs its anchor unit solution.
         self._ensure_direct(anchor, missing)
-        anchor.strips.clear()
+        self._clear_strips(anchor)
         if cfg.unit_mu is None:
             cfg.unit_mu = np.zeros((len(self.centroids), 6), dtype=np.float64)
         cfg.ground_solver = "krylov"
@@ -1792,12 +1929,12 @@ class PanelSolver:
                 cfg.ground_anchor = True
                 self._ensure_direct(cfg, needed)
                 self._drop_factors(anchor)
-                cfg.strips.clear()
+                self._clear_strips(cfg)
                 return
             # The unit solutions suffice for later conditions. Drop the matrix.
             cfg.systems[parity] = None
         self._update_unit_gradients(cfg)
-        cfg.strips.clear()
+        self._clear_strips(cfg)
 
     def _ensure_direct(self, cfg: _Configuration, parities: list[str]) -> None:
         """Assemble and factorize the missing systems of a configuration.
@@ -1852,11 +1989,10 @@ class PanelSolver:
             else:
                 mat_a = self._copy(a_body)
             if has_wake:
-                d_mat = self._strip_system(cfg, parity)
                 if self.backend == "gpu":
-                    import torch
-
-                    d_mat = torch.as_tensor(d_mat, dtype=self._gpu_dtype, device=self._gpu_device)
+                    d_mat = self._strip_system_device(cfg, parity).to(self._gpu_dtype)
+                else:
+                    d_mat = self._strip_system(cfg, parity)
                 _fold_wake(mat_a, d_mat, cfg.wake)
             lu_info = self._factorize(mat_a)
             del mat_a
@@ -1876,7 +2012,7 @@ class PanelSolver:
             del lu_info
         self._update_unit_gradients(cfg)
         if self.kutta == "morino":
-            cfg.strips.clear()
+            self._clear_strips(cfg)
 
     def _unit_solutions(self, cfg, lu_info, rhs, cols, parity, image=None, image_m=None) -> None:
         """Solve the unit onset right-hand sides of one system.
@@ -1930,10 +2066,12 @@ class PanelSolver:
         """Return the float64 residual vectors of solutions of one system on the device.
 
         The float32 GPU path rounds the system matrix to float32 before
-        the LU factorization. Each call evaluates the original float64
-        doublet pair kernels again, one block of rows at a time
-        (see :func:`ventorum.panel3d.gpu.doublet_pair_matvec_device`), and
-        accumulates ``A64 x`` in float64 without storing ``A64``. The
+        the LU factorization. Each call forms ``A64 x`` in float64, one
+        block of rows at a time (see
+        :func:`ventorum.panel3d.gpu.doublet_pair_matvec_device`): with the
+        float64 blocks that the assembly kept in this solve call when it
+        kept them, else with a new pass of the original float64 doublet
+        pair kernels, without storing ``A64``. Both give the same bits. The
         system is ``A64 = C_body + sign * C_mirror`` (+ the ground image
         pair) + the fold of the float64 wake strips on the trailing-edge
         columns. Each call needs one pass per panel set. It reuses the
@@ -1978,9 +2116,8 @@ class PanelSolver:
                 device=self._gpu_device, far_ratio=self.far_ratio,
             )
         if len(cfg.wake.panels) > 0:
-            d64 = torch.as_tensor(self._strip_system(cfg, parity), dtype=torch.float64, device=self._gpu_device)
-            up = torch.as_tensor(np.asarray(cfg.wake.wake_up, dtype=np.int64), device=self._gpu_device)
-            lo = torch.as_tensor(np.asarray(cfg.wake.wake_lo, dtype=np.int64), device=self._gpu_device)
+            d64 = self._strip_system_device(cfg, parity)
+            up, lo = self._wake_index_device(cfg.wake)
             # The fold adds strip s to column up_s and subtracts it from column lo_s.
             ax += d64 @ (x64.index_select(0, up) - x64.index_select(0, lo))
         return -rhs.to(torch.float64) - ax
@@ -2598,10 +2735,39 @@ class PanelSolver:
         ValidityError
             If the only requested pressure solution cannot close.
         """
-        results = self._solve_conditions(conditions, grounds)
+        with self._device_scope():
+            results = self._solve_conditions(conditions, grounds)
         if len(results) == 1 and results[0].kutta_error:
             raise ValidityError(results[0].kutta_error)
         return results
+
+    @contextlib.contextmanager
+    def _device_scope(self):
+        """Hold the float64 matrices and strip copies of one gpu solve call on the solver.
+
+        The float32 Warp assembly keeps float64 blocks for the residual
+        products in the store of the call (see
+        :func:`ventorum.panel3d.kernels_warp._matrix_scope`). The solver
+        holds the store while the call runs, so the panel cache counts it.
+        At the end of the call it empties the store, drops the device
+        geometry that the call used and the device strip copies: nothing
+        of it stays on the device after the call.
+        """
+        if self.backend != "gpu" or self._float64_store is not None:
+            yield
+            return
+        from ventorum.panel3d.kernels_warp import _matrix_scope, _MatrixStore
+
+        store = _MatrixStore()
+        self._float64_store = store
+        try:
+            with _matrix_scope(store):
+                yield
+        finally:
+            store.close()
+            self._float64_store = None
+            self._gpu_strips.clear()
+            self._gpu_wake_index = None
 
     def _solve_conditions(self, conditions, grounds):
         """Keep pressure refusals in place, even in a one-case full-mesh group."""
@@ -2668,7 +2834,7 @@ class PanelSolver:
             if self._viscous_evaluator is not None:
                 for idx in indices:
                     results[idx] = self._viscous_evaluator(self, cfg, conds[idx])
-                cfg.strips.clear()
+                self._clear_strips(cfg)
             elif self.kutta == "morino":
                 size = max(1, _CONDITION_BATCH_BYTES // self._condition_bytes())
                 for start in range(0, len(indices), size):
@@ -2682,7 +2848,7 @@ class PanelSolver:
                 for idx in indices:
                     results[idx] = self._evaluate_pressure_result(cfg, conds[idx])
                 # Keep the strips for all conditions of the group, then drop them.
-                cfg.strips.clear()
+                self._clear_strips(cfg)
 
             self._protected_factors.clear()
             self._trim_factors()
