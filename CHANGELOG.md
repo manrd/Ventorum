@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Speed up the GPU path of the 3D panel method: reuse the uploaded panel geometry within a solve call, evaluate the wake strips of a configuration in one launch on the device, sum only the used source columns, and reuse the float64 blocks of the float32 assembly in the refinement products within a memory budget (single solve about 1.5 times and ground sweeps about 2 to 3.5 times faster, measured on a loaded machine). Nothing stays on the device after a call; results do not change.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
