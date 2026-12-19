@@ -10,6 +10,14 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Evaluate the induced velocities and the Trefftz-plane normal wash of all
+  cases of a lattice or lifting-line sweep in one batched parallel Numba
+  kernel call when a machine profile is active (vortex-lattice and linear
+  lifting-line sweeps about 1.15 times faster on a quiet machine). The
+  dispatch record says "numba-batch" for a kernel that ran batched.
+  Results are bit-identical. Without a machine profile the sweeps keep
+  one kernel call per case, so they do not pay the one-time compile of
+  the batched kernels.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
