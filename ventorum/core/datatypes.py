@@ -591,6 +591,10 @@ def _piecewise_values(x: np.ndarray, c: np.ndarray, columns: np.ndarray, alpha: 
         ``s = alpha - x[i]`` and the powers made by repeated products.
     """
     i = np.clip(np.searchsorted(x, alpha, side="right") - 1, 0, x.size - 2)
+    columns = np.asarray(columns)
+    if columns.size and not np.any(columns != columns[0]):
+        # One polynomial for all points: read its coefficient columns.
+        return _power_sum(c[:, :, int(columns[0])], i, alpha - x[i])
     s = alpha - x[i]
     k = c.shape[0]
     out = c[k - 1, i, columns] * 1.0
@@ -598,6 +602,26 @@ def _piecewise_values(x: np.ndarray, c: np.ndarray, columns: np.ndarray, alpha: 
     for p in range(1, k):
         z = z * s
         out = out + c[k - 1 - p, i, columns] * z
+    return out
+
+
+def _power_sum(c: np.ndarray, i: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Return ``sum_m c[k-1-m, i] s^m`` of one piecewise polynomial (see :func:`_piecewise_values`).
+
+    *c* has the shape ``(k, n - 1)``, *i* holds the interval and *s* the
+    offset [rad] of each point from the left breakpoint of its interval.
+    The order of the operations is that of :func:`_piecewise_values`, so
+    the values are the same bits: the first power is ``s`` itself
+    (``1.0 * s``), the next powers are repeated products, and the sum runs
+    from the constant term up.
+    """
+    k = c.shape[0]
+    out = c[k - 1][i] * 1.0
+    z = s
+    for p in range(1, k):
+        if p > 1:
+            z = z * s
+        out = out + c[k - 1 - p][i] * z
     return out
 
 
@@ -655,6 +679,13 @@ class _LiftLookup:
                 np.asarray(g["cols"], dtype=np.intp),
                 g["gap"],
             ))
+        # The usual case: one polar for all entries (one group, one column,
+        # no gap mask). The call then reads the two coefficient columns.
+        self._single = None
+        if len(self.groups) == 1 and self.handled.all():
+            entries, x, c, dc, cols, gap = self.groups[0]
+            if not gap and c.shape[2] == 1 and np.array_equal(entries, np.arange(self.n)):
+                self._single = (x, np.ascontiguousarray(c[:, :, 0]), np.ascontiguousarray(dc[:, :, 0]))
 
     def __call__(self, alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return the lift coefficient [-] and the lift slope [1/rad] at the angles *alpha* [rad].
@@ -662,6 +693,14 @@ class _LiftLookup:
         The values of the entries that are not handled are NaN.
         """
         alpha = np.asarray(alpha, dtype=float)
+        if self._single is not None and alpha.shape == (self.n,):
+            # The same operations as the general path below for one column.
+            x, c, dc = self._single
+            lo, hi = x[0], x[-1]
+            ac = np.clip(alpha, lo, hi)
+            i = np.clip(np.searchsorted(x, ac, side="right") - 1, 0, x.size - 2)
+            s = ac - x[i]
+            return _power_sum(c, i, s), np.where((alpha >= lo) & (alpha <= hi), _power_sum(dc, i, s), 0.0)
         cl = np.full(self.n, np.nan)
         slope = np.full(self.n, np.nan)
         for entries, x, c, dc, cols, gap in self.groups:

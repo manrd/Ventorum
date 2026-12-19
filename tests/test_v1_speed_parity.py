@@ -610,6 +610,92 @@ def test_shared_load_geometry_needs_the_same_field_objects():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Lift lookup: the single-column path gives the bits of the general path
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _general_values(x, c, columns, alpha):
+    """Return the values of stacked piecewise polynomials with the general column path (reference)."""
+    i = np.clip(np.searchsorted(x, alpha, side="right") - 1, 0, x.size - 2)
+    s = alpha - x[i]
+    k = c.shape[0]
+    out = c[k - 1, i, columns] * 1.0
+    z = np.ones_like(s)
+    for p in range(1, k):
+        z = z * s
+        out = out + c[k - 1 - p, i, columns] * z
+    return out
+
+
+def _general_lookup(lookup, alpha):
+    """Return the lift and slope of a lookup through the general path of each group (reference)."""
+    cl = np.full(lookup.n, np.nan)
+    slope = np.full(lookup.n, np.nan)
+    for entries, x, c, dc, cols, _ in lookup.groups:
+        a = alpha[entries]
+        lo, hi = x[0], x[-1]
+        ac = np.clip(a, lo, hi)
+        cl[entries] = _general_values(x, c, cols, ac)
+        slope[entries] = np.where((a >= lo) & (a <= hi), _general_values(x, dc, cols, ac), 0.0)
+    return cl, slope
+
+
+def _angles(rng, n, knots):
+    """Return angles [rad] inside and outside the table, at knots, at the ends and a NaN."""
+    a = rng.uniform(knots[0] - 0.3, knots[-1] + 0.3, n)
+    pick = rng.random(n) < 0.3
+    a[pick] = rng.choice(knots, int(pick.sum()))
+    a[:3] = (knots[0], knots[-1], np.nan)
+    return a
+
+
+@pytest.mark.parametrize("circulation", [False, True])
+def test_lift_lookup_single_column_gives_the_same_bits(circulation):
+    """One polar for all strips: the fast path gives the bits of the general path."""
+    from ventorum.core.datatypes import _LiftLookup, _piecewise_values
+
+    rng = np.random.default_rng(3)
+    base = _stalling_table()
+    polar = dt.TabulatedAirfoil(name="circ", alpha=base.alpha, Cl_data=base.Cl_data, Cd_data=base.Cd_data,
+                                Cl_circulation_data=1.03 * base.Cl_data + 0.01)
+    for n in (1, 2, 16, 33):
+        lookup = _LiftLookup([polar] * n, [circulation] * n)
+        assert lookup._single is not None
+        for _ in range(30):
+            alpha = _angles(rng, n, polar.tables()[0]) if n > 3 else rng.uniform(-0.5, 0.8, n)
+            got = lookup(alpha)
+            want = _general_lookup(lookup, alpha)
+            for g, w in zip(got, want):
+                assert g.tobytes() == w.tobytes()
+        entries, x, c, dc, cols, _ = lookup.groups[0]
+        a = _angles(rng, 50, x)
+        a = np.clip(a, x[0], x[-1])
+        for coefficients in (c, dc):
+            assert (_piecewise_values(x, coefficients, np.zeros(50, dtype=np.intp), a).tobytes()
+                    == _general_values(x, coefficients, np.zeros(50, dtype=np.intp), a).tobytes())
+
+
+def test_lift_lookup_general_groups_keep_their_bits():
+    """Several polars, a linear airfoil and a gap mask keep the general path and its bits."""
+    from ventorum.core.datatypes import _LiftLookup
+
+    rng = np.random.default_rng(4)
+    a = _stalling_table()
+    b = _linear_table()
+    gap = _stalling_table()
+    gap.gap_mask = np.zeros(gap.tables()[0].size - 1, dtype=bool)
+    for polars in ([a, b, a, b], [a, dt.LinearAirfoil(), a], [gap, gap], [a, a, b]):
+        lookup = _LiftLookup(polars, [False] * len(polars))
+        for _ in range(20):
+            alpha = rng.uniform(-0.5, 0.8, len(polars))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                got = lookup(alpha)
+            want = _general_lookup(lookup, alpha)
+            for g, w in zip(got, want):
+                assert g.tobytes() == w.tobytes()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Crossings of the post-stall trajectory with the lift curve
 # ═══════════════════════════════════════════════════════════════════════════════
 
