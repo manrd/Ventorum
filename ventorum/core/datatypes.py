@@ -130,6 +130,96 @@ def _copy_table(value: Any) -> Any:
     return np.array(value, dtype=float)
 
 
+class _PchipCache(dict):
+    """Interpolation curves of one airfoil, built when first read (private).
+
+    A read of a missing key calls *build* and keeps the value. ``in``
+    reports a key that can be built, also before it is. ``keys``,
+    ``items``, ``values`` and iteration build every possible key first,
+    so a copy of the mapping is complete.
+
+    Parameters
+    ----------
+    possible : sequence of str
+        Keys that *build* can make.
+    build : callable
+        Function that returns the curve of a key.
+    """
+
+    def __init__(self, possible: Any, build: Any) -> None:
+        super().__init__()
+        self._possible = frozenset(possible)
+        self._build = build
+
+    def __missing__(self, key: str) -> Any:
+        if key not in self._possible:
+            raise KeyError(key)
+        value = self._build(key)
+        self[key] = value
+        return value
+
+    def __contains__(self, key: object) -> bool:
+        return dict.__contains__(self, key) or key in self._possible
+
+    def _complete(self) -> None:
+        for key in self._possible:
+            self[key]
+
+    def keys(self):
+        self._complete()
+        return dict.keys(self)
+
+    def items(self):
+        self._complete()
+        return dict.items(self)
+
+    def values(self):
+        self._complete()
+        return dict.values(self)
+
+    def __iter__(self):
+        self._complete()
+        return dict.__iter__(self)
+
+    def __reduce__(self):
+        # A complete plain dict: the builder is not picklable.
+        return (dict, (dict(self),))
+
+
+def _pchip_cache(af: TabulatedAirfoil) -> _PchipCache:
+    """Return the lazy interpolation cache of *af* (private).
+
+    The keys are ``Cl`` and ``dCl``, ``Cd``, ``Cm`` when there is moment
+    data, and ``Clc`` and ``dClc`` when there is circulation lift. A curve
+    is built when it is first read.
+    """
+    from scipy.interpolate import PchipInterpolator
+
+    a, cl, cd, cm = af._prepare_arrays()
+    circulation = af._prepared_circulation
+    possible = ["Cl", "dCl", "Cd"]
+    if cm is not None:
+        possible.append("Cm")
+    if circulation is not None:
+        possible += ["Clc", "dClc"]
+
+    def build(key: str):
+        if key == "Cl":
+            return PchipInterpolator(a, np.asarray(cl, dtype=float), extrapolate=False)
+        if key == "dCl":
+            return cache["Cl"].derivative()
+        if key == "Cd":
+            return PchipInterpolator(a, np.asarray(cd, dtype=float), extrapolate=False)
+        if key == "Cm":
+            return PchipInterpolator(a, np.asarray(cm, dtype=float), extrapolate=False)
+        if key == "Clc":
+            return PchipInterpolator(a, np.asarray(circulation, dtype=float), extrapolate=False)
+        return cache["Clc"].derivative()
+
+    cache = _PchipCache(possible, build)
+    return cache
+
+
 @dataclass(slots=True)
 class TabulatedAirfoil:
     """Nonlinear aerodynamic model from polar-data tables.
@@ -313,21 +403,14 @@ class TabulatedAirfoil:
     # derivative (needed by Newton's method near the maximum lift) and no
     # overshoot between the points. Outside the table the end values are kept.
     def _pchip(self) -> dict:
-        a, cl, cd, cm = self._prepare_arrays()
-        if self._interp is None:
-            from scipy.interpolate import PchipInterpolator
+        """Return the interpolation curves, built when first read.
 
-            f = {
-                "Cl": PchipInterpolator(a, np.asarray(cl, dtype=float), extrapolate=False),
-                "Cd": PchipInterpolator(a, np.asarray(cd, dtype=float), extrapolate=False),
-            }
-            if cm is not None:
-                f["Cm"] = PchipInterpolator(a, np.asarray(cm, dtype=float), extrapolate=False)
-            f["dCl"] = f["Cl"].derivative()
-            if self._prepared_circulation is not None:
-                f["Clc"] = PchipInterpolator(a, np.asarray(self._prepared_circulation, dtype=float), extrapolate=False)
-                f["dClc"] = f["Clc"].derivative()
-            self._interp = f
+        The keys are ``Cl`` and ``dCl``, ``Cd``, ``Cm`` when there is
+        moment data, and ``Clc`` and ``dClc`` when there is circulation
+        lift. The values are those of an eager build of every curve.
+        """
+        if self._interp is None:
+            self._interp = _pchip_cache(self)
         return self._interp
 
     # -- gaps -----------------------------------------------------------------------
@@ -508,7 +591,7 @@ def _same_interpolation(af: Any) -> bool:
     )
 
 
-def _build_pchip_batch(airfoils: Any) -> None:
+def _build_pchip_batch(airfoils: Any, keys: Any = None) -> None:
     """Build the cached interpolation of many tabulated airfoils together.
 
     The airfoils that have the same sorted angles and the same tables
@@ -525,9 +608,18 @@ def _build_pchip_batch(airfoils: Any) -> None:
         without a cached interpolation are used: the exact type, or a
         subclass that keeps its tables and interpolation (see
         :func:`_same_interpolation`).
+    keys : iterable of str or None
+        Interpolation curves to build now (``Cl``, ``dCl``, ``Cd``,
+        ``Cm``, ``Clc``, ``dClc``). The other curves of the airfoils are
+        built when first read. None builds every curve.
     """
     from scipy.interpolate import PchipInterpolator, PPoly
 
+    wanted = None if keys is None else set(keys)
+    if wanted is not None and "dCl" in wanted:
+        wanted.add("Cl")
+    if wanted is not None and "dClc" in wanted:
+        wanted.add("Clc")
     groups: dict[tuple, list[TabulatedAirfoil]] = {}
     seen: set[int] = set()
     for af in airfoils:
@@ -554,17 +646,17 @@ def _build_pchip_batch(airfoils: Any) -> None:
         built = {
             name: PchipInterpolator(a, np.stack([np.asarray(c, dtype=float) for c in cols], axis=1),
                                     extrapolate=False)
-            for name, cols in columns.items()
+            for name, cols in columns.items() if wanted is None or name in wanted
         }
-        built["dCl"] = built["Cl"].derivative()
-        if has_circ:
+        if wanted is None or "dCl" in wanted:
+            built["dCl"] = built["Cl"].derivative()
+        if has_circ and (wanted is None or "dClc" in wanted):
             built["dClc"] = built["Clc"].derivative()
         for j, af in enumerate(members):
-            f = {
-                name: PPoly.construct_fast(np.ascontiguousarray(pp.c[:, :, j]), pp.x, extrapolate=False)
-                for name, pp in built.items()
-            }
-            object.__setattr__(af, "_interp", f)
+            cache = af._interp if isinstance(af._interp, _PchipCache) else _pchip_cache(af)
+            for name, pp in built.items():
+                cache[name] = PPoly.construct_fast(np.ascontiguousarray(pp.c[:, :, j]), pp.x, extrapolate=False)
+            object.__setattr__(af, "_interp", cache)
 
 
 def _piecewise_values(x: np.ndarray, c: np.ndarray, columns: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -648,7 +740,12 @@ class _LiftLookup:
     def __init__(self, airfoils: Any, circulation: Any) -> None:
         airfoils = list(airfoils)
         circ = np.asarray(circulation, dtype=bool)
-        _build_pchip_batch([af for af, c in zip(airfoils, circ) if _same_interpolation(af)])
+        # Only the curves that this lookup reads now; the others on first read.
+        wanted: set[str] = set()
+        for af, c in zip(airfoils, circ):
+            if _same_interpolation(af):
+                wanted.update(("Clc", "dClc") if c else ("Cl", "dCl"))
+        _build_pchip_batch([af for af, c in zip(airfoils, circ) if _same_interpolation(af)], wanted)
         self.n = len(airfoils)
         self.handled = np.zeros(self.n, dtype=bool)
         groups: dict[tuple, dict] = {}

@@ -695,6 +695,48 @@ def test_lift_lookup_general_groups_keep_their_bits():
                 assert g.tobytes() == w.tobytes()
 
 
+def test_pchip_curves_are_built_when_read():
+    """A read builds one curve; membership and a copy report every curve, with the eager values."""
+    from scipy.interpolate import PchipInterpolator
+
+    from ventorum.core.datatypes import _LiftLookup, _PchipCache
+
+    base = _stalling_table()
+    polar = dt.TabulatedAirfoil(name="lazy", alpha=base.alpha, Cl_data=base.Cl_data, Cd_data=base.Cd_data,
+                                Cm_data=-0.04 + 0.005 * base.Cl_data,
+                                Cl_circulation_data=1.02 * base.Cl_data + 0.01)
+    lookup = _LiftLookup([polar], [False])
+    del lookup
+    f = polar._pchip()
+    assert isinstance(f, _PchipCache)
+    assert "Cm" in f and "dClc" in f           # possible, also before they are built
+    assert set(dict.keys(f)) == {"Cl", "dCl"}  # only the curves that the lookup reads
+    complete = dict(f)                          # a copy completes the mapping
+    assert set(complete) == {"Cl", "dCl", "Cd", "Cm", "Clc", "dClc"}
+    assert set(dict.keys(f)) == set(complete)
+    a, cl, cd, cm = polar._prepare_arrays()
+    eager = {
+        "Cl": PchipInterpolator(a, cl, extrapolate=False),
+        "Cd": PchipInterpolator(a, cd, extrapolate=False),
+        "Cm": PchipInterpolator(a, cm, extrapolate=False),
+        "Clc": PchipInterpolator(a, polar._prepared_circulation, extrapolate=False),
+    }
+    eager["dCl"] = eager["Cl"].derivative()
+    eager["dClc"] = eager["Clc"].derivative()
+    for name, want in eager.items():
+        got = f[name]
+        assert np.array_equal(got.c, want.c) and np.array_equal(got.x, want.x), name
+    # A longer table of the same data keeps one group: only the read curves are built.
+    other = _stalling_table()
+    pair = _LiftLookup([other, _stalling_table()], [False, False])
+    del pair
+    assert set(dict.keys(other._interp)) == {"Cl", "dCl"}
+    assert np.array_equal(other._interp["Cd"].c, PchipInterpolator(a, cd, extrapolate=False).c)
+    # New data clears the cache.
+    other.Cd_data = other.Cd_data * 2.0
+    assert other._interp is None
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Strip loops: the vectorised forms give the bits of the loops
 # ═══════════════════════════════════════════════════════════════════════════════
