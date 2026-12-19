@@ -10,6 +10,14 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Load the public names of `ventorum` on first access and import PyTorch
+  only when a device decision or a GPU path needs it. `import ventorum`
+  is about 12 to 20 times faster, and a first CPU solve no longer pays the
+  PyTorch import. The public names, `__all__` and `dir(ventorum)` are the
+  same as before; `ventorum.ground_effect` stays the agent function in
+  every import order. The hardware scan asks nvidia-smi when PyTorch is
+  not loaded or gives no usable GPU, so the machine fingerprint does not
+  depend on the import order. Results are unchanged.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
