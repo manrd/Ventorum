@@ -77,6 +77,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import sys
 import threading
 import warnings
 from functools import lru_cache
@@ -488,7 +489,10 @@ def cost_model(family: str):
                    "Ventorum ignores it and uses the built-in dispatch rule. Run ventorum-tune again.")
         return None
     name = tuned_setting("gpu", "name", default=None)
-    if isinstance(name, str) and name and available():
+    # The name check needs PyTorch. It runs when PyTorch is loaded, and the
+    # device decision loads it only for a GPU decision: a CPU decision must
+    # not pay the import (see use_gpu).
+    if isinstance(name, str) and name and "torch" in sys.modules and available():
         _check_model_gpu(name)
     return model
 
@@ -659,20 +663,32 @@ def use_gpu(
         why = unavailable_reason() or kernels_reason(kfam)
         _warn_once("device.gpu", f"VENTORUM_DEVICE=gpu requested a GPU, but Ventorum uses the CPU. {why}")
         return (False, f"GPU requested but unavailable: {why}") if return_reason else False
-    if not available() or not has_kernels(kfam):
-        why = unavailable_reason() or kernels_reason(kfam)
-        return (False, f"GPU is not available: {why}") if return_reason else False
     if family == "panel3d":
+        if not available() or not has_kernels(kfam):
+            why = unavailable_reason() or kernels_reason(kfam)
+            return (False, f"GPU is not available: {why}") if return_reason else False
         return _use_gpu_panel3d(work, n_cases, n_panels, return_reason)
+    # The cost model decides first: it reads the machine profile and needs no
+    # PyTorch import. When it keeps the solve on the CPU, do not import
+    # PyTorch or Warp to ask whether the GPU can run (that import is the
+    # largest part of a first solve).
     model = cost_model(family) if n_panels is not None else None
     if model is not None:
         t_gpu = estimate_time(model, "gpu", n_panels, n_cases)
         t_cpu = estimate_time(model, "cpu", n_panels, n_cases)
-        decision = t_gpu < t_cpu
+        if t_gpu >= t_cpu:
+            if not return_reason:
+                return False
+            return False, f"auto: GPU cost model {t_gpu * 1e3:.1f} ms >= CPU {t_cpu * 1e3:.1f} ms"
+        if not available() or not has_kernels(kfam):
+            why = unavailable_reason() or kernels_reason(kfam)
+            return (False, f"GPU is not available: {why}") if return_reason else False
         if not return_reason:
-            return decision
-        op = "<" if decision else ">="
-        return decision, f"auto: GPU cost model {t_gpu * 1e3:.1f} ms {op} CPU {t_cpu * 1e3:.1f} ms"
+            return True
+        return True, f"auto: GPU cost model {t_gpu * 1e3:.1f} ms < CPU {t_cpu * 1e3:.1f} ms"
+    if not available() or not has_kernels(kfam):
+        why = unavailable_reason() or kernels_reason(kfam)
+        return (False, f"GPU is not available: {why}") if return_reason else False
     mw = min_work(family)
     mc = min_cases(family)
     decision = work >= mw or n_cases >= mc

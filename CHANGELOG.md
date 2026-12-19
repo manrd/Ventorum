@@ -16,6 +16,14 @@ a minor version can change a public interface.
 - Compute the 3D panel pair influences of the Numba kernel for blocks of target points, with the panel values loaded once per block and one far-field frame for both influence matrices (about 1.4 to 1.7 times faster per pair-kernel call from about 1500 panels, measured at 1 to 4 threads on a loaded machine). Results do not change.
 - Speed up the GPU path of the 3D panel method: reuse the uploaded panel geometry within a solve call, evaluate the wake strips of a configuration in one launch on the device, sum only the used source columns, and reuse the float64 blocks of the float32 assembly in the refinement products within a memory budget (single solve about 1.5 times and ground sweeps about 2 to 3.5 times faster, measured on a loaded machine). Nothing stays on the device after a call; results do not change.
 - Solve all unit onsets of a 3D panel parity system in one multi-column LU solve, compute the gradients of all conditions in one superposition, reuse the wake-response gradients and the Trefftz factors of a pressure-Kutta group, and reuse the trailing-edge distances in the streamwise chord search (sweeps and pressure sweeps about 6 to 11 % faster; much faster with the PyTorch LU under CPU load). The CPU LU tuner step now times a real solve at two thread counts. Results change only at round-off (at most 3e-14).
+- Load the public names of `ventorum` on first access and import PyTorch
+  only when a device decision or a GPU path needs it. `import ventorum`
+  is about 12 to 20 times faster, and a first CPU solve no longer pays the
+  PyTorch import. The public names, `__all__` and `dir(ventorum)` are the
+  same as before; `ventorum.ground_effect` stays the agent function in
+  every import order. The hardware scan asks nvidia-smi when PyTorch is
+  not loaded or gives no usable GPU, so the machine fingerprint does not
+  depend on the import order. Results are unchanged.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
