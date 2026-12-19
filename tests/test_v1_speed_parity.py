@@ -996,6 +996,40 @@ def test_crossings_of_special_cubics():
                 assert abs(float(line.curve(g))) <= 1e-6, (coefficients, g, got, want)
 
 
+def test_crossings_keep_both_roots_of_an_unsorted_interval():
+    """A quadratic piece whose reference roots come back in descending order keeps both roots.
+
+    scipy ``PPoly.solve`` returns the roots of one interval in no fixed
+    order: for this piece it gives the larger root first. A deduplication
+    of the unsorted list (``np.diff(roots) > 1e-12``) drops the smaller,
+    real root, so the crossings must sort first.
+    """
+    from scipy.interpolate import PPoly
+
+    from ventorum.viscous.alpha_correction import _SectionTrajectory
+
+    # One quadratic piece (zero cubic coefficient) on [0, 2.08395885] rad.
+    coefficients = np.array([0.0, -0.81318626, 0.0495138, -0.23467029]).reshape(4, 1)
+    x = np.array([0.0, 2.08395885])
+    intercept = -0.23461561252814936
+    part = PPoly(coefficients, x, extrapolate=False)
+    raw = part.solve(intercept, discontinuity=False)
+    # The case is only meaningful if the reference solver gives the roots
+    # in descending order.
+    assert raw.size == 2 and raw[0] > raw[1], raw
+
+    line = object.__new__(_SectionTrajectory)
+    line.curve = part
+    y = line.curve(line.curve.x)
+    line.low, line.high = np.minimum(y[1:], y[:-1]) - 1.0, np.maximum(y[1:], y[:-1]) + 1.0
+    line._pieces = {}
+    got = line.crossings(intercept)
+    assert got.size == 2, got
+    assert np.all(np.diff(got) > 0.0), got
+    np.testing.assert_allclose(got, np.sort(raw), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(line.curve(got), intercept, rtol=0, atol=1e-12)
+
+
 if __name__ == "__main__":
     import os
     import tempfile

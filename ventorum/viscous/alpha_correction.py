@@ -2237,6 +2237,9 @@ class _SectionTrajectory:
                     roots.append(lo if r < lo else (hi if r > hi else r))
         if len(roots) <= 1:
             return np.asarray(roots, dtype=float)
+        # The per-interval roots of PPoly.solve are not always sorted (a
+        # quadratic piece can give them in descending order). Sort before
+        # the deduplication, or it drops a real root of an unsorted pair.
         roots.sort()
         out = [roots[0]]
         previous = roots[0]
