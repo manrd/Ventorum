@@ -13,6 +13,8 @@ angles of attack) and a 4 x 4 sweep of an aircraft with a body and a T-tail.
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import pytest
 
@@ -260,20 +262,39 @@ def test_shared_probe_search_equals_the_public_search():
         assert shared == find_bank_strike_limit(aircraft, settings, h, alpha, beta, rp, "min")
 
 
-def test_sweep_runs_the_searches_in_the_case_pool(cpu_orders, monkeypatch):
-    """The thread backend sends the (height, angle) searches through run_cases; the serial one does not."""
-    calls = []
-    orig = ge_sweep.run_cases
+def test_sweep_runs_the_searches_in_the_calling_thread_with_one_probe(cpu_orders, monkeypatch):
+    """Every backend runs the (height, angle) searches one by one in the calling thread, with one probe.
 
-    def spy(func, items, n_panels=None, n_jobs="auto"):
-        items = list(items)
-        calls.append((func.__name__, len(items)))
-        return orig(func, items, n_panels, n_jobs)
+    A search is many small numpy calls that hold the GIL, so a worker pool
+    makes the search block slower. The sweep builds the clearance probe once
+    and gives the same lattice to every search.
+    """
+    seen = []
+    orig = ge_sweep._bank_strike_limit
 
-    monkeypatch.setattr(ge_sweep, "run_cases", spy)
+    def spy(*args, **kwargs):
+        seen.append((threading.get_ident(), kwargs.get("probe")))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(ge_sweep, "_bank_strike_limit", spy)
     aircraft = vt.Aircraft(name="Wing", surfaces=[_rect_wing()])
     settings = _settings(16, n_chord=2)
-    vt.GroundEffectSweep(aircraft, settings=settings, backend="serial").run_sweep([0.5, 1.0], [0.0, 4.0])
+    for backend, n_jobs in (("serial", 1), ("thread", 2)):
+        seen.clear()
+        vt.GroundEffectSweep(aircraft, settings=settings, backend=backend, n_jobs=n_jobs).run_sweep(
+            [0.5, 1.0], [0.0, 4.0])
+        assert len(seen) == 4, backend
+        assert {ident for ident, _ in seen} == {threading.get_ident()}, backend
+        probe = seen[0][1]
+        assert probe is not None and all(other is probe for _, other in seen), backend
+
+
+def test_sweep_refuses_an_invalid_backend_before_the_searches(monkeypatch):
+    """An invalid backend raises ValueError before any search or solve runs."""
+    calls = []
+    monkeypatch.setattr(ge_sweep, "_bank_strike_limit", lambda *args, **kwargs: calls.append(args) or 0.0)
+    aircraft = vt.Aircraft(name="Wing", surfaces=[_rect_wing()])
+    sweep = vt.GroundEffectSweep(aircraft, settings=_settings(16, n_chord=2), backend="pool")
+    with pytest.raises(ValueError, match="backend='pool'"):
+        sweep.run_sweep([0.5, 1.0], [0.0, 4.0])
     assert calls == []
-    vt.GroundEffectSweep(aircraft, settings=settings, backend="thread", n_jobs=2).run_sweep([0.5, 1.0], [0.0, 4.0])
-    assert calls == [("search", 4)]

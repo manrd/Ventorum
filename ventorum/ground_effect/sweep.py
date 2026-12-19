@@ -721,24 +721,15 @@ class GroundEffectSweep:
         found = np.zeros(shape, dtype=bool)
         limits: dict[tuple[int, int], float] = {}
         if compute_strike_limit:
-            pairs = [(hi, ai) for hi in range(shape[0]) for ai in range(shape[1])]
             # One clearance probe for all the searches (None keeps the lookup of each search).
             probe = ground_probe_lattice(ac, sett) if sett.n_chord is not None else None
-
-            def search(pair: tuple[int, int]) -> tuple[tuple[int, int], float]:
-                hi, ai = pair
-                return pair, _bank_strike_limit(
-                    ac, sett, float(h_arr[hi]), float(a_arr[ai]), 0.0, rp, height_ref,
-                    max_bank_deg=MAX_BANK_DEG, probe=probe)
-
-            # The searches are independent cases like the solves: run them with
-            # the same plan (the same worker pool and n_jobs). Each search keeps
-            # its own arithmetic, so its limit does not depend on the order.
-            if backend == "serial":
-                searched = [search(pair) for pair in pairs]
-            else:
-                searched = run_cases(search, pairs, estimate_panels(ac, sett), self.n_jobs)
-            limits = dict(searched)
+            # The searches run one by one in this thread for every backend. A search is
+            # many small numpy calls that hold the GIL, so a worker pool is slower.
+            for hi, hv in enumerate(h_arr):
+                for ai, av in enumerate(a_arr):
+                    limits[(hi, ai)] = _bank_strike_limit(
+                        ac, sett, float(hv), float(av), 0.0, rp, height_ref,
+                        max_bank_deg=MAX_BANK_DEG, probe=probe)
 
         cases = [(hi, ai, pi) for hi in range(shape[0]) for ai in range(shape[1]) for pi in range(shape[2])]
         gpu_reason: list[str] = []
