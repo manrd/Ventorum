@@ -10,6 +10,14 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Share the fixed part of the vortex-lattice kernels between the cases of
+  a sweep: the parallel angle sweep fills the kernel cache once before the
+  workers start, `solve_vlm_batch` solves the cases of one unknown map in
+  one group, and the lattice batch shares the kernel cache (sideslip and
+  mixed batches 1.4 to 2.2 times faster, static and rate derivatives 1.1 to
+  1.25 times faster, wing-tail alpha sweep about 1.09 times faster). The
+  alpha sweeps stay bit-identical; batched sideslip and derivative cases
+  change at round-off (at most about 2e-15 relative).
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
