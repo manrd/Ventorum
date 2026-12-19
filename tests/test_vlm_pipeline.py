@@ -2,9 +2,11 @@
 """Vortex-lattice single-solve and sweep pipelines.
 
 Every check compares bits (``numpy.array_equal``), never with a tolerance,
-except the torch backend in ground effect, which is not reproducible to the
-bit from one run to the next (also before the batched pipelines): there each
-angle of the sweep is compared with a relative tolerance of 1e-12:
+except two paths: the torch backend in ground effect, which is not
+reproducible to the bit from one run to the next (also before the batched
+pipelines), and the agent polar, whose batch shares the kernel cache of the
+lattice (the fixed part and the wake part are added in a different order).
+Those two are compared with a relative tolerance of 1e-12:
 
 * A vortex-lattice sweep out of ground effect gives each angle the result of
   the kernel-cache path that existed before (``solve_lattice`` on a lattice
@@ -214,7 +216,13 @@ def test_alpha_sweep_of_vlm_keeps_its_results(n_jobs):
 
 
 def test_agent_polar_of_vlm_equals_single_solves():
-    """The agent polar tool of a small vortex lattice equals vt.analyze per angle, to the bit."""
+    """The agent polar tool of a small vortex lattice equals vt.analyze per angle, to round-off.
+
+    The batch shares the kernel cache of the lattice, so its fixed part and
+    wake part are added in a different order than in a single solve. The
+    differences are about 1e-16 relative (largest 5.7e-14 absolute on a strip
+    lift).
+    """
     from ventorum.agent import tools
     from ventorum.agent.schemas import build_aircraft_from_spec
 
@@ -226,7 +234,7 @@ def test_agent_polar_of_vlm_equals_single_solves():
     rows = tools._batched_polar(ac, sett, conds, alphas)
     for (_, res, err, _), fc in zip(rows, conds):
         assert err is None
-        _assert_same_result(res, vt.analyze(ac.clone(), fc, sett))
+        _assert_close_result(res, vt.analyze(ac.clone(), fc, sett))
     out = tools.polar_sweep(spec, -2.0, 6.0, 4.0, flight_condition={"V_inf_m_s": 30.0},
                             settings={"solver": "vlm", "n_panels": 8, "n_chord": 4})
     assert out["status"] == "success"

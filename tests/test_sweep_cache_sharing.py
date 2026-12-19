@@ -5,6 +5,10 @@
   fills its kernel cache (the fixed influence matrix and the fixed load
   velocity tensor) once, before the other angles start. Its results have
   the bits of the serial sweep and the dispatch record of the pool.
+* :meth:`ventorum.solvers.lattice_base.LatticeSolver.solve_batch` of the
+  vortex lattice gives the free-air cases a kernel cache when the lattice has
+  none. The results equal the single solves to round-off. Without the cache
+  (cache limit 0) they have the bits of the single solves.
 * :func:`ventorum.solvers.core.solve_vlm_batch` solves the cases of each
   unknown map together, also when the maps of the batch are different. A case
   with its own matrix keeps the bits of :func:`ventorum.solvers.core.solve_vlm`.
@@ -19,8 +23,10 @@ the same terms in a different order).
 from __future__ import annotations
 
 import collections
+import gc
 import importlib.util
 import warnings
+import weakref
 
 import numpy as np
 import pytest
@@ -222,6 +228,227 @@ def test_parallel_alpha_sweep_fills_the_fixed_part_once(backend, monkeypatch):
         assert r.details["dispatch"]["workers"] == plan.workers
         assert r.details["dispatch"]["threads"] == plan.threads_per_worker
         assert r.details["lattice"].kernel_cache is None
+
+
+# ---------------------------------------------------------------------------
+# solve_batch of the vortex lattice: kernel cache for the free-air cases
+# ---------------------------------------------------------------------------
+
+BATCH_CASES = {
+    # One unknown map, a wake direction per case.
+    "alpha": ({}, [{"alpha": np.radians(a)} for a in (-2.0, 3.0, 8.0)]),
+    # Sideslip: the map without symmetry.
+    "sideslip": ({}, [{"alpha": np.radians(4.0), "beta": np.radians(b)} for b in (1.0, 3.0, 6.0)]),
+    # The cases of the static derivatives: two maps.
+    "alpha and beta steps": ({}, STATIC_STEPS),
+    # Compressible: the stretched lattice has no kernel cache.
+    "mach": ({"mach": 0.3}, [{"alpha": np.radians(a)} for a in (0.0, 4.0)]),
+}
+
+
+@pytest.mark.parametrize("backend", COMPILED)
+@pytest.mark.parametrize("case", list(BATCH_CASES))
+def test_vlm_batch_equals_single_solves(backend, case):
+    """A vortex-lattice batch equals the single solves to round-off; the kernel cache is the only difference."""
+    V.set_kernel_backend(backend)
+    base_kw, items = BATCH_CASES[case]
+    ac = _wing_and_tail()
+    st = vt.SolverSettings(solver_type="vlm", n_chord=4)
+    conds = [vt.FlightCondition(V_inf=30.0, **base_kw, **kw) for kw in items]
+    solver, lattice, refs, rp = _setup(ac, st, conds[0])
+    main = ac.main_surface_index()
+    singles = _singles(solver, lattice, conds, st, refs, rp, main)
+    batch = _batch(solver, lattice, conds, st, refs, rp, main)
+    assert lattice.kernel_cache is None
+    for r, s in zip(batch, singles):
+        assert_same_result(r, s, RTOL)
+    # Without the cache (limit 0 bytes) the batch has the bits of the single solves.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(V, "_CACHE_LIMIT_BYTES", 0)
+        plain = _batch(solver, lattice, conds, st, refs, rp, main)
+    for r, s in zip(plain, singles):
+        assert_same_result(r, s)
+
+
+def test_vlm_batch_computes_the_fixed_part_once_per_unknown_map(monkeypatch):
+    """The batch computes the fixed matrix and the fixed load tensor once for each unknown map."""
+    V.set_kernel_backend("numba")
+    calls = _kernel_spy(monkeypatch)
+    _, items = BATCH_CASES["alpha and beta steps"]
+    ac = _wing_and_tail()
+    st = vt.SolverSettings(solver_type="vlm", n_chord=4)
+    conds = [vt.FlightCondition(V_inf=30.0, **kw) for kw in items]
+    solver, lattice, refs, rp = _setup(ac, st, conds[0])
+    _batch(solver, lattice, conds, st, refs, rp, ac.main_surface_index())
+    assert calls[("normal_influence_kernel", 1)] == 2      # symmetric map and full map
+    assert calls[("normal_influence_kernel", 0)] == 0      # no full matrix without the cache
+    assert calls[("normal_influence_kernel", 2)] == len(conds)
+    # The loads use the full map for all cases (with or without the symmetric fold).
+    assert calls[("velocity_tensor_kernel", 1)] == 2
+
+
+def test_vlm_batch_does_not_keep_its_kernel_cache(monkeypatch):
+    """The batch frees its kernel cache; a later single solve gives the bits of a solve on a new lattice."""
+    made = []
+
+    class Tracked(V.KernelCache):
+        __slots__ = ()
+
+        def __init__(self):
+            super().__init__()
+            made.append(weakref.ref(self))
+
+    monkeypatch.setattr(V, "KernelCache", Tracked)
+    V.set_kernel_backend("numba")
+    _, items = BATCH_CASES["alpha and beta steps"]
+    ac = _wing_and_tail()
+    st = vt.SolverSettings(solver_type="vlm", n_chord=4)
+    conds = [vt.FlightCondition(V_inf=30.0, **kw) for kw in items]
+    solver, lattice, refs, rp = _setup(ac, st, conds[0])
+    main = ac.main_surface_index()
+    res = _batch(solver, lattice, conds, st, refs, rp, main)
+    gc.collect()
+    assert len(made) == 1
+    assert made[0]() is None, "the results keep the kernel cache of the batch alive"
+    assert lattice.kernel_cache is None
+    assert all(r.details["lattice"].kernel_cache is None for r in res)
+    # A single solve after the batch uses no cache: the bits of a new lattice.
+    _, fresh, _, _ = _setup(_wing_and_tail(), st, conds[0])
+    assert_same_result(_singles(solver, lattice, conds[3:4], st, refs, rp, main)[0],
+                       _singles(solver, fresh, conds[3:4], st, refs, rp, main)[0])
+
+
+def test_vlm_batch_uses_the_kernel_cache_of_the_caller(monkeypatch):
+    """A lattice that has a kernel cache (a sweep) keeps it: the batch fills it and opens no other cache."""
+    made = []
+
+    class Tracked(V.KernelCache):
+        __slots__ = ()
+
+        def __init__(self):
+            super().__init__()
+            made.append(1)
+
+    V.set_kernel_backend("numba")
+    _, items = BATCH_CASES["alpha"]
+    ac = _wing_and_tail()
+    st = vt.SolverSettings(solver_type="vlm", n_chord=4)
+    conds = [vt.FlightCondition(V_inf=30.0, **kw) for kw in items]
+    solver, lattice, refs, rp = _setup(ac, st, conds[0])
+    with V.kernel_cache_scope(lattice) as cache:
+        monkeypatch.setattr(V, "KernelCache", Tracked)
+        _batch(solver, lattice, conds, st, refs, rp, ac.main_surface_index())
+        assert lattice.kernel_cache is cache
+        assert len(cache) > 0
+    assert made == []
+    assert lattice.kernel_cache is None
+
+
+def test_vlm_batch_follows_a_lattice_edited_between_two_batches():
+    """A change of the lattice between two batches reaches the second batch (no stale cache)."""
+    V.set_kernel_backend("numba")
+    _, items = BATCH_CASES["alpha and beta steps"]
+    st = vt.SolverSettings(solver_type="vlm", n_chord=4)
+    conds = [vt.FlightCondition(V_inf=30.0, **kw) for kw in items]
+    solver, lattice, refs, rp = _setup(_wing_and_tail(), st, conds[0])
+    main = 0
+    first = _batch(solver, lattice, conds, st, refs, rp, main)
+    _, reference, _, _ = _setup(_wing_and_tail(), st, conds[0])
+
+    def edit(lat):
+        # Tilt the boundary-condition normals: a different system matrix and right-hand side.
+        normal = np.array(lat.normal_bc)
+        normal[:, 0] += 0.05
+        normal /= np.linalg.norm(normal, axis=1)[:, None]
+        lat.normal_bc = normal
+
+    edit(lattice)
+    edit(reference)
+    second = _batch(solver, lattice, conds, st, refs, rp, main)
+    expected = _batch(solver, reference, conds, st, refs, rp, main)
+    for r1, r2, e in zip(first, second, expected):
+        assert r2.totals.CL != r1.totals.CL
+        assert_same_result(r2, e)
+
+
+def test_vlm_batches_in_threads_on_one_lattice():
+    """Batches on one lattice in several threads give the bits of one batch; the lattice gets no cache.
+
+    The kernel cache of a batch is on a shallow copy of the lattice, so a
+    batch does not change the lattice that another thread solves.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    V.set_kernel_backend("numba")
+    _, items = BATCH_CASES["alpha and beta steps"]
+    ac = _wing_and_tail()
+    st = vt.SolverSettings(solver_type="vlm", n_chord=4)
+    conds = [vt.FlightCondition(V_inf=30.0, **kw) for kw in items]
+    solver, lattice, refs, rp = _setup(ac, st, conds[0])
+    reference = _batch(solver, lattice, conds, st, refs, rp, 0)
+
+    def run(_):
+        return solver.solve_batch(lattice, conds, st, *refs, ref_point=rp, main_surface=0, continuation=False)
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        outs = list(ex.map(run, range(6)))
+    assert lattice.kernel_cache is None
+    for out in outs:
+        for r, s in zip(out, reference):
+            assert_same_result(r, s, diagnostic_rtol=0.0)
+            assert r.details["lattice"] is lattice
+
+
+def test_ground_and_lifting_line_batches_open_no_kernel_cache(monkeypatch):
+    """The kernel cache is only for the free-air cases of the vortex lattice.
+
+    The lifting-line batches keep the bits of their single solves (see
+    tests/test_sweep_batch.py), and the cache does not act in ground effect.
+    """
+    made = []
+
+    class Tracked(V.KernelCache):
+        __slots__ = ()
+
+        def __init__(self):
+            super().__init__()
+            made.append(1)
+
+    monkeypatch.setattr(V, "KernelCache", Tracked)
+    V.set_kernel_backend("numba")
+    for solver_type, base_kw in (("vlm", {"h": 2.0}), ("linear", {}), ("nonlinear", {})):
+        st = vt.SolverSettings(solver_type=solver_type, n_chord=4 if solver_type == "vlm" else None)
+        conds = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a), **base_kw) for a in (2.0, 5.0)]
+        ac = vt.Aircraft(surfaces=[_surface(dihedral=3.0)])
+        solver, lattice, refs, rp = _setup(ac, st, conds[0])
+        _batch(solver, lattice, conds, st, refs, rp, 0)
+        assert lattice.kernel_cache is None
+    assert made == []
+
+
+def test_static_derivatives_agree_with_single_solves():
+    """The static derivatives (one batch) agree with central differences of single solves to round-off."""
+    V.set_kernel_backend("numba")
+    wing = _surface(dihedral=4.0)
+    st = vt.SolverSettings(solver_type="vlm", n_chord=4)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        out = vt.static_derivatives(wing, cond, st, axes="body")
+    ac = vt.Aircraft(surfaces=[_surface(dihedral=4.0)])
+    da, db = np.radians(0.5), np.radians(1.0)
+    conds = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0) + da), vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0) - da),
+             vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), beta=db),
+             vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), beta=-db)]
+    solver, lattice, refs, rp = _setup(ac, st, cond)
+    s = _singles(solver, lattice, conds, st, refs, rp, 0)
+    CL_a = (s[0].totals.CL - s[1].totals.CL) / (2 * da)
+    Cl_b = (s[2].totals.Cl - s[3].totals.Cl) / (2 * db)
+    Cn_b = (s[2].totals.Cn - s[3].totals.Cn) / (2 * db)
+    # The differences divide round-off of size 1e-15 by the steps (about 1e-2 rad).
+    assert out.derivatives["CL_alpha"] == pytest.approx(CL_a, rel=1e-10)
+    assert out.derivatives["Cl_beta"] == pytest.approx(Cl_b, rel=1e-10)
+    assert out.derivatives["Cn_beta"] == pytest.approx(Cn_b, rel=1e-9, abs=1e-12)
 
 
 # ---------------------------------------------------------------------------
