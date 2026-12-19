@@ -185,6 +185,9 @@ _FACTOR_BUDGET_HOST_FRACTION = 0.25
 #: Maximum number of solved configurations, including free air [-].
 _MAX_CONFIGURATIONS = 256
 
+#: Machine epsilon of float64 [-].
+_EPS = float(np.finfo(float).eps)
+
 #: Ground GMRES relative true-residual limit [-] and inner iteration cap [-].
 _GROUND_GMRES_RTOL = 1e-10
 _GROUND_GMRES_MAXITER = 100
@@ -358,6 +361,7 @@ class _Configuration:
     strips: dict = field(default_factory=dict)
     trefftz_factors: object = None
     trefftz_arms: object = None
+    trefftz_ref: object = None
     trefftz_segments: object = None
     gpu_post: object = None
     ground_solver: str = "direct"
@@ -375,6 +379,10 @@ class _Configuration:
     # Pressure Kutta wake response per symmetry case ("sym" or "asym").
     # Its bytes count in the factor pool; it is dropped with the factors.
     pressure_wake: dict = field(default_factory=dict)
+    # Surface gradients [1/m] of the full-mesh wake response per symmetry
+    # case, with the response that they belong to. The solve keeps them for
+    # the conditions of one group only, as the strips.
+    pressure_grad: dict = field(default_factory=dict)
 
 
 def _standardize_panels(panels: np.ndarray, nodes: np.ndarray | None = None) -> np.ndarray:
@@ -448,6 +456,35 @@ def _standardize_panels_reference(panels: np.ndarray, nodes: np.ndarray | None =
                 pans[i] = shifted
                 break
     return pans
+
+
+def _gradient_superposition(coeffs: np.ndarray, unit_grad: np.ndarray) -> np.ndarray:
+    """Return the surface gradients of a set of conditions from the unit gradients.
+
+    Each condition uses its own ``einsum`` call with one row of weights.
+    The call of all rows together gives the same bits, but its iteration
+    order made it about ten times slower per condition (0.165 s against
+    0.016 s for 33 conditions on 12880 panels).
+
+    Parameters
+    ----------
+    coeffs : numpy.ndarray
+        Unit onset weights with shape (C, 6) in m/s and rad/s.
+    unit_grad : numpy.ndarray
+        Surface gradients of the six unit solutions with shape (Nf, 6, 3),
+        in m/s per m/s of a velocity onset and in m/s per rad/s of a rate
+        onset.
+
+    Returns
+    -------
+    numpy.ndarray
+        Gradients with shape (C, Nf, 3) in m/s.
+    """
+    coeffs = np.ascontiguousarray(coeffs)
+    out = np.empty((len(coeffs), unit_grad.shape[0], unit_grad.shape[2]))
+    for i in range(len(coeffs)):
+        np.einsum("ck,nkd->cnd", coeffs[i:i + 1], unit_grad, out=out[i:i + 1], order="C")
+    return out
 
 
 def _fold_wake(mat_a, d_strip, wake: PanelWake):
@@ -855,6 +892,7 @@ class PanelSolver:
                 self._factors_dropped += 1
         cfg.ground_anchor = False
         cfg.pressure_wake.clear()
+        cfg.pressure_grad.clear()
         if self._viscous_strips is not None:
             cfg.viscous_units = None
             cfg.viscous_wake = None
@@ -1821,23 +1859,34 @@ class PanelSolver:
                 work = mat_a @ z
                 matrix_passes += 1
                 next_active = []
+                counts[active] += 1
                 for j, col in enumerate(active):
-                    counts[col] += 1
                     preconditioned[col, :, step] = z[:, j]
                     w = work[:, j].copy()
                     before = float(np.linalg.norm(w))
                     h = hessenberg[col]
+                    v = basis[col]
+                    # Modified Gram-Schmidt: the same dot products of the
+                    # strided basis columns as before, one row at a time.
                     for row in range(step + 1):
-                        h[row, step] = np.dot(basis[col, :, row], w)
-                        w -= h[row, step] * basis[col, :, row]
+                        coefficient = np.dot(v[:, row], w)
+                        h[row, step] = coefficient
+                        w -= coefficient * v[:, row]
                     h[step + 1, step] = np.linalg.norm(w)
-                    breakdown = h[step + 1, step] <= np.finfo(float).eps * before
+                    breakdown = h[step + 1, step] <= _EPS * before
                     if not breakdown:
-                        basis[col, :, step + 1] = w / h[step + 1, step]
-                    for row in range(step):
-                        upper, lower = h[row:row + 2, step].copy()
-                        h[row, step] = cosine[col, row] * upper + sine[col, row] * lower
-                        h[row + 1, step] = -sine[col, row] * upper + cosine[col, row] * lower
+                        v[:, step + 1] = w / h[step + 1, step]
+                    if step:
+                        # Earlier rotations on Python floats: the same IEEE
+                        # double operations as on NumPy scalars, faster.
+                        column = h[:step + 1, step].tolist()
+                        c_rot = cosine[col, :step].tolist()
+                        s_rot = sine[col, :step].tolist()
+                        for row in range(step):
+                            upper, lower = column[row], column[row + 1]
+                            column[row] = c_rot[row] * upper + s_rot[row] * lower
+                            column[row + 1] = -s_rot[row] * upper + c_rot[row] * lower
+                        h[:step + 1, step] = column
                     diagonal = float(np.hypot(h[step, step], h[step + 1, step]))
                     if diagonal == 0.0 or not np.isfinite(diagonal):
                         # No valid correction exists in this column's space.
@@ -2050,8 +2099,11 @@ class PanelSolver:
             # products then round as in every earlier version.
             cfg.unit_mu = self._lu_solve(lu_info, -np.ascontiguousarray(rhs))
             return
-        for idx, k in enumerate(cols):
-            cfg.unit_mu[:, k] = self._lu_solve(lu_info, -rhs[:, idx])
+        # Solve all unit onsets of the system in one call, as the full
+        # system does. A PyTorch CPU solve of one column on several threads
+        # was up to 100 times slower than a solve of three columns. One
+        # call changes the order of the triangular solve operations only.
+        cfg.unit_mu[:, list(cols)] = self._lu_solve(lu_info, -np.ascontiguousarray(rhs))
 
     @property
     def _float32_gpu(self) -> bool:
@@ -2222,21 +2274,86 @@ class PanelSolver:
         (:func:`ventorum.panel3d.post.compute_trefftz_side_force`). A
         symmetric flow on a half mesh (no asymmetric onset in *coeffs*)
         gives 0 exactly for both, as in the vortex lattice.
+
+        In free air (body-axis wake, no ground) the configuration keeps the
+        Trefftz factors, arms and segments of its wake for all conditions.
+        These give the same floating-point operations as
+        :func:`ventorum.panel3d.post._trefftz_drag_and_yaw` and
+        :func:`ventorum.panel3d.post._trefftz_side_force`, and therefore
+        the same bits, without the trace geometry of each condition. In
+        ground effect the plane basis of the two paths rounds differently,
+        so the configuration uses the functions of each condition.
         """
-        cdi, cn = _trefftz_drag_and_yaw(
-            cfg.full_wake, mu_full, float(condition.V_inf), float(condition.rho), self.S_ref,
-            wake_dir=cfg.wake_dir, ground=cfg.ground, wake_gamma=wake_gamma,
-            yaw=(condition, self.b_ref, self.ref_point),
-        )
-        cy = _trefftz_side_force(
-            cfg.full_wake, mu_full, condition, self.S_ref, wake_dir=cfg.wake_dir, wake_gamma=wake_gamma,
-        )
+        wake = cfg.full_wake
+        if cfg.wake_dir is None and cfg.ground is None and len(wake.wake_up):
+            cdi, cn, cy = self._trefftz_pair_cached(cfg, mu_full, condition, wake_gamma)
+        else:
+            cdi, cn = _trefftz_drag_and_yaw(
+                wake, mu_full, float(condition.V_inf), float(condition.rho), self.S_ref,
+                wake_dir=cfg.wake_dir, ground=cfg.ground, wake_gamma=wake_gamma,
+                yaw=(condition, self.b_ref, self.ref_point),
+            )
+            cy = _trefftz_side_force(
+                wake, mu_full, condition, self.S_ref, wake_dir=cfg.wake_dir, wake_gamma=wake_gamma,
+            )
         # A symmetric flow has no yaw moment only about a reference point on
         # the plane y = 0 (off it, the drag has the arm y_ref).
         if (self.mesh.half and not np.any(np.asarray(coeffs)[list(_ASYM_COLS)] != 0.0)
                 and float(self.ref_point[1]) == 0.0):
             cn = 0.0
             cy = 0.0
+        return cdi, cn, cy
+
+    def _trefftz_geometry(self, cfg: _Configuration) -> None:
+        """Compute the Trefftz factors, arms and segments of a configuration once.
+
+        The arms depend on the reference point [m]. The configuration keeps
+        a copy of the point that the arms belong to and computes the arms
+        again when the point of the solver is not equal to that copy (an
+        edit in place or a new array).
+        """
+        wake = cfg.full_wake
+        if len(wake.wake_up) and cfg.trefftz_factors is None:
+            cfg.trefftz_factors = _trefftz_factors(wake, cfg.wake_dir, cfg.ground)
+        ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
+        if cfg.trefftz_arms is None or not np.array_equal(cfg.trefftz_ref, ref_point):
+            cfg.trefftz_arms = _trefftz_arms(wake, cfg.wake_dir, ref_point)
+            cfg.trefftz_ref = np.array(ref_point, copy=True)
+        if cfg.trefftz_segments is None:
+            cfg.trefftz_segments = _trefftz_segments(wake, cfg.wake_dir)
+
+    def _trefftz_pair_cached(self, cfg: _Configuration, mu_full, condition, wake_gamma):
+        """Return the free-air Trefftz drag, yawing moment and side force [-] from cached factors.
+
+        The strip terms come from :func:`ventorum.panel3d.post._trefftz_batch`
+        with one condition. The drag coefficient then uses the expressions
+        of :func:`ventorum.panel3d.post._trefftz_drag_and_yaw` (speed in
+        m/s, density in kg/m^3, S_ref in m^2).
+        """
+        wake = cfg.full_wake
+        self._trefftz_geometry(cfg)
+        n_strips = len(wake.wake_up)
+        if wake_gamma is None:
+            gamma = mu_full[wake.wake_up] - mu_full[wake.wake_lo]
+        else:
+            gamma = np.asarray(wake_gamma, dtype=float).reshape(n_strips)
+        v_inf, rho = float(condition.V_inf), float(condition.rho)
+        _, speed, _, lift, drag = _condition_arrays([condition])
+        if v_inf <= 1.0e-12 or self.S_ref <= 1.0e-12:
+            cdi, cn = 0.0, 0.0
+        else:
+            _, strip = _trefftz_batch(
+                gamma[None, :], speed, np.array([rho]), self.S_ref, cfg.trefftz_factors, False,
+                return_strips=True,
+            )
+            d_ind = -0.5 * rho * float(np.sum(strip[0]))
+            q_inf = 0.5 * rho * v_inf**2
+            cdi = float(d_ind / (q_inf * self.S_ref))
+            cn = float(_trefftz_yaw_batch(
+                strip, np.array([v_inf]), np.array([rho]), lift, drag, self.S_ref, self.b_ref,
+                cfg.trefftz_arms,
+            )[0])
+        cy = float(_trefftz_side_batch(gamma[None, :], speed, lift, drag, self.S_ref, cfg.trefftz_segments)[0])
         return cdi, cn, cy
 
     def _evaluate_result(self, cfg: _Configuration, condition: FlightCondition) -> PanelResult:
@@ -2342,12 +2459,7 @@ class PanelSolver:
         _, speed, rho, lift, drag = _condition_arrays(conditions)
         n = len(self.centroids)
         wake = cfg.full_wake
-        if len(wake.wake_up) and cfg.trefftz_factors is None:
-            cfg.trefftz_factors = _trefftz_factors(wake, cfg.wake_dir, cfg.ground)
-        if cfg.trefftz_arms is None:
-            cfg.trefftz_arms = _trefftz_arms(wake, cfg.wake_dir, self.ref_point)
-        if cfg.trefftz_segments is None:
-            cfg.trefftz_segments = _trefftz_segments(wake, cfg.wake_dir)
+        self._trefftz_geometry(cfg)
         if self.backend == "gpu":
             import torch
 
@@ -2388,7 +2500,7 @@ class PanelSolver:
             # Fixed contractions keep each result independent of chunk size.
             mu = np.einsum("nk,ck->cn", cfg.unit_mu, coeffs, order="C")
             sigma = np.einsum("nk,ck->cn", self._unit_sigma, coeffs, order="C")
-            gradient = np.einsum("ck,nkd->cnd", coeffs, cfg.unit_grad, order="C")
+            gradient = _gradient_superposition(coeffs, cfg.unit_grad)
             omega = coeffs[:, 3:] * np.array([-1.0, 1.0, -1.0])
             onset = coeffs[:, None, :3] - np.cross(
                 omega[:, None, :], self._full_geom.centroid - self.ref_point,
@@ -2528,6 +2640,9 @@ class PanelSolver:
             cached = cfg.pressure_wake.get(case)
             if cached is None:
                 cached = self._pressure_sensitivity(cfg, coeffs)
+                # The surface gradients of z_full below belong to this
+                # array. A change in place must not make them old.
+                cached[1].flags.writeable = False
                 cfg.pressure_wake[case] = cached
                 self._pressure_solve_count += 1
             z_solve, z_full, up, lo, expand = cached
@@ -2545,6 +2660,17 @@ class PanelSolver:
             if pairs is None:
                 return self._pressure_refusal(condition)
         edge = pairs if isinstance(pairs, _EdgeGradient) else None
+        g_z = None
+        if len(up):
+            # The surface gradients of the wake response depend only on the
+            # configuration and the symmetry case. Compute them once for
+            # the conditions of a group (one sparse product with Nu columns).
+            kept = cfg.pressure_grad.get(case)
+            if kept is None or kept[0] is not z_full:
+                g_z = surface_gradient(self._grad_op, z_full)
+                g_z.flags.writeable = False
+                cfg.pressure_grad[case] = (z_full, g_z)
+            g_z = cfg.pressure_grad[case][1]
         kres = solve_pressure_kutta(
             mu_full0,
             z_full,
@@ -2554,7 +2680,7 @@ class PanelSolver:
             self._full_geom.normal,
             v_onset_full,
             v_inf,
-            rates=rates, edge=edge,
+            rates=rates, edge=edge, g_z=g_z,
         )
         if not kres.converged:
             return self._pressure_refusal(condition, kres.n_iters, kres.residual, kres.lstsq_steps)
@@ -2847,8 +2973,10 @@ class PanelSolver:
             else:
                 for idx in indices:
                     results[idx] = self._evaluate_pressure_result(cfg, conds[idx])
-                # Keep the strips for all conditions of the group, then drop them.
+                # Keep the strips and the wake response gradients for all
+                # conditions of the group, then drop them.
                 self._clear_strips(cfg)
+                cfg.pressure_grad.clear()
 
             self._protected_factors.clear()
             self._trim_factors()
