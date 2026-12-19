@@ -168,9 +168,20 @@ def _argument_view(k):
 
 # Memo of the Warp views (see :func:`warp_view`): (id(tensor), Warp type) -> (weak reference to the view, data
 # pointer, shape, strides of the tensor). It holds no tensor and no view; a dead entry is replaced on the next use
-# of its key, and all dead entries are removed when the memo reaches _VIEW_LIMIT entries.
+# of its key, and all dead entries are removed when the memo reaches _view_purge_at entries. That is at least
+# _VIEW_LIMIT, and after a purge twice the number of the live entries, so a purge scans the memo once per
+# doubling and not at every new view when many views are alive.
 _views: dict = {}
 _VIEW_LIMIT = 4096
+_view_purge_at = _VIEW_LIMIT
+
+
+def _purge_views() -> None:
+    """Remove the entries of the view memo whose view is gone, and set the size of the next purge."""
+    global _view_purge_at
+    for key in [key for key, entry in list(_views.items()) if entry[0]() is None]:
+        _views.pop(key, None)
+    _view_purge_at = max(_VIEW_LIMIT, 2 * len(_views))
 
 
 def warp_view(t: torch.Tensor, dtype):
@@ -219,9 +230,8 @@ def warp_view(t: torch.Tensor, dtype):
         strides = tuple(st * es for st in (tstride if width == 1 else tstride[:-1]))
     a = wp.array(ptr=ptr, dtype=dtype, shape=shape, strides=strides, device=_wp_device)
     a._ventorum_tensor = t
-    if len(_views) >= _VIEW_LIMIT:
-        for k in [k for k, e in list(_views.items()) if e[0]() is None]:
-            _views.pop(k, None)
+    if len(_views) >= _view_purge_at:
+        _purge_views()
     _views[key] = (weakref.ref(a), ptr, tshape, tstride)
     return a
 

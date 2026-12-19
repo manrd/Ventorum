@@ -387,7 +387,7 @@ def test_a_view_is_made_once_while_it_is_in_use(gpu_device):
 
 
 @pytest.mark.gpu
-def test_a_view_does_not_keep_a_tensor_alive_and_dies_with_it(gpu_device):
+def test_a_view_does_not_keep_a_tensor_alive_and_dies_with_it(gpu_device, monkeypatch):
     """The memo of the views holds no tensor and no view: both are freed when their last user drops them."""
     import gc
     import weakref
@@ -395,6 +395,7 @@ def test_a_view_does_not_keep_a_tensor_alive_and_dies_with_it(gpu_device):
     from ventorum.gpu import engine
 
     wp = engine.wp
+    monkeypatch.setattr(engine, "_view_purge_at", engine._VIEW_LIMIT)
     gc.collect()
     gc.disable()
     try:
@@ -411,6 +412,51 @@ def test_a_view_does_not_keep_a_tensor_alive_and_dies_with_it(gpu_device):
         assert len(engine._views) <= engine._VIEW_LIMIT
     finally:
         gc.enable()
+
+
+class _CountingMemo(dict):
+    """A memo that counts how often all its entries are scanned (a purge scans them with items())."""
+
+    def __init__(self):
+        super().__init__()
+        self.scans = 0
+
+    def items(self):
+        self.scans += 1
+        return super().items()
+
+
+@pytest.mark.gpu
+def test_the_purge_of_the_view_memo_is_amortized_and_removes_dead_entries(gpu_device, monkeypatch):
+    """With many live views the memo does not scan all entries at every new view, and a purge removes dead ones."""
+    import gc
+
+    from ventorum.gpu import engine
+
+    wp = engine.wp
+    memo = _CountingMemo()
+    monkeypatch.setattr(engine, "_views", memo)
+    monkeypatch.setattr(engine, "_view_purge_at", engine._VIEW_LIMIT, raising=False)
+    gc.collect()
+    n = engine._VIEW_LIMIT + 1500
+    live = []
+    for _ in range(n):
+        live.append(engine.warp_view(_cuda_tensor(4), wp.float32))
+    assert len(memo) == n                       # no live view is removed
+    assert memo.scans <= 2, memo.scans          # the limit does not make a scan at each of the last 1500 views
+    del live
+    gc.collect()
+    assert all(entry[0]() is None for entry in memo.values())
+    keep = []
+    previous = len(memo)
+    for _ in range(3 * n):                      # new live views: the memo grows to its limit, a purge removes the dead
+        keep.append(engine.warp_view(_cuda_tensor(4), wp.float32))
+        if len(memo) < previous:
+            break
+        previous = len(memo)
+    assert len(memo) < previous
+    assert len(memo) == len(keep)               # only the entries of the live views are left
+    assert all(entry[0]() is not None for entry in memo.values())
 
 
 @pytest.mark.gpu
