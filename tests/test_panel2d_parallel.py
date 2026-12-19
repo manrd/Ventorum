@@ -33,9 +33,7 @@ def test_panel2d_plan_is_independent_of_lattice_settings(cpu_plan):
     assert par._panel2d_plan(1).workers == 1
     assert par._panel2d_plan(8, 1).workers == 1
     cpu_plan["panel2d_batch"] = {"workers": 1, "threads": 1}
-    # One thread per worker: a batch of more sequences than workers uses one
-    # worker per sequence, up to the two cores of this budget.
-    assert par._panel2d_plan(8) == par.ParallelPlan(2, 1, "profile")
+    assert par._panel2d_plan(8) == par.ParallelPlan(1, 1, "profile")
     assert par._panel2d_plan(8, 2) == par.ParallelPlan(2, 1, "user")
 
 

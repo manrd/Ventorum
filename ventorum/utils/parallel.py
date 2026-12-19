@@ -340,10 +340,6 @@ def _panel2d_plan(n_tasks: int, workers: int | None = None) -> ParallelPlan:
     their cost. Keep the serial batch path until the full tuner measures
     this workload. When fewer cases run, keep the measured thread count.
 
-    With one thread per worker, a batch of more independent sequences than
-    the measured workers runs one sequence per worker, up to the cores: the
-    dense CPU solves release the GIL, so the sequences overlap.
-
     Parameters
     ----------
     n_tasks : int
@@ -381,11 +377,6 @@ def _panel2d_plan(n_tasks: int, workers: int | None = None) -> ParallelPlan:
                    "Ventorum uses the default.")
         return default
     w = min(w, cores, n_tasks)
-    if t == 1 and n_tasks > w:
-        # One thread per worker and more sequences than workers: run one
-        # sequence per worker (the dense CPU solves release the GIL). The
-        # core count caps the workers. A multi-thread profile is kept.
-        w = min(n_tasks, cores)
     return ParallelPlan(w, min(t, cores // w), "profile")
 
 
