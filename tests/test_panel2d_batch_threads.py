@@ -18,7 +18,6 @@ import torch
 from ventorum.airfoil import airfoil
 from ventorum.panel2d import vii
 from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
-from ventorum.utils import parallel as par
 
 TOL = 1e-10
 
@@ -101,3 +100,54 @@ def test_cpu_float64_batch_is_bit_identical_across_outer_thread_counts():
         for name in ("Cl", "Cd", "Cm"):
             assert getattr(a, name) == getattr(b, name), name
         np.testing.assert_array_equal(a.transition_positions, b.transition_positions)
+
+
+_SCALAR_FIELDS = ("Cl", "Cd", "Cm", "residual", "iterations", "converged",
+                  "transition_positions", "separation_flags", "reason")
+_ARRAY_FIELDS = ("Cp", "H", "theta", "Cf")
+
+
+def _assert_same_result(batch, solo, index):
+    """Assert that one batch case equals its solo solve bit for bit."""
+    for name in _SCALAR_FIELDS:
+        assert getattr(batch, name) == getattr(solo, name), (index, name)
+    for name in _ARRAY_FIELDS:
+        np.testing.assert_array_equal(getattr(batch, name), getattr(solo, name),
+                                      err_msg=f"case {index}: {name}")
+
+
+@pytest.mark.slow
+def test_batch_memo_resolves_the_reference_per_coordinates_and_settings():
+    """The resolved-reference memo follows the coordinate object and the reference settings.
+
+    Two cases that share one coordinates array object but use a different
+    ``chord_ref`` (or a different ``moment_ref``) must keep their own
+    reference values, and two different arrays with the same content must
+    give the same result. Every case equals its solo solve bit for bit.
+    """
+    coords = airfoil("2412").repanel(n_panels=60).coords
+    same_content = coords.copy()
+    assert same_content is not coords and np.array_equal(same_content, coords)
+    # Distinct Reynolds numbers keep every case in its own sequence, so each
+    # case follows the same path as its solo solve.
+    cases = [
+        ViscousCase(coords, 2.0, 1.0e6, tol=1e-8, chord_ref=1.0),
+        ViscousCase(coords, 2.0, 1.1e6, tol=1e-8, chord_ref=0.5),
+        ViscousCase(coords, 2.0, 1.2e6, tol=1e-8, moment_ref=(0.25, 0.0)),
+        ViscousCase(coords, 2.0, 1.3e6, tol=1e-8, moment_ref=(0.75, 0.0)),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        batch = solve_viscous_batch(cases, device="cpu", dtype=torch.float64)
+        solos = [solve_viscous_batch([c], device="cpu", dtype=torch.float64)[0] for c in cases]
+        plain = solve_viscous_batch([ViscousCase(coords, 2.0, 1.4e6, tol=1e-8)],
+                                    device="cpu", dtype=torch.float64)[0]
+        copied = solve_viscous_batch([ViscousCase(same_content, 2.0, 1.4e6, tol=1e-8)],
+                                     device="cpu", dtype=torch.float64)[0]
+    for i, solo in enumerate(solos):
+        _assert_same_result(batch[i], solo, i)
+    # The shared object with different reference settings gives different results.
+    assert batch[0].Cl != batch[1].Cl
+    assert batch[2].Cm != batch[3].Cm
+    # Two different arrays with the same content give the same result.
+    _assert_same_result(copied, plain, "copy")
