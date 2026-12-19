@@ -2505,10 +2505,20 @@ def _recover_llt(
         tags = _stall_tags(tags[index], multiple[index], single[index], lattice.strip_surface)[strips]
         angle = np.where(tags, far, near)
         r, m = residual.copy(), slopes.copy()
-        for i in np.flatnonzero(found):
-            lift = lines[i].lift
-            r[i] = cl[i] - lift(angle[i])
-            m[i] = lift(angle[i], nu=1)
+        # Read each distinct lift curve once for all of its strips: an array
+        # call of a PPoly gives the bits of the scalar calls, with less
+        # Python overhead.
+        found_strips = np.flatnonzero(found)
+        if found_strips.size:
+            by_curve: dict[int, list[int]] = {}
+            for i in found_strips:
+                by_curve.setdefault(id(lines[i].lift), []).append(i)
+            for members in by_curve.values():
+                idx = np.asarray(members, dtype=np.intp)
+                lift = lines[idx[0]].lift
+                angles = angle[idx]
+                r[idx] = cl[idx] - lift(angles)
+                m[idx] = lift(angles, nu=1)
         # Differentiate the moving target. Scale the rows to use the
         # usual Newton matrix with the slopes at the selected crossings.
         mismatch = float(np.max(np.abs(r)))
