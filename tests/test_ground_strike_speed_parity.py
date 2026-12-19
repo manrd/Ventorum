@@ -8,11 +8,13 @@ search must also equal a direct transcription of the documented algorithm
 (one ground plane per angle, see :func:`ventorum.aero.system.ground_normal`).
 
 The parity set is the ground sweep of the speed studies (6 heights x 9
-angles of attack) and a 4 x 4 sweep of an aircraft with a body and a T-tail.
+angles of attack), a 4 x 4 sweep of an aircraft with a body and a T-tail, and a
+sweep of a flapped wing, whose clearance probe has more than one chordwise panel.
 """
 
 from __future__ import annotations
 
+import math
 import threading
 
 import numpy as np
@@ -62,6 +64,17 @@ def _ttail_body_aircraft() -> vt.Aircraft:
     body = SlenderBody(x=np.array([-2.0, 0.5, 5.0]), width=np.array([0.0, 0.5, 0.0]),
                        height=np.array([0.0, 0.5, 0.0]), name="Hull")
     return vt.Aircraft(name="TTailBody", surfaces=[wing, tail], bodies=[body])
+
+
+def _flapped_aircraft() -> vt.Aircraft:
+    """Return a wing with a flap down by 25 deg on the outer half (hinge at 70 % of the chord)."""
+    wing = vt.LiftingSurface(
+        name="FlapWing", semi_span=4.0,
+        sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=0.8)],
+    )
+    wing.controls = [vt.ControlSurface("flap", eta_start=0.5, eta_end=1.0, hinge_x_c=0.7,
+                                       deflection=math.radians(25.0))]
+    return vt.Aircraft(name="Flapped", surfaces=[wing])
 
 
 def _study_grid() -> tuple[np.ndarray, np.ndarray]:
@@ -298,3 +311,38 @@ def test_sweep_refuses_an_invalid_backend_before_the_searches(monkeypatch):
     with pytest.raises(ValueError, match="backend='pool'"):
         sweep.run_sweep([0.5, 1.0], [0.0, 4.0])
     assert calls == []
+
+
+@pytest.mark.parametrize("n_chord", [4, None])
+@pytest.mark.filterwarnings("ignore:Deflected control with n_chord:RuntimeWarning")
+def test_flapped_sweep_limits_equal_the_reference_and_the_orders_agree(cpu_orders, n_chord):
+    """A flapped wing, whose probe has several chordwise panels, gives the reference limits in both orders.
+
+    The flap hinge puts points between the leading and trailing edges, so a
+    probe with one chordwise panel misses the lowest point of the strip. The
+    shared probe of the sweep must be the lattice of the solve (a fixed or
+    resolved count), as the reference search takes it. The test also checks
+    that a one-chordwise-panel probe would give other limits for this wing,
+    so that it keeps its power to find that fault.
+    """
+    aircraft = _flapped_aircraft()
+    heights = np.array([0.6, 1.0, 1.5])
+    alphas = np.array([-4.0, 0.0, 4.0, 8.0])
+    serial = vt.GroundEffectSweep(aircraft, settings=_settings(12, n_chord), backend="serial")
+    parallel = vt.GroundEffectSweep(aircraft, settings=_settings(12, n_chord), backend="thread", n_jobs=2)
+    res = serial.run_sweep(heights, alphas)
+    assert res.n_chord is not None and res.n_chord > 1
+    _assert_same_snapshot(_snapshot(parallel.run_sweep(heights, alphas)), _snapshot(res), "(thread pool)")
+    settings = _settings(12, res.n_chord)
+    rp = aircraft.moment_reference()
+    good = ground_probe_lattice(aircraft, settings)
+    flat = ground_probe_lattice(aircraft, settings, chordwise=False)
+    assert good.n_chord > 1 and flat.n_chord == 1
+    n_flat_differs = 0
+    for hi, h in enumerate(heights):
+        for ai, alpha in enumerate(alphas):
+            expected = _reference_limit(aircraft, settings, float(h), float(alpha), 0.0, rp, "ref")
+            assert res.phi_strike_limit[hi, ai, 0] == expected, f"h={h}, alpha={alpha}"
+            one_panel = _bank_strike_limit(aircraft, settings, float(h), float(alpha), 0.0, rp, "ref", probe=flat)
+            n_flat_differs += one_panel != expected
+    assert n_flat_differs > 0
