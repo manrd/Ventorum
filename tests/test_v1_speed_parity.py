@@ -520,6 +520,95 @@ def test_section_lines_keep_a_bounded_number_of_entries():
     assert len(lattice.geom_cache["vlm_section_lines"]) == _SECTION_LINE_ENTRIES
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Load geometry shared by the load lattices of the conditions
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _bits(result) -> list[bytes]:
+    """Return the bytes of the main numbers of a result (or of each result of a sweep)."""
+    out = []
+    for r in result if isinstance(result, list) else [result]:
+        t = r.totals
+        out.append(np.array([t.CL, t.CDi, t.CD_total, t.Cm, t.Cl, t.Cn, t.CY, t.trust.score]).tobytes())
+        for key in ("gamma", "delta", "alpha_eff"):
+            out.append(np.asarray(r.details[key], dtype=float).tobytes())
+        for sw in r.spanwise:
+            for name in ("Cl", "Cd_i", "Cd_profile", "Cm_section", "alpha_i"):
+                value = getattr(sw, name)
+                out.append(b"" if value is None else np.asarray(value, dtype=float).tobytes())
+    return out
+
+
+@pytest.mark.parametrize("name", ["vlm_linear_single", "vlm_flapped_fin_ground", "vlm_two_variable",
+                                  "vlm_flapped_fin_table", "llt_flapped_fin_stall"])
+def test_shared_load_geometry_gives_the_same_bits(name):
+    """A second call reads the shared load geometry and gives the bits of a call with new caches."""
+    from ventorum.geometry import lattice_cache
+
+    lattice_cache.clear()
+    first = _bits(_solve(name))
+    again = _bits(_solve(name))
+    assert again == first
+    lattice_cache.clear()
+    assert _bits(_solve(name)) == first
+
+
+def test_shared_load_geometry_holds_geometry_entries_only():
+    """The store of the cached lattice holds only load geometry; the airfoil groups stay with each copy."""
+    from ventorum.solvers.factory import make_solver
+    from ventorum.viscous.alpha_correction import _is_loads_geometry
+
+    geometry, condition, settings, polars, _ = _workloads()["vlm_flapped_fin_table"]
+    result = _solve("vlm_flapped_fin_table")
+    lattice = make_solver("vlm").build(geometry, settings, condition[0], None, np.zeros(3))
+    fields, store = lattice.geom_cache["v1_loads_geometry"]
+    assert store and all(_is_loads_geometry(key) for key in store)
+    assert any(isinstance(key, tuple) and key[0] == "trefftz_core_data" for key in store)
+    reported = result[0].details["lattice"]
+    groups = reported.geom_cache.get("airfoil_groups")
+    assert groups is not None
+    assert {id(af) for af, _ in groups} <= {id(af) for af in reported.airfoils}
+
+
+def test_shared_load_geometry_follows_the_polars():
+    """Another polar on the same cached lattice gives the bits of a solve with new caches."""
+    from ventorum.geometry import lattice_cache
+    from ventorum.viscous.alpha_correction import solve_viscous
+
+    geometry, conditions, settings, _, _ = _workloads()["vlm_flapped_fin_table"]
+
+    def solve(polar):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return solve_viscous(geometry, conditions, settings, polar, model="vlm")
+
+    lattice_cache.clear()
+    solve(_linear_table())
+    second = solve(_stalling_table())
+    for result in second:
+        names = {af.name for af in result.details["lattice"].airfoils}
+        assert "StallingPolar" in names and "tab" not in names
+    lattice_cache.clear()
+    assert _bits(second) == _bits(solve(_stalling_table()))
+
+
+def test_shared_load_geometry_needs_the_same_field_objects():
+    """A copy with a new array gets its own store; the same lattice gets its store again."""
+    from ventorum.viscous.alpha_correction import _shared_loads_geometry
+
+    lattice = _lattice(_flapped_aircraft())
+    store = _shared_loads_geometry(lattice)
+    store["loads_full_map"] = "marker"
+    assert _shared_loads_geometry(lattice) is store
+    shallow = dataclasses.replace(lattice, airfoils=list(lattice.airfoils))
+    shallow.geom_cache = lattice.geom_cache
+    assert _shared_loads_geometry(shallow) is store
+    moved = dataclasses.replace(lattice, te_left=lattice.te_left + 0.01)
+    other = _shared_loads_geometry(moved)
+    assert other is not store and not other
+    assert _shared_loads_geometry(lattice) is store
+
+
 if __name__ == "__main__":
     import os
     import tempfile

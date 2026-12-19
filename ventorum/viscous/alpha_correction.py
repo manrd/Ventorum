@@ -1636,6 +1636,59 @@ def _rhs_derivative(
 # One condition
 # ═══════════════════════════════════════════════════════════════════════════════
 
+#: First names of the ``geom_cache`` keys of the loads that depend only on
+#: the lattice geometry: the Trefftz core data, the load points and
+#: segments, the symmetric fold and the full unknown map (see
+#: :mod:`ventorum.aero.loads`). The airfoil groups are not in the list.
+_LOADS_GEOMETRY_KEYS = frozenset({"trefftz_core_data", "loads_geom", "symmetric_fold_geometry", "loads_full_map",
+                                  "loads_points"})
+
+#: Lattice fields that do not set the load geometry: the airfoils, the
+#: caches, and lists that the lattice cache copies for each caller.
+_NOT_LOADS_GEOMETRY = frozenset({"airfoils", "geom_cache", "kernel_cache", "control_info", "mesh_warnings",
+                                 "join_warnings"})
+
+
+def _is_loads_geometry(key: Any) -> bool:
+    """Return True for a ``geom_cache`` key of the load geometry."""
+    name = key[0] if isinstance(key, tuple) and key else key
+    return isinstance(name, str) and name in _LOADS_GEOMETRY_KEYS
+
+
+def _shared_loads_geometry(lattice: VortexLattice) -> dict:
+    """Return the load geometry data that the V1 load lattices of *lattice* share.
+
+    The loads of each condition use a copy of *lattice* with the strip
+    polars as airfoils (``dataclasses.replace``). The copy has the same
+    geometry arrays, but a new ``geom_cache``. The geometry entries of the
+    loads (see :data:`_LOADS_GEOMETRY_KEYS`) depend only on these arrays,
+    so the copies of all conditions and calls can share them. The entries
+    that depend on the airfoils stay with each copy.
+
+    The store is in ``lattice.geom_cache`` with the field objects of
+    *lattice*. A lattice with other field objects (for example a copy with
+    new arrays) gets a new store. The arrays of a cached lattice are
+    read-only, so they cannot change in place.
+    """
+    fields = tuple(getattr(lattice, f.name) for f in dataclasses.fields(lattice)
+                   if f.name not in _NOT_LOADS_GEOMETRY)
+    held = lattice.geom_cache.get("v1_loads_geometry")
+    if held is not None and len(held[0]) == len(fields) and all(
+            a is b or (type(a) is type(b) and isinstance(a, (bool, int, float, str)) and a == b)
+            for a, b in zip(held[0], fields)):
+        return held[1]
+    store: dict = {}
+    lattice.geom_cache["v1_loads_geometry"] = (fields, store)
+    return store
+
+
+def _keep_loads_geometry(loads_lattice: VortexLattice, store: dict) -> None:
+    """Add the new load geometry entries of a V1 load lattice to the shared *store*."""
+    for key, value in list(loads_lattice.geom_cache.items()):
+        if key not in store and _is_loads_geometry(key):
+            store[key] = value
+
+
 @dataclasses.dataclass
 class _Factorization:
     """LU factors of the last system matrix and the number of factorizations."""
@@ -2786,6 +2839,10 @@ def _solve_condition(
         lattice, airfoils=list(lattice.airfoils),
         geom_cache={k: lattice.geom_cache[k] for k in keep if k in lattice.geom_cache}, kernel_cache=None,
     )
+    # The load geometry does not change with the airfoils: share it with
+    # the load lattices of the other conditions and calls.
+    shared_geometry = _shared_loads_geometry(lattice)
+    loads_lattice.geom_cache.update(shared_geometry)
     if two_variable or fixed_lift:
         # Omit the polar couple from the load integration. Two modes
         # carry it on the vortices. Fixed lift adds it after the solve.
@@ -2823,12 +2880,15 @@ def _solve_condition(
 
     def loads_of(sol: dict):
         if response is not None:
-            return response.loads(loads_lattice, sol["delta"], full(sol["alpha_v"]), S_ref, b_ref, c_ref)
-        gamma_unk = gamma0 + G @ sol["delta"]
-        return compute_loads(
-            loads_lattice, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
-            ground=ground, ref_point=ref_point, alpha_eff_strip=full(sol["alpha_v"]), wake_dir=wd,
-        ), gamma_unk
+            out = response.loads(loads_lattice, sol["delta"], full(sol["alpha_v"]), S_ref, b_ref, c_ref)
+        else:
+            gamma_unk = gamma0 + G @ sol["delta"]
+            out = compute_loads(
+                loads_lattice, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
+                ground=ground, ref_point=ref_point, alpha_eff_strip=full(sol["alpha_v"]), wake_dir=wd,
+            ), gamma_unk
+        _keep_loads_geometry(loads_lattice, shared_geometry)
+        return out
 
     if model == "llt" and not primary["converged"]:
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
