@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Build the probe lattice of the ground-effect bank strike-limit search once per sweep and share it between the searches (the 54 searches of a 6 x 9 grid about 2.8 times faster; the whole sweep about 1.2 to 1.4 times faster at 4 workers, measured on a loaded machine). The strike limits and all results do not change.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
