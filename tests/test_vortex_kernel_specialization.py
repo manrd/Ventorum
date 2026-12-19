@@ -107,6 +107,17 @@ def _case_matrix() -> dict:
 CASES = _case_matrix()
 
 
+def _same_bits(x, y) -> bool:
+    """Return True if the two arrays have the same shape and the same bits.
+
+    ``np.array_equal`` treats -0.0 as equal to 0.0; this comparison of the
+    raw bit patterns does not.
+    """
+    x = np.ascontiguousarray(x, dtype=np.float64)
+    y = np.ascontiguousarray(y, dtype=np.float64)
+    return x.shape == y.shape and bool(np.array_equal(x.view(np.uint64), y.view(np.uint64)))
+
+
 def _run_single(name: str, case: dict, parts: int, force_generic: bool):
     kin = case["kin"]
     a, b, a_te, b_te, d, rc2, grp = (case["a"], case["b"], case["a_te"], case["b_te"],
@@ -152,7 +163,7 @@ def test_fast_path_is_bit_identical_to_the_generic_kernel(kernel, parts, case_na
     fast = _run_single(kernel, case, parts, False)
     generic = _run_single(kernel, case, parts, True)
     assert fast.shape == generic.shape
-    assert np.array_equal(fast, generic)
+    assert _same_bits(fast, generic)
 
 
 @pytest.mark.parametrize("case_name", list(CASES))
@@ -160,7 +171,7 @@ def test_fast_path_is_bit_identical_to_the_generic_kernel(kernel, parts, case_na
 def test_batched_kernel_is_bit_identical_to_the_generic_kernel(parts, case_name):
     """The batched specialized path gives the bits of the batched generic path."""
     case = CASES[case_name]
-    assert np.array_equal(_run_batch(case, parts, False), _run_batch(case, parts, True))
+    assert _same_bits(_run_batch(case, parts, False), _run_batch(case, parts, True))
 
 
 @pytest.mark.parametrize("case_name", list(CASES))
@@ -177,7 +188,7 @@ def test_cython_fast_path_is_bit_identical_to_the_generic_kernel(parts, case_nam
     generic = cy.induced_velocity_kernel(
         case["Pv"], *common, g_src, case["tg_group"], case["tg_rc2"], case["use_tg"], parts, 1,
         force_generic=True)
-    assert np.array_equal(fast, generic)
+    assert _same_bits(fast, generic)
 
 
 @pytest.mark.parametrize("case_name", ["direct", "targets_one_group", "ground_images",
@@ -235,7 +246,7 @@ def test_core_matches_the_generic_core_on_random_horseshoes(parts):
             fast = nb._horseshoe_bent(P, i, a, b, a_te, b_te, d, j, rc2[j], parts)
             generic = nb._horseshoe_generic(P, i, a, b, a_te, b_te, d, j, rc2[j], parts,
                                             a_te, b_te, False, a_te, b_te)
-            assert np.array_equal(np.array(fast), np.array(generic[:3]))
+            assert _same_bits(np.array(fast), np.array(generic[:3]))
 
 
 def test_one_core_group_condition():
