@@ -20,6 +20,15 @@ from ventorum.core import trust
 from ventorum.solvers import lattice_base
 from ventorum.solvers.factory import make_solver
 
+#: Size [pairs] below which the check uses the full scan (the value of the module).
+DEFAULT_MIN_PAIRS = trust._WAKE_CORE_MIN_PAIRS
+
+
+@pytest.fixture(autouse=True)
+def _prefilter_on_small_lattices(monkeypatch):
+    """Run the prefilter on every lattice of this file, however small."""
+    monkeypatch.setattr(trust, "_WAKE_CORE_MIN_PAIRS", 0)
+
 
 def _reference_rows(lattice, forward, groups):
     """Return the row selection of the full scan (copy of the code before the prefilter)."""
@@ -415,3 +424,272 @@ def test_sweep_results_equal_the_full_scan(monkeypatch, device):
     assert new == old
     assert sweep_new == sweep_old
     assert any(any("VLM wake ray" in note for note in notes) for _, notes, _ in old)
+
+
+def _rescaled(lattice, scale, shift, dtype=np.float64):
+    """Return the lattice with lengths multiplied by *scale* and moved by *shift* [m]."""
+    return replace(lattice, cp=(lattice.cp * scale + shift).astype(dtype),
+                   te_left=(lattice.te_left * scale + shift).astype(dtype),
+                   te_right=(lattice.te_right * scale + shift).astype(dtype),
+                   width=(lattice.width * scale).astype(dtype),
+                   panel_length=(lattice.panel_length * scale).astype(dtype), geom_cache={})
+
+
+def _unit(vector):
+    """Return the vector divided by its length."""
+    return vector / np.linalg.norm(vector)
+
+
+def _threshold_trials(lattice, seed, count, dtype=np.float64):
+    """Yield (lattice, ray) pairs with a control point near the core radius [m] of one ray.
+
+    The gap of the point to the ray is the core radius times (1 + j s) for
+    j from -8 to 8. The step s is the spacing of the floating-point numbers
+    at the size of the coordinates, divided by the radius. So some points are
+    inside the core and some are outside by about the round-off of the
+    projection. The lattice lengths have different scales [-] and shifts [m],
+    and the rays are forward, backward, in sideslip, and random. Half of the
+    trials move the ray origin to the coordinate origin and put the point
+    within a few core radii of it, so the coordinates are as small as the
+    radius and the steps are as fine as the round-off of the projection.
+    """
+    rng = np.random.default_rng(seed)
+    eps = np.finfo(dtype).eps
+    for trial in range(count):
+        scale = rng.choice([1.0, 1.0, 1e-3, 1e3])
+        shift = rng.choice([0.0, 0.0, 1e2, 1e5]) * np.array([1.0, rng.choice([0.0, 1.0]), rng.choice([0.0, 1.0])])
+        row, strip, side = int(rng.integers(lattice.n_panels)), int(rng.integers(lattice.n_strips)), int(rng.integers(2))
+        if trial % 16 >= 8:
+            shift = -scale * (lattice.te_left, lattice.te_right)[side][strip]
+        moved = _rescaled(lattice, scale, shift, dtype)
+        kind = trial % 4
+        if kind == 0:
+            angle = rng.uniform(-1.4, 1.4)
+            ray = np.array([math.cos(angle), 0.0, math.sin(angle)])
+        elif kind == 1:
+            a, b = rng.uniform(-0.5, 0.5), rng.uniform(-0.7, 0.7)
+            ray = np.array([math.cos(a) * math.cos(b), math.sin(b), math.sin(a) * math.cos(b)])
+        elif kind == 2:
+            ray = _unit(rng.normal(size=3))
+        else:
+            angle = rng.uniform(-1.4, 1.4)
+            ray = np.array([-math.cos(angle), 0.0, math.sin(angle)])
+        if trial % 8 < 4:
+            normal = _unit(np.cross(ray, rng.normal(size=3)))
+        else:
+            # The gap runs along the y axis, the normal of the prefilter band.
+            across = np.array([0.0, 1.0, 0.0]) - ray[1] * ray
+            normal = _unit(across) if np.linalg.norm(across) > 0.1 else _unit(np.cross(ray, rng.normal(size=3)))
+            normal = normal * rng.choice([-1.0, 1.0])
+        radius = math.sqrt(_core_radius2(moved, row, strip))
+        origin = (moved.te_left, moved.te_right)[side][strip].astype(float)
+        reach = 3.0 * radius if trial % 16 >= 8 else 4.0 * scale
+        point = origin + rng.uniform(0.0, reach) * ray
+        step = eps * (np.abs(origin).max() + np.abs(point).max() + radius) / radius
+        for j in range(-8, 9):
+            points = moved.cp.copy()
+            points[row] = point + radius * (1.0 + j * step) * normal
+            yield replace(moved, cp=points, geom_cache={}), ray
+
+
+def _unit_wing_tail_lattice():
+    """Return a small wing and tail lattice (12 spanwise panels, 3 chordwise panels)."""
+    return make_solver("vlm").build(_configuration("wing_tail"), vt.SolverSettings(n_panels=12, n_chord=3),
+                                    vt.FlightCondition())
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_wake_note_at_the_core_radius_in_rounding_steps(dtype):
+    """Points at the core radius, in steps of the round-off, give the note of the scan.
+
+    The margins of the prefilter cover the round-off of the projection.
+    The checks fail when the margin of the band or of the pair test is
+    zero. For float32 arrays the prefilter must not run, because its
+    margin is for float64.
+    """
+    lat = _unit_wing_tail_lattice()
+    hits = misses = 0
+    for moved, ray in _threshold_trials(lat, seed=3, count=240, dtype=dtype):
+        expected = _reference_warning(moved, ray)
+        assert trust._wake_core_warning(moved, ray) == expected
+        hits += expected is not None
+        misses += expected is None
+    assert hits > 500 and misses > 500
+
+
+def _spy(monkeypatch, name):
+    """Record the arguments and the result of each call of the function *name* of the module."""
+    calls = []
+    original = getattr(trust, name)
+
+    def wrapper(*args):
+        result = original(*args)
+        calls.append((args, result))
+        return result
+
+    monkeypatch.setattr(trust, name, wrapper)
+    return calls
+
+
+def _scan_size(lattice, direction):
+    """Return the number of pairs of the full scan of one ray."""
+    forward = direction[0] >= 0.0 and direction[1] == 0.0
+    groups = lattice.strip_surface if lattice.strip_core_group is None else lattice.strip_core_group
+    batches = trust._wake_core_selection(lattice, forward, groups)[2]
+    return lattice.n_strips * sum(len(rows) for rows, _ in batches)
+
+
+def test_small_scans_skip_the_prefilter(monkeypatch):
+    """A scan below the size limit [pairs] runs without the prefilter, and a larger one with it."""
+    monkeypatch.setattr(trust, "_WAKE_CORE_MIN_PAIRS", DEFAULT_MIN_PAIRS)
+    rays = [freestream_direction(np.radians(a), np.radians(b)) for a, b in ((0.0, 0.0), (4.0, 0.0), (4.0, 5.0))]
+    small = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=10, n_chord=3),
+                                     vt.FlightCondition())
+    large = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=40, n_chord=4),
+                                     vt.FlightCondition())
+    possible = _spy(monkeypatch, "_wake_core_possible")
+    scans = _scan_counter(monkeypatch)
+    for ray in rays:
+        assert 0 < _scan_size(small, ray) < DEFAULT_MIN_PAIRS <= _scan_size(large, ray)
+        assert trust._wake_core_warning(small, ray) == _reference_warning(small, ray)
+    assert not possible
+    assert len(scans) == len(rays)
+    for ray in rays:
+        assert trust._wake_core_warning(large, ray) == _reference_warning(large, ray)
+    assert possible
+
+
+def test_the_size_limit_of_the_prefilter_is_inclusive(monkeypatch):
+    """The prefilter runs when the scan has at least the limit [pairs], and not below it."""
+    lat = _unit_wing_tail_lattice()
+    ray = freestream_direction(np.radians(4.0), np.radians(5.0))
+    size = _scan_size(lat, ray)
+    possible = _spy(monkeypatch, "_wake_core_possible")
+    for limit, runs in ((size, True), (size + 1, False), (0, True)):
+        monkeypatch.setattr(trust, "_WAKE_CORE_MIN_PAIRS", limit)
+        possible.clear()
+        assert trust._wake_core_warning(replace(lat, geom_cache={}), ray) == _reference_warning(lat, ray)
+        assert bool(possible) == runs
+
+
+def _many_cores_lattice(monkeypatch, n_panels=24):
+    """Return a lattice with large cross-surface cores, so that most pairs are candidates."""
+    from ventorum.geometry import lattice as lattice_module
+
+    lat = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=n_panels, n_chord=4),
+                                   vt.FlightCondition())
+    monkeypatch.setattr(lattice_module, "CROSS_SURFACE_CORE_FRACTION", 1e3)
+    return lat
+
+
+@pytest.mark.parametrize("share", [0.0, 0.01, 0.25, 1e9])
+def test_candidates_of_one_batch_stay_below_the_share_of_its_pairs(monkeypatch, share):
+    """No batch gives more candidates than the share [-] of its pairs. The note stays the same."""
+    monkeypatch.setattr(trust, "_WAKE_CORE_DENSE_FRACTION", share)
+    lat = _many_cores_lattice(monkeypatch)
+    pairs = _spy(monkeypatch, "_wake_core_pairs")
+    rays = [freestream_direction(np.radians(a), np.radians(b))
+            for a in (-1.0, 0.0, 4.0) for b in (0.0, 3.0)] + [np.array([-1.0, 0.0, 0.0])]
+    hits = 0
+    for ray in rays:
+        expected = _reference_warning(lat, ray)
+        assert trust._wake_core_warning(lat, ray) == expected
+        hits += expected is not None
+    assert hits > 0 and pairs
+    dense = 0
+    for args, result in pairs:
+        rows, _ = args[2][2][args[4]]
+        if result is None:
+            dense += 1
+        else:
+            assert len(result[1]) <= share * len(rows) * lat.n_strips
+            assert result[0].shape == (len(result[1]), 3)
+    assert (dense > 0) == (share < 1.0)
+
+
+def test_prefilter_stops_at_the_first_batch_with_a_note(monkeypatch):
+    """The batches after the first one with a note get no candidates."""
+    lat = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=48, n_chord=4),
+                                   vt.FlightCondition())
+    assert lat.n_panels * lat.n_strips > 2 * 65536
+    possible = _spy(monkeypatch, "_wake_core_possible")
+    later = 0
+    for angle, beta in ((0.0, 0.0), (4.0, 0.0), (0.2, 0.5), (2.0, -4.0)):
+        ray = freestream_direction(np.radians(angle), np.radians(beta))
+        forward = ray[0] >= 0.0 and ray[1] == 0.0
+        groups = lat.strip_surface if lat.strip_core_group is None else lat.strip_core_group
+        source2, target2, batches = trust._wake_core_selection(lat, forward, groups)
+        first = next((k for k, batch in enumerate(batches)
+                      if trust._wake_core_scan(lat, ray, groups, source2, target2, [batch]) is not None), None)
+        possible.clear()
+        assert trust._wake_core_warning(lat, ray) == _reference_warning(lat, ray)
+        assert len(possible) == len(batches) if first is None else len(possible) <= first + 1
+        later += first is not None and first > 0
+    assert later > 0
+
+
+def _prefilter_runs(monkeypatch, lattice, ray):
+    """Return True when the check of the ray runs the prefilter, after it compares the note with the scan."""
+    possible = _spy(monkeypatch, "_wake_core_possible")
+    assert trust._wake_core_warning(replace(lattice, geom_cache={}), ray) == _reference_warning(lattice, ray)
+    return bool(possible)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+def test_prefilter_runs_only_for_float64_lattices(monkeypatch, dtype):
+    """The margin of the prefilter is for float64 round-off, so other float types use the scan [m]."""
+    lat = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=12, n_chord=3),
+                                   vt.FlightCondition())
+    ray = freestream_direction(np.radians(4.0), np.radians(3.0))
+    assert _prefilter_runs(monkeypatch, _rescaled(lat, 1.0, 0.0), ray)
+    assert not _prefilter_runs(monkeypatch, _rescaled(lat, 1.0, 0.0, dtype), ray)
+    # The panel length enters the core radius through a float64 minimum, so it does not matter.
+    for name in ("cp", "te_left", "te_right", "width"):
+        mixed = replace(lat, **{name: getattr(lat, name).astype(dtype)}, geom_cache={})
+        assert not _prefilter_runs(monkeypatch, mixed, ray), name
+
+
+def _kept_pairs(lattice, name):
+    """Return the number of candidate pairs that the geometry cache of the lattice keeps."""
+    store = getattr(lattice.geom_cache, name)[3]
+    return sum(len(kept[1]) for kept in store.values() if kept is not None)
+
+
+@pytest.mark.parametrize("limit", [0, 40, 65536])
+def test_rays_in_the_x_z_plane_keep_a_limited_number_of_candidate_pairs(monkeypatch, limit):
+    """The candidate pairs of a batch do not depend on a ray with a zero y component, so a sweep finds them again.
+
+    The lattice keeps at most the limit [pairs] of them, and a ray with a
+    y component keeps none.
+    """
+    monkeypatch.setattr(trust, "_WAKE_CORE_CACHE_PAIRS", limit)
+    lat = make_solver("vlm").build(_configuration("wing_tail_low"), vt.SolverSettings(n_panels=12, n_chord=3),
+                                   vt.FlightCondition())
+    lat = replace(lat, geom_cache={})
+    pairs = _spy(monkeypatch, "_wake_core_pairs")
+    rays = [freestream_direction(np.radians(a), 0.0) for a in (0.0, 2.0, 4.0, 6.0)]
+    for ray in rays:
+        assert trust._wake_core_warning(lat, ray) == _reference_warning(lat, ray)
+    assert _kept_pairs(lat, "_wake_band_forward") <= limit
+    store = lat.geom_cache._wake_band_forward[3]
+    by_batch = {}
+    for args, result in pairs:
+        by_batch.setdefault(args[4], []).append(result)
+    assert any(results[0] is not None and len(results[0][1]) > 0 for results in by_batch.values())
+    for index, results in by_batch.items():
+        if index in store:
+            assert all(result is store[index] for result in results)
+        else:
+            # A batch that does not fit is computed again for each ray.
+            assert len({id(result) for result in results}) == len(results)
+    if limit == 0:
+        assert any(index not in store for index in by_batch)
+    if limit == 65536:
+        assert all(index in store for index in by_batch)
+    pairs.clear()
+    for beta in (0.02, 0.05):
+        ray = freestream_direction(np.radians(4.0), beta)
+        assert trust._wake_core_warning(lat, ray) == _reference_warning(lat, ray)
+    assert pairs
+    assert _kept_pairs(lat, "_wake_band_general") == 0
