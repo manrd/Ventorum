@@ -267,6 +267,35 @@ def test_retry_after_a_failed_call_matches_a_fresh_solver(backend, kutta, monkey
     _assert_same_results(solver.solve_conditions(conditions), fresh)
 
 
+@pytest.mark.parametrize("step", ["_unit_onsets", "_reset_unit_state"])
+def test_retry_after_a_failed_reference_point_rebuild_matches_a_fresh_solver(monkeypatch, step):
+    """A failure while the unit onsets follow an edited reference point does not leave stale onsets."""
+    mesh = mesh_lifting_surface(_wing(), airfoil("2412").coords, n_chord=6, n_span=4, half=True)
+    conditions = [
+        FlightCondition(V_inf=20.0, alpha=np.radians(4.0), p=0.3, r=-0.2),
+        FlightCondition(V_inf=20.0, alpha=np.radians(2.0), q=0.15),
+    ]
+    old_point, new_point = np.array([0.2, 0.0, 0.1]), np.array([0.35, 0.0, -0.15])
+
+    def solver_at(point):
+        return PanelSolver(mesh, ref_point=point.copy(), kutta="morino", cpu_lu="scipy",
+                           backend="numpy", dtype="float64")
+
+    fresh = solver_at(new_point).solve_conditions(conditions)
+    solver = solver_at(old_point)
+    solver.solve_conditions(conditions)
+    solver.ref_point = new_point.copy()
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("injected failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PanelSolver, step, failing)
+        with pytest.raises(RuntimeError, match="injected failure"):
+            solver.solve_conditions(conditions)
+    _assert_same_results(solver.solve_conditions(conditions), fresh)
+
+
 @pytest.mark.parametrize("edit", ["in_place", "new_array", "list"])
 @pytest.mark.parametrize("kutta", ["morino", "pressure"])
 def test_rate_onsets_follow_the_reference_point(backend, kutta, edit):

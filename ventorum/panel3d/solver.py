@@ -902,7 +902,6 @@ class PanelSolver:
         ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
         if np.array_equal(self._unit_ref, ref_point):
             return
-        self._unit_ref = np.array(ref_point, copy=True)
         self._v_unit, self._unit_sigma = self._unit_onsets(ref_point)
         if self.backend == "gpu":
             import torch
@@ -913,6 +912,9 @@ class PanelSolver:
                 device=self._gpu_device,
             )
         self._reset_unit_state()
+        # Keep the new point only when the rebuild is complete. If a step above
+        # fails, the old point stays, and the next call rebuilds again.
+        self._unit_ref = np.array(ref_point, copy=True)
 
     def _reset_unit_state(self) -> None:
         """Drop the solved unit systems and the caches that hold the unit onsets.
