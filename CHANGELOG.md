@@ -10,6 +10,9 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Resolve the reference values of a Ventorum-2D batch sequence (a
+  geometry check of the points) once per coordinate object and reference
+  settings instead of once per angle. Results do not change.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
@@ -393,6 +396,11 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The CPU torch path of `solve_viscous_batch` (Ventorum-2D) now runs its
+  LU solves under the same single-thread context as the numpy path. A
+  multithreaded MKL LU returned invalid pivots for the float32 batch and
+  stopped it with a RuntimeError. Results of the other paths do not
+  change.
 - The PyTorch float32 developer path of the 3D panel kernels computes the triangle solid angles in float64 and rounds them to float32, as the Warp path does. Near panel corners its error fell from about 0.1 to the size of the Warp error. The public float32 refusal and all float64 results do not change.
 - The GPU 3D panel time march checks the argument types of the shared Warp doublet function when it builds its kernels, so a signature change gives an error instead of wrong loads. The GPU memory estimate of the march now uses the allocated wake workspace (304 B per wake panel instead of 288 B). Results do not change.
 - A body lattice keeps the geometry cache type of its surface lattice, so the trust wake-row cache is reused. Results do not change. New tests cover the GPU body cache history and a plateau in a custom lift curve of the fixed-lift option.
