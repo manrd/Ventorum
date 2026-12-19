@@ -297,3 +297,200 @@ def test_the_solve_token_is_for_one_use_and_one_list_of_airfoils(gpu_device):
         assert engine._take_solve_token(lattice) is None
     finally:
         lattice.airfoils = airfoils
+
+
+# ----------------------------------------------------------------------------- Warp views
+def _cuda_tensor(*shape, dtype=None):
+    import torch
+
+    return torch.zeros(shape, dtype=dtype or torch.float32, device="cuda")
+
+
+@pytest.mark.gpu
+def test_a_view_is_made_once_while_it_is_in_use(gpu_device):
+    """The same tensor and type give the same view while that view is alive; another type or tensor gives another."""
+    import gc
+    import torch
+
+    from ventorum.gpu import engine
+
+    wp = engine.wp
+    t = _cuda_tensor(6, 3)
+    other = _cuda_tensor(6, 3)
+    v = engine.warp_view(t, wp.float32)
+    assert engine.warp_view(t, wp.float32) is v
+    assert engine.warp_view(other, wp.float32) is not v
+    w = engine.warp_view(t, wp.vec3f)
+    assert w is not v and w.shape == (6,) and v.shape == (6, 3)
+    assert v.ptr == t.data_ptr() and v._ventorum_tensor is t
+    # A view that nobody holds is made again, with the right data.
+    del v
+    gc.collect()
+    again = engine.warp_view(t, wp.float32)
+    assert again.ptr == t.data_ptr() and again.shape == (6, 3)
+    assert torch.cuda.is_available()
+
+
+@pytest.mark.gpu
+def test_a_view_does_not_keep_a_tensor_alive_and_dies_with_it(gpu_device):
+    """The memo of the views holds no tensor and no view: both are freed when their last user drops them."""
+    import gc
+    import weakref
+
+    from ventorum.gpu import engine
+
+    wp = engine.wp
+    gc.collect()
+    gc.disable()
+    try:
+        t = _cuda_tensor(32)
+        v = engine.warp_view(t, wp.float32)
+        t_ref, v_ref = weakref.ref(t), weakref.ref(v)
+        del t
+        assert t_ref() is not None          # the view keeps its tensor alive
+        del v
+        assert v_ref() is None and t_ref() is None   # no other reference to either
+        # Many views that are dropped do not fill the memo.
+        for _ in range(3 * engine._VIEW_LIMIT):
+            engine.warp_view(_cuda_tensor(4), wp.float32)
+        assert len(engine._views) <= engine._VIEW_LIMIT
+    finally:
+        gc.enable()
+
+
+@pytest.mark.gpu
+def test_a_tensor_at_a_recycled_address_gets_a_new_view(gpu_device):
+    """A new tensor that gets the address of a freed one is not given the view of the freed one."""
+    import gc
+    import weakref
+
+    from ventorum.gpu import engine
+
+    wp = engine.wp
+    gc.collect()
+    first = _cuda_tensor(256)
+    ptr = first.data_ptr()
+    v1 = engine.warp_view(first, wp.float32)
+    v1_ref = weakref.ref(v1)
+    del v1, first
+    assert v1_ref() is None
+    second = None
+    for _ in range(8):      # the caching allocator gives the freed block to a tensor of the same size
+        second = _cuda_tensor(256)
+        if second.data_ptr() == ptr:
+            break
+    v2 = engine.warp_view(second, wp.float32)
+    assert v2._ventorum_tensor is second and v2.ptr == second.data_ptr()
+    # Even with the old entry in the memo under the same key, a live view of another tensor is not returned.
+    key = (id(second), wp.float32)
+    assert engine._views[key][0]() is v2
+
+
+@pytest.mark.gpu
+def test_a_view_follows_an_in_place_change_of_its_tensor(gpu_device):
+    """The shape and the strides of a tensor can change in place: the view must follow."""
+    from ventorum.gpu import engine
+
+    wp = engine.wp
+    square = _cuda_tensor(5, 5)
+    v = engine.warp_view(square, wp.float32)
+    assert v.strides == (20, 4)
+    square.transpose_(0, 1)
+    w = engine.warp_view(square, wp.float32)
+    assert w is not v and w.strides == (4, 20) and w.shape == (5, 5)
+    grown = _cuda_tensor(8)
+    a = engine.warp_view(grown, wp.float32)
+    grown.resize_(16)
+    b = engine.warp_view(grown, wp.float32)
+    assert b is not a and b.shape == (16,) and b.ptr == grown.data_ptr()
+    with pytest.raises(TypeError):
+        engine.warp_view(_cuda_tensor(4), wp.float64)
+
+
+class _NoMemo(dict):
+    """A dict that stores nothing: every view is made again."""
+
+    def __setitem__(self, key, value):
+        pass
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("name", ["vlm_free", "vlm_ground", "nonlinear_free"])
+def test_results_do_not_depend_on_the_view_memo(gpu_device, monkeypatch, precision, name):
+    """Solves with the memo of the views and without it give the same bits, and the memo is used."""
+    from ventorum.gpu import engine
+
+    with_memo = _sweep(name, precision)
+    returned = []
+    real = engine.warp_view
+    monkeypatch.setattr(engine, "warp_view", lambda t, dtype: returned.append(real(t, dtype)) or returned[-1])
+    again = _sweep(name, precision)
+    monkeypatch.setattr(engine, "warp_view", real)
+    assert len(returned) > len({id(v) for v in returned})      # some views were handed out more than once
+    monkeypatch.setattr(engine, "_views", _NoMemo())
+    without = _sweep(name, precision)
+    for a, b, c in zip(with_memo, again, without):
+        for field in ("CL", "CDi", "Cm", "CY", "Cl", "Cn", "CDi_nearfield", "CD_total"):
+            assert getattr(a.totals, field) == getattr(c.totals, field) == getattr(b.totals, field)
+        assert np.array_equal(a.details["gamma"], c.details["gamma"])
+        for sa, sc in zip(a.spanwise, c.spanwise):
+            assert np.array_equal(sa.Cl, sc.Cl) and np.array_equal(sa.gamma, sc.gamma)
+
+
+def _count_views(monkeypatch):
+    """Count the Warp arrays that are made (``wp.array`` objects) and return the counter dict."""
+    from ventorum.gpu import engine
+
+    count = {"made": 0}
+    init = engine.wp.array.__init__
+
+    def counted(self, *args, **kwargs):
+        count["made"] += 1
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(engine.wp.array, "__init__", counted)
+    return count
+
+
+@pytest.mark.gpu
+def test_a_solve_makes_fewer_views_than_it_asks_for(gpu_device, monkeypatch):
+    """A warm vortex-lattice solve finds many views again: it makes at least a fifth fewer than it is asked for."""
+    from ventorum.gpu import engine
+
+    _sweep("vlm_free", "float32")          # compile and fill the caches
+    asked = {"n": 0}
+    real = engine.warp_view
+    monkeypatch.setattr(engine, "warp_view", lambda t, dtype: asked.__setitem__("n", asked["n"] + 1) or real(t, dtype))
+    count = _count_views(monkeypatch)
+    _sweep("vlm_free", "float32")
+    assert asked["n"] > 40
+    assert count["made"] <= 0.8 * asked["n"], (count["made"], asked["n"])
+
+
+@pytest.mark.gpu
+def test_the_residual_loop_makes_the_views_of_its_matrix_once(gpu_device, monkeypatch):
+    """The residuals of one matrix, right-hand side and diagonal make their three views once; x and the result again."""
+    import torch
+
+    from ventorum.gpu import engine
+
+    k = engine.kernels("float64")
+    K, n = 3, 6
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    MT = torch.randn((K, n, n), dtype=torch.float64, device="cuda", generator=gen)
+    b = torch.randn((K, n), dtype=torch.float64, device="cuda", generator=gen)
+    diag = torch.rand((K, n), dtype=torch.float64, device="cuda", generator=gen) + 2.0
+    x = torch.randn((K, n), dtype=torch.float64, device="cuda", generator=gen)
+    want = engine.residual(MT, x, b, diag, k).cpu().numpy()
+    count = _count_views(monkeypatch)
+    held = []
+    first = engine.residual(MT, x, b, diag, k, held).cpu().numpy()
+    assert count["made"] == 5          # MT, x, b, diag, result
+    second = engine.residual(MT, x + 1.0, b, diag, k, held)
+    assert count["made"] == 5 + 2      # x and the result only
+    del held
+    third = engine.residual(MT, x, b, diag, k).cpu().numpy()      # nothing holds the views of the matrix now
+    assert count["made"] == 5 + 2 + 5
+    assert np.array_equal(first, want) and np.array_equal(third, want)
+    assert not np.array_equal(second.cpu().numpy(), want)

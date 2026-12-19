@@ -47,6 +47,7 @@ import contextlib
 import contextvars
 import math
 import threading
+import weakref
 
 import numpy as np
 import torch
@@ -153,11 +154,25 @@ def _argument_view(k):
     return _torch_view if getattr(k, "backend", "warp") == "torch" else warp_view
 
 
+# Memo of the Warp views (see :func:`warp_view`): (id(tensor), Warp type) -> (weak reference to the view, data
+# pointer, shape, strides of the tensor). It holds no tensor and no view; a dead entry is replaced on the next use
+# of its key, and all dead entries are removed when the memo reaches _VIEW_LIMIT entries.
+_views: dict = {}
+_VIEW_LIMIT = 4096
+
+
 def warp_view(t: torch.Tensor, dtype):
     """Return a Warp array view of the CUDA tensor *t* (no copy); the view keeps *t* alive.
 
     *dtype* is a Warp scalar type or a 3-vector type (then the last axis of
     *t* has length 3 and unit stride).
+
+    A view that is still in use is given again for the same tensor and
+    type (the memo holds it only weakly, so it keeps no view and no tensor
+    alive). The view is given again only when the tensor is the same
+    object, with the same data pointer, shape and strides: the view keeps
+    its tensor alive, so a live view always belongs to a live tensor, and a
+    new tensor at the address of a freed one gets a new view.
     """
     global _wp_device
     info = _wp_types.get(dtype)
@@ -169,18 +184,29 @@ def warp_view(t: torch.Tensor, dtype):
     tdt, width = info
     if t.dtype != tdt or not t.is_cuda:
         raise TypeError(f"A Warp array of {dtype.__name__} needs a CUDA tensor of {tdt}, not {t.dtype} on {t.device}.")
+    key = (id(t), dtype)
+    ptr, tshape, tstride = t.data_ptr(), t.shape, t.stride()
+    entry = _views.get(key)
+    if entry is not None:
+        a = entry[0]()
+        if a is not None and a._ventorum_tensor is t and entry[1] == ptr and entry[2] == tshape                 and entry[3] == tstride:
+            return a
     if width == 1:
-        shape = tuple(t.shape)
+        shape = tuple(tshape)
     else:
-        if t.shape[-1] != width or t.stride(-1) != 1:
+        if tshape[-1] != width or tstride[-1] != 1:
             raise ValueError(f"A Warp array of {dtype.__name__} needs a last axis of length {width} and unit stride.")
-        shape = tuple(t.shape[:-1])
+        shape = tuple(tshape[:-1])
     strides = None
     if not t.is_contiguous():
         es = t.element_size()
-        strides = tuple(st * es for st in (t.stride() if width == 1 else t.stride()[:-1]))
-    a = wp.array(ptr=t.data_ptr(), dtype=dtype, shape=shape, strides=strides, device=_wp_device)
+        strides = tuple(st * es for st in (tstride if width == 1 else tstride[:-1]))
+    a = wp.array(ptr=ptr, dtype=dtype, shape=shape, strides=strides, device=_wp_device)
     a._ventorum_tensor = t
+    if len(_views) >= _VIEW_LIMIT:
+        for k in [k for k, e in list(_views.items()) if e[0]() is None]:
+            _views.pop(k, None)
+    _views[key] = (weakref.ref(a), ptr, tshape, tstride)
     return a
 
 
@@ -230,6 +256,7 @@ def cview(store: dict, name, dtype):
 
 
 _consts: dict = {}
+_const_names: dict = {}     # id(tensor) -> name, for the tensors of _consts made by _const
 
 
 def _const(name: str) -> torch.Tensor:
@@ -247,7 +274,17 @@ def _const(name: str) -> torch.Tensor:
             "mirror": lambda: torch.tensor(_MIRROR, dtype=_F64, device=_dev()),
         }
         t = _consts[name] = make[name]()
+        _const_names[id(t)] = name
     return t
+
+
+def _const_view(name: str, dtype, make):
+    """Return the view of the constant tensor *name*, made once with *make* (a constant lives as long as the module)."""
+    key = ("_view", name, dtype, make)
+    v = _consts.get(key)
+    if v is None:
+        v = _consts[key] = make(_const(name), dtype)
+    return v
 
 
 class PointSet:
@@ -614,7 +651,7 @@ class CaseData:
         if self.pre:
             wv = self._view
             launch(dl.k.case_te, (K, n), [
-                view(D, wp.vec3d), self._w["GK"], self._w["GO"], cview(dl.t, "ATE", wp.vec3d),
+                wv(D, wp.vec3d), self._w["GK"], self._w["GO"], cview(dl.t, "ATE", wp.vec3d),
                 cview(dl.t, "BTE", wp.vec3d), cview(dl.t, "A", wp.vec3d), self.n_img,
                 wv(a["dxTh"], wp.vec3f), wv(a["dxTl"], wp.vec3f), wv(a["dTh"], wp.float32),
                 wv(a["dTl"], wp.float32), wv(a["dxTh" + img], wp.vec3f), wv(a["dxTl" + img], wp.vec3f),
@@ -626,7 +663,13 @@ class CaseData:
         key = (id(t), dtype)
         v = self._views.get(key)
         if v is None:
-            v = self._views[key] = self._argument_view(t, dtype)
+            name = _const_names.get(id(t))
+            if name is not None and _consts[name] is t:
+                # A placeholder tensor lives as long as the module, and so does its view.
+                v = _const_view(name, dtype, self._argument_view)
+            else:
+                v = self._argument_view(t, dtype)
+            self._views[key] = v
         return v
 
     def struct(self, pts: PointSet):
@@ -646,7 +689,7 @@ class CaseData:
         v3 = {"dxTh": z3v, "dxTl": z3v, "dTh": z3s, "dTl": z3s}
         if self.pre:
             K, m = self.K, pts.m
-            view = self._argument_view
+            view = self._view       # the struct takes the same views below
             sfx = ("", "_i") if self.n_img else ("",)
             for x in sfx:
                 for name in ("dxPh", "dxPl"):
@@ -701,18 +744,24 @@ REF_MIN_N = 128
 
 
 def residual(MT: torch.Tensor, x: torch.Tensor, b: torch.Tensor, diag64: torch.Tensor | None,
-             kern) -> torch.Tensor:
+             kern, keep: list | None = None) -> torch.Tensor:
     """Return ``b - A x`` (float64) for ``A = M`` or ``A = diag(diag64) - M`` with a float64 accumulator.
 
     *MT* is the transposed matrix, contiguous (``MT[k, j, i] = M[k, i, j]``).
+    A caller that makes many residuals of the same matrix, right-hand side
+    and diagonal gives a list as *keep*: it holds their views, so the next
+    call finds them again (see :func:`warp_view`).
     """
     K, n = b.shape
     out = torch.empty((K, n), dtype=_F64, device=b.device)
     dg = diag64 if diag64 is not None else b
     view = _argument_view(kern)
     T = wp.float64 if MT.dtype == torch.float64 else wp.float32
-    launch(kern.residual, (K, n), [view(MT, T), view(x.contiguous(), wp.float64), view(b.contiguous(), wp.float64),
-                                   view(dg.contiguous(), wp.float64), 0 if diag64 is None else 1, view(out, wp.float64)])
+    w_mt, w_b, w_dg = view(MT, T), view(b.contiguous(), wp.float64), view(dg.contiguous(), wp.float64)
+    if keep is not None and not keep:
+        keep += [w_mt, w_b, w_dg]
+    launch(kern.residual, (K, n), [w_mt, view(x.contiguous(), wp.float64), w_b, w_dg,
+                                   0 if diag64 is None else 1, view(out, wp.float64)])
     return out
 
 
@@ -826,8 +875,9 @@ def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, ke
     A = _system(MT, diag64)
     LU, piv, info = _lu_factor_ex(A)
     x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+    held: list = []
     for _ in range(2):
-        r = residual(MT, x, rhs, diag64, kern)
+        r = residual(MT, x, rhs, diag64, kern, held)
         x = x + _lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     # A zero pivot gives inf or NaN without an error: these cases get the float64 LU.
     bad_mask = (info != 0) | ~torch.isfinite(x).all(dim=1)
@@ -886,8 +936,9 @@ def batched_solve(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | No
     bnorm = torch.clamp(torch.linalg.vector_norm(rhs, dim=1), min=1e-300)
     x = precond(rhs)
     hist: list[torch.Tensor] = []
+    held: list = []
     for _ in range(REF_MAX_ITER):
-        r = residual(MT, x, rhs, diag64, kern)
+        r = residual(MT, x, rhs, diag64, kern, held)
         res = torch.linalg.vector_norm(r, dim=1) / bnorm
         hist.append(res)
         # One transfer: the largest residual and whether a case still converges.
@@ -1105,8 +1156,9 @@ def newton_solve(JT: torch.Tensor, rhs: torch.Tensor, kern, refine: int | None =
         refine = 2 if JT.dtype == torch.float64 else 0
     LU, piv, info = _lu_factor_ex(JT.transpose(1, 2).to(torch.float32))
     x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+    held: list = []
     for _ in range(refine):
-        r = residual(JT, x, rhs, None, kern)
+        r = residual(JT, x, rhs, None, kern, held)
         x = x + _lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     bad = (info != 0) | ~torch.isfinite(x).all(dim=1)
     return x, bad
