@@ -825,3 +825,44 @@ def test_threads_share_one_lattice_without_errors():
         sys.setswitchinterval(interval)
     assert not errors, errors[:3]
     assert not wrong
+
+
+def test_wake_note_far_from_the_origin_with_large_cores(monkeypatch):
+    """The projections of a far lattice round by more than the margin of the squared gap.
+
+    The lattice is 1e8 m from the coordinate origin, so its coordinates step by
+    1.5e-8 m. The cores are as large as the lattice (10 m). The squared-gap margin
+    of the band is then about 7e-11 m, and a projection along the band axis rounds
+    by more than that. The additive slack of the band (1e-12 times the size of the
+    lattice) covers the round-off. Without it, a control point that is inside a core
+    by a few coordinate steps is outside its band, and the prefilter skips the note.
+    The second strip and the second control point are placed so that no other pair
+    gives the note.
+    """
+    from ventorum.geometry import lattice as lattice_module
+
+    monkeypatch.setattr(lattice_module, "CORE_RADIUS_FRACTION", 40.0)
+    lat0 = make_solver("vlm").build(vt.Aircraft(surfaces=[_surface("wing", 0.5, 0.25)]),
+                                    vt.SolverSettings(n_panels=1, n_chord=1), vt.FlightCondition())
+    assert lat0.n_panels == 2 and lat0.n_strips == 2
+    radius = math.sqrt(_core_radius2(lat0, 0, 0))
+    assert radius > 1.0
+    spacing = np.spacing(1e8)
+    rng = np.random.default_rng(5)
+    hits = 0
+    for _ in range(30):
+        a, b = rng.uniform(-0.5, 0.5), rng.uniform(-0.7, 0.7)
+        ray = np.array([math.cos(a) * math.cos(b), math.sin(b), math.sin(a) * math.cos(b)])
+        axis = _band_axis(ray)
+        across = _unit(axis - float(axis @ ray) * ray)
+        origin = 1e8 * rng.choice([-1.0, 1.0], 3) + rng.uniform(-1.0, 1.0, 3) * radius
+        edge = np.stack([origin, origin - 4.0 * radius * across])
+        for _ in range(50):
+            gap = radius - rng.uniform(0.0, 4.0 * spacing)
+            point = origin + rng.uniform(0.0, 2.0 * radius) * ray + gap * across
+            points = np.stack([point, origin - 2.5 * radius * ray - 4.0 * radius * across])
+            moved = replace(lat0, cp=points, te_left=edge, te_right=edge.copy(), geom_cache={})
+            expected = _reference_warning(moved, ray)
+            assert trust._wake_core_warning(moved, ray) == expected
+            hits += expected is not None
+    assert hits > 1000
