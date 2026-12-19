@@ -71,6 +71,13 @@ a minor version can change a public interface.
   about 1.1 to 1.6 times faster; V1 live polars about 1.2 times faster).
   Results, convergence flags, counters and reason texts are
   bit-identical.
+- Reduce the per-solve overhead of the GPU lattice solvers: read the
+  airfoils once per solve for the polar tables, find the Warp views of
+  tensors that are still in use again instead of making them anew, and
+  compile the influence kernels without the ground-image code for batches
+  without a ground plane (1 to 3.5 % on single and sweep solves, up to
+  6 % on large meshes, float32). Results are bit-identical. The first
+  call in a cold Warp kernel cache compiles the extra kernels once.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
