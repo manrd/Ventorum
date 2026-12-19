@@ -1456,27 +1456,22 @@ SECTION_ZERO_TOL = 1e-14
 SECTION_ZERO_MAX_ITER = 10
 
 
-def _morino_section_line(polygon, ground=None):
-    """Return the lift line and moment quadratic of a unit-chord polygon.
+def _section_line_data(lift, moment):
+    """Return the lift slope, zero-lift angle and moment quadratic of a 2D solution.
 
-    The lift slope is the derivative of the lift curve at 0 deg from one
-    factorization of :func:`_morino_section_solution` (the exact slope
-    method of the lift callable when present, else a central difference
-    with half step ``GROUND_CURVE_STEP`` [rad]). The zero-lift angle is
-    the Newton root of that lift curve starting from ``-Cl(0) / slope``
-    to a step tolerance of ``SECTION_ZERO_TOL`` [rad]. With a fixed ground
-    line these onsets cross the ground unless the ground is parallel to
-    the chord; :func:`_morino_section_ground_line` gives the reference of
-    a section in ground effect.
+    Parameters
+    ----------
+    lift : callable
+        Lift coefficient [-] as a function of the onset angle [rad].
+    moment : numpy.ndarray
+        Moment quadratic coefficients [-] about the clean quarter chord.
 
     Returns
     -------
     tuple
-        Lift slope [1/rad], zero-lift angle [rad], and coefficients [-]
-        of Cm = c0 + cxx cos(alpha)^2 + cxz cos(alpha) sin(alpha)
-        + czz sin(alpha)^2. The moment reference is the clean quarter chord.
+        Lift slope [1/rad], zero-lift angle [rad], and the moment
+        coefficients.
     """
-    lift, moment = _morino_section_solution(polygon, ground)
     slope_fn = getattr(lift, "slope", None)
 
     def deriv(angle: float) -> float:
@@ -1500,6 +1495,29 @@ def _morino_section_line(polygon, ground=None):
         if abs(step) <= SECTION_ZERO_TOL:
             break
     return float(slope), float(alpha0), moment
+
+
+def _morino_section_line(polygon, ground=None):
+    """Return the lift line and moment quadratic of a unit-chord polygon.
+
+    The lift slope is the derivative of the lift curve at 0 deg from one
+    factorization of :func:`_morino_section_solution` (the exact slope
+    method of the lift callable when present, else a central difference
+    with half step ``GROUND_CURVE_STEP`` [rad]). The zero-lift angle is
+    the Newton root of that lift curve starting from ``-Cl(0) / slope``
+    to a step tolerance of ``SECTION_ZERO_TOL`` [rad]. With a fixed ground
+    line these onsets cross the ground unless the ground is parallel to
+    the chord; :func:`_morino_section_ground_line` gives the reference of
+    a section in ground effect.
+
+    Returns
+    -------
+    tuple
+        Lift slope [1/rad], zero-lift angle [rad], and coefficients [-]
+        of Cm = c0 + cxx cos(alpha)^2 + cxz cos(alpha) sin(alpha)
+        + czz sin(alpha)^2. The moment reference is the clean quarter chord.
+    """
+    return _section_line_data(*_morino_section_solution(polygon, ground))
 
 #: Chordwise panels per side of the cut section of the converged inviscid
 #: 2D reference of the viscous coupling [-]. With the second-order
@@ -1650,11 +1668,17 @@ class _FreeSectionCurve(_SectionCurve):
     ----------
     polygon : numpy.ndarray
         Section coordinates in chord units, upper-TE, LE, lower-TE order.
+    solution : tuple, optional
+        An existing ``(lift, moment)`` of :func:`_morino_section_solution`
+        for the same *polygon*. The call then reuses its factorization
+        instead of solving again.
     """
 
-    def __init__(self, polygon):
+    def __init__(self, polygon, solution=None):
         self.polygon = np.asarray(polygon, dtype=float)
-        self._lift = _morino_section_solution(self.polygon)[0]
+        if solution is None:
+            solution = _morino_section_solution(self.polygon)
+        self._lift = solution[0]
 
     def lift(self, angle):
         """Return Cl [-] at the onset angle *angle* [rad]."""
@@ -1926,15 +1950,18 @@ def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=N
         key = (np.round(coords, 12).tobytes(), None if section_ground is None
                else tuple(np.round(np.r_[section_ground[0], section_ground[1]], 12)))
         if key not in memo:
-            memo[key] = (_morino_section_line(coords) if section_ground is None
-                         else _morino_section_ground_line(coords, section_ground))
-        a, a0, cm = memo[key]
+            if section_ground is None:
+                solution = _morino_section_solution(coords)
+                memo[key] = (_section_line_data(*solution), solution)
+            else:
+                memo[key] = (_morino_section_ground_line(coords, section_ground), None)
+        (a, a0, cm), solution = memo[key]
         slopes.append(a)
         zeros.append(a0)
         moments.append(cm)
         if curves:
             if key not in curve_memo:
-                curve_memo[key] = (_FreeSectionCurve(coords) if section_ground is None
+                curve_memo[key] = (_FreeSectionCurve(coords, solution) if section_ground is None
                                    else _GroundPitchCurve(coords, _section_attitude_height(section_ground)[1]))
             pitch_curves.append(curve_memo[key])
     if curves:
