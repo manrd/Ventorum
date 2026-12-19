@@ -863,17 +863,25 @@ def _assembly_functions() -> tuple:
     return tuple((g, n, g[n]) for n in own) + tuple((h, n, h[n]) for n in other)
 
 
+def _assembly_constants() -> tuple:
+    """Return (namespace, name, value) of the numeric constants of the influence module (for example ``_TWO_PI``)."""
+    h = vars(_influence)
+    return tuple((h, n, v) for n, v in sorted(h.items())
+                 if n.lstrip("_").isupper() and isinstance(v, (int, float)) and not isinstance(v, bool))
+
+
 def _assembly_unchanged() -> bool:
-    """Return True when no function of the matrix assembly is replaced (for example by a test).
+    """Return True when no function or constant of the matrix assembly is changed (for example by a test).
 
     The check compares each function with the one that the module defined at
-    import. It does not track module constants (for example
-    ``influence._TWO_PI``) or the values that a function reads from a global
-    name. A test that changes such a constant must set ``_MATRIX_CACHE =
-    False`` or empty ``_matrices``, because a cached matrix does not follow
-    the constant.
+    import, and each numeric constant of the influence module (for example
+    ``influence._TWO_PI``) with its value at import. It does not track other
+    values that a function reads from a global name. A test that changes
+    such a value must set ``_MATRIX_CACHE = False`` or empty ``_matrices``,
+    because a cached matrix does not follow it.
     """
-    return all(ns[name] is fn for ns, name, fn in _ASSEMBLY)
+    return (all(ns[name] is fn for ns, name, fn in _ASSEMBLY)
+            and all(ns.get(name) == value for ns, name, value in _ASSEMBLY_CONSTANTS))
 
 
 def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
@@ -905,7 +913,7 @@ def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     Returns
     -------
     array
-        Matrix of shape (..., N + n_bodies, N + n_bodies), a new array.
+        Matrix of shape (..., N + n_bodies, N + n_bodies) [m], a new array.
     """
     if not (_MATRIX_CACHE and isinstance(nodes, np.ndarray) and nodes.dtype == np.float64 and nodes.ndim >= 2
             and _assembly_unchanged()):
@@ -1441,5 +1449,7 @@ def _pack(xp, alphas, is_scalar, layout, cl, clp, cdp, cm, circ, cp, gamma, coor
     )
 
 
-# The assembly functions as defined here; the matrix cache is not used when one of them is replaced.
+# The assembly functions and the influence constants as defined here; the
+# matrix cache is not used when one of them is replaced or changed.
 _ASSEMBLY = _assembly_functions()
+_ASSEMBLY_CONSTANTS = _assembly_constants()

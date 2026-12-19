@@ -382,6 +382,18 @@ def test_cache_hit_equals_a_new_assembly_and_returns_copies(empty_cache, ground)
     _assert_identical(sv._cached_system_matrix(nodes, layout, ground=ground), direct)
 
 
+def test_cache_follows_a_changed_influence_constant(empty_cache, monkeypatch):
+    """A changed constant of the influence module bypasses the cache, and the result follows it."""
+    nodes, layout = _case()
+    base = sv._cached_system_matrix(nodes, layout)
+    monkeypatch.setattr(inf, "_TWO_PI", inf._TWO_PI / 2.0)
+    changed = sv._cached_system_matrix(nodes, layout)
+    _assert_identical(changed, sv.system_matrix(nodes, layout))
+    assert not np.array_equal(changed, base)
+    monkeypatch.undo()
+    _assert_identical(sv._cached_system_matrix(nodes, layout), base)
+
+
 def test_cache_misses_when_an_input_changes(empty_cache):
     """Edited and copied nodes, the ground setting and the layout are in the key; results follow the inputs."""
     nodes, layout = _case()
