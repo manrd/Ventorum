@@ -130,18 +130,18 @@ def _flow_cache_key(
     if condition is None:
         cond: tuple = ()
     else:
-        cond = (
-            float(condition.V_inf),
-            float(condition.alpha),
-            float(condition.beta),
-            float(condition.phi),
-            float(condition.rho),
-            None if condition.h is None else float(condition.h),
-            None if condition.p is None else float(condition.p),
-            None if condition.q is None else float(condition.q),
-            None if condition.r is None else float(condition.r),
-            None if condition.mach is None else float(condition.mach),
-        )
+        try:
+            # The type is part of the key, so a value of another type (for
+            # example the text "5") misses and gets the validation again.
+            cond = tuple(
+                None if v is None else (type(v), float(v))
+                for v in (condition.V_inf, condition.alpha, condition.beta, condition.phi, condition.rho,
+                          condition.h, condition.p, condition.q, condition.r, condition.mach)
+            )
+        except (TypeError, ValueError):
+            # Give the error of the validation, which names the field.
+            check_flight_condition_values(condition)
+            raise
     if ground is None:
         gnd = None
     else:
@@ -284,6 +284,11 @@ class _SharpEdgedGust:
         )
 
     def __call__(self, points: np.ndarray, t: float) -> np.ndarray:
+        # The flow basis first: it validates a changed condition before the
+        # points and before V_inf is read, as an uncached call does.
+        self._flow_cache, e_x, u_dir = _cached_flow(
+            self._flow_cache, self._condition, self._ground, self.direction
+        )
         pts = _check_points(points)
         t_val = _validate_finite_float(t, "t")
         if self._V_inf is not None:
@@ -294,9 +299,6 @@ class _SharpEdgedGust:
             raise InputError(
                 "sharp_edged needs V_inf or condition when called outside time_response."
             )
-        self._flow_cache, e_x, u_dir = _cached_flow(
-            self._flow_cache, self._condition, self._ground, self.direction
-        )
         xi = (self.x_front + v_inf * t_val) - (pts @ e_x)
         out = np.zeros_like(pts, dtype=np.float64)
         mask = xi >= 0.0
@@ -349,6 +351,11 @@ class _OneMinusCosineGust:
         )
 
     def __call__(self, points: np.ndarray, t: float) -> np.ndarray:
+        # The flow basis first: it validates a changed condition before the
+        # points and before V_inf is read, as an uncached call does.
+        self._flow_cache, e_x, u_dir = _cached_flow(
+            self._flow_cache, self._condition, self._ground, self.direction
+        )
         pts = _check_points(points)
         t_val = _validate_finite_float(t, "t")
         if self._V_inf is not None:
@@ -359,9 +366,6 @@ class _OneMinusCosineGust:
             raise InputError(
                 "one_minus_cosine needs V_inf or condition when called outside time_response."
             )
-        self._flow_cache, e_x, u_dir = _cached_flow(
-            self._flow_cache, self._condition, self._ground, self.direction
-        )
         xi = (self.x_front + v_inf * t_val) - (pts @ e_x)
         out = np.zeros_like(pts, dtype=np.float64)
         mask = (xi >= 0.0) & (xi <= self.length)

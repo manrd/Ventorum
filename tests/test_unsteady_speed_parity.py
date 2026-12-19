@@ -439,6 +439,20 @@ def test_gust_cache_bit_equal_and_invalidated():
             cond.alpha = old_alpha
 
 
+@pytest.mark.parametrize("factory", [vt.sharp_edged, vt.one_minus_cosine])
+@pytest.mark.parametrize("bad", ["bad", "5", 0.0, float("nan")])
+def test_gust_cache_validates_a_changed_speed(factory, bad):
+    """A bound gust whose condition gets an invalid V_inf after a call raises the validation error."""
+    cond = vt.FlightCondition(V_inf=5.0, alpha=math.radians(2.0))
+    extra = {"length": 10.0} if factory is vt.one_minus_cosine else {}
+    gust = factory(1.0, direction="vertical", x_front=0.0, condition=cond, **extra)
+    pts = np.zeros((2, 3))
+    gust(pts, 0.1)
+    cond.V_inf = bad
+    with pytest.raises(ValueError, match="V_inf"):
+        gust(pts, 0.1)
+
+
 def test_gust_cache_invalidated_by_direction():
     """A reassigned gust direction gives the field of a fresh object, bit for bit."""
     cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(8.0))
