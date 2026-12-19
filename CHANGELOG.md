@@ -399,6 +399,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- A 3D panel solver object that raised in the middle of
+  `solve_conditions` gave wrong results on the next call (pressure Kutta)
+  or failed with an AttributeError (Morino). A failed call now drops the
+  configurations that it did not finish, so a retry gives the result of a
+  fresh solver.
+- An edit of `ref_point` on a `PanelSolver` now also moves the rate
+  onsets (p, q, r) and the cached GPU post-processing arms, as a fresh
+  solver with that point does. Before, only the Trefftz arms followed the
+  edit.
 - The PyTorch float32 developer path of the 3D panel kernels computes the triangle solid angles in float64 and rounds them to float32, as the Warp path does. Near panel corners its error fell from about 0.1 to the size of the Warp error. The public float32 refusal and all float64 results do not change.
 - The GPU 3D panel time march checks the argument types of the shared Warp doublet function when it builds its kernels, so a signature change gives an error instead of wrong loads. The GPU memory estimate of the march now uses the allocated wake workspace (304 B per wake panel instead of 288 B). Results do not change.
 - A body lattice keeps the geometry cache type of its surface lattice, so the trust wake-row cache is reused. Results do not change. New tests cover the GPU body cache history and a plateau in a custom lift curve of the fixed-lift option.
