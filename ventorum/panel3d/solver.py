@@ -360,6 +360,7 @@ class _Configuration:
     strips: dict = field(default_factory=dict)
     trefftz_factors: object = None
     trefftz_arms: object = None
+    trefftz_ref: object = None
     trefftz_segments: object = None
     gpu_post: object = None
     ground_solver: str = "direct"
@@ -2167,12 +2168,20 @@ class PanelSolver:
         return cdi, cn, cy
 
     def _trefftz_geometry(self, cfg: _Configuration) -> None:
-        """Compute the Trefftz factors, arms and segments of a configuration once."""
+        """Compute the Trefftz factors, arms and segments of a configuration once.
+
+        The arms depend on the reference point [m]. The configuration keeps
+        a copy of the point that the arms belong to and computes the arms
+        again when the point of the solver is not equal to that copy (an
+        edit in place or a new array).
+        """
         wake = cfg.full_wake
         if len(wake.wake_up) and cfg.trefftz_factors is None:
             cfg.trefftz_factors = _trefftz_factors(wake, cfg.wake_dir, cfg.ground)
-        if cfg.trefftz_arms is None:
-            cfg.trefftz_arms = _trefftz_arms(wake, cfg.wake_dir, self.ref_point)
+        ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
+        if cfg.trefftz_arms is None or not np.array_equal(cfg.trefftz_ref, ref_point):
+            cfg.trefftz_arms = _trefftz_arms(wake, cfg.wake_dir, ref_point)
+            cfg.trefftz_ref = np.array(ref_point, copy=True)
         if cfg.trefftz_segments is None:
             cfg.trefftz_segments = _trefftz_segments(wake, cfg.wake_dir)
 

@@ -263,6 +263,63 @@ def test_pressure_gradients_follow_the_wake_response():
     assert not cfg.pressure_grad
 
 
+def _sideslip_conditions() -> list[FlightCondition]:
+    """Return conditions with sideslip, so that the Trefftz yawing moment is not zero.
+
+    The conditions have no body rates: the unit rate onsets of a solver
+    are fixed with its reference point when it is built.
+    """
+    return [replace(c, beta=0.04) for c in _conditions([2.0, 5.0])]
+
+
+@pytest.mark.parametrize("half", [True, False])
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+@pytest.mark.parametrize("edit", ["in_place", "new_array", "list"])
+def test_trefftz_arms_follow_the_reference_point(half, kutta, edit):
+    """An edit of the reference point between two solves gives the results of a fresh solver."""
+    mesh = _mesh(half=half, dihedral_deg=4.0)
+    conditions = _sideslip_conditions()
+    old_point, new_point = np.array([0.2, 0.0, 0.0]), np.array([0.3, 0.0, 0.4])
+
+    def solver_at(point):
+        return PanelSolver(mesh, backend="numpy", cpu_lu="scipy", kutta=kutta, ref_point=point.copy())
+
+    solver = solver_at(old_point)
+    first = solver.solve_conditions(conditions)
+    _results_bits(first, solver_at(old_point).solve_conditions(conditions))
+    if edit == "in_place":
+        solver.ref_point[:] = new_point
+    elif edit == "new_array":
+        solver.ref_point = new_point.copy()
+    else:
+        solver.ref_point = new_point.tolist()
+    second = solver.solve_conditions(conditions)
+    fresh = solver_at(new_point).solve_conditions(conditions)
+    _results_bits(second, fresh)
+    # The edit moves the Trefftz yawing moment, so the check is not empty.
+    assert all(a.Cn_trefftz != b.Cn_trefftz for a, b in zip(first, second, strict=True))
+    # Solving again with the same point keeps the arms and the results.
+    _results_bits(solver.solve_conditions(conditions), fresh)
+
+
+def test_trefftz_arms_are_kept_for_an_unchanged_reference_point():
+    """The arms are computed once per configuration while the reference point is equal."""
+    solver = PanelSolver(_mesh(half=False), backend="numpy", cpu_lu="scipy", ref_point=np.array([0.2, 0.0, 0.1]))
+    solver.solve_conditions(_sideslip_conditions())
+    cfg = solver._configs[("free",)]
+    arms = cfg.trefftz_arms
+    solver.solve_conditions(_sideslip_conditions())
+    solver.ref_point = np.array([0.2, 0.0, 0.1])
+    solver.solve_conditions(_sideslip_conditions())
+    assert cfg.trefftz_arms is arms
+    # The kept copy does not follow an edit in place.
+    assert cfg.trefftz_ref is not solver.ref_point
+    solver.ref_point[2] = 0.3
+    solver.solve_conditions(_sideslip_conditions())
+    assert cfg.trefftz_arms is not arms
+    assert np.array_equal(cfg.trefftz_ref, solver.ref_point)
+
+
 # ----------------------------------------------------------------------
 # Setup helpers
 # ----------------------------------------------------------------------
