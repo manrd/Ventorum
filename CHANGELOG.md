@@ -10,6 +10,12 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Skip the wake-core trust scan for rays and batches that cannot reach a
+  core: a band prefilter on the sorted ray origins finds the candidate
+  pairs, dense batches keep the full scan, and lattices below a size limit
+  and non-float64 inputs keep the scan only (alpha and sideslip sweeps of
+  large lattices about 6 to 36 times faster in this check). The trust
+  notes are the same as before for every lattice and ray.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
