@@ -1738,9 +1738,26 @@ class _ConvergedSectionCurve:
         if k not in self._knots:
             from ventorum.panel2d.solver import solve_inviscid
 
-            result = solve_inviscid(self.polygon, [np.degrees(k * self.step)], height=self.height,
+            if self.height is None:
+                # In free air the system matrix does not depend on the angle:
+                # solve every valid knot from one LU factorization and a
+                # linear combination of the two unit-onset solutions (Katz
+                # and Plotkin 2001).
+                half = int(np.floor(self.MAX_ANGLE / self.step))
+                while self._valid(half + 1):
+                    half += 1
+                while half > 0 and not self._valid(half):
+                    half -= 1
+                ks = np.arange(-half, half + 1)
+            else:
+                # In ground effect each attitude has its own images and geometry.
+                ks = np.array([k])
+            angles = [np.degrees(int(j) * self.step) for j in ks]
+            result = solve_inviscid(self.polygon, angles, height=self.height,
                                     pivot=(0.25, 0.0), chord_ref=1.0, moment_ref=(0.25, 0.0))
-            self._knots[k] = float(np.ravel(np.asarray(result.Cl, dtype=float))[0])
+            values = np.ravel(np.asarray(result.Cl, dtype=float))
+            for j, value in zip(ks, values):
+                self._knots[int(j)] = float(value)
         return self._knots[k]
 
     def _intervals(self):
