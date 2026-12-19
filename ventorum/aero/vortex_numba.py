@@ -415,6 +415,65 @@ if HAVE_NUMBA:
         return out
 
     @njit(cache=True, parallel=True)
+    def _induced_velocity_batch_kernel_k(P, a, b, a_te, b_te, d, rc2_src, src_group, g_src, tg_group, tg_rc2, use_tg,
+                                         parts, a_k, b_k, kink, a_e, b_e, nxt, chain):
+        """Return the induced velocity (K, m, 3) of K cases on one source set.
+
+        Case ``k`` has the wake directions ``d[k]`` (n, 3) and the source
+        strengths ``g_src[k]`` (n,), sign included. The threads share the
+        (case, point) rows. Each row runs the loop of
+        ``_induced_velocity_kernel_k`` with the same operations in the same
+        order, so each case has the bits of that kernel for the case.
+        """
+        n_cases = g_src.shape[0]
+        m = P.shape[0]
+        n = a.shape[0]
+        out = np.empty((n_cases, m, 3))
+        straight = parts == 0 and not use_tg and not kink and _is_straight(a, b, a_te, b_te, n)
+        walk = chain and parts != 2
+        for r in prange(n_cases * m):
+            k = r // m
+            i = r - k * m
+            dk = d[k]
+            sx = 0.0
+            sy = 0.0
+            sz = 0.0
+            if straight:
+                for j in range(n):
+                    vx, vy, vz = _horseshoe_straight(P, i, a, b, dk, j, rc2_src[j])
+                    g = g_src[k, j]
+                    sx += vx * g
+                    sy += vy * g
+                    sz += vz * g
+            else:
+                cx, cy, cz = 0.0, 0.0, 0.0
+                for jj in range(n):
+                    j = n - 1 - jj if walk else jj
+                    rc2 = rc2_src[j]
+                    if use_tg and tg_group[i] != src_group[j]:
+                        rc2 += tg_rc2[i]
+                    vx, vy, vz, lx, ly, lz = _horseshoe_generic(P, i, a, b, a_te, b_te, dk, j, rc2, parts, a_k,
+                                                                b_k, kink, a_e, b_e)
+                    if walk:
+                        # The legs of the next source of the chain (this row).
+                        if nxt[j] != 0:
+                            vx += cx
+                            vy += cy
+                            vz += cz
+                            lx += cx
+                            ly += cy
+                            lz += cz
+                        cx, cy, cz = lx, ly, lz
+                    g = g_src[k, j]
+                    sx += vx * g
+                    sy += vy * g
+                    sz += vz * g
+            out[k, i, 0] = sx
+            out[k, i, 1] = sy
+            out[k, i, 2] = sz
+        return out
+
+    @njit(cache=True, parallel=True)
     def _normal_influence_kernel_k(P, normals, a, b, a_te, b_te, d, rc2_src, src_group, sign, column, n_unknowns,
                                 tg_group, tg_rc2, use_tg, parts, a_k, b_k, kink, a_e, b_e, nxt, chain):
         """Return the normal-velocity influence matrix (m, n_unknowns).
@@ -598,6 +657,41 @@ if HAVE_NUMBA:
             out[i] = acc
         return out
 
+    @njit(cache=True, parallel=True)
+    def _trefftz_normalwash_batch_kernel_k(q, q_normal, p, gamma, d, rc2, src_group, tg_group, tg_rc2, use_tg):
+        """Return the normal wash (K, m) of K cases (see :func:`trefftz_normalwash_batch_kernel`)."""
+        n_cases = q.shape[0]
+        m = q.shape[1]
+        n = p.shape[1]
+        out = np.empty((n_cases, m))
+        for r in prange(n_cases * m):
+            c = r // m
+            i = r - c * m
+            dx = d[c, 0]
+            dy = d[c, 1]
+            dz = d[c, 2]
+            qx = q[c, i, 0]
+            qy = q[c, i, 1]
+            qz = q[c, i, 2]
+            nx = q_normal[c, i, 0]
+            ny = q_normal[c, i, 1]
+            nz = q_normal[c, i, 2]
+            acc = 0.0
+            for j in range(n):
+                rx = qx - p[c, j, 0]
+                ry = qy - p[c, j, 1]
+                rz = qz - p[c, j, 2]
+                vx = dy * rz - dz * ry
+                vy = dz * rx - dx * rz
+                vz = dx * ry - dy * rx
+                c2 = rc2[j]
+                if use_tg and tg_group[i] != src_group[j]:
+                    c2 += tg_rc2[i]
+                k = _INV_2PI * gamma[c, j] / (rx * rx + ry * ry + rz * rz + c2)
+                acc += (vx * nx + vy * ny + vz * nz) * k
+            out[c, i] = acc
+        return out
+
     _NO_CHAIN = np.zeros(1, dtype=np.int8)
 
     def _kink_args(a_te, b_te, a_k, b_k, kink, a_e, b_e, nxt, chain):
@@ -620,6 +714,51 @@ if HAVE_NUMBA:
         """
         return _induced_velocity_kernel_k(P, a, b, a_te, b_te, d, rc2_src, src_group, g_src, tg_group, tg_rc2,
                                           use_tg, parts, *_kink_args(a_te, b_te, a_k, b_k, kink, a_e, b_e, nxt, chain))
+
+    def _read_only(x, dtype=np.float64):
+        # One array layout for the batched kernels: C order and read-only.
+        # Numba compiles one specialization per layout, and lattice arrays
+        # are read-only while new arrays are not. A view copies no data.
+        v = np.ascontiguousarray(x, dtype=dtype).view()
+        v.flags.writeable = False
+        return v
+
+    def induced_velocity_batch_kernel(P, a, b, a_te, b_te, d, rc2_src, src_group, g_src, tg_group, tg_rc2, use_tg,
+                                      parts=0, a_k=None, b_k=None, kink=False, a_e=None, b_e=None, nxt=None,
+                                      chain=False):
+        """Return the induced velocity [m/s] (K, m, 3) of K cases that share the source geometry.
+
+        The arguments are those of :func:`induced_velocity_kernel`, except
+        *d* (K, n, 3), the unit wake directions [-] of each case, and *g_src*
+        (K, n), the source strengths [m^2/s] of each case (sign included).
+        Each case gets the bits of :func:`induced_velocity_kernel` with
+        ``d[k]`` and ``g_src[k]``. The arrays go to the compiled kernel as
+        read-only C-order arrays (float64, int64 groups, int8 chain flags),
+        so the kernel is compiled once for all inputs.
+        """
+        a_k, b_k, kink, a_e, b_e, nxt, chain = _kink_args(a_te, b_te, a_k, b_k, kink, a_e, b_e, nxt, chain)
+        ro = _read_only
+        return _induced_velocity_batch_kernel_k(
+            ro(P), ro(a), ro(b), ro(a_te), ro(b_te), ro(d), ro(rc2_src), ro(src_group, np.int64), ro(g_src),
+            ro(tg_group, np.int64), ro(tg_rc2), bool(use_tg), int(parts), ro(a_k), ro(b_k), bool(kink), ro(a_e),
+            ro(b_e), ro(nxt, np.int8), bool(chain))
+
+    def trefftz_normalwash_batch_kernel(q, q_normal, p, gamma, d, rc2, src_group, tg_group, tg_rc2, use_tg):
+        """Return the normal wash [m/s] (K, m) of K cases of 2-D point vortices in the Trefftz plane.
+
+        Case ``k`` has the points ``q[k]`` [m] and unit normals ``q_normal[k]`` (m, 3),
+        the vortex positions ``p[k]`` (n, 3) [m], the circulations
+        ``gamma[k]`` (n,) [m^2/s] and the plane normal ``d[k]`` (3,). The core
+        data (*rc2*, the groups and *tg_rc2*) are the same for all cases. Each
+        (case, point) row uses the operations of
+        :func:`trefftz_normalwash_kernel` in the same order, so each case has
+        the bits of that kernel for the case. The arrays go to the compiled
+        kernel as read-only C-order arrays, so it is compiled once.
+        """
+        ro = _read_only
+        return _trefftz_normalwash_batch_kernel_k(
+            ro(q), ro(q_normal), ro(p), ro(gamma), ro(d), ro(rc2), ro(src_group, np.int64), ro(tg_group, np.int64),
+            ro(tg_rc2), bool(use_tg))
 
     def normal_influence_kernel(P, normals, a, b, a_te, b_te, d, rc2_src, src_group, sign, column, n_unknowns,
                                 tg_group, tg_rc2, use_tg, parts=0, a_k=None, b_k=None, kink=False,
