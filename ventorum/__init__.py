@@ -573,10 +573,12 @@ __all__ = [
 def _lazy_import(name: str, module: str):
     """Import *module* and return its public *name*, kept in the module globals.
 
-    An import also sets the submodule as an attribute of its package. When a
-    public name has the same name as a submodule (the agent tool
-    ``ground_effect`` and the package ``ventorum.ground_effect``), the public
-    name is set again, as the eager imports left it.
+    The import of a submodule also sets it as an attribute of its package.
+    The package class refuses that assignment for a public name, so the name
+    stays as the eager imports left it. When the last component of *module*
+    is itself a public name (the package ``ventorum.ground_effect`` and the
+    agent tool ``ground_effect``), this function sets the public name again
+    after the import.
     """
     from importlib import import_module
 
