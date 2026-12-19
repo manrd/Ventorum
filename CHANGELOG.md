@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Solve all unit onsets of a 3D panel parity system in one multi-column LU solve, compute the gradients of all conditions in one superposition, reuse the wake-response gradients and the Trefftz factors of a pressure-Kutta group, and reuse the trailing-edge distances in the streamwise chord search (sweeps and pressure sweeps about 6 to 11 % faster; much faster with the PyTorch LU under CPU load). The CPU LU tuner step now times a real solve at two thread counts. Results change only at round-off (at most 3e-14).
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
