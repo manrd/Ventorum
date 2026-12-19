@@ -96,6 +96,7 @@ def _case_matrix() -> dict:
         "direct": _pack_case(lat, targets=False),
         "targets_one_group": _pack_case(lat, targets=True),
         "ground_images": _pack_case(lat, ground=ground, targets=False),
+        "ground_with_targets": _pack_case(lat, ground=ground, targets=True),
         "several_groups": _pack_case(lat_wt, targets=True),
         "kink_and_chain": _pack_case(camber, targets=False),
         "synthetic_kink": _pack_case(lat, targets=False, kink=True),
