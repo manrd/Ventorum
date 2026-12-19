@@ -578,13 +578,28 @@ class _PanelStepper:
     def _wake_matrix(self, panels):
         """Include the current images of the attached or shed panels [m]."""
         solver = self.solver
+        half = solver.mesh.half
+        if solver.backend == "numba" and (half or self._plane is not None):
+            # Sum every set in one kernel call. The kernel adds the sets
+            # left to right, as the separate calls below, so the bits stay.
+            from ventorum.panel3d.kernels_numba import doublet_pair_sets_numba
+
+            sets = [panels]
+            if half:
+                sets.append(mirror_panels_y(panels))
+            if self._plane is not None:
+                image = reflect_panels_plane(panels, *self._plane)
+                sets.append(image)
+                if half:
+                    sets.append(mirror_panels_y(image))
+            return doublet_pair_sets_numba(solver.centroids, sets)
         d = solver._doublet(solver.centroids, panels)
-        if solver.mesh.half:
+        if half:
             d += solver._doublet(solver.centroids, mirror_panels_y(panels))
         if self._plane is not None:
             image = reflect_panels_plane(panels, *self._plane)
             d += solver._doublet(solver.centroids, image)
-            if solver.mesh.half:
+            if half:
                 d += solver._doublet(solver.centroids, mirror_panels_y(image))
         return d
 
