@@ -101,3 +101,41 @@ def test_cpu_float64_batch_is_bit_identical_across_outer_thread_counts():
         for name in ("Cl", "Cd", "Cm"):
             assert getattr(a, name) == getattr(b, name), name
         np.testing.assert_array_equal(a.transition_positions, b.transition_positions)
+
+
+def test_panel2d_plan_uses_one_worker_per_sequence(monkeypatch):
+    """With one thread per worker, a batch of more sequences than the profile workers uses more workers."""
+    monkeypatch.setattr(par, "cpu_cores", lambda: 8)
+    entry = {"workers": 2, "threads": 1}
+    monkeypatch.setattr("ventorum.hardware.profile.tuned_setting", lambda *keys, **kw: entry)
+    assert par._panel2d_plan(8) == par.ParallelPlan(8, 1, "profile")
+    assert par._panel2d_plan(5) == par.ParallelPlan(5, 1, "profile")
+    assert par._panel2d_plan(2) == par.ParallelPlan(2, 1, "profile")
+    # The core count caps the workers.
+    assert par._panel2d_plan(20) == par.ParallelPlan(8, 1, "profile")
+    # Two threads per worker keep the profile split.
+    entry = {"workers": 2, "threads": 2}
+    assert par._panel2d_plan(8) == par.ParallelPlan(2, 2, "profile")
+    # An explicit request is unchanged.
+    assert par._panel2d_plan(8, workers=3) == par.ParallelPlan(3, 1, "user")
+
+
+@pytest.mark.slow
+def test_cpu_float64_batch_is_bit_identical_across_worker_counts(monkeypatch):
+    """A CPU float64 batch gives the same per-case results for 1, 2, 4 and 8 workers."""
+    coords = airfoil("0012").repanel(n_panels=60).coords
+    xtrs = [(x, x) for x in (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65)]
+    cases = [ViscousCase(coordinates=coords, alpha=0.0, Re=1e6, tol=1e-8, xtr=xtr) for xtr in xtrs]
+    rows = {}
+    for workers in (1, 2, 4, 8):
+        monkeypatch.setattr(par, "_panel2d_plan", lambda n, w=workers, **kw: par.ParallelPlan(w, 1, "profile"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            rows[workers] = solve_viscous_batch(cases, device="cpu", dtype=torch.float64)
+    assert np.all(rows[1].converged)
+    for workers in (2, 4, 8):
+        for a, b in zip(rows[1], rows[workers]):
+            for name in ("Cl", "Cd", "Cm", "Cd_friction", "Cd_pressure", "residual"):
+                assert getattr(a, name) == getattr(b, name), f"{name} at {workers} workers"
+            np.testing.assert_array_equal(a.transition_positions, b.transition_positions)
+            np.testing.assert_array_equal(a.Cp, b.Cp)
