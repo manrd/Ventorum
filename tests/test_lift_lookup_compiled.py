@@ -145,6 +145,23 @@ def test_power_sum_bitwise(k):
     _assert_same_bits(got, ref)
 
 
+def test_power_sum_keeps_the_python_path_outside_the_common_case():
+    """Two-dimensional points and float32 inputs give the Python results with the switch on."""
+    rng = np.random.default_rng(7)
+    c = rng.normal(size=(3, 13))
+    i2 = rng.integers(0, 13, (2, 3))
+    s2 = rng.uniform(-0.2, 0.5, (2, 3))
+    cases = [(c, i2, s2), (c.astype(np.float32), i2[0], s2[0].astype(np.float32)),
+             (c, i2[0], s2[0].astype(np.float32))]
+    for cc, ii, ss in cases:
+        dt._USE_COMPILED = False
+        ref = _power_sum(cc, ii, ss)
+        dt._USE_COMPILED = True
+        got = _power_sum(cc, ii, ss)
+        assert got.dtype == ref.dtype and got.shape == ref.shape
+        _assert_same_bits(got, ref)
+
+
 def test_piecewise_values_bitwise():
     """The one-column fast path and the general column path keep the bits of the Python path."""
     rng = np.random.default_rng(21)

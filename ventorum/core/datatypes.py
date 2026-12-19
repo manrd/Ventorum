@@ -846,7 +846,12 @@ def _power_sum(c: np.ndarray, i: np.ndarray, s: np.ndarray) -> np.ndarray:
     from the constant term up. With ``_USE_COMPILED`` and Numba the same
     loop runs in :func:`_power_kernel`.
     """
-    kernel = _compiled_power() if _USE_COMPILED else None
+    # The kernel takes only the common case (float64 coefficients and offsets,
+    # one-dimensional points); every other input takes the Python loop.
+    common = (isinstance(c, np.ndarray) and isinstance(i, np.ndarray) and isinstance(s, np.ndarray)
+              and c.ndim == 2 and c.dtype == np.float64 and s.dtype == np.float64
+              and i.ndim == 1 and s.ndim == 1 and i.shape == s.shape)
+    kernel = _compiled_power() if (_USE_COMPILED and common) else None
     if kernel is not None:
         return kernel(c, i, s)
     k = c.shape[0]
