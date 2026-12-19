@@ -136,8 +136,21 @@ if HAVE_NUMBA:
             k = 0.0
         return cx * k, cy * k, cz * k
 
+    @njit(cache=True)
+    def _ring_segments(corners):
+        # Segment vectors of every ring, computed once per kernel call.
+        n = corners.shape[0]
+        seg = np.empty((n, 4, 3), dtype=np.float64)
+        for j in range(n):
+            for a in range(3):
+                seg[j, 0, a] = corners[j, 1, a] - corners[j, 0, a]
+                seg[j, 1, a] = corners[j, 2, a] - corners[j, 1, a]
+                seg[j, 2, a] = corners[j, 3, a] - corners[j, 2, a]
+                seg[j, 3, a] = corners[j, 0, a] - corners[j, 3, a]
+        return seg
+
     @njit(cache=True, inline="always")
-    def _ring_vel_one(px, py, pz, corners, j, rc2):
+    def _ring_vel_one(px, py, pz, corners, seg, j, rc2):
         # Unit-circulation velocity at (px, py, pz) from ring j (four segments).
         c0x = corners[j, 0, 0]
         c0y = corners[j, 0, 1]
@@ -170,20 +183,20 @@ if HAVE_NUMBA:
         n2 = math.sqrt(r2x * r2x + r2y * r2y + r2z * r2z + 1e-300)
         n3 = math.sqrt(r3x * r3x + r3y * r3y + r3z * r3z + 1e-300)
 
-        vx, vy, vz = _seg_terms(r0x, r0y, r0z, r1x, r1y, r1z, c1x - c0x, c1y - c0y, c1z - c0z, n0, n1, rc2)
-        ux, uy, uz = _seg_terms(r1x, r1y, r1z, r2x, r2y, r2z, c2x - c1x, c2y - c1y, c2z - c1z, n1, n2, rc2)
+        vx, vy, vz = _seg_terms(r0x, r0y, r0z, r1x, r1y, r1z, seg[j, 0, 0], seg[j, 0, 1], seg[j, 0, 2], n0, n1, rc2)
+        ux, uy, uz = _seg_terms(r1x, r1y, r1z, r2x, r2y, r2z, seg[j, 1, 0], seg[j, 1, 1], seg[j, 1, 2], n1, n2, rc2)
         vx += ux
         vy += uy
         vz += uz
-        ux, uy, uz = _seg_terms(r2x, r2y, r2z, r3x, r3y, r3z, c3x - c2x, c3y - c2y, c3z - c2z, n2, n3, rc2)
+        ux, uy, uz = _seg_terms(r2x, r2y, r2z, r3x, r3y, r3z, seg[j, 2, 0], seg[j, 2, 1], seg[j, 2, 2], n2, n3, rc2)
         vx += ux
         vy += uy
         vz += uz
-        ux, uy, uz = _seg_terms(r3x, r3y, r3z, r0x, r0y, r0z, c0x - c3x, c0y - c3y, c0z - c3z, n3, n0, rc2)
+        ux, uy, uz = _seg_terms(r3x, r3y, r3z, r0x, r0y, r0z, seg[j, 3, 0], seg[j, 3, 1], seg[j, 3, 2], n3, n0, rc2)
         return vx + ux, vy + uy, vz + uz
 
     @njit(cache=True, inline="always")
-    def _ring_vel_poly_one(px, py, pz, corners, side_nodes, side_counts, j, rc2):
+    def _ring_vel_poly_one(px, py, pz, corners, seg, side_nodes, side_counts, j, rc2):
         # Unit-circulation velocity at (px, py, pz) from ring j with bent side polylines.
         c0x = corners[j, 0, 0]
         c0y = corners[j, 0, 1]
@@ -217,12 +230,12 @@ if HAVE_NUMBA:
         n3 = math.sqrt(r3x * r3x + r3y * r3y + r3z * r3z + 1e-300)
 
         # Leading bound segment: c0 -> c1.
-        vx, vy, vz = _seg_terms(r0x, r0y, r0z, r1x, r1y, r1z, c1x - c0x, c1y - c0y, c1z - c0z, n0, n1, rc2)
+        vx, vy, vz = _seg_terms(r0x, r0y, r0z, r1x, r1y, r1z, seg[j, 0, 0], seg[j, 0, 1], seg[j, 0, 2], n0, n1, rc2)
 
         # Right side polyline: c1 -> side_nodes[j, 0, 0..cr-1] -> c2.
         cr = side_counts[j, 0]
         if cr == 0:
-            ux, uy, uz = _seg_terms(r1x, r1y, r1z, r2x, r2y, r2z, c2x - c1x, c2y - c1y, c2z - c1z, n1, n2, rc2)
+            ux, uy, uz = _seg_terms(r1x, r1y, r1z, r2x, r2y, r2z, seg[j, 1, 0], seg[j, 1, 1], seg[j, 1, 2], n1, n2, rc2)
             vx += ux
             vy += uy
             vz += uz
@@ -249,7 +262,7 @@ if HAVE_NUMBA:
             vz += uz
 
         # Trailing spanwise segment: c2 -> c3.
-        ux, uy, uz = _seg_terms(r2x, r2y, r2z, r3x, r3y, r3z, c3x - c2x, c3y - c2y, c3z - c2z, n2, n3, rc2)
+        ux, uy, uz = _seg_terms(r2x, r2y, r2z, r3x, r3y, r3z, seg[j, 2, 0], seg[j, 2, 1], seg[j, 2, 2], n2, n3, rc2)
         vx += ux
         vy += uy
         vz += uz
@@ -257,7 +270,7 @@ if HAVE_NUMBA:
         # Left side polyline: c3 -> side_nodes[j, 1, 0..cl-1] -> c0.
         cl = side_counts[j, 1]
         if cl == 0:
-            ux, uy, uz = _seg_terms(r3x, r3y, r3z, r0x, r0y, r0z, c0x - c3x, c0y - c3y, c0z - c3z, n3, n0, rc2)
+            ux, uy, uz = _seg_terms(r3x, r3y, r3z, r0x, r0y, r0z, seg[j, 3, 0], seg[j, 3, 1], seg[j, 3, 2], n3, n0, rc2)
             vx += ux
             vy += uy
             vz += uz
@@ -319,6 +332,7 @@ if HAVE_NUMBA:
         """Return unit-circulation ring velocities [1/m], shape ``(M, N, 3)``."""
         m = P.shape[0]
         n = corners.shape[0]
+        seg = _ring_segments(corners)
         out = np.empty((m, n, 3), dtype=np.float64)
         for i in prange(m):
             px = P[i, 0]
@@ -330,7 +344,7 @@ if HAVE_NUMBA:
                 k += 1
                 if k == rc2.shape[1]:
                     k = 0
-                vx, vy, vz = _ring_vel_one(px, py, pz, corners, j, c2)
+                vx, vy, vz = _ring_vel_one(px, py, pz, corners, seg, j, c2)
                 out[i, j, 0] = vx
                 out[i, j, 1] = vy
                 out[i, j, 2] = vz
@@ -345,6 +359,7 @@ if HAVE_NUMBA:
         """
         m = P.shape[0]
         n = corners.shape[0]
+        seg = _ring_segments(corners)
         out = np.empty((m, 3), dtype=np.float64)
         for i in prange(m):
             px = P[i, 0]
@@ -358,9 +373,9 @@ if HAVE_NUMBA:
                 if k == rc2.shape[1]:
                     k = 0
                 if has_poly:
-                    vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, side_nodes, side_counts, j, c2)
+                    vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, seg, side_nodes, side_counts, j, c2)
                 else:
-                    vx, vy, vz = _ring_vel_one(px, py, pz, corners, j, c2)
+                    vx, vy, vz = _ring_vel_one(px, py, pz, corners, seg, j, c2)
                 sx += gamma[j] * vx
                 sy += gamma[j] * vy
                 sz += gamma[j] * vz
@@ -374,6 +389,7 @@ if HAVE_NUMBA:
         """Return unit-circulation ring normal influence [1/m], shape ``(M, N)``."""
         m = P.shape[0]
         n = corners.shape[0]
+        seg = _ring_segments(corners)
         out = np.empty((m, n), dtype=np.float64)
         for i in prange(m):
             px = P[i, 0]
@@ -388,7 +404,7 @@ if HAVE_NUMBA:
                 k += 1
                 if k == rc2.shape[1]:
                     k = 0
-                vx, vy, vz = _ring_vel_one(px, py, pz, corners, j, c2)
+                vx, vy, vz = _ring_vel_one(px, py, pz, corners, seg, j, c2)
                 out[i, j] = vx * nx + vy * ny + vz * nz
         return out
 
@@ -397,6 +413,7 @@ if HAVE_NUMBA:
         """Return unit-circulation bent-ring velocities [1/m], shape ``(M, N, 3)``."""
         m = P.shape[0]
         n = corners.shape[0]
+        seg = _ring_segments(corners)
         out = np.empty((m, n, 3), dtype=np.float64)
         for i in prange(m):
             px = P[i, 0]
@@ -408,7 +425,7 @@ if HAVE_NUMBA:
                 k += 1
                 if k == rc2.shape[1]:
                     k = 0
-                vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, side_nodes, side_counts, j, c2)
+                vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, seg, side_nodes, side_counts, j, c2)
                 out[i, j, 0] = vx
                 out[i, j, 1] = vy
                 out[i, j, 2] = vz
@@ -419,6 +436,7 @@ if HAVE_NUMBA:
         """Return unit-circulation bent-ring normal influence [1/m], shape ``(M, N)``."""
         m = P.shape[0]
         n = corners.shape[0]
+        seg = _ring_segments(corners)
         out = np.empty((m, n), dtype=np.float64)
         for i in prange(m):
             px = P[i, 0]
@@ -433,7 +451,7 @@ if HAVE_NUMBA:
                 k += 1
                 if k == rc2.shape[1]:
                     k = 0
-                vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, side_nodes, side_counts, j, c2)
+                vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, seg, side_nodes, side_counts, j, c2)
                 out[i, j] = vx * nx + vy * ny + vz * nz
         return out
 
