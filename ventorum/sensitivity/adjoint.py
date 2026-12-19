@@ -325,18 +325,26 @@ def _recover_xi(lattice: Any, aircraft: Any = None) -> np.ndarray:
             for k in np.flatnonzero(np.isfinite(field["hinge"])):
                 if hinge[int(k)] is None:
                     hinge[int(k)] = float(field["hinge"][k])
-    bases = [_chordwise_fractions(n_c, "uniform"), _chordwise_fractions(n_c, "cosine")]
-    for s in range(n_s):
-        for base in bases:
-            cand = base.copy()
-            if hinge[s] is not None and n_c >= 2:
-                kh = 1 + int(np.argmin(np.abs(base[1:n_c] - hinge[s])))
-                cand[kh] = hinge[s]
-            tol = _XI_NODE_RTOL * float(np.min(np.diff(cand)))
-            if tol > 0.0 and float(np.max(np.abs(cand - xi[s]))) <= tol:
-                xi[s] = cand
-                break
-    return xi
+    # Test the uniform base first, then the cosine base. One pass per base
+    # treats all strips together, with the candidates and the tolerance test
+    # of each strip unchanged: a strip takes the first base that matches its
+    # recovered fractions.
+    has_hinge = np.array([v is not None for v in hinge], dtype=bool) & (n_c >= 2)
+    hinge_rows = np.flatnonzero(has_hinge)
+    hinge_val = np.array([hinge[int(k)] for k in hinge_rows], dtype=float)
+    out = xi.copy()
+    open_rows = np.ones(n_s, dtype=bool)
+    for base in (_chordwise_fractions(n_c, "uniform"), _chordwise_fractions(n_c, "cosine")):
+        cand = np.repeat(base[None, :], n_s, axis=0)
+        if hinge_rows.size:
+            kh = 1 + np.argmin(np.abs(base[None, 1:n_c] - hinge_val[:, None]), axis=1)
+            cand[hinge_rows, kh] = hinge_val
+        tol = _XI_NODE_RTOL * np.min(np.diff(cand, axis=1), axis=1)
+        dev = np.max(np.abs(cand - xi), axis=1)
+        hit = open_rows & (tol > 0.0) & (dev <= tol)
+        out[hit] = cand[hit]
+        open_rows &= ~hit
+    return out
 
 
 def control_names(aircraft: Any) -> list[str]:
@@ -913,72 +921,71 @@ def _camber_matrices(
     }
 
 
-def build_reference(
-    aircraft: Any,
-    condition: Any,
-    settings: Any,
-    lattice: Any,
-    axes: str,
-    device: str,
-    precision: str,
-    symmetric: bool,
-    accum: str = "sequential",
-    local_origin: bool = False,
-) -> tuple[TorchReference, dict]:
-    """Build the torch reference model and the base input values.
+def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: bool) -> dict:
+    """Return the numpy data of the reference copy that do not depend on the precision or the device.
 
-    Returns (model, base) with the numpy base values of every input.
-    *accum* selects the source summation (``"sequential"``, ``"pairwise"``
-    or ``"kahan"``); *local_origin* measures the coordinates from the
-    detached centroid of the lattice. The gradient functions use the
-    defaults (sequential, body axes): the other variants gave the same
-    float32 accuracy within the round-off and are slower; they stay here
-    for comparisons only.
+    The data are the unknown map, the core groups of the targets, the
+    chordwise fractions (:func:`_recover_xi`), the defining edges of each
+    surface, the leg-force rules, the wake nodes, the receiver rule of the
+    lifting line and the lattice values of the base dictionary. A gradient
+    call builds the reference copy twice from one lattice: once in the
+    gradient precision and once in float64 for the boundary-condition
+    check (:func:`float64_check_system`). Both builds take these data from
+    one layout. :func:`build_reference` uses a layout only when it was made
+    from the same aircraft, settings and lattice objects and the same
+    symmetry flag (see :func:`_layout_fits`); else it makes a new one. The
+    layout is a snapshot of the lattice when it is made, as the reference
+    copy itself is.
+
+    Parameters
+    ----------
+    aircraft : Aircraft
+        Aircraft of the lattice.
+    settings : SolverSettings
+        Solver settings of the production solve.
+    lattice : VortexLattice
+        Production lattice.
+    symmetric : bool
+        True for the folded symmetric system.
+
+    Returns
+    -------
+    dict
+        The layout. Treat its arrays as read-only.
     """
-    import torch
+    from ventorum.aero.loads import LEG_FREE, leg_force_rules
+    from ventorum.aero.system import make_unknown_map, panel_targets
+    from ventorum.geometry.lattice import _wake_nodes
 
-    if accum not in ("sequential", "pairwise", "kahan"):
-        raise ValueError(f"Unknown accumulation {accum!r}.")
-
-    dtype = _torch_dtype(precision)
-    n_s = int(lattice.n_strips)
     n_p = int(lattice.n_panels)
     panel_strip = np.asarray(lattice.panel_strip, dtype=np.int64)
-    n_chord = int(lattice.n_chord)
     collocation = str(lattice.collocation)
     use_sym = bool(symmetric)
-    if use_sym:
-        from ventorum.aero.system import make_unknown_map
-
-        umap = make_unknown_map(lattice, True)
-    else:
-        from ventorum.aero.system import make_unknown_map
-
-        umap = make_unknown_map(lattice, False)
+    umap = make_unknown_map(lattice, use_sym)
     unknown_panels = np.asarray(umap.unknown_panels, dtype=np.int64)
     panel_column = np.asarray(umap.panel_column, dtype=np.int64)
-    col_real = panel_column.copy()
-    n_u = int(umap.n)
-    fold_loads = bool(use_sym and np.all(np.asarray(lattice.panel_mirror) >= 0))
-    panel_mirror = np.asarray(lattice.panel_mirror, dtype=np.int64)
-    right_panels = np.flatnonzero(np.asarray(lattice.strip_is_right)[panel_strip])
-    left_panels = np.flatnonzero(~np.asarray(lattice.strip_is_right)[panel_strip])
     strip_of_unknown = panel_strip[unknown_panels]
     g = lattice.strip_core_group
     strip_groups = np.asarray(lattice.strip_surface if g is None else g, dtype=np.int64)
-    src_group = strip_groups[panel_strip]
-    from ventorum.aero.system import panel_targets
-    from ventorum.geometry.lattice import _wake_nodes
-
-    tg_u = panel_targets(lattice, unknown_panels)
-    tg_p = panel_targets(lattice, np.arange(n_p))
-    xi = _recover_xi(lattice, aircraft)
-    frac = np.asarray(lattice.cp_frac, dtype=float)
-    cp_frac_panel = frac[panel_strip]
-
+    out: dict = {
+        "source": (aircraft, settings, lattice, use_sym),
+        "unknown_panels": unknown_panels,
+        "panel_column": panel_column,
+        "n_u": int(umap.n),
+        "fold_loads": bool(use_sym and np.all(np.asarray(lattice.panel_mirror) >= 0)),
+        "panel_mirror": np.asarray(lattice.panel_mirror, dtype=np.int64),
+        "right_panels": np.flatnonzero(np.asarray(lattice.strip_is_right)[panel_strip]),
+        "left_panels": np.flatnonzero(~np.asarray(lattice.strip_is_right)[panel_strip]),
+        "strip_of_unknown": strip_of_unknown,
+        "strip_groups": strip_groups,
+        "src_group": strip_groups[panel_strip],
+        "tg_u_group": np.asarray(panel_targets(lattice, unknown_panels).group, dtype=np.int64),
+        "tg_p_group": np.asarray(panel_targets(lattice, np.arange(n_p)).group, dtype=np.int64),
+        "xi": _recover_xi(lattice, aircraft),
+    }
     # Per-surface defining edges and global strip edge indices.
     surfaces: list[dict] = []
-    strip_edges = np.zeros((n_s, 2), dtype=np.int64)
+    strip_edges = np.zeros((int(lattice.n_strips), 2), dtype=np.int64)
     offset = 0
     for sl in lattice.surfaces:
         full_le = np.asarray(sl.edge_le_chord if sl.edge_le_chord is not None else sl.edge_le, dtype=float)
@@ -1006,15 +1013,97 @@ def build_reference(
             strip_edges[k, 0] = offset + (k - sl.strips.start)
             strip_edges[k, 1] = offset + (k - sl.strips.start) + 1
         offset += n_full
-
+    out["surfaces"] = surfaces
+    out["strip_edges"] = strip_edges
     # Leg-force rule of each chordwise leg (a-legs, then b-legs), as in the
     # production loads (ventorum.aero.loads.leg_force_rules). The rule is a
     # property of the mesh topology. At a joined tip the interior leg
     # weights also depend on the moving chords and strip widths.
-    from ventorum.aero.loads import LEG_FREE, leg_force_rules
-
     _, leg_scale, leg_kind = leg_force_rules(lattice)
-    leg_keep_normal = (leg_kind != LEG_FREE).astype(float)
+    out["leg_keep_normal"] = (leg_kind != LEG_FREE).astype(float)
+    out["leg_scale"] = np.asarray(leg_scale, dtype=float)
+    out["wake_nodes"] = (_wake_nodes(lattice.te_right, lattice.te_left, strip_groups, lattice.strip_surface,
+                                     lattice.width)
+                         if collocation == "vlm" else None)
+    if collocation == "llt":
+        from ventorum.core.trust import _llt_weissinger_mask
+
+        # Fix the receiver rule on the production mesh. A three-quarter-chord
+        # point is off the bound segment, so its own segment induces velocity.
+        aft = _llt_weissinger_mask(lattice)[strip_of_unknown]
+        out["llt_own"] = np.where(aft, -1, unknown_panels)
+    out["control_names"] = control_names(aircraft)
+    out["section_values"] = {key: np.asarray(getattr(lattice, key), dtype=float).copy()
+                             for key in ("a0", "alpha_L0", "Cd0", "Cm0")}
+    out["reference_values"] = (float(aircraft.S_ref), float(aircraft.b_ref), float(aircraft.c_ref),
+                               np.asarray(aircraft.moment_reference(), dtype=float).copy())
+    return out
+
+
+def _layout_fits(layout: dict | None, aircraft: Any, settings: Any, lattice: Any, symmetric: bool) -> bool:
+    """Return True when *layout* was made from these objects and this symmetry flag."""
+    if layout is None:
+        return False
+    ac, st, lat, sym = layout["source"]
+    return ac is aircraft and st is settings and lat is lattice and sym == bool(symmetric)
+
+
+def build_reference(
+    aircraft: Any,
+    condition: Any,
+    settings: Any,
+    lattice: Any,
+    axes: str,
+    device: str,
+    precision: str,
+    symmetric: bool,
+    accum: str = "sequential",
+    local_origin: bool = False,
+    layout: dict | None = None,
+) -> tuple[TorchReference, dict]:
+    """Build the torch reference model and the base input values.
+
+    Returns (model, base) with the numpy base values of every input.
+    *accum* selects the source summation (``"sequential"``, ``"pairwise"``
+    or ``"kahan"``); *local_origin* measures the coordinates from the
+    detached centroid of the lattice. The gradient functions use the
+    defaults (sequential, body axes): the other variants gave the same
+    float32 accuracy within the round-off and are slower; they stay here
+    for comparisons only. *layout* is a result of :func:`_reference_layout`
+    for the same aircraft, settings, lattice and symmetry flag; another
+    layout, or None, makes a new one. A layout is a snapshot of these
+    objects: do not use it after an edit of one of them (the gradient
+    functions make it and use it in one call).
+    """
+    import torch
+
+    if accum not in ("sequential", "pairwise", "kahan"):
+        raise ValueError(f"Unknown accumulation {accum!r}.")
+
+    if not _layout_fits(layout, aircraft, settings, lattice, symmetric):
+        layout = _reference_layout(aircraft, settings, lattice, symmetric)
+    dtype = _torch_dtype(precision)
+    n_s = int(lattice.n_strips)
+    n_p = int(lattice.n_panels)
+    panel_strip = np.asarray(lattice.panel_strip, dtype=np.int64)
+    n_chord = int(lattice.n_chord)
+    collocation = str(lattice.collocation)
+    unknown_panels = layout["unknown_panels"]
+    panel_column = layout["panel_column"]
+    col_real = panel_column.copy()
+    n_u = layout["n_u"]
+    fold_loads = layout["fold_loads"]
+    panel_mirror = layout["panel_mirror"]
+    right_panels = layout["right_panels"]
+    left_panels = layout["left_panels"]
+    strip_of_unknown = layout["strip_of_unknown"]
+    strip_groups = layout["strip_groups"]
+    src_group = layout["src_group"]
+    xi = layout["xi"].copy()
+    frac = np.asarray(lattice.cp_frac, dtype=float)
+    cp_frac_panel = frac[panel_strip]
+    surfaces = [dict(s, base_le=s["base_le"].copy(), base_te=s["base_te"].copy()) for s in layout["surfaces"]]
+    strip_edges = layout["strip_edges"].copy()
 
     def _t(name: str, arr: np.ndarray) -> torch.Tensor:
         return torch.as_tensor(np.ascontiguousarray(arr).copy(), dtype=dtype, device=device)
@@ -1046,18 +1135,16 @@ def build_reference(
         "strip_of_unknown": _l(strip_of_unknown),
         "src_group": _l(src_group),
         "strip_groups": _l(strip_groups),
-        "wake_nodes": (_l(_wake_nodes(lattice.te_right, lattice.te_left, strip_groups,
-                                      lattice.strip_surface, lattice.width))
-                       if collocation == "vlm" else None),
-        "tgt_group_unknown": _l(np.asarray(tg_u.group, dtype=np.int64)),
-        "tgt_group_panels": _l(np.asarray(tg_p.group, dtype=np.int64)),
+        "wake_nodes": None if layout["wake_nodes"] is None else _l(layout["wake_nodes"]),
+        "tgt_group_unknown": _l(layout["tg_u_group"]),
+        "tgt_group_panels": _l(layout["tg_p_group"]),
         "cp_frac_panel": _t("cpf", cp_frac_panel),
         "fold_loads": bool(fold_loads),
         "panel_mirror": _l(panel_mirror),
         "right_panels": _l(right_panels),
         "left_panels": _l(left_panels),
-        "leg_keep_normal": _t("lkn", leg_keep_normal),
-        "leg_scale": _t("lsc", np.asarray(leg_scale, dtype=float)),
+        "leg_keep_normal": _t("lkn", layout["leg_keep_normal"]),
+        "leg_scale": _t("lsc", layout["leg_scale"]),
         "leg_blends": [(edge, ends, _l(rows)) for edge, ends, rows in lattice.geom_cache.get("leg_blends", ())],
         # Leg chains of the strips with geometric camber (VortexLattice.leg_next).
         "leg_next": (None if getattr(lattice, "leg_next", None) is None or not np.any(lattice.leg_next)
@@ -1068,14 +1155,9 @@ def build_reference(
     if "body_model" in lattice.geom_cache:
         build["body_model"] = lattice.geom_cache["body_model"]
         build["body_panels"] = panel_strip
-        build["body_unknowns"] = strip_of_unknown
+        build["body_unknowns"] = strip_of_unknown.copy()
     if collocation == "llt":
-        from ventorum.core.trust import _llt_weissinger_mask
-
-        # Fix the receiver rule on the production mesh. A three-quarter-chord
-        # point is off the bound segment, so its own segment induces velocity.
-        aft = _llt_weissinger_mask(lattice)[strip_of_unknown]
-        build["llt_own"] = _l(np.where(aft, -1, unknown_panels))
+        build["llt_own"] = _l(layout["llt_own"])
     # Strip edges of the flap strips whose hinge point is not a leg node
     # (geometry.lattice._leg_nodes), per panel, shape (n_panels, 2).
     off = (lattice.geom_cache.get("flap_field") or {}).get("hinge_off")
@@ -1102,7 +1184,7 @@ def build_reference(
     # The onset with the rotation is used when a rate is not zero; the
     # gradient functions also set it when a rate is a requested input.
     build["rates"] = any(v != 0.0 for v in rates.values())
-    names = control_names(aircraft)
+    names = list(layout["control_names"])
     build["control_names"] = names
     sec_map, chord_map = _control_maps(aircraft, lattice, xi, names, device, dtype, strip_edges)
     build["ctrl_section"] = sec_map
@@ -1121,6 +1203,8 @@ def build_reference(
         origin = torch.as_tensor(np.ascontiguousarray(pts.mean(axis=0)).copy(),
                                  dtype=dtype, device=device)
         build["origin"] = origin.detach()
+    sec = layout["section_values"]
+    s_ref, b_ref, c_ref, ref_point = layout["reference_values"]
     base = {
         "alpha": float(condition.alpha),
         "beta": float(condition.beta),
@@ -1133,14 +1217,14 @@ def build_reference(
         "r": rates["r"],
         "mach": None if getattr(condition, "mach", None) is None else float(condition.mach),
         "control_names": list(names),
-        "a0": np.asarray(lattice.a0, dtype=float).copy(),
-        "alpha_L0": np.asarray(lattice.alpha_L0, dtype=float).copy(),
-        "Cd0": np.asarray(lattice.Cd0, dtype=float).copy(),
-        "Cm0": np.asarray(lattice.Cm0, dtype=float).copy(),
-        "S_ref": float(aircraft.S_ref),
-        "b_ref": float(aircraft.b_ref),
-        "c_ref": float(aircraft.c_ref),
-        "ref_point": np.asarray(aircraft.moment_reference(), dtype=float).copy(),
+        "a0": sec["a0"].copy(),
+        "alpha_L0": sec["alpha_L0"].copy(),
+        "Cd0": sec["Cd0"].copy(),
+        "Cm0": sec["Cm0"].copy(),
+        "S_ref": s_ref,
+        "b_ref": b_ref,
+        "c_ref": c_ref,
+        "ref_point": ref_point.copy(),
     }
     return TorchReference(build), base
 
@@ -1474,7 +1558,11 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
     device = _gradient_device(result)
     precision = _gradient_precision()
     precision_primal = str(result.details.get("precision", "float64"))
-    model, base = build_reference(ac, condition, st, lattice, axes, device, precision, symmetric)
+    # The float64 boundary-condition check of the same gradient call builds
+    # the reference copy again from this lattice: it takes the same layout.
+    layout = _reference_layout(ac, st, lattice, symmetric)
+    model, base = build_reference(ac, condition, st, lattice, axes, device, precision, symmetric,
+                                  layout=layout)
     if any(w in RATE_INPUTS for w in wrt):
         model.b["rates"] = True
     path, backend = resolve(method, device, int(lattice.n_panels))
@@ -1492,6 +1580,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         "device": device, "precision": precision, "precision_primal": precision_primal,
         "symmetric": symmetric, "production_symmetric": production_symmetric,
         "g_unknown": g_unknown, "axes": axes, "partials": f"{path}:{backend}",
+        "reference_layout": layout,
     }
 
 
@@ -1884,7 +1973,7 @@ def _float64_check_limit(prep: dict) -> float:
     return tol
 
 
-def float64_check_system(prep: dict, with_terms: bool = False) -> tuple:
+def float64_check_system(prep: dict, with_terms: bool = False, layout: dict | None = None) -> tuple:
     """Assemble the system of the reference copy once in float64, for the check only.
 
     The reference model is built again from the geometry of the production
@@ -1903,6 +1992,14 @@ def float64_check_system(prep: dict, with_terms: bool = False) -> tuple:
     with_terms : bool, optional
         If True, also return the magnitude of the terms of each
         right-hand-side row before they cancel (see :func:`_backward_error`).
+    layout : dict or None, optional
+        Layout of the reference copy (see :func:`_reference_layout`). None
+        takes ``prep["reference_layout"]``, the layout that the reference
+        copy of the same gradient call (``prep["model"]``) was built from.
+        The build uses a layout only when it was made from the aircraft,
+        settings and lattice objects of *prep* and its symmetry flag; else
+        it makes a new layout from the lattice. A *prep* without a layout
+        also makes a new one.
 
     Returns
     -------
@@ -1921,8 +2018,10 @@ def float64_check_system(prep: dict, with_terms: bool = False) -> tuple:
 
     from ventorum.sensitivity.kernels import default_backend
 
+    if layout is None:
+        layout = prep.get("reference_layout")
     model, base = build_reference(prep["aircraft"], prep["condition"], prep["settings"], prep["lattice"],
-                                  prep["axes"], prep["device"], "float64", prep["symmetric"])
+                                  prep["axes"], prep["device"], "float64", prep["symmetric"], layout=layout)
     model.b["rates"] = bool(prep["model"].b.get("rates", False))
     backend = prep["model"].b.get("vjp_backend") or default_backend(prep["device"])
     model.b["vjp_backend"] = None if backend == "torch" else backend
@@ -2008,7 +2107,10 @@ def _forward_check(prep: dict, outputs: dict, prod: dict[str, float],
     the production circulation solves the system of the reference copy.
     When the gradient or the production solve is in float32, that check is
     coarse, and :func:`_residual_check_float64` also checks the production
-    circulation against a float64 assembly of the system.
+    circulation against a float64 assembly of the system. That assembly
+    takes the layout of the reference copy of the same call
+    (``prep["reference_layout"]``), so the work that does not depend on the
+    precision is not done again.
 
     Returns the largest relative difference (``forward_mismatch``). Raises
     RuntimeError with the output names when it is above 1e-10 (the primal

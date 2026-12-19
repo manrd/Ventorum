@@ -102,6 +102,12 @@ a minor version can change a public interface.
   marches about 1.5 to 1.7 times faster in the wake contraction). Most
   results are bit-identical; the stationary marches and the ground cases
   change at round-off (at most about 5e-15 relative).
+- Recover the chordwise fractions of all strips of an adjoint gradient
+  call in one vectorized pass per spacing base, and make the
+  precision-independent reference data (unknown map, core groups, edges,
+  leg rules, wake nodes, lattice values) once per gradient call for both
+  reference builds and the float64 check (gradient calls about 1 to 6 %
+  faster on a quiet machine). Jacobians are bit-identical.
 - Vectorize and cache the wake-core trust check on geometry content and remove repeated per-case overhead in the lattice, lifting-line, vortex-kernel and GPU engine paths; aerodynamic results, trust scores and warnings stay bit-identical.
 - Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - Reduce the GPU synchronizations and Warp launches per time-march step of the lattice and 3D panel marches and pack host and device state into fewer transfers. CPU results stay bit-identical.
