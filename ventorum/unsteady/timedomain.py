@@ -2703,6 +2703,17 @@ def _wake_velocity_at(
         core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     m = P.shape[0]
     v_out = np.zeros((m, 3), dtype=np.float64)
+    if n_active > 0 and ground is None and _ring_backend(backend) == "numba":
+        # Numba, straight rings, no ground: one ring kernel call over all
+        # active rows. The prepared core repeats over the rows, so the chunk
+        # loop would only add kernel launches.
+        wc = wake_corners[:n_active].reshape(-1, 4, 3)
+        wg = wake_gamma[:n_active].ravel()
+        for i0 in range(0, m, _LOAD_POINT_CHUNK):
+            i1 = min(m, i0 + _LOAD_POINT_CHUNK)
+            rc_c = core_cache.get(rc_wake, n_active, i0, i1)
+            v_out[i0:i1] += _ring_velocity_sum(P[i0:i1], wc, rc_c, wg, backend=backend)
+        return v_out
     for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
         r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
         n_chunk = r1 - r0
