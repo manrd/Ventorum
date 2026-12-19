@@ -23,7 +23,8 @@ the results. These tests check:
   does not fit; outside a solve call nothing is kept;
 * a solve call holds its kept blocks, kept geometry and strip copies
   during the call only (the blocks on the solver, within the memory
-  beyond its estimate), and the strips of a configuration go with their
+  beyond its estimate), the solver-level budget keeps at most the margin
+  beyond the estimate, and the strips of a configuration go with their
   device copies.
 
 Published sources
@@ -573,6 +574,64 @@ def test_a_solve_call_holds_no_device_memory_after_it_ends(monkeypatch, kutta: s
     without = plain.solve_conditions(conditions)
     assert solver_bytes(plain)[1] == after
     _assert_same_bits((with_reuse, {}), (without, {}))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("margin_blocks", [0.5, 1.5], ids=["below_one", "one_and_a_half"])
+def test_a_solve_call_keeps_blocks_only_within_the_memory_beyond_its_estimate(monkeypatch, margin_blocks) -> None:
+    """The budget of the kept blocks is free memory minus the estimate at each check.
+
+    The measured free memory is replaced by the estimate plus a margin at the
+    check (the same idea as the reviewer's budget probe). A margin below one
+    8 N^2 block keeps nothing; a margin of one and a half blocks keeps one block.
+    The bits equal the solve without a constrained memory.
+    """
+    _need_warp()
+    from ventorum import gpu
+    from ventorum.panel3d import gpu as gpu_mod
+    from ventorum.panel3d import kernels_warp
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    mesh = _wing_mesh()
+    conditions = [FlightCondition(V_inf=30.0, alpha=np.radians(4.0), p=0.2)]
+    solver = PanelSolver(mesh, backend="gpu", dtype="float32")
+    block = 8 * len(solver.centroids) ** 2
+    reference = PanelSolver(mesh, backend="gpu", dtype="float32").solve_conditions(conditions)
+    margin = int(margin_blocks * block)
+    kept = []
+    real_store = kernels_warp._store_matrix
+
+    def store(store_, *args, **kwargs):
+        kept.append(sum(b.numel() * b.element_size() for b in args[-1]))
+        return real_store(store_, *args, **kwargs)
+
+    monkeypatch.setattr(kernels_warp, "_store_matrix", store)
+    armed, current = [False], [0]
+    real_check = gpu_mod.check_device_memory
+    real_free = gpu_mod.free_device_bytes
+
+    def checked(n_panels, dtype, device=None, **options):
+        current[0] = gpu_mod.required_bytes(n_panels, dtype, **options)
+        out = real_check(n_panels, dtype, device, **options)
+        # The next free-memory reading is the one of the budget in the solver.
+        armed[0] = True
+        return out
+
+    def free(device=None):
+        if armed[0]:
+            armed[0] = False
+            return current[0] + margin
+        return real_free(device)
+
+    monkeypatch.setattr(gpu_mod, "check_device_memory", checked)
+    monkeypatch.setattr(gpu_mod, "free_device_bytes", free)
+    constrained = solver.solve_conditions(conditions)
+    if margin_blocks < 1.0:
+        assert not kept, "a margin below one block keeps nothing"
+    else:
+        assert kept == [block], "a margin of one and a half blocks keeps one 8 N^2 block"
+    assert sum(kept) <= margin
+    _assert_same_bits((constrained, {}), (reference, {}))
 
 
 @pytest.mark.gpu
