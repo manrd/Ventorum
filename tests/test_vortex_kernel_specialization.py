@@ -162,6 +162,23 @@ def test_batched_kernel_is_bit_identical_to_the_generic_kernel(parts, case_name)
     assert np.array_equal(_run_batch(case, parts, False), _run_batch(case, parts, True))
 
 
+@pytest.mark.parametrize("case_name", list(CASES))
+@pytest.mark.parametrize("parts", [0, 1, 2])
+def test_cython_fast_path_is_bit_identical_to_the_generic_kernel(parts, case_name):
+    """The specialized Cython induced-velocity path gives the bits of the generic path."""
+    cy = pytest.importorskip("ventorum.aero.vortex_cython")
+    case = CASES[case_name]
+    common = (case["a"], case["b"], case["a_te"], case["b_te"], case["d"], case["rc2"], case["grp"])
+    g_src = np.ascontiguousarray(case["g_src"], dtype=float)
+    fast = cy.induced_velocity_kernel(
+        case["Pv"], *common, g_src, case["tg_group"], case["tg_rc2"], case["use_tg"], parts, 1,
+        force_generic=False)
+    generic = cy.induced_velocity_kernel(
+        case["Pv"], *common, g_src, case["tg_group"], case["tg_rc2"], case["use_tg"], parts, 1,
+        force_generic=True)
+    assert np.array_equal(fast, generic)
+
+
 @pytest.mark.parametrize("case_name", ["direct", "targets_one_group", "ground_images",
                                       "several_groups", "kink_and_chain"])
 def test_numba_backend_equals_numpy_on_the_cases(numpy_backend, case_name):
