@@ -10,9 +10,17 @@ case, so each case keeps the bits of its own call.
 
 The tests pin the results of the sweep paths. Each path runs with the
 batched kernels and with one kernel call per case (the test hook
-``vortex._BATCH_KERNELS_ENABLED``). The results must be equal to the bit.
-The kernel tests compare the batched kernels with the kernels of one case
-(Numba and Cython: to the bit) and with the numpy reference (to round-off).
+``vortex._BATCH_KERNELS_ENABLED``). The batched kernels are Numba kernels.
+The results must be equal to the bit when the kernel call of one case uses
+the same compiled backend (Numba): the tests with a forced Numba backend
+check this on every platform. With the automatic backend, the call of one
+case uses the Cython extension, where it exists. A C compiler of another
+platform (for example GCC with fused multiply-add) can round the Cython
+kernel differently by one unit in the last place, so the two backends are
+compared to ``KERNEL_RTOL`` (kernel outputs) or ``SOLVE_RTOL`` (solved
+results). The kernel tests compare the batched kernels with the kernels of
+one case (Numba: to the bit; Cython: to ``KERNEL_RTOL``) and with the numpy
+reference (to round-off).
 The loads and Trefftz-plane tests compare mixed batches (free air and
 ground effect, symmetric and asymmetric cases, a Mach number, rates) with
 each case alone and with the steps of the per-case evaluation.
@@ -47,6 +55,52 @@ SPANWISE = ("gamma", "Cl", "Cd_i", "alpha_eff", "alpha_i", "local_lift", "Cm_sec
 ALPHAS_33 = np.linspace(-4.0, 12.0, 33)
 
 pytestmark = pytest.mark.filterwarnings("ignore")
+
+#: Relative tolerance of a kernel output between the batched Numba kernel and the
+#: Cython kernel of one case [-], in units of the largest value of the output.
+#: The two backends have the same operations in the same order. A compiler that
+#: fuses multiply and add changes each product by at most 1 unit in the last place
+#: (1.1e-16 relative). On the Linux runners of the CI, CDi differs by 1 unit in the
+#: last place. Test: random relative changes of +-2.2e-16 on every output of the
+#: Cython kernels give at most 2.9e-16 between the kernels (3.4e2 times below the limit).
+KERNEL_RTOL = 1e-13
+
+#: Relative tolerance of a solved result between the batched Numba path and the
+#: per-case Cython path [-], in units of the largest value of the result (and of the
+#: totals, for a value that is zero by symmetry). The solve could amplify the round-off
+#: of the kernels by the condition number of the system. The same random changes of
+#: +-2.2e-16 on the kernel outputs give at most 8.2e-16 in the totals, the circulation
+#: and the spanwise loads of all sweep tests (1.2e2 times below the limit).
+SOLVE_RTOL = 1e-13
+
+
+def _per_case_is_cython() -> bool:
+    """Return True when the kernel call of one case uses Cython, not Numba, with the present backend setting."""
+    return any(V.kernel_backend_for(kernel) == "cython" for kernel in ("induced", "trefftz"))
+
+
+def _pair_rtol(rtol: float) -> float:
+    """Return 0 (bit equality) when the batched and per-case paths use Numba, else *rtol*."""
+    return rtol if _per_case_is_cython() else 0.0
+
+
+def _close(got, want, rtol: float, what: str = "", scale: float = 0.0) -> None:
+    """Assert that *got* equals *want* to the bit (``rtol`` 0) or to *rtol* of the largest value.
+
+    The NaN positions must be the same. The limit is ``rtol`` times the larger of
+    *scale* and the largest value of *want*. The caller gives the *scale* of the
+    whole result, so a value that is zero by symmetry (the side force of a
+    symmetric case is about 1e-19 beside a lift of 1e-1) may carry round-off noise.
+    """
+    got, want = np.asarray(got), np.asarray(want)
+    if rtol == 0.0:
+        assert np.array_equal(got, want, equal_nan=got.dtype.kind in "fc"), what
+        return
+    assert got.shape == want.shape, what
+    assert np.array_equal(np.isnan(got), np.isnan(want)), what
+    keep = ~np.isnan(want)
+    top = max(scale, float(np.max(np.abs(want[keep]), initial=0.0)))
+    assert np.max(np.abs(got[keep] - want[keep]), initial=0.0) <= rtol * top, what
 
 
 @pytest.fixture(autouse=True)
@@ -111,24 +165,40 @@ def _tabulated():
                                Cd_data=0.008 + 0.02 * a ** 2, Cm_data=-0.04 + 0.01 * a)
 
 
-def _same(a, b) -> bool:
+def _same(a, b, rtol: float = 0.0, scale: float = 0.0) -> bool:
+    """Return True when *a* and *b* are equal to the bit (``rtol`` 0) or within ``rtol * max(scale, |b|)``."""
     if a is None or b is None:
         return a is None and b is None
-    return bool(np.array_equal(np.asarray(a), np.asarray(b), equal_nan=True))
+    a, b = np.asarray(a), np.asarray(b)
+    if rtol == 0.0:
+        return bool(np.array_equal(a, b, equal_nan=True))
+    if a.shape != b.shape or not np.array_equal(np.isnan(a), np.isnan(b)):
+        return False
+    keep = ~np.isnan(b)
+    limit = rtol * max(scale, float(np.max(np.abs(b[keep]), initial=0.0)))
+    return bool(np.max(np.abs(a[keep] - b[keep]), initial=0.0) <= limit)
 
 
-def _assert_same_results(batched, single):
-    """Assert that two lists of SolverResult are equal to the bit (totals, trust, spanwise loads)."""
+def _assert_same_results(batched, single, rtol: float | None = None):
+    """Assert that two lists of SolverResult are equal (totals, trust, spanwise loads, circulation).
+
+    The values are equal to the bit when both paths use Numba, and within
+    ``SOLVE_RTOL`` of the largest value of the result when the path of one
+    case uses Cython (see the module text). The trust score and the
+    convergence flag are always exact.
+    """
+    rtol = _pair_rtol(SOLVE_RTOL) if rtol is None else rtol
     assert len(batched) == len(single)
     for r, s in zip(batched, single):
+        scale = max(abs(float(getattr(s.totals, n))) for n in TOTALS if getattr(s.totals, n) is not None)
         for name in TOTALS:
-            assert _same(getattr(r.totals, name), getattr(s.totals, name)), name
+            assert _same(getattr(r.totals, name), getattr(s.totals, name), rtol, scale), name
         assert r.totals.trust.score == s.totals.trust.score
         assert r.converged == s.converged
-        assert np.array_equal(r.details["gamma"], s.details["gamma"])
+        _close(r.details["gamma"], s.details["gamma"], rtol, "gamma", scale)
         for sw_r, sw_s in zip(r.spanwise, s.spanwise, strict=True):
             for name in SPANWISE:
-                assert _same(getattr(sw_r, name), getattr(sw_s, name)), name
+                assert _same(getattr(sw_r, name), getattr(sw_s, name), rtol, scale), name
 
 
 def _both(fn, monkeypatch):
@@ -269,8 +339,10 @@ def test_ground_sweep_slice(solver_name, monkeypatch):
 
     batched, per_case = _both(run, monkeypatch)
     a, b = _ground_sweep_arrays(batched), _ground_sweep_arrays(per_case)
+    rtol = _pair_rtol(SOLVE_RTOL)
+    scale = max(float(np.max(np.abs(v[np.isfinite(v)]), initial=0.0)) for v in b.values())
     for name in a:
-        assert np.array_equal(a[name], b[name], equal_nan=True), name
+        _close(a[name], b[name], rtol, name, scale)
 
 
 def test_ground_batch_on_one_lattice(monkeypatch):
@@ -337,7 +409,10 @@ def _cases(lat, K=4):
 @pytest.mark.parametrize("parts", [0, 1, 2])
 @pytest.mark.parametrize("with_targets", [False, True])
 def test_batched_induced_kernel_equals_single_case_kernel(backend, kind, parts, with_targets):
-    """Each case of the batched induced-velocity kernel has the bits of the single-case kernel of the backend."""
+    """Each case of the batched induced-velocity kernel equals the single-case kernel of the backend.
+
+    The bits are equal for Numba. For Cython the values agree to ``KERNEL_RTOL``.
+    """
     from ventorum.aero import vortex_numba as nb
 
     lat = _lattice(kind)
@@ -360,7 +435,7 @@ def test_batched_induced_kernel_equals_single_case_kernel(backend, kind, parts, 
         one = V._kernel_call("induced_velocity_kernel", backend,
                              (P, a, b, a_te, b_te, dk, rc2, grp, np.ascontiguousarray(g_src[k]), tgg, tgr, use_tg),
                              parts, kin)
-        assert np.array_equal(out[k], one), k
+        _close(out[k], one, 0.0 if backend == "numba" else KERNEL_RTOL, f"case {k}")
 
 
 @pytest.mark.parametrize("straight", [False, True])
@@ -412,7 +487,10 @@ def test_batched_induced_velocity_equals_numpy_reference(kind):
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("repeat", [False, True])
 def test_induced_velocity_batch_equals_induced_velocity(backend, kind, cached, repeat):
-    """:func:`_induced_velocity_batch` gives each case the bits of :func:`induced_velocity` (cache, repeats)."""
+    """:func:`_induced_velocity_batch` gives each case the values of :func:`induced_velocity` (cache, repeats).
+
+    The bits are equal for Numba. For Cython the values agree to ``KERNEL_RTOL``.
+    """
     lat = _lattice(kind)
     n = lat.n_panels
     wds, gammas = _cases(lat)
@@ -435,7 +513,7 @@ def test_induced_velocity_batch_equals_induced_velocity(backend, kind, cached, r
     for k in range(len(wds)):
         one = V.induced_velocity(P, build_sources(lat, wds[k], umap), gammas[k], tg, cache=cache_s, cache_key=key,
                                  repeat=rep)
-        assert np.array_equal(out[k], one), k
+        _close(out[k], one, 0.0 if backend == "numba" else KERNEL_RTOL, f"case {k}")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch"])
@@ -479,14 +557,18 @@ def _trefftz_inputs(K=3, m=7, n=10, use_tg=True):
 @pytest.mark.parametrize("backend", COMPILED)
 @pytest.mark.parametrize("use_tg", [False, True])
 def test_batched_trefftz_kernel_equals_single_case_kernel(backend, use_tg):
-    """Each case of the batched Trefftz-plane kernel has the bits of the single-case kernel of the backend."""
+    """Each case of the batched Trefftz-plane kernel equals the single-case kernel of the backend.
+
+    The bits are equal for Numba. For Cython the values agree to ``KERNEL_RTOL``.
+    """
     q, qn, p, g, d, prep = _trefftz_inputs(use_tg=use_tg)
     V.set_kernel_backend("numba")   # a forced Cython backend keeps one call per case
     out = V._trefftz_normalwash_batch(q, qn, p, g, d, prep)
     assert out is not None and out.shape == g.shape[:1] + q.shape[1:2]
     V.set_kernel_backend(backend)
     for k in range(q.shape[0]):
-        assert np.array_equal(out[k], V.trefftz_normalwash_prepared(q[k], qn[k], p[k], g[k], d[k], prep)), k
+        one = V.trefftz_normalwash_prepared(q[k], qn[k], p[k], g[k], d[k], prep)
+        _close(out[k], one, 0.0 if backend == "numba" else KERNEL_RTOL, f"case {k}")
 
 
 def test_batched_trefftz_kernel_equals_numpy_reference():
@@ -657,6 +739,36 @@ def test_dispatch_record_names_the_batched_kernels(backend, monkeypatch):
 # --- mixed batches of the loads: each case against the same case alone ---------------
 
 
+#: Sweep tests above, with the arguments of one parametrization each. The next test runs
+#: them with the Numba backend forced, so both paths use the same compiled kernels. The list
+#: is short because the per-case path then compiles the Numba kernels of the assembly and
+#: of the solve, which takes minutes on a machine without a Numba cache.
+_SWEEP_TESTS = [
+    (test_linear_lifting_line_sweep, ("rect",)),
+    (test_vlm_sweep_n40, (40, "auto", "freestream")),
+    (test_sideslip_batch, ("vlm",)),
+    (test_mixed_symmetry_batch, ()),
+]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", range(len(_SWEEP_TESTS)),
+                         ids=[f"{t.__name__}-{'-'.join(map(str, a))}" for t, a in _SWEEP_TESTS])
+def test_sweep_paths_with_the_numba_backend_keep_their_bits(case, monkeypatch):
+    """With the Numba backend forced, the batched and the per-case paths of a sweep are equal to the bit.
+
+    Both paths then use the compiled kernels of Numba, so the bit equality
+    holds on every platform. The tests above compare the automatic backend,
+    where the path of one case uses the Cython extension and the platform can
+    change the last bit (see the module text). The kernel tests and the loads
+    tests with the Numba backend check the same equality on one kernel call.
+    """
+    test, args = _SWEEP_TESTS[case]
+    V.set_kernel_backend("numba")
+    assert not _per_case_is_cython()
+    test(*args, monkeypatch)
+
+
 # The far-field lateral diagnostics of loads.trefftz_lateral_batch use matrix
 # products over all cases of the call, so their rounding depends on the
 # number of cases (with and without the batched kernels; for example
@@ -665,10 +777,14 @@ def test_dispatch_record_names_the_batched_kernels(backend, monkeypatch):
 _ROUND_OFF_FIELDS = ("CY_farfield", "Cn_trefftz")
 
 
-def _bits_equal(a, b, path="result"):
-    """Assert that two load results are equal to the bit (dataclasses, lists, dicts, arrays, floats).
+def _bits_equal(a, b, path="result", rtol=0.0, scale=0.0):
+    """Assert that two load results are equal (dataclasses, lists, dicts, arrays, floats).
 
-    The fields of ``_ROUND_OFF_FIELDS`` must agree to a relative 1e-12.
+    The values are equal to the bit for ``rtol`` 0, and equal to ``rtol`` of the
+    larger of *scale* and the largest value of the array for another ``rtol`` (a
+    result that was computed with another compiled backend; *scale* is the size
+    of the totals of the case, so a value that is zero by symmetry may carry noise). The fields of ``_ROUND_OFF_FIELDS``
+    must agree to a relative 1e-12 in both cases.
     """
     if dataclasses.is_dataclass(a) and not isinstance(a, type):
         assert type(a) is type(b), path
@@ -677,19 +793,22 @@ def _bits_equal(a, b, path="result"):
             if f.name in _ROUND_OFF_FIELDS and x is not None and y is not None:
                 assert abs(x - y) <= 1e-12 * max(abs(x), abs(y)), f"{path}.{f.name}"
                 continue
-            _bits_equal(x, y, f"{path}.{f.name}")
+            _bits_equal(x, y, f"{path}.{f.name}", rtol, scale)
     elif isinstance(a, dict):
         assert a.keys() == b.keys(), path
         for key in a:
-            _bits_equal(a[key], b[key], f"{path}[{key!r}]")
+            _bits_equal(a[key], b[key], f"{path}[{key!r}]", rtol, scale)
     elif isinstance(a, (list, tuple)):
         assert len(a) == len(b), path
         for i, (x, y) in enumerate(zip(a, b)):
-            _bits_equal(x, y, f"{path}[{i}]")
+            _bits_equal(x, y, f"{path}[{i}]", rtol, scale)
     elif isinstance(a, (np.ndarray, float, np.floating)):
         x, y = np.asarray(a), np.asarray(b)
-        nan = x.dtype.kind in "fc"
-        assert x.shape == y.shape and np.array_equal(x, y, equal_nan=nan), path
+        if rtol == 0.0 or x.dtype.kind not in "fc":
+            nan = x.dtype.kind in "fc"
+            assert x.shape == y.shape and np.array_equal(x, y, equal_nan=nan), path
+        else:
+            _close(x, y, rtol, path, scale)
     else:
         assert a == b, path
 
@@ -741,6 +860,9 @@ def test_loads_batch_equals_single_case_loads(solver_name, backend, monkeypatch)
     ground-effect case in the batched near field) changes the loads. The
     far-field lateral diagnostics agree to round-off (``_ROUND_OFF_FIELDS``),
     and to the bit with one kernel call per case in a batch of the same size.
+    When the call of one case uses Cython (backend ``"auto"`` with the Cython
+    extension), the bits are equal to ``KERNEL_RTOL`` of the largest value
+    instead (see the module text); with the Numba backend they are equal to the bit.
     """
     from ventorum import gpu
 
@@ -755,14 +877,18 @@ def test_loads_batch_equals_single_case_loads(solver_name, backend, monkeypatch)
     monkeypatch.setattr(V, "_BATCH_KERNELS_ENABLED", False)
     per_case = loads_mod.compute_loads_batch(lat, G, conds, ac.S_ref, ac.b_ref, ac.c_ref, grounds=grounds,
                                              ref_point=rp, wake_dirs=wds)
+    rtol = _pair_rtol(SOLVE_RTOL)
     for k in range(len(conds)):
-        for name in _ROUND_OFF_FIELDS:   # the same number of cases: to the bit
-            assert getattr(batch[k].totals, name) == getattr(per_case[k].totals, name), (k, name)
-        _bits_equal(batch[k], per_case[k], f"case {k}, one kernel call per case")
+        for name in _ROUND_OFF_FIELDS:   # the same number of cases: to the bit, or to rtol with Cython
+            got, want = getattr(batch[k].totals, name), getattr(per_case[k].totals, name)
+            assert got == want or (rtol > 0.0 and abs(got - want) <= rtol * max(abs(got), abs(want), 1e-3)), (k, name)
+        totals = per_case[k].totals
+        scale = max(abs(float(getattr(totals, n))) for n in TOTALS if getattr(totals, n) is not None)
+        _bits_equal(batch[k], per_case[k], f"case {k}, one kernel call per case", rtol, scale)
     for k in range(len(conds)):
         one = loads_mod.compute_loads(lat, G[k], conds[k], ac.S_ref, ac.b_ref, ac.c_ref, ground=grounds[k],
                                       ref_point=rp, wake_dir=wds[k])
-        _bits_equal(batch[k], one, f"case {k}")
+        _bits_equal(batch[k], one, f"case {k}", rtol, scale)
 
 
 def _trefftz_per_case(lat, strip_gammas, wake_dirs, rho, grounds):
@@ -809,7 +935,11 @@ def _trefftz_per_case(lat, strip_gammas, wake_dirs, rho, grounds):
 
 @pytest.mark.parametrize("solver_name", ["vlm", "linear"])
 def test_trefftz_batch_equals_per_case_steps(solver_name, monkeypatch):
-    """The Trefftz plane of a mixed batch has the bits of the per-case steps (half span for symmetric cases)."""
+    """The Trefftz plane of a mixed batch equals the per-case steps (half span for symmetric cases).
+
+    The bits are equal when the per-case kernel is Numba, and the values agree to
+    ``KERNEL_RTOL`` when it is Cython.
+    """
     _, _, lat, conds, grounds, wds, G = _mixed_batch(solver_name)
     sg = G.reshape(len(conds), lat.n_strips, lat.n_chord).sum(axis=2)
     rho = np.array([c.rho for c in conds])
@@ -818,10 +948,15 @@ def test_trefftz_batch_equals_per_case_steps(solver_name, monkeypatch):
     assert trefftz   # the batch ran
     D_ref, w_ref, s_ref, halves = _trefftz_per_case(lat, sg, wds, rho, grounds)
     assert halves >= 4   # symmetric cases in free air and in ground effect
-    assert np.array_equal(D, D_ref) and np.array_equal(w, w_ref) and np.array_equal(s, s_ref)
+    rtol = _pair_rtol(KERNEL_RTOL)    # Numba batch against the per-case steps: Cython where it exists
+    _close(D, D_ref, rtol, "D")
+    _close(w, w_ref, rtol, "w")
+    assert np.array_equal(s, s_ref)
     for k in range(len(conds)):
         d1, w1, s1 = loads_mod.trefftz_induced_drag(lat, sg[k], wds[k], rho[k], grounds[k])
-        assert D[k] == d1 and np.array_equal(w[k], w1) and np.array_equal(s[k], s1), k
+        _close(D[k], d1, rtol, f"D[{k}]")
+        _close(w[k], w1, rtol, f"w[{k}]")
+        assert np.array_equal(s[k], s1), k
 
 
 def test_induced_batch_rejects_per_source_wake_directions():
