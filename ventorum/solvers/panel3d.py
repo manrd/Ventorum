@@ -1112,6 +1112,8 @@ def _build_geometry(
     chord_spacing: str,
     use_half: bool,
     scale_root_thickness: bool,
+    *,
+    check_memory: bool = True,
 ) -> CachedGeometry:
     """Build the panel mesh, the strip maps and the strip data, and check the mesh.
 
@@ -1137,6 +1139,10 @@ def _build_geometry(
     scale_root_thickness : bool
         Root-thickness scaling of the mesh (see
         :func:`ventorum.panel3d.mesh.mesh_lifting_surface`).
+    check_memory : bool, optional
+        True (default) checks the memory of the growing mesh. The CPU retry
+        after a short device memory sets it False: the solve checks the host
+        memory once after its dispatch.
 
     Returns
     -------
@@ -1199,7 +1205,8 @@ def _build_geometry(
         # add stations and panels, so the solve also checks the final count.
         halves = 2 if surf.is_symmetric and not use_half else 1
         caps = halves if surf.is_symmetric else 2
-        check_solve_memory(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord, "panel3d")
+        if check_memory:
+            check_solve_memory(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord, "panel3d")
         sub = mesh_lifting_surface(
             surf,
             coords,
@@ -2394,7 +2401,8 @@ class PanelMethodSolver(BaseSolver):
             geometry = panel_cache.find_geometry(geom_key)
         if geometry is None:
             geometry = _build_geometry(
-                ac, settings, section_coords_by_surface, n_chord, chord_spacing, use_half, scale_root_thickness
+                ac, settings, section_coords_by_surface, n_chord, chord_spacing, use_half, scale_root_thickness,
+                check_memory=not _force_cpu,
             )
         mesh = geometry.mesh
         n_panels_total = geometry.n_panels

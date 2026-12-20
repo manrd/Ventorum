@@ -213,6 +213,29 @@ def test_auto_panel_solve_uses_the_device_check(monkeypatch):
 
 
 @pytest.mark.gpu
+def test_forced_gpu_retry_warns_once_per_cause(monkeypatch):
+    """The CPU retry after a short device memory does not warn about the device again."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend="gpu", panel_cache=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = PanelMethodSolver().solve(wing, condition, settings)
+    assert result.details["dispatch"]["device"] == "cpu"
+    texts = [str(w.message) for w in caught]
+    # One device check at the mesh build and one after the dispatch of the
+    # first pass. The retry runs on the CPU: no device warning from it.
+    device_checks = [t for t in texts if "arrays in device memory" in t]
+    assert len(device_checks) == 2
+    fallbacks = [t for t in texts if "falls back to the CPU" in t]
+    assert len(fallbacks) == 1
+
+
+@pytest.mark.gpu
 def test_panel_solve_that_fits_is_unchanged(monkeypatch):
     """Enough device memory gives the same GPU result as before the check."""
     if not gpu.available():
