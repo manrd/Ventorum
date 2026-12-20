@@ -316,6 +316,71 @@ def test_gpu_nonlinear_lifting_line_equals_cpu(gpu_device, precision, tail, h, b
 
 
 @pytest.mark.gpu
+def test_gpu_nonlinear_folded_case_axis_equals_cpu(gpu_device, monkeypatch):
+    """With the case stride limit forced, every batched matrix takes the folded (2-D) path.
+
+    The limit is lowered to one byte, so all matrices of the batch are passed
+    as 2-D (K n, n) arrays. The results must equal the CPU results: the fold
+    changes the layout only.
+    """
+    from ventorum.gpu import engine
+
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 1)
+    ac = _aircraft(False, _polar())
+    st = vt.SolverSettings(solver_type="nonlinear", n_panels=20, spacing="cosine", tolerance=1e-9)
+    alphas = np.radians(np.linspace(-2.0, 8.0, 5))
+    ref = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "cpu")
+    new = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "gpu", "float64")
+    _assert_close(ref, new, 1e-8)
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_gpu_case_stride_above_2_31_gives_correct_values():
+    """A vec3d tensor with a case stride above 2^31 bytes gives correct contractions.
+
+    The smallest size above the limit that fits a 6 GB card: two cases of
+    9,462 rows (4.3 GB). Without the fold, the case stride wrapped: the
+    launch gave an illegal memory access (or wrong values).
+    """
+    torch = pytest.importorskip("torch")
+    warp = pytest.importorskip("warp")
+    from ventorum.gpu import engine
+    from ventorum.gpu.kernels import kernels
+
+    if not gpu.warp_available():
+        pytest.skip("the probe is a Warp kernel")
+    _need_gpu()
+    torch.cuda.empty_cache()
+    free, _ = torch.cuda.mem_get_info()
+    n, K = 9462, 2
+    need = K * n * n * 3 * 8 + 384 * 1024 ** 2
+    if free < need:
+        pytest.skip(f"the probe needs {need / 2**30:.1f} GiB of the GPU; {free / 2**30:.1f} GiB are free")
+    old_backend = gpu.get_kernel_backend()
+    gpu.set_kernel_backend("warp")
+    assert engine.fold_cases(n, 24, K)
+    k = kernels("float64")
+    dev = "cuda:0"
+    gen = torch.Generator(device=dev).manual_seed(0)
+    Vt = torch.empty((K, n, n, 3), dtype=torch.float64, device=dev).uniform_(-1.0, 1.0, generator=gen)
+    g = torch.empty((K, n), dtype=torch.float64, device=dev).uniform_(-1.0, 1.0, generator=gen)
+    out = torch.zeros((K, n, 3), dtype=torch.float64, device=dev)
+    engine.launch(k.fold.contract, (K, n),
+                  [engine.view_fold(Vt, warp.vec3d, True), engine.view(g, warp.float64),
+                   engine.view(out, warp.vec3d)])
+    warp.synchronize_device(dev)
+    i = n - 1
+    for kk in range(K):
+        ref = Vt[kk, :, i, :].cpu().numpy().T @ g[kk].cpu().numpy()
+        got = out[kk, i].cpu().numpy()
+        assert np.max(np.abs(got - ref)) <= 1e-12 * max(1e-300, np.max(np.abs(ref)))
+    del Vt, g, out
+    torch.cuda.empty_cache()
+    gpu.set_kernel_backend(old_backend)
+
+
+@pytest.mark.gpu
 def test_gpu_nonlinear_nan_state_is_not_converged(gpu_device, monkeypatch):
     """A NaN circulation has an infinite residual (formerly 0: converged True with NaN circulation).
 

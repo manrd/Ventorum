@@ -75,6 +75,15 @@ _F64 = torch.float64
 # chunks of cases.
 CHUNK_BYTES = 512 * 1024 ** 2
 
+# Largest byte stride of one array dimension that the Warp kernels can
+# address. Warp's array limits: each dimension is at most 2^31 - 1 elements,
+# and "the byte stride of each dimension with more than one element must fit
+# in a signed 32-bit integer". Measured on the reference GPU: a vec3d array
+# whose case stride passed 2^31 bytes gave wrong values without an error. A
+# batched matrix above it is folded to 2-D (K n, n): the same memory, with no
+# large stride. A test lowers it to run the folded path on a small case.
+MAX_CASE_STRIDE = 2 ** 31
+
 _stream_lock = threading.Lock()
 _wp_streams: dict[int, object] = {}
 
@@ -154,6 +163,40 @@ def view(t: torch.Tensor, dtype):
     if wp is kernels_torch.TYPES or backend() == "torch":
         return t
     return warp_view(t, dtype)
+
+
+def fold_cases(n: int, elem: int, cases: int = 1) -> bool:
+    """Return True when a batched matrix must be folded to 2-D (see :data:`MAX_CASE_STRIDE`).
+
+    Parameters
+    ----------
+    n : int
+        Matrix size (rows and columns of each case, []).
+    elem : int
+        Bytes per entry (for example 24 for a vector of three float64, [bytes]).
+    cases : int
+        Number of cases of the batch (the first array dimension).
+
+    Returns
+    -------
+    bool
+        True when the byte stride of the case dimension, ``cases n^2 elem``,
+        passes :data:`MAX_CASE_STRIDE`.
+    """
+    return cases * n * n * elem > MAX_CASE_STRIDE
+
+
+def view_fold(t: torch.Tensor, dtype, fold: bool):
+    """Return the kernel argument of a batched array, folded to 2-D when *fold*.
+
+    The fold keeps the memory and its order: ``(K, n, ...)`` becomes
+    ``(K n, ...)``. It removes the byte stride of the case dimension, which
+    passes Warp's limit on a large batch (see :data:`MAX_CASE_STRIDE`). The
+    kernels with a ``FOLD`` variant index ``[k * n + j, i]``.
+    """
+    if not fold:
+        return view(t, dtype)
+    return view(t.reshape(t.shape[0] * t.shape[1], *t.shape[2:]), dtype)
 
 
 def _torch_view(t: torch.Tensor, dtype):
@@ -784,11 +827,12 @@ def residual(MT: torch.Tensor, x: torch.Tensor, b: torch.Tensor, diag64: torch.T
     dg = diag64 if diag64 is not None else b
     view = _argument_view(kern)
     T = wp.float64 if MT.dtype == torch.float64 else wp.float32
-    w_mt, w_b, w_dg = view(MT, T), view(b.contiguous(), wp.float64), view(dg.contiguous(), wp.float64)
+    fold = fold_cases(n, MT.element_size(), K)
+    w_mt, w_b, w_dg = view_fold(MT, T, fold), view(b.contiguous(), wp.float64), view(dg.contiguous(), wp.float64)
     if keep is not None and not keep:
         keep += [w_mt, w_b, w_dg]
-    launch(kern.residual, (K, n), [w_mt, view(x.contiguous(), wp.float64), w_b, w_dg,
-                                   0 if diag64 is None else 1, view(out, wp.float64)])
+    launch(kern.fold.residual if fold else kern.residual, (K, n),
+           [w_mt, view(x.contiguous(), wp.float64), w_b, w_dg, 0 if diag64 is None else 1, view(out, wp.float64)])
     return out
 
 
@@ -1055,9 +1099,16 @@ def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
     Vt = torch.empty((K, n, n, 3) if want_v else (1, 1, 1, 3), dtype=dl.T, device=_dev())
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
     st = sub.struct(pts)
-    launch(influence_kernels(k, cs).tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
-                                                             view(fv, k.vec), 1 if want_v else 0, view(Vt, k.vec),
-                                                             view(An, k.T)])
+    ki = influence_kernels(k, cs)
+    fold = fold_cases(n, Vt.element_size(), K)
+    if fold:
+        launch(ki.fold.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
+                                              view(fv, k.vec), 1 if want_v else 0, view_fold(Vt, k.vec, True),
+                                              view_fold(An, k.T, True)])
+    else:
+        launch(ki.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
+                                         view(fv, k.vec), 1 if want_v else 0, view(Vt, k.vec),
+                                         view(An, k.T)])
     if section:
         # Cayon, Gaunaa and Schmehl (2023), eq. 3. Only the direct
         # diagonal contains the two-dimensional section contribution.
@@ -1070,10 +1121,11 @@ def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
 def llt_force_velocity(dl, md, cs, g):
     """Contract the physical tensor after a swept Newton solve. Return velocity [m/s]."""
     K, n = g.shape
-    view = _argument_view(dl.k)
     Vt, _ = _llt_influence(dl, md, cs, 0, K)
     v = torch.empty((K, n, 3), dtype=_F64, device=_dev())
-    launch(dl.k.contract, (K, n), [view(Vt, dl.k.vec), view(g, wp.float64), view(v, wp.vec3d)])
+    fold = fold_cases(n, Vt.element_size(), K)
+    kern = dl.k.fold.contract if fold else dl.k.contract
+    launch(kern, (K, n), [view_fold(Vt, dl.k.vec, fold), view(g, wp.float64), view(v, wp.vec3d)])
     return v
 
 
@@ -1166,7 +1218,9 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
         g = batched_solve(An, rhs[k0:k1], diag64=diag[k0:k1], kern=dl.k)
         g_all[k0:k1] = g
         v = v_all[k0:k1]
-        launch(dl.k.contract, (k1 - k0, n), [view(Vt, dl.k.vec), view(g, wp.float64), view(v, wp.vec3d)])
+        fold = fold_cases(n, Vt.element_size(), k1 - k0)
+        kern = dl.k.fold.contract if fold else dl.k.contract
+        launch(kern, (k1 - k0, n), [view_fold(Vt, dl.k.vec, fold), view(g, wp.float64), view(v, wp.vec3d)])
     return g_all, v_all
 
 
@@ -1369,9 +1423,13 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     Vinf, scale = prep["Vinf"], prep["scale"]
     w_dl, w_n, w_a = (cview(md, name, wp.vec3d) for name in ("dl", "normal", "chord_dir"))
     w_scale = view(scale, wp.float64)
-    w_Vt = view(Vt, k.vec)
-    w_An = view(An, k.T)
-    w_Va = view(Va, k.T)
+    fold = fold_cases(n, Vt.element_size(), K)
+    w_Vt = view_fold(Vt, k.vec, fold)
+    w_An = view_fold(An, k.T, fold)
+    w_Va = view_fold(Va, k.T, fold)
+    contract = k.fold.contract if fold else k.contract
+    contract2 = k.fold.contract2 if fold else k.contract2
+    jacobian = k.fold.nl_jacobian if fold else k.nl_jacobian
     g = (prep["g_lin"] if g_start is None else g_start).clone().contiguous()
     lam, sel = _trial_steps()
     L = lam.shape[0]
@@ -1394,7 +1452,7 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     w_rr = view(torch.empty((K, L, n), dtype=_F64, device=dev), wp.float64)
 
     W = torch.empty((K, n, 3), dtype=_F64, device=dev)
-    launch(k.contract, (K, n), [w_Vt, view(g, wp.float64), view(W, wp.vec3d)])
+    launch(contract, (K, n), [w_Vt, view(g, wp.float64), view(W, wp.vec3d)])
     W.add_(Vinf if Vinf.dim() == 3 else Vinf[:, None, :])
     w_W, w_g = view(W, wp.vec3d), view(g, wp.float64)
 
@@ -1427,14 +1485,14 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
             break
         # Jacobian of the active cases (transposed) and the Newton step.
         JT = torch.empty((m, n, n), dtype=dl.T, device=dev)
-        launch(k.nl_jacobian, (m, n, n), [view(idx.to(i32), wp.int32), w_Vt, w_An, w_Va, w_g, w_st["wxn"],
-                                          w_st["c_an"], w_st["c_va"], w_st["wvec"], view(JT, k.T)])
+        launch(jacobian, (m, n, n), [view(idx.to(i32), wp.int32), w_Vt, w_An, w_Va, w_g, w_st["wxn"],
+                                    w_st["c_an"], w_st["c_va"], w_st["wvec"], view_fold(JT, k.T, fold)])
         step_a, bad = newton_solve(JT, -st["R"][idx], k)
         step.zero_()
         step[idx] = torch.where(bad[:, None], 0.0, step_a)
         flags["has_step"].zero_()
         flags["has_step"][idx] = (~bad).to(i32)
-        launch(k.contract2, (K, n), [w_Vt, w_step, w_st["d2"], w_U1, w_U2])
+        launch(contract2, (K, n), [w_Vt, w_step, w_st["d2"], w_U1, w_U2])
         launch(k.nl_trials, (K, L, n), [w_W, w_U1, w_U2, w_g, w_step, w_st["d2"], w_lam, w_sel, w_dl, w_n, w_a,
                                         w_scale, pol, w_rr])
         launch(k.nl_merit, (K, L), [w_rr, w_mer])
@@ -1549,22 +1607,33 @@ def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, 
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
     wg = _wake_groups(dl, lattice) if lattice is not None else None
     ki = influence_kernels(k, cs)
+    elem = 8 if dl.T == torch.float64 else 4
+    fold = fold_cases(n, elem, K) or (wg is not None and fold_cases(wg["n"], elem, K))
     if wg is None or wg["n"] * 2 > lattice.n_panels:
-        launch(ki.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T), view(An, k.T)])
+        if fold:
+            launch(ki.fold.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T),
+                                                  view_fold(An, k.T, True)])
+        else:
+            launch(ki.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T),
+                                             view(An, k.T)])
         return An
     nw = wg["n"]
     table = torch.empty((K, nw, n), dtype=dl.T, device=_dev())
-    launch(ki.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 0, view(table, k.T)])
+    table_kern = ki.fold.wake_table if fold else ki.wake_table
+    launch(table_kern, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 0,
+                                   view_fold(table, k.T, fold)])
     table_img = table
     if cs.n_img:
         table_img = torch.empty((K, nw, n), dtype=dl.T, device=_dev())
-        launch(ki.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 1,
-                                           view(table_img, k.T)])
+        launch(table_kern, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 1,
+                                       view_fold(table_img, k.T, fold)])
     wgroup = wg.get("panel_group32")
     if wgroup is None:
         wgroup = wg["panel_group32"] = wg["inverse"].to(torch.int32).contiguous()
-    launch(ki.normal_from_table, (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(wgroup, wp.int32),
-                                             view(fn, k.T), view(table, k.T), view(table_img, k.T), view(An, k.T)])
+    kern = ki.fold.normal_from_table if fold else ki.normal_from_table
+    launch(kern, (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(wgroup, wp.int32),
+                            view(fn, k.T), view_fold(table, k.T, fold), view_fold(table_img, k.T, fold),
+                            view_fold(An, k.T, fold)])
     return An
 
 
