@@ -218,6 +218,15 @@ a minor version can change a public interface.
 
 ### Added
 
+- The V2 strip boundary layer of the 3D panel method (`solve_viscous`
+  with the strip layers) now works in ground effect (the strip response
+  carries the ground images of the body and wake sources, and the strip
+  wake follows the free stream), with body rates (the rotation onset
+  reaches each strip section), and with several conditions at one height
+  (an alpha or bank sweep). A blunt trailing edge and its base drag are
+  supported on the internal strip path; the public panel mesh closes the
+  trailing edge, so the option is not public yet. Free-air results with
+  a sharp edge and no rates do not change.
 - Ventorum-2D: a converged viscous result has `details["near_wake"]`: the
   A4 measure of the near-wake source oscillation and of theta and ue, and
   the first ten values of each trace. It is a mesh-review aid only; it does
