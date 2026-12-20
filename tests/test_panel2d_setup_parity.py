@@ -29,6 +29,7 @@ from collections import OrderedDict
 
 import numpy as np
 import pytest
+import scipy.linalg
 import torch
 
 from ventorum.airfoil.geometry import AirfoilShape
@@ -590,6 +591,77 @@ def test_cache_is_safe_with_threads(empty_cache):
         th.join()
     assert not errors
     assert empty_cache["hits"] + empty_cache["builds"] == 48
+
+
+def test_free_air_cache_refuses_an_invalid_lu_factor(monkeypatch):
+    """A cached factor with an invalid pivot is not used: the entry is removed and the error names the matrix."""
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    coords = AirfoilShape.naca("0012", n_points=81).coords
+    layout = sv.panel_layout([coords])
+    lu, psi = cp._free_air_matrices(coords, layout)
+    key = next(iter(cp._free_air))
+    bad_pivots = lu[1].copy()
+    bad_pivots[3] = -1
+    cp._free_air[key] = ((lu[0], bad_pivots), psi)
+    with pytest.raises(np.linalg.LinAlgError, match=r"invalid \(pivot index"):
+        cp._free_air_matrices(coords, layout)
+    assert key not in cp._free_air
+    again, _ = cp._free_air_matrices(coords, layout)
+    _assert_identical(again[0], lu[0])
+    _assert_identical(again[1], lu[1])
+
+
+def test_lu_pivot_check_accepts_a_valid_factor_and_refuses_a_zero_diagonal():
+    """The pivot check passes a LAPACK factor and names the row of a zero diagonal of U."""
+    A = np.array([[4.0, 3.0, 2.0], [3.0, 4.0, 3.0], [2.0, 3.0, 4.0]])
+    lu = scipy.linalg.lu_factor(A)
+    sv.check_lu_pivots(lu[0], lu[1], "the test matrix")
+    bad = lu[0].copy()
+    bad[1, 1] = 0.0
+    with pytest.raises(np.linalg.LinAlgError, match=r"zero or non-finite diagonal: .*U\[1, 1\] = 0.0"):
+        sv.check_lu_pivots(bad, lu[1], "the test matrix")
+
+
+def test_torch_checked_solve_keeps_the_bits_of_solve():
+    """A valid torch solve keeps the bits of torch.linalg.solve (the check is read only)."""
+    A = torch.tensor([[2.0, 1.0], [1.0, 3.0]], dtype=torch.float64)
+    rhs = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    assert torch.equal(sv._torch_checked_solve(A, rhs, "the test matrix"), torch.linalg.solve(A, rhs))
+
+
+def test_torch_checked_solve_names_an_invalid_pivot(monkeypatch):
+    """The oneMKL pivot error becomes a LinAlgError with the matrix name and the invalid pivot."""
+    A = torch.eye(4, dtype=torch.float64)
+    rhs = torch.ones(4, dtype=torch.float64)
+
+    def fail(a, b):
+        raise RuntimeError("Pivots given to lu_solve must all be greater or equal to 1")
+
+    monkeypatch.setattr(torch.linalg, "solve", fail)
+    monkeypatch.setattr(torch.linalg, "lu_factor",
+                        lambda a: (torch.eye(4, dtype=torch.float64), torch.tensor([1, 2, 0, 4])))
+    with pytest.raises(np.linalg.LinAlgError, match="free-air inviscid influence matrix") as err:
+        sv._torch_checked_solve(A, rhs, "the free-air inviscid influence matrix (5 nodes)")
+    assert "pivot index" in str(err.value) and "Pivots given to lu_solve" in str(err.value)
+
+
+def test_inviscid_torch_path_keeps_the_lu_on_one_thread(monkeypatch):
+    """The inviscid torch solve runs under the one-thread LU context (the same rule as the batch)."""
+    seen = []
+    real = torch.linalg.solve
+
+    def spy(a, b):
+        seen.append(torch.get_num_threads())
+        return real(a, b)
+
+    monkeypatch.setattr(torch.linalg, "solve", spy)
+    old = torch.get_num_threads()
+    try:
+        torch.set_num_threads(max(2, old))
+        solve_inviscid(AirfoilShape.naca("0012", n_points=81), [0.0, 4.0], backend="torch", device="cpu")
+    finally:
+        torch.set_num_threads(old)
+    assert seen and set(seen) == {1}
 
 
 # ---------------------------------------------------------------------------

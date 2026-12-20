@@ -29,6 +29,7 @@ J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., 2001.
 from __future__ import annotations
 
 import threading
+import hashlib
 import operator
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -60,11 +61,18 @@ _free_air: OrderedDict = OrderedDict()
 _free_air_lock = threading.Lock()
 
 
+def _describe_section(b) -> str:
+    """Return a short name of the section of a cache key (node count and a digest of the coordinates)."""
+    digest = hashlib.sha1(np.ascontiguousarray(b).tobytes()).hexdigest()[:12]
+    return f"the free-air inviscid influence matrix of the section with {b.shape[0]} nodes (digest {digest})"
+
+
 def _free_air_matrices(b, layout):
     """Return the inviscid matrix LU factorization and the airfoil source stream functions of a section in free air.
 
     The values are computed once per section (node coordinates) and kept
-    in a small cache; they are the same as a new computation.
+    in a small cache; they are the same as a new computation. An entry
+    with an invalid LU factor is removed and an error names the matrix.
     """
     key = (b.shape, b.tobytes())
     if _FAST:
@@ -72,9 +80,16 @@ def _free_air_matrices(b, layout):
             hit = _free_air.get(key)
             if hit is not None:
                 _free_air.move_to_end(key)
+                try:
+                    sv.check_lu_pivots(hit[0][0], hit[0][1], _describe_section(b))
+                except np.linalg.LinAlgError:
+                    del _free_air[key]
+                    raise
                 return hit
     A = sv._cached_system_matrix(b, layout) if _FAST else sv.system_matrix(b, layout, ground=False)
-    out = (scipy.linalg.lu_factor(A), sv.body_source_stream_matrix(b, layout, ground=False))
+    lu = scipy.linalg.lu_factor(A)
+    sv.check_lu_pivots(lu[0], lu[1], _describe_section(b))
+    out = (lu, sv.body_source_stream_matrix(b, layout, ground=False))
     for a in (out[0][0], out[0][1], out[1]):
         a.setflags(write=False)
     if _FAST:
@@ -415,6 +430,7 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
         else:
             A = sv.system_matrix(nodes, layout, ground=ground)
         lu = scipy.linalg.lu_factor(A)
+        sv.check_lu_pivots(lu[0], lu[1], f"the ground-effect inviscid influence matrix ({len(nodes)} nodes)")
         psi_body = None
     else:
         lu, psi_body = _free_air_matrices(nodes, layout)

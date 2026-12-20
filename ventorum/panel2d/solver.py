@@ -33,6 +33,7 @@ reference chord of a flapped section).
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 from collections import OrderedDict
@@ -884,6 +885,51 @@ def _assembly_unchanged() -> bool:
             and all(ns.get(name) == value for ns, name, value in _ASSEMBLY_CONSTANTS))
 
 
+def check_lu_pivots(factor, pivots, name: str, *, base: int | None = None) -> None:
+    """Raise ``numpy.linalg.LinAlgError`` when an LU factorization is invalid, naming the matrix.
+
+    A valid LAPACK LU factorization has one pivot per row, each in the
+    index range of the caller, a finite factor and a nonzero diagonal of U.
+    A near-singular matrix can give a zero pivot; a corrupted or raced pivot
+    buffer can hold a value out of the range. The check does not change the
+    factor or the solve: it only refuses to use or cache an invalid one.
+
+    Parameters
+    ----------
+    factor : np.ndarray
+        LU factor, shape (..., n, n).
+    pivots : np.ndarray
+        Pivot indices of the factor, shape (..., n).
+    name : str
+        Name of the matrix in the error message.
+    base : int or None
+        Smallest valid pivot index. LAPACK is 1-based (torch returns its
+        indices unchanged: pass 1). scipy 1.18 returns the indices 0-based
+        (``lu_solve`` documents them so); older scipy passes LAPACK's
+        1-based indices through. None (default) reads the convention from
+        the array: a pivot equal to n can only be 1-based.
+    """
+    n = factor.shape[-1]
+    piv = np.asarray(pivots)
+    if base is None:
+        base = 1 if piv.size and piv.max() >= n else 0
+    diag = np.diagonal(factor, axis1=-2, axis2=-1)
+    bad_piv = piv.shape != factor.shape[:-1] or bool(np.any(piv < base)) or bool(np.any(piv > base + n - 1))
+    bad_diag = bool(np.any(diag == 0.0)) or not bool(np.all(np.isfinite(diag)))
+    if bad_piv or bad_diag:
+        which = "pivot index" if bad_piv else "zero or non-finite diagonal"
+        value = f"pivots in [{piv.min()}, {piv.max()}]" if piv.size else "an empty pivot array"
+        if bad_piv:
+            value += f" outside [{base}, {base + n - 1}]"
+        if bad_diag:
+            flat = diag.ravel()
+            k = int(np.flatnonzero(flat == 0.0)[0]) if np.any(flat == 0.0) else int(np.argmax(~np.isfinite(flat)))
+            value += f", U[{k}, {k}] = {float(flat[k])!r}"
+        raise np.linalg.LinAlgError(
+            f"The LU factorization of {name} is invalid ({which}: {value}). "
+            "The matrix is singular or its factor is corrupt. Refactor the matrix or report it.")
+
+
 def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     """Return :func:`system_matrix`, from a bounded cache for numpy float64 nodes.
 
@@ -1292,6 +1338,53 @@ def solve_inviscid(
     )
 
 
+def _torch_checked_solve(A, rhs, name: str):
+    """Solve ``A X = rhs`` with torch under the one-thread CPU LU context.
+
+    A near-singular matrix can make the LU factorization of oneMKL return
+    an invalid pivot, and its ``lu_solve`` then raises an unclear error
+    ("Pivots given to lu_solve must all be greater or equal to 1"). The
+    exception is turned into a ``numpy.linalg.LinAlgError`` that names the
+    matrix; a diagnostic factorization states the invalid pivot or the zero
+    diagonal. The method and the precision do not change, and a solve with
+    valid pivots keeps the bits of ``torch.linalg.solve``.
+
+    Parameters
+    ----------
+    A : torch.Tensor
+        Matrix, shape (..., n, n).
+    rhs : torch.Tensor
+        Right-hand side, shape (..., n) or (..., n, k).
+    name : str
+        Name of the matrix in the error message.
+
+    Returns
+    -------
+    torch.Tensor
+        Solution, the shape of ``rhs``.
+    """
+    import torch
+
+    from ventorum.utils.parallel import _panel2d_lu
+
+    ctx = _panel2d_lu() if A.device.type == "cpu" else contextlib.nullcontext()
+    with ctx:
+        try:
+            return torch.linalg.solve(A, rhs)
+        except RuntimeError as exc:
+            detail = ""
+            try:
+                factor, pivots = torch.linalg.lu_factor(A)
+            except RuntimeError:
+                pass
+            else:
+                try:
+                    check_lu_pivots(factor.detach().cpu().numpy(), pivots.detach().cpu().numpy(), name, base=1)
+                except np.linalg.LinAlgError as bad:
+                    detail = f" {bad}"
+            raise np.linalg.LinAlgError(f"The linear solve of {name} failed ({exc}).{detail}") from exc
+
+
 def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot", pivot=None,
                     sigma=None, x_ref=None, chord_ref=None, moment_ref=None,
                     backend="numpy", device=None, dtype=None, _allow_clockwise=False, _lift_only=False):
@@ -1359,9 +1452,10 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         rhs = full_rhs(rhs, layout, columns=True)
         if xp is np:
             lu = scipy.linalg.lu_factor(A)
+            check_lu_pivots(lu[0], lu[1], f"the free-air inviscid influence matrix ({nn + layout.n_bodies} nodes)")
             sol = scipy.linalg.lu_solve(lu, rhs)
         else:
-            sol = xp.linalg.solve(A, rhs)
+            sol = _torch_checked_solve(A, rhs, f"the free-air inviscid influence matrix ({nn + layout.n_bodies} nodes)")
         a_rad = np.radians(alphas)
         if xp is np:
             ca, sa = np.cos(a_rad), np.sin(a_rad)
@@ -1389,7 +1483,9 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         if xp is np:
             sol = np.linalg.solve(A, rhs[..., None])[..., 0]
         else:
-            sol = xp.linalg.solve(A, rhs.unsqueeze(-1)).squeeze(-1)
+            sol = _torch_checked_solve(A, rhs.unsqueeze(-1),
+                                       f"the ground-effect inviscid influence matrix ({nn + layout.n_bodies} nodes)"
+                                       ).squeeze(-1)
         gamma = sol[:, :nn]
         if _lift_only:
             return _loads(xp, gamma, nodes, ref, layout, chord_ref, x_ref, None, True, lift_only=True)
