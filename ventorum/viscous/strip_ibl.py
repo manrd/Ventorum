@@ -657,6 +657,10 @@ class _StripCoupling(_PanelCoupling):
 
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Build the V1 cut sections without a polar target or angle response."""
+        # The operator belongs to the solver of this call: a retry on another
+        # device (after a short device memory) must build it again.
+        self.operator = None
+        self.operator_key = None
         self.lattice = self._metadata_lattice(aircraft, settings)
         self.strips = (np.flatnonzero(self.lattice.strip_is_right) if solver.mesh.half
                        else np.arange(self.lattice.n_strips))
@@ -686,8 +690,12 @@ class _StripCoupling(_PanelCoupling):
         key = (None if cfg.ground is None else (np.asarray(cfg.ground[0], float).tobytes(), float(cfg.ground[1])),
                None if cfg.wake_dir is None else np.asarray(cfg.wake_dir, float).tobytes())
         if key != self.operator_key:
+            # Store the key only after the operator is built: a short device
+            # memory inside the build leaves both unset, so the CPU retry of
+            # the panel solve builds the operator again.
+            operator = StripPanel(solver, cfg, self.tangent, self.wake_s)
+            self.operator = operator
             self.operator_key = key
-            self.operator = StripPanel(solver, cfg, self.tangent, self.wake_s)
             for row in self.rows:
                 row.set_ground(cfg.ground)
                 clean = row.length if row.length_clean is None else row.length_clean
