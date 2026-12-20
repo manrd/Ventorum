@@ -25,7 +25,7 @@ import numpy as np
 
 from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
-from ventorum.aero.vortex import _batch_kernel_record, kernel_cache_scope
+from ventorum.aero.vortex import _batch_kernel_record, _tensor_cache_policy, kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
     check_ground_clearance,
@@ -1198,8 +1198,11 @@ class LatticeSolver(BaseSolver):
             # angle of attack: their influence is computed once (kernel cache).
             # The sweep owns the kernel cache: the results keep the lattice,
             # but not the cache (see ventorum.aero.vortex.kernel_cache_scope).
+            # The loads velocity tensor of the cache pays only when more than
+            # one case reads it, so a sweep of one angle does not keep it
+            # (ventorum.aero.vortex._tensor_cache_policy).
             lattice = self.build(aircraft, settings, condition, None, rp)
-            with kernel_cache_scope(lattice):
+            with kernel_cache_scope(lattice), _tensor_cache_policy(len(conds) > 1):
                 return self.solve_batch(lattice, conds, settings, S, b, c, ref_point=rp, main_surface=main)
         # In ground effect the automatic chordwise count depends on the
         # attitude. All angles use the count of the angle with the smallest

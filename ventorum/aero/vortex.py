@@ -1350,6 +1350,44 @@ def kernel_cache_scope(lattice):
         lattice.kernel_cache = previous
 
 
+# Whether the current block may keep the induced-velocity tensor in the kernel
+# cache. The tensor is one matrix of the fixed legs per source and target
+# component, so it is large. It pays only when several cases use it.
+_tensor_cache_local = threading.local()
+
+
+@contextlib.contextmanager
+def _tensor_cache_policy(allow: bool):
+    """Allow or forbid the induced-velocity tensor cache for the block.
+
+    The tensor cache pays only when more than one case reads the same fixed
+    tensor (see :func:`_induced`). The loads batch of one case has no such
+    reuse, so it forbids the cache. The default (outside any block) is to
+    allow it. Nested blocks restore the value of the outer block.
+
+    Parameters
+    ----------
+    allow : bool
+        True keeps the tensor in the kernel cache, False drops it after its
+        one use.
+
+    Yields
+    ------
+    None
+    """
+    previous = getattr(_tensor_cache_local, "allow", True)
+    _tensor_cache_local.allow = bool(allow)
+    try:
+        yield
+    finally:
+        _tensor_cache_local.allow = previous
+
+
+def _tensor_cache_allowed() -> bool:
+    """Return True if the current block may keep the induced-velocity tensor in the kernel cache."""
+    return getattr(_tensor_cache_local, "allow", True)
+
+
 _WAKE_FOLD_MESSAGE = (
     "The projected VLM wake turns back over the wing at a curved trailing edge. "
     "Check the tip load on a second mesh. In free air, compare with wake_alignment='body'."
@@ -1787,7 +1825,8 @@ def _induced_batch(P, hs, gammas, wake_dirs, targets, cache, cache_key, fixed_on
     K = gammas.shape[0]
     backend = kernel_backend_for("induced", n)
     Pc = np.ascontiguousarray(P, dtype=float)
-    if cache is not None and cache_key is not None and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES:
+    if (cache is not None and cache_key is not None and _tensor_cache_allowed()
+            and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES):
         T = cache.get(("T", cache_key))
         if T is None:
             a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
@@ -1898,12 +1937,18 @@ def _induced_parts(P, hs, gamma_unknowns, targets, parts: int, cache=None, cache
 
 
 def _induced(P, hs, gamma_unknowns, targets, cache, cache_key, fixed_only: bool) -> np.ndarray | None:
-    """Body of :func:`induced_velocity`. With *fixed_only*, return only the cached part (None if there is none)."""
+    """Body of :func:`induced_velocity`. With *fixed_only*, return only the cached part (None if there is none).
+
+    The fixed-leg velocity tensor is kept in *cache* only when the current
+    block allows it (:func:`_tensor_cache_policy`): it pays only when more
+    than one case reads it.
+    """
     m, n = P.shape[0], hs.n
     backend = kernel_backend_for("induced", n)
     if backend in ("numba", "cython", "torch"):
         Pc = np.ascontiguousarray(P, dtype=float)
-        if cache is not None and cache_key is not None and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES:
+        if (cache is not None and cache_key is not None and _tensor_cache_allowed()
+                and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES):
             T = cache.get(("T", cache_key))
             if T is None:
                 a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)

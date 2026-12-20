@@ -479,6 +479,25 @@ A failed allocation stops with a `MemoryError` that gives the estimate and
 the memory; Ventorum does not fall back to another method. A machine that
 cannot report its memory uses the default cap and no estimate check.
 
+## Kernel cache of a VLM sweep
+
+A free-air VLM sweep keeps the fixed parts of its kernels in one cache for all
+its angles (`ventorum.aero.vortex.kernel_cache_scope`): the fixed part of the
+influence matrix `A` (2 bytes per panel squared) and the fixed-leg velocity
+tensor `T` of the loads (36 bytes per panel squared, 77 MiB at 1500 panels). A
+parallel alpha sweep shares the same cache between its worker calls.
+
+A sweep of one angle has no reuse, so it does not keep `T`: the tensor is
+computed, read once and dropped (`ventorum.aero.vortex._tensor_cache_policy`).
+The `A` cache stays. Measured at 2000 panels: the peak working set falls from
+424 to 164 MiB and the peak tracked allocation from 285 to 33 MiB; the sweep
+takes 0.30 s instead of 0.40 s (medians of 10 alternating runs on a shared
+machine). A sweep of more than one angle keeps `T`: at 33 angles and 2000
+panels it takes 4.9 s with `T` against 8.2 s without it in free air, and 12.5 s
+against 18.8 s in ground effect (medians of alternating runs). The results of a
+one-angle sweep are unchanged, except the totals that are zero by symmetry,
+which differ at machine zero (about 1e-20).
+
 ## Panel factor storage and configuration limits
 
 The panel solver releases Morino LU factors after the unit solutions are
