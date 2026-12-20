@@ -290,10 +290,10 @@ def _production_values(ac, cond, st) -> dict:
 def test_panel_ground_gradient_at_the_far_field_switch() -> None:
     """Near the far-field switch the ground gradient is the frozen-mask derivative.
 
-    At phi=0.1, h=2.0 a pair is about 2.4e-7 relative from the switch. A
-    central difference with the assembly step (1e-6) crosses it, so it does
-    not give the derivative of the smooth branch (the mask flips inside the
-    step). With the frozen mask the gradient matches a central difference at
+    At phi=0.1, h=2.0 a pair is about 1.2e-6 relative from the switch (with
+    the far-field ratio 6). A central difference with the assembly step
+    (1e-5) crosses it, so it does not give the derivative of the smooth
+    branch (the mask flips inside the step). With the frozen mask the gradient matches a central difference at
     a step that does not cross (1e-7 relative) to the assembly accuracy, and
     the result carries the note.
     """
@@ -316,11 +316,19 @@ def test_panel_ground_gradient_at_the_far_field_switch() -> None:
 def test_panel_ground_far_field_mask_frozen_is_a_no_op_away_from_the_switch() -> None:
     """The frozen mask changes no assembly when no pair crosses the switch.
 
-    At a step far inside the margin (1e-8, margin 2.4e-7) the frozen
-    assembly is the production assembly; at the assembly step (1e-6) it is
-    not.
+    At a step far inside the margin (a hundredth of it) the frozen assembly
+    is the production assembly; at the assembly step it is not. The case is
+    near the switch (margin about 1.2e-6 with the far-field ratio 6), and
+    the test measures the margin, so it does not depend on the ratio.
     """
-    from ventorum.sensitivity.panel3d_adjoint import _config_of, _ground_system, _prepare_case, _solve_unit
+    from ventorum.sensitivity.panel3d_adjoint import (
+        _ASSEMBLY_STEP,
+        _config_of,
+        _far_margin,
+        _ground_system,
+        _prepare_case,
+        _solve_unit,
+    )
 
     ac = vt.Aircraft(surfaces=[_wing()])
     cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=2.0, phi=0.1)
@@ -328,7 +336,9 @@ def test_panel_ground_far_field_mask_frozen_is_a_no_op_away_from_the_switch() ->
     case = _prepare_case(ac.clone(), cond, st.clone())
     _solve_unit(case, ("h",), ("CL",))
     unit, cfg = case["solver"], case["cfg"]
-    for step, crosses in ((1e-8, False), (1e-6, True)):
+    margin = _far_margin(unit, cfg)
+    assert 0.0 < margin < _ASSEMBLY_STEP
+    for step, crosses in ((margin / 100.0, False), (_ASSEMBLY_STEP, True)):
         differences = []
         for side in (-1.0, 1.0):
             pert = dataclasses.replace(cond, h=float(cond.h) * (1.0 + side * step))
