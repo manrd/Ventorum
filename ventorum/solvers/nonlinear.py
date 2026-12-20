@@ -65,9 +65,13 @@ from ventorum.utils.validation import (
 )
 
 # Smallest |CL difference| between the up and the down branch that counts as a
-# hysteresis loop [-]. A converged pair of the same branch agrees to the
-# solver tolerance (1e-6 on the section Cl), far below this value, and the
-# change of one stalled strip is far above it. It is a code setting.
+# hysteresis loop [-]. It is 1000 times the solver tolerance (1e-6 on the
+# section Cl): two converged states of the same branch, reached from different
+# starts, agree much closer than this. Measured on the fold wing (16 panels,
+# 6 to 20 deg): same-branch difference at most 7.7e-8, branch difference at
+# least 0.22. Measured with V1 (stall polar, 8 panels, 10 to 20 deg):
+# same-branch difference 4.4e-11, branch difference 0.12 to 0.52. It is a
+# code setting.
 HYSTERESIS_CL_DIFFERENCE = 1.0e-3
 
 
