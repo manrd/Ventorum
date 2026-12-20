@@ -122,7 +122,7 @@ Transforming to global coordinates yields:
 
 ### Far-field multipole expansions
 
-A pair of a target and a panel uses the far-field formulas when the distance $r = \|\mathbf{x} - \mathbf{p}_c\|$ from the area centroid $\mathbf{p}_c$ of the panel exceeds `far_ratio` times the panel diameter $D = \max_{i < j} \|\mathbf{p}_i - \mathbf{p}_j\|$ (default `far_ratio = 5`). The far-field formulas are the Taylor (Cartesian multipole) expansion of $1/\|\mathbf{x} - \mathbf{y}\|$ about $\mathbf{p}_c$, integrated over the panel, up to the second moments of area (the derivation of the Cartesian multipole expansion is in Jackson 1999, section 4.1).
+A pair of a target and a panel uses the far-field formulas when the distance $r = \|\mathbf{x} - \mathbf{p}_c\|$ from the area centroid $\mathbf{p}_c$ of the panel exceeds `far_ratio` times the panel diameter $D = \max_{i < j} \|\mathbf{p}_i - \mathbf{p}_j\|$ (solver default `far_ratio = 8`; the kernel functions default to 5). The far-field formulas are the Taylor (Cartesian multipole) expansion of $1/\|\mathbf{x} - \mathbf{y}\|$ about $\mathbf{p}_c$, integrated over the panel, up to the second moments of area (the derivation of the Cartesian multipole expansion is in Jackson 1999, section 4.1).
 
 With $\mathbf{y} = \mathbf{p}_c + \mathbf{s}$ on the panel and $\mathbf{r} = \mathbf{x} - \mathbf{p}_c$:
 

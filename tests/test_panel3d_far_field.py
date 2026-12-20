@@ -194,7 +194,7 @@ _CL_DRIFT_BOUND = 1e-4
 
 @pytest.mark.parametrize("h", [None, 0.5], ids=["free_air", "ground_h0.5"])
 def test_wing_lift_far_field_matches_exact_coarse(h):
-    """With the default far_ratio, CL agrees with exact integration (16 spanwise panels)."""
+    """With far_ratio = 5, CL agrees with exact integration (16 spanwise panels)."""
     cl_far = _wing_cl(16, h, 5.0)
     cl_exact = _wing_cl(16, h, np.inf)
     assert abs(cl_far / cl_exact - 1.0) < _CL_DRIFT_BOUND
@@ -203,7 +203,7 @@ def test_wing_lift_far_field_matches_exact_coarse(h):
 @pytest.mark.slow
 @pytest.mark.parametrize("h", [None, 0.5], ids=["free_air", "ground_h0.5"])
 def test_wing_lift_far_field_does_not_drift_with_spanwise_refinement(h):
-    """CL with the default far_ratio stays near exact integration from 8 to 64 spanwise panels."""
+    """CL with far_ratio = 5 stays near exact integration from 8 to 64 spanwise panels."""
     for n_span in (8, 16, 32, 64):
         cl_far = _wing_cl(n_span, h, 5.0)
         cl_exact = _wing_cl(n_span, h, np.inf)
@@ -507,4 +507,3 @@ def test_full_test_set_meets_the_accuracy_rule():
                     if not np.all(rel < _FAR_ACCURACY_RULE):
                         bad.append(((ar, shape, h, ns), rel))
     assert not bad, bad
-
