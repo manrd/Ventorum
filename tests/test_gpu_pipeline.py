@@ -316,6 +316,7 @@ def test_gpu_nonlinear_lifting_line_equals_cpu(gpu_device, precision, tail, h, b
 
 
 @pytest.mark.gpu
+@pytest.mark.slow
 def test_gpu_nonlinear_folded_case_axis_equals_cpu(gpu_device, monkeypatch):
     """With the case stride limit forced, every batched matrix takes the folded (2-D) path.
 
@@ -388,6 +389,41 @@ def test_gpu_fold_decision_uses_one_case_stride(gpu_device, monkeypatch, K):
     launched = _record_launches(monkeypatch)
     _sweep(vt.NonlinearLLTSolver(), ac, st, np.radians([2.0, 4.0][:K]), "gpu", "float64")
     assert not (_fold_kernels(engine.kernels("float64")) & {id(x) for x in launched})
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("kind,elem", [("nonlinear", 24), ("linear", 24), ("vlm", 8)])
+@pytest.mark.parametrize("K", [1, 2])
+def test_gpu_call_sites_select_the_folded_kernels(gpu_device, monkeypatch, kind, elem, K):
+    """Each GPU path launches a folded kernel when the stride of one case passes the limit.
+
+    The limit is patched below the case stride of the largest array of the
+    path: the vec3d velocity tensor of the lifting lines (24 bytes per entry)
+    or the float64 matrix of the VLM (8). A call site that keeps the 3-D
+    kernel fails this test, and so does a vec3d call site that passes the
+    scalar element size (8): the limit is above it.
+    """
+    from ventorum.gpu import engine
+
+    solver = {"nonlinear": vt.NonlinearLLTSolver, "linear": vt.LinearLLTSolver,
+              "vlm": vt.VortexLatticeSolver}[kind]()
+    ac = _aircraft(False, _polar())
+    st = vt.SolverSettings(solver_type=kind, n_panels=20, spacing="cosine", tolerance=1e-9)
+    n = _unknown_count(solver, ac, st)
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", (16 if elem == 24 else 4) * n * n)
+    launched = _record_launches(monkeypatch)
+    _sweep(solver, ac, st, np.radians([2.0, 4.0][:K]), "gpu", "float64")
+    k = engine.kernels("float64")
+    namespaces = (k.fold, getattr(k, "free", k).fold)
+    if kind == "nonlinear":
+        wanted = {id(k.fold.nl_jacobian), id(k.fold.contract2)}   # launched only by llt_nonlinear
+    elif kind == "linear":
+        wanted = {id(k.fold.contract)}                            # launched only by llt_linear
+    else:
+        wanted = {id(ns.normals[2]) for ns in namespaces} | {id(ns.wake_table) for ns in namespaces} | {
+            id(ns.normal_from_table) for ns in namespaces}
+    assert wanted & {id(x) for x in launched}
 
 
 @pytest.mark.gpu
