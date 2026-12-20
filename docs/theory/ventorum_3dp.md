@@ -1330,9 +1330,26 @@ The incidence-rate moment remains sensitive to this choice. At the
 default chordwise count, the error in $C_{m_{\dot\alpha}}$ against
 $-\pi/4$ is larger than the error in the Theodorsen function $C(k)$.
 With the tied step, both errors decrease monotonically as the chord
-count increases. `test_theodorsen_heave_and_quarter_chord_moment` and
+count increases. A chord refinement of that check gives about 30 % at 8
+panels, 13 % at the default 20, 6.7 % at 32 and 2.7 % at 48. A finer
+step at a fixed chord mesh does not reduce the moment error, because
+the time and chord errors have opposite signs. The trust note gives the
+interpolated error at the count in use and is not given from 48 panels.
+`test_theodorsen_heave_and_quarter_chord_moment` and
 `test_theodorsen_default_step_convergence` in
 `tests/test_panel3d_unsteady.py` measure these errors and print them.
+
+Three conditions of the march give notes and no penalty: a step that
+breaks the mesh tie, a short wake and a small clearance. The measured
+sizes are these. A step 4 times finer than the tie changes the early
+Wagner lift by about 2.6 % (a step 2 times coarser by 2.5 %), and it
+moves the moment error by about 7 points over an 8 times range with no
+single sign. The wake length changes no harmonic moment and changes the
+plunge transient by less than 1 %; it changes the steady reference by
+3.5 % below 10 chords only. The spread between methods of the steady
+ground increment grows to 16 to 24 % at $h/c=0.3$ and 30 % at 0.12. The
+`ground_proximity` cap of the trust score is the rule for that case.
+These measurements do not change a trust score.
 
 The public convergence test in `tests/test_panel3d_unsteady_convergence.py`
 also checks the Wagner response on a thin wing. The default is the
