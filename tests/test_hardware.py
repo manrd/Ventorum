@@ -15,6 +15,19 @@ from ventorum.hardware.detector import get_machine_fingerprint
 from ventorum.utils import parallel as par
 
 
+def test_available_memory_is_unknown_on_macos(monkeypatch):
+    """macOS has no available-memory reading, so the caps keep their defaults.
+
+    Regression: the platform fell through to the free-page count of
+    ``os.sysconf``, which is far below the memory that a process can use.
+    """
+    from ventorum.hardware import detector
+
+    monkeypatch.setattr(detector.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(detector, "_sysconf_free_bytes", lambda: 12345)
+    assert detector._available_memory_bytes() is None
+
+
 @pytest.fixture
 def config_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))

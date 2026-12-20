@@ -397,6 +397,17 @@ before Python gets a MemoryError, so a large trial can run slowly instead
 of failing. To remove the limit, read the free and compressible pages of
 `vm_stat` (or `host_statistics64`) and test the reading on a Mac.
 
+### PL-21: Available memory is not read
+
+`ventorum.hardware.detector._available_memory_bytes` returns `None` on
+macOS. `os.sysconf` has only a free-page count there, and macOS counts most
+memory as cache, so the count is far below the memory that a process can
+use. The batch memory caps keep their tuned defaults, and the one-case
+memory check gives no warning. A solve that is short of memory can be slow,
+or the allocation can fail with a `MemoryError` that gives the estimate.
+To remove the limit, read the free and purgeable pages of `vm_stat` (or
+`host_statistics64`) and test the reading on a Mac.
+
 ## PL-20: The batched sweep kernels compile on their first use
 
 **Cause.** A CPU solve of several cases on one lattice (for example the
