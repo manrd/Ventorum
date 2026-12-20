@@ -191,9 +191,127 @@ def test_warning_does_not_change_the_result(monkeypatch, solver):
     assert np.array_equal(patched.details["gamma"], plain.details["gamma"])
 
 
+def test_docs_work_space_table_matches_the_constants():
+    """The table of docs/user/performance_limits.md comes from the code constants.
+
+    AGENTS.md: a number in a document comes from a script of the code, never
+    typed by hand. This test parses the table and compares it with
+    DENSE_WORK_MATRICES and 8 * count.
+    """
+    from pathlib import Path
+
+    page = Path(__file__).resolve().parents[1] / "docs" / "user" / "performance_limits.md"
+    lines = page.read_text(encoding="utf-8").splitlines()
+    start = lines.index("| solver | matrices | bytes per n^2 |")
+    rows = {}
+    for line in lines[start + 2:]:
+        if not line.startswith("|"):
+            break
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        rows[cells[0]] = (int(cells[1]), int(cells[2]))
+    assert rows == {name: (count, 8 * count)
+                    for name, count in validation.DENSE_WORK_MATRICES.items()}
+
+
 def test_dense_work_bytes_refuses_an_unknown_solver():
     with pytest.raises(ValueError, match="Unknown solver"):
         validation.dense_work_bytes(10, "no-such-solver")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear", "panel3d"])
+def test_estimate_is_at_least_the_measured_slope(solver):
+    """The estimate of each solver is at least the measured slope of its peak.
+
+    Each solve runs in a fresh process (tracemalloc peak), at two sizes. The
+    slope between the sizes cancels the constant of the process (imports,
+    first compilation, mesh), so it is the work space in bytes per n^2. The
+    estimate must be at least that slope: a smaller count fails.
+
+    The peak also has terms linear in n (right-hand sides, per-panel arrays),
+    so the pair slope of two sizes is up to about 1 % above the quadratic
+    count; the tolerance covers that. The compiled kernels allocate their
+    outputs inside compiled code, which tracemalloc does not see, so for the
+    3D panel method (Numba backend) the measured slope is a lower bound.
+    """
+    import os
+    import subprocess
+    import sys
+
+    def measure(target: int) -> tuple[int, int]:
+        code = _PEAK_CHILD.format(solver=solver, target=target)
+        env = dict(os.environ, VENTORUM_DEVICE="cpu")
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                              env=env, timeout=1800)
+        line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")), None)
+        assert line is not None, proc.stderr[-2000:]
+        _, n, peak = line.split()
+        return int(n), int(peak)
+
+    small, large = (500, 1000) if solver == "panel3d" else (2000, 4000)
+    n_small, peak_small = measure(small)
+    n_large, peak_large = measure(large)
+    assert n_large > n_small
+    slope = (peak_large - peak_small) / (n_large**2 - n_small**2)
+    estimate = 8 * validation.DENSE_WORK_MATRICES[solver]
+    assert slope <= 1.01 * estimate, f"{slope:.2f} B/n^2 above the estimate {estimate} B/n^2"
+
+
+#: Child of :func:`test_estimate_is_at_least_the_measured_slope`: one solve in
+#: a fresh process, then the unknown count and the tracemalloc peak.
+_PEAK_CHILD = """
+import tracemalloc
+
+import ventorum as vt
+from ventorum.solvers.core import _unknown_map
+from ventorum.solvers.factory import make_solver
+
+solver_name = {solver!r}
+target = {target!r}
+condition = vt.FlightCondition(V_inf=30.0, alpha=0.02)
+
+
+def wing(count):
+    return vt.LiftingSurface(
+        semi_span=5.0,
+        sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)],
+        n_panels=count,
+    )
+
+
+if solver_name == "panel3d":
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    settings = vt.SolverSettings(n_panels=target, n_chord=2, use_symmetry=True,
+                                 panel_backend="numba", max_iterations=5)
+    solver = PanelMethodSolver()
+    surface = wing(target)
+
+    def run():
+        return solver.solve(surface, condition, settings)
+    n = None
+else:
+    settings = vt.SolverSettings(n_panels=target, n_chord=1, use_symmetry=True, max_iterations=5)
+    aircraft = vt.Aircraft(surfaces=[wing(target)])
+    aircraft.compute_reference_values()
+    solver = make_solver(solver_name)
+    ref_point = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, condition, None, ref_point)
+    n = _unknown_map(lattice, condition, None, True).n
+    S_ref, b_ref, c_ref = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
+
+    def run():
+        return solver.solve_lattice(lattice, condition, settings, S_ref, b_ref, c_ref,
+                                    ref_point=ref_point)
+
+tracemalloc.start()
+result = run()
+peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+if n is None:
+    n = len(result.details["mesh"].panels)
+print("RESULT", n, peak)
+"""
 
 
 @pytest.mark.parametrize("yawed", [False, True])
