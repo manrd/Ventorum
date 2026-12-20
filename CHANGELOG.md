@@ -615,6 +615,17 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Large GPU lattice and lifting-line solves no longer fail with "an
+  illegal memory access" or give wrong values: Warp stores the byte
+  stride of an array dimension as a 32-bit integer, and one case of the
+  velocity tensor (n x n vectors of three float64) passes 2^31 bytes at
+  about 9,461 unknowns (13,378 in float32). Such matrices are now passed
+  to the kernels in two-dimensional form. Results below the limit do not
+  change.
+- When the PyTorch build has no kernel for the compute capability of the
+  GPU, Ventorum names the capability and the architecture list of the
+  build and solves on the CPU (`auto`), or `set_device("gpu")` raises a
+  clear error.
 - The tuner measures the CPU LU of the 3D panel solver also on a machine
   without a usable GPU and in a `--no-gpu` run, and writes the `cpu_lu`
   choice to the machine profile. Before, that step was skipped.
