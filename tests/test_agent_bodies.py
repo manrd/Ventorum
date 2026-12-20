@@ -79,9 +79,24 @@ def test_body_rows_and_unsupported_methods():
     batch = tools.batch_evaluate([{"aircraft": _AC}, {"wing": _WING}], settings=_SETTINGS, n_jobs=1)
     a, b = sorted(batch["rankings"], key=lambda row: row["index"])
     assert a["body_loads"][0]["name"] == "Hull" and "body_loads" not in b
-    for out in (tools.wing_analysis(**_ARGS, flight_condition={"h_m": 4.}),
-                tools.wing_analysis(aircraft=_AC, settings={"solver": "fourier", "n_panels": 6})):
-        assert out["error"]["type"] == "invalid_method" and "bodies" in out["error"]["message"]
+    out = tools.wing_analysis(aircraft=_AC, settings={"solver": "fourier", "n_panels": 6})
+    assert out["error"]["type"] == "invalid_method" and "bodies" in out["error"]["message"]
+
+
+def test_body_in_ground_effect_matches_the_python_api():
+    """A body case above flat ground succeeds and gives the Python API result bit for bit."""
+    out = tools.wing_analysis(**_ARGS, flight_condition={"h_m": 4.})
+    assert out["status"] == "success", out
+    ac = build_aircraft_from_spec(aircraft=_AC)
+    sett = tools.parse_settings(_SETTINGS)
+    fc = tools.make_flight_condition(tools.parse_condition({"h_m": 4.}))
+    direct = vt.analyze(ac, fc, sett)
+    for key in ("CL", "Cm", "CY", "Cl", "Cn"):
+        assert out["metrics"][key] == round(getattr(direct.totals, key), 6), key
+    body = direct.details["body_loads"][0]
+    assert out["body_loads"][0]["force_N"] == body.force.tolist()
+    assert out["body_loads"][0]["moment_N_m"] == body.moment.tolist()
+    assert out["body_wash"] == "Body wash on Tail."
 
 
 def test_body_work_budget(monkeypatch):
@@ -186,6 +201,33 @@ def test_body_work_without_exposed_tail():
     st = tools.parse_settings(_SETTINGS)
     panels = tools._planned_panels(ac, st)
     assert tools._lattice_work(ac, panels, st) == panels**2 + 3 * (len(_BODY["x_m"]) - 1)
+    ground = tools.make_flight_condition(tools.parse_condition({"h_m": 0.8}))
+    assert tools._lattice_work(ac, panels, st, condition=ground) > panels**2 + 3 * (len(_BODY["x_m"]) - 1)
+
+
+@pytest.mark.slow
+def test_body_wash_budget_covers_ground_pairs(monkeypatch):
+    """The ground estimate covers the real and the image line evaluations."""
+    from ventorum.bodies import lattice
+
+    pairs = []
+    estimates = []
+    field, budget = lattice.line_velocity, tools._check_call_work
+
+    def count(targets, points, *sources):
+        pairs.append(len(targets) * len(points))
+        return field(targets, points, *sources)
+
+    def record(work, hint):
+        estimates.append(work)
+        budget(work, hint)
+
+    monkeypatch.setattr(lattice, "line_velocity", count)
+    monkeypatch.setattr(tools, "_check_call_work", record)
+    result = tools.polar_sweep(aircraft=_AC, settings=_SETTINGS, flight_condition={"h_m": 4.},
+                               alpha_start_deg=1., alpha_end_deg=3., alpha_step_deg=1.)
+    assert result["status"] == "success", result
+    assert 0 < sum(pairs) <= estimates[-1]
 
 
 def test_body_work_at_control_steps(monkeypatch):

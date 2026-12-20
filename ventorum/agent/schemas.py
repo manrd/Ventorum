@@ -384,8 +384,9 @@ AIRCRAFT_PROPS: dict[str, dict[str, Any]] = {
     "bodies": {"type": "array", "maxItems": 20,
                "items": {"type": "object", "properties": BODY_PROPS, "additionalProperties": False,
                          "required": _BODY_REQUIRED},
-               "description": "Slender bodies for steady free-air lattice solves. Use equal station counts "
-                              "for all arrays and at least one section with positive width and height."},
+               "description": "Slender bodies for steady lattice solves in free air or above flat ground. "
+                              "Use equal station counts for all arrays and at least one section with "
+                              "positive width and height."},
     "ref_point_m": _vec3("Moment reference point [x, y, z] in metres, geometry axes. Default [0, 0, 0]."),
     "S_ref_m2": _num("Reference area [m^2]. Default: from the main wing.", minimum=MIN_AREA_M2),
     "b_ref_m": _num("Reference span [m]. Default: from the main wing.", minimum=MIN_SPAN_M),

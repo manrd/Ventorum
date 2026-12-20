@@ -45,8 +45,8 @@ The schema has no `anyOf` for `wing` and `aircraft`, because some clients drop i
 
 If you give both `wing` and `aircraft` or omit both, the tool returns `invalid_input`.
 
-For steady lattice solves in free air, add [slender bodies](../user/how_to_bodies.md)
-in `aircraft.bodies`. Each object requires increasing `x_m` stations and
+For steady lattice solves in free air or above flat ground, add
+[slender bodies](../user/how_to_bodies.md) in `aircraft.bodies`. Each object requires increasing `x_m` stations and
 the full dimensions `width_m` and `height_m`. Use `z_center_m` for vertical
 offsets. All station arrays must have the same length. The limits on the
 body count and station count match those on surfaces and sections.
