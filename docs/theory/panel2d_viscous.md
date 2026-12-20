@@ -952,7 +952,10 @@ momentum thickness and to the wake mass defect, the second variable of the
 solved wake state. An odd-even pattern of the mass defect can leave the
 momentum thickness smooth: on the warm start from 1 deg of NACA 0012
 (160 panels, Re 1e6, 2 deg) the momentum-thickness index is 0.04 and the
-mass-defect index 0.54 (limit 0.3). The other solutions of the four known
+mass-defect index 0.54 (limit 0.3). The solver does not apply the
+mass-defect part of the sawtooth test to its own rows yet: its own rows
+pass only the momentum-thickness test. A study will decide whether the
+solver applies the mass-defect test to its own rows. The other solutions of the four known
 pairs have mass-defect indices of at most 0.11, and the largest value on
 any row of those four pairs is 0.24 (the primary of NACA 0012, 240 panels,
 4 deg). An other solution that fails a test is not a second solution: the
