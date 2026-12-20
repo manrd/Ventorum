@@ -547,13 +547,16 @@ class PanelSolver:
         :func:`ventorum.panel3d.wake.largest_streamwise_chord`).
     n_wake : int, default=1
         Number of panels along each wake strip.
-    far_ratio : float, default=8.0
+    far_ratio : float, default=6.0
         Distance-to-diameter ratio for point-singularity far-field transitions.
         The accuracy rule (CL, Cm and CDi within 0.2 % of exact integration on
-        the spanwise refinement test set) needs 8: at 5 the free-air Cm of an
-        AR 8 wing at 160 spanwise panels is 0.27 % off. At 8 the largest
-        difference is 0.015 %. The assembly at 8 costs 1.14 to 1.18 times the
-        assembly at 5 on 6440 to 14440 panels. ``np.inf`` uses exact integrals.
+        the spanwise refinement test set) is met at 6: the largest differences
+        on that set are 0.029 % in CL, 0.092 % in Cm and 0.031 % in CDi. In
+        ground effect they are 0.029 %, 0.022 % and 0.031 % at h/c 0.1 and
+        0.0044 %, 0.035 % and 0.0073 % at h/c 0.2; in free air 0.0017 %, 0.092 %
+        and 0.0033 %. At 5 the free-air Cm of an AR 8 wing at 160 spanwise
+        panels is 0.27 % off. The assembly at 6 costs 1.04 to 1.14 times the
+        assembly at 5 (1.14 to 1.27 at 8). ``np.inf`` uses exact integrals.
     S_ref : float or None, optional
         Reference area in m^2. If None, estimated from the mesh planform.
     b_ref : float or None, optional
@@ -598,7 +601,7 @@ class PanelSolver:
         *,
         wake_length: float | None = None,
         n_wake: int = 1,
-        far_ratio: float = 8.0,
+        far_ratio: float = 6.0,
         S_ref: float | None = None,
         b_ref: float | None = None,
         c_ref: float | None = None,
