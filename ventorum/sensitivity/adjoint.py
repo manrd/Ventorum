@@ -181,8 +181,6 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
     """
     from ventorum.core.datatypes import TabulatedAirfoil
 
-    if ac.bodies and condition.h is not None:
-        raise GradientScopeError("Adjoint gradients with slender bodies require free air.")
     if ac.bodies and any(key not in (*SCALAR_INPUTS, "nodes") for key in wrt):
         raise GradientScopeError(
             "Adjoint gradients with slender bodies support flight conditions and lifting-surface nodes only.")

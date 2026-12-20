@@ -183,6 +183,19 @@ def test_body_ground_field_matches_cpu():
         _close(moment[0, i].numpy(), free.moment + img_m, 1e-12)
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("h,beta", [(1.6, 0.0), (2.5, 0.035)])
+def test_body_ground_gradients(settings, h, beta):
+    """The adjoint gradients of a wing-body case in ground effect match central differences."""
+    pytest.importorskip("torch")
+    ac, fc, st = _ground_case("vlm")
+    fc = replace(fc, h=h, beta=beta)
+    wrt = ("alpha", "beta", "h", "V_inf", "rho", "p", "q", "r", "nodes")
+    check = vt.check_gradients(ac, fc, st, outputs=_OUTPUTS, wrt=wrt, rtol=1e-6, n_directions=2)
+    assert check["pass"], check["reasons"]
+    assert all(check["groups"][key]["compared"] > 0 for key in wrt), check["groups"]
+
+
 def _same_body_results(actual, expected):
     """Check that two body solves give bit-identical results."""
     """Check that two body solves give bit-identical results."""
