@@ -267,6 +267,9 @@ class StripPanel:
         solver, cfg = self._solver, self._cfg
         coeffs = solver._condition_coeffs(condition)
         if solver.mesh.half and np.any(coeffs[list(_ASYM_COLS)] != 0.0):
+            # Defensive check: the public path builds a full mesh for an
+            # asymmetric flow (see is_symmetric_condition), so it normally
+            # does not trigger. Keep it for a direct half-mesh solver.
             raise InputError(
                 "V2 with the pressure Kutta condition does not support an asymmetric flow on a half mesh. "
                 "Set use_symmetry=False."
