@@ -538,6 +538,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The tuner measures the CPU LU of the 3D panel solver also on a machine
+  without a usable GPU and in a `--no-gpu` run, and writes the `cpu_lu`
+  choice to the machine profile. Before, that step was skipped.
 - Ventorum-2D: a closed sharp NACA 4412 at 200 panels (2 deg, Re 1e6) now
   converges. The first estimate of the angle probe kept a state with a
   negative edge velocity behind the wake join after its six relaxed
