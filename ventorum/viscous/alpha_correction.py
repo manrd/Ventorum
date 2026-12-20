@@ -2872,8 +2872,14 @@ def _solve_condition(
     previous: SolverResult | None = None,
     neighbour: SolverResult | None = None,
     fixed_lift: bool = False,
+    state: dict | None = None,
 ) -> SolverResult:
-    """Solve one condition with the alpha-correction coupling."""
+    """Solve one condition with the alpha-correction coupling.
+
+    When *state* is a dict, the function fills it with the converged coupling
+    state (see :func:`_fill_state`) after the solve. The solve path is the
+    same, so the result is bit-identical.
+    """
     t0 = time.perf_counter()
     S_ref, b_ref, c_ref = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
     V_inf = float(condition.V_inf)
@@ -2893,16 +2899,19 @@ def _solve_condition(
         )
         if response is not None:
             umap = response.umap
+            assembly_lattice = lattice
         elif model == "vlm":
             # Keep the fixed points. The viscous residual supplies its own
             # incidence correction, so it needs the raw influence matrix.
             raw = dataclasses.replace(lattice, fixed_control_points=False) if lattice.fixed_control_points else lattice
             A, rhs0, umap = assemble_vlm(raw, condition, ground, use_sym, wd, ref_point)
+            assembly_lattice = raw
         else:
             # The corrected normal matrix acts on the circulation. Keep
             # the streamwise section reference and the physical force
             # points below, also for a swept line (Cayon et al. 2023).
             A, rhs0, umap, _ = _assemble_llt_linear(lattice, condition, ground, use_sym, wd, ref_point)
+            assembly_lattice = lattice
         if response is None:
             lu, factorized = fact.get(A)
         strips = np.flatnonzero(lattice.strip_is_right) if umap.symmetric else np.arange(lattice.n_strips)
@@ -3438,6 +3447,23 @@ def _solve_condition(
         return res
 
     result = make_result(primary, primary_loads, True)
+    if state is not None:
+        stalled, outside = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)
+        _fill_state(
+            state, model=model, two_variable=two_variable, result=result, sol=primary,
+            loads_lattice=loads_lattice, lattice=lattice, umap=umap, strips=strips, polars=polars,
+            use_circ=use_circ, n_ind=n_ind, D=D, base=base, a_sec=a_sec, alpha0=alpha0,
+            alpha0_ta=alpha0_ta, cl_offset=cl_offset, scale=scale, gamma0=gamma0, G=G,
+            mode2_shift=mode2_shift if two_variable else None,
+            cm_offset=cm_offset if two_variable else None,
+            d_alpha=d_alpha if two_variable else None,
+            section_moment=section_moment if two_variable else None,
+            post_stall=primary.get("restart_post", stalled), outside=outside,
+            gap=resolver.gap_flags(primary["alpha_v"]), extended=extended,
+            non_unique=non_unique, branches=branches, full=full,
+            B=B, lu=fact.lu, lu_matrix=fact.matrix, uses_height=uses_height,
+            assembly_lattice=assembly_lattice,
+        )
     if not primary["converged"]:
         warnings.warn(_not_converged_note(primary, max_iter, tol), RuntimeWarning, stacklevel=3)
     if non_unique:
@@ -3454,6 +3480,108 @@ def _solve_condition(
             warned.add(msg)
         warnings.warn(msg, RuntimeWarning, stacklevel=3)
     return result
+
+
+def _fill_state(
+    state: dict,
+    *,
+    model: str,
+    two_variable: bool,
+    result: SolverResult,
+    sol: dict,
+    loads_lattice: Any,
+    lattice: Any,
+    umap: Any,
+    strips: np.ndarray,
+    polars: list,
+    use_circ: np.ndarray,
+    n_ind: int,
+    D: np.ndarray,
+    base: np.ndarray,
+    a_sec: np.ndarray,
+    alpha0: np.ndarray,
+    alpha0_ta: np.ndarray,
+    cl_offset: np.ndarray,
+    scale: np.ndarray,
+    gamma0: np.ndarray,
+    G: np.ndarray,
+    mode2_shift: np.ndarray | None,
+    cm_offset: np.ndarray | None,
+    d_alpha: np.ndarray | None,
+    section_moment: np.ndarray | None,
+    post_stall: np.ndarray,
+    outside: np.ndarray,
+    gap: np.ndarray,
+    extended: list,
+    non_unique: bool,
+    branches: list,
+    full: Any,
+    B: np.ndarray,
+    lu: Any,
+    lu_matrix: np.ndarray | None,
+    uses_height: np.ndarray,
+    assembly_lattice: Any,
+) -> None:
+    """Fill *state* with the converged coupling state (private).
+
+    The gradient code reads it after :func:`solve_viscous`. Every array is a
+    copy or a new array of the solve, so a later change of the result does
+    not change the state. The state holds the strip data of the independent
+    strips, expanded to all strips with *full* where a field is per strip:
+    ``delta`` [rad], ``delta2`` [rad], ``m`` [1/rad] (the polar slope),
+    ``alpha_v`` [rad], the lift response ``D`` [-], ``base`` [-], ``a_sec``
+    [1/rad], ``alpha0`` [rad], the thin-airfoil zero-lift angle
+    ``alpha0_ta`` [rad], the offset ``cl_offset`` [-], the strip scale
+    [1/m], the inviscid circulation ``gamma0`` [m^2/s] and the response
+    ``G`` [m^2/s], the polars and the validity flags. ``B`` is the
+    right-hand-side change per unit correction [m/s], with the LU factors of
+    the system matrix (``lu``, ``lu_matrix``) when the CPU path made them.
+    """
+    delta = np.asarray(sol["delta"], dtype=float)
+    state.update({
+        "model": model,
+        "two_variable": bool(two_variable),
+        "converged": bool(result.converged),
+        "delta_ind": delta.copy(),
+        "delta": full(delta[:n_ind]),
+        "delta2": full(delta[n_ind:]) if two_variable else None,
+        "m": full(sol["m"]),
+        "alpha_v": full(sol["alpha_v"]),
+        "D": np.array(D, dtype=float),
+        "base": np.array(base, dtype=float),
+        "a_sec": full(a_sec),
+        "alpha0": full(alpha0),
+        "alpha0_ta": full(alpha0_ta),
+        "cl_offset": full(cl_offset),
+        "scale": full(np.broadcast_to(scale, n_ind)),
+        "gamma0": np.array(gamma0, dtype=float),
+        "G": np.array(G, dtype=float),
+        "strips": np.asarray(strips, dtype=int).copy(),
+        "polars": list(polars),
+        "use_circ": np.asarray(use_circ, dtype=bool).copy(),
+        "polar_extended": [dict(entry) for entry in extended],
+        "post_stall": full(post_stall, dtype=bool),
+        "outside": full(outside, dtype=bool),
+        "gap": full(gap, dtype=bool),
+        "non_unique": bool(non_unique),
+        "n_branches": len(branches),
+        "loads_lattice": loads_lattice,
+        "lattice": lattice,
+        "umap": umap,
+        "loads": result.details.get("loads"),
+        "B": np.array(B, dtype=float),
+        "lu": lu,
+        "lu_matrix": None if lu_matrix is None else np.array(lu_matrix, dtype=float),
+        "uses_height": full(uses_height, dtype=bool),
+        "assembly_lattice": assembly_lattice,
+    })
+    if two_variable:
+        state.update(
+            mode2_shift=full(mode2_shift),
+            cm_offset=full(cm_offset),
+            d_alpha=np.array(d_alpha, dtype=float),
+            section_moment=np.array(section_moment, dtype=float),
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3707,6 +3835,7 @@ def solve_viscous(
     tol: float = 1e-6,
     relaxation: float = 1.0,
     hysteresis: bool = False,
+    _state: dict | None = None,
 ) -> SolverResult | list[SolverResult]:
     """Solve the viscous-inviscid coupling of a lifting surface.
 
@@ -4001,7 +4130,7 @@ def solve_viscous(
     down = [int(i) for i in np.argsort(-alphas, kind="stable") if alphas[i] < 0.0]
 
     def run(order: list[int], start: np.ndarray | None, neighbour=None,
-            out: list | None = None) -> np.ndarray | None:
+            out: list | None = None, state: dict | None = None) -> np.ndarray | None:
         out = results if out is None else out
         delta = start
         previous = None
@@ -4014,7 +4143,7 @@ def solve_viscous(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
                 main_surface, delta, int(max_iter), float(tol), float(relaxation), warned,
                 decambering == "two_variable", len(cond_list), in_ground,
-                previous, neighbour, decambering == "fixed_lift",
+                previous, neighbour, decambering == "fixed_lift", state,
             )
             out[i] = res
             neighbour = res
@@ -4025,10 +4154,10 @@ def solve_viscous(
         return delta
 
     try:
-        first_up = run(up[:1], None) if up else None
+        first_up = run(up[:1], None, state=_state) if up else None
         first = results[up[0]] if up and results[up[0]].converged else None
-        run(up[1:], first_up, first)
-        run(down, first_up, first)
+        run(up[1:], first_up, first, state=_state)
+        run(down, first_up, first, state=_state)
         if hysteresis and len(cond_list) > 1:
             # Down branch: every condition again, from the highest angle
             # downward, started from the result at the highest angle.
