@@ -166,6 +166,23 @@ def test_panel_tuner_gpu_entries_are_unchanged(monkeypatch):
     assert set(measurements) == {"rows", "seconds", "cpu_lu"}
 
 
+def test_panel_tuner_checks_numba_before_gpu(monkeypatch):
+    """A missing Numba is reported before any GPU check."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def without_numba(name, *args, **kwargs):
+        if name == "numba":
+            raise ImportError("Numba is not installed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(gpu, "available", lambda: False)
+    monkeypatch.setattr(gpu, "has_kernels", lambda family: pytest.fail("GPU check before the Numba check"))
+    monkeypatch.setattr(builtins, "__import__", without_numba)
+    assert tuner._measure_panel3d(False, print) == ({}, {"skipped": "Numba is not available"})
+
+
 def test_panel_tuner_quick_keeps_default():
     settings, measurements = tuner._measure_panel3d(True, print)
     assert settings == {}
