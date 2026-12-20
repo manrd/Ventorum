@@ -352,8 +352,8 @@ bound 5 took no more sweeps than 3 in any case and nine fewer on the
 cambered wing at 8 deg (25 against 34), with the same converged loads. Measured on the
 rectangular AR 4 wing with 2 spanwise and 20 chordwise panels, the coupled
 iteration converged in 7 to 8 sweeps in free air, in ground effect, with
-body rates and with sideslip. The pressure jump was below $10^{-15}$ at the
-last sweep.
+body rates and with sideslip. The pressure jump at the last sweep was below
+$10^{-12}$ in all measured cases (0 to $7\times10^{-13}$).
 
 With zero transpiration the iteration is the pressure Kutta solve of the
 steady panel solver. Its doublets, wake strengths and pressures agree to
