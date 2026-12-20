@@ -376,3 +376,38 @@ def test_missed_lattice_refinement_caps_the_rating(cuda, monkeypatch, scale, rat
     assert trust.factors["float32_refinement"] == pytest.approx(reference.totals.trust.score - trust.score)
     assert any("refinement" in note and rating in note for note in trust.warnings)
     assert any("refinement" in note for note in result.details["notes"])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_v2_panel_responses_on_device(cuda, kutta, precision):
+    """The V2 panel responses run on the device and the strip layers on the host.
+
+    The strip layers are the same host code in both cases, so the loads
+    agree at the level of the refined device solve. The source response of
+    the device (float64 LU, or float32 LU with one float64 refinement step)
+    must reproduce the CPU float64 response.
+    """
+    wing = LiftingSurface(
+        name="Wing", semi_span=2.0,
+        sections=[WingSection(y, 1.0, shape="0012") for y in (0, 1)],
+    )
+    condition = FlightCondition(V_inf=30., alpha=np.radians(2.))
+    settings = SolverSettings(n_panels=2, n_chord=10, spacing="uniform", panel_kutta=kutta)
+    args = dict(model="panel3d", coupling="v2_strip_ibl")
+    gpu.set_device("cpu")
+    cpu = solve_viscous(wing, condition, settings, None, **args)
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    device = solve_viscous(wing, condition, replace(settings, panel_backend="GPU"), None, **args)
+    assert cpu.converged and device.converged, (cpu.details["notes"], device.details["notes"])
+    dispatch = device.details["dispatch"]
+    assert dispatch["device"] == "gpu" and dispatch["precision"] == precision
+    assert "host float64 strip layers" in dispatch["reason"]
+    if precision == "float32":
+        assert dispatch["refinement_residual"] <= REFINEMENT_FLOOR_PANEL
+    limit = 1e-9 if precision == "float64" else 1e-5
+    for key in ("CL", "CDi", "CDp", "Cm"):
+        assert getattr(device.totals, key) == pytest.approx(getattr(cpu.totals, key), rel=limit, abs=1e-12)
+    np.testing.assert_allclose(device.details["cp"], cpu.details["cp"], rtol=0, atol=limit * 10)

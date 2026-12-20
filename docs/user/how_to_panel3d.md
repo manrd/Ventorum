@@ -281,7 +281,13 @@ blunt-edge path of Ventorum-2D (two independent trailing-edge stations and
 the gap in the wake start). The base-drag option of that path is internal
 (see below).
 
-Use incompressible flow (`mach=None`) and `panel_kutta="morino"`. V2 also
+Use incompressible flow (`mach=None`). Both panel Kutta conditions are
+available: `panel_kutta="morino"` (default) and `panel_kutta="pressure"`.
+With the pressure condition the wake strip strengths are unknowns of the
+coupled solution (see the theory page). Its trailing-edge pressure jump is
+reported in `details["panel_result"].kutta_residual` and enters the
+convergence test. A thick trailing edge keeps a pressure jump with the
+default Morino condition. V2 also
 solves in ground effect (`h` set, as the steady panel solver) and with body
 rates (`p`, `q`, `r`). Each strip must have one skin row and one shedding
 edge. A control that splits a strip into several rows can prevent a solve.
@@ -340,6 +346,17 @@ only the reported drag, not the solution. A sharp cut has no base loss.
 `solve_viscous` does not expose it: the public panel mesh always closes an
 open trailing edge, so the option would do nothing for its users. It comes
 back when the open edge is exposed.
+
+Device. `panel_backend="gpu"` runs the panel source solves on the GPU. The
+strip layers, the field assembly and the Kutta Newton stay on the host in
+float64. The GPU factors are float64, or float32 with one float64
+refinement step (the residual is reported in
+`details["dispatch"]["refinement_residual"]`, with the floor
+`details["dispatch"]["refinement_floor"]`). `panel_backend="auto"` keeps the
+CPU: in two measurement runs on 100, 360 and 1360 panels the host strip work
+made the GPU solve no faster (the GPU float64 solve took 1.0 to 1.8 times the
+CPU time; only the 100-panel float32 case was faster on the GPU, about 0.4 s
+against 1.5 s). Use "gpu" only when the panel solves dominate on your case.
 
 This example uses a coarse span mesh. The speed sets the chord Reynolds
 number for a chord of 1 m and a density of 1 kg/m³.
