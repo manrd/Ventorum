@@ -142,7 +142,7 @@ _DRIVER_NAMES = {
 }
 # Versioned driver library names, searched in the folders of _driver_folders.
 _DRIVER_PATTERNS = {
-    "win32": ("amdhip64*.dll",),
+    "win32": ("amdhip64*.dll", "nvcuda*.dll"),
     "linux": ("libcuda.so*", "libamdhip64.so*"),
 }
 # Folders with a driver library that the loader does not search by default:

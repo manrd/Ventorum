@@ -178,6 +178,16 @@ def test_driver_library_tries_names_then_folders(fresh_status, monkeypatch, tmp_
     assert gpu._driver_library() == str(path)
 
 
+def test_driver_library_finds_a_versioned_nvcuda(fresh_status, monkeypatch, tmp_path):
+    """A versioned nvcuda file in a folder counts when the bare name does not load."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    path = tmp_path / "nvcuda_12.dll"
+    path.touch()
+    monkeypatch.setattr(gpu, "_driver_folders", lambda: [str(tmp_path)])
+    monkeypatch.setattr(gpu, "_load_library", lambda name: object() if name == str(path) else None)
+    assert gpu._driver_library() == str(path)
+
+
 def test_driver_folders_search_the_versioned_rocm_installs(fresh_status, monkeypatch):
     """The ROCm installs of /opt are searched, the newest first."""
     import glob
