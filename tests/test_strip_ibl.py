@@ -38,25 +38,27 @@ def _pin_tolerance(exact, portable):
 #: reordered operation stays far below it and a changed model is far above it.
 PIN_RTOL = 1e-13
 
-# Free-air result of the base commit before the ground, blunt-edge and rate
-# work: AR 4 wing, 2 spanwise panels, 20 chordwise panels, NACA 0012 with a
+# Free-air result of the base commit 0106311c before the ground, blunt-edge and
+# rate work: AR 4 wing, 2 spanwise panels, 20 chordwise panels, NACA 0012 with a
 # closed trailing edge, alpha 2 deg, Re 1e6. The free-air path must keep the
-# same operation order.
+# same operation order. Recorded in the test environment (no machine profile),
+# as tests/conftest.py runs it; a run with the tuner profile of the machine
+# differs in the last bits.
 _V2_PIN = {
-    "CL": 0.1328067589911823,
-    "CDi": 0.001224141068542789,
-    "CDp": 0.006118187489897966,
-    "CD_total": 0.007342328558440755,
-    "Cm": -0.028787889456140223,
-    "CD_friction": 0.0049782302706986425,
-    "cp_sum": -8.15570047022901,
-    "Cl": [0.12216343749890814, 0.1434500804834565, 0.1434500804834565, 0.12216343749890814],
-    "Cd_profile": [0.006044993729393978, 0.006191381250401954,
-                   0.006191381250401954, 0.006044993729393978],
-    "x_transition": [[0.4940991777858921, 0.7818783671685998],
-                     [0.47902815543780863, 0.7798545332187882],
-                     [0.47902815543780863, 0.7798545332187882],
-                     [0.4940991777858921, 0.7818783671685998]],
+    "CL": 0.13280675899117983,
+    "CDi": 0.0012241410685427444,
+    "CDp": 0.006118187489897958,
+    "CD_total": 0.007342328558440702,
+    "Cm": -0.028787889456138714,
+    "CD_friction": 0.00497823027069863,
+    "cp_sum": -8.15570047022902,
+    "Cl": [0.12216343749890532, 0.1434500804834543, 0.1434500804834543, 0.12216343749890532],
+    "Cd_profile": [0.006044993729393961, 0.0061913812504019545,
+                   0.0061913812504019545, 0.006044993729393961],
+    "x_transition": [[0.49409917778589457, 0.7818783671686038],
+                     [0.4790281554378078, 0.7798545332187884],
+                     [0.4790281554378078, 0.7798545332187884],
+                     [0.49409917778589457, 0.7818783671686038]],
 }
 
 
@@ -64,9 +66,15 @@ def test_free_air_result_is_pinned():
     """Pin the free-air V2 result of the base commit."""
     r = _solve(_wing(ar=4), settings=replace(GRID, n_panels=2, n_chord=20))
     assert r.converged, r.details["notes"]
+    exact = on_recording_platform(_RECORDED_PLATFORM)
 
     def check(got, want):
-        assert got == pytest.approx(want, rel=PIN_RTOL, abs=1e-15), (got, want)
+        if exact:
+            # Bitwise on the recording platform, also for a signed zero.
+            assert np.float64(got).view(np.uint64) == np.float64(want).view(np.uint64), (got, want)
+        else:
+            # Round-off of another platform (see tests/parity_platform.py).
+            assert got == pytest.approx(want, rel=PIN_RTOL, abs=1e-15), (got, want)
 
     for key in ("CL", "CDi", "CDp", "CD_total", "Cm"):
         check(float(getattr(r.totals, key)), _V2_PIN[key])
