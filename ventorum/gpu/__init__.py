@@ -312,10 +312,71 @@ def _driver_check_needed() -> bool:
     )
 
 
+def _arch_entry(name: str) -> tuple[str, int, int, bool] | None:
+    """Return (kind, major, minor, exact) of a PyTorch architecture entry, or None.
+
+    Entries are ``"sm_XY"`` (a binary kernel image), ``"sm_XYa"`` (an
+    architecture-specific image) and ``"compute_XY"`` (PTX).
+    """
+    for kind in ("sm", "compute"):
+        prefix = kind + "_"
+        if name.startswith(prefix):
+            digits = name[len(prefix):]
+            exact = digits.endswith("a")
+            if exact:
+                digits = digits[:-1]
+            if len(digits) >= 2 and digits.isdigit():
+                return kind, int(digits[:-1]), int(digits[-1]), exact
+    return None
+
+
+def _arch_reason(torch) -> str | None:
+    """Return why the PyTorch build has no kernel for the GPU architecture, or None.
+
+    The architecture list of a build holds binary images (``sm_XY``) and PTX
+    (``compute_XY``). A binary image runs on a card of the same major
+    capability with an equal or higher minor one; a PTX entry runs on a card
+    with an equal or higher capability (the driver compiles it). An
+    architecture-specific image (``sm_XYa``) runs only on that exact card.
+    A ROCm build is compiled for the card's architecture. When PyTorch
+    cannot give the list or the capability, the check gives no reason.
+    """
+    if getattr(getattr(torch, "version", None), "hip", None) is not None:
+        return None
+    get_archs = getattr(torch.cuda, "get_arch_list", None)
+    get_capability = getattr(torch.cuda, "get_device_capability", None)
+    if get_archs is None or get_capability is None:
+        return None
+    try:
+        archs = list(get_archs())
+        capability = get_capability()
+    except Exception:  # noqa: BLE001 - an old PyTorch, or no device
+        return None
+    if not archs:
+        return None
+    major, minor = int(capability[0]), int(capability[1])
+    for name in archs:
+        entry = _arch_entry(str(name))
+        if entry is None:
+            continue
+        kind, ma, mi, exact = entry
+        if exact:
+            if (ma, mi) == (major, minor):
+                return None
+        elif kind == "sm":
+            if ma == major and mi <= minor:
+                return None
+        elif (ma, mi) <= (major, minor):
+            return None
+    return (f"PyTorch has no kernel for this GPU (compute capability {major}.{minor}); "
+            f"its architecture list is {', '.join(archs)}. The cases run on the CPU.")
+
+
 def _check(force: bool = False) -> tuple[bool, str | None]:
     """Return (available, reason) for the GPU pipelines; the test runs once per process.
 
-    The pipelines can run when PyTorch has a GPU (CUDA or ROCm). Warp is
+    The pipelines can run when PyTorch has a GPU (CUDA or ROCm) with a kernel
+    image for its architecture (see :func:`_arch_reason`). Warp is
     not necessary (see :func:`warp_available`).
 
     Before the PyTorch import (slow), the driver check looks for a CUDA or
@@ -342,6 +403,8 @@ def _check(force: bool = False) -> tuple[bool, str | None]:
 
                 if not torch.cuda.is_available():
                     reason = "PyTorch finds no GPU (CUDA or ROCm)."
+                else:
+                    reason = _arch_reason(torch)
             except Exception as exc:  # noqa: BLE001 - a broken installation
                 reason = f"PyTorch cannot be imported ({type(exc).__name__})."
         _status = (reason is None, reason)

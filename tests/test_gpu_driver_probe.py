@@ -29,14 +29,19 @@ ROOT = Path(gpu.__file__).resolve().parents[2]
 NO_DRIVER = "No CUDA or ROCm driver library was found; PyTorch was not imported."
 
 
-def _fake_torch(monkeypatch, cuda_available: bool) -> types.ModuleType:
+def _fake_torch(monkeypatch, cuda_available: bool, archs=None, capability=None, hip=None) -> types.ModuleType:
     """Put a small fake torch module in sys.modules; return it."""
     import importlib.machinery
 
     fake = types.ModuleType("torch")
     fake.__spec__ = importlib.machinery.ModuleSpec("torch", None)
-    fake.cuda = types.SimpleNamespace(is_available=lambda: cuda_available)
-    fake.version = types.SimpleNamespace(hip=None)
+    cuda = types.SimpleNamespace(is_available=lambda: cuda_available)
+    if archs is not None:
+        cuda.get_arch_list = lambda: archs
+    if capability is not None:
+        cuda.get_device_capability = lambda: capability
+    fake.cuda = cuda
+    fake.version = types.SimpleNamespace(hip=hip)
     monkeypatch.setitem(sys.modules, "torch", fake)
     return fake
 
@@ -125,6 +130,41 @@ def test_info_keeps_the_unavailable_fields(fresh_status, monkeypatch):
     assert set(info["min_work"]) == {"vlm", "linear", "nonlinear"}
     assert set(info["min_cases"]) == {"vlm", "linear", "nonlinear"}
     assert set(info["cost_model"]) == {"vlm", "linear", "nonlinear", "panel3d"}
+
+
+@pytest.mark.parametrize("archs, capability, ok", [
+    (["sm_60", "sm_70", "sm_86"], (8, 9), True),   # a binary image of the same major, lower minor
+    (["sm_60", "sm_70"], (8, 9), False),           # no image of major 8
+    (["compute_70"], (8, 9), True),                # PTX of a lower capability is compiled
+    (["compute_90"], (8, 9), False),               # PTX of a higher capability is not
+    (["sm_90a"], (9, 0), True),                    # exact architecture-specific image
+    (["sm_90a"], (8, 9), False),
+    (["sm_120"], (12, 0), True),                   # two-digit major
+    (["sm_100"], (12, 0), False),
+])
+def test_arch_check_names_a_missing_kernel(fresh_status, monkeypatch, archs, capability, ok):
+    """A PyTorch build without a kernel for the card is unavailable, with a reason that names it."""
+    _fake_torch(monkeypatch, True, archs=archs, capability=capability)
+    available, reason = gpu._check()
+    assert available is ok
+    if ok:
+        assert reason is None
+    else:
+        assert f"{capability[0]}.{capability[1]}" in reason
+        assert "CPU" in reason
+        assert gpu.unavailable_reason() == reason
+
+
+def test_arch_check_keeps_a_rocm_build(fresh_status, monkeypatch):
+    """A ROCm build is compiled for the card's architecture: no arch reason."""
+    _fake_torch(monkeypatch, True, archs=["gfx906"], capability=(9, 0), hip="6.2")
+    assert gpu._check() == (True, None)
+
+
+def test_arch_check_without_the_queries_keeps_the_gpu(fresh_status, monkeypatch):
+    """An old PyTorch without the arch queries stays available (no false reason)."""
+    _fake_torch(monkeypatch, True)
+    assert gpu._check() == (True, None)
 
 
 # ------------------------------------------------------- driver check ---
