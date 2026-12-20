@@ -155,6 +155,18 @@ def test_flagged_converged_angles_are_dropped(monkeypatch):
     assert polar.gap_mask is not None
 
 
+def test_strip_warnings_keeps_the_two_solution_note():
+    """The batch warning of a two-solution angle is matched to its row, not lost."""
+    from ventorum.aero.polar_source_v2d import _strip_warnings
+
+    text = ("solve_viscous_batch: alpha = 8 deg: two converged solutions at this closed sharp trailing edge: "
+            "cold start at the angle: Cl = 1.2, Cd = 0.01, Cm = -0.07; warm start from 6 deg: "
+            "Cl = 1.1, Cd = 0.01, Cm = -0.06. Trust rating UNRELIABLE.")
+    row = SimpleNamespace(converged=True, alpha=8.0, reason=text.removeprefix("solve_viscous_batch: "))
+    note = UserWarning(text)
+    assert _strip_warnings([[row]], [note]) == [[note]]
+
+
 def test_protocol_keyword_call_works(fake_solver):
     """Regression: polar(*args) refused section=, Re= and alphas_deg= keywords."""
     source = Ventorum2DPolarSource(cache=False)

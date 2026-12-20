@@ -366,7 +366,9 @@ def _strip_warnings(groups, notes):
         wake = (("near-wake sawtooth", r) for r in rows if r.converged and "near-wake sawtooth" in r.reason)
         transition = (("transition rule", r) for r in rows if r.converged
                       for part in r.reason.split("; ") if part.startswith("transition rule:"))
-        for kind, row in (*failures, *wake, *transition):
+        two = ((r.reason[r.reason.index(TWO_SOLUTION_NOTE):].partition(":")[0], r)
+               for r in rows if r.converged and TWO_SOLUTION_NOTE in r.reason)
+        for kind, row in (*failures, *wake, *transition, *two):
             queue = angles[kind, f"{row.alpha:g}"]
             if queue:
                 issued.append(queue.popleft())
@@ -410,7 +412,7 @@ class _SectionDiagnostics:
             if detail.startswith("transition resolution:"):
                 self.pending = TransitionResolutionWarning(text)
             elif detail.startswith("alpha = ") and detail.partition(" deg")[2].startswith(
-                (" did not converge:", ": near-wake sawtooth:", ": transition rule:")
+                (" did not converge:", ": near-wake sawtooth:", ": transition rule:", ": two converged solutions")
             ):
                 self.pending = UserWarning(text)
         return self.pending is not None

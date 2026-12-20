@@ -313,6 +313,25 @@ def test_overlapping_polar_calls_read_their_own_solver_notes(monkeypatch):
         assert f"check {re}; do not use its loads" in result["warnings"][0]
 
 
+def test_airfoil_polar_reports_the_two_solution_note(monkeypatch):
+    """The agent airfoil tool reports the two-solution note of a flagged angle as a warning."""
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    def solve(shape, angles, re, **kwargs):
+        return SimpleNamespace(
+            alpha=angles, Cl=[0.2], Cd=[0.01], Cm=[0.0], converged=[True], transition_positions=[(0.5, 0.5)],
+            reason=["converged; two converged solutions at this closed sharp trailing edge: cold start at the "
+                    "angle: Cl = 0.2, Cd = 0.01, Cm = 0; warm start from 3 deg: Cl = 0.3, Cd = 0.01, "
+                    "Cm = 0. Trust rating UNRELIABLE."])
+
+    monkeypatch.setattr(viscous, "solve_viscous", solve)
+    result = call_tool("ventorum_airfoil_polar", {"section": "0012", "Re": 1e6, "alphas_deg": [0.0]})
+    assert result["status"] == "success", result
+    assert any("two converged solutions" in w for w in result["warnings"]), result["warnings"]
+
+
 def test_airfoil_polar_keeps_low_reynolds_warning_for_converged_angles():
     """The payload gives the low chord Reynolds number warning at each angle."""
     with pytest.warns(UserWarning, match="chord Re = 30000"):

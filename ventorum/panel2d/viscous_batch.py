@@ -461,6 +461,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         vs._warn_low_re(p["rows"].values(), c.Re, "solve_viscous_batch")
         vs.warn_wake_sawtooth(p["rows"].values(), "solve_viscous_batch")
         vs.warn_transition_rule(p["rows"].values(), "solve_viscous_batch")
+        vs.warn_two_solutions(p["rows"].values(), "solve_viscous_batch")
         vs._warn_transition_resolution(p["rows"].values(), "solve_viscous_batch")
         for a in dict.fromkeys(float(parsed[i].alpha) for i in p["idx"]):
             r = p["rows"][a]

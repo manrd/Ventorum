@@ -128,6 +128,14 @@ def test_single_sharp_angle_with_two_solutions():
     assert f"Cl = {r.Cl:.6g}" in r.reason and f"Cl = {two['other']['Cl']:.6g}" in r.reason
 
 
+@pytest.mark.slow
+def test_two_solution_warning():
+    """A flagged angle gives a UserWarning that starts with the two-solution note."""
+    with pytest.warns(UserWarning, match="two converged solutions"):
+        r = solve_viscous(_sharp("4412", 160), 8.0, 1e6)
+    assert "two converged solutions" in r.reason
+
+
 def test_sweep_selects_by_continuation_and_flags():
     """A sweep that crosses a two-solution angle keeps the continuation solution and flags it.
 

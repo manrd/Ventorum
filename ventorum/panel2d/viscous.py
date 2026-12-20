@@ -90,7 +90,7 @@ from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
            "finish_angle", "restart_false_branches", "row_from_result", "sweep_order", "check_chord_ref", "resolve_body", "wake_length_note",
            "warn_long_wake", "wake_sawtooth_index", "wake_sawtooth_note", "warn_wake_sawtooth",
-           "transition_rule_note", "warn_transition_rule", "TransitionResolutionWarning",
+           "transition_rule_note", "warn_transition_rule", "warn_two_solutions", "TransitionResolutionWarning",
            "WAKE_LENGTH_LIMIT", "WAKE_SAWTOOTH_LIMIT", "WAKE_SAWTOOTH_STATIONS", "WORK_BUDGET", "COLD_START_BUDGET", "STEP_BUDGET"]
 
 #: Largest accepted tolerance for the Newton residual and output changes [-].
@@ -1156,6 +1156,7 @@ def solve_viscous(
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous")
     warn_transition_rule(rows, "solve_viscous")
+    warn_two_solutions(rows, "solve_viscous")
     _warn_transition_resolution(rows, "solve_viscous")
     # Details stay empty unless a row has some: the internal mesh check or the
     # two-solution check. A scalar result takes its row's details; an array
@@ -1473,6 +1474,25 @@ def warn_transition_rule(rows, solver: str, stacklevel: int = 3):
                 if part.startswith("transition rule:"):
                     warnings.warn(f"{solver}: alpha = {r['alpha']:g} deg: {part}.", UserWarning,
                                   stacklevel=stacklevel)
+
+
+def warn_two_solutions(rows, solver: str, stacklevel: int = 3):
+    """Give a UserWarning for each converged row with two converged solutions.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Result rows (see :func:`row_from_result`).
+    solver : str
+        Name of the calling solver (for the message).
+    stacklevel : int
+        Stack level of the warning.
+    """
+    for r in rows:
+        reason = r.get("reason", "")
+        if r.get("converged") and TWO_SOLUTION_NOTE in reason:
+            note = reason[reason.index(TWO_SOLUTION_NOTE):].rstrip(".")
+            warnings.warn(f"{solver}: alpha = {r['alpha']:g} deg: {note}.", UserWarning, stacklevel=stacklevel)
 
 
 def _warn_low_re(rows, re: float, solver: str):
@@ -3044,6 +3064,7 @@ def solve_viscous_flapped(
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous_flapped")
     warn_transition_rule(rows, "solve_viscous_flapped")
+    warn_two_solutions(rows, "solve_viscous_flapped")
     _warn_transition_resolution(rows, "solve_viscous_flapped")
     if is_scalar:
         r = rows[0]
