@@ -71,7 +71,8 @@ def test_panel_tied_resolution_and_dispatch(monkeypatch):
     assert r.device == "cpu" and r.precision == "float64"
     assert any("CPU" in msg and "GPU" in msg for msg in r.notes)
     assert r.mu_body is r.cp is r.wake_corners is None and "cp" not in r.to_dict()
-    assert any("Cm_alpha_dot" in msg and "Theodorsen" in msg and "%" not in msg for msg in r.trust_notes)
+    assert any("Cm_alpha_dot" in msg and "Theodorsen" in msg and "about 26 %" in msg
+               and "n_chord = 10" in msg for msg in r.trust_notes)
     assert any("wake length" in msg for msg in r.trust.warnings)
     assert not any("breaks" in msg for msg in r.trust_notes)
     r2 = vt.free_flight(ac, cond, settings, dt=r.dt, t_end=0.013, dofs=(), **_BODY,
