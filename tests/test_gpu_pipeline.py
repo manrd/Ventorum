@@ -334,6 +334,83 @@ def test_gpu_nonlinear_folded_case_axis_equals_cpu(gpu_device, monkeypatch):
     _assert_close(ref, new, 1e-8)
 
 
+# ------------------------------------------------------------------ fold decision
+def _unknown_count(solver, ac, st):
+    """Return the number of unknowns of the GPU batch of *solver* for this aircraft and settings."""
+    from ventorum.aero.system import make_unknown_map
+
+    lattice = solver.build(ac, st, vt.FlightCondition(V_inf=25.0))
+    return make_unknown_map(lattice, st.use_symmetry).n
+
+
+def _record_launches(monkeypatch):
+    """Record the kernels that the engine launches, and return the list."""
+    from ventorum.gpu import engine
+
+    launched = []
+    real = engine.launch
+
+    def record(kernel, dim, inputs):
+        launched.append(kernel)
+        return real(kernel, dim, inputs)
+
+    monkeypatch.setattr(engine, "launch", record)
+    return launched
+
+
+def _fold_kernels(k):
+    """Return the ids of the folded kernels of the lattice kernels *k*."""
+    out = set()
+    for ns in (k.fold, getattr(k, "free", k).fold):
+        for name in ("contract", "contract2", "nl_jacobian", "residual", "wake_table", "normal_from_table"):
+            out.add(id(getattr(ns, name)))
+        for name in ("tensors", "normals"):
+            out.update(id(x) for x in getattr(ns, name).values())
+    return out
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("K", [1, 2])
+def test_gpu_fold_decision_uses_one_case_stride(gpu_device, monkeypatch, K):
+    """A batch folds only when the case stride of one case passes the limit.
+
+    The limit is one byte above the case stride of the vec3d velocity tensor,
+    so no array passes it, whatever the number of cases. A rule that
+    multiplies the stride by the number of cases folds at K = 2, which changes
+    the path without need.
+    """
+    from ventorum.gpu import engine
+
+    ac = _aircraft(False, _polar())
+    st = vt.SolverSettings(solver_type="nonlinear", n_panels=20, spacing="cosine", tolerance=1e-9)
+    n = _unknown_count(vt.NonlinearLLTSolver(), ac, st)
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 24 * n * n + 1)
+    launched = _record_launches(monkeypatch)
+    _sweep(vt.NonlinearLLTSolver(), ac, st, np.radians([2.0, 4.0][:K]), "gpu", "float64")
+    assert not (_fold_kernels(engine.kernels("float64")) & {id(x) for x in launched})
+
+
+@pytest.mark.gpu
+def test_gpu_single_case_fold_is_bit_identical(gpu_device, monkeypatch):
+    """With one case, the folded path gives bit-identical results (it changes only the shape)."""
+    from ventorum.gpu import engine
+
+    ac = _aircraft(False, _polar())
+    st = vt.SolverSettings(solver_type="nonlinear", n_panels=20, spacing="cosine", tolerance=1e-9)
+    alphas = np.radians([3.0])
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 2 ** 62)
+    ref = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "gpu", "float64")
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 1)
+    new = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "gpu", "float64")
+    for r, s in zip(ref, new):
+        assert np.array_equal(r.details["gamma"], s.details["gamma"])
+        for a, b in zip(r.spanwise, s.spanwise):
+            assert np.array_equal(a.Cl, b.Cl)
+            assert np.array_equal(a.alpha_eff, b.alpha_eff)
+        assert r.totals.CL == s.totals.CL
+        assert r.totals.Cm == s.totals.Cm
+
+
 def test_fold_decision_uses_the_vector_element_size():
     """The case stride of a vec3d view is n^2 * 24 bytes, not the scalar 8.
 
@@ -357,7 +434,7 @@ def test_fold_decision_uses_the_vector_element_size():
         types.append(wp.vec3d)
     for dtype in types:
         assert engine.elem_bytes(Vt, dtype) == 24
-        assert engine.fold_cases(n, engine.elem_bytes(Vt, dtype), 2)
+        assert engine.fold_cases(n, engine.elem_bytes(Vt, dtype))
     assert engine.elem_bytes(Vt, kernels_torch.TYPES.float64) == 8
 
 
@@ -386,7 +463,7 @@ def test_gpu_case_stride_above_2_31_gives_correct_values():
         pytest.skip(f"the probe needs {need / 2**30:.1f} GiB of the GPU; {free / 2**30:.1f} GiB are free")
     old_backend = gpu.get_kernel_backend()
     gpu.set_kernel_backend("warp")
-    assert engine.fold_cases(n, 24, K)
+    assert engine.fold_cases(n, 24)
     k = kernels("float64")
     dev = "cuda:0"
     gen = torch.Generator(device=dev).manual_seed(0)

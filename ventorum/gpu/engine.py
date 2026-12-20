@@ -180,7 +180,7 @@ def elem_bytes(t: torch.Tensor, dtype) -> int:
     return t.element_size() * _VEC_ENTRIES.get(name, 1)
 
 
-def fold_cases(n: int, elem: int, cases: int = 1) -> bool:
+def fold_cases(n: int, elem: int) -> bool:
     """Return True when a batched matrix must be folded to 2-D (see :data:`MAX_CASE_STRIDE`).
 
     Parameters
@@ -189,16 +189,17 @@ def fold_cases(n: int, elem: int, cases: int = 1) -> bool:
         Matrix size (rows and columns of each case, []).
     elem : int
         Bytes per entry (for example 24 for a vector of three float64, [bytes]).
-    cases : int
-        Number of cases of the batch (the first array dimension).
 
     Returns
     -------
     bool
-        True when the byte stride of the case dimension, ``cases n^2 elem``,
-        passes :data:`MAX_CASE_STRIDE`.
+        True when the byte stride of the case dimension, ``n^2 elem``,
+        passes :data:`MAX_CASE_STRIDE`. The number of cases does not enter:
+        the stride of the case dimension is the size of one case, for every
+        number of cases, so one case above the limit is folded too. A fold
+        of one case changes only the shape.
     """
-    return cases * n * n * elem > MAX_CASE_STRIDE
+    return n * n * elem > MAX_CASE_STRIDE
 
 
 def view_fold(t: torch.Tensor, dtype, fold: bool):
@@ -842,7 +843,7 @@ def residual(MT: torch.Tensor, x: torch.Tensor, b: torch.Tensor, diag64: torch.T
     dg = diag64 if diag64 is not None else b
     view = _argument_view(kern)
     T = wp.float64 if MT.dtype == torch.float64 else wp.float32
-    fold = fold_cases(n, MT.element_size(), K)
+    fold = fold_cases(n, MT.element_size())
     w_mt, w_b, w_dg = view_fold(MT, T, fold), view(b.contiguous(), wp.float64), view(dg.contiguous(), wp.float64)
     if keep is not None and not keep:
         keep += [w_mt, w_b, w_dg]
@@ -1115,7 +1116,7 @@ def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
     st = sub.struct(pts)
     ki = influence_kernels(k, cs)
-    fold = fold_cases(n, elem_bytes(Vt, k.vec), K)
+    fold = fold_cases(n, elem_bytes(Vt, k.vec))
     if fold:
         launch(ki.fold.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
                                               view(fv, k.vec), 1 if want_v else 0, view_fold(Vt, k.vec, True),
@@ -1138,7 +1139,7 @@ def llt_force_velocity(dl, md, cs, g):
     K, n = g.shape
     Vt, _ = _llt_influence(dl, md, cs, 0, K)
     v = torch.empty((K, n, 3), dtype=_F64, device=_dev())
-    fold = fold_cases(n, elem_bytes(Vt, dl.k.vec), K)
+    fold = fold_cases(n, elem_bytes(Vt, dl.k.vec))
     kern = dl.k.fold.contract if fold else dl.k.contract
     launch(kern, (K, n), [view_fold(Vt, dl.k.vec, fold), view(g, wp.float64), view(v, wp.vec3d)])
     return v
@@ -1233,7 +1234,7 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
         g = batched_solve(An, rhs[k0:k1], diag64=diag[k0:k1], kern=dl.k)
         g_all[k0:k1] = g
         v = v_all[k0:k1]
-        fold = fold_cases(n, elem_bytes(Vt, dl.k.vec), k1 - k0)
+        fold = fold_cases(n, elem_bytes(Vt, dl.k.vec))
         kern = dl.k.fold.contract if fold else dl.k.contract
         launch(kern, (k1 - k0, n), [view_fold(Vt, dl.k.vec, fold), view(g, wp.float64), view(v, wp.vec3d)])
     return g_all, v_all
@@ -1438,7 +1439,7 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     Vinf, scale = prep["Vinf"], prep["scale"]
     w_dl, w_n, w_a = (cview(md, name, wp.vec3d) for name in ("dl", "normal", "chord_dir"))
     w_scale = view(scale, wp.float64)
-    fold = fold_cases(n, elem_bytes(Vt, k.vec), K)
+    fold = fold_cases(n, elem_bytes(Vt, k.vec))
     w_Vt = view_fold(Vt, k.vec, fold)
     w_An = view_fold(An, k.T, fold)
     w_Va = view_fold(Va, k.T, fold)
@@ -1623,7 +1624,7 @@ def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, 
     wg = _wake_groups(dl, lattice) if lattice is not None else None
     ki = influence_kernels(k, cs)
     elem = 8 if dl.T == torch.float64 else 4
-    fold = fold_cases(n, elem, K) or (wg is not None and fold_cases(wg["n"], elem, K))
+    fold = fold_cases(n, elem) or (wg is not None and fold_cases(wg["n"], elem))
     if wg is None or wg["n"] * 2 > lattice.n_panels:
         if fold:
             launch(ki.fold.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T),
