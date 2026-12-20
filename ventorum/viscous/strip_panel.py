@@ -84,7 +84,7 @@ class StripPanel:
     solver : PanelSolver
         CPU solver on a full wing or a symmetric half wing.
     cfg : _Configuration
-        Active free-air configuration with its LU factors.
+        Active configuration with its LU factors.
     tangent : numpy.ndarray
         Signed unit vector per body panel [-]. Use zero on caps.
     wake_s : numpy.ndarray

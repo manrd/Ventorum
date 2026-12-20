@@ -404,6 +404,57 @@ open. Thus a side can have both a closed bubble near transition
 and open separation farther downstream. These station checks
 affect the notes and trust only. They leave the loads unchanged.
 
+### Ground effect, blunt edges and body rates
+
+Ground effect. The steady panel solver places the ground plane with the
+normal $\mathbf k$ [m/m] and offset $o$ [m] of the condition height. In the
+section plane of a strip with chord direction $\mathbf e_c$ and normal
+$\mathbf e_n$, the ground line is
+
+```{math}
+\mathbf n_s\cdot\mathbf x=o_s,\qquad
+\mathbf n_s=\frac{[\,\mathbf k\cdot\mathbf e_c,\ \mathbf k\cdot\mathbf e_n\,]}
+{|\cdot|},\qquad
+o_s=\frac{o-\mathbf k\cdot\mathbf x_0}{c\,|\cdot|},
+```
+
+with $c$ [m] the strip chord and $\mathbf x_0$ [m] the origin of the clean
+section frame. The distance of a point to this line is its true distance to
+the ground plane divided by $\cos\gamma_g$, where $\gamma_g$ is the angle
+between the span axis and the ground plane. The body and the wake operators
+use the ground images of the steady path: equal source and doublet
+strengths on reflected panels, with the images of the mirror panels on a
+half mesh. The wake follows the free stream on the ground, and the axial
+wake speed is its projection on that direction. The layer sees the edge
+velocity of the ground solution. A ground strike is refused as in the
+steady solve. The image plane models a slip wall, not a floor boundary
+layer.
+
+Blunt trailing edge. The section cut can have a gap $g$ [m] at the
+trailing edge. The layout then adds one gap panel, the two trailing-edge
+nodes are separate stations, and the wake start takes the gap mass
+(Katz and Plotkin, 2001). The gap panel carries no viscous source. The
+node speeds at the two corners come from their own panels. The gap is the
+projection of the corner vector on the normal of the edge bisector. With
+`base_drag=True`, the base loss of Hoerner (1965), as applied by Grasso
+(2014, eq. 1),
+
+```{math}
+c_{d,\text{base}}=0.135\left(\frac{g}{c}\right)^{4/3}c_{d,\text{wake}}^{-1/3},
+```
+
+adds to the Squire-Young drag of each strip. It changes only the reported
+drag, not the solution. It is off by default.
+
+Body rates. The onset at a point $\mathbf x$ [m] is
+$\mathbf V=\mathbf V_\infty-\boldsymbol\Omega\times(\mathbf x-\mathbf x_{\rm ref})$
+[m/s] (quasi-steady), with $\mathbf x_{\rm ref}$ [m] the moment reference
+point. The section incidence and the normal start use the projection of
+$\mathbf V$ on the section plane. The Reynolds number uses $|\mathbf V|$
+instead of $V_\infty$. The wake direction follows the local onset when it
+turns away from the chord. With zero rates the result is bit for bit the
+unrated result.
+
 ## Parasite-drag build-up
 
 ### Component build-up method
@@ -515,10 +566,11 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
 
 - V1 follows the section polars up to moderate angles of attack.
   More than one post-stall branch lowers trust.
-- Use V2 for attached, incompressible flow in free air. It omits crossflow
+- Use V2 for attached, incompressible flow. It omits crossflow
   transition, spanwise transport and mixing between wakes. Sweep, tips
-  and separation can invalidate the strip approximation. V2 refuses an
-  untwisted quarter-chord segment with signed sweep outside -5 to 20 deg.
+  and separation can invalidate the strip approximation. It accepts ground
+  effect and body rates, and the section cut can have a blunt base. V2
+  refuses an untwisted quarter-chord segment with signed sweep outside -5 to 20 deg.
   This is a refusal threshold, not an operating envelope. A two-mesh
   convergence screen on a swept rectangular wing at 2 deg incidence
   only set it. It does not bound the errors on a finite wing.
