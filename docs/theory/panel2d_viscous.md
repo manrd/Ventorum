@@ -986,6 +986,20 @@ reason and its loads, so the work stays visible. The checks inside the
 Newton solve (stagnation station rule, sharp-edge wake source) have
 already passed for any converged result.
 
+After a flag, the check also solves the minimally opened section: the
+upper trailing-edge node moves along the outward normal of the
+trailing-edge bisector until the gap is `OPENED_EDGE_GAP` = 1.01e-4 of the
+chord (1 % above `SHARP_TE_GAP`, so the edge is blunt and the inviscid
+system is regular). The solve repeats the start route of the primary row:
+a cold start at the angle, or a cold start at the warm-start angle and a
+warm start to the angle. The entry is information only: it does not
+change the public loads, the trust rating, the spread or the V1 trust,
+and its work is in `check_work`, not in the public counters. A study of
+the opening found that a small gap gives one solution, but it is not a
+reliable arbiter of which closed-edge solution is correct: the nearest
+branch depends on the gap and on the opening mode, and in some cases the
+opened solution is far from both closed-edge solutions.
+
 The flag keeps the public loads of the route that the solver used: a case
 with one solution does not change. The reason of the angle names both
 solutions and their routes. `details["two_solutions"]` holds:
@@ -998,12 +1012,19 @@ solutions and their routes. `details["two_solutions"]` holds:
   solutions [-];
 - `uncertainty`: the same differences, when the rating is `MODERATE`;
 - `selected_route`: the start route that the public loads keep;
-- `note`: the reason text of the flag;
+- `note`: the reason text of the flag, with the sentence on the opened
+  section;
 - `primary` and `other`: the full results of the two starts, as row dicts
   with the fields of the result class (loads, distributions, status and
   reason of each);
+- `opened_edge`: the minimally opened section: its `Cl`, `Cd`, `Cm`, its
+  `gap` [fraction of chord], its `route`, its `converged`, its
+  `nearest_branch` (`primary` or `other`) and its `distances` (the largest
+  of |dCl|, |dCd| and |dCm| to each closed-edge solution). A failed solve
+  has `converged: False` and its `reason` instead of the loads;
 - `check_work`: the work of the check, with the `route` of the other start
-  and its `newton_iterations`, `linear_solves` and `newton_solves`.
+  and its `newton_iterations`, `linear_solves` and `newton_solves`; the
+  work of the opened section is added to these counters.
 
 An other solution that fails an acceptance test is recorded as
 `details["rejected_other"]` instead: its `route`, `reason`, `Cl`, `Cd`,

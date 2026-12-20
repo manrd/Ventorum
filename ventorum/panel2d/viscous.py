@@ -497,10 +497,16 @@ class ViscousResult:
         ``spread`` of Cl, Cd and Cm [-], the ``selected_route``, the
         ``note`` (the reason text), the full results of both starts
         (``primary``, which the public loads keep, and ``other``: row dicts
-        with the fields of this class, the array fields included) and the
+        with the fields of this class, the array fields included), the
+        minimally opened section (``opened_edge``: its Cl, Cd and Cm [-], the
+        ``gap`` [fraction of the chord], the ``route``, ``converged``, the
+        ``nearest_branch`` ("primary" or "other") and the ``distances`` to
+        both, each the largest of |dCl|, |dCd| and |dCm|; a failed solve has
+        a ``reason`` instead of the loads) and the
         work of the check (``check_work``: the ``route`` of the other start
         and its ``newton_iterations``, ``linear_solves`` and
-        ``newton_solves`` [-], which are not in the public counters). A
+        ``newton_solves`` [-], which are not in the public counters; the work
+        of the opened section is added to them). A
         spread within the limits also gives ``uncertainty``: the same
         differences as an uncertainty of the loads.
         ``"rejected_other"`` records an other start whose converged solution

@@ -182,6 +182,15 @@ transition-rule note. Otherwise it is not a second solution: the angle is
 not flagged, and `details["rejected_other"]` records its route, reason and
 loads.
 
+After a flag, the solver also solves the same section with a minimal
+trailing-edge opening (one node moved, gap 1.01e-4 chord).
+`details["two_solutions"]["opened_edge"]` gives that solution, its start
+route, whether it converged, which closed-edge solution it is nearer and
+the distance to each. It is information only: the loads, the trust rating,
+the spread of the row and the V1 trust do not change. A study of the
+opening found that a small gap gives one solution, but it is not a
+reliable arbiter of which closed-edge solution is correct.
+
 The check costs work. Set `check_two_solutions=False` (on `solve_viscous`,
 on a `ViscousCase` of the batch, on `solve_viscous_flapped`, on
 `Ventorum2DPolarSource.polar` or on the agent airfoil tool) to skip it.
