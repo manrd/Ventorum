@@ -281,14 +281,16 @@ _VLM_CAMBER_MIN_N_CHORD = 16
 #: Far-field kernel trust note in ground effect [-].
 PANEL3D_FAR_FIELD_GROUND_NOTE = (
     "The default far-field kernel (second-moment expansion about the panel centroid) agreed with "
-    "exact integration within about 0.005 % in lift and induced drag and about 0.02 % in the "
-    "moment in the tested ground cases; use far_ratio=inf for reference values."
+    "exact integration within about 0.03 % in lift and induced drag and about 0.1 % in the "
+    "moment in the tested ground cases (h/c 0.2: 0.0044 % in lift, 0.035 % in the moment and "
+    "0.0073 % in induced drag; h/c 0.1: 0.029 %, 0.022 % and 0.031 %); use far_ratio=inf for "
+    "reference values."
 )
 
 #: Far-field kernel trust note in free air with fine spanwise refinement [-].
 PANEL3D_FAR_FIELD_FREE_AIR_NOTE = (
     "The default far-field kernel (second-moment expansion about the panel centroid) agreed with "
-    "exact integration within about 0.005 % in lift and induced drag and about 0.02 % in the "
+    "exact integration within about 0.03 % in lift and induced drag and about 0.1 % in the "
     "moment in the tested free-air cases with more than 80 spanwise panels; use "
     "far_ratio=inf for reference values."
 )

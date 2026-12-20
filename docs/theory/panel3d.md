@@ -175,7 +175,16 @@ to correct for the rounding of the small increment.
 
 ### Far-Field Influence
 
-When a target is more than `far_ratio` panel diameters (default 8) from the area centroid of a panel, the influence of that panel comes from a multipole expansion about its area centroid instead of the exact integrals. The expansion keeps the area and the second moments of area of the panel (a Cartesian multipole expansion, Jackson 1999, section 4.1). Its relative error is $O((D / r)^3)$ for a general quadrilateral and $O((D / r)^4)$ for a parallelogram, with $D$ the panel diameter and $r$ the distance. The point source and point doublet alone have a relative error $O((D / r)^2)$, and $O(D / r)$ about the corner mean of a quadrilateral that is not a parallelogram; with them the lift did not converge with spanwise refinement. The collocation point stays at the corner mean. With `far_ratio = inf` the solver uses the exact integrals everywhere. The formulas and the error table are in the influence-kernel section of the [Ventorum-3DP chapter](ventorum_3dp.md). With the default ratio 8 the largest relative differences to exact integration on the accuracy test set (AR 4, 8 and 16; NACA 0012 and 2412; 4 deg; free air and h/c 0.2 and 0.1; 20 to 160 spanwise panels; 40 chordwise panels) are 0.005 % in CL, 0.015 % in Cm and 0.005 % in CDi. At ratio 5 they were 0.07 %, 0.27 % and 0.07 %: the free-air Cm of the AR 8 wing at 160 spanwise panels was 0.27 % off. `tests/test_panel3d_far_field.py` holds the 0.2 % rule.
+When a target is more than `far_ratio` panel diameters (default 6) from the area centroid of a panel, the influence of that panel comes from a multipole expansion about its area centroid instead of the exact integrals. The expansion keeps the area and the second moments of area of the panel (a Cartesian multipole expansion, Jackson 1999, section 4.1). Its relative error is $O((D / r)^3)$ for a general quadrilateral and $O((D / r)^4)$ for a parallelogram, with $D$ the panel diameter and $r$ the distance. The point source and point doublet alone have a relative error $O((D / r)^2)$, and $O(D / r)$ about the corner mean of a quadrilateral that is not a parallelogram; with them the lift did not converge with spanwise refinement. The collocation point stays at the corner mean. With `far_ratio = inf` the solver uses the exact integrals everywhere. The formulas and the error table are in the influence-kernel section of the [Ventorum-3DP chapter](ventorum_3dp.md). With the default ratio 6 the largest relative differences to exact integration on the accuracy test set (AR 4, 8 and 16; NACA 0012 and 2412; 4 deg; free air and h/c 0.2 and 0.1; 20 to 160 spanwise panels; 40 chordwise panels) are 0.029 % in CL, 0.092 % in Cm and 0.031 % in CDi. The table gives the four measured ratios:
+
+| `far_ratio` | largest CL | largest Cm | largest CDi |
+| --- | --- | --- | --- |
+| 5 | 0.071 % | 0.273 % | 0.074 % |
+| 6 (default) | 0.029 % | 0.092 % | 0.031 % |
+| 7 | 0.011 % | 0.036 % | 0.012 % |
+| 8 | 0.005 % | 0.015 % | 0.005 % |
+
+Ratio 5 fails the 0.2 % rule in Cm (the free-air Cm of the AR 8 wing at 160 spanwise panels); 6, 7 and 8 meet it. `tests/test_panel3d_far_field.py` holds the rule.
 
 ### Known Source Strengths
 
@@ -808,7 +817,7 @@ $$\mathbf{x}' = \mathbf{x} - 2 (\mathbf{x} \cdot \hat{\mathbf{k}} - o) \hat{\mat
 
 The loop order of the reflected panel vertices is reversed to preserve an outward-pointing unit normal on the image body: $\hat{\mathbf{n}}' = \mathcal{R} \hat{\mathbf{n}}$.
 
-The default far-field kernel is a second-moment expansion about the panel centroid; in the tested cases it agreed with exact integration within about 0.005 % in lift and induced drag and about 0.02 % in the moment, in free air and in ground effect, also at fine spanwise meshes. Use `far_ratio=inf` for reference values.
+The default far-field kernel is a second-moment expansion about the panel centroid; in the tested cases it agreed with exact integration within about 0.03 % in lift and induced drag and about 0.1 % in the moment, in free air and in ground effect, also at fine spanwise meshes. In ground effect the largest differences are 0.0044 % in lift, 0.035 % in the moment and 0.0073 % in induced drag at h/c 0.2, and 0.029 %, 0.022 % and 0.031 % at h/c 0.1. Use `far_ratio=inf` for reference values.
 
 ### Boundary Condition and Mirror Signs
 
