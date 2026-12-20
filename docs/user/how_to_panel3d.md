@@ -353,10 +353,11 @@ float64. The GPU factors are float64, or float32 with one float64
 refinement step (the residual is reported in
 `details["dispatch"]["refinement_residual"]`, with the floor
 `details["dispatch"]["refinement_floor"]`). `panel_backend="auto"` keeps the
-CPU: in two measurement runs on 100, 360 and 1360 panels the host strip work
-made the GPU solve no faster (the GPU float64 solve took 1.0 to 1.8 times the
-CPU time; only the 100-panel float32 case was faster on the GPU, about 0.4 s
-against 1.5 s). Use "gpu" only when the panel solves dominate on your case.
+CPU: rough single-run timings on a shared machine (one solve per point, so
+the ratios are not reproducible) showed no GPU gain in float64 at 100, 360
+and 1360 panels, because the host strip work dominates; only the smallest
+float32 case was faster on the GPU. Use "gpu" only when the panel solves
+dominate on your case.
 
 This example uses a coarse span mesh. The speed sets the chord Reynolds
 number for a chord of 1 m and a density of 1 kg/m³.
