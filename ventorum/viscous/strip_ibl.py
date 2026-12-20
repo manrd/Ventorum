@@ -103,6 +103,35 @@ class _Strip:
     scale: np.ndarray
     sweep_axis: np.ndarray | None = None
     half_surface: tuple | None = None
+    origin: np.ndarray | None = None
+    ground_line: tuple | None = None
+    length_clean: np.ndarray | None = None
+    section_clean: np.ndarray | None = None
+
+    def set_ground(self, ground):
+        """Store the ground line of this strip's section plane [chord].
+
+        Parameters
+        ----------
+        ground : tuple or None
+            Unit ground normal [m] and offset [m] in geometry axes, or
+            None in free air. The line is the intersection of the ground
+            plane with the section plane: ``n . x = offset``, with the
+            normal and the offset in chord units of the clean section.
+        """
+        if ground is None:
+            self.ground_line = None
+            return
+        normal, offset = ground
+        normal = np.asarray(normal, dtype=float)
+        projected = np.array([normal @ self.axes[0], normal @ self.axes[1]])
+        norm = np.hypot(*projected)
+        if norm < 1e-12:
+            raise InputError("The ground plane has no normal in this 2D section plane.")
+        self.ground_line = (
+            projected / norm,
+            float((offset - normal @ self.origin) / (self.chord * norm)),
+        )
 
     def normal_section(self, condition, ncrit, xtr):
         """Build a starting problem normal to the quarter-chord line.
@@ -111,6 +140,8 @@ class _Strip:
         TN 1402) and J. C. Cooke (1969, ARC CP 1040, appendix 3).
         Project both the chord [m] and the free stream [m/s]. The
         parallel velocity does not enter this two-dimensional solve.
+        A strip with images passes the ground line of its section plane
+        to the 2D solve, as the strip itself uses it.
         """
         normal = np.cross(self.sweep_axis, self.axes[1])
         chord_ratio = normal @ self.axes[0]
@@ -120,10 +151,22 @@ class _Strip:
             return None
         chord = chord_ratio * self.chord
         re = strip_reynolds_number(condition, chord) * np.hypot(u, w)
-        system = coupling.build_coupling_system(
-            self.section * [chord_ratio, 1.0], np.degrees(np.arctan2(w, u)),
-            chord_ref=chord, n_wake=len(self.wake_s) - 1,
-        )
+        kwargs = {}
+        if self.ground_line is not None:
+            line, offset = self.ground_line
+            scaled = np.array([line[0] / chord_ratio, line[1]])
+            norm = np.hypot(*scaled)
+            pivot = np.array([0.25 * chord, 0.0])
+            kwargs = dict(height=float(pivot @ scaled / norm - offset / norm), pivot=tuple(pivot))
+            if kwargs["height"] <= 0:
+                return None
+        try:
+            system = coupling.build_coupling_system(
+                self.section * [chord_ratio, 1.0], np.degrees(np.arctan2(w, u)),
+                chord_ref=chord, n_wake=len(self.wake_s) - 1, **kwargs,
+            )
+        except InputError:
+            return None
         return vii.CaseSetup(system, re, ncrit, xtr)
 
     def bind(self, response, subdivisions=1):
@@ -135,6 +178,12 @@ class _Strip:
         chapter 10) as in the sharp wake of Ventorum-2D. The signed
         skin tangent points against increasing contour distance.
         """
+        if self.length_clean is None:
+            # A new operator (a ground configuration) can rebind the strip.
+            self.length_clean = self.length
+            self.section_clean = self.section
+        self.length = self.length_clean
+        self.section = self.section_clean
         self.block = response[np.ix_(self.ids, self.ids)]
         self.n_skin = len(self.length)
         self.subdivisions = subdivisions
@@ -176,7 +225,14 @@ class _Strip:
         n = self.n_skin
         direction = self.axes @ freestream_direction(condition.alpha, condition.beta)
         alpha = np.degrees(np.arctan2(direction[1], direction[0]))
-        wake = self.section[0] + self.wake_s[:, None] * self.axes[:, 0]
+        axis = self.axes[:, 0]
+        if self.ground_line is not None:
+            # The steady panel wake follows the free stream in ground effect,
+            # projected into this section plane.
+            speed = np.hypot(*direction)
+            if speed > 0:
+                axis = direction / speed
+        wake = self.section[0] + self.wake_s[:, None] * axis
         system = coupling.CouplingSystem(
             alpha=alpha, nodes=self.section, nodes_ref=self.section, layout=self.layout,
             s=np.r_[0.0, np.cumsum(self.length)], x_over_c=self.section[:, 0] / self.chord,
@@ -227,7 +283,8 @@ def _sections(solver, maps, lattice, strips, widths):
         scale = np.r_[width * length / solver.areas[skin], np.full(_N_WAKE, width / wake_width)]
         axis = lattice.dl[strip] / np.linalg.norm(lattice.dl[strip])
         half_surface = (lattice.strip_surface[strip], lattice.strip_is_right[strip])
-        rows.append(_Strip(indices, section, axes, chord, length, wake_s[k], scale, axis, half_surface))
+        origin = 0.5 * (lattice.le_left[strip] + lattice.le_right[strip])
+        rows.append(_Strip(indices, section, axes, chord, length, wake_s[k], scale, axis, half_surface, origin))
     return rows, tangent, wake_s
 
 
@@ -480,6 +537,7 @@ class _StripCoupling(_PanelCoupling):
         self.ncrit = ncrit
         self.xtr = xtr
         self.operator = None
+        self.operator_key = None
 
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Build the V1 cut sections without a polar target or angle response."""
@@ -499,12 +557,20 @@ class _StripCoupling(_PanelCoupling):
         solver._viscous_evaluator = self.evaluate
 
     def evaluate(self, solver, cfg, condition):
-        """Solve the layer and pressure field of one free-air condition."""
-        if self.operator is None:
+        """Solve the layer and pressure field of one condition.
+
+        The strip response depends on the ground plane (attitude, height
+        and wake direction). Rebuild it when the configuration changes.
+        """
+        key = (None if cfg.ground is None else (np.asarray(cfg.ground[0], float).tobytes(), float(cfg.ground[1])),
+               None if cfg.wake_dir is None else np.asarray(cfg.wake_dir, float).tobytes())
+        if key != self.operator_key:
+            self.operator_key = key
             self.operator = StripPanel(solver, cfg, self.tangent, self.wake_s)
             for row in self.rows:
-                subdivisions = int(np.ceil(2 * _MIN_INTERVALS / len(row.length)))
-                row.bind(self.operator.response, subdivisions)
+                row.set_ground(cfg.ground)
+                clean = row.length if row.length_clean is None else row.length_clean
+                row.bind(self.operator.response, int(np.ceil(2 * _MIN_INTERVALS / len(clean))))
         source, field, layers, history, backtracks = _iterate(
             self.rows, self.operator, condition, self.ncrit, self.xtr, self.tol, self.max_iter, self.relaxation,
         )
@@ -561,6 +627,7 @@ class _StripCoupling(_PanelCoupling):
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
             CL=totals.CL, CDi=totals.CDi, CD_total=totals.CD_total, converged=result.converged,
             n_panels=main_n_span, solver_type=result.solver_type, n_chord=d["panel"]["n_chord"],
+            h_over_c=h_min_over_c,
             mesh_stats=geometry.mesh_stats, notes=notes, CD_nearfield=totals.CDi_nearfield,
             n_span=min(len(right) for right, _ in geometry.strip_maps), CY=totals.CY,
             CY_farfield=totals.CY_farfield, Cn_trefftz=totals.Cn_trefftz, CDp=totals.CDp,
@@ -581,8 +648,6 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
     if settings.panel_estimate_mesh_error:
         raise InputError("V2 does not support panel_estimate_mesh_error. Refine the coupled wing explicitly.")
     for condition in cases:
-        if condition.h is not None:
-            raise InputError("V2 requires free air.")
         if condition.mach:
             raise InputError("V2 requires incompressible flow.")
         if has_rates(condition):
@@ -604,3 +669,4 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
         # The panel callback refers back to the coupling. Break this
         # cycle so the next solve need not retain two dense responses.
         solver._viscous_coupling.operator = None
+        solver._viscous_coupling.operator_key = None

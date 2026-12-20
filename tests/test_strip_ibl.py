@@ -17,6 +17,52 @@ SHARP = airfoil("0012", closed_te=True)
 FLOW = FlightCondition(V_inf=1e6 * MU_SL, rho=1.0, alpha=np.radians(2.0))
 GRID = SolverSettings(n_panels=3, n_chord=40, spacing="uniform", panel_backend="numba")
 
+#: Relative tolerance of the pinned free-air V2 values [-]. The threaded
+#: BLAS reductions can differ by a few units of round-off between processes,
+#: so the pins use this tolerance instead of bit equality. A reordered
+#: operation stays far below it and a changed model is far above it.
+PIN_RTOL = 1e-13
+
+# Free-air result of the base commit before the ground, blunt-edge and rate
+# work: AR 4 wing, 2 spanwise panels, 20 chordwise panels, NACA 0012 with a
+# closed trailing edge, alpha 2 deg, Re 1e6. The free-air path must keep the
+# same operation order.
+_V2_PIN = {
+    "CL": 0.1328067589911823,
+    "CDi": 0.001224141068542789,
+    "CDp": 0.006118187489897966,
+    "CD_total": 0.007342328558440755,
+    "Cm": -0.028787889456140223,
+    "CD_friction": 0.0049782302706986425,
+    "cp_sum": -8.15570047022901,
+    "Cl": [0.12216343749890814, 0.1434500804834565, 0.1434500804834565, 0.12216343749890814],
+    "Cd_profile": [0.006044993729393978, 0.006191381250401954,
+                   0.006191381250401954, 0.006044993729393978],
+    "x_transition": [[0.4940991777858921, 0.7818783671685998],
+                     [0.47902815543780863, 0.7798545332187882],
+                     [0.47902815543780863, 0.7798545332187882],
+                     [0.4940991777858921, 0.7818783671685998]],
+}
+
+
+def test_free_air_result_is_pinned():
+    """Pin the free-air V2 result of the base commit."""
+    r = _solve(_wing(ar=4), settings=replace(GRID, n_panels=2, n_chord=20))
+    assert r.converged, r.details["notes"]
+
+    def check(got, want):
+        assert got == pytest.approx(want, rel=PIN_RTOL, abs=1e-15), (got, want)
+
+    for key in ("CL", "CDi", "CDp", "CD_total", "Cm"):
+        check(float(getattr(r.totals, key)), _V2_PIN[key])
+    check(float(r.details["CD_friction"]), _V2_PIN["CD_friction"])
+    check(float(np.sum(r.details["cp"])), _V2_PIN["cp_sum"])
+    for key in ("Cl", "Cd_profile"):
+        for got, want in zip(getattr(r.spanwise[0], key), _V2_PIN[key]):
+            check(float(got), want)
+    for got, want in zip(r.details["x_transition"].ravel(), np.ravel(_V2_PIN["x_transition"])):
+        check(float(got), want)
+
 
 def _wing(ar=8, shape=SHARP, chord=1.0):
     return LiftingSurface(name="Wing", semi_span=ar * chord / 2,
@@ -58,14 +104,86 @@ def test_sweep_limits_and_crank():
         _solve(replace(wing, sections=[root, crank, tip]))
 
 
+def _captured_operator(monkeypatch, flow, settings, wing):
+    """Return the result and the last (operator, tangent) of a V2 solve."""
+    from ventorum.viscous import strip_ibl
+
+    seen = []
+    original = strip_ibl._StripCoupling.evaluate
+
+    def capture(self, solver, cfg, condition):
+        out = original(self, solver, cfg, condition)
+        seen.append((self.operator, self.tangent))
+        return out
+
+    monkeypatch.setattr(strip_ibl._StripCoupling, "evaluate", capture)
+    return _solve(wing, flow=flow, settings=settings), seen[-1]
+
+
+def test_ground_inviscid_limit(monkeypatch):
+    """Zero transpiration gives the steady ground solution bit for bit."""
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    flow = replace(FLOW, h=0.5)
+    r, (operator, tangent) = _captured_operator(monkeypatch, flow, grid, wing)
+    assert r.converged, r.details["notes"]
+    inv = make_solver("panel3d").solve(wing, flow, grid)
+    panel = inv.details["panel_result"]
+    n = len(panel.mu)
+    # The strip baseline is the edge velocity of the ground solution.
+    np.testing.assert_array_equal(operator.baseline(flow)[:n], np.sum(panel.velocity * tangent, axis=1))
+    # The wall and wake response at zero source is the inviscid result. The
+    # doublets are bit-identical; the cp of two independently built solvers
+    # can differ by one unit of round-off.
+    res = operator.result(flow, np.zeros(operator.response.shape[0]))
+    np.testing.assert_array_equal(res.mu, panel.mu)
+    np.testing.assert_allclose(res.cp, panel.cp, rtol=1e-13, atol=1e-14)
+    assert res.CL == pytest.approx(inv.totals.CL, rel=1e-13, abs=1e-15)
+    assert res.CDi_trefftz == pytest.approx(inv.totals.CDi, rel=1e-13, abs=1e-15)
+
+
+def test_ground_strike_refused():
+    """Ground contact is refused as the steady solver refuses it."""
+    with pytest.raises(ValueError, match="ground"):
+        _solve(flow=replace(FLOW, h=0.001), settings=replace(GRID, n_panels=2, n_chord=20))
+
+
+@pytest.mark.slow
+def test_ground_height_increment():
+    """Ground raises lift and lowers induced drag, with the steady ground notes."""
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    free = _solve(wing, settings=grid)
+    near = _solve(wing, flow=replace(FLOW, h=0.5), settings=grid)
+    assert free.converged and near.converged
+    assert near.totals.CL > free.totals.CL
+    assert near.totals.CDi < free.totals.CDi
+    assert near.totals.CDp > 0
+    assert 0 < near.details["h_min"] < 0.5
+    assert any("ground" in note.lower() for note in near.details["notes"])
+    assert not any("ground" in note.lower() for note in free.details["notes"])
+
+
+def test_ground_operator_follows_the_configuration():
+    """A sweep at two heights does not reuse the response of the first one."""
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    low = replace(FLOW, h=0.5)
+    high = replace(FLOW, h=1.0)
+    sweep = _solve(wing, flow=[high, low], settings=grid)
+    single_high = _solve(wing, flow=high, settings=grid)
+    single_low = _solve(wing, flow=low, settings=grid)
+    for got, want in ((sweep[0], single_high), (sweep[1], single_low)):
+        assert got.totals.CL == pytest.approx(want.totals.CL, rel=1e-13, abs=1e-15)
+        assert got.totals.CDp == pytest.approx(want.totals.CDp, rel=1e-13, abs=1e-15)
+
+
 def test_scope_and_inputs():
     assert _solve(flow=[]) == []
     with pytest.raises(ValueError, match="shape"):
         _solve(_wing(shape=None))
     with pytest.raises(ValueError, match="blunt|sharp"):
         _solve(_wing(shape=airfoil("0012", closed_te=False)))
-    with pytest.raises(ValueError, match="free air"):
-        _solve(flow=replace(FLOW, h=1.0))
     with pytest.raises(ValueError, match="incompressible"):
         _solve(flow=replace(FLOW, mach=0.2))
     with pytest.raises(ValueError, match="rates"):
