@@ -273,11 +273,13 @@ print(f"dCL/dalpha = {p3result.jacobian['CL']['alpha']:.4f} per rad")
 print(f"dCm/dq = {p3result.jacobian['Cm']['q']:.4f} per rad/s")
 ```
 
-The adjoint reuses the LU factors of the production solve, one transposed solve per
-output. Read the notes of the result:
+The adjoint reuses the LU factors of the production solve: one transposed solve per
+parity, with all requested outputs as its columns. Read the notes of the result:
 
-* The far-field switch of the panel kernels is frozen at the base geometry; a note
-  gives the smallest relative distance of a pair from its switch.
+* The near/far choice of the far-field switch is frozen at the base geometry in the
+  assembly differences; a note gives the smallest relative distance of a pair from its
+  switch, and warns when it is below ten assembly steps (central differences of the
+  production solve can then cross the switch and disagree with the gradient).
 * In ground effect the gradient call uses the direct LU (not Krylov), and the
   derivatives of the system with respect to `alpha`, `beta` and `h` are central
   differences of the float64 assembly, because the ground plane turns with the attitude.

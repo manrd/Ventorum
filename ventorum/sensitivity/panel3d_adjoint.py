@@ -25,10 +25,14 @@ direction turned by the bank angle) and the wake direction is the free
 stream projected on it, so ``A``, ``B sigma`` and the Trefftz geometry
 change with alpha, beta and h. Their derivatives are central differences of
 the assembly in float64 (the panel kernels and the mesh are unchanged by
-the condition), with the far-field switch checked to stay fixed in the
-step. The far-field mask itself is frozen at the base geometry: it is a
-non-smooth switch, and the derivative of the exact solution is the
-derivative of the selected formula.
+the condition), assembled on the host for every backend so that the
+precision of the production solve does not enter the differences. The
+far-field switch is a non-smooth choice between two formulas, so the
+near/far choice of every pair is frozen at the base geometry on both sides
+of the difference: the derivative is then the one of the selected smooth
+branch. The result notes report the smallest relative distance of a pair
+from its switch, and warn when it is below ten assembly steps, where a
+central difference of the production solve can cross the switch.
 
 On a half mesh the symmetric and the antisymmetric systems solve the two
 parity parts of the doublets. The full-mesh doublet vector is
@@ -590,25 +594,34 @@ def _direct_derivatives(case: dict, outs: tuple[str, ...], name: str) -> dict[st
     return {o: (4.0 * fine[o] - coarse[o]) / 3.0 for o in outs}
 
 
-def _far_margin(unit: PanelSolver, ground: Any = None) -> float:
+def _far_margin(unit: PanelSolver, cfg: Any = None) -> float:
     """Return the smallest relative distance of a pair from the far-field switch.
 
-    The pair set is target centroid against source panel (body, the mirror on
-    a half mesh, and the ground images). A value small against the
-    finite-difference step means that a pair can cross the switch.
+    The pair set is target centroid against source panel: the body, the
+    mirror on a half mesh, the wake strip panels, and in ground effect their
+    ground images. A value small against the finite-difference step means
+    that a pair can cross the switch.
     """
     from ventorum.panel3d.kernels import _precompute_geometry
 
     if not np.isfinite(unit.far_ratio):
         return float("inf")
-    geom = _precompute_geometry(unit.body_verts)
     targets = np.asarray(unit.centroids)
-    diam = np.asarray(geom.diameter)
-    sets = [(np.asarray(geom.far_centre), diam)]
+    panel_sets = [unit.body_verts]
     if unit.mesh.half:
-        mirror = np.asarray(geom.far_centre).copy()
-        mirror[:, 1] *= -1.0
-        sets.append((mirror, diam))
+        panel_sets.append(unit._body_verts_m)
+    ground = None
+    if cfg is not None:
+        panel_sets.append(cfg.wake.panels)
+        if unit.mesh.half and cfg.wake_panels_m is not None:
+            panel_sets.append(cfg.wake_panels_m)
+        ground = cfg.ground
+    sets = []
+    for panels in panel_sets:
+        if panels is None or len(panels) == 0:
+            continue
+        geom = _precompute_geometry(np.asarray(panels, dtype=np.float64))
+        sets.append((np.asarray(geom.far_centre), np.asarray(geom.diameter)))
     if ground is not None:
         normal, offset = np.asarray(ground[0], dtype=float), float(ground[1])
         for centre, panel_diam in list(sets):
@@ -645,7 +658,51 @@ def _host_pair(unit: PanelSolver, panels: np.ndarray, cols: tuple[int, ...],
     return pair_system(unit.centroids, panels, None, 1.0, sigma, far_ratio=far_ratio)
 
 
-def _ground_system(unit: PanelSolver, cfg: Any, parity: str) -> tuple[np.ndarray, np.ndarray]:
+def _far_mask_base(unit: PanelSolver, panels: np.ndarray) -> np.ndarray:
+    """Return the far-field mask of a panel set at the base geometry.
+
+    The targets are the collocation points of the solver, which do not move
+    with the flight condition.
+    """
+    from ventorum.panel3d.kernels import _far_mask, _precompute_geometry
+
+    geom = _precompute_geometry(np.asarray(panels, dtype=np.float64))
+    return _far_mask(np.asarray(unit.centroids, dtype=np.float64), geom, float(unit.far_ratio))
+
+
+def _frozen_pair(unit: PanelSolver, panels: np.ndarray, base_panels: np.ndarray,
+                 cols: tuple[int, ...], want_rhs: bool = True) -> tuple:
+    """Assemble one panel set with the near/far choice of the base geometry.
+
+    The far-field switch is a non-smooth choice between the exact and the
+    far formula. Assemble both formulas and select each pair with the mask
+    of the base geometry, so that the difference over the step is the
+    derivative of one smooth branch, also when a pair is within the step of
+    its switch.
+
+    Returns ``(C, R)``: the doublet potentials with shape (N, M) [-] and,
+    with *want_rhs*, the source sums with shape (N, K) in m^2/s per unit
+    onset.
+    """
+    from ventorum.panel3d.kernels import doublet_pair_matrix, source_potential
+
+    mask = _far_mask_base(unit, base_panels)
+    c = doublet_pair_matrix(unit.centroids, panels, None, 1.0, far_ratio=np.inf)
+    if mask.any():
+        c_far = doublet_pair_matrix(unit.centroids, panels, None, 1.0, far_ratio=0.0)
+        c = np.where(mask, c_far, c)
+    if not want_rhs:
+        return c, None
+    s = source_potential(unit.centroids, panels, far_ratio=np.inf)
+    if mask.any():
+        s_far = source_potential(unit.centroids, panels, far_ratio=0.0)
+        s = np.where(mask, s_far, s)
+    sigma = np.ascontiguousarray(unit._unit_sigma[:, list(cols)])
+    return c, s @ sigma
+
+
+def _ground_system(unit: PanelSolver, cfg: Any, parity: str,
+                   base_cfg: Any = None) -> tuple[np.ndarray, np.ndarray]:
     """Assemble one ground system on the host in float64.
 
     Returns ``(A, R)``: the doublet matrix with shape (N, N) [-] and the
@@ -653,6 +710,9 @@ def _ground_system(unit: PanelSolver, cfg: Any, parity: str) -> tuple[np.ndarray
     body, the mirror on a half mesh, their ground images and the wake strips
     with their images, as in :meth:`PanelSolver._ground_matrix`, but with
     the numpy kernels on the host for every backend. No factorization.
+
+    With *base_cfg* the near/far choice of every pair comes from that
+    configuration (frozen far-field mask, see :func:`_frozen_pair`).
     """
     from ventorum.panel3d.images import reflect_panels_plane
     from ventorum.panel3d.kutta import strip_influence_matrix
@@ -662,34 +722,64 @@ def _ground_system(unit: PanelSolver, cfg: Any, parity: str) -> tuple[np.ndarray
     normal, offset = cfg.ground
     half = bool(unit.mesh.half)
     body_m = unit._body_verts_m if half else None
-    mat_a = rhs = None
-    for panels, s in (
-        (unit.body_verts, 1.0),
-        (body_m, sign),
-        (reflect_panels_plane(unit.body_verts, normal, offset), 1.0),
-        (reflect_panels_plane(body_m, normal, offset) if half else None, sign),
-    ):
+    image = reflect_panels_plane(unit.body_verts, normal, offset)
+    image_m = reflect_panels_plane(body_m, normal, offset) if half else None
+    wake, wake_m = cfg.wake.panels, cfg.wake_panels_m
+    wake_g = reflect_panels_plane(wake, normal, offset)
+    wake_yg = reflect_panels_plane(wake_m, normal, offset) if wake_m is not None else None
+    if base_cfg is None:
+        base_image = base_image_m = None
+        base_wake = base_wake_m = base_wake_g = base_wake_yg = None
+    else:
+        b_normal, b_offset = base_cfg.ground
+        base_image = reflect_panels_plane(unit.body_verts, b_normal, b_offset)
+        base_image_m = reflect_panels_plane(body_m, b_normal, b_offset) if half else None
+        base_wake, base_wake_m = base_cfg.wake.panels, base_cfg.wake_panels_m
+        base_wake_g = reflect_panels_plane(base_wake, b_normal, b_offset)
+        base_wake_yg = (reflect_panels_plane(base_wake_m, b_normal, b_offset)
+                        if base_wake_m is not None else None)
+
+    def assemble(panels: np.ndarray | None, base_panels: np.ndarray | None,
+                 want_rhs: bool = True) -> tuple:
         if panels is None or len(panels) == 0:
+            return None, None
+        if base_panels is None:
+            return _host_pair(unit, panels, cols, unit.far_ratio, want_rhs)
+        return _frozen_pair(unit, panels, base_panels, cols, want_rhs)
+
+    mat_a = rhs = None
+    for panels, base_panels, s in (
+        (unit.body_verts, None, 1.0),
+        (body_m, None, sign),
+        (image, base_image, 1.0),
+        (image_m, base_image_m, sign),
+    ):
+        block, sums = assemble(panels, base_panels)
+        if block is None:
             continue
-        block, sums = _host_pair(unit, panels, cols, unit.far_ratio)
         mat_a = s * block if mat_a is None else mat_a + s * block
         rhs = s * sums if rhs is None else rhs + s * sums
     d_strip = None
-    wake_m = cfg.wake_panels_m
-    for panels, s in (
-        (cfg.wake.panels, 1.0),
-        (wake_m, sign),
-        (reflect_panels_plane(cfg.wake.panels, normal, offset), 1.0),
-        (reflect_panels_plane(wake_m, normal, offset) if wake_m is not None else None, sign),
+    for panels, base_panels, s in (
+        (wake, base_wake, 1.0),
+        (wake_m, base_wake_m, sign),
+        (wake_g, base_wake_g, 1.0),
+        (wake_yg, base_wake_yg, sign),
     ):
-        if panels is None or len(panels) == 0:
+        block, _ = assemble(panels, base_panels, False)
+        if block is None:
             continue
-        block, _ = _host_pair(unit, panels, cols, unit.far_ratio, want_rhs=False)
         block = strip_influence_matrix(block, cfg.wake.strip_panel_indices)
         d_strip = s * block if d_strip is None else d_strip + s * block
     if d_strip is not None:
         _fold_wake(mat_a, d_strip, cfg.wake)
     return mat_a, rhs
+
+
+def _config_of(unit: PanelSolver, condition: FlightCondition) -> Any:
+    """Return the configuration of one condition (wake geometry, no matrices)."""
+    key, wake_dir, ground = unit._config_key(condition, None)
+    return unit._new_config(key, wake_dir, ground)
 
 
 def _assemble_ground(unit: PanelSolver, condition: FlightCondition, parity: str) -> tuple:
@@ -699,28 +789,27 @@ def _assemble_ground(unit: PanelSolver, condition: FlightCondition, parity: str)
     at the ground plane of the condition, on the host in float64 (see
     :func:`_ground_system`). No factorization.
     """
-    key, wake_dir, ground = unit._config_key(condition, None)
-    cfg = unit._new_config(key, wake_dir, ground)
+    cfg = _config_of(unit, condition)
     return _ground_system(unit, cfg, parity), cfg
 
 
 def _ground_system_derivative(unit: PanelSolver, condition: FlightCondition, name: str,
-                              parity: str) -> tuple[np.ndarray, np.ndarray, float]:
+                              parity: str, base_cfg: Any) -> tuple[np.ndarray, np.ndarray, float]:
     """Return dA/dx and d(source sums)/dx of a ground system by central differences.
 
     The panel kernels are smooth in the plane offset and in the attitude, so
     a central difference of the float64 assembly is accurate to the square of
-    the step.
+    the step. The far-field mask is frozen at *base_cfg* (the base
+    condition), so a pair that is within the step of its switch keeps the
+    formula of the base geometry.
     """
     x0 = float(getattr(condition, name))
     scale = 1.0 if name in ("alpha", "beta") else max(abs(x0), 1.0e-2)
     step = _ASSEMBLY_STEP * scale
     plus = dataclasses.replace(condition, **{name: x0 + step})
     minus = dataclasses.replace(condition, **{name: x0 - step})
-    (a_p, rhs_p), _ = _assemble_ground(unit, plus, parity)
-    (a_m, rhs_m), _ = _assemble_ground(unit, minus, parity)
-    a_p, a_m = _to_host(a_p), _to_host(a_m)
-    rhs_p, rhs_m = _to_host(rhs_p), _to_host(rhs_m)
+    a_p, rhs_p = _ground_system(unit, _config_of(unit, plus), parity, base_cfg)
+    a_m, rhs_m = _ground_system(unit, _config_of(unit, minus), parity, base_cfg)
     return (a_p - a_m) / (2.0 * step), (rhs_p - rhs_m) / (2.0 * step), step
 
 
@@ -786,7 +875,7 @@ def _adjoint(case: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> tuple[d
         ground_deriv = None
         if cfg.ground is not None and name in _GROUND_INPUTS:
             ground_deriv = {
-                parity: _ground_system_derivative(unit, condition, name, parity)
+                parity: _ground_system_derivative(unit, condition, name, parity, cfg)
                 for parity in parities
             }
         direct = _direct_derivatives(case, outs, name)
@@ -884,14 +973,21 @@ def gradients_panel3d(
     unit = case["unit"]
     cfg = case["cfg"]
     precision = case["precision"]
-    margin = _far_margin(unit, cfg.ground)
+    margin = _far_margin(unit, cfg)
     notes = [
         "Discrete adjoint of the Morino 3D panel solve (Martins and Hwang 2013; "
         "Martins and Ning 2021, ch. 6).",
-        "The mesh, the wake and the far-field switch are frozen at the base geometry "
+        "The mesh and the wake are frozen at the base geometry, and so is the "
+        "near/far choice of every far-field pair in the assembly differences "
         f"(the closest pair is {margin:.3g} relative from its switch).",
         "The panel result has no profile drag: CD is the Trefftz induced drag.",
     ]
+    if margin < 10.0 * _ASSEMBLY_STEP:
+        notes.append(
+            f"The closest pair is {margin:.3g} relative from the far-field switch, below "
+            f"ten assembly steps ({10.0 * _ASSEMBLY_STEP:.3g}): central differences of the "
+            "production solve can disagree with this gradient there, because they cross "
+            "the switch. Use one-sided differences on the side away from it.")
     if cfg.ground is not None:
         notes.append(
             "Ground effect: the gradient call uses the direct LU (no Krylov). The "

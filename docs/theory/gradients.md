@@ -399,11 +399,16 @@ alpha, beta, V_inf and the rates. In ground effect the ground plane is normal to
 lift direction turned by the bank angle and the wake direction is the free stream
 projected on it, so `A`, `B sigma` and the Trefftz factors change with alpha, beta and
 h. Their derivatives are central differences of the assembly in float64 (the panel
-kernels and the mesh do not change with the condition), accurate to the square of the
-step. The far-field mask is frozen at the base geometry: it is a non-smooth switch
-between two formulas whose difference is the truncation error, and the derivative of
-the exact solution is the derivative of the selected formula. The result notes report
-the smallest relative distance of a pair from its switch.
+kernels and the mesh do not change with the condition), assembled on the host for
+every backend so that the precision of the production solve does not enter the
+differences. The far-field switch is a non-smooth choice between the exact and the
+far formula: a pair that crosses it inside the step would difference two formulas.
+The near/far choice of every pair (body, mirror, ground images, wake strip panels and
+their images) is therefore frozen at the base geometry on both sides of the
+difference, and the derivative is the one of the selected smooth branch. The result
+notes report the smallest relative distance of a pair from its switch, and warn when
+it is below ten assembly steps: there a central difference of the production solve
+can cross the switch and disagree with the gradient.
 
 On a half mesh the symmetric (u, w, q) and antisymmetric (v, p, r) systems solve the
 two parity parts of the doublets. The full-mesh vector is `[sym + asym, sym - asym]`,

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 import scipy.linalg
@@ -235,6 +237,68 @@ def test_panel_gradients_gpu_float32() -> None:
             assert diff <= 1e-3 * max(scale, 1e-12), (o, w, diff, scale)
 
 
+def _production_values(ac, cond, st) -> dict:
+    """Return the scalar outputs of one production panel solve."""
+    res = vt.analyze(ac, cond, st)
+    if isinstance(res, list):
+        res = res[0]
+    totals = res.totals
+    return {"CL": float(totals.CL), "Cm": float(totals.Cm), "CDi": float(totals.CDi)}
+
+
+def test_panel_ground_gradient_at_the_far_field_switch() -> None:
+    """Near the far-field switch the ground gradient is the frozen-mask derivative.
+
+    At phi=0.1, h=2.0 a pair is about 2.4e-7 relative from the switch. A
+    central difference with the assembly step (1e-6) crosses it, so it does
+    not give the derivative of the smooth branch (the mask flips inside the
+    step). With the frozen mask the gradient matches a central difference at
+    a step that does not cross (1e-7 relative) to the assembly accuracy, and
+    the result carries the note.
+    """
+    ac = vt.Aircraft(surfaces=[_wing()])
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=2.0, phi=0.1)
+    st = SolverSettings(solver_type="panel3d", n_panels=6, n_chord=5)
+    grad = vt.gradients(ac, cond, st, outputs=("CL", "CDi", "Cm"), wrt=("alpha", "h"))
+    assert any("cross the switch" in note for note in grad.notes)
+    for name in ("alpha", "h"):
+        x0 = float(getattr(cond, name))
+        step = 1e-7 * (1.0 if name == "alpha" else abs(x0))
+        plus = _production_values(ac, dataclasses.replace(cond, **{name: x0 + step}), st)
+        minus = _production_values(ac, dataclasses.replace(cond, **{name: x0 - step}), st)
+        for o in ("CL", "CDi", "Cm"):
+            fd = (plus[o] - minus[o]) / (2.0 * step)
+            rel = abs(grad.jacobian[o][name] - fd) / max(abs(fd), 1e-12)
+            assert rel <= 1e-5, (name, o, rel)
+
+
+def test_panel_ground_far_field_mask_frozen_is_a_no_op_away_from_the_switch() -> None:
+    """The frozen mask changes no assembly when no pair crosses the switch.
+
+    At a step far inside the margin (1e-8, margin 2.4e-7) the frozen
+    assembly is the production assembly; at the assembly step (1e-6) it is
+    not.
+    """
+    from ventorum.sensitivity.panel3d_adjoint import _config_of, _ground_system, _prepare_case, _solve_unit
+
+    ac = vt.Aircraft(surfaces=[_wing()])
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=2.0, phi=0.1)
+    st = SolverSettings(solver_type="panel3d", n_panels=6, n_chord=5)
+    case = _prepare_case(ac.clone(), cond, st.clone())
+    _solve_unit(case, ("h",), ("CL",))
+    unit, cfg = case["solver"], case["cfg"]
+    for step, crosses in ((1e-8, False), (1e-6, True)):
+        differences = []
+        for side in (-1.0, 1.0):
+            pert = dataclasses.replace(cond, h=float(cond.h) * (1.0 + side * step))
+            cfg_pert = _config_of(unit, pert)
+            a_frozen, rhs_frozen = _ground_system(unit, cfg_pert, "sym", base_cfg=cfg)
+            a_free, rhs_free = _ground_system(unit, cfg_pert, "sym")
+            differences.append(max(float(np.max(np.abs(a_frozen - a_free))),
+                                   float(np.max(np.abs(rhs_frozen - rhs_free)))))
+        assert (max(differences) > 0.0) == crosses
+
+
 @pytest.mark.gpu
 def test_panel_gradients_gpu_ground() -> None:
     """The GPU float32 ground adjoint meets the 1e-3 gate against the CPU float64 adjoint.
@@ -299,6 +363,6 @@ def test_panel_gradient_result_record() -> None:
     assert both.jacobian["CD"]["alpha"] == both.jacobian["CDi"]["alpha"]
     assert res.n_adjoint == 3
     assert res.method == "adjoint"
-    assert any("far-field switch" in n for n in res.notes)
+    assert any("near/far choice" in n for n in res.notes)
     # The aircraft of the caller is not changed.
     assert ac.surfaces[0].semi_span == 3.0
