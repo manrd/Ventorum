@@ -429,7 +429,9 @@ of Katz and Plotkin in PyTorch. The host selects the exposed surfaces
 and the quadrature intervals. The GPU computes the strengths and sums
 the transverse velocities for each flight condition. In ground effect the
 same code adds the image wash and the image loads of the first reflection,
-with the plane of each case as a tensor. The body terms stay in float64;
+with the plane of each case as a tensor. A batch uses the plane of its nearest
+case for the host quadrature and the clearance check; the other cases are only
+over-refined. The body terms stay in float64;
 the lattice system uses the selected precision. The lattice uses
 this wash at the control and force points and at the strip stations for
 the local dynamic pressure and angle. The solver adds the isolated forces
