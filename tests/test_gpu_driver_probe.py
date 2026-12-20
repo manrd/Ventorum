@@ -49,6 +49,17 @@ def fresh_status(monkeypatch):
     monkeypatch.delenv("VENTORUM_GPU_PROBE", raising=False)
 
 
+@pytest.fixture
+def torch_not_imported(monkeypatch):
+    """Hide an imported PyTorch, so the check sees a process that has not imported it.
+
+    Another test file of the same session can import PyTorch first; the check
+    then keeps the PyTorch answer by design, and these tests would depend on the
+    order of the test files.
+    """
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+
+
 def _driver_present(monkeypatch) -> None:
     """Make the driver check find a driver, also before the check exists."""
     monkeypatch.setattr(gpu, "_driver_library", lambda: "test-driver", raising=False)
@@ -120,7 +131,7 @@ def test_info_keeps_the_unavailable_fields(fresh_status, monkeypatch):
 
 
 @pytest.mark.parametrize("platform", ["win32", "linux"])
-def test_driver_check_needed_on_windows_and_linux(fresh_status, monkeypatch, platform):
+def test_driver_check_needed_on_windows_and_linux(fresh_status, torch_not_imported, monkeypatch, platform):
     """The check runs on Windows and Linux when nothing forces the PyTorch answer."""
     monkeypatch.setattr(sys, "platform", platform)
     assert gpu._driver_check_needed() is True
@@ -245,7 +256,7 @@ def test_macos_keeps_the_pytorch_answer(fresh_status, monkeypatch):
     assert gpu._check() == (False, "PyTorch finds no GPU (CUDA or ROCm).")
 
 
-def test_no_driver_reason_is_cached(fresh_status, monkeypatch):
+def test_no_driver_reason_is_cached(fresh_status, torch_not_imported, monkeypatch):
     """The driver check runs once per process, and the reason is kept."""
     monkeypatch.setattr(sys, "platform", "win32")
     calls = []
