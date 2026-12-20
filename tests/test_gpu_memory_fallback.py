@@ -1,0 +1,187 @@
+"""A short GPU device memory falls back to the CPU with a warning.
+
+The owner decided that a case that needs more memory than is available is not
+refused: Ventorum warns and solves it. These tests patch the device memory
+estimate, so the fallback runs without a large allocation. The tests marked
+gpu need CUDA for the real GPU path; the others patch the estimate only.
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum import gpu
+from ventorum.gpu import memory
+from ventorum.panel3d import gpu as panel_gpu
+from ventorum.solvers.panel3d import PanelMethodSolver
+from ventorum.utils import validation
+
+
+def _wing(n_panels: int = 6):
+    return vt.LiftingSurface(
+        semi_span=3.0,
+        sections=[vt.WingSection(0.0, 1.0, shape="0012"), vt.WingSection(1.0, 1.0, shape="0012")],
+        n_panels=n_panels,
+    )
+
+
+def _memory_warnings(caught) -> list:
+    return [w for w in caught if "memory" in str(w.message).lower()]
+
+
+# ------------------------------------------------------------------ CPU tests
+def test_check_solve_memory_on_the_gpu_uses_device_memory_and_precision(monkeypatch):
+    """A GPU check counts float32 or float64 arrays against the free device memory."""
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 3 * 10**6)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**12)
+    n = 500
+    count = validation.DENSE_WORK_MATRICES["vlm"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32")
+        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float64")
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    # float32 fits (4 * n^2 * count < 3 MB), float64 does not (8 * n^2 * count).
+    assert 8 * n**2 * count > 3 * 10**6 > 4 * n**2 * count
+    assert len(messages) == 1
+    assert f"{8 * n**2 * count} bytes" in messages[0]
+    assert "device memory" in messages[0] and "float64" in messages[0]
+
+
+def test_check_solve_memory_on_the_cpu_is_unchanged(monkeypatch):
+    """Without a GPU device the check keeps the physical memory and float64."""
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**6)
+    called = []
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: called.append(True) or 10**12)
+    with pytest.warns(RuntimeWarning, match="float64"):
+        validation.check_solve_memory(300, "vlm", device="cpu")
+    assert not called
+
+
+def test_forced_gpu_setting_checks_the_device(monkeypatch):
+    """VENTORUM_DEVICE=gpu makes the check use the device memory without a hint."""
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    with pytest.warns(RuntimeWarning, match="device memory"):
+        validation.check_solve_memory(10, "vlm")
+
+
+def test_device_memory_short_text_and_reason():
+    """The error text and the dispatch reason give the estimate, the free memory and the device."""
+    exc = memory.DeviceMemoryShort("The test system", 2 * 2**20, 2**20, "cuda:0", hint="A hint.")
+    assert isinstance(exc, MemoryError)
+    assert "2.0 MiB" in exc.message() and "1.0 MiB" in exc.message() and "cuda:0" in exc.message()
+    assert exc.message().endswith("A hint.")
+    reason = memory.device_memory_reason(exc)
+    assert "device memory short" in reason and "solved on the cpu" in reason
+    assert "2.0 MiB" in reason and "1.0 MiB" in reason
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        assert memory.warn_device_memory_fallback(exc, "The test solve") == reason
+
+
+def test_is_out_of_memory_sees_a_device_memory_short():
+    from ventorum.gpu.pipeline import is_out_of_memory
+
+    assert is_out_of_memory(memory.DeviceMemoryShort("x", 2, 1, "cuda:0"))
+    assert not is_out_of_memory(ValueError("not a memory error"))
+
+
+# ------------------------------------------------------------------ GPU tests
+@pytest.mark.gpu
+def test_lattice_pipeline_falls_back_on_short_device_memory(monkeypatch):
+    """The lattice GPU path tries once more after a release, then solves on the CPU with the reason."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.gpu import pipeline
+    from ventorum.solvers.factory import make_solver
+
+    calls = []
+
+    def short(*args, **kwargs):
+        calls.append(True)
+        raise memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+
+    monkeypatch.setattr(pipeline, "_solve_group", short)
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, n_chord=1, max_iterations=8)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver("vlm")
+    ref_point = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, condition, None, ref_point)
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
+                                      aircraft.c_ref, ref_point=ref_point)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "device memory short" in dispatch["reason"] and "solved on the cpu" in dispatch["reason"]
+    assert len(calls) == 2
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    cpu = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
+                               aircraft.c_ref, ref_point=ref_point)
+    assert result.totals.CL == cpu.totals.CL
+    np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+
+
+@pytest.mark.gpu
+def test_panel_solve_falls_back_to_the_cpu(monkeypatch):
+    """A 3D panel GPU solve with short device memory runs on the CPU with one warning.
+
+    The CPU result is the result of a CPU run of the same case (same backend)
+    bit for bit.
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend="gpu")
+    real_free = panel_gpu.free_device_bytes
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = PanelMethodSolver().solve(wing, condition, settings)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", real_free)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "device memory short" in dispatch["reason"] and "solved on the cpu" in dispatch["reason"]
+    warnings_text = [str(w.message) for w in caught if "falls back to the CPU" in str(w.message)]
+    assert warnings_text and "device memory" in warnings_text[0].lower()
+    cpu_settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend=dispatch["backend"])
+    cpu = PanelMethodSolver().solve(wing, condition, cpu_settings)
+    np.testing.assert_array_equal(result.details["cp"], cpu.details["cp"])
+    assert result.totals.CL == cpu.totals.CL
+
+
+@pytest.mark.gpu
+def test_panel_solve_that_fits_is_unchanged(monkeypatch):
+    """Enough device memory gives the same GPU result as before the check."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend="gpu")
+    plain = PanelMethodSolver().solve(wing, condition, settings)
+    assert plain.details["dispatch"]["device"] == "gpu"
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**12)
+    checked = PanelMethodSolver().solve(wing, condition, settings)
+    assert checked.details["dispatch"]["device"] == "gpu"
+    np.testing.assert_array_equal(plain.details["cp"], checked.details["cp"])
+
+
+@pytest.mark.gpu
+def test_panel_device_memory_message_names_the_largest_fit(monkeypatch):
+    """The message of the panel device check names the largest system that fits."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    n = 400
+    need = panel_gpu.required_bytes(n, "float32", n_systems=1, half=True, assembly="fused")
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: need // 2)
+    with pytest.raises(MemoryError, match="largest system that fits is about"):
+        panel_gpu.check_device_memory(n, "float32", n_systems=1, half=True, assembly="fused")

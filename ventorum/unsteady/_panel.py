@@ -284,15 +284,18 @@ class _PanelMarch:
             )
 
         if self.device == "gpu":
-            from ventorum import gpu
-            from ventorum.gpu.panel_march import GPUPanelStepper, _MarchMemoryError
+            from ventorum.gpu import memory as gpu_memory
+            from ventorum.gpu.memory import DeviceMemoryShort
+            from ventorum.gpu.panel_march import GPUPanelStepper
 
             try:
                 self.core = build(GPUPanelStepper, precision=self.precision, n_steps=self.n_steps)
-            except _MarchMemoryError as exc:
-                if settings.panel_backend != "auto" or gpu.get_device() != "auto":
-                    raise
-                self.dispatch = _auto_cpu_backend()[0], "cpu", "float64", f"GPU memory check failed. {exc}"
+            except DeviceMemoryShort as exc:
+                # A short device memory is not a refusal (owner decision):
+                # fall back to the CPU with one warning, also for a GPU that
+                # the user forced.
+                reason = gpu_memory.warn_device_memory_fallback(exc, "The source-doublet march")
+                self.dispatch = _auto_cpu_backend()[0], "cpu", "float64", reason
                 self.backend, self.device, self.precision, _ = self.dispatch
         if self.device == "cpu":
             self.core = build(_PanelStepper)

@@ -1851,11 +1851,21 @@ def _device_response(lattice, solver, model, condition, ground, wd, ref_point, u
         work = pipeline.work_estimate(lattice, n_cases, in_ground)
         use, reason = gpu.use_gpu(work, solver.name, n_cases, n, return_reason=True)
     if use:
+        from ventorum.gpu.memory import DeviceMemoryShort
         from ventorum.gpu.viscous_lattice import prepare
 
         precision = gpu.get_precision()
         umap = _unknown_map(lattice, condition, ground, use_sym)
-        response = prepare(lattice, model, condition, ground, wd, ref_point, umap, precision, two_variable)
+        try:
+            response = prepare(lattice, model, condition, ground, wd, ref_point, umap, precision, two_variable)
+        except DeviceMemoryShort as exc:
+            # A short device memory is not a refusal (owner decision): the
+            # case goes to the CPU path with one warning.
+            from ventorum.gpu import memory as gpu_memory
+
+            reason = gpu_memory.warn_device_memory_fallback(exc, "The viscous lattice solve")
+            gpu.memory.trim()
+            return None, _cpu_dispatch(n, 1, reason, solver.name)
         if response is not None:
             return response, dict(device="gpu", precision=precision, reason=reason,
                                   backends=pipeline._backends(solver.name), profile=active_profile() is not None,

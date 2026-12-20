@@ -115,6 +115,7 @@ from ventorum.geometry.lattice import (
     surface_edge_geometry,
     surface_reference_line,
 )
+from ventorum.gpu.memory import DeviceMemoryShort
 from ventorum.panel3d.images import (
     check_ground_clearance,
     ground_plane_parameters,
@@ -2234,6 +2235,8 @@ class PanelMethodSolver(BaseSolver):
         *,
         ground: GroundPlane | None = None,
         ref_point: np.ndarray | None = None,
+        _force_cpu: bool = False,
+        _fallback_reason: str | None = None,
     ) -> SolverResult | list[SolverResult]:
         """Solve one flight condition or a sequence of conditions.
 
@@ -2395,7 +2398,6 @@ class PanelMethodSolver(BaseSolver):
             )
         mesh = geometry.mesh
         n_panels_total = geometry.n_panels
-        check_solve_memory(n_panels_total, "panel3d")
         surface_strip_maps = geometry.strip_maps
         # Each call gets its own strip data and mesh statistics: the results
         # hold these arrays, and the cached ones must not change.
@@ -2412,9 +2414,19 @@ class PanelMethodSolver(BaseSolver):
             if g is not None
         }
         n_configs = len(ground_keys) + (1 if any(g is None for g in grounds) else 0)
+        if _force_cpu:
+            # Second pass after a short device memory: solve on the CPU.
+            settings = settings.clone()
+            settings.panel_backend = _auto_cpu_backend()[0]
         backend, device, precision, reason = self._resolve_backend(
             settings, n_panels_total, n_configs, bool(ground_keys)
         )
+        # The dense systems of a GPU solve live in device memory: check that
+        # memory with the element size of the precision (a host check with
+        # float64 would not be the right limit).
+        check_solve_memory(n_panels_total, "panel3d", device=device, dtype=precision)
+        if _fallback_reason:
+            reason = f"{reason}; {_fallback_reason}"
         t0 = time.perf_counter()
         solver_class = PanelSolver
         if coupling is not None and not coupling.moment_only and backend == "gpu":
@@ -2458,6 +2470,7 @@ class PanelMethodSolver(BaseSolver):
         mesh_stats["gradient_stencil"] = dict(solver.gradient_stencil_stats)
         factorizations_before = int(solver.factorization_count)
         solve_ok = False
+        fallback_exc = None
         try:
             # Use the physical span also when the user sets another b_ref.
             # The solver has resolved the default length from the mesh here.
@@ -2700,8 +2713,22 @@ class PanelMethodSolver(BaseSolver):
 
                 results.append(result)
             solve_ok = True
+        except DeviceMemoryShort as exc:
+            if _force_cpu:
+                raise
+            # A short device memory is not a refusal (owner decision): solve
+            # the same case on the CPU with one warning. Leave the handler
+            # before the second pass, so the traceback and its tensors are free.
+            fallback_exc = exc.with_traceback(None)
         finally:
             panel_cache.release(lease, solve_ok)
+        if fallback_exc is not None:
+            from ventorum.gpu import memory as gpu_memory
+
+            reason = gpu_memory.warn_device_memory_fallback(fallback_exc, "The 3D panel solve")
+            del fallback_exc
+            return self.solve(aircraft, condition, settings, ground=ground, ref_point=ref_point,
+                              _force_cpu=True, _fallback_reason=reason)
 
         if estimate_mesh_error:
             # Keep the default base reuse and pass explicit inputs to every level.

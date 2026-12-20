@@ -57,6 +57,92 @@ _lock = threading.Lock()
 _limit: int | None = None
 
 
+class DeviceMemoryShort(MemoryError):
+    """A dense work space does not fit in the free memory of the GPU.
+
+    The owner decided (decision of 2026-12-19: a case that needs more memory
+    than is available is not refused; Ventorum warns and solves it): the GPU
+    paths fall back to the CPU with one warning when this error is raised.
+
+    Parameters
+    ----------
+    what : str
+        Name of the solve or of the array, for the message.
+    need_bytes : int
+        Estimated device memory [B].
+    free_bytes : int
+        Free device memory at the check [B].
+    device : str or object
+        The device, for the message.
+    hint : str or None, optional
+        One more sentence, for example the largest size that would fit.
+
+    Attributes
+    ----------
+    what : str
+        Name of the solve or of the array.
+    need_bytes : int
+        Estimated device memory [B].
+    free_bytes : int
+        Free device memory at the check [B].
+    device : str or object
+        The device.
+    hint : str or None
+        One more sentence or None.
+    """
+
+    def __init__(self, what: str, need_bytes: int, free_bytes: int, device: Any, hint: str | None = None):
+        self.what = str(what)
+        self.need_bytes = int(need_bytes)
+        self.free_bytes = int(free_bytes)
+        self.device = device
+        self.hint = hint
+        super().__init__(self.message())
+
+    def message(self) -> str:
+        """Return the message of the error (the estimate, the free memory and the device)."""
+        text = (f"{self.what} needs about {self.need_bytes / 2**20:.1f} MiB of device memory, "
+                f"but only {self.free_bytes / 2**20:.1f} MiB is free on {self.device}.")
+        return text if not self.hint else f"{text} {self.hint}"
+
+
+def device_memory_reason(exc: DeviceMemoryShort) -> str:
+    """Return the dispatch-record reason of a CPU fallback after short device memory.
+
+    Parameters
+    ----------
+    exc : DeviceMemoryShort
+        The error of the device memory check.
+
+    Returns
+    -------
+    str
+        One sentence with the estimate, the free memory and the device.
+    """
+    return (f"gpu: device memory short ({exc.what}: about {exc.need_bytes / 2**20:.1f} MiB needed, "
+            f"{exc.free_bytes / 2**20:.1f} MiB free on {exc.device}); solved on the cpu")
+
+
+def warn_device_memory_fallback(exc: DeviceMemoryShort, where: str = "the solve") -> str:
+    """Warn that *where* falls back to the CPU, and return the dispatch-record reason.
+
+    Parameters
+    ----------
+    exc : DeviceMemoryShort
+        The error of the device memory check.
+    where : str, optional
+        Name of the solve for the warning. Default "the solve".
+
+    Returns
+    -------
+    str
+        The reason of :func:`device_memory_reason`.
+    """
+    warnings.warn(f"{exc.message()} {where} falls back to the CPU.",
+                  RuntimeWarning, stacklevel=3)
+    return device_memory_reason(exc)
+
+
 def parse_bytes(text: str) -> int:
     """Return the number of bytes that *text* gives.
 
@@ -167,6 +253,31 @@ def get_cache_limit() -> int:
                            f"Invalid value {raw!r} of the environment variable {ENV_CACHE_BYTES} ({exc}). "
                            f"Ventorum uses {CACHE_FRACTION:g} of the total GPU memory.")
     return int(CACHE_FRACTION * _total_memory())
+
+
+def free_device_bytes(device=None) -> int:
+    """Return the free device memory [B] (driver free plus unused cached blocks).
+
+    The query is the one of the 3D panel device helper
+    (:func:`ventorum.panel3d.gpu.free_device_bytes`), so every GPU path
+    measures the same value. Without a usable GPU the result is 0.
+
+    Parameters
+    ----------
+    device : optional
+        CUDA device. None selects the current CUDA device.
+
+    Returns
+    -------
+    int
+        Free device memory [B], or 0 without a GPU.
+    """
+    from ventorum.panel3d.gpu import free_device_bytes as _free_device_bytes
+
+    try:
+        return int(_free_device_bytes(device))
+    except RuntimeError:
+        return 0
 
 
 def _is_gpu_key(key: Any) -> bool:

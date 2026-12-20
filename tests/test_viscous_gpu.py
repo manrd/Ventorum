@@ -286,14 +286,23 @@ def test_nonlinear_lifting_line_reads_its_own_polars(cuda, precision):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("model", ["vlm", "panel3d"])
-def test_memory_refusal_and_release(cuda, monkeypatch, model):
+def test_memory_fallback_and_release(cuda, monkeypatch, model):
+    """A short device memory falls back to the CPU with a warning; the GPU data are released after."""
     import torch
 
     args = _case(model)
     with monkeypatch.context() as patch:
         patch.setattr(panel_gpu, "free_device_bytes", lambda device: 1)
-        with pytest.raises(MemoryError, match="MiB"):
-            solve_viscous(*args, model=model)
+        with pytest.warns(RuntimeWarning, match="device memory"):
+            result = solve_viscous(*args, model=model)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "device memory short" in dispatch["reason"]
+    gpu.set_device("cpu")
+    cpu = solve_viscous(*args, model=model)
+    gpu.set_device("gpu")
+    field = "cp" if model == "panel3d" else "gamma"
+    np.testing.assert_array_equal(result.details[field], cpu.details[field])
     factors = []
     factor = torch.linalg.lu_factor
 
@@ -310,7 +319,6 @@ def test_memory_refusal_and_release(cuda, monkeypatch, model):
     assert gpu.memory.cache_bytes() == 0
     assert factors and all(ref() is None for ref in factors)
     repeated = solve_viscous(*args, model=model)
-    field = "cp" if model == "panel3d" else "gamma"
     np.testing.assert_array_equal(result.details[field], repeated.details[field])
 
 

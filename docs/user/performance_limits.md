@@ -531,6 +531,24 @@ tuned default and one eighth of the available memory (256 MiB for the lattice
 and lifting-line batches), so the stack of a batch does not grow with the
 number of cases.
 
+On a GPU solve the dense arrays live in the device memory, and their element
+size is the one of the selected precision (4 bytes in float32, 8 in float64).
+The check of such a solve therefore compares the estimate with the free device
+memory, and the warning names the device memory. The device is known when the
+device setting is forced to `"gpu"` (the check then runs at every entry point),
+and always after the GPU dispatch decision (the GPU paths check again before
+they allocate). The early checks of the `"auto"` setting still compare with the
+host memory, because the device is not known before the dispatch.
+
+When the free device memory is below the estimate, the GPU path does not
+refuse the case: it warns once and solves the case on the CPU (owner decision:
+a case that needs more memory than is available is not refused). This holds
+for a GPU that the user forced too. The warning gives the estimate, the free
+device memory and the device. The dispatch record gives the same reason
+(`details["dispatch"]["reason"]`), and the CPU result is the result of a CPU
+run of the same case. This covers the lattice, lifting-line, viscous and 3D
+panel solves and the time marches.
+
 ## Batch memory caps
 
 The lattice and lifting-line batch solvers keep the dense matrices of one

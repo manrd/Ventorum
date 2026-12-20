@@ -326,10 +326,13 @@ def test_pressure_march(cuda, precision, section, start, monkeypatch):
         _roundoff(getattr(result, key), getattr(expected, key), scale_floor=1.0)
 
 
-def test_device_memory_refusal(cuda, monkeypatch):
+def test_device_memory_fallback(cuda, monkeypatch):
+    """A short device memory falls back to the CPU with a warning (owner decision)."""
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda *args: 1)
-    with pytest.raises(MemoryError, match="MiB"):
-        vt.time_response(_wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03), _settings(), n_steps=3)
+    with pytest.warns(RuntimeWarning, match="device memory"):
+        result = vt.time_response(_wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03),
+                                  _settings(), n_steps=3)
+    assert (result.device, result.precision) == ("cpu", "float64")
 
 
 def test_body_without_wake(cuda):
@@ -494,8 +497,10 @@ def test_auto_device_memory_fallback(cuda, monkeypatch, case):
     assert not any("ran on the GPU" in note for note in result.notes)
     reference = run(ac, cond, _settings("numba"), **kw)
     _roundoff(result.CL, reference.CL)
-    with pytest.raises(MemoryError, match="MiB"):
-        run(ac, cond, _settings("gpu"), **kw)
+    with pytest.warns(RuntimeWarning, match="device memory"):
+        forced = run(ac, cond, _settings("gpu"), **kw)
+    assert (forced.device, forced.precision) == ("cpu", "float64")
+    np.testing.assert_array_equal(forced.CL, reference.CL)
 
 
 def test_indicial_mean_memory_fallback(cuda, monkeypatch):

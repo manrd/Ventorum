@@ -23,12 +23,20 @@ from ventorum.aero.loads import (
 from ventorum.aero.polar_table import _SourcePolar
 from ventorum.core.datatypes import LinearAirfoil, TabulatedAirfoil
 from ventorum.gpu import engine
+from ventorum.gpu.memory import DeviceMemoryShort
 from ventorum.panel3d import gpu as panel_gpu
 from ventorum.solvers.core import _vlm_rhs
 
 
 def _check_memory(lattice, model, n, precision, two_variable):
-    """Check the dense storage [B] before the first allocation."""
+    """Check the dense storage [B] before the first allocation.
+
+    Raises
+    ------
+    ventorum.gpu.memory.DeviceMemoryShort
+        If the dense systems do not fit in the free device memory. The
+        caller falls back to the CPU with one warning.
+    """
     item = 4 if precision == "float32" else 8
     columns = 1 + (n // lattice.n_chord) * (2 if two_variable else 1)
     # Fixed and case influences. The lifting line keeps three velocity
@@ -43,9 +51,10 @@ def _check_memory(lattice, model, n, precision, two_variable):
             need += fixed
     free = panel_gpu.free_device_bytes(engine.DEVICE)
     if need > free:
-        raise MemoryError(
-            f"The viscous lattice needs about {need / 2**20:.1f} MiB for the dense systems. "
-            f"Only {free / 2**20:.1f} MiB is free on {engine.DEVICE}."
+        raise DeviceMemoryShort(
+            f"The viscous lattice ({model}) with {int(n)} unknowns",
+            need, free, engine.DEVICE,
+            hint="Use a smaller case or a GPU with more memory.",
         )
 
 

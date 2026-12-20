@@ -26,8 +26,10 @@ inside the functions, so importing this module never loads them.
 The precision follows the Ventorum device and precision selection (see
 :mod:`ventorum.gpu`): ``dtype=None`` uses :func:`ventorum.gpu.get_precision`
 (float32 on consumer GPUs is accepted, no forced float64). The dense matrix
-must fit in the free device memory; otherwise the solve is refused with a
-clear error that reports the size (no silent fallback to the CPU).
+must fit in the free device memory; otherwise the check raises
+:class:`ventorum.gpu.memory.DeviceMemoryShort`, and the solve falls back to
+the CPU with one warning (the owner decided that a case that needs more
+memory than is available is not refused; see :mod:`ventorum.gpu.memory`).
 
 Published sources
 -----------------
@@ -53,6 +55,8 @@ Conventions
 from __future__ import annotations
 
 import numpy as np
+
+from ventorum.gpu.memory import DeviceMemoryShort
 
 __all__ = [
     "add_wake_influence",
@@ -381,6 +385,24 @@ def free_device_bytes(device=None) -> int:
     return int(free) + max(cached, 0)
 
 
+def _largest_panels_that_fit(free: int, n_panels: int, dtype, **options) -> int:
+    """Return the largest panel count whose estimate fits *free* bytes [B] (at most *n_panels*).
+
+    The estimate grows with the square of the count, so the first guess
+    scales the count of the solve by ``sqrt(free / need)``. A few steps
+    correct the linear terms of the estimate.
+    """
+    need = required_bytes(n_panels, dtype, **options)
+    if need <= 0:
+        return int(n_panels)
+    n = int(int(n_panels) * (max(int(free), 0) / need) ** 0.5)
+    while n > 0 and required_bytes(n, dtype, **options) > free:
+        n = int(n * 0.98)
+    while required_bytes(n + 1, dtype, **options) <= free:
+        n += 1
+    return n
+
+
 def check_device_memory(
     n_panels: int,
     dtype,
@@ -392,7 +414,7 @@ def check_device_memory(
     body_cached: bool = False,
     assembly: str = "parts",
 ) -> None:
-    """Refuse the solve when the dense systems do not fit in free memory.
+    """Check that the dense systems fit in free memory; raise when they do not.
 
     Parameters
     ----------
@@ -417,9 +439,11 @@ def check_device_memory(
     ------
     RuntimeError
         If no CUDA GPU is available.
-    MemoryError
+    DeviceMemoryShort
         If the dense systems do not fit in the free device memory. The
-        message reports the required and the free size.
+        message reports the required size, the free size and the largest
+        system that fits. It is a ``MemoryError``: the caller falls back to
+        the CPU with one warning.
     """
     dev = resolve_device(device)
     need = required_bytes(
@@ -434,11 +458,13 @@ def check_device_memory(
     # The kept float64 matrices of the residuals give way to a new system.
     free = _usable_bytes(dev, need)
     if need > int(free):
-        raise MemoryError(
-            f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
-            f"the dense {int(n_panels)} x {int(n_panels)} system, but only "
-            f"{int(free) / 2**20:.1f} MiB is free on {dev}. Use a coarser "
-            "mesh or a GPU with more memory."
+        largest = _largest_panels_that_fit(int(free), n_panels, dtype, n_systems=n_systems, half=half,
+                                          ground=ground, body_cached=body_cached, assembly=assembly)
+        raise DeviceMemoryShort(
+            f"The gpu panel backend for the dense {int(n_panels)} x {int(n_panels)} system",
+            need, free, dev,
+            hint=(f"The largest system that fits is about {largest} x {largest} panels. "
+                  "Use a coarser mesh or a GPU with more memory."),
         )
 
 
@@ -484,11 +510,10 @@ def influence_matrices_device(
     need = 2 * n_targets * n_sources * item
     free = free_device_bytes(dev)
     if need > free:
-        raise MemoryError(
-            f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
-            f"the {n_targets} x {n_sources} influence matrices, but only "
-            f"{free / 2**20:.1f} MiB is free on {dev}. Use a coarser mesh "
-            "or a GPU with more memory."
+        raise DeviceMemoryShort(
+            f"The gpu panel backend influence matrices ({n_targets} x {n_sources})",
+            need, free, dev,
+            hint="Use a coarser mesh or a GPU with more memory.",
         )
     return influence_matrices_k(
         collocation, panels, far_ratio=far_ratio, device=dev, dtype=torch_dtype
@@ -545,11 +570,10 @@ def _check_pair_memory(dev, n_targets: int, n_sources: int, item: int, item_asse
     need += 8 * n_targets * N_ONSETS * (-(-n_sources // kmod.RHS_CHUNK))
     free = _usable_bytes(dev, need)
     if need > free:
-        raise MemoryError(
-            f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
-            f"the {n_targets} x {n_sources} pair matrix, but only "
-            f"{free / 2**20:.1f} MiB is free on {dev}. Use a coarser mesh "
-            "or a GPU with more memory."
+        raise DeviceMemoryShort(
+            f"The gpu panel backend pair matrix ({n_targets} x {n_sources})",
+            need, free, dev,
+            hint="Use a coarser mesh or a GPU with more memory.",
         )
 
 
@@ -722,10 +746,9 @@ def doublet_pair_matvec_device(
     need = min(kmod.BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * (n_targets + n_sources) * n_cols
     free = _usable_bytes(dev, need)
     if need > free:
-        raise MemoryError(
-            f"The gpu panel backend needs about {need / 2**20:.1f} MiB for the float64 "
-            f"residual of the {n_targets} x {n_sources} pair matrix, but only "
-            f"{free / 2**20:.1f} MiB is free on {dev}."
+        raise DeviceMemoryShort(
+            f"The gpu panel backend float64 residual of the {n_targets} x {n_sources} pair matrix",
+            need, free, dev,
         )
     return doublet_pair_matvec_k(points, panels_a, panels_b, sign, x, far_ratio=far_ratio, device=dev)
 
