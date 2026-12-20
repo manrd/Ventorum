@@ -465,7 +465,10 @@ chunks, and the results are the same: each case does the same operations in
 a chunk as in one stack. The lifting-line batch is bit-identical. The VLM
 batch is bit-identical in free air and agrees to round-off in ground
 effect, where the fixed part and the wake part of the matrix are added in a
-different order.
+different order. A ground chunk of one case does not use the shared
+fixed-part kernel cache, so it also agrees only to round-off. The
+difference comes from the chunk size and not from the chunk loop: a direct
+batch call with several ground cases is bit-identical for every chunk size.
 
 Before a batch allocates, it estimates one case (matrix and factor). If one
 case needs more than half of the available memory, Ventorum gives a
