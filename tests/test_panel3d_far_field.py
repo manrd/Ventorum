@@ -260,6 +260,31 @@ def test_numba_far_field_parity(far_ratio):
         assert _rel(ref, got) < 1e-12
 
 
+@pytest.mark.parametrize("backend", ["numpy", "numba",
+                                    pytest.param("warp", marks=pytest.mark.gpu),
+                                    pytest.param("torch", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("far_ratio", [5.0, 8.0])
+def test_influence_matrices_backend_forwards_the_far_ratio(backend, far_ratio):
+    """The backend selector gives the kernel result at the requested far ratio."""
+    if backend == "numba":
+        kn = pytest.importorskip("ventorum.panel3d.kernels_numba")
+        if not kn.HAVE_NUMBA:
+            pytest.skip("Numba is not installed.")
+    if backend in ("warp", "torch"):
+        _need_kernels(backend)
+    pans, _, pts, _ = _random_panels()
+    ref_b, ref_c = K.influence_matrices(pts, pans, far_ratio=far_ratio)
+    got_b, got_c = K.influence_matrices_backend(pts, pans, backend=backend, far_ratio=far_ratio)
+    if backend in ("warp", "torch"):
+        got_b, got_c = got_b.cpu().numpy(), got_c.cpu().numpy()
+    assert _rel(ref_b, got_b) < 1e-12
+    assert _rel(ref_c, got_c) < 1e-12
+    # The two ratios must give different matrices, so the check above proves
+    # that the selector forwards the ratio and does not use the kernel default.
+    other_b, _ = K.influence_matrices(pts, pans, far_ratio=8.0 if far_ratio == 5.0 else 5.0)
+    assert not np.array_equal(ref_b, other_b)
+
+
 def _need_cuda():
     """Skip the test when PyTorch, a GPU or the panel kernels of the selected backend are missing."""
     from ventorum import gpu
