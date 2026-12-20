@@ -115,6 +115,14 @@ skin above the ground give trust notes. Check both before you use a load
 history. See the [panel convergence checks](../theory/ventorum_3dp.md#resolution-and-checks)
 for the known error in the incidence-rate pitching moment.
 
+`SolverSettings.panel_gust_froude_krylov` (default False) adds the
+Froude-Krylov load of a uniform gust on the body to the integrated loads of
+the panel march: `rho V dw/dt` [N] at the volume centroid, with its moment.
+The default keeps the previous results. The term is added only where the
+gust is uniform in space; a spatial gust gives a trust note instead. The
+volume and centroid come from the closed mean mesh. See
+[the body system and wake](../theory/ventorum_3dp.md#body-system-and-wake).
+
 Panel `CD` is the near-field pressure drag. With `store="strengths"`, the
 last valid sample gives `cp` [-], `sigma_body` [m/s], `mu_body` and
 `mu_wake` [m^2/s], and `wake_corners` [m]. Wake rows start at the trailing
@@ -142,6 +150,7 @@ res_shear = vt.time_response(aircraft, cond_ge, settings, n_steps=48, gust=vt.wi
 - `direction` accepts `"vertical"` (`lift_direction(alpha)` in free air or `ground.normal` in ground effect; positive upward), `"head"` (along the mean free stream `d_0`; positive adds airspeed), `"side"` (towards the right wingtip), or a unit 3-vector in geometry axes.
 - `wind_shear` models horizontal winds (`"head"`, `"side"`, or a unit 3-vector) whose speed depends on height above the ground (`ground.height`). In free air, height is the coordinate along `lift_direction(alpha)` from the geometry origin [m], which equals `z` only at `alpha = 0`. Use `linear_shear(u0, du_dz, z_ref=0.0)`, `logarithmic_shear(u_ref, z_ref, z0)` (Stull 1988), or any user callable `profile(height) -> speed` [m/s] with an optional `time_factor(t)`.
 - You can also pass any custom callable `gust(points, t) -> velocities` directly.
+- With the panel march, the Froude-Krylov term is opt-in: `panel_gust_froude_krylov=True` adds it for a locally uniform gust. A gust that varies in space gives a trust note instead.
 
 ## Input rates, wake memory and load limits
 

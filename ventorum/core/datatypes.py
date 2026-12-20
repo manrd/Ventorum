@@ -1717,6 +1717,13 @@ class SolverSettings:
         (default), ``"direct"`` or ``"krylov"``. Auto reuses an anchor
         LU with GMRES for CPU ground configurations with Morino Kutta.
         Free air, GPU backends and pressure Kutta use the direct solve.
+    panel_gust_froude_krylov : bool
+        If True, the 3D panel time march adds the Froude-Krylov load of a
+        uniform gust, ``rho V dw/dt`` [N] at the volume centroid of the body
+        (with its moment). False (default) omits it, so the results do not
+        change. It applies only to a gust that is uniform in space: a
+        spatial gust adds a trust note. The volume integral uses the closed
+        mean mesh of the march. The other solvers ignore it.
     report_condition : bool
         If True, the direct CPU solves of the vortex lattice and of the
         linear lifting line factorise the system matrix with
@@ -1759,6 +1766,7 @@ class SolverSettings:
     panel_scale_root_thickness: bool = True
     panel_cache: bool = True
     panel_ground_solver: str = "auto"
+    panel_gust_froude_krylov: bool = False
     report_condition: bool = False
 
     def clone(self) -> SolverSettings:
@@ -1789,6 +1797,7 @@ class SolverSettings:
             panel_scale_root_thickness=self.panel_scale_root_thickness,
             panel_cache=self.panel_cache,
             panel_ground_solver=self.panel_ground_solver,
+            panel_gust_froude_krylov=self.panel_gust_froude_krylov,
             report_condition=self.report_condition,
         )
 

@@ -864,11 +864,51 @@ $$
 
 The velocities and source strength $\sigma$ are in m/s. The angular
 velocity $\boldsymbol\omega$ is in rad/s. The stepper treats a uniform
-gust as the opposite rigid translation in the onset. It omits the
-background pressure gradient and thus the Froude-Krylov force, also
-on a thick body. In free air the gust convects the wake with the same
-relative displacement as that translation. Over ground a vertical
-gust does not change the height of the body or the wake.
+gust as the opposite rigid translation in the onset. This gives the
+added-mass (diffraction) part. The default omits the force of the
+background pressure gradient, the Froude-Krylov force, also on a thick
+body. `SolverSettings.panel_gust_froude_krylov=True` adds it.
+
+Let the undisturbed gust have velocity $\mathbf v_g(t)$ [m/s] and
+acceleration $\mathbf a_g$ [m/s$^2$]. Let the body enclose the volume
+$\mathcal V$ [m$^3$] with centroid $\mathbf r_c$ [m], and let
+$\mathbf r_p$ be the reference point [m]. The unsteady Bernoulli
+equation of the background flow gives the pressure
+$p_b=-\rho\,\mathbf a_g\cdot(\mathbf r-\mathbf r_p)$ up to a constant.
+The integral over the body is
+
+$$
+\mathbf F_{\rm FK}=\rho\,\mathcal V\,\mathbf a_g,\qquad
+\mathbf M_{\rm FK}=(\mathbf r_c-\mathbf r_p)\times\mathbf F_{\rm FK}.
+$$
+
+The force is the density times the displaced mass times the gust
+acceleration, and it acts at the volume centroid. With
+$q=\tfrac12\rho V_\infty^2$ and the reference area $S$ [m$^2$] it gives
+$C_{L,\rm FK}=2\,(\mathcal V/S)\,({\rm d}w_g/{\rm d}t)/V_\infty^2
+=4k\,(\mathcal V/(S c))\,(w_0/V_\infty)$ for a harmonic vertical gust
+$w_g=w_0e^{i\omega t}$ and $k=\omega c/(2V_\infty)$. The term is 90 deg
+out of phase with the gust velocity. This is the Froude-Krylov and
+diffraction split of marine hydrodynamics (H. Lamb, 1932; J. N. Newman,
+1977).
+
+The march gets the volume and the centroid from the closed surface mesh
+by the divergence theorem,
+$\mathcal V=\tfrac13\oint\mathbf r\cdot\mathbf n\,{\rm d}S$ and
+$\mathcal V\mathbf r_c=\tfrac14\oint\mathbf r\,(\mathbf r\cdot\mathbf n)\,{\rm d}S$.
+It takes $\mathbf a_g$ with the same second-order backward difference as
+the doublet rate: zero at the first sample, a backward difference at the
+second and the three-point formula later. The term is first order only
+for a gust that is uniform in space, because a frozen non-uniform gust
+has a second-order background acceleration. Thus for a spatial field the
+march checks whether its samples agree (relative limit $10^{-12}$ of the
+speed). If they do not, it gives a trust note and no term. In ground
+effect the integral stays over the real body, since the ground does not
+change the volume. A normal uniform gust still violates the ground
+boundary condition, as described below. In free air the gust convects
+the wake with the same relative displacement as that translation. Over
+ground a vertical gust does not change the height of the body or the
+wake.
 
 With fixed controls, the real body doublet matrix $C$, source operator
 $B$ and surface gradient are fixed. For rigid motion and uniform gusts the solver
@@ -1460,4 +1500,6 @@ includes a span effect opposite in sign to the thickness effect.
 - W. R. Sears and B. O. Sparks, "On the Reaction of an Elastic Wing to Vertical Gusts", *Journal of the Aeronautical Sciences*, 1941.
 - R. L. Bisplinghoff, H. Ashley and R. L. Halfman, *Aeroelasticity*, 1955, chapter 5.
 - F. M. Hoblit, *Gust Loads on Aircraft: Concepts and Applications*, AIAA, 1988, chapter 2.
+- H. Lamb, *Hydrodynamics*, 6th ed., Cambridge University Press, 1932, articles on the kinetic energy of the fluid.
+- J. N. Newman, *Marine Hydrodynamics*, MIT Press, 1977, the Froude-Krylov and diffraction forces.
 - A. O. Nuhait and D. T. Mook, "[Numerical Simulation of Wings in Steady and Unsteady Ground Effects](https://doi.org/10.2514/3.45884)", *Journal of Aircraft*, 1989.

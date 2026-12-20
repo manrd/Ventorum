@@ -418,6 +418,9 @@ class _PanelMarch:
         if gap < max(0.3, 1 / self.n_chord) * chord:
             notes.append(f"Minimum panel clearance was {gap:.5g} m ({gap / chord:.4g} of the largest chord). "
                          "Check gap resolution and viscous effects.")
+        if getattr(self.core, "fk_skipped", False):
+            notes.append("The Froude-Krylov term is not applied to a non-uniform gust. "
+                         "It is first order only for a gust that is uniform in space.")
         if self.precision == "float32":
             from ventorum.gpu.panel_march import REFINEMENT_FLOOR
 

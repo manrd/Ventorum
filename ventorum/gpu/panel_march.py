@@ -51,6 +51,7 @@ class _Trial:
     steady: bool
     shift: np.ndarray
     prev_gust: np.ndarray
+    prev_gust2: np.ndarray
     mesh: PanelMesh
     angles: dict | None
     residual: float
@@ -407,7 +408,8 @@ class GPUPanelStepper(_PanelStepper):
             loads.record_kutta(result, cp[t["up"]] - cp[t["lo"]])
         t["mu2"], t["mu"], t["cp"], t["sigma"] = t["mu"], mu, cp, sigma
         self._steady = steady
-        self._shift, self._prev_gust = shift, gust.copy()
+        self._prev_gust2, self._prev_gust = self._prev_gust, gust.copy()
+        self._shift = shift
         self.step += 1
         return loads
 
@@ -444,6 +446,10 @@ class GPUPanelStepper(_PanelStepper):
         forces = (-self.q_inf * full_cp * t["area"])[:, None] * t["normals"]
         force = rot @ forces.sum(dim=0)
         moment = rot @ torch.linalg.cross(t["arm"], forces).sum(dim=0)
+        fk = self._fk_load
+        if fk is not None:
+            force = force + torch.as_tensor(fk[0], dtype=force.dtype, device=force.device)
+            moment = moment + torch.as_tensor(fk[1], dtype=moment.dtype, device=moment.device)
         scale = self.q_inf * solver.S_ref
         coeffs = t["wind"] @ force / scale
         lift = forces[t["keep"]] @ (t["wind"][2] @ rot)
@@ -470,14 +476,16 @@ class GPUPanelStepper(_PanelStepper):
             for key in ("rows", "strengths"):
                 saved.tensors[key] = t[key][:self.n_rows].clone()
         return _Trial(saved, self.step, self.n_initial_wake, self.n_rows, self._steady, self._shift,
-                      self._prev_gust, self.solver.mesh, None if self._rig is None else self._rig.current, self.max_residual)
+                      self._prev_gust, self._prev_gust2, self.solver.mesh,
+                      None if self._rig is None else self._rig.current, self.max_residual)
 
     def restore_state(self, saved):
         """Discard the trial. Reuse the dense operators if the control pose agrees."""
         with self._state.step_scope(), saved.device.step_scope():
             self.step, self.n_initial_wake = saved.step, saved.n_initial_wake
             self._n_rows, self._steady = saved.n_rows, saved.steady
-            self._shift, self._prev_gust, self.max_residual = saved.shift, saved.prev_gust, saved.residual
+            self._shift, self._prev_gust, self._prev_gust2 = saved.shift, saved.prev_gust, saved.prev_gust2
+            self.max_residual = saved.residual
             t = self._state.tensors
             for key, value in saved.device.tensors.items():
                 if key in ("rows", "strengths"):
