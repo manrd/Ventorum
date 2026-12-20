@@ -62,6 +62,26 @@ def test_check_solve_memory_on_the_cpu_is_unchanged(monkeypatch):
     assert not called
 
 
+def test_auto_device_early_check_does_not_warn_about_host_memory(monkeypatch):
+    """Under auto with a GPU the early check uses the device memory, not the host memory.
+
+    A case that fits the device gives no host warning, even when the host
+    limit is below the estimate. A case that fits neither gives the device
+    warning (then the solve falls back, see the GPU test below).
+    """
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 1)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**9)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(50, "vlm")
+    assert _memory_warnings(caught) == []
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    with pytest.warns(RuntimeWarning, match="device memory"):
+        validation.check_solve_memory(50, "vlm")
+
+
 def test_forced_gpu_setting_checks_the_device(monkeypatch):
     """VENTORUM_DEVICE=gpu makes the check use the device memory without a hint."""
     monkeypatch.setattr(gpu, "_device", "gpu")
@@ -157,6 +177,39 @@ def test_panel_solve_falls_back_to_the_cpu(monkeypatch):
     cpu = PanelMethodSolver().solve(wing, condition, cpu_settings)
     np.testing.assert_array_equal(result.details["cp"], cpu.details["cp"])
     assert result.totals.CL == cpu.totals.CL
+
+
+@pytest.mark.gpu
+def test_auto_panel_solve_uses_the_device_check(monkeypatch):
+    """Under auto the early check does not warn about the host memory of a GPU case.
+
+    With the host limit below the estimate and a large device, the GPU case
+    gives no host warning. With both memories short, the device warning comes
+    and the solve falls back to the CPU.
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend="auto", panel_cache=False)
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "use_gpu", lambda *args, **kwargs: (True, "the test sends the case to the GPU"))
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 1)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**9)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fits = PanelMethodSolver().solve(wing, condition, settings)
+    assert fits.details["dispatch"]["device"] == "gpu"
+    host_texts = [str(w.message) for w in caught if "host memory" in str(w.message)]
+    assert host_texts == []
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        short = PanelMethodSolver().solve(wing, condition, settings)
+    assert short.details["dispatch"]["device"] == "cpu"
+    texts = [str(w.message) for w in caught]
+    assert any("device memory" in t and "falls back" not in t for t in texts)
+    assert any("falls back to the CPU" in t for t in texts)
 
 
 @pytest.mark.gpu

@@ -772,14 +772,17 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
     """Return (device, limit [B], limit source, element size [B]) of the memory check.
 
     The solve device is *device*, or the Ventorum device setting: a
-    forced ``"gpu"`` setting checks the free device memory with the element
-    size of the selected precision, every other setting checks the physical
+    ``"gpu"`` setting checks the free device memory with the element size of
+    the selected precision. The ``"auto"`` setting checks the device memory
+    too when a GPU is available, because the dispatch can send the solve to
+    it; without a GPU, and for every CPU solve, the check uses the physical
     memory with float64.
     """
     if device is None:
         from ventorum import gpu
 
-        device = "gpu" if gpu.get_device() == "gpu" else "cpu"
+        setting = gpu.get_device()
+        device = "gpu" if setting == "gpu" or (setting == "auto" and gpu.available()) else "cpu"
     if str(device).strip().lower() != "gpu":
         return "cpu", _dense_matrix_limit(), "the physical memory of this machine", 8
     if dtype is None:
