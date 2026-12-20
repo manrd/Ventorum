@@ -3706,6 +3706,7 @@ def solve_viscous(
     max_iter: int = 50,
     tol: float = 1e-6,
     relaxation: float = 1.0,
+    hysteresis: bool = False,
 ) -> SolverResult | list[SolverResult]:
     """Solve the viscous-inviscid coupling of a lifting surface.
 
@@ -3788,6 +3789,20 @@ def solve_viscous(
     relaxation : float
         Under-relaxation factor of the Newton step, in (0, 1]. Default 1.
         In V2 this sets the initial and maximum source relaxation.
+    hysteresis : bool
+        False (default): one pass over the conditions, as today. True: a
+        second pass solves every condition again, in descending angle
+        order, started from the result at the highest angle, and keeps it
+        as the down branch. Only the V1 lattice coupling (model ``"vlm"``
+        or ``"llt"``) supports it; the panel method and V2 raise
+        ValueError. The returned results stay those of the first pass, in
+        the input order. ``details["hysteresis"]`` of each result gives the
+        down branch's CL, CDi and Cm, their difference to the up branch, a
+        ``differ`` flag (True when both branches converged and the
+        absolute CL difference is
+        above :data:`BRANCH_CL_DIFFERENCE`) and the angle range [deg] of
+        the differing conditions. A note gives the same data. The option
+        needs two conditions and costs one more solve per condition.
 
     Returns
     -------
@@ -3938,6 +3953,10 @@ def solve_viscous(
         )
     if not 0.0 < float(relaxation) <= 1.0:
         raise ValueError(f"relaxation must lie in (0, 1], got {relaxation}.")
+    if not isinstance(hysteresis, (bool, np.bool_)):
+        raise TypeError(f"hysteresis must be True or False, got {hysteresis!r}.")
+    if hysteresis and (model_str == "panel3d" or coupling == "v2_strip_ibl"):
+        raise ValueError("hysteresis is available only for the V1 lattice coupling (model 'vlm' or 'llt').")
     if int(max_iter) < 0:
         raise ValueError(f"max_iter must not be negative, got {max_iter}.")
     if not float(tol) > 0.0:
@@ -3981,7 +4000,9 @@ def solve_viscous(
     up = [int(i) for i in np.argsort(alphas, kind="stable") if alphas[i] >= 0.0]
     down = [int(i) for i in np.argsort(-alphas, kind="stable") if alphas[i] < 0.0]
 
-    def run(order: list[int], start: np.ndarray | None, neighbour=None) -> np.ndarray | None:
+    def run(order: list[int], start: np.ndarray | None, neighbour=None,
+            out: list | None = None) -> np.ndarray | None:
+        out = results if out is None else out
         delta = start
         previous = None
         for i in order:
@@ -3995,7 +4016,7 @@ def solve_viscous(
                 decambering == "two_variable", len(cond_list), in_ground,
                 previous, neighbour, decambering == "fixed_lift",
             )
-            results[i] = res
+            out[i] = res
             neighbour = res
             # A restart must not change the root of a later condition
             # that converged from the last successful primary start.
@@ -4008,6 +4029,16 @@ def solve_viscous(
         first = results[up[0]] if up and results[up[0]].converged else None
         run(up[1:], first_up, first)
         run(down, first_up, first)
+        if hysteresis and len(cond_list) > 1:
+            # Down branch: every condition again, from the highest angle
+            # downward, started from the result at the highest angle.
+            order_desc = [int(i) for i in np.argsort(-alphas, kind="stable")]
+            start_res = results[order_desc[0]]
+            seeded = start_res is not None and start_res.converged
+            down_results: list = [None] * len(cond_list)
+            run(order_desc, _independent(start_res) if seeded else None,
+                start_res if seeded else None, out=down_results)
+            _attach_hysteresis(results, down_results)
     finally:
         if fact.device_matrix is not None:
             from ventorum.gpu import memory
@@ -4028,6 +4059,62 @@ def _independent(res: SolverResult) -> np.ndarray:
     if "delta2" in res.details:
         return np.r_[delta, res.details["delta2"][idx]]
     return delta
+
+
+def _attach_hysteresis(up_results: list, down_results: list) -> None:
+    """Add the down branch of a hysteresis pass to the up results (in place).
+
+    Each result gets ``details["hysteresis"]``: the down branch's CL, CDi and
+    Cm [-], their difference to the up branch, ``differ`` (True when both
+    branches converged and the absolute CL difference is above
+    :data:`BRANCH_CL_DIFFERENCE`),
+    ``tolerance`` and ``range_deg`` (the lowest and highest differing angle
+    [deg], None when no angle differs). A differing result gets a note in
+    ``details["notes"]``. The public loads of the results do not change.
+
+    Parameters
+    ----------
+    up_results : list of SolverResult
+        Results of the first pass, in the input order.
+    down_results : list of SolverResult or None
+        Results of the descending pass, in the same order.
+    """
+    pairs = [(up, down) for up, down in zip(up_results, down_results)
+             if up is not None and down is not None]
+    differing: list[float] = []
+    for up, down in pairs:
+        diff = {
+            "CL": float(down.totals.CL) - float(up.totals.CL),
+            "CDi": float(down.totals.CDi) - float(up.totals.CDi),
+            "Cm": float(down.totals.Cm) - float(up.totals.Cm),
+        }
+        differ = bool(up.converged and down.converged and abs(diff["CL"]) > BRANCH_CL_DIFFERENCE)
+        angle = float(np.degrees(up.condition.alpha)) if up.condition is not None else float("nan")
+        entry = {
+            "branch": "up",
+            "down": {"CL": float(down.totals.CL), "CDi": float(down.totals.CDi),
+                     "Cm": float(down.totals.Cm), "converged": bool(down.converged)},
+            "difference": diff,
+            "differ": differ,
+            "tolerance": BRANCH_CL_DIFFERENCE,
+            "range_deg": None,
+        }
+        up.details["hysteresis"] = entry
+        if differ:
+            differing.append(angle)
+            note = (
+                f"Hysteresis: the descending pass found a different converged solution "
+                f"(dCL = {diff['CL']:+.3g}, dCDi = {diff['CDi']:+.3g}, dCm = {diff['Cm']:+.3g}; "
+                f"branch difference above {BRANCH_CL_DIFFERENCE:g}). The steady solution is not unique "
+                "at this angle; see details['hysteresis']."
+            )
+            notes = up.details.setdefault("notes", [])
+            if note not in notes:
+                notes.append(note)
+    if differing:
+        span = [min(differing), max(differing)]
+        for up, _ in pairs:
+            up.details["hysteresis"]["range_deg"] = span
 
 
 def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
