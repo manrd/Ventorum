@@ -206,9 +206,25 @@ def _load_library(name: str):
         return None
 
 
+def _rocm_folders() -> list[str]:
+    """Return the library folders of the ROCm installs, the newest install first."""
+    import glob
+    import re
+
+    installs = []
+    for path in glob.glob("/opt/rocm*/lib"):
+        match = re.search(r"rocm-(\d+(?:\.\d+)*)", path)
+        version = tuple(int(part) for part in match.group(1).split(".")) if match else ()
+        installs.append((version, path))
+    return [path for _, path in sorted(installs, reverse=True)]
+
+
 def _driver_folders() -> list[str]:
     """Return the folders to search for a driver library, besides the loader path."""
     folders = list(_DRIVER_FOLDERS.get(sys.platform, ()))
+    if sys.platform == "linux":
+        # A ROCm install without the /opt/rocm link is still a driver.
+        folders.extend(path for path in _rocm_folders() if path not in folders)
     for variable in ("HIP_PATH", "ROCM_PATH"):
         value = os.environ.get(variable)
         if value:

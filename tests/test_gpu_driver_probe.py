@@ -178,6 +178,22 @@ def test_driver_library_tries_names_then_folders(fresh_status, monkeypatch, tmp_
     assert gpu._driver_library() == str(path)
 
 
+def test_driver_folders_search_the_versioned_rocm_installs(fresh_status, monkeypatch):
+    """The ROCm installs of /opt are searched, the newest first."""
+    import glob
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    for name in ("HIP_PATH", "ROCM_PATH", "LD_LIBRARY_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    installs = ["/opt/rocm-6.2.0/lib", "/opt/rocm-6.10.0/lib", "/opt/rocm-5.7.1/lib"]
+    real_glob = glob.glob
+    monkeypatch.setattr(glob, "glob",
+                        lambda pattern: installs if pattern == "/opt/rocm*/lib" else real_glob(pattern))
+    folders = gpu._driver_folders()
+    assert folders[:3] == ["/usr/lib/wsl/lib", "/usr/local/nvidia/lib64", "/opt/rocm/lib"]
+    assert folders[3:] == ["/opt/rocm-6.10.0/lib", "/opt/rocm-6.2.0/lib", "/opt/rocm-5.7.1/lib"]
+
+
 def test_macos_keeps_the_pytorch_answer(fresh_status, monkeypatch):
     """macOS does not use the driver check."""
     monkeypatch.setattr(sys, "platform", "darwin")
