@@ -29,6 +29,21 @@ The import of PyTorch is the largest part of a first solve (about 4 s and 350 Mi
 
 When none of these libraries can be loaded, the GPU pipelines are unavailable with the reason `No CUDA or ROCm driver library was found; PyTorch was not imported.`, and PyTorch is not imported. A driver in an unusual place gives a false negative: set `VENTORUM_GPU_PROBE=0` to turn the check off. An explicit `VENTORUM_DEVICE=gpu` always imports PyTorch and reports what PyTorch finds. macOS keeps the PyTorch answer: the MPS device is not a GPU pipeline of Ventorum.
 
+### NVIDIA GPUs: use a PyTorch wheel that contains your GPU
+
+A CUDA build of PyTorch contains code only for a list of GPU architectures. The default wheels of the PyTorch index are built for the architectures of their CUDA version: a recent CUDA 13 wheel can miss older generations (for example Volta, `sm_70`, and Pascal, `sm_6x`), while the CUDA 12.6 wheel of the same PyTorch version has them. On a card without a kernel image, PyTorch shows CUDA as available, but the first kernel call fails with `no kernel image is available for execution on the device`.
+
+Ventorum checks the architecture before it selects the GPU. When the build has no kernel for the card, the GPU pipelines are unavailable with a reason that names the compute capability and the architecture list of the build, and the solves run on the CPU. To see the two values:
+
+```python
+import torch
+
+print(torch.cuda.get_arch_list())          # the architectures of the build
+print(torch.cuda.get_device_capability())  # your GPU, for example (8, 9)
+```
+
+A binary image `sm_XY` runs on a card of the same major capability with an equal or higher minor one, and a PTX entry `compute_XY` runs on a card of an equal or higher capability (the driver compiles it). Use a wheel whose list contains your card, or a PTX entry at or below it.
+
 ### AMD GPUs: use a ROCm build that contains your GPU
 
 A ROCm build of PyTorch contains code only for a list of GPU architectures. If the architecture of your GPU is not in the list, PyTorch shows no GPU (`torch.cuda.is_available()` is `False`), and Ventorum uses the CPU. To see the list of a build and the architecture of your GPU:
@@ -159,6 +174,8 @@ The nonlinear lifting line on the GPU solves all cases together with the Newton 
 ## Memory
 
 Large batches are split into chunks of cases, so the GPU memory stays bounded. The results do not depend on the chunks.
+
+The Warp kernels address each array dimension with a 32-bit index. A dimension holds at most 2^31 - 1 elements, and the byte stride of each dimension with more than one element must fit in a signed 32-bit integer (Warp's array limits). The velocity tensors of the lifting lines are the largest arrays: one matrix per case, of the number of unknowns squared. When the case stride of a batch passes the limit, Ventorum passes these matrices folded to two dimensions (`(cases * unknowns, unknowns)`, the same memory and order), so a batch of large lattices stays within the limit. The results do not depend on the fold. The PyTorch kernels are not limited.
 
 The GPU keeps the data of each cached lattice (the lattice arrays and the GPU kernel cache of the bound vortices and the chordwise legs), so that the next solve of the same geometry does not copy and compute them again. A lattice of 4000 panels keeps about 300 MiB, and the lattice cache holds up to 8 lattices. These rules limit that memory:
 
