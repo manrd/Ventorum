@@ -219,6 +219,44 @@ def test_restart_drops_the_two_solution_details(monkeypatch):
     assert "two converged solutions" not in rows[2.0]["reason"]
 
 
+@pytest.mark.slow
+def test_two_deg_seed_finds_the_second_solution():
+    """The 2 deg seed is needed: at closed NACA 4412 (160 panels, Re 1e6, 8 deg) the 1 deg seed
+    keeps the cold solution, and only the 2 deg seed reaches the other one."""
+    r = _solve(_sharp("4412", 160), 8.0, 1e6)
+    two = r.details["two_solutions"]
+    assert two["check_work"]["route"] == "warm start from 6 deg"
+    assert two["selected_route"] == "cold start at the angle"
+
+
+def test_two_solution_check_returns_at_a_blunt_edge(monkeypatch):
+    """The check does no seed solve at a blunt edge (it still does one at a sharp edge)."""
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    called = []
+
+    def prepare(*args, **kwargs):
+        called.append("prepare")
+        return SimpleNamespace()
+
+    def cold(*args, **kwargs):
+        called.append("cold")
+        return SimpleNamespace(converged=False)
+
+    monkeypatch.setattr(viscous, "prepare_case", prepare)
+    monkeypatch.setattr(viscous, "_cold_solve", cold)
+    setup = SimpleNamespace(sys=SimpleNamespace(alpha=2.0, layout=SimpleNamespace(sharp=[False])))
+    row = {"alpha": 2.0, "converged": True, "Cl": 0.2, "Cd": 0.01, "Cm": 0.0, "reason": "converged"}
+    args = (setup, row, None, np.zeros((3, 2)), 1e6, 1e-6, 50, {}, None, viscous.StopRules(), {})
+    viscous._two_solution_check(*args)
+    assert called == []
+    setup.sys.layout = SimpleNamespace(sharp=[True])
+    viscous._two_solution_check(*args)
+    assert called
+
+
 def test_sweep_selects_by_continuation_and_flags():
     """A sweep that crosses a two-solution angle keeps the continuation solution and flags it.
 
