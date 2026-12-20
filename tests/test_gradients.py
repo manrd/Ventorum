@@ -1552,6 +1552,11 @@ def test_gradients_panel_solver_dispatch_and_refusals(float64_precision, monkeyp
     cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
     for name in ("panel3d", "3dp"):
         st = vt.SolverSettings(solver_type=name, n_panels=8)
+        # The dispatch returns the panel adjoint result, not a lattice one.
+        res = vt.gradients(ac, cond, st, outputs=("CL",), wrt=("alpha",))
+        assert res.method == "adjoint"
+        assert set(res.jacobian) == {"CL"}
+        assert np.isfinite(res.jacobian["CL"]["alpha"])
         # A later-stage input is refused before the solve.
         with pytest.raises(vt.GradientScopeError, match="panel"):
             vt.gradients(ac, cond, st, outputs=("CL",), wrt=("nodes",))

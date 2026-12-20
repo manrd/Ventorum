@@ -37,7 +37,8 @@ print(f"CL = {result.values['CL']:.4f}, dCL/dalpha = {result.jacobian['CL']['alp
 ```
 
 The call runs a base production solve and then one adjoint system per output
-(`n_adjoint`). Neutral-control joins can need more production solves.
+(`n_adjoint`; the 3D panel path solves all outputs of a parity in one transposed
+solve). Neutral-control joins can need more production solves.
 `n_solves` counts these production solves; it does not count reference-system solves.
 Surface names must be unique because the input and result dictionaries use them as keys.
 The mesh topology is fixed: spanwise stations, chordwise count and

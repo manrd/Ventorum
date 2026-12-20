@@ -1026,7 +1026,7 @@ def gradients_panel3d(
         precision_gradient=precision,
         partials=("factors:torch" if case["backend"] == "gpu" else f"factors:{unit.cpu_lu}"),
         forward_mismatch=worst,
-        n_adjoint=len(outs) * len(case["parities"]),
+        n_adjoint=len(case["parities"]),
         n_solves=1,
         symmetric=bool(unit.mesh.half),
         notes=notes,

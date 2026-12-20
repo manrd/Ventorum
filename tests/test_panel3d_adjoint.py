@@ -402,7 +402,8 @@ def test_panel_gradient_result_record() -> None:
     assert set(res.values) == {"CL", "CD", "Cm"}
     assert set(res.jacobian) == {"CL", "CD", "Cm"}
     assert both.jacobian["CD"]["alpha"] == both.jacobian["CDi"]["alpha"]
-    assert res.n_adjoint == 3
+    # One transposed solve handles all outputs of a parity.
+    assert res.n_adjoint == 1
     assert res.method == "adjoint"
     assert any("near/far choice" in n for n in res.notes)
     # The aircraft of the caller is not changed.

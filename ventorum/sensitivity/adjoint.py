@@ -1444,7 +1444,9 @@ class GradientResult:
         Number of production solves: the base solve and any neutral-control
         join branch solves. Reference-system solves are not included.
     n_adjoint : int
-        Number of adjoint solves (one per output).
+        Number of adjoint solves. The lattice path solves one system per
+        output. The 3D panel path solves one transposed system per parity,
+        with all outputs of the parity as its columns.
     symmetric : bool
         True when the folded symmetric system was used.
     notes : list[str]
