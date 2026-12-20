@@ -150,6 +150,31 @@ def viscous_gradients(
     )
 
 
+def _varying_polar_axes(polars: Any) -> tuple[bool, bool]:
+    """Return whether the section polars vary with the Reynolds number and the height.
+
+    A polar table (or a dict, list or tuple of them) with more than one
+    Reynolds number gives another polar at each Reynolds number; a table with
+    a height axis of more than one entry gives another polar at each height.
+    """
+    from ventorum.aero.polar_table import PolarTable
+
+    re_varies = False
+    height_varies = False
+    stack = [polars]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, PolarTable):
+            re_varies = re_varies or np.asarray(item.Re).size > 1
+            height_varies = height_varies or (
+                item.h_over_c is not None and np.asarray(item.h_over_c).size > 1)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return re_varies, height_varies
+
+
 def _prepare_viscous(
     geometry: Any,
     condition: Any,
@@ -208,6 +233,20 @@ def _prepare_viscous(
             f"The V1 viscous adjoint does not support the input(s) {unsupported!r} yet. "
             + (" ".join(reasons) + " " if reasons else "")
             + f"Supported inputs: {list(VISCOUS_WRT)}.")
+    re_varies, height_varies = _varying_polar_axes(polars)
+    if re_varies and ("V_inf" in wrt or "rho" in wrt):
+        raise GradientScopeError(
+            "The section polars are a polar table with more than one Reynolds number, and the "
+            "polar read changes with the Reynolds number (from V_inf and rho). The V1 adjoint "
+            "freezes the polar selection in this stage, so the gradient with respect to V_inf or "
+            "rho would miss that term. Request another input or use a table with one Reynolds "
+            "number.")
+    if height_varies and "h" in wrt:
+        raise GradientScopeError(
+            "The section polars are a polar table with a height axis of more than one entry, and "
+            "the polar read changes with the height. The V1 adjoint freezes the polar selection "
+            "in this stage, so the gradient with respect to h would miss that term. Request "
+            "another input or use a table with one height entry.")
     if axes not in ("body", "stability", "wind"):
         raise ValueError(f"'axes' must be one of ['body', 'stability', 'wind'], got {axes!r}.")
     if method not in METHODS:

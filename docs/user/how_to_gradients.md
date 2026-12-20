@@ -289,6 +289,13 @@ stage.
 `decambering="two_variable"`, `"moment_only"` and `"fixed_lift"` are refused too.
 Vector outputs (`gradient_vjp`) are not available for the coupling in this stage.
 
+A polar table that varies with a requested input is refused with
+`GradientScopeError`: a table with more than one Reynolds number refuses
+`"V_inf"` and `"rho"` (the strip Reynolds number is `rho V c / mu`), and a table
+with a height axis of more than one entry refuses `"h"`. The read of the table
+along those axes is not in the differentiated chain in this stage, so the gradient
+would miss it. The other inputs stay available with such a table.
+
 The call refuses a coupling that did not converge, a converged state at a fold of
 the decambering loop (a singular Jacobian), and a strip that reads a polar interval
 with an UNRELIABLE two-solution flag (the derivative is not defined there). Read the

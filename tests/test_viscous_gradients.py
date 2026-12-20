@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.aero.polar_table import PolarTable
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -272,6 +273,66 @@ def test_unreliable_two_solution_is_refused() -> None:
         vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                      vlm_settings(), outputs=("CL",), wrt=("alpha",), coupling="v1",
                      polars=two_solution_polar("UNRELIABLE"))
+
+
+def make_polar_table(re_axis: bool = False, height_axis: bool = False) -> PolarTable:
+    """Return a polar table, with a varying Reynolds-number and/or height axis."""
+    base = make_stalling_polar()
+    # Two Reynolds numbers cover the strip Reynolds number of the test wing.
+    re = np.array([1.0e6, 1.0e7])
+    flap = np.array([0.0])
+    h_over_c = np.array([0.5, 6.0]) if height_axis else None
+    shape = (re.size, flap.size, base.alpha.size)
+    cl = np.broadcast_to(base.Cl_data, shape).copy()
+    cd = np.broadcast_to(base.Cd_data, shape).copy()
+    cm = np.broadcast_to(base.Cm_data, shape).copy()
+    if re_axis:
+        # A different polar slope at each Reynolds number.
+        cl[1] *= 6.0 / 5.5
+    if height_axis:
+        cl = np.repeat(cl[:, :, None, :], h_over_c.size, axis=2)
+        cd = np.repeat(cd[:, :, None, :], h_over_c.size, axis=2)
+        cm = np.repeat(cm[:, :, None, :], h_over_c.size, axis=2)
+        cd[:, :, 1] *= 0.7
+    return PolarTable(Re=re, flap_deg=flap, alpha_deg=np.degrees(base.alpha), Cl=cl, Cd=cd,
+                      Cm=cm, h_over_c=h_over_c)
+
+
+def test_varying_polar_axes() -> None:
+    """The table axes that vary with an input are detected."""
+    from ventorum.sensitivity.viscous import _varying_polar_axes
+
+    assert _varying_polar_axes(make_stalling_polar()) == (False, False)
+    assert _varying_polar_axes(make_polar_table(re_axis=True)) == (True, False)
+    # The height table also has two Reynolds numbers (they cover the test wing).
+    assert _varying_polar_axes(make_polar_table(height_axis=True)) == (True, True)
+    assert _varying_polar_axes({"Wing": [make_polar_table(re_axis=True, height_axis=True)]}) == (True, True)
+
+
+@pytest.mark.parametrize("input_name", ["V_inf", "rho"])
+def test_reynolds_varying_table_is_refused(input_name: str) -> None:
+    """A polar table that varies with the Reynolds number refuses V_inf and rho."""
+    table = make_polar_table(re_axis=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    with pytest.raises(GradientScopeError, match="Reynolds"):
+        vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=(input_name,),
+                     coupling="v1", polars=table)
+    # The inputs that do not move the table stay available.
+    result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                          wrt=("alpha",), coupling="v1", polars=table)
+    assert np.isfinite(result.jacobian["CL"]["alpha"])
+
+
+def test_height_varying_table_is_refused() -> None:
+    """A polar table with a height axis refuses the height input."""
+    table = make_polar_table(height_axis=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=2.0)
+    with pytest.raises(GradientScopeError, match="height"):
+        vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("h",),
+                     coupling="v1", polars=table)
+    result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                          wrt=("alpha",), coupling="v1", polars=table)
+    assert np.isfinite(result.jacobian["CL"]["alpha"])
 
 
 @pytest.mark.slow

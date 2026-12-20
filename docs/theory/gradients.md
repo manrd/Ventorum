@@ -233,7 +233,12 @@ lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (
 coupling does not use the nonlinear section law). The 3D panel solver (`"panel3d"`)
 is refused with `GradientScopeError`: its coupling has no adjoint in this stage.
 The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"` and the body
-rates are refused with a reason in this stage. A
+rates are refused with a reason in this stage. A polar table that varies with a
+requested input is refused with `GradientScopeError`: a table with more than one
+Reynolds number refuses `"V_inf"` and `"rho"` (the strip Reynolds number is
+`rho V c / mu`), and a table with a height axis of more than one entry refuses
+`"h"`. The read of the table along those axes is not in the differentiated chain
+in this stage, so the gradient would miss it. A
 non-converged state is refused. Each gradient carries a validity record in its
 notes: post-stall strips (the branch may not be unique), the table ends
 (one-sided), bridged polar gaps, extended live polars, more than one converged
