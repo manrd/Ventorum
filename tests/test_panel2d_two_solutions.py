@@ -163,6 +163,31 @@ def test_two_solution_warning():
     assert "two converged solutions" in r.reason
 
 
+def test_two_solution_check_does_not_write_the_sweep_cache(monkeypatch):
+    """The check works on a copy of the sweep cache, so it cannot store a start for the next angle."""
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    setup = SimpleNamespace(sys=SimpleNamespace(alpha=8.0, layout=SimpleNamespace(sharp=[True])))
+    row = {"alpha": 8.0, "converged": True, "Cl": 1.0, "Cd": 0.01, "Cm": -0.1, "reason": "converged"}
+    seen = {}
+
+    def cold(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None):
+        seen.update(cache)
+        cache["zero_lift"] = -3.0
+        cache[(0.0, "length")] = ("start", "result")
+        return None, SimpleNamespace(converged=False)
+
+    monkeypatch.setattr(viscous, "_angle_probe", lambda *a, **k: None)
+    monkeypatch.setattr(viscous, "_cold_path", cold)
+    cache = {"detect_two_solutions": True, "zero_lift": 0.5}
+    viscous._two_solution_check(setup, row, 6.0, np.zeros((3, 2)), 1e6, 1e-6, 50, {}, None,
+                                viscous.StopRules(), cache)
+    assert seen["zero_lift"] == 0.5
+    assert cache == {"detect_two_solutions": True, "zero_lift": 0.5}
+
+
 def test_restart_drops_the_two_solution_details(monkeypatch):
     """A replaced row keeps its other details but not the two-solution pair of the old row."""
     from ventorum.panel2d import viscous

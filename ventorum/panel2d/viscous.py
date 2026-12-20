@@ -2038,8 +2038,11 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     is in that entry and not in the public counters.
 
     The check finds a second solution when the tried route reaches it. It
-    cannot prove that a solution is unique.
+    cannot prove that a solution is unique. It works on a copy of the sweep
+    cache, so it cannot store a start value that the next primary angle
+    reuses.
     """
+    cache = dict(cache)
     if not row.get("converged") or not cache.get("detect_two_solutions", True):
         return
     layout = getattr(setup.sys, "layout", None)
