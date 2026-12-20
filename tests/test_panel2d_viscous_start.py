@@ -192,3 +192,43 @@ def test_mean_weight_solve_starts_from_the_plain_quasi_simultaneous_sweeps(monke
     assert qs == [("length", vii.QS_SWEEPS, vii.QS_RELAX), ("first_mean", vii.QS_PLAIN_SWEEPS, 1.0)]
     assert vii.QS_PLAIN_SWEEPS == 3
 
+
+def test_quasi_simultaneous_start_extends_an_unusable_sweep_set(monkeypatch):
+    """A sweep set with no finite residual gets QS_EXTRA_SWEEPS more sweeps, and no more.
+
+    Regression: on NACA 4412 with a sharp trailing edge, 200 panels, 2 deg and Re 1e6, the first six
+    relaxed sweeps kept a negative edge velocity behind the wake join (smallest -8.39). The cold start
+    then fell back to paths that did not converge. With the extra sweeps the estimate is usable.
+    """
+    setup = _flap10_setup()
+    calls = []
+
+    def residual(s, st):
+        calls.append(1)
+        return float("inf") if len(calls) <= vii.QS_SWEEPS else 1.0
+
+    monkeypatch.setattr(vii, "start_residual", residual)
+    vii.initial_state(setup, sweeps=vii.QS_SWEEPS)
+    assert len(calls) == vii.QS_SWEEPS + vii.QS_EXTRA_SWEEPS
+    # The direct marches (no sweeps) are not extended.
+    calls.clear()
+    vii.initial_state(setup, sweeps=0)
+    assert calls == []
+
+
+@pytest.mark.slow
+def test_sharp_4412_at_200_panels_converges():
+    """Regression: NACA 4412 (closed trailing edge), 200 panels, 2 deg, Re 1e6 converges.
+
+    The base solver failed this case: the quasi-simultaneous first estimate had no finite
+    residual and every fallback path failed (work budget used up). It converges from a
+    warm start at 0 deg, so the failure was a start failure, not a missing solution.
+    """
+    section = airfoil("4412", n_points=201, closed_te=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = vs.solve_viscous(section, 2.0, 1e6)
+    assert result.converged, result.reason
+    assert result.Cl == pytest.approx(0.6923136432819826, rel=1e-6)
+    assert result.Cd == pytest.approx(0.006580497499743526, rel=1e-6)
+
