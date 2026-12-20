@@ -69,6 +69,8 @@ def test_closed_edge_retry_mesh_and_budget(monkeypatch):
         return step
 
     monkeypatch.setattr(viscous, "_solve_one", record)
+    # The two-solution check has its own work record, outside the public counters.
+    monkeypatch.setattr(viscous, "_two_solution_check", lambda *args, **kwargs: None)
     for check, budget in ((True, 51), (False, 60)):
         attempts.clear()
         with warnings.catch_warnings(record=True) as caught:
