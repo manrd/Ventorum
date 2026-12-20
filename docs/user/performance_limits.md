@@ -499,7 +499,11 @@ peak, not from a fit:
 - `linear`: the velocity tensor `(n, n, 3)` (3 arrays) and the system matrix.
   One solve needs 4 arrays (the dense solve reuses the memory of the
   assembly temporaries); the batch of several cases needs 7 per case, because
-  it stacks the matrices and their LU copy. The larger value is the estimate.
+  it stacks the matrices and their LU copy. The estimate keeps one count for
+  both paths, the larger 7: the early check and the shared build do not know
+  which path follows, and a batch of one case needs 7. A single solve can
+  therefore warn when its real peak is about 4/7 of the limit. The warning is
+  conservative, and the solve continues (owner decision: warn and solve).
 - `nonlinear`: the velocity tensor (3), the two velocity contractions `vn`
   and `va` (2), the two Jacobian terms `dwxn` and `dalpha` (2), the two
   products of the Jacobian and the Jacobian itself (3).
