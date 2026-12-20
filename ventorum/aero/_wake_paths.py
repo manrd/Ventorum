@@ -17,6 +17,14 @@ def _difference(points, group, extra, paths, edge, source_group, rc2, direction,
     # for convection. Only the small bound system needs separate columns.
     out = np.zeros((len(points), len(edge) if tensor else 1, 3))
     dx, dy, dz = direction
+    # Segment vectors of every path, once per call instead of per point.
+    n_path, n_node = paths.shape[0], paths.shape[1]
+    seg = np.empty((n_path, n_node - 1, 3))
+    for j in range(n_path):
+        for k in range(n_node - 1):
+            seg[j, k, 0] = paths[j, k + 1, 0] - paths[j, k, 0]
+            seg[j, k, 1] = paths[j, k + 1, 1] - paths[j, k, 1]
+            seg[j, k, 2] = paths[j, k + 1, 2] - paths[j, k, 2]
     for i in prange(len(points)):
         px, py, pz = points[i]
         for j in range(len(edge)):
@@ -24,6 +32,7 @@ def _difference(points, group, extra, paths, edge, source_group, rc2, direction,
             if group[i] != source_group[j]:
                 core += extra[i]
             w = paths[edge[j]]
+            sg = seg[edge[j]]
             x, y, z = px - w[0, 0], py - w[0, 1], pz - w[0, 2]
             r = np.sqrt(x * x + y * y + z * z + 1e-300)
             a, b, c = _ray_terms(x, y, z, r, dx, dy, dz, core)
@@ -32,7 +41,7 @@ def _difference(points, group, extra, paths, edge, source_group, rc2, direction,
                 X, Y, Z = px - w[k, 0], py - w[k, 1], pz - w[k, 2]
                 R = np.sqrt(X * X + Y * Y + Z * Z + 1e-300)
                 a, b, c = _seg_terms(
-                    x, y, z, X, Y, Z, w[k, 0] - w[k - 1, 0], w[k, 1] - w[k - 1, 1], w[k, 2] - w[k - 1, 2], r, R, core
+                    x, y, z, X, Y, Z, sg[k - 1, 0], sg[k - 1, 1], sg[k - 1, 2], r, R, core
                 )
                 u, v, t = u + a, v + b, t + c
                 x, y, z, r = X, Y, Z, R

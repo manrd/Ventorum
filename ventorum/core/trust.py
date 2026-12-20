@@ -1180,20 +1180,314 @@ def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarr
     return rows
 
 
-def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | None:
-    """Return the VLM trust note for a control point inside a wake core.
+#: Relative margin [-] of the wake-core prefilter. The rounding of the
+#: full scan and of the prefilter changes a squared gap by less than
+#: 4e-15 times the squared extent of the lattice [m^2], and a projected
+#: gap by less than 2e-15 times the size of the lattice [m]. The margin
+#: is more than 250 times larger, so the prefilter never drops a pair
+#: that the scan can find inside a core. These round-off bounds are
+#: for float64 arrays. The prefilter does not run for other float types
+#: (see :func:`_wake_core_band`).
+_WAKE_CORE_MARGIN = 1e-12
 
-    Use the unit ray direction [-] of this case in body axes. Distances
-    and core radii are in m. All chord rows of a strip shed the same
-    two rays. Check the largest source core and add the target core in
-    quadrature only between different sheets, as in the velocity kernel.
+#: Largest y component [-] of a unit ray for the wake-core prefilter. The
+#: band axis is the y axis minus its component along the ray, so its length
+#: before the normalisation is at least 0.71 and its rounding stays small.
+#: A ray with a larger y component uses the full scan.
+_WAKE_CORE_MAX_LATERAL = 0.7
+
+#: Smallest size [pairs] of the full wake-core scan for which the prefilter
+#: runs: the number of (control point, strip ray) pairs that the scan projects,
+#: that is the rows of all its batches times the number of strips. The
+#: prefilter costs about 0.2 to 0.3 ms for each ray with a cold geometry cache,
+#: and the scan costs about 45 to 100 ns for each pair. For a ray without a
+#: note the prefilter breaks even at about 4 000 pairs. A ray with a note pays
+#: the prefilter and then the scan of one batch, so below about 16 000 pairs
+#: the scan is faster for it by more than 30 percent. The value was measured
+#: on wing-tail lattices of 192 to 204 800 pairs, with and without a note, in
+#: free stream and in sideslip, with a cold and with a warm geometry cache.
+_WAKE_CORE_MIN_PAIRS = 16384
+
+#: Largest share [-] of the pairs of one batch that the prefilter keeps as
+#: candidates. A batch with more candidates goes to the full scan. A
+#: candidate costs about twice as much as a pair of the scan (index arrays and
+#: gathers, measured on batches where every pair is a candidate), so the
+#: candidate test of a batch costs at most about half of its scan. The
+#: candidate arrays hold at most this share of the 65536 pairs of a batch,
+#: less than the arrays of the scan.
+_WAKE_CORE_DENSE_FRACTION = 0.25
+
+#: Largest number of candidate pairs [pairs] that one lattice keeps for the
+#: rays with a zero y component. The y axis is the band axis of these rays, so
+#: the candidates do not depend on the ray, and a sweep in angle of attack
+#: finds them again. A pair takes 32 bytes, so the limit is about 2 MB. A
+#: batch that does not fit is computed again for each ray.
+_WAKE_CORE_CACHE_PAIRS = 65536
+
+
+def _wake_core_band(lattice: VortexLattice, groups: np.ndarray, selection: tuple) -> tuple | None:
+    """Return the direction-free bounds of the prefilter, or None if the prefilter does not apply.
+
+    The prefilter does not apply when an input is not finite or not float64:
+    the margin :data:`_WAKE_CORE_MARGIN` covers the round-off of float64 only.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Vortex lattice geometry.
+    groups : numpy.ndarray
+        Core group of each strip, shape (n_strips,).
+    selection : tuple
+        ``(source2, target2, batches)`` of :func:`_wake_core_selection`.
+
+    Returns
+    -------
+    tuple or None
+        ``(margin2, half)``: the squared-gap margin [m^2] and, for each
+        panel row, the half width [m] of its band. The band contains
+        every ray origin whose gap to the row can be below the core
+        radius.
     """
-    forward = direction[0] >= 0.0 and direction[1] == 0.0
-    # Equal copies can share the rows. Always project with this copy's edges and groups.
-    groups = lattice.strip_core_group
-    if groups is None:
-        groups = lattice.strip_surface
-    source2, target2, batches = _wake_core_selection(lattice, forward, groups)
+    source2, target2, _ = selection
+    arrays = (lattice.cp, lattice.te_left, lattice.te_right)
+    if any(a.dtype != np.float64 for a in arrays + (source2, target2)):
+        return None
+    # Bounds of every offset length and of every point distance from the origin [m].
+    # A NaN or an infinity in an array gives a NaN or an infinity in its bounds.
+    low = np.minimum.reduce([a.min(axis=0) for a in arrays])
+    high = np.maximum.reduce([a.max(axis=0) for a in arrays])
+    if not (np.isfinite(low).all() and np.isfinite(high).all()
+            and np.isfinite(source2).all() and np.isfinite(target2).all()):
+        return None
+    extent = high - low
+    reach2 = float(extent @ extent)
+    size = math.sqrt(3.0) * float(max(-low.min(), high.max()))
+    margin2 = _WAKE_CORE_MARGIN * reach2
+    # Upper bound of the squared core radius of each row [m^2]: the largest
+    # source core plus the target core of the row, if a strip has another group.
+    limit2 = float(source2.max())
+    if (groups != groups[0]).any():
+        radius2 = limit2 + target2[lattice.panel_strip]
+    else:
+        radius2 = np.full(lattice.n_panels, limit2)
+    half = (np.sqrt(radius2 + margin2) * (1.0 + _WAKE_CORE_MARGIN)
+            + _WAKE_CORE_MARGIN * (size + math.sqrt(reach2)))
+    return margin2, half
+
+
+def _wake_core_frame(lattice: VortexLattice, axis: np.ndarray, half: np.ndarray) -> tuple:
+    """Return the bands of the control points and the sorted ray origins along *axis*.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Vortex lattice geometry.
+    axis : numpy.ndarray
+        Unit vector [-] normal to the ray, shape (3,).
+    half : numpy.ndarray
+        Half width of the band of each panel row [m], shape (n_panels,).
+
+    Returns
+    -------
+    tuple
+        ``(lower, upper, sides)``: the lower and upper end of the band of
+        each control point along the axis [m], each shape (n_panels,), and
+        for the left and the right ray origins a pair ``(order, ordered)``
+        with the strip indices sorted by their component along the axis,
+        and the sorted components [m], each shape (n_strips,).
+    """
+    sides = []
+    for edge in (lattice.te_left, lattice.te_right):
+        keys = edge @ axis
+        order = np.argsort(keys, kind="stable")
+        sides.append((order, keys[order]))
+    along = lattice.cp @ axis
+    return along - half, along + half, sides
+
+
+def _wake_core_plan(lattice: VortexLattice, direction: np.ndarray, groups: np.ndarray,
+                    selection: tuple) -> tuple | None:
+    """Return the data of the prefilter for one ray, or None when the full scan must run.
+
+    A pair (control point, strip ray) gives the note only when its
+    squared gap to the ray [m^2] is below the squared core radius
+    ``rc2`` [m^2]. The gap to the ray is at least the gap to the
+    infinite line along the ray, and that gap is at least the
+    component of the offset along a unit vector ``u`` normal to the
+    ray. For a ray with zero y component, ``u`` is the y axis.
+    Otherwise ``u`` is the y axis minus its component along the ray,
+    normalised (up to :data:`_WAKE_CORE_MAX_LATERAL`). Each row has
+    an upper bound of ``rc2``: the largest source core plus the
+    target core of its strip. ``lattice.geom_cache`` keeps the
+    direction-free bounds, and for the y axis the bands, the sorted
+    ray origins and a limited number of candidate pairs, while it keeps
+    the same row selection.
+
+    The prefilter does not apply to a small scan (see
+    :data:`_WAKE_CORE_MIN_PAIRS`), to a ray that is not finite, not a
+    unit vector or too lateral, and to inputs that are not finite
+    float64 arrays.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Vortex lattice geometry.
+    direction : numpy.ndarray
+        Ray direction [-] in body axes, shape (3,).
+    groups : numpy.ndarray
+        Core group of each strip, shape (n_strips,).
+    selection : tuple
+        ``(source2, target2, batches)`` of :func:`_wake_core_selection`.
+
+    Returns
+    -------
+    tuple or None
+        ``(d, margin2, frame, store)``: the ray as float64 [-], the
+        squared-gap margin [m^2], the result of :func:`_wake_core_frame`
+        and the dict of the kept candidate pairs of each batch (None for a
+        ray with a non-zero y component).
+    """
+    batches = selection[2]
+    if lattice.n_strips * sum(len(rows) for rows, _ in batches) < _WAKE_CORE_MIN_PAIRS:
+        return None
+    d = np.asarray(direction, dtype=float)
+    if d.shape != (3,) or not np.isfinite(d).all():
+        return None
+    norm2 = float(d @ d)
+    if abs(norm2 - 1.0) > 1e-6 or abs(d[1]) > _WAKE_CORE_MAX_LATERAL:
+        return None
+    cache = lattice.geom_cache
+    stored = hasattr(cache, "__dict__")
+    # One entry for each row selection of _wake_core_warning. The same
+    # selection object means equal inputs (see _wake_core_selection). The
+    # module constants that the kept data depend on are part of the check.
+    name = "_wake_band_forward" if d[0] >= 0.0 and d[1] == 0.0 else "_wake_band_general"
+    constants = (_WAKE_CORE_MARGIN, _WAKE_CORE_DENSE_FRACTION)
+    entry = getattr(cache, name, None) if stored else None
+    if entry is None or entry[0] is not selection or entry[4] != constants:
+        entry = [selection, _wake_core_band(lattice, groups, selection), None, {}, constants]
+        if stored:
+            setattr(cache, name, entry)
+    if entry[1] is None:
+        return None
+    margin2, half = entry[1]
+    if d[1] == 0.0:
+        # The y axis is normal to the ray, and the bands and candidates do not depend on the ray.
+        if entry[2] is None:
+            entry[2] = _wake_core_frame(lattice, np.array([0.0, 1.0, 0.0]), half)
+        return d, margin2, entry[2], entry[3]
+    axis = d * (-d[1] / norm2)
+    axis[1] += 1.0
+    axis /= math.sqrt(float(axis @ axis))
+    return d, margin2, _wake_core_frame(lattice, axis, half), None
+
+
+def _wake_core_pairs(lattice: VortexLattice, groups: np.ndarray, selection: tuple, plan: tuple,
+                     index: int) -> tuple | None:
+    """Return the candidate pairs of the batch *index*, or None if the batch has too many.
+
+    A binary search on the sorted components of the ray origins keeps
+    only the pairs inside the band of their row. A batch with more
+    candidates than :data:`_WAKE_CORE_DENSE_FRACTION` times its pairs
+    returns None, so the candidate arrays of one batch stay smaller than
+    the arrays of the scan of that batch (at most 65536 pairs). For a ray
+    with a zero y component, the plan holds a dict that keeps the result
+    of each batch while the kept pairs of the lattice stay within
+    :data:`_WAKE_CORE_CACHE_PAIRS`.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Vortex lattice geometry.
+    groups : numpy.ndarray
+        Core group of each strip, shape (n_strips,).
+    selection : tuple
+        ``(source2, target2, batches)`` of :func:`_wake_core_selection`.
+    plan : tuple
+        Result of :func:`_wake_core_plan`.
+    index : int
+        Index of the batch in ``selection[2]``.
+
+    Returns
+    -------
+    tuple or None
+        ``(offset, rc2)``: the offset from the ray origin to the control
+        point of each candidate [m], shape (n_candidates, 3), and its
+        squared core radius [m^2], shape (n_candidates,). None when the
+        batch has too many candidates.
+    """
+    source2, target2, batches = selection
+    rows, side = batches[index]
+    _, _, (lower, upper, sides), store = plan
+    if store is not None and index in store:
+        return store[index]
+    order, ordered = sides[side]
+    lo = np.searchsorted(ordered, lower[rows], side="left")
+    counts = np.searchsorted(ordered, upper[rows], side="right") - lo
+    total = int(counts.sum())
+    if total > _WAKE_CORE_DENSE_FRACTION * len(rows) * lattice.n_strips:
+        result = None
+    else:
+        pair_rows = np.repeat(rows, counts)
+        cand = order[np.arange(total) - np.repeat(np.cumsum(counts) - counts - lo, counts)]
+        strips = lattice.panel_strip[pair_rows]
+        offset = lattice.cp[pair_rows] - (lattice.te_left, lattice.te_right)[side][cand]
+        result = offset, source2[cand] + (groups[cand] != groups[strips]) * target2[strips]
+    if store is not None:
+        # Other threads can insert into the store of a shared lattice, and a loop over the
+        # dict would fail. The copy is atomic. The count is a bound for the memory only, so
+        # two threads that insert at the same time can exceed the limit by one batch each.
+        kept_pairs = sum(len(kept[1]) for kept in list(store.values()) if kept is not None)
+        if result is None or kept_pairs + total <= _WAKE_CORE_CACHE_PAIRS:
+            store[index] = result
+    return result
+
+
+def _wake_core_possible(lattice: VortexLattice, groups: np.ndarray, selection: tuple, plan: tuple,
+                        index: int) -> bool:
+    """Return False only if no pair of the batch *index* can be inside a wake core.
+
+    The candidates of one batch (:func:`_wake_core_pairs`) get the
+    projection of the scan, and the test adds the margin
+    :data:`_WAKE_CORE_MARGIN`. A batch with too many candidates returns
+    True without the projection.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Vortex lattice geometry.
+    groups : numpy.ndarray
+        Core group of each strip, shape (n_strips,).
+    selection : tuple
+        ``(source2, target2, batches)`` of :func:`_wake_core_selection`.
+    plan : tuple
+        Result of :func:`_wake_core_plan`.
+    index : int
+        Index of the batch in ``selection[2]``.
+
+    Returns
+    -------
+    bool
+        True when the full scan must test the batch.
+    """
+    pairs = _wake_core_pairs(lattice, groups, selection, plan, index)
+    if pairs is None:
+        return True
+    offset, rc2 = pairs
+    if len(rc2) == 0:
+        return False
+    d, margin2 = plan[:2]
+    gap = offset - np.maximum(offset @ d, 0.0)[:, None] * d
+    return bool(((gap * gap).sum(axis=1) < (rc2 + margin2) * (1.0 + _WAKE_CORE_MARGIN)).any())
+
+
+def _wake_core_scan(lattice: VortexLattice, direction: np.ndarray, groups: np.ndarray,
+                    source2: np.ndarray, target2: np.ndarray, batches: list) -> str | None:
+    """Test all pairs of *batches* in order and return the note of the first hit, or None.
+
+    Distances [m] and squared core radii [m^2] use the full projection
+    on each row and strip, so the note gives the exact gap.
+    """
     edges = (lattice.te_left, lattice.te_right)
     for rows, side in batches:
         strips = lattice.panel_strip[rows]
@@ -1209,6 +1503,38 @@ def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | N
                 f"{rows[i]}. The gap is {math.sqrt(distance2[i, j]):.4g} m and the core "
                 f"radius is {math.sqrt(rc2[i, j]):.4g} m. Check the loads on a second mesh."
             )
+    return None
+
+
+def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | None:
+    """Return the VLM trust note for a control point inside a wake core.
+
+    Use the unit ray direction [-] of this case in body axes. Distances
+    and core radii are in m. All chord rows of a strip shed the same
+    two rays. Check the largest source core and add the target core in
+    quadrature only between different sheets, as in the velocity kernel.
+    A conservative prefilter skips each batch of rows that cannot hit
+    (:func:`_wake_core_plan`). The full scan tests every other batch in
+    order and writes the note of the first hit, so the note is the one of
+    the scan of all batches.
+    """
+    forward = direction[0] >= 0.0 and direction[1] == 0.0
+    # Equal copies can share the rows. Always project with this copy's edges and groups.
+    groups = lattice.strip_core_group
+    if groups is None:
+        groups = lattice.strip_surface
+    selection = _wake_core_selection(lattice, forward, groups)
+    source2, target2, batches = selection
+    if not batches:
+        return None
+    plan = _wake_core_plan(lattice, direction, groups, selection)
+    if plan is None:
+        return _wake_core_scan(lattice, direction, groups, source2, target2, batches)
+    for index, batch in enumerate(batches):
+        if _wake_core_possible(lattice, groups, selection, plan, index):
+            note = _wake_core_scan(lattice, direction, groups, source2, target2, [batch])
+            if note is not None:
+                return note
     return None
 
 
@@ -1589,6 +1915,41 @@ def _fold_deg(u_a: np.ndarray, u_b: np.ndarray) -> float:
     return float(np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b)), float(a @ b))))
 
 
+def _fold_deg_rows(span: np.ndarray) -> np.ndarray | None:
+    """Return the fold angles [deg] between neighbouring span directions, or None if one is not finite.
+
+    Entry ``e - 1`` is the fold of edges ``e - 1`` and ``e``: the same
+    formula and the same arguments as :func:`_fold_deg`, with one cross,
+    norm and arctan2 for all edges of the surface. When every span direction
+    is the same finite vector, every fold is exactly 0 deg
+    (``arctan2(0, |v|^2)``) and no per-edge work is done.
+
+    Parameters
+    ----------
+    span : np.ndarray
+        Spanwise unit directions of the strips of one surface, shape (n, 3) [-].
+
+    Returns
+    -------
+    np.ndarray or None
+        The fold angles [deg], shape (n - 1,); None when a fold is not
+        finite, so that the caller can use the scalar path (the Python max
+        order of a NaN).
+    """
+    n = span.shape[0]
+    if n < 2:
+        return np.zeros(0)
+    if np.all(np.isfinite(span)) and np.all(span == span[:1]):
+        return np.zeros(n - 1)
+    a = -span[:-1]
+    b = -span[1:]
+    cross = np.cross(a, b)
+    ang = np.degrees(np.arctan2(np.linalg.norm(cross, axis=1), np.sum(a * b, axis=1)))
+    if not np.all(np.isfinite(ang)):
+        return None
+    return ang
+
+
 def lattice_fold_angles(lattice: VortexLattice | None) -> dict[str, float]:
     """Return the largest fold angles of a lattice at the symmetry plane, at junctions and inside surfaces.
 
@@ -1632,9 +1993,10 @@ def lattice_fold_angles(lattice: VortexLattice | None) -> dict[str, float]:
         span = np.asarray(span, dtype=float)
         n = span.shape[0]
         root_edge = n // 2 if (sf.is_symmetric and n % 2 == 0) else -1
+        folds = _fold_deg_rows(span)
         for e in range(1, n):
-            fold = _fold_deg(-span[e - 1], span[e])
             key = "root" if e == root_edge else "interior"
+            fold = _fold_deg(-span[e - 1], span[e]) if folds is None else float(folds[e - 1])
             out[key] = max(out[key], fold)
         joined = getattr(sf, "edge_joined", None)
         if joined is None:
@@ -2815,6 +3177,9 @@ def _sign_change_run_rows(G: np.ndarray, rel_tol: float = 1e-6, skip: np.ndarray
         keep &= ~np.broadcast_to(np.asarray(skip, dtype=bool), d.shape)
     s = np.where(keep, np.sign(d), 0.0)
     change = s[:, 1:] * s[:, :-1] < 0.0
+    if not change.any():
+        # No adjacent steps of opposite sign: every run is 0, and the quiet mask also gives 0.
+        return np.zeros(K, dtype=int)
     # Length of the run that ends at each step: the distance to the last step that is not a change.
     j = np.arange(change.shape[1])
     last_break = np.maximum.accumulate(np.where(change, -1, j[None, :]), axis=1)

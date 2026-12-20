@@ -104,7 +104,7 @@ Number of terms: at a large aspect ratio the series needs about 50 terms or more
 
 - `ventorum.solvers.fourier.FourierSolver`: `solve` (one angle) and `solve_sweep` (one factorisation, many right-hand sides).
 - `ventorum.geometry.discretization.fourier_collocation_angles`: the stations $\theta_k$.
-- `_fourier_system` caches the matrix of equation {eq}`eq-monoplane`, the quadrature data, the polar limits and the span integrals for each geometry and $N$.
+- `_fourier_system` caches the matrix of equation {eq}`eq-monoplane`, the quadrature data, the polar limits, the spanwise station data of the result and the span integrals for each geometry and $N$.
 - `_check_geometry_in_model`: the geometry refusal.
 - The number of terms $N$ is the panel count of the surface (`LiftingSurface.n_panels`), or `SolverSettings.n_panels` when the surface does not set it.
 - An independent solution of the same equation, with odd terms only, is `ventorum.reference.glauert_monoplane`; the verification uses it.

@@ -124,11 +124,37 @@ def _scalar_root(fun, x0: float) -> float:
     return float(x1)
 
 
+#: Shape factors of the similarity flows, per flow and per set of closure and root functions (see
+#: :func:`_similarity_root`).
+_ROOTS: dict = {}
+#: Largest number of entries of ``_ROOTS`` (a new set of functions, for example in a test, adds one).
+_ROOTS_MAX = 8
+
+
+def _similarity_root(name, fun, x0):
+    """Return the root of a similarity shape-factor equation, computed once.
+
+    The root depends only on the laminar closure functions, so it is a
+    constant. The key holds the closure functions and the root function:
+    a replaced function gives a new root. The stored value is the same
+    float as a new computation.
+    """
+    key = (name, cl.laminar_cf_factor, cl.laminar_dissipation_factor, _scalar_root)
+    value = _ROOTS.get(key)
+    if value is None:
+        value = _scalar_root(fun, x0)
+        if len(_ROOTS) >= _ROOTS_MAX:
+            _ROOTS.clear()
+        _ROOTS[key] = value
+    return value
+
+
 def stagnation_shape_factor() -> float:
     """Return the closure shape factor of the stagnation-point flow.
 
     Root of 3 f(H) = (2 + H) g(H) with the laminar closure (Hiemenz
     similarity; see :func:`ventorum.ibl2d.equations.similarity_residuals`).
+    The root is computed once for each set of closure functions.
 
     Returns
     -------
@@ -141,13 +167,14 @@ def stagnation_shape_factor() -> float:
         g = float(cl.laminar_dissipation_factor(h)[0])
         return 3.0 * f - (2.0 + h) * g
 
-    return _scalar_root(fun, 2.2)
+    return _similarity_root("stagnation", fun, 2.2)
 
 
 def blasius_shape_factor() -> float:
     """Return the closure shape factor of the flat-plate flow.
 
     Root of g(H) = f(H) with the laminar closure (Blasius similarity).
+    The root is computed once for each set of closure functions.
 
     Returns
     -------
@@ -158,7 +185,7 @@ def blasius_shape_factor() -> float:
     def fun(h):
         return float(cl.laminar_dissipation_factor(h)[0]) - float(cl.laminar_cf_factor(h)[0])
 
-    return _scalar_root(fun, 2.59)
+    return _similarity_root("blasius", fun, 2.59)
 
 
 def _xp_of(a):

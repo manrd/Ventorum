@@ -1193,9 +1193,10 @@ def _batched_polar(ac: Aircraft, sett: SolverSettings, conditions: list[FlightCo
                    alphas: list[float]) -> list[tuple]:
     """Solve the angles of a lattice polar out of ground effect as one batch.
 
-    Each angle gets the same result, to the last bit, as a single solve
-    (``vt.analyze``). Returns the items ``(alpha, result, None, settings)``
-    of the polar table.
+    Each angle gets the result of a single solve (``vt.analyze``) to
+    round-off: the batch shares the kernel cache of the lattice, so the fixed
+    part and the wake part are added in a different order. Returns the items
+    ``(alpha, result, None, settings)`` of the polar table.
     """
     from ventorum.solvers.factory import make_solver
     from ventorum.utils.validation import validate_aircraft, validate_flight_condition, validate_solver_settings

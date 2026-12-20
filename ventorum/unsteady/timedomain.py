@@ -120,6 +120,7 @@ from typing import Any
 import numpy as np
 from scipy import linalg as sl
 
+from ventorum.aero import vortex_ring_numba as _ring_nb
 from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
 from ventorum.aero.system import (
     GroundPlane,
@@ -1627,11 +1628,11 @@ def _physical_ring_areas_from_arrays(
                 tris = ((L[il], L[il + 1], R[ir]),)
                 il += 1
             for t0, t1, t2 in tris:
-                at = 0.5 * np.cross(t1 - t0, t2 - t0)
+                at = 0.5 * cross3(t1 - t0, t2 - t0)
                 ct = (t0 + t1 + t2) / 3.0
                 mt = float(np.linalg.norm(at))
                 a_sum += at
-                m_sum += np.cross(ct - ref_point, at)
+                m_sum += cross3(ct - ref_point, at)
                 c_num += mt * ct
                 w_sum += mt
         area_vec[p] = a_sum
@@ -2314,25 +2315,25 @@ def _compute_flap_velocities(
         if r_f != 0.0:
             w_f = r_f * st.ax_f
             for p in st.cp_rot_panels:
-                v_cp_b[p] = np.cross(w_f, cp_b[p] - st.H_f)
+                v_cp_b[p] = cross3(w_f, cp_b[p] - st.H_f)
         if r_l != 0.0:
             w_l = r_l * st.ax_l
             v_a_b[st.a_rot_panels] = cross3(w_l[None, :], a_b[st.a_rot_panels] - st.H_l[None, :])
-            v_te_l_b[s] = np.cross(w_l, te_l_phys_b[s] - st.H_l)
+            v_te_l_b[s] = cross3(w_l, te_l_phys_b[s] - st.H_l)
             if not st.is_chain:
                 v_a_kink_b[st.akink_rot_panels] = v_te_l_b[s]
             else:
                 for p in st.akink_rot_panels:
-                    v_a_kink_b[p] = np.cross(w_l, a_kink_b[p] - st.H_l)
+                    v_a_kink_b[p] = cross3(w_l, a_kink_b[p] - st.H_l)
         if r_r != 0.0:
             w_r = r_r * st.ax_r
             v_b_b[st.b_rot_panels] = cross3(w_r[None, :], b_b[st.b_rot_panels] - st.H_r[None, :])
-            v_te_r_b[s] = np.cross(w_r, te_r_phys_b[s] - st.H_r)
+            v_te_r_b[s] = cross3(w_r, te_r_phys_b[s] - st.H_r)
             if not st.is_chain:
                 v_b_kink_b[st.bkink_rot_panels] = v_te_r_b[s]
             else:
                 for p in st.bkink_rot_panels:
-                    v_b_kink_b[p] = np.cross(w_r, b_kink_b[p] - st.H_r)
+                    v_b_kink_b[p] = cross3(w_r, b_kink_b[p] - st.H_r)
 
     p_strip = rings.panel_strip
     f_p = np.asarray(lattice.cp_frac, dtype=np.float64)[p_strip][:, None]
@@ -2403,6 +2404,65 @@ def _deduplicate_load_points(
         idx = np.arange(n_eval, dtype=np.int64)
         return idx, idx
 
+    fast = _deduplicate_load_points_fast(P_load_b)
+    if fast is not None:
+        return fast
+    return _deduplicate_load_points_loop(P_load_b)
+
+
+def _deduplicate_load_points_fast(P_load_b: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return merged load-point indices when every integer bucket holds one point value.
+
+    The loop merges a point only with a candidate of its own integer
+    bucket. When all points of a bucket are equal, every pair passes its
+    tolerance test, so the merged classes are exactly the buckets, in first
+    occurrence order. Return None when any bucket holds two different
+    points, so that the caller keeps the loop and its tolerance test.
+
+    Parameters
+    ----------
+    P_load_b : numpy.ndarray
+        Load-point coordinates [m], shape ``(n, 3)``.
+
+    Returns
+    -------
+    tuple of numpy.ndarray or None
+        ``(unique_idx, inv_idx)``, or None when the fast path does not apply.
+    """
+    if not np.all(np.isfinite(P_load_b)):
+        return None
+    scale = max(float(np.max(np.abs(P_load_b))), 1.0)
+    keys = np.rint(P_load_b * (1.0 / (1.0e-11 * scale))).astype(np.int64)
+    _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    inverse = np.asarray(inverse).reshape(-1)
+    if first.size != P_load_b.shape[0]:
+        order = np.lexsort((np.arange(inverse.size), inverse))
+        points = P_load_b[order]
+        buckets = inverse[order]
+        same_bucket = buckets[1:] == buckets[:-1]
+        bit_same = np.all(points[1:] == points[:-1], axis=1)
+        if np.any(same_bucket & ~bit_same):
+            return None
+    by_first = np.argsort(first)
+    rank = np.empty(by_first.size, dtype=np.int64)
+    rank[by_first] = np.arange(by_first.size, dtype=np.int64)
+    return first[by_first].astype(np.int64), rank[inverse]
+
+
+def _deduplicate_load_points_loop(P_load_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return merged load-point indices with the tolerance loop of one integer bucket.
+
+    Parameters
+    ----------
+    P_load_b : numpy.ndarray
+        Load-point coordinates [m], shape ``(n, 3)``.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        ``(unique_idx, inv_idx)``.
+    """
+    n_eval = P_load_b.shape[0]
     unique_idx: list[int] = []
     inv_idx = np.empty(n_eval, dtype=np.int64)
     buckets: dict[tuple[int, int, int], list[int]] = {}
@@ -2432,6 +2492,123 @@ def _deduplicate_load_points(
     return np.asarray(unique_idx, dtype=np.int64), inv_idx
 
 
+def _wake_age_contraction(V: np.ndarray, gamma: np.ndarray) -> np.ndarray:
+    """Contract a wake-influence tensor with the shed strengths by wake age.
+
+    Equivalent to ``np.einsum("rmsi,rs->mi", V, gamma)`` but one three-index
+    contraction per last-axis component. numpy uses a fast path for the
+    three-index pattern and a generic loop for the four-index one, and the
+    generic loop dominates the stationary time march. Each output element is
+    the sum of the same products in the same order (over ``r`` then ``s``),
+    so the result differs only by floating-point round-off.
+
+    Parameters
+    ----------
+    V : numpy.ndarray
+        Wake influence of shape ``(n_age, n_points, n_strips, 3)``
+        [m/s per (m^2/s)].
+    gamma : numpy.ndarray
+        Shed ring strength of each wake row, shape ``(n_age, n_strips)``
+        [m^2/s].
+
+    Returns
+    -------
+    numpy.ndarray
+        Induced velocity of shape ``(n_points, 3)`` [m/s].
+    """
+    n_points = V.shape[1]
+    n_comp = V.shape[3]
+    out = np.empty((n_points, n_comp), dtype=np.result_type(V.dtype, gamma.dtype))
+    for i in range(n_comp):
+        out[:, i] = np.einsum("rms,rs->m", V[..., i], gamma)
+    return out
+
+
+def _concat_ring_rc(rc: np.ndarray | float, n_rings: int) -> np.ndarray | float:
+    """Return core radii [m] of a ring set followed by its ground images.
+
+    The image rings use the same cores as the real rings, so the radii are
+    repeated along the ring axis. A prepared core expands its strip block to
+    *n_rings* columns first.
+
+    Parameters
+    ----------
+    rc : numpy.ndarray or float
+        Core radius [m], scalar, 1-D or 2-D, or a prepared core.
+    n_rings : int
+        Number of real rings in the call.
+
+    Returns
+    -------
+    numpy.ndarray or float
+        Core radius for the doubled ring set.
+    """
+    if isinstance(rc, _PreparedRingCore):
+        rc = rc.numpy_radii(n_rings)
+    if np.ndim(rc) == 0:
+        return rc
+    arr = np.asarray(rc, dtype=np.float64)
+    return np.concatenate([arr, arr], axis=-1)
+
+
+def _ring_velocity_sum_pair(
+    P: np.ndarray,
+    corners: np.ndarray,
+    img_corners: np.ndarray,
+    rc: np.ndarray | float,
+    gamma: np.ndarray,
+    *,
+    side_nodes: np.ndarray | None = None,
+    img_side_nodes: np.ndarray | None = None,
+    side_counts: np.ndarray | None = None,
+    backend: str | None = None,
+) -> np.ndarray:
+    """Sum real ring velocities minus ground-image ring velocities in one kernel call.
+
+    Concatenate the real corners and the image corners and give the image
+    rings the negated strengths. One kernel call then returns the same sum
+    as the subtraction of the two separate kernel results, up to the order
+    of the accumulation (floating-point round-off).
+
+    Parameters
+    ----------
+    P : numpy.ndarray
+        Evaluation points [m], shape ``(M, 3)``.
+    corners : numpy.ndarray
+        Real ring corners [m], shape ``(N, 4, 3)``.
+    img_corners : numpy.ndarray
+        Ground-image ring corners [m], shape ``(N, 4, 3)``.
+    rc : numpy.ndarray or float
+        Core radius [m], scalar, shape ``(N,)`` or shape ``(M, N)``.
+    gamma : numpy.ndarray
+        Ring circulations [m^2/s], shape ``(N,)``.
+    side_nodes : numpy.ndarray or None, optional
+        Intermediate side-edge nodes of the real rings [m], shape ``(N, 2, K, 3)``.
+    img_side_nodes : numpy.ndarray or None, optional
+        Intermediate side-edge nodes of the image rings [m], same shape.
+    side_counts : numpy.ndarray or None, optional
+        Active node counts [-], shape ``(N, 2)``.
+    backend : str or None, optional
+        ``"auto"``, ``"numba"`` or ``"numpy"``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Real-minus-image induced velocity [m/s], shape ``(M, 3)``.
+    """
+    side_all = None if side_nodes is None else np.concatenate([side_nodes, img_side_nodes], axis=0)
+    counts_all = None if side_counts is None else np.concatenate([side_counts, side_counts], axis=0)
+    return _ring_velocity_sum(
+        P,
+        np.concatenate([corners, img_corners], axis=0),
+        _concat_ring_rc(rc, corners.shape[0]),
+        np.concatenate([gamma, -gamma]),
+        side_nodes=side_all,
+        side_counts=counts_all,
+        backend=backend,
+    )
+
+
 def _bound_velocity_at(
     P: np.ndarray,
     corners: np.ndarray,
@@ -2453,15 +2630,76 @@ def _bound_velocity_at(
         i1 = min(m, i0 + _LOAD_POINT_CHUNK)
         Pc = P[i0:i1]
         rc_c = _slice_rc_rows(rc_ring, i0, i1)
-        if not image_only:
-            v_out[i0:i1] += _ring_velocity_sum(
-                Pc, corners, rc_c, gamma, side_nodes=side_nodes, side_counts=side_counts, backend=backend,
-            )
-        if img_corners is not None:
+        if img_corners is None:
+            if not image_only:
+                v_out[i0:i1] += _ring_velocity_sum(
+                    Pc, corners, rc_c, gamma, side_nodes=side_nodes, side_counts=side_counts, backend=backend,
+                )
+        elif image_only:
             v_out[i0:i1] -= _ring_velocity_sum(
                 Pc, img_corners, rc_c, gamma, side_nodes=img_sn, side_counts=side_counts, backend=backend,
             )
+        else:
+            v_out[i0:i1] += _ring_velocity_sum_pair(
+                Pc,
+                corners,
+                img_corners,
+                rc_c,
+                gamma,
+                side_nodes=side_nodes,
+                img_side_nodes=img_sn,
+                side_counts=side_counts,
+                backend=backend,
+            )
     return v_out
+
+
+def _fused_normal_sum(
+    P: np.ndarray,
+    normals: np.ndarray,
+    corners: np.ndarray,
+    gamma: np.ndarray,
+    rc: _PreparedRingCore | np.ndarray | float,
+) -> np.ndarray:
+    """Return ``sum_j gamma_j (v_ij . n_i)`` with the fused Numba ring kernel.
+
+    Straight rings only. The kernel accumulates the normal influence per
+    evaluation point, so it never writes the ``(M, N)`` influence matrix.
+
+    Parameters
+    ----------
+    P : numpy.ndarray
+        Evaluation points [m], shape ``(M, 3)``.
+    normals : numpy.ndarray
+        Unit normal vectors at *P* [-], shape ``(M, 3)``.
+    corners : numpy.ndarray
+        Ring corner coordinates [m], shape ``(N, 4, 3)``.
+    gamma : numpy.ndarray
+        Ring circulations [m^2/s], shape ``(N,)``.
+    rc : _PreparedRingCore, numpy.ndarray or float
+        Core radius [m], scalar, shape ``(N,)`` or shape ``(M, N)``, or an
+        internal prepared core that reuses its packed squares [m^2].
+
+    Returns
+    -------
+    numpy.ndarray
+        Strength-weighted normal velocity [m/s], shape ``(M,)``.
+    """
+    m, n = P.shape[0], corners.shape[0]
+    if isinstance(rc, _PreparedRingCore):
+        if rc.packed is None:
+            rc.packed = _ring_nb.pack_rc2(rc.rc, m, n)
+        rc2, rc_is_2d = rc.packed
+    else:
+        rc2, rc_is_2d = _ring_nb.pack_rc2(rc, m, n)
+    return _ring_nb.ring_normal_sum_kernel(
+        np.ascontiguousarray(P),
+        np.ascontiguousarray(normals),
+        np.ascontiguousarray(corners),
+        np.ascontiguousarray(gamma),
+        rc2,
+        rc_is_2d,
+    )
 
 
 def _wake_normal_rhs(
@@ -2480,16 +2718,30 @@ def _wake_normal_rhs(
     if core_cache is None:
         core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     vn = np.zeros(cp.shape[0], dtype=np.float64)
+    if n_active > 0 and ground is None and _ring_backend(backend) == "numba":
+        # Numba, straight rings, no ground: one fused kernel call over all
+        # active rows. It accumulates gamma_j (v_ij . n_i) per point, so the
+        # (M, N) influence matrix is never written.
+        wc = wake_corners[:n_active].reshape(-1, 4, 3)
+        wg = wake_gamma[:n_active].ravel()
+        rc_c = core_cache.get(rc_wake, n_active, 0, cp.shape[0])
+        vn += _fused_normal_sum(cp, normal_bc, wc, wg, rc_c)
+        return vn
     for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
         r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
         n_chunk = r1 - r0
         wc = wake_corners[r0:r1].reshape(-1, 4, 3)
         wg = wake_gamma[r0:r1].ravel()
         rc_c = core_cache.get(rc_wake, n_chunk, 0, cp.shape[0])
-        vn += ring_normal_influence(cp, normal_bc, wc, rc_c, backend=backend) @ wg
-        if ground is not None:
-            wc_img = ground.reflect_points(wc)
-            vn -= ring_normal_influence(cp, normal_bc, wc_img, rc_c, backend=backend) @ wg
+        if ground is None:
+            vn += ring_normal_influence(cp, normal_bc, wc, rc_c, backend=backend) @ wg
+        else:
+            # One call for the real rings and the image rings with negated
+            # strengths. The image rings have the same strip radii in the same
+            # order, so the prepared core of the real rings serves both.
+            wc_all = np.concatenate([wc, ground.reflect_points(wc)], axis=0)
+            wg_all = np.concatenate([wg, -wg])
+            vn += ring_normal_influence(cp, normal_bc, wc_all, rc_c, backend=backend) @ wg_all
     return vn
 
 
@@ -2509,6 +2761,17 @@ def _wake_velocity_at(
         core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     m = P.shape[0]
     v_out = np.zeros((m, 3), dtype=np.float64)
+    if n_active > 0 and ground is None and _ring_backend(backend) == "numba":
+        # Numba, straight rings, no ground: one ring kernel call over all
+        # active rows. The prepared core repeats over the rows, so the chunk
+        # loop would only add kernel launches.
+        wc = wake_corners[:n_active].reshape(-1, 4, 3)
+        wg = wake_gamma[:n_active].ravel()
+        for i0 in range(0, m, _LOAD_POINT_CHUNK):
+            i1 = min(m, i0 + _LOAD_POINT_CHUNK)
+            rc_c = core_cache.get(rc_wake, n_active, i0, i1)
+            v_out[i0:i1] += _ring_velocity_sum(P[i0:i1], wc, rc_c, wg, backend=backend)
+        return v_out
     for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
         r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
         n_chunk = r1 - r0
@@ -2519,9 +2782,18 @@ def _wake_velocity_at(
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
             Pc = P[i0:i1]
             rc_c = core_cache.get(rc_wake, n_chunk, i0, i1)
-            v_out[i0:i1] += _ring_velocity_sum(Pc, wc, rc_c, wg, backend=backend)
-            if wc_img is not None:
-                v_out[i0:i1] -= _ring_velocity_sum(Pc, wc_img, rc_c, wg, backend=backend)
+            if wc_img is None:
+                v_out[i0:i1] += _ring_velocity_sum(Pc, wc, rc_c, wg, backend=backend)
+            else:
+                # The image rings repeat the strip radii of the real rings, so
+                # the prepared core of the real rings serves the doubled set.
+                v_out[i0:i1] += _ring_velocity_sum(
+                    Pc,
+                    np.concatenate([wc, wc_img], axis=0),
+                    rc_c,
+                    np.concatenate([wg, -wg]),
+                    backend=backend,
+                )
     return v_out
 
 
@@ -4700,7 +4972,7 @@ class _TimeDomainStepper:
                         )
                     self.V_wake_load_stat[age] = v_row
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
-                v_ind_u = v_ind_u + np.einsum("rmsi,rs->mi", self.V_wake_load_stat[:n_active], gamma_by_age)
+                v_ind_u = v_ind_u + _wake_age_contraction(self.V_wake_load_stat[:n_active], gamma_by_age)
             else:
                 v_ind_u = v_ind_u + _wake_velocity_at(
                     P_load_u,
@@ -4818,7 +5090,7 @@ class _TimeDomainStepper:
                         )
                     self.V_wake_te_stat[age] = v_row_te
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
-                v_ind_te = v_ind_te + np.einsum("rmsi,rs->mi", self.V_wake_te_stat[:n_active], gamma_by_age)
+                v_ind_te = v_ind_te + _wake_age_contraction(self.V_wake_te_stat[:n_active], gamma_by_age)
             else:
                 v_ind_te = v_ind_te + _wake_velocity_at(
                     p_te,

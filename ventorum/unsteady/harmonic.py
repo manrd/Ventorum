@@ -565,11 +565,11 @@ def _physical_ring_areas(
                 tris = ((L[il], L[il + 1], R[ir]),)
                 il += 1
             for t0, t1, t2 in tris:
-                at = 0.5 * np.cross(t1 - t0, t2 - t0)
+                at = 0.5 * cross3(t1 - t0, t2 - t0)
                 ct = (t0 + t1 + t2) / 3.0
                 mt = float(np.linalg.norm(at))
                 a_sum += at
-                m_sum += np.cross(ct - rp, at)
+                m_sum += cross3(ct - rp, at)
                 c_num += mt * ct
                 w_sum += mt
         area_vec[p] = a_sum
@@ -907,12 +907,12 @@ class _HarmonicRingSystem:
                     arm = rings.te_left[s] - st_map.H_l
                     if not st_map.a_rot_panels.size:
                         arm = factor * (self.lattice.te_left[s] - st_map.H_l)
-                    u_L[s] = np.cross(c_l * st_map.ax_l, arm)
+                    u_L[s] = cross3(c_l * st_map.ax_l, arm)
                 if c_r != 0.0:
                     arm = rings.te_right[s] - st_map.H_r
                     if not st_map.b_rot_panels.size:
                         arm = factor * (self.lattice.te_right[s] - st_map.H_r)
-                    u_R[s] = np.cross(c_r * st_map.ax_r, arm)
+                    u_R[s] = cross3(c_r * st_map.ax_r, arm)
 
             rhs_onset = -(dn_bc @ self.V_0)
             v_cp_unit, v_load_unit, _ = _compute_flap_velocities(

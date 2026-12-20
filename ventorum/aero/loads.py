@@ -81,7 +81,16 @@ from ventorum.aero.system import (
     rotation_velocity,
     side_direction,
 )
-from ventorum.aero.vortex import HorseshoeSet, Targets, induced_velocity, trefftz_normalwash_prepared, trefftz_prepare
+from ventorum.aero.vortex import (
+    HorseshoeSet,
+    Targets,
+    _induced_velocity_batch,
+    _trefftz_normalwash_batch,
+    induced_velocity,
+    new_kernel_cache,
+    trefftz_normalwash_prepared,
+    trefftz_prepare,
+)
 from ventorum.core.datatypes import (
     FlightCondition,
     IntegratedResult,
@@ -229,6 +238,10 @@ def trefftz_induced_drag_batch(
     if has_half:
         pos[right] = np.arange(right.size)
 
+    # The cases with the same vortex set (with or without ground images) and
+    # the same evaluation points (all strips, or the right half) share their
+    # core data: one batched kernel call evaluates them together.
+    groups: dict[tuple[bool, bool], list[tuple[int, np.ndarray, np.ndarray]]] = {}
     for k in range(K):
         sg = strip_gammas[k]
         p_vort = np.vstack([pr[k], pl[k]])
@@ -243,15 +256,28 @@ def trefftz_induced_drag_batch(
         use_half = False
         if has_half and not _FORCE_FULL_TREFFTZ:
             use_half = _trefftz_case_symmetric(sg, wake_dirs[k], ground, left, mirror)
+        groups.setdefault((ground is not None, use_half), []).append((k, p_vort, g_vort))
 
-        if use_half:
-            prep_r = _trefftz_core_data(lattice, ground is not None, right_only=True)
-            wn_r = trefftz_normalwash_prepared(q[k][right], qn[k][right], p_vort, g_vort, d[k], prep_r)
-            w_n[k, right] = wn_r
-            w_n[k, left] = wn_r[pos[mirror[left]]]
-        else:
-            w_n[k] = trefftz_normalwash_prepared(q[k], qn[k], p_vort, g_vort, d[k],
-                                                 _trefftz_core_data(lattice, ground is not None))
+    for (with_images, use_half), items in groups.items():
+        prep = _trefftz_core_data(lattice, with_images, right_only=use_half)
+        ks = [k for k, _, _ in items]
+        wn_all = None
+        if len(items) > 1:
+            q_c, qn_c = (q[ks][:, right], qn[ks][:, right]) if use_half else (q[ks], qn[ks])
+            wn_all = _trefftz_normalwash_batch(q_c, qn_c, np.stack([p for _, p, _ in items]),
+                                              np.stack([g for _, _, g in items]), d[ks], prep)
+        for j, (k, p_vort, g_vort) in enumerate(items):
+            if use_half:
+                if wn_all is None:
+                    wn_r = trefftz_normalwash_prepared(q[k][right], qn[k][right], p_vort, g_vort, d[k], prep)
+                else:
+                    wn_r = wn_all[j]
+                w_n[k, right] = wn_r
+                w_n[k, left] = wn_r[pos[mirror[left]]]
+            elif wn_all is None:
+                w_n[k] = trefftz_normalwash_prepared(q[k], qn[k], p_vort, g_vort, d[k], prep)
+            else:
+                w_n[k] = wn_all[j]
     D_i = -0.5 * rho * np.sum(strip_gammas * w_n * seg_len, axis=1)
     return D_i, w_n, seg_len
 
@@ -1202,9 +1228,7 @@ def compute_loads_batch(
         v_all = [np.asarray(v_controls, dtype=float).reshape(K, n_p, 3)]
     else:
         v_all = [np.empty((K, n_p, 3)) for _ in points]
-        for k in range(K):
-            _near_field_velocity(lattice, G[k], conditions[k], grounds[k], WD[k], points, swap,
-                                 use_leg, [vk[k] for vk in v_all])
+        _near_field_velocity_batch(lattice, G, conditions, grounds, WD, points, swap, use_leg, v_all)
     v_ind = v_all[0]
     Vd = V[:, None, None] * D[:, None, :]
     rated = [k for k in range(K) if has_rates(conditions[k])]
@@ -1636,11 +1660,15 @@ def _near_field_velocity(
     swap: list[int],
     leg_forces: bool,
     out: list[np.ndarray],
+    cache: dict | None = None,
 ) -> None:
     """Write the induced velocity at each point set of one case into *out* (one kernel evaluation).
 
     On a symmetric case only the right panels are evaluated; the left panels
-    get the mirror image of their mirror panel.
+    get the mirror image of their mirror panel. *cache* is the kernel cache of
+    the call: None uses ``lattice.kernel_cache``. In ground effect the fixed
+    part of the real sources is cached there (see
+    :func:`ventorum.aero.vortex.induced_velocity`).
     """
     n_p = lattice.n_panels
     if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
@@ -1704,29 +1732,121 @@ def _near_field_velocity(
     else:
         fold = _symmetric_fold(lattice, gamma_panel, points, swap, leg_forces=leg_forces)
     eval_panels = np.arange(n_p) if fold is None else fold[0]
-    n_e = eval_panels.size
+    src = build_sources(lattice, wake_dir, _loads_full_map(lattice), ground)
+    P, tgt, repeat = _loads_points_cached(lattice, eval_panels, points, fold is not None, leg_forces)
+    cache = lattice.kernel_cache if cache is None else cache
+    v_eval = induced_velocity(P, src, gamma_panel, tgt, cache=cache,
+                              cache_key=("loads", fold is not None, bool(leg_forces)), repeat=repeat,
+                              split=ground is not None)
+    _write_near_field(lattice, v_eval, eval_panels, fold, swap, out)
+
+
+def _loads_full_map(lattice: VortexLattice) -> UnknownMap:
+    """Return the unknown map of the loads: one unknown per panel, no symmetry (cached on the lattice)."""
     full_map = lattice.geom_cache.get("loads_full_map")
     if full_map is None:
+        n_p = lattice.n_panels
         full_map = UnknownMap(
             unknown_panels=np.arange(n_p),
             panel_column=np.arange(n_p),
             symmetric=False,
         )
         lattice.geom_cache["loads_full_map"] = full_map
-    src = build_sources(lattice, wake_dir, full_map, ground)
-    p_tgt_key = ("loads_points", fold is not None, bool(leg_forces))
+    return full_map
+
+
+def _loads_points_cached(lattice: VortexLattice, eval_panels: np.ndarray, points: list[np.ndarray],
+                         folded: bool, leg_forces: bool) -> tuple:
+    """Return :func:`_load_points` of the loads, cached on the lattice by fold and leg-force setting."""
+    p_tgt_key = ("loads_points", folded, bool(leg_forces))
     p_tgt = lattice.geom_cache.get(p_tgt_key)
     if p_tgt is None:
         p_tgt = _load_points(lattice, eval_panels, points)
         lattice.geom_cache[p_tgt_key] = p_tgt
-    P, tgt, repeat = p_tgt
-    cache = lattice.kernel_cache if ground is None else None
-    v_eval = induced_velocity(P, src, gamma_panel, tgt, cache=cache,
-                              cache_key=("loads", fold is not None, bool(leg_forces)), repeat=repeat)
-    for k in range(len(points)):
+    return p_tgt
+
+
+def _write_near_field(lattice: VortexLattice, v_eval: np.ndarray, eval_panels: np.ndarray, fold, swap: list[int],
+                      out: list[np.ndarray]) -> None:
+    """Write the velocities *v_eval* [m/s] of the evaluated panels of one case into *out*.
+
+    *v_eval* stacks the point sets set by set. On a symmetric case (*fold*
+    not None) the left panels get the mirror image of their mirror panel.
+    """
+    n_e = eval_panels.size
+    for k in range(len(out)):
         out[k][eval_panels] = v_eval[k * n_e:(k + 1) * n_e]
     if fold is not None:
         left = fold[1]
         mirror = lattice.panel_mirror[left]
-        for k in range(len(points)):
+        for k in range(len(out)):
             out[k][left] = out[swap[k]][mirror] * _MIRROR
+
+
+def _near_field_velocity_batch(
+    lattice: VortexLattice,
+    G: np.ndarray,
+    conditions: list[FlightCondition],
+    grounds: list[GroundPlane | None],
+    WD: np.ndarray,
+    points: list[np.ndarray],
+    swap: list[int],
+    leg_forces: bool,
+    v_all: list[np.ndarray],
+) -> None:
+    """Write the induced velocity at each point set of K cases into *v_all* (see :func:`_near_field_velocity`).
+
+    The free-air cases without a Mach number that have the same symmetric
+    fold share their evaluation points and their sources (except the wake
+    direction). One call of :func:`ventorum.aero.vortex._induced_velocity_batch`
+    gives their velocities, with the bits of :func:`_near_field_velocity` for
+    each case. The other cases, and all cases when the kernel backend has
+    no batched kernel, are evaluated one by one.
+
+    Parameters
+    ----------
+    G : numpy.ndarray
+        Circulation of every panel [m^2/s], shape (K, n_panels).
+    WD : numpy.ndarray
+        Unit wake direction of each case, shape (K, 3).
+    v_all : list of numpy.ndarray
+        One array (K, n_panels, 3) [m/s] per point set, written in place.
+    """
+    K = G.shape[0]
+    # The real fixed part of the load velocity tensor does not depend on the
+    # ground plane or the wake direction. When the lattice has no kernel
+    # cache, give this call one for its ground cases. It dies with the call.
+    local = lattice.kernel_cache
+    if local is None and sum(1 for g in grounds if g is not None) > 1:
+        local = new_kernel_cache()
+    groups: dict[bool, list[tuple[int, Any]]] = {}
+    for k in range(K):
+        condition = conditions[k]
+        stretched = getattr(condition, "mach", None) is not None and condition.mach > 0.0
+        if K > 1 and grounds[k] is None and not stretched:
+            fold = None
+            if is_symmetric_condition(condition, None):
+                fold = _symmetric_fold(lattice, G[k], points, swap, leg_forces=leg_forces)
+            groups.setdefault(fold is not None, []).append((k, fold))
+        else:
+            _near_field_velocity(lattice, G[k], condition, grounds[k], WD[k], points, swap, leg_forces,
+                                 [vk[k] for vk in v_all],
+                                 cache=local if grounds[k] is not None else None)
+    for folded, items in groups.items():
+        ks = [k for k, _ in items]
+        v_eval = None
+        if len(items) > 1:
+            fold = items[0][1]
+            eval_panels = np.arange(lattice.n_panels) if fold is None else fold[0]
+            src = build_sources(lattice, WD[ks[0]], _loads_full_map(lattice), None)
+            P, tgt, repeat = _loads_points_cached(lattice, eval_panels, points, folded, leg_forces)
+            v_eval = _induced_velocity_batch(P, src, G[ks], WD[ks], tgt, cache=lattice.kernel_cache,
+                                             cache_key=("loads", folded, bool(leg_forces)), repeat=repeat)
+        for j, (k, fold) in enumerate(items):
+            if v_eval is None:
+                _near_field_velocity(lattice, G[k], conditions[k], grounds[k], WD[k], points, swap, leg_forces,
+                                     [vk[k] for vk in v_all],
+                                     cache=local if grounds[k] is not None else None)
+            else:
+                eval_panels = np.arange(lattice.n_panels) if fold is None else fold[0]
+                _write_near_field(lattice, v_eval[j], eval_panels, fold, swap, [vk[k] for vk in v_all])

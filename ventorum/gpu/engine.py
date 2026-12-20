@@ -47,6 +47,7 @@ import contextlib
 import contextvars
 import math
 import threading
+import weakref
 
 import numpy as np
 import torch
@@ -120,6 +121,18 @@ def launch(kernel, dim, inputs) -> None:
     wp.launch(kernel, dim=dim, inputs=inputs, device=DEVICE, stream=_wp_stream())
 
 
+def influence_kernels(k, cs):
+    """Return the kernels that evaluate the influence of the legs for the batch *cs*.
+
+    A batch without ground images (``cs.n_img == 0``) uses the kernels
+    without the code of the images (``k.free``): for such a batch they run
+    the same code as the kernels with the images, and they need fewer
+    registers. The kernels of the PyTorch backend have no such set.
+    """
+    free = getattr(k, "free", None)
+    return k if free is None or cs.n_img else free
+
+
 def vec3(k, x):
     """Return the 3-vector *x* as a kernel argument of the kernels *k* (a Warp vec3d or a float tuple)."""
     if getattr(k, "backend", "warp") == "torch":
@@ -153,11 +166,36 @@ def _argument_view(k):
     return _torch_view if getattr(k, "backend", "warp") == "torch" else warp_view
 
 
+# Memo of the Warp views (see :func:`warp_view`): (id(tensor), Warp type) -> (weak reference to the view, data
+# pointer, shape, strides of the tensor). It holds no tensor and no view; a dead entry is replaced on the next use
+# of its key, and all dead entries are removed when the memo reaches _view_purge_at entries. That is at least
+# _VIEW_LIMIT, and after a purge twice the number of the live entries, so a purge scans the memo once per
+# doubling and not at every new view when many views are alive.
+_views: dict = {}
+_VIEW_LIMIT = 4096
+_view_purge_at = _VIEW_LIMIT
+
+
+def _purge_views() -> None:
+    """Remove the entries of the view memo whose view is gone, and set the size of the next purge."""
+    global _view_purge_at
+    for key in [key for key, entry in list(_views.items()) if entry[0]() is None]:
+        _views.pop(key, None)
+    _view_purge_at = max(_VIEW_LIMIT, 2 * len(_views))
+
+
 def warp_view(t: torch.Tensor, dtype):
     """Return a Warp array view of the CUDA tensor *t* (no copy); the view keeps *t* alive.
 
     *dtype* is a Warp scalar type or a 3-vector type (then the last axis of
     *t* has length 3 and unit stride).
+
+    A view that is still in use is given again for the same tensor and
+    type (the memo holds it only weakly, so it keeps no view and no tensor
+    alive). The view is given again only when the tensor is the same
+    object, with the same data pointer, shape and strides: the view keeps
+    its tensor alive, so a live view always belongs to a live tensor, and a
+    new tensor at the address of a freed one gets a new view.
     """
     global _wp_device
     info = _wp_types.get(dtype)
@@ -169,18 +207,33 @@ def warp_view(t: torch.Tensor, dtype):
     tdt, width = info
     if t.dtype != tdt or not t.is_cuda:
         raise TypeError(f"A Warp array of {dtype.__name__} needs a CUDA tensor of {tdt}, not {t.dtype} on {t.device}.")
+    key = (id(t), dtype)
+    ptr, tshape, tstride = t.data_ptr(), t.shape, t.stride()
+    entry = _views.get(key)
+    if entry is not None:
+        # The check "a._ventorum_tensor is t" is a guard only. A live view keeps its tensor alive, so the
+        # id of *t* cannot belong to another tensor, and the check cannot fail. The data pointer, the shape
+        # and the strides are the real conditions: a tensor can get other storage or another layout in place
+        # (set_, resize_, transpose_), and its old view must not be given again.
+        a = entry[0]()
+        if (a is not None and a._ventorum_tensor is t and entry[1] == ptr and entry[2] == tshape
+                and entry[3] == tstride):
+            return a
     if width == 1:
-        shape = tuple(t.shape)
+        shape = tuple(tshape)
     else:
-        if t.shape[-1] != width or t.stride(-1) != 1:
+        if tshape[-1] != width or tstride[-1] != 1:
             raise ValueError(f"A Warp array of {dtype.__name__} needs a last axis of length {width} and unit stride.")
-        shape = tuple(t.shape[:-1])
+        shape = tuple(tshape[:-1])
     strides = None
     if not t.is_contiguous():
         es = t.element_size()
-        strides = tuple(st * es for st in (t.stride() if width == 1 else t.stride()[:-1]))
-    a = wp.array(ptr=t.data_ptr(), dtype=dtype, shape=shape, strides=strides, device=_wp_device)
+        strides = tuple(st * es for st in (tstride if width == 1 else tstride[:-1]))
+    a = wp.array(ptr=ptr, dtype=dtype, shape=shape, strides=strides, device=_wp_device)
     a._ventorum_tensor = t
+    if len(_views) >= _view_purge_at:
+        _purge_views()
+    _views[key] = (weakref.ref(a), ptr, tshape, tstride)
     return a
 
 
@@ -230,6 +283,7 @@ def cview(store: dict, name, dtype):
 
 
 _consts: dict = {}
+_const_names: dict = {}     # id(tensor) -> name, for the tensors of _consts made by _const
 
 
 def _const(name: str) -> torch.Tensor:
@@ -247,7 +301,17 @@ def _const(name: str) -> torch.Tensor:
             "mirror": lambda: torch.tensor(_MIRROR, dtype=_F64, device=_dev()),
         }
         t = _consts[name] = make[name]()
+        _const_names[id(t)] = name
     return t
+
+
+def _const_view(name: str, dtype, make):
+    """Return the view of the constant tensor *name*, made once with *make* (a constant lives as long as the module)."""
+    key = ("_view", name, dtype, make)
+    v = _consts.get(key)
+    if v is None:
+        v = _consts[key] = make(_const(name), dtype)
+    return v
 
 
 class PointSet:
@@ -614,7 +678,7 @@ class CaseData:
         if self.pre:
             wv = self._view
             launch(dl.k.case_te, (K, n), [
-                view(D, wp.vec3d), self._w["GK"], self._w["GO"], cview(dl.t, "ATE", wp.vec3d),
+                wv(D, wp.vec3d), self._w["GK"], self._w["GO"], cview(dl.t, "ATE", wp.vec3d),
                 cview(dl.t, "BTE", wp.vec3d), cview(dl.t, "A", wp.vec3d), self.n_img,
                 wv(a["dxTh"], wp.vec3f), wv(a["dxTl"], wp.vec3f), wv(a["dTh"], wp.float32),
                 wv(a["dTl"], wp.float32), wv(a["dxTh" + img], wp.vec3f), wv(a["dxTl" + img], wp.vec3f),
@@ -626,7 +690,13 @@ class CaseData:
         key = (id(t), dtype)
         v = self._views.get(key)
         if v is None:
-            v = self._views[key] = self._argument_view(t, dtype)
+            name = _const_names.get(id(t))
+            if name is not None and _consts[name] is t:
+                # A placeholder tensor lives as long as the module, and so does its view.
+                v = _const_view(name, dtype, self._argument_view)
+            else:
+                v = self._argument_view(t, dtype)
+            self._views[key] = v
         return v
 
     def struct(self, pts: PointSet):
@@ -646,7 +716,7 @@ class CaseData:
         v3 = {"dxTh": z3v, "dxTl": z3v, "dTh": z3s, "dTl": z3s}
         if self.pre:
             K, m = self.K, pts.m
-            view = self._argument_view
+            view = self._view       # the struct takes the same views below
             sfx = ("", "_i") if self.n_img else ("",)
             for x in sfx:
                 for name in ("dxPh", "dxPl"):
@@ -701,18 +771,24 @@ REF_MIN_N = 128
 
 
 def residual(MT: torch.Tensor, x: torch.Tensor, b: torch.Tensor, diag64: torch.Tensor | None,
-             kern) -> torch.Tensor:
+             kern, keep: list | None = None) -> torch.Tensor:
     """Return ``b - A x`` (float64) for ``A = M`` or ``A = diag(diag64) - M`` with a float64 accumulator.
 
     *MT* is the transposed matrix, contiguous (``MT[k, j, i] = M[k, i, j]``).
+    A caller that makes many residuals of the same matrix, right-hand side
+    and diagonal gives a list as *keep*: it holds their views, so the next
+    call finds them again (see :func:`warp_view`).
     """
     K, n = b.shape
     out = torch.empty((K, n), dtype=_F64, device=b.device)
     dg = diag64 if diag64 is not None else b
     view = _argument_view(kern)
     T = wp.float64 if MT.dtype == torch.float64 else wp.float32
-    launch(kern.residual, (K, n), [view(MT, T), view(x.contiguous(), wp.float64), view(b.contiguous(), wp.float64),
-                                   view(dg.contiguous(), wp.float64), 0 if diag64 is None else 1, view(out, wp.float64)])
+    w_mt, w_b, w_dg = view(MT, T), view(b.contiguous(), wp.float64), view(dg.contiguous(), wp.float64)
+    if keep is not None and not keep:
+        keep += [w_mt, w_b, w_dg]
+    launch(kern.residual, (K, n), [w_mt, view(x.contiguous(), wp.float64), w_b, w_dg,
+                                   0 if diag64 is None else 1, view(out, wp.float64)])
     return out
 
 
@@ -826,8 +902,9 @@ def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, ke
     A = _system(MT, diag64)
     LU, piv, info = _lu_factor_ex(A)
     x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+    held: list = []
     for _ in range(2):
-        r = residual(MT, x, rhs, diag64, kern)
+        r = residual(MT, x, rhs, diag64, kern, held)
         x = x + _lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     # A zero pivot gives inf or NaN without an error: these cases get the float64 LU.
     bad_mask = (info != 0) | ~torch.isfinite(x).all(dim=1)
@@ -886,8 +963,9 @@ def batched_solve(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | No
     bnorm = torch.clamp(torch.linalg.vector_norm(rhs, dim=1), min=1e-300)
     x = precond(rhs)
     hist: list[torch.Tensor] = []
+    held: list = []
     for _ in range(REF_MAX_ITER):
-        r = residual(MT, x, rhs, diag64, kern)
+        r = residual(MT, x, rhs, diag64, kern, held)
         res = torch.linalg.vector_norm(r, dim=1) / bnorm
         hist.append(res)
         # One transfer: the largest residual and whether a case still converges.
@@ -977,8 +1055,9 @@ def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
     Vt = torch.empty((K, n, n, 3) if want_v else (1, 1, 1, 3), dtype=dl.T, device=_dev())
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
     st = sub.struct(pts)
-    launch(k.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
-                                     view(fv, k.vec), 1 if want_v else 0, view(Vt, k.vec), view(An, k.T)])
+    launch(influence_kernels(k, cs).tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
+                                                             view(fv, k.vec), 1 if want_v else 0, view(Vt, k.vec),
+                                                             view(An, k.T)])
     if section:
         # Cayon, Gaunaa and Schmehl (2023), eq. 3. Only the direct
         # diagonal contains the two-dimensional section contribution.
@@ -1105,8 +1184,9 @@ def newton_solve(JT: torch.Tensor, rhs: torch.Tensor, kern, refine: int | None =
         refine = 2 if JT.dtype == torch.float64 else 0
     LU, piv, info = _lu_factor_ex(JT.transpose(1, 2).to(torch.float32))
     x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+    held: list = []
     for _ in range(refine):
-        r = residual(JT, x, rhs, None, kern)
+        r = residual(JT, x, rhs, None, kern, held)
         x = x + _lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     bad = (info != 0) | ~torch.isfinite(x).all(dim=1)
     return x, bad
@@ -1120,9 +1200,7 @@ def _airfoil_token(airfoils: list) -> tuple:
     tables). The second return value keeps these objects alive, so that
     their identities are not given to new objects while the value is kept.
     """
-    uniq: dict[int, object] = {}
-    for af in airfoils:
-        uniq.setdefault(id(af), af)
+    uniq = {id(af): af for af in airfoils}
     state = []
     refs: list = list(uniq.values())
     for i, af in uniq.items():
@@ -1137,7 +1215,7 @@ def _airfoil_token(airfoils: list) -> tuple:
     return (tuple(map(id, airfoils)), tuple(state)), refs
 
 
-def polar_struct(dl: DeviceLattice, airfoils: list, role=None, *, circulation: bool = False):
+def polar_struct(dl: DeviceLattice, airfoils: list, role=None, *, circulation: bool = False, token=None):
     """Return the Warp struct of the section polars of *airfoils* (one per strip) and its tensors.
 
     With a *role* (a key of the list, for example ``"all"`` for
@@ -1145,12 +1223,16 @@ def polar_struct(dl: DeviceLattice, airfoils: list, role=None, *, circulation: b
     when the airfoils or their values change (:func:`_airfoil_token`).
     With *circulation*, use the circulation lift and slope for the
     nonlinear lifting line when the polar supplies them.
+
+    *token* is the result of :func:`_airfoil_token` for *airfoils*, when
+    the caller has it from the same solve (see :func:`check_polars`): the
+    airfoils are then not read again. Without it the token is made here.
     """
     if role is not None:
-        token, refs = _airfoil_token(airfoils)
+        token, refs = _airfoil_token(airfoils) if token is None else token
         key = ("polars", role, circulation)
         hit = dl._cache.get(key)
-        if hit is not None and hit[0] == token:
+        if hit is not None and (hit[0] is token or hit[0] == token):
             return hit[2], hit[3]
         st, t = polar_struct(dl, airfoils, circulation=circulation)
         dl._cache[key] = (token, refs, st, t)
@@ -1466,22 +1548,23 @@ def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, 
     st = sub.struct(md["pts"])
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
     wg = _wake_groups(dl, lattice) if lattice is not None else None
+    ki = influence_kernels(k, cs)
     if wg is None or wg["n"] * 2 > lattice.n_panels:
-        launch(k.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T), view(An, k.T)])
+        launch(ki.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T), view(An, k.T)])
         return An
     nw = wg["n"]
     table = torch.empty((K, nw, n), dtype=dl.T, device=_dev())
-    launch(k.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 0, view(table, k.T)])
+    launch(ki.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 0, view(table, k.T)])
     table_img = table
     if cs.n_img:
         table_img = torch.empty((K, nw, n), dtype=dl.T, device=_dev())
-        launch(k.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 1,
-                                          view(table_img, k.T)])
+        launch(ki.wake_table, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 1,
+                                           view(table_img, k.T)])
     wgroup = wg.get("panel_group32")
     if wgroup is None:
         wgroup = wg["panel_group32"] = wg["inverse"].to(torch.int32).contiguous()
-    launch(k.normal_from_table, (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(wgroup, wp.int32),
-                                            view(fn, k.T), view(table, k.T), view(table_img, k.T), view(An, k.T)])
+    launch(ki.normal_from_table, (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(wgroup, wp.int32),
+                                             view(fn, k.T), view(table, k.T), view(table_img, k.T), view(An, k.T)])
     return An
 
 
@@ -1615,6 +1698,7 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
     Without the cache (too large), one kernel computes all parts per panel.
     """
     k = dl.k
+    ki = influence_kernels(k, cs)
     view = _argument_view(k)
     lp = load_points(dl, lattice, fold)
     pts = lp["pts"]
@@ -1632,8 +1716,8 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
             sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
             st = sub.struct(pts)
             o = out[k0:k1]
-            launch(k.induced_wakes, (k1 - k0, pts.m), [dl.sources, pts.struct, st, view(wg["rep"], wp.int32),
-                                                       view(Gw[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
+            launch(ki.induced_wakes, (k1 - k0, pts.m), [dl.sources, pts.struct, st, view(wg["rep"], wp.int32),
+                                                        view(Gw[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
             if cs.n_img:
                 launch(k.induced_img_fixed, (k1 - k0, pts.m), [dl.sources, pts.struct, st,
                                                               view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
@@ -1641,8 +1725,8 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
         for k0, k1 in _chunks(K, pts.m * elem * 64):
             sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
             o = out[k0:k1]
-            launch(k.induced, (k1 - k0, pts.m), [dl.sources, pts.struct, sub.struct(pts),
-                                                view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
+            launch(ki.induced, (k1 - k0, pts.m), [dl.sources, pts.struct, sub.struct(pts),
+                                                 view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
     n_e, n_p = lp["n_e"], lattice.n_panels
     sets = []
     for j in range(len(lp["swap"])):
@@ -1750,9 +1834,27 @@ def trefftz(dl: DeviceLattice, lattice, strip_gamma: torch.Tensor, WD: torch.Ten
 
 
 # --------------------------------------------------------------------------- section polars
-def check_polars(dl: DeviceLattice, lattice) -> None:
-    """Raise TypeError if an airfoil of *lattice* is not supported by the GPU pipelines (linear or tabulated)."""
-    polar_struct(dl, lattice.airfoils, role="all")
+def check_polars(dl: DeviceLattice, lattice) -> tuple:
+    """Raise TypeError if an airfoil of *lattice* is not supported by the GPU pipelines (linear or tabulated).
+
+    This is the first call of a solve. It reads the airfoils once, and the
+    token of their values goes to the polar tables of *dl*. The next solve
+    reads the airfoils again, so a change of an airfoil between two solves
+    reaches the polar tables.
+
+    Returns
+    -------
+    tuple
+        ``(airfoils, token)``: the list ``lattice.airfoils`` that was read
+        and its token (the result of :func:`_airfoil_token`). The caller
+        keeps it for the solve and gives it as *polar_token* to
+        :func:`loads`, which then does not read the airfoils again. Nothing
+        else keeps it: it ends with the solve, also when the solve aborts.
+    """
+    airfoils = lattice.airfoils
+    token = _airfoil_token(airfoils)
+    polar_struct(dl, airfoils, role="all", token=token)
+    return airfoils, token
 
 
 # --------------------------------------------------------------------------- loads
@@ -1761,7 +1863,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
           use_leg: bool, extra: dict | None = None, symmetric: bool = False, GK: torch.Tensor | None = None,
           GO: torch.Tensor | None = None, omega: torch.Tensor | None = None, pg_beta: float = 1.0,
-          body_flow=None) -> dict:
+          body_flow=None, polar_token: tuple | None = None) -> dict:
     """Return all loads of the batch as host arrays (the equations of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Two kernels compute them: one per strip (forces, moments, section
@@ -1802,6 +1904,10 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         airfoil scales by ``1 / pg_beta``, as in the CPU loads.
     body_flow : BodyFlow or None
         Free-air body loads and tail wash [m/s] for the group.
+    polar_token : tuple or None
+        The result of :func:`check_polars` of this solve. When it is for
+        ``lattice.airfoils`` (the same list object), the airfoils are not
+        read again. Without it, or for another list, they are read here.
 
     Returns
     -------
@@ -1843,11 +1949,13 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             geo["lmid" + c] = _f64(leg_mid[rows])
         dl._cache["loads_geo"] = geo
     airfoils = lattice.airfoils
+    solve_token = polar_token[1] if polar_token is not None and polar_token[0] is airfoils else None
+    airfoil_token = solve_token
     geometric = lattice.geometric_camber
     if geometric is not None and np.any(geometric):
         # CPU loads exclude the polar moment on the mean surface. Keep the
         # solve polars and any fallback strip that shares a polar unchanged.
-        token, refs = _airfoil_token(airfoils)
+        token, refs = _airfoil_token(airfoils) if solve_token is None else solve_token
         key = (token, geometric.tobytes())
         hit = dl._cache.get("camber_load_airfoils")
         if hit is None or hit[0] != key:
@@ -1864,10 +1972,14 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
                         copies[id(af)] = copy
                     af = copies[id(af)]
                 masked.append(af)
-            hit = (key, refs, masked)
+            # The masked list is made here and changes only with the key, so
+            # its token is made once with it.
+            hit = (key, refs, masked, _airfoil_token(masked))
             dl._cache["camber_load_airfoils"] = hit
         airfoils = hit[2]
-    pol, _ = polar_struct(dl, airfoils, role="camber_loads" if airfoils is not lattice.airfoils else "all")
+        airfoil_token = hit[3]
+    pol, _ = polar_struct(dl, airfoils, role="camber_loads" if airfoils is not lattice.airfoils else "all",
+                          token=airfoil_token)
     rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
     strip_gamma = G.reshape(K, n_s, n_c).sum(dim=2) if n_c > 1 else G
     w_n, seg_len = trefftz(dl, lattice, strip_gamma, WD, grounds, symmetric=symmetric, GK=GK, GO=GO)

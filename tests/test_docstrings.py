@@ -14,6 +14,8 @@ import re
 import tomllib
 from pathlib import Path
 
+import pytest
+
 import ventorum as vt
 
 #: Names of physical quantities. A public parameter with one of these
@@ -66,3 +68,46 @@ def test_dependency_versions_are_bounded():
     """Each requirement has an upper bound (``<`` or ``==``)."""
     unbounded = [r for r in _requirements() if "<" not in r and "==" not in r]
     assert not unbounded, f"Requirements without an upper bound: {unbounded}"
+
+
+def test_dir_skips_a_submodule_whose_optional_package_is_missing(monkeypatch):
+    """``dir(ventorum)`` lists ``mdo`` only when OpenMDAO can be found.
+
+    The docstring walk calls ``getattr`` on every name of ``dir(ventorum)``.
+    It must not import ``ventorum.mdo`` when OpenMDAO is not installed.
+    """
+    import importlib.util
+    import sys
+
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name, *args, **kwargs):
+        if name == "openmdao":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.delitem(sys.modules, "ventorum.mdo", raising=False)
+    # Remove a loaded submodule from the namespace directly: ``monkeypatch.delattr``
+    # calls ``hasattr``, which runs the lazy ``__getattr__`` and imports the module.
+    # Without OpenMDAO that import raises ImportError instead of AttributeError.
+    monkeypatch.delitem(vt.__dict__, "mdo", raising=False)
+    monkeypatch.setitem(sys.modules, "openmdao", None)  # an import of openmdao raises ImportError
+
+    assert "mdo" not in dir(vt)
+    assert "ventorum.mdo" not in sys.modules
+    _missing_units()  # the walk must not raise
+    assert "ventorum.mdo" not in sys.modules
+    with pytest.raises(ImportError, match="OpenMDAO"):
+        _ = vt.mdo  # explicit access keeps the clear error
+
+
+def test_dir_lists_mdo_when_openmdao_is_found(monkeypatch):
+    """``dir(ventorum)`` lists ``mdo`` when OpenMDAO can be found."""
+    import importlib.util
+
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name, *a, **k: object() if name == "openmdao" else real_find_spec(name, *a, **k)
+    )
+    assert "mdo" in dir(vt)

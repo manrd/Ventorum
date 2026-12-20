@@ -73,6 +73,16 @@ def _same(a, b) -> bool:
     return bool(np.array_equal(np.asarray(a), np.asarray(b), equal_nan=True))
 
 
+def _assert_close(a, b, label: str, scale: float | None = None) -> None:
+    """Check two numbers or arrays to round-off: rtol 1e-12 of the scale of the reference."""
+    if a is None or b is None:
+        assert a is None and b is None, label
+        return
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    ref = max(float(np.max(np.abs(b), initial=0.0)), np.finfo(float).tiny, 0.0 if scale is None else scale)
+    np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12 * ref, err_msg=label)
+
+
 def _assert_same_result(r, s):
     for name in TOTALS:
         assert _same(getattr(r.totals, name), getattr(s.totals, name)), name
@@ -143,12 +153,18 @@ def _solved(solver_name, ac, cond):
 @pytest.mark.parametrize("solver_name", ["vlm", "linear", "nonlinear"])
 @pytest.mark.parametrize("kw", [{}, {"h": 2.0}, {"beta": np.radians(4.0)}])
 def test_loads_batch_rows_equal_single_loads(solver_name, kw):
-    """compute_loads_batch gives each case the bits of compute_loads (leg forces, ground, sideslip, polars)."""
+    """compute_loads_batch gives each case the bits of compute_loads (leg forces, ground, sideslip, polars).
+
+    In ground effect the batch keeps the real fixed part of the load velocity
+    tensor in a kernel cache, so a ground case agrees with the single loads
+    (which has no cache) to round-off only.
+    """
     ac = vt.Aircraft(surfaces=[_surface(_tabulated() if solver_name == "nonlinear" else None, dihedral=4.0)])
     conds = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a), beta=kw.get("beta", 0.0), h=kw.get("h"))
              for a in (2.0, 6.0, 10.0)]
     items = [_solved(solver_name, ac, c) for c in conds]
     lat = items[0][0]
+    ground = kw.get("h") is not None
     for use_vc in (False, True):
         vcs = [it[3].v_control for it in items]
         if use_vc and any(v is None for v in vcs):
@@ -162,6 +178,15 @@ def test_loads_batch_rows_equal_single_loads(solver_name, kw):
             one = loads_mod.compute_loads(lat, it[1], cond, ac.S_ref, ac.b_ref, ac.c_ref, ground=it[4],
                                           ref_point=it[6], alpha_eff_strip=it[2], wake_dir=it[5],
                                           v_control=it[3].v_control if use_vc else None)
+            if ground:
+                coeff = max(float(np.max(np.abs(getattr(one.totals, name)), initial=0.0)) for name in TOTALS
+                            if getattr(one.totals, name) is not None)
+                for name in TOTALS:
+                    _assert_close(getattr(b.totals, name), getattr(one.totals, name), name, coeff)
+                _assert_close(b.strip_force, one.strip_force, "strip_force")
+                for key in ("trefftz_normalwash", "moment_total_geometry_axes"):
+                    _assert_close(b.extras[key], one.extras[key], key)
+                continue
             for name in TOTALS:
                 assert _same(getattr(b.totals, name), getattr(one.totals, name)), name
             assert np.array_equal(b.strip_force, one.strip_force)

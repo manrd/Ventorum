@@ -38,6 +38,40 @@ kernels once per process. Warp and PyTorch are imported lazily inside the
 functions, so importing this module never loads them. The outputs are
 PyTorch tensors on the CUDA device (``wp.to_torch``).
 
+Device geometry reuse: a solve calls the pair kernels many times with the
+same panel sets (the body, its mirror, the ground images, the wakes) and
+the same targets. The pair kernels keep the device arrays of the host
+precompute of each panel set and of each point set, and use them again in
+the next call with the same array. A kept entry serves a call only when
+the array is the same object, it has the same bits as when the entry was
+made (an array edited in place gets new device arrays), and the epsilon,
+the kernel precision, the device and the geometry functions and constants
+of :mod:`ventorum.panel3d.kernels` are the same. An entry goes when its
+array goes. At most :data:`GEOMETRY_CACHE_ENTRIES` entries and
+:data:`GEOMETRY_CACHE_BYTES` bytes of device memory are kept. The kept
+arrays are the arrays that each call made before, so the results do not
+change.
+
+Float64 matrix reuse: the float32 solve assembles the doublet pair matrix
+in float64 blocks of rows and rounds each block to float32. The float64
+residuals of the solve (:func:`doublet_pair_matvec_warp`) need the same
+float64 blocks again. Inside a matrix scope (:func:`_matrix_scope`, which
+the solver opens for each solve call and empties at its end) the assembly
+keeps a copy of its float64 blocks in the store of the scope when they
+fit: at most :data:`MATRIX_CACHE_BYTES` in the store, at most
+:data:`MATRIX_CACHE_FRACTION` of the usable device memory for one matrix,
+and at most the budget of the store (the solver sets it to the device
+memory that is free beyond its memory estimate). The product then uses
+them, block by block in the same order, instead of a second kernel pass.
+A kept matrix serves only the same target and panel arrays with the same
+device geometry (see above), the same sign, far-field ratio, kernel and
+block rows. It goes when one of its arrays goes. Outside a scope nothing
+is kept. At the end of the call the solver also drops the device geometry
+that the call used, so the solver holds none of these arrays after the
+call. :func:`release_kept_matrices` empties the store of the scope; the
+memory checks of :mod:`ventorum.panel3d.gpu` call it before they refuse a
+solve.
+
 References
 ----------
 * J. L. Hess and A. M. O. Smith, "Calculation of non-lifting potential flow
@@ -57,8 +91,13 @@ References
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import functools
 import math
 import threading
+import weakref
+from collections import OrderedDict
 
 import numpy as np
 
@@ -81,6 +120,23 @@ BLOCK_BYTES = 64 * 2**20
 
 #: Panels summed by one GPU thread of the source pair kernel [-].
 RHS_CHUNK = 128
+
+#: Largest number of panel sets and point sets whose device arrays the
+#: pair kernels keep between calls [-]. Zero turns the reuse off.
+GEOMETRY_CACHE_ENTRIES = 64
+
+#: Largest device memory of the kept arrays [bytes] (256 MiB).
+GEOMETRY_CACHE_BYTES = 256 * 2**20
+
+#: Largest device memory of the kept float64 doublet pair matrices of one
+#: store [bytes] (512 MiB, a matrix of about 8190 panels). Larger systems are close to the
+#: device memory limit, where the GPU LU itself can need much more memory
+#: than its matrices. Zero turns the reuse off.
+MATRIX_CACHE_BYTES = 512 * 2**20
+
+#: Largest share of the usable device memory that one kept float64 matrix
+#: can take when it is kept [-].
+MATRIX_CACHE_FRACTION = 0.25
 
 _lock = threading.Lock()
 _built: dict[str, object] = {}
@@ -600,12 +656,13 @@ def _kernels(precision: str):
             elen: wp.array2d(dtype=T),
             act: wp.array2d(dtype=int),
             area: wp.array(dtype=T),
-            diam: wp.array(dtype=T),
+            far_lim: wp.array(dtype=T),
             ptol: wp.array2d(dtype=wp.float64),
-            far_ratio: T,
             use_far: int,
         ):
             # Source potential of one target-panel pair (the B part of bc_kernel).
+            # far_lim holds far_ratio * diameter of each panel in the kernel
+            # precision, the product that pair_c forms for each pair.
             rx = T(px) - cen[j, 0]
             ry = T(py) - cen[j, 1]
             rz = T(pz) - cen[j, 2]
@@ -615,7 +672,7 @@ def _kernels(precision: str):
                 fx = T(px) - fc[j, 0]
                 fy = T(py) - fc[j, 1]
                 fz = T(pz) - fc[j, 2]
-                if wp.sqrt(fx * fx + fy * fy + fz * fz) > far_ratio * diam[j]:
+                if wp.sqrt(fx * fx + fy * fy + fz * fz) > far_lim[j]:
                     is_far = True
             b = T(0.0)
             if is_far:
@@ -708,7 +765,7 @@ def _kernels(precision: str):
             el_a: wp.array2d(dtype=T),
             act_a: wp.array2d(dtype=int),
             ar_a: wp.array(dtype=T),
-            di_a: wp.array(dtype=T),
+            fl_a: wp.array(dtype=T),
             tol_a: wp.array2d(dtype=wp.float64),
             cen_b: wp.array2d(dtype=T),
             fc_b: wp.array2d(dtype=T),
@@ -723,21 +780,23 @@ def _kernels(precision: str):
             el_b: wp.array2d(dtype=T),
             act_b: wp.array2d(dtype=int),
             ar_b: wp.array(dtype=T),
-            di_b: wp.array(dtype=T),
+            fl_b: wp.array(dtype=T),
             tol_b: wp.array2d(dtype=wp.float64),
             has_b: int,
             sign: T,
             sigma: wp.array2d(dtype=T),
+            n_k: int,
             chunk: int,
             n_panels: int,
-            far_ratio: T,
             use_far: int,
             partial: wp.array3d(dtype=T),
         ):
             # One thread per (panel chunk, target): the partial sum over the
             # panels of one chunk. The chunk index is the slow index, so the
             # threads of a warp read the same panel at the same time. A
-            # deterministic sum over the chunks follows on the device.
+            # deterministic sum over the chunks follows on the device. Only
+            # the first n_k columns of sigma are used; the other columns of
+            # the partial sums stay zero.
             q, i = wp.tid()
             px = P[i, 0]
             py = P[i, 1]
@@ -754,17 +813,22 @@ def _kernels(precision: str):
             s5 = T(0.0)
             for j in range(j0, j1):
                 b = pair_b(px, py, pz, j, cen_a, fc_a, qm_a, nor_a, lax_a, max_a, xl_a, yl_a, dx_a, dy_a, el_a, act_a,
-                           ar_a, di_a, tol_a, far_ratio, use_far)
+                           ar_a, fl_a, tol_a, use_far)
                 if has_b != 0:
                     b2 = pair_b(px, py, pz, j, cen_b, fc_b, qm_b, nor_b, lax_b, max_b, xl_b, yl_b, dx_b, dy_b, el_b,
-                                act_b, ar_b, di_b, tol_b, far_ratio, use_far)
+                                act_b, ar_b, fl_b, tol_b, use_far)
                     b = b + sign * b2
                 s0 = s0 + b * sigma[j, 0]
-                s1 = s1 + b * sigma[j, 1]
-                s2 = s2 + b * sigma[j, 2]
-                s3 = s3 + b * sigma[j, 3]
-                s4 = s4 + b * sigma[j, 4]
-                s5 = s5 + b * sigma[j, 5]
+                if n_k > 1:
+                    s1 = s1 + b * sigma[j, 1]
+                if n_k > 2:
+                    s2 = s2 + b * sigma[j, 2]
+                if n_k > 3:
+                    s3 = s3 + b * sigma[j, 3]
+                if n_k > 4:
+                    s4 = s4 + b * sigma[j, 4]
+                if n_k > 5:
+                    s5 = s5 + b * sigma[j, 5]
             partial[q, i, 0] = s0
             partial[q, i, 1] = s1
             partial[q, i, 2] = s2
@@ -977,7 +1041,314 @@ def _geometry_arrays(pans: np.ndarray, eps: float, numpy_dtype, dev_str: str) ->
         "area": _move(geom.area),
         "diam": _move(geom.diameter),
         "tol": wp.array(geom.plane_bounds(), dtype=wp.float64, device=dev_str),
+        # Host copy of the diameters [m] in the kernel precision (far-field limits).
+        "diam_host": np.array(geom.diameter, dtype=numpy_dtype),
     }
+
+
+class _Kept:
+    """Device arrays of one host array, kept while the host array exists and keeps its bits."""
+
+    __slots__ = ("ref", "bits", "arrays", "nbytes")
+
+    def __init__(self, ref, bits: np.ndarray, arrays, nbytes: int):
+        self.ref = ref
+        self.bits = bits
+        self.arrays = arrays
+        self.nbytes = nbytes
+
+
+_kept: OrderedDict[tuple, _Kept] = OrderedDict()
+_kept_bytes = 0
+# A weak reference callback can run in the thread that holds the lock.
+_kept_lock = threading.RLock()
+
+
+def _bit_view(data: np.ndarray) -> np.ndarray:
+    """Return the bits of a C-contiguous array as unsigned integers (one per item when possible)."""
+    size = data.dtype.itemsize
+    kind = {8: np.uint64, 4: np.uint32, 2: np.uint16}.get(size, np.uint8)
+    return data.reshape(-1).view(kind)
+
+
+def _same_bits(kept: np.ndarray, source: np.ndarray) -> bool:
+    """Return True when *source* has the shape, dtype and bits of the kept copy."""
+    if kept.shape != source.shape or kept.dtype != source.dtype:
+        return False
+    return bool(np.array_equal(_bit_view(kept), _bit_view(np.ascontiguousarray(source))))
+
+
+def _forget(key: tuple, ref) -> None:
+    """Drop the kept entry of *key* when its host array goes (weak reference callback)."""
+    global _kept_bytes
+    with _kept_lock:
+        entry = _kept.get(key)
+        if entry is not None and entry.ref is ref:
+            del _kept[key]
+            _kept_bytes -= entry.nbytes
+
+
+def _warp_bytes(arrays) -> int:
+    """Return the device bytes of one Warp array or of a dict of Warp arrays [bytes]."""
+    items = arrays.values() if isinstance(arrays, dict) else (arrays,)
+    return int(sum(getattr(a, "capacity", 0) for a in items))
+
+
+def _kept_arrays(source: np.ndarray, params: tuple, build):
+    """Return the device arrays of *source*: kept arrays when possible, else ``build()``.
+
+    Parameters
+    ----------
+    source : numpy.ndarray
+        Host array (panel corners in m or target points in m).
+    params : tuple
+        The other inputs of *build* (hashable): epsilon, precision,
+        device and the geometry functions and constants.
+    build : callable
+        Function without arguments that makes the device arrays.
+
+    Returns
+    -------
+    object
+        The device arrays that *build* gives for *source*.
+    """
+    global _kept_bytes
+    if GEOMETRY_CACHE_ENTRIES <= 0:
+        return build()
+    key = (id(source), source.shape, source.dtype.str, params)
+    store = _active_store.get()
+    if store is not None:
+        # The solve call in work owns this entry: it goes when the call ends.
+        with store.lock:
+            store.geometry_keys.add(key)
+    with _kept_lock:
+        entry = _kept.get(key)
+        if entry is not None and entry.ref() is source and _same_bits(entry.bits, source):
+            _kept.move_to_end(key)
+            return entry.arrays
+    arrays = build()
+    nbytes = _warp_bytes(arrays)
+    if nbytes > GEOMETRY_CACHE_BYTES:
+        return arrays
+    try:
+        ref = weakref.ref(source, functools.partial(_forget, key))
+    except TypeError:
+        return arrays
+    bits = np.array(source, order="C", copy=True)
+    bits.flags.writeable = False
+    with _kept_lock:
+        old = _kept.pop(key, None)
+        if old is not None:
+            _kept_bytes -= old.nbytes
+        _kept[key] = _Kept(ref, bits, arrays, nbytes)
+        _kept_bytes += nbytes
+        while _kept and (len(_kept) > GEOMETRY_CACHE_ENTRIES or _kept_bytes > GEOMETRY_CACHE_BYTES):
+            _, oldest = _kept.popitem(last=False)
+            _kept_bytes -= oldest.nbytes
+    return arrays
+
+
+class _KeptMatrix:
+    """Float64 blocks of rows of one doublet pair matrix, kept while its arrays exist."""
+
+    __slots__ = ("refs", "inputs", "rows", "blocks", "nbytes")
+
+    def __init__(self, refs, inputs, rows: int, blocks: list, nbytes: int):
+        self.refs = refs
+        self.inputs = inputs
+        self.rows = rows
+        self.blocks = blocks
+        self.nbytes = nbytes
+
+
+class _MatrixStore:
+    """Float64 doublet pair matrices kept for the residual products of one solve call.
+
+    Attributes
+    ----------
+    entries : collections.OrderedDict
+        Kept matrices by key (arrays, sign, far-field ratio, device).
+    nbytes : int
+        Device memory of the kept matrices [bytes].
+    budget : int or None
+        Device memory [bytes] that new kept matrices can still take, or
+        None for no budget. The solver sets it after each memory check.
+    geometry_keys : set
+        Keys of the kept device geometry that the call used; :meth:`close`
+        drops these entries.
+    """
+
+    def __init__(self):
+        self.entries: OrderedDict[tuple, _KeptMatrix] = OrderedDict()
+        self.nbytes = 0
+        self.budget: int | None = None
+        self.geometry_keys: set = set()
+        self.lock = threading.RLock()
+
+    def clear(self) -> int:
+        """Drop every kept matrix; return their device memory [bytes]."""
+        with self.lock:
+            freed = self.nbytes
+            self.entries.clear()
+            self.nbytes = 0
+        return int(freed)
+
+    def close(self) -> int:
+        """Drop the kept matrices and the kept device geometry of the call; return the bytes [bytes]."""
+        global _kept_bytes
+        freed = self.clear()
+        with self.lock:
+            keys, self.geometry_keys = self.geometry_keys, set()
+        with _kept_lock:
+            for key in keys:
+                entry = _kept.pop(key, None)
+                if entry is not None:
+                    _kept_bytes -= entry.nbytes
+                    freed += entry.nbytes
+        return int(freed)
+
+
+_active_store: contextvars.ContextVar = contextvars.ContextVar("ventorum_panel3d_float64_store", default=None)
+
+
+@contextlib.contextmanager
+def _matrix_scope(store: _MatrixStore):
+    """Keep float64 assembly matrices in *store* while the block runs (this thread and context).
+
+    Parameters
+    ----------
+    store : _MatrixStore
+        Store of the kept matrices. The caller owns it and empties it.
+
+    Yields
+    ------
+    _MatrixStore
+        The store.
+    """
+    token = _active_store.set(store)
+    try:
+        yield store
+    finally:
+        _active_store.reset(token)
+
+
+def _active_matrix_store() -> _MatrixStore | None:
+    """Return the store of the matrix scope of this thread and context, or None."""
+    return _active_store.get()
+
+
+def _forget_matrix(store_ref, key: tuple, ref) -> None:
+    """Drop the kept matrix of *key* when one of its arrays goes (weak reference callback)."""
+    store = store_ref()
+    if store is None:
+        return
+    with store.lock:
+        entry = store.entries.get(key)
+        if entry is not None and any(r is ref for r in entry.refs):
+            del store.entries[key]
+            store.nbytes -= entry.nbytes
+
+
+def release_kept_matrices() -> int:
+    """Drop the kept float64 doublet pair matrices of the active matrix scope.
+
+    Returns
+    -------
+    int
+        Device memory of the dropped matrices [bytes]. Zero outside a scope.
+    """
+    store = _active_store.get()
+    return 0 if store is None else store.clear()
+
+
+def _matrix_key(setup, sign, far_ratio) -> tuple:
+    """Return the key of the kept matrix of a set-up: the arrays, the sign and the far-field ratio."""
+    pts, pa, pb = setup.sources
+    return (id(pts), id(pa), None if pb is None else id(pb), float(sign), float(far_ratio), setup.dev_str)
+
+
+def _matrix_inputs(setup) -> tuple:
+    """Return the device objects that prove the same inputs: points, geometries and kernel."""
+    return (setup.w_pts, setup.geom_a, setup.geom_b, setup.kernels["doublet_pair"])
+
+
+def _keep_matrix(setup, n_p: int, n_m: int, block_rows):
+    """Return the store that keeps the float64 blocks of this assembly, or None (see the module notes)."""
+    import torch
+
+    store = _active_store.get()
+    if (store is None or block_rows is not None or GEOMETRY_CACHE_ENTRIES <= 0
+            or setup.precision != "float64"):
+        return None
+    need = 8 * n_p * n_m
+    with store.lock:
+        if store.nbytes + need > MATRIX_CACHE_BYTES:
+            return None
+        if store.budget is not None and need > store.budget:
+            return None
+    free, _ = torch.cuda.mem_get_info(setup.dev)
+    usable = int(free) + max(int(torch.cuda.memory_reserved(setup.dev)) - int(torch.cuda.memory_allocated(setup.dev)), 0)
+    return store if need <= MATRIX_CACHE_FRACTION * usable else None
+
+
+def _store_matrix(store: _MatrixStore, setup, sign, far_ratio, rows: int, blocks: list) -> None:
+    """Keep the float64 blocks of one assembly in *store* (see :func:`_keep_matrix`)."""
+    key = _matrix_key(setup, sign, far_ratio)
+    callback = functools.partial(_forget_matrix, weakref.ref(store), key)
+    try:
+        refs = tuple(weakref.ref(a, callback) for a in setup.sources if a is not None)
+    except TypeError:
+        return
+    nbytes = int(sum(b.numel() * b.element_size() for b in blocks))
+    with store.lock:
+        old = store.entries.pop(key, None)
+        if old is not None:
+            store.nbytes -= old.nbytes
+        store.entries[key] = _KeptMatrix(refs, _matrix_inputs(setup), rows, blocks, nbytes)
+        store.nbytes += nbytes
+        if store.budget is not None:
+            store.budget = max(store.budget - nbytes, 0)
+
+
+def _find_matrix(setup, sign, far_ratio, rows: int):
+    """Return the kept float64 blocks of a set-up in the active store, or None (see the module notes)."""
+    store = _active_store.get()
+    if store is None or MATRIX_CACHE_BYTES <= 0:
+        return None
+    key = _matrix_key(setup, sign, far_ratio)
+    with store.lock:
+        entry = store.entries.get(key)
+        if entry is None or entry.rows != rows:
+            return None
+        sources = [a for a in setup.sources if a is not None]
+        if len(sources) != len(entry.refs) or any(r() is not a for r, a in zip(entry.refs, sources)):
+            return None
+        if any(x is not y for x, y in zip(entry.inputs, _matrix_inputs(setup))):
+            return None
+        store.entries.move_to_end(key)
+        return entry.blocks
+
+
+def _geometry_signature() -> tuple:
+    """Return the geometry functions and constants of the host precompute (part of each key)."""
+    from ventorum.panel3d import kernels as k
+
+    return (k._precompute_geometry, k._triangle_layout, k._corner_tolerance, k._local_band_factor,
+            k._area_moments, k._PanelGeometry.plane_bounds, k._DEGENERATE_EDGE, k._CORNER_ULP_FACTOR,
+            k._PLANE_TOL_FACTOR, k._EPS64, k._EPS32, k._BAND32)
+
+
+def _device_geometry(pans: np.ndarray, eps: float, numpy_dtype, dev_str: str) -> dict:
+    """Return the device geometry of a panel set (see :func:`_geometry_arrays`), kept between calls."""
+    params = ("geometry", float(eps), np.dtype(numpy_dtype).str, dev_str, _geometry_signature())
+    return _kept_arrays(pans, params, lambda: _geometry_arrays(pans, eps, numpy_dtype, dev_str))
+
+
+def _device_points(pts: np.ndarray, dev_str: str):
+    """Return the float64 device array of target points with shape (P, 3) in m, kept between calls."""
+    import warp as wp
+
+    return _kept_arrays(pts, ("points", dev_str), lambda: wp.array(pts, dtype=wp.float64, device=dev_str))
 
 
 def _doublet_args(g: dict) -> list:
@@ -986,10 +1357,29 @@ def _doublet_args(g: dict) -> list:
             g["act"], g["area"], g["diam"], g["tol"]]
 
 
-def _source_args(g: dict) -> list:
-    """Return the geometry arguments of the source pair kernel."""
+def _source_args(g: dict, far_lim) -> list:
+    """Return the geometry arguments of the source pair kernel (*far_lim*: see :func:`_far_limit`)."""
     return [g["cen"], g["fc"], g["qm"], g["nor"], g["lax"], g["max"], g["xl"], g["yl"], g["dx"],
-            g["dy"], g["el"], g["act"], g["area"], g["diam"], g["tol"]]
+            g["dy"], g["el"], g["act"], g["area"], far_lim, g["tol"]]
+
+
+def _far_limit(g: dict, far_ratio: float, numpy_dtype, dev_str: str):
+    """Return ``far_ratio * diameter`` [m] of each panel as a device array of the kernel precision.
+
+    The product is formed on the host in the kernel precision, with the
+    operands of the per-pair product of the doublet kernel, so the far-field
+    test of the source kernel takes the same branch.
+    """
+    import warp as wp
+
+    diam = np.asarray(g["diam_host"], dtype=numpy_dtype)
+    if np.isinf(far_ratio):
+        # No far-field test (use_far = 0): the limits are not read.
+        limit = np.full_like(diam, np.inf)
+    else:
+        limit = np.asarray(far_ratio, dtype=numpy_dtype) * diam
+    warp_type = wp.float32 if numpy_dtype == np.float32 else wp.float64
+    return wp.array(np.ascontiguousarray(limit, dtype=numpy_dtype), dtype=warp_type, device=dev_str)
 
 
 def _torch_dtype(dtype, default):
@@ -1029,13 +1419,13 @@ class _PairSetup:
         self.empty = self.n_targets == 0 or self.n_panels == 0
         if self.empty:
             return
-        import warp as wp
-
         # The on-plane band follows the coarser of the input and the kernel precision.
         eps = max(in_eps, float(np.finfo(self.numpy_dtype).eps))
-        self.w_pts = wp.array(self.pts, dtype=wp.float64, device=self.dev_str)
-        self.geom_a = _geometry_arrays(pa, eps, self.numpy_dtype, self.dev_str)
-        self.geom_b = _geometry_arrays(pb, eps, self.numpy_dtype, self.dev_str) if self.has_b else self.geom_a
+        self.w_pts = _device_points(self.pts, self.dev_str)
+        self.geom_a = _device_geometry(pa, eps, self.numpy_dtype, self.dev_str)
+        self.geom_b = _device_geometry(pb, eps, self.numpy_dtype, self.dev_str) if self.has_b else self.geom_a
+        # The host arrays of the call (the key of a kept float64 matrix).
+        self.sources = (self.pts, pa, pb)
 
 
 def _doublet_pair(setup: _PairSetup, sign, far_ratio, out_dtype, block_rows):
@@ -1061,11 +1451,14 @@ def _doublet_pair(setup: _PairSetup, sign, far_ratio, out_dtype, block_rows):
         return wp.to_torch(w_c)
     # Kernel precision differs from the output dtype: compute blocks of
     # target rows in the kernel precision, then round each block to the
-    # output dtype. Only one block of the kernel precision is on the device.
+    # output dtype. Only one block of the kernel precision is on the device,
+    # unless the float64 blocks are kept for the residuals (module notes).
     item = 4 if setup.precision == "float32" else 8
     rows = int(block_rows) if block_rows is not None else max(1, BLOCK_BYTES // (n_m * item))
     rows = max(1, min(rows, n_p))
     out = torch.empty((n_p, n_m), dtype=out_t, device=setup.dev)
+    store = _keep_matrix(setup, n_p, n_m, block_rows)
+    kept = [] if store is not None else None
     w_block = wp.empty((rows, n_m), dtype=warp_type, device=setup.dev_str)
     block_t = wp.to_torch(w_block)
     for r0 in range(0, n_p, rows):
@@ -1074,8 +1467,12 @@ def _doublet_pair(setup: _PairSetup, sign, far_ratio, out_dtype, block_rows):
                   device=setup.dev_str)
         wp.synchronize()
         out[r0:r1] = block_t[: r1 - r0].to(out_t)
+        if kept is not None:
+            kept.append(block_t[: r1 - r0].clone())
         torch.cuda.synchronize(setup.dev)
     del block_t, w_block
+    if kept is not None:
+        _store_matrix(store, setup, sign, far_ratio, rows, kept)
     return out
 
 
@@ -1096,12 +1493,14 @@ def _source_pair(setup: _PairSetup, sign, far_ratio):
     n_chunks = -(-n_m // RHS_CHUNK)
     w_part = wp.zeros((n_chunks, n_p, MAX_RHS_COLUMNS), dtype=warp_type, device=setup.dev_str)
     use_far = 0 if np.isinf(far_ratio) else 1
-    geo = _source_args(setup.geom_a) + _source_args(setup.geom_b)
+    lim_a = _far_limit(setup.geom_a, far_ratio, setup.numpy_dtype, setup.dev_str)
+    lim_b = _far_limit(setup.geom_b, far_ratio, setup.numpy_dtype, setup.dev_str) if setup.has_b else lim_a
+    geo = _source_args(setup.geom_a, lim_a) + _source_args(setup.geom_b, lim_b)
     wp.launch(
         setup.kernels["source_pair"],
         dim=(n_chunks, n_p),
-        inputs=[setup.w_pts, *geo, 1 if setup.has_b else 0, float(sign), w_sigma, RHS_CHUNK, n_m,
-                float(far_ratio), use_far, w_part],
+        inputs=[setup.w_pts, *geo, 1 if setup.has_b else 0, float(sign), w_sigma, int(n_k), RHS_CHUNK, n_m,
+                use_far, w_part],
         device=setup.dev_str,
     )
     wp.synchronize()
@@ -1182,7 +1581,10 @@ def doublet_pair_matvec_warp(
     block is multiplied by *x* at once and then released, so the device
     holds one float64 block (about :data:`BLOCK_BYTES`) and never the
     full matrix. The matrix entries are the same as those of
-    :func:`doublet_pair_matrix_warp` with float64 arithmetic.
+    :func:`doublet_pair_matrix_warp` with float64 arithmetic. When a
+    float32 assembly of the same arrays kept its float64 blocks (see the
+    module notes), the product uses them in the same order and runs no
+    kernel.
 
     Parameters
     ----------
@@ -1229,6 +1631,12 @@ def doublet_pair_matvec_warp(
     geo = _doublet_args(setup.geom_a) + _doublet_args(setup.geom_b)
     rows = int(block_rows) if block_rows is not None else max(1, BLOCK_BYTES // (n_m * 8))
     rows = max(1, min(rows, n_p))
+    blocks = _find_matrix(setup, sign, far_ratio, rows)
+    if blocks is not None:
+        # The kept float64 blocks of the assembly: the same products in the same order.
+        for block, r0 in zip(blocks, range(0, n_p, rows)):
+            out[r0:min(r0 + rows, n_p)] = block @ x64
+        return out.reshape(-1) if squeeze else out
     w_block = wp.empty((rows, n_m), dtype=wp.float64, device=setup.dev_str)
     block_t = wp.to_torch(w_block)
     for r0 in range(0, n_p, rows):

@@ -12,17 +12,20 @@ A solve has four steps:
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import dataclasses
 import math
 import time
 import warnings
+from collections.abc import Iterator
 from typing import Literal
 
 import numpy as np
 
 from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
-from ventorum.aero.vortex import kernel_cache_scope
+from ventorum.aero.vortex import _batch_kernel_record, kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
     check_ground_clearance,
@@ -313,7 +316,7 @@ def _out_of_memory_note(results: list, reason: str | None) -> list:
     return results
 
 
-def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None) -> dict:
+def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None, batched=()) -> dict:
     """Return the dispatch record of a CPU solve, for all cases of one batch.
 
     Call it inside :func:`ventorum.utils.parallel.solve_threads`, so that the
@@ -332,6 +335,10 @@ def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | N
         Solver family (``"vlm"``, ``"linear"`` or ``"nonlinear"``); it selects
         the tuned ``batch_threads`` entry with the size class. None uses all
         cores.
+    batched : collection of str, optional
+        The kernels that ran as one batched Numba call for several cases of
+        the solve (see :func:`ventorum.aero.vortex._batch_kernel_record`).
+        Their backend in the record is ``"numba-batch"``.
 
     Returns
     -------
@@ -348,13 +355,50 @@ def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | N
     return {
         "device": "cpu",
         "precision": "float64",
-        "backends": _kernel_backends_for(n_panels),
+        "backends": _kernel_backends_for(n_panels, batched),
         "threads": threads,
         "workers": workers,
         "plan_source": plan_source,
         "profile": prof is not None,
         "reason": reason or "CPU path selected",
     }
+
+
+@contextlib.contextmanager
+def _batch_lattice(collocation: str, lattice: VortexLattice, grounds: list) -> Iterator[VortexLattice]:
+    """Yield the lattice for the circulation and the loads of a CPU batch.
+
+    A vortex-lattice batch with a free-air case gets a kernel cache of its
+    own when *lattice* has none (see :meth:`LatticeSolver.solve_batch`).
+    The cache is set on a shallow copy of *lattice*: the copy shares the
+    arrays and ``geom_cache``, and the lattice of the caller does not
+    change. The cache is freed at the end of the block. The lifting-line
+    batches keep the bits of their single solves, so they get no cache. A
+    batch whose cases are all in ground effect gets no cache here: the
+    ground cases take the cached real fixed part of the influence and load
+    kernels from the short-lived caches of ``core.solve_vlm_batch`` and of
+    the loads batch, and agree with a single solve to round-off.
+
+    Parameters
+    ----------
+    collocation : str
+        Collocation rule of the solver (``"vlm"`` or ``"llt"``).
+    lattice : VortexLattice
+        Lattice of the batch.
+    grounds : list of GroundPlane or None
+        Ground plane of each case (None for free air).
+
+    Yields
+    ------
+    VortexLattice
+        *lattice* itself, or its shallow copy with the kernel cache of the batch.
+    """
+    if collocation != "vlm" or lattice.kernel_cache is not None or all(g is not None for g in grounds):
+        yield lattice
+        return
+    work = copy.copy(lattice)
+    with kernel_cache_scope(work):
+        yield work
 
 
 def as_aircraft(geometry: Aircraft | LiftingSurface) -> Aircraft:
@@ -1186,9 +1230,22 @@ class LatticeSolver(BaseSolver):
         The cases are solved together where the solver allows it
         (:meth:`solve_circulation_batch`), and the loads of all cases are
         computed together (:func:`ventorum.aero.loads.compute_loads_batch`).
-        Each case gets the same result as :meth:`solve_lattice` for that
-        case; with *continuation*, a case starts from the converged
-        circulation of the case before it (used by the nonlinear solver).
+        Each case gets the result of :meth:`solve_lattice` for that case;
+        with *continuation*, a case starts from the converged circulation of
+        the case before it (used by the nonlinear solver). The lifting-line
+        solvers give the same bits as :meth:`solve_lattice`.
+
+        The vortex lattice computes the influence of the bound vortices and
+        the chordwise legs (the part that does not change with the wake
+        direction) once for the free-air cases of each unknown map. When
+        *lattice* has no kernel cache, the batch uses a cache of its own on a
+        shallow copy of *lattice* (see
+        :func:`ventorum.aero.vortex.kernel_cache_scope`): the lattice of the
+        caller does not change, and the results do not keep the cache. These
+        cases agree with :meth:`solve_lattice` to round-off, because the fixed
+        part and the wake part are added in a different order. A lattice
+        that has a kernel cache (for example in a sweep) keeps it, and the
+        batch uses it.
         The ground plane of each case comes from ``condition.h``, or from
         *grounds* (one plane or None per case, the explicit ground of
         :meth:`solve`) when it is given.
@@ -1241,17 +1298,19 @@ class LatticeSolver(BaseSolver):
                     previous = case.details["gamma"] if continuation and case.converged else None
                 return results
             wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
-            sols = self.solve_circulation_batch(lattice, conditions, settings, grounds, wds, continuation,
-                                                ref_point=ref_point)
-            gammas = np.array([g for g, _, _ in sols], dtype=float)
-            alpha_effs = None if any(a is None for _, a, _ in sols) else np.array([a for _, a, _ in sols])
-            vcs = [getattr(info, "v_control", None) for _, _, info in sols]
-            loads = compute_loads_batch(
-                lattice, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
-                alpha_eff_strips=alpha_effs, wake_dirs=wds,
-                v_controls=None if any(v is None for v in vcs) else np.array(vcs),
-            )
-            dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name)
+            # The record names the kernels that ran as one batched Numba call.
+            with _batch_lattice(self.collocation, lattice, grounds) as work, _batch_kernel_record() as batched:
+                sols = self.solve_circulation_batch(work, conditions, settings, grounds, wds, continuation,
+                                                    ref_point=ref_point)
+                gammas = np.array([g for g, _, _ in sols], dtype=float)
+                alpha_effs = None if any(a is None for _, a, _ in sols) else np.array([a for _, a, _ in sols])
+                vcs = [getattr(info, "v_control", None) for _, _, info in sols]
+                loads = compute_loads_batch(
+                    work, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
+                    alpha_eff_strips=alpha_effs, wake_dirs=wds,
+                    v_controls=None if any(v is None for v in vcs) else np.array(vcs),
+                )
+            dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched)
             share = (time.perf_counter() - t0) / len(conditions)
             stats = _batch_spanwise_stats(lattice, loads)
             trust_batch = _TrustBatch(self)

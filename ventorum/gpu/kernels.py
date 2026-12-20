@@ -110,6 +110,17 @@ def kernels(precision: str, kinks: bool = True) -> SimpleNamespace:
     source without a node. The kernels without the node code use fewer
     registers and run faster. The two sets are separate Warp modules with
     their own structs: use the structs of the set that runs the kernels.
+
+    Each set has a second set of influence kernels, ``set.free``, for a
+    batch without ground images (``cs.n_img == 0``): ``tensors``,
+    ``normals``, ``induced``, ``induced_wakes`` and ``normal_from_table``
+    without the code of the images. For such a batch they run the same
+    code as the kernels with the images (the images are compile-time
+    branches), so they give the same bits and need fewer registers. Both
+    sets of kernels use the structs of the set; the other attributes of
+    ``free`` are those of the set. Use
+    :func:`ventorum.gpu.engine.influence_kernels` to take the kernels of a
+    batch.
     """
     key = (precision, bool(kinks))
     with _lock:
@@ -720,6 +731,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
 
         return wp.func(hs, name=f"hs_{precision}_{PARTS}{IMG}", module=module)
 
+    # Names of the kernels and functions of the sets with and without the ground-image code.
+    suffix = {True: "", False: "_free"}
+
     hs_full = make_horseshoe(0, 0)
     hs_fixed = make_horseshoe(1, 0)
     hs_wake = make_horseshoe(2, 0)
@@ -735,13 +749,18 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                 c = c + pts.rc2[i]
         return c
 
-    def make_entry(MODE: int):
+    def make_entry(MODE: int, images: bool = True):
         """Return the sum over the sources of unknown j at point i (case k) for MODE.
 
         MODE 0: all legs of the real horseshoes and of the images; 1: the
         bound vortices and chordwise legs of the real horseshoes (the kernel
         cache); 2: the wake legs of the real horseshoes and all legs of the
         images (the part that changes with the case).
+
+        *images* False gives the function without the code of the ground
+        images, for a batch without images (``cs.n_img == 0``): it runs the
+        same code as the function with the images for such a batch. MODE 1
+        has no image code in either.
         """
 
         def entry(src: Sources, pts: Points, cs: Cases, src_of: wp.array2d(dtype=wp.int32), k: int, i: int, j: int):
@@ -755,24 +774,25 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                     acc = acc + hs_fixed(src, pts, cs, k, i, s, c2)
                 else:
                     acc = acc + hs_wake(src, pts, cs, k, i, s, c2)
-            if wp.static(MODE != 1):
+            if wp.static(MODE != 1 and images):
                 if cs.n_img != 0:
                     for q in range(src_of.shape[1]):
                         s = src_of[j, q]
                         acc = acc - hs_img(src, pts, cs, k, i, s, core2(src, s, pts, i))
             return acc
 
-        return wp.func(entry, name=f"entry_{precision}_{MODE}", module=module)
+        return wp.func(entry, name=f"entry_{precision}_{MODE}{suffix[images]}", module=module)
 
     entries = {mode: make_entry(mode) for mode in (0, 1, 2)}
+    free_entries = {mode: make_entry(mode, False) for mode in (0, 2)}
 
     # The matrices are stored transposed (column-major per case): entry (i, j)
     # of case k is at [k, j, i], and the thread index is (k, j, i). The
     # threads of one warp then have the same unknown j (the same sources: one
     # read for the warp) and consecutive points i (contiguous reads and
     # writes), and the residual kernel reads the matrix contiguously.
-    def make_tensor(MODE: int):
-        f = entries[MODE]
+    def make_tensor(MODE: int, images: bool = True):
+        f = (entries if images else free_entries)[MODE]
 
         def tensor(src: Sources, pts: Points, cs: Cases, src_of: wp.array2d(dtype=wp.int32),
                    fixed_vT: wp.array2d(dtype=vec), store_v: int, out_vT: wp.array3d(dtype=vec),
@@ -787,9 +807,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                 out_vT[k, j, i] = acc
             out_nT[k, j, i] = wp.dot(acc, pts.N[i])
 
-        return wp.kernel(tensor, name=f"tensor_{precision}_{MODE}", module=module)
+        return wp.kernel(tensor, name=f"tensor_{precision}_{MODE}{suffix[images]}", module=module)
 
-    def make_normal(MODE: int):
+    def make_normal(MODE: int, images: bool = True):
         def normal(src: Sources, pts: Points, cs: Cases, src_of: wp.array2d(dtype=wp.int32),
                    fixed_nT: wp.array2d(dtype=T), out_nT: wp.array3d(dtype=T)):
             # Normal-velocity influence of unknown j at point i (case k), source by
@@ -806,7 +826,7 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                     acc = acc + wp.dot(hs_fixed(src, pts, cs, k, i, s, c2), n)
                 else:
                     acc = acc + wp.dot(hs_wake(src, pts, cs, k, i, s, c2), n)
-            if wp.static(MODE != 1):
+            if wp.static(MODE != 1 and images):
                 if cs.n_img != 0:
                     for q in range(src_of.shape[1]):
                         s = src_of[j, q]
@@ -815,31 +835,38 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                 acc = fixed_nT[j, i] + acc
             out_nT[k, j, i] = acc
 
-        return wp.kernel(normal, name=f"normal_{precision}_{MODE}", module=module)
+        return wp.kernel(normal, name=f"normal_{precision}_{MODE}{suffix[images]}", module=module)
 
     tensors = {mode: make_tensor(mode) for mode in (0, 1, 2)}
     normals = {mode: make_normal(mode) for mode in (0, 1, 2)}
+    free_tensors = {**tensors, 2: make_tensor(2, False)}
+    free_normals = {**normals, 2: make_normal(2, False)}
 
-    @wp.kernel(module=module)
-    def induced(src: Sources, pts: Points, cs: Cases, G: wp.array2d(dtype=wp.float64),
-                out: wp.array2d(dtype=wp.vec3d)):
-        # Induced velocity at point i of case k from all panels s with the
-        # circulation G[k, s] (and their ground images with -G[k, s]).
-        k, i = wp.tid()
-        acc = wp.vec3d()
-        n_src = src.A.shape[0]
-        for s in range(n_src):
-            g = G[k, s]
-            if g != wp.float64(0.0):
-                v = hs_full(src, pts, cs, k, i, s, core2(src, s, pts, i))
-                acc = acc + wp.vec3d(wp.float64(v[0]) * g, wp.float64(v[1]) * g, wp.float64(v[2]) * g)
-        if cs.n_img != 0:
+    def make_induced(images: bool):
+        def induced(src: Sources, pts: Points, cs: Cases, G: wp.array2d(dtype=wp.float64),
+                    out: wp.array2d(dtype=wp.vec3d)):
+            # Induced velocity at point i of case k from all panels s with the
+            # circulation G[k, s] (and their ground images with -G[k, s]).
+            k, i = wp.tid()
+            acc = wp.vec3d()
+            n_src = src.A.shape[0]
             for s in range(n_src):
                 g = G[k, s]
                 if g != wp.float64(0.0):
-                    v = hs_img(src, pts, cs, k, i, s, core2(src, s, pts, i))
-                    acc = acc - wp.vec3d(wp.float64(v[0]) * g, wp.float64(v[1]) * g, wp.float64(v[2]) * g)
-        out[k, i] = acc
+                    v = hs_full(src, pts, cs, k, i, s, core2(src, s, pts, i))
+                    acc = acc + wp.vec3d(wp.float64(v[0]) * g, wp.float64(v[1]) * g, wp.float64(v[2]) * g)
+            if wp.static(images):
+                if cs.n_img != 0:
+                    for s in range(n_src):
+                        g = G[k, s]
+                        if g != wp.float64(0.0):
+                            v = hs_img(src, pts, cs, k, i, s, core2(src, s, pts, i))
+                            acc = acc - wp.vec3d(wp.float64(v[0]) * g, wp.float64(v[1]) * g, wp.float64(v[2]) * g)
+            out[k, i] = acc
+
+        return wp.kernel(induced, name=f"induced_{precision}{suffix[images]}", module=module)
+
+    induced, induced_free = make_induced(True), make_induced(False)
 
     @wp.kernel(module=module)
     def wake_table(src: Sources, pts: Points, cs: Cases, rep_panel: wp.array(dtype=wp.int32),
@@ -857,25 +884,31 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
             v = hs_img_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
         out[k, w, i] = wp.dot(v, pts.N[i])
 
-    @wp.kernel(module=module)
-    def normal_from_table(src: Sources, pts: Points, cs: Cases, src_of: wp.array2d(dtype=wp.int32),
-                          wgroup: wp.array(dtype=wp.int32), fixed_nT: wp.array2d(dtype=T),
-                          table: wp.array3d(dtype=T), table_img: wp.array3d(dtype=T), out_nT: wp.array3d(dtype=T)):
-        # The influence matrix of mode 2 (transposed, out_nT[k, j, i]): the
-        # cached fixed legs, the wake legs from the wake table, and the ground
-        # images (their bound vortices and chordwise legs per panel, their wake
-        # legs from the image wake table).
-        k, j, i = wp.tid()
-        acc = T(0.0)
-        for q in range(src_of.shape[1]):
-            acc = acc + table[k, wgroup[src_of[j, q]], i]
-        if cs.n_img != 0:
-            n = pts.N[i]
+    def make_normal_from_table(images: bool):
+        def normal_from_table(src: Sources, pts: Points, cs: Cases, src_of: wp.array2d(dtype=wp.int32),
+                              wgroup: wp.array(dtype=wp.int32), fixed_nT: wp.array2d(dtype=T),
+                              table: wp.array3d(dtype=T), table_img: wp.array3d(dtype=T),
+                              out_nT: wp.array3d(dtype=T)):
+            # The influence matrix of mode 2 (transposed, out_nT[k, j, i]): the
+            # cached fixed legs, the wake legs from the wake table, and the ground
+            # images (their bound vortices and chordwise legs per panel, their wake
+            # legs from the image wake table).
+            k, j, i = wp.tid()
+            acc = T(0.0)
             for q in range(src_of.shape[1]):
-                s = src_of[j, q]
-                acc = acc - (wp.dot(hs_img_fixed(src, pts, cs, k, i, s, core2(src, s, pts, i)), n)
-                             + table_img[k, wgroup[s], i])
-        out_nT[k, j, i] = fixed_nT[j, i] + acc
+                acc = acc + table[k, wgroup[src_of[j, q]], i]
+            if wp.static(images):
+                if cs.n_img != 0:
+                    n = pts.N[i]
+                    for q in range(src_of.shape[1]):
+                        s = src_of[j, q]
+                        acc = acc - (wp.dot(hs_img_fixed(src, pts, cs, k, i, s, core2(src, s, pts, i)), n)
+                                     + table_img[k, wgroup[s], i])
+            out_nT[k, j, i] = fixed_nT[j, i] + acc
+
+        return wp.kernel(normal_from_table, name=f"normal_from_table_{precision}{suffix[images]}", module=module)
+
+    normal_from_table, normal_from_table_free = make_normal_from_table(True), make_normal_from_table(False)
 
     @wp.kernel(module=module)
     def fixed_points(src: Sources, pts: Points, cs: Cases, cols: wp.array2d(dtype=wp.int32),
@@ -892,29 +925,34 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         out[i, 1, c] = wp.float64(acc[1])
         out[i, 2, c] = wp.float64(acc[2])
 
-    @wp.kernel(module=module)
-    def induced_wakes(src: Sources, pts: Points, cs: Cases, rep_panel: wp.array(dtype=wp.int32),
-                      Gw: wp.array2d(dtype=wp.float64), out: wp.array2d(dtype=wp.vec3d)):
-        # Add the wake legs of all wake groups to out[k, i]: the panels of one
-        # group (one strip, one core radius) share their trailing-edge points,
-        # so one panel (rep_panel[w]) with the summed circulation Gw[k, w]
-        # stands for the group (ground images with -Gw).
-        k, i = wp.tid()
-        acc = out[k, i]
-        for w in range(rep_panel.shape[0]):
-            g = Gw[k, w]
-            if g != wp.float64(0.0):
-                s = rep_panel[w]
-                v = hs_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
-                acc = acc + wp.vec3d(wp.float64(v[0]) * g, wp.float64(v[1]) * g, wp.float64(v[2]) * g)
-        if cs.n_img != 0:
+    def make_induced_wakes(images: bool):
+        def induced_wakes(src: Sources, pts: Points, cs: Cases, rep_panel: wp.array(dtype=wp.int32),
+                          Gw: wp.array2d(dtype=wp.float64), out: wp.array2d(dtype=wp.vec3d)):
+            # Add the wake legs of all wake groups to out[k, i]: the panels of one
+            # group (one strip, one core radius) share their trailing-edge points,
+            # so one panel (rep_panel[w]) with the summed circulation Gw[k, w]
+            # stands for the group (ground images with -Gw).
+            k, i = wp.tid()
+            acc = out[k, i]
             for w in range(rep_panel.shape[0]):
                 g = Gw[k, w]
                 if g != wp.float64(0.0):
                     s = rep_panel[w]
-                    v = hs_img_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
-                    acc = acc - wp.vec3d(wp.float64(v[0]) * g, wp.float64(v[1]) * g, wp.float64(v[2]) * g)
-        out[k, i] = acc
+                    v = hs_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
+                    acc = acc + wp.vec3d(wp.float64(v[0]) * g, wp.float64(v[1]) * g, wp.float64(v[2]) * g)
+            if wp.static(images):
+                if cs.n_img != 0:
+                    for w in range(rep_panel.shape[0]):
+                        g = Gw[k, w]
+                        if g != wp.float64(0.0):
+                            s = rep_panel[w]
+                            v = hs_img_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
+                            acc = acc - wp.vec3d(wp.float64(v[0]) * g, wp.float64(v[1]) * g, wp.float64(v[2]) * g)
+            out[k, i] = acc
+
+        return wp.kernel(induced_wakes, name=f"induced_wakes_{precision}{suffix[images]}", module=module)
+
+    induced_wakes, induced_wakes_free = make_induced_wakes(True), make_induced_wakes(False)
 
     @wp.kernel(module=module)
     def induced_img_fixed(src: Sources, pts: Points, cs: Cases, G: wp.array2d(dtype=wp.float64),
@@ -1764,12 +1802,20 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         scale[k, i] = (spd * spd) * area[i]
         onset[k, i] = u
 
-    return SimpleNamespace(T=T, vec=vec, precision=precision, Sources=Sources, Points=Points, Cases=Cases,
-                           tensors=tensors, normals=normals, induced=induced, contract=contract, residual=residual,
-                           fixed_points=fixed_points, induced_wakes=induced_wakes, induced_img_fixed=induced_img_fixed,
-                           Polars=Polars, nl_state=nl_state, nl_trials=nl_trials, nl_jacobian=nl_jacobian,
-                           nl_reduce=nl_reduce, nl_update=nl_update, contract2=contract2, nl_merit=nl_merit,
-                           wake_table=wake_table, normal_from_table=normal_from_table,
-                           loads_strip=loads_strip, loads_strip_rates=loads_strip_rates, loads_totals=loads_totals,
-                           trefftz=trefftz, case_te=case_te, case_points=case_points, trefftz_prep=trefftz_prep,
-                           llt_rhs=llt_rhs, llt_rhs_rates=llt_rhs_rates)
+    ns = SimpleNamespace(T=T, vec=vec, precision=precision, Sources=Sources, Points=Points, Cases=Cases,
+                         tensors=tensors, normals=normals, induced=induced, contract=contract, residual=residual,
+                         fixed_points=fixed_points, induced_wakes=induced_wakes, induced_img_fixed=induced_img_fixed,
+                         Polars=Polars, nl_state=nl_state, nl_trials=nl_trials, nl_jacobian=nl_jacobian,
+                         nl_reduce=nl_reduce, nl_update=nl_update, contract2=contract2, nl_merit=nl_merit,
+                         wake_table=wake_table, normal_from_table=normal_from_table,
+                         loads_strip=loads_strip, loads_strip_rates=loads_strip_rates, loads_totals=loads_totals,
+                         trefftz=trefftz, case_te=case_te, case_points=case_points, trefftz_prep=trefftz_prep,
+                         llt_rhs=llt_rhs, llt_rhs_rates=llt_rhs_rates)
+    # The influence kernels for a batch without ground images: the same
+    # structs, and the kernels that have no code for the images. The wake
+    # table keeps its kernel (its image branch is on an argument, and the
+    # kernel without it is not faster).
+    ns.free = SimpleNamespace(**{**vars(ns), "tensors": free_tensors, "normals": free_normals,
+                                 "induced": induced_free, "induced_wakes": induced_wakes_free,
+                                 "normal_from_table": normal_from_table_free})
+    return ns

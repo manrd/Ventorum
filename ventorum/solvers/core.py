@@ -22,6 +22,7 @@ O. Cayon, M. Gaunaa and R. Schmehl, Energies 16, 3061, 2023, section 2.2, eq. 3.
 
 from __future__ import annotations
 
+import copy
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ from ventorum.aero.vortex import (
     _induced_uniform_batch,
     induced_velocity,
     influence_matrix,
+    new_kernel_cache,
     velocity_tensor_unknowns,
 )
 from ventorum.core.datatypes import FlightCondition, LinearAirfoil, TabulatedAirfoil
@@ -298,7 +300,7 @@ def assemble_vlm(
     P = lattice.cp[umap.unknown_panels]
     tg = panel_targets(lattice, umap.unknown_panels)
     n_bc = lattice.normal_bc[umap.unknown_panels]
-    cache = lattice.kernel_cache if ground is None else None
+    cache = lattice.kernel_cache
     margin: dict = {}
     A = influence_matrix(P, n_bc, src, umap.n, tg, cache=cache, cache_key=("vlm", umap.symmetric),
                          ground=ground is not None, margin=margin)
@@ -395,8 +397,13 @@ def solve_vlm_batch(
 ) -> list[tuple[np.ndarray, SolveInfo]] | None:
     """Solve the vortex lattice for K cases on the same lattice.
 
+    The cases are put into groups by their unknown map: the symmetric map
+    has about half the unknowns of the full map (for example a case with
+    sideslip, or with a roll or yaw rate, has the full map). Each group is
+    solved as below, and the results keep the order of the cases.
+
     Each system is assembled as in :func:`assemble_vlm` (with the kernel
-    cache of the lattice out of ground effect). The cases whose matrices
+    cache of the lattice). The cases whose matrices
     have the same inputs (:func:`_vlm_matrix_key`: the same wake direction
     and ground plane, for example the cases of the rate derivatives or a
     sweep with ``wake_alignment="body"``) share one matrix: it is assembled
@@ -406,7 +413,10 @@ def solve_vlm_batch(
     chunk is not larger than ``_VLM_BATCH_BYTES`` (256 MiB). A case with
     its own matrix gets the same result, to the last bit, as
     :func:`solve_vlm` for that case; a case that shares its matrix gets the
-    same result to round-off.
+    same result to round-off. In ground effect the batch keeps the real
+    fixed part of the matrix in a kernel cache of its own (one cache per
+    call, freed at the end), so its cases agree with :func:`solve_vlm` to
+    round-off.
 
     With *report_condition*, each matrix is factorised by
     :func:`lu_solve_with_condition` (one matrix at a time, no stack), and
@@ -417,13 +427,25 @@ def solve_vlm_batch(
     -------
     list of (gamma, SolveInfo) or None
         Circulation of every panel [m^2/s] and the information of each
-        case. None if the cases do not have the same unknown map (the
-        caller then solves them one by one).
+        case, in the order of *conditions*. The function does not give
+        None: the cases of different unknown maps are solved in groups. The
+        type keeps None, so that the callers that test for it stay valid.
     """
     umaps = [_unknown_map(lattice, c, g, use_symmetry) for c, g in zip(conditions, grounds)]
     umap = umaps[0]
     if any(u is not umap for u in umaps):
-        return None
+        # One group per unknown map, in the order of the first case of each map.
+        members: dict[int, list[int]] = {}
+        for k, u in enumerate(umaps):
+            members.setdefault(id(u), []).append(k)
+        wake_dirs = np.asarray(wake_dirs, dtype=float)
+        out: list = [None] * len(conditions)
+        for ks in members.values():
+            part = solve_vlm_batch(lattice, [conditions[k] for k in ks], [grounds[k] for k in ks], use_symmetry,
+                                   wake_dirs[ks], ref_point, report_condition)
+            for k, sol in zip(ks, part):
+                out[k] = sol
+        return out
     K, n = len(conditions), umap.n
     rhs = np.empty((K, n))
     groups: dict[tuple, list[int]] = {}
@@ -432,10 +454,19 @@ def solve_vlm_batch(
         if group:
             rhs[k] = _vlm_rhs(lattice, umap, cond, ref_point)
         group.append(k)
+    # The real fixed part of a ground case does not depend on the ground
+    # plane, the wake direction or the flight speed. When the lattice has no
+    # kernel cache (a pure ground batch), give this call one: the matrices of
+    # its cases then share the assembled real fixed part (see assemble_vlm).
+    # The cache dies with the call, so a later call never reads stale values.
+    work = lattice
+    if lattice.kernel_cache is None and len(groups) > 1 and any(g is not None for g in grounds):
+        work = copy.copy(lattice)
+        work.kernel_cache = new_kernel_cache()
 
     def matrix(k: int) -> np.ndarray:
         # Assembly gives the right-hand side of the first case of this group.
-        A, rhs[k], _ = assemble_vlm(lattice, conditions[k], grounds[k], use_symmetry, wake_dirs[k], ref_point)
+        A, rhs[k], _ = assemble_vlm(work, conditions[k], grounds[k], use_symmetry, wake_dirs[k], ref_point)
         return A
 
     g = np.empty((K, n))

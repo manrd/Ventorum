@@ -207,11 +207,14 @@ The fallback still cannot fit every GPU. The dispatch reason states whether
 the panel profile or the fixed default decided.
 
 A full tuner run on a machine with a usable GPU (and Numba) also measures the
-dense LU factorization of the 3D panel method on the CPU with SciPy and
-PyTorch at the panel workload sizes. This CPU step is part of the panel
-step, so a run without a usable GPU skips it and SciPy stays the default. The
-tuner writes the faster backend to `settings.gpu.panel3d.cpu_lu` (or
-`settings.panel3d.cpu_lu`). Without a profile entry, SciPy is the default.
+dense LU step of the 3D panel method on the CPU with SciPy and PyTorch at the
+panel workload sizes: the work copy, the factorization and the solve of the
+three symmetric unit onsets of a real panel system, with the default thread
+count and with 4 threads. This CPU step is part of the panel step, so a run
+without a usable GPU skips it and SciPy stays the default. The tuner writes
+PyTorch to `settings.gpu.panel3d.cpu_lu` (or `settings.panel3d.cpu_lu`) only
+if it is faster at the largest size with both thread counts; otherwise it
+writes SciPy. Without a profile entry, SciPy is the default.
 The PyTorch path uses `torch.linalg.lu_factor` and `torch.linalg.lu_solve`
 on CPU float64 tensors that share memory with the numpy work matrix where
 possible. The Krylov ground preconditioner and pressure Kutta support both
@@ -279,10 +282,19 @@ present, for example on macOS without libomp or TBB. Ventorum does not
 check the threading layer. On the Windows and Linux machines of the
 project the layer is `omp`.
 
+The batched sweep kernels (PL-20) are parallel Numba kernels also when the
+selected kernel backend is Cython (from the profile or the platform
+default). A ground sweep runs its batches on worker threads, so these
+threads call the batched Numba kernels at the same time. The `omp` and
+`tbb` layers allow this. Before the batched kernels, a machine with the
+Cython extension that selected Cython did not call these Numba kernels in
+a parallel batch.
+
 **What Ventorum does now.** Nothing. It is not tested on macOS.
 
 **Cost.** On such a machine a parallel batch (more than one worker in the
-parallel plan) with the Numba kernels can stop the process.
+parallel plan) with the Numba kernels, or with the batched sweep kernels
+of a Cython backend, can stop the process.
 
 **How to remove the limit.** Possible fix: when `numba.threading_layer()`
 is `"workqueue"`, run the cases one at a time (one worker, all kernel
@@ -384,6 +396,35 @@ completed ones. The operating system can also compress or swap memory
 before Python gets a MemoryError, so a large trial can run slowly instead
 of failing. To remove the limit, read the free and compressible pages of
 `vm_stat` (or `host_statistics64`) and test the reading on a Mac.
+
+## PL-20: The batched sweep kernels compile on their first use
+
+**Cause.** A CPU solve of several cases on one lattice (for example the
+angles of a sweep) can evaluate the induced velocity and the
+Trefftz-plane normal wash of all cases in one batched Numba call (see the
+dispatch record in [Results and trust](results.md)). Numba compiles a kernel at its
+first call and keeps it in its disk cache. The batched induced-velocity
+kernel is large, so its first compilation takes much longer than a sweep
+(tens of seconds on the machines of the project). A new Ventorum version
+(a changed module source) or an empty cache folder makes the next process
+compile the kernel again. With a cache folder that Numba cannot write,
+each process compiles it.
+
+**What Ventorum does now.** The batched kernels run only when a machine
+profile is active (`ventorum-tune`), and the selected backend of the
+kernel is Numba, or Cython from the automatic selection. Without a
+profile, the default backend (Cython on Windows and Linux) keeps one
+kernel call per case, so a new installation does not compile the batched
+kernels. The batched kernels get their arrays in one layout (C order,
+read-only), so each kernel is compiled once.
+
+**Cost.** On a machine with a profile, the first sweep after an
+installation or an upgrade waits for the compilation. The results do not
+change: each case gets the same bits as one kernel call per case.
+
+**How to remove the limit.** Compile the batched kernels in `ventorum-tune`
+(and time them against the per-case kernels there, with a profile entry
+of their own), so that the first sweep does not compile them.
 
 ## Ground-sweep solve
 

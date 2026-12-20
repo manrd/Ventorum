@@ -2,16 +2,21 @@
 """Vortex-lattice single-solve and sweep pipelines.
 
 Every check compares bits (``numpy.array_equal``), never with a tolerance,
-except the torch backend in ground effect, which is not reproducible to the
-bit from one run to the next (also before the batched pipelines): there each
-angle of the sweep is compared with a relative tolerance of 1e-12:
+except three paths: the sweep in ground effect (the batch keeps the real fixed
+part in a kernel cache, so its sums have another order), the torch backend in
+ground effect, which is not reproducible to the bit from one run to the next
+(also before the batched pipelines), and the agent polar, whose batch shares
+the kernel cache of the lattice (the fixed part and the wake part are added in
+a different order). Those are compared with a relative tolerance of 1e-12:
 
 * A vortex-lattice sweep out of ground effect gives each angle the result of
   the kernel-cache path that existed before (``solve_lattice`` on a lattice
-  with a kernel cache); in ground effect each angle equals a single solve.
+  with a kernel cache); in ground effect each angle equals a single solve
+  (to round-off for the compiled backends).
 * The loads evaluate a repeated point once (``induced_velocity(repeat=...)``)
   with the same bits, with and without the kernel cache.
-* ``solve_vlm_batch`` equals ``solve_vlm`` per case.
+* ``solve_vlm_batch`` equals ``solve_vlm`` per case (to round-off in ground
+  effect).
 * ``alpha_sweep`` and the agent polar tool give the results of the paths
   they replace.
 """
@@ -63,11 +68,12 @@ def _assert_same_result(r, s):
 
 
 def _assert_close_result(r, s, rtol=1e-12, atol=1e-14):
-    """Compare two results with a relative tolerance (torch in ground effect).
+    """Compare two results with a relative tolerance.
 
-    The torch backend is not reproducible to the bit from one run to the
-    next, so its sweep angles are compared with a tolerance instead of
-    with ``numpy.array_equal``.
+    The sweep in ground effect keeps the real fixed part in a kernel cache and
+    the torch backend in ground effect is not reproducible to the bit from one
+    run to the next, so those results are compared with a tolerance instead of
+    with ``numpy.array_equal``. The agent polar test also uses this comparison.
     """
     for name in TOTALS:
         a, b = getattr(r.totals, name), getattr(s.totals, name)
@@ -114,10 +120,15 @@ CASES = {
 @pytest.mark.parametrize("case", list(CASES))
 @pytest.mark.parametrize("n_chord", [1, 4, None])
 def test_vlm_sweep_angles_equal_reference(backend, case, n_chord):
-    """Each angle of solve_sweep equals the kernel-cache solve (free air) or the single solve (ground)."""
+    """Each angle of solve_sweep equals the kernel-cache solve (free air) or the single solve (ground).
+
+    In ground effect the sweep keeps the real fixed part in a kernel cache, so its
+    angles agree with the single solves to round-off (except the numpy reference,
+    which has no cache path and keeps the bits).
+    """
     make_aircraft, kw = CASES[case]
     in_ground = "h" in kw
-    close = backend == "torch" and in_ground
+    close = in_ground and backend != "numpy"
     V.set_kernel_backend(backend)
     solver = make_solver("vlm")
     st = vt.SolverSettings(solver_type="vlm", n_chord=n_chord, spacing="cosine")
@@ -187,7 +198,7 @@ def test_no_repeats_with_two_core_groups():
 
 @pytest.mark.parametrize("kw", [{}, {"beta": np.radians(3.0)}, {"h": 1.0}])
 def test_solve_vlm_batch_equals_solve_vlm(kw):
-    """solve_vlm_batch gives each case the circulation of solve_vlm."""
+    """solve_vlm_batch gives each case the circulation of solve_vlm (to round-off in ground effect)."""
     ac = vt.Aircraft(surfaces=[_wing(dihedral=np.radians(3.0))])
     conds = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a), **kw) for a in (1.0, 5.0)]
     items = [_vlm_case(ac, c) for c in conds]
@@ -195,9 +206,14 @@ def test_solve_vlm_batch_equals_solve_vlm(kw):
         pytest.skip("the two attitudes have different chordwise counts")
     batch = core.solve_vlm_batch(items[0][0], conds, [it[2] for it in items], True,
                                  np.array([it[3] for it in items]))
+    ground = kw.get("h") is not None
     for (lat_k, _, gp, wd), cond, (g_b, _) in zip(items, conds, batch):
         g_1, _ = core.solve_vlm(lat_k, cond, gp, True, wd)
-        assert np.array_equal(g_b, g_1)
+        if ground:
+            # The batch keeps the real fixed part in a kernel cache: round-off only.
+            np.testing.assert_allclose(g_b, g_1, rtol=1e-12, atol=1e-14)
+        else:
+            assert np.array_equal(g_b, g_1)
 
 
 @pytest.mark.parametrize("n_jobs", ["auto", 2])
@@ -214,7 +230,13 @@ def test_alpha_sweep_of_vlm_keeps_its_results(n_jobs):
 
 
 def test_agent_polar_of_vlm_equals_single_solves():
-    """The agent polar tool of a small vortex lattice equals vt.analyze per angle, to the bit."""
+    """The agent polar tool of a small vortex lattice equals vt.analyze per angle, to round-off.
+
+    The batch shares the kernel cache of the lattice, so its fixed part and
+    wake part are added in a different order than in a single solve. The
+    differences are about 1e-16 relative (largest 5.7e-14 absolute on a strip
+    lift).
+    """
     from ventorum.agent import tools
     from ventorum.agent.schemas import build_aircraft_from_spec
 
@@ -226,7 +248,7 @@ def test_agent_polar_of_vlm_equals_single_solves():
     rows = tools._batched_polar(ac, sett, conds, alphas)
     for (_, res, err, _), fc in zip(rows, conds):
         assert err is None
-        _assert_same_result(res, vt.analyze(ac.clone(), fc, sett))
+        _assert_close_result(res, vt.analyze(ac.clone(), fc, sett))
     out = tools.polar_sweep(spec, -2.0, 6.0, 4.0, flight_condition={"V_inf_m_s": 30.0},
                             settings={"solver": "vlm", "n_panels": 8, "n_chord": 4})
     assert out["status"] == "success"
@@ -269,6 +291,9 @@ def _batch_inputs(kw, alphas_deg=(-2.0, 0.0, 3.0, 6.0, 10.0), **cond_kw):
 def test_solve_vlm_batch_in_chunks_equals_one_stack(kw, monkeypatch):
     """solve_vlm_batch with a small chunk cap gives the bits of one stack and of solve_vlm.
 
+    In ground effect the batch keeps the real fixed part in a kernel cache, so
+    the chunked and the full solve (and solve_vlm) agree to round-off.
+
     Regression: the batch allocated all K matrices at once (K n^2 8 bytes,
     for example 758 MB for 37 angles at 1600 unknowns). The stack of one
     chunk is now limited by core._VLM_BATCH_BYTES.
@@ -288,9 +313,15 @@ def test_solve_vlm_batch_in_chunks_equals_one_stack(kw, monkeypatch):
     chunked = core.solve_vlm_batch(lattice, conds, grounds, True, wds, rp)
     monkeypatch.undo()
     assert stacks == [(2, n, n), (2, n, n), (1, n, n)]
+    ground = kw.get("h") is not None
     for (g_c, _), (g_f, _), cond, gp, wd in zip(chunked, full, conds, grounds, wds):
-        assert np.array_equal(g_c, g_f)
-        assert np.array_equal(g_c, core.solve_vlm(lattice, cond, gp, True, wd, rp)[0])
+        single = core.solve_vlm(lattice, cond, gp, True, wd, rp)[0]
+        if ground:
+            np.testing.assert_allclose(g_c, g_f, rtol=1e-12, atol=1e-14)
+            np.testing.assert_allclose(g_c, single, rtol=1e-12, atol=1e-14)
+        else:
+            assert np.array_equal(g_c, g_f)
+            assert np.array_equal(g_c, single)
 
 
 def _unknown_count(lattice, cond, ground):

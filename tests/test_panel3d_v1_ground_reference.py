@@ -218,14 +218,14 @@ def _settings(n_span, n_chord):
 def _cut_polygon(settings, monkeypatch):
     """Return the cut section polygon [chord] of the panel mesh (all strips have the same one)."""
     captured = []
-    original = panel3d._morino_section_line
+    original = panel3d._FreeSectionCurve.__init__
 
-    def capture(coords, ground=None):
-        captured.append(np.array(coords))
-        return original(coords, ground)
+    def capture(self, polygon, solution=None):
+        captured.append(np.array(polygon))
+        return original(self, polygon)
 
     with monkeypatch.context() as patch:
-        patch.setattr(panel3d, "_morino_section_line", capture)
+        patch.setattr(panel3d._FreeSectionCurve, "__init__", capture)
         solve_viscous(_wing(), FlightCondition(V_inf=30.0, alpha=0.1), settings,
                       LinearAirfoil(a0=6.0), model="panel3d")
     assert len({c.tobytes() for c in captured}) == 1

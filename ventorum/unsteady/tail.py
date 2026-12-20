@@ -245,37 +245,67 @@ def _contour_batches(integrate, concatenate, budget, fields, scale, kappa, shift
 
 
 def _integrate_contour_nodes(fields, L_scale, kappa, xi_shift, tan, sec2_w):
-    """Integrate one group of rays with common dimensionless nodes and weights."""
+    """Integrate one group of rays with common dimensionless nodes and weights.
+
+    Every elementwise operation keeps the operand order of the plain
+    expression form; only the temporary arrays are reused in place.
+    """
     a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us = fields
     u = L_scale[..., None] * tan
-    du_w = L_scale[..., None] * sec2_w
-    exp_arg = np.minimum(kappa * u, 700.0)
-    wt = (-1j) * du_w * np.exp(-exp_arg)
+    wt = L_scale[..., None] * sec2_w
+    decay = kappa * u
+    np.minimum(decay, 700.0, out=decay)
+    np.negative(decay, out=decay)
+    np.exp(decay, out=decay)
+    wt = wt * -1j
+    wt *= decay
     if np.ndim(xi_shift) > 0 or float(xi_shift) != 0.0:
         xi_s = np.asarray(xi_shift, dtype=np.float64)[..., None]
-        wt = wt * np.exp(-1j * kappa * xi_s)
-        xi = xi_s - 1j * u
+        phase = -1j * kappa * xi_s
+        np.exp(phase, out=phase)
+        wt *= phase
+        xi = np.empty(np.broadcast_shapes(u.shape, xi_s.shape), dtype=np.complex128)
+        np.multiply(u, -1j, out=xi)
+        xi += xi_s
     else:
-        xi = -1j * u
+        xi = u * -1j
 
     sL = xi + a_L[..., None]
     sR = xi + a_R[..., None]
-    r2L = sL * sL + rho2_L[..., None]
-    r2R = sR * sR + rho2_R[..., None]
+    r2L = sL * sL
+    r2L += rho2_L[..., None]
+    r2R = sR * sR
+    r2R += rho2_R[..., None]
     radL = np.sqrt(r2L)
     radR = np.sqrt(r2R)
 
-    I_tr_R = np.sum(wt / (radR * r2R), axis=-1)
-    I_tr_L = np.sum(wt / (radL * r2L), axis=-1)
+    den = radR * r2R
+    np.divide(wt, den, out=den)
+    I_tr_R = np.sum(den, axis=-1)
+    den = radL * r2L
+    np.divide(wt, den, out=den)
+    I_tr_L = np.sum(den, axis=-1)
 
-    q_perp2 = v0_sq[..., None] - 2.0 * xi * v0_dot_v1[..., None] + (xi * xi) * v1_sq[..., None]
+    q_perp2 = 2.0 * xi
+    q_perp2 *= v0_dot_v1[..., None]
+    np.subtract(v0_sq[..., None], q_perp2, out=q_perp2)
+    tmp = xi * xi
+    tmp *= v1_sq[..., None]
+    q_perp2 += tmp
     xi_dus = xi * d_dot_us[..., None]
-    num_R = -tR_0[..., None] + xi_dus
-    num_L = -tL_0[..., None] + xi_dus
-    span_br = (num_R / radR - num_L / radL) / q_perp2
+    num_R = xi_dus - tR_0[..., None]
+    num_L = xi_dus
+    num_L -= tL_0[..., None]
+    np.divide(num_R, radR, out=num_R)
+    np.divide(num_L, radL, out=num_L)
+    num_R -= num_L
+    num_R /= q_perp2
+    span_br = num_R
 
     I_sp0 = np.sum(wt * span_br, axis=-1)
-    I_sp1 = np.sum((wt * xi) * span_br, axis=-1)
+    np.multiply(wt, xi, out=xi)
+    xi *= span_br
+    I_sp1 = np.sum(xi, axis=-1)
     return I_tr_R, I_tr_L, I_sp0, I_sp1
 
 

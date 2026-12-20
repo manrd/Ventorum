@@ -96,6 +96,7 @@ Backends
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import inspect
 import warnings
@@ -183,6 +184,9 @@ _FACTOR_BUDGET_DEVICE_FRACTION = 0.5
 _FACTOR_BUDGET_HOST_FRACTION = 0.25
 #: Maximum number of solved configurations, including free air [-].
 _MAX_CONFIGURATIONS = 256
+
+#: Machine epsilon of float64 [-].
+_EPS = float(np.finfo(float).eps)
 
 #: Ground GMRES relative true-residual limit [-] and inner iteration cap [-].
 _GROUND_GMRES_RTOL = 1e-10
@@ -357,8 +361,11 @@ class _Configuration:
     strips: dict = field(default_factory=dict)
     trefftz_factors: object = None
     trefftz_arms: object = None
+    trefftz_ref: object = None
     trefftz_segments: object = None
     gpu_post: object = None
+    # Reference point [m] that the arms of gpu_post belong to.
+    gpu_post_ref: object = None
     ground_solver: str = "direct"
     ground_solver_reason: str = ""
     iterations: dict = field(default_factory=dict)
@@ -374,6 +381,10 @@ class _Configuration:
     # Pressure Kutta wake response per symmetry case ("sym" or "asym").
     # Its bytes count in the factor pool; it is dropped with the factors.
     pressure_wake: dict = field(default_factory=dict)
+    # Surface gradients [1/m] of the full-mesh wake response per symmetry
+    # case, with the response that they belong to. The solve keeps them for
+    # the conditions of one group only, as the strips.
+    pressure_grad: dict = field(default_factory=dict)
 
 
 def _standardize_panels(panels: np.ndarray, nodes: np.ndarray | None = None) -> np.ndarray:
@@ -447,6 +458,35 @@ def _standardize_panels_reference(panels: np.ndarray, nodes: np.ndarray | None =
                 pans[i] = shifted
                 break
     return pans
+
+
+def _gradient_superposition(coeffs: np.ndarray, unit_grad: np.ndarray) -> np.ndarray:
+    """Return the surface gradients of a set of conditions from the unit gradients.
+
+    Each condition uses its own ``einsum`` call with one row of weights.
+    The call of all rows together gives the same bits, but its iteration
+    order made it about ten times slower per condition (0.165 s against
+    0.016 s for 33 conditions on 12880 panels).
+
+    Parameters
+    ----------
+    coeffs : numpy.ndarray
+        Unit onset weights with shape (C, 6) in m/s and rad/s.
+    unit_grad : numpy.ndarray
+        Surface gradients of the six unit solutions with shape (Nf, 6, 3),
+        in m/s per m/s of a velocity onset and in m/s per rad/s of a rate
+        onset.
+
+    Returns
+    -------
+    numpy.ndarray
+        Gradients with shape (C, Nf, 3) in m/s.
+    """
+    coeffs = np.ascontiguousarray(coeffs)
+    out = np.empty((len(coeffs), unit_grad.shape[0], unit_grad.shape[2]))
+    for i in range(len(coeffs)):
+        np.einsum("ck,nkd->cnd", coeffs[i:i + 1], unit_grad, out=out[i:i + 1], order="C")
+    return out
 
 
 def _fold_wake(mat_a, d_strip, wake: PanelWake):
@@ -719,26 +759,10 @@ class PanelSolver:
             self.c_ref = self.S_ref / self.b_ref
 
         # Unit onset flow definitions: 6 onsets (u, v, w, p, q, r)
-        n_panels = len(self.centroids)
-        r_rel = self.centroids - self.ref_point[None, :]
-        rx = r_rel[:, 0]
-        ry = r_rel[:, 1]
-        rz = r_rel[:, 2]
-
-        v_unit = np.zeros((6, n_panels, 3), dtype=np.float64)
-        v_unit[0, :, 0] = 1.0
-        v_unit[1, :, 1] = 1.0
-        v_unit[2, :, 2] = 1.0
-        v_unit[3, :, 1] = -rz
-        v_unit[3, :, 2] = ry
-        v_unit[4, :, 0] = -rz
-        v_unit[4, :, 2] = rx
-        v_unit[5, :, 0] = -ry
-        v_unit[5, :, 1] = rx
-        self._v_unit = v_unit
-
-        # Unit onset source strengths on body panels: sigma_j = -n_j . V_onset
-        self._unit_sigma = -np.sum(self.normals[None, :, :] * v_unit, axis=-1).T
+        self._v_unit, self._unit_sigma = self._unit_onsets(self.ref_point)
+        # The reference point that the unit onsets belong to [m]. An edit of
+        # the point of the solver rebuilds them (see _sync_unit_onsets).
+        self._unit_ref = np.array(self.ref_point, copy=True)
 
         # Mirrored body geometry for the half mesh (backend independent)
         if self.mesh.half:
@@ -772,6 +796,13 @@ class PanelSolver:
                 dtype=self._gpu_dtype,
                 device=self._gpu_device,
             )
+        # Float64 device copies of the read-only host strip matrices of the
+        # configuration in work, by strip name: (host array, device tensor).
+        # Wake index tensors of that configuration: (wake_up, up, wake_lo, lo).
+        self._gpu_strips: dict = {}
+        self._gpu_wake_index: tuple | None = None
+        # Kept float64 matrices of the gpu solve call in work (see _device_scope).
+        self._float64_store = None
 
     # ------------------------------------------------------------------
     # Small helpers
@@ -822,6 +853,95 @@ class PanelSolver:
                 seen.add(id(array))
         return host, device
 
+    def _unit_onsets(self, ref_point) -> tuple[np.ndarray, np.ndarray]:
+        """Return the six unit onset velocities [m/s] and their source strengths [-].
+
+        Onsets are (u, v, w, p, q, r) in body axes: unit translations in m/s
+        and unit angular velocities in rad/s about the reference point in m.
+        The source strengths on the body panels are ``sigma_j = -n_j . V_onset``.
+
+        Parameters
+        ----------
+        ref_point : array-like
+            Moment reference center with shape (3,) in m.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            Velocities with shape (6, N, 3) in (m/s or 1/s) and source
+            strengths with shape (N, 6) in (1 or m).
+        """
+        n_panels = len(self.centroids)
+        r_rel = self.centroids - np.asarray(ref_point, dtype=np.float64).reshape(3)[None, :]
+        rx = r_rel[:, 0]
+        ry = r_rel[:, 1]
+        rz = r_rel[:, 2]
+        v_unit = np.zeros((6, n_panels, 3), dtype=np.float64)
+        v_unit[0, :, 0] = 1.0
+        v_unit[1, :, 1] = 1.0
+        v_unit[2, :, 2] = 1.0
+        v_unit[3, :, 1] = -rz
+        v_unit[3, :, 2] = ry
+        v_unit[4, :, 0] = -rz
+        v_unit[4, :, 2] = rx
+        v_unit[5, :, 0] = -ry
+        v_unit[5, :, 1] = rx
+        unit_sigma = -np.sum(self.normals[None, :, :] * v_unit, axis=-1).T
+        return v_unit, unit_sigma
+
+    def _sync_unit_onsets(self) -> None:
+        """Rebuild the unit onsets when the reference point of the solver changed [m].
+
+        The rate onsets (p, q, r) and the source strengths of the unit onsets
+        turn about the reference point. The solver keeps a copy of the point
+        that they belong to and rebuilds them when the point of the solver is
+        not equal to that copy (an edit in place or a new array). The solved
+        unit systems and the caches of the configurations hold the old
+        onsets, so they are reset too (see :meth:`_reset_unit_state`).
+        """
+        ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
+        if np.array_equal(self._unit_ref, ref_point):
+            return
+        self._v_unit, self._unit_sigma = self._unit_onsets(ref_point)
+        if self.backend == "gpu":
+            import torch
+
+            self._gpu_unit_sigma = torch.as_tensor(
+                np.asarray(self._unit_sigma, dtype=np.float64),
+                dtype=self._gpu_dtype,
+                device=self._gpu_device,
+            )
+        self._reset_unit_state()
+        # Keep the new point only when the rebuild is complete. If a step above
+        # fails, the old point stays, and the next call rebuilds again.
+        self._unit_ref = np.array(ref_point, copy=True)
+
+    def _reset_unit_state(self) -> None:
+        """Drop the solved unit systems and the caches that hold the unit onsets.
+
+        The configurations keep their geometry, wake and strips, but a later
+        call solves their unit systems again with the current onsets.
+        """
+        for cfg in self._configs.values():
+            cfg.systems.clear()
+            cfg.unit_mu = None
+            cfg.unit_mu_t = None
+            cfg.unit_grad = None
+            cfg.unit_grad_t = None
+            cfg.gpu_post = None
+            cfg.gpu_post_ref = None
+            cfg.pressure_wake.clear()
+            cfg.pressure_grad.clear()
+            cfg.viscous_units = None
+            cfg.viscous_wake = None
+            cfg.ground_anchor = False
+            cfg.iterations.clear()
+            cfg.relative_residuals.clear()
+            cfg.float64_residuals.clear()
+            cfg.fallbacks.clear()
+            cfg.matrix_passes = 0
+        self._body_parts = None
+
     def _read_factor_budgets(self) -> None:
         """Read the factor pool limits [bytes] at the start of a solve call."""
         from ventorum.hardware.detector import _get_total_ram_gb
@@ -847,6 +967,7 @@ class PanelSolver:
                 self._factors_dropped += 1
         cfg.ground_anchor = False
         cfg.pressure_wake.clear()
+        cfg.pressure_grad.clear()
         if self._viscous_strips is not None:
             cfg.viscous_units = None
             cfg.viscous_wake = None
@@ -1257,21 +1378,24 @@ class PanelSolver:
         return np.add(mat_a, mat_b, order="F")
 
     def _check_gpu_memory(self, half: bool, ground: bool, n_systems: int, body_cached: bool) -> None:
-        """Refuse a configuration that does not fit in the device memory."""
+        """Refuse a configuration that does not fit in the device memory.
+
+        In a solve call (see :meth:`solve_conditions`) the float32 assembly
+        can keep float64 blocks for the residual products. Their budget is
+        the device memory that is free beyond the estimate of this
+        configuration, so the estimate and the kept blocks fit together.
+        """
         if self.backend != "gpu":
             return
         from ventorum.panel3d import gpu as gpu_mod
+        from ventorum.panel3d.kernels_warp import _active_matrix_store
 
-        gpu_mod.check_device_memory(
-            len(self.centroids),
-            self._gpu_dtype,
-            self._gpu_device,
-            n_systems=n_systems,
-            half=half,
-            ground=ground,
-            body_cached=body_cached,
-            assembly="fused",
-        )
+        options = dict(n_systems=n_systems, half=half, ground=ground, body_cached=body_cached, assembly="fused")
+        gpu_mod.check_device_memory(len(self.centroids), self._gpu_dtype, self._gpu_device, **options)
+        store = _active_matrix_store()
+        if store is not None:
+            need = gpu_mod.required_bytes(len(self.centroids), self._gpu_dtype, **options)
+            store.budget = max(int(gpu_mod.free_device_bytes(self._gpu_device)) - int(need), 0)
 
     @staticmethod
     def _parity_sign_cols(parity: str) -> tuple[float, tuple[int, ...]]:
@@ -1506,6 +1630,8 @@ class PanelSolver:
 
         The keys are "self" (the wake), "m" (its mirror on a half mesh),
         "g" (its ground image) and "yg" (the ground image of the mirror).
+        The gpu backend computes the missing matrices of the configuration
+        with one kernel launch (see :meth:`_strip_matrices`).
         """
         if len(cfg.wake.panels) == 0 or "self" in cfg.strips:
             return
@@ -1513,28 +1639,152 @@ class PanelSolver:
         shared = self._attitude_cache.get(attitude_key)
         if shared is not None:
             self._attitude_cache.move_to_end(attitude_key)
+        sets = {}
         if shared is not None and shared.strips:
             cfg.strips.update(shared.strips)
         else:
-            cfg.strips["self"] = self._strip_matrix(cfg.wake.panels, cfg.wake)[0]
+            sets["self"] = cfg.wake.panels
             if self.mesh.half:
-                cfg.strips["m"] = self._strip_matrix(cfg.wake_panels_m, cfg.wake)[0]
-            if shared is not None:
-                shared.strips.update(cfg.strips)
-                total = sum(a.nbytes for entry in self._attitude_cache.values()
-                            for a in entry.strips.values())
-                while total > _ATTITUDE_CACHE_BYTES:
-                    _, oldest = self._attitude_cache.popitem(last=False)
-                    total -= sum(a.nbytes for a in oldest.strips.values())
+                sets["m"] = cfg.wake_panels_m
         if cfg.ground is not None:
             normal, offset = cfg.ground
-            cfg.strips["g"] = self._strip_matrix(
-                reflect_panels_plane(cfg.wake.panels, normal, offset), cfg.wake
-            )[0]
+            sets["g"] = reflect_panels_plane(cfg.wake.panels, normal, offset)
             if self.mesh.half:
-                cfg.strips["yg"] = self._strip_matrix(
-                    reflect_panels_plane(cfg.wake_panels_m, normal, offset), cfg.wake
-                )[0]
+                sets["yg"] = reflect_panels_plane(cfg.wake_panels_m, normal, offset)
+        computed = self._strip_matrices(sets, cfg.wake)
+        own = {name: computed[name] for name in ("self", "m") if name in computed}
+        cfg.strips.update(own)
+        if own and shared is not None:
+            # The attitude entry shares the wake and its mirror, not the images.
+            shared.strips.update(own)
+            total = sum(a.nbytes for entry in self._attitude_cache.values()
+                        for a in entry.strips.values())
+            while total > _ATTITUDE_CACHE_BYTES:
+                _, oldest = self._attitude_cache.popitem(last=False)
+                total -= sum(a.nbytes for a in oldest.strips.values())
+        for name in ("g", "yg"):
+            if name in computed:
+                cfg.strips[name] = computed[name]
+
+    def _strip_matrices(self, sets: dict, wake: PanelWake) -> dict:
+        """Return the summed wake strip potentials of panel sets (host float64, by set name).
+
+        The CPU backends call :meth:`_strip_matrix` for each set. The gpu
+        backend joins the sets into one panel array, so one launch of the
+        doublet kernel gives the potentials of all of them, and sums each
+        column block per strip as :func:`ventorum.panel3d.gpu.strip_sum`
+        does. A (target, panel) value does not depend on the other panels
+        of the launch, so each matrix has the bits of a separate call. The
+        gpu host arrays are read-only, one array per set. Their float64
+        device copies stay for the strip systems of the configuration until
+        its strips are cleared or the solve call ends (see
+        :meth:`_strip_system_device`).
+
+        Parameters
+        ----------
+        sets : dict
+            Wake panel corners with shape (Nw, 4, 3) in m, by strip name.
+            All sets have the strips of *wake*.
+        wake : PanelWake
+            Wake that gives the panel indices of each strip.
+
+        Returns
+        -------
+        dict
+            Strip influence matrices with shape (N, Ns) [-], by strip name.
+        """
+        shapes = {np.shape(panels) for panels in sets.values()}
+        joinable = (len(shapes) == 1 and len(wake.strip_panel_indices) > 0
+                    and all(np.asarray(p).dtype == np.float64 for p in sets.values()))
+        if self.backend != "gpu" or not sets or not joinable:
+            return {name: self._strip_matrix(panels, wake)[0] for name, panels in sets.items()}
+        import torch
+
+        from ventorum.panel3d import gpu as gpu_mod
+
+        names = list(sets)
+        joined = np.concatenate([sets[name] for name in names]) if len(names) > 1 else sets[names[0]]
+        mat_cw = gpu_mod.doublet_potential_device(
+            self.centroids,
+            joined,
+            device=self._gpu_device,
+            dtype=torch.float64,
+            far_ratio=self.far_ratio,
+        )
+        sums = gpu_mod._strip_sums(mat_cw, wake.strip_panel_indices, len(names))
+        del mat_cw
+        # One copy to the host for all sets, then one array of its own per
+        # set: an attitude entry that keeps the wake strips keeps no image data.
+        stacked = torch.stack(sums).cpu().numpy()
+        out = {}
+        for k, name in enumerate(names):
+            host = np.array(stacked[k], copy=True)
+            host.flags.writeable = False
+            out[name] = host
+            # The device copy is found by the identity of its host array.
+            self._gpu_strips[name] = (host, sums[k])
+        return out
+
+    def _strip_system_device(self, cfg: _Configuration, parity: str):
+        """Return the float64 strip influence matrix of one system on the device [-].
+
+        Same operations in the same order as :meth:`_strip_system`, on the
+        device. A read-only host strip matrix gets one device copy, which
+        serves while the configuration keeps that host array. The copies go
+        with :meth:`_clear_strips` or at the end of the solve call, and the
+        copies of one configuration only are kept.
+        """
+        import torch
+
+        sign = -1.0 if parity == "asym" else 1.0
+
+        def device(name):
+            host = cfg.strips[name]
+            kept = self._gpu_strips.get(name)
+            if kept is not None and kept[0] is host:
+                return kept[1]
+            frozen = isinstance(host, np.ndarray) and not host.flags.writeable
+            # PyTorch does not wrap a read-only array: upload a writeable copy.
+            data = np.array(host, dtype=np.float64, copy=True) if frozen else np.asarray(host, dtype=np.float64)
+            copy = torch.as_tensor(data, dtype=torch.float64, device=self._gpu_device)
+            if frozen:
+                self._gpu_strips[name] = (host, copy)
+            return copy
+
+        d_mat = device("self")
+        if "m" in cfg.strips:
+            d_mat = d_mat + sign * device("m")
+        if "g" in cfg.strips:
+            d_mat = d_mat + device("g")
+        if "yg" in cfg.strips:
+            d_mat = d_mat + sign * device("yg")
+        return d_mat
+
+    def _wake_index_device(self, wake: PanelWake) -> tuple:
+        """Return the upper and lower trailing-edge panel indices of *wake* as device int64 tensors.
+
+        The tensors of the last wake are kept with a copy of its index
+        arrays; they serve while the index values stay the same.
+        """
+        import torch
+
+        wake_up = np.asarray(wake.wake_up, dtype=np.int64)
+        wake_lo = np.asarray(wake.wake_lo, dtype=np.int64)
+        kept = self._gpu_wake_index
+        if kept is not None and np.array_equal(kept[0], wake_up) and np.array_equal(kept[2], wake_lo):
+            return kept[1], kept[3]
+        up = torch.as_tensor(wake_up, device=self._gpu_device)
+        lo = torch.as_tensor(wake_lo, device=self._gpu_device)
+        self._gpu_wake_index = (wake_up.copy(), up, wake_lo.copy(), lo)
+        return up, lo
+
+    def _clear_strips(self, cfg: _Configuration) -> None:
+        """Drop the strip matrices of a configuration and their device copies (gpu backend)."""
+        held = list(cfg.strips.values())
+        cfg.strips.clear()
+        for name, kept in list(self._gpu_strips.items()):
+            if any(kept[0] is host for host in held):
+                del self._gpu_strips[name]
 
     def _uses_ground_krylov(self, cfg: _Configuration) -> bool:
         """Return whether this configuration can use CPU float64 GMRES."""
@@ -1684,23 +1934,34 @@ class PanelSolver:
                 work = mat_a @ z
                 matrix_passes += 1
                 next_active = []
+                counts[active] += 1
                 for j, col in enumerate(active):
-                    counts[col] += 1
                     preconditioned[col, :, step] = z[:, j]
                     w = work[:, j].copy()
                     before = float(np.linalg.norm(w))
                     h = hessenberg[col]
+                    v = basis[col]
+                    # Modified Gram-Schmidt: the same dot products of the
+                    # strided basis columns as before, one row at a time.
                     for row in range(step + 1):
-                        h[row, step] = np.dot(basis[col, :, row], w)
-                        w -= h[row, step] * basis[col, :, row]
+                        coefficient = np.dot(v[:, row], w)
+                        h[row, step] = coefficient
+                        w -= coefficient * v[:, row]
                     h[step + 1, step] = np.linalg.norm(w)
-                    breakdown = h[step + 1, step] <= np.finfo(float).eps * before
+                    breakdown = h[step + 1, step] <= _EPS * before
                     if not breakdown:
-                        basis[col, :, step + 1] = w / h[step + 1, step]
-                    for row in range(step):
-                        upper, lower = h[row:row + 2, step].copy()
-                        h[row, step] = cosine[col, row] * upper + sine[col, row] * lower
-                        h[row + 1, step] = -sine[col, row] * upper + cosine[col, row] * lower
+                        v[:, step + 1] = w / h[step + 1, step]
+                    if step:
+                        # Earlier rotations on Python floats: the same IEEE
+                        # double operations as on NumPy scalars, faster.
+                        column = h[:step + 1, step].tolist()
+                        c_rot = cosine[col, :step].tolist()
+                        s_rot = sine[col, :step].tolist()
+                        for row in range(step):
+                            upper, lower = column[row], column[row + 1]
+                            column[row] = c_rot[row] * upper + s_rot[row] * lower
+                            column[row + 1] = -s_rot[row] * upper + c_rot[row] * lower
+                        h[:step + 1, step] = column
                     diagonal = float(np.hypot(h[step, step], h[step + 1, step]))
                     if diagonal == 0.0 or not np.isfinite(diagonal):
                         # No valid correction exists in this column's space.
@@ -1758,13 +2019,13 @@ class PanelSolver:
                 cfg.systems.clear()
                 cfg.ground_solver = "direct"
             self._ensure_direct(cfg, missing)
-            cfg.strips.clear()
+            self._clear_strips(cfg)
             return
         self._protected_factors.add(anchor.key)
         self._touch_factors(anchor)
         # An onset added on a later call also needs its anchor unit solution.
         self._ensure_direct(anchor, missing)
-        anchor.strips.clear()
+        self._clear_strips(anchor)
         if cfg.unit_mu is None:
             cfg.unit_mu = np.zeros((len(self.centroids), 6), dtype=np.float64)
         cfg.ground_solver = "krylov"
@@ -1792,12 +2053,12 @@ class PanelSolver:
                 cfg.ground_anchor = True
                 self._ensure_direct(cfg, needed)
                 self._drop_factors(anchor)
-                cfg.strips.clear()
+                self._clear_strips(cfg)
                 return
             # The unit solutions suffice for later conditions. Drop the matrix.
             cfg.systems[parity] = None
         self._update_unit_gradients(cfg)
-        cfg.strips.clear()
+        self._clear_strips(cfg)
 
     def _ensure_direct(self, cfg: _Configuration, parities: list[str]) -> None:
         """Assemble and factorize the missing systems of a configuration.
@@ -1852,11 +2113,10 @@ class PanelSolver:
             else:
                 mat_a = self._copy(a_body)
             if has_wake:
-                d_mat = self._strip_system(cfg, parity)
                 if self.backend == "gpu":
-                    import torch
-
-                    d_mat = torch.as_tensor(d_mat, dtype=self._gpu_dtype, device=self._gpu_device)
+                    d_mat = self._strip_system_device(cfg, parity).to(self._gpu_dtype)
+                else:
+                    d_mat = self._strip_system(cfg, parity)
                 _fold_wake(mat_a, d_mat, cfg.wake)
             lu_info = self._factorize(mat_a)
             del mat_a
@@ -1876,7 +2136,7 @@ class PanelSolver:
             del lu_info
         self._update_unit_gradients(cfg)
         if self.kutta == "morino":
-            cfg.strips.clear()
+            self._clear_strips(cfg)
 
     def _unit_solutions(self, cfg, lu_info, rhs, cols, parity, image=None, image_m=None) -> None:
         """Solve the unit onset right-hand sides of one system.
@@ -1914,8 +2174,11 @@ class PanelSolver:
             # products then round as in every earlier version.
             cfg.unit_mu = self._lu_solve(lu_info, -np.ascontiguousarray(rhs))
             return
-        for idx, k in enumerate(cols):
-            cfg.unit_mu[:, k] = self._lu_solve(lu_info, -rhs[:, idx])
+        # Solve all unit onsets of the system in one call, as the full
+        # system does. A PyTorch CPU solve of one column on several threads
+        # was up to 100 times slower than a solve of three columns. One
+        # call changes the order of the triangular solve operations only.
+        cfg.unit_mu[:, list(cols)] = self._lu_solve(lu_info, -np.ascontiguousarray(rhs))
 
     @property
     def _float32_gpu(self) -> bool:
@@ -1930,10 +2193,12 @@ class PanelSolver:
         """Return the float64 residual vectors of solutions of one system on the device.
 
         The float32 GPU path rounds the system matrix to float32 before
-        the LU factorization. Each call evaluates the original float64
-        doublet pair kernels again, one block of rows at a time
-        (see :func:`ventorum.panel3d.gpu.doublet_pair_matvec_device`), and
-        accumulates ``A64 x`` in float64 without storing ``A64``. The
+        the LU factorization. Each call forms ``A64 x`` in float64, one
+        block of rows at a time (see
+        :func:`ventorum.panel3d.gpu.doublet_pair_matvec_device`): with the
+        float64 blocks that the assembly kept in this solve call when it
+        kept them, else with a new pass of the original float64 doublet
+        pair kernels, without storing ``A64``. Both give the same bits. The
         system is ``A64 = C_body + sign * C_mirror`` (+ the ground image
         pair) + the fold of the float64 wake strips on the trailing-edge
         columns. Each call needs one pass per panel set. It reuses the
@@ -1978,9 +2243,8 @@ class PanelSolver:
                 device=self._gpu_device, far_ratio=self.far_ratio,
             )
         if len(cfg.wake.panels) > 0:
-            d64 = torch.as_tensor(self._strip_system(cfg, parity), dtype=torch.float64, device=self._gpu_device)
-            up = torch.as_tensor(np.asarray(cfg.wake.wake_up, dtype=np.int64), device=self._gpu_device)
-            lo = torch.as_tensor(np.asarray(cfg.wake.wake_lo, dtype=np.int64), device=self._gpu_device)
+            d64 = self._strip_system_device(cfg, parity)
+            up, lo = self._wake_index_device(cfg.wake)
             # The fold adds strip s to column up_s and subtracts it from column lo_s.
             ax += d64 @ (x64.index_select(0, up) - x64.index_select(0, lo))
         return -rhs.to(torch.float64) - ax
@@ -2085,21 +2349,86 @@ class PanelSolver:
         (:func:`ventorum.panel3d.post.compute_trefftz_side_force`). A
         symmetric flow on a half mesh (no asymmetric onset in *coeffs*)
         gives 0 exactly for both, as in the vortex lattice.
+
+        In free air (body-axis wake, no ground) the configuration keeps the
+        Trefftz factors, arms and segments of its wake for all conditions.
+        These give the same floating-point operations as
+        :func:`ventorum.panel3d.post._trefftz_drag_and_yaw` and
+        :func:`ventorum.panel3d.post._trefftz_side_force`, and therefore
+        the same bits, without the trace geometry of each condition. In
+        ground effect the plane basis of the two paths rounds differently,
+        so the configuration uses the functions of each condition.
         """
-        cdi, cn = _trefftz_drag_and_yaw(
-            cfg.full_wake, mu_full, float(condition.V_inf), float(condition.rho), self.S_ref,
-            wake_dir=cfg.wake_dir, ground=cfg.ground, wake_gamma=wake_gamma,
-            yaw=(condition, self.b_ref, self.ref_point),
-        )
-        cy = _trefftz_side_force(
-            cfg.full_wake, mu_full, condition, self.S_ref, wake_dir=cfg.wake_dir, wake_gamma=wake_gamma,
-        )
+        wake = cfg.full_wake
+        if cfg.wake_dir is None and cfg.ground is None and len(wake.wake_up):
+            cdi, cn, cy = self._trefftz_pair_cached(cfg, mu_full, condition, wake_gamma)
+        else:
+            cdi, cn = _trefftz_drag_and_yaw(
+                wake, mu_full, float(condition.V_inf), float(condition.rho), self.S_ref,
+                wake_dir=cfg.wake_dir, ground=cfg.ground, wake_gamma=wake_gamma,
+                yaw=(condition, self.b_ref, self.ref_point),
+            )
+            cy = _trefftz_side_force(
+                wake, mu_full, condition, self.S_ref, wake_dir=cfg.wake_dir, wake_gamma=wake_gamma,
+            )
         # A symmetric flow has no yaw moment only about a reference point on
         # the plane y = 0 (off it, the drag has the arm y_ref).
         if (self.mesh.half and not np.any(np.asarray(coeffs)[list(_ASYM_COLS)] != 0.0)
                 and float(self.ref_point[1]) == 0.0):
             cn = 0.0
             cy = 0.0
+        return cdi, cn, cy
+
+    def _trefftz_geometry(self, cfg: _Configuration) -> None:
+        """Compute the Trefftz factors, arms and segments of a configuration once.
+
+        The arms depend on the reference point [m]. The configuration keeps
+        a copy of the point that the arms belong to and computes the arms
+        again when the point of the solver is not equal to that copy (an
+        edit in place or a new array).
+        """
+        wake = cfg.full_wake
+        if len(wake.wake_up) and cfg.trefftz_factors is None:
+            cfg.trefftz_factors = _trefftz_factors(wake, cfg.wake_dir, cfg.ground)
+        ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
+        if cfg.trefftz_arms is None or not np.array_equal(cfg.trefftz_ref, ref_point):
+            cfg.trefftz_arms = _trefftz_arms(wake, cfg.wake_dir, ref_point)
+            cfg.trefftz_ref = np.array(ref_point, copy=True)
+        if cfg.trefftz_segments is None:
+            cfg.trefftz_segments = _trefftz_segments(wake, cfg.wake_dir)
+
+    def _trefftz_pair_cached(self, cfg: _Configuration, mu_full, condition, wake_gamma):
+        """Return the free-air Trefftz drag, yawing moment and side force [-] from cached factors.
+
+        The strip terms come from :func:`ventorum.panel3d.post._trefftz_batch`
+        with one condition. The drag coefficient then uses the expressions
+        of :func:`ventorum.panel3d.post._trefftz_drag_and_yaw` (speed in
+        m/s, density in kg/m^3, S_ref in m^2).
+        """
+        wake = cfg.full_wake
+        self._trefftz_geometry(cfg)
+        n_strips = len(wake.wake_up)
+        if wake_gamma is None:
+            gamma = mu_full[wake.wake_up] - mu_full[wake.wake_lo]
+        else:
+            gamma = np.asarray(wake_gamma, dtype=float).reshape(n_strips)
+        v_inf, rho = float(condition.V_inf), float(condition.rho)
+        _, speed, _, lift, drag = _condition_arrays([condition])
+        if v_inf <= 1.0e-12 or self.S_ref <= 1.0e-12:
+            cdi, cn = 0.0, 0.0
+        else:
+            _, strip = _trefftz_batch(
+                gamma[None, :], speed, np.array([rho]), self.S_ref, cfg.trefftz_factors, False,
+                return_strips=True,
+            )
+            d_ind = -0.5 * rho * float(np.sum(strip[0]))
+            q_inf = 0.5 * rho * v_inf**2
+            cdi = float(d_ind / (q_inf * self.S_ref))
+            cn = float(_trefftz_yaw_batch(
+                strip, np.array([v_inf]), np.array([rho]), lift, drag, self.S_ref, self.b_ref,
+                cfg.trefftz_arms,
+            )[0])
+        cy = float(_trefftz_side_batch(gamma[None, :], speed, lift, drag, self.S_ref, cfg.trefftz_segments)[0])
         return cdi, cn, cy
 
     def _evaluate_result(self, cfg: _Configuration, condition: FlightCondition) -> PanelResult:
@@ -2205,12 +2534,7 @@ class PanelSolver:
         _, speed, rho, lift, drag = _condition_arrays(conditions)
         n = len(self.centroids)
         wake = cfg.full_wake
-        if len(wake.wake_up) and cfg.trefftz_factors is None:
-            cfg.trefftz_factors = _trefftz_factors(wake, cfg.wake_dir, cfg.ground)
-        if cfg.trefftz_arms is None:
-            cfg.trefftz_arms = _trefftz_arms(wake, cfg.wake_dir, self.ref_point)
-        if cfg.trefftz_segments is None:
-            cfg.trefftz_segments = _trefftz_segments(wake, cfg.wake_dir)
+        self._trefftz_geometry(cfg)
         if self.backend == "gpu":
             import torch
 
@@ -2219,12 +2543,13 @@ class PanelSolver:
             def device_array(a, dtype=torch.float64):
                 return torch.as_tensor(a, dtype=dtype, device=self._gpu_device)
 
-            if cfg.gpu_post is None:
+            ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
+            if cfg.gpu_post is None or not np.array_equal(cfg.gpu_post_ref, ref_point):
                 geometry = {
                     "normal": device_array(self._full_geom.normal),
                     "area": device_array(self._full_geom.area),
-                    "arm": device_array(self._full_geom.centroid - self.ref_point),
-                    "moment_arm": device_array(self._moment_points - self.ref_point),
+                    "arm": device_array(self._full_geom.centroid - ref_point),
+                    "moment_arm": device_array(self._moment_points - ref_point),
                     "unit_mu": device_array(cfg.unit_mu),
                     "half": self.mesh.half,
                 }
@@ -2236,6 +2561,9 @@ class PanelSolver:
                         device_array(wake.wake_lo, torch.int64), self.S_ref, cfg.ground is not None,
                     )
                 cfg.gpu_post = geometry, trefftz
+                # The arms belong to this point [m]. An edit of the point
+                # (in place or a new array) rebuilds them, as the Trefftz arms.
+                cfg.gpu_post_ref = np.array(ref_point, copy=True)
             else:
                 # An antisymmetric solve can fill new unit columns on a
                 # later call. Refresh only this small linear field.
@@ -2251,7 +2579,7 @@ class PanelSolver:
             # Fixed contractions keep each result independent of chunk size.
             mu = np.einsum("nk,ck->cn", cfg.unit_mu, coeffs, order="C")
             sigma = np.einsum("nk,ck->cn", self._unit_sigma, coeffs, order="C")
-            gradient = np.einsum("ck,nkd->cnd", coeffs, cfg.unit_grad, order="C")
+            gradient = _gradient_superposition(coeffs, cfg.unit_grad)
             omega = coeffs[:, 3:] * np.array([-1.0, 1.0, -1.0])
             onset = coeffs[:, None, :3] - np.cross(
                 omega[:, None, :], self._full_geom.centroid - self.ref_point,
@@ -2391,6 +2719,9 @@ class PanelSolver:
             cached = cfg.pressure_wake.get(case)
             if cached is None:
                 cached = self._pressure_sensitivity(cfg, coeffs)
+                # The surface gradients of z_full below belong to this
+                # array. A change in place must not make them old.
+                cached[1].flags.writeable = False
                 cfg.pressure_wake[case] = cached
                 self._pressure_solve_count += 1
             z_solve, z_full, up, lo, expand = cached
@@ -2408,6 +2739,17 @@ class PanelSolver:
             if pairs is None:
                 return self._pressure_refusal(condition)
         edge = pairs if isinstance(pairs, _EdgeGradient) else None
+        g_z = None
+        if len(up):
+            # The surface gradients of the wake response depend only on the
+            # configuration and the symmetry case. Compute them once for
+            # the conditions of a group (one sparse product with Nu columns).
+            kept = cfg.pressure_grad.get(case)
+            if kept is None or kept[0] is not z_full:
+                g_z = surface_gradient(self._grad_op, z_full)
+                g_z.flags.writeable = False
+                cfg.pressure_grad[case] = (z_full, g_z)
+            g_z = cfg.pressure_grad[case][1]
         kres = solve_pressure_kutta(
             mu_full0,
             z_full,
@@ -2417,7 +2759,7 @@ class PanelSolver:
             self._full_geom.normal,
             v_onset_full,
             v_inf,
-            rates=rates, edge=edge,
+            rates=rates, edge=edge, g_z=g_z,
         )
         if not kres.converged:
             return self._pressure_refusal(condition, kres.n_iters, kres.residual, kres.lstsq_steps)
@@ -2505,6 +2847,10 @@ class PanelSolver:
                 cpu_lu=self.cpu_lu,
                 _reuse_full_from=self,
             )
+        else:
+            # Follow an edit of the reference point of this solver (its own
+            # unit onsets and caches are reset by the next solve call).
+            self._full_solver.ref_point = self.ref_point
         return self._full_solver
 
     def _to_half(self, res: PanelResult) -> PanelResult:
@@ -2598,13 +2944,49 @@ class PanelSolver:
         ValidityError
             If the only requested pressure solution cannot close.
         """
-        results = self._solve_conditions(conditions, grounds)
+        with self._device_scope():
+            results = self._solve_conditions(conditions, grounds)
         if len(results) == 1 and results[0].kutta_error:
             raise ValidityError(results[0].kutta_error)
         return results
 
+    @contextlib.contextmanager
+    def _device_scope(self):
+        """Hold the float64 matrices and strip copies of one gpu solve call on the solver.
+
+        The float32 Warp assembly keeps float64 blocks for the residual
+        products in the store of the call (see
+        :func:`ventorum.panel3d.kernels_warp._matrix_scope`). The solver
+        holds the store while the call runs, so the panel cache counts it.
+        At the end of the call it empties the store, drops the device
+        geometry that the call used and the device strip copies: nothing
+        of it stays on the device after the call. The full-mesh sub-solver
+        of a half mesh runs inside this scope, so its device copies go
+        too.
+        """
+        if self.backend != "gpu" or self._float64_store is not None:
+            yield
+            return
+        from ventorum.panel3d.kernels_warp import _matrix_scope, _MatrixStore
+
+        store = _MatrixStore()
+        self._float64_store = store
+        try:
+            with _matrix_scope(store):
+                yield
+        finally:
+            store.close()
+            self._float64_store = None
+            # Drop the device copies of the call also on the full-mesh
+            # sub-solver: it runs inside this scope and does not open one.
+            for solver in (self, self._full_solver):
+                if solver is not None:
+                    solver._gpu_strips.clear()
+                    solver._gpu_wake_index = None
+
     def _solve_conditions(self, conditions, grounds):
         """Keep pressure refusals in place, even in a one-case full-mesh group."""
+        self._sync_unit_onsets()
         conds = list(conditions)
         self._factors_dropped = 0
         self._configurations_evicted = 0
@@ -2632,60 +3014,73 @@ class PanelSolver:
             meta[key] = (wake_dir, gp)
 
         results: list[PanelResult | None] = [None] * len(conds)
-        for key, indices in groups.items():
-            wake_dir, gp = meta[key]
-            full_indices = []
-            if self.mesh.half:
-                if not self._symmetric_config(wake_dir, gp):
-                    full_indices = indices
-                elif float(self.ref_point[1]) != 0.0:
-                    # Offset roll and yaw onsets contain both parities.
-                    # Use the existing full solve for these conditions only.
-                    full_indices = [i for i in indices if conds[i].p != 0.0 or conds[i].r != 0.0]
-            if full_indices:
-                sub = self._full_mesh_solver()
-                sub_res = sub._solve_conditions(
-                    [conds[i] for i in full_indices], grounds=[gp] * len(full_indices)
-                )
-                self._factors_dropped += sub._factors_dropped
-                self._configurations_evicted += sub._configurations_evicted
-                for idx, res in zip(full_indices, sub_res):
-                    results[idx] = self._to_half(res)
-                full_set = set(full_indices)
-                indices = [i for i in indices if i not in full_set]
-                if not indices:
-                    continue
-            cfg = self._configs.get(key)
-            if cfg is None:
-                cfg = self._new_config(key, wake_dir, gp)
-                self._configs[key] = cfg
-            self._configs.move_to_end(key)
-            self._protected_factors = {key}
-            self._touch_factors(cfg)
-            group_conditions = [conds[i] for i in indices]
-            coeff_rows = _condition_arrays(group_conditions)[0]
-            self._ensure(cfg, self._parities_needed(coeff_rows))
-            if self._viscous_evaluator is not None:
-                for idx in indices:
-                    results[idx] = self._viscous_evaluator(self, cfg, conds[idx])
-                cfg.strips.clear()
-            elif self.kutta == "morino":
-                size = max(1, _CONDITION_BATCH_BYTES // self._condition_bytes())
-                for start in range(0, len(indices), size):
-                    chunk = indices[start:start + size]
-                    evaluated = self._evaluate_results_batch(
-                        cfg, group_conditions[start:start + size], coeff_rows[start:start + size],
+        start_clock = self._factor_clock
+        try:
+            for key, indices in groups.items():
+                wake_dir, gp = meta[key]
+                full_indices = []
+                if self.mesh.half:
+                    if not self._symmetric_config(wake_dir, gp):
+                        full_indices = indices
+                    elif float(self.ref_point[1]) != 0.0:
+                        # Offset roll and yaw onsets contain both parities.
+                        # Use the existing full solve for these conditions only.
+                        full_indices = [i for i in indices if conds[i].p != 0.0 or conds[i].r != 0.0]
+                if full_indices:
+                    sub = self._full_mesh_solver()
+                    sub_res = sub._solve_conditions(
+                        [conds[i] for i in full_indices], grounds=[gp] * len(full_indices)
                     )
-                    for idx, res in zip(chunk, evaluated):
-                        results[idx] = res
-            else:
-                for idx in indices:
-                    results[idx] = self._evaluate_pressure_result(cfg, conds[idx])
-                # Keep the strips for all conditions of the group, then drop them.
-                cfg.strips.clear()
+                    self._factors_dropped += sub._factors_dropped
+                    self._configurations_evicted += sub._configurations_evicted
+                    for idx, res in zip(full_indices, sub_res):
+                        results[idx] = self._to_half(res)
+                    full_set = set(full_indices)
+                    indices = [i for i in indices if i not in full_set]
+                    if not indices:
+                        continue
+                cfg = self._configs.get(key)
+                if cfg is None:
+                    cfg = self._new_config(key, wake_dir, gp)
+                    self._configs[key] = cfg
+                self._configs.move_to_end(key)
+                self._protected_factors = {key}
+                self._touch_factors(cfg)
+                group_conditions = [conds[i] for i in indices]
+                coeff_rows = _condition_arrays(group_conditions)[0]
+                self._ensure(cfg, self._parities_needed(coeff_rows))
+                if self._viscous_evaluator is not None:
+                    for idx in indices:
+                        results[idx] = self._viscous_evaluator(self, cfg, conds[idx])
+                    self._clear_strips(cfg)
+                elif self.kutta == "morino":
+                    size = max(1, _CONDITION_BATCH_BYTES // self._condition_bytes())
+                    for start in range(0, len(indices), size):
+                        chunk = indices[start:start + size]
+                        evaluated = self._evaluate_results_batch(
+                            cfg, group_conditions[start:start + size], coeff_rows[start:start + size],
+                        )
+                        for idx, res in zip(chunk, evaluated):
+                            results[idx] = res
+                else:
+                    for idx in indices:
+                        results[idx] = self._evaluate_pressure_result(cfg, conds[idx])
+                    # Keep the strips and the wake response gradients for all
+                    # conditions of the group, then drop them.
+                    self._clear_strips(cfg)
+                    cfg.pressure_grad.clear()
 
+                self._protected_factors.clear()
+                self._trim_factors()
+        except BaseException:
+            # A configuration that did not finish holds partial unit solutions,
+            # factors and post-processing caches. Do not serve them to a later
+            # call: drop every configuration touched by this call, so that a
+            # retry gives the result of a fresh solver.
+            for unfinished in [k for k, c in self._configs.items() if c.factor_use > start_clock]:
+                del self._configs[unfinished]
             self._protected_factors.clear()
-            self._trim_factors()
+            raise
 
         missing = [i for i, r in enumerate(results) if r is None]
         if missing:

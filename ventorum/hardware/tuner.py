@@ -360,54 +360,138 @@ def _time_lu(fn, repeats: int) -> float:
     return float(np.median(ts))
 
 
-def _measure_cpu_lu(say) -> tuple[str, dict[str, Any]]:
-    """Measure SciPy and PyTorch CPU LU at the panel3d workload sizes.
+#: Thread counts of the CPU LU step: None is the default count of the
+#: process (the factory solve), 4 is a reduced count (a machine that
+#: shares its cores with other work).
+_CPU_LU_THREADS = (None, 4)
 
-    Return the chosen backend ("scipy" or "torch") and the measurements dict.
-    Both LUs run at each panel size for 3 repeats (median time).
-    PyTorch wins if it is faster; ties and missing PyTorch fall back to SciPy.
+
+@contextlib.contextmanager
+def _lu_threads(threads: int | None):
+    """Limit the BLAS (SciPy) and PyTorch CPU threads; None keeps the defaults."""
+    if threads is None:
+        yield
+        return
+    from ventorum.utils import parallel as par
+
+    ctl = par._blas_controller()
+    limiter = ctl.limit(limits=threads, user_api="blas") if ctl is not None else None
+    torch = None
+    with contextlib.suppress(ImportError):
+        import torch
+    old = torch.get_num_threads() if torch is not None else None
+    if torch is not None:
+        torch.set_num_threads(threads)
+    try:
+        yield
+    finally:
+        if torch is not None:
+            torch.set_num_threads(old)
+        if limiter is not None:
+            limiter.restore_original_limits()
+
+
+def _panel_lu_system(n_span: int, n_chord: int):
+    """Return a panel solver and its symmetric free-air system of a half mesh.
+
+    The matrix [-] with shape (N, N) and the three symmetric unit onset
+    source sums [m^2/s per unit onset] with shape (N, 3) are those that a
+    cold free-air solve factorizes and solves, without the wake strips (the
+    strips change only the trailing-edge columns, not the work of the LU).
+    """
+    from ventorum.panel3d.solver import PanelSolver
+
+    mesh, _ = _panel3d_workload(n_span, n_chord, "numba", "float64")
+    solver = PanelSolver(mesh, backend="numba", cpu_lu="scipy", S_ref=8.0, b_ref=8.0, c_ref=1.0)
+    mat, rhs = solver._body_system("sym")
+    return solver, mat, -np.ascontiguousarray(rhs)
+
+
+def _cpu_lu_seconds(solver, mat: np.ndarray, rhs: np.ndarray, backend: str,
+                    threads: int | None, repeats: int) -> float:
+    """Return the median time [s] of one cold LU step of the panel solver.
+
+    One step is what a cold solve does with the system: the Fortran work
+    copy of the matrix, its factorization with the CPU LU *backend* and one
+    solve of the three unit onset columns. The step uses the solver code
+    (``PanelSolver._copy``, ``_factorize`` and ``_lu_solve``).
+    """
+    previous = solver.cpu_lu
+    solver.cpu_lu = backend
+
+    def step():
+        factors = solver._factorize(solver._copy(mat))
+        return solver._lu_solve(factors, rhs)
+
+    try:
+        with _lu_threads(threads):
+            return _time_lu(step, repeats)
+    finally:
+        solver.cpu_lu = previous
+
+
+def _pick_cpu_lu(scipy_times: dict[str, float], torch_times: dict[str, float]) -> str:
+    """Return "torch" only if PyTorch beats SciPy by more than _TIE in every timing.
+
+    The keys of both dicts are the thread settings of the largest mesh.
+    A tie, or a loss at one thread count, keeps SciPy (the default).
+    """
+    wins = [torch_times[key] * (1.0 + _TIE) < scipy_times[key] for key in scipy_times]
+    return "torch" if wins and all(wins) else "scipy"
+
+
+def _measure_cpu_lu(say) -> tuple[str, dict[str, Any]]:
+    """Measure the SciPy and PyTorch CPU LU steps of real panel systems.
+
+    Each timing is one cold LU step of a free-air solve
+    (:func:`_cpu_lu_seconds`: work copy, factorization and a three-column
+    solve of the symmetric system of a half mesh). Both LUs run at each
+    panel size, with the default thread count of the process and with 4
+    threads (3 repeats, median time). An LU measured on random matrices
+    with the factorization only chose PyTorch on a machine where a whole
+    panel solve with 4 threads was 3.9 times faster with SciPy. PyTorch
+    wins only if it is faster at the largest panel size with both thread
+    counts; ties and missing PyTorch fall back to SciPy.
+
+    Returns
+    -------
+    tuple
+        The chosen backend ("scipy" or "torch") and the measurements dict
+        (times in s).
     """
     import importlib.util
-    import scipy.linalg
 
     if importlib.util.find_spec("torch") is None:
         say("cpu_lu: PyTorch is not available: scipy default")
         return "scipy", {"choice": "scipy", "reason": "PyTorch is not available"}
 
-    import torch
+    from ventorum.utils.parallel import cpu_cores
 
-    scipy_times = {}
-    torch_times = {}
+    settings = [None if t is None else min(t, cpu_cores()) for t in _CPU_LU_THREADS]
+    labels = ["default" if t is None else f"{t} threads" for t in settings]
+    scipy_times: dict[str, dict[str, float]] = {label: {} for label in labels}
+    torch_times: dict[str, dict[str, float]] = {label: {} for label in labels}
     sizes = []
     for n_span, n_chord in _PANEL3D_CASES:
-        n = (2 * n_span + 1) * n_chord
+        solver, mat, rhs = _panel_lu_system(n_span, n_chord)
+        n = mat.shape[0]
         sizes.append(n)
-        rng = np.random.default_rng(42)
-        base = np.asfortranarray(rng.standard_normal((n, n), dtype=np.float64))
-        base.flat[::n + 1] += float(n)
-
-        def scipy_fn(mat=base):
-            a = mat.copy(order="F")
-            return scipy.linalg.lu_factor(a, overwrite_a=True)
-
-        def torch_fn(mat=base, size=n):
-            a = mat.copy(order="F")
-            t = torch.from_numpy(a)
-            piv = torch.empty(size, dtype=torch.int32, device="cpu")
-            torch.linalg.lu_factor(t, out=(t, piv))
-            return t, piv
-
-        t_s = _time_lu(scipy_fn, _PANEL3D_REPEATS)
-        t_t = _time_lu(torch_fn, _PANEL3D_REPEATS)
-        scipy_times[str(n)] = t_s
-        torch_times[str(n)] = t_t
-        say(f"cpu_lu {n:5d} panels: SciPy {t_s:.4f} s, PyTorch {t_t:.4f} s")
+        for threads, label in zip(settings, labels, strict=True):
+            t_s = _cpu_lu_seconds(solver, mat, rhs, "scipy", threads, _PANEL3D_REPEATS)
+            t_t = _cpu_lu_seconds(solver, mat, rhs, "torch", threads, _PANEL3D_REPEATS)
+            scipy_times[label][str(n)] = t_s
+            torch_times[label][str(n)] = t_t
+            say(f"cpu_lu {n:5d} panels, {label}: SciPy {t_s:.4f} s, PyTorch {t_t:.4f} s")
+        del solver, mat, rhs
 
     largest = str(sizes[-1])
-    winner = "torch" if torch_times[largest] * (1.0 + _TIE) < scipy_times[largest] else "scipy"
+    winner = _pick_cpu_lu({label: scipy_times[label][largest] for label in labels},
+                          {label: torch_times[label][largest] for label in labels})
     say(f"cpu_lu winner: {winner}")
     meas = {
         "sizes": sizes,
+        "step": "work copy, LU factorization and a three-column solve of a panel system",
+        "threads": labels,
         "scipy_seconds": scipy_times,
         "torch_seconds": torch_times,
         "choice": winner,
