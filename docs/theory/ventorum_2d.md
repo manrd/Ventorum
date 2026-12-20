@@ -343,6 +343,20 @@ change the outcome.
 | 1e7 | 5 / 5 | 140 |
 | 1e8 | 3 / 5 | 140 |
 
+### Reynolds-number table
+
+The table solves NACA 0012 and NACA 4412 at 4 deg with the default viscous
+settings (160 panels, free air, free transition) for four chord Reynolds
+numbers. "Converged" is the convergence flag of the angle; a coefficient of a
+failed angle is not a solution and prints as n/a. The table is generated from
+the code by `validation/document_numbers.py` (section `panel2d-reynolds`);
+run that script again after a change that moves the numbers.
+
+:::{include} ../_measured.inc
+:start-after: <!-- panel2d-reynolds:start -->
+:end-before: <!-- panel2d-reynolds:end -->
+:::
+
 ## Implementation
 
 - Airfoil geometry: `ventorum.airfoil.geometry.AirfoilShape`, `ventorum.airfoil.airfoil`, `ventorum.airfoil.io`.

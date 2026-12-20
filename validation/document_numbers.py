@@ -25,6 +25,7 @@ from ventorum.airfoil import airfoil
 from ventorum.core.axes import rotation_body_to_stability
 from ventorum.panel3d.mesh import mesh_lifting_surface
 from ventorum.panel3d.solver import PanelSolver
+from ventorum.panel2d.viscous import solve_viscous
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.rate_derivatives import rate_axes_transform
 from ventorum.solvers.relaxed_wake import FACE_LEAKAGE_LIMIT, relax_wake
@@ -267,6 +268,37 @@ def _yaw_damping() -> str:
     )
 
 
+#: Chord Reynolds numbers of the 2D section table [-].
+_PANEL2D_RE = (1e5, 3e5, 1e6, 3e6)
+#: NACA sections of the 2D table and the angle of every row [deg].
+_PANEL2D_SECTIONS = ("0012", "4412")
+_PANEL2D_ALPHA = 4.0
+#: Stored points of the sections of the 2D table (160 panels) [-].
+_PANEL2D_POINTS = 161
+
+
+def _re_label(re: float) -> str:
+    """Return a short label of a Reynolds number [-] ("1e5" for 100000)."""
+    mantissa, exponent = f"{re:.0e}".split("e")
+    return f"{mantissa}e{int(exponent)}"
+
+
+def _panel2d_reynolds() -> str:
+    """Return the Reynolds-number table of NACA 0012 and 4412 at 4 deg (Markdown)."""
+    lines = ["| Chord Re | Section | Converged | Cl | Cd | Cm |",
+             "| ---: | --- | --- | ---: | ---: | ---: |"]
+    for re in _PANEL2D_RE:
+        for code in _PANEL2D_SECTIONS:
+            section = airfoil(code, n_points=_PANEL2D_POINTS)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                row = solve_viscous(section, _PANEL2D_ALPHA, re)
+            values = [f"{float(v):.6f}" if np.isfinite(v) else "n/a" for v in (row.Cl, row.Cd, row.Cm)]
+            ok = "yes" if row.converged else "no"
+            lines.append(f"| {_re_label(re)} | NACA {code} | {ok} | " + " | ".join(values) + " |")
+    return "\n".join(lines)
+
+
 def _span_convergence() -> str:
     """Return Trefftz induced drag [-] and the observed orders at 4 deg."""
     condition = vt.FlightCondition(alpha=math.radians(4.0))
@@ -396,6 +428,7 @@ def measurements() -> dict[str, str]:
         "row-speed": _row_speed(),
         "yaw-damping": _yaw_damping(),
         "span-convergence": _span_convergence(),
+        "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
     }
 
