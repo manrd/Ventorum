@@ -38,6 +38,13 @@ def _pin_tolerance(exact, portable):
 #: reordered operation stays far below it and a changed model is far above it.
 PIN_RTOL = 1e-13
 
+#: Relative tolerance of the pinned free-air V2 values [-] on the recording
+#: platform. The BLAS thread count changes the order of the threaded
+#: reductions, so the last bits change with it: across 1, 2, 4 and 12 threads
+#: the largest measured change is 3.9e-15 relative (a few ulp). The bound is
+#: five times that, so a reordered operation of the model still fails it.
+PIN_RTOL_RECORDED = 2e-14
+
 # Free-air result of the code before the ground, blunt-edge and rate work, with
 # the far-field default ratio 6 (recorded by a script): AR 4 wing, 2 spanwise
 # panels, 20 chordwise panels, NACA 0012 with a
@@ -71,8 +78,9 @@ def test_free_air_result_is_pinned():
 
     def check(got, want):
         if exact:
-            # Bitwise on the recording platform, also for a signed zero.
-            assert np.float64(got).view(np.uint64) == np.float64(want).view(np.uint64), (got, want)
+            # A few ulp on the recording platform: the BLAS thread count changes
+            # the last bits (see PIN_RTOL_RECORDED).
+            assert got == pytest.approx(want, rel=PIN_RTOL_RECORDED, abs=1e-17), (got, want)
         else:
             # Round-off of another platform (see tests/parity_platform.py).
             assert got == pytest.approx(want, rel=PIN_RTOL, abs=1e-15), (got, want)
