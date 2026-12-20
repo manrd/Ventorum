@@ -62,6 +62,8 @@ def _driver_present(monkeypatch) -> None:
 def test_check_keeps_the_pytorch_reasons(fresh_status, monkeypatch):
     """With a driver, _check gives the same answers as before."""
     _driver_present(monkeypatch)
+    # The fake torch in sys.modules would hide the driver check: keep it needed.
+    monkeypatch.setattr(gpu, "_driver_check_needed", lambda: True)
     _fake_torch(monkeypatch, True)
     assert gpu._check() == (True, None)
 
@@ -211,6 +213,18 @@ def test_probe_off_invalidates_the_cached_driver_reason(fresh_status, monkeypatc
     assert gpu._check() == (True, None)
 
 
+def test_imported_torch_invalidates_the_cached_driver_reason(fresh_status, monkeypatch):
+    """PyTorch imported after a cached driver reason gives the PyTorch answer."""
+    monkeypatch.setattr(gpu, "_status", (False, NO_DRIVER))
+
+    def refuse():
+        raise AssertionError("the driver check ran with PyTorch imported")
+
+    monkeypatch.setattr(gpu, "_driver_library", refuse, raising=False)
+    _fake_torch(monkeypatch, True)
+    assert gpu._check() == (True, None)
+
+
 def test_cached_pytorch_reason_is_kept(fresh_status, monkeypatch):
     """A PyTorch answer is kept: the driver check does not run again."""
     monkeypatch.setattr(gpu, "_status", (False, "PyTorch finds no GPU (CUDA or ROCm)."))
@@ -225,6 +239,8 @@ def test_cached_pytorch_reason_is_kept(fresh_status, monkeypatch):
 def test_set_device_gpu_forces_the_pytorch_answer(fresh_status, monkeypatch):
     """An explicit GPU request replaces a cached driver reason with PyTorch's answer."""
     monkeypatch.setattr(gpu, "_status", (False, NO_DRIVER))
+    # Without the force, the cached driver reason stands: the request must override it.
+    monkeypatch.setattr(gpu, "_driver_check_needed", lambda: True)
 
     def refuse():
         raise AssertionError("set_device('gpu') used the driver check")
@@ -239,6 +255,8 @@ def test_set_device_gpu_forces_the_pytorch_answer(fresh_status, monkeypatch):
 def test_set_device_gpu_raises_the_pytorch_reason(fresh_status, monkeypatch):
     """An explicit GPU request without a usable GPU raises the PyTorch reason."""
     monkeypatch.setattr(gpu, "_status", (False, NO_DRIVER))
+    # Without the force, the cached driver reason is raised instead of PyTorch's.
+    monkeypatch.setattr(gpu, "_driver_check_needed", lambda: True)
     monkeypatch.setattr(gpu, "_driver_library", lambda: None)
     _fake_torch(monkeypatch, False)
     with pytest.raises(ValueError, match="PyTorch finds no GPU"):
