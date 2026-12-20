@@ -494,9 +494,18 @@ The `A` cache stays. Measured at 2000 panels: the peak working set falls from
 takes 0.30 s instead of 0.40 s (medians of 10 alternating runs on a shared
 machine). A sweep of more than one angle keeps `T`: at 33 angles and 2000
 panels it takes 4.9 s with `T` against 8.2 s without it in free air, and 12.5 s
-against 18.8 s in ground effect (medians of alternating runs). The results of a
-one-angle sweep are unchanged, except the totals that are zero by symmetry,
-which differ at machine zero (about 1e-20).
+against 18.8 s in ground effect (medians of alternating runs).
+
+The results of a one-angle sweep change only at round-off: without the tensor
+the velocities are summed in another order. The totals that sum the surface
+forces can change in their last digits: `CDi_nearfield` always, `CY` and `Cn`
+when they are not zero by symmetry, and in some cases `Cl`, `Cm`, `CL` or `e`
+(measured on a tapered wing at a sideslip of 3 deg). The largest measured
+change is 4.1e-14 relative (`CDi_nearfield` at 2000 panels). `CDi` (Trefftz),
+`CDp`, `CD_total`, `CY_farfield`, `Cn_trefftz`, the circulation and the
+spanwise data stay bit-identical. A sweep of more than one angle keeps the
+tensor, so its results stay bit-identical.
+
 
 ## Panel factor storage and configuration limits
 
