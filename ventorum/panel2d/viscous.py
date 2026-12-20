@@ -1968,7 +1968,12 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
         new_row["reason"] += (f"; {RESTART_NOTE}: the first converged solution was flagged (sawtooth index "
                               f"{idx:.2f}, Cl {row['Cl']:.4g}); the warm start from {b:g} deg replaced it")
         if "details" in row:
-            new_row["details"] = row["details"]
+            # The details of the replaced row describe its solution. Keep the
+            # other entries, but not the two-solution pair of the old row.
+            details = dict(row["details"])
+            details.pop("two_solutions", None)
+            if details:
+                new_row["details"] = details
         rows[a] = new_row
         states[a] = (setup, res.state)
 

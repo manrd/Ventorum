@@ -163,6 +163,37 @@ def test_two_solution_warning():
     assert "two converged solutions" in r.reason
 
 
+def test_restart_drops_the_two_solution_details(monkeypatch):
+    """A replaced row keeps its other details but not the two-solution pair of the old row."""
+    from ventorum.panel2d import viscous
+
+    saw = 5e-3 * (1.0 + 0.25 * (-1.0) ** np.arange(30))
+    smooth = np.linspace(5e-3, 4e-3, 30)
+
+    def row(alpha, wake, **extra):
+        r = {"alpha": alpha, "converged": True, "wake": {"theta": wake}, "reason": "converged",
+             "Cl": 0.2, "Cd": 0.01, "Cm": 0.0, "load_suitability": {}, "newton_iterations": 1,
+             "linear_solves": 1, "newton_solves": 1, "_warm_from": None}
+        r.update(extra)
+        return r
+
+    rows = {0.0: row(0.0, smooth),
+            2.0: row(2.0, saw, details={"two_solutions": {"trust_rating": "UNRELIABLE"},
+                                       "reached_deflection": 2.0})}
+    states = {0.0: (object(), object())}
+
+    class Res:
+        converged = True
+        state = object()
+
+    monkeypatch.setattr(viscous, "_warm_path", lambda *a, **k: (object(), Res()))
+    monkeypatch.setattr(viscous, "row_from_result", lambda setup, res, alpha: row(alpha, smooth))
+    viscous.restart_false_branches(rows, states, np.zeros((3, 2)), 1e6, 1e-6, 50, {})
+    assert "two_solutions" not in rows[2.0]["details"]
+    assert rows[2.0]["details"]["reached_deflection"] == 2.0
+    assert "two converged solutions" not in rows[2.0]["reason"]
+
+
 def test_sweep_selects_by_continuation_and_flags():
     """A sweep that crosses a two-solution angle keeps the continuation solution and flags it.
 
