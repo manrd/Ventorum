@@ -39,9 +39,10 @@ device) and the rare Levenberg-Marquardt fallback steps.
 
 Precision: float64 gives the results of the sequential solver. float32 is
 allowed on the device; the residual of the equations then stops near the
-float32 round-off level, and a case that does not reach the tolerance is
-reported with ``converged=False`` and its reached residual (there is no
-switch to float64).
+float32 round-off level, and the tolerance gets a floor at that level (see
+:data:`ventorum.panel2d.vii.FLOAT32_TOL_FLOOR`): a case that does not reach
+the tolerance is reported with ``converged=False`` and its reached residual
+(there is no switch to float64).
 """
 
 from __future__ import annotations
@@ -96,6 +97,10 @@ class ViscousCase:
         Positive limit on the largest absolute residual and the absolute
         changes in Cl, Cd, Cm and both transition positions x/c [-].
         The upper limit is :data:`ventorum.panel2d.viscous.MAX_TOL` (1e-3).
+        In float32 the stop tests use at least
+        :data:`ventorum.panel2d.vii.FLOAT32_TOL_FLOOR` (the measured
+        round-off floor of the float32 residual), and the result reason
+        says when the floor applies.
     wake_length : float
         Wake length over the reference chord [-]. The warning limit
         uses the section chord.

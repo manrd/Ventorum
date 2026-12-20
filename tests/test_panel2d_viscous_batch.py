@@ -366,3 +366,68 @@ def test_batch_takes_the_height_reference(monkeypatch):
     assert seen and set(seen) == {"trailing_edge"}
     with pytest.raises(ValueError, match="height_reference"):
         solve_viscous_batch([ViscousCase(coordinates=coords, alpha=0.0, Re=1e6, height_reference="nose")])
+
+
+def test_float32_tolerance_gets_the_measured_floor():
+    """A float32 tolerance below the measured residual floor is raised to it; float64 keeps its value."""
+    from ventorum.panel2d import vii
+
+    floor = vii.FLOAT32_TOL_FLOOR
+    assert floor > 1e-6
+    assert vii._tol_with_floor(1e-9, torch.float32) == (floor, True)
+    assert vii._tol_with_floor(1e-9, np.float32) == (floor, True)
+    assert vii._tol_with_floor(1e-6, torch.float32) == (max(1e-6, floor), 1e-6 < floor)
+    assert vii._tol_with_floor(1e-3, torch.float32) == (1e-3, False)
+    assert vii._tol_with_floor(1e-9, torch.float64) == (1e-9, False)
+    assert vii._tol_with_floor(1e-9, None) == (1e-9, False)
+
+
+@pytest.mark.slow
+def test_float32_batch_reports_the_tolerance_floor():
+    """A float32 batch with a tolerance below the floor converges at the floor and says so."""
+    from ventorum.panel2d import vii
+
+    coords = airfoil("0012").repanel(n_panels=80).coords
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = solve_viscous_batch([ViscousCase(coordinates=coords, alpha=2.0, Re=1e6, tol=1e-9)],
+                                device="cpu", dtype=torch.float32)[0]
+    assert r.converged, r.reason
+    assert "Float32 tolerance floor" in r.reason and f"{vii.FLOAT32_TOL_FLOOR:g}" in r.reason
+
+
+@pytest.mark.slow
+def test_float64_batch_is_bit_identical_when_the_float32_floor_changes(monkeypatch):
+    """The float32 floor is not read by a float64 solve: results stay bit for bit under a changed floor."""
+    from ventorum.panel2d import vii
+
+    coords = airfoil("0012").repanel(n_panels=80).coords
+    cases = [ViscousCase(coordinates=coords, alpha=a, Re=1e6) for a in (0.0, 2.0)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        one = solve_viscous_batch(cases, device="cpu", dtype=torch.float64)
+        monkeypatch.setattr(vii, "FLOAT32_TOL_FLOOR", 1e3)
+        two = solve_viscous_batch(cases, device="cpu", dtype=torch.float64)
+    for a, b in zip(one, two):
+        assert (a.Cl, a.Cd, a.Cm, a.residual, a.iterations, a.reason) == \
+               (b.Cl, b.Cd, b.Cm, b.residual, b.iterations, b.reason)
+        np.testing.assert_array_equal(a.transition_positions, b.transition_positions)
+
+
+@pytest.mark.slow
+def test_float32_batch_above_the_floor_is_bit_identical(monkeypatch):
+    """A float32 tolerance above the floor keeps the bits of the same solve without a floor."""
+    from ventorum.panel2d import vii
+
+    coords = airfoil("0012").repanel(n_panels=80).coords
+    cases = [ViscousCase(coordinates=coords, alpha=2.0, Re=1e6, tol=1e-3)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        one = solve_viscous_batch(cases, device="cpu", dtype=torch.float32)
+        monkeypatch.setattr(vii, "FLOAT32_TOL_FLOOR", 0.0)
+        two = solve_viscous_batch(cases, device="cpu", dtype=torch.float32)
+    for a, b in zip(one, two):
+        assert (a.Cl, a.Cd, a.Cm, a.residual, a.iterations, a.reason) == \
+               (b.Cl, b.Cd, b.Cm, b.residual, b.iterations, b.reason)
+        assert "Float32 tolerance floor" not in a.reason
+        np.testing.assert_array_equal(a.transition_positions, b.transition_positions)

@@ -557,7 +557,7 @@ correction.
 
 All five quantities are dimensionless. The absolute limit also applies
 at zero lift and zero moment. Ventorum uses the requested tolerance
-for both tests. The output test uses the same pressure integration,
+for both tests, with a floor in float32 (see the early stops below). The output test uses the same pressure integration,
 wake drag and transition interpolation as the result. The solver checks
 these values only after the residual and structure tests pass. A failed
 step cannot confirm convergence. A damped or Levenberg-Marquardt step
@@ -582,6 +582,7 @@ Rules of one Newton solve (`vii.newton_solve`):
 - stagnation window: the solve stops when its smallest residual has not fallen by the factor `stall_factor` (default 0.5) in the last `stall_window` iterations (default 12). The window starts again when $\omega$ changes. At $\omega = 1$ it also starts again when the structure changes (stagnation panel or transition interval), because the residuals of two structures belong to two different discrete problems. Below $\omega = 1$ a structure change does not restart the window: there the transition intervals can alternate without end;
 - stagnation (fixed point): at $\omega = 1$ the solve stops when the line search and the Levenberg-Marquardt fallback both fail twice in a row on the same state and structure. The next iterations would repeat the last one exactly, so this stop does not change the final iterate;
 - floor: both stagnation stops apply only while the smallest residual is above 1000 times `tol` (constant `STALL_FLOOR`). Near the tolerance the residual can stall at the round-off level of the arithmetic (float32 on a GPU) for some iterations and still reach the tolerance; the failed solves of the test sample stall far above this level;
+- float32 tolerance floor (owner's rule of 2026-10-10: a method must not force the CPU or float64 for precision): in float32 the tolerance of the stop tests is at least `FLOAT32_TOL_FLOOR` (`tol_eff = max(tol, floor)`, constant in `vii`). The residual of a float32 coupled state cannot fall below its round-off floor, so a smaller requested tolerance would make convergence depend on the host arithmetic. The floor is above the residual at which the float32 solves of the 2D test workloads stall: a solve stops at the accuracy of the arithmetic instead of iterating on round-off. The result reason names the floor when it applies. Float64 keeps the requested tolerance;
 - divergence: at $\omega = 1$ the solve stops when the residual is more than `divergence_factor` (default 1e4) times its smallest earlier value at $\omega = 1$; a non-finite residual stops the solve as before;
 - Levenberg-Marquardt trials: after a fallback step of a Newton solve found no decrease of the residual while the residual was above the floor of the stagnation stops, the later fallback steps of that solve try at most `lm_trials` values of the damping (default 2; one linear solve each) instead of 12. In the test sample no Newton solve that converged in float64 had a failed fallback step, so the rule changes only failed solves. Near the tolerance a float32 solve can have failed fallback steps at the round-off level and still converge; below the floor a failed step therefore does not set the cap;
 - singular: at $\omega = 1$, when the Newton matrix is singular and the Levenberg-Marquardt fallback fails, the solve stops at once with the status "singular" (the next iterations would repeat the last one exactly); below $\omega = 1$ this is a failed step. This stop does not depend on `stall_window`. A singular linear system at another place of the Newton solve (edge velocities, structure update) stops the unfinished cases of the solve with the status "singular", and one in the start values of an angle ends the chain of attempts of that angle; a first estimate of a cold start whose marches meet a singular system is skipped.
@@ -1143,7 +1144,9 @@ the edge velocities and the Newton steps. The torch path uses
 `torch.linalg.solve`. The CPU path in float64 uses numpy arrays.
 Converged cases leave the active set. In float64 the batch agrees
 with the sequential solver.
-In float32 the residual can stop near the round-off level. The result
+In float32 the residual can stop near the round-off level. The stop tests
+then use the tolerance floor of the arithmetic
+(`FLOAT32_TOL_FLOOR`), and the result reason says so. The result
 reports the residual if a case fails to reach the tolerance.
 
 ## Comparison with XFOIL 6.99 (black box)
