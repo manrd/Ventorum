@@ -16,6 +16,15 @@ a minor version can change a public interface.
   A machine with a driver, `VENTORUM_DEVICE=gpu` and `set_device("gpu")`
   keep the PyTorch answer; `VENTORUM_GPU_PROBE=0` turns the check off.
   Results do not change.
+- A free-air VLM sweep of one angle no longer keeps the induced-velocity
+  tensor of the loads in its kernel cache: at 2000 panels the peak tracked
+  allocation falls from about 285 MiB to about 33 MiB (measuring machine),
+  and the peak working set from about 424 MiB to about 164 MiB. A sweep of
+  more than one angle keeps the tensor. The results of a one-angle sweep
+  change only at round-off: `CDi_nearfield`, `CY` and `Cn` (when they are
+  not zero by symmetry) can change in the last digits, and in some cases
+  `Cl`, `Cm`, `CL` or `e`; the largest measured change is 4.1e-14 relative.
+  `CDi` (Trefftz), the circulation and the spanwise data stay bit-identical.
 - The linear lifting-line batch solves its cases in chunks under a memory
   cap, and it fills the panel velocities per chunk. At 1000 unknowns and
   33 angles its peak allocation falls about four times. The batch caps of
