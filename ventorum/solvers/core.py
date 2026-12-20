@@ -192,7 +192,14 @@ def _panel_velocity_batch(lattice: VortexLattice, umap: UnknownMap, v_unknown: n
 
 
 def _unknown_map(lattice: VortexLattice, condition: FlightCondition,
-                 ground: GroundPlane | None, use_symmetry: bool) -> UnknownMap:
+                 ground: GroundPlane | None, use_symmetry: bool, *,
+                 store: bool = True) -> UnknownMap:
+    """Map panels to unknowns for one case; cache the map unless *store* is False.
+
+    With ``store=False`` an existing cached map is read and a new map is
+    computed without storing it. A memory estimate uses this: it must not add
+    records to the stored history of the lattice.
+    """
     sym = bool(use_symmetry) and is_symmetric_condition(condition, ground)
     model = lattice.geom_cache.get("body_model")
     if model is not None:
@@ -206,7 +213,8 @@ def _unknown_map(lattice: VortexLattice, condition: FlightCondition,
         umap = make_unknown_map(lattice, sym)
         umap.unknown_panels.setflags(write=False)
         umap.panel_column.setflags(write=False)
-        lattice.geom_cache[key] = umap
+        if store:
+            lattice.geom_cache[key] = umap
     return umap
 
 
@@ -897,6 +905,30 @@ def _llt_batch_case_bytes(n: int) -> int:
     return 56 * int(n) * int(n)
 
 
+def llt_batch_chunk_size(n_unknowns: int, n_cases: int) -> int:
+    """Return the number of cases of one chunk of a lifting-line batch [-].
+
+    The velocity tensors and the dense matrices of one chunk stay under the
+    cap of the lifting-line batch (``_LLT_BATCH_BYTES``, or a smaller share of
+    the available memory; see :mod:`ventorum.utils.memory`). The linear batch
+    and the nonlinear sweep use the same cap and the same per-case size, so
+    the peak of either stays bounded by the cap plus the work of one case.
+
+    Parameters
+    ----------
+    n_unknowns : int
+        Number of unknowns of one case [-].
+    n_cases : int
+        Number of cases of the batch [-].
+
+    Returns
+    -------
+    int
+        Cases of one chunk, between 1 and *n_cases* (0 for no cases).
+    """
+    return memory.chunk_size(_llt_batch_case_bytes(n_unknowns), n_cases, default=_LLT_BATCH_BYTES)
+
+
 def solve_llt_linear_batch(
     lattice: VortexLattice,
     conditions: list[FlightCondition],
@@ -949,7 +981,7 @@ def solve_llt_linear_batch(
     # The cases are solved in chunks: the velocity tensors and the dense
     # matrices of one chunk stay below _LLT_BATCH_BYTES. Each case does the
     # same operations in every chunk, so the results do not depend on it.
-    step = memory.chunk_size(_llt_batch_case_bytes(n), K, default=_LLT_BATCH_BYTES)
+    step = llt_batch_chunk_size(n, K)
     conds: list[float | None] = [None] * K
     g = np.empty((K, n))
     v_panel = None if "section" in sd else np.empty((K, lattice.n_panels, 3))

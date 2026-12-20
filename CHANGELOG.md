@@ -464,6 +464,16 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The memory warning of a solve uses the dense work space that the solver
+  really builds, on the unknown count after the symmetry fold: about 2,
+  7, 11 and 4 float64 n-by-n matrices for `vlm`, `linear`, `nonlinear`
+  and `panel3d` (see the user guide, "Work space of one solve"). The
+  early check before the lattice exists uses the smallest work space that
+  the geometry allows, so a symmetric case no longer gets a warning at
+  half the memory it needs, and the nonlinear solver gets its warning
+  before its real peak. A nonlinear sweep builds its velocity tensors in
+  chunks under the batch cap: at 256 angles of 1000 strips the peak falls
+  from about 6 GB to about 0.5 GB. Results do not change.
 - The 3D panel time march gives the expected error of Cm_alpha_dot at the
   chordwise panel count in use (from a chord refinement study: about 30 %
   at 8 panels, 10 % at 24, below 3 % from 48) instead of a qualitative

@@ -465,6 +465,72 @@ residual not computed. Anchors factorize the work matrix in place, with
 no extra copy or residual products. The Krylov solve still assembles
 the dense matrix for each configuration.
 
+## Work space of one solve
+
+Before a solve, the lattice and panel solvers compare the dense work space of
+the solve with the physical memory of the machine. When the work space is
+larger, Ventorum gives a `RuntimeWarning` with the estimate, the limit and the
+memory, and it solves the case (owner decision: warn and solve when memory is
+short; the solve can be slow, and the allocation can fail).
+
+The estimate is
+
+    bytes = 8 * n^2 * matrices
+
+with `n` the number of unknowns after symmetry [-] and `matrices` the number of
+dense float64 work arrays of `n` by `n` values that the solver holds at its
+peak. `8 * n^2` is the size of one such array [bytes]. With symmetry, `n` is
+the panel count after the fold of the symmetry plane: a case with sideslip, or
+with a roll or yaw rate, does not fold. The 3D panel method solves the panels
+of its mesh, which is a half mesh when the geometry and the flow are
+symmetric.
+
+| solver | matrices | bytes per n^2 |
+| --- | --- | --- |
+| vlm | 2 | 16 |
+| linear | 7 | 56 |
+| nonlinear | 11 | 88 |
+| panel3d | 4 | 32 |
+
+The counts come from the code, from the arrays that are alive together at the
+peak, not from a fit:
+
+- `vlm`: the influence matrix and the LU copy of the dense solve.
+- `linear`: the velocity tensor `(n, n, 3)` (3 arrays) and the system matrix.
+  One solve needs 4 arrays (the dense solve reuses the memory of the
+  assembly temporaries); the batch of several cases needs 7 per case, because
+  it stacks the matrices and their LU copy. The estimate keeps one count for
+  both paths, the larger 7: the early check and the shared build do not know
+  which path follows, and a batch of one case needs 7. A single solve can
+  therefore warn when its real peak is about 4/7 of the limit. The warning is
+  conservative, and the solve continues (owner decision: warn and solve).
+- `nonlinear`: the velocity tensor (3), the two velocity contractions `vn`
+  and `va` (2), the two Jacobian terms `dwxn` and `dalpha` (2), the two
+  products of the Jacobian and the Jacobian itself (3). The code count is 10,
+  but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
+  the estimate was exact, not an upper bound. One more matrix keeps it an
+  upper bound.
+- `panel3d`: the largest measured group is the Trefftz strip terms (about 3.5
+  n-by-n arrays: the distance matrix, its denominator and the two returned
+  arrays), next to the body system, its work copy (the LU factors), the wake
+  strip matrix and the ground image. A half mesh keeps one parity of the
+  condition, or two body systems when the flow has asymmetric columns. The
+  measured peak is 3.65 n^2 at 8002 panels and 3.59 at 12002.
+
+The work space grows with the square of the unknown count, so a mesh with
+twice the unknowns needs about four times the memory. The early check before a
+mesh is built counts the smallest work space that the geometry allows: the
+smallest per-solver count of dense matrices, with the symmetry fold when every
+surface is symmetric. So it never warns before a real solve would need the
+memory. The solve checks its real work space before it assembles.
+
+The estimate is for one case. A batch of several cases can peak higher than one
+case (the VLM batch stacks the matrices of its chunk), but the batch is bounded
+by the batch cap below, not by this estimate: the cap is the smallest of the
+tuned default and one eighth of the available memory (256 MiB for the lattice
+and lifting-line batches), so the stack of a batch does not grow with the
+number of cases.
+
 ## Batch memory caps
 
 The lattice and lifting-line batch solvers keep the dense matrices of one
