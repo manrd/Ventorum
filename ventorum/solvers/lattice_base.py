@@ -146,17 +146,21 @@ def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
     :func:`ventorum.bodies.coupling.case_lattice`), and the symmetry of the
     body limits the fold. A body in ground effect is bound to the case plane
     there, so the check must not refuse it.
+
+    The estimate reads an existing cached map but stores no new one
+    (``store=False``): a check must not add records to the stored history of
+    the lattice.
     """
     from ventorum.solvers.core import _unknown_map
 
     use_symmetry = bool(getattr(settings, "use_symmetry", True))
     model = lattice.geom_cache.get("body_model")
     if model is None:
-        return _unknown_map(lattice, condition, ground, use_symmetry).n
+        return _unknown_map(lattice, condition, ground, use_symmetry, store=False).n
     from ventorum.bodies.coupling import surface_lattice
 
     return _unknown_map(surface_lattice(lattice), condition, ground,
-                        use_symmetry and bool(model.symmetric)).n
+                        use_symmetry and bool(model.symmetric), store=False).n
 
 
 def _ground_chord(lattice: VortexLattice) -> float:

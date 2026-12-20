@@ -192,7 +192,14 @@ def _panel_velocity_batch(lattice: VortexLattice, umap: UnknownMap, v_unknown: n
 
 
 def _unknown_map(lattice: VortexLattice, condition: FlightCondition,
-                 ground: GroundPlane | None, use_symmetry: bool) -> UnknownMap:
+                 ground: GroundPlane | None, use_symmetry: bool, *,
+                 store: bool = True) -> UnknownMap:
+    """Map panels to unknowns for one case; cache the map unless *store* is False.
+
+    With ``store=False`` an existing cached map is read and a new map is
+    computed without storing it. A memory estimate uses this: it must not add
+    records to the stored history of the lattice.
+    """
     sym = bool(use_symmetry) and is_symmetric_condition(condition, ground)
     model = lattice.geom_cache.get("body_model")
     if model is not None:
@@ -206,7 +213,8 @@ def _unknown_map(lattice: VortexLattice, condition: FlightCondition,
         umap = make_unknown_map(lattice, sym)
         umap.unknown_panels.setflags(write=False)
         umap.panel_column.setflags(write=False)
-        lattice.geom_cache[key] = umap
+        if store:
+            lattice.geom_cache[key] = umap
     return umap
 
 
