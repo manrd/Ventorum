@@ -182,17 +182,34 @@ that explicit. All are off by default, so default results do not change.
 import numpy as np
 import ventorum as vt
 
+# A wing whose section stalls and loses lift.
+deg = np.array([-10., 0., 8., 12., 14., 16., 20., 30.])
+cl = np.array([-0.8, 0.0, 0.9, 1.2, 0.7, 0.6, 0.7, 1.0])
+polar = vt.TabulatedAirfoil(alpha=np.radians(deg), Cl_data=cl, Cd_data=0.01 + 0.02 * cl**2)
+wing = vt.LiftingSurface(semi_span=4.0, sections=[
+    vt.WingSection(y_frac=0.0, chord=1.0, airfoil=polar),
+    vt.WingSection(y_frac=1.0, chord=1.0, airfoil=polar),
+])
+aircraft = vt.Aircraft(surfaces=[wing])
+condition = vt.FlightCondition(V_inf=30.0)
+settings = vt.SolverSettings(solver_type="nonlinear", n_panels=16)
+
+# Both branches of a sweep: the up pass, then the down pass from its top.
 solver = vt.NonlinearLLTSolver()
-loop = solver.solve_hysteresis(aircraft, condition, settings, np.radians(alphas_deg))
-print(loop.differing_deg, loop.max_delta_cl)   # angle range of the loop, largest |dCL|
+loop = solver.solve_hysteresis(aircraft, condition, settings, np.radians(np.arange(6.0, 19.0)))
+print(loop.differing_deg, loop.max_delta_cl)   # angle range of the loop [deg], largest |dCL|
 
 # One solve with a left-right start (the symmetry fold is off for it).
-lattice = solver.build(aircraft, settings, condition)
-gamma, alpha_eff, info = solver.solve_circulation(lattice, condition, settings, None, asymmetric_seed=0.1)
+stalled = vt.FlightCondition(V_inf=30.0, alpha=np.radians(14.0))
+lattice = solver.build(aircraft, settings, stalled)
+gamma, alpha_eff, info = solver.solve_circulation(lattice, stalled, settings, None, asymmetric_seed=0.1)
+print(info.symmetric)
 
-# V1 coupling and the 2D coupled solve: the second sweep direction in details["hysteresis"].
+# V1 coupling: the second sweep direction is in details["hysteresis"].
 from ventorum.viscous.alpha_correction import solve_viscous
-result = solve_viscous(wing, conditions, settings, polar, model="llt", hysteresis=True)
+conditions = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a)) for a in (10., 12., 14., 16.)]
+result = solve_viscous(aircraft, conditions, settings, polar, model="llt", hysteresis=True)
+print([r.details["hysteresis"]["differ"] for r in result])
 ```
 
 `solve_hysteresis` returns both branches (`up`, `down`), `differing_deg`
