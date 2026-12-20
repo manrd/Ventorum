@@ -207,6 +207,9 @@ def test_single_sharp_angle_with_two_solutions():
     assert two["primary"]["Cl"] == r.Cl
     assert two["other"]["Cl"] == pytest.approx(0.40364529545326694, rel=1e-8)
     assert abs(two["other"]["Cl"] - r.Cl) > two["tolerance"]
+    assert two["limits"]["Cl"] == 0.01
+    assert two["spread"]["Cl"] == pytest.approx(abs(two["other"]["Cl"] - r.Cl), rel=1e-12)
+    assert "uncertainty" not in two
     assert two["check_work"]["newton_iterations"] > 0
     # Both full results: the loads, the distributions and the status.
     for solution in (two["primary"], two["other"]):
@@ -214,6 +217,39 @@ def test_single_sharp_angle_with_two_solutions():
     assert "two converged solutions" in r.reason
     assert "Trust rating UNRELIABLE" in r.reason
     assert f"Cl = {r.Cl:.6g}" in r.reason and f"Cl = {two['other']['Cl']:.6g}" in r.reason
+
+
+def test_small_spread_keeps_the_flag_with_an_uncertainty():
+    """A flagged pair below the graded limits gets MODERATE and the spread as an uncertainty.
+
+    Closed NACA 2412, 161 points, Re 1e6, 6 deg: the cold start gives Cl = 0.881268
+    and a warm start from 4 deg gives Cl = 0.879935 (dCl = 1.3e-3, below the
+    1e-2 absolute limit of Cl). The note and both results stay; the rating is one
+    step below the highest.
+    """
+    r = _solve(airfoil("2412", n_points=161, closed_te=True), 6.0, 1e6)
+    assert r.converged
+    two = r.details["two_solutions"]
+    assert two["trust_rating"] == "MODERATE"
+    assert two["spread"]["Cl"] == pytest.approx(0.0013332189479501322, rel=1e-12)
+    assert two["uncertainty"] == two["spread"]
+    assert two["limits"]["Cl"] == 0.01
+    assert "Trust rating MODERATE" in r.reason
+    assert "two converged solutions" in r.reason
+    assert two["primary"]["Cl"] == r.Cl
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("code,panels,re,angle", [("4412", 160, 1e6, 8.0), ("0012", 240, 1e6, 4.0),
+                                                 ("2412", 160, 5e5, 8.0), ("4412", 240, 1e6, 6.0)])
+def test_known_branch_pairs_are_unreliable(code, panels, re, angle):
+    """The four known two-solution cases are above the graded limits: UNRELIABLE."""
+    r = _solve(_sharp(code, panels), angle, re)
+    assert r.converged
+    two = r.details["two_solutions"]
+    assert two["trust_rating"] == "UNRELIABLE"
+    assert any(two["spread"][key] > two["limits"][key] for key in ("Cl", "Cd", "Cm"))
+    assert "uncertainty" not in two
 
 
 @pytest.mark.slow

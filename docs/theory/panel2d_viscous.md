@@ -951,6 +951,19 @@ study reports paired differences up to 9.2e-2). `TWO_SOLUTION_TOL` = 1e-4
 is 100 times the Newton tolerance (1e-6). It is far above the same-route
 round-off and far below the branch differences.
 
+A pair above this limit is always flagged, with the note and both results.
+Its trust rating is graded. The rating is `UNRELIABLE` when Cl, Cd or Cm
+differs by more than `max(1 % of |value|, absolute limit)`, with the
+absolute limits 0.01 (Cl, the owner's rule), 1e-4 (Cd) and 2e-3 (Cm). The
+absolute limits come from a matrix scan of the branch pairs (three
+sections, 160 and 240 panels, Re 5e5 and 1e6, 0 to 8 deg, original and
+repaneled grids, a sweep and a single solve): the largest branch
+differences were 9.2e-2 (Cl), 9.0e-4 (Cd) and 2.0e-2 (Cm), and each
+absolute limit is a tenth of its largest value, the ratio of the owner's
+Cl floor (1e-2 against 9.2e-2). Below the limits the rating is `MODERATE`
+(one step below the highest rating) and the differences are an
+uncertainty of the loads.
+
 The other start's solution counts only when it passes the acceptance tests
 that the solver applies to its own rows (`_acceptance_note`): the
 near-wake sawtooth of the false-branch detection (`wake_sawtooth_note`,
@@ -977,9 +990,13 @@ The flag keeps the public loads of the route that the solver used: a case
 with one solution does not change. The reason of the angle names both
 solutions and their routes. `details["two_solutions"]` holds:
 
-- `trust_rating`: `UNRELIABLE`;
+- `trust_rating`: `UNRELIABLE` or `MODERATE` (the graded rating above);
 - `tolerance`: the comparison limit of Cl, Cd and Cm
   (`TWO_SOLUTION_TOL`, 1e-4);
+- `limits`: the graded limit of Cl, Cd and Cm [-];
+- `spread`: the absolute differences of Cl, Cd and Cm between the two
+  solutions [-];
+- `uncertainty`: the same differences, when the rating is `MODERATE`;
 - `selected_route`: the start route that the public loads keep;
 - `note`: the reason text of the flag;
 - `primary` and `other`: the full results of the two starts, as row dicts

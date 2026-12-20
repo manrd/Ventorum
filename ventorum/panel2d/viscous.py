@@ -486,13 +486,18 @@ class ViscousResult:
         differences of Cl, Cd and Cm [-] (finer minus solve, NaN when the
         check did not converge). After a closed sharp trailing edge with two
         converged solutions, ``"two_solutions"`` gives ``trust_rating``
-        ("UNRELIABLE"), the ``tolerance`` of the comparison [-], the
-        ``selected_route``, the ``note`` (the reason text), the full results
-        of both starts (``primary``, which the public loads keep, and
-        ``other``: row dicts with the fields of this class, the array fields
-        included) and the work of the check (``check_work``: the ``route`` of
-        the other start and its ``newton_iterations``, ``linear_solves`` and
-        ``newton_solves`` [-], which are not in the public counters).
+        ("UNRELIABLE" when a load difference is above its ``limits`` entry,
+        else "MODERATE": one step below the highest rating), the
+        ``tolerance`` of the comparison [-], the ``limits`` and the
+        ``spread`` of Cl, Cd and Cm [-], the ``selected_route``, the
+        ``note`` (the reason text), the full results of both starts
+        (``primary``, which the public loads keep, and ``other``: row dicts
+        with the fields of this class, the array fields included) and the
+        work of the check (``check_work``: the ``route`` of the other start
+        and its ``newton_iterations``, ``linear_solves`` and
+        ``newton_solves`` [-], which are not in the public counters). A
+        spread within the limits also gives ``uncertainty``: the same
+        differences as an uncertainty of the loads.
         ``"rejected_other"`` records an other start whose converged solution
         failed an acceptance test of the solver (so it is not a second
         solution and no note is added): its ``route``, ``reason``, Cl, Cd and
@@ -2097,30 +2102,89 @@ def _acceptance_note(row) -> str | None:
     return transition_rule_note(fractions)
 
 
+#: Relative part of the graded limit of Cl, Cd and Cm [-] of a two-solution pair. Above
+#: ``max(relative * |value|, absolute)`` the trust rating of the flag is UNRELIABLE. The
+#: relative part is 1 % of the coefficient.
+TWO_SOLUTION_RELATIVE_LIMIT = 0.01
+#: Absolute part of the graded limit of Cl, Cd and Cm [-]. Cl is the owner's rule (1e-2).
+#: Cd and Cm come from the matrix scan of the branch pairs (see the theory manual): the
+#: largest branch differences were 9.2e-2 (Cl), 9.0e-4 (Cd) and 2.0e-2 (Cm). Each
+#: absolute part is a tenth of its largest branch difference, the ratio of the owner's
+#: Cl floor (1e-2 against 9.2e-2).
+TWO_SOLUTION_ABSOLUTE_LIMIT = {"Cl": 0.01, "Cd": 1e-4, "Cm": 2e-3}
+
+
+def two_solution_spread(first, second) -> dict[str, float]:
+    """Return the absolute differences of Cl, Cd and Cm [-] between two solutions."""
+    return {key: abs(float(second[key]) - float(first[key])) for key in ("Cl", "Cd", "Cm")}
+
+
+def two_solution_limits(row) -> dict[str, float]:
+    """Return the graded limit of Cl, Cd and Cm [-] of a flagged row.
+
+    The limit of a coefficient is ``max(TWO_SOLUTION_RELATIVE_LIMIT * |value|,
+    TWO_SOLUTION_ABSOLUTE_LIMIT)``. A spread above the limit gives the trust
+    rating UNRELIABLE. A smaller spread gives a rating one step lower and an
+    uncertainty.
+
+    Parameters
+    ----------
+    row : dict
+        Result row of the kept solution (see :func:`row_from_result`).
+
+    Returns
+    -------
+    dict
+        ``{"Cl": ..., "Cd": ..., "Cm": ...}`` [-].
+    """
+    return {key: max(TWO_SOLUTION_RELATIVE_LIMIT * abs(float(row[key])),
+                     TWO_SOLUTION_ABSOLUTE_LIMIT[key])
+            for key in ("Cl", "Cd", "Cm")}
+
+
 def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, work: dict) -> None:
     """Add the two-solution note and both full results to a row (in place).
 
     The public loads of the row do not change: the row keeps the solution of
     the start route that the solver used. The note and
     ``details["two_solutions"]`` give the two solutions and their routes.
+    The trust rating is UNRELIABLE when the spread of Cl, Cd or Cm is above
+    its graded limit (:func:`two_solution_limits`). A smaller spread gives
+    MODERATE (one step below the highest rating) and the spread as an
+    uncertainty in the details.
     """
+    spread = two_solution_spread(row, other_row)
+    limits = two_solution_limits(row)
+    unreliable = any(spread[key] > limits[key] for key in ("Cl", "Cd", "Cm"))
+    rating = "UNRELIABLE" if unreliable else "MODERATE"
+    if unreliable:
+        level = ("Trust rating UNRELIABLE: a load differs by more than its limit, so the loads depend on "
+                 "the start route, and the wake checks do not select one solution.")
+    else:
+        level = ("Trust rating MODERATE: each load difference is within its limit, so the loads are usable "
+                 f"with the spread as an uncertainty (dCl = {spread['Cl']:.3g}, dCd = {spread['Cd']:.3g}, "
+                 f"dCm = {spread['Cm']:.3g}).")
     note = (f"{TWO_SOLUTION_NOTE} at this closed sharp trailing edge: {primary_route}: "
             f"Cl = {row['Cl']:.6g}, Cd = {row['Cd']:.6g}, Cm = {row['Cm']:.6g}; {other_route}: "
             f"Cl = {other_row['Cl']:.6g}, Cd = {other_row['Cd']:.6g}, Cm = {other_row['Cm']:.6g}. "
-            f"The result keeps the solution of the {primary_route}. Trust rating UNRELIABLE: the loads "
-            "depend on the start route, and the wake checks do not select one solution.")
+            f"The result keeps the solution of the {primary_route}. {level}")
     row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
     primary = {k: v for k, v in row.items() if not k.startswith("_") and k != "details"}
     other = {k: v for k, v in other_row.items() if not k.startswith("_") and k != "details"}
-    row.setdefault("details", {})["two_solutions"] = {
-        "trust_rating": "UNRELIABLE",
+    entry = {
+        "trust_rating": rating,
         "tolerance": TWO_SOLUTION_TOL,
+        "limits": limits,
+        "spread": spread,
         "selected_route": primary_route,
         "note": note,
         "primary": primary,
         "other": other,
         "check_work": dict(work, route=other_route),
     }
+    if not unreliable:
+        entry["uncertainty"] = dict(spread)
+    row.setdefault("details", {})["two_solutions"] = entry
 
 
 def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, rules, cache) -> None:
@@ -2135,7 +2199,10 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     or Cm differs by more than :data:`TWO_SOLUTION_TOL`, and the other
     solution passes the acceptance tests that the solver applies to its own
     rows (see :func:`_acceptance_note`), it adds the note and
-    ``details["two_solutions"]`` (see :func:`_flag_two_solutions`). An other
+    ``details["two_solutions"]`` (see :func:`_flag_two_solutions`). The
+    trust rating of the flag is UNRELIABLE when a difference is above its
+    graded limit (:func:`two_solution_limits`), else MODERATE with the
+    spread as an uncertainty. An other
     solution that fails these tests is not a second solution: it is recorded
     in ``details["rejected_other"]`` (route, reason, loads and work) and no
     note is added. The work of the check is in these entries and not in the

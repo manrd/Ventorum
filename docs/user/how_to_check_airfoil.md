@@ -165,10 +165,16 @@ both converge and Cl, Cd or Cm differ by more than `TWO_SOLUTION_TOL`
   `two converged solutions` and names both solutions (Cl, Cd and Cm of
   each) and their start routes;
 - `details["two_solutions"]` holds both full results
-  (`primary` and `other`), the selected route, the tolerance and the trust
-  rating `UNRELIABLE`;
+  (`primary` and `other`), the selected route, the tolerance, the graded
+  `limits` and `spread` of Cl, Cd and Cm, and the trust rating;
 - the loads of the row stay those of the start route that the solver used,
   so a case with one solution does not change.
+
+The trust rating is graded. It is `UNRELIABLE` when Cl, Cd or Cm differs
+by more than `max(1 % of |value|, absolute limit)`, with the absolute
+limits 0.01 (Cl), 1e-4 (Cd) and 2e-3 (Cm). Below the limits the rating is
+`MODERATE`, and the differences are an `uncertainty` of the loads. See
+{doc}`/theory/panel2d_viscous` for the limits and their evidence.
 
 The other start's solution counts only if the solver would accept it: no
 near-wake sawtooth (of the wake momentum thickness or mass defect) and no
