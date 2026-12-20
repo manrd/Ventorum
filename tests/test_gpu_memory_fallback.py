@@ -242,13 +242,21 @@ def test_panel_solve_that_fits_is_unchanged(monkeypatch):
         pytest.skip(gpu.unavailable_reason())
     wing = _wing()
     condition = vt.FlightCondition(alpha=0.02)
-    settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend="gpu")
-    plain = PanelMethodSolver().solve(wing, condition, settings)
-    assert plain.details["dispatch"]["device"] == "gpu"
-    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**12)
-    checked = PanelMethodSolver().solve(wing, condition, settings)
-    assert checked.details["dispatch"]["device"] == "gpu"
-    np.testing.assert_array_equal(plain.details["cp"], checked.details["cp"])
+    # No solver cache: the second solve runs the device check again.
+    settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend="gpu", panel_cache=False)
+    try:
+        plain = PanelMethodSolver().solve(wing, condition, settings)
+        assert plain.details["dispatch"]["device"] == "gpu"
+        assert plain.details["dispatch"]["reason"] == "panel_backend setting is gpu"
+        assert plain.details["dispatch"]["cached_solver"] is False
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**12)
+        checked = PanelMethodSolver().solve(wing, condition, settings)
+        assert checked.details["dispatch"]["device"] == "gpu"
+        assert checked.details["dispatch"]["cached_solver"] is False
+        np.testing.assert_array_equal(plain.details["cp"], checked.details["cp"])
+    finally:
+        # Leave no solver in the panel cache for the next test file.
+        gpu.release()
 
 
 @pytest.mark.gpu
@@ -304,8 +312,18 @@ def test_panel_device_memory_message_names_the_largest_fit(monkeypatch):
     """The message of the panel device check names the largest system that fits."""
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
+    import re
+
     n = 400
-    need = panel_gpu.required_bytes(n, "float32", n_systems=1, half=True, assembly="fused")
+    options = dict(n_systems=1, half=True, assembly="fused")
+    need = panel_gpu.required_bytes(n, "float32", **options)
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: need // 2)
-    with pytest.raises(MemoryError, match="largest system that fits is about"):
-        panel_gpu.check_device_memory(n, "float32", n_systems=1, half=True, assembly="fused")
+    # Keep the free memory at need // 2: no kept matrices are released.
+    monkeypatch.setattr(panel_gpu, "_release_kept", lambda: False)
+    with pytest.raises(MemoryError, match="largest system that fits is about") as info:
+        panel_gpu.check_device_memory(n, "float32", **options)
+    largest = int(re.search(r"about (\d+) x", str(info.value)).group(1))
+    free = info.value.free_bytes
+    # The hint is exact: the named size fits and one more panel does not.
+    assert panel_gpu.required_bytes(largest, "float32", **options) <= free
+    assert panel_gpu.required_bytes(largest + 1, "float32", **options) > free
