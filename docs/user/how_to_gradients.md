@@ -289,10 +289,12 @@ stage.
 `decambering="two_variable"`, `"moment_only"` and `"fixed_lift"` are refused too.
 Vector outputs (`gradient_vjp`) are not available for the coupling in this stage.
 
-The call refuses a coupling that did not converge, and a converged state at a fold of
-the decambering loop (a singular Jacobian). Read the notes: they record the post-stall
-strips (the branch may not be unique), the strips at a table end (one-sided gradient),
-bridged polar gaps, extended live polars, more than one converged branch, an
+The call refuses a coupling that did not converge, a converged state at a fold of
+the decambering loop (a singular Jacobian), and a strip that reads a polar interval
+with an UNRELIABLE two-solution flag (the derivative is not defined there). Read the
+notes: they record the post-stall strips (the branch may not be unique), the strips
+at a table end (one-sided gradient), bridged polar gaps, extended live polars, more
+than one converged branch, two-solution flagged intervals of a lower level, an
 ill-conditioned Jacobian and the frozen polar selection. `check_gradients` takes the
 same keywords; use a tight coupling `tol` (for example 1e-12) so that the finite
 differences are not noisy.

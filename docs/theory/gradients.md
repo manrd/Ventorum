@@ -237,7 +237,9 @@ rates are refused with a reason in this stage. A
 non-converged state is refused. Each gradient carries a validity record in its
 notes: post-stall strips (the branch may not be unique), the table ends
 (one-sided), bridged polar gaps, extended live polars, more than one converged
-branch, an ill-conditioned `J`, and the frozen polar selection.
+branch, two-solution flagged polar intervals (a strip at the UNRELIABLE level is
+refused: its derivative is not defined), an ill-conditioned `J`, and the frozen
+polar selection.
 
 ### Lifting-line node gradients
 

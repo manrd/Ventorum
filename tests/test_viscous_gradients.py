@@ -249,6 +249,31 @@ def test_panel3d_is_refused() -> None:
                      polars=make_stalling_polar())
 
 
+def two_solution_polar(rating: str) -> TabulatedAirfoil:
+    """Return the stalling polar with a two-solution rating on its linear range."""
+    polar = make_stalling_polar()
+    degrees = np.degrees(polar.alpha)
+    polar.two_solution_rating = np.array(
+        [rating if -5.0 <= a <= 20.0 else None for a in degrees], dtype=object)
+    return polar
+
+
+def test_two_solution_flag_gives_a_note() -> None:
+    """A lower-level two-solution flag is reported in the validity notes."""
+    result = vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
+                          vlm_settings(), outputs=("CL",), wrt=("alpha",), coupling="v1",
+                          polars=two_solution_polar("MODERATE"))
+    assert any("Two-solution" in note for note in result.notes)
+
+
+def test_unreliable_two_solution_is_refused() -> None:
+    """A strip that reads an UNRELIABLE two-solution interval is refused."""
+    with pytest.raises(GradientScopeError, match="UNRELIABLE"):
+        vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
+                     vlm_settings(), outputs=("CL",), wrt=("alpha",), coupling="v1",
+                     polars=two_solution_polar("UNRELIABLE"))
+
+
 @pytest.mark.slow
 def test_leaf_differences_match_central_differences() -> None:
     """The adjoint matches central differences of solve_viscous with a 5.5 polar.

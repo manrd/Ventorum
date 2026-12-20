@@ -3536,8 +3536,12 @@ def _fill_state(
     ``G`` [m^2/s], the polars and the validity flags. ``B`` is the
     right-hand-side change per unit correction [m/s], with the LU factors of
     the system matrix (``lu``, ``lu_matrix``) when the CPU path made them.
+    ``two_solution`` and ``two_unreliable`` are the per-strip flags of the
+    section polar intervals with a two-solution flagged end (any level, and
+    the UNRELIABLE level).
     """
     delta = np.asarray(sol["delta"], dtype=float)
+    n_strips = int(lattice.n_strips)
     state.update({
         "model": model,
         "two_variable": bool(two_variable),
@@ -3563,6 +3567,11 @@ def _fill_state(
         "post_stall": full(post_stall, dtype=bool),
         "outside": full(outside, dtype=bool),
         "gap": full(gap, dtype=bool),
+        "two_solution": np.asarray(
+            result.details.get("two_solution_strips", np.zeros(n_strips)), dtype=bool).copy(),
+        "two_unreliable": np.asarray(
+            result.details.get("two_solution_unreliable_strips", np.zeros(n_strips)),
+            dtype=bool).copy(),
         "non_unique": bool(non_unique),
         "n_branches": len(branches),
         "loads_lattice": loads_lattice,

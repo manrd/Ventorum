@@ -329,6 +329,13 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     device = prep["device"]
     dtype = model.b["dtype"]
     dev = torch.device(device)
+    unreliable = np.flatnonzero(np.asarray(state.get("two_unreliable", ()), dtype=bool))
+    if unreliable.size:
+        raise GradientScopeError(
+            f"The section polar of strip(s) {unreliable.tolist()} reads an interval with a "
+            "UNRELIABLE two-solution flag: the loads at that angle depend on the start route "
+            "of the 2D solve, so the derivative is not defined there. Change the angle or use "
+            "a polar from one solution route.")
     n_s = int(lattice.n_strips)
     strips = np.asarray(state["strips"], dtype=np.int64)
     n_ind = strips.size
@@ -722,6 +729,12 @@ def _validity_notes(state: dict, rcond: float, two_variable: bool) -> list[str]:
     gap = np.flatnonzero(np.asarray(state["gap"], dtype=bool))
     if gap.size:
         notes.append(f"Polar gap: strip(s) {gap.tolist()} read across a bridged interval of the polar.")
+    two = np.flatnonzero(np.asarray(state.get("two_solution", ()), dtype=bool))
+    if two.size:
+        notes.append(
+            f"Two-solution flagged polar intervals on strip(s) {two.tolist()}: the loads at a "
+            "flagged angle depend on the start route of the 2D solve. The gradient is of the "
+            "returned branch (the UNRELIABLE level is refused).")
     if state["non_unique"]:
         notes.append(
             f"Non-unique post-stall solution: {int(state['n_branches']) + 1} converged branches exist. "
