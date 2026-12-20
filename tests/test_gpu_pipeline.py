@@ -427,17 +427,22 @@ def test_gpu_call_sites_select_the_folded_kernels(gpu_device, monkeypatch, kind,
 
 
 @pytest.mark.gpu
-def test_gpu_single_case_fold_is_bit_identical(gpu_device, monkeypatch):
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["linear", "nonlinear", "vlm"])
+def test_gpu_single_case_fold_is_bit_identical(gpu_device, monkeypatch, kind):
     """With one case, the folded path gives bit-identical results (it changes only the shape)."""
     from ventorum.gpu import engine
 
+    solver = {"nonlinear": vt.NonlinearLLTSolver, "linear": vt.LinearLLTSolver,
+              "vlm": vt.VortexLatticeSolver}[kind]()
     ac = _aircraft(False, _polar())
-    st = vt.SolverSettings(solver_type="nonlinear", n_panels=20, spacing="cosine", tolerance=1e-9)
+    st = vt.SolverSettings(solver_type=kind, n_panels=20, n_chord=1 if kind == "vlm" else None,
+                           spacing="cosine", tolerance=1e-9)
     alphas = np.radians([3.0])
     monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 2 ** 62)
-    ref = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "gpu", "float64")
+    ref = _sweep(solver, ac, st, alphas, "gpu", "float64")
     monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 1)
-    new = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "gpu", "float64")
+    new = _sweep(solver, ac, st, alphas, "gpu", "float64")
     for r, s in zip(ref, new):
         assert np.array_equal(r.details["gamma"], s.details["gamma"])
         for a, b in zip(r.spanwise, s.spanwise):
