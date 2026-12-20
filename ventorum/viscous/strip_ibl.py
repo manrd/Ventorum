@@ -664,6 +664,7 @@ class _StripCoupling(_PanelCoupling):
         self.base_drag = bool(base_drag)
         self.operator = None
         self.operator_key = None
+        self.panel_solver = None
 
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Build the V1 cut sections without a polar target or angle response."""
@@ -684,7 +685,10 @@ class _StripCoupling(_PanelCoupling):
             row.base_drag = self.base_drag
         solver._viscous_evaluator = self.evaluate
         # V2 needs the stored factors of every configuration for the source
-        # response, also on the GPU (see PanelSolver._ensure).
+        # response, also on the GPU (see PanelSolver._ensure). Keep the
+        # solver that carries this marker so that the solve can clear it
+        # (the public solver wraps it).
+        self.panel_solver = solver
         solver._v2_strip_layers = True
 
     def evaluate(self, solver, cfg, condition):
@@ -798,7 +802,10 @@ class _StripCoupling(_PanelCoupling):
                 + d["dispatch"]["reason"]
             )
         else:
-            d["dispatch"]["reason"] = "V2 uses CPU float64. GPU strip coupling is unavailable. " + d["dispatch"]["reason"]
+            d["dispatch"]["reason"] = (
+                "V2 uses CPU float64 because the strip layers and the field updates run on the host. "
+                + d["dispatch"]["reason"]
+            )
         totals.trust = trust.evaluate_aerodynamic_trust(
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
             CL=totals.CL, CDi=totals.CDi, CD_total=totals.CD_total, converged=result.converged,
@@ -855,5 +862,12 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
     finally:
         # The panel callback refers back to the coupling. Break this
         # cycle so the next solve need not retain two dense responses.
-        solver._viscous_coupling.operator = None
-        solver._viscous_coupling.operator_key = None
+        coupling = solver._viscous_coupling
+        coupling.operator = None
+        coupling.operator_key = None
+        # These markers belong to this solve only. Clear them on the
+        # solver that carries them (the public solver wraps it), so that a
+        # later plain solve drops its factors again.
+        if coupling.panel_solver is not None:
+            coupling.panel_solver._v2_strip_layers = False
+            coupling.panel_solver = None

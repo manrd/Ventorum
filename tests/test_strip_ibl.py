@@ -485,6 +485,35 @@ def test_pressure_kutta_option_is_accepted():
     assert r.details["panel_result"].kutta_residual < 1e-8
 
 
+def test_cpu_dispatch_reason_states_the_host_work():
+    """The CPU choice names the host strip work, not a missing GPU coupling."""
+    r = _solve(settings=replace(GRID, n_panels=2, n_chord=20))
+    assert r.converged, r.details["notes"]
+    reason = r.details["dispatch"]["reason"]
+    assert "host" in reason and "strip layers" in reason
+    assert "unavailable" not in reason
+
+
+def test_strip_solver_markers_do_not_leak(monkeypatch):
+    """The V2 markers on the panel solver are cleared when the solve ends."""
+    from ventorum.viscous import strip_ibl
+
+    seen = []
+    original = strip_ibl._StripCoupling.prepare
+
+    def capture(self, solver, *args, **kwargs):
+        out = original(self, solver, *args, **kwargs)
+        seen.append(solver)
+        return out
+
+    monkeypatch.setattr(strip_ibl._StripCoupling, "prepare", capture)
+    r = _solve(_wing(ar=4), settings=replace(GRID, n_panels=2, n_chord=20))
+    assert r.converged, r.details["notes"]
+    assert seen
+    solver = seen[-1]
+    assert not solver._v2_strip_layers
+
+
 @pytest.mark.parametrize("height", [None, 0.5])
 def test_pressure_kutta_inviscid_limit(monkeypatch, height):
     """Zero transpiration gives the steady pressure Kutta solution to round-off.
