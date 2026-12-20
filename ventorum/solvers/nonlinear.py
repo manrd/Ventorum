@@ -34,22 +34,66 @@ Limitations
 
 from __future__ import annotations
 
+import dataclasses
+import time
 import warnings
+from dataclasses import dataclass
 
 import numpy as np
 
+from ventorum.aero.loads import compute_loads
 from ventorum.aero.system import GroundPlane, freestream_direction
-from ventorum.core.datatypes import FlightCondition, SolverSettings
+from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverResult, SolverSettings
 from ventorum.core.errors import ValidityError
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.solvers.core import (
     SolveInfo,
     _unknown_map,
+    check_asymmetric_seed,
     linear_llt_from_tensor,
     llt_velocity_tensors,
     solve_llt_nonlinear,
 )
 from ventorum.solvers.linear import _NumericalLLTSolver, _section_lattice
+from ventorum.solvers.lattice_base import as_aircraft
+from ventorum.utils.parallel import solve_threads
+from ventorum.utils.validation import (
+    check_alpha_sweep_values,
+    checked_conditions,
+    validate_aircraft,
+    validate_solver_settings,
+)
+
+# Smallest |CL difference| between the up and the down branch that counts as a
+# hysteresis loop [-]. A converged pair of the same branch agrees to the
+# solver tolerance (1e-6 on the section Cl), far below this value, and the
+# change of one stalled strip is far above it. It is a code setting.
+HYSTERESIS_CL_DIFFERENCE = 1.0e-3
+
+
+@dataclass
+class HysteresisSweep:
+    """Both branches of a hysteresis sweep (see :meth:`NonlinearLLTSolver.solve_hysteresis`).
+
+    Attributes
+    ----------
+    up : list of SolverResult
+        Ascending sweep, in ascending angle order.
+    down : list of SolverResult
+        Descending sweep, in descending angle order (the same angles).
+    differing_deg : tuple of float or None
+        Lowest and highest angle [deg] where both branches converged and
+        their CL differ by more than :data:`HYSTERESIS_CL_DIFFERENCE`.
+        None when no angle differs.
+    max_delta_cl : float
+        Largest absolute CL difference of the branches at the angles where
+        both branches converged [-].
+    """
+
+    up: list
+    down: list
+    differing_deg: tuple[float, float] | None = None
+    max_delta_cl: float = 0.0
 
 
 class NonlinearLLTSolver(_NumericalLLTSolver):
@@ -67,6 +111,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         gamma0: np.ndarray | None = None,
         Vt: np.ndarray | None = None,
         ref_point: np.ndarray | None = None,
+        asymmetric_seed: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
         """Solve for the panel circulation with Newton's method.
 
@@ -76,6 +121,11 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         (*Vt*, computed here if None) is shared by all starts. *ref_point*
         [m] is the moment reference point, the centre of the body rates of
         *condition* (the origin if None).
+
+        *asymmetric_seed* (dimensionless, default 0 = off) starts the solve
+        from a state with a left-right difference (see
+        :func:`ventorum.solvers.core.solve_llt_nonlinear`). A non-zero seed
+        turns the symmetry fold off for this solve.
 
         Returns
         -------
@@ -88,8 +138,11 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         """
         if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
             raise ValidityError("Lifting-line solver 'nonlinear' does not support compressibility (mach > 0). Use solver='vlm'.")
+        seed = check_asymmetric_seed(asymmetric_seed)
         lattice = _section_lattice(lattice, settings)
         use_sym = getattr(settings, "use_symmetry", True)
+        if seed > 0.0:
+            use_sym = False
         umap = _unknown_map(lattice, condition, ground, use_sym)
         if wake_dir is None:
             wake_dir = freestream_direction(condition.alpha, condition.beta)
@@ -103,7 +156,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             Vt=Vt,
             ref_point=ref_point,
         )
-        gamma, alpha_eff, info = solve_llt_nonlinear(lattice, condition, ground, gamma0=gamma0, **kw)
+        gamma, alpha_eff, info = solve_llt_nonlinear(lattice, condition, ground, gamma0=gamma0,
+                                                     asymmetric_seed=seed, **kw)
         if not info.converged:
             # Past the maximum lift Newton's method can stop in a local
             # minimum of the residual. Start again from the linear solution
@@ -160,6 +214,184 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             g_prev = sol[0] if sol[2].converged else None
             out.append(sol)
         return out
+
+    def _one_case(
+        self,
+        lattice: VortexLattice,
+        condition: FlightCondition,
+        settings: SolverSettings,
+        S_ref: float,
+        b_ref: float,
+        c_ref: float,
+        ref_point: np.ndarray,
+        main_surface: int,
+        gamma0: np.ndarray | None = None,
+        asymmetric_seed: float = 0.0,
+    ) -> SolverResult:
+        """Solve one case on a built lattice and return its result.
+
+        This is the single-case CPU step of :meth:`solve_hysteresis`: the
+        same circulation solve, loads and trust evaluation as
+        :meth:`solve_batch`, with the start value and the seed.
+        """
+        setup = self._case_setup(lattice, condition, settings, c_ref, None, ref_point)
+        ground, h_min, notes, wd = setup
+        with solve_threads(lattice.n_panels, batch=1, family=self.name):
+            gamma, alpha_eff, info = self.solve_circulation(
+                lattice, condition, settings, ground, wd, gamma0=gamma0, ref_point=ref_point,
+                asymmetric_seed=asymmetric_seed,
+            )
+            loads = compute_loads(
+                lattice, gamma, condition, S_ref, b_ref, c_ref,
+                ground=ground, ref_point=ref_point, alpha_eff_strip=alpha_eff, wake_dir=wd,
+                v_control=getattr(info, "v_control", None),
+            )
+            res = self._case_result(
+                lattice, condition, loads, info, gamma, ground, h_min, notes, wd,
+                b_ref, c_ref, main_surface, time.perf_counter(), ref_point=ref_point,
+            )
+        return res
+
+    def _ordered_pass(
+        self,
+        aircraft: Aircraft,
+        condition: FlightCondition,
+        settings: SolverSettings,
+        alphas: np.ndarray,
+        ref_point: np.ndarray | None,
+        start: np.ndarray | None = None,
+        asymmetric_seed: float = 0.0,
+    ) -> list[SolverResult]:
+        """Solve *alphas* in order, each case by continuation from the case before it.
+
+        The first case starts from *start* (None: the linear solution) and
+        gets *asymmetric_seed*. The cases are solved one at a time on the CPU,
+        because the batch entry point has no start value for its first case.
+        """
+        rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
+        S, b, c = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
+        main = aircraft.main_surface_index()
+        conds = [dataclasses.replace(condition, alpha=float(a)) for a in alphas]
+        out = []
+        with checked_conditions(conds):
+            lattice = self.build(aircraft, settings, condition, None, rp)
+            previous = start
+            for k, cond in enumerate(conds):
+                res = self._one_case(lattice, cond, settings, S, b, c, rp, main, gamma0=previous,
+                                     asymmetric_seed=asymmetric_seed if k == 0 else 0.0)
+                out.append(res)
+                previous = res.details["gamma"] if res.converged else None
+        return out
+
+    def solve_hysteresis(
+        self,
+        aircraft: Aircraft | LiftingSurface,
+        condition: FlightCondition,
+        settings: SolverSettings,
+        alpha_range: np.ndarray,
+        ref_point: np.ndarray | None = None,
+        asymmetric_seed: float = 0.0,
+    ) -> HysteresisSweep:
+        """Solve an angle sweep up and then down and return both branches.
+
+        The up branch solves the angles in ascending order with
+        :meth:`solve_sweep` (or case by case when *asymmetric_seed* is not
+        zero). The down branch solves them in descending order, the highest
+        angle started from the converged circulation of the top of the up
+        branch (when it converged; else the down branch starts as a first
+        case), then by continuation from case to case. The down branch runs
+        on the CPU, one case at a time. Both branches are reported for every
+        angle. With one angle the two branches are the same solve.
+
+        Parameters
+        ----------
+        aircraft : Aircraft or LiftingSurface
+            Geometry definition.
+        condition : FlightCondition
+            Free-stream conditions; its angle is replaced by each angle.
+        settings : SolverSettings
+            Discretisation and convergence parameters.
+        alpha_range : numpy.ndarray
+            Angles of attack [rad]; duplicates are solved in each pass.
+        ref_point : numpy.ndarray or None, optional
+            Moment reference point [m], shape (3,).
+        asymmetric_seed : float, optional
+            Relative left-right part of the start of the first case of each
+            pass [-], default 0 (off). See
+            :func:`ventorum.solvers.core.solve_llt_nonlinear`.
+
+        Returns
+        -------
+        HysteresisSweep
+            The two branches, the angle range where they differ and the
+            largest CL difference.
+        """
+        validate_solver_settings(settings)
+        seed = check_asymmetric_seed(asymmetric_seed)
+        aircraft = as_aircraft(aircraft)
+        validate_aircraft(aircraft)
+        aircraft.compute_reference_values()
+        alphas = np.asarray(alpha_range, dtype=float)
+        if alphas.ndim != 1 or alphas.size == 0:
+            raise ValueError("alpha_range must be a non-empty 1D sequence of angles [rad].")
+        check_alpha_sweep_values(condition, alphas)
+        order = np.argsort(alphas, kind="stable")
+        up_alphas = alphas[order]
+        if seed == 0.0:
+            # The default sweep path (batch, GPU when selected).
+            up = self.solve_sweep(aircraft, condition, settings, up_alphas, ref_point=ref_point)
+        else:
+            up = self._ordered_pass(aircraft, condition, settings, up_alphas, ref_point,
+                                    asymmetric_seed=seed)
+        start = up[-1].details["gamma"] if up[-1].converged else None
+        down = self._ordered_pass(aircraft, condition, settings, up_alphas[::-1], ref_point,
+                                  start=start, asymmetric_seed=seed)
+        down_by_angle = down[::-1]
+        diffs = []
+        for u, d in zip(up, down_by_angle):
+            if u.converged and d.converged:
+                diffs.append(abs(float(u.totals.CL) - float(d.totals.CL)))
+            else:
+                diffs.append(float("nan"))
+        finite = [x for x in diffs if np.isfinite(x)]
+        max_diff = max(finite) if finite else 0.0
+        differ = [bool(np.isfinite(x) and x > HYSTERESIS_CL_DIFFERENCE) for x in diffs]
+        differing_deg = None
+        if any(differ):
+            angles = np.degrees(up_alphas)
+            differing_deg = (float(angles[differ].min()), float(angles[differ].max()))
+        # Record both branches on every result. The note does not change the
+        # trust score that the result already carries.
+        for u, d, x, differs in zip(up, down_by_angle, diffs, differ):
+            u.details["hysteresis"] = _branch_entry("up", d, x, differs)
+            d.details["hysteresis"] = _branch_entry("down", u, x, differs)
+            if differs:
+                note = (
+                    f"Hysteresis: the up and down sweeps differ in CL at this angle "
+                    f"(dCL = {x:.3g}, threshold {HYSTERESIS_CL_DIFFERENCE:g}). The steady solution is not "
+                    "unique there. Both branches are in details['hysteresis']."
+                )
+                for res in (u, d):
+                    notes = res.details.setdefault("notes", [])
+                    if note not in notes:
+                        notes.append(note)
+        return HysteresisSweep(up=up, down=down, differing_deg=differing_deg, max_delta_cl=max_diff)
+
+
+def _branch_entry(branch: str, other: SolverResult, delta_cl: float, differs: bool) -> dict:
+    """Return the ``details["hysteresis"]`` entry of one branch (no solver objects)."""
+    return {
+        "branch": branch,
+        "other": {
+            "CL": float(other.totals.CL),
+            "CDi": float(other.totals.CDi),
+            "Cm": float(other.totals.Cm),
+            "converged": bool(other.converged),
+            "alpha_deg": float(np.degrees(other.condition.alpha)) if other.condition is not None else float("nan"),
+        },
+        "delta_cl": float(delta_cl),
+        "differ": bool(differs),
+    }
 
 
 def __getattr__(name: str):
