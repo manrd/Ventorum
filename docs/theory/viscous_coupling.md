@@ -451,9 +451,10 @@ $\mathbf V=\mathbf V_\infty-\boldsymbol\Omega\times(\mathbf x-\mathbf x_{\rm ref
 [m/s] (quasi-steady), with $\mathbf x_{\rm ref}$ [m] the moment reference
 point. The section incidence and the normal start use the projection of
 $\mathbf V$ on the section plane. The Reynolds number uses $|\mathbf V|$
-instead of $V_\infty$. The wake direction follows the local onset when it
-turns away from the chord. With zero rates the result is bit for bit the
-unrated result.
+instead of $V_\infty$. In free air the wake direction follows the local
+onset when it turns away from the chord. In ground effect it keeps the
+free-stream direction of the steady wake, which does not depend on the
+rates. With zero rates the result is bit for bit the unrated result.
 
 ## Parasite-drag build-up
 
