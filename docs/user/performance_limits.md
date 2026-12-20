@@ -210,10 +210,11 @@ A full tuner run with Numba also measures the dense LU step of the 3D panel
 method on the CPU with SciPy and PyTorch at the panel workload sizes: the
 work copy, the factorization and the solve of the three symmetric unit
 onsets of a real panel system, with the default thread count and with 4
-threads. This CPU step needs no GPU. A run without a usable GPU measures
-only this step: it writes the CPU LU choice, and the panel device keeps the
-fixed crossover above (no panel cost model). With a usable GPU the same run
-also measures the cold panel solves above. The tuner writes PyTorch to
+threads. This CPU step needs no GPU. For the panel method, a run without a
+usable GPU or with `--no-gpu` measures only the CPU LU step: it writes the
+CPU LU choice, and the panel device keeps the fixed crossover above (no
+panel cost model). With a usable GPU the same run also measures the cold
+panel solves above. The tuner writes PyTorch to
 `settings.gpu.panel3d.cpu_lu` (or `settings.panel3d.cpu_lu`) only if it is
 faster at the largest size with both thread counts; otherwise it writes
 SciPy. Without a profile entry, SciPy is the default.
