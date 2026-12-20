@@ -259,6 +259,12 @@ def check_gradients(
     seed: int = 0,
     method: str = "auto",
     node_step: float | None = None,
+    coupling: str | None = None,
+    polars: Any = None,
+    decambering: str = "one_variable",
+    max_iter: int = 50,
+    tol: float = 1e-6,
+    relaxation: float = 1.0,
 ) -> dict:
     """Check adjoint gradients against Richardson finite differences.
 
@@ -313,6 +319,19 @@ def check_gradients(
     node_step : float or None, optional
         Finite-difference step for node directions [m]. If None (default),
         1e-3 of the smallest core radius of the lattice is used.
+    coupling : str or None, optional
+        Viscous coupling of the gradient and the finite differences: None
+        (default, inviscid) or ``"v1"`` (see
+        :func:`ventorum.sensitivity.gradients`). The finite differences then
+        solve the coupling (:func:`ventorum.viscous.alpha_correction.solve_viscous`)
+        with the same settings. *polars* is required.
+    polars : object, optional
+        Section polars of the V1 coupling.
+    decambering : str, optional
+        Decambering mode of the V1 coupling.
+    max_iter, tol, relaxation : int, float, float, optional
+        Settings of the V1 coupling solve. Use a tight *tol* (for example
+        1e-12): the finite differences of a loosely converged solve are noisy.
 
     Returns
     -------
@@ -410,11 +429,25 @@ def check_gradients(
         st.tolerance = min(st.tolerance, 1e-12)
     ac = Aircraft(name="SingleWing", surfaces=[geometry]) if isinstance(geometry, LiftingSurface) else geometry
     axes = "body"
-    grad_res = gradients(ac, condition, st, outputs=outs, wrt=ins, axes=axes, method=method)
+
+    def _production(ac_: Any, condition_: Any, st_: Any) -> Any:
+        """Solve the production problem (inviscid or the viscous coupling)."""
+        if coupling is None:
+            return vt.analyze(ac_.clone(), condition_, st_.clone())
+        from ventorum.viscous.alpha_correction import solve_viscous
+
+        model = "vlm" if canonical == "vlm" else "llt"
+        return solve_viscous(ac_.clone(), condition_, st_.clone(), polars, model=model,
+                             decambering=decambering, max_iter=max_iter, tol=tol,
+                             relaxation=relaxation)
+
+    grad_res = gradients(ac, condition, st, outputs=outs, wrt=ins, axes=axes, method=method,
+                         coupling=coupling, polars=polars, decambering=decambering,
+                         max_iter=max_iter, tol=tol, relaxation=relaxation)
     jac = grad_res.jacobian
     if rtol is None:
         rtol = RTOL_FLOAT64 if grad_res.precision_gradient == "float64" else RTOL_FLOAT32
-    base_res = vt.analyze(ac.clone(), condition, st.clone())
+    base_res = _production(ac, condition, st)
     prec = str(base_res.details.get("precision", "float64"))
     eps = float(np.finfo(np.float32 if prec == "float32" else np.float64).eps)
     rng = np.random.default_rng(seed)
@@ -440,7 +473,7 @@ def check_gradients(
     def _evaluate(geometry_pert: Any, condition_pert: Any, input_name: str, step: float) -> dict[str, float]:
         # One production solve per evaluation. The topology check uses the
         # lattice of that solve (before, the lattice was built a second time).
-        res = vt.analyze(geometry_pert.clone(), condition_pert, st.clone())
+        res = _production(geometry_pert, condition_pert, st)
         if base_topo is not None:
             pert_lat = res.details.get("lattice")
             pert_topo = shared_hinge_topology(pert_lat)

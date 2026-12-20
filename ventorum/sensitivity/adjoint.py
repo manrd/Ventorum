@@ -2459,6 +2459,12 @@ def gradients(
     wrt: tuple[str, ...] = ("alpha", "nodes"),
     axes: str = "body",
     method: str = "auto",
+    coupling: str | None = None,
+    polars: Any = None,
+    decambering: str = "one_variable",
+    max_iter: int = 50,
+    tol: float = 1e-6,
+    relaxation: float = 1.0,
 ) -> GradientResult:
     """Compute exact gradients of scalar solver outputs by the discrete adjoint.
 
@@ -2503,6 +2509,21 @@ def gradients(
         (the compiled vector-Jacobian-product kernels) or ``"reference"``
         (the PyTorch reference copy). All paths give the same gradients to
         round-off.
+    coupling : str or None, optional
+        Viscous coupling of the solve: None (default, inviscid), ``"v1"``
+        (the alpha-correction coupling, see
+        :func:`ventorum.viscous.alpha_correction.solve_viscous`) or
+        ``"v2_strip_ibl"`` (refused: no adjoint yet). With ``"v1"`` the
+        inputs are ``"alpha", "beta", "V_inf", "rho", "h", "sections",
+        "controls", "reference"`` and ``polars`` is required; ``"nodes"``,
+        ``"planform"``, ``"mach"`` and the rates are refused in this stage.
+    polars : object, optional
+        Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
+    decambering : str, optional
+        Decambering mode of the V1 coupling: ``"one_variable"`` (default) or
+        ``"two_variable"``. ``"moment_only"`` and ``"fixed_lift"`` are refused.
+    max_iter, tol, relaxation : int, float, float, optional
+        Settings of the V1 coupling solve.
 
     Returns
     -------
@@ -2524,6 +2545,19 @@ def gradients(
         if o in VECTOR_OUTPUTS:
             raise ValueError(
                 f"Output {o!r} is a vector output; use gradient_vjp with seeds.")
+    if coupling is not None:
+        if polars is None:
+            raise ValueError("The V1 coupling needs the section polars ('polars').")
+        if coupling != "v1":
+            raise GradientScopeError(
+                f"The viscous adjoint of coupling {coupling!r} is not available yet; "
+                "only 'v1' is (see the notes of the gradient documentation).")
+        from ventorum.sensitivity.viscous import viscous_gradients
+
+        return viscous_gradients(
+            geometry, condition, settings, polars=polars, outputs=outs, wrt=ins, axes=axes,
+            method=method, decambering=decambering, max_iter=max_iter, tol=tol,
+            relaxation=relaxation)
     prep = _prepare_case(geometry, condition, settings, axes, ins, outs, method)
 
     def _make(outputs: dict) -> list:

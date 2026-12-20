@@ -191,6 +191,50 @@ lift from the table at the section angle of the solve. When the polar gives
 `Cl_circulation_data`, the residual uses the cubic for circulation lift and the
 Newton Jacobian uses its derivative. Otherwise both use the cubic for `Cl_data`.
 
+### Viscous coupling (V1)
+
+The V1 coupling ([Viscous alpha correction](viscous_alpha_correction.md)) adds the
+decambering correction `delta` to the lattice. The strip residual is
+
+```text
+r_i = cl_inv_i - Cl_v_i(alpha_v_i) + cl_offset_i
+cl_inv = S A^-1 (rhs + B delta) scale,   alpha_v = alpha0 + cl_inv / a_sec + delta
+```
+
+with `S` the strip sums, `B` the right-hand-side change per unit correction, `scale`
+the strip factor `2 / (V c)`, `Cl_v` the section polar and `a_sec`, `alpha0`,
+`cl_offset` the section relation of the coupling. The Jacobian of the Newton step is
+`J = dr/ddelta`. At the converged `delta*` the implicit-function theorem gives
+
+```text
+d f / d x = df/dx|delta - lambda . dr/dx,   J^T lambda = (df/ddelta)^T.
+```
+
+The derivative at fixed correction is the adjoint of the coupled system
+`R1 = A g - rhs - B delta` and `r(delta, g, x) = 0`. Its block adjoint solves
+
+```text
+(J + r_g A^-1 B)^T lambda_2 = (df/ddelta)^T + (A^-1 B)^T (df/dg)^T
+A^T lambda_1 = (df/dg)^T - r_g^T lambda_2
+```
+
+with one transposed lattice solve and one dense solve of the small `J` (the
+number of independent strips, or twice it with two variables). `J + r_g A^-1 B`
+is the Jacobian of the production Newton step, so a converged state gives it
+directly. The lattice part of the derivative is the differentiable reference copy
+of the lattice; the section relation and the correction column `B` are
+differentiated by central differences of the production functions on the
+perturbed lattice (a few lattice builds, no extra coupling solve).
+
+The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
+`"reference"` of the vortex lattice and the lifting line, with one-variable
+decambering. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`,
+`"mach"` and the body rates are refused with a reason in this stage. A
+non-converged state is refused. Each gradient carries a validity record in its
+notes: post-stall strips (the branch may not be unique), the table ends
+(one-sided), bridged polar gaps, extended live polars, more than one converged
+branch, an ill-conditioned `J`, and the frozen polar selection.
+
 ### Lifting-line node gradients
 
 The quarter-chord points of a lifting line can lie on the extended lines of

@@ -238,6 +238,60 @@ do not depend on the step from 1e-8 m to 1e-3 m (`tests/test_core_node_gradients
 A result note states the remaining limits of the lifting-line model when the lifting
 line returns node or planform gradients.
 
+## Viscous coupling gradients
+
+`coupling="v1"` extends the gradients to the V1 viscous coupling
+([Viscous alpha correction](../theory/viscous_alpha_correction.md)): pass the section
+polars with `polars`. The coupling solve is the implicit function; its small dense
+Jacobian and the existing lattice adjoint give the gradient, without finite
+differences of the coupling.
+
+```python
+import numpy as np
+import ventorum as vt
+
+vwing = vt.LiftingSurface(
+    name="Wing",
+    semi_span=4.0,
+    sections=[
+        vt.WingSection(y_frac=0.0, chord=1.0),
+        vt.WingSection(y_frac=1.0, chord=1.0),
+    ],
+)
+alpha = np.radians(np.linspace(-10.0, 25.0, 141))
+stall = np.radians(10.0)
+cl = np.where(alpha <= stall, 2 * np.pi * alpha, 2 * np.pi * stall - 1.5 * (alpha - stall))
+cd = np.where(alpha <= stall, 0.01 + 0.005 * alpha**2,
+              0.01 + 0.005 * stall**2 + 0.4 * (alpha - stall))
+polar = vt.TabulatedAirfoil(name="StallingPolar", alpha=alpha, Cl_data=cl, Cd_data=cd, Re=1e6)
+vcondition = vt.FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+vsettings = vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=2)
+
+vresult = vt.gradients(
+    vwing, vcondition, vsettings,
+    outputs=("CL", "CD", "Cm"),
+    wrt=("alpha",),
+    coupling="v1",
+    polars=polar,
+)
+print(f"dCL/dalpha = {vresult.jacobian['CL']['alpha']:.4f} per rad")
+```
+
+The supported inputs are `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"` and
+`"reference"`, for the vortex lattice and the lifting line, with one-variable
+decambering. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`
+and the body rates raise `GradientScopeError` with the reason in this stage.
+`decambering="two_variable"`, `"moment_only"` and `"fixed_lift"` are refused too.
+Vector outputs (`gradient_vjp`) are not available for the coupling in this stage.
+
+The call refuses a coupling that did not converge, and a converged state at a fold of
+the decambering loop (a singular Jacobian). Read the notes: they record the post-stall
+strips (the branch may not be unique), the strips at a table end (one-sided gradient),
+bridged polar gaps, extended live polars, more than one converged branch, an
+ill-conditioned Jacobian and the frozen polar selection. `check_gradients` takes the
+same keywords; use a tight coupling `tol` (for example 1e-12) so that the finite
+differences are not noisy.
+
 ## Trust
 
 The reference copy also gives the output values. `forward_mismatch` reports the largest
