@@ -1394,6 +1394,11 @@ _PANEL_MARCH_PROPS = {
     "panel_chord_spacing": {"type": "string", "enum": ["cosine", "uniform"],
                             "description": "Chordwise panel spacing. Default 'cosine'."},
     "panel_wake_length_m": _num("Length of the steady panel wake [m].", exclusiveMinimum=0),
+    "panel_gust_froude_krylov": {
+        "type": "boolean",
+        "description": "True adds the Froude-Krylov load of a uniform gust to the panel march. "
+                       "False (default) keeps the previous results.",
+    },
 }
 _MARCH_SETTINGS_SCHEMA = _obj({
     **{key: prop for key, prop in SETTINGS_PROPS.items() if key != "section_point"},
@@ -1429,6 +1434,8 @@ def parse_march_settings(spec: Any) -> SolverSettings:
             setattr(s, key, string(d[key], f"settings.{key}", _PANEL_MARCH_PROPS[key]["enum"]))
     if "panel_wake_length_m" in d:
         s.panel_wake_length = number(d["panel_wake_length_m"], "settings.panel_wake_length_m", exclusive_min=0)
+    if "panel_gust_froude_krylov" in d:
+        s.panel_gust_froude_krylov = boolean(d["panel_gust_froude_krylov"], "settings.panel_gust_froude_krylov")
     return s
 
 

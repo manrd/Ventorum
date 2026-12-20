@@ -147,6 +147,33 @@ def test_only_time_march_schemas_add_panel_settings():
             assert props["resolution"]["exclusiveMinimum"] == 0
 
 
+def test_agent_march_exposes_the_froude_krylov_setting():
+    """The opt-in gust term reaches the march through the agent, and its value is checked."""
+    from ventorum.agent.schemas import parse_march_settings
+
+    assert parse_march_settings({"solver": "panel3d",
+                                 "panel_gust_froude_krylov": True}).panel_gust_froude_krylov is True
+    gust = {"kind": "one_minus_cosine", "amplitude_m_s": 0.5, "length_m": 2.0}
+    args = {"wing": WING, "flight_condition": FC, "n_steps": 3, "gust": gust,
+            "settings": {**SETTINGS, "panel_gust_froude_krylov": True}}
+    out = call_tool("time_response", args)
+    assert out["status"] == "success", out
+    ac, fc = build_aircraft_from_spec(wing=WING), build_flight_condition_from_spec(FC)
+    on = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend="numpy",
+                           panel_gust_froude_krylov=True)
+    expected = vt.time_response(ac, fc, on, n_steps=3, gust=vt.one_minus_cosine(0.5, 2.0, "vertical"))
+    for field in ("CL", "CD", "CY", "Cl", "Cm", "Cn"):
+        np.testing.assert_allclose(out[field], getattr(expected, field), rtol=1e-12, atol=1e-14)
+    assert out["trust_notes"] == expected.trust_notes
+    # The setting reaches the march: the non-uniform gust note appears only with it on.
+    assert any("Froude-Krylov" in note for note in out["trust_notes"])
+    off = call_tool("time_response", {**args, "settings": {**SETTINGS, "panel_gust_froude_krylov": False}})
+    assert not any("Froude-Krylov" in note for note in off["trust_notes"])
+    # A non-boolean is refused, as in the Python API.
+    refused = call_tool("time_response", {**args, "settings": {**SETTINGS, "panel_gust_froude_krylov": "true"}})
+    assert refused["status"] == "error" and refused["error"]["type"] == "invalid_input", refused
+
+
 @pytest.mark.parametrize("extra", [
     {"resolution": False},
     {"resolution": 0.0},
