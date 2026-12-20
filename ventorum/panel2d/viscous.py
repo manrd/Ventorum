@@ -501,8 +501,8 @@ class ViscousResult:
         minimally opened section (``opened_edge``: its Cl, Cd and Cm [-], the
         ``gap`` [fraction of the chord], the ``route``, ``converged``, the
         ``nearest_branch`` ("primary" or "other") and the ``distances`` to
-        both, each the largest of |dCl|, |dCd| and |dCm|; a failed solve has
-        a ``reason`` instead of the loads) and the
+        both, each the largest absolute difference of Cl, Cd or Cm; a failed
+        solve has a ``reason`` instead of the loads) and the
         work of the check (``check_work``: the ``route`` of the other start
         and its ``newton_iterations``, ``linear_solves`` and
         ``newton_solves`` [-], which are not in the public counters; the work

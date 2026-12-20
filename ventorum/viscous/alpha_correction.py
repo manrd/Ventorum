@@ -775,9 +775,8 @@ class _StripPolars:
             Expansion of a solved-strip array to all strips of the reported
             lattice (the mirror of the symmetry). With it, the count of the
             note uses the same strips as the details record
-            ``two_solution_strips`` (see :meth:`ventorum.viscous.alpha_correction
-            .ViscousCorrection.solve`). Without it, the note counts the solved
-            strips.
+            ``two_solution_strips`` of the coupling results. Without it, the
+            note counts the solved strips.
 
         Returns
         -------
