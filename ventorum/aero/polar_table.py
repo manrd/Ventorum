@@ -118,7 +118,8 @@ class _SourcePolar(TabulatedAirfoil):
         """Attach the original request [deg] without changing the source data."""
         result = cls(name=polar.name, alpha=polar.alpha, Cl_data=polar.Cl_data,
                      Cd_data=polar.Cd_data, Cm_data=polar.Cm_data, Re=polar.Re,
-                     Cl_circulation_data=polar.Cl_circulation_data, gap_mask=polar.gap_mask)
+                     Cl_circulation_data=polar.Cl_circulation_data, gap_mask=polar.gap_mask,
+                     two_solution_rating=getattr(polar, "two_solution_rating", None))
         result.provider = provider
         result.requested_deg = np.unique(requested_deg)
         result.inputs = inputs

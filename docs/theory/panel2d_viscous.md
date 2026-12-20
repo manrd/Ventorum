@@ -914,6 +914,142 @@ adds. The default coordinates can thus hide a change of mesh.
 If the two starts give different loads on the same mesh, check the
 wake mass defect and the loads on a finer mesh.
 
+### The two-solution check
+
+The solver flags a closed sharp-edge angle with two converged solutions.
+When a solve at such an edge converges, it solves the same case once more
+from the other start route that it has:
+
+- after a warm start (an angle of a sweep), a cold start at the angle: the
+  angle probe from the quasi-simultaneous first estimate; when that does
+  not converge, the cold path of the angle;
+- after a cold start (a single angle), a warm start from the angle 1 deg
+  below, then from 2 deg below (each seed is solved cold). The seed
+  distance changes the branch that the warm start reaches: on a closed
+  NACA 4412 (160 panels, Re 1e6, 8 deg) the 1 deg seed keeps the cold
+  solution and the 2 deg seed reaches the sweep solution; at 240 panels
+  and 6 deg it is the reverse. The check tries each step until one finds a
+  second solution.
+
+A section is a closed sharp edge when the layout marks it sharp (the gap
+is at most `SHARP_TE_GAP` of the chord, and the solver closes it). A blunt
+edge or an open gap keeps its present path and results.
+
+The option `check_two_solutions` (default True) turns the check on and off
+on every entry point: `solve_viscous`, `solve_viscous_batch` (the field of
+`ViscousCase`), `solve_viscous_flapped`, the live 2D polar source and the
+agent airfoil polar tool. With False, a closed sharp edge gets no check,
+and the reason of each converged angle ends with "not checked for a second
+converged solution". An open or blunt edge is never checked, so it never
+gets that note. The check adds work but does not change the returned
+loads: the default results are the same.
+
+The comparison uses Cl, Cd and Cm. Two solves of one route agree to the
+round-off of the solver: the largest difference in the sample was 3e-11
+(closed NACA 0012, 2412 and 4412, 160 and 240 panels, Re 5e5 and 1e6,
+4 to 8 deg, both routes). Two discrete solutions differ much more: 2.7e-2
+to 9.2e-2 in Cl on the four cases reproduced in the tests (the recorded
+study reports paired differences up to 9.2e-2). `TWO_SOLUTION_TOL` = 1e-4
+is 100 times the Newton tolerance (1e-6). It is far above the same-route
+round-off and far below the branch differences.
+
+A pair above this limit is always flagged, with the note and both results.
+Its trust rating is graded. The rating is `UNRELIABLE` when Cl, Cd or Cm
+differs by more than `max(1 % of |value|, absolute limit)`, with the
+absolute limits 0.01 (Cl, the owner's rule), 1e-4 (Cd) and 2e-3 (Cm). The
+absolute limits come from a matrix scan of the branch pairs (three
+sections, 160 and 240 panels, Re 5e5 and 1e6, 0 to 8 deg, original and
+repaneled grids, a sweep and a single solve): the largest branch
+differences were 9.2e-2 (Cl), 9.0e-4 (Cd) and 2.0e-2 (Cm), and each
+absolute limit is a tenth of its largest value, the ratio of the owner's
+Cl floor (1e-2 against 9.2e-2). Below the limits the rating is `MODERATE`
+(one step below the highest rating) and the differences are an
+uncertainty of the loads.
+
+The other start's solution counts only when it passes the acceptance tests
+that the solver applies to its own rows (`_acceptance_note`): the
+near-wake sawtooth of the false-branch detection (`wake_sawtooth_note`,
+the test that restarts an angle in `_qs_restart` and
+`restart_false_branches`) and the transition rule
+(`transition_rule_note`). The sawtooth test is applied to the wake
+momentum thickness and to the wake mass defect, the second variable of the
+solved wake state. An odd-even pattern of the mass defect can leave the
+momentum thickness smooth: on the warm start from 1 deg of NACA 0012
+(160 panels, Re 1e6, 2 deg) the momentum-thickness index is 0.04 and the
+mass-defect index 0.54 (limit 0.3). The solver does not apply the
+mass-defect part of the sawtooth test to its own rows yet: its own rows
+pass only the momentum-thickness test. A study will decide whether the
+solver applies the mass-defect test to its own rows. The other solutions of the four known
+pairs have mass-defect indices of at most 0.11, and the largest value on
+any row of those four pairs is 0.24 (the primary of NACA 0012, 240 panels,
+4 deg). An other solution that fails a test is not a second solution: the
+angle gets no note, and `details["rejected_other"]` records its route, the
+reason and its loads, so the work stays visible. The checks inside the
+Newton solve (stagnation station rule, sharp-edge wake source) have
+already passed for any converged result.
+
+After a flag, the check also solves the minimally opened section: the
+upper trailing-edge node moves along the outward normal of the
+trailing-edge bisector until the gap is `OPENED_EDGE_GAP` = 1.01e-4 of the
+chord (1 % above `SHARP_TE_GAP`, so the edge is blunt and the inviscid
+system is regular). The solve repeats the start route of the primary row:
+a cold start at the angle, or a cold start at the warm-start angle and a
+warm start to the angle. The entry is information only: it does not
+change the public loads, the trust rating, the spread or the V1 trust,
+and its work is in `check_work`, not in the public counters. A study of
+the opening found that a small gap gives one solution, but it is not a
+reliable arbiter of which closed-edge solution is correct: the nearest
+branch depends on the gap and on the opening mode, and in some cases the
+opened solution is far from both closed-edge solutions.
+
+The flag keeps the public loads of the route that the solver used: a case
+with one solution does not change. The reason of the angle names both
+solutions and their routes. `details["two_solutions"]` holds:
+
+- `trust_rating`: `UNRELIABLE` or `MODERATE` (the graded rating above);
+- `tolerance`: the comparison limit of Cl, Cd and Cm
+  (`TWO_SOLUTION_TOL`, 1e-4);
+- `limits`: the graded limit of Cl, Cd and Cm [-];
+- `spread`: the absolute differences of Cl, Cd and Cm between the two
+  solutions [-];
+- `uncertainty`: the same differences, when the rating is `MODERATE`;
+- `selected_route`: the start route that the public loads keep;
+- `note`: the reason text of the flag, with the sentence on the opened
+  section;
+- `primary` and `other`: the full results of the two starts, as row dicts
+  with the fields of the result class (loads, distributions, status and
+  reason of each);
+- `opened_edge`: the minimally opened section: its `Cl`, `Cd`, `Cm`, its
+  `gap` [fraction of chord], its `route`, its `converged`, its
+  `nearest_branch` (`primary` or `other`) and its `distances` (the largest
+  of |dCl|, |dCd| and |dCm| to each closed-edge solution). A failed solve
+  has `converged: False` and its `reason` instead of the loads;
+- `check_work`: the work of the check, with the `route` of the other start
+  and its `newton_iterations`, `linear_solves` and `newton_solves`; the
+  work of the opened section is added to these counters.
+
+An other solution that fails an acceptance test is recorded as
+`details["rejected_other"]` instead: its `route`, `reason`, `Cl`, `Cd`,
+`Cm` and work counters. The angle is not flagged.
+
+That work is not part of the public work
+counters. It can be a large part of the cost of a closed sharp-edge solve
+(the check solves the case at least once more). A polar sweep keeps the
+solution of the continuation from the neighbouring angle. The live 2D
+polar source keeps a flagged angle with that solution: the polar field
+`two_solution_rating` holds the rating of each flagged angle
+(`TabulatedAirfoil`), and no gap is made for it. The V1 coupling adds a
+trust note that names the surface, the section polar and the flagged
+angles. A strip that reads an interval with a flagged end gets the
+penalty of the polar range rule at the UNRELIABLE level (0.30 times the
+larger fraction of span or absolute lift), or a rating one step lower at
+a smaller level. A `PolarTable` keeps the loads of the flagged angles but
+not the rating. An array result has
+`details = {}` when no angle has details, and one dict per angle otherwise.
+
+The check finds a second solution only when the tried route reaches it.
+It cannot prove that a solution is unique.
+
 ## Transition near the leading edge
 
 A value of zero in `xtr` requests a trip at the leading edge on that side.

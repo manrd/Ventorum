@@ -220,6 +220,15 @@ def _pchip_cache(af: TabulatedAirfoil) -> _PchipCache:
     return cache
 
 
+#: Order of the trust ratings, from the worst to the best (see :class:`TrustScore`).
+TRUST_RATING_ORDER = ("UNRELIABLE", "LOW", "MODERATE", "HIGH")
+
+
+def _rating_rank(rating: str) -> int:
+    """Return the position of a trust rating in :data:`TRUST_RATING_ORDER` (0 is the worst)."""
+    return TRUST_RATING_ORDER.index(rating)
+
+
 @dataclass(slots=True)
 class TabulatedAirfoil:
     """Nonlinear aerodynamic model from polar-data tables.
@@ -265,6 +274,16 @@ class TabulatedAirfoil:
         strictly inside a bridged interval gives a RuntimeWarning, once
         per polar. None (default) or no True value means no known gap
         (for example a polar file written before the mask existed).
+    two_solution_rating : np.ndarray | None
+        Trust rating of the two-solution flag at each angle (optional):
+        one entry per angle of the table, in the order of the given
+        angles, None where the angle has no flag. The values are the trust
+        rating names of :class:`TrustScore` ("UNRELIABLE" for a large
+        spread of the two solutions, a lower rating for a small one; see
+        :func:`ventorum.panel2d.viscous.two_solution_limits`). The table
+        sorts and merges it with the angles (a repeated angle keeps the
+        worst rating). The loads at a flagged angle depend on the start
+        route of the source. See :meth:`two_solution_rating_at`.
     """
 
     name: str = "Tabulated Airfoil"
@@ -275,12 +294,14 @@ class TabulatedAirfoil:
     Re: float | None = None
     Cl_circulation_data: np.ndarray | None = None
     gap_mask: np.ndarray | None = None
+    two_solution_rating: np.ndarray | None = None
     _gap_warned: bool = field(default=False, init=False, repr=False)
     _cached_a0: float | None = field(default=None, init=False, repr=False)
     _cached_alpha_L0: float | None = field(default=None, init=False, repr=False)
     _interp: dict | None = field(default=None, init=False, repr=False)
     _prepared_arrays: tuple | None = field(default=None, init=False, repr=False)
     _prepared_circulation: np.ndarray | None = field(default=None, init=False, repr=False)
+    _prepared_two_solution: np.ndarray | None = field(default=None, init=False, repr=False)
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
@@ -293,6 +314,7 @@ class TabulatedAirfoil:
             object.__setattr__(self, "_cached_alpha_L0", None)
             object.__setattr__(self, "_prepared_arrays", None)
             object.__setattr__(self, "_prepared_circulation", None)
+            object.__setattr__(self, "_prepared_two_solution", None)
 
     def __post_init__(self) -> None:
         # Initialisation does not prepare arrays; they are prepared on first use.
@@ -311,6 +333,8 @@ class TabulatedAirfoil:
             Re=self.Re,
             Cl_circulation_data=_copy_table(self.Cl_circulation_data),
             gap_mask=None if self.gap_mask is None else np.array(self.gap_mask, dtype=bool),
+            two_solution_rating=(None if self.two_solution_rating is None
+                                 else np.array(self.two_solution_rating, dtype=object)),
         )
         inst._cached_a0 = self._cached_a0
         inst._cached_alpha_L0 = self._cached_alpha_L0
@@ -355,11 +379,26 @@ class TabulatedAirfoil:
                     f"TabulatedAirfoil {self.name!r}: {key} has {arr.size} values, alpha has {n}."
                 )
             arrs[key] = arr
+        ratings = None
+        if self.two_solution_rating is not None:
+            ratings = np.atleast_1d(np.asarray(self.two_solution_rating, dtype=object))
+            if ratings.size != n:
+                raise ValueError(
+                    f"TabulatedAirfoil {self.name!r}: two_solution_rating has {ratings.size} values, alpha has {n}."
+                )
+            for value in ratings:
+                if value is not None and value not in TRUST_RATING_ORDER:
+                    raise ValueError(
+                        f"TabulatedAirfoil {self.name!r}: two_solution_rating value {value!r} is not one of "
+                        f"{TRUST_RATING_ORDER}."
+                    )
 
         if n > 1:
             order = np.argsort(a, kind="stable")
             a = a[order]
             arrs = {k: (None if v is None else v[order]) for k, v in arrs.items()}
+            if ratings is not None:
+                ratings = ratings[order]
             uniq, inverse, counts = np.unique(a, return_inverse=True, return_counts=True)
             if uniq.size < n:
                 warnings.warn(
@@ -372,11 +411,21 @@ class TabulatedAirfoil:
                     k: (None if v is None else np.bincount(inverse, weights=v) / counts)
                     for k, v in arrs.items()
                 }
+                if ratings is not None:
+                    # The loads of a repeated angle are averaged: keep the worst rating.
+                    worst = np.full(uniq.size, None, dtype=object)
+                    for value, slot in zip(ratings, inverse):
+                        if value is None:
+                            continue
+                        if worst[slot] is None or _rating_rank(value) < _rating_rank(worst[slot]):
+                            worst[slot] = value
+                    ratings = worst
 
         cl = arrs["Cl_data"]
         cd = arrs["Cd_data"]
         cm = arrs["Cm_data"]
         self._prepared_circulation = arrs["Cl_circulation_data"]
+        self._prepared_two_solution = ratings
         self._prepared_arrays = (a, cl, cd, cm)
         return self._prepared_arrays
 
@@ -443,6 +492,62 @@ class TabulatedAirfoil:
             safe = np.clip(idx, 0, max(mask.size - 1, 0))
             out = valid & (a > table[safe]) & mask[safe]
         return out if np.ndim(alpha) else bool(out)
+
+    def two_solution_rating_at(self, alpha: float | np.ndarray) -> str | None:
+        """Return the worst two-solution rating of the interval ends that hold *alpha* [rad].
+
+        The table clamps a lookup outside its range to the end value, so the
+        nearest angle (the first or the last) counts there. A read exactly at
+        a knot counts that knot and the interval above it (not the interval
+        below). None when the polar has no two-solution flag near *alpha*.
+
+        Parameters
+        ----------
+        alpha : float or np.ndarray
+            Angle of attack [rad].
+
+        Returns
+        -------
+        str or None
+            The worst rating (see :data:`TRUST_RATING_ORDER`) of the ends
+            of the interval that holds *alpha*, or None.
+        """
+        a = self._prepare_arrays()[0]
+        ratings = self._prepared_two_solution
+        if ratings is None or a.size == 0:
+            return None
+        x = np.asarray(alpha, dtype=float)
+        j = np.searchsorted(a, x, side="right") - 1
+        out = np.full(x.shape, None, dtype=object)
+        for flat in range(x.size):
+            k = int(j.flat[flat])
+            ends = [e for e in (k, k + 1) if 0 <= e < a.size]
+            values = [ratings[e] for e in ends if ratings[e] is not None]
+            if values:
+                out.flat[flat] = min(values, key=_rating_rank)
+        return out if np.ndim(alpha) else out.item()
+
+    def two_solution_angles(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return the flagged angles of the table and their ratings.
+
+        Returns
+        -------
+        tuple of numpy.ndarray or None
+            The angles [rad] with a two-solution flag and their trust
+            ratings, in table order. None when no angle is flagged.
+        """
+        ratings = self._prepared_two_solution
+        if ratings is None:
+            # Prepare the table (sort and merge) before reading the ratings.
+            self._prepare_arrays()
+            ratings = self._prepared_two_solution
+        if ratings is None:
+            return None
+        index = np.flatnonzero(np.array([r is not None for r in ratings], dtype=bool))
+        if index.size == 0:
+            return None
+        table = self._prepare_arrays()[0]
+        return table[index], np.asarray([ratings[k] for k in index], dtype=object)
 
     def _check_gap(self, alpha) -> None:
         """Warn once per polar when a lookup is inside a bridged interval."""
@@ -571,7 +676,8 @@ class TabulatedAirfoil:
 
 
 # Fields of TabulatedAirfoil whose change clears the cached interpolation.
-_TABLE_FIELDS = frozenset({"alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"})
+_TABLE_FIELDS = frozenset({"alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data",
+                          "two_solution_rating"})
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2474,15 +2580,17 @@ def _airfoil_to_dict(af: AirfoilType) -> dict:
         "Re": af.Re,
         "Cl_circulation": _table_to_json(af.Cl_circulation_data),
         "gap_mask": None if af.gap_mask is None else np.asarray(af.gap_mask, dtype=bool).tolist(),
+        "two_solution_rating": (None if af.two_solution_rating is None
+                                else [None if v is None else str(v) for v in af.two_solution_rating]),
     }
 
 
 def _airfoil_from_dict(d: dict) -> AirfoilType:
     """Deserialise an airfoil from a plain dict.
 
-    A file written before the keys ``"Cl_circulation"`` and ``"gap_mask"``
-    existed gives a polar without circulation lift data and without a gap
-    mask.
+    A file written before the keys ``"Cl_circulation"``, ``"gap_mask"`` and
+    ``"two_solution_rating"`` existed gives a polar without circulation lift
+    data, without a gap mask and without two-solution flags.
     """
     if d["type"] == "linear":
         return LinearAirfoil(
@@ -2496,6 +2604,7 @@ def _airfoil_from_dict(d: dict) -> AirfoilType:
                       ("Cm", "Cm_data"), ("Cl_circulation", "Cl_circulation_data")):
         _reject_boolean_numbers(d.get(key), f"airfoil: {name}")
     gap = d.get("gap_mask")
+    rating = d.get("two_solution_rating")
     return TabulatedAirfoil(
         name=d.get("name", ""),
         alpha=_table_from_json(d["alpha"]),
@@ -2505,6 +2614,7 @@ def _airfoil_from_dict(d: dict) -> AirfoilType:
         Re=d.get("Re"),
         Cl_circulation_data=_table_from_json(d.get("Cl_circulation")),
         gap_mask=None if gap is None else np.asarray(gap, dtype=bool),
+        two_solution_rating=None if rating is None else np.asarray(rating, dtype=object),
     )
 
 

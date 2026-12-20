@@ -6194,8 +6194,13 @@ def _polar_angles(
 
 def _check_airfoil_work(
     n_solves: int, max_iter: int, n_panels: int, *, source: str = "ventorum2d", steps: int = 0,
+    sharp: bool = False,
 ) -> None:
-    """Check the work at the requested angles, then include the longest continuation path."""
+    """Check the work at the requested angles, then include the longest continuation path.
+
+    ``sharp`` (a closed sharp trailing edge) adds the angle work budget of the
+    two-solution check, which runs at every converged angle of such an edge.
+    """
     if source == "xfoil":
         per_angle = max_iter * n_panels**2
         limit = MAX_CALL_WORK
@@ -6207,6 +6212,12 @@ def _check_airfoil_work(
         warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * max_iter
         # The false-branch restart has its own angle budget.
         iterations = viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)
+        if sharp:
+            # The two-solution check has its own angle work budget, and so has
+            # the minimally opened section that it solves after a flag (the
+            # worst case: every angle is flagged). Each of them can also run
+            # a continuation path, as the primary solve does.
+            iterations += 2 * (viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET))
         if steps:
             # Each of the two wake weights can require a cold start (three
             # initial states) and a separate budget for each path step.
@@ -6307,7 +6318,9 @@ def _polar_solver_notes(result, angles, converged) -> list[str]:
             # A validity note can contain several clauses. Keep the full
             # note, including the instruction about use of the loads.
             for part in reason.split("; "):
-                if part.startswith(("near-wake sawtooth:", "transition rule:", "Forced transition at ", "chord Re = ")):
+                if part.startswith(("near-wake sawtooth:", "transition rule:", "two converged solutions",
+                                    "not checked for a second converged solution",
+                                    "Forced transition at ", "chord Re = ")):
                     text = reason[reason.index(part):].rstrip(".")
                     notes.append(f"{label}: {text}.")
                     break
@@ -6333,6 +6346,7 @@ def airfoil_polar(
     chord_ref: float | None = None,
     moment_ref: list[float] | None = None,
     base_drag: bool = False,
+    check_two_solutions: bool = True,
 ) -> dict[str, Any]:
     """Lift, drag and pitching moment polar of an airfoil section.
 
@@ -6381,6 +6395,11 @@ def airfoil_polar(
         Add the base pressure loss of a blunt trailing edge to ``Cd`` [-].
         Transfer this force to ``moment_ref`` for ``Cm`` [-]. Default False.
         Only with ``source="ventorum2d"``.
+    check_two_solutions : bool, optional
+        Check each converged angle of a closed sharp trailing edge for a
+        second converged solution. Default True. False saves that work; the
+        reason of the angle then says that it was not checked. Only with
+        ``source="ventorum2d"``.
 
     Returns
     -------
@@ -6395,6 +6414,7 @@ def airfoil_polar(
     """
     from ventorum.aero.polar_cache import PolarCache
     from ventorum.aero.polar_source import XfoilPolarSource
+    from ventorum.panel2d.solver import panel_layout
     from ventorum.panel2d.viscous import _UnitChordTransition, solve_viscous
     from ventorum.utils.parallel import blas_single_thread
 
@@ -6417,10 +6437,19 @@ def airfoil_polar(
     chord_in = None if chord_ref is None else _prop_number(chord_ref, "chord_ref", props)
     moment_in = _parse_moment_ref(moment_ref, props)
     base_drag = boolean(base_drag, "base_drag")
+    check_two_solutions = boolean(check_two_solutions, "check_two_solutions")
 
     n_solves = len(alphas)  # one flap and one height per call
-    _check_airfoil_work(n_solves, iters, n_pan, source=src_name)
     shape = _parse_section(section).normalized()
+    solved = None
+    if src_name != "xfoil":
+        solved = shape.repanel(n_panels=n_pan)
+        # The flapped shape holds the reference geometry of the section before the deflection.
+        if flap_tup is not None:
+            solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
+    # The two-solution check runs at each converged angle of a closed sharp edge.
+    sharp = solved is not None and check_two_solutions and bool(panel_layout([solved.coords]).sharp[0])
+    _check_airfoil_work(n_solves, iters, n_pan, source=src_name, sharp=sharp)
 
     if src_name == "xfoil":
         if base_drag:
@@ -6462,15 +6491,11 @@ def airfoil_polar(
         ref_out: dict[str, Any] = {"chord_ref": None, "moment_ref": None}
     else:
         chord_used, moment_used, ref_out = _reference_payload(shape, chord_in, moment_in)
-        solved = shape.repanel(n_panels=n_pan)
-        # The flapped shape holds the reference geometry of the section before the deflection.
-        if flap_tup is not None:
-            solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
         # The work estimate also solves a dense system for the zero-lift angle.
         with blas_single_thread():
             steps = _airfoil_path_steps(solved, alphas, chord_used, moment_used, h_val)
             if steps:
-                _check_airfoil_work(n_solves, iters, n_pan, steps=steps)
+                _check_airfoil_work(n_solves, iters, n_pan, steps=steps, sharp=sharp)
             res = solve_viscous(
                 solved,
                 np.asarray(alphas, dtype=float),
@@ -6486,6 +6511,7 @@ def airfoil_polar(
                 max_iter=iters,
                 tol=AIRFOIL_V2D_TOL,
                 base_drag=base_drag,
+                check_two_solutions=check_two_solutions,
                 backend="numpy",
             )
         res_alpha = np.atleast_1d(np.asarray(res.alpha, dtype=float))
@@ -6513,6 +6539,7 @@ def airfoil_polar(
             "max_iter": iters,
             "tol": AIRFOIL_V2D_TOL,
             "base_drag": base_drag,
+            "check_two_solutions": check_two_solutions,
         }
         warns = _polar_solver_notes(res, res_alpha, res_conv)
 

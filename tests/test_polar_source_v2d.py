@@ -155,6 +155,18 @@ def test_flagged_converged_angles_are_dropped(monkeypatch):
     assert polar.gap_mask is not None
 
 
+def test_strip_warnings_keeps_the_two_solution_note():
+    """The batch warning of a two-solution angle is matched to its row, not lost."""
+    from ventorum.aero.polar_source_v2d import _strip_warnings
+
+    text = ("solve_viscous_batch: alpha = 8 deg: two converged solutions at this closed sharp trailing edge: "
+            "cold start at the angle: Cl = 1.2, Cd = 0.01, Cm = -0.07; warm start from 6 deg: "
+            "Cl = 1.1, Cd = 0.01, Cm = -0.06. Trust rating UNRELIABLE.")
+    row = SimpleNamespace(converged=True, alpha=8.0, reason=text.removeprefix("solve_viscous_batch: "))
+    note = UserWarning(text)
+    assert _strip_warnings([[row]], [note]) == [[note]]
+
+
 def test_protocol_keyword_call_works(fake_solver):
     """Regression: polar(*args) refused section=, Re= and alphas_deg= keywords."""
     source = Ventorum2DPolarSource(cache=False)
@@ -164,6 +176,15 @@ def test_protocol_keyword_call_works(fake_solver):
     assert list(params)[:3] == ["section", "Re", "alphas_deg"]
     for name in ("mach", "flap", "height"):
         assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_check_two_solutions_option_reaches_the_solver(fake_solver):
+    """The source forwards check_two_solutions as a solver option (and keeps the default)."""
+    source = Ventorum2DPolarSource(cache=False)
+    source.polar("naca 0012", 1e6, [0.0])
+    assert "check_two_solutions" not in fake_solver[-1]
+    source.polar("naca 0012", 1e6, [0.0], check_two_solutions=False)
+    assert fake_solver[-1]["check_two_solutions"] is False
 
 
 def test_same_call_uses_the_cache(tmp_path, fake_solver):

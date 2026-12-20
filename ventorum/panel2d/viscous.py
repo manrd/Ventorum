@@ -84,13 +84,14 @@ from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
 from ventorum.panel2d._conditioning import _sparse_mesh, _viscous_input
-from ventorum.panel2d.solver import place_in_ground_effect, resolve_reference, section_reference
+from ventorum.panel2d.solver import (SHARP_TE_GAP, panel_layout, place_in_ground_effect, resolve_reference,
+                                     section_chord, section_reference)
 from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
            "finish_angle", "restart_false_branches", "row_from_result", "sweep_order", "check_chord_ref", "resolve_body", "wake_length_note",
            "warn_long_wake", "wake_sawtooth_index", "wake_sawtooth_note", "warn_wake_sawtooth",
-           "transition_rule_note", "warn_transition_rule", "TransitionResolutionWarning",
+           "transition_rule_note", "warn_transition_rule", "warn_two_solutions", "TransitionResolutionWarning",
            "WAKE_LENGTH_LIMIT", "WAKE_SAWTOOTH_LIMIT", "WAKE_SAWTOOTH_STATIONS", "WORK_BUDGET", "COLD_START_BUDGET", "STEP_BUDGET"]
 
 #: Largest accepted tolerance for the Newton residual and output changes [-].
@@ -166,6 +167,30 @@ COLD_SKIP_RESIDUAL = 1e-2
 REJECTION_RETRY_STARTS = 3
 REJECTION_RETRY_NOTE = ("sharp-edge retry: a candidate with an excessive wake source was rejected; the angle "
                         "was solved by a warm start from a cold start at a smaller angle")
+#: Largest absolute difference of Cl, Cd or Cm [-] between two converged solutions of the same
+#: closed sharp-edge case that still counts as one solution. Two solves of one route agree to about
+#: the round-off of the solver: measured 3e-11 or less on the sample of the two-solution tests
+#: (NACA 0012, 2412 and 4412, 160 and 240 panels, Re 5e5 and 1e6, 4 to 8 deg). Two discrete
+#: solutions differ much more: 2.7e-2 to 9.2e-2 in Cl on the four cases reproduced here (the
+#: recorded study reports paired differences up to 9.2e-2). The limit is 100 times the Newton
+#: tolerance (1e-6), far above the same-route round-off and far below the branch differences.
+TWO_SOLUTION_TOL = 1e-4
+#: Angle steps [deg] of the seed solves of the two-solution check of a single angle:
+#: the solver solves at this distance below the angle, then warm starts the angle.
+#: The branch that a warm start reaches depends on the seed: at a closed NACA 4412
+#: (160 panels, Re 1e6, 8 deg) the 1 deg seed keeps the cold solution and the 2 deg
+#: seed reaches the sweep solution; at 240 panels and 6 deg it is the reverse. The
+#: check tries each step until one finds a second solution.
+TWO_SOLUTION_SEED_STEPS = (1.0, 2.0)
+#: Start of the reason note of an angle with two converged solutions.
+TWO_SOLUTION_NOTE = "two converged solutions"
+#: Note of a converged angle of a closed sharp edge when the two-solution check is off
+#: (``check_two_solutions=False``).
+TWO_SOLUTION_UNCHECKED_NOTE = "not checked for a second converged solution"
+#: Gap of the minimally opened section of the two-solution check, as a fraction of the section
+#: chord [-]. It is 1 % above :data:`ventorum.panel2d.solver.SHARP_TE_GAP`, so the layout takes the
+#: blunt-edge path (one gap panel, a regular inviscid system).
+OPENED_EDGE_GAP = 1.01 * SHARP_TE_GAP
 
 
 class TransitionResolutionWarning(Warning):
@@ -482,7 +507,31 @@ class ViscousResult:
         wake sources, of theta and of ue (see
         :func:`ventorum.panel2d.vii.near_wake_oscillation`) and the three
         station traces. It is evidence for a mesh review: it changes no
-        load, flag or trust score.
+        load, flag or trust score. After a closed sharp trailing edge with two
+        converged solutions, ``"two_solutions"`` gives ``trust_rating``
+        ("UNRELIABLE" when a load difference is above its ``limits`` entry,
+        else "MODERATE": one step below the highest rating), the
+        ``tolerance`` of the comparison [-], the ``limits`` and the
+        ``spread`` of Cl, Cd and Cm [-], the ``selected_route``, the
+        ``note`` (the reason text), the full results of both starts
+        (``primary``, which the public loads keep, and ``other``: row dicts
+        with the fields of this class, the array fields included), the
+        minimally opened section (``opened_edge``: its Cl, Cd and Cm [-], the
+        ``gap`` [fraction of the chord], the ``route``, ``converged``, the
+        ``nearest_branch`` ("primary" or "other") and the ``distances`` to
+        both, each the largest absolute difference of Cl, Cd or Cm; a failed
+        solve has a ``reason`` instead of the loads) and the
+        work of the check (``check_work``: the ``route`` of the other start
+        and its ``newton_iterations``, ``linear_solves`` and
+        ``newton_solves`` [-], which are not in the public counters; the work
+        of the opened section is added to them). A
+        spread within the limits also gives ``uncertainty``: the same
+        differences as an uncertainty of the loads.
+        ``"rejected_other"`` records an other start whose converged solution
+        failed an acceptance test of the solver (so it is not a second
+        solution and no note is added): its ``route``, ``reason``, Cl, Cd and
+        Cm [-] and its work counters. See :data:`TWO_SOLUTION_TOL` and
+        :func:`_two_solution_check`.
     transition_H_drop : tuple of float or list of tuple
         Largest drop of the shape factor H between two successive stations
         from the last laminar station to the trailing edge, on the upper
@@ -894,6 +943,7 @@ def solve_viscous(
     check_input: bool = True,
     return_solve_mesh: bool = False,
     base_drag: bool = False,
+    check_two_solutions: bool = True,
 ) -> ViscousResult:
     """Solve 2D viscous flow with fully simultaneous boundary-layer coupling.
 
@@ -1047,6 +1097,16 @@ def solve_viscous(
         gap smaller than the boundary-layer thickness at the trailing
         edge, as on the default open NACA sections. See the theory
         manual.
+    check_two_solutions : bool
+        True (default) runs the two-solution check at each converged
+        angle of a closed sharp trailing edge (see
+        :func:`_two_solution_check`): the same case is solved once more
+        from the other start route, and a second converged solution gives
+        a note and a trust flag. False skips the check: the reason of each
+        converged angle of a closed sharp edge then ends with "not checked
+        for a second converged solution". An open or blunt edge is never
+        checked and gets no note. The check adds work but does not change
+        the returned loads.
 
     Returns
     -------
@@ -1074,6 +1134,8 @@ def solve_viscous(
     if not isinstance(return_solve_mesh, (bool, np.bool_)):
         raise TypeError(f"return_solve_mesh must be True or False, got {return_solve_mesh!r}.")
     check_base_drag(base_drag)
+    if not isinstance(check_two_solutions, (bool, np.bool_)):
+        raise TypeError(f"check_two_solutions must be True or False, got {check_two_solutions!r}.")
     if not np.isfinite(Re) or Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {Re}.")
     rules = StopRules(stall_window=stall_window, stall_factor=stall_factor, divergence_factor=divergence_factor,
@@ -1099,12 +1161,13 @@ def solve_viscous(
               wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
               reference=reference, base_drag=bool(base_drag))
 
-    def sweep(nodes):
+    def sweep(nodes, detect=True):
         """Solve all angles on one mesh and return the rows by angle."""
         rows_by_angle: dict[float, dict] = {}
         cache: dict = {"smoothed": input_note is not None,
                        "refine_edge": check_input and mesh is None and height is None,
-                       "return_solve_mesh": return_solve_mesh}
+                       "return_solve_mesh": return_solve_mesh,
+                       "detect_two_solutions": detect}
         if mesh is not None and height is not None:
             cache["input_surface"] = surface
         states: dict = {}
@@ -1126,7 +1189,7 @@ def solve_viscous(
             restart_false_branches(rows_by_angle, states, nodes, Re, tol, max_iter, kw, rules=rules)
         return rows_by_angle
 
-    out = sweep(body)
+    out = sweep(body, detect=bool(check_two_solutions))
     if mesh is not None:
         # Give the input notes before the uncertainty note.
         add_note(list(out.values()), input_note)
@@ -1151,9 +1214,12 @@ def solve_viscous(
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous")
     warn_transition_rule(rows, "solve_viscous")
+    warn_two_solutions(rows, "solve_viscous")
+    if not check_two_solutions:
+        _unchecked_two_solution_note(rows, body)
     _warn_transition_resolution(rows, "solve_viscous")
     # The details of each angle: the near-wake diagnostic of a converged angle, and the continuation
-    # or internal-mesh data when there is one.
+    # or internal-mesh data when there is one. The two-solution entries ride in the same dicts.
     extra = {"details": rows[0].get("details", {}) if is_scalar else [r.get("details", {}) for r in rows]}
     if is_scalar:
         r = rows[0]
@@ -1464,6 +1530,49 @@ def warn_transition_rule(rows, solver: str, stacklevel: int = 3):
                                   stacklevel=stacklevel)
 
 
+def warn_two_solutions(rows, solver: str, stacklevel: int = 3):
+    """Give a UserWarning for each converged row with two converged solutions.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Result rows (see :func:`row_from_result`).
+    solver : str
+        Name of the calling solver (for the message).
+    stacklevel : int
+        Stack level of the warning.
+    """
+    for r in rows:
+        reason = r.get("reason", "")
+        if r.get("converged") and TWO_SOLUTION_NOTE in reason:
+            note = reason[reason.index(TWO_SOLUTION_NOTE):].rstrip(".")
+            warnings.warn(f"{solver}: alpha = {r['alpha']:g} deg: {note}.", UserWarning, stacklevel=stacklevel)
+
+
+def _unchecked_two_solution_note(rows, body) -> None:
+    """Add :data:`TWO_SOLUTION_UNCHECKED_NOTE` to the converged rows of a closed sharp edge (in place).
+
+    The check is off (``check_two_solutions=False``). An open or blunt edge is
+    never checked, so it gets no note. The note says that the loads were not
+    tested for a second solution.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Result rows (see :func:`row_from_result`).
+    body : np.ndarray
+        Section coordinates of the solve [m].
+    """
+    layout = panel_layout([np.asarray(body, dtype=np.float64)])
+    if not layout.sharp[0]:
+        return
+    for row in rows:
+        if not row.get("converged") or TWO_SOLUTION_UNCHECKED_NOTE in row.get("reason", ""):
+            continue
+        row["reason"] = (f"{row['reason']}; {TWO_SOLUTION_UNCHECKED_NOTE}"
+                         if row["reason"] else TWO_SOLUTION_UNCHECKED_NOTE)
+
+
 def _warn_low_re(rows, re: float, solver: str):
     """Warn once per sweep and keep the chord Reynolds number [-] warning on each row."""
     if re < _LOW_RE_WARNING:
@@ -1691,8 +1800,14 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
         # The next angle starts on the input mesh. Only the start values
         # return to that mesh. All loads and checks use the refined solve.
         seed = _transfer_edge(setup, coarse, res.state if seed is None else seed, index)
-        return row, (coarse, seed)
-    return row, (setup, res.state if seed is None else seed)
+        next_state = (coarse, seed)
+    else:
+        next_state = (setup, res.state if seed is None else seed)
+    # Diagnostic work on the final solution only, after any edge retry. It
+    # adds no note unless a second converged solution exists, and it does not
+    # change this result.
+    _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, ctl.rules, cache)
+    return row, next_state
 
 
 #: Reason note of an angle solved by the wake-weight continuation (see :func:`finish_angle`).
@@ -1932,13 +2047,419 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
         new_row["reason"] += (f"; {RESTART_NOTE}: the first converged solution was flagged (sawtooth index "
                               f"{idx:.2f}, Cl {row['Cl']:.4g}); the warm start from {b:g} deg replaced it")
         if "details" in row:
-            new_row["details"] = {**row["details"], **new_row.get("details", {})}
+            # The details of the replaced row describe its solution. Keep the
+            # other entries, but not the two-solution pair of the old row; the
+            # entries of the new row win over the old ones.
+            old = {k: v for k, v in row["details"].items() if k != "two_solutions"}
+            new_row["details"] = {**old, **new_row.get("details", {})}
         rows[a] = new_row
         states[a] = (setup, res.state)
 
 
 #: Angles of the two inviscid solves of :func:`zero_lift_angle` [deg].
 ZERO_LIFT_PROBE_ANGLES = (0.0, 4.0)
+
+
+def _start_route(warm_from) -> str:
+    """Return the name of the start route of a converged angle."""
+    return "cold start at the angle" if warm_from is None else f"warm start from {float(warm_from):g} deg"
+
+
+def _set_details(row, entries: dict) -> None:
+    """Set entries in the details of a row and keep the existing entries.
+
+    A new dict replaces the old one, so the details of a row are never shared
+    with another row or with a cached row.
+    """
+    row["details"] = {**row.get("details", {}), **entries}
+
+
+def _solutions_differ(first, second) -> bool:
+    """Return True when one of Cl, Cd or Cm differs by more than :data:`TWO_SOLUTION_TOL`."""
+    gap = [abs(float(second[key]) - float(first[key])) for key in ("Cl", "Cd", "Cm")]
+    return all(np.isfinite(gap)) and max(gap) > TWO_SOLUTION_TOL
+
+
+def _te_bisector(coords) -> tuple[np.ndarray, np.ndarray]:
+    """Return the unit bisector at the trailing edge and its outward normal.
+
+    The bisector points aft (the mean of the two trailing-edge panel
+    directions). The normal points to the upper side: its dot product with
+    the outward normal of the first panel is positive. At a closed edge the
+    gap vector is zero, so it cannot orient the normal.
+
+    Parameters
+    ----------
+    coords : np.ndarray
+        Section coordinates in Selig order [m].
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        The unit bisector and the unit normal [-], each of shape (2,).
+    """
+    b = np.asarray(coords, dtype=np.float64)
+    tu = b[0] - b[1]
+    tl = b[-1] - b[-2]
+    t = tu / np.hypot(*tu) + tl / np.hypot(*tl)
+    t = t / np.hypot(*t)
+    n = np.array([t[1], -t[0]])
+    d = b[1] - b[0]
+    outward = np.array([d[1], -d[0]])
+    if n @ outward < 0.0:
+        n = -n
+    return t, n
+
+
+def open_trailing_edge(nodes, gap: float = OPENED_EDGE_GAP) -> np.ndarray:
+    """Return a copy of the section with a minimal trailing-edge opening.
+
+    The two trailing-edge nodes first go to their mean (the solver closes a
+    sharp edge the same way), then the upper node (index 0, Selig order)
+    moves along the outward normal of the trailing-edge bisector. The
+    resulting gap is ``gap`` times the section chord [m].
+
+    Parameters
+    ----------
+    nodes : np.ndarray
+        Section coordinates in Selig order [m], closed at the trailing edge.
+    gap : float
+        Gap as a fraction of the section chord [-]. The default is just
+        above ``SHARP_TE_GAP``, so the layout takes the blunt-edge path.
+
+    Returns
+    -------
+    np.ndarray
+        Coordinates of the opened section, shape (N, 2) [m].
+    """
+    coords = np.array(nodes, dtype=np.float64)
+    chord = section_chord(coords)
+    mid = 0.5 * (coords[0] + coords[-1])
+    coords[0] = coords[-1] = mid
+    _, normal = _te_bisector(coords)
+    coords[0] += float(gap) * chord * normal
+    return coords
+
+
+def _acceptance_note(row) -> str | None:
+    """Return the note of an acceptance test of the solver that a row fails, or None.
+
+    The solver applies these tests to its own rows before it keeps a
+    solution; the two-solution check applies the same functions to the row
+    of the other start. A solution that the solver would restart or sign is
+    not a second solution.
+
+    - The near-wake sawtooth of the false-branch detection (see
+      :func:`wake_sawtooth_note`, used by :func:`_qs_restart` and
+      :func:`restart_false_branches`). It is applied to the wake momentum
+      thickness (as in the solver) and to the wake mass defect (the second
+      variable of the solved wake state). An odd-even pattern of the mass
+      defect can leave the momentum thickness smooth: measured on the
+      warm start from 1 deg of NACA 0012 (160 panels, Re 1e6, 2 deg), the
+      momentum thickness index is 0.04 and the mass-defect index is 0.54.
+    - The transition rule (see :func:`transition_rule_note`) with the
+      unclipped fractions of ``trip_diagnostics``.
+
+    The checks inside the Newton solve (stagnation station rule, sharp-edge
+    wake source) have already passed for a converged result.
+
+    Parameters
+    ----------
+    row : dict
+        Result row (see :func:`row_from_result`).
+
+    Returns
+    -------
+    str or None
+        The reason text of the first failed test, or None.
+    """
+    note = wake_sawtooth_note(row)
+    if note is not None:
+        return note
+    wake = row.get("wake") or {}
+    if all(key in wake for key in ("theta", "H", "ue")):
+        mass = (np.asarray(wake["theta"], dtype=np.float64) * np.asarray(wake["H"], dtype=np.float64)
+                * np.asarray(wake["ue"], dtype=np.float64))
+        index = wake_sawtooth_index(mass)
+        if index > WAKE_SAWTOOTH_LIMIT:
+            return (f"near-wake sawtooth of the mass defect: the wake mass defect alternates behind the trailing "
+                    f"edge (index {index:.2f}, limit {WAKE_SAWTOOTH_LIMIT:g}); this converged solution is probably "
+                    "a false numerical branch, do not use its loads")
+    trips = row.get("trip_diagnostics") or {}
+    fractions = tuple(trips.get(side, {}).get("raw_fraction", np.nan) for side in ("upper", "lower"))
+    return transition_rule_note(fractions)
+
+
+#: Relative part of the graded limit of Cl, Cd and Cm [-] of a two-solution pair. Above
+#: ``max(relative * |value|, absolute)`` the trust rating of the flag is UNRELIABLE. The
+#: relative part is 1 % of the coefficient.
+TWO_SOLUTION_RELATIVE_LIMIT = 0.01
+#: Absolute part of the graded limit of Cl, Cd and Cm [-]. Cl is the owner's rule (1e-2).
+#: Cd and Cm come from the matrix scan of the branch pairs (see the theory manual): the
+#: largest branch differences were 9.2e-2 (Cl), 9.0e-4 (Cd) and 2.0e-2 (Cm). Each
+#: absolute part is a tenth of its largest branch difference, the ratio of the owner's
+#: Cl floor (1e-2 against 9.2e-2).
+TWO_SOLUTION_ABSOLUTE_LIMIT = {"Cl": 0.01, "Cd": 1e-4, "Cm": 2e-3}
+
+
+def two_solution_spread(first, second) -> dict[str, float]:
+    """Return the absolute differences of Cl, Cd and Cm [-] between two solutions."""
+    return {key: abs(float(second[key]) - float(first[key])) for key in ("Cl", "Cd", "Cm")}
+
+
+def two_solution_limits(row) -> dict[str, float]:
+    """Return the graded limit of Cl, Cd and Cm [-] of a flagged row.
+
+    The limit of a coefficient is ``max(TWO_SOLUTION_RELATIVE_LIMIT * |value|,
+    TWO_SOLUTION_ABSOLUTE_LIMIT)``. A spread above the limit gives the trust
+    rating UNRELIABLE. A smaller spread gives a rating one step lower and an
+    uncertainty.
+
+    Parameters
+    ----------
+    row : dict
+        Result row of the kept solution (see :func:`row_from_result`).
+
+    Returns
+    -------
+    dict
+        ``{"Cl": ..., "Cd": ..., "Cm": ...}`` [-].
+    """
+    return {key: max(TWO_SOLUTION_RELATIVE_LIMIT * abs(float(row[key])),
+                     TWO_SOLUTION_ABSOLUTE_LIMIT[key])
+            for key in ("Cl", "Cd", "Cm")}
+
+
+def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, work: dict) -> None:
+    """Add the two-solution note and both full results to a row (in place).
+
+    The public loads of the row do not change: the row keeps the solution of
+    the start route that the solver used. The note and
+    ``details["two_solutions"]`` give the two solutions and their routes.
+    The trust rating is UNRELIABLE when the spread of Cl, Cd or Cm is above
+    its graded limit (:func:`two_solution_limits`). A smaller spread gives
+    MODERATE (one step below the highest rating) and the spread as an
+    uncertainty in the details.
+    """
+    spread = two_solution_spread(row, other_row)
+    limits = two_solution_limits(row)
+    unreliable = any(spread[key] > limits[key] for key in ("Cl", "Cd", "Cm"))
+    rating = "UNRELIABLE" if unreliable else "MODERATE"
+    if unreliable:
+        level = ("Trust rating UNRELIABLE: a load differs by more than its limit, so the loads depend on "
+                 "the start route, and the wake checks do not select one solution.")
+    else:
+        level = ("Trust rating MODERATE: each load difference is within its limit, so the loads are usable "
+                 f"with the spread as an uncertainty (dCl = {spread['Cl']:.3g}, dCd = {spread['Cd']:.3g}, "
+                 f"dCm = {spread['Cm']:.3g}).")
+    note = (f"{TWO_SOLUTION_NOTE} at this closed sharp trailing edge: {primary_route}: "
+            f"Cl = {row['Cl']:.6g}, Cd = {row['Cd']:.6g}, Cm = {row['Cm']:.6g}; {other_route}: "
+            f"Cl = {other_row['Cl']:.6g}, Cd = {other_row['Cd']:.6g}, Cm = {other_row['Cm']:.6g}. "
+            f"The result keeps the solution of the {primary_route}. {level}")
+    row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
+    primary = {k: v for k, v in row.items() if not k.startswith("_") and k != "details"}
+    other = {k: v for k, v in other_row.items() if not k.startswith("_") and k != "details"}
+    entry = {
+        "trust_rating": rating,
+        "tolerance": TWO_SOLUTION_TOL,
+        "limits": limits,
+        "spread": spread,
+        "selected_route": primary_route,
+        "note": note,
+        "primary": primary,
+        "other": other,
+        "check_work": dict(work, route=other_route),
+    }
+    if not unreliable:
+        entry["uncertainty"] = dict(spread)
+    row.setdefault("details", {})["two_solutions"] = entry
+
+
+def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, rules, cache) -> None:
+    """Look for a second converged solution at a closed sharp trailing edge (in place).
+
+    The check solves the same case from the other start route that the
+    solver has: a cold start at the angle after a warm start, or a warm start
+    from 1 or 2 deg below after a cold start. It runs only for a
+    converged angle of a closed sharp edge (the layout marks it sharp), and
+    only when ``cache["detect_two_solutions"]`` is not False. It does not
+    change the returned solution. If both solves converge and one of Cl, Cd
+    or Cm differs by more than :data:`TWO_SOLUTION_TOL`, and the other
+    solution passes the acceptance tests that the solver applies to its own
+    rows (see :func:`_acceptance_note`), it adds the note and
+    ``details["two_solutions"]`` (see :func:`_flag_two_solutions`). The
+    trust rating of the flag is UNRELIABLE when a difference is above its
+    graded limit (:func:`two_solution_limits`), else MODERATE with the
+    spread as an uncertainty. An other
+    solution that fails these tests is not a second solution: it is recorded
+    in ``details["rejected_other"]`` (route, reason, loads and work) and no
+    note is added. The work of the check is in these entries and not in the
+    public counters.
+
+    The check finds a second solution when the tried route reaches it. It
+    cannot prove that a solution is unique. It works on a copy of the sweep
+    cache, so it cannot store a start value that the next primary angle
+    reuses.
+    """
+    cache = dict(cache)
+    if not row.get("converged") or not cache.get("detect_two_solutions", True):
+        return
+    layout = getattr(setup.sys, "layout", None)
+    if layout is None or not layout.sharp[0]:
+        return
+    alpha = float(row["alpha"])
+    ctl = _AngleWork(alpha, rules)
+    other_setup = other = None
+    try:
+        if warm_from is not None:
+            other_route = "cold start at the angle"
+            probe = _angle_probe(body, alpha, re, tol, max_iter, kw, bk, ctl)
+            if probe is not None and probe[1].converged:
+                other_setup, other = probe
+            else:
+                other_setup, other = _cold_path(body, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)
+        else:
+            other_route = None
+            # A row after an edge retry is on the refined mesh. Solve the seed
+            # on the same mesh, so that the comparison uses one mesh.
+            seed_body = np.asarray(setup.sys.nodes) if row.get("edge_retry") else body
+            for step in TWO_SOLUTION_SEED_STEPS:
+                seed_angle = alpha - step
+                if ground_contact(seed_body, seed_angle, kw) is not None:
+                    continue
+                seed_setup = prepare_case(seed_body, seed_angle, re, **kw)
+                seed = _cold_solve(seed_setup, tol, max_iter, bk, ctl)
+                if not seed.converged:
+                    continue
+                trial_setup = setup
+                trial = _solve_one(setup, warm_state(setup, seed_setup, seed.state), tol, max_iter, 1.0, bk, ctl)
+                if not trial.converged:
+                    continue
+                trial_row = row_from_result(trial_setup, trial, alpha)
+                if _solutions_differ(row, trial_row):
+                    other_setup, other = trial_setup, trial
+                    other_route = f"warm start from {seed_angle:g} deg"
+                    break
+    except (_BudgetUsedUp, _StageBudgetUsedUp, cp.WakeGroundError, *vii.linalg_errors((bk or _NUMPY)["xp"])):
+        return
+    if other is None or not other.converged or other_route is None:
+        return
+    other_row = row_from_result(other_setup, other, alpha)
+    if not _solutions_differ(row, other_row):
+        return
+    rejection = _acceptance_note(other_row)
+    if rejection is not None:
+        # The solver would restart or sign this solution. Keep it visible
+        # (route, reason and loads), but do not count it as a second solution.
+        _set_details(row, {"rejected_other": dict(ctl.counters(), route=other_route, reason=rejection,
+                                                 Cl=float(other_row["Cl"]), Cd=float(other_row["Cd"]),
+                                                 Cm=float(other_row["Cm"]))})
+        return
+    _flag_two_solutions(row, other_row, _start_route(warm_from), other_route, ctl.counters())
+    _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache)
+
+
+def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache) -> None:
+    """Solve the minimally opened section of a flagged angle and record it (in place).
+
+    The minimally opened section has a gap just above
+    :data:`ventorum.panel2d.solver.SHARP_TE_GAP` (see
+    :func:`open_trailing_edge`), so its edge is blunt and the inviscid system
+    is regular. The entry is information only: it does not change the public
+    loads, the trust rating, the spread or the V1 trust. The solve repeats
+    the start route of the primary row: a cold start at the angle, or a cold
+    start at the warm-start angle and a warm start to the angle. Its work is
+    added to ``details["two_solutions"]["check_work"]``, not to the public
+    counters. A failure of the opened solve (no convergence, ground contact,
+    a work budget) is recorded with ``converged=False`` and its reason, and
+    never changes the primary result.
+
+    Parameters
+    ----------
+    setup : ventorum.panel2d.vii.CaseSetup
+        Setup of the final row.
+    row : dict
+        Result row of the kept solution, already flagged with
+        ``details["two_solutions"]``.
+    other_row : dict
+        Result row of the other closed-edge solution.
+    warm_from : float or None
+        Start angle [deg] of the warm start of the primary row, or None for
+        a cold start.
+    re : float
+        Reynolds number [-].
+    tol : float
+        Newton tolerance [-].
+    max_iter : int
+        Iterations per Newton solve [-].
+    kw : dict
+        Case settings (see :func:`prepare_case`).
+    bk : dict or None
+        Linear-algebra backend.
+    rules : StopRules
+        Stop rules and work budgets.
+    cache : dict
+        Copy of the sweep cache of the primary solve. The opened solves use it
+        and cannot store a start value for the next primary angle.
+    """
+    entry = row["details"]["two_solutions"]
+    alpha = float(row["alpha"])
+    opened = open_trailing_edge(setup.sys.nodes_ref)
+    route = _start_route(warm_from)
+    ctl = _AngleWork(alpha, rules)
+    record = {"gap": OPENED_EDGE_GAP, "route": route}
+    result = opened_setup = None
+    reason = None
+    try:
+        contact = ground_contact(opened, alpha, kw)
+        if contact is not None:
+            reason = contact
+        elif warm_from is None:
+            opened_setup, result = _cold_path(opened, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)
+        else:
+            seed_angle = float(warm_from)
+            contact = ground_contact(opened, seed_angle, kw)
+            if contact is not None:
+                reason = contact
+            else:
+                seed_setup = prepare_case(opened, seed_angle, re, **kw)
+                seed = _cold_solve(seed_setup, tol, max_iter, bk, ctl)
+                if not seed.converged:
+                    reason = f"the seed at {seed_angle:g} deg did not converge: {seed.reason}"
+                else:
+                    opened_setup = prepare_case(opened, alpha, re, **kw)
+                    result = _solve_one(opened_setup, warm_state(opened_setup, seed_setup, seed.state),
+                                        tol, max_iter, 1.0, bk, ctl)
+    except (_BudgetUsedUp, _StageBudgetUsedUp):
+        reason = f"the work budget of {rules.work_budget} Newton iterations was used up"
+    except (cp.WakeGroundError, ValueError, *vii.linalg_errors((bk or _NUMPY)["xp"])) as exc:
+        reason = str(exc) or type(exc).__name__
+    if result is not None and result.converged:
+        opened_row = row_from_result(opened_setup, result, alpha)
+        distances = {name: max(two_solution_spread(opened_row, ref).values())
+                     for name, ref in (("primary", row), ("other", other_row))}
+        nearest = "primary" if distances["primary"] <= distances["other"] else "other"
+        record.update(converged=True, Cl=float(opened_row["Cl"]), Cd=float(opened_row["Cd"]),
+                      Cm=float(opened_row["Cm"]), nearest_branch=nearest, distances=distances)
+        far = "other" if nearest == "primary" else "primary"
+        sentence = (
+            f"The minimally opened section (gap {OPENED_EDGE_GAP:.2e} chord, {route}) gives "
+            f"Cl = {opened_row['Cl']:.6g}, Cd = {opened_row['Cd']:.6g}, Cm = {opened_row['Cm']:.6g}, nearer the "
+            f"{nearest} solution (distance {distances[nearest]:.3g} against {distances[far]:.3g}). This is "
+            "information only: a small gap gives one solution, but it does not decide which closed-edge "
+            "solution is reliable."
+        )
+    else:
+        if reason is None:
+            reason = result.reason if result is not None else "no result"
+        record.update(converged=False, reason=str(reason))
+        sentence = (f"The minimally opened section (gap {OPENED_EDGE_GAP:.2e} chord, {route}) did not converge: "
+                    f"{str(reason).rstrip('.')}. This is information only.")
+    entry["opened_edge"] = record
+    entry["note"] = f"{entry['note']} {sentence}"
+    row["reason"] = f"{row['reason']} {sentence}"
+    for key, value in ctl.counters().items():
+        entry["check_work"][key] = int(entry["check_work"].get(key, 0)) + int(value)
 
 
 def ground_contact(body, alpha, kw) -> str | None:
@@ -2360,7 +2881,7 @@ def _internal_mesh_check(out, surface, n_nodes, sweep):
         # The notes below report the outcome of the second sweep.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            fine = sweep(check[0])
+            fine = sweep(check[0], detect=False)
     n_check = None if check is None else len(check[0])
     advice = "Check the section with repanel() and return_solve_mesh=True."
     nan = float("nan")
@@ -2379,7 +2900,7 @@ def _internal_mesh_check(out, surface, n_nodes, sweep):
         else:
             note = (f"The second internal mesh with {n_check} nodes did not converge, so the uncertainty "
                     f"of the internal mesh is unknown. {advice}")
-        row["details"] = {**row.get("details", {}), "internal_mesh": info}
+        _set_details(row, {"internal_mesh": info})
         if row["converged"]:
             row["load_suitability"]["mesh"] = info.copy()
             add_note([row], note)
@@ -2610,10 +3131,12 @@ def solve_viscous_flapped(
     **options
         Options passed to :func:`solve_viscous` (such as ``tol``,
         ``max_iter``, ``ncrit``, ``xtr``, ``height``, ``chord_ref``,
-        ``moment_ref``, ``base_drag``, etc.).
+        ``moment_ref``, ``base_drag``, ``check_two_solutions``, etc.).
         ``work_budget`` (int, default :data:`WORK_BUDGET`) sets the
         iteration budget per continuation step [-]. The whole continuation
         has a total cap of 20 times the per-step budget.
+        ``check_two_solutions=False`` skips the two-solution check at each
+        continuation step (see :func:`solve_viscous`).
 
     Returns
     -------
@@ -2661,6 +3184,10 @@ def solve_viscous_flapped(
     lm_trials = options.pop("lm_trials", vii.LM_RETRY_TRIALS)
     base_drag = options.pop("base_drag", False)
     check_base_drag(base_drag)
+    check_two_solutions = options.pop("check_two_solutions", True)
+    if not isinstance(check_two_solutions, (bool, np.bool_)):
+        raise TypeError(f"check_two_solutions must be True or False, got {check_two_solutions!r}.")
+    detect_cache = {"detect_two_solutions": bool(check_two_solutions)}
 
     if backend != "numpy":
         raise ValueError(f"backend '{backend}' is not supported by solve_viscous_flapped; use 'numpy'.")
@@ -2716,17 +3243,18 @@ def solve_viscous_flapped(
             lm_trials=rules.lm_trials,
         )
         try:
-            row0, state0 = finish_angle(zero_shape, alpha, Re, None, tol, max_iter, kw, rules=step0_rules)
+            row0, state0 = finish_angle(zero_shape, alpha, Re, None, tol, max_iter, kw, rules=step0_rules,
+                                       cache=dict(detect_cache))
         except (_BudgetUsedUp, *vii.linalg_errors(np), cp.WakeGroundError, ValueError) as exc:
             if isinstance(exc, _BudgetUsedUp):
                 reason = "work budget used up at 0 deg (reached 0 deg)"
             else:
                 reason = f"continuation failed at deflection 0 deg (reached 0 deg): {exc}"
             row = _failed_row(alpha, zero_shape.coords, reason)
-            row["details"] = {
+            _set_details(row, {
                 "reached_deflection": 0.0,
                 "step_history": [(0.0, False, 0)],
-            }
+            })
             return row, None
 
         iters0 = int(row0["newton_iterations"])
@@ -2743,20 +3271,18 @@ def solve_viscous_flapped(
                 row0["reason"] = f"work budget used up at 0 deg (reached 0 deg): {reason_0}"
             else:
                 row0["reason"] = f"continuation did not converge at deflection 0 deg (reached 0 deg): {reason_0}"
-            row0["details"] = {
-                **row0.get("details", {}),
+            _set_details(row0, {
                 "reached_deflection": 0.0,
                 "step_history": step_history,
-            }
+            })
             return row0, None
 
         target_d = float(deflection_deg)
         if abs(target_d) < 1e-12:
-            row0["details"] = {
-                **row0.get("details", {}),
+            _set_details(row0, {
                 "reached_deflection": 0.0,
                 "step_history": step_history,
-            }
+            })
             return row0, state0
         step_max = float(step_deg)
         # Smallest deflection step [deg] of the halving. A code setting, not
@@ -2782,10 +3308,10 @@ def solve_viscous_flapped(
                 row["newton_iterations"] = total_iterations
                 row["linear_solves"] = total_linear_solves
                 row["newton_solves"] = total_solves
-                row["details"] = {
+                _set_details(row, {
                     "reached_deflection": float(current_d),
                     "step_history": step_history,
-                }
+                })
                 return row, None
 
             step_budget = work_budget if work_budget > 0 else 0
@@ -2863,10 +3389,10 @@ def solve_viscous_flapped(
                     row["linear_solves"] = total_linear_solves
                     row["newton_solves"] = total_solves
                     row["residual"] = float(res.residual) if res is not None else float("nan")
-                    row["details"] = {
+                    _set_details(row, {
                         "reached_deflection": float(current_d),
                         "step_history": step_history,
-                    }
+                    })
                     return row, None
 
         row = row_from_result(last_setup, last_res, alpha)
@@ -2876,10 +3402,10 @@ def solve_viscous_flapped(
         row["iterations"] = int(last_res.iterations)
         row["residual"] = float(last_res.residual)
         row["converged"] = True
-        row["details"] = {
+        _set_details(row, {
             "reached_deflection": float(current_d),
             "step_history": step_history,
-        }
+        })
         return row, (last_setup, last_res.state)
 
     is_scalar = np.ndim(alpha_deg) == 0
@@ -2896,18 +3422,18 @@ def solve_viscous_flapped(
         zero_shape = target_shape if abs(float(deflection_deg)) < 1e-12 else _deflect(0.0)
         for a in order_up:
             if prev is not None:
-                row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules)
+                row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules,
+                                          cache=dict(detect_cache))
                 if not row["converged"]:
                     failed_work = {key: row[key] for key in ("newton_iterations", "linear_solves", "newton_solves")}
                     row, state = _continue_deflection(a)
                     for key, value in failed_work.items():
                         row[key] += value
                 else:
-                    row["details"] = {
-                        **row.get("details", {}),
+                    _set_details(row, {
                         "reached_deflection": float(deflection_deg),
                         "step_history": [(float(deflection_deg), True, int(row["iterations"]))],
-                    }
+                    })
             else:
                 row, state = _continue_deflection(a)
             out[a] = row
@@ -2919,18 +3445,18 @@ def solve_viscous_flapped(
         prev = first_state
         for a in order_dn:
             if prev is not None:
-                row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules)
+                row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules,
+                                          cache=dict(detect_cache))
                 if not row["converged"]:
                     failed_work = {key: row[key] for key in ("newton_iterations", "linear_solves", "newton_solves")}
                     row, state = _continue_deflection(a)
                     for key, value in failed_work.items():
                         row[key] += value
                 else:
-                    row["details"] = {
-                        **row.get("details", {}),
+                    _set_details(row, {
                         "reached_deflection": float(deflection_deg),
                         "step_history": [(float(deflection_deg), True, int(row["iterations"]))],
-                    }
+                    })
             else:
                 row, state = _continue_deflection(a)
             out[a] = row
@@ -2947,6 +3473,9 @@ def solve_viscous_flapped(
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous_flapped")
     warn_transition_rule(rows, "solve_viscous_flapped")
+    warn_two_solutions(rows, "solve_viscous_flapped")
+    if not check_two_solutions:
+        _unchecked_two_solution_note(rows, target_shape.coords)
     _warn_transition_resolution(rows, "solve_viscous_flapped")
     if is_scalar:
         r = rows[0]

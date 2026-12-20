@@ -91,11 +91,22 @@ def _extend_one(job):
     requested = np.union1d(polar.requested_deg, extra)
     gaps = gap_mask(requested, np.degrees(arrays[0]))
     dropped = len(requested) - len(arrays[0])
+    # Keep the two-solution rating of the old angles and of the new ones.
+    old_rating = polar._prepared_two_solution
+    new_rating = getattr(more, "_prepared_two_solution", None)
+    rating = None
+    if old_rating is not None or new_rating is not None:
+        old_values = ([None] * old[0].size if old_rating is None else list(old_rating))
+        new_values = ([None] * new[0].size if new_rating is None else list(new_rating))
+        rating = np.array(old_values + [v for v, k in zip(new_values, keep) if k], dtype=object)
+        if all(v is None for v in rating):
+            rating = None
     return TabulatedAirfoil(
         name=polar.name, alpha=arrays[0], Cl_data=arrays[1], Cd_data=arrays[2],
         Cm_data=arrays[3], Re=polar.Re,
         Cl_circulation_data=arrays[4] if polar.has_circulation_lift else None,
         gap_mask=gaps if gaps.any() else None,
+        two_solution_rating=rating,
     ), dropped
 
 
@@ -178,17 +189,36 @@ def extension_note(extended):
             "polars. See details['polar_extended'].")
 
 
-def strip_coverage(width, spanwise, held, gap):
+def strip_coverage(width, spanwise, held, gap, extra=None):
     """Return fractions of span and absolute lift at held and failed reads.
 
     The strip widths [m] and the local lift [N/m] use the full strip
     order. Opposite loads cannot cancel in the lift fractions.
+
+    Parameters
+    ----------
+    width : np.ndarray
+        Strip widths [m], full strip order.
+    spanwise : sequence
+        Spanwise results with ``local_lift`` [N/m] of each surface.
+    held, gap : np.ndarray
+        Bool masks of the strips that read a held table end, or an
+        interval that bridges a dropped angle.
+    extra : dict or None, optional
+        More labelled bool masks (for example the two-solution flags). Each
+        one adds ``<label>_span`` and ``<label>_lift`` to the result.
+
+    Returns
+    -------
+    dict
+        The keys ``held_span``, ``held_lift``, ``gap_span`` and
+        ``gap_lift`` [-], and the same keys for each entry of *extra*.
     """
     lift = width * np.abs(np.concatenate([sw.local_lift for sw in spanwise]))
     total_span = width.sum()
     total_lift = lift.sum()
     coverage = {}
-    for label, flags in (("held", held), ("gap", gap)):
+    for label, flags in (("held", held), ("gap", gap), *((extra or {}).items())):
         coverage[label + "_span"] = float(width[flags].sum() / total_span)
         coverage[label + "_lift"] = float(lift[flags].sum() / total_lift) if total_lift else 0.0
     return coverage

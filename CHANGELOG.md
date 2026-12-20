@@ -252,6 +252,19 @@ a minor version can change a public interface.
   supported on the internal strip path; the public panel mesh closes the
   trailing edge, so the option is not public yet. Free-air results with
   a sharp edge and no rates do not change.
+- The 2D coupled viscous solve checks a closed sharp trailing edge for a
+  second converged solution (`check_two_solutions`, default True, on
+  every 2D entry point, the live polar source and the agent airfoil
+  tool). When a second start converges to other loads, the result keeps
+  the primary loads and gets a two-solution rating: UNRELIABLE when the
+  spread is above max(1 % of the value, 0.01) for Cl, 1e-4 for Cd or
+  2e-3 for Cm, else MODERATE with the spread as an uncertainty. The
+  details give both solutions, the work of the check and, for
+  information only, the result of a minimally opened trailing edge. A
+  flagged angle stays in the live polar with its rating, and the V1
+  coupling lowers the trust of the strips that read it and names them in
+  a warning. A polar blend keeps the worst rating of its inputs. Loads of
+  an angle without a flag do not change.
 - Ventorum-2D: a converged viscous result has `details["near_wake"]`: the
   A4 measure of the near-wake source oscillation and of theta and ue, and
   the first ten values of each trace. It is a mesh-review aid only; it does

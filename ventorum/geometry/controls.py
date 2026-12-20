@@ -205,8 +205,10 @@ def deflected_airfoil(airfoil: AirfoilType, delta: float, hinge_x_c: float) -> A
     ``-tau * delta``. A table without Cm data gets
     ``Cm_new = dCm_ddelta * delta`` at every angle. The shift keeps the
     order of the angles, so the new table keeps the gap mask
-    (:attr:`ventorum.core.datatypes.TabulatedAirfoil.gap_mask`) of the
-    base table.
+    (:attr:`ventorum.core.datatypes.TabulatedAirfoil.gap_mask`) and the
+    two-solution rating
+    (:attr:`ventorum.core.datatypes.TabulatedAirfoil.two_solution_rating`)
+    of the base table, on the same rows.
 
     For a ``LinearAirfoil``, Cm and Cd do not change with the angle, so the
     same rule gives ``alpha_L0_new = alpha_L0 - tau * delta`` and
@@ -275,6 +277,9 @@ def deflected_airfoil(airfoil: AirfoilType, delta: float, hinge_x_c: float) -> A
             Cl_circulation_data=(None if airfoil.Cl_circulation_data is None else
                                  np.array(airfoil.Cl_circulation_data, dtype=float)),
             gap_mask=None if airfoil.gap_mask is None else np.array(airfoil.gap_mask, dtype=bool),
+            # The shift keeps the row order: the two-solution rating stays on its row.
+            two_solution_rating=(None if airfoil.two_solution_rating is None
+                                 else np.array(airfoil.two_solution_rating, dtype=object)),
         )
         # A local import: the polar module is not needed for other tables.
         from ventorum.aero.polars import CompletedPolar

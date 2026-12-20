@@ -146,6 +146,72 @@ To check the drag, increase the panel count, for example with
 positions on successive meshes. See {doc}`/theory/panel2d_viscous` for
 the checks and their source.
 
+## Two solutions at a closed sharp trailing edge
+
+The coupled viscous solve can converge to two different solutions on the
+same mesh at a closed sharp trailing edge. The start route decides which
+one Newton finds: a cold start (from the initial marches at the angle) and
+a warm start (from a converged neighbouring angle) can give different lift,
+drag and moment. Both solutions pass the wake checks, so the checks do not
+select one.
+
+When a solve at a closed sharp edge converges, the solver also solves the
+same case from the other start route that it has: a cold start after a
+warm start, or a warm start from 1 and 2 deg below after a cold start. If
+both converge and Cl, Cd or Cm differ by more than `TWO_SOLUTION_TOL`
+(1e-4), the result is flagged:
+
+- the reason of the angle holds a note that starts with
+  `two converged solutions` and names both solutions (Cl, Cd and Cm of
+  each) and their start routes;
+- `details["two_solutions"]` holds both full results
+  (`primary` and `other`), the selected route, the tolerance, the graded
+  `limits` and `spread` of Cl, Cd and Cm, and the trust rating;
+- the loads of the row stay those of the start route that the solver used,
+  so a case with one solution does not change.
+
+The trust rating is graded. It is `UNRELIABLE` when Cl, Cd or Cm differs
+by more than `max(1 % of |value|, absolute limit)`, with the absolute
+limits 0.01 (Cl), 1e-4 (Cd) and 2e-3 (Cm). Below the limits the rating is
+`MODERATE`, and the differences are an `uncertainty` of the loads. See
+{doc}`/theory/panel2d_viscous` for the limits and their evidence.
+
+The other start's solution counts only if the solver would accept it: no
+near-wake sawtooth (of the wake momentum thickness or mass defect) and no
+transition-rule note. Otherwise it is not a second solution: the angle is
+not flagged, and `details["rejected_other"]` records its route, reason and
+loads.
+
+After a flag, the solver also solves the same section with a minimal
+trailing-edge opening (one node moved, gap 1.01e-4 chord).
+`details["two_solutions"]["opened_edge"]` gives that solution, its start
+route, whether it converged, which closed-edge solution it is nearer and
+the distance to each. It is information only: the loads, the trust rating,
+the spread of the row and the V1 trust do not change. A study of the
+opening found that a small gap gives one solution, but it is not a
+reliable arbiter of which closed-edge solution is correct.
+
+The check costs work. Set `check_two_solutions=False` (on `solve_viscous`,
+on a `ViscousCase` of the batch, on `solve_viscous_flapped`, on
+`Ventorum2DPolarSource.polar` or on the agent airfoil tool) to skip it.
+The reason of each converged angle of a closed sharp edge then ends with
+"not checked for a second converged solution". An open or blunt edge is
+never checked and gets no note. The option does not change the loads.
+
+A polar sweep keeps the solution of the continuation from the neighbouring
+converged angle. The live 2D polar source keeps a flagged angle with that
+solution and carries its rating in `two_solution_rating`. The V1 coupling
+adds a trust note that names the surface, the section polar and the
+flagged angles, and it lowers the trust of the strips that read an
+interval with a flagged end. `build_polar_table` stores the value of the
+flagged angle (a table has no rating field).
+
+The check finds a second solution only when the tried route reaches it. It
+cannot prove that a solution is unique. Its work is in
+`details["two_solutions"]["check_work"]`, not in the public work counters,
+and it can be a large part of the cost of a closed sharp-edge solve. See
+{doc}`/theory/panel2d_viscous` for the tolerance and the evidence.
+
 ## Inspect a sparse section
 
 With the default input check, `solve_viscous` also looks for uneven

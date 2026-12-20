@@ -193,6 +193,13 @@ AIRFOIL_POLAR_PROPS: dict[str, dict[str, Any]] = {
         "description": "Add the base pressure loss of a blunt trailing edge to Cd and transfer the "
                        "force to the moment reference point. Only source 'ventorum2d'.",
     },
+    "check_two_solutions": {
+        "type": "boolean",
+        "default": True,
+        "description": "Check each converged angle of a closed sharp trailing edge for a second "
+                       "converged solution (default true). False saves that work; the result then "
+                       "says that it was not checked. Only source 'ventorum2d'.",
+    },
     "source": {
         "type": "string",
         "enum": ["ventorum2d", "xfoil"],

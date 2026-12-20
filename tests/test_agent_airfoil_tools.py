@@ -313,6 +313,25 @@ def test_overlapping_polar_calls_read_their_own_solver_notes(monkeypatch):
         assert f"check {re}; do not use its loads" in result["warnings"][0]
 
 
+def test_airfoil_polar_reports_the_two_solution_note(monkeypatch):
+    """The agent airfoil tool reports the two-solution note of a flagged angle as a warning."""
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    def solve(shape, angles, re, **kwargs):
+        return SimpleNamespace(
+            alpha=angles, Cl=[0.2], Cd=[0.01], Cm=[0.0], converged=[True], transition_positions=[(0.5, 0.5)],
+            reason=["converged; two converged solutions at this closed sharp trailing edge: cold start at the "
+                    "angle: Cl = 0.2, Cd = 0.01, Cm = 0; warm start from 3 deg: Cl = 0.3, Cd = 0.01, "
+                    "Cm = 0. Trust rating UNRELIABLE."])
+
+    monkeypatch.setattr(viscous, "solve_viscous", solve)
+    result = call_tool("ventorum_airfoil_polar", {"section": "0012", "Re": 1e6, "alphas_deg": [0.0]})
+    assert result["status"] == "success", result
+    assert any("two converged solutions" in w for w in result["warnings"]), result["warnings"]
+
+
 def test_airfoil_polar_keeps_low_reynolds_warning_for_converged_angles():
     """The payload gives the low chord Reynolds number warning at each angle."""
     with pytest.warns(UserWarning, match="chord Re = 30000"):
@@ -644,6 +663,68 @@ def test_airfoil_work_counts_newton_and_damped_solves(monkeypatch):
     assert refused["error"]["type"] == "invalid_input"
     assert str(work) in refused["error"]["message"]
     assert len(calls) == 1
+
+
+def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
+    """A closed sharp section reserves two more angle work budgets: the check and the opened section."""
+    import math
+
+    from ventorum.agent import tools
+    from ventorum.panel2d import vii, viscous
+
+    calls = _recording_solver(monkeypatch)
+    size = 3 * (160 + 1 + tools._AIRFOIL_WAKE_PANELS + 1)
+    per_angle = (1 + vii.LM_TRIALS) * tools._lu_work(size)
+    warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * 50
+    blunt = math.ceil((viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)) * per_angle)
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", blunt)
+    open_edge = call_tool("ventorum_airfoil_polar", {"section": "0012", "Re": 1e6, "alphas_deg": [0.0]})
+    assert open_edge["status"] == "success", open_edge
+    closed = "\n".join(f"{x:.10f} {y:.10f}" for x, y in airfoil("0012", n_points=161, closed_te=True).coords)
+    sharp_edge = call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})
+    assert sharp_edge["status"] == "error", sharp_edge
+    assert sharp_edge["error"]["type"] == "invalid_input"
+    assert "budget" in sharp_edge["error"]["message"]
+    # With the option off the same section fits in the budget without the check.
+    unchecked = call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0],
+                                                     "check_two_solutions": False})
+    assert unchecked["status"] == "success", unchecked
+    assert calls[-1]["check_two_solutions"] is False
+    assert calls[0]["check_two_solutions"] is True
+    # The check and the opened section each reserve one angle budget, and each
+    # of them can run a continuation path: the estimate grows by two
+    # min(warm, WORK_BUDGET) allowances against the earlier count. The product
+    # repeats the order of _check_airfoil_work.
+    before = math.ceil((3 * viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
+                       * tools._lu_work(size))
+    sharp = math.ceil((3 * viscous.WORK_BUDGET + 3 * min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
+                      * tools._lu_work(size))
+    assert sharp > before
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", before)
+    grown = call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})
+    assert grown["error"]["type"] == "invalid_input"
+    assert str(sharp) in grown["error"]["message"]
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", sharp)
+    assert call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})["status"] == "success"
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", sharp - 1)
+    refused = call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})
+    assert refused["error"]["type"] == "invalid_input"
+    assert str(sharp) in refused["error"]["message"]
+
+
+def test_airfoil_check_two_solutions_schema_and_validation(no_subprocess):
+    """The option is a boolean with default True, only on the polar tool."""
+    schemas = {s["name"]: s["inputSchema"]["properties"] for s in get_tool_schemas("mcp")}
+    name = "ventorum_airfoil_polar"
+    prop = schemas[name]["check_two_solutions"]
+    assert prop["type"] == "boolean" and prop["default"] is True
+    assert "check_two_solutions" not in schemas["ventorum_airfoil_geometry"]
+    args = {"section": "0012", "Re": 1e6, "alphas_deg": [2.0]}
+    for value in (1, "true", None):
+        result = call_tool(name, {**args, "check_two_solutions": value})
+        assert result["error"]["type"] == "invalid_input"
+        assert "check_two_solutions" in result["error"]["message"]
+    assert no_subprocess == []
 
 
 def test_work_budget_counts_iterations_and_panels():
