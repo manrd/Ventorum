@@ -605,6 +605,18 @@ or a restart for the pass with stall tags. A clean correction passes
 the restart range and span checks below. A restart cannot change the
 start of a later primary solve.
 
+With `hysteresis=True` (default False; model `"vlm"` or `"llt"`), the
+call then makes one more pass: every condition again, in descending
+angle order, started from the result at the highest angle. The
+returned results stay those of the first pass, in the input order.
+`details["hysteresis"]` of each result gives the down branch's $C_L$,
+$C_{D_i}$ and $C_m$, their difference to the up branch, a `differ`
+flag that is True when both branches converged and $|\Delta C_L|$ is
+above `BRANCH_CL_DIFFERENCE` ($10^{-3}$), and `range_deg`, the angle
+range of the differing conditions. A note gives the same data. The
+down branch is the state reached from above; a difference means that
+the steady solution depends on the direction of the sweep.
+
 ## Lifting-line restart past stall
 
 The line search can stop at a nonzero residual where the lift curve

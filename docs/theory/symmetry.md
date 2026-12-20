@@ -35,7 +35,7 @@ After the solve, the velocity at a left control point is the mirror image of the
 ## Envelope
 
 - Antisymmetric cases (sideslip, bank, roll rate, yaw rate) use the full solve.
-- Past the maximum lift, a symmetric case can have asymmetric solutions (stall on one side). The reduction does not look for them.
+- Past the maximum lift, a symmetric case can have asymmetric solutions (stall on one side). The reduction does not look for them. The `asymmetric_seed` option of the nonlinear lifting line turns the reduction off and starts from a left-right state, so a solve can reach one (see [Numerical lifting line](numerical_lifting_line.md#multiple-solutions-hysteresis-and-asymmetric-seeds)).
 
 ## Implementation
 

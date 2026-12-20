@@ -172,6 +172,37 @@ limit the rating within these ranges. Compare with `solver="vlm"` for
 strong sweep, low aspect ratio or a crank. Prefer the vortex lattice for
 winglets or chordwise loads.
 
+### Multiple solutions near stall
+
+Past the maximum lift the steady equations can have more than one
+solution, and the start state selects the one you get. Three options make
+that explicit. All are off by default, so default results do not change.
+
+```python
+import numpy as np
+import ventorum as vt
+
+solver = vt.NonlinearLLTSolver()
+loop = solver.solve_hysteresis(aircraft, condition, settings, np.radians(alphas_deg))
+print(loop.differing_deg, loop.max_delta_cl)   # angle range of the loop, largest |dCL|
+
+# One solve with a left-right start (the symmetry fold is off for it).
+lattice = solver.build(aircraft, settings, condition)
+gamma, alpha_eff, info = solver.solve_circulation(lattice, condition, settings, None, asymmetric_seed=0.1)
+
+# V1 coupling and the 2D coupled solve: the second sweep direction in details["hysteresis"].
+from ventorum.viscous.alpha_correction import solve_viscous
+result = solve_viscous(wing, conditions, settings, polar, model="llt", hysteresis=True)
+```
+
+`solve_hysteresis` returns both branches (`up`, `down`), `differing_deg`
+and `max_delta_cl`; `details["hysteresis"]` of each result holds the other
+branch. A loop means the answer depends on the sweep direction. The
+asymmetric seed is a start state, not a physical asymmetry: use it to ask
+whether an asymmetric stall state exists. See
+[Multiple solutions, hysteresis and asymmetric seeds](../theory/numerical_lifting_line.md#multiple-solutions-hysteresis-and-asymmetric-seeds)
+and the [2D solver notes](../theory/panel2d_viscous.md#the-hysteresis-option).
+
 ## Old names
 
 | Old name | Canonical name | Status |

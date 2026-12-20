@@ -1050,6 +1050,31 @@ not the rating. An array result has
 The check finds a second solution only when the tried route reaches it.
 It cannot prove that a solution is unique.
 
+### The hysteresis option
+
+`hysteresis=True` (default False) of `solve_viscous` follows one route in
+both directions instead of comparing two routes at one angle. After the
+usual pass (up from the smallest non-negative angle, then down through
+the negative angles) and its false-branch restarts, the solver solves
+every angle again from the highest one downward, started from the solution
+at the highest angle. The returned loads stay those of the first pass.
+`details["hysteresis"]` of each angle holds:
+
+- `down`: the Cl, Cd and Cm of the descending pass [-];
+- `difference`: the descending value minus the ascending value, for Cl, Cd
+  and Cm;
+- `differ`: True when both passes converged and one difference is above
+  `TWO_SOLUTION_TOL` (the same limit as the two-solution check);
+- `down_converged`, `down_reason`: the status of the descending solve;
+- `tolerance` and `range_deg`: the limit, and the lowest and highest
+  differing angle (None when no angle differs).
+
+The reason of a differing angle gets a note. The two-solution check runs
+on the first pass only. The option needs two distinct angles and costs one
+more solve per angle. A difference means that the steady solution depends
+on the direction of the sweep: the two values are two states of the same
+equations, not an error.
+
 ## Transition near the leading edge
 
 A value of zero in `xtr` requests a trip at the leading edge on that side.
