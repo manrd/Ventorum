@@ -616,15 +616,16 @@ def test_froude_krylov_sphere_adds_the_displaced_mass():
 
 def test_froude_krylov_moment_uses_the_volume_centroid():
     """With a pivot off the centre the moment is the force times the arm [N m]."""
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
     from ventorum.reference.analytic3d import sphere_quad_mesh
 
     nodes, panels = sphere_quad_mesh(1.0, 18, 36)
     mesh = PanelMesh(nodes, panels, np.zeros(len(panels), int), np.full(len(panels), "surface"),
                      np.empty((0, 4), int))
     cond = vt.FlightCondition(V_inf=2.0, alpha=0.0)
+    ref = np.array([0.5, 0.0, 0.0])
 
     def run(fk):
-        ref = np.array([0.5, 0.0, 0.0])
         march = _PanelStepper(PanelSolver(mesh, backend="numba", ref_point=ref), cond, dt=1 / 32,
                               uniform_gust=lambda t: np.array([0.0, 0.0, t**3]), froude_krylov=fk)
         for _ in range(33):
@@ -634,6 +635,14 @@ def test_froude_krylov_moment_uses_the_volume_centroid():
     base, total = run(False), run(True)
     _roundoff(total.F_tot - base.F_tot, [0.0, 0.0, total.F_tot[2] - base.F_tot[2]], scale_floor=1.0)
     _roundoff(total.M_tot - base.M_tot, np.cross([-0.5, 0.0, 0.0], total.F_tot - base.F_tot), scale_floor=1.0)
+    # The absolute moment against the analytic value: the volume and centroid
+    # of the mesh, the pivot arm and the exact gust acceleration at t = 1 s.
+    # The three-point difference of t^3 is 2 dt^2 / 3 below 3 m/s^2, so the
+    # bound is 2e-3 relative. A sign error of the force fails here alone.
+    volume, centroid = _body_volume_and_centroid(mesh)
+    analytic = np.cross(centroid - ref, [0.0, 0.0, cond.rho * volume * 3.0])
+    scale = max(1.0, np.max(np.abs(analytic)))
+    np.testing.assert_allclose(total.M_tot - base.M_tot, analytic, rtol=2e-3, atol=1e-11 * scale)
 
 
 def test_froude_krylov_history_survives_a_restored_trial():
