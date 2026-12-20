@@ -90,6 +90,16 @@ def test_chunk_size_keeps_one_case(monkeypatch):
     assert memory.chunk_size(4 * MIB, 0) == 0
 
 
+def test_llt_case_estimate_is_the_measured_peak():
+    """The one-case estimate follows the measured peak: about 56 bytes per unknown squared.
+
+    The peak holds the velocity tensor (24), the matrix (8), the solve
+    workspace (8) and the temporaries of the influence and the solve.
+    """
+    for n in (10, 100, 250):
+        assert core._llt_batch_case_bytes(n) == 56 * n * n
+
+
 def test_ground_sweep_cap_follows_the_available_memory(monkeypatch):
     """The ground sweep cap is the tuned default, or a share of the memory when that is smaller."""
     from ventorum.ground_effect import sweep as ge_sweep

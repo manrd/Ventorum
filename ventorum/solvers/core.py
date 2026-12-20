@@ -890,11 +890,12 @@ def _llt_batch_case_bytes(n: int) -> int:
     """Return the bytes of one case of the lifting-line batch with *n* unknowns.
 
     One case holds its velocity tensor ``(n, n, 3)`` [24 bytes per unknown
-    squared], its system matrix ``(n, n)`` and the workspace of the dense
-    solve of that matrix [8 bytes each]. The estimate is 40 bytes per
-    unknown squared.
+    squared], its system matrix [8], the workspace of the dense solve of
+    that matrix [8], and, at the peak, the temporary of the influence matrix
+    and the temporaries of the einsum and of the solve. The measured peak of
+    one case is about 56 bytes per unknown squared, so the estimate is 56.
     """
-    return 40 * int(n) * int(n)
+    return 56 * int(n) * int(n)
 
 
 def solve_llt_linear_batch(
