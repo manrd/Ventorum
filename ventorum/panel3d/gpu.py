@@ -386,11 +386,13 @@ def free_device_bytes(device=None) -> int:
 
 
 def _largest_panels_that_fit(free: int, n_panels: int, dtype, **options) -> int:
-    """Return the largest panel count whose estimate fits *free* bytes [B] (at most *n_panels*).
+    """Return the largest panel count whose estimate fits *free* bytes [B].
 
     The estimate grows with the square of the count, so the first guess
     scales the count of the solve by ``sqrt(free / need)``. A few steps
-    correct the linear terms of the estimate.
+    correct the linear terms of the estimate. When *free* is above the
+    estimate of *n_panels*, the result is above *n_panels*: the caller uses
+    it only when the estimate does not fit (see :func:`check_device_memory`).
     """
     need = required_bytes(n_panels, dtype, **options)
     if need <= 0:

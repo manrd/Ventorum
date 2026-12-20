@@ -544,10 +544,12 @@ When the free device memory is below the estimate, the GPU path does not
 refuse the case: it warns once and solves the case on the CPU (owner decision:
 a case that needs more memory than is available is not refused). This holds
 for a GPU that the user forced too. The warning gives the estimate, the free
-device memory and the device. The dispatch record gives the same reason
-(`details["dispatch"]["reason"]`), and the CPU result is the result of a CPU
-run of the same case. This covers the lattice, lifting-line, viscous and 3D
-panel solves and the time marches.
+device memory and the device. The dispatch record of a lattice, lifting-line,
+viscous or 3D panel result gives the same reason
+(`details["dispatch"]["reason"]`); a time march has no dispatch record, so its
+notes give the reason. The CPU result is the result of a CPU run of the same
+case. This covers the lattice, lifting-line, viscous and 3D panel solves and
+the time marches.
 
 ## Batch memory caps
 

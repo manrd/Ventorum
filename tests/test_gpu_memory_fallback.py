@@ -82,6 +82,22 @@ def test_auto_device_early_check_does_not_warn_about_host_memory(monkeypatch):
         validation.check_solve_memory(50, "vlm")
 
 
+def test_check_solve_memory_accepts_a_numpy_scalar_type(monkeypatch):
+    """A numpy scalar type as dtype gives its element size, as a numpy dtype does."""
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**6)
+    n = 300
+    count = validation.DENSE_WORK_MATRICES["vlm"]
+    # float32 fits (4 * n^2 * count < 1 MB), float64 does not (8 * n^2 * count).
+    assert 8 * n**2 * count > 10**6 > 4 * n**2 * count
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "vlm", dtype=np.float32)
+    assert _memory_warnings(caught) == []
+    with pytest.warns(RuntimeWarning, match="float64"):
+        validation.check_solve_memory(n, "vlm", dtype=np.float64)
+
+
 def test_forced_gpu_setting_checks_the_device(monkeypatch):
     """VENTORUM_DEVICE=gpu makes the check use the device memory without a hint."""
     monkeypatch.setattr(gpu, "_device", "gpu")

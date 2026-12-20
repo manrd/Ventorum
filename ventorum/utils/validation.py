@@ -790,6 +790,13 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
 
         dtype = gpu.get_precision()
     itemsize = getattr(dtype, "itemsize", None)
+    if not isinstance(itemsize, int) and not isinstance(dtype, (int, np.integer)):
+        # A numpy scalar type (np.float32) has an itemsize descriptor, not an
+        # int; its dtype gives the element size.
+        try:
+            itemsize = np.dtype(dtype).itemsize
+        except TypeError:
+            itemsize = None
     if itemsize is None:
         name = str(dtype).strip().lower()
         itemsize = 4 if name.endswith("float32") or name in ("32", "single") else 8
