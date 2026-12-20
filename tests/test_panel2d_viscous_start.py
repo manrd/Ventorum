@@ -273,17 +273,24 @@ def test_closed_4412_at_4_deg_matches_the_base():
     Regression: the extra quasi-simultaneous sweeps of the first estimate changed the counters of
     this case (newton_iterations 103 -> 88, linear_solves 153 -> 135) while the loads stayed the
     same. The values are recorded on the base commit (a3b35e22) on this machine.
+
+    The counters and the reason text are exact only on the recording platform. On another CPU
+    the Newton path of this case changes at round-off: on the CI runners and on this machine with
+    an emulated older CPU (OpenBLAS core type Sandybridge or Prescott, Numba for a generic CPU)
+    the case takes 109 Newton iterations instead of 103, and the local station check adds its
+    uncertainty note to the reason. The loads then agree to about 1e-13.
     """
     section = airfoil("4412", n_points=161, closed_te=True)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         res = vs.solve_viscous(section, 4.0, 1e6)
-    assert res.converged and res.reason == "converged"
-    # Work counters: the same on every platform.
-    assert (res.iterations, res.newton_iterations, res.linear_solves, res.newton_solves) == (
-        _BASE_4412_161_4["iterations"], _BASE_4412_161_4["newton_iterations"],
-        _BASE_4412_161_4["linear_solves"], _BASE_4412_161_4["newton_solves"])
+    assert res.converged and res.reason.startswith("converged")
     if on_recording_platform(_RECORDED_PLATFORM):
+        assert res.reason == "converged"
+        # Work counters: exact on the recording platform.
+        assert (res.iterations, res.newton_iterations, res.linear_solves, res.newton_solves) == (
+            _BASE_4412_161_4["iterations"], _BASE_4412_161_4["newton_iterations"],
+            _BASE_4412_161_4["linear_solves"], _BASE_4412_161_4["newton_solves"])
         # Bitwise: the same bits, also for a signed zero.
         assert (res.Cl, res.Cd, res.Cm) == (_BASE_4412_161_4["Cl"], _BASE_4412_161_4["Cd"],
                                            _BASE_4412_161_4["Cm"])
