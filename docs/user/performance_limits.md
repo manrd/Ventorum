@@ -443,7 +443,7 @@ of their own), so that the first sweep does not compile them.
 
 **What Ventorum does now.** It skips the PyTorch import only when it can load none of these libraries, and the reason says so: `No CUDA or ROCm driver library was found; PyTorch was not imported.` An explicit `VENTORUM_DEVICE=gpu` still imports PyTorch and reports what PyTorch finds. `VENTORUM_GPU_PROBE=0` turns the check off. On macOS the check does not run (MPS is not a GPU pipeline).
 
-**Cost.** With a driver that the check cannot load, the `"auto"` device keeps the solve on the CPU while the GPU could run it. The result is correct; only the time differs. The import that the check saves is about 4 s and 350 MiB on the development machine (measured first-solve time on the 12-core test machine: 5.5 to 5.8 s and 441 MiB with the import, 2.1 s and 104 MiB without).
+**Cost.** With a driver that the check cannot load, the `"auto"` device keeps the solve on the CPU while the GPU could run it. The result is correct; only the time differs. The import that the check saves is about 4 s and 350 MiB on the development machine (measured first-solve time on the 12-core test machine: 5.5 to 5.8 s and 441 MiB with the import, 2.1 s and 104 MiB without). A CUDA toolkit stub library can load, so the check then imports PyTorch, which reports no GPU; the answer stays correct and only the saved import is lost.
 
 **How to remove the limit.** Set `VENTORUM_GPU_PROBE=0` on such a machine. A fuller fix would ask the operating system for the device (the driver files of `/proc/driver/nvidia`, or `nvidia-smi`), which needs a platform-specific reader and a test on each system.
 
