@@ -288,6 +288,8 @@ stage. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`,
 stage.
 `decambering="two_variable"`, `"moment_only"` and `"fixed_lift"` are refused too.
 Vector outputs (`gradient_vjp`) are not available for the coupling in this stage.
+The OpenMDAO components of `ventorum.mdo` do not expose the coupling: call
+`ventorum.gradients` directly for the V1 gradients.
 
 A polar table that varies with a requested input is refused with
 `GradientScopeError`: a table with more than one Reynolds number refuses

@@ -74,7 +74,13 @@ def test_state_hook_does_not_change_the_result() -> None:
 
 
 def test_linear_polar_matches_the_inviscid_gradient() -> None:
-    """A linear polar gives the inviscid gradient (the correction is zero)."""
+    """A linear polar gives the inviscid gradient (the correction is zero).
+
+    Both gradients run in float64, so the comparison is at round-off and not
+    at the float32 floor of the inviscid path (the default partials precision).
+    """
+    from ventorum import gpu
+
     polar = make_linear_polar()
     wing = LiftingSurface(
         name="Wing", semi_span=4.0,
@@ -82,15 +88,20 @@ def test_linear_polar_matches_the_inviscid_gradient() -> None:
                   WingSection(y_frac=1.0, chord=1.0, airfoil=polar.clone())])
     condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
     settings = vlm_settings()
-    inviscid = vt.gradients(wing, condition, settings, outputs=("CL", "CD", "Cm"), wrt=("alpha",))
-    viscous = vt.gradients(wing, condition, settings, outputs=("CL", "CD", "Cm"), wrt=("alpha",),
-                          coupling="v1", polars=polar)
+    old = gpu.get_precision()
+    gpu.set_precision("float64")
+    try:
+        inviscid = vt.gradients(wing, condition, settings, outputs=("CL", "CD", "Cm"), wrt=("alpha",))
+        viscous = vt.gradients(wing, condition, settings, outputs=("CL", "CD", "Cm"), wrt=("alpha",),
+                              coupling="v1", polars=polar)
+    finally:
+        gpu.set_precision(old)
     for name in ("CL", "CD", "Cm"):
         a = viscous.jacobian[name]["alpha"]
         b = inviscid.jacobian[name]["alpha"]
-        # The inviscid gradient runs in the profile precision (float32 by
-        # default) and the viscous one in float64 of the CPU solve.
-        assert abs(a - b) <= 1e-5 * max(abs(b), 1.0), (name, a, b)
+        # The two formulations differ by the V1 coupling terms only, which
+        # are zero for a linear polar equal to the section law.
+        assert abs(a - b) <= 1e-9 * max(abs(b), 1.0), (name, a, b)
 
 
 @pytest.mark.slow
@@ -358,6 +369,46 @@ def test_fixed_control_points_reference_uses_the_assembly_lattice() -> None:
     assert state["lattice"].fixed_control_points is True
     assert state["assembly_lattice"].fixed_control_points is False
     assert prep["model"].b["fixed_control_points"] is False
+
+
+def test_state_hook_refuses_a_sequence_of_conditions() -> None:
+    """The private state hook holds the state of one condition only."""
+    conditions = [FlightCondition(V_inf=40.0, alpha=np.radians(3.0)),
+                  FlightCondition(V_inf=40.0, alpha=np.radians(6.0))]
+    with pytest.raises(ValueError, match="_state"):
+        solve_viscous(make_wing(), conditions, vlm_settings(), make_stalling_polar(),
+                      model="vlm", _state={})
+
+
+def test_solve_count_note() -> None:
+    """The notes give the real work of one gradient call, not just one solve."""
+    result = vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
+                          vlm_settings(), outputs=("CL",), wrt=("alpha",), coupling="v1",
+                          polars=make_stalling_polar())
+    assert result.n_solves == 1
+    assert any("lattice build" in note for note in result.notes)
+
+
+def test_section_difference_indexes_the_height_flag_by_solved_strips() -> None:
+    """The section differences read the height flag of the solved strips.
+
+    The state holds the flag of all strips; a folded solve has fewer solved
+    strips. Passing the full array to the section functions would read the
+    wrong strips.
+    """
+    from ventorum.sensitivity.viscous import _SectionDifference
+
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    settings = vlm_settings()
+    state: dict = {}
+    solve_viscous(make_wing(), condition, settings, make_stalling_polar(), model="vlm",
+                  _state=state)
+    prep = {"settings": settings, "condition": condition, "canonical": "vlm",
+            "aircraft": Aircraft(name="SingleWing", surfaces=[make_wing()])}
+    section_difference = _SectionDifference(prep, state, None)
+    expected = np.asarray(state["uses_height"], dtype=bool)[state["strips"]]
+    assert np.array_equal(section_difference.uses_height, expected)
+    assert section_difference.uses_height.size == state["strips"].size
 
 
 @pytest.mark.slow

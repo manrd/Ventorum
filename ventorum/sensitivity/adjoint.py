@@ -2514,9 +2514,10 @@ def gradients(
         (the alpha-correction coupling, see
         :func:`ventorum.viscous.alpha_correction.solve_viscous`) or
         ``"v2_strip_ibl"`` (refused: no adjoint yet). With ``"v1"`` the
-        inputs are ``"alpha", "beta", "V_inf", "rho", "h", "sections",
-        "controls", "reference"`` and ``polars`` is required; ``"nodes"``,
-        ``"planform"``, ``"mach"`` and the rates are refused in this stage.
+        inputs are ``"alpha", "beta", "V_inf", "rho", "h", "reference"`` and
+        ``polars`` is required; ``"nodes"``, ``"planform"``, ``"sections"``,
+        ``"controls"``, ``"mach"``, ``"phi"`` and the rates are refused in
+        this stage. The 3D panel solver is refused too.
     polars : object, optional
         Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
     decambering : str, optional

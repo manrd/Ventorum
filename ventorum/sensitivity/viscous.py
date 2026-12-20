@@ -144,7 +144,7 @@ def viscous_gradients(
         partials=prep["partials"],
         forward_mismatch=prep["forward_mismatch"],
         n_adjoint=len(outputs),
-        n_solves=1,
+        n_solves=prep["n_solves"],
         symmetric=prep["symmetric"],
         notes=notes,
     )
@@ -288,6 +288,7 @@ def _prepare_viscous(
     controls_symmetric = all(bool(c.symmetric) for s in ac.surfaces for c in getattr(s, "controls", []))
     symmetric = _adjoint_use_symmetry(production_symmetric, wrt, outputs, surfaces_symmetric,
                                       controls_symmetric)
+    n_solves = 1
     if production_symmetric and not symmetric:
         # The fold is not valid for a requested input or output (for
         # example a sideslip): solve the base again in the full system. The
@@ -309,11 +310,14 @@ def _prepare_viscous(
         lattice = state["lattice"]
         loads_lattice = state["loads_lattice"]
         assembly = state["assembly_lattice"]
+        n_solves += 1
     device = _gradient_device(result)
     # The coupling solves on the CPU in float64: the gradient uses the
     # precision of the production solve.
     precision = "float64"
-    precision_primal = str(result.details.get("precision", "float64"))
+    dispatch = result.details.get("dispatch") or {}
+    precision_primal = str(dispatch.get("precision") or result.details.get("precision")
+                           or "float64")
     layout = _reference_layout(ac, st_ref, assembly, symmetric)
     ref_model, base = build_reference(ac, condition, st_ref, assembly, axes, device, precision,
                                       symmetric, layout=layout)
@@ -343,7 +347,7 @@ def _prepare_viscous(
         "device": device, "precision": precision, "precision_primal": precision_primal,
         "symmetric": symmetric, "production_symmetric": production_symmetric,
         "axes": axes, "partials": f"{path}:{backend}", "reference_layout": layout,
-        "forward_mismatch": 0.0,
+        "forward_mismatch": 0.0, "n_solves": n_solves,
     }
     return prep, state
 
@@ -517,6 +521,11 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
         jacobian[item["name"]] = entry
     prep["forward_mismatch"] = _forward_difference(prep, outputs_t, outputs)
     notes = _validity_notes(state, rcond, two_variable)
+    notes.append(
+        f"One gradient call: {int(prep['n_solves'])} V1 solve(s), {section_diff.builds} lattice "
+        f"build(s) for the leaf differences, 1 transposed lattice solve with {len(outputs)} "
+        f"right-hand side(s) and {len(outputs)} dense solve(s) of the {jac.shape[0]} x "
+        f"{jac.shape[1]} coupling Jacobian.")
     return jacobian, notes
 
 
@@ -642,9 +651,14 @@ class _SectionDifference:
         self.unknown_map = unknown_map
         self.solver = make_solver(prep["settings"].solver_type)
         self.cache: dict[tuple, tuple] = {}
+        # Number of perturbed lattice builds (the cache misses).
+        self.builds = 0
         self.strips = np.asarray(state["strips"], dtype=np.int64)
-        self.uses_height = np.asarray(state.get("uses_height", np.zeros(self.strips.size)),
-                                     dtype=bool)
+        # The state holds the height flag of all strips; the section
+        # functions index it by the solved strips.
+        uses_height = np.asarray(
+            state.get("uses_height", np.zeros(int(state["lattice"].n_strips))), dtype=bool)
+        self.uses_height = uses_height[self.strips]
         self.two_variable = bool(state["two_variable"])
         self.shape = None
         if self.two_variable:
@@ -691,6 +705,7 @@ class _SectionDifference:
         cache_key = (key, float(value), need)
         if cache_key in self.cache:
             return self.cache[cache_key]
+        self.builds += 1
         prep = self.prep
         ac = prep["aircraft"].clone()
         cond = dataclasses.replace(prep["condition"], **{key[0]: value})

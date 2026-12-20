@@ -4033,6 +4033,12 @@ def solve_viscous(
     points as the steady lattice. The section polar sets the lift law.
     The steady linear incidence correction would count the slope twice.
 
+    The private keyword ``_state`` fills a dict with the converged coupling
+    state of one condition (the gradient code passes one condition and reads
+    it after the call, see :func:`_solve_condition`). A sequence of
+    conditions or hysteresis raises ``ValueError``: the dict would hold the
+    state of the last solved condition, not of each result.
+
     For ``panel3d``, free-air conditions share the fixed panel wake and
     one body factorization. Strip lift comes from surface pressure. The
     section relation comes from a 2D Morino solve of the mesh section:
@@ -4126,6 +4132,11 @@ def solve_viscous(
     cond_list = list(conditions) if is_seq else [conditions]
     if not cond_list:
         return []
+    if _state is not None and (len(cond_list) > 1 or hysteresis):
+        raise ValueError(
+            "The private _state hook holds the coupling state of one condition. "
+            f"Got {len(cond_list)} condition(s)" + (" and hysteresis" if hysteresis else "")
+            + ". Use one condition without hysteresis (the gradient code does).")
 
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
     resolver = _StripPolars(polars, aircraft_obj, coupled=True,

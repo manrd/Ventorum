@@ -203,8 +203,10 @@ cl_inv = S A^-1 (rhs + B delta) scale,   alpha_v = alpha0 + cl_inv / a_sec + del
 
 with `S` the strip sums, `B` the right-hand-side change per unit correction, `scale`
 the strip factor `2 / (V c)`, `Cl_v` the section polar and `a_sec`, `alpha0`,
-`cl_offset` the section relation of the coupling. The Jacobian of the Newton step is
-`J = dr/ddelta`. At the converged `delta*` the implicit-function theorem gives
+`cl_offset` the section relation of the coupling. Write `J = dr/ddelta` for the
+Jacobian of the coupling Newton step, `J2 = dR2/ddelta = -diag(m)` for its section
+part (the polar slope `m`) and `r_g = dr/dg`. At the converged `delta*` the
+implicit-function theorem gives
 
 ```text
 d f / d x = df/dx|delta - lambda . dr/dx,   J^T lambda = (df/ddelta)^T.
@@ -214,14 +216,14 @@ The derivative at fixed correction is the adjoint of the coupled system
 `R1 = A g - rhs - B delta` and `r(delta, g, x) = 0`. Its block adjoint solves
 
 ```text
-(J + r_g A^-1 B)^T lambda_2 = (df/ddelta)^T + (A^-1 B)^T (df/dg)^T
+(J2 + r_g A^-1 B)^T lambda_2 = (df/ddelta)^T + (A^-1 B)^T (df/dg)^T
 A^T lambda_1 = (df/dg)^T - r_g^T lambda_2
 ```
 
 with one transposed lattice solve and one dense solve of the small `J` (the
-number of independent strips, or twice it with two variables). `J + r_g A^-1 B`
-is the Jacobian of the production Newton step, so a converged state gives it
-directly. The lattice part of the derivative is the differentiable reference copy
+number of independent strips, or twice it with two variables). The matrix
+`J = J2 + r_g A^-1 B` is the Jacobian of the production Newton step, so a converged
+state gives it directly. The lattice part of the derivative is the differentiable reference copy
 of the lattice; the section relation and the correction column `B` are
 differentiated by central differences of the production functions on the
 perturbed lattice (a few lattice builds, no extra coupling solve).
