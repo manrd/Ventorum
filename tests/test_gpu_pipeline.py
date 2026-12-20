@@ -334,6 +334,33 @@ def test_gpu_nonlinear_folded_case_axis_equals_cpu(gpu_device, monkeypatch):
     _assert_close(ref, new, 1e-8)
 
 
+def test_fold_decision_uses_the_vector_element_size():
+    """The case stride of a vec3d view is n^2 * 24 bytes, not the scalar 8.
+
+    n = 9,462 with 2 cases is the smallest measured size where the case stride
+    passes 2^31 bytes and the 3-D path of the branch gave an illegal memory
+    access. A meta tensor has the real shape and strides without an
+    allocation.
+    """
+    torch = pytest.importorskip("torch")
+    from ventorum.gpu import engine, kernels_torch
+
+    n = 9462
+    Vt = torch.empty((2, n, n, 3), dtype=torch.float64, device="meta")
+    assert Vt.element_size() == 8
+    types = [kernels_torch.TYPES.vec3d]
+    try:
+        import warp as wp
+    except ImportError:
+        pass
+    else:
+        types.append(wp.vec3d)
+    for dtype in types:
+        assert engine.elem_bytes(Vt, dtype) == 24
+        assert engine.fold_cases(n, engine.elem_bytes(Vt, dtype), 2)
+    assert engine.elem_bytes(Vt, kernels_torch.TYPES.float64) == 8
+
+
 @pytest.mark.gpu
 @pytest.mark.slow
 def test_gpu_case_stride_above_2_31_gives_correct_values():

@@ -84,6 +84,9 @@ CHUNK_BYTES = 512 * 1024 ** 2
 # large stride. A test lowers it to run the folded path on a small case.
 MAX_CASE_STRIDE = 2 ** 31
 
+# Number of scalar entries of the Warp vector types the engine passes (see elem_bytes).
+_VEC_ENTRIES = {"vec3d": 3, "vec3f": 3}
+
 _stream_lock = threading.Lock()
 _wp_streams: dict[int, object] = {}
 
@@ -163,6 +166,18 @@ def view(t: torch.Tensor, dtype):
     if wp is kernels_torch.TYPES or backend() == "torch":
         return t
     return warp_view(t, dtype)
+
+
+def elem_bytes(t: torch.Tensor, dtype) -> int:
+    """Return the bytes per entry of the Warp view of *t* as *dtype* [bytes].
+
+    Warp indexes a vector type (``vec3d``) as one entry of three scalars, so
+    its byte size is three times the scalar element size of *t*. A scalar type
+    has the element size. The byte stride of an array dimension is the entry
+    size times the stride of the dimension in entries (see :func:`fold_cases`).
+    """
+    name = getattr(dtype, "__name__", dtype)
+    return t.element_size() * _VEC_ENTRIES.get(name, 1)
 
 
 def fold_cases(n: int, elem: int, cases: int = 1) -> bool:
@@ -1100,7 +1115,7 @@ def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
     st = sub.struct(pts)
     ki = influence_kernels(k, cs)
-    fold = fold_cases(n, Vt.element_size(), K)
+    fold = fold_cases(n, elem_bytes(Vt, k.vec), K)
     if fold:
         launch(ki.fold.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
                                               view(fv, k.vec), 1 if want_v else 0, view_fold(Vt, k.vec, True),
@@ -1123,7 +1138,7 @@ def llt_force_velocity(dl, md, cs, g):
     K, n = g.shape
     Vt, _ = _llt_influence(dl, md, cs, 0, K)
     v = torch.empty((K, n, 3), dtype=_F64, device=_dev())
-    fold = fold_cases(n, Vt.element_size(), K)
+    fold = fold_cases(n, elem_bytes(Vt, dl.k.vec), K)
     kern = dl.k.fold.contract if fold else dl.k.contract
     launch(kern, (K, n), [view_fold(Vt, dl.k.vec, fold), view(g, wp.float64), view(v, wp.vec3d)])
     return v
@@ -1218,7 +1233,7 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
         g = batched_solve(An, rhs[k0:k1], diag64=diag[k0:k1], kern=dl.k)
         g_all[k0:k1] = g
         v = v_all[k0:k1]
-        fold = fold_cases(n, Vt.element_size(), k1 - k0)
+        fold = fold_cases(n, elem_bytes(Vt, dl.k.vec), k1 - k0)
         kern = dl.k.fold.contract if fold else dl.k.contract
         launch(kern, (k1 - k0, n), [view_fold(Vt, dl.k.vec, fold), view(g, wp.float64), view(v, wp.vec3d)])
     return g_all, v_all
@@ -1423,7 +1438,7 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     Vinf, scale = prep["Vinf"], prep["scale"]
     w_dl, w_n, w_a = (cview(md, name, wp.vec3d) for name in ("dl", "normal", "chord_dir"))
     w_scale = view(scale, wp.float64)
-    fold = fold_cases(n, Vt.element_size(), K)
+    fold = fold_cases(n, elem_bytes(Vt, k.vec), K)
     w_Vt = view_fold(Vt, k.vec, fold)
     w_An = view_fold(An, k.T, fold)
     w_Va = view_fold(Va, k.T, fold)
