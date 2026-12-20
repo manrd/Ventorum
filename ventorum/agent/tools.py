@@ -6186,8 +6186,9 @@ def _check_airfoil_work(
         if sharp:
             # The two-solution check has its own angle work budget, and so has
             # the minimally opened section that it solves after a flag (the
-            # worst case: every angle is flagged).
-            iterations += 2 * viscous.WORK_BUDGET
+            # worst case: every angle is flagged). Each of them can also run
+            # a continuation path, as the primary solve does.
+            iterations += 2 * (viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET))
         if steps:
             # Each of the two wake weights can require a cold start (three
             # initial states) and a separate budget for each path step.

@@ -691,11 +691,19 @@ def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
     assert unchecked["status"] == "success", unchecked
     assert calls[-1]["check_two_solutions"] is False
     assert calls[0]["check_two_solutions"] is True
-    # The check and the opened section each reserve one angle budget: the
-    # exact limit passes and one unit less is refused. The product repeats
-    # the order of _check_airfoil_work.
-    sharp = math.ceil((3 * viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
+    # The check and the opened section each reserve one angle budget, and each
+    # of them can run a continuation path: the estimate grows by two
+    # min(warm, WORK_BUDGET) allowances against the earlier count. The product
+    # repeats the order of _check_airfoil_work.
+    before = math.ceil((3 * viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
+                       * tools._lu_work(size))
+    sharp = math.ceil((3 * viscous.WORK_BUDGET + 3 * min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
                       * tools._lu_work(size))
+    assert sharp > before
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", before)
+    grown = call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})
+    assert grown["error"]["type"] == "invalid_input"
+    assert str(sharp) in grown["error"]["message"]
     monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", sharp)
     assert call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})["status"] == "success"
     monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", sharp - 1)
