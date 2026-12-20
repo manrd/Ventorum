@@ -11,6 +11,7 @@ with those of the sweep that keeps the kernel cache on its lattice.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import gc
 import tracemalloc
 import weakref
@@ -20,17 +21,17 @@ import pytest
 
 import ventorum as vt
 from ventorum.aero import vortex
+from ventorum.core.datatypes import IntegratedResult, SpanwiseResult
 from ventorum.geometry import lattice_cache
 from ventorum.solvers.factory import make_solver
 
 ALPHAS = np.arange(-2.0, 8.0, 2.0)
 
-#: Totals and spanwise names compared by the parity tests (see tests/test_batched_sweep_kernels.py).
-TOTALS = ("CL", "CDi", "CDp", "CD_total", "Cl", "Cm", "Cn", "CY", "CDi_nearfield", "e")
-SPANWISE = ("gamma", "Cl", "Cd_i", "alpha_eff", "alpha_i", "local_lift", "Cm_section", "Cd_profile")
-#: Totals that are zero by symmetry on the symmetric wing of these tests. They may differ at machine zero.
-MACHINE_ZERO = ("Cl", "Cn", "CY")
-MACHINE_ZERO_LIMIT = 1e-12
+#: Totals that sum the surface forces. The path without the tensor sums them in another order.
+FORCE_TOTALS = ("CDi_nearfield", "CY", "Cn")
+#: Round-off bound of the force totals (see :func:`_assert_round_off`).
+PARITY_RTOL = 2e-13
+PARITY_ATOL = 1e-13
 
 
 def _wing(span: float = 5.0) -> vt.LiftingSurface:
@@ -210,6 +211,32 @@ def _sweep(n_panels: int = 24, k: int = 1) -> list:
                                          np.radians(np.linspace(2.0, 10.0, k)))
 
 
+def _review_wing(dihedral: float = 0.0) -> vt.LiftingSurface:
+    """The tapered wing of the independent review: 80 spanwise strips, twist and a linear airfoil."""
+    af = vt.LinearAirfoil(Cd0=0.008, Cm0=-0.03)
+    return vt.LiftingSurface(
+        name="w", semi_span=5.0, n_panels=40, dihedral=dihedral,
+        sections=[vt.WingSection(y_frac=0.0, chord=1.25, airfoil=af),
+                  vt.WingSection(y_frac=1.0, chord=0.8, airfoil=af, twist=np.radians(-2.0))])
+
+
+def _review_sweep(dihedral: float = 0.0, beta: float = 0.0) -> list:
+    """Run one angle (2 deg) of the review's wing with the default settings."""
+    lattice_cache.clear()
+    ac = vt.Aircraft(surfaces=[_review_wing(dihedral)])
+    cond = vt.FlightCondition(V_inf=50.0, beta=beta)
+    return make_solver("vlm").solve_sweep(ac, cond, vt.SolverSettings(solver_type="vlm"), np.radians([2.0]))
+
+
+def _one_angle_pair(monkeypatch, **kw) -> tuple:
+    """Return the one-angle results with the tensor cache and without it."""
+    without_t = _review_sweep(**kw)      # the new path: no tensor cache for one angle
+    with monkeypatch.context() as mp:
+        _keep_tensor(mp)
+        with_t = _review_sweep(**kw)     # the path before the change
+    return with_t[0], without_t[0]
+
+
 def _keep_tensor(monkeypatch) -> None:
     """Make the sweep keep the tensor cache, as the code did before the change (for A/B tests)."""
     import ventorum.solvers.lattice_base as lattice_base
@@ -222,6 +249,79 @@ def _assert_bits_equal(a, b, what: str) -> None:
     a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
     assert a.shape == b.shape, what
     np.testing.assert_array_equal(a.view(np.uint64), b.view(np.uint64), err_msg=what)
+
+
+def _assert_same_value(a, b, what: str) -> None:
+    """Assert that two floats (or None) have the same bits."""
+    if a is None or b is None:
+        assert a is None and b is None, (what, a, b)
+        return
+    assert np.float64(a).tobytes() == np.float64(b).tobytes(), (what, a, b)
+
+
+def _assert_round_off(a, b, what: str) -> None:
+    """Assert that two force totals agree within the round-off bound.
+
+    The bound is ``PARITY_RTOL * max(|a|, |b|) + PARITY_ATOL``. Each force
+    total is a sum of ``n = 320`` panel terms (the panels of the test mesh),
+    normalized by the dynamic pressure times the area. A floating-point sum
+    of n terms has an error of at most ``gamma_n * sum|x_i|``, with
+    ``gamma_n = n u / (1 - n u)`` and ``u = 2**-53 = 1.11e-16``; two
+    summation orders differ by at most twice that, ``2 n u = 7.1e-14`` for
+    n = 320. The terms of these attached-flow cases add mostly in phase, so
+    the sum of the absolute terms is a small multiple of the total:
+    ``PARITY_RTOL = 2e-13`` covers ``2 n u`` with a factor of about 3. The
+    largest measured change is 4.1e-14 relative (``CDi_nearfield`` at 2000
+    panels, the independent review). The absolute floor covers the totals
+    that are zero by symmetry, where a relative bound says nothing: their
+    absolute round-off is of the order of u times the force and moment
+    scale (about 1e-14 in the worst case) and the measured changes are
+    1e-21 to 3e-19. A real change is far larger: a perturbation of one term
+    by 1e-10 fails this bound.
+    """
+    assert a is not None and b is not None, (what, a, b)
+    a, b = float(a), float(b)
+    bound = PARITY_RTOL * max(abs(a), abs(b)) + PARITY_ATOL
+    assert abs(a - b) <= bound, (what, a, b, abs(a - b), bound)
+
+
+def _assert_same_trust(a, b) -> None:
+    """Assert that two trust scores have the same values."""
+    for name in ("score", "uncertainty_CL", "uncertainty_CDi", "uncertainty_LD"):
+        _assert_same_value(getattr(a, name), getattr(b, name), f"trust.{name}")
+    assert a.rating == b.rating and a.drag_rating == b.drag_rating
+    assert a.factors.keys() == b.factors.keys()
+    for key in a.factors:
+        _assert_same_value(a.factors[key], b.factors[key], f"trust.factors[{key!r}]")
+    assert a.warnings == b.warnings and a.recommendations == b.recommendations
+
+
+def _assert_parity(r, s, force_totals: tuple = FORCE_TOTALS) -> None:
+    """Compare every field of two one-angle results.
+
+    The totals in *force_totals* agree within the round-off bound of
+    :func:`_assert_round_off`; every other field of the integrated result,
+    of the spanwise block and the panel circulation is bit-identical.
+    """
+    for f in dataclasses.fields(IntegratedResult):
+        a, b = getattr(r.totals, f.name), getattr(s.totals, f.name)
+        if f.name == "trust":
+            _assert_same_trust(a, b)
+        elif f.name in force_totals:
+            _assert_round_off(a, b, f"totals.{f.name}")
+        else:
+            _assert_same_value(a, b, f"totals.{f.name}")
+    _assert_bits_equal(r.details["gamma"], s.details["gamma"], "details gamma")
+    assert len(r.spanwise) == len(s.spanwise)
+    for i, (a, b) in enumerate(zip(r.spanwise, s.spanwise, strict=True)):
+        for f in dataclasses.fields(SpanwiseResult):
+            x, y = getattr(a, f.name), getattr(b, f.name)
+            if isinstance(x, str) or isinstance(y, str):
+                assert x == y, (i, f.name, x, y)
+            elif x is None or y is None:
+                assert x is None and y is None, (i, f.name)
+            else:
+                _assert_bits_equal(x, y, f"spanwise[{i}].{f.name}")
 
 
 def test_tensor_cache_policy_restores_the_previous_value():
@@ -251,23 +351,21 @@ def test_one_angle_sweep_does_not_cache_the_induced_velocity_tensor(compiled_bac
     assert any(key[0] == "T" for key in many if isinstance(key, tuple)), "the two-angle sweep lost the tensor cache"
 
 
-def test_one_angle_tensor_cache_changes_only_machine_zero_totals(compiled_backend, monkeypatch):
-    """The one-angle sweep with and without the tensor cache has the same bits, except at machine zero."""
-    without_t = _sweep(k=1)     # the new path: no tensor cache for one angle
-    _keep_tensor(monkeypatch)
-    with_t = _sweep(k=1)        # the path before the change
-    for r, s in zip(with_t, without_t, strict=True):
-        _assert_bits_equal(r.details["gamma"], s.details["gamma"], "gamma")
-        for name in TOTALS:
-            a, b = getattr(r.totals, name), getattr(s.totals, name)
-            if name in MACHINE_ZERO:
-                if a != b:
-                    assert abs(a) < MACHINE_ZERO_LIMIT and abs(b) < MACHINE_ZERO_LIMIT, (name, a, b)
-            else:
-                assert a == b, (name, a, b)
-        for sw_r, sw_s in zip(r.spanwise, s.spanwise, strict=True):
-            for name in SPANWISE:
-                _assert_bits_equal(getattr(sw_r, name), getattr(sw_s, name), name)
+def test_one_angle_tensor_cache_keeps_the_bits_except_the_force_totals(compiled_backend, monkeypatch):
+    """Every field of a one-angle sweep with and without the tensor cache: the force totals to round-off.
+
+    The mesh is the tapered wing of the independent review, with 80 spanwise
+    strips (n_panels=40 per semi-span).
+    """
+    # Free air, symmetric wing: Cl, Cn and CY are zero by symmetry and change
+    # at machine zero, so they are compared with the absolute floor too.
+    with_t, without_t = _one_angle_pair(monkeypatch)
+    assert with_t.totals.CDi_nearfield != without_t.totals.CDi_nearfield, "the mesh does not show the round-off change"
+    _assert_parity(with_t, without_t, force_totals=(*FORCE_TOTALS, "Cl"))
+    # Sideslip with dihedral: CY and Cn are physical, and Cl is a real value.
+    with_t, without_t = _one_angle_pair(monkeypatch, dihedral=np.radians(4.0), beta=np.radians(3.0))
+    assert with_t.totals.CDi_nearfield != without_t.totals.CDi_nearfield, "the mesh does not show the round-off change"
+    _assert_parity(with_t, without_t)
 
 
 def test_one_angle_sweep_peak_memory_without_the_tensor(compiled_backend, monkeypatch):
