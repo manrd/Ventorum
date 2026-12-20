@@ -241,7 +241,8 @@ class _Strip:
             # Keep its zero column so that the source order is the layout order.
             self.gamma_src = np.insert(self.gamma_src, len(self.length), 0.0, axis=1)
             self.q_src = np.insert(self.q_src, len(self.length), 0.0, axis=1)
-        self.te_gap = _te_gap(self.section)
+        # A layout that is sharp by its tolerance has no base, as in the 2D coupling.
+        self.te_gap = 0.0 if sharp else _te_gap(self.section)
 
     def without_gap(self, sigma):
         """Drop the gap panel of a blunt edge from a layer source vector.
@@ -280,9 +281,12 @@ class _Strip:
         speed = np.hypot(*direction)
         if self.ground_line is not None:
             # The steady panel wake follows the free stream in ground effect,
-            # projected into this section plane.
-            if speed > 0:
-                axis = direction / speed
+            # projected into this section plane. It does not depend on the
+            # body rates, so the rotation onset does not turn it.
+            free = self.axes @ freestream_direction(condition.alpha, condition.beta)
+            free_speed = np.hypot(*free)
+            if free_speed > 0:
+                axis = free / free_speed
         elif self.onset_ratio is not None and speed > 0:
             # The section wake follows the local onset when the rotation
             # turns it away from the chord.

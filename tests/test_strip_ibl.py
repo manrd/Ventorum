@@ -242,6 +242,34 @@ def test_swept_start_passes_the_geometric_clearance(monkeypatch, twist_deg):
     assert expected == pytest.approx((0.5, 0.4304134495199673)[twist_deg > 0], rel=1e-12)
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("extra", [{"beta": np.radians(5.0)}, {"phi": np.radians(5.0)}])
+def test_ground_inviscid_limit_asymmetric(monkeypatch, extra):
+    """Zero transpiration gives the steady ground solution to round-off.
+
+    An asymmetric condition uses a full mesh. There V2 adds the image
+    matrix (B + B_image) while the steady path uses the pair system, so the
+    summation order differs. Measured for 5 deg of sideslip: body speed
+    1.2e-12 m/s (6.7e-14 relative), doublets 2.5e-13, cp 8.5e-14 and CL/CDi
+    1e-13 relative. The tolerances below keep a margin over that.
+    """
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    flow = replace(FLOW, h=0.5, **extra)
+    r, (operator, tangent) = _captured_operator(monkeypatch, flow, grid, wing)
+    assert r.converged, r.details["notes"]
+    inv = make_solver("panel3d").solve(wing, flow, grid)
+    panel = inv.details["panel_result"]
+    n = len(panel.mu)
+    np.testing.assert_allclose(operator.baseline(flow)[:n], np.sum(panel.velocity * tangent, axis=1),
+                               rtol=1e-10, atol=1e-9)
+    res = operator.result(flow, np.zeros(operator.response.shape[0]))
+    np.testing.assert_allclose(res.mu, panel.mu, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(res.cp, panel.cp, rtol=1e-10, atol=1e-12)
+    assert res.CL == pytest.approx(inv.totals.CL, rel=1e-10, abs=1e-12)
+    assert res.CDi_trefftz == pytest.approx(inv.totals.CDi, rel=1e-10, abs=1e-12)
+
+
 def test_ground_strike_refused():
     """Ground contact is refused as the steady solver refuses it."""
     with pytest.raises(ValueError, match="ground"):
@@ -566,6 +594,45 @@ def test_blunt_section_cut():
     row.bind(np.zeros((len(ids), len(ids))))
     assert row.layout.sharp[0] and row.te_gap == 0.0
     np.testing.assert_array_equal(row.without_gap(sigma), sigma)
+
+
+def test_sharp_layout_has_no_te_gap():
+    """A section that the layout calls sharp has no base, even with a tiny gap."""
+    from ventorum.viscous import strip_ibl
+
+    nodes = SHARP.coords.copy()
+    nodes[0] = nodes[-1] + np.array([1e-5, 1e-5])
+    lengths = np.linalg.norm(np.diff(nodes, axis=0), axis=1)
+    ids = np.arange(len(lengths) + 3)
+    row = strip_ibl._Strip(ids, nodes, np.eye(3)[[0, 2]], 1., lengths,
+                          np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)))
+    row.bind(np.zeros((len(ids), len(ids))))
+    assert row.layout.sharp[0]
+    # The 2D coupling forces zero for a sharp layout (see panel_layout).
+    assert row.te_gap == 0.0
+    assert strip_ibl._te_gap(row.section) > 0.0
+
+
+def test_ground_wake_ignores_the_rates():
+    """In ground effect the section wake follows the free stream, not the onset."""
+    from ventorum.aero.system import freestream_direction
+    from ventorum.viscous import strip_ibl
+
+    section = SHARP.coords
+    lengths = np.linalg.norm(np.diff(section, axis=0), axis=1)
+    ids = np.arange(len(lengths) + 3)
+    row = strip_ibl._Strip(ids, section, np.eye(3)[[0, 2]], 1., lengths,
+                          np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)), origin=np.zeros(3))
+    row.bind(np.zeros((len(ids), len(ids))))
+    row.set_ground((np.array([0., 0., 1.]), -0.5))
+    # A rotated onset, as a rate gives it: it must not turn the steady wake.
+    row.onset_ratio = np.array([1.0, 0.0, 0.3])
+    flow = replace(FLOW, p=0.5)
+    setup = row.setup(np.zeros(len(ids)), np.zeros(len(ids)), flow, 9., (1., 1.))
+    step = setup.sys.wake_nodes[1] - setup.sys.wake_nodes[0]
+    step /= np.linalg.norm(step)
+    free = row.axes @ freestream_direction(flow.alpha, flow.beta)
+    np.testing.assert_allclose(step, free / np.linalg.norm(free), atol=1e-14)
 
 
 def test_twisted_wake_flux(monkeypatch):
