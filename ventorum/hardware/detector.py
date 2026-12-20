@@ -186,6 +186,11 @@ def _available_memory_bytes() -> int | None:
             # Windows limits new allocations by the remaining commit charge.
             return min(stat.ullAvailPhys, stat.ullAvailPageFile)
         return None
+    if system == "Darwin":
+        # macOS has no available-memory reading here: os.sysconf gives only
+        # the free pages, and macOS counts most memory as cache. The caps
+        # then keep their defaults.
+        return None
     if system == "Linux":
         try:
             with open("/proc/meminfo", encoding="utf-8") as f:

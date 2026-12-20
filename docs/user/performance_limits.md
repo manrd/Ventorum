@@ -397,6 +397,17 @@ before Python gets a MemoryError, so a large trial can run slowly instead
 of failing. To remove the limit, read the free and compressible pages of
 `vm_stat` (or `host_statistics64`) and test the reading on a Mac.
 
+### PL-21: Available memory is not read
+
+`ventorum.hardware.detector._available_memory_bytes` returns `None` on
+macOS. `os.sysconf` has only a free-page count there, and macOS counts most
+memory as cache, so the count is far below the memory that a process can
+use. The batch memory caps keep their tuned defaults, and the one-case
+memory check gives no warning. A solve that is short of memory can be slow,
+or the allocation can fail with a `MemoryError` that gives the estimate.
+To remove the limit, read the free and purgeable pages of `vm_stat` (or
+`host_statistics64`) and test the reading on a Mac.
+
 ## PL-20: The batched sweep kernels compile on their first use
 
 **Cause.** A CPU solve of several cases on one lattice (for example the
@@ -440,6 +451,33 @@ iterations and a relative residual of `None`. This means direct LU,
 residual not computed. Anchors factorize the work matrix in place, with
 no extra copy or residual products. The Krylov solve still assembles
 the dense matrix for each configuration.
+
+## Batch memory caps
+
+The lattice and lifting-line batch solvers keep the dense matrices of one
+chunk below a cap (`ventorum.utils.memory`). The cap is the smallest of the
+tuned default and one eighth of the available memory of the machine. The
+VLM batch and the lifting-line batch use 256 MiB as the tuned default. The
+ground sweep uses its tuned `chunk_mib` when the machine profile has one,
+else 256 MiB. A machine that can report enough memory keeps the default,
+so the chunks and the results do not change. A small machine gets smaller
+chunks, and the results are the same: each case does the same operations in
+a chunk as in one stack. The lifting-line batch is bit-identical. The VLM
+batch is bit-identical in free air and agrees to round-off in ground
+effect, where the fixed part and the wake part of the matrix are added in a
+different order. A ground chunk of one case does not use the shared
+fixed-part kernel cache, so it also agrees only to round-off. The
+difference comes from the chunk size and not from the chunk loop: a direct
+batch call with several ground cases is bit-identical for every chunk size.
+
+Before a batch allocates, it estimates one case (matrix and factor). If one
+case needs more than half of the available memory, Ventorum gives a
+`RuntimeWarning` with the byte count of the case, the budget and the
+available memory, and it solves the case (owner decision: warn and solve
+when memory is short). The solve can be slow, and the allocation can fail.
+A failed allocation stops with a `MemoryError` that gives the estimate and
+the memory; Ventorum does not fall back to another method. A machine that
+cannot report its memory uses the default cap and no estimate check.
 
 ## Panel factor storage and configuration limits
 

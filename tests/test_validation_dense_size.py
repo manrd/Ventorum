@@ -1,4 +1,10 @@
-"""Check solver memory limits with small meshes and a fixed byte budget."""
+"""Check solver memory limits with small meshes and a fixed byte budget.
+
+A case above the limit gives a warning and is solved (owner decision:
+warn and solve when memory is short).
+"""
+
+import warnings
 
 import numpy as np
 import pytest
@@ -19,7 +25,11 @@ def _wing():
 @pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("half", [False, True])
 def test_panel_limit_counts_built_mesh(monkeypatch, direct, half):
-    """Include the tip, added control stations and the actual number of halves."""
+    """Include the tip, added control stations and the actual number of halves.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): above the limit the solve gives a warning and continues.
+    """
     wing = _wing()
     wing.n_panels = 6
     wing.controls = [vt.ControlSurface(eta_start=0.2, eta_end=0.8, hinge_x_c=0.7, deflection=0.1)]
@@ -36,28 +46,42 @@ def test_panel_limit_counts_built_mesh(monkeypatch, direct, half):
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * n**2)
     assert solve().converged
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * n**2 - 1)
-    monkeypatch.setattr(panel3d.PanelMethodSolver, "_resolve_backend", lambda *a: pytest.fail("late size check"))
-    with pytest.raises(vt.InputError, match=f"{n} panels.*bytes"):
-        solve()
+    with pytest.warns(RuntimeWarning, match=f"{n} panels.*bytes"):
+        assert solve().converged
 
 
 def test_panel_limit_before_large_mesh(monkeypatch):
-    """Refuse an oversized surface before the mesh builder allocates its arrays."""
+    """Warn about an oversized surface before the mesh builder allocates its arrays.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the surface is not refused.
+    """
     wing = _wing()
     wing.n_panels = 20
     st = vt.SolverSettings(n_panels=4, n_chord=8, panel_cache=False)
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * 300**2)
-    monkeypatch.setattr(panel3d, "mesh_lifting_surface", lambda *a, **kw: pytest.fail("late size check"))
-    with pytest.raises(vt.InputError, match="panels.*bytes"):
-        panel3d.PanelMethodSolver().solve(wing, vt.FlightCondition(), st)
+    real = panel3d.mesh_lifting_surface
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        def checked_mesh(*a, **k):
+            assert any("panels" in str(w.message) for w in caught), "late size check"
+            return real(*a, **k)
+
+        monkeypatch.setattr(panel3d, "mesh_lifting_surface", checked_mesh)
+        assert panel3d.PanelMethodSolver().solve(wing, vt.FlightCondition(), st).converged
 
 
 def test_panel_limit_includes_both_sides_and_tip(monkeypatch):
-    """The smallest symmetric mesh has an upper side, a lower side and a tip."""
+    """The smallest symmetric mesh has an upper side, a lower side and a tip.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the warning names the complete mesh, and the solve continues.
+    """
     st = vt.SolverSettings(solver_type="3dp", n_panels=8, n_chord=6)
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (17 * 6)**2 - 1)
-    with pytest.raises(vt.InputError, match="panels.*bytes"):
-        vt.analyze(_wing(), vt.FlightCondition(), st)
+    with pytest.warns(RuntimeWarning, match=f"{17 * 6} panels.*bytes"):
+        assert vt.analyze(_wing(), vt.FlightCondition(), st).converged
 
 
 @pytest.mark.parametrize("solver", ["panel3d", "fourier", "direct_fourier", "vlm", "linear", "nonlinear"])
@@ -74,7 +98,11 @@ def test_small_surface_count_overrides_large_default(monkeypatch, solver):
 
 
 def test_lattice_checks_overrides_before_build(monkeypatch):
-    """Count the two halves of a wing and the single side of a fin."""
+    """Count the two halves of a wing and the single side of a fin.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the lattice is not refused.
+    """
     from ventorum.geometry import lattice
 
     wing, fin = _wing(), _wing()
@@ -88,9 +116,16 @@ def test_lattice_checks_overrides_before_build(monkeypatch):
     st = vt.SolverSettings(n_panels=4, n_chord=3)
     n = (2 * wing.n_panels + fin.n_panels) * st.n_chord
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * n**2 - 1)
-    monkeypatch.setattr(lattice, "_build_lattice", lambda *a, **kw: pytest.fail("late size check"))
-    with pytest.raises(vt.InputError, match=f"{n} panels.*bytes"):
-        vt.analyze(ac, vt.FlightCondition(), st)
+    real = lattice._build_lattice
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        def checked_build(*a, **k):
+            assert any(f"{n} panels" in str(w.message) for w in caught), "late size check"
+            return real(*a, **k)
+
+        monkeypatch.setattr(lattice, "_build_lattice", checked_build)
+        assert vt.analyze(ac, vt.FlightCondition(), st).converged
 
 
 def test_direct_panel_count_can_come_from_each_surface():
@@ -107,19 +142,28 @@ def test_direct_panel_count_can_come_from_each_surface():
 
 
 def test_fourier_eigenvalue_workspace(monkeypatch):
+    """The Fourier set-up above the limit warns with its size.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the set-up is not refused.
+    """
     n = 8
     q = 8 * n
     size = 8 * (3 * q**2 + q * n + n**2)
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: size)
     validation._check_fourier_size(n)
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: size - 1)
-    with pytest.raises(vt.InputError, match=f"Fourier.*{size} bytes"):
+    with pytest.warns(RuntimeWarning, match=f"Fourier.*{size} bytes"):
         validation._check_fourier_size(n)
 
 
 @pytest.mark.parametrize("override", [False, True])
 def test_fourier_quadrature_and_tables(monkeypatch, override):
-    """Check the quadrature work matrices and the sine tables before set-up."""
+    """Warn about the quadrature work matrices and sine tables before set-up.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the set-up is not refused.
+    """
     n = 16
     wing = _wing()
     for section in wing.sections:
@@ -129,14 +173,25 @@ def test_fourier_quadrature_and_tables(monkeypatch, override):
     st = vt.SolverSettings(solver_type="fourier", n_panels=4 if override else n)
     q = 8 * n
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (2 * q**2 + q * n - 1))
-    monkeypatch.setattr(fourier, "_fourier_basis", lambda *a: pytest.fail("late size check"))
-    with pytest.raises(vt.InputError, match="Fourier.*bytes.*limit"):
-        vt.analyze(wing, vt.FlightCondition(), st)
+    real = fourier._fourier_basis
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        def checked_basis(*a, **k):
+            assert any("Fourier" in str(w.message) for w in caught), "late size check"
+            return real(*a, **k)
+
+        monkeypatch.setattr(fourier, "_fourier_basis", checked_basis)
+        assert vt.analyze(wing, vt.FlightCondition(), st).converged
 
 
 @pytest.mark.parametrize("shape,count", [(None, DEFAULT_N_CHORD), ("0012", CONTROL_MIN_AUTO_N_CHORD)])
 def test_free_air_lattice_uses_default_count(monkeypatch, shape, count):
-    """The budget fits the automatic count for this surface exactly."""
+    """The budget fits the automatic count for this surface exactly.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): one byte less gives a warning, and the solve keeps the count.
+    """
     wing = _wing()
     for sec in wing.sections:
         sec.shape = shape
@@ -147,14 +202,19 @@ def test_free_air_lattice_uses_default_count(monkeypatch, shape, count):
     assert np.isfinite(result.totals.CL)
     assert result.details["lattice"].n_chord == count
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: limit - 1)
-    with pytest.raises(vt.InputError, match="panels.*bytes"):
-        vt.analyze(wing, vt.FlightCondition(alpha=0.05), st)
+    with pytest.warns(RuntimeWarning, match="panels.*bytes"):
+        result = vt.analyze(wing, vt.FlightCondition(alpha=0.05), st)
+    assert np.isfinite(result.totals.CL)
+    assert result.details["lattice"].n_chord == count
 
 
 @pytest.mark.parametrize("cached", [True, False])
 @pytest.mark.parametrize("shape,floor,h", [(None, DEFAULT_N_CHORD, 0.15), ("0012", CONTROL_MIN_AUTO_N_CHORD, 0.055)])
 def test_automatic_ground_count_checks_the_real_lattice(monkeypatch, cached, shape, floor, h):
     """The size check includes the increase in chordwise count near the ground.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the warning names the real lattice, and the solve continues.
 
     Regression: an automatic chordwise count raised near the ground (up to
     MAX_AUTO_N_CHORD) passed the settings check and nothing checked the
@@ -173,7 +233,6 @@ def test_automatic_ground_count_checks_the_real_lattice(monkeypatch, cached, sha
         lattice_cache.clear()
     # The budget fits the free-air count only.
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (2 * st.n_panels * floor) ** 2)
-    with pytest.raises(vt.InputError, match=f"{n_real} panels.*bytes"):
+    with pytest.warns(RuntimeWarning, match=f"{n_real} panels.*bytes"):
         vt.analyze(wing, condition, st)
-    # A fresh build must fail before the cache can admit the oversized lattice.
-    assert any(lat.n_panels == n_real for lat in lattice_cache.entries()) is cached
+    assert any(lat.n_panels == n_real for lat in lattice_cache.entries())

@@ -94,6 +94,40 @@ def _assert_same_result(r, s):
             assert _same(getattr(sw_r, name), getattr(sw_s, name)), name
 
 
+@pytest.mark.parametrize("case", ["linear", "linear wing and tail", "linear ground"])
+def test_llt_batch_chunks_equal_one_stack(case, monkeypatch):
+    """The chunked lifting-line batch gives the bits of the unchunked batch.
+
+    The dense-matrix stack of the batch is limited by ``core._LLT_BATCH_BYTES``:
+    with a forced cap of one byte, one case is in each chunk, so the dense
+    solver sees (1, n, n) stacks instead of one (K, n, n) stack.
+    """
+    solver_name, make_aircraft, kw = CASES[case]
+    solver = make_solver(solver_name)
+    ac = make_aircraft()
+    st = vt.SolverSettings(solver_type=solver_name, spacing="cosine")
+    base = vt.FlightCondition(V_inf=30.0, alpha=0.0, beta=kw.get("beta", 0.0), h=kw.get("h"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        one_stack = solver.solve_sweep(ac, base, st, ALPHAS)
+        stacks = []
+        real_solve = np.linalg.solve
+
+        def recording_solve(a, b):
+            stacks.append(np.shape(a))
+            return real_solve(a, b)
+
+        # The constant must exist: without it the chunking is gone.
+        monkeypatch.setattr(core, "_LLT_BATCH_BYTES", 1)
+        monkeypatch.setattr(np.linalg, "solve", recording_solve)
+        chunked = solver.solve_sweep(ac, base, st, ALPHAS)
+        monkeypatch.undo()
+    for r, s in zip(chunked, one_stack):
+        _assert_same_result(r, s)
+    n = stacks[0][-1]
+    assert stacks == [(1, n, n)] * ALPHAS.size
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("case", list(CASES))
 def test_sweep_angles_equal_single_solves(backend, case):
