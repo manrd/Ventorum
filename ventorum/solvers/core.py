@@ -1013,6 +1013,35 @@ def llt_strip_groups(lattice: VortexLattice, umap: UnknownMap) -> list:
     return groups
 
 
+def asymmetric_seed_sign(lattice: VortexLattice, umap: UnknownMap) -> np.ndarray:
+    """Return the left-right sign of each unknown of *umap*: +1 at y >= 0, -1 at y < 0.
+
+    The sign uses the y coordinate of the control point of each unknown
+    panel (the quarter-chord midpoint of a lifting-line strip) [m]. It
+    splits the unknown set at the plane y = 0, which is also the symmetry
+    plane of a folded map. A point exactly at y = 0 gets +1.
+    """
+    return np.where(lattice.qc_mid[umap.unknown_panels, 1] >= 0.0, 1.0, -1.0)
+
+
+def check_asymmetric_seed(asymmetric_seed: float) -> float:
+    """Return *asymmetric_seed* as a float; raise ValueError if it is not finite and >= 0.
+
+    Parameters
+    ----------
+    asymmetric_seed : float
+        Relative size of the left-right part of a start state [-].
+        0 means off.
+    """
+    try:
+        seed = float(asymmetric_seed)
+    except (TypeError, ValueError):
+        raise ValueError(f"asymmetric_seed must be a finite number >= 0, got {asymmetric_seed!r}.") from None
+    if not np.isfinite(seed) or seed < 0.0:
+        raise ValueError(f"asymmetric_seed must be a finite number >= 0, got {asymmetric_seed!r}.")
+    return seed
+
+
 def solve_llt_nonlinear(
     lattice: VortexLattice,
     condition: FlightCondition,
@@ -1024,6 +1053,7 @@ def solve_llt_nonlinear(
     wake_dir: np.ndarray | None = None,
     Vt: np.ndarray | None = None,
     ref_point: np.ndarray | None = None,
+    asymmetric_seed: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
     """Solve the nonlinear lifting line with section polars (Newton's method).
 
@@ -1046,6 +1076,15 @@ def solve_llt_nonlinear(
     (:func:`llt_onset`, rotation about *ref_point* [m]): ``W_i = U_i +
     sum_j v_ij G_j``, and the section lift is ``|U_i|^2 dA_i Cl_i / 2``.
 
+    *asymmetric_seed* (dimensionless, default 0 = off) gives the start state
+    a left-right difference: ``G_i <- G_i (1 + s sign(y_i))``, with ``s``
+    the seed and ``sign(y_i)`` from :func:`asymmetric_seed_sign`. A
+    non-zero seed turns the symmetry fold off (``use_symmetry`` is
+    ignored), because a folded half system has no asymmetric state. The
+    seed is not a physical asymmetry: it selects a branch when the
+    equations have an asymmetric solution. The size of the seed is a code
+    setting, not from a source.
+
     Returns
     -------
     gamma_strip : numpy.ndarray
@@ -1055,6 +1094,9 @@ def solve_llt_nonlinear(
     info : SolveInfo
         Convergence information.
     """
+    seed = check_asymmetric_seed(asymmetric_seed)
+    if seed > 0.0:
+        use_symmetry = False
     V = condition.V_inf
     d = freestream_direction(condition.alpha, condition.beta)
     wd = d if wake_dir is None else np.asarray(wake_dir, dtype=float)
@@ -1141,6 +1183,9 @@ def solve_llt_nonlinear(
         g = linear_llt_from_tensor(lattice, condition, umap, Vt, ref_point)
     else:
         g = np.asarray(gamma0, dtype=float)[umap.unknown_panels].copy()
+    if seed > 0.0:
+        # Relative left-right perturbation of the start state (see the docstring).
+        g = g * (1.0 + seed * asymmetric_seed_sign(lattice, umap))
 
     history: list[float] = []
     R, W, wx, wxn, wn, wa, alpha, dcl = evaluate(g)
