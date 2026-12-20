@@ -331,6 +331,13 @@ def test_ground_bar_checks_size_before_automatic_chord_count(monkeypatch, overri
     Owner decision (decision of 2026-12-19: warn and solve when memory is
     short): the case is not refused. The probe stops the solve, so the test
     proves the order of the warning and the probe without a large mesh.
+
+    The early check counts the smallest work space of the geometry: the
+    smallest solver count (2 dense matrices) on the unknown count folded by
+    the symmetry plane (owner rule: no false memory warning). The wing of
+    16 symmetric strips with 4 chordwise panels has 128 panels, folded to 64
+    unknowns, so its smallest work space is 65536 bytes. The patched limit of
+    50000 bytes is below it.
     """
     from ventorum.solvers import lattice_base
     from ventorum.utils import validation
@@ -341,7 +348,7 @@ def test_ground_bar_checks_size_before_automatic_chord_count(monkeypatch, overri
     def probe(*args, **kwargs):
         raise _Probe
 
-    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 100_000)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 50_000)
     # The count resolver now checks all surfaces before it probes the gap.
     monkeypatch.setattr(lattice_base, "ground_probe_lattice", probe)
     wing = _rectangular_wing_ar8()
