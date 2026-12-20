@@ -218,14 +218,43 @@ def test_ground_operator_follows_the_configuration():
         assert got.totals.CDp == pytest.approx(want.totals.CDp, rel=1e-13, abs=1e-15)
 
 
+def test_zero_rates_keep_the_result():
+    """Explicit zero rates take the unrated path bit for bit."""
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    plain = _solve(_wing(ar=4), settings=grid)
+    zero = _solve(_wing(ar=4), flow=replace(FLOW, p=0.0, q=0.0, r=0.0), settings=grid)
+    for name in ("CL", "CDi", "CDp", "CD_total", "Cm"):
+        assert getattr(zero.totals, name) == getattr(plain.totals, name)
+    np.testing.assert_array_equal(zero.details["cp"], plain.details["cp"])
+    np.testing.assert_array_equal(zero.spanwise[0].Cl, plain.spanwise[0].Cl)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("key,field", [("q", "CL"), ("q", "Cm"), ("p", "Cl")])
+def test_rate_derivative_follows_the_inviscid_one(key, field):
+    """A small rate gives the inviscid derivative plus a small viscous increment."""
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    step = 0.01
+    plus, minus = replace(FLOW, **{key: step}), replace(FLOW, **{key: -step})
+    inv = make_solver("panel3d")
+    inviscid = (getattr(inv.solve(_wing(ar=4), plus, grid).totals, field)
+                - getattr(inv.solve(_wing(ar=4), minus, grid).totals, field)) / (2 * step)
+    a = _solve(_wing(ar=4), flow=plus, settings=grid)
+    b = _solve(_wing(ar=4), flow=minus, settings=grid)
+    assert a.converged and b.converged
+    viscous = (getattr(a.totals, field) - getattr(b.totals, field)) / (2 * step)
+    assert np.sign(viscous) == np.sign(inviscid)
+    assert viscous == pytest.approx(inviscid, rel=0.15)
+    # The profile drag changes little at a small rate.
+    assert abs(a.totals.CDp - b.totals.CDp) < 5e-5
+
+
 def test_scope_and_inputs():
     assert _solve(flow=[]) == []
     with pytest.raises(ValueError, match="shape"):
         _solve(_wing(shape=None))
     with pytest.raises(ValueError, match="incompressible"):
         _solve(flow=replace(FLOW, mach=0.2))
-    with pytest.raises(ValueError, match="rates"):
-        _solve(flow=replace(FLOW, p=0.01))
     with pytest.raises(ValueError, match="Morino"):
         _solve(settings=replace(GRID, panel_kutta="pressure"))
     with pytest.raises(ValueError, match="panel_estimate_mesh_error"):

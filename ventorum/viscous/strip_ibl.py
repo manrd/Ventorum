@@ -131,6 +131,7 @@ class _Strip:
     section_clean: np.ndarray | None = None
     te_gap: float = 0.0
     base_drag: bool = False
+    onset_ratio: np.ndarray | None = None
 
     def set_ground(self, ground):
         """Store the ground line of this strip's section plane [chord].
@@ -169,7 +170,8 @@ class _Strip:
         """
         normal = np.cross(self.sweep_axis, self.axes[1])
         chord_ratio = normal @ self.axes[0]
-        direction = freestream_direction(condition.alpha, condition.beta)
+        direction = (freestream_direction(condition.alpha, condition.beta)
+                     if self.onset_ratio is None else self.onset_ratio)
         u, w = normal @ direction, self.axes[1] @ direction
         if u <= 0:
             return None
@@ -266,15 +268,24 @@ class _Strip:
         # adds its new sources. The other strips retain their influence.
         base = field[self.ids] - self.block @ source[self.ids]
         n = self.n_skin
-        direction = self.axes @ freestream_direction(condition.alpha, condition.beta)
+        if self.onset_ratio is None:
+            direction = self.axes @ freestream_direction(condition.alpha, condition.beta)
+        else:
+            # The rotation onset of the steady panel solution at this strip
+            # (quasi-steady, about the moment reference point).
+            direction = self.axes @ self.onset_ratio
         alpha = np.degrees(np.arctan2(direction[1], direction[0]))
         axis = self.axes[:, 0]
+        speed = np.hypot(*direction)
         if self.ground_line is not None:
             # The steady panel wake follows the free stream in ground effect,
             # projected into this section plane.
-            speed = np.hypot(*direction)
             if speed > 0:
                 axis = direction / speed
+        elif self.onset_ratio is not None and speed > 0:
+            # The section wake follows the local onset when the rotation
+            # turns it away from the chord.
+            axis = direction / speed
         wake = self.section[0] + self.wake_s[:, None] * axis
         system = coupling.CouplingSystem(
             alpha=alpha, nodes=self.section, nodes_ref=self.section, layout=self.layout,
@@ -284,8 +295,11 @@ class _Strip:
             chord_ref=self.chord, e_drag=direction, e_lift=np.array([-direction[1], direction[0]]),
             ground=False, x_ref=(0.25 * self.chord, 0.0),
         )
-        return vii.CaseSetup(system, strip_reynolds_number(condition, self.chord), ncrit, xtr,
-                             base_drag=self.base_drag)
+        re = strip_reynolds_number(condition, self.chord)
+        if self.onset_ratio is not None:
+            # The local onset speed of a rotating aircraft (as in V1).
+            re *= float(np.linalg.norm(self.onset_ratio))
+        return vii.CaseSetup(system, re, ncrit, xtr, base_drag=self.base_drag)
 
 
 def _sections(solver, maps, lattice, strips, widths):
@@ -627,6 +641,15 @@ class _StripCoupling(_PanelCoupling):
                 row.set_ground(cfg.ground)
                 clean = row.length if row.length_clean is None else row.length_clean
                 row.bind(self.operator.response, int(np.ceil(2 * _MIN_INTERVALS / len(clean))))
+        # The rotation onset of the steady panel solution at the strip
+        # quarter chords, as a ratio of the free-stream speed. It turns the
+        # section incidence and sets the local Reynolds number.
+        if has_rates(condition):
+            onset = solver._condition_velocity(condition, self.lattice.qc_mid[self.strips]) / condition.V_inf
+        else:
+            onset = [None] * len(self.rows)
+        for row, ratio in zip(self.rows, onset):
+            row.onset_ratio = ratio
         source, field, layers, history, backtracks = _iterate(
             self.rows, self.operator, condition, self.ncrit, self.xtr, self.tol, self.max_iter, self.relaxation,
         )
@@ -706,8 +729,6 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
     for condition in cases:
         if condition.mach:
             raise InputError("V2 requires incompressible flow.")
-        if has_rates(condition):
-            raise InputError("V2 requires zero body rates.")
     for surf in as_aircraft(aircraft).surfaces:
         _check_sweep(surf)
         for sec in surf.sections:
