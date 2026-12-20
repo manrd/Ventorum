@@ -3741,11 +3741,14 @@ def solve_viscous(
         Use the polar correction by default. With experimental ``"v2_strip_ibl"``,
         solve the strip integral boundary layers on the thick panel mesh
         and update the wall and wake sources. Give None for ``polars``.
-        This option requires Morino Kutta and steady incompressible flow.
-        It accepts ground effect (``h``), body rates and a blunt section
-        cut. It refuses a quarter-chord segment with sweep outside
-        -5 to 20 deg. This threshold comes from a screen at 2 deg only
-        and is not an operating envelope. It uses the CPU in float64.
+        Both panel Kutta conditions are accepted (Morino and pressure).
+        The flow must be steady and incompressible. It accepts ground
+        effect (``h``), body rates and a blunt section cut. It refuses a
+        quarter-chord segment with sweep outside -5 to 20 deg. This
+        threshold comes from a screen at 2 deg only and is not an
+        operating envelope. The panel responses use the selected device
+        (see ``panel_backend``); the strip layers stay on the host in
+        float64.
     ncrit : float
         Critical amplification exponent [-] for free transition in V2.
     xtr : tuple of float
@@ -3787,7 +3790,9 @@ def solve_viscous(
         applies to the layer residuals and the edge speed mismatch [-].
     relaxation : float
         Under-relaxation factor of the Newton step, in (0, 1]. Default 1.
-        In V2 this sets the initial and maximum source relaxation.
+        In V2 this sets the initial source relaxation. With the pressure
+        Kutta condition the Aitken update can raise it to 5 (see the theory
+        page of the viscous coupling).
 
     Returns
     -------

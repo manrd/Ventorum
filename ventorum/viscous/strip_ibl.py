@@ -816,7 +816,10 @@ class _StripCoupling(_PanelCoupling):
 
 
 def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation, base_drag=False):
-    """Dispatch the steady incompressible strip coupling on the CPU in float64.
+    """Solve the steady incompressible strip coupling.
+
+    The strip layers run on the host in float64. The panel responses use the
+    selected device of the settings.
 
     *base_drag* adds the base pressure loss of a blunt trailing edge to the
     profile drag of each strip (Hoerner 1965, as applied by Grasso 2014; see

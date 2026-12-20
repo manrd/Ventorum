@@ -439,10 +439,12 @@ before a trip. The trip model omits the drag of the roughness itself.
   not bound the error in transition or profile drag. See the
   [coupling equations and limits](../theory/viscous_coupling.md#strip-displacement-feedback).
 
-V2 runs on the CPU in float64. For a GPU request,
-`details["dispatch"]["reason"]` explains the CPU selection. Allow
-extra memory for a dense response matrix. Its row count and column
-count each equal the sum of the body and viscous wake panel counts.
+`panel_backend="auto"` keeps the CPU for V2, because the strip layers and
+the field updates run on the host in float64. `panel_backend="gpu"` runs
+the panel source solves on the device. `details["dispatch"]["reason"]`
+states the device and why. Allow extra memory for a dense response matrix.
+Its row count and column count each equal the sum of the body and viscous
+wake panel counts.
 
 ## Choose the backend and device
 
