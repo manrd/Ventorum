@@ -695,8 +695,9 @@ def _measure_kernel_backend(quick: bool, say) -> tuple[str | None, dict[str, Any
     if not gpu.available():
         return None, {"reason": gpu.unavailable_reason()}
     if not gpu.warp_available():
-        say("gpu    kernels: torch (NVIDIA Warp cannot run, not measured)")
-        return "torch", {"choice": "torch", "reason": "NVIDIA Warp cannot run: not measured"}
+        reason = gpu._check_warp()[1] or "NVIDIA Warp cannot run"
+        say(f"gpu    kernels: torch (NVIDIA Warp cannot run, not measured: {reason})")
+        return "torch", {"choice": "torch", "reason": f"NVIDIA Warp cannot run: {reason}; not measured"}
     solvers = {"vlm": vt.VortexLatticeSolver, "linear": vt.LinearLLTSolver}
     reps = 3 if quick else 5
     warm = 0.3 if quick else 0.5
