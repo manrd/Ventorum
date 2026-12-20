@@ -523,9 +523,10 @@ memory. The solve checks its real work space before it assembles.
 
 The estimate is for one case. A batch of several cases can peak higher than one
 case (the VLM batch stacks the matrices of its chunk), but the batch is bounded
-by the batch cap below, not by this estimate: the cap is at most 256 MiB, or
-one eighth of the available memory, so the stack of a batch does not grow with
-the number of cases.
+by the batch cap below, not by this estimate: the cap is the smallest of the
+tuned default and one eighth of the available memory (256 MiB for the lattice
+and lifting-line batches), so the stack of a batch does not grow with the
+number of cases.
 
 ## Batch memory caps
 
