@@ -385,6 +385,13 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The default far-field ratio of the 3D panel solver is 6 (it was 5). On
+  the 72-case accuracy set (AR 4, 8, 16; NACA 0012 and 2412; free air and
+  h/c 0.2, 0.1; 20 to 160 spanwise panels) the largest difference against
+  exact integration is 0.03 % in CL and CDi and 0.09 % in Cm (ratio 5:
+  0.07 % and 0.27 %). The assembly takes 1.04 to 1.14 times as long. The
+  trust notes state the measured agreement. `far_ratio` stays a public
+  setting, and `far_ratio=inf` gives exact integration.
 - The experimental relaxed wake of the lattice solvers now reports `converged=False`, with a warning, when the peak face leakage is above 25 % of the flight speed (`FACE_LEAKAGE_LIMIT`). The wake geometry and loads do not change. The study numbers in the relaxed-wake documentation now come from `validation/document_numbers.py`, and the documentation states the low-clearance limit.
 - The separation trust penalty of the experimental strip boundary-layer coupling applies only to separation that does not reattach before the trailing edge; closed laminar bubbles give a note.
 - Define `__all__` on `ventorum`, `ventorum.solvers` and `ventorum.agent` and export the documented top-level names; keep generated Cython C sources in source distributions while omitting them from binary wheels; document the CPU-only PyTorch wheel installation route.
