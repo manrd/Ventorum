@@ -218,6 +218,15 @@ a minor version can change a public interface.
 
 ### Added
 
+- `SolverSettings.panel_gust_froude_krylov` (default False) adds the
+  Froude-Krylov force of a uniform gust to the 3D panel time march: the
+  pressure-gradient force rho V dw/dt on the closed mesh of the current
+  pose, with its moment about the reference point (J. N. Newman, Marine
+  Hydrodynamics, 2018, section 4.17). It is about 1.4, 4.2 and 8.8 % of
+  the unsteady lift of a wing of 4, 12 and 24 % thickness at a reduced
+  frequency of 0.5. A non-uniform gust gets no term and a trust note. The
+  agent time-response tools accept the setting. With the setting off,
+  results do not change.
 - Ventorum-2D: a converged viscous result has `details["near_wake"]`: the
   A4 measure of the near-wake source oscillation and of theta and ue, and
   the first ten values of each trace. It is a mesh-review aid only; it does
@@ -398,6 +407,10 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The 3D panel time march gives the expected error of Cm_alpha_dot at the
+  chordwise panel count in use (from a chord refinement study: about 30 %
+  at 8 panels, 10 % at 24, below 3 % from 48) instead of a qualitative
+  note, below 48 chordwise panels. Loads and trust scores do not change.
 - A case that needs more memory than the machine has is no longer refused.
   The dense-matrix and Fourier set-up guards, the relaxed-wake array check
   and the new one-case check of the lattice and lifting-line sweeps give a
