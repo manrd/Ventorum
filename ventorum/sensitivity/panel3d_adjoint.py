@@ -997,6 +997,10 @@ def gradients_panel3d(
             f"ten assembly steps ({10.0 * _ASSEMBLY_STEP:.3g}): central differences of the "
             "production solve can disagree with this gradient there, because they cross "
             "the switch. Use one-sided differences on the side away from it.")
+    if "rho" in ins:
+        notes.append(
+            "The panel coefficients do not depend on rho (only Cp enters): every d/drho "
+            "is zero to round-off.")
     if cfg.ground is not None:
         notes.append(
             "Ground effect: the gradient call uses the direct LU (no Krylov). The "

@@ -170,6 +170,13 @@ def test_panel_gradients_refuse_out_of_scope() -> None:
     ):
         with pytest.raises(vt.GradientScopeError):
             vt.gradients(ac, cond, st, outputs=outputs, wrt=wrt)
+    # A vector output gets the panel message, not the generic gradient_vjp hint:
+    # gradient_vjp refuses the panel solver.
+    with pytest.raises(vt.GradientScopeError, match="3D panel"):
+        vt.gradients(ac, cond, st, outputs=("strip_force",), wrt=("alpha",))
+    # The panel adjoint has one path of the partials: a method choice is refused.
+    with pytest.raises(vt.GradientScopeError, match="method"):
+        vt.gradients(ac, cond, st, outputs=("CL",), wrt=("alpha",), method="reference")
     with pytest.raises(vt.GradientScopeError):
         vt.gradient_vjp(ac, cond, st, seeds={"CL": 1.0}, wrt=("alpha",))
     with pytest.raises(vt.GradientScopeError):
@@ -178,6 +185,18 @@ def test_panel_gradients_refuse_out_of_scope() -> None:
         vt.gradients(ac, FlightCondition(V_inf=30.0, mach=0.1), st, outputs=("CL",), wrt=("alpha",))
     with pytest.raises(vt.GradientScopeError):
         vt.gradients(ac, cond, st, outputs=("CL",), wrt=("alpha",), axes="stability")
+
+
+def test_panel_rho_derivative_is_zero_with_a_note() -> None:
+    """The panel coefficients do not depend on rho: d/drho is zero and the note says so."""
+    ac = vt.Aircraft(surfaces=[_wing()])
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    grad = vt.gradients(ac, cond, _settings(), outputs=("CL", "Cm", "CDi"),
+                        wrt=("rho", "alpha"))
+    assert any("rho" in note for note in grad.notes)
+    for o in ("CL", "Cm", "CDi"):
+        scale = max(abs(grad.jacobian[o]["alpha"]), 1.0)
+        assert abs(grad.jacobian[o]["rho"]) <= 1e-10 * scale
 
 
 def test_panel_plain_solve_is_unchanged() -> None:

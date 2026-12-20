@@ -286,9 +286,12 @@ parity, with all requested outputs as its columns. Read the notes of the result:
 * A half mesh solves the symmetric and, when needed, the antisymmetric system; a
   lateral input or output needs the antisymmetric system also at a symmetric condition.
 * On the GPU in float32, the gradient gate is 1e-3 relative (as `check_gradients` uses).
+* The panel coefficients do not depend on `rho`: every `d/drho` is zero to round-off,
+  and the note says so.
 
 The later stages (geometry inputs, the pressure Kutta condition, the viscous
-couplings, vector outputs) raise `GradientScopeError` with a clear message.
+couplings, vector outputs, a `method` other than `"auto"`) raise `GradientScopeError`
+with a clear message.
 
 ## Trust
 

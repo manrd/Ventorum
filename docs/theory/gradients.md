@@ -393,6 +393,11 @@ the circulation `Gamma_s = mu_up - mu_lo`, so the derivative needs both `K Gamma
 length and evaluation point; `tests/test_panel3d_adjoint.py` checks the transpose
 product against an explicit matrix).
 
+The panel coefficients do not depend on the density `rho`: the force integration
+scales with `rho V_inf^2` and the coefficient divides by the same dynamic pressure
+(only `Cp` enters). Every `d/drho` is therefore zero to round-off, and the result note
+says so.
+
 In free air the geometry does not move with the condition: `dA/dx = 0` and
 `db/dx = -B sigma_unit dcoeffs/dx`, with the analytic derivative of the onset for
 alpha, beta, V_inf and the rates. In ground effect the ground plane is normal to the

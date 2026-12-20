@@ -2547,17 +2547,24 @@ def gradients(
         the tolerance: the gradient would not match the reported result.
     """
     outs, ins = _check_names(outputs, wrt)
-    for o in outs:
-        if o in VECTOR_OUTPUTS:
-            raise ValueError(
-                f"Output {o!r} is a vector output; use gradient_vjp with seeds.")
     if _is_panel3d(settings):
-        # Stage B: the 3D panel adjoint of the flight-condition inputs.
+        # Stage B: the 3D panel adjoint of the flight-condition inputs. The
+        # dispatch comes before the generic vector-output check: gradient_vjp
+        # refuses the panel solver, so the panel message must name the covered
+        # outputs instead of recommending it.
+        if method != "auto":
+            raise GradientScopeError(
+                f"The 3D panel adjoint has one path of the partial derivatives; "
+                f"method={method!r} is not available for it. Use method='auto'.")
         from ventorum.sensitivity.panel3d_adjoint import gradients_panel3d
 
         return gradients_panel3d(
             geometry, condition, settings, outputs=outs, wrt=ins, axes=axes,
         )
+    for o in outs:
+        if o in VECTOR_OUTPUTS:
+            raise ValueError(
+                f"Output {o!r} is a vector output; use gradient_vjp with seeds.")
     prep = _prepare_case(geometry, condition, settings, axes, ins, outs, method)
 
     def _make(outputs: dict) -> list:
