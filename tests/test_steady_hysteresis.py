@@ -1,0 +1,266 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Tests of the steady hysteresis and asymmetric-seed options.
+
+The options are off by default: the default results must stay
+bit-identical. The tests pin that (the default call equals the option-off
+call, and the up branch of a hysteresis sweep equals the plain sweep), and
+they check the option paths on a stalling section.
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum.airfoil import airfoil
+from ventorum.panel2d.viscous import TWO_SOLUTION_TOL, solve_viscous as solve_viscous_2d
+from ventorum.solvers.core import check_asymmetric_seed, solve_llt_nonlinear
+from ventorum.solvers.nonlinear import HYSTERESIS_CL_DIFFERENCE, HysteresisSweep, NonlinearLLTSolver
+from ventorum.viscous.alpha_correction import BRANCH_CL_DIFFERENCE, solve_viscous as solve_viscous_v1
+
+# A section polar with a lift fold: the lift drops after 13 deg and rises
+# again slowly. The steady lifting line has two solutions in the fold.
+_FOLD_DEG = np.array([-30., -20., -14., -10., -6., -2., 2., 6., 10., 12., 13., 14., 16., 18., 20., 22., 25., 30.])
+_FOLD_CL = np.array([-1.0, -0.9, -0.7, -0.5, -0.3, -0.05, 0.25, 0.6, 1.0, 1.2, 1.25, 0.6, 0.55, 0.55, 0.6, 0.7, 0.9, 1.1])
+
+
+def _fold_airfoil() -> vt.TabulatedAirfoil:
+    """Return a tabulated section with a lift fold after the maximum."""
+    return vt.TabulatedAirfoil(name="fold", alpha=np.radians(_FOLD_DEG), Cl_data=_FOLD_CL,
+                               Cd_data=0.01 + 0.02 * _FOLD_CL**2)
+
+
+def _wing() -> vt.Aircraft:
+    """Return a rectangular wing with the folding section."""
+    af = _fold_airfoil()
+    wing = vt.LiftingSurface(semi_span=4.0, sections=[
+        vt.WingSection(y_frac=0.0, chord=1.0, airfoil=af),
+        vt.WingSection(y_frac=1.0, chord=1.0, airfoil=af),
+    ])
+    return vt.Aircraft(surfaces=[wing])
+
+
+def _stall_polar() -> vt.TabulatedAirfoil:
+    """Return a section polar with a sharp stall at 12 deg (V1 tests)."""
+    angles = np.radians(np.arange(-20.0, 41.0))
+    cl = np.where(angles <= np.radians(12.0), 6.3 * angles, 0.5)
+    return vt.TabulatedAirfoil(alpha=angles, Cl_data=cl, Cd_data=np.full_like(cl, 0.01))
+
+
+_SETTINGS = vt.SolverSettings(solver_type="nonlinear", n_panels=16, max_iterations=80, tolerance=1e-8)
+
+
+def _quiet(call, *args, **kwargs):
+    """Call without the non-convergence warnings of a stalling solve."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return call(*args, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Nonlinear lifting line
+# ---------------------------------------------------------------------------
+
+def test_hysteresis_up_branch_equals_the_plain_sweep():
+    """The up branch is the plain sweep, bit for bit; the seed 0 is the default."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.array([2., 4., 6.]))
+    solver = NonlinearLLTSolver()
+    plain = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas)
+    sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    assert isinstance(sweep, HysteresisSweep)
+    assert sweep.differing_deg is None
+    for p, u in zip(plain, sweep.up):
+        assert p.totals.CL == u.totals.CL
+        assert p.totals.CDi == u.totals.CDi
+        np.testing.assert_array_equal(p.details["gamma"], u.details["gamma"])
+
+
+def test_hysteresis_needs_a_non_empty_angle_range():
+    """A wrong angle list is refused."""
+    solver = NonlinearLLTSolver()
+    with pytest.raises(ValueError, match="alpha_range"):
+        solver.solve_hysteresis(_wing(), vt.FlightCondition(V_inf=30.0), _SETTINGS, np.array([]))
+
+
+def test_stalling_wing_gives_two_branches():
+    """The up and the down sweep of a stalling wing reach different solutions."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    sweep = _quiet(NonlinearLLTSolver().solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    assert sweep.differing_deg is not None
+    lo, hi = sweep.differing_deg
+    assert lo < hi
+    assert sweep.max_delta_cl > HYSTERESIS_CL_DIFFERENCE
+    # Every angle has both branches, one entry per branch.
+    assert len(sweep.up) == len(sweep.down) == alphas.size
+    for u, d in zip(sweep.up, sweep.down[::-1]):
+        assert u.details["hysteresis"]["branch"] == "up"
+        assert d.details["hysteresis"]["branch"] == "down"
+        assert u.details["hysteresis"]["other"]["converged"] == d.converged
+        assert np.isfinite(u.details["hysteresis"]["delta_cl"])
+    # A differing angle has the note in both branches.
+    k = int(np.argmax([abs(u.totals.CL - d.totals.CL) for u, d in zip(sweep.up, sweep.down[::-1])]))
+    for res in (sweep.up[k], sweep.down[::-1][k]):
+        assert any("Hysteresis" in note for note in res.details["notes"])
+
+
+def test_each_hysteresis_branch_is_a_converged_root():
+    """A second solve from a branch circulation stays on that branch."""
+    ac = _wing()
+    base = vt.FlightCondition(V_inf=30.0)
+    solver = NonlinearLLTSolver()
+    alphas = np.radians(np.array([10., 12., 14., 16., 18.]))
+    sweep = _quiet(solver.solve_hysteresis, ac, base, _SETTINGS, alphas)
+    # The angle with the largest branch difference.
+    k = int(np.argmax([abs(u.totals.CL - d.totals.CL) for u, d in zip(sweep.up, sweep.down[::-1])]))
+    u, d = sweep.up[k], sweep.down[::-1][k]
+    assert abs(u.totals.CL - d.totals.CL) > HYSTERESIS_CL_DIFFERENCE
+    cond = vt.FlightCondition(V_inf=30.0, alpha=float(alphas[k]))
+    lattice = solver.build(ac, _SETTINGS, cond)
+    for branch in (u, d):
+        gamma = branch.details["gamma"]
+        again, _, info = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None, gamma0=gamma)
+        assert info.converged
+        np.testing.assert_allclose(again, gamma, rtol=1e-6, atol=1e-9)
+
+
+def test_asymmetric_seed_selects_an_asymmetric_state():
+    """The default solve is symmetric; a seeded solve can reach an asymmetric state."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(14.0))
+    solver = NonlinearLLTSolver()
+    lattice = solver.build(ac, _SETTINGS, cond)
+    mirror = lattice.panel_mirror
+    ok = mirror >= 0
+
+    def asymmetry(gamma):
+        return np.max(np.abs(gamma[ok] - gamma[mirror[ok]])) / np.max(np.abs(gamma))
+
+    g0, _, info0 = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None)
+    assert info0.symmetric
+    assert asymmetry(g0) == 0.0
+    # The seed 0 gives the same bits as the call without it.
+    g_zero, _, info_zero = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None, asymmetric_seed=0.0)
+    np.testing.assert_array_equal(g_zero, g0)
+    assert info_zero.symmetric
+
+    g1, _, info1 = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None, asymmetric_seed=0.1)
+    assert not info1.symmetric and info1.converged
+    assert asymmetry(g1) > 1e-2
+    # The asymmetric state is a root: a solve from it with a tiny seed stays there.
+    g2, _, info2 = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None, gamma0=g1,
+                          asymmetric_seed=1e-9)
+    assert info2.converged and not info2.symmetric
+    np.testing.assert_allclose(g2, g1, rtol=1e-4, atol=1e-6)
+
+
+def test_asymmetric_seed_of_a_symmetric_start_can_decay():
+    """A small seed can still return the symmetric solution: the seed selects, it does not force."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0))
+    solver = NonlinearLLTSolver()
+    lattice = solver.build(ac, _SETTINGS, cond)
+    mirror = lattice.panel_mirror
+    ok = mirror >= 0
+    g, _, info = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None, asymmetric_seed=0.02)
+    assert info.converged
+    assert np.max(np.abs(g[ok] - g[mirror[ok]])) < 1e-6
+
+
+@pytest.mark.parametrize("bad", [-0.1, np.nan, np.inf, "x", None])
+def test_asymmetric_seed_validation(bad):
+    """A seed that is not finite and >= 0 is refused."""
+    with pytest.raises(ValueError, match="asymmetric_seed"):
+        check_asymmetric_seed(bad)
+
+
+def test_asymmetric_seed_reaches_solve_llt_nonlinear():
+    """The low-level solve takes the seed too and turns the fold off."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(14.0))
+    solver = NonlinearLLTSolver()
+    lattice = solver.build(ac, _SETTINGS, cond)
+    _, _, folded = _quiet(solve_llt_nonlinear, lattice, cond, use_symmetry=True)
+    _, _, seeded = _quiet(solve_llt_nonlinear, lattice, cond, use_symmetry=True, asymmetric_seed=0.1)
+    assert folded.symmetric and not seeded.symmetric
+
+
+# ---------------------------------------------------------------------------
+# V1 coupling
+# ---------------------------------------------------------------------------
+
+def _v1_inputs():
+    wing = vt.LiftingSurface(semi_span=4.0, spacing="uniform",
+                             sections=[vt.WingSection(y, 1.0, shape="0012") for y in (0, 1)])
+    ac = vt.Aircraft(surfaces=[wing])
+    conds = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a)) for a in (10., 12., 14., 16., 18., 20.)]
+    return ac, conds, vt.SolverSettings(n_panels=8, n_chord=4, spacing="uniform"), _stall_polar()
+
+
+def test_v1_hysteresis_records_the_down_branch():
+    """V1 with hysteresis keeps the first pass and reports the descending pass."""
+    ac, conds, settings, polar = _v1_inputs()
+    plain = _quiet(solve_viscous_v1, ac, conds, settings, polar, model="llt")
+    res = _quiet(solve_viscous_v1, ac, conds, settings, polar, model="llt", hysteresis=True)
+    assert len(res) == len(conds)
+    for p, r in zip(plain, res):
+        # The returned loads are those of the first pass, bit for bit.
+        assert p.totals.CL == r.totals.CL
+        entry = r.details["hysteresis"]
+        assert entry["branch"] == "up"
+        assert set(entry["down"]) == {"CL", "CDi", "Cm", "converged"}
+        assert entry["tolerance"] == BRANCH_CL_DIFFERENCE
+        assert entry["differ"] == (abs(entry["difference"]["CL"]) > BRANCH_CL_DIFFERENCE
+                                   and entry["down"]["converged"] and r.converged)
+    # The default call adds no entry.
+    assert all("hysteresis" not in p.details for p in plain)
+
+
+def test_v1_hysteresis_is_refused_outside_the_v1_lattice_coupling():
+    """The panel method and V2 refuse the option."""
+    ac, conds, settings, polar = _v1_inputs()
+    with pytest.raises(ValueError, match="hysteresis"):
+        solve_viscous_v1(ac, conds, settings, polar, model="panel3d", hysteresis=True)
+    with pytest.raises(TypeError, match="hysteresis"):
+        solve_viscous_v1(ac, conds, settings, polar, model="llt", hysteresis="yes")
+
+
+# ---------------------------------------------------------------------------
+# 2D coupled solve
+# ---------------------------------------------------------------------------
+
+def test_2d_hysteresis_records_the_down_branch():
+    """The 2D solve with hysteresis keeps the first pass and reports the descending pass."""
+    body = airfoil("0012").repanel(n_panels=80)
+    alphas = np.arange(10.0, 22.01, 2.0)
+    plain = _quiet(solve_viscous_2d, body, alphas, 1e6)
+    res = _quiet(solve_viscous_2d, body, alphas, 1e6, hysteresis=True)
+    np.testing.assert_array_equal(res.Cl, plain.Cl)
+    np.testing.assert_array_equal(res.Cd, plain.Cd)
+    for entry in res.details:
+        h = entry["hysteresis"]
+        assert h["branch"] == "up"
+        assert h["tolerance"] == TWO_SOLUTION_TOL
+        assert set(h["down"]) == {"Cl", "Cd", "Cm"}
+        assert h["differ"] == (h["down_converged"] and any(
+            abs(v) > TWO_SOLUTION_TOL for v in h["difference"].values()))
+    assert all("hysteresis" not in entry for entry in plain.details)
+
+
+def test_2d_hysteresis_of_one_angle_adds_no_entry():
+    """One angle has no direction: no second pass and no entry."""
+    body = airfoil("0012").repanel(n_panels=80)
+    res = _quiet(solve_viscous_2d, body, 8.0, 1e6, hysteresis=True)
+    assert "hysteresis" not in res.details
+
+
+def test_2d_hysteresis_type_check():
+    body = airfoil("0012").repanel(n_panels=80)
+    with pytest.raises(TypeError, match="hysteresis"):
+        solve_viscous_2d(body, 8.0, 1e6, hysteresis=1)
