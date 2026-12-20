@@ -3538,10 +3538,14 @@ def _fill_state(
     the system matrix (``lu``, ``lu_matrix``) when the CPU path made them.
     ``two_solution`` and ``two_unreliable`` are the per-strip flags of the
     section polar intervals with a two-solution flagged end (any level, and
-    the UNRELIABLE level).
+    the UNRELIABLE level), and ``two_rating`` is the worst rating there.
     """
     delta = np.asarray(sol["delta"], dtype=float)
     n_strips = int(lattice.n_strips)
+    two_ratings = np.full(len(strips), None, dtype=object)
+    for i, (p, angle) in enumerate(zip(polars, sol["alpha_v"])):
+        if isinstance(p, TabulatedAirfoil):
+            two_ratings[i] = p.two_solution_rating_at(float(angle))
     state.update({
         "model": model,
         "two_variable": bool(two_variable),
@@ -3572,6 +3576,7 @@ def _fill_state(
         "two_unreliable": np.asarray(
             result.details.get("two_solution_unreliable_strips", np.zeros(n_strips)),
             dtype=bool).copy(),
+        "two_rating": full(two_ratings, dtype=object),
         "non_unique": bool(non_unique),
         "n_branches": len(branches),
         "loads_lattice": loads_lattice,

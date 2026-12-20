@@ -272,11 +272,12 @@ def two_solution_polar(rating: str) -> TabulatedAirfoil:
 
 
 def test_two_solution_flag_gives_a_note() -> None:
-    """A lower-level two-solution flag is reported in the validity notes."""
+    """A lower-level two-solution flag is reported with its rating in the notes."""
     result = vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                           vlm_settings(), outputs=("CL",), wrt=("alpha",), coupling="v1",
                           polars=two_solution_polar("MODERATE"))
-    assert any("Two-solution" in note for note in result.notes)
+    note = next(n for n in result.notes if "Two-solution" in n)
+    assert "MODERATE" in note
 
 
 def test_unreliable_two_solution_is_refused() -> None:

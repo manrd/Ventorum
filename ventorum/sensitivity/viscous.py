@@ -785,10 +785,14 @@ def _validity_notes(state: dict, rcond: float, two_variable: bool) -> list[str]:
         notes.append(f"Polar gap: strip(s) {gap.tolist()} read across a bridged interval of the polar.")
     two = np.flatnonzero(np.asarray(state.get("two_solution", ()), dtype=bool))
     if two.size:
+        ratings = state.get("two_rating")
+        levels = sorted({str(ratings[i]) for i in two
+                         if ratings is not None and i < len(ratings) and ratings[i] is not None})
+        level = f" at {', '.join(levels)}" if levels else ""
         notes.append(
-            f"Two-solution flagged polar intervals on strip(s) {two.tolist()}: the loads at a "
-            "flagged angle depend on the start route of the 2D solve. The gradient is of the "
-            "returned branch (the UNRELIABLE level is refused).")
+            f"Two-solution flagged polar intervals on strip(s) {two.tolist()}{level}: the loads "
+            "at a flagged angle depend on the start route of the 2D solve. The gradient is of "
+            "the returned branch (the UNRELIABLE level is refused).")
     if state["non_unique"]:
         notes.append(
             f"Non-unique post-stall solution: {int(state['n_branches']) + 1} converged branches exist. "
