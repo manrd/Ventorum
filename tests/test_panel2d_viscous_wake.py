@@ -302,8 +302,6 @@ def test_false_branch_restart_from_the_quasi_simultaneous_estimate(former_sharp_
     """
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
-        # The two-solution note has its own tests.
-        warnings.filterwarnings("ignore", message=".*two converged solutions.*")
         r = solve_viscous(airfoil("0012", closed_te=True).repanel(n_panels=160), 0.5, 1e6)
     assert r.converged
     assert "near-wake sawtooth" not in r.reason
@@ -388,8 +386,6 @@ def test_normal_branch_is_not_flagged():
     """The correct solution (sharp NACA 0012, 160 panels, 2 deg) gives no sawtooth warning."""
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
-        # The two-solution note has its own tests.
-        warnings.filterwarnings("ignore", message=".*two converged solutions.*")
         r = solve_viscous(airfoil("0012", closed_te=True).repanel(n_panels=160), 2.0, 1e6)
     assert r.converged
     assert "near-wake sawtooth" not in r.reason

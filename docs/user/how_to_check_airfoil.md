@@ -170,6 +170,12 @@ both converge and Cl, Cd or Cm differ by more than `TWO_SOLUTION_TOL`
 - the loads of the row stay those of the start route that the solver used,
   so a case with one solution does not change.
 
+The other start's solution counts only if the solver would accept it: no
+near-wake sawtooth (of the wake momentum thickness or mass defect) and no
+transition-rule note. Otherwise it is not a second solution: the angle is
+not flagged, and `details["rejected_other"]` records its route, reason and
+loads.
+
 A polar sweep keeps the solution of the continuation from the neighbouring
 converged angle. The live 2D polar source then drops a flagged angle like a
 non-converged one: its table interval becomes a gap, and the V1 coupling

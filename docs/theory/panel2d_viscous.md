@@ -942,6 +942,25 @@ study reports paired differences up to 9.2e-2). `TWO_SOLUTION_TOL` = 1e-4
 is 100 times the Newton tolerance (1e-6). It is far above the same-route
 round-off and far below the branch differences.
 
+The other start's solution counts only when it passes the acceptance tests
+that the solver applies to its own rows (`_acceptance_note`): the
+near-wake sawtooth of the false-branch detection (`wake_sawtooth_note`,
+the test that restarts an angle in `_qs_restart` and
+`restart_false_branches`) and the transition rule
+(`transition_rule_note`). The sawtooth test is applied to the wake
+momentum thickness and to the wake mass defect, the second variable of the
+solved wake state. An odd-even pattern of the mass defect can leave the
+momentum thickness smooth: on the warm start from 1 deg of NACA 0012
+(160 panels, Re 1e6, 2 deg) the momentum-thickness index is 0.04 and the
+mass-defect index 0.54 (limit 0.3). The other solutions of the four known
+pairs have mass-defect indices of at most 0.11, and the largest value on
+any row of those four pairs is 0.24 (the primary of NACA 0012, 240 panels,
+4 deg). An other solution that fails a test is not a second solution: the
+angle gets no note, and `details["rejected_other"]` records its route, the
+reason and its loads, so the work stays visible. The checks inside the
+Newton solve (stagnation station rule, sharp-edge wake source) have
+already passed for any converged result.
+
 The flag keeps the public loads of the route that the solver used: a case
 with one solution does not change. The reason of the angle names both
 solutions and their routes. `details["two_solutions"]` holds:
@@ -957,13 +976,17 @@ solutions and their routes. `details["two_solutions"]` holds:
 - `check_work`: the work of the check, with the `route` of the other start
   and its `newton_iterations`, `linear_solves` and `newton_solves`.
 
+An other solution that fails an acceptance test is recorded as
+`details["rejected_other"]` instead: its `route`, `reason`, `Cl`, `Cd`,
+`Cm` and work counters. The angle is not flagged.
+
 That work is not part of the public work
 counters. It can be a large part of the cost of a closed sharp-edge solve
 (the check solves the case at least once more). A polar sweep keeps the
 solution of the continuation from the neighbouring angle; the live 2D
 polar source drops a flagged angle, so its interval becomes a gap and the
 V1 coupling reports missing data in its trust note. An array result has
-`details = {}` when no angle is flagged, and one dict per angle otherwise.
+`details = {}` when no angle has details, and one dict per angle otherwise.
 
 The check finds a second solution only when the tried route reaches it.
 It cannot prove that a solution is unique.

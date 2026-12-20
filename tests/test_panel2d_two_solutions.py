@@ -103,6 +103,30 @@ def test_parity_closed_sharp_angle():
     assert r.newton_solves == 2
 
 
+def test_false_branch_of_a_warm_seed_is_not_a_second_solution():
+    """Sharp NACA 0012 (160 panels, Re 1e6, 2 deg) is not flagged: the 1 deg route gives a false branch.
+
+    The cold start gives Cl = 0.2026. A warm start from the 1 deg solution
+    gives Cl = 0.0838 with an odd-even wake mass defect (mass-defect sawtooth
+    index 0.54 against the limit 0.3; the momentum-thickness index is only
+    0.04). The solver restarts or signs such a solution, so the check does
+    not count it: no note, no warning, and ``details["rejected_other"]``
+    records it.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        r = solve_viscous(_sharp("0012", 160), 2.0, 1e6)
+    assert r.converged
+    assert r.Cl == 0.2026488131715414
+    assert "two_solutions" not in r.details
+    assert "two converged solutions" not in r.reason
+    rejected = r.details["rejected_other"]
+    assert rejected["route"] == "warm start from 1 deg"
+    assert rejected["Cl"] == pytest.approx(0.0837941, rel=1e-5)
+    assert "near-wake sawtooth" in rejected["reason"]
+    assert rejected["newton_iterations"] > 0
+
+
 def test_single_sharp_angle_with_two_solutions():
     """Flag a single solve whose 1 deg seed reaches another converged solution.
 

@@ -489,10 +489,13 @@ class ViscousResult:
         ``other``: row dicts with the fields of this class, the array fields
         included) and the work of the check (``check_work``: the ``route`` of
         the other start and its ``newton_iterations``, ``linear_solves`` and
-        ``newton_solves`` [-], which are not in the public counters). An
-        array result has an empty dict when no angle is flagged, and one
-        dict per angle otherwise. See :data:`TWO_SOLUTION_TOL` and
-        :func:`_two_solution_check`.
+        ``newton_solves`` [-], which are not in the public counters).
+        ``"rejected_other"`` records an other start whose converged solution
+        failed an acceptance test of the solver (so it is not a second
+        solution and no note is added): its ``route``, ``reason``, Cl, Cd and
+        Cm [-] and its work counters. An array result has an empty dict when
+        no angle has details, and one dict per angle otherwise. See
+        :data:`TWO_SOLUTION_TOL` and :func:`_two_solution_check`.
     transition_H_drop : tuple of float or list of tuple
         Largest drop of the shape factor H between two successive stations
         from the last laminar station to the trailing edge, on the upper
@@ -2003,6 +2006,55 @@ def _solutions_differ(first, second) -> bool:
     return all(np.isfinite(gap)) and max(gap) > TWO_SOLUTION_TOL
 
 
+def _acceptance_note(row) -> str | None:
+    """Return the note of an acceptance test of the solver that a row fails, or None.
+
+    The solver applies these tests to its own rows before it keeps a
+    solution; the two-solution check applies the same functions to the row
+    of the other start. A solution that the solver would restart or sign is
+    not a second solution.
+
+    - The near-wake sawtooth of the false-branch detection (see
+      :func:`wake_sawtooth_note`, used by :func:`_qs_restart` and
+      :func:`restart_false_branches`). It is applied to the wake momentum
+      thickness (as in the solver) and to the wake mass defect (the second
+      variable of the solved wake state). An odd-even pattern of the mass
+      defect can leave the momentum thickness smooth: measured on the
+      warm start from 1 deg of NACA 0012 (160 panels, Re 1e6, 2 deg), the
+      momentum thickness index is 0.04 and the mass-defect index is 0.54.
+    - The transition rule (see :func:`transition_rule_note`) with the
+      unclipped fractions of ``trip_diagnostics``.
+
+    The checks inside the Newton solve (stagnation station rule, sharp-edge
+    wake source) have already passed for a converged result.
+
+    Parameters
+    ----------
+    row : dict
+        Result row (see :func:`row_from_result`).
+
+    Returns
+    -------
+    str or None
+        The reason text of the first failed test, or None.
+    """
+    note = wake_sawtooth_note(row)
+    if note is not None:
+        return note
+    wake = row.get("wake") or {}
+    if all(key in wake for key in ("theta", "H", "ue")):
+        mass = (np.asarray(wake["theta"], dtype=np.float64) * np.asarray(wake["H"], dtype=np.float64)
+                * np.asarray(wake["ue"], dtype=np.float64))
+        index = wake_sawtooth_index(mass)
+        if index > WAKE_SAWTOOTH_LIMIT:
+            return (f"near-wake sawtooth of the mass defect: the wake mass defect alternates behind the trailing "
+                    f"edge (index {index:.2f}, limit {WAKE_SAWTOOTH_LIMIT:g}); this converged solution is probably "
+                    "a false numerical branch, do not use its loads")
+    trips = row.get("trip_diagnostics") or {}
+    fractions = tuple(trips.get(side, {}).get("raw_fraction", np.nan) for side in ("upper", "lower"))
+    return transition_rule_note(fractions)
+
+
 def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, work: dict) -> None:
     """Add the two-solution note and both full results to a row (in place).
 
@@ -2038,9 +2090,14 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     converged angle of a closed sharp edge (the layout marks it sharp), and
     only when ``cache["detect_two_solutions"]`` is not False. It does not
     change the returned solution. If both solves converge and one of Cl, Cd
-    or Cm differs by more than :data:`TWO_SOLUTION_TOL`, it adds the note and
-    ``details["two_solutions"]`` (see :func:`_flag_two_solutions`). Its work
-    is in that entry and not in the public counters.
+    or Cm differs by more than :data:`TWO_SOLUTION_TOL`, and the other
+    solution passes the acceptance tests that the solver applies to its own
+    rows (see :func:`_acceptance_note`), it adds the note and
+    ``details["two_solutions"]`` (see :func:`_flag_two_solutions`). An other
+    solution that fails these tests is not a second solution: it is recorded
+    in ``details["rejected_other"]`` (route, reason, loads and work) and no
+    note is added. The work of the check is in these entries and not in the
+    public counters.
 
     The check finds a second solution when the tried route reaches it. It
     cannot prove that a solution is unique. It works on a copy of the sweep
@@ -2092,6 +2149,14 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
         return
     other_row = row_from_result(other_setup, other, alpha)
     if not _solutions_differ(row, other_row):
+        return
+    rejection = _acceptance_note(other_row)
+    if rejection is not None:
+        # The solver would restart or sign this solution. Keep it visible
+        # (route, reason and loads), but do not count it as a second solution.
+        _set_details(row, {"rejected_other": dict(ctl.counters(), route=other_route, reason=rejection,
+                                                 Cl=float(other_row["Cl"]), Cd=float(other_row["Cd"]),
+                                                 Cm=float(other_row["Cm"]))})
         return
     _flag_two_solutions(row, other_row, _start_route(warm_from), other_route, ctl.counters())
 
