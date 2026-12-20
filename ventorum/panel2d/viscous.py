@@ -84,7 +84,8 @@ from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
 from ventorum.panel2d._conditioning import _sparse_mesh, _viscous_input
-from ventorum.panel2d.solver import panel_layout, place_in_ground_effect, resolve_reference, section_reference
+from ventorum.panel2d.solver import (SHARP_TE_GAP, panel_layout, place_in_ground_effect, resolve_reference,
+                                     section_chord, section_reference)
 from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
@@ -176,6 +177,10 @@ TWO_SOLUTION_NOTE = "two converged solutions"
 #: Note of a converged angle of a closed sharp edge when the two-solution check is off
 #: (``check_two_solutions=False``).
 TWO_SOLUTION_UNCHECKED_NOTE = "not checked for a second converged solution"
+#: Gap of the minimally opened section of the two-solution check, as a fraction of the section
+#: chord [-]. It is 1 % above :data:`ventorum.panel2d.solver.SHARP_TE_GAP`, so the layout takes the
+#: blunt-edge path (one gap panel, a regular inviscid system).
+OPENED_EDGE_GAP = 1.01 * SHARP_TE_GAP
 
 
 class TransitionResolutionWarning(Warning):
@@ -2053,6 +2058,67 @@ def _solutions_differ(first, second) -> bool:
     return all(np.isfinite(gap)) and max(gap) > TWO_SOLUTION_TOL
 
 
+def _te_bisector(coords) -> tuple[np.ndarray, np.ndarray]:
+    """Return the unit bisector at the trailing edge and its outward normal.
+
+    The bisector points aft (the mean of the two trailing-edge panel
+    directions). The normal points to the upper side: its dot product with
+    the outward normal of the first panel is positive. At a closed edge the
+    gap vector is zero, so it cannot orient the normal.
+
+    Parameters
+    ----------
+    coords : np.ndarray
+        Section coordinates in Selig order [m].
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        The unit bisector and the unit normal [-], each of shape (2,).
+    """
+    b = np.asarray(coords, dtype=np.float64)
+    tu = b[0] - b[1]
+    tl = b[-1] - b[-2]
+    t = tu / np.hypot(*tu) + tl / np.hypot(*tl)
+    t = t / np.hypot(*t)
+    n = np.array([t[1], -t[0]])
+    d = b[1] - b[0]
+    outward = np.array([d[1], -d[0]])
+    if n @ outward < 0.0:
+        n = -n
+    return t, n
+
+
+def open_trailing_edge(nodes, gap: float = OPENED_EDGE_GAP) -> np.ndarray:
+    """Return a copy of the section with a minimal trailing-edge opening.
+
+    The two trailing-edge nodes first go to their mean (the solver closes a
+    sharp edge the same way), then the upper node (index 0, Selig order)
+    moves along the outward normal of the trailing-edge bisector. The
+    resulting gap is ``gap`` times the section chord [m].
+
+    Parameters
+    ----------
+    nodes : np.ndarray
+        Section coordinates in Selig order [m], closed at the trailing edge.
+    gap : float
+        Gap as a fraction of the section chord [-]. The default is just
+        above ``SHARP_TE_GAP``, so the layout takes the blunt-edge path.
+
+    Returns
+    -------
+    np.ndarray
+        Coordinates of the opened section, shape (N, 2) [m].
+    """
+    coords = np.array(nodes, dtype=np.float64)
+    chord = section_chord(coords)
+    mid = 0.5 * (coords[0] + coords[-1])
+    coords[0] = coords[-1] = mid
+    _, normal = _te_bisector(coords)
+    coords[0] += float(gap) * chord * normal
+    return coords
+
+
 def _acceptance_note(row) -> str | None:
     """Return the note of an acceptance test of the solver that a row fails, or None.
 
@@ -2268,6 +2334,110 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
                                                  Cm=float(other_row["Cm"]))})
         return
     _flag_two_solutions(row, other_row, _start_route(warm_from), other_route, ctl.counters())
+    _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache)
+
+
+def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache) -> None:
+    """Solve the minimally opened section of a flagged angle and record it (in place).
+
+    The minimally opened section has a gap just above
+    :data:`ventorum.panel2d.solver.SHARP_TE_GAP` (see
+    :func:`open_trailing_edge`), so its edge is blunt and the inviscid system
+    is regular. The entry is information only: it does not change the public
+    loads, the trust rating, the spread or the V1 trust. The solve repeats
+    the start route of the primary row: a cold start at the angle, or a cold
+    start at the warm-start angle and a warm start to the angle. Its work is
+    added to ``details["two_solutions"]["check_work"]``, not to the public
+    counters. A failure of the opened solve (no convergence, ground contact,
+    a work budget) is recorded with ``converged=False`` and its reason, and
+    never changes the primary result.
+
+    Parameters
+    ----------
+    setup : ventorum.panel2d.vii.CaseSetup
+        Setup of the final row.
+    row : dict
+        Result row of the kept solution, already flagged with
+        ``details["two_solutions"]``.
+    other_row : dict
+        Result row of the other closed-edge solution.
+    warm_from : float or None
+        Start angle [deg] of the warm start of the primary row, or None for
+        a cold start.
+    re : float
+        Reynolds number [-].
+    tol : float
+        Newton tolerance [-].
+    max_iter : int
+        Iterations per Newton solve [-].
+    kw : dict
+        Case settings (see :func:`prepare_case`).
+    bk : dict or None
+        Linear-algebra backend.
+    rules : StopRules
+        Stop rules and work budgets.
+    cache : dict
+        Copy of the sweep cache of the primary solve. The opened solves use it
+        and cannot store a start value for the next primary angle.
+    """
+    entry = row["details"]["two_solutions"]
+    alpha = float(row["alpha"])
+    opened = open_trailing_edge(setup.sys.nodes_ref)
+    route = _start_route(warm_from)
+    ctl = _AngleWork(alpha, rules)
+    record = {"gap": OPENED_EDGE_GAP, "route": route}
+    result = opened_setup = None
+    reason = None
+    try:
+        contact = ground_contact(opened, alpha, kw)
+        if contact is not None:
+            reason = contact
+        elif warm_from is None:
+            opened_setup, result = _cold_path(opened, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)
+        else:
+            seed_angle = float(warm_from)
+            contact = ground_contact(opened, seed_angle, kw)
+            if contact is not None:
+                reason = contact
+            else:
+                seed_setup = prepare_case(opened, seed_angle, re, **kw)
+                seed = _cold_solve(seed_setup, tol, max_iter, bk, ctl)
+                if not seed.converged:
+                    reason = f"the seed at {seed_angle:g} deg did not converge: {seed.reason}"
+                else:
+                    opened_setup = prepare_case(opened, alpha, re, **kw)
+                    result = _solve_one(opened_setup, warm_state(opened_setup, seed_setup, seed.state),
+                                        tol, max_iter, 1.0, bk, ctl)
+    except (_BudgetUsedUp, _StageBudgetUsedUp):
+        reason = f"the work budget of {rules.work_budget} Newton iterations was used up"
+    except (cp.WakeGroundError, ValueError, *vii.linalg_errors((bk or _NUMPY)["xp"])) as exc:
+        reason = str(exc) or type(exc).__name__
+    if result is not None and result.converged:
+        opened_row = row_from_result(opened_setup, result, alpha)
+        distances = {name: max(two_solution_spread(opened_row, ref).values())
+                     for name, ref in (("primary", row), ("other", other_row))}
+        nearest = "primary" if distances["primary"] <= distances["other"] else "other"
+        record.update(converged=True, Cl=float(opened_row["Cl"]), Cd=float(opened_row["Cd"]),
+                      Cm=float(opened_row["Cm"]), nearest_branch=nearest, distances=distances)
+        far = "other" if nearest == "primary" else "primary"
+        sentence = (
+            f"The minimally opened section (gap {OPENED_EDGE_GAP:.2e} chord, {route}) gives "
+            f"Cl = {opened_row['Cl']:.6g}, Cd = {opened_row['Cd']:.6g}, Cm = {opened_row['Cm']:.6g}, nearer the "
+            f"{nearest} solution (distance {distances[nearest]:.3g} against {distances[far]:.3g}). This is "
+            "information only: a small gap gives one solution, but it does not decide which closed-edge "
+            "solution is reliable."
+        )
+    else:
+        if reason is None:
+            reason = result.reason if result is not None else "no result"
+        record.update(converged=False, reason=str(reason))
+        sentence = (f"The minimally opened section (gap {OPENED_EDGE_GAP:.2e} chord, {route}) did not converge: "
+                    f"{str(reason).rstrip('.')}. This is information only.")
+    entry["opened_edge"] = record
+    entry["note"] = f"{entry['note']} {sentence}"
+    row["reason"] = f"{row['reason']} {sentence}"
+    for key, value in ctl.counters().items():
+        entry["check_work"][key] = int(entry["check_work"].get(key, 0)) + int(value)
 
 
 def ground_contact(body, alpha, kw) -> str | None:

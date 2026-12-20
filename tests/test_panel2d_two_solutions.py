@@ -381,6 +381,92 @@ def test_two_solution_check_returns_at_a_blunt_edge(monkeypatch):
     assert called
 
 
+def test_opened_edge_entry_of_a_flagged_angle():
+    """A flagged angle records the minimally opened section, as information only.
+
+    Closed NACA 4412, 160 panels, Re 1e6, 8 deg: the opened section (one node
+    moved, gap 1.01e-4 chord) has a blunt edge and one solution. It is nearer
+    the primary (cold) solution than the other. The public loads, the rating
+    and the spread do not change.
+    """
+    r = _solve(_sharp("4412", 160), 8.0, 1e6)
+    two = r.details["two_solutions"]
+    opened = two["opened_edge"]
+    assert opened["converged"] is True
+    assert opened["gap"] == pytest.approx(1.01e-4, rel=1e-12)
+    assert opened["route"] == "cold start at the angle"
+    assert opened["Cl"] == pytest.approx(1.2413977165963292, rel=1e-9)
+    assert opened["Cd"] == pytest.approx(0.01367698392007462, rel=1e-9)
+    assert opened["Cm"] == pytest.approx(-0.07885810657886845, rel=1e-9)
+    assert opened["nearest_branch"] == "primary"
+    assert opened["distances"]["primary"] == pytest.approx(3.107569671946697e-3, rel=1e-6)
+    assert opened["distances"]["other"] == pytest.approx(9.522868376545346e-2, rel=1e-6)
+    # The public loads, the rating and the spread are those of the closed pair.
+    assert r.Cl == 1.2382901469243826
+    assert two["trust_rating"] == "UNRELIABLE"
+    assert two["spread"]["Cl"] == pytest.approx(0.09212111409350676, rel=1e-12)
+    # One sentence on the opened section joins the note (details and reason).
+    assert "The minimally opened section" in two["note"]
+    assert "information only" in two["note"]
+    assert "The minimally opened section" in r.reason
+    # Its work is in check_work, not in the public counters.
+    assert r.iterations == 19 and r.newton_solves == 1
+    assert two["check_work"]["newton_solves"] >= 2
+
+
+def test_opened_edge_of_a_warm_flagged_angle_repeats_the_route():
+    """The opened solve of a sweep angle starts like the primary row (warm from 6 deg).
+
+    Closed NACA 4412, 160 panels, Re 1e6, sweep 0 to 8 deg: at 8 deg the
+    primary solution is the continuation from 6 deg (Cl = 1.146169), so the
+    opened section is nearer the other closed-edge solution (the cold one).
+    """
+    r = _solve(_sharp("4412", 160), [0.0, 2.0, 4.0, 6.0, 8.0], 1e6)
+    opened = r.details[-1]["two_solutions"]["opened_edge"]
+    assert opened["converged"] is True
+    assert opened["route"] == "warm start from 6 deg"
+    assert opened["nearest_branch"] == "other"
+    assert opened["distances"]["other"] < opened["distances"]["primary"]
+    assert r.Cl[-1] == 1.146169032830874
+
+
+def test_opened_edge_runs_only_for_a_flag(monkeypatch):
+    """An angle with one solution, and a check that is off, do no opened solve."""
+    from ventorum.panel2d import viscous
+
+    calls = []
+    monkeypatch.setattr(viscous, "_opened_edge_solve", lambda *args, **kwargs: calls.append(args))
+    r = _solve(_sharp("4412", 160), 4.0, 1e6)
+    assert "two_solutions" not in r.details
+    r = _solve(_sharp("4412", 160), 8.0, 1e6, check_two_solutions=False)
+    assert r.details == {}
+    assert calls == []
+
+
+def test_opened_edge_failure_is_recorded(monkeypatch):
+    """A failed opened solve is recorded with converged False and its reason; nothing raises."""
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    shape = _sharp("4412", 160)
+    setup = SimpleNamespace(sys=SimpleNamespace(nodes_ref=shape.coords, alpha=8.0,
+                                                layout=SimpleNamespace(sharp=[True])))
+    lost = SimpleNamespace(converged=False, reason="the test stops the opened solve", state=None)
+    monkeypatch.setattr(viscous, "_cold_path", lambda *args, **kwargs: (setup, lost))
+    row = {"alpha": 8.0, "Cl": 1.2, "Cd": 0.013, "Cm": -0.078, "reason": "converged",
+           "details": {"two_solutions": {"note": "two converged solutions.", "check_work": {"route": "cold start"}}}}
+    other = {"Cl": 1.1, "Cd": 0.012, "Cm": -0.06}
+    viscous._opened_edge_solve(setup, row, other, None, 1e6, 1e-6, 50, {}, None, viscous.StopRules(), {})
+    opened = row["details"]["two_solutions"]["opened_edge"]
+    assert opened["converged"] is False
+    assert opened["reason"] == "the test stops the opened solve"
+    assert opened["route"] == "cold start at the angle"
+    assert "did not converge" in row["details"]["two_solutions"]["note"]
+    assert "did not converge" in row["reason"]
+    assert row["details"]["two_solutions"]["check_work"]["newton_iterations"] >= 0
+
+
 def test_sweep_selects_by_continuation_and_flags():
     """A sweep that crosses a two-solution angle keeps the continuation solution and flags it.
 
