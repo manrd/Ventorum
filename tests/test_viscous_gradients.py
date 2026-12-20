@@ -20,6 +20,7 @@ from ventorum.core.datatypes import (
     WingSection,
 )
 from ventorum.sensitivity.errors import GradientScopeError
+from ventorum.solvers.vlm_settings import VLMSettings
 from ventorum.viscous.alpha_correction import solve_viscous
 
 
@@ -333,6 +334,30 @@ def test_height_varying_table_is_refused() -> None:
     result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
                           wrt=("alpha",), coupling="v1", polars=table)
     assert np.isfinite(result.jacobian["CL"]["alpha"])
+
+
+def test_fixed_control_points_reference_uses_the_assembly_lattice() -> None:
+    """The V1 adjoint builds its reference from the raw assembly lattice.
+
+    The coupling assembles the influence matrix with ``fixed_control_points``
+    False even when the production lattice keeps the fixed points (it supplies
+    its own incidence correction). A reference model built on the production
+    lattice would add the fixed-point section rows a second time. The two
+    matrices differ once the section slope is not 2 pi.
+    """
+    from ventorum.sensitivity.viscous import _prepare_viscous
+
+    settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
+                           fixed_control_points=True)
+    wing = make_wing()
+    for section in wing.sections:
+        section.airfoil = LinearAirfoil(a0=5.5)
+    prep, state = _prepare_viscous(
+        wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings, make_slope_polar(),
+        "body", ("alpha",), ("CL",), "auto", "one_variable", 50, 1e-12, 1.0)
+    assert state["lattice"].fixed_control_points is True
+    assert state["assembly_lattice"].fixed_control_points is False
+    assert prep["model"].b["fixed_control_points"] is False
 
 
 @pytest.mark.slow
