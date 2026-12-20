@@ -627,16 +627,81 @@ def _far_margin(unit: PanelSolver, ground: Any = None) -> float:
     return best
 
 
+def _host_pair(unit: PanelSolver, panels: np.ndarray, cols: tuple[int, ...],
+               far_ratio: float, want_rhs: bool = True) -> tuple:
+    """Assemble one panel set with the numpy kernels on the host in float64.
+
+    Returns ``(C, R)``: the doublet potentials with shape (N, M) [-] and,
+    with *want_rhs*, the source sums with shape (N, K) in m^2/s per unit
+    onset. The host assembly is the float64 reference of every backend, so
+    the adjoint differences do not depend on the precision of the
+    production solve.
+    """
+    from ventorum.panel3d.kernels import doublet_pair_matrix, pair_system
+
+    if not want_rhs:
+        return doublet_pair_matrix(unit.centroids, panels, None, 1.0, far_ratio=far_ratio), None
+    sigma = np.ascontiguousarray(unit._unit_sigma[:, list(cols)])
+    return pair_system(unit.centroids, panels, None, 1.0, sigma, far_ratio=far_ratio)
+
+
+def _ground_system(unit: PanelSolver, cfg: Any, parity: str) -> tuple[np.ndarray, np.ndarray]:
+    """Assemble one ground system on the host in float64.
+
+    Returns ``(A, R)``: the doublet matrix with shape (N, N) [-] and the
+    source sums with shape (N, K) in m^2/s per unit onset. The sets are the
+    body, the mirror on a half mesh, their ground images and the wake strips
+    with their images, as in :meth:`PanelSolver._ground_matrix`, but with
+    the numpy kernels on the host for every backend. No factorization.
+    """
+    from ventorum.panel3d.images import reflect_panels_plane
+    from ventorum.panel3d.kutta import strip_influence_matrix
+    from ventorum.panel3d.solver import _fold_wake
+
+    sign, cols = unit._parity_sign_cols(parity)
+    normal, offset = cfg.ground
+    half = bool(unit.mesh.half)
+    body_m = unit._body_verts_m if half else None
+    mat_a = rhs = None
+    for panels, s in (
+        (unit.body_verts, 1.0),
+        (body_m, sign),
+        (reflect_panels_plane(unit.body_verts, normal, offset), 1.0),
+        (reflect_panels_plane(body_m, normal, offset) if half else None, sign),
+    ):
+        if panels is None or len(panels) == 0:
+            continue
+        block, sums = _host_pair(unit, panels, cols, unit.far_ratio)
+        mat_a = s * block if mat_a is None else mat_a + s * block
+        rhs = s * sums if rhs is None else rhs + s * sums
+    d_strip = None
+    wake_m = cfg.wake_panels_m
+    for panels, s in (
+        (cfg.wake.panels, 1.0),
+        (wake_m, sign),
+        (reflect_panels_plane(cfg.wake.panels, normal, offset), 1.0),
+        (reflect_panels_plane(wake_m, normal, offset) if wake_m is not None else None, sign),
+    ):
+        if panels is None or len(panels) == 0:
+            continue
+        block, _ = _host_pair(unit, panels, cols, unit.far_ratio, want_rhs=False)
+        block = strip_influence_matrix(block, cfg.wake.strip_panel_indices)
+        d_strip = s * block if d_strip is None else d_strip + s * block
+    if d_strip is not None:
+        _fold_wake(mat_a, d_strip, cfg.wake)
+    return mat_a, rhs
+
+
 def _assemble_ground(unit: PanelSolver, condition: FlightCondition, parity: str) -> tuple:
     """Return ((A, source sums), cfg) of a ground configuration for one parity.
 
-    Use :meth:`PanelSolver._ground_matrix`: body influence, ground image
-    influence, wake strips and their images at the ground plane of the
-    condition. No factorization.
+    Body influence, ground image influence, wake strips and their images
+    at the ground plane of the condition, on the host in float64 (see
+    :func:`_ground_system`). No factorization.
     """
     key, wake_dir, ground = unit._config_key(condition, None)
     cfg = unit._new_config(key, wake_dir, ground)
-    return unit._ground_matrix(cfg, parity), cfg
+    return _ground_system(unit, cfg, parity), cfg
 
 
 def _ground_system_derivative(unit: PanelSolver, condition: FlightCondition, name: str,
@@ -712,8 +777,8 @@ def _adjoint(case: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> tuple[d
         if cfg.ground is None:
             base_rhs[parity] = _to_host(unit._body_system(parity)[1])
         else:
-            _, rhs = unit._ground_matrix(cfg, parity)
-            base_rhs[parity] = _to_host(rhs)
+            _, rhs = _ground_system(unit, cfg, parity)
+            base_rhs[parity] = rhs
 
     jacobian: dict = {o: {} for o in outs}
     for name in ins:

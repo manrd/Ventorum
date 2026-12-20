@@ -235,6 +235,58 @@ def test_panel_gradients_gpu_float32() -> None:
             assert diff <= 1e-3 * max(scale, 1e-12), (o, w, diff, scale)
 
 
+@pytest.mark.gpu
+def test_panel_gradients_gpu_ground() -> None:
+    """The GPU float32 ground adjoint meets the 1e-3 gate against the CPU float64 adjoint.
+
+    Regression: the ground assembly folded the numpy strip system into a
+    CUDA matrix, so ``index_add_`` got a numpy array.
+    """
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    ac = vt.Aircraft(surfaces=[_wing()])
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=1.0)
+    outs = ("CL", "CDi", "Cm")
+    wrt = ("alpha", "h")
+    on_gpu = vt.gradients(ac, cond, _settings(panel_backend="gpu"), outputs=outs, wrt=wrt)
+    on_cpu = vt.gradients(ac, cond, _settings(panel_backend="numpy"), outputs=outs, wrt=wrt)
+    assert on_gpu.precision_gradient == "float32"
+    assert on_gpu.device == "cuda"
+    for o in outs:
+        assert on_gpu.values[o] == pytest.approx(on_cpu.values[o], rel=5e-3, abs=1e-6)
+        scale = max((abs(v) for v in on_cpu.jacobian[o].values()), default=0.0)
+        for w in wrt:
+            diff = abs(on_gpu.jacobian[o][w] - on_cpu.jacobian[o][w])
+            assert diff <= 1e-3 * max(scale, 1e-12), (o, w, diff, scale)
+
+
+@pytest.mark.gpu
+def test_panel_gradients_gpu_ground_check() -> None:
+    """check_gradients passes in ground effect on the GPU.
+
+    The GPU solve runs in float64 here: in float32 the noise of the
+    production solve is above the resolution of the check, and every
+    component is skipped (no compared component). The float32 adjoint is
+    covered by ``test_panel_gradients_gpu_ground`` above.
+    """
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    ac = vt.Aircraft(surfaces=[_wing()])
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=1.0)
+    old = vt.gpu.get_precision()
+    vt.gpu.set_precision("float64")
+    try:
+        result = vt.check_gradients(
+            ac, cond, _settings(panel_backend="gpu"),
+            outputs=("CL", "CDi", "Cm"), wrt=("alpha", "h"), n_directions=1,
+        )
+    finally:
+        vt.gpu.set_precision(old)
+    assert result["pass"], result["reasons"]
+
+
 def test_panel_gradient_result_record() -> None:
     """The gradient result records the values, the margin note and the counts."""
     ac = vt.Aircraft(surfaces=[_wing()])
