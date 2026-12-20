@@ -666,7 +666,7 @@ def test_airfoil_work_counts_newton_and_damped_solves(monkeypatch):
 
 
 def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
-    """A closed sharp section reserves one more angle work budget for the check."""
+    """A closed sharp section reserves two more angle work budgets: the check and the opened section."""
     import math
 
     from ventorum.agent import tools
@@ -691,6 +691,17 @@ def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
     assert unchecked["status"] == "success", unchecked
     assert calls[-1]["check_two_solutions"] is False
     assert calls[0]["check_two_solutions"] is True
+    # The check and the opened section each reserve one angle budget: the
+    # exact limit passes and one unit less is refused. The product repeats
+    # the order of _check_airfoil_work.
+    sharp = math.ceil((3 * viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
+                      * tools._lu_work(size))
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", sharp)
+    assert call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})["status"] == "success"
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", sharp - 1)
+    refused = call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})
+    assert refused["error"]["type"] == "invalid_input"
+    assert str(sharp) in refused["error"]["message"]
 
 
 def test_airfoil_check_two_solutions_schema_and_validation(no_subprocess):
