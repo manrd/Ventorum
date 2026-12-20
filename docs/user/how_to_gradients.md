@@ -3,8 +3,9 @@
 `ventorum.gradients` gives exact gradients of the solver outputs with respect to the
 lattice nodes, the flow variables, the section properties, the reference values, the
 control deflections and the body rates, for the vortex lattice and the linear and
-nonlinear lifting lines, with linear or tabulated airfoils. One production solve and
-one adjoint computation give all gradients, without finite differences.
+nonlinear lifting lines, with linear or tabulated airfoils. The 3D panel solver gives
+the gradients with respect to the flight-condition inputs (see below). One production
+solve and one adjoint computation give all gradients, without finite differences.
 
 A plain `import ventorum as vt` leaves PyTorch unloaded. Access to
 `vt.gradients`, `vt.gradient_vjp`, `vt.check_gradients` or `vt.GradientResult`
@@ -238,6 +239,55 @@ do not depend on the step from 1e-8 m to 1e-3 m (`tests/test_core_node_gradients
 A result note states the remaining limits of the lifting-line model when the lifting
 line returns node or planform gradients.
 
+## 3D panel solver
+
+With `solver_type="panel3d"` (or `"3dp"`), `vt.gradients` gives the gradients of the
+panel outputs with respect to the flight-condition inputs `"alpha"`, `"beta"`,
+`"V_inf"`, `"rho"`, `"h"` (ground effect), `"p"`, `"q"` and `"r"`. The outputs are
+`"CL"`, `"CY"`, `"CDi"`, `"CD"`, `"Cl"`, `"Cm"` and `"Cn"`; `"CD"` is the Trefftz
+induced drag (the panel result has no profile drag), and the moments are in body axes
+only.
+
+```python
+import numpy as np
+import ventorum as vt
+
+p3wing = vt.LiftingSurface(
+    name="Wing",
+    semi_span=3.0,
+    sections=[
+        vt.WingSection(y_frac=0.0, chord=1.0),
+        vt.WingSection(y_frac=1.0, chord=1.0),
+    ],
+)
+p3aircraft = vt.Aircraft(surfaces=[p3wing])
+p3condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+p3settings = vt.SolverSettings(solver_type="panel3d", n_panels=8, n_chord=8)
+
+p3result = vt.gradients(
+    p3aircraft, p3condition, p3settings,
+    outputs=("CL", "CDi", "Cm"),
+    wrt=("alpha", "q"),
+)
+print(f"dCL/dalpha = {p3result.jacobian['CL']['alpha']:.4f} per rad")
+print(f"dCm/dq = {p3result.jacobian['Cm']['q']:.4f} per rad/s")
+```
+
+The adjoint reuses the LU factors of the production solve, one transposed solve per
+output. Read the notes of the result:
+
+* The far-field switch of the panel kernels is frozen at the base geometry; a note
+  gives the smallest relative distance of a pair from its switch.
+* In ground effect the gradient call uses the direct LU (not Krylov), and the
+  derivatives of the system with respect to `alpha`, `beta` and `h` are central
+  differences of the float64 assembly, because the ground plane turns with the attitude.
+* A half mesh solves the symmetric and, when needed, the antisymmetric system; a
+  lateral input or output needs the antisymmetric system also at a symmetric condition.
+* On the GPU in float32, the gradient gate is 1e-3 relative (as `check_gradients` uses).
+
+The later stages (geometry inputs, the pressure Kutta condition, the viscous
+couplings, vector outputs) raise `GradientScopeError` with a clear message.
+
 ## Trust
 
 The reference copy also gives the output values. `forward_mismatch` reports the largest
@@ -324,9 +374,11 @@ Ground effect and the lifting lines refuse `mach > 0`. The gradients with
 
 The Fourier solver is refused with `GradientScopeError` (a `ValueError`): it is a
 closed form, and central differences of the production solve are the method there.
-The 3D panel solver is refused with `GradientScopeError` before its solve: the adjoint
-covers only the lattice solvers. The input `"h"` needs a height in the condition
-(ground effect); in free air it is refused with `GradientScopeError`.
+The 3D panel solver is refused with `GradientScopeError` before its solve for the
+inputs and outputs of the later stages: geometry inputs, reference values, `"phi"`,
+`"mach"`, the profile drag `"CDp"` and the vector outputs. `gradient_vjp` is refused for
+the 3D panel solver. The input `"h"` needs a height in the condition (ground effect);
+in free air it is refused with `GradientScopeError`.
 Ground effect is supported: `h` is the height of the moment reference point, and the
 ground plane and its images follow the inputs. With body rates the ground images stay
 mirror images of the vortices, as in the production solve.
