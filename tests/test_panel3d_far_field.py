@@ -401,19 +401,21 @@ _FAR_ACCURACY_RULE = 2e-3
 
 
 def _wing_coefficients(h: float | None, far_ratio: float | None, ar: int = 8, shape: str = "0012",
-                        n_span: int = 16, n_chord: int = 24) -> np.ndarray:
+                        n_span: int = 16, n_chord: int = 24, spacing: str = "cosine") -> np.ndarray:
     """Return (CL, Cm, CDi_trefftz) of a rectangular wing at 4 deg.
 
     None for *far_ratio* uses the solver default. A ground height *h* in m
     uses the ground plane of the condition. *ar* is the aspect ratio and
-    *shape* the NACA section of the wing [-].
+    *shape* the NACA section of the wing [-]. The spanwise spacing defaults to
+    cosine, as in the card test set.
     """
     wing = vt.LiftingSurface(
         name="w",
         semi_span=0.5 * ar,
         sections=[vt.WingSection(y_frac=e, chord=1.0, shape=shape) for e in (0.0, 1.0)],
     )
-    mesh = mesh_lifting_surface(wing, airfoil(shape).coords, n_chord=n_chord, n_span=n_span, half=True)
+    mesh = mesh_lifting_surface(
+        wing, airfoil(shape).coords, n_chord=n_chord, n_span=n_span, half=True, spacing=spacing)
     extra = {} if far_ratio is None else {"far_ratio": far_ratio}
     solver = PanelSolver(mesh, S_ref=float(ar), b_ref=float(ar), c_ref=1.0,
                          ref_point=np.array([0.25, 0.0, 0.0]), backend="numba", **extra)
@@ -456,7 +458,9 @@ _STORED_FAR5 = {
 @pytest.mark.parametrize("h", [None, 0.2], ids=["free_air", "ground_h0.2"])
 def test_explicit_far_ratio_five_results_unchanged(h):
     """An explicit far_ratio = 5 keeps the results it had as the default."""
-    np.testing.assert_allclose(_wing_coefficients(h, 5.0), _STORED_FAR5[h], rtol=1e-9)
+    # The stored values were taken with the auto spacing of the mesh builder;
+    # the accuracy tests use cosine. This pin checks the ratio, not the mesh.
+    np.testing.assert_allclose(_wing_coefficients(h, 5.0, spacing="auto"), _STORED_FAR5[h], rtol=1e-9)
 
 
 @pytest.mark.slow
