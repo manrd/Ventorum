@@ -715,11 +715,15 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
 #:   the estimate was exact, not an upper bound. One more matrix keeps it an
 #:   upper bound.
-#: * ``panel3d``: the body system, its work copy (the LU factors), the wake
-#:   strip matrix and the ground image of
+#: * ``panel3d``: at the measured peak, the Trefftz strip terms of
+#:   :func:`ventorum.panel3d.post._trefftz_strip_terms` hold about 3.5 n-by-n
+#:   arrays (the distance matrix, its denominator and the two returned
+#:   arrays), next to the retained body system, its work copy (the LU
+#:   factors), the wake strip matrix and the ground image of
 #:   :meth:`ventorum.panel3d.solver.PanelSolver._ensure_direct` (the half mesh
 #:   keeps one parity of the condition, or two body systems when the flow has
-#:   asymmetric columns).
+#:   asymmetric columns). The measured peak is 3.65 n^2 at 8002 panels and
+#:   3.59 at 12002, so 4 is an upper bound.
 DENSE_WORK_MATRICES = {
     "vlm": 2,
     "linear": 7,

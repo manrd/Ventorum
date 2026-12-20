@@ -510,9 +510,12 @@ peak, not from a fit:
   but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
   the estimate was exact, not an upper bound. One more matrix keeps it an
   upper bound.
-- `panel3d`: the body system, its work copy (the LU factors), the wake strip
-  matrix and the ground image. A half mesh keeps one parity of the condition,
-  or two body systems when the flow has asymmetric columns.
+- `panel3d`: the largest measured group is the Trefftz strip terms (about 3.5
+  n-by-n arrays: the distance matrix, its denominator and the two returned
+  arrays), next to the body system, its work copy (the LU factors), the wake
+  strip matrix and the ground image. A half mesh keeps one parity of the
+  condition, or two body systems when the flow has asymmetric columns. The
+  measured peak is 3.65 n^2 at 8002 panels and 3.59 at 12002.
 
 The work space grows with the square of the unknown count, so a mesh with
 twice the unknowns needs about four times the memory. The early check before a
