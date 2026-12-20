@@ -345,10 +345,11 @@ per wake strip, with the body factorization reused). The strip field of the
 next sweep includes the corrected body doublets and the corrected wake
 strengths. The convergence test adds the largest trailing-edge pressure jump
 to the strip residual. Aitken relaxation applies to the source vector only.
-The pressure path lets its factor exceed the requested one up to 3, because
-the Kutta Newton solve is exact: the measured dominant ratio was 0.86 at the
-unit factor, and the higher factor halved the sweep count on a cambered wing
-at 8 deg. Measured on the
+The pressure path lets its factor exceed the requested one up to 5, because
+the Kutta Newton solve is exact. On a case matrix with bounds 1, 2, 3 and 5
+(cambered wing 0 to 8 deg, ground, rates, swept tapered wing, sideslip) the
+bound 5 took no more sweeps than 3 in any case and nine fewer on the
+cambered wing at 8 deg (25 against 34), with the same converged loads. Measured on the
 rectangular AR 4 wing with 2 spanwise and 20 chordwise panels, the coupled
 iteration converged in 7 to 8 sweeps in free air, in ground effect, with
 body rates and with sideslip. The pressure jump was below $10^{-15}$ at the

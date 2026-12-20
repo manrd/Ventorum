@@ -33,6 +33,15 @@ from ventorum.viscous.strip_panel import StripPanel
 
 _N_WAKE = 30  # Ventorum-2D default, over one reference chord.
 _MIN_INTERVALS = 40  # Layer intervals per side on the panel section.
+# Upper bound of the Aitken factor on the pressure Kutta path [1]. The
+# exact Kutta Newton leaves a strong global mode of the outer fixed
+# point, so the requested factor alone is too small. Measured on eight
+# cases (cambered wing 0 to 8 deg, ground, rates, swept tapered wing,
+# sideslip) with bounds 1, 2, 3 and 5: 5 took no more sweeps than 3 in
+# any case and nine fewer on the slowest one (cambered wing at 8 deg:
+# 25 against 34); the converged loads agree within the tolerance. Bounds
+# above 5 were not measured.
+_PRESSURE_AITKEN_UPPER = 5.0
 # Refusal threshold, not an operating envelope. A two-grid convergence
 # screen on a swept rectangular wing at 2 deg only set these limits.
 # Convergence can fail inside them at other incidences and on finer grids.
@@ -485,8 +494,9 @@ def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation, fiel
     omega = relaxation
     lower = min(0.05, relaxation)
     # The pressure Kutta adds a strong global mode. Its exact Newton solve
-    # lets Aitken over-relax beyond the requested factor (measured rate).
-    upper = relaxation if field_of is None else max(relaxation, 3.0)
+    # lets Aitken over-relax beyond the requested factor (see
+    # _PRESSURE_AITKEN_UPPER for the measured bound).
+    upper = relaxation if field_of is None else max(relaxation, _PRESSURE_AITKEN_UPPER)
     backtracks = 0
     history = []
     for _ in range(max_iter):
