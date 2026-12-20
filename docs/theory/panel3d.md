@@ -499,6 +499,39 @@ The reason is the Kutta condition. Maskew (1987, sections 2.2 and 3.1.4) states 
 
 The two-dimensional gap model of Drela (1989), used by Ventorum-2D, avoids this with a gap panel that is not a wall. It has no counterpart in the constant-strength Dirichlet method that converged in these tests, so the 3D panel mesh closes the gap. The option `trailing_edge="base"` keeps the former blunt base (base panels, wake from the upper corner) for comparisons. The base drag of a separated blunt trailing edge is a viscous effect that the potential solution does not give in either case.
 
+## Body Surface Mesh
+
+`ventorum.panel3d.body_mesh.mesh_body` turns a `ventorum.bodies.SlenderBody` into a closed quadrilateral mesh for the panel solver. The solver treats the body panels as ordinary source-doublet panels: a closed body carries no wake edge and no Kutta condition, so the internal Dirichlet condition alone determines its doublets. The public `panel3d` solver path still refuses bodies (`check_body_support`); the builder is internal until that path accepts them.
+
+### The body surface
+
+The body is a table of elliptic sections normal to its local x axis: width and height [m] (full dimensions, semi-axes $a = w/2$ and $b = h/2$), an optional centreline offset $z_c$ [m], and a frame (position [m], roll, pitch and yaw [rad], mirror). Between two stations the width, height and centreline are linear ("linear" profile); the "spheroid" profile uses the exact spheroid section. A section point at the parameter $\theta$ is
+
+$$
+\mathbf{p}(\theta) = \mathbf{o} + \mathbf{R}
+\begin{bmatrix} x \\ a \cos\theta \\ z_c + b \sin\theta \end{bmatrix},
+$$
+
+with $\mathbf{o}$ the origin [m] and $\mathbf{R}$ the rotation matrix of the attitude (with the mirror sign rule of `SlenderBody`).
+
+The builder lays rings of nodes at axial stations and joins neighbour rings with quadrilaterals. The axial stations are a cosine distribution (clustered at the nose and the tail), and the stations of the body table are always kept, because the width and the height are only piecewise linear between them. Near a pointed end an interval is split while its aspect ratio is high: at a cone tip the cosine step shrinks faster than the circumference. Each ring has `n_circ` panels with equal arc length on the ellipse; equal arc length bounds the panel aspect ratio of a wide, shallow section. An even count keeps the section symmetric, so a symmetric body mesh is symmetric and a closed body in uniform flow gives zero lift to round-off.
+
+### Closure of the ends
+
+A pointed end (zero width and height at the end station) is closed by a sequence of rings with geometric size fractions that follow the body shape, and a flat disk of triangles closes the smallest ring. A pole fan is not used: at a pole every triangle has two corners at the same node and zero-length edges, and the measured Morino system of such a mesh is singular (study of the thick body in the 3D panel method). The disk is 1/16 of the end ring size, small enough for its stagnation pressure to match the exact tip value. A blunt end (positive section at the last station) is closed by a flat base disk at that station. The lateral panels carry the kind "body" and the disks the kind "base". No body edge is a lifting trailing edge: the wake edges are an explicit input and the body has none. The surface gradient cuts at the flat ends, where the kind changes.
+
+### Half mesh and merge
+
+A body whose plane of symmetry is $y = 0$ (position $y$ zero, zero roll and yaw, no mirror) can be meshed as its right half, open at $y = 0$, and the solver mirrors it. A body off the centreline, rolled, yawed or mirrored uses the full mesh. `mesh_aircraft` appends the body meshes after the wing meshes: the wing nodes, panels and strip indices do not change, and the body panels get their own component index and the strip index -1. A lifting surface that touches or enters a body is refused with the names of both; the conformal wing-body junction is a separate research item.
+
+### Defaults and published sources
+
+The default counts (32 axial base intervals and 32 circumferential panels) keep the Munk moment of the spheroid within 1 % of the exact Lamb value for fineness 4 to 16 (checked by `tests/test_panel3d_body_mesh.py`), inside the body panel budget of the release.
+
+Sources: Hess and Smith (1964, 1967) for quadrilateral panels on closed bodies; Lamb (1932, articles 105 and 114) for the exact spheroid pressure and inertia coefficients; Katz and Plotkin (2001, chapters 10 to 12) for the internal Dirichlet condition.
+
+**User note.** The body builder is internal for now. The public 3D panel path still refuses bodies, and `mesh_aircraft` is the only entry that merges them.
+
 ## Six Unit-Onset Superposition
 
 The aerodynamic influence matrix $\mathbf{A}$ and source influence matrix $\mathbf{B}$ depend only on the surface and wake geometry. They do not depend on the flight condition.
@@ -545,7 +578,7 @@ $$\mathbf{v}_{\text{pert}, t} = -\nabla_s \mu$$
 
 The surface gradient is a sparse linear operator $\mathbf{G}$ built once per mesh (`build_surface_gradient_operator`), so $\nabla_s \mu = \mathbf{G} \boldsymbol{\mu}$ for any doublet vector.
 
-1. Node groups. At each corner node $v$ of panel $i$, the group is the set of panels around $v$ that panel $i$ reaches through edges at $v$ that are not cut. Wake shedding edges are cut, so the gradient never differentiates across the doublet jump of the wake. Sharp edges are cut too: in a mesh with panel kinds (surface, tip, base, side), an edge between panels of different kinds; in a mesh with one kind, an edge where the panel normals differ by more than 45 deg (a method choice). The flat tip caps, the trailing-edge base panels and the control side closures meet the surface at about 90 deg, and a doublet value across such an edge does not belong to the tangent plane of the panel. The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. At a node of a wake edge, the group of a trailing-edge panel also excludes the panels on the other side of the wake.
+1. Node groups. At each corner node $v$ of panel $i$, the group is the set of panels around $v$ that panel $i$ reaches through edges at $v$ that are not cut. Wake shedding edges are cut, so the gradient never differentiates across the doublet jump of the wake. Sharp edges are cut too: in a mesh with panel kinds (surface, tip, base, side, body), an edge between panels of different kinds; in a mesh with one kind, an edge where the panel normals differ by more than 45 deg (a method choice). The flat tip caps, the trailing-edge base panels and the control side closures meet the surface at about 90 deg, and a doublet value across such an edge does not belong to the tangent plane of the panel. The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. At a node of a wake edge, the group of a trailing-edge panel also excludes the panels on the other side of the wake.
 2. Interior panels (every corner group closes around its node). The node value is the value at the node of the least-squares linear fit $\mu_j \approx a + \mathbf{b} \cdot \mathbf{d}_{j, t}$ of the group values (least-squares reconstruction, Blazek, 2015, chapter 5), with $\mathbf{d}_{j, t}$ the displacement from the node to the centroid of panel $j$ projected on the node tangent plane (normal: the normalized sum of the group normals). The node weights are the first row of the pseudo-inverse of $[1, \mathbf{d}_{j, t} / L]$, with $L$ the root-mean-square length of the projected displacements and the singular-value threshold $10^{-5}$. They sum to 1, and they give the exact node value of every field that is linear in the node tangent plane, on any mesh: also at nodes with three panels, planform kinks and cosine end strips, where the inverse-distance mean (Shepard, 1968; weight $1/d$) is not exact because the weighted centroids do not average to the node. Only a fit of rank below 3 (too few panels or collinear centroids) needs the inverse-distance mean. A full-rank fit can have large weights at a swept root. The nose rule below changes complete panel gradients and leaves these shared node values intact. The Green-Gauss theorem on the panel polygon (Blazek, 2015, chapter 5) then gives
 
 $$\nabla_s \mu_i = \frac{1}{A_i} \sum_{e = (a, b)} \frac{\mu_a + \mu_b}{2} \, (\mathbf{p}_b - \mathbf{p}_a) \times \hat{\mathbf{n}}_i.$$
