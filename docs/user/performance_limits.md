@@ -441,6 +441,26 @@ residual not computed. Anchors factorize the work matrix in place, with
 no extra copy or residual products. The Krylov solve still assembles
 the dense matrix for each configuration.
 
+## Batch memory caps
+
+The lattice and lifting-line batch solvers keep the dense matrices of one
+chunk below a cap (`ventorum.utils.memory`). The cap is the smallest of the
+tuned default (256 MiB) and one eighth of the available memory of the
+machine. The VLM batch, the ground sweep and the lifting-line batch use
+the same rule. A machine that can report enough memory keeps the default,
+so the chunks and the results do not change. A small machine gets smaller
+chunks, and the results are the same: each case does the same operations in
+a chunk as in one stack. The lifting-line batch is bit-identical. The VLM
+batch is bit-identical in free air and agrees to round-off in ground
+effect, where the fixed part and the wake part of the matrix are added in a
+different order.
+
+Before a batch allocates, it estimates one case (matrix and factor). If one
+case needs more than half of the available memory, the solve stops with
+`InputError` and gives the byte count of the case and the budget. Reduce
+the panel count or free memory. A machine that cannot report its memory
+uses the default cap and no estimate check.
+
 ## Panel factor storage and configuration limits
 
 The panel solver releases Morino LU factors after the unit solutions are
