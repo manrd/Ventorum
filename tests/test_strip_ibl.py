@@ -534,6 +534,29 @@ def test_pressure_kutta_cambered_wing(deg):
     assert abs(morino.details["panel_result"].kutta_residual) > 1e-6
 
 
+def test_outer_test_counts_the_kutta_residual(monkeypatch):
+    """The outer convergence test includes the pressure Kutta residual.
+
+    Report a Kutta residual above the outer tolerance after every exact
+    Kutta solve. The strip residuals alone fall below the tolerance, so the
+    iteration must not declare convergence. Without the Kutta term in the
+    convergence test it does.
+    """
+    from ventorum.viscous import strip_panel
+
+    original = strip_panel.solve_pressure_kutta
+
+    def reported(*args, **kwargs):
+        return replace(original(*args, **kwargs), residual=1e-3)
+
+    monkeypatch.setattr(strip_panel, "solve_pressure_kutta", reported)
+    grid = replace(GRID, n_panels=2, n_chord=20, panel_kutta="pressure")
+    r = _solve(_wing(ar=4), settings=grid, max_iter=15)
+    assert not r.converged
+    assert r.residual_history[-1] >= 1e-3
+    assert r.details["panel_result"].kutta_residual >= 1e-3
+
+
 @pytest.mark.parametrize("extra", [{"h": 0.5}, {"q": 0.01}, {"p": 0.01}, {"beta": np.radians(5.0)}])
 def test_pressure_kutta_converges_with_layers(extra):
     """The coupled strip and Kutta iteration closes in the stage 1 and 2 cases."""
