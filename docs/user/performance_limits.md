@@ -456,9 +456,10 @@ the dense matrix for each configuration.
 
 The lattice and lifting-line batch solvers keep the dense matrices of one
 chunk below a cap (`ventorum.utils.memory`). The cap is the smallest of the
-tuned default (256 MiB) and one eighth of the available memory of the
-machine. The VLM batch, the ground sweep and the lifting-line batch use
-the same rule. A machine that can report enough memory keeps the default,
+tuned default and one eighth of the available memory of the machine. The
+VLM batch and the lifting-line batch use 256 MiB as the tuned default. The
+ground sweep uses its tuned `chunk_mib` when the machine profile has one,
+else 256 MiB. A machine that can report enough memory keeps the default,
 so the chunks and the results do not change. A small machine gets smaller
 chunks, and the results are the same: each case does the same operations in
 a chunk as in one stack. The lifting-line batch is bit-identical. The VLM

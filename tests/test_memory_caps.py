@@ -100,6 +100,16 @@ def test_llt_case_estimate_is_the_measured_peak():
         assert core._llt_batch_case_bytes(n) == 56 * n * n
 
 
+def test_batch_default_cap_is_shared():
+    """The batch defaults are the one constant of memory.DEFAULT_BATCH_BYTES."""
+    from ventorum.ground_effect import sweep as ge_sweep
+
+    assert memory.DEFAULT_BATCH_BYTES == 256 * MIB
+    assert core._VLM_BATCH_BYTES == memory.DEFAULT_BATCH_BYTES
+    assert core._LLT_BATCH_BYTES == memory.DEFAULT_BATCH_BYTES
+    assert ge_sweep._MAX_BATCH_BYTES == memory.DEFAULT_BATCH_BYTES
+
+
 def test_ground_sweep_cap_follows_the_available_memory(monkeypatch):
     """The ground sweep cap is the tuned default, or a share of the memory when that is smaller."""
     from ventorum.ground_effect import sweep as ge_sweep

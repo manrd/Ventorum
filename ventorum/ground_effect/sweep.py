@@ -71,6 +71,7 @@ import numpy as np
 
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
+from ventorum.utils import memory
 from ventorum.utils.jsonsafe import json_safe
 from ventorum.utils.parallel import estimate_panels, run_cases
 from ventorum.core.constants import MIN_CENTRE_SLOPE, RHO_SL
@@ -929,7 +930,7 @@ def _gpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref,
     return [outputs[c] for c in cases]
 
 
-_MAX_BATCH_BYTES = 256 * 1024 * 1024
+_MAX_BATCH_BYTES = memory.DEFAULT_BATCH_BYTES
 
 
 def _chunk_cap_bytes() -> int:
@@ -943,7 +944,6 @@ def _chunk_cap_bytes() -> int:
     machine uses smaller chunks.
     """
     from ventorum.hardware.profile import tuned_setting
-    from ventorum.utils import memory
 
     try:
         mib = float(tuned_setting("chunk_mib", "ground_cpu", default=None))

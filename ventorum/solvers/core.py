@@ -357,11 +357,11 @@ def _vlm_matrix_key(condition: FlightCondition, ground: GroundPlane | None, wake
     return ("wake", np.asarray(wake_dir, dtype=float).tobytes(), g)
 
 
-# Largest stack of dense matrices of one chunk of solve_vlm_batch [bytes]: the
-# same default cap as the chunks of the ground-effect sweep
-# (ventorum.ground_effect.sweep._MAX_BATCH_BYTES, 256 MiB). The cap of one
-# chunk follows the available memory (ventorum.utils.memory).
-_VLM_BATCH_BYTES = 256 * 1024 ** 2
+# Largest stack of dense matrices of one chunk of solve_vlm_batch [bytes]:
+# the shared default cap of ventorum.utils.memory, also used by the chunks of
+# the ground-effect sweep and of the lifting-line batch. The cap of one chunk
+# follows the available memory (ventorum.utils.memory).
+_VLM_BATCH_BYTES = memory.DEFAULT_BATCH_BYTES
 
 
 def solve_vlm(
@@ -881,9 +881,8 @@ def _stack_sources(sets: list[HorseshoeSet]) -> HorseshoeSet:
 
 
 # Largest dense-matrix work of one chunk of the lifting-line batch [bytes]:
-# the velocity tensors, the system matrices and the workspace of their dense
-# solves of the cases in one chunk (see _llt_batch_case_bytes).
-_LLT_BATCH_BYTES = 256 * 1024 ** 2
+# the shared default cap of ventorum.utils.memory (see _llt_batch_case_bytes).
+_LLT_BATCH_BYTES = memory.DEFAULT_BATCH_BYTES
 
 
 def _llt_batch_case_bytes(n: int) -> int:
