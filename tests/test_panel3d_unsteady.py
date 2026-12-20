@@ -393,6 +393,33 @@ def test_invalid_march_settings(bad):
         _march(_wing(), vt.FlightCondition(), 6, **bad)
 
 
+@pytest.mark.parametrize("n_chord, text", [(8, "30 %"), (20, "13 %"), (24, "10 %"), (32, "6.7 %"), (48, None)])
+def test_cm_alpha_dot_note_is_quantitative_and_conditional(n_chord, text):
+    """Give the measured error at the count in use, and no note from 48 panels."""
+    from ventorum.unsteady._panel import (
+        _CM_ALPHA_DOT_ERROR,
+        _CM_ALPHA_DOT_NOTE_LIMIT,
+        _cm_alpha_dot_error,
+    )
+
+    counts, errors = np.array(_CM_ALPHA_DOT_ERROR, dtype=float).T
+    assert np.all(np.diff(counts) > 0) and np.all(np.diff(errors) < 0)
+    assert _CM_ALPHA_DOT_NOTE_LIMIT == 48
+    assert _cm_alpha_dot_error(20) == pytest.approx(0.128)
+
+    ac = _wing(n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.03)
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=n_chord)
+    result = vt.time_response(ac, cond, settings, n_steps=2)
+    notes = [note for note in result.trust_notes if note.startswith("Known limit")]
+    if text is None:
+        assert notes == []
+    else:
+        assert len(notes) == 1
+        assert f"about {text} from the Theodorsen value" in notes[0]
+        assert f"n_chord = {n_chord}" in notes[0]
+
+
 def test_impulse_approaches_steady_panel_lift_and_moment():
     ac = _wing(n_span=2)
     cond = vt.FlightCondition(V_inf=10, alpha=0.04)
