@@ -665,6 +665,28 @@ def test_airfoil_work_counts_newton_and_damped_solves(monkeypatch):
     assert len(calls) == 1
 
 
+def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
+    """A closed sharp section reserves one more angle work budget for the check."""
+    import math
+
+    from ventorum.agent import tools
+    from ventorum.panel2d import vii, viscous
+
+    _recording_solver(monkeypatch)
+    size = 3 * (160 + 1 + tools._AIRFOIL_WAKE_PANELS + 1)
+    per_angle = (1 + vii.LM_TRIALS) * tools._lu_work(size)
+    warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * 50
+    blunt = math.ceil((viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)) * per_angle)
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", blunt)
+    open_edge = call_tool("ventorum_airfoil_polar", {"section": "0012", "Re": 1e6, "alphas_deg": [0.0]})
+    assert open_edge["status"] == "success", open_edge
+    closed = "\n".join(f"{x:.10f} {y:.10f}" for x, y in airfoil("0012", n_points=161, closed_te=True).coords)
+    sharp_edge = call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})
+    assert sharp_edge["status"] == "error", sharp_edge
+    assert sharp_edge["error"]["type"] == "invalid_input"
+    assert "budget" in sharp_edge["error"]["message"]
+
+
 def test_work_budget_counts_iterations_and_panels():
     res = call_tool("ventorum_airfoil_polar", {
         "section": "NACA 0012", "Re": 1e6, "alpha_start_deg": -15.0, "alpha_end_deg": 15.0,

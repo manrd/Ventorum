@@ -6165,8 +6165,13 @@ def _polar_angles(
 
 def _check_airfoil_work(
     n_solves: int, max_iter: int, n_panels: int, *, source: str = "ventorum2d", steps: int = 0,
+    sharp: bool = False,
 ) -> None:
-    """Check the work at the requested angles, then include the longest continuation path."""
+    """Check the work at the requested angles, then include the longest continuation path.
+
+    ``sharp`` (a closed sharp trailing edge) adds the angle work budget of the
+    two-solution check, which runs at every converged angle of such an edge.
+    """
     if source == "xfoil":
         per_angle = max_iter * n_panels**2
         limit = MAX_CALL_WORK
@@ -6178,6 +6183,9 @@ def _check_airfoil_work(
         warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * max_iter
         # The false-branch restart has its own angle budget.
         iterations = viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)
+        if sharp:
+            # The two-solution check has its own angle work budget.
+            iterations += viscous.WORK_BUDGET
         if steps:
             # Each of the two wake weights can require a cold start (three
             # initial states) and a separate budget for each path step.
@@ -6367,6 +6375,7 @@ def airfoil_polar(
     """
     from ventorum.aero.polar_cache import PolarCache
     from ventorum.aero.polar_source import XfoilPolarSource
+    from ventorum.panel2d.solver import panel_layout
     from ventorum.panel2d.viscous import _UnitChordTransition, solve_viscous
     from ventorum.utils.parallel import blas_single_thread
 
@@ -6391,8 +6400,16 @@ def airfoil_polar(
     base_drag = boolean(base_drag, "base_drag")
 
     n_solves = len(alphas)  # one flap and one height per call
-    _check_airfoil_work(n_solves, iters, n_pan, source=src_name)
     shape = _parse_section(section).normalized()
+    solved = None
+    if src_name != "xfoil":
+        solved = shape.repanel(n_panels=n_pan)
+        # The flapped shape holds the reference geometry of the section before the deflection.
+        if flap_tup is not None:
+            solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
+    # The two-solution check runs at each converged angle of a closed sharp edge.
+    sharp = solved is not None and bool(panel_layout([solved.coords]).sharp[0])
+    _check_airfoil_work(n_solves, iters, n_pan, source=src_name, sharp=sharp)
 
     if src_name == "xfoil":
         if base_drag:
@@ -6434,15 +6451,11 @@ def airfoil_polar(
         ref_out: dict[str, Any] = {"chord_ref": None, "moment_ref": None}
     else:
         chord_used, moment_used, ref_out = _reference_payload(shape, chord_in, moment_in)
-        solved = shape.repanel(n_panels=n_pan)
-        # The flapped shape holds the reference geometry of the section before the deflection.
-        if flap_tup is not None:
-            solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
         # The work estimate also solves a dense system for the zero-lift angle.
         with blas_single_thread():
             steps = _airfoil_path_steps(solved, alphas, chord_used, moment_used, h_val)
             if steps:
-                _check_airfoil_work(n_solves, iters, n_pan, steps=steps)
+                _check_airfoil_work(n_solves, iters, n_pan, steps=steps, sharp=sharp)
             res = solve_viscous(
                 solved,
                 np.asarray(alphas, dtype=float),
