@@ -457,8 +457,8 @@ def test_default_far_ratio_meets_the_accuracy_rule(h):
     np.testing.assert_allclose(got, exact, rtol=_FAR_ACCURACY_RULE, atol=0.0)
 
 
-def test_default_far_ratio_is_eight():
-    """The solver default of the far-field ratio is 8: the accuracy rule needs it.
+def test_default_far_ratio_is_six():
+    """The solver default of the far-field ratio is 6: the accuracy rule needs it.
 
     The small case of the fast accuracy test stays within the rule at 5 too,
     so this pin is what fails when the default goes back to 5.
@@ -468,7 +468,7 @@ def test_default_far_ratio_is_eight():
         sections=[vt.WingSection(y_frac=e, chord=1.0, shape="0012") for e in (0.0, 1.0)],
     )
     mesh = mesh_lifting_surface(wing, airfoil("0012").coords, n_chord=8, n_span=6, half=True)
-    assert PanelSolver(mesh).far_ratio == 8.0
+    assert PanelSolver(mesh).far_ratio == 6.0
 
 
 #: CL, Cm and CDi of the AR 8 NACA 0012 wing (ns 16, nc 24) with an explicit

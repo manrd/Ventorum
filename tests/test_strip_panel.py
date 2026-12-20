@@ -56,7 +56,7 @@ def test_wall_and_wake_columns():
             panels.append([left + [a, 0, 0], left + [b, 0, 0], right + [b, 0, 0], right + [a, 0, 0]])
     points = np.mean(panels, axis=1)
     sources = np.concatenate([solver.body_verts, panels])
-    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # The default far ratio of the 3D panel solver changed from 5 to 6 (the
     # accuracy rule of the far-field card): the direct kernel calls below
     # use the ratio of the solver whose matrix they check.
     mu = np.linalg.solve(solver.A, -source_potential(solver.centroids, sources, far_ratio=solver.far_ratio))

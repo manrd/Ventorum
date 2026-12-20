@@ -139,7 +139,7 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
     ref, compiled = [_march(ac, cond, 6, backend=b, initial_wake=initial) for b in ("numpy", "numba")]
     solver = ref.solver
     x, normals, wake = solver.centroids, solver.normals, solver.wake
-    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # The default far ratio of the 3D panel solver changed from 5 to 6 (the
     # accuracy rule of the far-field card): the independent reference
     # assembly below uses the ratio of the march solver.
     b, c = influence_matrices(x, solver.body_verts, far_ratio=solver.far_ratio)

@@ -62,11 +62,11 @@ def _check_closure(solver, cond, result):
     if cond.h is None:
         # The common edge replaces the independent gradients in free air too.
         assert result.kutta_iters == 4
-        # The default far ratio of the 3D panel solver changed from 5 to 8
+        # The default far ratio of the 3D panel solver changed from 5 to 6
         # (the accuracy rule of the far-field card): the stored values are
         # taken again with the new default.
-        assert result.CL == pytest.approx(0.519169647464516, abs=1e-6)
-        assert result.cp.min() == pytest.approx(-1.7834286564679607, abs=1e-6)
+        assert result.CL == pytest.approx(0.5191681760484329, abs=1e-6)
+        assert result.cp.min() == pytest.approx(-1.7834181270419283, abs=1e-6)
     else:
         # The failed iteration gave a large circulation spike on the last strip.
         assert abs(result.mu_w[-1]) < abs(result.mu_w[-2])
@@ -109,10 +109,10 @@ def test_panel_gradient_reference(wing_case):
         cp, geom.area, geom.normal, solver._moment_points, cond, solver.S_ref, solver.b_ref, solver.c_ref,
     )
     assert raw.converged and raw.n_iters == 3
-    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # The default far ratio of the 3D panel solver changed from 5 to 6 (the
     # accuracy rule of the far-field card): the stored values are taken again.
-    assert loads["CL"] == pytest.approx(0.5129506884345374, abs=1e-6)
-    assert cp.min() == pytest.approx(-1.3294684128775858, abs=1e-6)
+    assert loads["CL"] == pytest.approx(0.5129492440863685, abs=1e-6)
+    assert cp.min() == pytest.approx(-1.3294599779113851, abs=1e-6)
     assert abs(result.CL - loads["CL"]) > 1e-6
 
 

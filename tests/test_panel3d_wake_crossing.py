@@ -85,14 +85,14 @@ def test_wake_through_rear_wing_in_ground_effect_is_refused():
 # wing_tail 0.005227746890452119, biplane 0.008844986949030787,
 # tandem_ground 0.010058204174762091).
 # CL and Cm now include the inverse-distance trailing-edge fit.
-# The default far ratio of the 3D panel solver changed from 5 to 8 (the
+# The default far ratio of the 3D panel solver changed from 5 to 6 (the
 # accuracy rule of the far-field card): the stored values are taken again
 # with the new default.
 _BASELINES = {
-    "tandem_offset": (0.5543857297873699, 0.011879544369201123, 0.07502736225022831),
-    "wing_tail": (0.34529610945092576, 0.005227877056235865, -0.025511978743393365),
-    "biplane": (0.5066131825658747, 0.00884511412019956, -0.02924425361699819),
-    "tandem_ground": (0.6666285563290014, 0.010058770895017522, -0.008362567136076561),
+    "tandem_offset": (0.5543856591810813, 0.01187954140958815, 0.07502732732431504),
+    "wing_tail": (0.3452960581496803, 0.005227875626075292, -0.02551199134159005),
+    "biplane": (0.5066131397793973, 0.00884511276824676, -0.029244247379040963),
+    "tandem_ground": (0.6666283891145487, 0.010058766054225106, -0.008362739232773307),
 }
 
 

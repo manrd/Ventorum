@@ -150,7 +150,7 @@ def test_full_and_half_unit_systems(backend, height, monkeypatch):
     full_cfg = full._new_config(*full._config_key(condition, None))
     wake = full_cfg.wake
     points = full.centroids
-    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # The default far ratio of the 3D panel solver changed from 5 to 6 (the
     # accuracy rule of the far-field card), so this independent reference
     # assembly uses the ratio of the solver it checks.
     b, a = kernels.influence_matrices(points, full.body_verts, far_ratio=full.far_ratio)
@@ -208,7 +208,7 @@ def test_wide_root_assembly(backend, ns, sweep, monkeypatch):
     solver = PanelSolver(_wing(ns, 36, sweep), backend=backend, dtype="float64",
                          kutta="pressure", cpu_lu="scipy")
     points = solver.centroids
-    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # The default far ratio of the 3D panel solver changed from 5 to 6 (the
     # accuracy rule of the far-field card); compare at the ratio of the solver.
     b, c = kernels.influence_matrices(points, solver.body_verts, far_ratio=solver.far_ratio)
     bm, cm = kernels.influence_matrices(points, solver._body_verts_m, far_ratio=solver.far_ratio)
