@@ -1073,7 +1073,8 @@ The reason of a differing angle gets a note. The two-solution check runs
 on the first pass only. The option needs two distinct angles and costs one
 more solve per angle. A difference means that the steady solution depends
 on the direction of the sweep: the two values are two states of the same
-equations, not an error.
+equations, not an error. The option is on `solve_viscous` only:
+`solve_viscous_batch` and `solve_viscous_flapped` do not take it.
 
 ## Transition near the leading edge
 
