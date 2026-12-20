@@ -393,7 +393,8 @@ def test_invalid_march_settings(bad):
         _march(_wing(), vt.FlightCondition(), 6, **bad)
 
 
-@pytest.mark.parametrize("n_chord, text", [(8, "30 %"), (20, "13 %"), (24, "10 %"), (32, "6.7 %"), (48, None)])
+@pytest.mark.parametrize("n_chord, text", [(6, "30 % or more"), (8, "30 %"), (20, "13 %"), (24, "10 %"),
+                                          (32, "6.7 %"), (48, None)])
 def test_cm_alpha_dot_note_is_quantitative_and_conditional(n_chord, text):
     """Give the measured error at the count in use, and no note from 48 panels."""
     from ventorum.unsteady._panel import (
@@ -418,6 +419,21 @@ def test_cm_alpha_dot_note_is_quantitative_and_conditional(n_chord, text):
         assert len(notes) == 1
         assert f"about {text} from the Theodorsen value" in notes[0]
         assert f"n_chord = {n_chord}" in notes[0]
+
+
+def test_cm_alpha_dot_note_names_the_tied_step_only_when_tied():
+    """The table was measured with the tied step, so an explicit dt drops that phrase."""
+    ac = _wing(n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.03)
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=20)
+    tied = vt.time_response(ac, cond, settings, n_steps=2)
+    loose = vt.time_response(ac, cond, settings, n_steps=2, dt=0.8 / (20 * cond.V_inf))
+    note_t = [note for note in tied.trust_notes if note.startswith("Known limit")]
+    note_l = [note for note in loose.trust_notes if note.startswith("Known limit")]
+    assert len(note_t) == 1 and "with the tied step" in note_t[0]
+    assert len(note_l) == 1 and "with the tied step" not in note_l[0]
+    assert "about 13 %" in note_t[0] and "about 13 %" in note_l[0]
+    assert any("breaks" in note for note in loose.trust_notes)
 
 
 def test_impulse_approaches_steady_panel_lift_and_moment():

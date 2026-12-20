@@ -368,9 +368,13 @@ class _PanelMarch:
         notes = []
         if self.n_chord < _CM_ALPHA_DOT_NOTE_LIMIT:
             error = _cm_alpha_dot_error(self.n_chord)
+            # Below the first measured count the error is larger than the held value.
+            more = " or more" if self.n_chord < _CM_ALPHA_DOT_ERROR[0][0] else ""
+            # The table was measured with the tied step.
+            tied = "with the tied step, " if math.isclose(self.dt, self.dt_default, rel_tol=1e-12) else ""
             notes.append(
-                f"Known limit: with the tied step, the incidence-rate pitching moment Cm_alpha_dot is "
-                f"about {100 * error:.2g} % from the Theodorsen value -pi/4 at n_chord = {self.n_chord}. "
+                f"Known limit: {tied}the incidence-rate pitching moment Cm_alpha_dot is "
+                f"about {100 * error:.2g} %{more} from the Theodorsen value -pi/4 at n_chord = {self.n_chord}. "
                 "It converges with joint chord and time refinement: a finer step alone does not help."
             )
         kutta_failed = False
