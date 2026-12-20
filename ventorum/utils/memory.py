@@ -18,6 +18,9 @@ memory keeps the stack well under the memory that the process can have.
 
 from __future__ import annotations
 
+import contextlib
+import warnings
+
 DEFAULT_BATCH_BYTES = 256 * 1024 ** 2
 
 #: Share of the available memory that the dense matrices of one chunk may use [-].
@@ -86,13 +89,84 @@ def chunk_size(per_case_bytes: int, n_cases: int, default: int = DEFAULT_BATCH_B
     return max(1, min(n_cases, batch_cap_bytes(default) // per_case_bytes))
 
 
+def warn_memory_short(what: str, estimate_bytes: int, limit_bytes: int, limit_source: str) -> None:
+    """Warn that *what* needs more memory than the machine should give it.
+
+    The owner decided (decision of 2026-12-19: warn and solve when memory
+    is short) that a case above a memory estimate is not refused. The solve
+    continues, and the warning says that it can be slow or fail.
+
+    Parameters
+    ----------
+    what : str
+        Name of the solve or of the array, for the message.
+    estimate_bytes : int
+        Estimated memory of the case or of the array [bytes].
+    limit_bytes : int
+        Memory limit that the estimate exceeds [bytes].
+    limit_source : str
+        Plain words that say where the limit comes from, for the message.
+    """
+    warnings.warn(
+        f"{what} needs about {int(estimate_bytes)} bytes of memory; the limit is {int(limit_bytes)} "
+        f"bytes ({limit_source}). The solve continues and it may be slow because memory is short.",
+        RuntimeWarning, stacklevel=3)
+
+
+def _memory_error(what: str, estimate_bytes: int, limit_bytes: int | None) -> MemoryError:
+    """Return the clear error of a failed allocation."""
+    limit = available_memory_bytes() if limit_bytes is None else int(limit_bytes)
+    have = "an unknown amount of memory" if limit is None else f"{int(limit)} bytes of memory"
+    return MemoryError(
+        f"{what}: the allocation failed. The memory estimate is about {int(estimate_bytes)} bytes, "
+        f"and the machine has {have}. Close other programs, or use a smaller case.")
+
+
+def _is_size_error(exc: ValueError) -> bool:
+    """Return True for the numpy error of an array that is too large to allocate."""
+    text = str(exc).lower()
+    return "maximum allowed size" in text or "array is too big" in text
+
+
+@contextlib.contextmanager
+def allocation_guard(what: str, estimate_bytes: int, limit_bytes: int | None = None):
+    """Give a clear error when a large allocation fails.
+
+    A ``MemoryError`` from numpy or LAPACK, an overflow, or the numpy error
+    of an array that is too large is re-raised as a ``MemoryError`` that
+    names the estimate and the memory. The guard never falls back to
+    another method.
+
+    Parameters
+    ----------
+    what : str
+        Name of the solve or of the array, for the message.
+    estimate_bytes : int
+        Estimated memory of the allocation [bytes].
+    limit_bytes : int or None, optional
+        Memory limit to name in the message [bytes]. None reads the
+        available memory when the allocation fails.
+    """
+    try:
+        yield
+    except (MemoryError, OverflowError) as exc:
+        raise _memory_error(what, estimate_bytes, limit_bytes) from exc
+    except ValueError as exc:
+        if not _is_size_error(exc):
+            raise
+        raise _memory_error(what, estimate_bytes, limit_bytes) from exc
+
+
 def check_case_fits(per_case_bytes: int, n_unknowns: int, what: str) -> None:
-    """Raise ``InputError`` when one case cannot fit in the available memory.
+    """Warn when one case needs more than the memory budget.
 
     The limit is ``available // CASE_DIVISOR``: the case's matrices are not
     the only memory of the process (the interpreter, the lattice arrays and
-    the kernel cache are already there). A machine that cannot report its
-    memory cannot be checked, and the solve continues as before.
+    the kernel cache are already there). The owner decided (decision of
+    2026-12-19: warn and solve when memory is short) that the case is not
+    refused: the warning gives the estimate, the limit and the memory, and
+    the solve continues. A machine that cannot report its memory cannot be
+    checked, and the solve continues without a warning.
 
     Parameters
     ----------
@@ -102,21 +176,14 @@ def check_case_fits(per_case_bytes: int, n_unknowns: int, what: str) -> None:
         Number of unknowns of the case [-], for the message.
     what : str
         Name of the solve, for the message.
-
-    Raises
-    ------
-    InputError
-        If one case needs more than the limit.
     """
     available = available_memory_bytes()
     if available is None:
         return
     limit = max(1, int(available) // CASE_DIVISOR)
     if int(per_case_bytes) > limit:
-        from ventorum.core.errors import InputError
+        warn_memory_short(
+            f"{what} with one case of {int(n_unknowns)} unknowns",
+            per_case_bytes, limit,
+            f"half of the {int(available)} bytes available on this machine")
 
-        raise InputError(
-            f"{what}: one case of {int(n_unknowns)} unknowns needs about {int(per_case_bytes)} bytes "
-            f"of dense matrices; the memory budget is {limit} bytes (a share of the {int(available)} "
-            f"bytes available on this machine). Reduce the panel count, or run on a machine with "
-            "more memory.")

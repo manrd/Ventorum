@@ -73,6 +73,19 @@ def test_default_bits_and_opt_in(solver):
     assert np.any(abs(wake.nodes[0][2:, :, 2]) > 1e-5)
 
 
+def test_wake_array_above_the_memory_limit_warns(monkeypatch):
+    """A wake array above the physical memory gives a warning and is built.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the wake is not refused.
+    """
+    before = _solve("vlm")
+    monkeypatch.setattr(relaxed_module, "_dense_matrix_limit", lambda: 1)
+    with pytest.warns(RuntimeWarning, match="wake array.*bytes"):
+        wake = relax_wake(before, length=1.0)
+    assert wake.converged
+
+
 def test_flat_elliptic_wing_and_figure():
     sections = []
     for y in np.linspace(0, 1, 21):
@@ -397,8 +410,9 @@ def test_no_silent_change_of_method():
         rigid = _solve()
         rigid.details["wake_dir"] = np.array([1.0, 0.0, 0.0])
         relax_wake(rigid)
-    with pytest.raises(ValueError, match="memory"):
-        relax_wake(_solve(), step=1e-20)
+    with pytest.warns(RuntimeWarning, match="wake array"):
+        with pytest.raises(MemoryError, match="wake array.*memory estimate"):
+            relax_wake(_solve(), step=1e-20)
 
 
 def test_fixed_points_with_ground_and_section_loads():

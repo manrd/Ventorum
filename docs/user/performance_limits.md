@@ -456,10 +456,13 @@ effect, where the fixed part and the wake part of the matrix are added in a
 different order.
 
 Before a batch allocates, it estimates one case (matrix and factor). If one
-case needs more than half of the available memory, the solve stops with
-`InputError` and gives the byte count of the case and the budget. Reduce
-the panel count or free memory. A machine that cannot report its memory
-uses the default cap and no estimate check.
+case needs more than half of the available memory, Ventorum gives a
+`RuntimeWarning` with the byte count of the case, the budget and the
+available memory, and it solves the case (owner decision: warn and solve
+when memory is short). The solve can be slow, and the allocation can fail.
+A failed allocation stops with a `MemoryError` that gives the estimate and
+the memory; Ventorum does not fall back to another method. A machine that
+cannot report its memory uses the default cap and no estimate check.
 
 ## Panel factor storage and configuration limits
 

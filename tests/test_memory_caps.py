@@ -5,7 +5,8 @@ The cap of one chunk is the smallest of the tuned default and a share of the
 available memory (:mod:`ventorum.utils.memory`). A machine with enough memory
 keeps the default, so the chunks and the bits of the results do not change.
 On a small machine the chunks are smaller and the bits stay the same. One
-case that cannot fit is refused with its numbers.
+case above the memory budget gives a warning with its numbers and is solved
+(owner decision: warn and solve when memory is short).
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ import pytest
 
 import ventorum as vt
 from ventorum.aero.system import wake_direction
-from ventorum.core.errors import InputError
 from ventorum.hardware import detector, profile
 from ventorum.solvers import core
 from ventorum.solvers.factory import make_solver
@@ -146,22 +146,45 @@ def test_llt_chunks_follow_the_available_memory(llt_batch, monkeypatch):
         assert (i1.v_control is None and i2.v_control is None) or _same_bits(i1.v_control, i2.v_control)
 
 
-def test_one_vlm_case_that_cannot_fit_is_refused(vlm_batch, monkeypatch):
-    """One VLM case above the memory budget raises InputError with both numbers."""
+def test_one_vlm_case_above_the_budget_warns_and_solves(vlm_batch, monkeypatch):
+    """One VLM case above the memory budget warns with both numbers and is solved.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the case is not refused.
+    """
     lattice, conds, grounds, wds, rp, n = vlm_batch
+    full = core.solve_vlm_batch(lattice, conds, grounds, True, wds, rp)
     monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 8 * n * n)
-    with pytest.raises(InputError, match="vortex-lattice batch") as exc:
-        core.solve_vlm_batch(lattice, conds, grounds, True, wds, rp)
-    text = str(exc.value)
+    with pytest.warns(RuntimeWarning, match="vortex-lattice batch") as record:
+        short = core.solve_vlm_batch(lattice, conds, grounds, True, wds, rp)
+    text = str(record[0].message)
     assert str(16 * n * n) in text and str(4 * n * n) in text
+    for (g1, i1), (g2, i2) in zip(short, full):
+        assert _same_bits(g1, g2)
+        assert i1.converged == i2.converged
 
 
-def test_one_llt_case_that_cannot_fit_is_refused(llt_batch, monkeypatch):
-    """One lifting-line case above the memory budget raises InputError with both numbers."""
+def test_one_llt_case_above_the_budget_warns_and_solves(llt_batch, monkeypatch):
+    """One lifting-line case above the memory budget warns with both numbers and is solved.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the case is not refused.
+    """
     lattice, conds, grounds, wds, rp, n = llt_batch
+    full = core.solve_llt_linear_batch(lattice, conds, grounds, True, wds, rp)
     per_case = core._llt_batch_case_bytes(n)
     monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 8 * n * n)
-    with pytest.raises(InputError, match="lifting-line batch") as exc:
-        core.solve_llt_linear_batch(lattice, conds, grounds, True, wds, rp)
-    text = str(exc.value)
+    with pytest.warns(RuntimeWarning, match="lifting-line batch") as record:
+        short = core.solve_llt_linear_batch(lattice, conds, grounds, True, wds, rp)
+    text = str(record[0].message)
     assert str(per_case) in text and str(4 * n * n) in text
+    for (g1, i1), (g2, i2) in zip(short, full):
+        assert _same_bits(g1, g2)
+        assert (i1.v_control is None and i2.v_control is None) or _same_bits(i1.v_control, i2.v_control)
+
+
+def test_failed_allocation_gives_the_estimate(monkeypatch):
+    """A MemoryError of the allocation names the estimate and the memory, without a fallback."""
+    with pytest.raises(MemoryError, match="estimate is about 1000 bytes.*2048 bytes"):
+        with memory.allocation_guard("test solve", 1000, 2048):
+            raise MemoryError("Unable to allocate array")

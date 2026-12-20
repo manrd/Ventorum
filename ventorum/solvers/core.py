@@ -487,14 +487,17 @@ def solve_vlm_batch(
     step = memory.chunk_size(8 * n * n, K, default=_VLM_BATCH_BYTES)
     for i0 in range(0, len(single), step):
         ks = single[i0:i0 + step]
-        A = np.empty((len(ks), n, n))
-        for j, k in enumerate(ks):
-            A[j] = matrix(k)
-        g[ks] = np.linalg.solve(A, rhs[ks][:, :, None])[:, :, 0]
+        # A failed allocation gives the estimate and the memory, not a bare numpy error.
+        with memory.allocation_guard("vortex-lattice batch", 16 * n * n * len(ks)):
+            A = np.empty((len(ks), n, n))
+            for j, k in enumerate(ks):
+                A[j] = matrix(k)
+            g[ks] = np.linalg.solve(A, rhs[ks][:, :, None])[:, :, 0]
     for ks in groups.values():
         if len(ks) > 1:
             # One LU factorisation for the right-hand sides of all cases of the group.
-            g[ks] = np.linalg.solve(matrix(ks[0]), rhs[ks].T).T
+            with memory.allocation_guard("vortex-lattice batch", 16 * n * n):
+                g[ks] = np.linalg.solve(matrix(ks[0]), rhs[ks].T).T
     return [(g[k][umap.panel_column], direct_solve_info(g[k], symmetric=umap.symmetric)) for k in range(K)]
 
 
@@ -952,25 +955,27 @@ def solve_llt_linear_batch(
     v_unknown = None if "section" in sd else np.empty((K, n, 3))
     for k0 in range(0, K, step):
         k1 = min(K, k0 + step)
-        Vts = llt_velocity_tensors(lattice, umap, wake_dirs[k0:k1], grounds[k0:k1])
+        # A failed allocation gives the estimate and the memory, not a bare numpy error.
+        with memory.allocation_guard("lifting-line batch", _llt_batch_case_bytes(n) * (k1 - k0)):
+            Vts = llt_velocity_tensors(lattice, umap, wake_dirs[k0:k1], grounds[k0:k1])
 
-        def system(j: int, Vts=Vts, k0=k0) -> np.ndarray:
-            return np.diag(diag[k0 + j]) - np.einsum("ijk,ik->ij", Vts[j], sd["normal"])
+            def system(j: int, Vts=Vts, k0=k0) -> np.ndarray:
+                return np.diag(diag[k0 + j]) - np.einsum("ijk,ik->ij", Vts[j], sd["normal"])
 
-        M = np.empty((k1 - k0, n, n))
-        for j, Mj in enumerate(_map_cases(system, k1 - k0, n)):
-            M[j] = Mj
-        if report_condition:
-            for j in range(k1 - k0):
-                g[k0 + j], conds[k0 + j] = lu_solve_with_condition(M[j], rhs[k0 + j])
-        else:
-            g[k0:k1] = np.linalg.solve(M, rhs[k0:k1, :, None])[:, :, 0]
-        if v_unknown is not None:
-            def contract(j: int, Vts=Vts, k0=k0) -> np.ndarray:
-                return np.einsum("ijk,j->ik", Vts[j], g[k0 + j])
+            M = np.empty((k1 - k0, n, n))
+            for j, Mj in enumerate(_map_cases(system, k1 - k0, n)):
+                M[j] = Mj
+            if report_condition:
+                for j in range(k1 - k0):
+                    g[k0 + j], conds[k0 + j] = lu_solve_with_condition(M[j], rhs[k0 + j])
+            else:
+                g[k0:k1] = np.linalg.solve(M, rhs[k0:k1, :, None])[:, :, 0]
+            if v_unknown is not None:
+                def contract(j: int, Vts=Vts, k0=k0) -> np.ndarray:
+                    return np.einsum("ijk,j->ik", Vts[j], g[k0 + j])
 
-            for j, v in enumerate(_map_cases(contract, k1 - k0, n)):
-                v_unknown[k0 + j] = v
+                for j, v in enumerate(_map_cases(contract, k1 - k0, n)):
+                    v_unknown[k0 + j] = v
     if "section" in sd:
         v_panel = _llt_force_velocity_batch(lattice, umap, wake_dirs, grounds, g)
     else:
