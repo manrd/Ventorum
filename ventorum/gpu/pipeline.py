@@ -46,6 +46,23 @@ REASON_REPORT_CONDITION = ("auto: settings.report_condition asks for the conditi
                            "CPU solve gives")
 
 
+def _case_unknown_map(lattice, condition, ground, use_symmetry):
+    """Return the unknown map of a case, with the symmetry decision of the CPU coupling.
+
+    The body model keeps its image plane out of the surface assembly (see
+    :mod:`ventorum.bodies.coupling`), so the map of a body case uses the
+    lifting surfaces alone. An asymmetric body turns the symmetry off.
+    """
+    from ventorum.solvers.core import _unknown_map
+
+    model = lattice.geom_cache.get("body_model")
+    if model is None:
+        return _unknown_map(lattice, condition, ground, use_symmetry)
+    from ventorum.bodies.coupling import surface_lattice
+
+    return _unknown_map(surface_lattice(lattice), condition, ground, bool(use_symmetry) and model.symmetric)
+
+
 def report_condition_on_cpu(solver_name: str, settings) -> bool:
     """Return True if the automatic device must keep the solve on the CPU for the condition estimate.
 
@@ -119,15 +136,6 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         return (None, gpu._REASON_DEVICE_CPU) if return_reason else None
     if solver.name not in ("linear", "nonlinear", "vlm"):
         return (None, f"solver '{solver.name}' is not supported on GPU") if return_reason else None
-    body_model = getattr(lattice, "geom_cache", {}).get("body_model")
-    if body_model is not None and (
-        getattr(body_model, "ground", None) is not None
-        or any(getattr(c, "h", None) is not None for c in conditions)
-        or (grounds is not None and any(g is not None for g in grounds))
-    ):
-        # The GPU body terms cover free air only. Keep the image plane and
-        # the body wash of a ground case together on the CPU path.
-        return (None, "Slender bodies in ground effect require the CPU lattice solver.") if return_reason else None
     from ventorum.utils.parallel import _local as _par_local
 
     if gpu.get_device() == "auto" and getattr(_par_local, "worker_threads", None) is not None:
@@ -145,7 +153,6 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
             use_gpu_reason += ". The CPU solves the lifting surfaces and slender bodies together."
         return (None, use_gpu_reason) if return_reason else None
     from ventorum.aero.system import is_symmetric_condition
-    from ventorum.solvers.core import _unknown_map
     from ventorum.gpu import memory
 
     if solver.name in ("linear", "nonlinear"):
@@ -170,7 +177,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
             # different free-stream directions form separate groups.
             groups: dict[tuple, list[int]] = {}
             for k, (c, st) in enumerate(zip(conditions, setups)):
-                umap = _unknown_map(lattice, c, st[0], use_sym)
+                umap = _case_unknown_map(lattice, c, st[0], use_sym)
                 has_mach = getattr(c, "mach", None) is not None and c.mach > 0.0
                 mach_key = (float(c.mach), float(c.alpha), float(c.beta)) if has_mach else None
                 key = (id(umap), st[0] is not None, is_symmetric_condition(c, st[0]), mach_key)
@@ -279,12 +286,10 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     """
     from ventorum.aero.system import is_symmetric_condition
     from ventorum.gpu import engine
-    from ventorum.solvers.core import _unknown_map
-
     K = len(conditions)
     grounds = [st[0] for st in setups]
     wds = np.array([st[3] for st in setups], dtype=float).reshape(K, 3)
-    umap = _unknown_map(lattice, conditions[0], grounds[0], use_sym)
+    umap = _case_unknown_map(lattice, conditions[0], grounds[0], use_sym)
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)
@@ -308,7 +313,9 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
         from ventorum.gpu.bodies import BodyFlow
 
         rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
-        flow = BodyFlow(model, Dfs, V, bd["omega"], engine._f64(rp))
+        ground = grounds[0] is not None
+        flow = BodyFlow(model, Dfs, V, bd["omega"], engine._f64(rp),
+                        normal=bd["GK"] if ground else None, offset=bd["GO"] if ground else None)
         if model.tail.any():
             up = umap.unknown_panels
             strips = lattice.panel_strip[up]

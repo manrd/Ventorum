@@ -113,7 +113,78 @@ def test_body_gpu_batch(settings, method, backend, precision, tol):
                 _close(getattr(a, key), getattr(b, key), 1e-12)
 
 
+def _ground_case(method, h=2.5):
+    """Return the body case above flat ground, with the same bodies and surfaces."""
+    ac, fc, st = _case(method)
+    return ac, replace(fc, h=h), replace(st, wake_alignment="freestream")
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("method", ("linear", "vlm"))
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
+def test_body_ground_gpu_batch(settings, method, backend, precision, tol):
+    """The GPU path of a body case in ground effect agrees with the CPU path."""
+    if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
+        pytest.skip("This CUDA backend is unavailable.")
+    ac, fc, st = _ground_case(method)
+    solver = make_solver(method)
+    ac.compute_reference_values()
+    lattice = solver.build(ac, st, fc)
+    conditions = [fc, replace(fc, alpha=0.05, h=3.2)]
+
+    def solve(device):
+        gpu.set_device(device)
+        return solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                  ref_point=ac.moment_reference(), continuation=False)
+
+    gpu.set_kernel_backend(backend)
+    gpu.set_precision(precision)
+    cpu = solve("cpu")
+    for actual, ref in zip(solve("gpu"), cpu, strict=True):
+        assert actual.details["device"] == "gpu" and actual.details["precision"] == precision
+        assert actual.converged
+        _close(actual.details["gamma"], ref.details["gamma"], tol)
+        for key in ("force_total_body", "moment_total_geometry_axes"):
+            _close(actual.details["loads"].extras[key], ref.details["loads"].extras[key], tol)
+        for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
+            _close(a.force, b.force, 1e-12)
+            _close(a.moment, b.moment, 1e-12)
+
+
+def test_body_ground_field_matches_cpu():
+    """The body image wash and loads on the device match the CPU line model."""
+    torch = pytest.importorskip("torch")
+    from ventorum.aero.system import freestream_direction, ground_plane_from_condition, rotation_vector
+    from ventorum.bodies import isolated_loads
+    from ventorum.bodies.ground import image_loads
+    from ventorum.gpu.bodies import BodyFlow
+
+    ac, fc, st = _ground_case("linear")
+    ac.compute_reference_values()
+    lattice = make_solver("linear").build(ac, st, fc)
+    ref_point = ac.moment_reference()
+    ground = ground_plane_from_condition(lattice, fc, ref_point)
+    model = lattice.geom_cache["body_model"].for_ground(ground)
+    flow = BodyFlow(model, torch.tensor(freestream_direction(fc.alpha, fc.beta))[None],
+                    torch.tensor([fc.V_inf], dtype=torch.float64), torch.tensor(rotation_vector(fc))[None],
+                    torch.tensor(ref_point), normal=torch.tensor(ground.normal, dtype=torch.float64)[None],
+                    offset=torch.tensor([ground.offset], dtype=torch.float64))
+    points = np.stack((ac.bodies[0].centers()[1], ac.bodies[1].centers()[1]))
+    tail = lattice.surfaces[1].strips.start
+    for strips in ([tail, tail],):
+        _close(flow.wash(points, strips)[0].numpy(), model.wash(points, strips, fc, ref_point), 1e-12)
+    force, moment = flow.loads(torch.tensor([fc.rho], dtype=torch.float64))
+    for i, body in enumerate(ac.bodies):
+        free = isolated_loads(body, fc, ac.S_ref, ac.b_ref, ac.c_ref, ref_point)
+        img_f, img_m = image_loads(body, fc, ref_point, ground)
+        _close(force[0, i].numpy(), free.force + img_f, 1e-12)
+        _close(moment[0, i].numpy(), free.moment + img_m, 1e-12)
+
+
 def _same_body_results(actual, expected):
+    """Check that two body solves give bit-identical results."""
     """Check that two body solves give bit-identical results."""
     assert actual.totals == expected.totals
     assert np.array_equal(actual.details["gamma"], expected.details["gamma"])
