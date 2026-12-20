@@ -194,3 +194,36 @@ def test_warning_does_not_change_the_result(monkeypatch, solver):
 def test_dense_work_bytes_refuses_an_unknown_solver():
     with pytest.raises(ValueError, match="Unknown solver"):
         validation.dense_work_bytes(10, "no-such-solver")
+
+
+@pytest.mark.parametrize("yawed", [False, True])
+def test_unknown_count_uses_the_body_branch_in_ground_effect(yawed):
+    """A body in ground effect: the count is the one of the solve.
+
+    The solve binds the body image per case and maps the lifting surfaces
+    alone, with the symmetry of the body. A yawed body has no symmetry plane,
+    so the count is the full panel count.
+    """
+    from ventorum.aero.system import ground_plane_from_condition
+    from ventorum.bodies import SlenderBody
+    from ventorum.bodies.coupling import surface_lattice
+    from ventorum.solvers.lattice_base import _unknown_count
+
+    body = SlenderBody(x=[-2.0, 0.0, 2.0], width=[0.0, 0.4, 0.0], height=[0.0, 0.4, 0.0],
+                       yaw=0.1 if yawed else 0.0, name="Hull")
+    tail = vt.LiftingSurface("Tail", semi_span=1.5, position=np.array([4.0, 0.0, 0.005]),
+                             sections=[vt.WingSection(0.0, 0.6), vt.WingSection(1.0, 0.6)])
+    condition = vt.FlightCondition(alpha=0.02, h=0.8)
+    settings = vt.SolverSettings(n_panels=6, n_chord=3)
+    aircraft = vt.Aircraft(surfaces=[_wing(), tail], bodies=[body])
+    aircraft.compute_reference_values()
+    solver = make_solver("vlm")
+    rp = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, condition, None, rp)
+    ground = ground_plane_from_condition(lattice, condition, rp)
+    model = lattice.geom_cache["body_model"]
+    assert model.symmetric is (not yawed)
+    expected = core._unknown_map(surface_lattice(lattice), condition, ground,
+                                 settings.use_symmetry and model.symmetric).n
+    assert _unknown_count(lattice, condition, ground, settings) == expected
+    assert expected == (lattice.n_panels if yawed else lattice.n_panels // 2)
