@@ -152,6 +152,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         with the same operations as a single evaluation.
         """
         lattice = _section_lattice(lattice, settings)
+        if not conditions:
+            return []
         use_sym = getattr(settings, "use_symmetry", True)
         umaps = [_unknown_map(lattice, c, g, use_sym) for c, g in zip(conditions, grounds)]
         if any(u is not umaps[0] for u in umaps):

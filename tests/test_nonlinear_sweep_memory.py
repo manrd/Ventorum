@@ -47,6 +47,17 @@ def test_nonlinear_sweep_chunks_under_the_batch_cap(monkeypatch):
         assert one.converged == other.converged
 
 
+def test_empty_nonlinear_batch_returns_no_results():
+    """An empty case list returns [] as before (the chunk loop needs no step)."""
+    from ventorum.solvers.factory import make_solver
+
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=12)
+    solver = make_solver("nonlinear")
+    condition = vt.FlightCondition()
+    lattice = solver.build(vt.Aircraft(surfaces=[_wing()]), settings, condition)
+    assert solver.solve_circulation_batch(lattice, [], settings, [], np.zeros((0, 3))) == []
+
+
 def test_chunk_size_grows_with_the_available_memory(monkeypatch):
     """The chunk holds as many cases as the cap allows, at least one."""
     n = 50
