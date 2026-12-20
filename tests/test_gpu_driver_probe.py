@@ -188,6 +188,19 @@ def test_driver_library_finds_a_versioned_nvcuda(fresh_status, monkeypatch, tmp_
     assert gpu._driver_library() == str(path)
 
 
+def test_driver_folders_search_the_windows_hip_sdk(fresh_status, monkeypatch):
+    """The default HIP SDK install folder is searched without HIP_PATH."""
+    import glob
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
+    folder = r"C:\Program Files\AMD\ROCm\6.2\bin"
+    pattern = os.path.join(r"C:\Program Files", "AMD", "ROCm", "*", "bin")
+    real_glob = glob.glob
+    monkeypatch.setattr(glob, "glob", lambda p: [folder] if p == pattern else real_glob(p))
+    assert folder in gpu._driver_folders()
+
+
 def test_driver_folders_search_the_versioned_rocm_installs(fresh_status, monkeypatch):
     """The ROCm installs of /opt are searched, the newest first."""
     import glob

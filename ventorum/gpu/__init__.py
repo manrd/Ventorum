@@ -230,9 +230,15 @@ def _driver_folders() -> list[str]:
         if value:
             folders.extend((value, os.path.join(value, "bin"), os.path.join(value, "lib")))
     if sys.platform == "win32":
+        import glob
+
         system = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
         if system:
             folders.append(os.path.join(system, "System32"))
+        program_files = os.environ.get("ProgramFiles")
+        if program_files:
+            # The default install folder of the HIP SDK.
+            folders.extend(sorted(glob.glob(os.path.join(program_files, "AMD", "ROCm", "*", "bin"))))
     path = "PATH" if sys.platform == "win32" else "LD_LIBRARY_PATH"
     try:
         spec = importlib.util.find_spec("torch")
