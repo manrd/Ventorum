@@ -698,6 +698,76 @@ def test_froude_krylov_note_for_a_non_uniform_gust():
         np.testing.assert_array_equal(getattr(a, key), getattr(b, key))
 
 
+def test_froude_krylov_ground_has_no_image_term():
+    """Over ground the term is rho V a of the body: the image adds nothing."""
+    from ventorum.aero.system import GroundPlane
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
+
+    ac = _wing(section="0012", n_span=4)
+    plane = GroundPlane(np.array([0.0, 0.0, 1.0]), -0.5)
+
+    def velocity(t):
+        return np.array([0.0, 0.0, 0.4 + 2.0 * t])
+
+    def run(cond, ground, fk):
+        kw = {} if ground is None else {"ground": ground}
+        march = _march(ac, cond, 8, froude_krylov=fk, uniform_gust=velocity, **kw)
+        for _ in range(9):
+            loads = march.advance()
+        return march, loads
+
+    ground = vt.FlightCondition(V_inf=20, alpha=0.03, h=0.5)
+    air = vt.FlightCondition(V_inf=20, alpha=0.03)
+    march_g, on_g = run(ground, plane, True)
+    _, off_g = run(ground, plane, False)
+    _, on_a = run(air, None, True)
+    _, off_a = run(air, None, False)
+    volume, _ = _body_volume_and_centroid(march_g.solver._full_mesh)
+    # The linear gust has a constant acceleration of 2 m/s^2.
+    _roundoff(on_g.F_tot - off_g.F_tot, [0.0, 0.0, ground.rho * volume * 2.0])
+    # The ground image is not a second body: the increment equals the free-air one.
+    _roundoff(on_g.F_tot - off_g.F_tot, on_a.F_tot - off_a.F_tot)
+
+
+def test_froude_krylov_uniform_field_equals_uniform_gust():
+    """A uniform time-varying field gives the same term as uniform_gust."""
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
+
+    ac = _wing(section="0012", n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.03)
+
+    def velocity(t):
+        return np.array([0.0, 0.0, 0.4 + 2.0 * t])
+
+    def field(points, t):
+        return np.broadcast_to(velocity(t), points.shape)
+
+    def run(gust_input, fk):
+        march = _march(ac, cond, 8, froude_krylov=fk, **gust_input)
+        for _ in range(9):
+            loads = march.advance()
+        return march, loads
+
+    march, on_f = run({"gust": field}, True)
+    off_f = run({"gust": field}, False)[1]
+    on_u = run({"uniform_gust": velocity}, True)[1]
+    off_u = run({"uniform_gust": velocity}, False)[1]
+    volume, _ = _body_volume_and_centroid(march.solver._full_mesh)
+    _roundoff(on_f.F_tot - off_f.F_tot, on_u.F_tot - off_u.F_tot)
+    _roundoff(on_f.F_tot - off_f.F_tot, [0.0, 0.0, cond.rho * volume * 2.0])
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, None])
+def test_froude_krylov_setting_must_be_boolean(bad):
+    """A non-boolean setting is refused by the stepper and by the API."""
+    with pytest.raises(InputError, match="froude_krylov"):
+        _march(_wing(n_span=4), vt.FlightCondition(V_inf=10), 6, froude_krylov=bad)
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=6)
+    settings.panel_gust_froude_krylov = bad
+    with pytest.raises(InputError, match="froude_krylov"):
+        vt.time_response(_wing(n_span=4), vt.FlightCondition(V_inf=10), settings, n_steps=1)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("k", [0.5, 1.0])
 def test_froude_krylov_wing_table(k):

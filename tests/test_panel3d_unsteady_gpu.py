@@ -190,6 +190,31 @@ def test_froude_krylov_parity(cuda):
         _roundoff(getattr(result, key), getattr(cpu, key), scale_floor=1.0)
 
 
+def test_froude_krylov_float32_parity(cuda):
+    """The Froude-Krylov increment agrees with the CPU march in float32."""
+    gpu.set_precision("float32")
+    ac, cond = _wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03)
+
+    def gust(points, t):
+        return np.broadcast_to(np.array([0.0, 0.0, 0.3 * t]), points.shape)
+
+    def run(backend, fk):
+        settings = _settings(backend)
+        settings.panel_gust_froude_krylov = fk
+        return vt.time_response(ac, cond, settings, n_steps=6, gust=gust, store="strengths")
+
+    cpu = {fk: run("numpy", fk) for fk in (False, True)}
+    result = {fk: run("auto", fk) for fk in (False, True)}
+    assert (result[True].device, result[True].precision) == ("gpu", "float32")
+    assert not any("float32 LU refinement" in s for s in result[True].trust_notes)
+    for key in (*_COEFFS, "strip_cl"):
+        expected = getattr(cpu[True], key) - getattr(cpu[False], key)
+        actual = getattr(result[True], key) - getattr(result[False], key)
+        scale = max(1.0, np.max(np.abs(expected)))
+        # The documented float32 parity tolerance is about 2e-5.
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5 * scale, err_msg=key)
+
+
 def test_froude_krylov_trial_restore(cuda):
     """A rejected trial must not advance the gust acceleration history on the GPU."""
     from ventorum.gpu.panel_march import GPUPanelStepper
