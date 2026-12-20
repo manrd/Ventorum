@@ -193,6 +193,100 @@ def test_cost_model_ignores_a_bad_profile_entry(monkeypatch):
         assert (gpu.cost_model("linear") is not None) == ok
 
 
+# ----------------------------------------------------------------------------- body work
+def _body_aircraft():
+    """Return a wing + tail + hull aircraft with reference values."""
+    from ventorum.bodies import SlenderBody
+
+    tail = vt.LiftingSurface(name="tail", semi_span=1.7, position=np.array([4., 0., 0.9]),
+                             sections=[vt.WingSection(y_frac=y, chord=0.7) for y in (0, 1)])
+    body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1],
+                       separation_x=4.5)
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(name="wing", semi_span=5.0, position=np.array([0., 0., 0.5])),
+                               tail], bodies=[body], ref_point=[0.5, 0.0, 0.0])
+    ac.compute_reference_values()
+    return ac
+
+
+def test_work_estimate_counts_the_body_ground_work():
+    """The body-ground pairs add to the work estimate; free air and a wing-only case keep it."""
+    from ventorum.gpu import pipeline
+
+    ac = _body_aircraft()
+    fc = vt.FlightCondition(alpha=np.radians(3.0), h=2.5)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=20, n_chord=2)
+    solver = vt.VortexLatticeSolver()
+    lattice = solver.build(ac, st, fc)
+    pairs = pipeline.body_work_estimate(lattice, [fc], "vlm", ac.moment_reference())
+    assert pairs > 0
+    n = lattice.n_panels
+    assert pipeline.work_estimate(lattice, 1, True, pairs) == pytest.approx(2.0 * n * n + pairs)
+    # A batch of two cases counts both.
+    assert pipeline.body_work_estimate(lattice, [fc, fc], "vlm", ac.moment_reference()) == pytest.approx(2 * pairs)
+    # Free air: no image work, so no body work in the decision.
+    free = vt.FlightCondition(alpha=np.radians(3.0))
+    assert pipeline.body_work_estimate(lattice, [free], "vlm", ac.moment_reference()) == 0
+    assert pipeline.work_estimate(lattice, 1, False, 0.0) == float(n * n)
+    # Wing only: no body work.
+    bare = solver.build(vt.Aircraft(surfaces=ac.surfaces, ref_point=ac.ref_point), st, fc)
+    assert pipeline.body_work_estimate(bare, [fc], "vlm", None) == 0
+
+
+def test_body_ground_crossover_without_a_cost_model(monkeypatch):
+    """A body case without a cost model uses the measured panel crossover, not min_work alone."""
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "cost_model", lambda family: None)
+    old = gpu.get_device()
+    try:
+        gpu.set_device("auto")
+        work = gpu.min_work("vlm") * 10.0  # The work rule alone would take the GPU.
+        below = gpu.BODY_GROUND_CROSSOVER - 1
+        use, reason = gpu.use_gpu(work, "vlm", 1, below, return_reason=True, body_work=1.0e5)
+        assert use is False
+        assert "body" in reason and "100000 pairs" in reason and f"crossover {gpu.BODY_GROUND_CROSSOVER}" in reason
+        use, reason = gpu.use_gpu(work, "vlm", 1, gpu.BODY_GROUND_CROSSOVER, return_reason=True, body_work=1.0e5)
+        assert use is True
+        assert "body" in reason
+        # A batch of min_cases keeps the GPU (measured faster).
+        use, reason = gpu.use_gpu(work, "vlm", gpu.min_cases("vlm"), below, return_reason=True, body_work=1.0e5)
+        assert use is True
+        # Without body work the present rule and its text stay.
+        assert gpu.use_gpu(work, "vlm", 1, below, return_reason=True) == (
+            True, f"auto: work {work:.0f} >= min_work {gpu.min_work('vlm'):.0f}")
+    finally:
+        gpu.set_device(old)
+
+
+def test_body_ground_cost_model_adds_the_body_time(monkeypatch):
+    """The cost model path adds the measured body time to both estimates and names it."""
+    model = _model()
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "cost_model", lambda family: model)
+    old = gpu.get_device()
+    try:
+        gpu.set_device("auto")
+        # 100 panels, one case: CPU 1 ms, GPU 10 ms. Without a body: the CPU.
+        assert gpu.use_gpu(0.0, "vlm", 1, 100, return_reason=True) == (
+            False, "auto: GPU cost model 10.0 ms >= CPU 1.0 ms; GPU availability not checked")
+        # 400 panels: the GPU wins the lattice (10 ms against 16 ms), but the
+        # body adds more to the GPU estimate, so the CPU wins.
+        b_cpu, b_gpu = gpu._body_seconds(1.0e5)
+        l_cpu, l_gpu = gpu.estimate_time(model, "cpu", 400, 1), gpu.estimate_time(model, "gpu", 400, 1)
+        assert l_gpu < l_cpu
+        use, reason = gpu.use_gpu(0.0, "vlm", 1, 400, return_reason=True, body_work=1.0e5)
+        assert use is False
+        assert reason == (f"auto: GPU cost model {l_gpu * 1e3:.1f} ms + body {b_gpu * 1e3:.1f} ms "
+                          f"(100000 pairs) >= CPU cost model {l_cpu * 1e3:.1f} ms + body {b_cpu * 1e3:.1f} ms; "
+                          "GPU availability not checked")
+        # 1000 panels: CPU 100 ms, GPU 10 ms: the GPU stays with the body.
+        use, reason = gpu.use_gpu(0.0, "vlm", 1, 1000, return_reason=True, body_work=1.0e5)
+        assert use is True
+        assert "body" in reason and "100000 pairs" in reason
+    finally:
+        gpu.set_device(old)
+
+
 # ----------------------------------------------------------------------------- GPU parity
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
