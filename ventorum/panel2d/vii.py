@@ -159,6 +159,15 @@ QS_RELAX = 0.5
 #: give a usable start at the zero-lift angle of a NACA 2412 with a 15 deg flap (sweep residuals inf,
 #: 27.4, 204 against inf, 27.4, 5.93 for the plain sweeps).
 QS_PLAIN_SWEEPS = 3
+#: Extra quasi-simultaneous sweeps after the requested ones while no sweep gives a finite start residual
+#: (path only, and only when the caller asks for them: see :func:`initial_state`) [-]. A sweep set whose
+#: best residual is not finite is not a usable start: on NACA 4412 with a sharp trailing edge, 200 panels,
+#: 2 deg and Re 1e6, the first six relaxed sweeps keep a negative edge velocity behind the wake join (the
+#: smallest edge velocity is -8.39), and sweep 7 leaves that state (residual 6.53). The extra sweeps cost a
+#: march and a residual evaluation each. Only the angle probe asks for them: it is the only first estimate
+#: without another attempt of its own. The cold start and the restart have other attempts as fallback, and
+#: an extra sweep there changed the work counters of a case that converges (closed NACA 4412, 4 deg).
+QS_EXTRA_SWEEPS = QS_SWEEPS
 #: Window of the stagnation stop [Newton iterations] (0 switches the stagnation stops off).
 STALL_WINDOW = 12
 #: Factor by which the smallest residual must fall within STALL_WINDOW iterations [-].
@@ -1501,7 +1510,8 @@ def _march_edge(coupling, law, ue, k, g, ds):
     coupling[2][g] = ue[k] * ds
 
 
-def initial_state(setup: CaseSetup, sweeps: int = 0, relax: float | None = None) -> CaseState:
+def initial_state(setup: CaseSetup, sweeps: int = 0, relax: float | None = None, *,
+                  extend: bool = True) -> CaseState:
     """Return the first estimate of a case from marches on the inviscid edge velocity.
 
     Parameters
@@ -1518,10 +1528,20 @@ def initial_state(setup: CaseSetup, sweeps: int = 0, relax: float | None = None)
         m_prev). The start is the sweep whose state has the smallest
         largest absolute residual of the coupled equations at omega = 1
         (see :func:`start_residual`); the sweeps can oscillate, so the last
-        sweep is not always the best one.
+        sweep is not always the best one. While no sweep gives a finite
+        residual, up to QS_EXTRA_SWEEPS more sweeps run (the same
+        sequence) when ``extend`` is true: a sweep set with no finite
+        residual is not a usable start.
     relax : float, optional
         Under-relaxation factor of the mass defects between the sweeps [-]
         (QS_RELAX when None). 1 gives the plain sweeps.
+    extend : bool, optional
+        Extend an unusable sweep set (default True). The angle probe keeps
+        the extension: it is the only first estimate without another
+        attempt of its own. The cold start and the restart pass False:
+        they have other attempts as fallback, and an extra sweep there
+        changed the work counters of a case that converges (see the parity
+        test of the closed NACA 4412 at 4 deg).
 
     Returns
     -------
@@ -1545,7 +1565,15 @@ def initial_state(setup: CaseSetup, sweeps: int = 0, relax: float | None = None)
     one = np.array([setup.re_l])
     beta = QS_RELAX if relax is None else float(relax)
     best = None
-    for k_sweep in range(max(sweeps, 1)):
+    limit = max(sweeps, 1)
+    extra = QS_EXTRA_SWEEPS if sweeps > 0 and extend else 0
+    extending = extra == 0
+    for k_sweep in range(limit + extra):
+        if not extending and k_sweep == limit:
+            # The requested sweeps gave a usable start: no extra sweep.
+            extending = best is None or not np.isfinite(best[0])
+            if not extending:
+                break
         m_prev = mm.copy()
         xu, itr_u, uu = _march_side(setup, up, ue_inv[up], a_u, 0, coupling)
         xl, itr_l, ul = _march_side(setup, lo, ue_inv[lo], a_l, 1, coupling)
@@ -2845,4 +2873,80 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
         "wake_theta": thw,
         "wake_H": hw,
         "wake_ue": uew,
+        "near_wake": near_wake_oscillation(thw, uew, st.x[wk, 1], setup.sys.wake_len),
+    }
+
+
+#: Number of near-wake stations of the oscillation diagnostic (see :func:`near_wake_oscillation`) [-].
+WAKE_A4_STATIONS = 10
+
+
+def a4_oscillation(values) -> float:
+    """Return the A4 measure of a repeated alternation in a station sequence [-].
+
+    Form the successive differences of the values. In every run of four
+    nonzero differences with alternating signs, take the smallest absolute
+    difference. A4 is the largest such minimum, or zero when no run
+    qualifies. An isolated turn has no run of four. A small numerical
+    fluctuation can still qualify, so check the amplitude before reading a
+    count.
+    """
+    d = np.diff(np.asarray(values, dtype=float))
+    best = 0.0
+    for i in range(max(len(d) - 3, 0)):
+        run = d[i:i + 4]
+        if run[0] * run[1] < 0.0 and run[1] * run[2] < 0.0 and run[2] * run[3] < 0.0:
+            best = max(best, float(np.min(np.abs(run))))
+    return best
+
+
+def _a4_relative(a4: float, join: float) -> float:
+    """Return A4 divided by the join value, or NaN when the join value is not usable."""
+    return float(a4 / join) if np.isfinite(join) and join != 0.0 else float("nan")
+
+
+def near_wake_oscillation(theta, ue, mass, wake_len) -> dict:
+    """Return the near-wake source-oscillation diagnostic of the first wake stations.
+
+    The measure of the near-wake study (see the theory manual): at the wake
+    join the source sheet of a panel method can alternate from station to
+    station. A4 is the size of a run of four alternating differences (see
+    :func:`a4_oscillation`). Use it in a mesh review with the station
+    traces: it is not an automatic rejection and it carries no trust
+    penalty.
+
+    Parameters
+    ----------
+    theta : np.ndarray
+        Wake station momentum thickness [m].
+    ue : np.ndarray
+        Wake station edge velocity [-].
+    mass : np.ndarray
+        Wake station mass defect [m].
+    wake_len : np.ndarray
+        Wake panel lengths [m].
+
+    Returns
+    -------
+    dict
+        ``source``, ``theta`` and ``ue``: the first
+        :data:`WAKE_A4_STATIONS` values of each trace (the sources are
+        the first nine panel values) [-, m, -]. ``source_A4``,
+        ``theta_A4`` and ``ue_A4``: A4 of each trace; theta and ue are
+        divided by their join value [-] (the source is not).
+    """
+    k = int(min(WAKE_A4_STATIONS, len(theta), len(ue), len(mass) + 1))
+    th = np.asarray(theta, dtype=float)[:k]
+    u = np.asarray(ue, dtype=float)[:k]
+    m = np.asarray(mass, dtype=float)[:k]
+    lengths = np.asarray(wake_len, dtype=float)[:max(k - 1, 0)]
+    src = np.diff(m) / lengths if lengths.size else np.empty(0)
+    a_src, a_th, a_ue = a4_oscillation(src), a4_oscillation(th), a4_oscillation(u)
+    return {
+        "source": src,
+        "source_A4": a_src,
+        "theta": th,
+        "theta_A4": _a4_relative(a_th, th[0] if th.size else np.nan),
+        "ue": u,
+        "ue_A4": _a4_relative(a_ue, u[0] if u.size else np.nan),
     }

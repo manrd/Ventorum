@@ -32,6 +32,19 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 | tapered 0.5, AR 8 | 0.0051525 / 0.0049087 / 0.0047972 / 0.0047509 | 1.13, 1.27 |
 <!-- span-convergence:end -->
 
+<!-- panel2d-reynolds:start -->
+| Chord Re | Section | Converged | Cl | Cd | Cm |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 1e5 | NACA 0012 | yes | 0.539955 | 0.015482 | -0.014276 |
+| 1e5 | NACA 4412 | no | n/a | n/a | n/a |
+| 3e5 | NACA 0012 | yes | 0.507658 | 0.011271 | -0.008974 |
+| 3e5 | NACA 4412 | yes | 0.906787 | 0.010704 | -0.097723 |
+| 1e6 | NACA 0012 | yes | 0.412936 | 0.007695 | 0.008704 |
+| 1e6 | NACA 4412 | yes | 0.905455 | 0.007620 | -0.097744 |
+| 3e6 | NACA 0012 | yes | 0.434533 | 0.006605 | 0.002851 |
+| 3e6 | NACA 4412 | yes | 0.919234 | 0.006171 | -0.100995 |
+<!-- panel2d-reynolds:end -->
+
 <!-- relaxed-wake-flap:start -->
 | Condition | Flap [deg] | ΔCL | ΔCm | Peak leakage | Result |
 | --- | ---: | ---: | ---: | ---: | --- |

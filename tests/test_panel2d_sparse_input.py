@@ -140,7 +140,9 @@ def test_failed_check_mesh_is_reported(monkeypatch):
 
 def test_clean_result_has_no_internal_mesh_details():
     row = vs.solve_viscous(AirfoilShape.naca("2412"), [0., 2.], 1e6)
-    assert row.details == {}
+    assert isinstance(row.details, list)
+    assert all("internal_mesh" not in d for d in row.details)
+    assert all("near_wake" in d for d in row.details)
 
 
 def test_unusable_spline_keeps_the_input(monkeypatch):

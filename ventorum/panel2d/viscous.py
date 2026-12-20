@@ -116,6 +116,16 @@ COLD_START_BUDGET = 200
 #: that value with a margin of about 1.3. It is also above the former budget of the whole angle (250),
 #: so a step that the former budget allowed is not cut.
 STEP_BUDGET = 300
+#: Cap of the total work of the continuation path of one angle: PATH_STEP_ITERATIONS per step plus
+#: PATH_ITERATIONS_BASE [-]. Each step of the path has its own budget, so a far angle (a path to
+#: 89 deg has 45 steps) can spend a new STEP_BUDGET on every step. The cap allows 25 Newton
+#: iterations per step on average, above the free-air sample of far angles and sections: the
+#: largest converging path used 434 iterations (NACA 2412, 200 panels, 24 deg, 22 steps), the
+#: largest path of the sample 1334 (NACA 2412, 200 panels, 40 deg, does not converge). It is a code
+#: setting, like the factor 20 of the deflection path of :func:`solve_viscous_flapped`. Zero in
+#: both constants removes it.
+PATH_STEP_ITERATIONS = 25
+PATH_ITERATIONS_BASE = 250
 # Keep the former shared limit as a private control for the failure-cost tests.
 # It can stop a converging path. No solver setting selects it.
 _SHARE_PATH_BUDGET = False
@@ -460,11 +470,19 @@ class ViscousResult:
     newton_solves : int or np.ndarray
         Number of Newton solves (attempts) of the angle [-].
     details : dict or list of dict
-        Continuation details (reached deflection and step history). After
+        Continuation details (reached deflection and step history). For an
+        array of angles it is always a list of dicts with one entry per
+        angle, in the input order (an empty dict for an angle without
+        details); for one angle it is a dict. After
         an internal mesh of a sparse section, ``"internal_mesh"`` gives the
         node counts of the solve mesh and of a finer check mesh, and the
         differences of Cl, Cd and Cm [-] (finer minus solve, NaN when the
-        check did not converge).
+        check did not converge). ``"near_wake"`` gives the near-wake
+        source-oscillation diagnostic of a converged angle: A4 of the first
+        wake sources, of theta and of ue (see
+        :func:`ventorum.panel2d.vii.near_wake_oscillation`) and the three
+        station traces. It is evidence for a mesh review: it changes no
+        load, flag or trust score.
     transition_H_drop : tuple of float or list of tuple
         Largest drop of the shape factor H between two successive stations
         from the last laminar station to the trailing edge, on the upper
@@ -821,7 +839,8 @@ def _cold_solve(setup, tol, max_iter, bk=None, ctl=None, *, retry=True):
                 init = direct
             else:
                 try:
-                    init = vii.initial_state(setup, sweeps=sweeps, relax=relax)
+                    # No extension of an unusable sweep set: the third estimate follows.
+                    init = vii.initial_state(setup, sweeps=sweeps, relax=relax, extend=False)
                 except np.linalg.LinAlgError:
                     continue
                 if not sweeps and ctl is not None:
@@ -1133,8 +1152,9 @@ def solve_viscous(
     warn_wake_sawtooth(rows, "solve_viscous")
     warn_transition_rule(rows, "solve_viscous")
     _warn_transition_resolution(rows, "solve_viscous")
-    # Only the internal mesh path adds details. Other results keep the default.
-    extra = {} if mesh is None else {"details": rows[0]["details"] if is_scalar else [r["details"] for r in rows]}
+    # The details of each angle: the near-wake diagnostic of a converged angle, and the continuation
+    # or internal-mesh data when there is one.
+    extra = {"details": rows[0].get("details", {}) if is_scalar else [r.get("details", {}) for r in rows]}
     if is_scalar:
         r = rows[0]
         return ViscousResult(**{k: r[k] for k in _FIELDS}, **extra)
@@ -1806,7 +1826,8 @@ def _qs_restart(setup, res, row, alpha, tol, max_iter, bk, ctl):
     idx = wake_sawtooth_index(row["wake"]["theta"])
     new = None
     try:
-        start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS)
+        # No extension of an unusable sweep set: the flagged solution stays if this fails.
+        start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS, extend=False)
         new = _solve_one(setup, start, tol, max_iter, 1.0, bk, ctl)
     except (_BudgetUsedUp, *vii.linalg_errors((bk or _NUMPY)["xp"])):
         new = None
@@ -1911,7 +1932,7 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
         new_row["reason"] += (f"; {RESTART_NOTE}: the first converged solution was flagged (sawtooth index "
                               f"{idx:.2f}, Cl {row['Cl']:.4g}); the warm start from {b:g} deg replaced it")
         if "details" in row:
-            new_row["details"] = row["details"]
+            new_row["details"] = {**row["details"], **new_row.get("details", {})}
         rows[a] = new_row
         states[a] = (setup, res.state)
 
@@ -2114,7 +2135,14 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     ``step_budget`` of the stop rules; the solves at the angle itself use
     the budget of the angle. A stage of the path that fails (budget used
     up, or no convergence) is named in a note of the angle, and the cold
-    start at the angle follows.
+    start at the angle follows. The whole path has a total work cap of
+    PATH_STEP_ITERATIONS per step plus PATH_ITERATIONS_BASE: a far angle
+    would otherwise spend a new step budget on every step. The cap counts
+    every stage solve of the angle, not one path: the cold start at the
+    zero-lift angle, the steps, the sharp-edge retry and both wake-weight
+    paths add to the same counter (``ctl.path_iterations``), which is not
+    reset between them. A heavy first path therefore leaves less cap for
+    the second (mean-weight) path.
 
     Even a long path needs only its final solve to fit the remaining
     angle budget. The number of intermediate steps gives no lower bound
@@ -2193,7 +2221,15 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
         if r0 is not None and r0.converged:
             prev = (s0, r0.state)
             setup, res = s0, r0
+            # Total work cap of the path (see PATH_STEP_ITERATIONS). It counts the work of the
+            # zero-lift cold start and of the steps. A cap before a step keeps a converged last step.
+            path_cap = PATH_STEP_ITERATIONS * n + PATH_ITERATIONS_BASE if ctl is not None else 0
             for k in range(1, n + 1):
+                if path_cap and ctl.path_iterations >= path_cap:
+                    _path_note(ctl, f"the continuation path reached its work cap of {path_cap} "
+                               "Newton iterations")
+                    res = None
+                    break
                 if ctl is not None and ctl.long_path and ctl.remaining() < n - k + 1:
                     _path_note(ctl, f"the work budget cannot cover the remaining {n - k + 1} steps "
                                "even at one Newton iteration per step")
@@ -2343,7 +2379,7 @@ def _internal_mesh_check(out, surface, n_nodes, sweep):
         else:
             note = (f"The second internal mesh with {n_check} nodes did not converge, so the uncertainty "
                     f"of the internal mesh is unknown. {advice}")
-        row["details"] = {"internal_mesh": info}
+        row["details"] = {**row.get("details", {}), "internal_mesh": info}
         if row["converged"]:
             row["load_suitability"]["mesh"] = info.copy()
             add_note([row], note)
@@ -2477,6 +2513,7 @@ def row_from_result(setup, res, alpha) -> dict:
         "wake": {"x": o["wake_x"], "theta": o["wake_theta"], "H": o["wake_H"], "ue": o["wake_ue"]},
         **_transition_resolution(setup, res.state, o["H"], o["ue"]),
         "edge_retry": False,
+        "details": {"near_wake": o["near_wake"]},
     }
     for note in (wake_sawtooth_note(row), transition_rule_note(o["transition_fraction"])):
         if note is not None:
@@ -2707,6 +2744,7 @@ def solve_viscous_flapped(
             else:
                 row0["reason"] = f"continuation did not converge at deflection 0 deg (reached 0 deg): {reason_0}"
             row0["details"] = {
+                **row0.get("details", {}),
                 "reached_deflection": 0.0,
                 "step_history": step_history,
             }
@@ -2715,6 +2753,7 @@ def solve_viscous_flapped(
         target_d = float(deflection_deg)
         if abs(target_d) < 1e-12:
             row0["details"] = {
+                **row0.get("details", {}),
                 "reached_deflection": 0.0,
                 "step_history": step_history,
             }
@@ -2865,6 +2904,7 @@ def solve_viscous_flapped(
                         row[key] += value
                 else:
                     row["details"] = {
+                        **row.get("details", {}),
                         "reached_deflection": float(deflection_deg),
                         "step_history": [(float(deflection_deg), True, int(row["iterations"]))],
                     }
@@ -2887,6 +2927,7 @@ def solve_viscous_flapped(
                         row[key] += value
                 else:
                     row["details"] = {
+                        **row.get("details", {}),
                         "reached_deflection": float(deflection_deg),
                         "step_history": [(float(deflection_deg), True, int(row["iterations"]))],
                     }

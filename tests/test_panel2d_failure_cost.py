@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import SimpleNamespace
+import warnings
 
 import numpy as np
 import pytest
@@ -40,7 +41,7 @@ def test_reuse_probe_keeps_the_retry_and_the_remaining_budget(monkeypatch, windo
         prepared.append(alpha)
         return prepare(body, alpha, re, **kw)
 
-    def estimate(setup, sweeps=0, relax=None):
+    def estimate(setup, sweeps=0, relax=None, **kw):
         starts.append((setup.sys.alpha, sweeps))
         return vii.CaseState(np.full((setup.n_st, 3), float(sweeps)), 1)
 
@@ -273,6 +274,37 @@ def test_periodic_target_can_converge_after_a_long_failed_path():
     assert result.converged, result.reason
     assert result.residual < 1e-6
     assert np.isfinite([result.Cl, result.Cd, result.Cm]).all()
+
+
+def test_far_path_stops_at_its_total_work_cap(monkeypatch):
+    """Each step has its own budget; the whole path is capped at PATH_STEP_ITERATIONS per step."""
+    visited = _mock_path(monkeypatch)
+    monkeypatch.setattr(vs, "_angle_probe", lambda *a: None)
+    monkeypatch.setattr(vs, "PATH_STEP_ITERATIONS", 1)
+    monkeypatch.setattr(vs, "PATH_ITERATIONS_BASE", 0)
+    ctl = vs._AngleWork(80.0, vs.StopRules())
+    vs._cold_path(None, 80.0, 1e6, 1e-6, 50, {}, ctl=ctl)
+    # The cold start at 0 deg uses 2 iterations, then each step 2: the cap of 40 stops before step 20.
+    assert [a for a in visited if 0.0 < a < 80.0] == [2.0 * k for k in range(1, 20)]
+    assert any("work cap" in note for note in ctl.notes)
+
+
+@pytest.mark.slow
+def test_path_cap_keeps_a_converging_far_angle(monkeypatch):
+    """A converging far angle has the same result with and without the path cap."""
+    shape = airfoil("2412", n_points=201)
+    rows = []
+    for steps in (vs.PATH_STEP_ITERATIONS, 0):
+        monkeypatch.setattr(vs, "PATH_STEP_ITERATIONS", steps)
+        monkeypatch.setattr(vs, "PATH_ITERATIONS_BASE", 250 if steps else 0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            rows.append(vs.solve_viscous(shape, 24.0, 1e6))
+    a, b = rows
+    assert a.converged and b.converged
+    for name in ("Cl", "Cd", "Cm", "newton_iterations", "newton_solves", "linear_solves", "reason"):
+        assert getattr(a, name) == getattr(b, name), name
+    assert a.transition_positions == b.transition_positions
 
 
 @pytest.mark.parametrize("shared", [False, True])

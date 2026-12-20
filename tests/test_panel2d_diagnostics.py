@@ -1,6 +1,7 @@
 """Check trip placement and the evidence for use of the section loads."""
 
 from types import SimpleNamespace
+import warnings
 
 import numpy as np
 import pytest
@@ -172,3 +173,53 @@ def test_flap_result_and_failed_trip():
     assert not failed.converged and failed.reason and failed.load_suitability == {}
     assert failed.trip_diagnostics["lower"]["requested"] == 0.3
     assert np.isnan(failed.trip_diagnostics["lower"]["achieved"])
+
+
+def test_a4_oscillation_measures_a_repeated_alternation():
+    """A4 is the largest smallest step of a run of four alternating differences (zero without a run)."""
+    assert vii.a4_oscillation([0.0, 0.0, 0.0]) == 0.0
+    assert vii.a4_oscillation(np.arange(6.0)) == 0.0
+    assert vii.a4_oscillation([0.0, 1.0, 0.0, 1.0]) == 0.0        # three differences: no run of four
+    assert vii.a4_oscillation([0.0, 1.0, 0.0, 1.0, 0.0]) == 1.0
+    assert vii.a4_oscillation([0.0, 3.0, 1.0, 2.0, 0.0]) == 1.0    # one run, smallest step 1
+
+
+def test_near_wake_oscillation_keeps_the_traces():
+    """The diagnostic reads the first ten wake stations and normalizes theta and ue by the join value."""
+    n = vii.WAKE_A4_STATIONS
+    theta = np.full(n, 0.004)
+    ue = np.full(n, 0.9)
+    # Exact binary values: the mass defect falls by exactly one step per station.
+    mass = (100 - np.arange(n)) * 2.0 ** -13
+    lengths = np.full(n - 1, 2.0 ** -10)
+    out = vii.near_wake_oscillation(theta, ue, mass, lengths)
+    assert out["source"].shape == (n - 1,) and out["theta"].shape == (n,) and out["ue"].shape == (n,)
+    np.testing.assert_array_equal(out["theta"], theta)
+    assert out["source_A4"] == 0.0 and out["theta_A4"] == 0.0 and out["ue_A4"] == 0.0
+    # An alternating mass defect gives an alternating source.
+    mass = 0.01 + 0.001 * np.array([0., 1., 0., 1., 0., 1., 0., 1., 0., 1.])
+    out = vii.near_wake_oscillation(theta, ue, mass, lengths)
+    assert out["source_A4"] > 0.0
+    assert out["theta_A4"] == 0.0
+    # A short wake keeps the values it has.
+    short = vii.near_wake_oscillation(theta[:3], ue[:3], mass[:3], lengths[:2])
+    assert short["theta"].size == 3 and short["source"].size == 2
+
+
+def test_near_wake_diagnostic_of_converged_angles():
+    """A converged angle carries A4 in details: a repeated source alternation on 4412, none on a sharp 0012."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rough = viscous.solve_viscous(airfoil("4412", n_points=161), 2.0, 1e6)
+        calm = viscous.solve_viscous(airfoil("0012", n_points=161, closed_te=True), 0.0, 1e6)
+        sweep = viscous.solve_viscous(airfoil("0012", n_points=161, closed_te=True), [0.0], 1e6)
+    assert rough.converged and calm.converged
+    a = rough.details["near_wake"]
+    b = calm.details["near_wake"]
+    assert a["source_A4"] > 0.0
+    assert b["source_A4"] == 0.0 and b["theta_A4"] == 0.0 and b["ue_A4"] == 0.0
+    assert a["source"].shape == (vii.WAKE_A4_STATIONS - 1,)
+    assert a["theta"].shape == a["ue"].shape == (vii.WAKE_A4_STATIONS,)
+    # An array result gives one details dict per angle, with the same values as the scalar solve.
+    assert isinstance(sweep.details, list) and len(sweep.details) == 1
+    assert sweep.details[0]["near_wake"]["source_A4"] == b["source_A4"]
