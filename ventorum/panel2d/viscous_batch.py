@@ -470,7 +470,8 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         for i in p["idx"]:
             r = p["rows"][float(parsed[i].alpha)]
             # A copy per case: two cases with the same sequence and angle must not share arrays.
-            out[i] = vs.ViscousResult(**{f: copy.deepcopy(r[f]) for f in vs._FIELDS})
+            out[i] = vs.ViscousResult(**{f: copy.deepcopy(r[f]) for f in vs._FIELDS},
+                                      details=copy.deepcopy(r.get("details", {})))
     return ViscousBatchResult(out)
 
 

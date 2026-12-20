@@ -146,6 +146,42 @@ To check the drag, increase the panel count, for example with
 positions on successive meshes. See {doc}`/theory/panel2d_viscous` for
 the checks and their source.
 
+## Two solutions at a closed sharp trailing edge
+
+The coupled viscous solve can converge to two different solutions on the
+same mesh at a closed sharp trailing edge. The start route decides which
+one Newton finds: a cold start (from the initial marches at the angle) and
+a warm start (from a converged neighbouring angle) can give different lift,
+drag and moment. Both solutions pass the wake checks, so the checks do not
+select one.
+
+When a solve at a closed sharp edge converges, the solver also solves the
+same case from the other start route that it has: a cold start after a
+warm start, or a warm start from 1 and 2 deg below after a cold start. If
+both converge and Cl, Cd or Cm differ by more than `TWO_SOLUTION_TOL`
+(1e-4), the result is flagged:
+
+- the reason of the angle holds a note that starts with
+  `two converged solutions` and names both solutions (Cl, Cd and Cm of
+  each) and their start routes;
+- `details["two_solutions"]` holds both full results
+  (`primary` and `other`), the selected route, the tolerance and the trust
+  rating `UNRELIABLE`;
+- the loads of the row stay those of the start route that the solver used,
+  so a case with one solution does not change.
+
+A polar sweep keeps the solution of the continuation from the neighbouring
+converged angle. The live 2D polar source then drops a flagged angle like a
+non-converged one: its table interval becomes a gap, and the V1 coupling
+reports missing data in its trust note. `build_polar_table` stores a NaN at
+the dropped angle.
+
+The check finds a second solution only when the tried route reaches it. It
+cannot prove that a solution is unique. Its work is in
+`details["two_solutions"]["check_work"]`, not in the public work counters,
+and it can be a large part of the cost of a closed sharp-edge solve. See
+{doc}`/theory/panel2d_viscous` for the tolerance and the evidence.
+
 ## Inspect a sparse section
 
 With the default input check, `solve_viscous` also looks for uneven

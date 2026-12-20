@@ -81,6 +81,7 @@ from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
 from ventorum.panel2d.solver import check_point
 from ventorum.panel2d.viscous import (
+    TWO_SOLUTION_NOTE,
     TransitionResolutionWarning,
     _RESOLUTION_CHECKS,
     _check_viscous_inputs,
@@ -92,9 +93,11 @@ from ventorum.panel2d.viscous import (
 
 #: Start texts of the notes of :func:`ventorum.panel2d.viscous.row_from_result` that
 #: mark a converged angle whose loads must not be used: a near-wake sawtooth (a
-#: probable false branch with too little circulation) and a transition point outside
-#: its interval. The polar drops such an angle like a non-converged one.
-_UNUSABLE_NOTES = ("near-wake sawtooth", "transition rule:")
+#: probable false branch with too little circulation), a transition point outside
+#: its interval and a closed sharp trailing edge with two converged solutions
+#: (their loads depend on the start route). The polar drops such an angle like a
+#: non-converged one.
+_UNUSABLE_NOTES = ("near-wake sawtooth", "transition rule:", TWO_SOLUTION_NOTE)
 
 #: End of the polar name when the polar comes from deflection continuation.
 _CONTINUATION_MARK = "; deflection continuation"
@@ -791,8 +794,9 @@ class Ventorum2DPolarSource:
         TabulatedAirfoil
             The section polar over the converged requested angles. Angles
             are in radians. Non-converged angles are dropped, and also
-            converged angles whose reason holds a near-wake sawtooth note or
-            a transition rule note (their loads must not be used). The
+            converged angles whose reason holds a near-wake sawtooth note,
+            a transition rule note or a two-solution note of a closed sharp
+            trailing edge (their loads must not be used). The
             polar name states the Newton tolerance ``tol`` of the solve
             (default 1e-6, the default of :func:`solve_viscous`); the
             tolerance is also in the options of

@@ -78,10 +78,20 @@ def test_parity_blunt_trailing_edge():
     assert r.linear_solves == 15
     assert r.newton_solves == 1
     assert r.reason == "converged"
+    assert r.details == {}
 
 
-def test_parity_single_solution_sharp_angle():
-    """Pin a closed sharp angle whose result is one solution (it must not be flagged)."""
+def test_single_solution_sharp_angle_is_not_flagged():
+    """A closed sharp angle with one solution keeps its reason and has no details."""
+    r = _solve(_sharp("4412", 160), 4.0, 1e6)
+    assert r.converged
+    assert r.Cl == 0.8927761060095654
+    assert "two_solutions" not in r.details
+    assert "two converged solutions" not in r.reason
+
+
+def test_parity_closed_sharp_angle():
+    """Pin a closed sharp angle (its loads and work must not change with the check)."""
     r = _solve(_sharp("0012", 160), 2.0, 1e6)
     assert r.converged
     assert r.Cl == 0.2026488131715414
@@ -91,3 +101,71 @@ def test_parity_single_solution_sharp_angle():
     assert r.newton_iterations == 20
     assert r.linear_solves == 20
     assert r.newton_solves == 2
+
+
+def test_single_sharp_angle_with_two_solutions():
+    """Flag a single solve whose 1 deg seed reaches another converged solution.
+
+    Closed NACA 0012, 240 panels, Re 1e6, 4 deg: the cold start gives Cl = 0.376820
+    and a warm start from 3 deg gives Cl = 0.403645 (the sweep value). The public
+    result keeps the cold solution (the route of the solver today).
+    """
+    r = _solve(_sharp("0012", 240), 4.0, 1e6)
+    assert r.converged
+    assert r.Cl == 0.3768203653357364
+    two = r.details["two_solutions"]
+    assert two["trust_rating"] == "UNRELIABLE"
+    assert two["selected_route"] == "cold start at the angle"
+    assert two["primary"]["Cl"] == r.Cl
+    assert two["other"]["Cl"] == pytest.approx(0.40364529545326694, rel=1e-8)
+    assert abs(two["other"]["Cl"] - r.Cl) > two["tolerance"]
+    assert two["check_work"]["newton_iterations"] > 0
+    # Both full results: the loads, the distributions and the status.
+    for solution in (two["primary"], two["other"]):
+        assert {"Cl", "Cd", "Cm", "coordinates", "Cp", "H", "theta", "Cf", "wake", "reason"} <= set(solution)
+    assert "two converged solutions" in r.reason
+    assert "Trust rating UNRELIABLE" in r.reason
+    assert f"Cl = {r.Cl:.6g}" in r.reason and f"Cl = {two['other']['Cl']:.6g}" in r.reason
+
+
+def test_sweep_selects_by_continuation_and_flags():
+    """A sweep that crosses a two-solution angle keeps the continuation solution and flags it.
+
+    Closed NACA 4412, 160 panels, Re 1e6: at 8 deg the sweep from 6 deg gives
+    Cl = 1.146169, and the independent cold start gives Cl = 1.238290.
+    """
+    r = _solve(_sharp("4412", 160), [0.0, 2.0, 4.0, 6.0, 8.0], 1e6)
+    assert r.Cl[-1] == 1.146169032830874
+    two = r.details[-1]["two_solutions"]
+    assert two["selected_route"] == "warm start from 6 deg"
+    assert two["primary"]["Cl"] == r.Cl[-1]
+    assert two["other"]["Cl"] == pytest.approx(1.2382901469243826, rel=1e-8)
+    assert "two converged solutions" in r.reason[-1]
+
+
+def test_batch_carries_the_two_solution_details():
+    """The batch result keeps the details of the two-solution check."""
+    from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
+
+    res = solve_viscous_batch([ViscousCase(_sharp("0012", 240), 4.0, 1e6)], device="cpu", dtype="float64")
+    assert res[0].converged
+    assert res[0].Cl == 0.3768203653357364
+    assert res[0].details["two_solutions"]["trust_rating"] == "UNRELIABLE"
+
+
+def test_polar_source_and_table_drop_a_two_solution_angle():
+    """The live polar source drops the flagged angles and the table holds NaNs there.
+
+    The dropped angles become gaps of the polar, which the V1 coupling reads as
+    missing data (trust note).
+    """
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+    from ventorum.aero.polar_table import build_polar_table
+
+    source = Ventorum2DPolarSource(cache=False, n_panels=160)
+    table = build_polar_table(source, _sharp("4412", 160), [1e6], [0.0, 2.0, 4.0, 6.0, 8.0], workers=1)
+    assert source.last_dropped == 3
+    row = table.at(1e6, 0.0)
+    assert row.has_gaps
+    np.testing.assert_array_equal(row.gap_mask, [True])
+    np.testing.assert_allclose(np.degrees(row.alpha), [0.0, 6.0], rtol=0.0, atol=1e-12)

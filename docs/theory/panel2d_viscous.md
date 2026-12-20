@@ -912,6 +912,50 @@ adds. The default coordinates can thus hide a change of mesh.
 If the two starts give different loads on the same mesh, check the
 wake mass defect and the loads on a finer mesh.
 
+### The two-solution check
+
+The solver flags a closed sharp-edge angle with two converged solutions.
+When a solve at such an edge converges, it solves the same case once more
+from the other start route that it has:
+
+- after a warm start (an angle of a sweep), a cold start at the angle: the
+  angle probe from the quasi-simultaneous first estimate; when that does
+  not converge, the cold path of the angle;
+- after a cold start (a single angle), a warm start from the angle 1 deg
+  below, then from 2 deg below (each seed is solved cold). The seed
+  distance changes the branch that the warm start reaches: on a closed
+  NACA 4412 (160 panels, Re 1e6, 8 deg) the 1 deg seed keeps the cold
+  solution and the 2 deg seed reaches the sweep solution; at 240 panels
+  and 6 deg it is the reverse. The check tries each step until one finds a
+  second solution.
+
+A section is a closed sharp edge when the layout marks it sharp (the gap
+is at most `SHARP_TE_GAP` of the chord, and the solver closes it). A blunt
+edge or an open gap keeps its present path and results.
+
+The comparison uses Cl, Cd and Cm. Two solves of one route agree to the
+round-off of the solver: the largest difference in the sample was 3e-11
+(closed NACA 0012, 2412 and 4412, 160 and 240 panels, Re 5e5 and 1e6,
+4 to 8 deg, both routes). Two discrete solutions differ much more: 2.7e-2
+to 9.2e-2 in Cl on the four cases reproduced in the tests (the recorded
+study reports paired differences up to 9.2e-2). `TWO_SOLUTION_TOL` = 1e-4
+is 100 times the Newton tolerance (1e-6). It is far above the same-route
+round-off and far below the branch differences.
+
+The flag keeps the public loads of the route that the solver used: a case
+with one solution does not change. The reason of the angle names both
+solutions and their routes, and `details["two_solutions"]` holds both full
+results, the selected route, the tolerance, the trust rating `UNRELIABLE`
+and the work of the check. That work is not part of the public work
+counters. It can be a large part of the cost of a closed sharp-edge solve
+(the check solves the case at least once more). A polar sweep keeps the
+solution of the continuation from the neighbouring angle; the live 2D
+polar source drops a flagged angle, so its interval becomes a gap and the
+V1 coupling reports missing data in its trust note.
+
+The check finds a second solution only when the tried route reaches it.
+It cannot prove that a solution is unique.
+
 ## Transition near the leading edge
 
 A value of zero in `xtr` requests a trip at the leading edge on that side.
