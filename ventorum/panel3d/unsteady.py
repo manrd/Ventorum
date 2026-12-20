@@ -67,6 +67,42 @@ def _strip_dimensions(surf, meta, spacing):
     return 0.5 * (chord[:-1] + chord[1:]) * width, width
 
 
+def _body_volume_and_centroid(mesh):
+    """Return the enclosed volume [m^3] and its centroid [m] of a closed mesh.
+
+    Use the divergence theorem on the triangulated surface,
+    ``V = (1/3) oint r . n dS`` and ``V r_c = (1/4) oint r (r . n) dS``,
+    summed as signed tetrahedra from a reference point. A triangle repeats
+    its third corner in the fourth entry. The sum is exact for a polyhedron.
+
+    Parameters
+    ----------
+    mesh : PanelMesh
+        Closed surface mesh with nodes [m] and panel corner indices [-].
+
+    Returns
+    -------
+    volume : float
+        Enclosed volume [m^3], positive.
+    centroid : numpy.ndarray
+        Volume centroid [m] in the mesh axes, shape (3,).
+    """
+    nodes, panels = mesh.nodes, mesh.panels
+    origin = nodes.mean(axis=0)
+    rel = [nodes[panels[:, i]] - origin for i in range(panels.shape[1])]
+    triangles = [(rel[0], rel[1], rel[2])]
+    if len(rel) > 3:
+        quad = np.any(rel[3] != rel[2], axis=1)
+        triangles.append((rel[0][quad], rel[2][quad], rel[3][quad]))
+    volume = 0.0
+    moment = np.zeros(3)
+    for p, q, r in triangles:
+        tet = np.einsum("ij,ij->i", p, np.cross(q, r)) / 6
+        volume += tet.sum()
+        moment += np.einsum("i,ij->j", tet, p + q + r) / 4
+    return abs(float(volume)), origin + moment / volume
+
+
 @dataclass(slots=True)
 class _PanelMesh:
     """Mesh, full strip areas [m^2] and mean convective time step [s]."""
@@ -123,6 +159,7 @@ class _PanelState:
     fixed: bool
     shift: np.ndarray
     prev_gust: np.ndarray
+    prev_gust2: np.ndarray
     prev_mu: np.ndarray | None
     prev2_mu: np.ndarray | None
     prev_jump: np.ndarray | None
@@ -215,6 +252,11 @@ class _PanelStepper:
         including when the condition specifies a height [m].
     rig : _ControlRig, optional
         Sealed controls on the mesh owned by the aircraft builder.
+    froude_krylov : bool
+        Include the Froude-Krylov load of a uniform gust, ``rho V dw/dt``
+        at the volume centroid [N]. False (default) omits it, so the
+        results do not change. The volume integral uses the closed mesh
+        of the current pose (the mean mesh when no control moves).
     """
 
     _backends = ("numpy", "numba")
@@ -232,6 +274,7 @@ class _PanelStepper:
         gust: Callable[[np.ndarray, float], np.ndarray] | None = None,
         ground: GroundPlane | None = None,
         rig: _ControlRig | None = None,
+        froude_krylov: bool = False,
     ) -> None:
         if solver.backend not in self._backends or solver.n_wake != 1:
             raise InputError("Use a compatible mesh with one starting panel per strip.")
@@ -256,6 +299,8 @@ class _PanelStepper:
         if wake_alignment not in ("freestream", "body"):
             raise InputError("Use 'freestream' or 'body' for wake_alignment.")
 
+        if not isinstance(froude_krylov, (bool, np.bool_)):
+            raise InputError("froude_krylov must be a boolean.")
         self.solver = solver
         self._rig = rig
         self.dt = float(dt)
@@ -264,6 +309,7 @@ class _PanelStepper:
         self.initial_wake = initial_wake
         self.n_initial_wake = 0
         self.speed = float(condition.V_inf)
+        self.rho = float(condition.rho)
         self.q_inf = 0.5 * condition.rho * self.speed**2
         self.wind = np.array([
             freestream_direction(condition.alpha, condition.beta),
@@ -286,7 +332,15 @@ class _PanelStepper:
         self._uniform_gust = uniform_gust
         self._shift = np.zeros(3)
         self._prev_gust = np.zeros(3)
+        self._prev_gust2 = np.zeros(3)
         self._prev_mu = self._prev2_mu = self._prev_jump = None
+        self._froude_krylov = bool(froude_krylov)
+        self._fk_load = None
+        self.fk_skipped = False
+        self._body_volume = self._body_centroid = None
+        if self._froude_krylov and rig is None:
+            # A moving control changes the mesh, so its integral is fresh.
+            self._body_volume, self._body_centroid = _body_volume_and_centroid(solver._full_mesh)
 
         wake = solver.wake
         self._pressure_kutta = solver.kutta == "pressure" and bool(len(wake.wake_up))
@@ -385,6 +439,7 @@ class _PanelStepper:
             dtype="float64", kutta=settings.panel_kutta,
         )
         kwargs.setdefault("wake_alignment", settings.wake_alignment)
+        kwargs.setdefault("froude_krylov", settings.panel_gust_froude_krylov)
         march = cls(solver, condition, dt=dt, strip_area=prepared.strip_area, ground=ground, rig=prepared.rig, **kwargs)
         march.dt_default = prepared.dt_default
         return march
@@ -397,7 +452,7 @@ class _PanelStepper:
         """
         return _PanelState(
             self.step, self.n_initial_wake, self._steady, self._fixed,
-            self._shift, self._prev_gust, self._prev_mu, self._prev2_mu, self._prev_jump,
+            self._shift, self._prev_gust, self._prev_gust2, self._prev_mu, self._prev2_mu, self._prev_jump,
             self._previous_edge, self._previous_shed, self._rows.copy(),
             self._strengths.copy(), self._age_blocks.copy(), self.solver.mesh,
             None if self._rig is None else self._rig.current,
@@ -407,7 +462,7 @@ class _PanelStepper:
         """Discard a trial without a copy of the dense body or image matrices."""
         self.step, self.n_initial_wake = saved.step, saved.n_initial_wake
         self._steady, self._fixed = saved.steady, saved.fixed
-        self._shift, self._prev_gust = saved.shift, saved.prev_gust
+        self._shift, self._prev_gust, self._prev_gust2 = saved.shift, saved.prev_gust, saved.prev_gust2
         self._prev_mu, self._prev2_mu = saved.prev_mu, saved.prev2_mu
         self._prev_jump = saved.prev_jump
         self._previous_edge, self._previous_shed = saved.previous_edge, saved.previous_shed
@@ -731,6 +786,45 @@ class _PanelStepper:
             raise InputError("Use a full mesh for a lateral gust.")
         return gust
 
+    def _gust_acceleration(self, gust, field):
+        """Return the uniform-gust acceleration [m/s^2] of this sample, or None.
+
+        Use the same second-order backward difference as the doublet rate:
+        zero at the first sample, a backward difference at the second and
+        the three-point formula later. A spatial field applies the term only
+        if all its samples agree, because a frozen non-uniform gust has no
+        first-order background acceleration.
+        """
+        if field is not None and len(field) > 1:
+            if np.max(np.abs(field[:-1] - gust)) > 1e-12 * self.speed:
+                self.fk_skipped = True
+                return None
+        if self.step == 0:
+            return np.zeros(3)
+        if self.step == 1:
+            return (gust - self._prev_gust) / self.dt
+        return (3 * gust - 4 * self._prev_gust + self._prev_gust2) / (2 * self.dt)
+
+    def _froude_krylov_load(self, rot, accel):
+        """Return the Froude-Krylov force [N] and moment [N m], or None.
+
+        The force is density times volume times the gust acceleration,
+        ``rho V dw/dt``, and it acts at the volume centroid. This is the
+        pressure-gradient part of the force on a body in a slowly varying
+        stream, separate from the added-mass part (J. N. Newman, Marine
+        Hydrodynamics, 40th anniversary edition, MIT Press, 2018, chapter 4,
+        section 4.17, equation (151)).
+        """
+        if accel is None:
+            return None
+        if self._rig is None:
+            volume, centroid = self._body_volume, self._body_centroid
+        else:
+            volume, centroid = _body_volume_and_centroid(self.solver._full_mesh)
+        force = (self.rho * volume) * accel
+        arm = rot @ (centroid - self.solver.ref_point)
+        return force, np.cross(arm, force)
+
     def _sample_field(self, points, time):
         """Evaluate the field [m/s] on both sides of a symmetry plane."""
         if not self.solver.mesh.half:
@@ -900,6 +994,12 @@ class _PanelStepper:
             moved = _move_geometry(solver, mesh, full, geom)
             self._te = mesh.nodes[mesh.wake_edges[:, 2:]]
             rig.current = angles
+        if self._froude_krylov:
+            accel = self._gust_acceleration(gust, field)
+            self._fk_load = self._froude_krylov_load(rot, accel)
+            at_rest = at_rest and not np.any(accel)
+        else:
+            self._fk_load = None
         loads = self._advance_sample(
             rot, offset, shift, weights, gust, at_rest, plane, clearance, moved, material, grid, field,
         )
@@ -981,7 +1081,8 @@ class _PanelStepper:
             self.n_initial_wake = len(self._rows) + int(self._previous_shed is not None)
         self._steady = steady
         self._prev2_mu, self._prev_mu = self._prev_mu, mu.copy()
-        self._shift, self._prev_gust = shift, gust.copy()
+        self._prev_gust2, self._prev_gust = self._prev_gust, gust.copy()
+        self._shift = shift
         self.step += 1
         return loads
 
@@ -993,6 +1094,10 @@ class _PanelStepper:
         forces = (-self.q_inf * full_cp * geom.area)[:, None] * geom.normal
         force = rot @ forces.sum(axis=0)
         moment = rot @ np.cross(solver._moment_points - solver.ref_point, forces).sum(axis=0)
+        fk = self._fk_load
+        if fk is not None:
+            force = force + fk[0]
+            moment = moment + fk[1]
         scale = self.q_inf * solver.S_ref
         cd, cy, cl = self.wind @ force / scale
         strip_cl = np.empty(0)

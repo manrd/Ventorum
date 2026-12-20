@@ -683,7 +683,7 @@ The chordwise Richardson value is then $R_c = f(n_{s,0}, \infty)$ and the spanwi
 ## Solver interface
 
 `PanelMethodSolver` connects Ventorum-3DP to the standard solver API (`solver="panel3d"`):
-- Inputs: `Aircraft`, `FlightCondition` (or sequences for sweeps), `SolverSettings`, and an optional `GroundPlane` (keyword `ground`) that replaces `condition.h`. The panel fields of `SolverSettings` are `panel_kutta`, `panel_backend`, `panel_ground_solver` (`"auto"` by default), `panel_wake_length`, `panel_chord_spacing` (cosine by default), `panel_estimate_mesh_error`, `panel_scale_root_thickness` (True by default; the root section of a symmetric surface with dihedral keeps its thickness normal to the local surface, see the panel solver theory page) and `panel_cache` (True by default; keeps the mesh and the factorized systems of the last solves); `n_chord` is the chordwise panel count per surface (at least 2, 40 when None).
+- Inputs: `Aircraft`, `FlightCondition` (or sequences for sweeps), `SolverSettings`, and an optional `GroundPlane` (keyword `ground`) that replaces `condition.h`. The panel fields of `SolverSettings` are `panel_kutta`, `panel_backend`, `panel_ground_solver` (`"auto"` by default), `panel_wake_length`, `panel_chord_spacing` (cosine by default), `panel_estimate_mesh_error`, `panel_scale_root_thickness` (True by default; the root section of a symmetric surface with dihedral keeps its thickness normal to the local surface, see the panel solver theory page) and `panel_cache` (True by default; keeps the mesh and the factorized systems of the last solves); `panel_gust_froude_krylov` (time march only, False by default; adds the Froude-Krylov load of a uniform gust); `n_chord` is the chordwise panel count per surface (at least 2, 40 when None).
 - Outputs: `SolverResult` containing `totals` (`IntegratedResult`), `spanwise` (`SpanwiseResult` strip loads, each panel assigned to the lattice strip whose station planes enclose its centroid, or by the strip index of the mesh builder), surface `cp` distribution, panel options (`details["panel"]`), trust score, and execution `dispatch` records with the counted factorizations.
 
 ### Krylov solve in ground effect
@@ -875,11 +875,53 @@ $$
 
 The velocities and source strength $\sigma$ are in m/s. The angular
 velocity $\boldsymbol\omega$ is in rad/s. The stepper treats a uniform
-gust as the opposite rigid translation in the onset. It omits the
-background pressure gradient and thus the Froude-Krylov force, also
-on a thick body. In free air the gust convects the wake with the same
-relative displacement as that translation. Over ground a vertical
-gust does not change the height of the body or the wake.
+gust as the opposite rigid translation in the onset. This gives the
+added-mass (diffraction) part. The default omits the force of the
+background pressure gradient, the Froude-Krylov force, also on a thick
+body. `SolverSettings.panel_gust_froude_krylov=True` adds it.
+
+Let the undisturbed gust have velocity $\mathbf v_g(t)$ [m/s] and
+acceleration $\mathbf a_g$ [m/s$^2$]. Let the body enclose the volume
+$\mathcal V$ [m$^3$] with centroid $\mathbf r_c$ [m], and let
+$\mathbf r_p$ be the reference point [m]. The unsteady Bernoulli
+equation of the background flow gives the pressure
+$p_b=-\rho\,\mathbf a_g\cdot(\mathbf r-\mathbf r_p)$ up to a constant.
+The integral over the body is
+
+$$
+\mathbf F_{\rm FK}=\rho\,\mathcal V\,\mathbf a_g,\qquad
+\mathbf M_{\rm FK}=(\mathbf r_c-\mathbf r_p)\times\mathbf F_{\rm FK}.
+$$
+
+The force is the density times the displaced mass times the gust
+acceleration, and it acts at the volume centroid. With
+$q=\tfrac12\rho V_\infty^2$ and the reference area $S$ [m$^2$] it gives
+$C_{L,\rm FK}=2\,(\mathcal V/S)\,({\rm d}w_g/{\rm d}t)/V_\infty^2
+=4k\,(\mathcal V/(S c))\,(w_0/V_\infty)$ for a harmonic vertical gust
+$w_g=w_0e^{i\omega t}$ and $k=\omega c/(2V_\infty)$. The term is 90 deg
+out of phase with the gust velocity. This is the Froude-Krylov and
+diffraction split of marine hydrodynamics: the pressure-gradient force on
+the displaced volume plus the added-mass force (J. N. Newman, *Marine
+Hydrodynamics*, 40th anniversary edition, MIT Press, 2018, chapter 4,
+section 4.17, equation (151)).
+
+The march gets the volume and the centroid from the closed surface mesh
+by the divergence theorem,
+$\mathcal V=\tfrac13\oint\mathbf r\cdot\mathbf n\,{\rm d}S$ and
+$\mathcal V\mathbf r_c=\tfrac14\oint\mathbf r\,(\mathbf r\cdot\mathbf n)\,{\rm d}S$.
+It takes $\mathbf a_g$ with the same second-order backward difference as
+the doublet rate: zero at the first sample, a backward difference at the
+second and the three-point formula later. The term is first order only
+for a gust that is uniform in space, because a frozen non-uniform gust
+has a second-order background acceleration. Thus for a spatial field the
+march checks whether its samples agree (relative limit $10^{-12}$ of the
+speed). If they do not, it gives a trust note and no term. In ground
+effect the integral stays over the real body, since the ground does not
+change the volume. A normal uniform gust still violates the ground
+boundary condition, as described below. In free air the gust convects
+the wake with the same relative displacement as that translation. Over
+ground a vertical gust does not change the height of the body or the
+wake.
 
 With fixed controls, the real body doublet matrix $C$, source operator
 $B$ and surface gradient are fixed. For rigid motion and uniform gusts the solver
@@ -1301,9 +1343,26 @@ The incidence-rate moment remains sensitive to this choice. At the
 default chordwise count, the error in $C_{m_{\dot\alpha}}$ against
 $-\pi/4$ is larger than the error in the Theodorsen function $C(k)$.
 With the tied step, both errors decrease monotonically as the chord
-count increases. `test_theodorsen_heave_and_quarter_chord_moment` and
+count increases. A chord refinement of that check gives about 30 % at 8
+panels, 13 % at the default 20, 6.7 % at 32 and 2.7 % at 48. A finer
+step at a fixed chord mesh does not reduce the moment error, because
+the time and chord errors have opposite signs. The trust note gives the
+interpolated error at the count in use and is not given from 48 panels.
+`test_theodorsen_heave_and_quarter_chord_moment` and
 `test_theodorsen_default_step_convergence` in
 `tests/test_panel3d_unsteady.py` measure these errors and print them.
+
+Three conditions of the march give notes and no penalty: a step that
+breaks the mesh tie, a short wake and a small clearance. The measured
+sizes are these. A step 4 times finer than the tie changes the early
+Wagner lift by about 2.6 % (a step 2 times coarser by 2.5 %), and it
+moves the moment error by about 7 points over an 8 times range with no
+single sign. The wake length changes no harmonic moment and changes the
+plunge transient by less than 1 %; it changes the steady reference by
+3.5 % below 10 chords only. The spread between methods of the steady
+ground increment grows to 16 to 24 % at $h/c=0.3$ and 30 % at 0.12. The
+`ground_proximity` cap of the trust score is the rule for that case.
+These measurements do not change a trust score.
 
 The public convergence test in `tests/test_panel3d_unsteady_convergence.py`
 also checks the Wagner response on a thin wing. The default is the
@@ -1471,4 +1530,6 @@ includes a span effect opposite in sign to the thickness effect.
 - W. R. Sears and B. O. Sparks, "On the Reaction of an Elastic Wing to Vertical Gusts", *Journal of the Aeronautical Sciences*, 1941.
 - R. L. Bisplinghoff, H. Ashley and R. L. Halfman, *Aeroelasticity*, 1955, chapter 5.
 - F. M. Hoblit, *Gust Loads on Aircraft: Concepts and Applications*, AIAA, 1988, chapter 2.
+- H. Lamb, *Hydrodynamics*, 6th ed., Cambridge University Press, 1932, articles on the kinetic energy of the fluid.
+- J. N. Newman, *Marine Hydrodynamics*, 40th anniversary edition, MIT Press, 2018, chapter 4, section 4.17, the force on a body in a nonuniform stream.
 - A. O. Nuhait and D. T. Mook, "[Numerical Simulation of Wings in Steady and Unsteady Ground Effects](https://doi.org/10.2514/3.45884)", *Journal of Aircraft*, 1989.

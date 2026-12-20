@@ -397,6 +397,49 @@ def test_invalid_march_settings(bad):
         _march(_wing(), vt.FlightCondition(), 6, **bad)
 
 
+@pytest.mark.parametrize("n_chord, text", [(6, "30 % or more"), (8, "30 %"), (20, "13 %"), (24, "10 %"),
+                                          (32, "6.7 %"), (48, None)])
+def test_cm_alpha_dot_note_is_quantitative_and_conditional(n_chord, text):
+    """Give the measured error at the count in use, and no note from 48 panels."""
+    from ventorum.unsteady._panel import (
+        _CM_ALPHA_DOT_ERROR,
+        _CM_ALPHA_DOT_NOTE_LIMIT,
+        _cm_alpha_dot_error,
+    )
+
+    counts, errors = np.array(_CM_ALPHA_DOT_ERROR, dtype=float).T
+    assert np.all(np.diff(counts) > 0) and np.all(np.diff(errors) < 0)
+    assert _CM_ALPHA_DOT_NOTE_LIMIT == 48
+    assert _cm_alpha_dot_error(20) == pytest.approx(0.128)
+
+    ac = _wing(n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.03)
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=n_chord)
+    result = vt.time_response(ac, cond, settings, n_steps=2)
+    notes = [note for note in result.trust_notes if note.startswith("Known limit")]
+    if text is None:
+        assert notes == []
+    else:
+        assert len(notes) == 1
+        assert f"about {text} from the Theodorsen value" in notes[0]
+        assert f"n_chord = {n_chord}" in notes[0]
+
+
+def test_cm_alpha_dot_note_names_the_tied_step_only_when_tied():
+    """The table was measured with the tied step, so an explicit dt drops that phrase."""
+    ac = _wing(n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.03)
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=20)
+    tied = vt.time_response(ac, cond, settings, n_steps=2)
+    loose = vt.time_response(ac, cond, settings, n_steps=2, dt=0.8 / (20 * cond.V_inf))
+    note_t = [note for note in tied.trust_notes if note.startswith("Known limit")]
+    note_l = [note for note in loose.trust_notes if note.startswith("Known limit")]
+    assert len(note_t) == 1 and "with the tied step" in note_t[0]
+    assert len(note_l) == 1 and "with the tied step" not in note_l[0]
+    assert "about 13 %" in note_t[0] and "about 13 %" in note_l[0]
+    assert any("breaks" in note for note in loose.trust_notes)
+
+
 def test_impulse_approaches_steady_panel_lift_and_moment():
     ac = _wing(n_span=2)
     cond = vt.FlightCondition(V_inf=10, alpha=0.04)
@@ -479,6 +522,313 @@ def test_resolved_wagner_against_jones():
     print("Refined Wagner", row)
     assert np.all(np.diff(row) > 0)
     assert np.max(abs(row - jones)) < 0.05
+
+
+# Loads of a small gust march at the base commit. The opt-in Froude-Krylov
+# setting is off by default, so these values must not change.
+_FK_OFF_COEFFS = [
+    [0.0236701252413497, -0.0034106920920589884, 2.3128908793859136e-18,
+     -5.8336429664333746e-15, 0.04043322062762091, -4.877513343454674e-17],
+    [0.12363061332465806, 8.307820829778636e-05, -1.0895125504731884e-18,
+     -1.6491444980099753e-14, 0.0015410743253018908, -2.1691991280721627e-17],
+    [0.20031183950478879, 0.0030013500682827335, 6.211667140593821e-18,
+     -2.7447400520222658e-14, -0.02411135662198072, 6.278538190204312e-17],
+    [0.18770924791597568, 0.002413723828504475, -1.366684779330367e-19,
+     -2.3620060321396984e-14, -0.013098059765347374, 5.3654410383182764e-17],
+    [0.19939704062294383, 0.0028424917372430903, 5.502215392489191e-18,
+     -2.4301560356365283e-14, -0.013052039667010542, 7.683412928499704e-17],
+    [0.2105940611503061, 0.003277080155462499, 3.512003731104915e-18,
+     -2.4684168157712647e-14, -0.012859065014294027, 1.0749893138815874e-16],
+]
+_FK_OFF_FORCE = [-5.989578056981616, 5.1626454847242265e-15, 309.55280783799896]
+_FK_OFF_MOMENT = [2.1771436315102558e-10, -18.902825571012222, -9.481405748435602e-13]
+_FK_OFF_STRIP = [0.17026234132878487, 0.21267406807856434, 0.2275529390289564, 0.231886896164553,
+                 0.2318868961646705, 0.22755293902916213, 0.21267406807878061, 0.17026234132897622]
+
+
+def test_froude_krylov_off_keeps_the_current_loads():
+    """The default off setting adds no load: the base loads stay the same."""
+    ac = _wing(section="0012", n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=np.radians(2))
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=8)
+    assert settings.panel_gust_froude_krylov is False
+    assert settings.clone().panel_gust_froude_krylov is False
+
+    def gust(points, t):
+        return np.broadcast_to(np.array([0.05, 0.0, 0.4 * t]), points.shape)
+
+    march = _march(ac, cond, 8, gust=gust)
+    assert not march._froude_krylov and not march.fk_skipped
+    rows = []
+    for i in range(6):
+        loads = march.advance(pitch=0.002 * i, pitch_dot=0.002 / march.dt)
+        assert march._fk_load is None
+        rows.append(_coeffs(loads))
+    _roundoff(np.array(rows), np.array(_FK_OFF_COEFFS), scale_floor=1.0)
+    _roundoff(loads.F_tot, _FK_OFF_FORCE)
+    _roundoff(loads.M_tot, _FK_OFF_MOMENT, scale_floor=1.0)
+    _roundoff(loads.strip_cl, _FK_OFF_STRIP)
+
+
+def test_body_volume_and_centroid_from_the_closed_mesh():
+    """The divergence theorem gives the sphere and ellipsoid volumes."""
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
+    from ventorum.reference.analytic3d import ellipsoid_quad_mesh, sphere_quad_mesh
+
+    def mesh_of(nodes, panels):
+        return PanelMesh(nodes, panels, np.zeros(len(panels), int), np.full(len(panels), "surface"),
+                         np.empty((0, 4), int))
+
+    exact = 4 * np.pi / 3
+    volume, centroid = _body_volume_and_centroid(mesh_of(*sphere_quad_mesh(1.0, 36, 72)))
+    # The flat panels lie inside the sphere, so the volume is slightly low.
+    assert volume == pytest.approx(exact, rel=0.005) and volume < exact
+    _roundoff(centroid, np.zeros(3), scale_floor=1.0)
+
+    exact = 4 * np.pi / 3 * 6
+    nodes, panels = ellipsoid_quad_mesh(3, 2, 1, 18, 36, spacing="uniform")
+    volume, centroid = _body_volume_and_centroid(mesh_of(nodes, panels))
+    assert volume == pytest.approx(exact, rel=0.02) and volume < exact
+    _roundoff(centroid, np.zeros(3), scale_floor=1.0)
+
+    # A folded half mesh gives the same integral as the full closed wing.
+    cond = vt.FlightCondition(V_inf=10, alpha=0.0)
+    half = _march(_wing(), cond, 6, longitudinal=True)
+    assert half.solver.mesh.half
+    volume, centroid = _body_volume_and_centroid(half.solver._full_mesh)
+    nodes = half.solver._full_mesh.nodes
+    assert volume > 0
+    assert abs(centroid[1]) < 1e-12
+    assert np.all(centroid > nodes.min(axis=0)) and np.all(centroid < nodes.max(axis=0))
+
+
+def test_froude_krylov_sphere_adds_the_displaced_mass():
+    """A sphere in an accelerating gust: 0.5 rho V dw/dt today, 1.5 with the term."""
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
+    from ventorum.reference.analytic3d import sphere_quad_mesh
+
+    nodes, panels = sphere_quad_mesh(1.0, 18, 36)
+    mesh = PanelMesh(nodes, panels, np.zeros(len(panels), int), np.full(len(panels), "surface"),
+                     np.empty((0, 4), int))
+    cond = vt.FlightCondition(V_inf=2.0, alpha=0.0)
+    exact = 4 * np.pi / 3
+    volume, _ = _body_volume_and_centroid(mesh)
+    # At t = 1 s the gust t^3 has an acceleration of 3 m/s^2.
+    base, total = {}, {}
+    for steps in (16, 32):
+        for fk in (False, True):
+            march = _PanelStepper(PanelSolver(mesh, backend="numba"), cond, dt=1 / steps,
+                                  uniform_gust=lambda t: np.array([0.0, 0.0, t**3]), froude_krylov=fk)
+            for _ in range(steps + 1):
+                loads = march.advance()
+            (total if fk else base)[steps] = loads.F_tot[2]
+    scale = cond.rho * exact * 3
+    print("Sphere FK force ratios", {k: v / scale for k, v in base.items()},
+          {k: v / scale for k, v in total.items()})
+    assert base[32] / scale == pytest.approx(0.5, rel=0.02)
+    assert total[32] / scale == pytest.approx(1.5, rel=0.02)
+    # The added part is the displaced mass of the actual closed mesh.
+    for steps in (16, 32):
+        assert total[steps] - base[steps] == pytest.approx(cond.rho * volume * 3, rel=0.01)
+    assert (abs(total[32] - base[32] - cond.rho * volume * 3)
+            < abs(total[16] - base[16] - cond.rho * volume * 3))
+
+
+def test_froude_krylov_moment_uses_the_volume_centroid():
+    """With a pivot off the centre the moment is the force times the arm [N m]."""
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
+    from ventorum.reference.analytic3d import sphere_quad_mesh
+
+    nodes, panels = sphere_quad_mesh(1.0, 18, 36)
+    mesh = PanelMesh(nodes, panels, np.zeros(len(panels), int), np.full(len(panels), "surface"),
+                     np.empty((0, 4), int))
+    cond = vt.FlightCondition(V_inf=2.0, alpha=0.0)
+    ref = np.array([0.5, 0.0, 0.0])
+
+    def run(fk):
+        march = _PanelStepper(PanelSolver(mesh, backend="numba", ref_point=ref), cond, dt=1 / 32,
+                              uniform_gust=lambda t: np.array([0.0, 0.0, t**3]), froude_krylov=fk)
+        for _ in range(33):
+            loads = march.advance()
+        return loads
+
+    base, total = run(False), run(True)
+    _roundoff(total.F_tot - base.F_tot, [0.0, 0.0, total.F_tot[2] - base.F_tot[2]], scale_floor=1.0)
+    _roundoff(total.M_tot - base.M_tot, np.cross([-0.5, 0.0, 0.0], total.F_tot - base.F_tot), scale_floor=1.0)
+    # The absolute moment against the analytic value: the volume and centroid
+    # of the mesh, the pivot arm and the exact gust acceleration at t = 1 s.
+    # The three-point difference of t^3 is 2 dt^2 / 3 below 3 m/s^2, so the
+    # bound is 2e-3 relative. A sign error of the force fails here alone.
+    volume, centroid = _body_volume_and_centroid(mesh)
+    analytic = np.cross(centroid - ref, [0.0, 0.0, cond.rho * volume * 3.0])
+    scale = max(1.0, np.max(np.abs(analytic)))
+    np.testing.assert_allclose(total.M_tot - base.M_tot, analytic, rtol=2e-3, atol=1e-11 * scale)
+
+
+def test_froude_krylov_history_survives_a_restored_trial():
+    """A rejected trial must not advance the gust acceleration history."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=15, alpha=0.04)
+    kw = dict(uniform_gust=lambda t: np.array([0.0, 0.0, 0.2 + 0.5 * t]), froude_krylov=True)
+    march, reference = _march(ac, cond, 6, **kw), _march(ac, cond, 6, **kw)
+    for _ in range(5):
+        target = reference.advance()
+        saved = march.save_state()
+        march.advance(z=0.02, pitch=0.01)
+        march.restore_state(saved)
+        actual = march.advance()
+        _roundoff(_coeffs(actual), _coeffs(target))
+
+
+def test_froude_krylov_volume_follows_a_moving_control():
+    """A moving control changes the closed mesh, so the integral is not cached."""
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
+
+    ac = _wing(section="0012", n_span=4)
+    ac.surfaces[0].controls = [vt.ControlSurface(name="flap", eta_start=0.0, eta_end=1.0, hinge_x_c=0.8)]
+    cond = vt.FlightCondition(V_inf=15, alpha=0.0)
+    march = _march(ac, cond, 8, moving_controls=["flap"], froude_krylov=True,
+                   uniform_gust=lambda t: np.array([0.0, 0.0, 2.0 * t]))
+    assert march._body_volume is None
+    march.advance(controls={"flap": 0.0})
+    # A junk cache must not reach the load of the moved mesh.
+    march._body_volume, march._body_centroid = -1.0, np.zeros(3)
+    march.advance(controls={"flap": 0.15})
+    volume, _ = _body_volume_and_centroid(march.solver._full_mesh)
+    # The linear gust has an acceleration of 2 m/s^2 at every sample.
+    _roundoff(march._fk_load[0], [0.0, 0.0, 2.0 * cond.rho * volume])
+
+
+def test_froude_krylov_note_for_a_non_uniform_gust():
+    """A frozen spatial gust has no first-order background acceleration."""
+    ac = _wing(n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.03)
+
+    def shear(points, t):
+        return np.column_stack((0.05 * points[:, 0], 0.02 * points[:, 1], np.zeros(len(points))))
+
+    on = vt.SolverSettings(solver_type="panel3d", n_chord=6, panel_gust_froude_krylov=True)
+    off = on.clone()
+    off.panel_gust_froude_krylov = False
+    a = vt.time_response(ac, cond, on, n_steps=5, gust=shear)
+    b = vt.time_response(ac, cond, off, n_steps=5, gust=shear)
+    assert any("Froude-Krylov" in note and "non-uniform" in note for note in a.trust_notes)
+    assert not any("Froude-Krylov" in note for note in b.trust_notes)
+    for key in ("CL", "Cm", "strip_cl"):
+        np.testing.assert_array_equal(getattr(a, key), getattr(b, key))
+
+
+def test_froude_krylov_ground_has_no_image_term():
+    """Over ground the term is rho V a of the body: the image adds nothing."""
+    from ventorum.aero.system import GroundPlane
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
+
+    ac = _wing(section="0012", n_span=4)
+    plane = GroundPlane(np.array([0.0, 0.0, 1.0]), -0.5)
+
+    def velocity(t):
+        return np.array([0.0, 0.0, 0.4 + 2.0 * t])
+
+    def run(cond, ground, fk):
+        kw = {} if ground is None else {"ground": ground}
+        march = _march(ac, cond, 8, froude_krylov=fk, uniform_gust=velocity, **kw)
+        for _ in range(9):
+            loads = march.advance()
+        return march, loads
+
+    ground = vt.FlightCondition(V_inf=20, alpha=0.03, h=0.5)
+    air = vt.FlightCondition(V_inf=20, alpha=0.03)
+    march_g, on_g = run(ground, plane, True)
+    _, off_g = run(ground, plane, False)
+    _, on_a = run(air, None, True)
+    _, off_a = run(air, None, False)
+    volume, _ = _body_volume_and_centroid(march_g.solver._full_mesh)
+    # The linear gust has a constant acceleration of 2 m/s^2.
+    _roundoff(on_g.F_tot - off_g.F_tot, [0.0, 0.0, ground.rho * volume * 2.0])
+    # The ground image is not a second body: the increment equals the free-air one.
+    _roundoff(on_g.F_tot - off_g.F_tot, on_a.F_tot - off_a.F_tot)
+
+
+def test_froude_krylov_uniform_field_equals_uniform_gust():
+    """A uniform time-varying field gives the same term as uniform_gust."""
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
+
+    ac = _wing(section="0012", n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.03)
+
+    def velocity(t):
+        return np.array([0.0, 0.0, 0.4 + 2.0 * t])
+
+    def field(points, t):
+        return np.broadcast_to(velocity(t), points.shape)
+
+    def run(gust_input, fk):
+        march = _march(ac, cond, 8, froude_krylov=fk, **gust_input)
+        for _ in range(9):
+            loads = march.advance()
+        return march, loads
+
+    march, on_f = run({"gust": field}, True)
+    off_f = run({"gust": field}, False)[1]
+    on_u = run({"uniform_gust": velocity}, True)[1]
+    off_u = run({"uniform_gust": velocity}, False)[1]
+    volume, _ = _body_volume_and_centroid(march.solver._full_mesh)
+    _roundoff(on_f.F_tot - off_f.F_tot, on_u.F_tot - off_u.F_tot)
+    _roundoff(on_f.F_tot - off_f.F_tot, [0.0, 0.0, cond.rho * volume * 2.0])
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, None])
+def test_froude_krylov_setting_must_be_boolean(bad):
+    """A non-boolean setting is refused by the stepper and by the API."""
+    with pytest.raises(InputError, match="froude_krylov"):
+        _march(_wing(n_span=4), vt.FlightCondition(V_inf=10), 6, froude_krylov=bad)
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=6)
+    settings.panel_gust_froude_krylov = bad
+    with pytest.raises(InputError, match="froude_krylov"):
+        vt.time_response(_wing(n_span=4), vt.FlightCondition(V_inf=10), settings, n_steps=1)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("k", [0.5, 1.0])
+def test_froude_krylov_wing_table(k):
+    """Reproduce the thick-wing table: FK is 1.4, 4.2 and 8.8 % at k = 0.5.
+
+    The term is ``4 k Volume / (S c)`` in units of the gust ratio and it
+    doubles from k = 0.5 to k = 1.
+    """
+    from ventorum.panel3d.unsteady import _body_volume_and_centroid
+
+    w0, samples, nc, ns = 0.01, 200, 32, 3
+    expected = {0.5: {"0004": 0.0140, "0012": 0.0424, "0024": 0.0877}}
+    for section in ("0004", "0012", "0024"):
+        wing = vt.LiftingSurface(
+            name="wing", semi_span=20.0, n_panels=ns, spacing="uniform",
+            sections=[vt.WingSection(y_frac=f, chord=1.0, shape=section) for f in (0, 1)],
+        )
+        ac = vt.Aircraft(surfaces=[wing], ref_point=np.array([0.25, 0.0, 0.0]))
+        ac.compute_reference_values()
+        cond = vt.FlightCondition(V_inf=10, alpha=0)
+        omega = 2 * k * cond.V_inf / ac.c_ref
+        dt = 2 * np.pi / (samples * omega)
+        phase = np.arange(2 * samples + 1) * (omega * dt)
+        settings = vt.SolverSettings(solver_type="panel3d", n_chord=nc, panel_chord_spacing="cosine")
+        responses = {}
+        for fk in (False, True):
+            settings.panel_gust_froude_krylov = fk
+            march = _PanelStepper.from_aircraft(
+                ac, cond, settings, backend="numba", dt=dt,
+                uniform_gust=lambda t, omega=omega: np.array([0.0, 0.0, w0 * np.sin(omega * t)]),
+            )
+            loads = [march.advance() for _ in range(2 * samples + 1)]
+            responses[fk] = (2j * np.mean(np.exp(-1j * phase[-samples:])
+                                         * np.array([r.CL for r in loads[-samples:]])) / w0 * cond.V_inf)
+        volume, _ = _body_volume_and_centroid(march.solver._full_mesh)
+        fk_coefficient = 4 * k * (volume / (ac.S_ref * ac.c_ref))
+        print("FK wing table", section, k, abs(responses[False]), fk_coefficient,
+              fk_coefficient / abs(responses[False]))
+        assert abs((responses[True] - responses[False]) - 1j * fk_coefficient) < 0.01 * fk_coefficient
+        if k in expected:
+            assert fk_coefficient / abs(responses[False]) == pytest.approx(expected[k][section], abs=0.002)
 
 
 @pytest.mark.parametrize("spacing", ["cosine", "uniform"])
