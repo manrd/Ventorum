@@ -15,7 +15,8 @@ import numpy as np
 import pytest
 
 import ventorum as vt
-from ventorum.airfoil import airfoil
+from ventorum.airfoil import AirfoilShape, airfoil
+from ventorum.panel2d import viscous as vs
 from ventorum.panel2d.viscous import TWO_SOLUTION_TOL, solve_viscous as solve_viscous_2d
 from ventorum.solvers.core import check_asymmetric_seed, solve_llt_nonlinear
 from ventorum.solvers.nonlinear import HYSTERESIS_CL_DIFFERENCE, HysteresisSweep, NonlinearLLTSolver
@@ -325,3 +326,41 @@ def test_2d_hysteresis_type_check():
     body = airfoil("0012").repanel(n_panels=80)
     with pytest.raises(TypeError, match="hysteresis"):
         solve_viscous_2d(body, 8.0, 1e6, hysteresis=1)
+
+
+def _sparse_section() -> np.ndarray:
+    """Return a section with one station missing (the mesh check is then used)."""
+    points = AirfoilShape.naca("2412", n_points=61).coords
+    return np.delete(points, 61 // 2 - 1, axis=0)
+
+
+def test_sparse_section_runs_the_hysteresis_pass_once(monkeypatch):
+    """The internal mesh check does not repeat the descending pass."""
+    calls = []
+    attach = vs._attach_hysteresis
+
+    def spy(up_rows, down_rows):
+        calls.append(len(up_rows))
+        return attach(up_rows, down_rows)
+
+    monkeypatch.setattr(vs, "_attach_hysteresis", spy)
+    with pytest.warns(UserWarning, match="sparse"):
+        row = vs.solve_viscous(_sparse_section(), [0., 2.], 1e6, hysteresis=True)
+    # One descending pass on the solve mesh, none on the check mesh.
+    assert calls == [2]
+    assert row.details[1]["internal_mesh"]["check_converged"]
+
+
+def test_hysteresis_runs_without_the_two_solution_check(monkeypatch):
+    """The descending pass is not a side effect of the two-solution check."""
+    calls = []
+    attach = vs._attach_hysteresis
+
+    def spy(up_rows, down_rows):
+        calls.append(len(up_rows))
+        return attach(up_rows, down_rows)
+
+    monkeypatch.setattr(vs, "_attach_hysteresis", spy)
+    _quiet(vs.solve_viscous, airfoil("0012").repanel(n_panels=40), [8., 10.], 1e6,
+           hysteresis=True, check_two_solutions=False)
+    assert calls == [2]

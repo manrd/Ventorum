@@ -1176,8 +1176,13 @@ def solve_viscous(
               wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
               reference=reference, base_drag=bool(base_drag))
 
-    def sweep(nodes, detect=True):
-        """Solve all angles on one mesh and return the rows by angle."""
+    def sweep(nodes, detect=True, hysteresis_pass=True):
+        """Solve all angles on one mesh and return the rows by angle.
+
+        *detect* runs the two-solution check; *hysteresis_pass* runs the
+        descending pass of the hysteresis option. The internal mesh check
+        turns both off: it only needs the loads of the finer mesh.
+        """
         rows_by_angle: dict[float, dict] = {}
         down_by_angle: dict[float, dict] = {}
         cache: dict = {"smoothed": input_note is not None,
@@ -1203,7 +1208,7 @@ def solve_viscous(
                 if rows_by_angle[a]["converged"]:
                     prev = states[a] = state
             restart_false_branches(rows_by_angle, states, nodes, Re, tol, max_iter, kw, rules=rules)
-            if hysteresis and len(rows_by_angle) > 1:
+            if hysteresis and hysteresis_pass and len(rows_by_angle) > 1:
                 # Down branch: every angle again, from the highest one downward,
                 # started from the solution at the highest angle. The two-solution
                 # check of the first pass is not repeated.
@@ -2956,7 +2961,7 @@ def _internal_mesh_check(out, surface, n_nodes, sweep):
         # The notes below report the outcome of the second sweep.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            fine = sweep(check[0], detect=False)
+            fine = sweep(check[0], detect=False, hysteresis_pass=False)
     n_check = None if check is None else len(check[0])
     advice = "Check the section with repanel() and return_solve_mesh=True."
     nan = float("nan")
