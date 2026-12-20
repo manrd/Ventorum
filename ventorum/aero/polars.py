@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.core.datatypes import TRUST_RATING_ORDER, TabulatedAirfoil
 from ventorum.utils.validation import _finite_value, _validate_polar_data
 
 
@@ -363,7 +363,11 @@ def blend_tabulated(
         inside one interval of each input polar. Its gap mask
         (:attr:`ventorum.core.datatypes.TabulatedAirfoil.gap_mask`) marks it
         when an input polar with a weight above 0 bridges a gap there. The
-        mask is None when no interval is marked.
+        mask is None when no interval is marked. Its two-solution rating
+        (:attr:`ventorum.core.datatypes.TabulatedAirfoil.two_solution_rating`)
+        at a grid point is the worst rating of the input polars that have a
+        weight above 0 there (None when neither has one), so a polar with a
+        zero weight does not mark the blend.
     """
     _finite_value("weight [-]", weight)
     if not 0.0 <= weight <= 1.0:
@@ -415,6 +419,22 @@ def blend_tabulated(
             if wk > 0.0 and getattr(af, "has_gaps", False):
                 bridged |= np.atleast_1d(af.in_gap(mid))
 
+    # The same rule for the two-solution rating: a grid point keeps the worst
+    # rating of the input polars that have a weight there.
+    ratings = np.full(alpha_common.size, None, dtype=object)
+    if alpha_common.size:
+        for af, wk in ((af1, 1.0 - w), (af2, w)):
+            if wk <= 0.0 or af.two_solution_rating is None:
+                continue
+            at = np.atleast_1d(af.two_solution_rating_at(alpha_common))
+            for i, value in enumerate(at):
+                if value is None:
+                    continue
+                if ratings[i] is None or (TRUST_RATING_ORDER.index(value)
+                                         < TRUST_RATING_ORDER.index(ratings[i])):
+                    ratings[i] = value
+    rating = ratings if any(value is not None for value in ratings) else None
+
     result = TabulatedAirfoil(
         name=f"blend({af1.name},{af2.name},w={w:.2f})",
         alpha=alpha_common,
@@ -424,6 +444,7 @@ def blend_tabulated(
         Re=re_val,
         Cl_circulation_data=cl_circ,
         gap_mask=bridged if bool(np.any(bridged)) else None,
+        two_solution_rating=rating,
     )
     inputs = [af for af, wk in ((af1, 1 - w), (af2, w)) if wk > 0 and isinstance(af, CompletedPolar)]
     if not inputs:
@@ -440,5 +461,7 @@ def blend_tabulated(
         Cm_data=result.Cm_data, Re=result.Re, Cl_circulation_data=result.Cl_circulation_data,
         gap_mask=result.gap_mask, completion_model=np.where(marked, "post-stall blend", ""),
         completion_source=" + ".join(af.completion_source for af in inputs),
+        two_solution_rating=(None if result.two_solution_rating is None
+                             else np.array(result.two_solution_rating, dtype=object)),
     )
 

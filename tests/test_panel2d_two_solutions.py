@@ -492,6 +492,34 @@ def test_batch_carries_the_two_solution_details():
     assert res[0].details["two_solutions"]["trust_rating"] == "UNRELIABLE"
 
 
+def test_blend_keeps_the_two_solution_rating():
+    """A blend point reads the worst rating of the input polars that have a weight there."""
+    from ventorum.aero.polars import blend_tabulated
+    from ventorum.core.datatypes import TabulatedAirfoil
+
+    alpha = np.radians([0.0, 2.0, 4.0, 6.0])
+    clean = TabulatedAirfoil(name="clean", alpha=alpha, Cl_data=np.array([0.1, 0.3, 0.5, 0.7]),
+                             Cd_data=np.array([0.01, 0.011, 0.012, 0.013]))
+    hard = TabulatedAirfoil(name="hard", alpha=alpha, Cl_data=np.array([0.1, 0.3, 0.5, 0.7]),
+                            Cd_data=np.array([0.01, 0.011, 0.012, 0.013]),
+                            two_solution_rating=["UNRELIABLE", None, None, None])
+    soft = TabulatedAirfoil(name="soft", alpha=alpha, Cl_data=np.array([0.1, 0.3, 0.5, 0.7]),
+                            Cd_data=np.array([0.01, 0.011, 0.012, 0.013]),
+                            two_solution_rating=[None, "MODERATE", None, None])
+    # Both input polars have a weight here: the worst rating wins, and a point
+    # far from every flag reads None.
+    both = blend_tabulated(hard, soft, 0.5)
+    assert both.two_solution_rating_at(np.radians(0.0)) == "UNRELIABLE"
+    assert both.two_solution_rating_at(np.radians(2.0)) == "MODERATE"
+    assert both.two_solution_rating_at(np.radians(6.0)) is None
+    # A polar with a zero weight does not mark the blend.
+    assert blend_tabulated(clean, hard, 0.0).two_solution_rating_at(np.radians(0.0)) is None
+    assert blend_tabulated(hard, clean, 1.0).two_solution_rating_at(np.radians(0.0)) is None
+    # A polar with a full weight keeps its flag.
+    assert blend_tabulated(hard, clean, 0.0).two_solution_rating_at(np.radians(0.0)) == "UNRELIABLE"
+    assert blend_tabulated(clean, hard, 1.0).two_solution_rating_at(np.radians(0.0)) == "UNRELIABLE"
+
+
 def test_polar_cache_keeps_the_two_solution_rating(tmp_path):
     """A polar written to the disk cache reads back its two-solution rating."""
     from ventorum.aero.polar_cache import PolarCache
