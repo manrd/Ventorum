@@ -221,6 +221,34 @@ def assert_close_to_differences(label: str, difference: dict[str, float],
         assert abs(adj - fd) <= rtol * scale, (label, name, adj, fd)
 
 
+@pytest.mark.parametrize("solver_type", ["linear", "nonlinear", "fourier"])
+def test_lattice_solver_types_map_as_solve_viscous(solver_type: str) -> None:
+    """The coupling maps every lattice solver type as solve_viscous does.
+
+    solve_viscous uses the linear lifting line for 'linear', 'nonlinear' and
+    'fourier' (the coupling does not use the nonlinear section law), so the
+    V1 gradients of the three are the same.
+    """
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    base = vt.gradients(make_wing(), condition, SolverSettings(solver_type="linear", n_panels=12),
+                        outputs=("CL", "CD"), wrt=("alpha",), coupling="v1",
+                        polars=make_stalling_polar())
+    other = vt.gradients(make_wing(), condition, SolverSettings(solver_type=solver_type, n_panels=12),
+                         outputs=("CL", "CD"), wrt=("alpha",), coupling="v1",
+                         polars=make_stalling_polar())
+    for name in ("CL", "CD"):
+        assert other.jacobian[name]["alpha"] == base.jacobian[name]["alpha"]
+
+
+def test_panel3d_is_refused() -> None:
+    """The 3D panel coupling has no V1 adjoint in this stage."""
+    settings = SolverSettings(solver_type="panel3d", n_panels=12, n_chord=2)
+    with pytest.raises(GradientScopeError, match="panel"):
+        vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
+                     settings, outputs=("CL",), wrt=("alpha",), coupling="v1",
+                     polars=make_stalling_polar())
+
+
 @pytest.mark.slow
 def test_leaf_differences_match_central_differences() -> None:
     """The adjoint matches central differences of solve_viscous with a 5.5 polar.

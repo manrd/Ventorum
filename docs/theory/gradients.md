@@ -228,8 +228,12 @@ perturbed lattice (a few lattice builds, no extra coupling solve).
 
 The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
 `"reference"` of the vortex lattice and the lifting line, with one-variable
-decambering. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`,
-`"mach"` and the body rates are refused with a reason in this stage. A
+decambering. The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
+lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
+coupling does not use the nonlinear section law). The 3D panel solver (`"panel3d"`)
+is refused with `GradientScopeError`: its coupling has no adjoint in this stage.
+The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"` and the body
+rates are refused with a reason in this stage. A
 non-converged state is refused. Each gradient carries a validity record in its
 notes: post-stall strips (the branch may not be unique), the table ends
 (one-sided), bridged polar gaps, extended live polars, more than one converged

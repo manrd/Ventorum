@@ -218,6 +218,11 @@ def _prepare_viscous(
     validate_flight_condition(condition)
     validate_solver_settings(st)
     canonical = resolve_solver_type(st.solver_type)
+    if canonical == "panel3d":
+        raise GradientScopeError(
+            "The V1 viscous adjoint supports the lattice solvers only (model 'vlm' or "
+            "'llt'): the 3D panel coupling has no adjoint in this stage. Use solver_type "
+            "'vlm', 'linear', 'nonlinear' or 'fourier'.")
     # The coupling maps the lattice solver: the vortex lattice, or the linear
     # lifting line (the coupling does not use the nonlinear section law).
     model = "vlm" if canonical == "vlm" else "llt"

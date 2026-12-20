@@ -279,8 +279,13 @@ print(f"dCL/dalpha = {vresult.jacobian['CL']['alpha']:.4f} per rad")
 
 The supported inputs are `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"` and
 `"reference"`, for the vortex lattice and the lifting line, with one-variable
-decambering. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`
-and the body rates raise `GradientScopeError` with the reason in this stage.
+decambering. The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
+lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
+coupling does not use the nonlinear section law). The 3D panel solver
+(`"panel3d"`) raises `GradientScopeError`: its coupling has no adjoint in this
+stage. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`,
+`"phi"` and the body rates raise `GradientScopeError` with the reason in this
+stage.
 `decambering="two_variable"`, `"moment_only"` and `"fixed_lift"` are refused too.
 Vector outputs (`gradient_vjp`) are not available for the coupling in this stage.
 
