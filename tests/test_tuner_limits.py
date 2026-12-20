@@ -218,8 +218,16 @@ def test_quick_cpu_run_caps_the_work_and_flushes(monkeypatch):
     monkeypatch.setattr(tuner, "_CASES", {"small": (6, 2), "medium": (8, 2)})
     monkeypatch.setattr(tuner, "_grad_fn", lambda ac, st, device: lambda backend: None)
     monkeypatch.setattr(kernels, "available", lambda b, d: d == "cpu" or pytest.fail("CUDA VJP"))
-    for name in ("_measure_gpu", "_measure_panel3d", "_measure_kernel_backend"):
+    for name in ("_measure_gpu", "_measure_kernel_backend"):
         monkeypatch.setattr(tuner, name, lambda *args: pytest.fail("GPU measurement"))
+    panel_calls = []
+    measure_panel3d = tuner._measure_panel3d
+
+    def panel(quick, say, no_gpu=False):
+        panel_calls.append((quick, no_gpu))
+        return measure_panel3d(quick, say, no_gpu=no_gpu)
+
+    monkeypatch.setattr(tuner, "_measure_panel3d", panel)
 
     def check_cap(cls, ac, st, cores, quick):
         assert quick and cores == par.cpu_cores() == par.kernel_threads() == torch.get_num_threads() == 1
@@ -236,8 +244,10 @@ def test_quick_cpu_run_caps_the_work_and_flushes(monkeypatch):
     assert data["fingerprint"] == detector.get_machine_fingerprint()
     assert data["settings"]["torch_device"] == "cpu"
     assert "model" not in data["settings"]["gpu"]
-    for name in ("gpu_kernels", "gpu", "panel3d"):
+    for name in ("gpu_kernels", "gpu"):
         assert "no-gpu" in data["measurements"][name]["skipped"]
+    assert panel_calls == [(True, True)]
+    assert data["measurements"]["panel3d"] == {"skipped": "quick mode"}
     assert set(data["settings"]["grad_vjp"]["small"]) == {"cpu"}
     assert data["settings"]["batch"]["small"] == {"workers": 1, "threads": 1}
 

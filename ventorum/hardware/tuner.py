@@ -499,7 +499,7 @@ def _measure_cpu_lu(say) -> tuple[str, dict[str, Any]]:
     return winner, meas
 
 
-def _measure_panel3d(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
+def _measure_panel3d(quick: bool, say, no_gpu: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Measure cold CPU and GPU panel solves and check each GPU winner again.
 
     Return the profile entries per precision and the raw times [s]. A GPU
@@ -507,8 +507,8 @@ def _measure_panel3d(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
     The table keeps the smaller CPU and larger GPU median of the two, so
     interpolation cannot turn a rejected measured GPU row into a winner.
     A quick run keeps the default crossover and does not time panel solves.
-    The CPU LU step runs also without a GPU: the GPU rows and the CPU
-    against GPU table need a usable GPU, the CPU LU does not.
+    The CPU LU step runs also without a GPU and in a *no_gpu* run: the GPU
+    rows and the CPU against GPU table need a usable GPU, the CPU LU does not.
     """
     from ventorum import gpu
 
@@ -520,9 +520,14 @@ def _measure_panel3d(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
         return {}, {"skipped": "Numba is not available"}
     # The GPU rows need a GPU and its panel kernels. The CPU LU step below
     # needs neither.
-    reason = None if gpu.available() else "GPU is not available"
-    if reason is None and not gpu.has_kernels("panel3d"):
+    if no_gpu:
+        reason = "GPU rows skipped (--no-gpu)"
+    elif not gpu.available():
+        reason = "GPU is not available"
+    elif not gpu.has_kernels("panel3d"):
         reason = gpu.kernels_reason("panel3d")
+    else:
+        reason = None
     entry: dict[str, Any] = {"n": [], "cpu": [], "gpu": [], "winner": []}
     rows = []
     precision = None
@@ -560,7 +565,8 @@ def _measure_panel3d(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
         elapsed = time.perf_counter() - start
         say(f"panel3d crossover {entry['crossover_panels']} panels; tuner step {elapsed:.2f} s")
     else:
-        say(f"panel3d: GPU rows skipped ({reason})")
+        note = reason if no_gpu else f"GPU rows skipped ({reason})"
+        say(f"panel3d: {note}")
     cpu_lu_choice, cpu_lu_meas = _measure_cpu_lu(say)
     if reason is not None:
         # No GPU rows: keep the CPU LU entry alone. The profile reader takes
@@ -1598,7 +1604,7 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
                 gpu_settings, gpu_meas = ({}, skipped) if no_gpu else _measure_gpu(quick, say)
                 if kernels_choice is not None and gpu_settings.get("available"):
                     gpu_settings["kernels"] = kernels_choice
-                panel_settings, panel_meas = ({}, skipped) if no_gpu else _measure_panel3d(quick, say)
+                panel_settings, panel_meas = _measure_panel3d(quick, say, no_gpu=no_gpu)
                 if panel_settings:
                     gpu_settings["panel3d"] = panel_settings
                 meas["panel3d"] = panel_meas

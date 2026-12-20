@@ -133,6 +133,22 @@ def test_panel_tuner_measures_cpu_lu_without_cuda(monkeypatch):
     assert any(line.startswith("cpu_lu") for line in lines)
 
 
+def test_panel_tuner_no_gpu_still_measures_cpu_lu(monkeypatch):
+    """A --no-gpu run measures the CPU LU step: only the GPU rows are skipped."""
+    pytest.importorskip("numba")
+    monkeypatch.setattr(gpu, "available", lambda: pytest.fail("GPU check in a --no-gpu run"))
+    monkeypatch.setattr(gpu, "has_kernels", lambda family: pytest.fail("GPU check in a --no-gpu run"))
+    monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2)])
+    lines = []
+    settings, measurements = tuner._measure_panel3d(False, lines.append, no_gpu=True)
+    choice = measurements["cpu_lu"]["choice"]
+    assert choice in ("scipy", "torch")
+    assert settings == {"cpu_lu": choice}
+    assert gpu.get_precision() not in settings
+    assert measurements["skipped"] == "GPU rows skipped (--no-gpu)"
+    assert any(line.startswith("cpu_lu") for line in lines)
+
+
 def test_panel_tuner_gpu_entries_are_unchanged(monkeypatch):
     """With a usable GPU the panel entry keeps its keys, next to the CPU LU choice."""
     monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=count().__next__))
