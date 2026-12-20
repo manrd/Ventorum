@@ -537,8 +537,9 @@ The check of such a solve therefore compares the estimate with the free device
 memory, and the warning names the device memory. The device is known when the
 device setting is forced to `"gpu"` (the check then runs at every entry point),
 and always after the GPU dispatch decision (the GPU paths check again before
-they allocate). The early checks of the `"auto"` setting still compare with the
-host memory, because the device is not known before the dispatch.
+they allocate). With the `"auto"` setting the early checks use the device
+memory too when a GPU is available, because the dispatch can send the solve
+to it.
 
 When the free device memory is below the estimate, the GPU path does not
 refuse the case: it warns once and solves the case on the CPU (owner decision:
