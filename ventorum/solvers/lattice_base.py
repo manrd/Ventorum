@@ -78,11 +78,12 @@ from ventorum.solvers.base import BaseSolver
 from ventorum.utils import memory
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
-    _check_dense_matrix_size,
     check_alpha_sweep_values,
     check_flight_condition_values,
+    check_solve_memory,
     checked_conditions,
     condition_is_checked,
+    dense_work_bytes,
     validate_aircraft,
     validate_flight_condition,
     validate_solver_settings,
@@ -134,6 +135,28 @@ LLT_GE_WARN_H_OVER_C = 2.0
 # V_inf (a local helix angle of about 6 deg), the straight wake of the
 # quasi-steady model is a poor approximation and the result gets a note.
 LARGE_ROTATION_FRACTION = 0.1
+
+
+def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
+                   ground: GroundPlane | None, settings: SolverSettings) -> int:
+    """Return the number of unknowns of one case after symmetry [-], for the memory check.
+
+    The count is the one of the solve. A slender body changes the onset, not
+    the unknowns: the map is the one of the lifting surfaces alone (see
+    :func:`ventorum.bodies.coupling.case_lattice`), and the symmetry of the
+    body limits the fold. A body in ground effect is bound to the case plane
+    there, so the check must not refuse it.
+    """
+    from ventorum.solvers.core import _unknown_map
+
+    use_symmetry = bool(getattr(settings, "use_symmetry", True))
+    model = lattice.geom_cache.get("body_model")
+    if model is None:
+        return _unknown_map(lattice, condition, ground, use_symmetry).n
+    from ventorum.bodies.coupling import surface_lattice
+
+    return _unknown_map(surface_lattice(lattice), condition, ground,
+                        use_symmetry and bool(model.symmetric)).n
 
 
 def _ground_chord(lattice: VortexLattice) -> float:
@@ -629,7 +652,7 @@ class LatticeSolver(BaseSolver):
             n_chord=n_chord, chord_spacing=chord_spacing,
         ))
         # The memory limit can be lower now than when the lattice was cached.
-        _check_dense_matrix_size(lattice.n_panels)
+        check_solve_memory(_unknown_count(lattice, condition, ground, settings), self.name)
         if aircraft.bodies:
             from ventorum.bodies.lattice import bind_bodies
 
@@ -690,9 +713,10 @@ class LatticeSolver(BaseSolver):
         surface forces; it is a diagnostic and is not reliable on swept wings.
         """
         validate_solver_settings(settings)
-        _check_dense_matrix_size(lattice.n_panels)
+        n_unknowns = _unknown_count(lattice, condition, ground, settings)
+        check_solve_memory(n_unknowns, self.name)
         with solve_threads(lattice.n_panels), memory.allocation_guard(
-                "dense lattice solve", 8 * lattice.n_panels**2):
+                "dense lattice solve", dense_work_bytes(n_unknowns, self.name)):
             return self._solve_lattice(
                 lattice, condition, settings, S_ref, b_ref, c_ref,
                 ground=ground, ref_point=ref_point, gamma0=gamma0, main_surface=main_surface,
@@ -1272,7 +1296,12 @@ class LatticeSolver(BaseSolver):
         validate_solver_settings(settings)
         if not conditions:
             return []
-        _check_dense_matrix_size(lattice.n_panels)
+        explicit = [None] * len(conditions) if grounds is None else list(grounds)
+        # The largest unknown count of the cases (a case with sideslip or rates
+        # does not fold the symmetry).
+        check_solve_memory(
+            max(_unknown_count(lattice, c, g, settings) for c, g in zip(conditions, explicit)),
+            self.name)
         gpu_reason = None
         if not _cpu_only:
             gpu_results, gpu_reason = self._gpu_batch(
@@ -1283,7 +1312,6 @@ class LatticeSolver(BaseSolver):
                 return _report_condition(gpu_results, None, settings)
         else:
             gpu_reason = _cpu_reason or "caller requested cpu only"
-        explicit = [None] * len(conditions) if grounds is None else list(grounds)
         with solve_threads(lattice.n_panels, batch=len(conditions), family=self.name):
             setups = [self._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
             grounds = [st[0] for st in setups]

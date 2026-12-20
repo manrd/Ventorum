@@ -141,10 +141,10 @@ from ventorum.solvers.base import BaseSolver
 from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
 from ventorum.utils.validation import (
     _check_array,
-    _check_dense_matrix_size,
     _check_length,
     _validate_solver_settings,
     check_flight_condition_values,
+    check_solve_memory,
     check_symmetric_root_on_plane,
     validate_aircraft,
 )
@@ -1198,7 +1198,7 @@ def _build_geometry(
         # add stations and panels, so the solve also checks the final count.
         halves = 2 if surf.is_symmetric and not use_half else 1
         caps = halves if surf.is_symmetric else 2
-        _check_dense_matrix_size(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord)
+        check_solve_memory(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord, "panel3d")
         sub = mesh_lifting_surface(
             surf,
             coords,
@@ -2395,7 +2395,7 @@ class PanelMethodSolver(BaseSolver):
             )
         mesh = geometry.mesh
         n_panels_total = geometry.n_panels
-        _check_dense_matrix_size(n_panels_total)
+        check_solve_memory(n_panels_total, "panel3d")
         surface_strip_maps = geometry.strip_maps
         # Each call gets its own strip data and mesh statistics: the results
         # hold these arrays, and the cached ones must not change.

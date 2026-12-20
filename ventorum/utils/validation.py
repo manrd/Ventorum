@@ -660,6 +660,11 @@ def _dense_matrix_limit() -> int:
 def _check_dense_matrix_size(n_panels: int) -> None:
     """Warn when a float64 influence matrix is larger than the physical memory.
 
+    This is the early check, before a mesh or a lattice is built: it counts
+    one dense float64 matrix of the full panel count (no symmetry is
+    assumed), so it never warns too early. The solve checks its real work
+    space with :func:`check_solve_memory` when the unknowns are known.
+
     The owner decided (decision of 2026-12-19: warn and solve when memory is
     short) that the solve is not refused.
     """
@@ -670,6 +675,98 @@ def _check_dense_matrix_size(n_panels: int) -> None:
 
         warn_memory_short(f"The dense influence matrix of {int(n_panels)} panels", memory, limit,
                           "the physical memory of this machine")
+
+
+#: Dense float64 work arrays of the size (n_unknowns, n_unknowns) that one
+#: solve of each solver holds at its peak [count]. The counts come from the
+#: code (the arrays that are alive together at the peak), not from a fit. The
+#: measured slope of the peak between two sizes on a 12-core development
+#: machine gives the same whole numbers.
+#:
+#: * ``vlm``: the influence matrix of :func:`ventorum.solvers.core.assemble_vlm`
+#:   and the LU copy of the dense solve in :func:`ventorum.solvers.core.solve_vlm`.
+#: * ``linear``: the velocity tensor (n, n, 3) of
+#:   :func:`ventorum.solvers.core._assemble_llt_linear` (3 arrays) and the
+#:   system matrix of :func:`ventorum.solvers.core._linear_llt_matrix`. The
+#:   estimate takes the larger value of the two paths: one solve peaks at 4
+#:   (the dense solve reuses the memory of the assembly temporaries), and
+#:   the batch peaks at 7 per case (the measured 56 bytes per unknown
+#:   squared of :func:`ventorum.solvers.core._llt_batch_case_bytes`, which
+#:   stacks the matrices of the cases and their LU copy).
+#: * ``nonlinear``: the velocity tensor (3), ``vn`` and ``va`` (2), ``dwxn``
+#:   and ``dalpha`` (2), the two products and the Jacobian (3) in
+#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`.
+#: * ``panel3d``: the body system, its work copy (the LU factors), the wake
+#:   strip matrix and the ground image of
+#:   :meth:`ventorum.panel3d.solver.PanelSolver._ensure_direct` (the half mesh
+#:   keeps one parity of the condition, or two body systems when the flow has
+#:   asymmetric columns).
+DENSE_WORK_MATRICES = {
+    "vlm": 2,
+    "linear": 7,
+    "nonlinear": 10,
+    "panel3d": 4,
+}
+
+
+def dense_work_bytes(n_unknowns: int, solver: str) -> int:
+    """Return the estimated peak dense work space of one solve [bytes].
+
+    Parameters
+    ----------
+    n_unknowns : int
+        Number of unknowns of the solve after symmetry [-]. For the 3D panel
+        method this is the number of solved panels of the mesh (the half
+        mesh when the flow and the geometry are symmetric).
+    solver : str
+        Solver name: ``"vlm"``, ``"linear"``, ``"nonlinear"`` or
+        ``"panel3d"`` (the keys of :data:`DENSE_WORK_MATRICES`).
+
+    Returns
+    -------
+    int
+        ``8 * n_unknowns**2 * DENSE_WORK_MATRICES[solver]`` [bytes].
+
+    Raises
+    ------
+    ValueError
+        If *solver* is not a key of :data:`DENSE_WORK_MATRICES`.
+    """
+    try:
+        n_matrices = DENSE_WORK_MATRICES[solver]
+    except KeyError:
+        raise ValueError(
+            f"Unknown solver {solver!r} for a memory estimate; "
+            f"use one of {tuple(DENSE_WORK_MATRICES)}."
+        ) from None
+    return 8 * int(n_unknowns) ** 2 * int(n_matrices)
+
+
+def check_solve_memory(n_unknowns: int, solver: str) -> None:
+    """Warn when the dense work space of one solve is larger than the physical memory.
+
+    The estimate is :func:`dense_work_bytes`: the dense arrays that the solver
+    holds at its peak, on the unknown count after symmetry. The warning gives
+    the estimate, the limit and the memory; the owner decided (decision of
+    2026-12-19: warn and solve when memory is short) that the solve is not
+    refused.
+
+    Parameters
+    ----------
+    n_unknowns : int
+        Number of unknowns of the solve after symmetry [-].
+    solver : str
+        Solver name (see :func:`dense_work_bytes`).
+    """
+    memory = dense_work_bytes(n_unknowns, solver)
+    limit = _dense_matrix_limit()
+    if memory > limit:
+        from ventorum.utils.memory import warn_memory_short
+
+        warn_memory_short(
+            f"The {solver} solve with {int(n_unknowns)} unknowns "
+            f"({DENSE_WORK_MATRICES[solver]} dense float64 arrays)",
+            memory, limit, "the physical memory of this machine")
 
 
 def _check_fourier_size(n_terms: int) -> None:
