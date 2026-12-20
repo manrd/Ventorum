@@ -808,7 +808,7 @@ $$\mathbf{x}' = \mathbf{x} - 2 (\mathbf{x} \cdot \hat{\mathbf{k}} - o) \hat{\mat
 
 The loop order of the reflected panel vertices is reversed to preserve an outward-pointing unit normal on the image body: $\hat{\mathbf{n}}' = \mathcal{R} \hat{\mathbf{n}}$.
 
-The default far-field kernel is a second-moment expansion about the panel centroid; in the tested cases it agreed with exact integration within about 0.01 % in lift, moment and induced drag, in free air and in ground effect, also at fine spanwise meshes. Use `far_ratio=inf` for reference values.
+The default far-field kernel is a second-moment expansion about the panel centroid; in the tested cases it agreed with exact integration within about 0.005 % in lift and induced drag and about 0.02 % in the moment, in free air and in ground effect, also at fine spanwise meshes. Use `far_ratio=inf` for reference values.
 
 ### Boundary Condition and Mirror Signs
 
