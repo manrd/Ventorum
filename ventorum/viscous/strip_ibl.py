@@ -717,7 +717,16 @@ class _StripCoupling(_PanelCoupling):
 
 
 def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation, base_drag=False):
-    """Dispatch the steady incompressible strip coupling on the CPU in float64."""
+    """Dispatch the steady incompressible strip coupling on the CPU in float64.
+
+    *base_drag* adds the base pressure loss of a blunt trailing edge to the
+    profile drag of each strip (Hoerner 1965, as applied by Grasso 2014; see
+    :func:`ventorum.panel2d.vii._base_drag`). It changes the reported drag
+    only, not the solution. The public ``solve_viscous`` does not expose it
+    while the public panel mesh always closes an open trailing edge.
+    """
+    if not isinstance(base_drag, (bool, np.bool_)):
+        raise TypeError(f"base_drag must be True or False, got {base_drag!r}.")
     single = isinstance(conditions, FlightCondition)
     cases = [conditions] if single else list(conditions)
     if not cases:

@@ -3609,7 +3609,6 @@ def solve_viscous(
     max_iter: int = 50,
     tol: float = 1e-6,
     relaxation: float = 1.0,
-    base_drag: bool = False,
 ) -> SolverResult | list[SolverResult]:
     """Solve the viscous-inviscid coupling of a lifting surface.
 
@@ -3692,12 +3691,6 @@ def solve_viscous(
     relaxation : float
         Under-relaxation factor of the Newton step, in (0, 1]. Default 1.
         In V2 this sets the initial and maximum source relaxation.
-    base_drag : bool
-        V2 only. True adds the base pressure loss of a blunt trailing edge
-        to the profile drag of each strip (Hoerner 1965, as applied by
-        Grasso 2014; see :func:`ventorum.panel2d.vii._base_drag`). False
-        (default) reports the drag without it. A sharp edge has no base
-        loss. It changes the reported drag only, not the solution.
 
     Returns
     -------
@@ -3852,17 +3845,12 @@ def solve_viscous(
         raise ValueError(f"max_iter must not be negative, got {max_iter}.")
     if not float(tol) > 0.0:
         raise ValueError(f"tol must be positive, got {tol}.")
-    if not isinstance(base_drag, (bool, np.bool_)):
-        raise TypeError(f"base_drag must be True or False, got {base_drag!r}.")
-    if base_drag and coupling != "v2_strip_ibl":
-        raise ValueError("base_drag applies to coupling='v2_strip_ibl' only.")
     if coupling == "v2_strip_ibl":
         if model_str != "panel3d" or decambering != "one_variable":
             raise ValueError("V2 requires model='panel3d' with the default decambering setting.")
         from ventorum.viscous.strip_ibl import solve_strip_ibl
 
-        return solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation,
-                               base_drag=bool(base_drag))
+        return solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation)
     if coupling != "v1":
         raise ValueError(f"Unknown coupling {coupling!r}. Use 'v1' or 'v2_strip_ibl'.")
     if model_str == "panel3d":

@@ -240,12 +240,16 @@ def test_ground_strike_refused():
         _solve(flow=replace(FLOW, h=0.001), settings=replace(GRID, n_panels=2, n_chord=20))
 
 
-def test_base_drag_option_checks():
-    """The base-drag option is a boolean of V2 only."""
+def test_base_drag_option_is_internal():
+    """The base-drag option is on the internal V2 path only."""
+    from ventorum.viscous.strip_ibl import solve_strip_ibl
+
+    # The public solve_viscous does not expose it: the public mesh closes the edge.
     with pytest.raises(TypeError, match="base_drag"):
-        _solve(base_drag=1)
-    with pytest.raises(ValueError, match="base_drag"):
-        solve_viscous(_wing(), FLOW, GRID, LinearAirfoil(), model="panel3d", base_drag=True)
+        _solve(base_drag=True)
+    args = (_wing(), FLOW, GRID, 9.0, (1.0, 1.0), 50, 1e-6, 1.0)
+    with pytest.raises(TypeError, match="base_drag"):
+        solve_strip_ibl(*args, base_drag=1)
 
 
 @pytest.mark.slow
@@ -264,8 +268,12 @@ def test_blunt_base_drag_is_opt_in(monkeypatch):
     section = airfoil("0012", closed_te=False)
     wing = _wing(ar=4, shape=section)
     grid = replace(GRID, n_panels=2, n_chord=40)
-    off = _solve(wing, settings=grid)
-    on = _solve(wing, settings=grid, base_drag=True)
+    # The option is internal: call the V2 entry point directly.
+    from ventorum.viscous.strip_ibl import solve_strip_ibl
+
+    args = (wing, FLOW, grid, 9.0, (1.0, 1.0), 50, 1e-6, 1.0)
+    off = solve_strip_ibl(*args)
+    on = solve_strip_ibl(*args, base_drag=True)
     assert off.converged and on.converged
     assert all(row["wake_join"] for row in on.details["strip_ibl"])
     # The base loss changes the reported drag only.

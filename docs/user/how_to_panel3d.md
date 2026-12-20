@@ -278,7 +278,8 @@ trailing-edge gap, so a blunt input section gives a sharp section cut in
 the strip layer. Use `closed_te=True` when you generate a NACA section.
 The name alone gives a finite gap. A cut with an actual base accepts the
 blunt-edge path of Ventorum-2D (two independent trailing-edge stations and
-the gap in the wake start). See `base_drag` below.
+the gap in the wake start). The base-drag option of that path is internal
+(see below).
 
 Use incompressible flow (`mach=None`) and `panel_kutta="morino"`. V2 also
 solves in ground effect (`h` set, as the steady panel solver) and with body
@@ -330,11 +331,13 @@ the local onset at the strip quarter chord, which includes the rotation
 about the moment reference point (quasi-steady). With zero rates the
 results are bit for bit the unrated ones.
 
-Base drag. `solve_viscous(..., base_drag=True)` adds the base pressure
-loss of a blunt trailing edge to the profile drag of each strip (Hoerner
-1965, as applied by Grasso 2014). It is off by default, applies to V2 only,
-and changes only the reported drag, not the solution. A sharp cut has no
-base loss.
+Base drag. The base pressure loss of a blunt trailing edge (Hoerner 1965,
+as applied by Grasso 2014) is an internal option of V2,
+`solve_strip_ibl(..., base_drag=True)`. It is off by default and changes
+only the reported drag, not the solution. A sharp cut has no base loss.
+`solve_viscous` does not expose it: the public panel mesh always closes an
+open trailing edge, so the option would do nothing for its users. It comes
+back when the open edge is exposed.
 
 This example uses a coarse span mesh. The speed sets the chord Reynolds
 number for a chord of 1 m and a density of 1 kg/m³.

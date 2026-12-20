@@ -435,9 +435,9 @@ trailing edge. The layout then adds one gap panel, the two trailing-edge
 nodes are separate stations, and the wake start takes the gap mass
 (Katz and Plotkin, 2001). The gap panel carries no viscous source. The
 node speeds at the two corners come from their own panels. The gap is the
-projection of the corner vector on the normal of the edge bisector. With
-`base_drag=True`, the base loss of Hoerner (1965), as applied by Grasso
-(2014, eq. 1),
+projection of the corner vector on the normal of the edge bisector. The
+internal option `base_drag` of `solve_strip_ibl` adds the base loss of
+Hoerner (1965), as applied by Grasso (2014, eq. 1),
 
 ```{math}
 c_{d,\text{base}}=0.135\left(\frac{g}{c}\right)^{4/3}c_{d,\text{wake}}^{-1/3},
