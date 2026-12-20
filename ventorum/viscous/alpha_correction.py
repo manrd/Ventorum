@@ -760,7 +760,7 @@ class _StripPolars:
                     unreliable[i] = True
         return flagged, unreliable
 
-    def two_solution_note(self, alpha_v: np.ndarray) -> str | None:
+    def two_solution_note(self, alpha_v: np.ndarray, full=None) -> str | None:
         """Return the trust note of the strips that read a two-solution flagged interval, or None.
 
         The note names each section polar that a strip reads and its flagged
@@ -771,6 +771,13 @@ class _StripPolars:
         alpha_v : np.ndarray
             Angle [rad] at which each strip of the last :meth:`resolve`
             call reads its polar.
+        full : callable, optional
+            Expansion of a solved-strip array to all strips of the reported
+            lattice (the mirror of the symmetry). With it, the count of the
+            note uses the same strips as the details record
+            ``two_solution_strips`` (see :meth:`ventorum.viscous.alpha_correction
+            .ViscousCorrection.solve`). Without it, the note counts the solved
+            strips.
 
         Returns
         -------
@@ -781,6 +788,7 @@ class _StripPolars:
         flagged, unreliable = self.two_solution_flags(alpha_v)
         if not np.any(flagged):
             return None
+        flagged_all = flagged if full is None else np.asarray(full(flagged), dtype=bool)
         lines = []
         seen = set()
         for parts in self.last_components:
@@ -798,7 +806,7 @@ class _StripPolars:
         names = sorted({self.last_surface_names[i] for i in np.flatnonzero(flagged)
                         if i < len(self.last_surface_names)})
         where = f" (surfaces {', '.join(names)})" if names else ""
-        return (f"{int(flagged.sum())} of {len(alpha_v)} strips read a section polar interval with a "
+        return (f"{int(flagged_all.sum())} of {len(flagged_all)} strips read a section polar interval with a "
                 f"two-solution flagged end at {level}{where}: {'; '.join(lines)}. The loads at a flagged "
                 "angle depend on the start route of the 2D solve.")
 
@@ -3282,7 +3290,7 @@ def _solve_condition(
         gap = full(resolver.gap_flags(sol["alpha_v"]), dtype=bool) & ~held
         two_flags, two_unreliable = resolver.two_solution_flags(sol["alpha_v"])
         two_flags, two_unreliable = full(two_flags, dtype=bool), full(two_unreliable, dtype=bool)
-        two_note = resolver.two_solution_note(sol["alpha_v"])
+        two_note = resolver.two_solution_note(sol["alpha_v"], full)
         coverage = strip_coverage(lattice.width, loads.spanwise, held, gap,
                                   extra={"two": two_unreliable} if two_unreliable.any() else None)
         if np.any(held | gap):
@@ -4600,7 +4608,7 @@ class _PanelCoupling:
             state["gap_note"] = self.resolver.gap_note(state["alpha_v"])
             state["gap"] = self.resolver.gap_flags(state["alpha_v"])
             state["two_flags"], state["two_unreliable"] = self.resolver.two_solution_flags(state["alpha_v"])
-            state["two_note"] = self.resolver.two_solution_note(state["alpha_v"])
+            state["two_note"] = self.resolver.two_solution_note(state["alpha_v"], self.full)
             state["extended"] = extended
             state.pop("jac")
             state.pop("dc")

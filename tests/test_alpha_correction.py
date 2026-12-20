@@ -882,6 +882,11 @@ def test_two_solution_flag_of_the_polar_lowers_the_trust(model):
     assert soft.details["polar_coverage"].get("two_span") is None
     for result in (hard, soft):
         assert result.details["two_solution_strips"].any()
+        record = result.details["two_solution_strips"]
+        warning = next(w for w in result.totals.trust.warnings if "two-solution flagged end" in w)
+        # The warning counts the same strips as the details record (all strips,
+        # also the mirrored ones of the symmetry), not only the solved strips.
+        assert f"{int(np.sum(record))} of {record.size} strips" in warning
         assert any("two-solution flagged end" in w and "Sharp section" in w and "deg" in w
                    for w in result.totals.trust.warnings)
     # The soft flag lowers the rating one step, unless the base is already UNRELIABLE.
