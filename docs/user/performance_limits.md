@@ -465,6 +465,54 @@ residual not computed. Anchors factorize the work matrix in place, with
 no extra copy or residual products. The Krylov solve still assembles
 the dense matrix for each configuration.
 
+## Work space of one solve
+
+Before a solve, the lattice and panel solvers compare the dense work space of
+the solve with the physical memory of the machine. When the work space is
+larger, Ventorum gives a `RuntimeWarning` with the estimate, the limit and the
+memory, and it solves the case (owner decision: warn and solve when memory is
+short; the solve can be slow, and the allocation can fail).
+
+The estimate is
+
+    bytes = 8 * n^2 * matrices
+
+with `n` the number of unknowns after symmetry [-] and `matrices` the number of
+dense float64 work arrays of `n` by `n` values that the solver holds at its
+peak. `8 * n^2` is the size of one such array [bytes]. With symmetry, `n` is
+the panel count after the fold of the symmetry plane: a case with sideslip, or
+with a roll or yaw rate, does not fold. The 3D panel method solves the panels
+of its mesh, which is a half mesh when the geometry and the flow are
+symmetric.
+
+| solver | matrices | bytes per n^2 |
+| --- | --- | --- |
+| vlm | 2 | 16 |
+| linear | 7 | 56 |
+| nonlinear | 10 | 80 |
+| panel3d | 4 | 32 |
+
+The counts come from the code, from the arrays that are alive together at the
+peak, not from a fit:
+
+- `vlm`: the influence matrix and the LU copy of the dense solve.
+- `linear`: the velocity tensor `(n, n, 3)` (3 arrays) and the system matrix.
+  One solve needs 4 arrays (the dense solve reuses the memory of the
+  assembly temporaries); the batch of several cases needs 7 per case, because
+  it stacks the matrices and their LU copy. The larger value is the estimate.
+- `nonlinear`: the velocity tensor (3), the two velocity contractions `vn`
+  and `va` (2), the two Jacobian terms `dwxn` and `dalpha` (2), the two
+  products of the Jacobian and the Jacobian itself (3).
+- `panel3d`: the body system, its work copy (the LU factors), the wake strip
+  matrix and the ground image. A half mesh keeps one parity of the condition,
+  or two body systems when the flow has asymmetric columns.
+
+The work space grows with the square of the unknown count, so a mesh with
+twice the unknowns needs about four times the memory. The early check before a
+mesh is built counts one dense float64 matrix of the full panel count, without
+symmetry (the symmetry is known only when the lattice exists); the solve
+checks the real work space before it assembles.
+
 ## Batch memory caps
 
 The lattice and lifting-line batch solvers keep the dense matrices of one
