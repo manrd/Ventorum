@@ -409,6 +409,37 @@ if HAVE_NUMBA:
         return out
 
     @njit(cache=True, parallel=True)
+    def ring_normal_sum_kernel(P, normals, corners, gamma, rc2, rc_is_2d):
+        """Return strength-weighted ring normal influence [m/s], shape ``(M,)``.
+
+        Accumulate ``sum_j gamma_j (v_ij . n_i)`` per point, so the
+        ``(M, N)`` influence matrix is never written. Same products and core
+        branches as ``ring_normal_influence_kernel``.
+        """
+        m = P.shape[0]
+        n = corners.shape[0]
+        seg = _ring_segments(corners)
+        out = np.empty(m, dtype=np.float64)
+        for i in prange(m):
+            px = P[i, 0]
+            py = P[i, 1]
+            pz = P[i, 2]
+            nx = normals[i, 0]
+            ny = normals[i, 1]
+            nz = normals[i, 2]
+            s = 0.0
+            k = 0
+            for j in range(n):
+                c2 = rc2[i, k] if rc_is_2d else rc2[0, k]
+                k += 1
+                if k == rc2.shape[1]:
+                    k = 0
+                vx, vy, vz = _ring_vel_one(px, py, pz, corners, seg, j, c2)
+                s += gamma[j] * (vx * nx + vy * ny + vz * nz)
+            out[i] = s
+        return out
+
+    @njit(cache=True, parallel=True)
     def ring_poly_velocity_kernel(P, corners, side_nodes, side_counts, rc2, rc_is_2d):
         """Return unit-circulation bent-ring velocities [1/m], shape ``(M, N, 3)``."""
         m = P.shape[0]

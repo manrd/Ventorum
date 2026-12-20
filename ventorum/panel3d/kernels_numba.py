@@ -80,6 +80,7 @@ __all__ = [
     "doublet_velocity_numba",
     "influence_matrices_numba",
     "doublet_pair_matrix_numba",
+    "doublet_pair_sets_numba",
     "source_rhs_numba",
     "source_pair_rhs_numba",
     "pair_system_numba",
@@ -831,6 +832,65 @@ if HAVE_NUMBA:
                     for k in range(nK):
                         R[i, k] = acc[i - i0, k]
 
+    @njit(cache=True, parallel=True, fastmath=False)
+    def _pair_sets_nb(P, panels, n_sets, C, far_ratio, use_far, eps, factor, tile=_PAIR_TILE):
+        # Sum of the doublet potentials of n_sets panel sets in one pass:
+        # C = C_0 + C_1 + ... + C_{n_sets-1}, added left to right, which is
+        # the order of separate pair-kernel calls. panels holds the sets
+        # one after the other, shape (n_sets * M, 4, 3), so set s panel j
+        # is row s * M + j. prange over blocks (tiles) of targets; the
+        # panel scalars load once per tile and set.
+        nM = panels.shape[0] // n_sets
+        geo = _geometry_nb(panels, eps, factor)
+        cen, nor, lax, max_a, xl, yl, dx, dy, el, act, cor, ar, di, tol, fc, qm = geo
+        n_points = P.shape[0]
+        n_tiles = (n_points + tile - 1) // tile
+        for t in prange(n_tiles):
+            i0 = t * tile
+            i1 = min(i0 + tile, n_points)
+            scal = np.empty((n_sets, 17), dtype=np.float64)
+            for j in range(nM):
+                for s in range(n_sets):
+                    idx = s * nM + j
+                    scal[s, 0] = fc[idx, 0]
+                    scal[s, 1] = fc[idx, 1]
+                    scal[s, 2] = fc[idx, 2]
+                    scal[s, 3] = qm[idx, 0]
+                    scal[s, 4] = qm[idx, 1]
+                    scal[s, 5] = qm[idx, 2]
+                    scal[s, 6] = nor[idx, 0]
+                    scal[s, 7] = nor[idx, 1]
+                    scal[s, 8] = nor[idx, 2]
+                    scal[s, 9] = lax[idx, 0]
+                    scal[s, 10] = lax[idx, 1]
+                    scal[s, 11] = lax[idx, 2]
+                    scal[s, 12] = max_a[idx, 0]
+                    scal[s, 13] = max_a[idx, 1]
+                    scal[s, 14] = max_a[idx, 2]
+                    scal[s, 15] = ar[idx]
+                    scal[s, 16] = di[idx]
+                for i in range(i0, i1):
+                    px = P[i, 0]
+                    py = P[i, 1]
+                    pz = P[i, 2]
+                    c = 0.0
+                    for s in range(n_sets):
+                        idx = s * nM + j
+                        far, cs = _far_pair_c(px, py, pz, scal[s, 0], scal[s, 1], scal[s, 2],
+                                              scal[s, 3], scal[s, 4], scal[s, 5], scal[s, 6],
+                                              scal[s, 7], scal[s, 8], scal[s, 9], scal[s, 10],
+                                              scal[s, 11], scal[s, 12], scal[s, 13], scal[s, 14],
+                                              scal[s, 15], scal[s, 16], far_ratio, use_far)
+                        if not far:
+                            cs = _pair_c(px, py, pz, cen[idx], fc[idx], qm[idx], nor[idx], lax[idx],
+                                         max_a[idx], xl[idx], yl[idx], el[idx], act[idx], ar[idx],
+                                         di[idx], tol[idx], far_ratio, False)
+                        if s == 0:
+                            c = cs
+                        else:
+                            c = c + cs
+                    C[i, j] = c
+
 
 def _work_arrays(collocation, panels):
     """Return the target dtype, the float64 work arrays and the input epsilon [-]."""
@@ -1133,6 +1193,75 @@ def doublet_pair_matrix_numba(
         points, panels_a, panels_b, sign, None, far_ratio, True, False
     )
     return mat.astype(target_dtype, copy=False)
+
+
+def doublet_pair_sets_numba(
+    points: np.ndarray,
+    panels_sets: list[np.ndarray],
+    far_ratio: float = 5.0,
+) -> np.ndarray:
+    """Sum the doublet potentials of several panel sets in one compiled pass.
+
+    Returns ``C(points, panels_0) + C(points, panels_1) + ...``, added left
+    to right. This is the same arithmetic and the same order as separate
+    pair-kernel calls, so the result is bit-identical to them. The separate
+    matrices are never stored. Use it for a panel set with its symmetry
+    mirror, its ground image and the mirror of the image.
+
+    Parameters
+    ----------
+    points : numpy.ndarray
+        Target coordinates with shape (P, 3) in m.
+    panels_sets : list of numpy.ndarray
+        Panel corner coordinates, each with shape (M, 4, 3) in m. All sets
+        must have the same shape.
+    far_ratio : float, default=5.0
+        Distance-to-diameter ratio beyond which the far-field doublet
+        expansion is used.
+
+    Returns
+    -------
+    numpy.ndarray
+        Sum of the doublet potentials [-] with shape (P, M). Dtype matches
+        the inputs.
+
+    Raises
+    ------
+    ValueError
+        If the list is empty, a set is not a (M, 4, 3) array, or the sets
+        have different shapes.
+    """
+    _require_numba()
+    sets = [np.asarray(p) for p in panels_sets]
+    if not sets:
+        raise ValueError("Supply at least one panel set.")
+    shape = sets[0].shape
+    if len(shape) != 3 or shape[1:] != (4, 3):
+        raise ValueError(f"Each panel set must have shape (M, 4, 3), got {shape}.")
+    for panels in sets[1:]:
+        if panels.shape != shape:
+            raise ValueError(
+                "The panel sets of a stacked pair kernel must have the same shape, "
+                f"got {shape} and {panels.shape}."
+            )
+    pts = np.asarray(points)
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError(f"points must have shape (P, 3), got {pts.shape}.")
+    arrays = [pts, *sets]
+    target_dtype = np.result_type(*[a.dtype for a in arrays])
+    eps = _input_eps(*arrays)
+    pts64 = np.ascontiguousarray(pts, dtype=np.float64)
+    flat = np.concatenate(
+        [kernels._triangle_layout(p.astype(np.float64, copy=False)) for p in sets], axis=0
+    )
+    flat = np.ascontiguousarray(flat)
+    n_p, n_m = pts64.shape[0], shape[0]
+    out = np.empty((n_p, n_m), dtype=np.float64)
+    if n_p > 0 and n_m > 0:
+        use_far = not np.isinf(far_ratio)
+        _pair_sets_nb(pts64, flat, len(sets), out, float(far_ratio), use_far, eps,
+                      kernels._local_band_factor(eps), _pair_tile(n_p))
+    return out.astype(target_dtype, copy=False)
 
 
 def source_pair_rhs_numba(

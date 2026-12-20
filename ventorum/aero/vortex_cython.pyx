@@ -196,12 +196,32 @@ cdef inline double _ray_k(double rx, double ry, double rz, double rn, double dr,
     return 0.0
 
 
+cdef inline bint _one_core_group(const cnp.int64_t[::1] src_group, const cnp.int64_t[::1] tg_group,
+                                bint use_tg) noexcept nogil:
+    # True when the target core term never applies: no target core, or every
+    # source and every evaluation point has the same core group.
+    cdef Py_ssize_t j
+    cdef cnp.int64_t g
+    if not use_tg:
+        return True
+    if src_group.shape[0] == 0 or tg_group.shape[0] == 0:
+        return True
+    g = src_group[0]
+    for j in range(src_group.shape[0]):
+        if src_group[j] != g:
+            return False
+    for j in range(tg_group.shape[0]):
+        if tg_group[j] != g:
+            return False
+    return True
+
+
 def induced_velocity_kernel(const double[:, ::1] P, const double[:, ::1] a, const double[:, ::1] b,
                             const double[:, ::1] a_te, const double[:, ::1] b_te, const double[:, ::1] d,
                             const double[::1] rc2_src, const cnp.int64_t[::1] src_group, const double[::1] g_src,
                             const cnp.int64_t[::1] tg_group, const double[::1] tg_rc2, bint use_tg,
                             int parts, int num_threads, a_kink=None, b_kink=None,
-                            a_end=None, b_end=None, leg_next=None):
+                            a_end=None, b_end=None, leg_next=None, force_generic=False, debug_counter=None):
     """Return the total induced velocity at the evaluation points.
 
     Parameters
@@ -241,6 +261,10 @@ def induced_velocity_kernel(const double[:, ::1] P, const double[:, ::1] a, cons
     Returns
     -------
     (m, 3) induced velocity [m/s].
+
+    ``debug_counter`` is a test hook only: if an int64 array of shape (3,)
+    is given, it records the path of this call (0 straight, 1 specialized
+    bent, 2 general). None does no work.
     """
     cdef Py_ssize_t m = P.shape[0]
     cdef Py_ssize_t n = a.shape[0]
@@ -275,6 +299,8 @@ def induced_velocity_kernel(const double[:, ::1] P, const double[:, ::1] a, cons
     cdef double ex, ey, ez, ecr2, edr, ek
     cdef double ux, uy, uz
     if parts == 0 and not use_tg and not kink and _is_straight(a, b, a_te, b_te, n):
+        if debug_counter is not None:
+            debug_counter[0] += 1
         out = np.empty((m, 3), dtype=np.float64)
         out_v = out
         for i in prange(m, num_threads=num_threads, nogil=True, schedule="static"):
@@ -355,6 +381,169 @@ def induced_velocity_kernel(const double[:, ::1] P, const double[:, ::1] a, cons
             out_v[i, 1] = sy
             out_v[i, 2] = sz
         return out
+    if not force_generic and a_kink is None and leg_next is None and _one_core_group(src_group, tg_group, use_tg):
+        if debug_counter is not None:
+            debug_counter[1] += 1
+        out = np.empty((m, 3), dtype=np.float64)
+        out_v = out
+        for i in prange(m, num_threads=num_threads, nogil=True, schedule="static"):
+            vx = 0.0
+            vy = 0.0
+            vz = 0.0
+            sx = 0.0
+            sy = 0.0
+            sz = 0.0
+            px = P[i, 0]
+            py = P[i, 1]
+            pz = P[i, 2]
+            for j in range(n):
+                ax = a[j, 0]
+                ay = a[j, 1]
+                az = a[j, 2]
+                bx = b[j, 0]
+                by = b[j, 1]
+                bz = b[j, 2]
+                tax = a_te[j, 0]
+                tay = a_te[j, 1]
+                taz = a_te[j, 2]
+                tbx = b_te[j, 0]
+                tby = b_te[j, 1]
+                tbz = b_te[j, 2]
+                r1x = px - ax
+                r1y = py - ay
+                r1z = pz - az
+                r2x = px - bx
+                r2y = py - by
+                r2z = pz - bz
+                n1 = sqrt(r1x * r1x + r1y * r1y + r1z * r1z + 1e-300)
+                n2 = sqrt(r2x * r2x + r2y * r2y + r2z * r2z + 1e-300)
+                if parts != 2:
+                    # Bound segment a -> b.
+                    r0x = bx - ax
+                    r0y = by - ay
+                    r0z = bz - az
+                    if r0x == 0.0 and r0y == 0.0 and r0z == 0.0:
+                        vx = 0.0
+                        vy = 0.0
+                        vz = 0.0
+                    else:
+                        cx = r1y * r2z - r1z * r2y
+                        cy = r1z * r2x - r1x * r2z
+                        cz = r1x * r2y - r1y * r2x
+                        cr2 = cx * cx + cy * cy + cz * cz
+                        r0sq = r0x * r0x + r0y * r0y + r0z * r0z
+                        k = _seg_k(r1x, r1y, r1z, r2x, r2y, r2z, r0x, r0y, r0z,
+                                   n1, n2, cr2, r0sq, rc2_src[j])
+                        vx = cx * k
+                        vy = cy * k
+                        vz = cz * k
+                    # Left leg a_te -> a: keep q1/nq for the wake ray.
+                    q1x = px - tax
+                    q1y = py - tay
+                    q1z = pz - taz
+                    nq = sqrt(q1x * q1x + q1y * q1y + q1z * q1z + 1e-300)
+                    r0x = ax - tax
+                    r0y = ay - tay
+                    r0z = az - taz
+                    cx = q1y * r1z - q1z * r1y
+                    cy = q1z * r1x - q1x * r1z
+                    cz = q1x * r1y - q1y * r1x
+                    cr2 = cx * cx + cy * cy + cz * cz
+                    r0sq = r0x * r0x + r0y * r0y + r0z * r0z
+                    k = _seg_k(q1x, q1y, q1z, r1x, r1y, r1z, r0x, r0y, r0z,
+                               nq, n1, cr2, r0sq, rc2_src[j])
+                    vx = vx + cx * k
+                    vy = vy + cy * k
+                    vz = vz + cz * k
+                    # Right leg b -> b_te: keep w2/nw for the wake ray.
+                    w2x = px - tbx
+                    w2y = py - tby
+                    w2z = pz - tbz
+                    nw = sqrt(w2x * w2x + w2y * w2y + w2z * w2z + 1e-300)
+                    r0x = tbx - bx
+                    r0y = tby - by
+                    r0z = tbz - bz
+                    cx = r2y * w2z - r2z * w2y
+                    cy = r2z * w2x - r2x * w2z
+                    cz = r2x * w2y - r2y * w2x
+                    cr2 = cx * cx + cy * cy + cz * cz
+                    r0sq = r0x * r0x + r0y * r0y + r0z * r0z
+                    k = _seg_k(r2x, r2y, r2z, w2x, w2y, w2z, r0x, r0y, r0z,
+                               n2, nw, cr2, r0sq, rc2_src[j])
+                    vx = vx + cx * k
+                    vy = vy + cy * k
+                    vz = vz + cz * k
+                if parts != 1:
+                    if parts == 2:
+                        rbrx = px - tbx
+                        rbry = py - tby
+                        rbrz = pz - tbz
+                        rbrn = sqrt(rbrx * rbrx + rbry * rbry + rbrz * rbrz + 1e-300)
+                        larx = px - tax
+                        lary = py - tay
+                        larz = pz - taz
+                        larn = sqrt(larx * larx + lary * lary + larz * larz + 1e-300)
+                    else:
+                        rbrx = w2x
+                        rbry = w2y
+                        rbrz = w2z
+                        rbrn = nw
+                        larx = q1x
+                        lary = q1y
+                        larz = q1z
+                        larn = nq
+                    dx = d[j, 0]
+                    dy = d[j, 1]
+                    dz = d[j, 2]
+                    if dy == 0.0:
+                        qx = -dz * rbry
+                        qy = dz * rbrx - dx * rbrz
+                        qz = dx * rbry
+                        qdr = dx * rbrx + dz * rbrz
+                        ex = -dz * lary
+                        ey = dz * larx - dx * larz
+                        ez = dx * lary
+                        edr = dx * larx + dz * larz
+                    else:
+                        qx = dy * rbrz - dz * rbry
+                        qy = dz * rbrx - dx * rbrz
+                        qz = dx * rbry - dy * rbrx
+                        qdr = dx * rbrx + dy * rbry + dz * rbrz
+                        ex = dy * larz - dz * lary
+                        ey = dz * larx - dx * larz
+                        ez = dx * lary - dy * larx
+                        edr = dx * larx + dy * lary + dz * larz
+                    qcr2 = qx * qx + qy * qy + qz * qz
+                    qk = _ray_k(rbrx, rbry, rbrz, rbrn, qdr, qcr2, rc2_src[j])
+                    ux = qx * qk
+                    uy = qy * qk
+                    uz = qz * qk
+                    ecr2 = ex * ex + ey * ey + ez * ez
+                    ek = _ray_k(larx, lary, larz, larn, edr, ecr2, rc2_src[j])
+                    ex = ex * ek
+                    ey = ey * ek
+                    ez = ez * ek
+                    if parts == 2:
+                        vx = ux - ex
+                        vy = uy - ey
+                        vz = uz - ez
+                    else:
+                        vx = vx + ux
+                        vy = vy + uy
+                        vz = vz + uz
+                        vx = vx - ex
+                        vy = vy - ey
+                        vz = vz - ez
+                g = g_src[j]
+                sx = sx + vx * g
+                sy = sy + vy * g
+                sz = sz + vz * g
+            out_v[i, 0] = sx
+            out_v[i, 1] = sy
+            out_v[i, 2] = sz
+        return out
+    if debug_counter is not None:
+        debug_counter[2] += 1
     out = np.empty((m, 3), dtype=np.float64)
     out_v = out
     for i in prange(m, num_threads=num_threads, nogil=True, schedule="static"):

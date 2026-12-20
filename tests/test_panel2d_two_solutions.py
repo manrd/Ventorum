@@ -71,14 +71,14 @@ def test_check_option_off_at_a_closed_sharp_edge():
     """With check_two_solutions=False the sharp edge is not checked and the reason says so.
 
     The loads are those of the default single solve (the check never changes
-    them), there are no details, and the unchecked note replaces the flag.
+    them), there are no two-solution details, and the unchecked note replaces the flag.
     """
     r = _solve(_sharp("4412", 160), 8.0, 1e6, check_two_solutions=False)
     assert r.converged
     assert r.Cl == 1.2382901469243826
     assert r.Cd == 0.013672135710005202
     assert r.Cm == -0.07818102724042776
-    assert r.details == {}
+    assert "two_solutions" not in r.details
     assert "not checked for a second converged solution" in r.reason
     assert "two converged solutions" not in r.reason
 
@@ -88,7 +88,7 @@ def test_check_option_off_at_an_open_edge():
     r = _solve(airfoil("0012", n_points=161), 4.0, 1e6, check_two_solutions=False)
     assert r.converged
     assert r.reason == "converged"
-    assert r.details == {}
+    assert "two_solutions" not in r.details
 
 
 def test_check_option_off_at_a_blunt_edge():
@@ -110,7 +110,7 @@ def test_batch_check_option_off():
         res = run()
         assert res[0].converged
         assert res[0].Cl == 0.3768203653357364
-        assert res[0].details == {}
+        assert "two_solutions" not in res[0].details
         assert "not checked for a second converged solution" in res[0].reason
 
 
@@ -142,7 +142,7 @@ def test_parity_blunt_trailing_edge():
     assert r.linear_solves == 15
     assert r.newton_solves == 1
     assert r.reason == "converged"
-    assert r.details == {}
+    assert "two_solutions" not in r.details
 
 
 def test_single_solution_sharp_angle_is_not_flagged():
@@ -439,7 +439,7 @@ def test_opened_edge_runs_only_for_a_flag(monkeypatch):
     r = _solve(_sharp("4412", 160), 4.0, 1e6)
     assert "two_solutions" not in r.details
     r = _solve(_sharp("4412", 160), 8.0, 1e6, check_two_solutions=False)
-    assert r.details == {}
+    assert "two_solutions" not in r.details
     assert calls == []
 
 

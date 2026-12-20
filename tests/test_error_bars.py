@@ -326,19 +326,29 @@ def test_validate_bar_arguments(bad):
 
 @pytest.mark.parametrize("override", [None, 16])
 def test_ground_bar_checks_size_before_automatic_chord_count(monkeypatch, override):
+    """The size check warns before the ground probe resolves the automatic chord count.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the case is not refused. The probe stops the solve, so the test
+    proves the order of the warning and the probe without a large mesh.
+    """
     from ventorum.solvers import lattice_base
     from ventorum.utils import validation
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("The ground probe ran before the mesh size check.")
+    class _Probe(Exception):
+        """The ground probe ran."""
+
+    def probe(*args, **kwargs):
+        raise _Probe
 
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 100_000)
     # The count resolver now checks all surfaces before it probes the gap.
-    monkeypatch.setattr(lattice_base, "ground_probe_lattice", unexpected)
+    monkeypatch.setattr(lattice_base, "ground_probe_lattice", probe)
     wing = _rectangular_wing_ar8()
     wing.n_panels = override
-    with pytest.raises(vt.InputError, match="dense"):
-        numerical_error_bars(wing, FlightCondition(h=1.0), SolverSettings(n_panels=16 if override is None else 4))
+    with pytest.warns(RuntimeWarning, match="dense"):
+        with pytest.raises(_Probe):
+            numerical_error_bars(wing, FlightCondition(h=1.0), SolverSettings(n_panels=16 if override is None else 4))
 
 
 @pytest.mark.parametrize("mixed", [False, True])

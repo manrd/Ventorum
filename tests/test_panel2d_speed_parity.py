@@ -95,7 +95,12 @@ NEAR_FAILURE_RTOL = 1e-6
 #: neighbour). On another platform their counters and reason strings are not
 #: compared, and the entries that did not converge in the pinned set are not
 #: compared at all. The entries that converged must still converge.
-NEAR_FAILURE = frozenset({"visc_flapped", "visc_polar33_slice", "visc_high_alpha_235"})
+#: ``visc_4412_re3e6_4`` converges after 236 Newton iterations in 11 Newton
+#: solves (restarts). Its Newton counter is 234 on the Windows CI runner and
+#: 234 or 235 on this machine with an emulated older CPU (OpenBLAS core type
+#: Sandybridge or Prescott, Numba for a generic CPU); its floats differ there
+#: by at most 2e-14 relative.
+NEAR_FAILURE = frozenset({"visc_flapped", "visc_polar33_slice", "visc_high_alpha_235", "visc_4412_re3e6_4"})
 
 #: Relative tolerance of the single-precision CUDA workload on another platform [-].
 CUDA_FLOAT32_RTOL = 1e-3

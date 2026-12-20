@@ -658,16 +658,26 @@ def _dense_matrix_limit() -> int:
 
 
 def _check_dense_matrix_size(n_panels: int) -> None:
-    """Refuse a float64 influence matrix larger than the physical memory."""
+    """Warn when a float64 influence matrix is larger than the physical memory.
+
+    The owner decided (decision of 2026-12-19: warn and solve when memory is
+    short) that the solve is not refused.
+    """
     memory = 8 * int(n_panels)**2
     limit = _dense_matrix_limit()
     if memory > limit:
-        raise InputError(f"{n_panels} panels need {memory} bytes for one dense float64 matrix; "
-                         f"the limit is {limit} bytes (the physical memory of this machine).")
+        from ventorum.utils.memory import warn_memory_short
+
+        warn_memory_short(f"The dense influence matrix of {int(n_panels)} panels", memory, limit,
+                          "the physical memory of this machine")
 
 
 def _check_fourier_size(n_terms: int) -> None:
-    """Check the float64 quadrature work matrices and sine tables before set-up."""
+    """Warn when the float64 quadrature work matrices and sine tables are too large.
+
+    The owner decided (decision of 2026-12-19: warn and solve when memory is
+    short) that the set-up is not refused.
+    """
     n = int(n_terms)
     q = 8 * n
     # Gauss-Legendre companion matrix and two eigenvalue work matrices. The
@@ -675,8 +685,10 @@ def _check_fourier_size(n_terms: int) -> None:
     memory = 8 * (3 * q**2 + q * n + n**2)
     limit = _dense_matrix_limit()
     if memory > limit:
-        raise InputError(f"Fourier set-up with n_panels={n} needs {memory} bytes for quadrature "
-                         f"and sine tables. The limit is {limit} bytes (the physical memory of this machine).")
+        from ventorum.utils.memory import warn_memory_short
+
+        warn_memory_short(f"The Fourier set-up with n_panels={n}", memory, limit,
+                          "the physical memory of this machine")
 
 
 def validate_solver_settings(ss: SolverSettings) -> None:

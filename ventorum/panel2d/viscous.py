@@ -117,6 +117,16 @@ COLD_START_BUDGET = 200
 #: that value with a margin of about 1.3. It is also above the former budget of the whole angle (250),
 #: so a step that the former budget allowed is not cut.
 STEP_BUDGET = 300
+#: Cap of the total work of the continuation path of one angle: PATH_STEP_ITERATIONS per step plus
+#: PATH_ITERATIONS_BASE [-]. Each step of the path has its own budget, so a far angle (a path to
+#: 89 deg has 45 steps) can spend a new STEP_BUDGET on every step. The cap allows 25 Newton
+#: iterations per step on average, above the free-air sample of far angles and sections: the
+#: largest converging path used 434 iterations (NACA 2412, 200 panels, 24 deg, 22 steps), the
+#: largest path of the sample 1334 (NACA 2412, 200 panels, 40 deg, does not converge). It is a code
+#: setting, like the factor 20 of the deflection path of :func:`solve_viscous_flapped`. Zero in
+#: both constants removes it.
+PATH_STEP_ITERATIONS = 25
+PATH_ITERATIONS_BASE = 250
 # Keep the former shared limit as a private control for the failure-cost tests.
 # It can stop a converging path. No solver setting selects it.
 _SHARE_PATH_BUDGET = False
@@ -485,11 +495,19 @@ class ViscousResult:
     newton_solves : int or np.ndarray
         Number of Newton solves (attempts) of the angle [-].
     details : dict or list of dict
-        Continuation details (reached deflection and step history). After
+        Continuation details (reached deflection and step history). For an
+        array of angles it is always a list of dicts with one entry per
+        angle, in the input order (an empty dict for an angle without
+        details); for one angle it is a dict. After
         an internal mesh of a sparse section, ``"internal_mesh"`` gives the
         node counts of the solve mesh and of a finer check mesh, and the
         differences of Cl, Cd and Cm [-] (finer minus solve, NaN when the
-        check did not converge). After a closed sharp trailing edge with two
+        check did not converge). ``"near_wake"`` gives the near-wake
+        source-oscillation diagnostic of a converged angle: A4 of the first
+        wake sources, of theta and of ue (see
+        :func:`ventorum.panel2d.vii.near_wake_oscillation`) and the three
+        station traces. It is evidence for a mesh review: it changes no
+        load, flag or trust score. After a closed sharp trailing edge with two
         converged solutions, ``"two_solutions"`` gives ``trust_rating``
         ("UNRELIABLE" when a load difference is above its ``limits`` entry,
         else "MODERATE": one step below the highest rating), the
@@ -512,9 +530,8 @@ class ViscousResult:
         ``"rejected_other"`` records an other start whose converged solution
         failed an acceptance test of the solver (so it is not a second
         solution and no note is added): its ``route``, ``reason``, Cl, Cd and
-        Cm [-] and its work counters. An array result has an empty dict when
-        no angle has details, and one dict per angle otherwise. See
-        :data:`TWO_SOLUTION_TOL` and :func:`_two_solution_check`.
+        Cm [-] and its work counters. See :data:`TWO_SOLUTION_TOL` and
+        :func:`_two_solution_check`.
     transition_H_drop : tuple of float or list of tuple
         Largest drop of the shape factor H between two successive stations
         from the last laminar station to the trailing edge, on the upper
@@ -871,7 +888,8 @@ def _cold_solve(setup, tol, max_iter, bk=None, ctl=None, *, retry=True):
                 init = direct
             else:
                 try:
-                    init = vii.initial_state(setup, sweeps=sweeps, relax=relax)
+                    # No extension of an unusable sweep set: the third estimate follows.
+                    init = vii.initial_state(setup, sweeps=sweeps, relax=relax, extend=False)
                 except np.linalg.LinAlgError:
                     continue
                 if not sweeps and ctl is not None:
@@ -1200,20 +1218,14 @@ def solve_viscous(
     if not check_two_solutions:
         _unchecked_two_solution_note(rows, body)
     _warn_transition_resolution(rows, "solve_viscous")
-    # Details stay empty unless a row has some: the internal mesh check or the
-    # two-solution check. A scalar result takes its row's details; an array
-    # result takes one entry per angle. Other results keep the default.
-    if not any(r.get("details") for r in rows):
-        details = {}
-    elif is_scalar:
-        details = rows[0]["details"]
-    else:
-        details = [r.get("details", {}) for r in rows]
+    # The details of each angle: the near-wake diagnostic of a converged angle, and the continuation
+    # or internal-mesh data when there is one. The two-solution entries ride in the same dicts.
+    extra = {"details": rows[0].get("details", {}) if is_scalar else [r.get("details", {}) for r in rows]}
     if is_scalar:
         r = rows[0]
-        return ViscousResult(**{k: r[k] for k in _FIELDS}, details=details)
+        return ViscousResult(**{k: r[k] for k in _FIELDS}, **extra)
     return ViscousResult(
-        details=details,
+        **extra,
         alpha=alphas,
         Cl=np.array([r["Cl"] for r in rows]),
         Cl_circulation=np.array([r["Cl_circulation"] for r in rows]),
@@ -1929,7 +1941,8 @@ def _qs_restart(setup, res, row, alpha, tol, max_iter, bk, ctl):
     idx = wake_sawtooth_index(row["wake"]["theta"])
     new = None
     try:
-        start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS)
+        # No extension of an unusable sweep set: the flagged solution stays if this fails.
+        start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS, extend=False)
         new = _solve_one(setup, start, tol, max_iter, 1.0, bk, ctl)
     except (_BudgetUsedUp, *vii.linalg_errors((bk or _NUMPY)["xp"])):
         new = None
@@ -2035,11 +2048,10 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
                               f"{idx:.2f}, Cl {row['Cl']:.4g}); the warm start from {b:g} deg replaced it")
         if "details" in row:
             # The details of the replaced row describe its solution. Keep the
-            # other entries, but not the two-solution pair of the old row.
-            details = dict(row["details"])
-            details.pop("two_solutions", None)
-            if details:
-                new_row["details"] = details
+            # other entries, but not the two-solution pair of the old row; the
+            # entries of the new row win over the old ones.
+            old = {k: v for k, v in row["details"].items() if k != "two_solutions"}
+            new_row["details"] = {**old, **new_row.get("details", {})}
         rows[a] = new_row
         states[a] = (setup, res.state)
 
@@ -2054,8 +2066,12 @@ def _start_route(warm_from) -> str:
 
 
 def _set_details(row, entries: dict) -> None:
-    """Set entries in the details of a row and keep the existing entries."""
-    row.setdefault("details", {}).update(entries)
+    """Set entries in the details of a row and keep the existing entries.
+
+    A new dict replaces the old one, so the details of a row are never shared
+    with another row or with a cached row.
+    """
+    row["details"] = {**row.get("details", {}), **entries}
 
 
 def _solutions_differ(first, second) -> bool:
@@ -2640,7 +2656,14 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     ``step_budget`` of the stop rules; the solves at the angle itself use
     the budget of the angle. A stage of the path that fails (budget used
     up, or no convergence) is named in a note of the angle, and the cold
-    start at the angle follows.
+    start at the angle follows. The whole path has a total work cap of
+    PATH_STEP_ITERATIONS per step plus PATH_ITERATIONS_BASE: a far angle
+    would otherwise spend a new step budget on every step. The cap counts
+    every stage solve of the angle, not one path: the cold start at the
+    zero-lift angle, the steps, the sharp-edge retry and both wake-weight
+    paths add to the same counter (``ctl.path_iterations``), which is not
+    reset between them. A heavy first path therefore leaves less cap for
+    the second (mean-weight) path.
 
     Even a long path needs only its final solve to fit the remaining
     angle budget. The number of intermediate steps gives no lower bound
@@ -2719,7 +2742,15 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
         if r0 is not None and r0.converged:
             prev = (s0, r0.state)
             setup, res = s0, r0
+            # Total work cap of the path (see PATH_STEP_ITERATIONS). It counts the work of the
+            # zero-lift cold start and of the steps. A cap before a step keeps a converged last step.
+            path_cap = PATH_STEP_ITERATIONS * n + PATH_ITERATIONS_BASE if ctl is not None else 0
             for k in range(1, n + 1):
+                if path_cap and ctl.path_iterations >= path_cap:
+                    _path_note(ctl, f"the continuation path reached its work cap of {path_cap} "
+                               "Newton iterations")
+                    res = None
+                    break
                 if ctl is not None and ctl.long_path and ctl.remaining() < n - k + 1:
                     _path_note(ctl, f"the work budget cannot cover the remaining {n - k + 1} steps "
                                "even at one Newton iteration per step")
@@ -3003,6 +3034,7 @@ def row_from_result(setup, res, alpha) -> dict:
         "wake": {"x": o["wake_x"], "theta": o["wake_theta"], "H": o["wake_H"], "ue": o["wake_ue"]},
         **_transition_resolution(setup, res.state, o["H"], o["ue"]),
         "edge_retry": False,
+        "details": {"near_wake": o["near_wake"]},
     }
     for note in (wake_sawtooth_note(row), transition_rule_note(o["transition_fraction"])):
         if note is not None:

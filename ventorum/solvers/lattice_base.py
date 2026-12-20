@@ -75,6 +75,7 @@ from ventorum.geometry.lattice import (
     fitted_panel_growth,
 )
 from ventorum.solvers.base import BaseSolver
+from ventorum.utils import memory
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
     _check_dense_matrix_size,
@@ -373,8 +374,11 @@ def _batch_lattice(collocation: str, lattice: VortexLattice, grounds: list) -> I
     The cache is set on a shallow copy of *lattice*: the copy shares the
     arrays and ``geom_cache``, and the lattice of the caller does not
     change. The cache is freed at the end of the block. The lifting-line
-    batches keep the bits of their single solves, so they get no cache. In
-    ground effect the kernel cache has no effect.
+    batches keep the bits of their single solves, so they get no cache. A
+    batch whose cases are all in ground effect gets no cache here: the
+    ground cases take the cached real fixed part of the influence and load
+    kernels from the short-lived caches of ``core.solve_vlm_batch`` and of
+    the loads batch, and agree with a single solve to round-off.
 
     Parameters
     ----------
@@ -687,7 +691,8 @@ class LatticeSolver(BaseSolver):
         """
         validate_solver_settings(settings)
         _check_dense_matrix_size(lattice.n_panels)
-        with solve_threads(lattice.n_panels):
+        with solve_threads(lattice.n_panels), memory.allocation_guard(
+                "dense lattice solve", 8 * lattice.n_panels**2):
             return self._solve_lattice(
                 lattice, condition, settings, S_ref, b_ref, c_ref,
                 ground=ground, ref_point=ref_point, gamma0=gamma0, main_surface=main_surface,
@@ -1297,8 +1302,9 @@ class LatticeSolver(BaseSolver):
             wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
             # The record names the kernels that ran as one batched Numba call.
             with _batch_lattice(self.collocation, lattice, grounds) as work, _batch_kernel_record() as batched:
-                sols = self.solve_circulation_batch(work, conditions, settings, grounds, wds, continuation,
-                                                    ref_point=ref_point)
+                with memory.allocation_guard("dense lattice batch", 8 * lattice.n_panels**2 * len(conditions)):
+                    sols = self.solve_circulation_batch(work, conditions, settings, grounds, wds, continuation,
+                                                        ref_point=ref_point)
                 gammas = np.array([g for g, _, _ in sols], dtype=float)
                 alpha_effs = None if any(a is None for _, a, _ in sols) else np.array([a for _, a, _ in sols])
                 vcs = [getattr(info, "v_control", None) for _, _, info in sols]

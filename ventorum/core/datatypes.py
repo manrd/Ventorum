@@ -765,6 +765,144 @@ def _build_pchip_batch(airfoils: Any, keys: Any = None) -> None:
             object.__setattr__(af, "_interp", cache)
 
 
+# The compiled lookup kernels of the common single-column case (Numba). They
+# are built on first use so that the import of this module stays light, and
+# the Python paths below stay the reference. Set ``_USE_COMPILED`` to False to
+# force the reference path (the parity tests do this).
+_USE_COMPILED = True
+_LOOKUP_KERNEL = None
+_POWER_KERNEL = None
+
+
+def _lookup_kernel(x: np.ndarray, c: np.ndarray, dc: np.ndarray, alpha: np.ndarray):
+    """Return the lift [-] and slope [1/rad] of one column, with the order of :func:`_power_sum`.
+
+    This is the pure-Python form of the kernel. :func:`_compiled_lookup`
+    compiles it with Numba.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Breakpoints [rad], ascending, shape ``(n,)``.
+    c : numpy.ndarray
+        Lift coefficients, highest power first, shape ``(k, n - 1)``.
+    dc : numpy.ndarray
+        Lift-slope coefficients, highest power first, shape ``(k, n - 1)``.
+    alpha : numpy.ndarray
+        Angles [rad], shape ``(p,)``.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Lift [-] and slope [1/rad], shape ``(p,)`` each. The slope is zero
+        outside the table.
+    """
+    p = alpha.size
+    kc = c.shape[0]
+    kd = dc.shape[0]
+    last = x.size - 2
+    lo, hi = x[0], x[x.size - 1]
+    cl = np.empty(p)
+    slope = np.empty(p)
+    for q in range(p):
+        a = alpha[q]
+        if a < lo:
+            a = lo
+        elif a > hi:
+            a = hi
+        # np.searchsorted(x, a, side="right") - 1, clipped to the intervals.
+        left, right = 0, x.size
+        while left < right:
+            mid = (left + right) // 2
+            if a < x[mid]:
+                right = mid
+            else:
+                left = mid + 1
+        i = left - 1
+        if i < 0:
+            i = 0
+        elif i > last:
+            i = last
+        s = a - x[i]
+        value = c[kc - 1, i] * 1.0
+        z = s
+        for m in range(1, kc):
+            if m > 1:
+                z = z * s
+            value = value + c[kc - 1 - m, i] * z
+        cl[q] = value
+        if alpha[q] >= lo and alpha[q] <= hi:
+            value = dc[kd - 1, i] * 1.0
+            z = s
+            for m in range(1, kd):
+                if m > 1:
+                    z = z * s
+                value = value + dc[kd - 1 - m, i] * z
+            slope[q] = value
+        else:
+            slope[q] = 0.0
+    return cl, slope
+
+
+def _power_kernel(c: np.ndarray, i: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Return ``sum_m c[k-1-m, i] s^m``, with the order of :func:`_power_sum`.
+
+    This is the pure-Python form of the kernel. :func:`_compiled_power`
+    compiles it with Numba.
+
+    Parameters
+    ----------
+    c : numpy.ndarray
+        Coefficients of one polynomial, highest power first, shape ``(k, n - 1)`` [-].
+    i : numpy.ndarray
+        Interval of each point, shape ``(p,)``.
+    s : numpy.ndarray
+        Offset [rad] of each point from the left breakpoint of its interval.
+
+    Returns
+    -------
+    numpy.ndarray
+        Values, shape ``(p,)``.
+    """
+    k = c.shape[0]
+    out = np.empty(s.size)
+    for q in range(s.size):
+        value = c[k - 1, i[q]] * 1.0
+        z = s[q]
+        for m in range(1, k):
+            if m > 1:
+                z = z * s[q]
+            value = value + c[k - 1 - m, i[q]] * z
+        out[q] = value
+    return out
+
+
+def _compiled_lookup():
+    """Return the compiled single-column lookup kernel, or None without Numba."""
+    global _LOOKUP_KERNEL
+    if _LOOKUP_KERNEL is None:
+        try:
+            from numba import njit
+        except ImportError:  # pragma: no cover - numba is a dependency
+            _LOOKUP_KERNEL = ()
+        else:
+            _LOOKUP_KERNEL = njit(cache=True, fastmath=False)(_lookup_kernel)
+    return _LOOKUP_KERNEL or None
+
+
+def _compiled_power():
+    """Return the compiled power-sum kernel, or None without Numba."""
+    global _POWER_KERNEL
+    if _POWER_KERNEL is None:
+        try:
+            from numba import njit
+        except ImportError:  # pragma: no cover - numba is a dependency
+            _POWER_KERNEL = ()
+        else:
+            _POWER_KERNEL = njit(cache=True, fastmath=False)(_power_kernel)
+    return _POWER_KERNEL or None
+
+
 def _piecewise_values(x: np.ndarray, c: np.ndarray, columns: np.ndarray, alpha: np.ndarray) -> np.ndarray:
     """Return the values of stacked piecewise polynomials, one point per polynomial.
 
@@ -811,8 +949,17 @@ def _power_sum(c: np.ndarray, i: np.ndarray, s: np.ndarray) -> np.ndarray:
     The order of the operations is that of :func:`_piecewise_values`, so
     the values are the same bits: the first power is ``s`` itself
     (``1.0 * s``), the next powers are repeated products, and the sum runs
-    from the constant term up.
+    from the constant term up. With ``_USE_COMPILED`` and Numba the same
+    loop runs in :func:`_power_kernel`.
     """
+    # The kernel takes only the common case (float64 coefficients and offsets,
+    # one-dimensional points); every other input takes the Python loop.
+    common = (isinstance(c, np.ndarray) and isinstance(i, np.ndarray) and isinstance(s, np.ndarray)
+              and c.ndim == 2 and c.dtype == np.float64 and s.dtype == np.float64
+              and i.ndim == 1 and s.ndim == 1 and i.shape == s.shape)
+    kernel = _compiled_power() if (_USE_COMPILED and common) else None
+    if kernel is not None:
+        return kernel(c, i, s)
     k = c.shape[0]
     out = c[k - 1][i] * 1.0
     z = s
@@ -899,6 +1046,9 @@ class _LiftLookup:
         if self._single is not None and alpha.shape == (self.n,):
             # The same operations as the general path below for one column.
             x, c, dc = self._single
+            kernel = _compiled_lookup() if _USE_COMPILED else None
+            if kernel is not None:
+                return kernel(x, c, dc, alpha)
             lo, hi = x[0], x[-1]
             ac = np.clip(alpha, lo, hi)
             i = np.clip(np.searchsorted(x, ac, side="right") - 1, 0, x.size - 2)

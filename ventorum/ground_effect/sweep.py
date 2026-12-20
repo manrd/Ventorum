@@ -71,6 +71,7 @@ import numpy as np
 
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
+from ventorum.utils import memory
 from ventorum.utils.jsonsafe import json_safe
 from ventorum.utils.parallel import estimate_panels, run_cases
 from ventorum.core.constants import MIN_CENTRE_SLOPE, RHO_SL
@@ -929,7 +930,7 @@ def _gpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref,
     return [outputs[c] for c in cases]
 
 
-_MAX_BATCH_BYTES = 256 * 1024 * 1024
+_MAX_BATCH_BYTES = memory.DEFAULT_BATCH_BYTES
 
 
 def _chunk_cap_bytes() -> int:
@@ -937,7 +938,10 @@ def _chunk_cap_bytes() -> int:
 
     The tuner writes the cap per machine (profile key ``"chunk_mib"``,
     ``"ground_cpu"``, in MiB); without one the default ``_MAX_BATCH_BYTES``
-    applies. A missing or bad value gives the default.
+    applies. A missing or bad value gives the default. The cap never
+    exceeds a share of the available memory
+    (:func:`ventorum.utils.memory.batch_cap_bytes`), so a sweep on a small
+    machine uses smaller chunks.
     """
     from ventorum.hardware.profile import tuned_setting
 
@@ -945,10 +949,10 @@ def _chunk_cap_bytes() -> int:
         mib = float(tuned_setting("chunk_mib", "ground_cpu", default=None))
         cap = max(1, int(mib * 1024 * 1024))
     except (TypeError, ValueError, OverflowError):
-        return _MAX_BATCH_BYTES
+        return memory.batch_cap_bytes(_MAX_BATCH_BYTES)
     if not (mib > 0.0):
-        return _MAX_BATCH_BYTES
-    return cap
+        return memory.batch_cap_bytes(_MAX_BATCH_BYTES)
+    return memory.batch_cap_bytes(cap)
 
 
 def _chunk_size(canonical: str, n_unknowns: int) -> int:
@@ -984,7 +988,8 @@ def _cpu_batch(
     error. The valid cases are put into groups with the same unknown map
     (symmetric and not symmetric cases), because one batch solves only
     cases with the same unknowns. Each group is solved in chunks that keep
-    the matrices of one chunk within the tuned chunk cap (:func:`_chunk_cap_bytes`, default 256 MiB), with the CPU
+    the matrices of one chunk within the tuned chunk cap (:func:`_chunk_cap_bytes`, default 256 MiB,
+    less on a machine with little available memory), with the CPU
     branch of the solver (``LatticeSolver.solve_batch`` with ``_cpu_only=True``, no
     continuation). This function does not change the device setting of
     :mod:`ventorum.gpu`.

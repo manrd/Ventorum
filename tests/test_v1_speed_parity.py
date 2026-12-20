@@ -17,8 +17,8 @@ change a result. Two kinds of tests check this:
   ``PIN_RTOL`` of its scale. On the platform that wrote the file (the
   platform key in the file, see ``parity_platform``) the results are the
   same bits. On another platform the numbers have the tolerance of
-  ``_portable_limits``, and three workloads near a stall border have
-  looser limits (see ``SENSITIVE``).
+  ``_portable_limits``, and three workloads near a stall border are
+  checked by their structure, texts and totals only (see ``SENSITIVE``).
 * Unit parity. The changed functions give the same bits as the direct
   computation (one solve per strip, one cubic per interval, the general
   lookup), and their caches follow every change of an input.
@@ -57,20 +57,43 @@ PIN_ATOL = 1e-13
 PIN_FILE = Path(__file__).with_name("data") / "v1_speed_parity.json"
 
 #: Workloads whose solution sits near a stall border or restarts on a post-stall
-#: trajectory. A change of the last bits moves the stop of the Newton iteration
-#: (tolerance 1e-6, or 1e-10 in the post-stall sweep), so on another platform
-#: the numbers move by far more than round-off and the iteration counts and
-#: the counts inside the notes change. Measured on the Linux runners of the CI
-#: (Python 3.11 to 3.13) against the values of the recording platform: the sum
-#: of the circulation of ``vlm_polar_dict`` differs by 1.1e-4 (relative), the
-#: sum of the lift of the fin of ``llt_flapped_fin_stall`` (zero by symmetry)
-#: by 1.1e-12 (absolute), and the post-stall sweep needs 39 iterations instead
-#: of 44.
+#: trajectory. Near the stall border the coupled solution is not unique to
+#: better than the stop of the Newton iteration (tolerance 1e-6, or 1e-10 in
+#: the post-stall sweep), and in a symmetric condition the stalling wing can
+#: take a slightly asymmetric state. A change of the last bits (another CPU,
+#: BLAS build or compiler) moves that state. Measured against the values of
+#: the recording platform, on the CI runners (Linux, Python 3.11 to 3.13, and
+#: Windows) and on this machine with an emulated older CPU (OpenBLAS core type
+#: Sandybridge or Prescott, Numba for a generic CPU):
+#:
+#: * the outputs that are zero by symmetry (the loads of the fin, the lateral
+#:   totals Cl, Cn, CY, CY_farfield and Cn_trefftz) change sign; the lateral
+#:   totals stay below 2.2e-5 in magnitude;
+#: * the residual histories change length (33 or 34 entries, 40 or 45, 67 to
+#:   78) and the iteration counts in the notes change;
+#: * the near-stall drag terms move: the sum of the strip induced drag of the
+#:   wing of ``llt_flapped_fin_stall`` at 14 deg by 0.55 % (Windows), the
+#:   strip profile drag of ``vlm_polar_dict`` at 9 deg by 0.30 % and its total
+#:   CDp by 0.21 %, the decambering angles by 1.5 % (emulated CPU);
+#: * the totals CL, CD, CDi, CDp and Cm stay within 0.6 %.
+#:
+#: On another platform these workloads are therefore checked by their
+#: structure, their texts with the digits masked and their totals
+#: (``SENSITIVE_TOTALS_RTOL``, ``SENSITIVE_TOTALS_ATOL``); the arrays and the
+#: details are not compared. The bit pins on the recording platform stay the
+#: check of the speed changes.
 SENSITIVE = frozenset({"vlm_polar_dict", "llt_flapped_fin_stall", "llt_post_stall_sweep"})
 
-#: Relative tolerance of the numbers of a workload in SENSITIVE on another platform [-].
-#: It is 18 times the largest difference measured on the CI runners (1.1e-4).
-SENSITIVE_RTOL = 2e-3
+#: Relative tolerance of the totals of a workload in SENSITIVE on another platform [-].
+#: It is about 3.5 times the largest measured spread of a drag term (0.55 %).
+SENSITIVE_TOTALS_RTOL = 2e-2
+
+#: Absolute floor of the totals of a workload in SENSITIVE on another platform [-].
+#: The lateral totals are zero by symmetry and reach 2.2e-5 in magnitude.
+SENSITIVE_TOTALS_ATOL = 1e-4
+
+#: Prefix of the record keys that hold the totals of a result.
+_TOTALS_PREFIX = "totals."
 
 #: Absolute floor of the numbers on another platform [-]. A number that is zero by
 #: symmetry (the lift of the fin in a symmetric case) has round-off noise of
@@ -87,15 +110,49 @@ def _portable_limits(name: str) -> tuple[float, float, bool]:
     On the recording platform the limits are ``PIN_RTOL``, ``PIN_ATOL`` and
     exact flags, counts and texts. On another platform the numbers of a
     well-conditioned workload keep ``PIN_RTOL`` with the floor
-    ``PORTABLE_ATOL``. A workload in ``SENSITIVE`` gets ``SENSITIVE_RTOL``;
-    its integers and booleans are not compared, and its texts are compared
-    with the digits masked (the iteration counts in the notes change).
+    ``PORTABLE_ATOL``. A workload in ``SENSITIVE`` gets the limits of its
+    totals (``SENSITIVE_TOTALS_RTOL``, ``SENSITIVE_TOTALS_ATOL``); its
+    integers and booleans are not compared, and its texts are compared with
+    the digits masked (the iteration counts in the notes change). See
+    ``_compare_workload`` for the entries that it does not compare.
     """
     if on_recording_platform(_RECORDED_PLATFORM):
         return PIN_RTOL, PIN_ATOL, False
     if name in SENSITIVE:
-        return SENSITIVE_RTOL, PORTABLE_ATOL, True
+        return SENSITIVE_TOTALS_RTOL, SENSITIVE_TOTALS_ATOL, True
     return PIN_RTOL, PORTABLE_ATOL, False
+
+
+def _is_number_record(value) -> bool:
+    """Return True for a float or the record of a float array (``{"f": ...}``)."""
+    return isinstance(value, float) or (isinstance(value, dict) and "f" in value)
+
+
+def _compare_workload(actual: dict, expected: dict, name: str) -> None:
+    """Compare the records of workload *name* with the limits of the platform.
+
+    On the recording platform, and for a well-conditioned workload, every
+    entry is compared with ``_portable_limits``. For a workload in
+    ``SENSITIVE`` on another platform, the keys, the number of results and
+    the kind of every entry must be the same; the totals have the limits of
+    ``_portable_limits``; the texts are compared with the digits masked; the
+    other numbers (arrays, details, histories) are not compared (see
+    ``SENSITIVE`` for the measured spread).
+    """
+    limits = _portable_limits(name)
+    if not (limits[2] and name in SENSITIVE):
+        _compare(actual, expected, name, limits)
+        return
+    assert actual["keys"] == expected["keys"], f"{name}: keys"
+    assert len(actual["rows"]) == len(expected["rows"]), f"{name}: number of results"
+    for i, (got_row, want_row) in enumerate(zip(actual["rows"], expected["rows"])):
+        assert len(got_row) == len(want_row), f"{name}.rows[{i}]: length"
+        for key, got, want in zip(expected["keys"], got_row, want_row):
+            path = f"{name}.rows[{i}].{key}"
+            if _is_number_record(want) and not key.startswith(_TOTALS_PREFIX):
+                assert _is_number_record(got) and isinstance(got, float) == isinstance(want, float), path
+                continue
+            _compare(got, want, path, limits)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -425,10 +482,10 @@ def test_results_match_the_pinned_results(pinned, name):
     On the recording platform the flags, counts and texts are exact and the
     numbers have ``PIN_RTOL``. On another platform the numbers have the limits
     of ``_portable_limits``; the three workloads of ``SENSITIVE`` near a stall
-    border skip the counts and the digits of the texts, because the stop of
-    their iteration depends on the last bits.
+    border are checked by their structure, texts and totals only, because
+    their state depends on the last bits (see ``_compare_workload``).
     """
-    _compare(_columns(_records(_solve(name))), pinned[name], name, _portable_limits(name))
+    _compare_workload(_columns(_records(_solve(name))), pinned[name], name)
 
 
 def _f(total, total_abs=None):
@@ -436,27 +493,46 @@ def _f(total, total_abs=None):
     return {"f": [4, 0, total, abs(total) if total_abs is None else total_abs, 1.5 * total]}
 
 
-def test_portable_limits_accept_the_platform_spread_and_refuse_a_real_change(monkeypatch):
-    """On another platform, the limits accept the spread of the CI runners and refuse a changed result.
+def _sensitive_record(cdp=0.01769647152673619, cy=-8.655942130998702e-09, fin_gamma=1.4936e-04,
+                      history=33, note="converged in 39 iterations across all passes"):
+    """Return a small record in the form of ``_columns`` with values of ``vlm_polar_dict`` at 9 deg."""
+    keys = ["spanwise[1].gamma", "totals.CDp", "totals.CY", "residual_history", "converged", "note"]
+    row = [_f(fin_gamma, abs(fin_gamma) * 1.2), cdp, cy, {"f": [history, 0, 2.077, 2.077, 3.1]}, True, note]
+    return {"keys": keys, "rows": [row]}
 
-    The spread values are the ones measured on the Linux runners: the
-    circulation sum of ``vlm_polar_dict`` (1.1e-4 relative) and a fin lift
-    that is zero by symmetry (1e-12 absolute).
+
+def test_portable_limits_accept_the_platform_spread_and_refuse_a_real_change(monkeypatch):
+    """On another platform, the limits accept the measured spread and refuse a changed result.
+
+    The spread values are the ones of ``SENSITIVE``: on the CI runners and on
+    an emulated older CPU the fin circulation (zero by symmetry) changes sign,
+    the lateral totals reach 2.2e-5, the residual history changes length and
+    CDp moves by 0.21 %. A change of a total by 5 %, a changed key, a missing
+    result and a changed note text must fail.
     """
     monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", {"platform": "other"})
-    pinned_gamma = _f(233.63038307256159)
-    spread = {"f": [4, 0, 233.65628460827816, 233.65628460827816, 1.5 * 233.65628460827816]}
-    _compare(spread, pinned_gamma, "gamma", _portable_limits("vlm_polar_dict"))
-    with pytest.raises(AssertionError):    # the well-conditioned limit refuses that spread
-        _compare(spread, pinned_gamma, "gamma", _portable_limits("vlm_linear_single"))
-    changed = {"f": [4, 0, 233.63038307256159 * 1.01, 233.63038307256159 * 1.01, 0.0]}
-    with pytest.raises(AssertionError):    # a one percent change fails also in the loose limit
-        _compare(changed, pinned_gamma, "gamma", _portable_limits("vlm_polar_dict"))
-    zero_lift = _f(-1.1764048471823897e-12, 1.372782212761052e-12)
-    noisy = _f(-2.2804909849773636e-12, 1.372782212761052e-12)
-    _compare(noisy, zero_lift, "lift", _portable_limits("llt_flapped_fin_stall"))
+    pinned = _sensitive_record()
+    spread = _sensitive_record(cdp=0.01773395110356609, cy=2.2e-5, fin_gamma=-3.5688e-04, history=34)
+    _compare_workload(spread, pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):    # the well-conditioned limits refuse that spread
+        _compare_workload(spread, pinned, "vlm_linear_single")
+    with pytest.raises(AssertionError):    # a changed total fails also for a workload of SENSITIVE
+        _compare_workload(_sensitive_record(cdp=0.01769647152673619 * 1.05), pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):    # a lateral total far above the measured spread fails
+        _compare_workload(_sensitive_record(cy=1e-3), pinned, "vlm_polar_dict")
+    renamed = _sensitive_record()
+    renamed["keys"][1] = "totals.CDp_new"
     with pytest.raises(AssertionError):
-        _compare(_f(1e-6, 1e-6), zero_lift, "lift", _portable_limits("llt_flapped_fin_stall"))
+        _compare_workload(renamed, pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):
+        _compare_workload({"keys": pinned["keys"], "rows": []}, pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):
+        _compare_workload(_sensitive_record(note="did not converge in 44 iterations across all passes"),
+                          pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):    # an array that became a scalar fails
+        changed_kind = _sensitive_record()
+        changed_kind["rows"][0][0] = 0.0
+        _compare_workload(changed_kind, pinned, "vlm_polar_dict")
     # Integers, booleans and the digits of the texts are loose only for a workload of SENSITIVE.
     note = "converged in 39 iterations across all passes"
     _compare(note, note.replace("39", "44"), "note", _portable_limits("llt_post_stall_sweep"))

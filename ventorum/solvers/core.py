@@ -22,6 +22,7 @@ O. Cayon, M. Gaunaa and R. Schmehl, Energies 16, 3061, 2023, section 2.2, eq. 3.
 
 from __future__ import annotations
 
+import copy
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -47,12 +48,14 @@ from ventorum.aero.vortex import (
     _induced_uniform_batch,
     induced_velocity,
     influence_matrix,
+    new_kernel_cache,
     velocity_tensor_unknowns,
 )
 from ventorum.core.datatypes import FlightCondition, LinearAirfoil, TabulatedAirfoil
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import check_mach_scope
 from ventorum.geometry.lattice import VortexLattice, section_cl, section_cl_slope
+from ventorum.utils import memory
 from ventorum.utils.vec import cross3
 
 
@@ -298,7 +301,7 @@ def assemble_vlm(
     P = lattice.cp[umap.unknown_panels]
     tg = panel_targets(lattice, umap.unknown_panels)
     n_bc = lattice.normal_bc[umap.unknown_panels]
-    cache = lattice.kernel_cache if ground is None else None
+    cache = lattice.kernel_cache
     margin: dict = {}
     A = influence_matrix(P, n_bc, src, umap.n, tg, cache=cache, cache_key=("vlm", umap.symmetric),
                          ground=ground is not None, margin=margin)
@@ -354,10 +357,11 @@ def _vlm_matrix_key(condition: FlightCondition, ground: GroundPlane | None, wake
     return ("wake", np.asarray(wake_dir, dtype=float).tobytes(), g)
 
 
-# Largest stack of dense matrices of one chunk of solve_vlm_batch [bytes]: the
-# same default cap as the chunks of the ground-effect sweep
-# (ventorum.ground_effect.sweep._MAX_BATCH_BYTES, 256 MiB).
-_VLM_BATCH_BYTES = 256 * 1024 ** 2
+# Largest stack of dense matrices of one chunk of solve_vlm_batch [bytes]:
+# the shared default cap of ventorum.utils.memory, also used by the chunks of
+# the ground-effect sweep and of the lifting-line batch. The cap of one chunk
+# follows the available memory (ventorum.utils.memory).
+_VLM_BATCH_BYTES = memory.DEFAULT_BATCH_BYTES
 
 
 def solve_vlm(
@@ -401,7 +405,7 @@ def solve_vlm_batch(
     solved as below, and the results keep the order of the cases.
 
     Each system is assembled as in :func:`assemble_vlm` (with the kernel
-    cache of the lattice out of ground effect). The cases whose matrices
+    cache of the lattice). The cases whose matrices
     have the same inputs (:func:`_vlm_matrix_key`: the same wake direction
     and ground plane, for example the cases of the rate derivatives or a
     sweep with ``wake_alignment="body"``) share one matrix: it is assembled
@@ -411,7 +415,10 @@ def solve_vlm_batch(
     chunk is not larger than ``_VLM_BATCH_BYTES`` (256 MiB). A case with
     its own matrix gets the same result, to the last bit, as
     :func:`solve_vlm` for that case; a case that shares its matrix gets the
-    same result to round-off.
+    same result to round-off. In ground effect the batch keeps the real
+    fixed part of the matrix in a kernel cache of its own (one cache per
+    call, freed at the end), so its cases agree with :func:`solve_vlm` to
+    round-off.
 
     With *report_condition*, each matrix is factorised by
     :func:`lu_solve_with_condition` (one matrix at a time, no stack), and
@@ -442,6 +449,7 @@ def solve_vlm_batch(
                 out[k] = sol
         return out
     K, n = len(conditions), umap.n
+    memory.check_case_fits(16 * n * n, n, "vortex-lattice batch")
     rhs = np.empty((K, n))
     groups: dict[tuple, list[int]] = {}
     for k, (cond, ground) in enumerate(zip(conditions, grounds)):
@@ -449,10 +457,19 @@ def solve_vlm_batch(
         if group:
             rhs[k] = _vlm_rhs(lattice, umap, cond, ref_point)
         group.append(k)
+    # The real fixed part of a ground case does not depend on the ground
+    # plane, the wake direction or the flight speed. When the lattice has no
+    # kernel cache (a pure ground batch), give this call one: the matrices of
+    # its cases then share the assembled real fixed part (see assemble_vlm).
+    # The cache dies with the call, so a later call never reads stale values.
+    work = lattice
+    if lattice.kernel_cache is None and len(groups) > 1 and any(g is not None for g in grounds):
+        work = copy.copy(lattice)
+        work.kernel_cache = new_kernel_cache()
 
     def matrix(k: int) -> np.ndarray:
         # Assembly gives the right-hand side of the first case of this group.
-        A, rhs[k], _ = assemble_vlm(lattice, conditions[k], grounds[k], use_symmetry, wake_dirs[k], ref_point)
+        A, rhs[k], _ = assemble_vlm(work, conditions[k], grounds[k], use_symmetry, wake_dirs[k], ref_point)
         return A
 
     g = np.empty((K, n))
@@ -467,17 +484,20 @@ def solve_vlm_batch(
                  direct_solve_info(g[k], symmetric=umap.symmetric, condition_number=conds[k]))
                 for k in range(K)]
     single = [ks[0] for ks in groups.values() if len(ks) == 1]
-    step = max(1, _VLM_BATCH_BYTES // max(1, n * n * 8))
+    step = memory.chunk_size(8 * n * n, K, default=_VLM_BATCH_BYTES)
     for i0 in range(0, len(single), step):
         ks = single[i0:i0 + step]
-        A = np.empty((len(ks), n, n))
-        for j, k in enumerate(ks):
-            A[j] = matrix(k)
-        g[ks] = np.linalg.solve(A, rhs[ks][:, :, None])[:, :, 0]
+        # A failed allocation gives the estimate and the memory, not a bare numpy error.
+        with memory.allocation_guard("vortex-lattice batch", 16 * n * n * len(ks)):
+            A = np.empty((len(ks), n, n))
+            for j, k in enumerate(ks):
+                A[j] = matrix(k)
+            g[ks] = np.linalg.solve(A, rhs[ks][:, :, None])[:, :, 0]
     for ks in groups.values():
         if len(ks) > 1:
             # One LU factorisation for the right-hand sides of all cases of the group.
-            g[ks] = np.linalg.solve(matrix(ks[0]), rhs[ks].T).T
+            with memory.allocation_guard("vortex-lattice batch", 16 * n * n):
+                g[ks] = np.linalg.solve(matrix(ks[0]), rhs[ks].T).T
     return [(g[k][umap.panel_column], direct_solve_info(g[k], symmetric=umap.symmetric)) for k in range(K)]
 
 
@@ -860,6 +880,23 @@ def _stack_sources(sets: list[HorseshoeSet]) -> HorseshoeSet:
     )
 
 
+# Largest dense-matrix work of one chunk of the lifting-line batch [bytes]:
+# the shared default cap of ventorum.utils.memory (see _llt_batch_case_bytes).
+_LLT_BATCH_BYTES = memory.DEFAULT_BATCH_BYTES
+
+
+def _llt_batch_case_bytes(n: int) -> int:
+    """Return the bytes of one case of the lifting-line batch with *n* unknowns.
+
+    One case holds its velocity tensor ``(n, n, 3)`` [24 bytes per unknown
+    squared], its system matrix [8], the workspace of the dense solve of
+    that matrix [8], and, at the peak, the temporary of the influence matrix
+    and the temporaries of the einsum and of the solve. The measured peak of
+    one case is about 56 bytes per unknown squared, so the estimate is 56.
+    """
+    return 56 * int(n) * int(n)
+
+
 def solve_llt_linear_batch(
     lattice: VortexLattice,
     conditions: list[FlightCondition],
@@ -871,10 +908,13 @@ def solve_llt_linear_batch(
 ) -> list[tuple[np.ndarray, SolveInfo]] | None:
     """Solve the linear lifting line for K cases on the same lattice.
 
-    One kernel call gives the velocity tensors of all cases
+    One kernel call gives the velocity tensors of a chunk of cases
     (:func:`llt_velocity_tensors`) and one call of the dense solver solves
-    all systems. Each case gets the same result, to the last bit, as
-    :func:`solve_llt_linear` (without a kernel cache) for that case.
+    the systems of the chunk. The chunk keeps the velocity tensors and the
+    dense matrices below ``_LLT_BATCH_BYTES`` (see
+    :func:`_llt_batch_case_bytes`). Each case gets the same result, to the
+    last bit, as :func:`solve_llt_linear` (without a kernel cache) for that
+    case, and as the unchunked batch.
 
     With *report_condition*, each system is solved by
     :func:`lu_solve_with_condition` (one matrix at a time) and the
@@ -893,8 +933,8 @@ def solve_llt_linear_batch(
     if any(u is not umap for u in umaps):
         return None
     sd = _llt_strip_data(lattice, umap)
-    Vts = llt_velocity_tensors(lattice, umap, wake_dirs, grounds)
-    K, n = len(Vts), umap.n
+    K, n = len(conditions), umap.n
+    memory.check_case_fits(_llt_batch_case_bytes(n), n, "lifting-line batch")
 
     D = np.array([freestream_direction(c.alpha, c.beta) for c in conditions]).reshape(K, 3)
     diag = 2.0 * np.linalg.norm(cross3(D[:, None, :], sd["dl"]), axis=-1) / (sd["a0"] * sd["area"])
@@ -906,24 +946,40 @@ def solve_llt_linear_batch(
         else:
             diag[k], rhs[k] = _llt_onset_terms(sd, onset)
 
-    def system(k: int) -> np.ndarray:
-        return np.diag(diag[k]) - np.einsum("ijk,ik->ij", Vts[k], sd["normal"])
-
-    M = np.empty((K, n, n))
-    for k, Mk in enumerate(_map_cases(system, K, n)):
-        M[k] = Mk
+    # The cases are solved in chunks: the velocity tensors and the dense
+    # matrices of one chunk stay below _LLT_BATCH_BYTES. Each case does the
+    # same operations in every chunk, so the results do not depend on it.
+    step = memory.chunk_size(_llt_batch_case_bytes(n), K, default=_LLT_BATCH_BYTES)
     conds: list[float | None] = [None] * K
-    if report_condition:
-        g = np.empty((K, n))
-        for k in range(K):
-            g[k], conds[k] = lu_solve_with_condition(M[k], rhs[k])
-    else:
-        g = np.linalg.solve(M, rhs[:, :, None])[:, :, 0]
+    g = np.empty((K, n))
+    v_panel = None if "section" in sd else np.empty((K, lattice.n_panels, 3))
+    for k0 in range(0, K, step):
+        k1 = min(K, k0 + step)
+        # A failed allocation gives the estimate and the memory, not a bare numpy error.
+        with memory.allocation_guard("lifting-line batch", _llt_batch_case_bytes(n) * (k1 - k0)):
+            Vts = llt_velocity_tensors(lattice, umap, wake_dirs[k0:k1], grounds[k0:k1])
+
+            def system(j: int, Vts=Vts, k0=k0) -> np.ndarray:
+                return np.diag(diag[k0 + j]) - np.einsum("ijk,ik->ij", Vts[j], sd["normal"])
+
+            M = np.empty((k1 - k0, n, n))
+            for j, Mj in enumerate(_map_cases(system, k1 - k0, n)):
+                M[j] = Mj
+            if report_condition:
+                for j in range(k1 - k0):
+                    g[k0 + j], conds[k0 + j] = lu_solve_with_condition(M[j], rhs[k0 + j])
+            else:
+                g[k0:k1] = np.linalg.solve(M, rhs[k0:k1, :, None])[:, :, 0]
+            if v_panel is not None:
+                def contract(j: int, Vts=Vts, k0=k0) -> np.ndarray:
+                    return np.einsum("ijk,j->ik", Vts[j], g[k0 + j])
+
+                # Fill the panel velocity of each case now, so that the
+                # contracted velocities of all cases are not alive at the peak.
+                for j, v in enumerate(_map_cases(contract, k1 - k0, n)):
+                    v_panel[k0 + j] = _panel_velocity(lattice, umap, v)
     if "section" in sd:
         v_panel = _llt_force_velocity_batch(lattice, umap, wake_dirs, grounds, g)
-    else:
-        v_unknown = _map_cases(lambda k: np.einsum("ijk,j->ik", Vts[k], g[k]), K, n)
-        v_panel = _panel_velocity_batch(lattice, umap, np.array(v_unknown).reshape(K, n, 3))
     out = []
     for k in range(K):
         info = direct_solve_info(g[k], symmetric=umap.symmetric, condition_number=conds[k])

@@ -558,8 +558,12 @@ def test_ring_velocity_sum_pair_matches_separate_calls():
 
 @pytest.mark.slow
 def test_flap_march_parity():
-    """The flap march keeps its base results bit for bit."""
-    _assert_case("td_vlm_flap", exact=True)
+    """The flap march keeps its base results at round-off.
+
+    The fused wake kernels reorder the accumulation. Measured largest
+    relative difference against the base pins: 1.3e-15.
+    """
+    _assert_case("td_vlm_flap", rtol=1e-13)
 
 
 @pytest.mark.slow
@@ -580,8 +584,12 @@ def test_harmonic_parity():
 
 @pytest.mark.slow
 def test_free_flight_parity():
-    """The free-flight response keeps its base results bit for bit."""
-    _assert_case("free_flight", exact=True)
+    """The free-flight response keeps its base results at round-off.
+
+    The fused wake kernels reorder the accumulation. Measured largest
+    relative difference against the base pins: 1.4e-15.
+    """
+    _assert_case("free_flight", rtol=1e-13)
 
 
 @pytest.mark.slow
@@ -592,8 +600,12 @@ def test_relaxed_wake_parity():
 
 @pytest.mark.slow
 def test_pitch_march_parity():
-    """The pitch march keeps its base results bit for bit."""
-    _assert_case("td_vlm", exact=True)
+    """The pitch march keeps its base results at round-off.
+
+    The fused wake kernels reorder the accumulation. Measured largest
+    relative difference against the base pins: 2.2e-15.
+    """
+    _assert_case("td_vlm", rtol=1e-13)
 
 
 @pytest.mark.slow
@@ -604,8 +616,12 @@ def test_ground_march_parity():
 
 @pytest.mark.slow
 def test_gust_march_parity():
-    """The gust march keeps its base results bit for bit."""
-    _assert_case("td_vlm_gust", exact=True)
+    """The gust march keeps its base results at round-off.
+
+    The fused wake kernels reorder the accumulation. Measured largest
+    relative difference against the base pins: 1.7e-15.
+    """
+    _assert_case("td_vlm_gust", rtol=1e-13)
 
 
 def _assert_case_limits(case: str, parts: dict, monkeypatch, platform: dict) -> None:

@@ -326,7 +326,11 @@ Input validation refuses leading-edge sweep with magnitude at or above
 The size checks use the physical memory of the machine as the limit
 (`MAX_DENSE_MATRIX_BYTES = 16 * 1024**3` bytes when the memory is unknown).
 For lattice and panel solvers the limit applies to one dense float64 influence
-matrix. Other solver arrays need additional memory.
+matrix. Other solver arrays need additional memory. When the estimate is
+above the limit, Ventorum gives a `RuntimeWarning` and continues the solve
+(owner decision: warn and solve when memory is short). The solve can be
+slow, and the allocation can fail. A failed allocation gives a `MemoryError`
+with the estimate and the memory.
 
 - The lattice solver checks the sum of the panel counts before it builds
   the mesh. Each surface uses its own spanwise count if given. Otherwise
