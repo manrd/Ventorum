@@ -634,7 +634,10 @@ class _SectionDifference:
 
         The quantities not in *need* are returned as empty arrays.
         """
-        cache_key = (key, need)
+        # The perturbed value is part of the key: a central difference reads the
+        # same parameter at two values, and a key without the value would return
+        # the first evaluation for both and give a zero difference.
+        cache_key = (key, float(value), need)
         if cache_key in self.cache:
             return self.cache[cache_key]
         prep = self.prep

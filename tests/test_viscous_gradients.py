@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 
 import ventorum as vt
 from ventorum.core.datatypes import (
+    Aircraft,
     FlightCondition,
     LiftingSurface,
     LinearAirfoil,
@@ -168,3 +171,117 @@ def test_polars_are_required() -> None:
     with pytest.raises(ValueError, match="polars"):
         vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                      vlm_settings(), outputs=("CL",), wrt=("alpha",), coupling="v1")
+
+
+def tapered_swept_wing() -> LiftingSurface:
+    """Return a tapered swept wing (AR about 8, 20 deg of leading-edge sweep)."""
+    return LiftingSurface(
+        name="Wing", semi_span=3.0, sweep_le=np.radians(20.0),
+        sections=[WingSection(y_frac=0.0, chord=1.0), WingSection(y_frac=1.0, chord=0.5)],
+    )
+
+
+def make_slope_polar(slope: float = 5.5) -> TabulatedAirfoil:
+    """Return a stalling polar whose slope differs from the thin-airfoil section slope."""
+    alpha = np.radians(np.linspace(-10.0, 25.0, 141))
+    stall = np.radians(10.0)
+    cl = np.where(alpha <= stall, slope * alpha, slope * stall - 1.5 * (alpha - stall))
+    cd = np.where(alpha <= stall, 0.01 + 0.005 * alpha**2,
+                  0.01 + 0.005 * stall**2 + 0.4 * (alpha - stall))
+    cm = np.where(alpha <= stall, -0.1 - 0.05 * alpha, -0.1 - 0.05 * stall + 0.2 * (alpha - stall))
+    return TabulatedAirfoil(name="SlopePolar", alpha=alpha, Cl_data=cl, Cd_data=cd,
+                            Cm_data=cm, Re=1e6)
+
+
+def output_scalars(result: object, axes: str = "body") -> dict[str, float]:
+    """Return the five scalar outputs of one solve."""
+    totals = result.totals
+    moments = result.moments(axes)
+    return {
+        "CL": float(totals.CL),
+        "CD": float(totals.CD_total if totals.CD_total is not None else totals.CDi),
+        "Cm": float(moments["Cm"]),
+        "Cl": float(moments["Cl"]),
+        "Cn": float(moments["Cn"]),
+    }
+
+
+def assert_close_to_differences(label: str, difference: dict[str, float],
+                                adjoint: dict[str, float], outputs: tuple[str, ...],
+                                rtol: float = 1e-8) -> None:
+    """Assert that each adjoint value matches its central difference.
+
+    The scale is the larger of the two values, with an absolute floor of 1:
+    a derivative that vanishes (dCL/dV_inf) is checked as an absolute value.
+    """
+    for name in outputs:
+        fd = difference[name]
+        adj = float(adjoint[name])
+        scale = max(abs(fd), abs(adj), 1.0)
+        assert abs(adj - fd) <= rtol * scale, (label, name, adj, fd)
+
+
+@pytest.mark.slow
+def test_leaf_differences_match_central_differences() -> None:
+    """The adjoint matches central differences of solve_viscous with a 5.5 polar.
+
+    The polar slope differs from the section slope, so the central differences
+    of the section relation and of the correction column are measurable. A
+    cache key without the perturbed value gives zero for every leaf
+    difference and errors of 1e-3 to 5e-2.
+    """
+    aircraft = Aircraft(name="SingleWing", surfaces=[tapered_swept_wing()])
+    aircraft.compute_reference_values()
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(3.0), h=2.0)
+    settings = vlm_settings()
+    polar = make_slope_polar()
+    outputs = ("CL", "CD", "Cm", "Cl", "Cn")
+    gradient = vt.gradients(
+        aircraft, condition, settings, outputs=outputs,
+        wrt=("alpha", "beta", "V_inf", "h", "reference"), coupling="v1",
+        polars=polar, tol=1e-13,
+    )
+
+    def solve(ac: Aircraft, cond: FlightCondition) -> dict[str, float]:
+        return output_scalars(solve_viscous(ac, cond, settings, polar, model="vlm", tol=1e-13))
+
+    steps = {"alpha": 1e-5, "beta": 1e-5, "V_inf": 1e-3, "h": 2e-5}
+    for key, step in steps.items():
+        x0 = float(getattr(condition, key))
+        plus = solve(aircraft, dataclasses.replace(condition, **{key: x0 + step}))
+        minus = solve(aircraft, dataclasses.replace(condition, **{key: x0 - step}))
+        difference = {name: (plus[name] - minus[name]) / (2.0 * step) for name in outputs}
+        adjoint = {name: gradient.jacobian[name][key] for name in outputs}
+        assert_close_to_differences(key, difference, adjoint, outputs)
+
+    ref_point = np.asarray(aircraft.moment_reference(), dtype=float)
+    for key in ("S_ref", "b_ref", "c_ref"):
+        x0 = float(getattr(aircraft, key))
+        step = 1e-5 * abs(x0)
+
+        def at(value: float, k: str = key) -> dict[str, float]:
+            ac = aircraft.clone()
+            setattr(ac, k, value)
+            ac._auto_ref.discard(k)
+            return solve(ac, condition)
+
+        plus, minus = at(x0 + step), at(x0 - step)
+        difference = {name: (plus[name] - minus[name]) / (2.0 * step) for name in outputs}
+        adjoint = {name: gradient.jacobian[name]["reference"][key] for name in outputs}
+        assert_close_to_differences(key, difference, adjoint, outputs)
+    for k in range(3):
+        step = 1e-5 * float(aircraft.c_ref)
+
+        def at_point(value: float, kk: int = k) -> dict[str, float]:
+            ac = aircraft.clone()
+            point = ref_point.copy()
+            point[kk] = value
+            ac.ref_point = point
+            return solve(ac, condition)
+
+        plus, minus = at_point(ref_point[k] + step), at_point(ref_point[k] - step)
+        difference = {name: (plus[name] - minus[name]) / (2.0 * step) for name in outputs}
+        adjoint = {name: float(np.asarray(gradient.jacobian[name]["reference"]["ref_point"])
+                              .reshape(3)[k]) for name in outputs}
+        assert_close_to_differences(f"ref_point[{k}]", difference, adjoint, outputs)
+
