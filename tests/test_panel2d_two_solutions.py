@@ -406,19 +406,47 @@ def test_batch_carries_the_two_solution_details():
     assert res[0].details["two_solutions"]["trust_rating"] == "UNRELIABLE"
 
 
-def test_polar_source_and_table_drop_a_two_solution_angle():
-    """The live polar source drops the flagged angles and the table holds NaNs there.
+def test_polar_cache_keeps_the_two_solution_rating(tmp_path):
+    """A polar written to the disk cache reads back its two-solution rating."""
+    from ventorum.aero.polar_cache import PolarCache
+    from ventorum.core.datatypes import TabulatedAirfoil
 
-    The dropped angles become gaps of the polar, which the V1 coupling reads as
-    missing data (trust note).
+    polar = TabulatedAirfoil(
+        name="cached", alpha=np.radians([0.0, 2.0, 4.0]), Cl_data=np.array([0.1, 0.3, 0.5]),
+        Cd_data=np.array([0.01, 0.011, 0.012]), two_solution_rating=np.array([None, "UNRELIABLE", "MODERATE"],
+                                                                            dtype=object),
+    )
+    cache = PolarCache(tmp_path)
+    payload = {"test": "two solutions"}
+    cache.put(payload, polar)
+    back = cache.get(payload)
+    assert back is not None
+    np.testing.assert_array_equal(back.two_solution_rating, [None, "UNRELIABLE", "MODERATE"])
+
+
+@pytest.mark.slow
+def test_polar_source_keeps_a_two_solution_angle():
+    """The live polar keeps a flagged angle with the continuation value and carries the rating.
+
+    Closed NACA 4412, 160 panels, Re 1e6, sweep 0 to 8 deg. The sweep flags
+    2, 4 and 8 deg (the other start finds another converged solution at each).
+    8 deg is UNRELIABLE (dCl = 0.092); the others are below the graded limits.
+    Before this change the flagged angles were dropped and became gaps.
     """
     from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
     from ventorum.aero.polar_table import build_polar_table
 
     source = Ventorum2DPolarSource(cache=False, n_panels=160)
+    polar = source.polar(_sharp("4412", 160), 1e6, [0.0, 2.0, 4.0, 6.0, 8.0])
+    assert source.last_dropped == 0
+    assert polar.gap_mask is None
+    np.testing.assert_allclose(np.degrees(polar.alpha), [0.0, 2.0, 4.0, 6.0, 8.0], rtol=0.0, atol=1e-12)
+    assert polar.two_solution_rating[0] is None
+    assert polar.two_solution_rating[-1] == "UNRELIABLE"
+    assert polar.two_solution_angles() is not None
     table = build_polar_table(source, _sharp("4412", 160), [1e6], [0.0, 2.0, 4.0, 6.0, 8.0], workers=1)
-    assert source.last_dropped == 3
     row = table.at(1e6, 0.0)
-    assert row.has_gaps
-    np.testing.assert_array_equal(row.gap_mask, [True])
-    np.testing.assert_allclose(np.degrees(row.alpha), [0.0, 6.0], rtol=0.0, atol=1e-12)
+    assert not row.has_gaps
+    np.testing.assert_allclose(np.degrees(row.alpha), [0.0, 2.0, 4.0, 6.0, 8.0], rtol=0.0, atol=1e-12)
+    # 8 deg holds the continuation value of the sweep, not the cold-start value.
+    assert row.Cl(np.radians(8.0)) == pytest.approx(1.146169032830874, rel=1e-9)

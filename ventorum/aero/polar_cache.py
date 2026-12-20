@@ -28,9 +28,10 @@ from ventorum.core.datatypes import TabulatedAirfoil
 def _polar_to_dict(polar: TabulatedAirfoil) -> dict[str, Any]:
     """Serialise a TabulatedAirfoil to plain JSON types (angles in [rad]).
 
-    The circulation lift and the gap mask are stored under the keys
-    ``"Cl_circulation"`` and ``"gap_mask"`` only when the polar has them,
-    so a polar without them gives the same file as before.
+    The circulation lift, the gap mask and the two-solution rating are
+    stored under the keys ``"Cl_circulation"``, ``"gap_mask"`` and
+    ``"two_solution_rating"`` only when the polar has them, so a polar
+    without them gives the same file as before.
     """
     out = {
         "name": polar.name,
@@ -48,14 +49,17 @@ def _polar_to_dict(polar: TabulatedAirfoil) -> dict[str, Any]:
         out["Cl_circulation"] = np.asarray(polar.Cl_circulation_data, dtype=float).tolist()
     if polar.gap_mask is not None:
         out["gap_mask"] = np.asarray(polar.gap_mask, dtype=bool).tolist()
+    if polar.two_solution_rating is not None:
+        out["two_solution_rating"] = [None if v is None else str(v) for v in polar.two_solution_rating]
     return out
 
 
 def _polar_from_dict(data: dict[str, Any]) -> TabulatedAirfoil:
     """Rebuild a TabulatedAirfoil from :func:`_polar_to_dict` output.
 
-    A file without the keys ``"Cl_circulation"`` or ``"gap_mask"`` gives a
-    polar without circulation lift data or without a gap mask.
+    A file without the keys ``"Cl_circulation"``, ``"gap_mask"`` or
+    ``"two_solution_rating"`` gives a polar without circulation lift data,
+    without a gap mask or without two-solution flags.
     """
     return TabulatedAirfoil(
         name=data.get("name", ""),
@@ -75,6 +79,11 @@ def _polar_from_dict(data: dict[str, Any]) -> TabulatedAirfoil:
             None
             if data.get("gap_mask") is None
             else np.asarray(data["gap_mask"], dtype=bool)
+        ),
+        two_solution_rating=(
+            None
+            if data.get("two_solution_rating") is None
+            else np.asarray(data["two_solution_rating"], dtype=object)
         ),
     )
 

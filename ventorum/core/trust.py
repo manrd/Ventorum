@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from ventorum.panel3d.mesh import PanelMesh
 
 from ventorum.core.datatypes import (
+    TRUST_RATING_ORDER,
     DiscretizedSurface,
     FlightCondition,
     LiftingSurface,
@@ -2399,10 +2400,6 @@ def tip_edge_suction_note() -> str:
     )
 
 
-#: Order of the trust ratings, from the worst to the best.
-TRUST_RATING_ORDER = ("UNRELIABLE", "LOW", "MODERATE", "HIGH")
-
-
 def stepped_trust_minimum(results: Sequence, labels: Sequence[str]) -> dict | None:
     """Return the stepped case of a difference with the lowest trust, when it is lower than the base trust.
 
@@ -3303,18 +3300,27 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
 _ONSET_NAMES = ("u", "v", "w", "p", "q", "r")
 
 
+def _lower_rating_one_step(score, penalties, name):
+    """Lower a score by one rating band and record the change in *penalties* [name].
+
+    Use the lower limit of the next band on the existing score scale [-].
+    Keep an UNRELIABLE rating (the loop does nothing below the LOW limit).
+    """
+    for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
+                         (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
+        if score >= limit:
+            penalties[name] = score - lower
+            return lower
+    return score
+
+
 def _pressure_kutta_note_score(score, penalties):
     """Lower the rating one band for reverse flow from a panel solve.
 
     Use the lower limit of the next band on the existing score scale [-].
     Keep an UNRELIABLE rating. Count the warning once per condition.
     """
-    for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
-                         (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
-        if score >= limit:
-            penalties["pressure_kutta_reverse_flow"] = score - lower
-            return lower
-    return score
+    return _lower_rating_one_step(score, penalties, "pressure_kutta_reverse_flow")
 
 
 def morino_kutta_note(kutta_residual: float | None = None) -> str:
@@ -4228,6 +4234,18 @@ def _evaluate_aerodynamic_trust_case(
         range_pen = 0.30 * min(1.0, max(coverage["gap_span"], coverage["gap_lift"]))
     penalties["polar_range"] = range_pen
 
+    # 3b2. Two converged solutions at a closed sharp edge of a section polar -----------------
+    # Same strength as a gap read of the rule above: the fraction of span or of absolute
+    # lift that reads a load which depends on the start route of its source. The polar
+    # entry is set by the viscous coupling (see _StripPolars.two_solution_note).
+    two = None if polar is None else polar.get("two_solution")
+    if two is not None:
+        two_pen = 0.30 * min(1.0, max(float(two.get("hard_span", 0.0)), float(two.get("hard_lift", 0.0))))
+        if two_pen > 0.0:
+            penalties["polar_two_solution"] = two_pen
+        if two.get("note"):
+            warnings.append(str(two["note"]))
+
     # A model point can be inside the table and outside the source data.
     # Fourier reads drag and moment at zero lift, not at the strip angle.
     if polar is not None and "completion_mask" in polar and solver != "fourier":
@@ -4480,6 +4498,9 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
+    if two is not None and int(two.get("soft_reads", 0)) > 0:
+        # A flag below the UNRELIABLE level lowers the rating one step.
+        score = _lower_rating_one_step(score, penalties, "two_solution_rating")
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)
     if score >= RATING_SCORE_HIGH:

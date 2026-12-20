@@ -846,6 +846,54 @@ def test_polar_dict_key_without_match_is_refused(model):
                       model=model, tol=1e-10)
 
 
+def _rated_polar(rating, flag_deg=(4.0, 8.0)) -> TabulatedAirfoil:
+    """Return a section polar with a two-solution rating at the given angles (deg)."""
+    alpha = np.radians(np.linspace(-12.0, 16.0, 57))
+    ratings = np.array([None] * alpha.size, dtype=object)
+    if rating is not None:
+        for angle in flag_deg:
+            ratings[int(np.argmin(np.abs(np.degrees(alpha) - angle)))] = rating
+    return TabulatedAirfoil(
+        name="Sharp section Re=1e6", alpha=alpha, Cl_data=2.0 * np.pi * np.sin(alpha),
+        Cd_data=0.008 + 0.01 * alpha**2, Cm_data=-0.05 * np.ones(alpha.size),
+        two_solution_rating=None if rating is None else ratings,
+    )
+
+
+@pytest.mark.parametrize("model", ["vlm", "panel3d"])
+def test_two_solution_flag_of_the_polar_lowers_the_trust(model):
+    """A hard flag adds the gap-strength penalty; a soft flag lowers the rating one step.
+
+    The loads do not change: only the trust, its factors and the note do.
+    """
+    from ventorum.core.datatypes import TRUST_RATING_ORDER
+
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(6.0))
+    settings = _key_settings(model)
+    base = solve_viscous(_named_thick_wing(), cond, settings, _rated_polar(None), model=model, tol=1e-10)
+    hard = solve_viscous(_named_thick_wing(), cond, settings, _rated_polar("UNRELIABLE"), model=model, tol=1e-10)
+    soft = solve_viscous(_named_thick_wing(), cond, settings, _rated_polar("MODERATE"), model=model, tol=1e-10)
+    assert hard.totals.CL == base.totals.CL and soft.totals.CL == base.totals.CL
+    # The hard penalty has the strength of the polar range rule.
+    coverage = hard.details["polar_coverage"]
+    expected = 0.30 * min(1.0, max(coverage["two_span"], coverage["two_lift"]))
+    assert expected > 0.0
+    assert hard.totals.trust.factors["polar_two_solution"] == pytest.approx(expected)
+    assert soft.details["polar_coverage"].get("two_span") is None
+    for result in (hard, soft):
+        assert result.details["two_solution_strips"].any()
+        assert any("two-solution flagged end" in w and "Sharp section" in w and "deg" in w
+                   for w in result.totals.trust.warnings)
+    # The soft flag lowers the rating one step, unless the base is already UNRELIABLE.
+    order = TRUST_RATING_ORDER
+    if order.index(base.totals.trust.rating) > 0:
+        assert order.index(soft.totals.trust.rating) == order.index(base.totals.trust.rating) - 1
+        assert "two_solution_rating" in soft.totals.trust.factors
+    else:
+        assert soft.totals.trust.rating == "UNRELIABLE"
+    assert "polar_two_solution" not in soft.totals.trust.factors
+
+
 @pytest.mark.parametrize("model", ["vlm", "llt", "panel3d"])
 def test_polar_dict_fallback_has_a_trust_note(model):
     """Strips without a dict entry use their section airfoil and the result says so."""

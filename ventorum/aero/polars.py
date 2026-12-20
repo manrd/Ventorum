@@ -188,7 +188,8 @@ class CompletedPolar(TabulatedAirfoil):
 
     def clone(self) -> CompletedPolar:
         """Copy both the coefficients and the point labels."""
-        fields = ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data", "gap_mask", "completion_model")
+        fields = ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data", "gap_mask", "completion_model",
+                  "two_solution_rating")
         return replace(self, **{key: np.copy(getattr(self, key)) for key in fields if getattr(self, key) is not None})
 
     def _compute_linear_fit(self) -> None:
@@ -317,10 +318,16 @@ def complete_post_stall(
         return None if values is None else np.concatenate((left[i][::-1], values, right[i]))
 
     gaps = None if polar.gap_mask is None else np.pad(polar.gap_mask, (len(left[0]), len(right[0])))
+    ratings = polar._prepared_two_solution
+    if ratings is not None:
+        # The added model points carry no two-solution flag.
+        ratings = np.concatenate((np.full(len(left[0]), None, dtype=object), ratings,
+                                  np.full(len(right[0]), None, dtype=object)))
     return CompletedPolar(
         name=polar.name, Re=polar.Re, alpha=extend(0, alpha), Cl_data=extend(1, cl),
         Cd_data=extend(2, cd), Cm_data=extend(3, cm), Cl_circulation_data=extend(4, polar._prepared_circulation),
         gap_mask=gaps, completion_model=extend(5, np.full(len(alpha), "")),
+        two_solution_rating=ratings,
         completion_source=(f"{polar.name}, Kirchhoff (Thwaites 1960, Leishman and Beddoes 1989), "
                            f"Viterna and Corrigan 1982, Rayleigh 1876, AR={ar:g}, "
                            f"Cd_max={maximum:g}, blend={blend_deg:g} deg"),

@@ -190,10 +190,12 @@ The reason of each converged angle of a closed sharp edge then ends with
 never checked and gets no note. The option does not change the loads.
 
 A polar sweep keeps the solution of the continuation from the neighbouring
-converged angle. The live 2D polar source then drops a flagged angle like a
-non-converged one: its table interval becomes a gap, and the V1 coupling
-reports missing data in its trust note. `build_polar_table` stores a NaN at
-the dropped angle.
+converged angle. The live 2D polar source keeps a flagged angle with that
+solution and carries its rating in `two_solution_rating`. The V1 coupling
+adds a trust note that names the surface, the section polar and the
+flagged angles, and it lowers the trust of the strips that read an
+interval with a flagged end. `build_polar_table` stores the value of the
+flagged angle (a table has no rating field).
 
 The check finds a second solution only when the tried route reaches it. It
 cannot prove that a solution is unique. Its work is in

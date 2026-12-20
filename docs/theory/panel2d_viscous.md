@@ -1012,9 +1012,16 @@ An other solution that fails an acceptance test is recorded as
 That work is not part of the public work
 counters. It can be a large part of the cost of a closed sharp-edge solve
 (the check solves the case at least once more). A polar sweep keeps the
-solution of the continuation from the neighbouring angle; the live 2D
-polar source drops a flagged angle, so its interval becomes a gap and the
-V1 coupling reports missing data in its trust note. An array result has
+solution of the continuation from the neighbouring angle. The live 2D
+polar source keeps a flagged angle with that solution: the polar field
+`two_solution_rating` holds the rating of each flagged angle
+(`TabulatedAirfoil`), and no gap is made for it. The V1 coupling adds a
+trust note that names the surface, the section polar and the flagged
+angles. A strip that reads an interval with a flagged end gets the
+penalty of the polar range rule at the UNRELIABLE level (0.30 times the
+larger fraction of span or absolute lift), or a rating one step lower at
+a smaller level. A `PolarTable` keeps the loads of the flagged angles but
+not the rating. An array result has
 `details = {}` when no angle has details, and one dict per angle otherwise.
 
 The check finds a second solution only when the tried route reaches it.

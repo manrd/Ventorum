@@ -93,11 +93,12 @@ from ventorum.panel2d.viscous import (
 
 #: Start texts of the notes of :func:`ventorum.panel2d.viscous.row_from_result` that
 #: mark a converged angle whose loads must not be used: a near-wake sawtooth (a
-#: probable false branch with too little circulation), a transition point outside
-#: its interval and a closed sharp trailing edge with two converged solutions
-#: (their loads depend on the start route). The polar drops such an angle like a
-#: non-converged one.
-_UNUSABLE_NOTES = ("near-wake sawtooth", "transition rule:", TWO_SOLUTION_NOTE)
+#: probable false branch with too little circulation) and a transition point outside
+#: its interval. The polar drops such an angle like a non-converged one. A closed
+#: sharp trailing edge with two converged solutions is not dropped: the polar keeps
+#: the solution that the sweep reached by continuation and carries the flag (see
+#: :attr:`ventorum.core.datatypes.TabulatedAirfoil.two_solution_rating`).
+_UNUSABLE_NOTES = ("near-wake sawtooth", "transition rule:")
 
 #: End of the polar name when the polar comes from deflection continuation.
 _CONTINUATION_MARK = "; deflection continuation"
@@ -389,6 +390,37 @@ def _source_warning(note):
     warnings.warn(message, type(note), stacklevel=2)
 
 
+def _two_solution_rating(res, index: int) -> str | None:
+    """Return the two-solution trust rating of result row *index*, or None.
+
+    Read the rating from ``details["two_solutions"]``. A result without
+    details (a reduced row set) falls back to the note text.
+    """
+    details = getattr(res, "details", None)
+    if isinstance(details, list):
+        entry = details[index] if index < len(details) else {}
+    elif isinstance(details, dict):
+        entry = details
+    else:
+        entry = {}
+    two = entry.get("two_solutions") if isinstance(entry, dict) else None
+    if isinstance(two, dict) and two.get("trust_rating") is not None:
+        return str(two["trust_rating"])
+    reasons = getattr(res, "reason", None)
+    if reasons is None or isinstance(reasons, str):
+        reasons = [reasons or ""]
+    reason = str(reasons[index]) if index < len(reasons) else ""
+    if TWO_SOLUTION_NOTE not in reason:
+        return None
+    return "UNRELIABLE" if "Trust rating UNRELIABLE" in reason else "MODERATE"
+
+
+def _two_solution_ratings(res, keep) -> np.ndarray | None:
+    """Return the two-solution rating of each kept row (None if no row is flagged)."""
+    ratings = np.array([_two_solution_rating(res, int(i)) for i in keep], dtype=object)
+    return None if all(v is None for v in ratings) else ratings
+
+
 class _SectionDiagnostics:
     """Match the message and category of a 2D diagnostic in a local warning filter.
 
@@ -541,7 +573,7 @@ def _strip_batch(jobs, angles, coupled=False) -> list[_SourcePolar] | None:
             res = SimpleNamespace(**{
                 name: [getattr(row, name) for row in group]
                 for name in ("alpha", "Cl", "Cl_circulation", "Cd", "Cm", "converged", "reason")
-            })
+            }, details=[getattr(row, "details", {}) for row in group])
         results.append((res, issued))
 
     # Each request keeps its own provider, input geometry and retry.
@@ -796,9 +828,11 @@ class Ventorum2DPolarSource:
         TabulatedAirfoil
             The section polar over the converged requested angles. Angles
             are in radians. Non-converged angles are dropped, and also
-            converged angles whose reason holds a near-wake sawtooth note,
-            a transition rule note or a two-solution note of a closed sharp
-            trailing edge (their loads must not be used). The
+            converged angles whose reason holds a near-wake sawtooth note
+            or a transition rule note (their loads must not be used). An
+            angle of a closed sharp trailing edge with two converged
+            solutions stays, with the solution that the sweep reached by
+            continuation; its trust rating is in `two_solution_rating`. The
             polar name states the Newton tolerance ``tol`` of the solve
             (default 1e-6, the default of :func:`solve_viscous`); the
             tolerance is also in the options of
@@ -1000,6 +1034,7 @@ class Ventorum2DPolarSource:
             Re=re_val,
             Cl_circulation_data=res_circ[keep],
             gap_mask=gap_mask(unique_req, kept_alphas) if dropped else None,
+            two_solution_rating=_two_solution_ratings(res, keep),
         )
 
         if sweep.payload is not None and self._cache is not None:

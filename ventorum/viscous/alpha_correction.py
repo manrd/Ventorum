@@ -571,6 +571,7 @@ class _StripPolars:
         self.last_fallback = np.zeros(0, dtype=bool)
         self.last_steep = np.zeros(0, dtype=bool)
         self.last_components: list[list[Any]] = []
+        self.last_surface_names: list[str] = []
 
     def _force_polar(self, i, polar):
         """Keep the lift and drag laws when a moment coefficient is not finite."""
@@ -727,6 +728,80 @@ class _StripPolars:
                               sum(self._polar_counts.get(k, 1) for k, p in polars.items()
                                   if getattr(p, "has_gaps", False)))
 
+    def two_solution_flags(self, alpha_v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Flag reads [rad] in an interval with a two-solution flagged end of a strip polar.
+
+        A strip reads the interval between the two nearest table angles of
+        each polar that it uses. A flag at either end makes the read depend on
+        the start route of the 2D solve.
+
+        Parameters
+        ----------
+        alpha_v : np.ndarray
+            Angle [rad] at which each strip of the last :meth:`resolve`
+            call reads its polar.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            ``flagged`` (a flag of any level) and ``unreliable`` (a flag at
+            the UNRELIABLE level), one bool per strip.
+        """
+        n = len(alpha_v)
+        flagged = np.zeros(n, dtype=bool)
+        unreliable = np.zeros(n, dtype=bool)
+        for i, (parts, angle) in enumerate(zip(self.last_components, alpha_v)):
+            for p in parts:
+                rating = p.two_solution_rating_at(float(angle)) if isinstance(p, TabulatedAirfoil) else None
+                if rating is None:
+                    continue
+                flagged[i] = True
+                if rating == "UNRELIABLE":
+                    unreliable[i] = True
+        return flagged, unreliable
+
+    def two_solution_note(self, alpha_v: np.ndarray) -> str | None:
+        """Return the trust note of the strips that read a two-solution flagged interval, or None.
+
+        The note names each section polar that a strip reads and its flagged
+        angles [deg], with their ratings.
+
+        Parameters
+        ----------
+        alpha_v : np.ndarray
+            Angle [rad] at which each strip of the last :meth:`resolve`
+            call reads its polar.
+
+        Returns
+        -------
+        str or None
+            The note, or None when no strip reads an interval with a
+            flagged end.
+        """
+        flagged, unreliable = self.two_solution_flags(alpha_v)
+        if not np.any(flagged):
+            return None
+        lines = []
+        seen = set()
+        for parts in self.last_components:
+            for p in parts:
+                if id(p) in seen or not isinstance(p, TabulatedAirfoil):
+                    continue
+                ends = p.two_solution_angles()
+                if ends is None:
+                    continue
+                seen.add(id(p))
+                angles, ratings = ends
+                text = ", ".join(f"{np.degrees(a):g} deg ({r})" for a, r in zip(angles, ratings))
+                lines.append(f"{p.name.split(' Re=')[0]}: {text}")
+        level = ("the UNRELIABLE level" if unreliable.any() else "a lower level (one rating step)")
+        names = sorted({self.last_surface_names[i] for i in np.flatnonzero(flagged)
+                        if i < len(self.last_surface_names)})
+        where = f" (surfaces {', '.join(names)})" if names else ""
+        return (f"{int(flagged.sum())} of {len(alpha_v)} strips read a section polar interval with a "
+                f"two-solution flagged end at {level}{where}: {'; '.join(lines)}. The loads at a flagged "
+                "angle depend on the start route of the 2D solve.")
+
     def extend(self, polars, alpha_v, *, circulation=False):
         """Extend live inputs at uncovered strip angles [rad]. Rebuild affected blends."""
         reads = {}
@@ -804,6 +879,7 @@ class _StripPolars:
         """
         self.check_keys(lattice)
         n = len(strips)
+        self.last_surface_names = [str(self.aircraft.surfaces[int(lattice.strip_surface[s])].name) for s in strips]
         self.last_fallback = np.zeros(n, dtype=bool)
         self.last_steep = np.zeros(n, dtype=bool)
         self.last_components = [[] for _ in range(n)]
@@ -3204,9 +3280,15 @@ def _solve_condition(
             res_notes.append(sol["continuation_note"])
         held = full(sol_outside, dtype=bool)
         gap = full(resolver.gap_flags(sol["alpha_v"]), dtype=bool) & ~held
-        coverage = strip_coverage(lattice.width, loads.spanwise, held, gap)
+        two_flags, two_unreliable = resolver.two_solution_flags(sol["alpha_v"])
+        two_flags, two_unreliable = full(two_flags, dtype=bool), full(two_unreliable, dtype=bool)
+        two_note = resolver.two_solution_note(sol["alpha_v"])
+        coverage = strip_coverage(lattice.width, loads.spanwise, held, gap,
+                                  extra={"two": two_unreliable} if two_unreliable.any() else None)
         if np.any(held | gap):
             res_notes.append(polar_coverage_note(coverage))
+        if two_note is not None:
+            res_notes.append(two_note)
         polar = None
         if limits is not None:
             cl_strip = np.empty(lattice.n_strips)
@@ -3217,6 +3299,12 @@ def _solve_condition(
             polar = polar_stats(limits, cl_strip, ae_strip)
             if polar is not None:
                 polar["coverage"] = coverage
+        if polar is not None and two_note is not None:
+            # The trust rules read the flag from the polar record.
+            polar["two_solution"] = {"hard_span": coverage.get("two_span", 0.0),
+                                     "hard_lift": coverage.get("two_lift", 0.0),
+                                     "soft_reads": int((two_flags & ~two_unreliable).sum()),
+                                     "note": two_note}
         trust_inputs = dict(
             AR=lattice.geom_cache["main_aspect_ratio"],
             surfaces=None,
@@ -3288,6 +3376,8 @@ def _solve_condition(
             "outside_table_strips": held,
             "polar_gap_strips": gap,
             "polar_coverage": coverage,
+            **({"two_solution_strips": two_flags, "two_solution_unreliable_strips": two_unreliable}
+               if two_flags.any() else {}),
             "polar_extended": extended,
             "strip_flags": list(full(flags, dtype=object)),
             "non_unique": non_unique,
@@ -4509,6 +4599,8 @@ class _PanelCoupling:
                 state["invalid_cm"] = self.resolver.last_invalid_cm
             state["gap_note"] = self.resolver.gap_note(state["alpha_v"])
             state["gap"] = self.resolver.gap_flags(state["alpha_v"])
+            state["two_flags"], state["two_unreliable"] = self.resolver.two_solution_flags(state["alpha_v"])
+            state["two_note"] = self.resolver.two_solution_note(state["alpha_v"])
             state["extended"] = extended
             state.pop("jac")
             state.pop("dc")
@@ -4704,11 +4796,16 @@ class _PanelCoupling:
             res.residual_history = state["hist"].copy()
             held = self.full(stall_outside)
             gap = self.full(state["gap"]) & ~held
-            coverage = strip_coverage(self.width, res.spanwise, held, gap)
+            two_flags = np.asarray(self.full(state["two_flags"]), dtype=bool)
+            two_unreliable = np.asarray(self.full(state["two_unreliable"]), dtype=bool)
+            coverage = strip_coverage(self.width, res.spanwise, held, gap,
+                                      extra={"two": two_unreliable} if two_unreliable.any() else None)
             if np.any(held | gap):
                 res.details["notes"].append(polar_coverage_note(coverage))
             if state["gap_note"] is not None:
                 res.details["notes"].append(state["gap_note"])
+            if state["two_note"] is not None:
+                res.details["notes"].append(state["two_note"])
             if state["extended"]:
                 res.details["notes"].append(extension_note(state["extended"]))
             res.details.update(
@@ -4724,6 +4821,8 @@ class _PanelCoupling:
                 trailing_edge_pressure_jump=state["jump"].copy(),
                 post_stall=bool(np.any(stall_post)), post_stall_strips=self.full(stall_post),
                 outside_table_strips=held, polar_gap_strips=gap, polar_coverage=coverage,
+                **({"two_solution_strips": two_flags, "two_solution_unreliable_strips": two_unreliable}
+                   if two_flags.any() else {}),
                 polar_extended=state["extended"],
                 strip_flags=list(self.full(_strip_flag_names(stall_post, stall_outside))),
                 non_unique=bool(branches), branch_search_runs=branch_runs,
@@ -4745,6 +4844,12 @@ class _PanelCoupling:
             stats = polar_stats(limits, self.full(state["cl"]), av)
             if stats is not None:
                 stats["coverage"] = coverage
+                if state["two_note"] is not None:
+                    # The trust rules read the flag from the polar record.
+                    stats["two_solution"] = {"hard_span": coverage.get("two_span", 0.0),
+                                             "hard_lift": coverage.get("two_lift", 0.0),
+                                             "soft_reads": int((two_flags & ~two_unreliable).sum()),
+                                             "note": state["two_note"]}
             res.totals.trust = evaluate_aerodynamic_trust(
                 AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,
                 CL=res.totals.CL, CDi=res.totals.CDi, CD_total=res.totals.CD_total,
