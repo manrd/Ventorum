@@ -517,9 +517,9 @@ def test_pressure_kutta_cambered_wing(deg):
 
     Measured with the default grid (AR 4, 2 spanwise and 20 chordwise
     panels, NACA 2412): the pressure condition removes the trailing-edge
-    pressure jump of the Morino condition (about 4e-3) and changes CL by
-    up to 2e-3, Cm by up to 9e-4 and CDp by less than 4e-5. The bounds
-    below are ten times those measured changes.
+    pressure jump of the Morino condition (3.1e-3 to 1.9e-2) and changes
+    CL by up to 5.3e-3, Cm by up to 2.9e-3 and CDp by up to 2.8e-5. The
+    bounds below keep a margin of at least 3 over those measured changes.
     """
     flow = replace(FLOW, alpha=np.radians(deg))
     wing = _wing(ar=4, shape=airfoil("2412", closed_te=True))

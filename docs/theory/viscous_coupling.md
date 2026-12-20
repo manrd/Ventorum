@@ -358,11 +358,11 @@ With zero transpiration the iteration is the pressure Kutta solve of the
 steady panel solver. Its doublets, wake strengths and pressures agree to
 round-off ([V2 user guide](../user/how_to_panel3d.md#use-strip-boundary-layers)).
 On the cambered NACA 2412 wing at 0, 4 and 8 deg, the pressure condition
-changed $C_L$ by at most $2\times10^{-3}$, $C_m$ by at most
-$9\times10^{-4}$ and $C_{D_p}$ by less than $4\times10^{-5}$ against V2 with
+changed $C_L$ by at most $5.4\times10^{-3}$, $C_m$ by at most
+$2.9\times10^{-3}$ and $C_{D_p}$ by at most $2.9\times10^{-5}$ against V2 with
 the Morino condition. Its wake correction removes the trailing-edge pressure
-jump of the Morino solution (about $4\times10^{-3}$ on that mesh) and keeps
-the same boundary-layer model.
+jump of the Morino solution (from $3.1\times10^{-3}$ to $1.9\times10^{-2}$ on
+that mesh) and keeps the same boundary-layer model.
 
 ### Start a swept strip
 
