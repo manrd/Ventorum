@@ -122,7 +122,7 @@ Transforming to global coordinates yields:
 
 ### Far-field multipole expansions
 
-A pair of a target and a panel uses the far-field formulas when the distance $r = \|\mathbf{x} - \mathbf{p}_c\|$ from the area centroid $\mathbf{p}_c$ of the panel exceeds `far_ratio` times the panel diameter $D = \max_{i < j} \|\mathbf{p}_i - \mathbf{p}_j\|$ (default `far_ratio = 5`). The far-field formulas are the Taylor (Cartesian multipole) expansion of $1/\|\mathbf{x} - \mathbf{y}\|$ about $\mathbf{p}_c$, integrated over the panel, up to the second moments of area (the derivation of the Cartesian multipole expansion is in Jackson 1999, section 4.1).
+A pair of a target and a panel uses the far-field formulas when the distance $r = \|\mathbf{x} - \mathbf{p}_c\|$ from the area centroid $\mathbf{p}_c$ of the panel exceeds `far_ratio` times the panel diameter $D = \max_{i < j} \|\mathbf{p}_i - \mathbf{p}_j\|$ (solver default `far_ratio = 6`; the kernel functions default to 5). The far-field formulas are the Taylor (Cartesian multipole) expansion of $1/\|\mathbf{x} - \mathbf{y}\|$ about $\mathbf{p}_c$, integrated over the panel, up to the second moments of area (the derivation of the Cartesian multipole expansion is in Jackson 1999, section 4.1).
 
 With $\mathbf{y} = \mathbf{p}_c + \mathbf{s}$ on the panel and $\mathbf{r} = \mathbf{x} - \mathbf{p}_c$:
 
@@ -163,6 +163,17 @@ For a parallelogram the third moments are zero (point symmetry about $\mathbf{p}
 Why the second moments are necessary: the switch distance is a fixed multiple of the panel diameter. On a refined mesh, more of the surface is in the far set of each target, and the far-set panels at a few diameters from the target carry a relative error that does not decrease with the panel size. The panels of a rectangular wing are parallelograms, so for them the area centroid alone changes nothing. With the point singularities alone, the lift of an aspect-ratio-6 rectangular wing moved away from the exact-integration value as the spanwise panel count grew, in free air and more in ground effect. With the second moments, `tests/test_panel3d_far_field.py` holds this difference below a small bound from 8 to 64 spanwise panels per semi-span.
 
 Setting `far_ratio = np.inf` disables the far-field formulas and computes exact integrals everywhere.
+
+Measured accuracy on the test set (AR 4, 8 and 16; NACA 0012 and 2412; 4 deg; free air and h/c 0.2 and 0.1; 20 to 160 spanwise panels; 40 chordwise panels). The values are the largest relative differences to exact integration ($\text{ratio} = \infty$) in %:
+
+| `far_ratio` | largest CL | largest Cm | largest CDi |
+| --- | --- | --- | --- |
+| 5 | 0.071 | 0.273 | 0.074 |
+| 6 (default) | 0.029 | 0.092 | 0.031 |
+| 7 | 0.011 | 0.036 | 0.012 |
+| 8 | 0.005 | 0.015 | 0.005 |
+
+Ratio 5 fails the 0.2 % rule in Cm (the free-air Cm of the AR 8 wing at 160 spanwise panels); 6, 7 and 8 meet it. At ratio 6 the differences by group are: free air 0.0017 % in CL, 0.0918 % in Cm and 0.0033 % in CDi; h/c 0.2 0.0044 %, 0.0347 % and 0.0073 %; h/c 0.1 0.0291 %, 0.0221 % and 0.0308 %. `tests/test_panel3d_far_field.py` holds the rule.
 
 ## Surface meshes and geometry
 

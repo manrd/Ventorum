@@ -101,7 +101,7 @@ def test_far_field_note_ground_with_finite_far_ratio():
     trust_warns = res.totals.trust.warnings
     assert PANEL3D_FAR_FIELD_GROUND_NOTE in trust_warns
     assert PANEL3D_FAR_FIELD_GROUND_NOTE in res.details["notes"]
-    assert any("exact integration within about 0.01 %" in w and "ground" in w for w in trust_warns)
+    assert any("exact integration within about 0.03 %" in w and "ground" in w for w in trust_warns)
     assert any("far_ratio=inf" in w for w in trust_warns)
 
 
