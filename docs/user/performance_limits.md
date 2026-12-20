@@ -513,9 +513,16 @@ peak, not from a fit:
 
 The work space grows with the square of the unknown count, so a mesh with
 twice the unknowns needs about four times the memory. The early check before a
-mesh is built counts one dense float64 matrix of the full panel count, without
-symmetry (the symmetry is known only when the lattice exists); the solve
-checks the real work space before it assembles.
+mesh is built counts the smallest work space that the geometry allows: the
+smallest per-solver count of dense matrices, with the symmetry fold when every
+surface is symmetric. So it never warns before a real solve would need the
+memory. The solve checks its real work space before it assembles.
+
+The estimate is for one case. A batch of several cases can peak higher than one
+case (the VLM batch stacks the matrices of its chunk), but the batch is bounded
+by the batch cap below, not by this estimate: the cap is at most 256 MiB, or
+one eighth of the available memory, so the stack of a batch does not grow with
+the number of cases.
 
 ## Batch memory caps
 
