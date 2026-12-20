@@ -271,10 +271,16 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         The first case starts from *start* (None: the linear solution) and
         gets *asymmetric_seed*. The cases are solved one at a time on the CPU,
         because the batch entry point has no start value for its first case.
+        A non-zero seed keeps the symmetry fold off for every case.
         """
         rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
         S, b, c = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
         main = aircraft.main_surface_index()
+        if asymmetric_seed > 0.0:
+            # Keep the symmetry fold off for the whole pass, not only the
+            # first case: a folded map cannot hold an asymmetric branch.
+            settings = settings.clone()
+            settings.use_symmetry = False
         conds = [dataclasses.replace(condition, alpha=float(a)) for a in alphas]
         out = []
         with checked_conditions(conds):
@@ -303,9 +309,11 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         zero). The down branch solves them in descending order, the highest
         angle started from the converged circulation of the top of the up
         branch (when it converged; else the down branch starts as a first
-        case), then by continuation from case to case. The down branch runs
-        on the CPU, one case at a time. Both branches are reported for every
-        angle. With one angle the two branches are the same solve.
+        case), then by continuation from case to case. A seeded pass and the
+        down branch run on the CPU, one case at a time, and a seeded pass
+        keeps the symmetry fold off for every case. Both branches are
+        reported for every angle. With one angle the two branches are the
+        same solve.
 
         Parameters
         ----------

@@ -213,6 +213,26 @@ def test_asymmetric_seed_reaches_solve_llt_nonlinear():
     assert folded.symmetric and not seeded.symmetric
 
 
+def test_seeded_pass_keeps_the_fold_off_for_every_case(monkeypatch):
+    """Every case of a seeded pass solves on the full map, so a seeded branch stays asymmetric."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.array([6., 8., 10., 12.]))
+    solver = NonlinearLLTSolver()
+    seen = []
+    one_case = NonlinearLLTSolver._one_case
+
+    def spy(self, *args, **kwargs):
+        seen.append(bool(args[2].use_symmetry))
+        return one_case(self, *args, **kwargs)
+
+    monkeypatch.setattr(NonlinearLLTSolver, "_one_case", spy)
+    _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas, asymmetric_seed=0.1)
+    # The seeded up pass and the down pass, every case on the full map.
+    assert len(seen) == 2 * alphas.size
+    assert not any(seen)
+
+
 # ---------------------------------------------------------------------------
 # V1 coupling
 # ---------------------------------------------------------------------------
