@@ -711,7 +711,10 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   stacks the matrices of the cases and their LU copy).
 #: * ``nonlinear``: the velocity tensor (3), ``vn`` and ``va`` (2), ``dwxn``
 #:   and ``dalpha`` (2), the two products and the Jacobian (3) in
-#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`.
+#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The code count is 10,
+#:   but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
+#:   the estimate was exact, not an upper bound. One more matrix keeps it an
+#:   upper bound.
 #: * ``panel3d``: the body system, its work copy (the LU factors), the wake
 #:   strip matrix and the ground image of
 #:   :meth:`ventorum.panel3d.solver.PanelSolver._ensure_direct` (the half mesh
@@ -720,7 +723,7 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 DENSE_WORK_MATRICES = {
     "vlm": 2,
     "linear": 7,
-    "nonlinear": 10,
+    "nonlinear": 11,
     "panel3d": 4,
 }
 

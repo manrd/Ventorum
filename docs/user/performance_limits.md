@@ -489,7 +489,7 @@ symmetric.
 | --- | --- | --- |
 | vlm | 2 | 16 |
 | linear | 7 | 56 |
-| nonlinear | 10 | 80 |
+| nonlinear | 11 | 88 |
 | panel3d | 4 | 32 |
 
 The counts come from the code, from the arrays that are alive together at the
@@ -506,7 +506,10 @@ peak, not from a fit:
   conservative, and the solve continues (owner decision: warn and solve).
 - `nonlinear`: the velocity tensor (3), the two velocity contractions `vn`
   and `va` (2), the two Jacobian terms `dwxn` and `dalpha` (2), the two
-  products of the Jacobian and the Jacobian itself (3).
+  products of the Jacobian and the Jacobian itself (3). The code count is 10,
+  but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
+  the estimate was exact, not an upper bound. One more matrix keeps it an
+  upper bound.
 - `panel3d`: the body system, its work copy (the LU factors), the wake strip
   matrix and the ground image. A half mesh keeps one parity of the condition,
   or two body systems when the flow has asymmetric columns.
