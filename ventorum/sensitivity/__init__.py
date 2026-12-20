@@ -1,12 +1,16 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Adjoint gradients of the lattice solvers.
+"""Adjoint gradients of the lattice and 3D panel solvers.
 
 :func:`gradients` gives exact gradients of the scalar outputs with respect
 to the lattice nodes, the flow variables, the section properties, the
 reference values, the control deflections and the body rates, for the
 vortex lattice and the linear and nonlinear lifting lines, with linear or
-tabulated airfoils. :func:`gradient_vjp` covers the vector outputs. :func:`check_gradients`
-checks the gradients against Richardson finite differences.
+tabulated airfoils. For the 3D panel solver it gives the gradients with
+respect to the flight-condition inputs (alpha, beta, V_inf, rho, p, q, r and
+the ground height h), with the Morino Kutta condition and a fixed geometry.
+:func:`gradient_vjp` covers the vector outputs of the lattice solvers.
+:func:`check_gradients` checks the gradients against Richardson finite
+differences.
 
 The gradient functions load PyTorch. This package loads them on first
 access (PEP 562), so that ``import ventorum`` does not load PyTorch.

@@ -210,11 +210,16 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
         raise GradientScopeError(
             "The Fourier solver has no adjoint gradients (closed form): use central differences "
             "of the production solve, or solver_type 'vlm', 'linear' or 'nonlinear'.")
+    if canonical == "panel3d":
+        raise GradientScopeError(
+            "The 3D panel solver has no vector-Jacobian product (gradient_vjp): its adjoint "
+            "covers the scalar outputs of gradients() only. Use ventorum.gradients for "
+            "CL, CY, CDi, CD, Cl, Cm and Cn, or solver_type 'vlm', 'linear' or 'nonlinear'.")
     if canonical not in ("vlm", "linear", "nonlinear"):
         raise GradientScopeError(
             f"Solver '{canonical}' has no adjoint gradients: the adjoint covers the lattice solvers "
-            "only. The 3D panel solver has no vortex lattice. Use central differences of the "
-            "production solve, or solver_type 'vlm', 'linear' or 'nonlinear'.")
+            "only. Use central differences of the production solve, or solver_type 'vlm', "
+            "'linear' or 'nonlinear'.")
     if "h" in wrt and getattr(condition, "h", None) is None:
         raise GradientScopeError(
             "Input 'h' needs a height in the flight condition (FlightCondition h [m], ground "
@@ -1437,7 +1442,9 @@ class GradientResult:
         Number of production solves: the base solve and any neutral-control
         join branch solves. Reference-system solves are not included.
     n_adjoint : int
-        Number of adjoint solves (one per output).
+        Number of adjoint solves. The lattice path solves one system per
+        output. The 3D panel path solves one transposed system per parity,
+        with all outputs of the parity as its columns.
     symmetric : bool
         True when the folded symmetric system was used.
     notes : list[str]
@@ -2450,6 +2457,24 @@ def _pack_jacobian(model: TorchReference, t: dict, gmap: dict, wrt: tuple[str, .
     return j
 
 
+def _is_panel3d(settings: Any) -> bool:
+    """Return True when the settings select the 3D panel solver.
+
+    Parameters
+    ----------
+    settings : SolverSettings or None
+        Solver settings (None is the default, the vortex lattice).
+
+    Returns
+    -------
+    bool
+        True for solver_type ``"panel3d"`` (or ``"3dp"``).
+    """
+    from ventorum.solvers.factory import resolve_solver_type
+
+    return resolve_solver_type(None if settings is None else settings.solver_type) == "panel3d"
+
+
 def gradients(
     geometry: Any,
     condition: Any,
@@ -2469,11 +2494,13 @@ def gradients(
     condition : FlightCondition
         Flight condition. Angles in rad, height in m.
     settings : SolverSettings or None
-        Solver settings: ``"vlm"``, ``"linear"`` or ``"nonlinear"``, with
-        linear or tabulated airfoils, control deflections and body rates.
-        The Fourier solver and the 3D panel solver are refused
-        (``GradientScopeError``), and so is a nonlinear solve that did not
-        converge.
+        Solver settings: ``"vlm"``, ``"linear"``, ``"nonlinear"`` or
+        ``"panel3d"``, with linear or tabulated airfoils, control deflections
+        and body rates. The 3D panel solver gives the gradients with respect
+        to the flight-condition inputs only (Morino Kutta, fixed geometry; see
+        :mod:`ventorum.sensitivity.panel3d_adjoint`). The Fourier solver is
+        refused (``GradientScopeError``), and so is a nonlinear solve that
+        did not converge.
     outputs : tuple of str
         Scalar outputs from ``"CL", "CY", "CDi", "CDp", "CD", "Cl", "Cm", "Cn"``.
         Vector outputs go through :func:`gradient_vjp`.
@@ -2520,6 +2547,20 @@ def gradients(
         the tolerance: the gradient would not match the reported result.
     """
     outs, ins = _check_names(outputs, wrt)
+    if _is_panel3d(settings):
+        # Stage B: the 3D panel adjoint of the flight-condition inputs. The
+        # dispatch comes before the generic vector-output check: gradient_vjp
+        # refuses the panel solver, so the panel message must name the covered
+        # outputs instead of recommending it.
+        if method != "auto":
+            raise GradientScopeError(
+                f"The 3D panel adjoint has one path of the partial derivatives; "
+                f"method={method!r} is not available for it. Use method='auto'.")
+        from ventorum.sensitivity.panel3d_adjoint import gradients_panel3d
+
+        return gradients_panel3d(
+            geometry, condition, settings, outputs=outs, wrt=ins, axes=axes,
+        )
     for o in outs:
         if o in VECTOR_OUTPUTS:
             raise ValueError(

@@ -1540,8 +1540,8 @@ def test_forward_check_force_scale_floor() -> None:
         _forward_check(prep, outputs, prod, ())
 
 
-def test_gradients_refuse_the_panel_solver_before_the_solve(float64_precision, monkeypatch) -> None:
-    """The 3D panel solver is refused with GradientScopeError before any solve (formerly KeyError 'lattice')."""
+def test_gradients_panel_solver_dispatch_and_refusals(float64_precision, monkeypatch) -> None:
+    """The 3D panel solver dispatches to its adjoint; later stages and the VJP are refused."""
     from ventorum.solvers import factory
 
     def no_solver(canonical):  # type: ignore[no-untyped-def]
@@ -1552,8 +1552,14 @@ def test_gradients_refuse_the_panel_solver_before_the_solve(float64_precision, m
     cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
     for name in ("panel3d", "3dp"):
         st = vt.SolverSettings(solver_type=name, n_panels=8)
+        # The dispatch returns the panel adjoint result, not a lattice one.
+        res = vt.gradients(ac, cond, st, outputs=("CL",), wrt=("alpha",))
+        assert res.method == "adjoint"
+        assert set(res.jacobian) == {"CL"}
+        assert np.isfinite(res.jacobian["CL"]["alpha"])
+        # A later-stage input is refused before the solve.
         with pytest.raises(vt.GradientScopeError, match="panel"):
-            vt.gradients(ac, cond, st, outputs=("CL",), wrt=("alpha",))
+            vt.gradients(ac, cond, st, outputs=("CL",), wrt=("nodes",))
         with pytest.raises(vt.GradientScopeError, match="panel"):
             vt.gradient_vjp(ac, cond, st, seeds={"CL": 1.0}, wrt=("alpha",))
 

@@ -4,7 +4,10 @@ This chapter gives the discrete adjoint method of `ventorum.gradients`: exact gr
 of the solver outputs with respect to the lattice nodes, the flow variables, the section
 properties, the reference values, the control deflections and the body rates, for the
 vortex-lattice method and the linear and nonlinear numerical lifting lines, with linear
-or tabulated airfoils.
+or tabulated airfoils. For the 3D panel solver it gives the gradients with respect to the
+flight-condition inputs (`alpha`, `beta`, `V_inf`, `rho`, `p`, `q`, `r` and the ground
+height `h`), with the Morino Kutta condition and a fixed geometry (see "3D panel solver"
+below).
 
 ## Model in one paragraph
 
@@ -363,6 +366,73 @@ kernel path the system rows of the lifting line take the normal component per so
 (the reference copy contracts the velocity tensor of each unknown with the normals); the
 results are equal to round-off.
 
+### 3D panel solver (flight-condition inputs)
+
+The 3D panel solve is a dense linear system `A mu = b` for the body doublets `mu`
+[m^2/s] ([3D panel method](panel3d.md); Hess and Smith 1967, Morino and Kuo 1974). The
+matrix `A` holds the body influence, the mirror influence on a half mesh, the ground
+image influence and the wake strips folded on the trailing-edge columns. The
+right-hand side is `b = -B sigma`, with the source strengths `sigma = -n . V_onset`
+[- or m] of the six unit onsets (u, v, w, p, q, r). One factorization per configuration
+and parity serves all conditions (unit-onset superposition), so the adjoint reuses the
+same LU factors:
+
+```text
+A^T lambda_j = (df_j/dmu)^T
+df_j/dx = partial f_j/partial x|mu + lambda_j^T (db/dx - dA/dx mu)
+```
+
+The outputs are the near-field coefficients CL, CY, Cl, Cm and Cn (pressure
+integration over the panels, `ventorum.panel3d.post.integrate_forces_and_moments`) and
+the Trefftz induced drag CDi. Their doublet gradients are analytic. For the near-field
+outputs, `dCp/dmu = 2 (V_surf . G) / V_inf^2` with `G` the sparse surface gradient
+operator (`V_surf = V_onset,tangential - G mu`), and the force and moment integration is
+linear in `Cp`. For CDi, the strip terms are `D'_s = -0.5 rho Gamma_s w_n,s l_s`, with
+the circulation `Gamma_s = mu_up - mu_lo`, so the derivative needs both `K Gamma` and
+`K^T Gamma` (`K` the wash matrix: it is not symmetric because each strip has its own
+length and evaluation point; `tests/test_panel3d_adjoint.py` checks the transpose
+product against an explicit matrix).
+
+The panel coefficients do not depend on the density `rho`: the force integration
+scales with `rho V_inf^2` and the coefficient divides by the same dynamic pressure
+(only `Cp` enters). Every `d/drho` is therefore zero to round-off, and the result note
+says so.
+
+In free air the geometry does not move with the condition: `dA/dx = 0` and
+`db/dx = -B sigma_unit dcoeffs/dx`, with the analytic derivative of the onset for
+alpha, beta, V_inf and the rates. In ground effect the ground plane is normal to the
+lift direction turned by the bank angle and the wake direction is the free stream
+projected on it, so `A`, `B sigma` and the Trefftz factors change with alpha, beta and
+h. Their derivatives are central differences of the assembly in float64 (the panel
+kernels and the mesh do not change with the condition), assembled on the host for
+every backend so that the precision of the production solve does not enter the
+differences. The relative step is 1e-5: the truncation error falls as the square of
+the step, while the round-off of a difference of float64 entries grows as eps / step
+(and the LU solve of the adjoint amplifies it), so a smaller step is less accurate,
+not more. The far-field switch is a non-smooth choice between the exact and the
+far formula: a pair that crosses it inside the step would difference two formulas.
+The near/far choice of every pair (body, mirror, ground images, wake strip panels and
+their images) is therefore frozen at the base geometry on both sides of the
+difference, and the derivative is the one of the selected smooth branch. The result
+notes report the smallest relative distance of a pair from its switch, and warn when
+it is below ten assembly steps: there a central difference of the production solve
+can cross the switch and disagree with the gradient.
+
+On a half mesh the symmetric (u, w, q) and antisymmetric (v, p, r) systems solve the
+two parity parts of the doublets. The full-mesh vector is `[sym + asym, sym - asym]`,
+so the two adjoint right-hand sides are the sum and the difference of the body and
+mirror parts of `df/dmu`. A lateral input or output needs the antisymmetric system,
+also when the base condition is symmetric (the production solve does not need it then,
+and the gradient call assembles it). When the production solve of a lateral condition
+uses the full-mesh sub-solver, the adjoint uses that sub-solver. The transposed solve
+`A^T x = b` reuses the factors: `lu_solve(trans=1)` for the SciPy factors; for the torch
+factors, two triangular solves with the LU data and the inverse row permutation
+(`A = P L U`, so `A^T = U^T L^T P^T`), on the CPU and on the device.
+
+The gradient call uses the direct LU in ground effect (no Krylov: the adjoint of GMRES
+is not GMRES) and keeps the factors of the solve. A solve without gradients is
+unchanged.
+
 ## Assumptions
 
 * The mesh topology is fixed: spanwise stations, chordwise count and chordwise
@@ -445,9 +515,10 @@ results are equal to round-off.
 ## Envelope
 
 The functions raise `GradientScopeError` (a `ValueError`) for the Fourier solver (a
-closed form: central differences are the method there), for the 3D panel solver (it has
-no vortex lattice; the refusal comes before the solve), for the input `"h"` when the
-condition has no height, for a nonlinear lifting-line
+closed form: central differences are the method there), for the 3D panel solver with
+an input or output outside its stage (the geometry inputs, the reference values, phi,
+mach, the profile drag and the vector outputs; the refusal comes before the solve),
+for the input `"h"` when the condition has no height, for a nonlinear lifting-line
 solve that did not converge, for the planform input with tabulated airfoils, and for the
 section input (`"sections"`) when a surface has a tabulated airfoil (some of `a0`,
 `alpha_L0`, `Cd0` and `Cm0` do not enter the result on a tabulated strip, so their
@@ -576,6 +647,13 @@ line the limit is at least 100 times the solver `tolerance`, as above.
 * `ventorum/aero/vortex_vjp.py` (numpy reference of the VJP), `vortex_vjp_numba.py`,
   `vortex_vjp_cython.pyx` and `ventorum/gpu/vjp_kernels.py` (Warp, float32 and
   float64): the forward and VJP kernels.
+* `ventorum/sensitivity/panel3d_adjoint.py`: the 3D panel adjoint of the flight-condition
+  inputs (state partials of the near-field loads and of the Trefftz drag, the parity
+  mapping, the onset derivatives, the ground assembly differences, the far-field margin
+  of the validity record).
+* `ventorum/panel3d/solver.py`: `transposed_lu_solve` (SciPy and torch factors, CPU and
+  device) and the factor retention of a gradient call (`_keep_factors_adjoint`, which
+  also forces the direct ground LU).
 * `ventorum/sensitivity/check.py`: `check_gradients` with the Richardson reference
   (central differences with steps h and h/2, error estimate |FD(h) - FD(h/2)| / 3). The
   control inputs use the base step 1e-4 rad of the deflection change; the rates use
@@ -683,6 +761,12 @@ smaller finite-difference step.
   spacing rule on a swept cranked wing, the break-count limit, a break exactly on
   a mesh edge (the span-fraction gradient against central differences), mirror
   pairs with automatic and explicit reference values, and unordered sections.
+* `tests/test_panel3d_adjoint.py`: the transposed solve against a dense solve for the
+  SciPy and torch factors (and the dot-product identity), the Trefftz wash transpose
+  against an explicit matrix, `check_gradients` of the panel solver in free air (full and
+  half mesh), in ground effect at two heights, on a wing and tail, the refusals, the
+  unchanged plain solve (factors still dropped), the forced direct ground LU, and the
+  GPU float32 path against the CPU float64 gradients (1e-3 gate).
 * `tests/test_vjp_kernels.py`: each VJP backend (numpy, Numba, Cython, Warp) against
   the PyTorch reference VJP for the products and all input gradients (1e-12 float64,
   1e-5 float32), the thread paths, the backend selection and the machine profile.
@@ -702,6 +786,10 @@ smaller finite-difference step.
   University Press, 2021, ch. 6.
 * J. Katz and A. Plotkin, "Low-Speed Aerodynamics", 2nd ed., Cambridge University
   Press, 2001.
+* J. L. Hess and A. M. O. Smith, "Calculation of potential flow about arbitrary bodies",
+  Progress in Aerospace Sciences 8, 1967, pp. 1-138.
+* L. Morino and C. C. Kuo, "Subsonic potential aerodynamics for complex
+  configurations: a general theory", AIAA Journal 12(2), 1974, pp. 191-197.
 * A. Griewank and A. Walther, "Evaluating Derivatives: Principles and Techniques of
   Algorithmic Differentiation", 2nd ed., SIAM, 2008.
 * W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's classic

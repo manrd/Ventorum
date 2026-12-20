@@ -161,7 +161,7 @@ from ventorum.panel3d.wake import (
     largest_streamwise_chord,
 )
 
-__all__ = ["PanelResult", "PanelSolver"]
+__all__ = ["PanelResult", "PanelSolver", "transposed_lu_solve"]
 
 #: Unit onsets that are symmetric (u, w, q) and antisymmetric (v, p, r)
 #: about the y = 0 plane.
@@ -527,6 +527,60 @@ def _as_ground(ground) -> tuple[np.ndarray, float] | None:
     return k / k_norm, off
 
 
+def transposed_lu_solve(lu_info, rhs):
+    """Solve ``A^T x = rhs`` with stored LU factors of ``A`` (no new factorization).
+
+    Use the factors of :meth:`PanelSolver._factorize`: the SciPy factors of
+    the CPU path (``lu_solve`` with ``trans=1``) or the torch factors of the
+    torch LU path (CPU or device). For torch, the LU data gives ``A = P L U``;
+    two triangular solves and the inverse row permutation give
+    ``x = P U^{-T} L^{-T} rhs``. The result is float64 on the host.
+
+    Parameters
+    ----------
+    lu_info : tuple
+        The tuple returned by :meth:`PanelSolver._factorize`: SciPy
+        ``(lu, piv)`` arrays, or torch ``(lu, piv)`` tensors.
+    rhs : numpy.ndarray or torch.Tensor
+        Right-hand sides with shape (N,) or (N, K), in the dtype of the
+        factors (a numpy input is converted).
+
+    Returns
+    -------
+    numpy.ndarray
+        Solution with the shape of *rhs*, as float64 on the host.
+    """
+    if isinstance(lu_info[0], np.ndarray):
+        return scipy.linalg.lu_solve(lu_info, rhs, trans=1)
+    import torch
+
+    lu, piv = lu_info
+    is_numpy = isinstance(rhs, np.ndarray)
+    if is_numpy:
+        is_1d = rhs.ndim == 1
+        b = torch.as_tensor(np.ascontiguousarray(rhs), dtype=lu.dtype, device=lu.device)
+    else:
+        is_1d = rhs.ndim == 1
+        b = rhs.to(device=lu.device, dtype=lu.dtype)
+    if is_1d:
+        b = b.unsqueeze(-1)
+    # A = P L U, so A^T = U^T L^T P^T: solve U^T y = b, L^T z = y, x = P z.
+    y = torch.linalg.solve_triangular(lu.mT, b, upper=False)
+    z = torch.linalg.solve_triangular(lu.mT, y, upper=True, unitriangular=True)
+    # P applies the row swaps of the pivots in order. Track the swaps on the
+    # identity indices on the host, then gather once on the device (the
+    # gather of the row permutation P is the inverse of that index list).
+    swaps = piv.detach().cpu().numpy().astype(np.int64) - 1
+    perm = np.arange(lu.shape[0], dtype=np.int64)
+    for i, j in enumerate(swaps):
+        if i != j:
+            perm[i], perm[j] = perm[j], perm[i]
+    index = torch.as_tensor(np.argsort(perm), dtype=torch.int64, device=lu.device)
+    x = z.index_select(0, index)
+    x = x.to(torch.float64).cpu().numpy()
+    return x.reshape(-1) if is_1d else x
+
+
 class PanelSolver:
     """Three-dimensional source-doublet potential flow panel solver.
 
@@ -650,6 +704,9 @@ class PanelSolver:
         self._dtype_arg = dtype
         self._own_factorizations = 0
         self._full_solver: PanelSolver | None = None
+        # Adjoint gradient calls keep the LU factors and use the direct
+        # ground solve (see ventorum.sensitivity.panel3d_adjoint).
+        self._keep_factors_adjoint = False
 
         # Standardize triangular panels on given mesh
         if _reuse_full_from is None:
@@ -1799,11 +1856,13 @@ class PanelSolver:
 
         A viscous evaluator (V2) needs the LU factors of every configuration:
         it solves the unit systems again for each strip source. The shared
-        ground anchor drops them, so it is not used then.
+        ground anchor drops them, so it is not used then. A gradient call
+        (the adjoint) keeps the factors too, and uses the direct LU.
         """
         return (self.ground_solver in ("auto", "krylov") and cfg.ground is not None
                 and self.backend != "gpu" and self.kutta == "morino"
-                and self._viscous_strips is None and self._viscous_evaluator is None)
+                and self._viscous_strips is None and self._viscous_evaluator is None
+                and not self._keep_factors_adjoint)
 
     def _ground_height(self, cfg: _Configuration) -> float:
         """Return the height [m] of the moment reference point above the ground of *cfg*.
@@ -2089,7 +2148,8 @@ class PanelSolver:
         # Transpiration needs arbitrary source columns after the unit onsets.
         # CPU angle correction uses strip sums. The GPU has its own solve.
         transpiration = self._viscous_evaluator is not None and self._viscous_strips is None and self.backend != "gpu"
-        keep_factors = self.kutta == "pressure" or cfg.ground_anchor or transpiration
+        keep_factors = (self.kutta == "pressure" or cfg.ground_anchor or transpiration
+                        or self._keep_factors_adjoint)
         missing = [p for p in parities if p not in cfg.systems
                    or (keep_factors and cfg.systems[p] is None)]
         if not missing:
@@ -2860,6 +2920,7 @@ class PanelSolver:
                 cpu_lu=self.cpu_lu,
                 _reuse_full_from=self,
             )
+            self._full_solver._keep_factors_adjoint = self._keep_factors_adjoint
         else:
             # Follow an edit of the reference point of this solver (its own
             # unit onsets and caches are reset by the next solve call).
