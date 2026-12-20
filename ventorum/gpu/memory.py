@@ -143,6 +143,30 @@ def warn_device_memory_fallback(exc: DeviceMemoryShort, where: str = "the solve"
     return device_memory_reason(exc)
 
 
+def warn_out_of_memory_fallback(exc: BaseException, where: str = "the solve") -> str:
+    """Warn that *where* falls back to the CPU after a GPU out-of-memory error, and return the reason.
+
+    Parameters
+    ----------
+    exc : BaseException
+        The out-of-memory error of the GPU solve: a torch out-of-memory
+        error, or a RuntimeError or MemoryError whose message says "out of
+        memory" (see :func:`ventorum.gpu.pipeline.is_out_of_memory`).
+    where : str, optional
+        Name of the solve for the warning. Default "the solve".
+
+    Returns
+    -------
+    str
+        The dispatch-record reason: the first line of the error and the CPU
+        fallback.
+    """
+    text = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+    warnings.warn(f"The GPU ran out of memory ({text}). {where} falls back to the CPU.",
+                  RuntimeWarning, stacklevel=3)
+    return f"gpu: out of memory ({text}); solved on the cpu"
+
+
 def parse_bytes(text: str) -> int:
     """Return the number of bytes that *text* gives.
 

@@ -495,6 +495,35 @@ def test_no_edges_and_invalid_controls():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("kind", ["device", "torch"])
+def test_relaxed_wake_falls_back_to_the_cpu_on_gpu_memory(monkeypatch, kind):
+    """A short device memory or a GPU out-of-memory error retries the relaxed wake on the CPU."""
+    torch = pytest.importorskip("torch")
+    from ventorum import gpu
+    from ventorum.gpu import memory
+    from ventorum.solvers.panel3d import _auto_cpu_backend
+
+    if not torch.cuda.is_available() or not gpu.has_kernels("panel3d"):
+        pytest.skip("CUDA panel kernels are unavailable.")
+    real = PanelSolver._ensure_direct
+
+    def short(self, cfg, parities):
+        if self.backend == "gpu":
+            if kind == "device":
+                raise memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB.")
+        return real(self, cfg, parities)
+
+    monkeypatch.setattr(PanelSolver, "_ensure_direct", short)
+    solver = _solver(backend="gpu", dtype="float64")
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        state = solver.solve_relaxed(_condition(), max_iter=1)
+    cpu = _solver(backend=_auto_cpu_backend()[0]).solve_relaxed(_condition(), max_iter=1)
+    np.testing.assert_array_equal(state.result.cp, cpu.result.cp)
+    np.testing.assert_array_equal(state.result.mu, cpu.result.mu)
+
+
+@pytest.mark.gpu
 @pytest.mark.slow
 @pytest.mark.parametrize("dtype,kutta", [("float64", "pressure"), ("float32", "morino")])
 def test_gpu_ground_wake(dtype, kutta):

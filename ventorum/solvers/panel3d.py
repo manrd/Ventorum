@@ -2471,15 +2471,19 @@ class PanelMethodSolver(BaseSolver):
                 float(s_ref), float(b_ref), float(c_ref), np.asarray(rp, dtype=float).tobytes(),
             ) + _thread_settings(backend) + _solver_helpers(backend))
         # A solver in use by another thread is not shared: acquire builds a
-        # second one for this call (see ventorum.panel3d.cache).
-        lease = panel_cache.acquire(key, geom_key, geometry, build_solver, gpu=backend == "gpu")
-        solver = lease.solver
-        # Fallback stencils of the surface gradient (counts, no units).
-        mesh_stats["gradient_stencil"] = dict(solver.gradient_stencil_stats)
-        factorizations_before = int(solver.factorization_count)
+        # second one for this call (see ventorum.panel3d.cache). The build
+        # (the coupling preparation included) can find the device memory
+        # short, so it is inside the handler below.
+        lease = None
         solve_ok = False
         fallback_exc = None
+        fallback_oom = None
         try:
+            lease = panel_cache.acquire(key, geom_key, geometry, build_solver, gpu=backend == "gpu")
+            solver = lease.solver
+            # Fallback stencils of the surface gradient (counts, no units).
+            mesh_stats["gradient_stencil"] = dict(solver.gradient_stencil_stats)
+            factorizations_before = int(solver.factorization_count)
             # Use the physical span also when the user sets another b_ref.
             # The solver has resolved the default length from the mesh here.
             span = auto["b_ref"]
@@ -2721,20 +2725,31 @@ class PanelMethodSolver(BaseSolver):
 
                 results.append(result)
             solve_ok = True
-        except DeviceMemoryShort as exc:
+        except Exception as exc:  # noqa: BLE001 - only the memory errors are caught
             if _force_cpu:
                 raise
             # A short device memory is not a refusal (owner decision): solve
             # the same case on the CPU with one warning. Leave the handler
             # before the second pass, so the traceback and its tensors are free.
-            fallback_exc = exc.with_traceback(None)
+            from ventorum.gpu.pipeline import is_out_of_memory
+
+            if isinstance(exc, DeviceMemoryShort):
+                fallback_exc = exc.with_traceback(None)
+            elif device == "gpu" and is_out_of_memory(exc):
+                fallback_oom = exc.with_traceback(None)
+            else:
+                raise
         finally:
-            panel_cache.release(lease, solve_ok)
-        if fallback_exc is not None:
+            if lease is not None:
+                panel_cache.release(lease, solve_ok)
+        if fallback_exc is not None or fallback_oom is not None:
             from ventorum.gpu import memory as gpu_memory
 
-            reason = gpu_memory.warn_device_memory_fallback(fallback_exc, "The 3D panel solve")
-            del fallback_exc
+            if fallback_exc is not None:
+                reason = gpu_memory.warn_device_memory_fallback(fallback_exc, "The 3D panel solve")
+                del fallback_exc
+            else:
+                reason = gpu_memory.warn_out_of_memory_fallback(fallback_oom, "The 3D panel solve")
             return self.solve(aircraft, condition, settings, ground=ground, ref_point=ref_point,
                               _force_cpu=True, _fallback_reason=reason)
 

@@ -236,6 +236,48 @@ def test_forced_gpu_retry_warns_once_per_cause(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("kind", ["device", "torch"])
+def test_coupling_prepare_memory_short_falls_back_to_the_cpu(monkeypatch, kind):
+    """A memory error while the coupling prepares retries the same case on the CPU.
+
+    The preparation runs in the solver build, before the solve body. A short
+    device memory or a real GPU out-of-memory error must fall back like the
+    solve does.
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.viscous import strip_ibl
+    from ventorum.viscous.alpha_correction import solve_viscous
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    real_prepare = strip_ibl._StripCoupling.prepare
+
+    def prepare(self, solver, *args, **kwargs):
+        if solver.backend == "gpu":
+            if kind == "device":
+                raise memory.DeviceMemoryShort("The test coupling system", 2**20, 2**19, "cuda:0")
+            import torch
+
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB.")
+        return real_prepare(self, solver, *args, **kwargs)
+
+    monkeypatch.setattr(strip_ibl._StripCoupling, "prepare", prepare)
+    wing = _wing(n_panels=4)
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(2.0))
+    settings = vt.SolverSettings(n_panels=4, n_chord=6, spacing="uniform", panel_backend="gpu")
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = solve_viscous(wing, condition, settings, None, model="panel3d", coupling="v2_strip_ibl")
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "solved on the cpu" in dispatch["reason"]
+    cpu_settings = vt.SolverSettings(n_panels=4, n_chord=6, spacing="uniform",
+                                     panel_backend=dispatch["backend"])
+    cpu = solve_viscous(wing, condition, cpu_settings, None, model="panel3d", coupling="v2_strip_ibl")
+    np.testing.assert_array_equal(result.details["cp"], cpu.details["cp"])
+    assert result.totals.CL == cpu.totals.CL
+
+
+@pytest.mark.gpu
 def test_panel_solve_that_fits_is_unchanged(monkeypatch):
     """Enough device memory gives the same GPU result as before the check."""
     if not gpu.available():
