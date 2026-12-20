@@ -119,10 +119,11 @@ STEP_BUDGET = 300
 #: Cap of the total work of the continuation path of one angle: PATH_STEP_ITERATIONS per step plus
 #: PATH_ITERATIONS_BASE [-]. Each step of the path has its own budget, so a far angle (a path to
 #: 89 deg has 45 steps) can spend a new STEP_BUDGET on every step. The cap allows 25 Newton
-#: iterations per step on average, far above the sample of free-air far angles and sections: the
+#: iterations per step on average, above the free-air sample of far angles and sections: the
 #: largest converging path used 434 iterations (NACA 2412, 200 panels, 24 deg, 22 steps), the
 #: largest path of the sample 1334 (NACA 2412, 200 panels, 40 deg, does not converge). It is a code
-#: setting, like the factor 20 of the deflection path of :func:`solve_viscous_flapped`. 0 removes it.
+#: setting, like the factor 20 of the deflection path of :func:`solve_viscous_flapped`. Zero in
+#: both constants removes it.
 PATH_STEP_ITERATIONS = 25
 PATH_ITERATIONS_BASE = 250
 # Keep the former shared limit as a private control for the failure-cost tests.
