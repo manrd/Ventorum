@@ -10,6 +10,12 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Without a machine profile, the device choice no longer imports PyTorch
+  on a machine that has no CUDA or ROCm driver library: a first solve
+  there takes about 2 s and 100 MiB instead of about 5.5 s and 440 MiB.
+  A machine with a driver, `VENTORUM_DEVICE=gpu` and `set_device("gpu")`
+  keep the PyTorch answer; `VENTORUM_GPU_PROBE=0` turns the check off.
+  Results do not change.
 - The linear lifting-line batch solves its cases in chunks under a memory
   cap, and it fills the panel velocities per chunk. At 1000 unknowns and
   33 angles its peak allocation falls about four times. The batch caps of
