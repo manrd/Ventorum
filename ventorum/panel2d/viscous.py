@@ -2134,7 +2134,12 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     up, or no convergence) is named in a note of the angle, and the cold
     start at the angle follows. The whole path has a total work cap of
     PATH_STEP_ITERATIONS per step plus PATH_ITERATIONS_BASE: a far angle
-    would otherwise spend a new step budget on every step.
+    would otherwise spend a new step budget on every step. The cap counts
+    every stage solve of the angle, not one path: the cold start at the
+    zero-lift angle, the steps, the sharp-edge retry and both wake-weight
+    paths add to the same counter (``ctl.path_iterations``), which is not
+    reset between them. A heavy first path therefore leaves less cap for
+    the second (mean-weight) path.
 
     Even a long path needs only its final solve to fit the remaining
     angle budget. The number of intermediate steps gives no lower bound
