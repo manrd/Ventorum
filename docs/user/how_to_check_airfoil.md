@@ -176,6 +176,13 @@ transition-rule note. Otherwise it is not a second solution: the angle is
 not flagged, and `details["rejected_other"]` records its route, reason and
 loads.
 
+The check costs work. Set `check_two_solutions=False` (on `solve_viscous`,
+on a `ViscousCase` of the batch, on `solve_viscous_flapped`, on
+`Ventorum2DPolarSource.polar` or on the agent airfoil tool) to skip it.
+The reason of each converged angle of a closed sharp edge then ends with
+"not checked for a second converged solution". An open or blunt edge is
+never checked and gets no note. The option does not change the loads.
+
 A polar sweep keeps the solution of the continuation from the neighbouring
 converged angle. The live 2D polar source then drops a flagged angle like a
 non-converged one: its table interval becomes a gap, and the V1 coupling

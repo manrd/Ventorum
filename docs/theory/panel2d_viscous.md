@@ -933,6 +933,15 @@ A section is a closed sharp edge when the layout marks it sharp (the gap
 is at most `SHARP_TE_GAP` of the chord, and the solver closes it). A blunt
 edge or an open gap keeps its present path and results.
 
+The option `check_two_solutions` (default True) turns the check on and off
+on every entry point: `solve_viscous`, `solve_viscous_batch` (the field of
+`ViscousCase`), `solve_viscous_flapped`, the live 2D polar source and the
+agent airfoil polar tool. With False, a closed sharp edge gets no check,
+and the reason of each converged angle ends with "not checked for a second
+converged solution". An open or blunt edge is never checked, so it never
+gets that note. The check adds work but does not change the returned
+loads: the default results are the same.
+
 The comparison uses Cl, Cd and Cm. Two solves of one route agree to the
 round-off of the solver: the largest difference in the sample was 3e-11
 (closed NACA 0012, 2412 and 4412, 160 and 240 panels, Re 5e5 and 1e6,

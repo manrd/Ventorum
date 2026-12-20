@@ -6,6 +6,7 @@ change the returned solution, and its work is not part of the public counters.
 """
 
 import warnings
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -64,6 +65,69 @@ def test_parity_sweep_over_a_sharp_angle():
     np.testing.assert_array_equal(r.newton_iterations, [15, 33, 21, 16, 24])
     np.testing.assert_array_equal(r.linear_solves, [15, 41, 21, 16, 24])
     np.testing.assert_array_equal(r.newton_solves, [1, 2, 2, 1, 1])
+
+
+def test_check_option_off_at_a_closed_sharp_edge():
+    """With check_two_solutions=False the sharp edge is not checked and the reason says so.
+
+    The loads are those of the default single solve (the check never changes
+    them), there are no details, and the unchecked note replaces the flag.
+    """
+    r = _solve(_sharp("4412", 160), 8.0, 1e6, check_two_solutions=False)
+    assert r.converged
+    assert r.Cl == 1.2382901469243826
+    assert r.Cd == 0.013672135710005202
+    assert r.Cm == -0.07818102724042776
+    assert r.details == {}
+    assert "not checked for a second converged solution" in r.reason
+    assert "two converged solutions" not in r.reason
+
+
+def test_check_option_off_at_an_open_edge():
+    """An open trailing edge gets no unchecked note: it has no two-solution check."""
+    r = _solve(airfoil("0012", n_points=161), 4.0, 1e6, check_two_solutions=False)
+    assert r.converged
+    assert r.reason == "converged"
+    assert r.details == {}
+
+
+def test_check_option_off_at_a_blunt_edge():
+    """A blunt (open) edge gets no unchecked note either."""
+    r = _solve(airfoil("4412", n_points=81, closed_te=False), 2.0, 1e6, check_two_solutions=False)
+    assert r.converged
+    assert "not checked for a second converged solution" not in r.reason
+
+
+def test_batch_check_option_off():
+    """The batch case field and the batch keyword turn the check off; the row says so."""
+    from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
+
+    case = ViscousCase(_sharp("0012", 240), 4.0, 1e6)
+    for run in (lambda: solve_viscous_batch([replace(case, check_two_solutions=False)],
+                                           device="cpu", dtype="float64"),
+                lambda: solve_viscous_batch([case], check_two_solutions=False,
+                                            device="cpu", dtype="float64")):
+        res = run()
+        assert res[0].converged
+        assert res[0].Cl == 0.3768203653357364
+        assert res[0].details == {}
+        assert "not checked for a second converged solution" in res[0].reason
+
+
+def test_flapped_check_option_off():
+    """The flapped entry point turns the check off and the final row says so."""
+    from ventorum.panel2d.viscous import solve_viscous_flapped
+
+    r = solve_viscous_flapped(_sharp("4412", 160), 4.0, 1e6, x_hinge=0.75, deflection_deg=0.0,
+                              check_two_solutions=False)
+    assert r.converged
+    assert "not checked for a second converged solution" in r.reason
+
+
+def test_check_option_must_be_a_bool():
+    """A value that is not True or False is refused."""
+    with pytest.raises(TypeError, match="check_two_solutions"):
+        _solve(_sharp("4412", 160), 8.0, 1e6, check_two_solutions="no")
 
 
 def test_parity_blunt_trailing_edge():

@@ -672,7 +672,7 @@ def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
     from ventorum.agent import tools
     from ventorum.panel2d import vii, viscous
 
-    _recording_solver(monkeypatch)
+    calls = _recording_solver(monkeypatch)
     size = 3 * (160 + 1 + tools._AIRFOIL_WAKE_PANELS + 1)
     per_angle = (1 + vii.LM_TRIALS) * tools._lu_work(size)
     warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * 50
@@ -685,6 +685,27 @@ def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
     assert sharp_edge["status"] == "error", sharp_edge
     assert sharp_edge["error"]["type"] == "invalid_input"
     assert "budget" in sharp_edge["error"]["message"]
+    # With the option off the same section fits in the budget without the check.
+    unchecked = call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0],
+                                                     "check_two_solutions": False})
+    assert unchecked["status"] == "success", unchecked
+    assert calls[-1]["check_two_solutions"] is False
+    assert calls[0]["check_two_solutions"] is True
+
+
+def test_airfoil_check_two_solutions_schema_and_validation(no_subprocess):
+    """The option is a boolean with default True, only on the polar tool."""
+    schemas = {s["name"]: s["inputSchema"]["properties"] for s in get_tool_schemas("mcp")}
+    name = "ventorum_airfoil_polar"
+    prop = schemas[name]["check_two_solutions"]
+    assert prop["type"] == "boolean" and prop["default"] is True
+    assert "check_two_solutions" not in schemas["ventorum_airfoil_geometry"]
+    args = {"section": "0012", "Re": 1e6, "alphas_deg": [2.0]}
+    for value in (1, "true", None):
+        result = call_tool(name, {**args, "check_two_solutions": value})
+        assert result["error"]["type"] == "invalid_input"
+        assert "check_two_solutions" in result["error"]["message"]
+    assert no_subprocess == []
 
 
 def test_work_budget_counts_iterations_and_panels():

@@ -178,6 +178,15 @@ def test_protocol_keyword_call_works(fake_solver):
         assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
 
 
+def test_check_two_solutions_option_reaches_the_solver(fake_solver):
+    """The source forwards check_two_solutions as a solver option (and keeps the default)."""
+    source = Ventorum2DPolarSource(cache=False)
+    source.polar("naca 0012", 1e6, [0.0])
+    assert "check_two_solutions" not in fake_solver[-1]
+    source.polar("naca 0012", 1e6, [0.0], check_two_solutions=False)
+    assert fake_solver[-1]["check_two_solutions"] is False
+
+
 def test_same_call_uses_the_cache(tmp_path, fake_solver):
     source = Ventorum2DPolarSource(cache=PolarCache(tmp_path), n_panels=80)
     first = source.polar("naca 0012", 1e6, [0.0, 4.0])

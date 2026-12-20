@@ -6287,6 +6287,7 @@ def _polar_solver_notes(result, angles, converged) -> list[str]:
             # note, including the instruction about use of the loads.
             for part in reason.split("; "):
                 if part.startswith(("near-wake sawtooth:", "transition rule:", "two converged solutions",
+                                    "not checked for a second converged solution",
                                     "Forced transition at ", "chord Re = ")):
                     text = reason[reason.index(part):].rstrip(".")
                     notes.append(f"{label}: {text}.")
@@ -6313,6 +6314,7 @@ def airfoil_polar(
     chord_ref: float | None = None,
     moment_ref: list[float] | None = None,
     base_drag: bool = False,
+    check_two_solutions: bool = True,
 ) -> dict[str, Any]:
     """Lift, drag and pitching moment polar of an airfoil section.
 
@@ -6361,6 +6363,11 @@ def airfoil_polar(
         Add the base pressure loss of a blunt trailing edge to ``Cd`` [-].
         Transfer this force to ``moment_ref`` for ``Cm`` [-]. Default False.
         Only with ``source="ventorum2d"``.
+    check_two_solutions : bool, optional
+        Check each converged angle of a closed sharp trailing edge for a
+        second converged solution. Default True. False saves that work; the
+        reason of the angle then says that it was not checked. Only with
+        ``source="ventorum2d"``.
 
     Returns
     -------
@@ -6398,6 +6405,7 @@ def airfoil_polar(
     chord_in = None if chord_ref is None else _prop_number(chord_ref, "chord_ref", props)
     moment_in = _parse_moment_ref(moment_ref, props)
     base_drag = boolean(base_drag, "base_drag")
+    check_two_solutions = boolean(check_two_solutions, "check_two_solutions")
 
     n_solves = len(alphas)  # one flap and one height per call
     shape = _parse_section(section).normalized()
@@ -6408,7 +6416,7 @@ def airfoil_polar(
         if flap_tup is not None:
             solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
     # The two-solution check runs at each converged angle of a closed sharp edge.
-    sharp = solved is not None and bool(panel_layout([solved.coords]).sharp[0])
+    sharp = solved is not None and check_two_solutions and bool(panel_layout([solved.coords]).sharp[0])
     _check_airfoil_work(n_solves, iters, n_pan, source=src_name, sharp=sharp)
 
     if src_name == "xfoil":
@@ -6471,6 +6479,7 @@ def airfoil_polar(
                 max_iter=iters,
                 tol=AIRFOIL_V2D_TOL,
                 base_drag=base_drag,
+                check_two_solutions=check_two_solutions,
                 backend="numpy",
             )
         res_alpha = np.atleast_1d(np.asarray(res.alpha, dtype=float))
@@ -6498,6 +6507,7 @@ def airfoil_polar(
             "max_iter": iters,
             "tol": AIRFOIL_V2D_TOL,
             "base_drag": base_drag,
+            "check_two_solutions": check_two_solutions,
         }
         warns = _polar_solver_notes(res, res_alpha, res_conv)
 

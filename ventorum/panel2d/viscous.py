@@ -84,7 +84,7 @@ from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
 from ventorum.panel2d._conditioning import _sparse_mesh, _viscous_input
-from ventorum.panel2d.solver import place_in_ground_effect, resolve_reference, section_reference
+from ventorum.panel2d.solver import panel_layout, place_in_ground_effect, resolve_reference, section_reference
 from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
@@ -173,6 +173,9 @@ TWO_SOLUTION_TOL = 1e-4
 TWO_SOLUTION_SEED_STEPS = (1.0, 2.0)
 #: Start of the reason note of an angle with two converged solutions.
 TWO_SOLUTION_NOTE = "two converged solutions"
+#: Note of a converged angle of a closed sharp edge when the two-solution check is off
+#: (``check_two_solutions=False``).
+TWO_SOLUTION_UNCHECKED_NOTE = "not checked for a second converged solution"
 
 
 class TransitionResolutionWarning(Warning):
@@ -906,6 +909,7 @@ def solve_viscous(
     check_input: bool = True,
     return_solve_mesh: bool = False,
     base_drag: bool = False,
+    check_two_solutions: bool = True,
 ) -> ViscousResult:
     """Solve 2D viscous flow with fully simultaneous boundary-layer coupling.
 
@@ -1059,6 +1063,16 @@ def solve_viscous(
         gap smaller than the boundary-layer thickness at the trailing
         edge, as on the default open NACA sections. See the theory
         manual.
+    check_two_solutions : bool
+        True (default) runs the two-solution check at each converged
+        angle of a closed sharp trailing edge (see
+        :func:`_two_solution_check`): the same case is solved once more
+        from the other start route, and a second converged solution gives
+        a note and a trust flag. False skips the check: the reason of each
+        converged angle of a closed sharp edge then ends with "not checked
+        for a second converged solution". An open or blunt edge is never
+        checked and gets no note. The check adds work but does not change
+        the returned loads.
 
     Returns
     -------
@@ -1086,6 +1100,8 @@ def solve_viscous(
     if not isinstance(return_solve_mesh, (bool, np.bool_)):
         raise TypeError(f"return_solve_mesh must be True or False, got {return_solve_mesh!r}.")
     check_base_drag(base_drag)
+    if not isinstance(check_two_solutions, (bool, np.bool_)):
+        raise TypeError(f"check_two_solutions must be True or False, got {check_two_solutions!r}.")
     if not np.isfinite(Re) or Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {Re}.")
     rules = StopRules(stall_window=stall_window, stall_factor=stall_factor, divergence_factor=divergence_factor,
@@ -1139,7 +1155,7 @@ def solve_viscous(
             restart_false_branches(rows_by_angle, states, nodes, Re, tol, max_iter, kw, rules=rules)
         return rows_by_angle
 
-    out = sweep(body)
+    out = sweep(body, detect=bool(check_two_solutions))
     if mesh is not None:
         # Give the input notes before the uncertainty note.
         add_note(list(out.values()), input_note)
@@ -1165,6 +1181,8 @@ def solve_viscous(
     warn_wake_sawtooth(rows, "solve_viscous")
     warn_transition_rule(rows, "solve_viscous")
     warn_two_solutions(rows, "solve_viscous")
+    if not check_two_solutions:
+        _unchecked_two_solution_note(rows, body)
     _warn_transition_resolution(rows, "solve_viscous")
     # Details stay empty unless a row has some: the internal mesh check or the
     # two-solution check. A scalar result takes its row's details; an array
@@ -1501,6 +1519,30 @@ def warn_two_solutions(rows, solver: str, stacklevel: int = 3):
         if r.get("converged") and TWO_SOLUTION_NOTE in reason:
             note = reason[reason.index(TWO_SOLUTION_NOTE):].rstrip(".")
             warnings.warn(f"{solver}: alpha = {r['alpha']:g} deg: {note}.", UserWarning, stacklevel=stacklevel)
+
+
+def _unchecked_two_solution_note(rows, body) -> None:
+    """Add :data:`TWO_SOLUTION_UNCHECKED_NOTE` to the converged rows of a closed sharp edge (in place).
+
+    The check is off (``check_two_solutions=False``). An open or blunt edge is
+    never checked, so it gets no note. The note says that the loads were not
+    tested for a second solution.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Result rows (see :func:`row_from_result`).
+    body : np.ndarray
+        Section coordinates of the solve [m].
+    """
+    layout = panel_layout([np.asarray(body, dtype=np.float64)])
+    if not layout.sharp[0]:
+        return
+    for row in rows:
+        if not row.get("converged") or TWO_SOLUTION_UNCHECKED_NOTE in row.get("reason", ""):
+            continue
+        row["reason"] = (f"{row['reason']}; {TWO_SOLUTION_UNCHECKED_NOTE}"
+                         if row["reason"] else TWO_SOLUTION_UNCHECKED_NOTE)
 
 
 def _warn_low_re(rows, re: float, solver: str):
@@ -2814,10 +2856,12 @@ def solve_viscous_flapped(
     **options
         Options passed to :func:`solve_viscous` (such as ``tol``,
         ``max_iter``, ``ncrit``, ``xtr``, ``height``, ``chord_ref``,
-        ``moment_ref``, ``base_drag``, etc.).
+        ``moment_ref``, ``base_drag``, ``check_two_solutions``, etc.).
         ``work_budget`` (int, default :data:`WORK_BUDGET`) sets the
         iteration budget per continuation step [-]. The whole continuation
         has a total cap of 20 times the per-step budget.
+        ``check_two_solutions=False`` skips the two-solution check at each
+        continuation step (see :func:`solve_viscous`).
 
     Returns
     -------
@@ -2865,6 +2909,10 @@ def solve_viscous_flapped(
     lm_trials = options.pop("lm_trials", vii.LM_RETRY_TRIALS)
     base_drag = options.pop("base_drag", False)
     check_base_drag(base_drag)
+    check_two_solutions = options.pop("check_two_solutions", True)
+    if not isinstance(check_two_solutions, (bool, np.bool_)):
+        raise TypeError(f"check_two_solutions must be True or False, got {check_two_solutions!r}.")
+    detect_cache = {"detect_two_solutions": bool(check_two_solutions)}
 
     if backend != "numpy":
         raise ValueError(f"backend '{backend}' is not supported by solve_viscous_flapped; use 'numpy'.")
@@ -2920,7 +2968,8 @@ def solve_viscous_flapped(
             lm_trials=rules.lm_trials,
         )
         try:
-            row0, state0 = finish_angle(zero_shape, alpha, Re, None, tol, max_iter, kw, rules=step0_rules)
+            row0, state0 = finish_angle(zero_shape, alpha, Re, None, tol, max_iter, kw, rules=step0_rules,
+                                       cache=dict(detect_cache))
         except (_BudgetUsedUp, *vii.linalg_errors(np), cp.WakeGroundError, ValueError) as exc:
             if isinstance(exc, _BudgetUsedUp):
                 reason = "work budget used up at 0 deg (reached 0 deg)"
@@ -3098,7 +3147,8 @@ def solve_viscous_flapped(
         zero_shape = target_shape if abs(float(deflection_deg)) < 1e-12 else _deflect(0.0)
         for a in order_up:
             if prev is not None:
-                row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules)
+                row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules,
+                                          cache=dict(detect_cache))
                 if not row["converged"]:
                     failed_work = {key: row[key] for key in ("newton_iterations", "linear_solves", "newton_solves")}
                     row, state = _continue_deflection(a)
@@ -3120,7 +3170,8 @@ def solve_viscous_flapped(
         prev = first_state
         for a in order_dn:
             if prev is not None:
-                row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules)
+                row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules,
+                                          cache=dict(detect_cache))
                 if not row["converged"]:
                     failed_work = {key: row[key] for key in ("newton_iterations", "linear_solves", "newton_solves")}
                     row, state = _continue_deflection(a)
@@ -3148,6 +3199,8 @@ def solve_viscous_flapped(
     warn_wake_sawtooth(rows, "solve_viscous_flapped")
     warn_transition_rule(rows, "solve_viscous_flapped")
     warn_two_solutions(rows, "solve_viscous_flapped")
+    if not check_two_solutions:
+        _unchecked_two_solution_note(rows, target_shape.coords)
     _warn_transition_resolution(rows, "solve_viscous_flapped")
     if is_scalar:
         r = rows[0]
