@@ -234,7 +234,7 @@ def _rel(a, b) -> float:
     return float(np.max(np.abs(a - np.asarray(b))) / np.max(np.abs(a)))
 
 
-@pytest.mark.parametrize("far_ratio", [1.0, 5.0])
+@pytest.mark.parametrize("far_ratio", [1.0, 5.0, 8.0])
 def test_numba_far_field_parity(far_ratio):
     """The Numba kernels agree with the numpy reference to round-off with many far pairs."""
     kn = pytest.importorskip("ventorum.panel3d.kernels_numba")
@@ -300,7 +300,7 @@ def _need_kernels(kb: str):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("kb", ["warp", "torch"])
-@pytest.mark.parametrize("far_ratio", [1.0, 5.0])
+@pytest.mark.parametrize("far_ratio", [1.0, 5.0, 8.0])
 def test_warp_far_field_parity(kb: str, far_ratio):
     """The Warp (GPU) kernels agree with the numpy reference to round-off with many far pairs."""
     _, kw = _need_kernels(kb)
@@ -389,3 +389,79 @@ def test_infinite_far_ratio_has_no_far_pair():
     assert not K._far_mask(pts, geom, np.inf).any()
     np.testing.assert_array_equal(K.doublet_potential(pts, pans, far_ratio=np.inf),
                                   K.doublet_potential(pts, pans, far_ratio=1e300))
+
+
+# ---------------------------------------------------------------------------
+# Accuracy rule of the default far-field switch
+# ---------------------------------------------------------------------------
+
+#: Largest relative difference to exact integration allowed of CL, Cm and CDi
+#: with the default far-field switch [-].
+_FAR_ACCURACY_RULE = 2e-3
+
+
+def _wing_coefficients(h: float | None, far_ratio: float | None, ar: int = 8, shape: str = "0012",
+                        n_span: int = 16, n_chord: int = 24) -> np.ndarray:
+    """Return (CL, Cm, CDi_trefftz) of a rectangular wing at 4 deg.
+
+    None for *far_ratio* uses the solver default. A ground height *h* in m
+    uses the ground plane of the condition. *ar* is the aspect ratio and
+    *shape* the NACA section of the wing [-].
+    """
+    wing = vt.LiftingSurface(
+        name="w",
+        semi_span=0.5 * ar,
+        sections=[vt.WingSection(y_frac=e, chord=1.0, shape=shape) for e in (0.0, 1.0)],
+    )
+    mesh = mesh_lifting_surface(wing, airfoil(shape).coords, n_chord=n_chord, n_span=n_span, half=True)
+    extra = {} if far_ratio is None else {"far_ratio": far_ratio}
+    solver = PanelSolver(mesh, S_ref=float(ar), b_ref=float(ar), c_ref=1.0,
+                         ref_point=np.array([0.25, 0.0, 0.0]), backend="numba", **extra)
+    res = solver.solve(vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=h))
+    return np.array([res.CL, res.Cm, res.CDi_trefftz])
+
+
+@pytest.mark.parametrize("h", [None, 0.2, 0.1], ids=["free_air", "ground_h0.2", "ground_h0.1"])
+def test_default_far_ratio_meets_the_accuracy_rule(h):
+    """The default switch keeps CL, Cm and CDi within 0.2 % of exact integration."""
+    got = _wing_coefficients(h, None)
+    exact = _wing_coefficients(h, np.inf)
+    assert np.all(np.abs(exact) > 1e-4), exact
+    np.testing.assert_allclose(got, exact, rtol=_FAR_ACCURACY_RULE, atol=0.0)
+
+
+#: CL, Cm and CDi of the AR 8 NACA 0012 wing (ns 16, nc 24) with an explicit
+#: far_ratio = 5, stored before the solver default changed. An explicit ratio
+#: must keep its results.
+_STORED_FAR5 = {
+    None: (0.33946884352835793, 0.0012074977078241995, 0.004940011072645598),
+    0.2: (0.43417911367291445, 0.011354939556121367, 0.0018231444116383973),
+}
+
+
+@pytest.mark.parametrize("h", [None, 0.2], ids=["free_air", "ground_h0.2"])
+def test_explicit_far_ratio_five_results_unchanged(h):
+    """An explicit far_ratio = 5 keeps the results it had as the default."""
+    np.testing.assert_allclose(_wing_coefficients(h, 5.0), _STORED_FAR5[h], rtol=1e-9)
+
+
+@pytest.mark.slow
+def test_full_test_set_meets_the_accuracy_rule():
+    """Every mesh of the test set keeps CL, Cm and CDi within 0.2 % of exact integration.
+
+    Test set: AR 4, 8 and 16 rectangular wings, NACA 0012 and 2412, 4 deg,
+    free air and h/c 0.2 and 0.1, ns 20, 40, 80 and 160 with cosine spacing,
+    default chordwise count. It takes tens of minutes.
+    """
+    bad = []
+    for ar in (4, 8, 16):
+        for shape in ("0012", "2412"):
+            for h in (None, 0.2, 0.1):
+                for ns in (20, 40, 80, 160):
+                    got = _wing_coefficients(h, None, ar, shape, ns, 40)
+                    exact = _wing_coefficients(h, np.inf, ar, shape, ns, 40)
+                    rel = np.abs(got / exact - 1.0)
+                    if not np.all(rel < _FAR_ACCURACY_RULE):
+                        bad.append(((ar, shape, h, ns), rel))
+    assert not bad, bad
+
