@@ -234,8 +234,9 @@ decambering. The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
 lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
 coupling does not use the nonlinear section law). The 3D panel solver (`"panel3d"`)
 is refused with `GradientScopeError`: its coupling has no adjoint in this stage.
-The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"` and the body
-rates are refused with a reason in this stage. A polar table that varies with a
+The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`, `"phi"` and
+the body rates are refused with a reason in this stage (the message names `"phi"`
+without a specific reason). A polar table that varies with a
 requested input is refused with `GradientScopeError`: a table with more than one
 Reynolds number refuses `"V_inf"` and `"rho"` (the strip Reynolds number is
 `rho V c / mu`), and a table with a height axis of more than one entry refuses
