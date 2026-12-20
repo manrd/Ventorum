@@ -22,6 +22,78 @@ def _sparse(operator, device):
     return torch.sparse_coo_tensor(indices, coo.data, coo.shape, device=device).coalesce()
 
 
+def source_response(solver, cfg, parity, sources):
+    """Solve the body doublets of unit source panels on the device.
+
+    Parameters
+    ----------
+    solver : PanelSolver
+        GPU solver with the factors of *parity* stored.
+    cfg : _Configuration
+        Configuration of the solve (ground plane and wake strips).
+    parity : str
+        System name: "full", "sym" or "asym".
+    sources : numpy.ndarray
+        Source panels with shape (Ns, 4, 3) in m: the body panels and the
+        wake source sheet.
+
+    Returns
+    -------
+    numpy.ndarray
+        Doublets with shape (N, Ns) in m^2/s per unit source strength,
+        float64 on the host. With float32 LU factors the result takes one
+        step of Carson and Higham (2018), Algorithm 1.1, as the unit
+        solutions do.
+
+    Notes
+    -----
+    The source matrix is built in float64 on the device, block by block of
+    the collocation points, with the images of the half mesh and of the
+    ground. The stored factorization solves all columns at once.
+    """
+    import torch
+
+    from ventorum.panel3d import gpu as gpu_mod
+    from ventorum.panel3d.images import mirror_panels_y, reflect_panels_plane
+
+    device = solver._gpu_device
+    sets = [sources]
+    if solver.mesh.half:
+        sets.append(mirror_panels_y(sources))
+    if cfg.ground is not None:
+        normal, offset = cfg.ground
+        sets += [reflect_panels_plane(panels, normal, offset) for panels in list(sets)]
+    b = torch.empty((len(solver.centroids), sources.shape[0]), dtype=torch.float64, device=device)
+    size = max(1, _CHUNK_BUDGET // len(solver.centroids))
+    for start in range(0, len(solver.centroids), size):
+        block = slice(start, start + size)
+        part = None
+        for panels in sets:
+            mat = gpu_mod.influence_matrices_device(
+                solver.centroids[block], panels, device=device, dtype=torch.float64, far_ratio=solver.far_ratio,
+            )[0]
+            part = mat if part is None else part + mat
+        b[block] = part
+    lu_info = cfg.systems[parity]
+    solution = solver._lu_solve(lu_info, (-b).to(solver._gpu_dtype))
+    if solver._float32_gpu:
+        # A Morino solve drops the strip matrices after its unit solutions.
+        solver._config_strips(cfg)
+        image, image_m = solver._ground_images(cfg)
+        residual = solver._unit_defect(cfg, parity, b, solution, image, image_m)
+        correction = solver._lu_solve(lu_info, residual.to(solver._gpu_dtype))
+        solution = solution.to(torch.float64) + correction.to(torch.float64)
+        # Relative residual of the refined field, for the dispatch record.
+        final = solver._unit_defect(cfg, parity, b, solution, image, image_m)
+        norm_r = torch.linalg.vector_norm(final, dim=0)
+        norm_b = torch.linalg.vector_norm(b.to(torch.float64), dim=0)
+        relative = torch.where(norm_b > 0.0, norm_r / torch.where(norm_b > 0.0, norm_b, 1.0), norm_r)
+        worst = float(torch.max(relative))
+        kept = getattr(cfg, "refinement_residual", None)
+        cfg.refinement_residual = worst if kept is None else max(float(kept), worst)
+    return solution.cpu().numpy()
+
+
 class ViscousPanelSolver(PanelSolver):
     """Solve the onset, strip and wake responses together on the GPU."""
 
@@ -50,6 +122,10 @@ class ViscousPanelSolver(PanelSolver):
 
     def _check_gpu_memory(self, half, ground, n_systems, body_cached):
         """Check the dense solve, response blocks and surface work [bytes]."""
+        if getattr(self, "_strip_owner", None) is None:
+            # V2 has no strip-angle columns. Its source response blocks are
+            # checked by the allocation itself.
+            return PanelSolver._check_gpu_memory(self, half, ground, n_systems, body_cached)
         n = len(self.centroids)
         need = gpu.required_bytes(
             n, self._gpu_dtype, n_systems, half=half, ground=ground,
@@ -80,6 +156,9 @@ class ViscousPanelSolver(PanelSolver):
 
         if sign < 0:
             raise ValueError("Viscous panel coupling needs a full mesh for asymmetric flow.")
+        if getattr(self, "_strip_owner", None) is None:
+            # V2 reads no strip-angle columns: use the ordinary unit sums.
+            return PanelSolver._pair_system(self, panels_a, panels_b, sign, cols)
         n = len(self.centroids)
         k = len(cols)
         ns = self._strip_count
@@ -150,19 +229,29 @@ class ViscousPanelSolver(PanelSolver):
             cfg.unit_mu_t = sol[:, :len(cols)]
         cfg.viscous_units = sol[:, len(cols):end]
         cfg.viscous_wake = (sol[:, end:],) if self.kutta == "pressure" else None
+        if getattr(self, "_strip_owner", None) is None:
+            # The V2 strip coupling reads the six host unit doublets.
+            cfg.unit_mu[:, list(cols)] = sol[:, :len(cols)].to(torch.float64).cpu().numpy()
 
     def _update_unit_gradients(self, cfg):
-        """Release the host buffer allocated for the inviscid solve.
+        """Keep the host data of the V2 strip coupling, else release it.
 
-        The coupling takes the surface gradient on the device after it
-        combines the unit onsets for each condition.
+        The V1 coupling takes the surface gradient on the device after it
+        combines the unit onsets for each condition, so its host unit
+        doublets are released. The V2 strip coupling reads the host unit
+        doublets and their surface gradients.
         """
+        if getattr(self, "_strip_owner", None) is None:
+            super()._update_unit_gradients(cfg)
+            return
         cfg.unit_mu = None
 
     @staticmethod
     def _factor_bytes(cfg):
         """Count LU factors and the shared storage of device responses [bytes]."""
         host, device = PanelSolver._factor_bytes(cfg)
+        if cfg.unit_mu is not None:
+            host += cfg.unit_mu.nbytes
         # The strip and wake columns are views of the same solution.
         # The six onset columns have separate storage on a half mesh.
         storage = {}

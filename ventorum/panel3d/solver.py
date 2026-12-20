@@ -2146,8 +2146,13 @@ class PanelSolver:
                 "Viscous panel coupling does not support asymmetric flow on a half mesh; use a full mesh."
             )
         # Transpiration needs arbitrary source columns after the unit onsets.
-        # CPU angle correction uses strip sums. The GPU has its own solve.
-        transpiration = self._viscous_evaluator is not None and self._viscous_strips is None and self.backend != "gpu"
+        # CPU angle correction uses strip sums. The GPU has its own solve,
+        # except for the V2 strip layers, which solve source columns there too.
+        transpiration = (
+            self._viscous_evaluator is not None
+            and self._viscous_strips is None
+            and (self.backend != "gpu" or getattr(self, "_v2_strip_layers", False))
+        )
         keep_factors = (self.kutta == "pressure" or cfg.ground_anchor or transpiration
                         or self._keep_factors_adjoint)
         missing = [p for p in parities if p not in cfg.systems
