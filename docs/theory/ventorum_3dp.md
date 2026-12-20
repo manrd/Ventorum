@@ -889,8 +889,10 @@ $C_{L,\rm FK}=2\,(\mathcal V/S)\,({\rm d}w_g/{\rm d}t)/V_\infty^2
 =4k\,(\mathcal V/(S c))\,(w_0/V_\infty)$ for a harmonic vertical gust
 $w_g=w_0e^{i\omega t}$ and $k=\omega c/(2V_\infty)$. The term is 90 deg
 out of phase with the gust velocity. This is the Froude-Krylov and
-diffraction split of marine hydrodynamics (H. Lamb, 1932; J. N. Newman,
-1977).
+diffraction split of marine hydrodynamics: the pressure-gradient force on
+the displaced volume plus the added-mass force (J. N. Newman, *Marine
+Hydrodynamics*, 40th anniversary edition, MIT Press, 2018, chapter 4,
+section 4.17, equation (151)).
 
 The march gets the volume and the centroid from the closed surface mesh
 by the divergence theorem,
@@ -1518,5 +1520,5 @@ includes a span effect opposite in sign to the thickness effect.
 - R. L. Bisplinghoff, H. Ashley and R. L. Halfman, *Aeroelasticity*, 1955, chapter 5.
 - F. M. Hoblit, *Gust Loads on Aircraft: Concepts and Applications*, AIAA, 1988, chapter 2.
 - H. Lamb, *Hydrodynamics*, 6th ed., Cambridge University Press, 1932, articles on the kinetic energy of the fluid.
-- J. N. Newman, *Marine Hydrodynamics*, MIT Press, 1977, the Froude-Krylov and diffraction forces.
+- J. N. Newman, *Marine Hydrodynamics*, 40th anniversary edition, MIT Press, 2018, chapter 4, section 4.17, the force on a body in a nonuniform stream.
 - A. O. Nuhait and D. T. Mook, "[Numerical Simulation of Wings in Steady and Unsteady Ground Effects](https://doi.org/10.2514/3.45884)", *Journal of Aircraft*, 1989.

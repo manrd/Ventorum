@@ -809,7 +809,11 @@ class _PanelStepper:
         """Return the Froude-Krylov force [N] and moment [N m], or None.
 
         The force is density times volume times the gust acceleration,
-        ``rho V dw/dt``, and it acts at the volume centroid.
+        ``rho V dw/dt``, and it acts at the volume centroid. This is the
+        pressure-gradient part of the force on a body in a slowly varying
+        stream, separate from the added-mass part (J. N. Newman, Marine
+        Hydrodynamics, 40th anniversary edition, MIT Press, 2018, chapter 4,
+        section 4.17, equation (151)).
         """
         if accel is None:
             return None
