@@ -470,7 +470,10 @@ class ViscousResult:
     newton_solves : int or np.ndarray
         Number of Newton solves (attempts) of the angle [-].
     details : dict or list of dict
-        Continuation details (reached deflection and step history). After
+        Continuation details (reached deflection and step history). For an
+        array of angles it is always a list of dicts with one entry per
+        angle, in the input order (an empty dict for an angle without
+        details); for one angle it is a dict. After
         an internal mesh of a sparse section, ``"internal_mesh"`` gives the
         node counts of the solve mesh and of a finer check mesh, and the
         differences of Cl, Cd and Cm [-] (finer minus solve, NaN when the
