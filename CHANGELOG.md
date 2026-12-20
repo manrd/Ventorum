@@ -10,6 +10,12 @@ a minor version can change a public interface.
 
 ### Performance
 
+- The linear lifting-line batch solves its cases in chunks under a memory
+  cap, and it fills the panel velocities per chunk. At 1000 unknowns and
+  33 angles its peak allocation falls about four times. The batch caps of
+  the VLM and lifting-line batches and of the ground sweep are the smaller
+  of 256 MiB and one eighth of the available memory, so nothing changes on
+  a machine with enough memory. Results are bit-identical.
 - Compile the common case of the tabulated lift lookup and read the
   post-stall lift of one curve in one array call (post-stall lifting-line
   sweep about 1.57 times faster on a quiet machine). Results are
@@ -385,6 +391,12 @@ a minor version can change a public interface.
 
 ### Changed
 
+- A case that needs more memory than the machine has is no longer refused.
+  The dense-matrix and Fourier set-up guards, the relaxed-wake array check
+  and the new one-case check of the lattice and lifting-line sweeps give a
+  `RuntimeWarning` with the memory estimate and the limit, and the solve
+  continues (it can be slow because memory is short). If the allocation
+  itself fails, the `MemoryError` names the estimate and the memory.
 - The experimental relaxed wake of the lattice solvers now reports `converged=False`, with a warning, when the peak face leakage is above 25 % of the flight speed (`FACE_LEAKAGE_LIMIT`). The wake geometry and loads do not change. The study numbers in the relaxed-wake documentation now come from `validation/document_numbers.py`, and the documentation states the low-clearance limit.
 - The separation trust penalty of the experimental strip boundary-layer coupling applies only to separation that does not reattach before the trailing edge; closed laminar bubbles give a note.
 - Define `__all__` on `ventorum`, `ventorum.solvers` and `ventorum.agent` and export the documented top-level names; keep generated Cython C sources in source distributions while omitting them from binary wheels; document the CPU-only PyTorch wheel installation route.
@@ -519,6 +531,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The available-memory reading returns None on macOS, as its docstring
+  says. Before, it read the free pages, which can be very small on a busy
+  Mac and would shrink the memory caps.
 - The post-stall sweep of the lifting-line V1 coupling no longer drops a
   crossing of the lift curve when the roots of one curve interval come in
   descending order (a quadratic piece). Before, the duplicate check on
