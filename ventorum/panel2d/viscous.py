@@ -944,6 +944,7 @@ def solve_viscous(
     return_solve_mesh: bool = False,
     base_drag: bool = False,
     check_two_solutions: bool = True,
+    hysteresis: bool = False,
 ) -> ViscousResult:
     """Solve 2D viscous flow with fully simultaneous boundary-layer coupling.
 
@@ -1107,6 +1108,18 @@ def solve_viscous(
         for a second converged solution". An open or blunt edge is never
         checked and gets no note. The check adds work but does not change
         the returned loads.
+    hysteresis : bool
+        False (default): one pass over the angles, as today. True: after
+        that pass, a second pass solves every angle again from the highest
+        one downward, started from the solution at the highest angle, and
+        keeps it as the down branch. The returned loads stay those of the
+        first pass. ``details["hysteresis"]`` of each angle gives the down
+        branch (Cl, Cd, Cm, converged), the differences and a flag that is
+        True when the two branches differ by more than
+        :data:`TWO_SOLUTION_TOL` in Cl, Cd or Cm. The reason of such an
+        angle names the difference. The two-solution check of the first
+        pass is not repeated in the second pass. The option needs two
+        distinct angles and costs one more solve per angle.
 
     Returns
     -------
@@ -1136,6 +1149,8 @@ def solve_viscous(
     check_base_drag(base_drag)
     if not isinstance(check_two_solutions, (bool, np.bool_)):
         raise TypeError(f"check_two_solutions must be True or False, got {check_two_solutions!r}.")
+    if not isinstance(hysteresis, (bool, np.bool_)):
+        raise TypeError(f"hysteresis must be True or False, got {hysteresis!r}.")
     if not np.isfinite(Re) or Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {Re}.")
     rules = StopRules(stall_window=stall_window, stall_factor=stall_factor, divergence_factor=divergence_factor,
@@ -1164,6 +1179,7 @@ def solve_viscous(
     def sweep(nodes, detect=True):
         """Solve all angles on one mesh and return the rows by angle."""
         rows_by_angle: dict[float, dict] = {}
+        down_by_angle: dict[float, dict] = {}
         cache: dict = {"smoothed": input_note is not None,
                        "refine_edge": check_input and mesh is None and height is None,
                        "return_solve_mesh": return_solve_mesh,
@@ -1187,6 +1203,17 @@ def solve_viscous(
                 if rows_by_angle[a]["converged"]:
                     prev = states[a] = state
             restart_false_branches(rows_by_angle, states, nodes, Re, tol, max_iter, kw, rules=rules)
+            if hysteresis and len(rows_by_angle) > 1:
+                # Down branch: every angle again, from the highest one downward,
+                # started from the solution at the highest angle. The two-solution
+                # check of the first pass is not repeated.
+                cache["detect_two_solutions"] = False
+                prev = states.get(max(rows_by_angle))
+                for a in sorted(rows_by_angle, reverse=True):
+                    down_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
+                    if down_by_angle[a]["converged"]:
+                        prev = state
+                _attach_hysteresis(rows_by_angle, down_by_angle)
         return rows_by_angle
 
     out = sweep(body, detect=bool(check_two_solutions))
@@ -2228,6 +2255,54 @@ def two_solution_limits(row) -> dict[str, float]:
     return {key: max(TWO_SOLUTION_RELATIVE_LIMIT * abs(float(row[key])),
                      TWO_SOLUTION_ABSOLUTE_LIMIT[key])
             for key in ("Cl", "Cd", "Cm")}
+
+
+def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
+    """Add the down branch of a hysteresis sweep to the up rows (in place).
+
+    Each row gets ``details["hysteresis"]``: the down branch's Cl, Cd and Cm
+    [-], their difference to the up branch, and ``differ``, True when both
+    branches converged and one difference is above
+    :data:`TWO_SOLUTION_TOL` (the limit of the two-solution check). The
+    reason of a differing angle gets a note. When some angles differ, every
+    entry gets ``range_deg``, the lowest and highest differing angle [deg].
+    The public loads of the rows do not change.
+
+    Parameters
+    ----------
+    up_rows : dict
+        Rows of the first pass by angle [deg] (see :func:`row_from_result`).
+    down_rows : dict
+        Rows of the descending pass by angle [deg].
+    """
+    differing = []
+    for angle, up in up_rows.items():
+        down = down_rows[angle]
+        diff = {key: float(down[key]) - float(up[key]) for key in ("Cl", "Cd", "Cm")}
+        differ = bool(up["converged"] and down["converged"]
+                      and any(abs(v) > TWO_SOLUTION_TOL for v in diff.values()))
+        entry = {
+            "branch": "up",
+            "down": {key: float(down[key]) for key in ("Cl", "Cd", "Cm")},
+            "difference": diff,
+            "differ": differ,
+            "down_converged": bool(down["converged"]),
+            "down_reason": down["reason"],
+            "tolerance": TWO_SOLUTION_TOL,
+            "range_deg": None,
+        }
+        up.setdefault("details", {})["hysteresis"] = entry
+        if differ:
+            differing.append(angle)
+            note = (f"hysteresis: the descending pass found a different solution "
+                    f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
+                    f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this angle; "
+                    "see details['hysteresis'].")
+            up["reason"] = f"{up['reason']}; {note}" if up["reason"] else note
+    if differing:
+        span = [min(differing), max(differing)]
+        for up in up_rows.values():
+            up["details"]["hysteresis"]["range_deg"] = span
 
 
 def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, work: dict) -> None:
