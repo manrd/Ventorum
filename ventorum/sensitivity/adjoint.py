@@ -212,11 +212,16 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
         raise GradientScopeError(
             "The Fourier solver has no adjoint gradients (closed form): use central differences "
             "of the production solve, or solver_type 'vlm', 'linear' or 'nonlinear'.")
+    if canonical == "panel3d":
+        raise GradientScopeError(
+            "The 3D panel solver has no vector-Jacobian product (gradient_vjp): its adjoint "
+            "covers the scalar outputs of gradients() only. Use ventorum.gradients for "
+            "CL, CY, CDi, CD, Cl, Cm and Cn, or solver_type 'vlm', 'linear' or 'nonlinear'.")
     if canonical not in ("vlm", "linear", "nonlinear"):
         raise GradientScopeError(
             f"Solver '{canonical}' has no adjoint gradients: the adjoint covers the lattice solvers "
-            "only. The 3D panel solver has no vortex lattice. Use central differences of the "
-            "production solve, or solver_type 'vlm', 'linear' or 'nonlinear'.")
+            "only. Use central differences of the production solve, or solver_type 'vlm', "
+            "'linear' or 'nonlinear'.")
     if "h" in wrt and getattr(condition, "h", None) is None:
         raise GradientScopeError(
             "Input 'h' needs a height in the flight condition (FlightCondition h [m], ground "
@@ -2452,6 +2457,24 @@ def _pack_jacobian(model: TorchReference, t: dict, gmap: dict, wrt: tuple[str, .
     return j
 
 
+def _is_panel3d(settings: Any) -> bool:
+    """Return True when the settings select the 3D panel solver.
+
+    Parameters
+    ----------
+    settings : SolverSettings or None
+        Solver settings (None is the default, the vortex lattice).
+
+    Returns
+    -------
+    bool
+        True for solver_type ``"panel3d"`` (or ``"3dp"``).
+    """
+    from ventorum.solvers.factory import resolve_solver_type
+
+    return resolve_solver_type(None if settings is None else settings.solver_type) == "panel3d"
+
+
 def gradients(
     geometry: Any,
     condition: Any,
@@ -2471,11 +2494,13 @@ def gradients(
     condition : FlightCondition
         Flight condition. Angles in rad, height in m.
     settings : SolverSettings or None
-        Solver settings: ``"vlm"``, ``"linear"`` or ``"nonlinear"``, with
-        linear or tabulated airfoils, control deflections and body rates.
-        The Fourier solver and the 3D panel solver are refused
-        (``GradientScopeError``), and so is a nonlinear solve that did not
-        converge.
+        Solver settings: ``"vlm"``, ``"linear"``, ``"nonlinear"`` or
+        ``"panel3d"``, with linear or tabulated airfoils, control deflections
+        and body rates. The 3D panel solver gives the gradients with respect
+        to the flight-condition inputs only (Morino Kutta, fixed geometry; see
+        :mod:`ventorum.sensitivity.panel3d_adjoint`). The Fourier solver is
+        refused (``GradientScopeError``), and so is a nonlinear solve that
+        did not converge.
     outputs : tuple of str
         Scalar outputs from ``"CL", "CY", "CDi", "CDp", "CD", "Cl", "Cm", "Cn"``.
         Vector outputs go through :func:`gradient_vjp`.
@@ -2526,6 +2551,13 @@ def gradients(
         if o in VECTOR_OUTPUTS:
             raise ValueError(
                 f"Output {o!r} is a vector output; use gradient_vjp with seeds.")
+    if _is_panel3d(settings):
+        # Stage B: the 3D panel adjoint of the flight-condition inputs.
+        from ventorum.sensitivity.panel3d_adjoint import gradients_panel3d
+
+        return gradients_panel3d(
+            geometry, condition, settings, outputs=outs, wrt=ins, axes=axes,
+        )
     prep = _prepare_case(geometry, condition, settings, axes, ins, outs, method)
 
     def _make(outputs: dict) -> list:
