@@ -183,6 +183,50 @@ def test_body_ground_field_matches_cpu():
         _close(moment[0, i].numpy(), free.moment + img_m, 1e-12)
 
 
+def test_image_field_chunks_with_the_pair_budget(monkeypatch):
+    """A forced small pair budget keeps the image field bit-identical."""
+    torch = pytest.importorskip("torch")
+    from ventorum.gpu import bodies as gpu_bodies
+
+    generator = torch.Generator().manual_seed(4)
+    targets = torch.randn(9, 3, generator=generator, dtype=torch.float64)
+    directions = torch.randn(9, 3, generator=generator, dtype=torch.float64)
+    images = torch.randn(11, 3, generator=generator, dtype=torch.float64)
+    sources = torch.randn(11, generator=generator, dtype=torch.float64)
+    doublets = torch.randn(11, 3, generator=generator, dtype=torch.float64)
+    expected = gpu_bodies._image_field(targets, directions, images, sources, doublets)
+    # Two pairs per block: 11 image points give one target per block.
+    monkeypatch.setattr(gpu_bodies, "PAIR_BYTES", gpu_bodies.BLOCK_BYTES // 2)
+    actual = gpu_bodies._image_field(targets, directions, images, sources, doublets)
+    assert torch.equal(actual[0], expected[0])
+    assert torch.equal(actual[1], expected[1])
+
+
+def test_body_ground_loads_chunk_with_the_pair_budget(monkeypatch):
+    """A forced small pair budget keeps the body image loads bit-identical."""
+    torch = pytest.importorskip("torch")
+    from ventorum.aero.system import freestream_direction, ground_plane_from_condition, rotation_vector
+    from ventorum.gpu import bodies as gpu_bodies
+    from ventorum.gpu.bodies import BodyFlow
+
+    ac, fc, st = _ground_case("linear")
+    ac.compute_reference_values()
+    lattice = make_solver("linear").build(ac, st, fc)
+    ref_point = ac.moment_reference()
+    ground = ground_plane_from_condition(lattice, fc, ref_point)
+    model = lattice.geom_cache["body_model"].for_ground(ground)
+    flow = BodyFlow(model, torch.tensor(freestream_direction(fc.alpha, fc.beta))[None],
+                    torch.tensor([fc.V_inf], dtype=torch.float64), torch.tensor(rotation_vector(fc))[None],
+                    torch.tensor(ref_point), normal=torch.tensor(ground.normal, dtype=torch.float64)[None],
+                    offset=torch.tensor([ground.offset], dtype=torch.float64))
+    rho = torch.tensor([fc.rho], dtype=torch.float64)
+    expected = flow.loads(rho)
+    monkeypatch.setattr(gpu_bodies, "PAIR_BYTES", gpu_bodies.BLOCK_BYTES // 2)
+    actual = flow.loads(rho)
+    assert torch.equal(actual[0], expected[0])
+    assert torch.equal(actual[1], expected[1])
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("h,beta", [(1.6, 0.0), (2.5, 0.035)])
 def test_body_ground_gradients(settings, h, beta):

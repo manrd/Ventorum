@@ -81,21 +81,27 @@ def _image_field(targets, directions, images, sources, doublets):
     Differentiate the Katz and Plotkin (2001) line kernel with respect to
     the target [m]. *targets* and *directions* are (m, 3), the image points
     [m] are (n, 3), the image sources [m^3/s] are (n,) and the reflected
-    doublets [m^4/s] are (n, 3).
+    doublets [m^4/s] are (n, 3). Limit the number of simultaneous
+    target-image pairs, as :func:`_line_velocity` does; the results do not
+    depend on the chunk size.
     """
-    r = targets[:, None, :] - images[None, :, :]
-    d2 = (r * r).sum(-1)
-    factor = 1 / (4 * math.pi * d2 * torch.sqrt(d2))
-    projection = (r * doublets[None]).sum(-1) / d2
-    radial = sources[None] - 3 * projection
-    field = (radial[..., None] * r + doublets[None]) * factor[..., None]
-    velocity = field.sum(-2)
-    shift = (r * directions[:, None, :]).sum(-1)
-    change = -3 * (directions @ doublets.T - 2 * projection * shift) / d2
-    gradient = (factor * radial).sum(-1)[:, None] * directions
-    gradient = gradient + ((factor * change)[..., None] * r).sum(-2)
-    gradient = gradient - ((3 * shift / d2)[..., None] * field).sum(-2)
-    return velocity, gradient
+    budget = pair_budget(targets.device) if targets.is_cuda else BLOCK_BYTES // PAIR_BYTES
+    rows = max(1, budget // max(len(images), 1))
+    velocities, gradients = [], []
+    for block, dirs in zip(targets.split(rows, dim=0), directions.split(rows, dim=0), strict=True):
+        r = block[:, None, :] - images[None, :, :]
+        d2 = (r * r).sum(-1)
+        factor = 1 / (4 * math.pi * d2 * torch.sqrt(d2))
+        projection = (r * doublets[None]).sum(-1) / d2
+        radial = sources[None] - 3 * projection
+        field = (radial[..., None] * r + doublets[None]) * factor[..., None]
+        velocities.append(field.sum(-2))
+        shift = (r * dirs[:, None, :]).sum(-1)
+        change = -3 * ((dirs[:, None, :] * doublets[None]).sum(-1) - 2 * projection * shift) / d2
+        gradient = (factor * radial).sum(-1)[:, None] * dirs
+        gradient = gradient + ((factor * change)[..., None] * r).sum(-2)
+        gradients.append(gradient - ((3 * shift / d2)[..., None] * field).sum(-2))
+    return torch.cat(velocities, dim=0), torch.cat(gradients, dim=0)
 
 
 class BodyFlow:
