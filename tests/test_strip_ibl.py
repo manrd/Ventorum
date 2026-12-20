@@ -148,6 +148,46 @@ def test_ground_strike_refused():
         _solve(flow=replace(FLOW, h=0.001), settings=replace(GRID, n_panels=2, n_chord=20))
 
 
+def test_base_drag_option_checks():
+    """The base-drag option is a boolean of V2 only."""
+    with pytest.raises(TypeError, match="base_drag"):
+        _solve(base_drag=1)
+    with pytest.raises(ValueError, match="base_drag"):
+        solve_viscous(_wing(), FLOW, GRID, LinearAirfoil(), model="panel3d", base_drag=True)
+
+
+@pytest.mark.slow
+def test_blunt_base_drag_is_opt_in(monkeypatch):
+    """A base mesh accepts a blunt edge; base_drag adds the base loss only."""
+    import ventorum.solvers.panel3d as panel_solver
+    from ventorum.panel2d import vii
+
+    original = panel_solver.mesh_lifting_surface
+
+    def open_base(*args, **kwargs):
+        kwargs["trailing_edge"] = "base"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(panel_solver, "mesh_lifting_surface", open_base)
+    section = airfoil("0012", closed_te=False)
+    wing = _wing(ar=4, shape=section)
+    grid = replace(GRID, n_panels=2, n_chord=40)
+    off = _solve(wing, settings=grid)
+    on = _solve(wing, settings=grid, base_drag=True)
+    assert off.converged and on.converged
+    assert all(row["wake_join"] for row in on.details["strip_ibl"])
+    # The base loss changes the reported drag only.
+    assert on.totals.CL == off.totals.CL
+    assert on.totals.CDi == off.totals.CDi
+    assert on.totals.Cm == off.totals.Cm
+    np.testing.assert_array_equal(on.details["cp"], off.details["cp"])
+    assert on.details["CD_friction"] == off.details["CD_friction"]
+    assert on.totals.CDp > off.totals.CDp
+    gap = float(np.hypot(*(section.coords[0] - section.coords[-1])))
+    for cd_off, cd_on in zip(off.spanwise[0].Cd_profile, on.spanwise[0].Cd_profile):
+        assert cd_on - cd_off == pytest.approx(vii._base_drag(gap, 1.0, cd_off), rel=1e-10)
+
+
 @pytest.mark.slow
 def test_ground_height_increment():
     """Ground raises lift and lowers induced drag, with the steady ground notes."""
@@ -182,8 +222,6 @@ def test_scope_and_inputs():
     assert _solve(flow=[]) == []
     with pytest.raises(ValueError, match="shape"):
         _solve(_wing(shape=None))
-    with pytest.raises(ValueError, match="blunt|sharp"):
-        _solve(_wing(shape=airfoil("0012", closed_te=False)))
     with pytest.raises(ValueError, match="incompressible"):
         _solve(flow=replace(FLOW, mach=0.2))
     with pytest.raises(ValueError, match="rates"):
@@ -300,10 +338,26 @@ def test_blunt_section_cut():
 
     nodes = airfoil("0012", closed_te=False).coords
     lengths = np.linalg.norm(np.diff(nodes, axis=0), axis=1)
-    ids = np.arange(len(nodes))
-    row = strip_ibl._Strip(ids, nodes, np.eye(3)[[0, 2]], 1., lengths, np.array([0., 1.]), np.ones(len(ids)))
-    with pytest.raises(ValueError, match="sharp"):
-        row.bind(np.zeros((len(ids), len(ids))))
+    ids = np.arange(len(lengths) + 3)
+    row = strip_ibl._Strip(ids, nodes, np.eye(3)[[0, 2]], 1., lengths,
+                           np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)))
+    row.bind(np.zeros((len(ids), len(ids))))
+    assert not row.layout.sharp[0]
+    assert row.te_gap == pytest.approx(np.hypot(*(nodes[0] - nodes[-1])), rel=1e-12)
+    # The layer source order is the layout order: skin, gap, wake.
+    assert row.gamma_src.shape[1] == row.layout.n_panels + len(row.wake_s) - 1
+    assert row.q_src.shape == (len(row.wake_s) - 1, row.gamma_src.shape[1])
+    sigma = np.arange(row.gamma_src.shape[1], dtype=float)
+    assert row.without_gap(sigma).shape == (len(ids),)
+    # A sharp section has no gap column.
+    sharp = airfoil("0012", closed_te=True).coords
+    lengths = np.linalg.norm(np.diff(sharp, axis=0), axis=1)
+    ids = np.arange(len(lengths) + 3)
+    row = strip_ibl._Strip(ids, sharp, np.eye(3)[[0, 2]], 1., lengths,
+                           np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)))
+    row.bind(np.zeros((len(ids), len(ids))))
+    assert row.layout.sharp[0] and row.te_gap == 0.0
+    np.testing.assert_array_equal(row.without_gap(sigma), sigma)
 
 
 def test_twisted_wake_flux(monkeypatch):

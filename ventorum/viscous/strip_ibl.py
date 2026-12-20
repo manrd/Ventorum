@@ -14,7 +14,6 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from ventorum.aero.system import freestream_direction, has_rates
-from ventorum.airfoil import airfoil
 from ventorum.core import trust
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
@@ -72,12 +71,13 @@ def _smooth_centres(length):
     return f
 
 
-def _node_map(length):
+def _node_map(length, sharp=True):
     """Interpolate signed speeds from panel centres to nodes in arc length [m].
 
     At the sharp edge fit one common downstream speed to the two
     adjacent centres. Keep the original centre difference as a diagnostic.
     This condition applies to the layer only. The panel pressure is unchanged.
+    A blunt edge has two independent trailing-edge nodes.
     """
     n = len(length)
     a = np.zeros((n + 1, n))
@@ -85,9 +85,31 @@ def _node_map(length):
     f = length[:-1] / (length[:-1] + length[1:])
     a[j + 1, j] = 1 - f
     a[j + 1, j + 1] = f
-    a[0, 0], a[0, -1] = 0.5, -0.5
-    a[-1] = -a[0]
+    if sharp:
+        a[0, 0], a[0, -1] = 0.5, -0.5
+        a[-1] = -a[0]
+    else:
+        a[0, 0] = 1.0
+        a[-1, -1] = 1.0
     return a
+
+
+def _te_gap(nodes):
+    """Return the trailing-edge gap normal to the bisector [m].
+
+    Use the same definition as the 2D coupling
+    (:func:`ventorum.panel2d.coupling.build_coupling_system`): the gap
+    vector between the upper and the lower trailing-edge node, projected on
+    the normal of the edge bisector. A sharp edge gives zero.
+    """
+    vector = nodes[0] - nodes[-1]
+    if not np.any(vector):
+        return 0.0
+    tu = nodes[0] - nodes[1]
+    tl = nodes[-1] - nodes[-2]
+    bis = tu / np.hypot(*tu) + tl / np.hypot(*tl)
+    bis = bis / np.hypot(*bis)
+    return float(abs(vector[0] * bis[1] - vector[1] * bis[0]))
 
 
 @dataclass
@@ -107,6 +129,8 @@ class _Strip:
     ground_line: tuple | None = None
     length_clean: np.ndarray | None = None
     section_clean: np.ndarray | None = None
+    te_gap: float = 0.0
+    base_drag: bool = False
 
     def set_ground(self, ground):
         """Store the ground line of this strip's section plane [chord].
@@ -198,22 +222,41 @@ class _Strip:
             # A subinterval supplies its fraction of the parent source.
             skin = np.repeat(local[:, :self.n_skin] / subdivisions, subdivisions, axis=1)
             local = np.column_stack([skin, local[:, self.n_skin:]])
-        self.nodes = _node_map(self.length) @ _smooth_centres(self.length)
+        self.layout = panel_layout([self.section])
+        sharp = bool(self.layout.sharp[0])
+        self.nodes = _node_map(self.length, sharp) @ _smooth_centres(self.length)
         if subdivisions > 1:
             self.nodes = self.nodes @ interpolate
-        self.layout = panel_layout([self.section])
-        if not self.layout.sharp[0]:
-            raise InputError("V2 requires a sharp trailing edge on each panel section cut.")
         self.gamma_src = self.nodes @ local[:self.n_skin]
-        self.q_src = local[self.n_skin:]
         j = np.arange(1, len(self.length))
-        self.gamma_src[j, j] += 1.0 / (2.0 * np.pi)
-        self.gamma_src[j, j - 1] -= 1.0 / (2.0 * np.pi)
+        if sharp:
+            self.gamma_src[j, j] += 1.0 / (2.0 * np.pi)
+            self.gamma_src[j, j - 1] -= 1.0 / (2.0 * np.pi)
+        self.q_src = local[self.n_skin:]
+        if not sharp:
+            # The gap panel carries no viscous source (see vii._source_matrix).
+            # Keep its zero column so that the source order is the layout order.
+            self.gamma_src = np.insert(self.gamma_src, len(self.length), 0.0, axis=1)
+            self.q_src = np.insert(self.q_src, len(self.length), 0.0, axis=1)
+        self.te_gap = _te_gap(self.section)
+
+    def without_gap(self, sigma):
+        """Drop the gap panel of a blunt edge from a layer source vector.
+
+        The source order of the layer is the layout order: the skin
+        panels, the gap panel of a blunt edge, then the wake panels. The
+        gap panel has no viscous source (see :func:`ventorum.panel2d.vii._source_matrix`).
+        """
+        if self.layout.sharp[0]:
+            return sigma
+        n = len(self.length)
+        return np.r_[sigma[:n], sigma[n + 1:]]
 
     def sources(self, sigma):
         """Return area-scaled panel sources [-] from layer flux differences."""
+        n = len(self.length)
+        sigma = self.without_gap(sigma)
         if self.subdivisions > 1:
-            n = len(self.length)
             sigma = np.r_[sigma[:n].reshape(self.n_skin, self.subdivisions).mean(axis=1), sigma[n:]]
         return self.scale * sigma
 
@@ -237,11 +280,12 @@ class _Strip:
             alpha=alpha, nodes=self.section, nodes_ref=self.section, layout=self.layout,
             s=np.r_[0.0, np.cumsum(self.length)], x_over_c=self.section[:, 0] / self.chord,
             gamma_inv=self.nodes @ base[:n], gamma_src=self.gamma_src, q_inv=base[n:], q_src=self.q_src,
-            wake_nodes=wake, wake_len=np.diff(self.wake_s), panel_len=self.length, te_gap=0.0,
+            wake_nodes=wake, wake_len=np.diff(self.wake_s), panel_len=self.length, te_gap=self.te_gap,
             chord_ref=self.chord, e_drag=direction, e_lift=np.array([-direction[1], direction[0]]),
             ground=False, x_ref=(0.25 * self.chord, 0.0),
         )
-        return vii.CaseSetup(system, strip_reynolds_number(condition, self.chord), ncrit, xtr)
+        return vii.CaseSetup(system, strip_reynolds_number(condition, self.chord), ncrit, xtr,
+                             base_drag=self.base_drag)
 
 
 def _sections(solver, maps, lattice, strips, widths):
@@ -289,15 +333,24 @@ def _sections(solver, maps, lattice, strips, widths):
 
 
 def _wake_join(setup, result):
-    """Check the common edge speed and both sharp-edge balances [-]."""
+    """Check the trailing-edge balances [-] (common speed at a sharp edge)."""
     if not result.converged:
         return False
     n = setup.n
     u = result.ue[[0, n - 1, n]]
     theta, mass = result.state.x[[0, n - 1, n], :2].T
+    tol = setup.sys.chord_ref * result.residual + 1e-14
+    if setup.sys.te_gap > 0.0:
+        # A blunt edge has a base: the wake start takes the gap mass and
+        # the two trailing-edge speeds differ. The mass balance is one of
+        # the Newton equations (see eq.trailing_edge_residuals), so its
+        # converged residual already covers it. Check positive speeds and
+        # the momentum-thickness balance.
+        return bool(u[0] > 0 and u[1] > 0 and u[2] > 0
+                    and abs(theta[2] - theta[0] - theta[1]) <= tol)
     return bool(u[0] > 0 and u[0] == u[1] == u[2]
-                and abs(mass[2] - mass[0] - mass[1]) <= setup.sys.chord_ref * result.residual + 1e-14
-                and abs(theta[2] - theta[0] - theta[1]) <= setup.sys.chord_ref * result.residual + 1e-14)
+                and abs(mass[2] - mass[0] - mass[1]) <= tol
+                and abs(theta[2] - theta[0] - theta[1]) <= tol)
 
 
 def _unique_stagnation(setup):
@@ -476,7 +529,7 @@ def _diagnostics(row, setup, result, field):
                 te_speed_jump=float(projected[0] + projected[-1]), flux_error=np.nan, momentum_error=np.nan)
     if result.converged:
         _, _, m = vii.host_edge(setup, result.state)
-        sigma = vii._source_matrix(setup, result.state) @ m
+        sigma = row.without_gap(vii._source_matrix(setup, result.state) @ m)
         data["flux_error"] = float((np.r_[row.length, setup.sys.wake_len] @ sigma - m[-1]) / row.chord)
         i = [0, n, n + 1]
         momentum = result.ue[i]**2 * result.state.x[i, 0]
@@ -532,10 +585,11 @@ def _separation_trust(totals, open_tail):
 class _StripCoupling(_PanelCoupling):
     """Use the V1 reporting stations and the native pressure integration."""
 
-    def __init__(self, ncrit, xtr, max_iter, tol, relaxation):
+    def __init__(self, ncrit, xtr, max_iter, tol, relaxation, base_drag=False):
         super().__init__(None, max_iter, tol, relaxation)
         self.ncrit = ncrit
         self.xtr = xtr
+        self.base_drag = bool(base_drag)
         self.operator = None
         self.operator_key = None
 
@@ -554,6 +608,8 @@ class _StripCoupling(_PanelCoupling):
                 values.extend(meta[name][order])
         self.area = self.full(areas)
         self.rows, self.tangent, self.wake_s = _sections(solver, maps, self.lattice, self.strips, widths)
+        for row in self.rows:
+            row.base_drag = self.base_drag
         solver._viscous_evaluator = self.evaluate
 
     def evaluate(self, solver, cfg, condition):
@@ -636,7 +692,7 @@ class _StripCoupling(_PanelCoupling):
         _separation_trust(totals, open_tail)
 
 
-def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation):
+def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation, base_drag=False):
     """Dispatch the steady incompressible strip coupling on the CPU in float64."""
     single = isinstance(conditions, FlightCondition)
     cases = [conditions] if single else list(conditions)
@@ -657,12 +713,10 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
         for sec in surf.sections:
             if sec.shape is None:
                 raise InputError(f"V2 needs a section shape on surface {surf.name}.")
-            if not panel_layout([airfoil(sec.shape).coords]).sharp[0]:
-                raise InputError(f"V2 requires a sharp trailing edge on {surf.name}. Supply a closed section.")
     if _option(settings, "panel_backend", "auto", _BACKEND_OPTIONS) in ("gpu", "auto"):
         settings = replace(settings, panel_backend=_auto_cpu_backend()[0])
     solver = make_solver("panel3d")
-    solver._viscous_coupling = _StripCoupling(ncrit, tuple(xtr), max_iter, tol, relaxation)
+    solver._viscous_coupling = _StripCoupling(ncrit, tuple(xtr), max_iter, tol, relaxation, base_drag)
     try:
         return solver.solve(aircraft, cases[0] if single else cases, settings)
     finally:
