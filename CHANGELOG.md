@@ -224,6 +224,16 @@ a minor version can change a public interface.
 
 ### Added
 
+- Slender bodies in ground effect now run on the GPU path of the lattice
+  solvers (the ground image wash and the image loads of the bodies), give
+  adjoint gradients (`gradients`, `gradient_vjp`, `check_gradients`, and
+  the input error bars of the height), and are accepted by the agent
+  tools. Before, the GPU fell back to the CPU, the gradients were refused
+  and the agent tools refused the case although the Python API solved it.
+  The GPU results agree with the CPU to round-off in float64. The
+  automatic device choice counts the body work in ground effect: a body
+  case below 480 panels in float64 stays on the CPU, and the float32 cost
+  model adds the body time of each device. CPU results do not change.
 - Ventorum-2D: a converged viscous result has `details["near_wake"]`: the
   A4 measure of the near-wake source oscillation and of theta and ue, and
   the first ten values of each trace. It is a mesh-review aid only; it does

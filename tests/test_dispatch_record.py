@@ -232,6 +232,50 @@ def test_fallback_reason_cost_model(monkeypatch):
         gpu.set_device(old_dev)
 
 
+def _body_aircraft() -> vt.Aircraft:
+    """Return a wing + tail + hull aircraft."""
+    from ventorum.bodies import SlenderBody
+
+    wing = vt.LiftingSurface(name="wing", semi_span=5.0, position=np.array([0., 0., 0.5]))
+    tail = vt.LiftingSurface(
+        name="tail", semi_span=1.7, position=np.array([4., 0., 0.9]),
+        sections=[vt.WingSection(y_frac=y, chord=0.7) for y in (0, 1)],
+    )
+    body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1],
+                       separation_x=4.5)
+    ac = vt.Aircraft(surfaces=[wing, tail], bodies=[body], ref_point=[0.5, 0.0, 0.0])
+    ac.compute_reference_values()
+    return ac
+
+
+def test_body_ground_dispatch_reason_names_the_body_work(monkeypatch):
+    """A body-ground solve records the body work in the decision text; free air does not."""
+    old_dev = gpu.get_device()
+    try:
+        gpu.set_device("auto")
+        monkeypatch.setattr(gpu, "available", lambda: True)
+        fake_model = {
+            "n": [100, 1000],
+            "cpu": {"k": [1, 33], "t": [[0.001, 0.033], [0.01, 0.33]]},
+            "gpu": {"k": [1, 33], "t": [[0.05, 0.1], [0.5, 1.0]]},
+        }
+        monkeypatch.setattr(gpu, "cost_model", lambda family: fake_model)
+        ac = _body_aircraft()
+        st = SolverSettings(solver_type="vlm", n_panels=100, n_chord=2)
+        solver = VortexLatticeSolver()
+        for h, in_ground in ((2.5, True), (None, False)):
+            cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=h)
+            lat = solver.build(ac, st, cond)
+            res = solver.solve_batch(lat, [cond], st, ac.S_ref, ac.b_ref, ac.c_ref)[0]
+            reason = res.details["dispatch"]["reason"]
+            assert ("body" in reason) is in_ground, reason
+            if in_ground:
+                assert "pairs" in reason
+    finally:
+        gpu.set_device(old_dev)
+
+
 def test_fallback_reason_min_work_rule(monkeypatch):
     """Without a cost model, the reason gives the work and the case count against the built-in rule."""
     old_dev = gpu.get_device()

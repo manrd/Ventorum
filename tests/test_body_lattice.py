@@ -380,13 +380,30 @@ def test_validity_and_trust():
         assert any(label in note for note in result.totals.trust.warnings)
 
 
-def test_no_body_gradients_in_ground_effect():
+def test_body_gradients_in_ground_effect():
+    """A body in ground effect has adjoint gradients that match differences.
+
+    The behaviour changed with the GPU and adjoint support of bodies in
+    ground effect (this test: the adjoint): the adjoint supports a body in
+    ground effect now, where it raised GradientScopeError before.
+    """
     pytest.importorskip("torch")
     ac = vt.Aircraft(bodies=[_body()])
-    for fn in (vt.gradients, vt.check_gradients, vt.gradient_vjp):
-        kwargs = {"seeds": {"CL": 1.}} if fn is vt.gradient_vjp else {"outputs": ("CL",)}
-        with pytest.raises(vt.GradientScopeError, match="bodies"):
-            fn(ac, vt.FlightCondition(alpha=0.05, h=6.), _settings("vlm"), wrt=("alpha",), **kwargs)
+    fc = vt.FlightCondition(alpha=0.05, h=6.)
+    st = _settings("vlm")
+    grad = vt.gradients(ac, fc, st, wrt=("alpha",), outputs=("CL",))
+    value = grad.jacobian["CL"]["alpha"]
+    assert np.isfinite(value) and value > 0.
+    step = np.radians(0.5)
+    plus = vt.analyze(ac, replace(fc, alpha=fc.alpha + step), st)
+    minus = vt.analyze(ac, replace(fc, alpha=fc.alpha - step), st)
+    expected = (plus.totals.CL - minus.totals.CL) / (2 * step)
+    # The adjoint gradient is float32: the documented gate is 1e-3 relative.
+    assert value == pytest.approx(expected, rel=1e-3)
+    checked = vt.check_gradients(ac, fc, st, outputs=("CL",), wrt=("alpha",))
+    assert checked["pass"] and checked["compared"] >= 1
+    vjp = vt.gradient_vjp(ac, fc, st, wrt=("alpha",), seeds={"CL": 1.})
+    assert vjp["alpha"] == pytest.approx(value, rel=1e-3)
 
 
 @pytest.mark.parametrize("method", METHODS)

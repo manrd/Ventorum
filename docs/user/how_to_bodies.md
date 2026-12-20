@@ -139,16 +139,17 @@ including when it checks the final surface mesh.
 - Fourier, 3D panel, viscous and unsteady analyses raise `ValidityError`
   for aircraft with bodies. Agent tools report `invalid_method` for
   this error.
-- The lattice solvers support bodies on the CPU and GPU in free air.
-  A body case in ground effect runs on the CPU. Check
-  `result.details["dispatch"]` for the selected device and precision.
-  The GPU computes the body loads and wash in double precision with
-  either lattice kernel backend. In `float32` the lattice system is
+- The lattice solvers support bodies on the CPU and GPU in free air and in
+  ground effect. Check `result.details["dispatch"]` for the selected device
+  and precision. The GPU computes the body loads and wash, with their ground
+  image terms, in double precision with either lattice kernel backend.
+  In `float32` the lattice system is
   single precision. A lateral coefficient (`CY`, `Cl` or `Cn`) near a
   cancellation of large panel loads then has that round-off size.
   Compare it with a floor that scales with `CL`, or use `float64`.
 - Use `gradients`, `gradient_vjp` or `check_gradients` for flight inputs
-  and lifting-surface nodes. Keep the body geometry fixed. Check that
+  and lifting-surface nodes, also in ground effect: the adjoint includes
+  the derivatives of the body image terms. Keep the body geometry fixed. Check that
   a small node displacement keeps the same surfaces clear of the body.
   A change in the set of exposed tails can cause a jump in the loads.
   Other gradient input groups raise `GradientScopeError`.

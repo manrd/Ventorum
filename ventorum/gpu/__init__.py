@@ -123,6 +123,23 @@ AUTO_PRECISION = "float32"
 # replaces the rule with a cost model of the machine (key "gpu", "model").
 DEFAULT_MIN_WORK = {"vlm": 5.0e4, "linear": 3.0e5, "nonlinear": 3.0e5}
 DEFAULT_MIN_CASES = {"vlm": 24, "linear": 20, "nonlinear": 12}
+# Cost of the body terms of a ground-effect solve on each device: a fixed
+# time [s] and a time per body pair evaluation [s] (see
+# ventorum.gpu.pipeline.body_work_estimate). The cost model of the machine
+# covers the lattice only, so the "auto" device adds this time to both of its
+# estimates when a body case is in ground effect. The body terms are float64
+# on both devices. Measured on the reference machine (GTX 1660 SUPER) with
+# alternating body and no-body solves of a wing + tail + hull at h = 2.5 m,
+# 320 to 800 panels: the CPU cost grows with the pairs, and the GPU cost is
+# dominated by its launch and sync overhead (about 45 ms). The tuner does not
+# measure them.
+BODY_SECONDS = {"cpu": (9.0e-3, 1.1e-7), "gpu": (2.4e-2, 4.8e-8)}
+# Panel count of the body-ground crossover of the built-in rule (no cost
+# model): below it the CPU is faster, above it the GPU. Measured on the
+# reference machine with the same case: the CPU wins clearly at 320 and 400
+# panels, and the GPU wins from 480 panels (the devices are within 10 % of
+# each other from 400 to 560).
+BODY_GROUND_CROSSOVER = 480
 # Panel kernels do much more work per unknown than vortex kernels. Keep
 # small meshes on the CPU to avoid device launch and transfer costs; above
 # the medium mesh size, dense assembly and LU justify a GPU trial. This is
@@ -749,12 +766,20 @@ def _use_gpu_panel3d(work: float, n_configs: int, n_panels: int | None, return_r
                       f"crossover {DEFAULT_PANEL3D_CROSSOVER} panels")
 
 
+def _body_seconds(body_work: float) -> tuple[float, float]:
+    """Return the CPU and GPU time [s] of *body_work* body pair evaluations (see :data:`BODY_SECONDS`)."""
+    return (BODY_SECONDS["cpu"][0] + BODY_SECONDS["cpu"][1] * body_work,
+            BODY_SECONDS["gpu"][0] + BODY_SECONDS["gpu"][1] * body_work)
+
+
 def use_gpu(
     work: float,
     family: str = "vlm",
     n_cases: int = 1,
     n_panels: int | None = None,
     return_reason: bool = False,
+    *,
+    body_work: float = 0.0,
 ) -> bool | tuple[bool, str]:
     """Return True if a solve of the solver *family* runs on the GPU.
 
@@ -763,7 +788,11 @@ def use_gpu(
     cases and *n_panels* the panel count of its lattice. With the ``"auto"``
     device, a tuned cost model of the machine (:func:`cost_model`) compares
     the estimated times; without one, the lattice work and case thresholds
-    or the fixed panel crossover decide.
+    or the fixed panel crossover decide. *body_work* is the body pair work of
+    a ground-effect solve (:func:`ventorum.gpu.pipeline.body_work_estimate`):
+    its measured time is added to both estimates of the cost model, and
+    without a cost model a body case uses :data:`BODY_GROUND_CROSSOVER`
+    instead of the work threshold.
 
     Parameters
     ----------
@@ -785,6 +814,9 @@ def use_gpu(
     return_reason : bool, optional
         If False (default), return only the decision. If True, return the
         tuple ``(use, reason)``.
+    body_work : float, optional
+        Body pair evaluations of a ground-effect batch (default 0, no
+        bodies). Only the lattice families use it.
 
     Returns
     -------
@@ -796,7 +828,8 @@ def use_gpu(
         example ``"auto: GPU cost model 3.1 ms < CPU 9.4 ms"`` or
         ``"device setting is cpu"``. A CPU decision of the cost model adds
         ``"; GPU availability not checked"``: it does not import PyTorch to
-        ask for the GPU. Returned only when *return_reason* is True.
+        ask for the GPU. A body case names its body work. Returned only when
+        *return_reason* is True.
     """
     # The reason strings are formatted only when the caller asks for them.
     if _device == "cpu":
@@ -819,32 +852,53 @@ def use_gpu(
     # largest part of a first solve).
     model = cost_model(family) if n_panels is not None else None
     if model is not None:
-        t_gpu = estimate_time(model, "gpu", n_panels, n_cases)
-        t_cpu = estimate_time(model, "cpu", n_panels, n_cases)
+        l_gpu = estimate_time(model, "gpu", n_panels, n_cases)
+        l_cpu = estimate_time(model, "cpu", n_panels, n_cases)
+        # The body terms are outside the cost model: add their measured time.
+        body_cpu, body_gpu = _body_seconds(body_work) if body_work > 0 else (0.0, 0.0)
+        t_gpu = l_gpu + body_gpu
+        t_cpu = l_cpu + body_cpu
         if t_gpu >= t_cpu:
             if not return_reason:
                 return False
-            return False, (f"auto: GPU cost model {t_gpu * 1e3:.1f} ms >= CPU {t_cpu * 1e3:.1f} ms; "
-                           "GPU availability not checked")
+            if body_work <= 0:
+                return False, (f"auto: GPU cost model {t_gpu * 1e3:.1f} ms >= CPU {t_cpu * 1e3:.1f} ms; "
+                               "GPU availability not checked")
+            return False, (f"auto: GPU cost model {l_gpu * 1e3:.1f} ms + body {body_gpu * 1e3:.1f} ms "
+                           f"({body_work:.0f} pairs) >= CPU cost model {l_cpu * 1e3:.1f} ms + body "
+                           f"{body_cpu * 1e3:.1f} ms; GPU availability not checked")
         if not available() or not has_kernels(kfam):
             why = unavailable_reason() or kernels_reason(kfam)
             return (False, f"GPU is not available: {why}") if return_reason else False
         if not return_reason:
             return True
-        return True, f"auto: GPU cost model {t_gpu * 1e3:.1f} ms < CPU {t_cpu * 1e3:.1f} ms"
+        if body_work <= 0:
+            return True, f"auto: GPU cost model {t_gpu * 1e3:.1f} ms < CPU {t_cpu * 1e3:.1f} ms"
+        return True, (f"auto: GPU cost model {l_gpu * 1e3:.1f} ms + body {body_gpu * 1e3:.1f} ms "
+                      f"({body_work:.0f} pairs) < CPU cost model {l_cpu * 1e3:.1f} ms + body "
+                      f"{body_cpu * 1e3:.1f} ms")
     if not available() or not has_kernels(kfam):
         why = unavailable_reason() or kernels_reason(kfam)
         return (False, f"GPU is not available: {why}") if return_reason else False
     mw = min_work(family)
     mc = min_cases(family)
+    note = f" (body work {body_work:.0f} pairs)" if body_work > 0 else ""
+    if body_work > 0 and n_panels is not None and n_cases < mc:
+        # A body-ground case has a higher crossover than the lattice rule
+        # (measured): the body terms have a large fixed cost on the GPU.
+        decision = n_panels >= BODY_GROUND_CROSSOVER
+        if not return_reason:
+            return decision
+        return decision, (f"auto: body in ground effect, {n_panels} panels "
+                          f"{'>=' if decision else '<'} body crossover {BODY_GROUND_CROSSOVER}{note}")
     decision = work >= mw or n_cases >= mc
     if not return_reason:
         return decision
     if work >= mw:
-        return decision, f"auto: work {work:.0f} >= min_work {mw:.0f}"
+        return decision, f"auto: work {work:.0f} >= min_work {mw:.0f}{note}"
     if n_cases >= mc:
-        return decision, f"auto: {n_cases} cases >= min_cases {mc}"
-    return decision, f"auto: work {work:.0f} < min_work {mw:.0f} and {n_cases} cases < min_cases {mc}"
+        return decision, f"auto: {n_cases} cases >= min_cases {mc}{note}"
+    return decision, f"auto: work {work:.0f} < min_work {mw:.0f} and {n_cases} cases < min_cases {mc}{note}"
 
 
 def info() -> dict:

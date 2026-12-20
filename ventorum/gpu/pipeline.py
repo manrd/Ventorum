@@ -29,21 +29,127 @@ from ventorum import gpu
 CONTINUATION_SAME_ROOT = 1.0e-3
 
 
-def work_estimate(lattice, n_cases: int, in_ground: bool) -> float:
+def work_estimate(lattice, n_cases: int, in_ground: bool, body_work: float = 0.0) -> float:
     """Return the horseshoe evaluations of the system of a batch (the measure of the ``"auto"`` device).
 
     The system of one case has one evaluation per pair of control point and
     panel (twice in ground effect, with the images). A symmetric case
     evaluates half of the control points, but the loads add about as much
-    work again, so the full count is used.
+    work again, so the full count is used. *body_work* adds the body pair
+    evaluations of a ground-effect batch (see :func:`body_work_estimate`).
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the solve.
+    n_cases : int
+        Number of cases of the batch.
+    in_ground : bool
+        True if a case of the batch is in ground effect.
+    body_work : float, optional
+        Body pair evaluations to add (default 0, no bodies).
+
+    Returns
+    -------
+    float
+        Work estimate (dimensionless count).
     """
     n_p = int(lattice.n_panels)
-    return float(n_cases) * n_p * n_p * (2.0 if in_ground else 1.0)
+    return float(n_cases) * n_p * n_p * (2.0 if in_ground else 1.0) + float(body_work)
+
+
+def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None) -> int:
+    """Return the body pair evaluations of a batch in ground effect.
+
+    The targets and the station count follow the work estimate of the agent
+    tools (see :func:`ventorum.agent.tools._lattice_work`): the control and
+    force points of the exposed strips, the strip stations and the trailing
+    legs (VLM). Each target set costs its target count times its station
+    count at the real field, and again at the image field (a reflection keeps
+    the distances). The image loads differentiate the image field at the
+    stations ahead of the separation station against all image stations.
+
+    Only the in-ground conditions count, so the free-air body decisions keep
+    their scale. The plane of the nearest case sets the station count of the
+    batch: it has the most stations (see
+    :meth:`ventorum.gpu.bodies.BodyFlow._host_plane`). The body momentum
+    samples are counted too.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The solver lattice with its body model (``geom_cache["body_model"]``).
+    conditions : sequence of FlightCondition
+        The cases of the batch.
+    solver_name : str
+        Canonical solver name (``"vlm"``, ``"linear"`` or ``"nonlinear"``).
+    ref_point : array-like or None, optional
+        Moment reference point [m] of the ground plane.
+
+    Returns
+    -------
+    int
+        Number of body pair evaluations (dimensionless count), 0 without
+        bodies or without a case in ground effect.
+    """
+    model = getattr(lattice, "geom_cache", {}).get("body_model")
+    if model is None or not model.bodies or solver_name not in ("vlm", "linear", "nonlinear"):
+        return 0
+    from ventorum.aero.system import ground_plane_from_condition
+
+    planes = [g for g in (ground_plane_from_condition(lattice, c, ref_point) for c in conditions)
+              if g is not None]
+    if not planes:
+        return 0
+    from ventorum.aero.loads import leg_segments
+    from ventorum.bodies.lattice import _quadrature
+
+    # The nearest case has the most stations and the smallest clearance.
+    ground = min(planes, key=lambda g: min(float(np.min(g.normal @ body.centers().T - g.offset))
+                                          for body in model.bodies))
+    strips = lattice.panel_strip
+    mask = model.tail[strips]
+    half_chord = 0.5 * lattice.chord[:, None] * lattice.chord_dir
+    control = lattice.cp if solver_name == "vlm" else lattice.cp + half_chord[strips]
+    targets = [control[mask], lattice.force_points[mask], lattice.qc_mid[model.tail],
+               (lattice.qc_mid + half_chord)[model.tail]]
+    if solver_name == "vlm":
+        start, end = leg_segments(lattice)
+        legs = 0.5 * (start + end)
+        targets.append(legs[np.tile(mask, len(legs) // len(mask))])
+    work = 0
+    for body in model.bodies:
+        origin, axes = body._frame()
+        centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
+        wash = 0
+        for points in targets:
+            stations, _, _ = _quadrature(body, (points - origin) @ axes, centres, ground)
+            wash += len(points) * len(stations)
+        stations, _, _ = _quadrature(body, None, centres, ground)
+        work += 2 * wash + len(stations) * len(stations) + 3 * (len(body.x) - 1)
+    return len(planes) * int(work)
 
 
 #: Reason of the CPU path when the condition estimate is asked for with the automatic device.
 REASON_REPORT_CONDITION = ("auto: settings.report_condition asks for the condition estimate, which only the "
                            "CPU solve gives")
+
+
+def _case_unknown_map(lattice, condition, ground, use_symmetry):
+    """Return the unknown map of a case, with the symmetry decision of the CPU coupling.
+
+    The body model keeps its image plane out of the surface assembly (see
+    :mod:`ventorum.bodies.coupling`), so the map of a body case uses the
+    lifting surfaces alone. An asymmetric body turns the symmetry off.
+    """
+    from ventorum.solvers.core import _unknown_map
+
+    model = lattice.geom_cache.get("body_model")
+    if model is None:
+        return _unknown_map(lattice, condition, ground, use_symmetry)
+    from ventorum.bodies.coupling import surface_lattice
+
+    return _unknown_map(surface_lattice(lattice), condition, ground, bool(use_symmetry) and model.symmetric)
 
 
 def report_condition_on_cpu(solver_name: str, settings) -> bool:
@@ -119,15 +225,6 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         return (None, gpu._REASON_DEVICE_CPU) if return_reason else None
     if solver.name not in ("linear", "nonlinear", "vlm"):
         return (None, f"solver '{solver.name}' is not supported on GPU") if return_reason else None
-    body_model = getattr(lattice, "geom_cache", {}).get("body_model")
-    if body_model is not None and (
-        getattr(body_model, "ground", None) is not None
-        or any(getattr(c, "h", None) is not None for c in conditions)
-        or (grounds is not None and any(g is not None for g in grounds))
-    ):
-        # The GPU body terms cover free air only. Keep the image plane and
-        # the body wash of a ground case together on the CPU path.
-        return (None, "Slender bodies in ground effect require the CPU lattice solver.") if return_reason else None
     from ventorum.utils.parallel import _local as _par_local
 
     if gpu.get_device() == "auto" and getattr(_par_local, "worker_threads", None) is not None:
@@ -137,15 +234,15 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     if gpu.get_device() == "auto" and report_condition_on_cpu(solver.name, settings):
         return (None, REASON_REPORT_CONDITION) if return_reason else None
     in_ground = any(c.h is not None for c in conditions) or (grounds is not None and any(g is not None for g in grounds))
-    work = work_estimate(lattice, len(conditions), in_ground)
+    body_work = body_work_estimate(lattice, conditions, solver.name, ref_point)
+    work = work_estimate(lattice, len(conditions), in_ground, body_work)
     use_gpu_dec, use_gpu_reason = gpu.use_gpu(work, solver.name, len(conditions),
-                                              lattice.n_panels, return_reason=True)
+                                              lattice.n_panels, return_reason=True, body_work=body_work)
     if not use_gpu_dec:
         if "body_model" in getattr(lattice, "geom_cache", {}):
             use_gpu_reason += ". The CPU solves the lifting surfaces and slender bodies together."
         return (None, use_gpu_reason) if return_reason else None
     from ventorum.aero.system import is_symmetric_condition
-    from ventorum.solvers.core import _unknown_map
     from ventorum.gpu import memory
 
     if solver.name in ("linear", "nonlinear"):
@@ -170,7 +267,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
             # different free-stream directions form separate groups.
             groups: dict[tuple, list[int]] = {}
             for k, (c, st) in enumerate(zip(conditions, setups)):
-                umap = _unknown_map(lattice, c, st[0], use_sym)
+                umap = _case_unknown_map(lattice, c, st[0], use_sym)
                 has_mach = getattr(c, "mach", None) is not None and c.mach > 0.0
                 mach_key = (float(c.mach), float(c.alpha), float(c.beta)) if has_mach else None
                 key = (id(umap), st[0] is not None, is_symmetric_condition(c, st[0]), mach_key)
@@ -279,12 +376,10 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     """
     from ventorum.aero.system import is_symmetric_condition
     from ventorum.gpu import engine
-    from ventorum.solvers.core import _unknown_map
-
     K = len(conditions)
     grounds = [st[0] for st in setups]
     wds = np.array([st[3] for st in setups], dtype=float).reshape(K, 3)
-    umap = _unknown_map(lattice, conditions[0], grounds[0], use_sym)
+    umap = _case_unknown_map(lattice, conditions[0], grounds[0], use_sym)
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)
@@ -308,7 +403,9 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
         from ventorum.gpu.bodies import BodyFlow
 
         rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
-        flow = BodyFlow(model, Dfs, V, bd["omega"], engine._f64(rp))
+        ground = grounds[0] is not None
+        flow = BodyFlow(model, Dfs, V, bd["omega"], engine._f64(rp),
+                        normal=bd["GK"] if ground else None, offset=bd["GO"] if ground else None)
         if model.tail.any():
             up = umap.unknown_panels
             strips = lattice.panel_strip[up]

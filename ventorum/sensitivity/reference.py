@@ -613,6 +613,19 @@ class TorchReference:
         else:
             wd = d
 
+        # --- ground plane ----------------------------------------------------
+        h = t.get("h")
+        if h is None:
+            normal_g = None
+            offset = None
+        else:
+            phi = t["phi"]
+            k0 = torch.stack((-sa, torch.zeros_like(sa), ca))
+            v = d
+            k = k0 * torch.cos(phi) + torch.linalg.cross(v, k0) * torch.sin(phi)
+            normal_g = k / torch.clamp_min(torch.linalg.norm(k), 1e-300)
+            offset = (rp * normal_g).sum() - h
+
         # --- body rates: quasi-steady rotation about the reference point ------
         model = b.get("body_model")
         washed = model is not None and model.tail.any()
@@ -624,7 +637,9 @@ class TorchReference:
         if model is not None:
             from ventorum.gpu.bodies import BodyFlow
 
-            flow = BodyFlow(model, d[None], V[None], omega[None], t["ref_point"])
+            flow = BodyFlow(model, d[None], V[None], omega[None], t["ref_point"],
+                            normal=None if h is None else normal_g[None],
+                            offset=None if h is None else ((t["ref_point"] * normal_g).sum() - h)[None])
         if rated or washed:
             def _perturbation(pts: torch.Tensor, strips) -> torch.Tensor:
                 velocity = -torch.linalg.cross(omega.expand_as(pts), pts - rp)
@@ -903,19 +918,6 @@ class TorchReference:
         tgt_rc_unk = tgt_rc_panel[b["unknown_panels"]]
         tgt_group_panel = b["tgt_group_panels"]
         tgt_group_unk = b["tgt_group_unknown"]
-
-        # --- ground plane ----------------------------------------------------
-        h = t.get("h")
-        if h is None:
-            normal_g = None
-            offset = None
-        else:
-            phi = t["phi"]
-            k0 = torch.stack((-sa, torch.zeros_like(sa), ca))
-            v = d
-            k = k0 * torch.cos(phi) + torch.linalg.cross(v, k0) * torch.sin(phi)
-            normal_g = k / torch.clamp_min(torch.linalg.norm(k), 1e-300)
-            offset = (rp * normal_g).sum() - h
 
         src_group = b["src_group"]
         col = b["column"]

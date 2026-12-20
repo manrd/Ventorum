@@ -550,6 +550,12 @@ def test_tilted_spheroid_height_step(near):
 
 
 def test_tilted_spheroid_uncertainty_uses_true_gap():
+    """The h uncertainty uses the true gap, now with the adjoint gradient.
+
+    The behaviour changed with the GPU and adjoint support of bodies in
+    ground effect (this test: the adjoint): the h uncertainty now takes the
+    adjoint gradient of the production solve, not central differences.
+    """
     from ventorum.core.input_uncertainty import _smallest_clearance
 
     ac = vt.Aircraft(bodies=[_body(profile="spheroid", position=[0., 0., -0.4])])
@@ -562,14 +568,18 @@ def test_tilted_spheroid_uncertainty_uses_true_gap():
     sigma = 1e-5
     bars = vt.input_error_bars(ac, fc, st, uncertainties={"h": sigma})
     assert bars.bars["CL"].status == "input_only"
-    assert bars.bars["CL"].gradient_methods == {"h": "central differences"}
-    # The central-difference step is 5 % of the true clearance.
+    assert bars.bars["CL"].gradient_methods == {"h": "adjoint"}
+    half = bars.bars["CL"].layers["input"].half_width
+    # The coverage factor is 2 and the bar holds the adjoint h gradient.
+    adjoint = vt.gradients(ac, fc, st, wrt=("h",), outputs=("CL", "CD", "CY", "Cl", "Cm", "Cn"))
+    assert half / (2 * sigma) == pytest.approx(abs(adjoint.jacobian["CL"]["h"]), rel=1e-12, abs=1e-12)
+    # The adjoint gradient agrees with central differences at the documented
+    # float32 gate of the gradients (1e-3); the step is 5 % of the true gap.
     step = 0.05 * gap
     plus = vt.analyze(ac, replace(fc, h=fc.h + step), st)
     minus = vt.analyze(ac, replace(fc, h=fc.h - step), st)
     expected = (plus.totals.CL - minus.totals.CL) / (2 * step)
-    half = bars.bars["CL"].layers["input"].half_width
-    assert half / (2 * sigma) == pytest.approx(abs(expected), rel=1e-10, abs=1e-12)
+    assert half / (2 * sigma) == pytest.approx(abs(expected), rel=1e-3, abs=1e-12)
     with pytest.raises(GroundStrikeError):
         vt.input_error_bars(ac, replace(fc, h=contact - 0.002), st, uncertainties={"h": sigma})
 
@@ -644,15 +654,32 @@ def test_refuse_other_ground_solvers(method):
         analyze_ground_effect(vt.Aircraft(bodies=[_body()]), 4., settings=_settings(method))
 
 
-def _empty_parity(method, device):
+def _empty_parity(method, device, tol=1e-12):
     ac = vt.Aircraft()
     st = _settings(method)
     fc = vt.FlightCondition(h=3., alpha=0.04)
     original = vt.analyze(ac, fc, st)
     body = vt.analyze(replace(ac, bodies=[_body()]), fc, st)
-    assert body.details["dispatch"]["device"] == "cpu"
+    assert body.details["dispatch"]["device"] == device
     if device == "gpu":
-        assert "bodies" in body.details["dispatch"]["reason"]
+        # The forced GPU runs a body in ground effect (it fell back to the
+        # CPU before the GPU support); it agrees with the CPU path.
+        gpu.set_device("cpu")
+        try:
+            reference = vt.analyze(replace(ac, bodies=[_body()]), fc, st)
+        finally:
+            gpu.set_device("gpu")
+        assert reference.details["dispatch"]["device"] == "cpu"
+        np.testing.assert_allclose(body.details["gamma"], reference.details["gamma"], rtol=tol,
+                                   atol=1e-14)
+        for name in ("CL", "CY", "Cl", "Cm", "Cn", "CDi"):
+            np.testing.assert_allclose(getattr(body.totals, name), getattr(reference.totals, name),
+                                       rtol=tol, atol=1e-14, err_msg=f"Total {name}")
+        for left, right in zip(body.details["body_loads"], reference.details["body_loads"],
+                               strict=True):
+            # The body terms are float64 on both devices.
+            np.testing.assert_allclose(left.force, right.force, rtol=1e-12, atol=1e-14)
+            np.testing.assert_allclose(left.moment, right.moment, rtol=1e-12, atol=1e-14)
     empty = vt.analyze(replace(ac, bodies=[]), fc, st)
     assert original.details["dispatch"]["device"] == empty.details["dispatch"]["device"] == device
     assert original.totals == empty.totals
@@ -670,14 +697,23 @@ def test_empty_cpu(method):
 @pytest.mark.gpu
 @pytest.mark.slow
 @pytest.mark.parametrize("method", METHODS)
-def test_empty_gpu(method):
+@pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
+def test_empty_gpu(method, precision, tol):
+    """An empty aircraft and a body in ground effect on the forced GPU.
+
+    The behaviour changed with the GPU and adjoint support of bodies in
+    ground effect (this test: the GPU): a body case now runs on the GPU
+    instead of falling back to the CPU. The GPU result agrees with the CPU
+    result to round-off in float64 and within the documented parity
+    tolerance in float32.
+    """
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
-    device, precision = gpu.get_device(), gpu._precision
+    device, old_precision = gpu.get_device(), gpu._precision
     try:
         gpu.set_device("gpu")
-        gpu.set_precision("float64")
-        _empty_parity(method, "gpu")
+        gpu.set_precision(precision)
+        _empty_parity(method, "gpu", tol)
     finally:
         gpu.set_device(device)
-        gpu.set_precision(precision)
+        gpu.set_precision(old_precision)

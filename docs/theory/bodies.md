@@ -427,7 +427,12 @@ solutions, including the two carry-over bands and the finite line field.
 `ventorum.gpu.bodies` evaluates the same Munk momentum and the line field
 of Katz and Plotkin in PyTorch. The host selects the exposed surfaces
 and the quadrature intervals. The GPU computes the strengths and sums
-the transverse velocities for each flight condition. The lattice uses
+the transverse velocities for each flight condition. In ground effect the
+same code adds the image wash and the image loads of the first reflection,
+with the plane of each case as a tensor. A batch uses the plane of its nearest
+case for the host quadrature and the clearance check; the other cases are only
+over-refined. The body terms stay in float64;
+the lattice system uses the selected precision. The lattice uses
 this wash at the control and force points and at the strip stations for
 the local dynamic pressure and angle. The solver adds the isolated forces
 and moments after it computes the surface drag and span efficiency.
@@ -435,8 +440,12 @@ and moments after it computes the surface drag and span efficiency.
 The discrete adjoint differentiates the source and doublet field at
 the moving targets. The wash enters both the circulation residual and
 the surface loads. The isolated loads depend directly on the flight
-condition. The body stations, exposure tests and quadrature subdivision
-stay fixed during differentiation. The derivative applies while the
+condition. In ground effect the image terms also depend on the height,
+the attitude and the bank through the plane, and the adjoint keeps these
+derivatives. The body stations, exposure tests and quadrature subdivision
+stay fixed during differentiation. The clearance is a validity check at
+the fixed geometry: it raises on a strike and has no derivative in a
+valid case. The derivative applies while the
 same surfaces receive wash. The wake core radii use the shared
 trailing-edge node rule of the load code, including the equal-width
 derivative at a shared node. `tests/test_body_tensors.py` compares the

@@ -1,11 +1,13 @@
-"""Free-air body terms for the GPU lattice solvers and their discrete adjoint.
+"""Body terms for the GPU lattice solvers and their discrete adjoint.
 
 Use M. M. Munk (NACA Report 184) and H. Multhopp (NACA TM 1036) for
 the cross-flow momentum. Use J. Katz and A. Plotkin (2001) for the line
 field and J. N. Newman (Marine Hydrodynamics, chapter 4) for the dipole
-area. See the theory chapter on bodies. The host selects the intervals
-and exposed points. The tensor operations retain the derivatives of the
-flow and of each moving target.
+area. For the ground image use the steady Lagally force and moment
+(W. E. Cummins, as given by R. M. Fortson, 1974) and the dipole response
+of Newman (2018, equations 128 to 130). See the theory chapter on bodies.
+The host selects the intervals and exposed points. The tensor operations
+retain the derivatives of the flow and of each moving target.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import math
 import numpy as np
 import torch
 
+from ventorum.aero.system import GroundPlane
 from ventorum.bodies.aerodynamics import lamb_factor
 from ventorum.bodies.lattice import _quadrature
 from ventorum.gpu.kernels_torch import BLOCK_BYTES, PAIR_BYTES, pair_budget
@@ -45,20 +48,60 @@ def _line_velocity(targets, points, sources, doublets):
     """Sum the line field [m/s] at exterior points [m] for each case.
 
     The weighted sources [m^3/s] and doublets [m^4/s] act in body
-    coordinates. Limit the number of simultaneous target-source pairs.
+    coordinates. *targets* is (m, 3), shared by the cases, or (cases, m, 3),
+    one set per case (the ground image). Limit the number of simultaneous
+    target-source pairs.
     """
-    count = len(sources) * len(points)
+    cases = len(sources)
+    batched = targets.dim() == 3
+    count = cases * len(points) * (targets.shape[1] if batched else 1)
     budget = pair_budget(points.device) if points.is_cuda else BLOCK_BYTES // PAIR_BYTES
     rows = max(1, budget // count)
     parts = []
-    for block in targets.split(rows):
-        delta = block[:, None, :] - points
-        r2 = delta.square().sum(-1)
-        dipole = doublets[:, None, :, :]
-        radial = sources[:, None, :] - 3 * (dipole * delta).sum(-1) / r2
-        vel = (radial[..., None] * delta + dipole) / (r2 * torch.sqrt(r2))[..., None]
+    for block in targets.split(rows, dim=1 if batched else 0):
+        if batched:
+            delta = block[:, :, None, :] - points[None, None, :, :]
+            r2 = delta.square().sum(-1)
+            dipole = doublets[:, None, :, :]
+            radial = sources[:, None, :] - 3 * (dipole * delta).sum(-1) / r2
+            vel = (radial[..., None] * delta + dipole) / (r2 * torch.sqrt(r2))[..., None]
+        else:
+            delta = block[:, None, :] - points
+            r2 = delta.square().sum(-1)
+            dipole = doublets[:, None, :, :]
+            radial = sources[:, None] - 3 * (dipole * delta).sum(-1) / r2
+            vel = (radial[..., None] * delta + dipole) / (r2 * torch.sqrt(r2))[..., None]
         parts.append(vel.sum(-2))
     return torch.cat(parts, dim=1) / (4 * math.pi)
+
+
+def _image_field(targets, directions, images, sources, doublets):
+    """Return image velocity [m/s] and its derivative along each doublet [m^4/s].
+
+    Differentiate the Katz and Plotkin (2001) line kernel with respect to
+    the target [m]. *targets* and *directions* are (m, 3), the image points
+    [m] are (n, 3), the image sources [m^3/s] are (n,) and the reflected
+    doublets [m^4/s] are (n, 3). Limit the number of simultaneous
+    target-image pairs, as :func:`_line_velocity` does; the results do not
+    depend on the chunk size.
+    """
+    budget = pair_budget(targets.device) if targets.is_cuda else BLOCK_BYTES // PAIR_BYTES
+    rows = max(1, budget // max(len(images), 1))
+    velocities, gradients = [], []
+    for block, dirs in zip(targets.split(rows, dim=0), directions.split(rows, dim=0), strict=True):
+        r = block[:, None, :] - images[None, :, :]
+        d2 = (r * r).sum(-1)
+        factor = 1 / (4 * math.pi * d2 * torch.sqrt(d2))
+        projection = (r * doublets[None]).sum(-1) / d2
+        radial = sources[None] - 3 * projection
+        field = (radial[..., None] * r + doublets[None]) * factor[..., None]
+        velocities.append(field.sum(-2))
+        shift = (r * dirs[:, None, :]).sum(-1)
+        change = -3 * ((dirs[:, None, :] * doublets[None]).sum(-1) - 2 * projection * shift) / d2
+        gradient = (factor * radial).sum(-1)[:, None] * dirs
+        gradient = gradient + ((factor * change)[..., None] * r).sum(-2)
+        gradients.append(gradient - ((3 * shift / d2)[..., None] * field).sum(-2))
+    return torch.cat(velocities, dim=0), torch.cat(gradients, dim=0)
 
 
 class BodyFlow:
@@ -76,13 +119,32 @@ class BodyFlow:
         Angular velocities in geometry axes [rad/s], shape (cases, 3).
     ref : torch.Tensor
         Moment reference point in geometry axes [m].
+    normal : torch.Tensor or None, optional
+        Ground normal in geometry axes, shape (cases, 3) or (1, 3).
+        None uses ``model.ground`` (the CPU case plane), else free air.
+    offset : torch.Tensor or None, optional
+        Ground plane offset [m], shape (cases,) or (1,).
     """
 
-    def __init__(self, model, direction, speed, omega, ref):
+    def __init__(self, model, direction, speed, omega, ref, normal=None, offset=None):
         self.model = model
+        self.direction = direction
         self.speed = speed
         self.omega = omega
         self.ref = ref
+        cases = len(speed)
+        if normal is None and model.ground is not None:
+            normal = speed.new_tensor(np.asarray(model.ground.normal, dtype=float))[None]
+            offset = speed.new_tensor(float(model.ground.offset))[None]
+        if normal is not None:
+            if offset is None:
+                raise ValueError("BodyFlow needs the ground plane offset [m] with the normal; pass offset.")
+            normal = torch.as_tensor(normal).reshape(-1, 3).to(dtype=speed.dtype, device=speed.device)
+            offset = torch.as_tensor(offset).reshape(-1).to(dtype=speed.dtype, device=speed.device)
+            if normal.shape[0] == 1 and cases > 1:
+                normal, offset = normal.expand(cases, 3), offset.expand(cases)
+        self.normal = normal
+        self.offset = offset
         self.frames = []
         for body in model.bodies:
             origin, axes = body._frame()
@@ -92,9 +154,24 @@ class BodyFlow:
             centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
             self.frames.append((body, origin, axes, frame, angles, centres))
 
+    def _host_plane(self, body) -> GroundPlane | None:
+        """Return the plane of the case nearest the body, for the host quadrature."""
+        if self.normal is None:
+            return None
+        normal = self.normal.detach().cpu().numpy()
+        offset = self.offset.detach().cpu().numpy()
+        heights = normal @ body.centers().T - offset[:, None]
+        k = int(np.argmin(heights.min(axis=1)))
+        return GroundPlane(normal=normal[k], offset=float(offset[k]))
+
     def _rotation(self, arms, frame):
         """Return the local transverse velocity [m/s] at the moment arms [m]."""
         return -torch.linalg.cross(self.omega[:, None, :], arms[None, :, :]) @ frame[:, 1:]
+
+    def _mirror(self, points):
+        """Return the ground images [m] of geometry points [m], shape (cases, m, 3)."""
+        weight = (points @ self.normal.T).T - self.offset[:, None]
+        return points[None] - 2 * weight[..., None] * self.normal[:, None, :]
 
     def loads(self, rho):
         """Return force [N] and moment [N m] per case and body at density rho [kg/m^3]."""
@@ -123,9 +200,60 @@ class BodyFlow:
                       - torch.linalg.cross(arms[0].expand_as(nose), nose)
                       - torch.linalg.cross(dr.expand_as(mean), mean).sum(1))
             factor = lamb_factor(body.fineness()) if body.profile == "spheroid" else 1.
-            forces.append(factor * (base - nose))
-            moments.append(factor * moment)
+            force = factor * (base - nose)
+            moment = factor * moment
+            if self.normal is not None:
+                image_force, image_moment = self._image_loads(body, origin, axes, frame, angles, centres, rho)
+                force, moment = force + image_force, moment + image_moment
+            forces.append(force)
+            moments.append(moment)
         return torch.stack(forces, dim=1), torch.stack(moments, dim=1)
+
+    def _image_loads(self, body, origin, axes, frame, angles, centres, rho):
+        """Return the image force [N] and moment [N m] per case, shape (cases, 3).
+
+        Apply Lagally's theorem to the incident image field, as the CPU
+        :func:`ventorum.bodies.ground.image_loads`. The image also changes
+        the body dipole in the uniform stream. Retain the first reflection.
+        """
+        from ventorum.bodies.geometry import check_body_clearance
+
+        plane = self._host_plane(body)
+        check_body_clearance(body, plane)
+        x, weight, slope = _quadrature(body, None, centres, plane)
+        points = np.column_stack((x, np.zeros_like(x), np.interp(x, body.x, centres)))
+        points_t = frame.new_tensor(points)
+        arm_t = (frame.new_tensor(origin) - self.ref) + points_t @ frame.T
+        area = body.area(x)
+        added = np.broadcast_to(_added_area(body, x), (len(x), 2))
+        response = frame.new_tensor(weight[:, None] * np.column_stack((area, area[:, None] + added)))
+        slope_t = frame.new_tensor(np.stack((np.zeros_like(slope), slope), axis=-1))
+        stop = None if body.separation_x is None else int(np.searchsorted(x, body.separation_x))
+        rotation = self._rotation(arm_t, frame)
+        images_base = frame.new_tensor(origin) + points_t @ frame.T
+        source_base = frame.new_tensor(body.area_slope(x) * weight)
+        forces, moments = [], []
+        for k in range(len(self.speed)):
+            onset = angles[k] + rotation[k] / self.speed[k]
+            cross = self.speed[k] * (onset - slope_t)
+            doublets = frame.new_zeros((len(x), 3))
+            doublets[:, 1:] = cross * frame.new_tensor(area[:, None] + added) * frame.new_tensor(weight)[:, None]
+            dipoles = doublets @ frame.T
+            targets = images_base[:stop]
+            p = dipoles[:stop]
+            src = self.speed[k] * source_base
+            images = images_base - 2 * ((images_base @ self.normal[k]) - self.offset[k])[..., None] * self.normal[k]
+            reflected = dipoles - 2 * (dipoles @ self.normal[k])[..., None] * self.normal[k]
+            velocity, derivative = _image_field(targets, p, images, src, reflected)
+            force = rho[k] * (derivative - src[:stop, None] * velocity)
+            stream = self.speed[k] * self.direction[k]
+            change = (response[:stop] * (velocity @ frame)) @ frame.T
+            moment = torch.linalg.cross(targets - self.ref, force)
+            moment = moment + rho[k] * (torch.linalg.cross(p, velocity)
+                                        + torch.linalg.cross(change, stream.expand_as(change)))
+            forces.append(force.sum(0))
+            moments.append(moment.sum(0))
+        return torch.stack(forces), torch.stack(moments)
 
     def wash(self, targets, strips=slice(None)):
         """Return the geometry-axis sidewash and upwash [m/s] at targets [m].
@@ -160,5 +288,12 @@ class BodyFlow:
             induced = _line_velocity(points_local, points, sources, doublets)
             transverse = induced @ frame[1:].T
             wash = torch.cat((torch.zeros_like(transverse[..., :1]), transverse), dim=-1)
+            if self.normal is not None:
+                mirror = self._mirror(targets[indices] if moving else tensor(coords[selected][exterior]))
+                mirror_local = (mirror - tensor(origin)) @ frame
+                image = _line_velocity(mirror_local, points, sources, doublets) @ frame.T
+                image = image - 2 * (image * self.normal[:, None]).sum(-1, keepdim=True) * self.normal[:, None]
+                image_transverse = image[..., 1:]
+                wash = wash + torch.cat((torch.zeros_like(image_transverse[..., :1]), image_transverse), dim=-1)
             velocity = velocity.index_copy(1, indices, velocity[:, indices] + wash)
         return velocity
