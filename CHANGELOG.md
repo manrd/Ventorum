@@ -626,6 +626,13 @@ a minor version can change a public interface.
   GPU, Ventorum names the capability and the architecture list of the
   build and solves on the CPU (`auto`), or `set_device("gpu")` raises a
   clear error.
+- NVIDIA Warp is used only when its build can run on the GPU. The CUDA 13
+  build of PyPI needs sm_75 or higher, so on a Pascal or Volta GPU (below
+  sm_75) the Warp kernels are now unavailable, with a reason that names the
+  GPU, the Warp build and the CUDA 12 wheel to install; the GPU pipelines
+  use the PyTorch kernels, and the tuner skips Warp and still saves a
+  profile. On a GPU where Warp runs, the choice and the results do not
+  change.
 - The tuner measures the CPU LU of the 3D panel solver also on a machine
   without a usable GPU and in a `--no-gpu` run, and writes the `cpu_lu`
   choice to the machine profile. Before, that step was skipped.
