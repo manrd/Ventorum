@@ -68,7 +68,7 @@ The solve converges when $\max_i |R_i| / (V_\infty^2 dA_i)$, the largest error i
 
 ### Multiple solutions, hysteresis and asymmetric seeds
 
-Past the maximum lift equation {eq}`eq-llt-nonlinear` can have more than one solution. The start state selects the solution that Newton's method reaches. Two options make the choice explicit. Both are off by default, so the default results do not change.
+Past the maximum lift equation {eq}`eq-llt-nonlinear` can have more than one solution: a stalled wing shows two branches of the loads at the same angle, and the flow can become asymmetric (M. Sereez, N. Abramov and M. Goman 2024). The start state selects the solution that Newton's method reaches. Two options make the choice explicit. Both are off by default, so the default results do not change.
 
 **Hysteresis sweep.** `NonlinearLLTSolver.solve_hysteresis` solves the angle list twice. The up branch goes from the lowest angle upward, each case started by continuation from the case before it. The down branch goes from the highest angle downward, the highest angle started from the converged circulation at the top of the up branch. The method returns a `HysteresisSweep` with `up` and `down` (one result per angle each) and `differing_deg`, the lowest and highest angle where both branches converged and their $C_L$ differ by more than `HYSTERESIS_CL_DIFFERENCE` (1e-3, a code setting). Each result has `details["hysteresis"]`: its branch, the $C_L$, $C_{D_i}$, $C_m$ and convergence of the other branch, the $C_L$ difference and a `differ` flag. A note names a differing angle. A loop means that the steady solution depends on the direction of the sweep; the two branches are the two states.
 
@@ -230,3 +230,4 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 - J. Nocedal and S. J. Wright, *Numerical Optimization*, 2nd ed., Springer, 2006, chapter 3.
 - W. W. Hager, "Condition estimates", SIAM Journal on Scientific and Statistical Computing 5(2), 1984, pp. 311-316.
 - N. J. Higham, "FORTRAN codes for estimating the one-norm of a real or complex matrix, with applications to condition estimation", ACM Transactions on Mathematical Software 14(4), 1988, pp. 381-396.
+- M. Sereez, N. Abramov and M. Goman, "CFD simulations and phenomenological modelling of aerodynamic stall hysteresis of NACA 0018 wing", *Aerospace* 11(5), 2024, article 354, https://doi.org/10.3390/aerospace11050354.
