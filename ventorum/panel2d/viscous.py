@@ -464,7 +464,12 @@ class ViscousResult:
         an internal mesh of a sparse section, ``"internal_mesh"`` gives the
         node counts of the solve mesh and of a finer check mesh, and the
         differences of Cl, Cd and Cm [-] (finer minus solve, NaN when the
-        check did not converge).
+        check did not converge). ``"near_wake"`` gives the near-wake
+        source-oscillation diagnostic of a converged angle: A4 of the first
+        wake sources, of theta and of ue (see
+        :func:`ventorum.panel2d.vii.near_wake_oscillation`) and the three
+        station traces. It is evidence for a mesh review: it changes no
+        load, flag or trust score.
     transition_H_drop : tuple of float or list of tuple
         Largest drop of the shape factor H between two successive stations
         from the last laminar station to the trailing edge, on the upper
@@ -1133,8 +1138,9 @@ def solve_viscous(
     warn_wake_sawtooth(rows, "solve_viscous")
     warn_transition_rule(rows, "solve_viscous")
     _warn_transition_resolution(rows, "solve_viscous")
-    # Only the internal mesh path adds details. Other results keep the default.
-    extra = {} if mesh is None else {"details": rows[0]["details"] if is_scalar else [r["details"] for r in rows]}
+    # The details of each angle: the near-wake diagnostic of a converged angle, and the continuation
+    # or internal-mesh data when there is one.
+    extra = {"details": rows[0].get("details", {}) if is_scalar else [r.get("details", {}) for r in rows]}
     if is_scalar:
         r = rows[0]
         return ViscousResult(**{k: r[k] for k in _FIELDS}, **extra)
@@ -1911,7 +1917,7 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
         new_row["reason"] += (f"; {RESTART_NOTE}: the first converged solution was flagged (sawtooth index "
                               f"{idx:.2f}, Cl {row['Cl']:.4g}); the warm start from {b:g} deg replaced it")
         if "details" in row:
-            new_row["details"] = row["details"]
+            new_row["details"] = {**row["details"], **new_row.get("details", {})}
         rows[a] = new_row
         states[a] = (setup, res.state)
 
@@ -2343,7 +2349,7 @@ def _internal_mesh_check(out, surface, n_nodes, sweep):
         else:
             note = (f"The second internal mesh with {n_check} nodes did not converge, so the uncertainty "
                     f"of the internal mesh is unknown. {advice}")
-        row["details"] = {"internal_mesh": info}
+        row["details"] = {**row.get("details", {}), "internal_mesh": info}
         if row["converged"]:
             row["load_suitability"]["mesh"] = info.copy()
             add_note([row], note)
@@ -2477,6 +2483,7 @@ def row_from_result(setup, res, alpha) -> dict:
         "wake": {"x": o["wake_x"], "theta": o["wake_theta"], "H": o["wake_H"], "ue": o["wake_ue"]},
         **_transition_resolution(setup, res.state, o["H"], o["ue"]),
         "edge_retry": False,
+        "details": {"near_wake": o["near_wake"]},
     }
     for note in (wake_sawtooth_note(row), transition_rule_note(o["transition_fraction"])):
         if note is not None:
@@ -2707,6 +2714,7 @@ def solve_viscous_flapped(
             else:
                 row0["reason"] = f"continuation did not converge at deflection 0 deg (reached 0 deg): {reason_0}"
             row0["details"] = {
+                **row0.get("details", {}),
                 "reached_deflection": 0.0,
                 "step_history": step_history,
             }
@@ -2715,6 +2723,7 @@ def solve_viscous_flapped(
         target_d = float(deflection_deg)
         if abs(target_d) < 1e-12:
             row0["details"] = {
+                **row0.get("details", {}),
                 "reached_deflection": 0.0,
                 "step_history": step_history,
             }
@@ -2865,6 +2874,7 @@ def solve_viscous_flapped(
                         row[key] += value
                 else:
                     row["details"] = {
+                        **row.get("details", {}),
                         "reached_deflection": float(deflection_deg),
                         "step_history": [(float(deflection_deg), True, int(row["iterations"]))],
                     }
@@ -2887,6 +2897,7 @@ def solve_viscous_flapped(
                         row[key] += value
                 else:
                     row["details"] = {
+                        **row.get("details", {}),
                         "reached_deflection": float(deflection_deg),
                         "step_history": [(float(deflection_deg), True, int(row["iterations"]))],
                     }
