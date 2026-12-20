@@ -54,12 +54,12 @@ def test_linux_available_memory(monkeypatch, info, expected):
     ({"SC_AVPHYS_PAGES": 1, "SC_PAGE_SIZE": 2}, 3 * 4096), ({"SC_PAGE_SIZE": 2}, None), ({}, None),
 ])
 def test_other_systems_use_free_pages_when_they_exist(monkeypatch, names, expected):
-    """macOS has no free page count: the reading is unknown there."""
+    """macOS has no reading; other systems use the free pages when they exist."""
     monkeypatch.setattr(detector.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(os, "sysconf_names", names, raising=False)
     monkeypatch.setattr(os, "sysconf", lambda name: {"SC_AVPHYS_PAGES": 3, "SC_PAGE_SIZE": 4096}[name],
                         raising=False)
-    assert detector._available_memory_bytes() == expected
+    assert detector._available_memory_bytes() is None
     monkeypatch.setattr(detector.platform, "system", lambda: "Linux")
     monkeypatch.setattr(detector, "open", lambda *a, **kw: io.StringIO("MemTotal: 9 kB\n"), raising=False)
     assert detector._available_memory_bytes() == expected

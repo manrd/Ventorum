@@ -1,5 +1,6 @@
 """Regressions for instance state, work plans and tool payloads."""
 
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -125,25 +126,52 @@ def test_vertical_leading_edge_sweep_is_refused(sweep):
 
 
 @pytest.mark.parametrize("n,nc", [(10**7, 4), (80, 10**5), (10**9, 10**6)])
-def test_absurd_dense_mesh_is_refused_without_allocation(n, nc, monkeypatch):
-    monkeypatch.setattr(lattice, "_build_lattice", lambda *a, **kw: pytest.fail("late size check"))
-    with pytest.raises(vt.InputError, match="panels.*bytes.*limit"):
-        vt.analyze(_wing(), settings=vt.SolverSettings(n_panels=n, n_chord=nc))
+def test_absurd_dense_mesh_warns_without_allocation(n, nc, monkeypatch):
+    """An absurd mesh gives the warning before the mesh is built.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the case is not refused. The probe proves the order, and no
+    large array is allocated.
+    """
+    class _Probe(Exception):
+        """The mesh builder ran."""
+
+    def probe(*args, **kwargs):
+        raise _Probe
+
+    monkeypatch.setattr(lattice, "_build_lattice", probe)
+    with pytest.warns(RuntimeWarning, match="panels.*bytes.*limit"):
+        with pytest.raises(_Probe):
+            vt.analyze(_wing(), settings=vt.SolverSettings(n_panels=n, n_chord=nc))
 
 
 @pytest.mark.parametrize("solver", ["VLM", "horseshoe", "lattice"])
 def test_dense_mesh_guard_uses_the_resolved_solver_name(solver, monkeypatch):
-    monkeypatch.setattr(lattice, "_build_lattice", lambda *a, **kw: pytest.fail("late size check"))
-    with pytest.raises(vt.InputError, match="panels.*bytes.*limit"):
-        vt.analyze(_wing(), settings=vt.SolverSettings(solver_type=solver, n_panels=80, n_chord=10**5))
+    """The warning of an oversized mesh comes before the mesh is built.
+
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): the case is not refused.
+    """
+    class _Probe(Exception):
+        """The mesh builder ran."""
+
+    def probe(*args, **kwargs):
+        raise _Probe
+
+    monkeypatch.setattr(lattice, "_build_lattice", probe)
+    with pytest.warns(RuntimeWarning, match="panels.*bytes.*limit"):
+        with pytest.raises(_Probe):
+            vt.analyze(_wing(), settings=vt.SolverSettings(solver_type=solver, n_panels=80, n_chord=10**5))
 
 
-@pytest.mark.parametrize("ram_gb,refused", [(64.0, False), (0.0, False), (2.0, True)])
-def test_dense_mesh_limit_is_the_physical_memory(monkeypatch, ram_gb, refused):
+@pytest.mark.parametrize("ram_gb,warned", [(64.0, False), (0.0, False), (2.0, True)])
+def test_dense_mesh_limit_is_the_physical_memory(monkeypatch, ram_gb, warned):
     """A 3.4 GB matrix (20480 panels) runs on a machine with the memory for it.
 
     Regression: a fixed 2 GiB limit refused the fine level of the error-bar
     test, which ran before. Unknown memory (0) uses the 16 GiB fallback.
+    Owner decision (decision of 2026-12-19: warn and solve when memory is
+    short): a small machine gets a warning, not a refusal.
     """
     from ventorum.hardware import detector
 
@@ -151,8 +179,10 @@ def test_dense_mesh_limit_is_the_physical_memory(monkeypatch, ram_gb, refused):
     settings = vt.SolverSettings(n_panels=1280, n_chord=8)
     validate_solver_settings(settings)
     aircraft = vt.Aircraft(surfaces=[_wing()])
-    if refused:
-        with pytest.raises(vt.InputError, match="panels.*bytes.*limit"):
+    if warned:
+        with pytest.warns(RuntimeWarning, match="panels.*bytes"):
             lattice._check_lattice_size(aircraft, settings, settings.n_chord)
     else:
-        lattice._check_lattice_size(aircraft, settings, settings.n_chord)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            lattice._check_lattice_size(aircraft, settings, settings.n_chord)

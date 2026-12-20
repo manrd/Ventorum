@@ -200,10 +200,20 @@ class _Iteration:
                 raise ValueError("The trailing edge must shed downstream.")
             distance = cut - te @ self.e
             rows_needed = distance.max() / (step * self.c)
-            if not np.isfinite(rows_needed) or rows_needed * len(te) * 3 * 8 > memory:
-                raise ValueError("One wake array exceeds physical memory. Check length and step.")
+            if not np.isfinite(rows_needed):
+                raise ValueError("The wake length and step give a non-finite wake row count. Check length and step.")
+            estimate = int(rows_needed * len(te) * 3 * 8)
+            if estimate > memory:
+                # The owner decided (decision of 2026-12-19: warn and solve when
+                # memory is short) that a large wake array is not refused.
+                from ventorum.utils.memory import warn_memory_short
+
+                warn_memory_short("One wake array", estimate, memory, "the physical memory of this machine")
             count = max(2, int(np.ceil(rows_needed - 1e-12)))
-            w = te + np.linspace(0, 1, count + 1)[:, None, None] * distance[:, None] * self.e
+            from ventorum.utils.memory import allocation_guard
+
+            with allocation_guard("One wake array", (count + 1) * len(te) * 3 * 8, memory):
+                w = te + np.linspace(0, 1, count + 1)[:, None, None] * distance[:, None] * self.e
             self.straight.append(w)
             # The first segment continues the actual last surface leg,
             # including a flap or camber. Pin it during every retrace.
