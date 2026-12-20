@@ -221,18 +221,20 @@ class BodyFlow:
         response = frame.new_tensor(weight[:, None] * np.column_stack((area, area[:, None] + added)))
         slope_t = frame.new_tensor(np.stack((np.zeros_like(slope), slope), axis=-1))
         stop = None if body.separation_x is None else int(np.searchsorted(x, body.separation_x))
+        rotation = self._rotation(arm_t, frame)
+        images_base = frame.new_tensor(origin) + points_t @ frame.T
+        source_base = frame.new_tensor(body.area_slope(x) * weight)
         forces, moments = [], []
         for k in range(len(self.speed)):
-            onset = angles[k] + self._rotation(arm_t, frame)[k] / self.speed[k]
+            onset = angles[k] + rotation[k] / self.speed[k]
             cross = self.speed[k] * (onset - slope_t)
             doublets = frame.new_zeros((len(x), 3))
             doublets[:, 1:] = cross * frame.new_tensor(area[:, None] + added) * frame.new_tensor(weight)[:, None]
             dipoles = doublets @ frame.T
-            targets = (frame.new_tensor(origin) + points_t @ frame.T)[:stop]
+            targets = images_base[:stop]
             p = dipoles[:stop]
-            src = self.speed[k] * frame.new_tensor(body.area_slope(x) * weight)
-            images = frame.new_tensor(origin) + points_t @ frame.T
-            images = images - 2 * ((images @ self.normal[k]) - self.offset[k])[..., None] * self.normal[k]
+            src = self.speed[k] * source_base
+            images = images_base - 2 * ((images_base @ self.normal[k]) - self.offset[k])[..., None] * self.normal[k]
             reflected = dipoles - 2 * (dipoles @ self.normal[k])[..., None] * self.normal[k]
             velocity, derivative = _image_field(targets, p, images, src, reflected)
             force = rho[k] * (derivative - src[:stop, None] * velocity)
