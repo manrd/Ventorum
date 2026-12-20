@@ -255,8 +255,8 @@ class _PanelStepper:
     froude_krylov : bool
         Include the Froude-Krylov load of a uniform gust, ``rho V dw/dt``
         at the volume centroid [N]. False (default) omits it, so the
-        results do not change. The volume integral uses the closed mean
-        mesh at the start of the march.
+        results do not change. The volume integral uses the closed mesh
+        of the current pose (the mean mesh when no control moves).
     """
 
     _backends = ("numpy", "numba")

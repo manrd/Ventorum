@@ -1723,7 +1723,8 @@ class SolverSettings:
         (with its moment). False (default) omits it, so the results do not
         change. It applies only to a gust that is uniform in space: a
         spatial gust adds a trust note. The volume integral uses the closed
-        mean mesh of the march. The other solvers ignore it.
+        mesh of the current pose (the mean mesh when no control moves).
+        The other solvers ignore it.
     report_condition : bool
         If True, the direct CPU solves of the vortex lattice and of the
         linear lifting line factorise the system matrix with

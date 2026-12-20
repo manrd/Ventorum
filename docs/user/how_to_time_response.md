@@ -120,7 +120,10 @@ Froude-Krylov load of a uniform gust on the body to the integrated loads of
 the panel march: `rho V dw/dt` [N] at the volume centroid, with its moment.
 The default keeps the previous results. The term is added only where the
 gust is uniform in space; a spatial gust gives a trust note instead. The
-volume and centroid come from the closed mean mesh. See
+volume and centroid come from the closed mesh of the current pose (the
+mean mesh when no control moves). The term depends only on the gust
+acceleration, not on the body motion: the panel solve carries the relative
+motion. See
 [the body system and wake](../theory/ventorum_3dp.md#body-system-and-wake).
 
 Panel `CD` is the near-field pressure drag. With `store="strengths"`, the
