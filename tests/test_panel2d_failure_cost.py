@@ -41,7 +41,7 @@ def test_reuse_probe_keeps_the_retry_and_the_remaining_budget(monkeypatch, windo
         prepared.append(alpha)
         return prepare(body, alpha, re, **kw)
 
-    def estimate(setup, sweeps=0, relax=None):
+    def estimate(setup, sweeps=0, relax=None, **kw):
         starts.append((setup.sys.alpha, sweeps))
         return vii.CaseState(np.full((setup.n_st, 3), float(sweeps)), 1)
 

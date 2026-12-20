@@ -836,7 +836,8 @@ def _cold_solve(setup, tol, max_iter, bk=None, ctl=None, *, retry=True):
                 init = direct
             else:
                 try:
-                    init = vii.initial_state(setup, sweeps=sweeps, relax=relax)
+                    # No extension of an unusable sweep set: the third estimate follows.
+                    init = vii.initial_state(setup, sweeps=sweeps, relax=relax, extend=False)
                 except np.linalg.LinAlgError:
                     continue
                 if not sweeps and ctl is not None:
@@ -1822,7 +1823,8 @@ def _qs_restart(setup, res, row, alpha, tol, max_iter, bk, ctl):
     idx = wake_sawtooth_index(row["wake"]["theta"])
     new = None
     try:
-        start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS)
+        # No extension of an unusable sweep set: the flagged solution stays if this fails.
+        start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS, extend=False)
         new = _solve_one(setup, start, tol, max_iter, 1.0, bk, ctl)
     except (_BudgetUsedUp, *vii.linalg_errors((bk or _NUMPY)["xp"])):
         new = None

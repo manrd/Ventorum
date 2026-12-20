@@ -160,11 +160,13 @@ QS_RELAX = 0.5
 #: 27.4, 204 against inf, 27.4, 5.93 for the plain sweeps).
 QS_PLAIN_SWEEPS = 3
 #: Extra quasi-simultaneous sweeps after the requested ones while no sweep gives a finite start residual
-#: (path only, see :func:`initial_state`) [-]. A sweep set whose best residual is not finite is not a
-#: usable start: on NACA 4412 with a sharp trailing edge, 200 panels, 2 deg and Re 1e6, the first six
-#: relaxed sweeps keep a negative edge velocity behind the wake join (the smallest edge velocity is
-#: -8.39), and sweep 7 leaves that state (residual 6.53). The extra sweeps cost a march and a residual
-#: evaluation each, and only a case that would otherwise fail runs them.
+#: (path only, and only when the caller asks for them: see :func:`initial_state`) [-]. A sweep set whose
+#: best residual is not finite is not a usable start: on NACA 4412 with a sharp trailing edge, 200 panels,
+#: 2 deg and Re 1e6, the first six relaxed sweeps keep a negative edge velocity behind the wake join (the
+#: smallest edge velocity is -8.39), and sweep 7 leaves that state (residual 6.53). The extra sweeps cost a
+#: march and a residual evaluation each. Only the angle probe asks for them: it is the only first estimate
+#: without another attempt of its own. The cold start and the restart have other attempts as fallback, and
+#: an extra sweep there changed the work counters of a case that converges (closed NACA 4412, 4 deg).
 QS_EXTRA_SWEEPS = QS_SWEEPS
 #: Window of the stagnation stop [Newton iterations] (0 switches the stagnation stops off).
 STALL_WINDOW = 12
@@ -1508,7 +1510,8 @@ def _march_edge(coupling, law, ue, k, g, ds):
     coupling[2][g] = ue[k] * ds
 
 
-def initial_state(setup: CaseSetup, sweeps: int = 0, relax: float | None = None) -> CaseState:
+def initial_state(setup: CaseSetup, sweeps: int = 0, relax: float | None = None, *,
+                  extend: bool = True) -> CaseState:
     """Return the first estimate of a case from marches on the inviscid edge velocity.
 
     Parameters
@@ -1527,11 +1530,18 @@ def initial_state(setup: CaseSetup, sweeps: int = 0, relax: float | None = None)
         (see :func:`start_residual`); the sweeps can oscillate, so the last
         sweep is not always the best one. While no sweep gives a finite
         residual, up to QS_EXTRA_SWEEPS more sweeps run (the same
-        sequence): a sweep set with no finite residual is not a usable
-        start.
+        sequence) when ``extend`` is true: a sweep set with no finite
+        residual is not a usable start.
     relax : float, optional
         Under-relaxation factor of the mass defects between the sweeps [-]
         (QS_RELAX when None). 1 gives the plain sweeps.
+    extend : bool, optional
+        Extend an unusable sweep set (default True). The angle probe keeps
+        the extension: it is the only first estimate without another
+        attempt of its own. The cold start and the restart pass False:
+        they have other attempts as fallback, and an extra sweep there
+        changed the work counters of a case that converges (see the parity
+        test of the closed NACA 4412 at 4 deg).
 
     Returns
     -------
@@ -1556,7 +1566,7 @@ def initial_state(setup: CaseSetup, sweeps: int = 0, relax: float | None = None)
     beta = QS_RELAX if relax is None else float(relax)
     best = None
     limit = max(sweeps, 1)
-    extra = QS_EXTRA_SWEEPS if sweeps > 0 else 0
+    extra = QS_EXTRA_SWEEPS if sweeps > 0 and extend else 0
     extending = extra == 0
     for k_sweep in range(limit + extra):
         if not extending and k_sweep == limit:
