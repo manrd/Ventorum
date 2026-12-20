@@ -1787,10 +1787,15 @@ class PanelSolver:
                 del self._gpu_strips[name]
 
     def _uses_ground_krylov(self, cfg: _Configuration) -> bool:
-        """Return whether this configuration can use CPU float64 GMRES."""
+        """Return whether this configuration can use CPU float64 GMRES.
+
+        A viscous evaluator (V2) needs the LU factors of every configuration:
+        it solves the unit systems again for each strip source. The shared
+        ground anchor drops them, so it is not used then.
+        """
         return (self.ground_solver in ("auto", "krylov") and cfg.ground is not None
                 and self.backend != "gpu" and self.kutta == "morino"
-                and self._viscous_strips is None)
+                and self._viscous_strips is None and self._viscous_evaluator is None)
 
     def _ground_height(self, cfg: _Configuration) -> float:
         """Return the height [m] of the moment reference point above the ground of *cfg*.
@@ -2000,7 +2005,7 @@ class PanelSolver:
     def _ensure(self, cfg: _Configuration, parities: list[str]) -> None:
         """Solve missing unit systems, with an optional ground LU anchor."""
         if not self._uses_ground_krylov(cfg):
-            if self._viscous_strips is not None and cfg.ground is not None:
+            if (self._viscous_strips is not None or self._viscous_evaluator is not None) and cfg.ground is not None:
                 cfg.ground_solver_reason = "viscous coupling: one direct LU per configuration"
             self._ensure_direct(cfg, parities)
             return

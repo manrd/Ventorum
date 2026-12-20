@@ -218,6 +218,34 @@ def test_ground_operator_follows_the_configuration():
         assert got.totals.CDp == pytest.approx(want.totals.CDp, rel=1e-13, abs=1e-15)
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["alpha", "bank", "return"])
+def test_ground_conditions_at_one_height_match_single_solves(kind):
+    """Several conditions at one ground height do not share a Krylov anchor state.
+
+    Every condition must equal its single solve. The 'return' list goes from
+    one height to another and back, so the last condition matches an earlier
+    height.
+    """
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    if kind == "alpha":
+        flows = [replace(FLOW, h=0.5, alpha=a) for a in (np.radians(2.0), np.radians(4.0))]
+    elif kind == "bank":
+        flows = [replace(FLOW, h=0.5, phi=np.radians(a)) for a in (5.0, 10.0)]
+    else:
+        # Back to the first height with another incidence: a new configuration.
+        flows = [replace(FLOW, h=h, alpha=a)
+                 for h, a in ((0.5, np.radians(2.0)), (1.0, np.radians(4.0)), (0.5, np.radians(3.0)))]
+    sweep = _solve(wing, flow=flows, settings=grid)
+    for got, flow in zip(sweep, flows):
+        want = _solve(wing, flow=flow, settings=grid)
+        assert got.converged and want.converged
+        for name in ("CL", "CDi", "CDp", "Cm"):
+            assert getattr(got.totals, name) == getattr(want.totals, name), (kind, name)
+        np.testing.assert_array_equal(got.details["cp"], want.details["cp"])
+
+
 def test_zero_rates_keep_the_result():
     """Explicit zero rates take the unrated path bit for bit."""
     grid = replace(GRID, n_panels=2, n_chord=20)
