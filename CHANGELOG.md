@@ -218,6 +218,16 @@ a minor version can change a public interface.
 
 ### Added
 
+- `gradients()` gives adjoint gradients of the 3D panel solver for the
+  flight-condition inputs (alpha, beta, V_inf, rho, p, q, r, and h in
+  ground effect) and the outputs CL, CY, CDi (Trefftz), Cl, Cm and Cn, on
+  the CPU and the GPU. The adjoint uses the factors of the production
+  solve; in ground effect the derivative of the system for alpha, beta
+  and h comes from central differences of the float64 assembly with the
+  far-field mask frozen at the base geometry, and a note warns when a
+  panel pair is near its far-field switch. `gradient_vjp`, geometry
+  inputs and the pressure Kutta condition are refused with a clear
+  message. Results of a solve without gradients do not change.
 - Ventorum-2D: a converged viscous result has `details["near_wake"]`: the
   A4 measure of the near-wake source oscillation and of theta and ue, and
   the first ten values of each trace. It is a mesh-review aid only; it does
