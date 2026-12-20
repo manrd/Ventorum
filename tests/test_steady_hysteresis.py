@@ -110,6 +110,28 @@ def test_stalling_wing_gives_two_branches():
         assert any("Hysteresis" in note for note in res.details["notes"])
 
 
+def test_hysteresis_down_branch_starts_from_the_top_of_the_up_branch(monkeypatch):
+    """The descending pass starts from the converged state at the highest angle."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    solver = NonlinearLLTSolver()
+    starts = []
+    ordered = NonlinearLLTSolver._ordered_pass
+
+    def spy(self, aircraft, condition, settings, angles, ref_point, start=None, asymmetric_seed=0.0):
+        starts.append(start)
+        return ordered(self, aircraft, condition, settings, angles, ref_point, start=start,
+                      asymmetric_seed=asymmetric_seed)
+
+    monkeypatch.setattr(NonlinearLLTSolver, "_ordered_pass", spy)
+    sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    # The up branch is the plain sweep; the one case-by-case pass is the down branch.
+    assert len(starts) == 1
+    assert starts[0] is not None
+    np.testing.assert_array_equal(starts[0], sweep.up[-1].details["gamma"])
+
+
 def test_each_hysteresis_branch_is_a_converged_root():
     """A second solve from a branch circulation stays on that branch."""
     ac = _wing()
@@ -251,6 +273,25 @@ def test_2d_hysteresis_records_the_down_branch():
         assert h["differ"] == (h["down_converged"] and any(
             abs(v) > TWO_SOLUTION_TOL for v in h["difference"].values()))
     assert all("hysteresis" not in entry for entry in plain.details)
+    # The branch difference at 20 deg is an independent measurement (this
+    # worktree and the review): 7.48e-3 in Cl. It is read from the values,
+    # not re-derived from the recorded entry.
+    k = int(np.flatnonzero(alphas == 20.0)[0])
+    h20 = res.details[k]["hysteresis"]
+    assert h20["down_converged"]
+    assert h20["down"]["Cl"] - res.Cl[k] == pytest.approx(7.48e-3, abs=5e-5)
+
+
+def test_2d_hysteresis_down_branch_starts_from_the_top():
+    """The descending pass starts from the ascending solution at the highest angle."""
+    body = airfoil("0012").repanel(n_panels=80)
+    alphas = np.arange(15.0, 19.01, 1.0)
+    res = _quiet(solve_viscous_2d, body, alphas, 1e6, hysteresis=True)
+    # At the top angle the two branches meet: the descending solve starts
+    # from the ascending state of that angle, so it gives the same value.
+    top = res.details[-1]["hysteresis"]
+    assert top["down_converged"]
+    assert top["down"]["Cl"] == pytest.approx(res.Cl[-1], abs=1e-6)
 
 
 def test_2d_hysteresis_of_one_angle_adds_no_entry():
