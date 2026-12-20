@@ -109,6 +109,42 @@ def test_lattice_estimate_does_not_fold_an_asymmetric_flow(monkeypatch, solver):
     assert warned and f"{work} bytes" in str(warned[0].message)
 
 
+@pytest.mark.parametrize("solver", ["vlm", "linear"])
+def test_lattice_check_does_not_fold_a_banked_ground(monkeypatch, solver):
+    """A banked ground plane (phi) does not fold the check, as the solve does not fold it.
+
+    ``condition.h`` builds the ground plane with the bank angle, so the flow has
+    no symmetry plane. The check must count every panel: a limit between the
+    folded and the full work space warns with the full count. Before the fix the
+    check used the plane of the caller (None), folded, and gave no warning.
+    """
+    from ventorum.aero.system import ground_plane_from_condition
+
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02, h=3.0, phi=0.1)
+    settings = vt.SolverSettings(n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver_obj = make_solver(solver)
+    rp = aircraft.moment_reference()
+    lattice = solver_obj.build(aircraft, settings, condition, None, rp)
+    plane = ground_plane_from_condition(lattice, condition, rp)
+    assert abs(plane.normal[1]) > 1e-12
+    folded = core._unknown_map(lattice, condition, None, True).n
+    full = core._unknown_map(lattice, condition, plane, True).n
+    assert full == lattice.n_panels and full == 2 * folded
+    S, b, c = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
+
+    def solve():
+        return solver_obj.solve_lattice(lattice, condition, settings, S, b, c, ref_point=rp)
+
+    limit = validation.dense_work_bytes(folded, solver)
+    assert limit < validation.dense_work_bytes(full, solver)
+    result, warned = _run_patched(monkeypatch, limit, solve)
+    assert result.converged
+    assert warned and f"{full} unknowns" in str(warned[0].message)
+
+
 def test_nonlinear_estimate_is_above_one_matrix():
     """The nonlinear Newton work space is more than one dense matrix.
 

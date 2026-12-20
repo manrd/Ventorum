@@ -163,6 +163,19 @@ def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
                         use_symmetry and bool(model.symmetric), store=False).n
 
 
+def _memory_ground(lattice: VortexLattice, condition: FlightCondition,
+                   ground: GroundPlane | None, ref_point: np.ndarray | None) -> GroundPlane | None:
+    """Return the ground plane of the memory check, as the solve derives it.
+
+    ``condition.h`` builds the plane of the case (with its bank angle
+    ``phi``), so the check folds the symmetry only when the solve does. A
+    banked ground plane has no symmetry plane.
+    """
+    if ground is not None or condition.h is None:
+        return ground
+    return ground_plane_from_condition(lattice, condition, ref_point)
+
+
 def _ground_chord(lattice: VortexLattice) -> float:
     """Return the largest physical chord [m], including the root and tip."""
     return max(float(np.max(surface.edge_chord)) for surface in lattice.surfaces)
@@ -656,7 +669,11 @@ class LatticeSolver(BaseSolver):
             n_chord=n_chord, chord_spacing=chord_spacing,
         ))
         # The memory limit can be lower now than when the lattice was cached.
-        check_solve_memory(_unknown_count(lattice, condition, ground, settings), self.name)
+        # The ground plane is the one of the solve (condition.h with its bank).
+        check_solve_memory(
+            _unknown_count(lattice, condition, _memory_ground(lattice, condition, ground, ref_point),
+                           settings),
+            self.name)
         if aircraft.bodies:
             from ventorum.bodies.lattice import bind_bodies
 
@@ -717,7 +734,8 @@ class LatticeSolver(BaseSolver):
         surface forces; it is a diagnostic and is not reliable on swept wings.
         """
         validate_solver_settings(settings)
-        n_unknowns = _unknown_count(lattice, condition, ground, settings)
+        n_unknowns = _unknown_count(lattice, condition,
+                                    _memory_ground(lattice, condition, ground, ref_point), settings)
         check_solve_memory(n_unknowns, self.name)
         with solve_threads(lattice.n_panels), memory.allocation_guard(
                 "dense lattice solve", dense_work_bytes(n_unknowns, self.name)):
@@ -1301,10 +1319,12 @@ class LatticeSolver(BaseSolver):
         if not conditions:
             return []
         explicit = [None] * len(conditions) if grounds is None else list(grounds)
-        # The largest unknown count of the cases (a case with sideslip or rates
-        # does not fold the symmetry).
+        # The largest unknown count of the cases (a case with sideslip, rates
+        # or a banked ground plane does not fold the symmetry). The ground
+        # plane is the one of the solve (condition.h with its bank).
         check_solve_memory(
-            max(_unknown_count(lattice, c, g, settings) for c, g in zip(conditions, explicit)),
+            max(_unknown_count(lattice, c, _memory_ground(lattice, c, g, ref_point), settings)
+                for c, g in zip(conditions, explicit)),
             self.name)
         gpu_reason = None
         if not _cpu_only:
