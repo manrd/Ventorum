@@ -131,7 +131,9 @@ def test_absurd_dense_mesh_warns_without_allocation(n, nc, monkeypatch):
 
     Owner decision (decision of 2026-12-19: warn and solve when memory is
     short): the case is not refused. The probe proves the order, and no
-    large array is allocated.
+    large array is allocated. The early check counts the smallest work space
+    of the geometry (owner rule: no false memory warning), and an absurd
+    mesh is far above it.
     """
     class _Probe(Exception):
         """The mesh builder ran."""
@@ -150,7 +152,9 @@ def test_dense_mesh_guard_uses_the_resolved_solver_name(solver, monkeypatch):
     """The warning of an oversized mesh comes before the mesh is built.
 
     Owner decision (decision of 2026-12-19: warn and solve when memory is
-    short): the case is not refused.
+    short): the case is not refused. The early check counts the smallest work
+    space of the geometry (owner rule: no false memory warning), and an
+    absurd mesh is far above it.
     """
     class _Probe(Exception):
         """The mesh builder ran."""
