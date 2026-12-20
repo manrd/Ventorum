@@ -5,6 +5,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from parity_platform import on_recording_platform
+
 from ventorum.airfoil import airfoil
 from ventorum.core.constants import MU_SL
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, WingSection
@@ -16,6 +18,73 @@ from ventorum.viscous.alpha_correction import solve_viscous
 SHARP = airfoil("0012", closed_te=True)
 FLOW = FlightCondition(V_inf=1e6 * MU_SL, rho=1.0, alpha=np.radians(2.0))
 GRID = SolverSettings(n_panels=3, n_chord=40, spacing="uniform", panel_backend="numba")
+
+#: Platform key of the pinned values (see ``tests/parity_platform.py``).
+_RECORDED_PLATFORM = {
+    "platform": "win32", "machine": "amd64", "python": "3.12",
+    "numpy": "2.5", "scipy": "1.18", "numba": "0.68",
+    "blas": "scipy-openblas 0.3.34.0.0", "isa": "avx2",
+}
+
+
+def _pin_tolerance(exact, portable):
+    """Return the tolerance of a pinned value: *exact* on the recording platform, *portable* elsewhere."""
+    return exact if on_recording_platform(_RECORDED_PLATFORM) else portable
+
+
+#: Relative tolerance of the pinned free-air V2 values [-] on another platform.
+#: The threaded BLAS reductions can differ by a few units of round-off between
+#: processes, so the pins use this tolerance instead of bit equality there. A
+#: reordered operation stays far below it and a changed model is far above it.
+PIN_RTOL = 1e-13
+
+# Free-air result of the base commit 0106311c before the ground, blunt-edge and
+# rate work: AR 4 wing, 2 spanwise panels, 20 chordwise panels, NACA 0012 with a
+# closed trailing edge, alpha 2 deg, Re 1e6. The free-air path must keep the
+# same operation order. Recorded in the test environment (no machine profile),
+# as tests/conftest.py runs it; a run with the tuner profile of the machine
+# differs in the last bits.
+_V2_PIN = {
+    "CL": 0.13280675899117983,
+    "CDi": 0.0012241410685427444,
+    "CDp": 0.006118187489897958,
+    "CD_total": 0.007342328558440702,
+    "Cm": -0.028787889456138714,
+    "CD_friction": 0.00497823027069863,
+    "cp_sum": -8.15570047022902,
+    "Cl": [0.12216343749890532, 0.1434500804834543, 0.1434500804834543, 0.12216343749890532],
+    "Cd_profile": [0.006044993729393961, 0.0061913812504019545,
+                   0.0061913812504019545, 0.006044993729393961],
+    "x_transition": [[0.49409917778589457, 0.7818783671686038],
+                     [0.4790281554378078, 0.7798545332187884],
+                     [0.4790281554378078, 0.7798545332187884],
+                     [0.49409917778589457, 0.7818783671686038]],
+}
+
+
+def test_free_air_result_is_pinned():
+    """Pin the free-air V2 result of the base commit."""
+    r = _solve(_wing(ar=4), settings=replace(GRID, n_panels=2, n_chord=20))
+    assert r.converged, r.details["notes"]
+    exact = on_recording_platform(_RECORDED_PLATFORM)
+
+    def check(got, want):
+        if exact:
+            # Bitwise on the recording platform, also for a signed zero.
+            assert np.float64(got).view(np.uint64) == np.float64(want).view(np.uint64), (got, want)
+        else:
+            # Round-off of another platform (see tests/parity_platform.py).
+            assert got == pytest.approx(want, rel=PIN_RTOL, abs=1e-15), (got, want)
+
+    for key in ("CL", "CDi", "CDp", "CD_total", "Cm"):
+        check(float(getattr(r.totals, key)), _V2_PIN[key])
+    check(float(r.details["CD_friction"]), _V2_PIN["CD_friction"])
+    check(float(np.sum(r.details["cp"])), _V2_PIN["cp_sum"])
+    for key in ("Cl", "Cd_profile"):
+        for got, want in zip(getattr(r.spanwise[0], key), _V2_PIN[key]):
+            check(float(got), want)
+    for got, want in zip(r.details["x_transition"].ravel(), np.ravel(_V2_PIN["x_transition"])):
+        check(float(got), want)
 
 
 def _wing(ar=8, shape=SHARP, chord=1.0):
@@ -58,18 +127,341 @@ def test_sweep_limits_and_crank():
         _solve(replace(wing, sections=[root, crank, tip]))
 
 
+def _captured_operator(monkeypatch, flow, settings, wing):
+    """Return the result and the last (operator, tangent) of a V2 solve."""
+    from ventorum.viscous import strip_ibl
+
+    seen = []
+    original = strip_ibl._StripCoupling.evaluate
+
+    def capture(self, solver, cfg, condition):
+        out = original(self, solver, cfg, condition)
+        seen.append((self.operator, self.tangent))
+        return out
+
+    monkeypatch.setattr(strip_ibl._StripCoupling, "evaluate", capture)
+    return _solve(wing, flow=flow, settings=settings), seen[-1]
+
+
+def test_ground_inviscid_limit(monkeypatch):
+    """Zero transpiration gives the steady ground solution bit for bit."""
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    flow = replace(FLOW, h=0.5)
+    r, (operator, tangent) = _captured_operator(monkeypatch, flow, grid, wing)
+    assert r.converged, r.details["notes"]
+    inv = make_solver("panel3d").solve(wing, flow, grid)
+    panel = inv.details["panel_result"]
+    n = len(panel.mu)
+    # The strip baseline is the edge velocity of the ground solution.
+    np.testing.assert_array_equal(operator.baseline(flow)[:n], np.sum(panel.velocity * tangent, axis=1))
+    # The wall and wake response at zero source is the inviscid result. The
+    # doublets are bit-identical; the cp of two independently built solvers
+    # can differ by one unit of round-off.
+    res = operator.result(flow, np.zeros(operator.response.shape[0]))
+    np.testing.assert_array_equal(res.mu, panel.mu)
+    np.testing.assert_allclose(res.cp, panel.cp, rtol=1e-13, atol=1e-14)
+    assert res.CL == pytest.approx(inv.totals.CL, rel=1e-13, abs=1e-15)
+    assert res.CDi_trefftz == pytest.approx(inv.totals.CDi, rel=1e-13, abs=1e-15)
+
+
+#: Response entries [-] of the ground case (AR 4 wing, h = 0.5 m, 2 spanwise and
+#: 20 chordwise panels). The wall rows come first, then the wake rows of each
+#: strip in strip order. Removing the ground images of the source matrix
+#: changes these entries by more than 20 %.
+_GROUND_RESPONSE = {
+    (0, 0): -0.04004638779475857,
+    (0, 40): -0.011091562751927124,
+    (40, 0): 0.004917961634782947,
+    (120, 0): 0.0012634416488261637,
+    (40, 40): 0.09835114470060394,
+    (120, 120): -0.00020203792968240839,
+    (159, 159): -8.613296759058447e-05,
+}
+
+
+def test_ground_source_response_has_the_images(monkeypatch):
+    """Pin response entries of a ground solve.
+
+    The source matrix of the strip operator must carry the ground images.
+    Without them the response changes by more than 20 % (measured), while
+    the pinned entries repeat to round-off.
+    """
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    r, (operator, _) = _captured_operator(monkeypatch, replace(FLOW, h=0.5), grid, _wing(ar=4))
+    assert r.converged, r.details["notes"]
+    for (i, j), want in _GROUND_RESPONSE.items():
+        got = float(operator.response[i, j])
+        assert got == pytest.approx(want, rel=_pin_tolerance(1e-12, 1e-9), abs=1e-15), (i, j)
+
+
+@pytest.mark.parametrize("twist_deg", [0.0, 8.0])
+def test_swept_start_passes_the_geometric_clearance(monkeypatch, twist_deg):
+    """The swept start passes the ground height in metres, not in chord units.
+
+    The strip section plane holds the chord direction and the section normal.
+    The ground line offset is stored in chord units, so it needs the chord
+    factor before it becomes a height [m]. With chord 2 m, a section tilted
+    8 deg and h = 0.5 m the quarter-chord clearance is 0.430413 m; the old
+    expression passes 0.180413 m.
+    """
+    from ventorum.panel2d import coupling
+    from ventorum.viscous import strip_ibl
+
+    captured = {}
+    original = coupling.build_coupling_system
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(coupling, "build_coupling_system", capture)
+    chord, height = 2.0, 0.5
+    angle = np.radians(twist_deg)
+    axes = np.array([[np.cos(angle), 0.0, -np.sin(angle)], [np.sin(angle), 0.0, np.cos(angle)]])
+    section = SHARP.coords * chord
+    length = np.linalg.norm(np.diff(section, axis=0), axis=1)
+    ids = np.arange(len(length) + 3)
+    row = strip_ibl._Strip(ids, section, axes, chord, length,
+                          np.array([0.0, 0.1, 0.5, 1.0]), np.ones(len(ids)),
+                          sweep_axis=np.array([0.0, 1.0, 0.0]), origin=np.zeros(3))
+    ground = (np.array([0.0, 0.0, 1.0]), -height)
+    row.set_ground(ground)
+    assert row.normal_section(FLOW, 9.0, (1.0, 1.0)) is not None
+    # Perpendicular distance in the section plane from the quarter-chord point
+    # to the line where the ground plane cuts the plane.
+    normal, offset = ground
+    plane = np.cross(axes[0], axes[1])
+    direction = np.cross(plane, normal)
+    direction /= np.linalg.norm(direction)
+    projected = normal - (normal @ direction) * direction
+    # The pivot is the quarter-chord point (x = 0.25 chord, y = 0) of the section frame.
+    pivot = 0.25 * chord * axes[0]
+    expected = abs(normal @ pivot - offset) / np.linalg.norm(projected)
+    assert captured["height"] == pytest.approx(expected, rel=1e-12, abs=1e-15)
+    assert expected == pytest.approx((0.5, 0.4304134495199673)[twist_deg > 0], rel=1e-12)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("extra", [{"beta": np.radians(5.0)}, {"phi": np.radians(5.0)}])
+def test_ground_inviscid_limit_asymmetric(monkeypatch, extra):
+    """Zero transpiration gives the steady ground solution to round-off.
+
+    An asymmetric condition uses a full mesh. There V2 adds the image
+    matrix (B + B_image) while the steady path uses the pair system, so the
+    summation order differs. Measured for 5 deg of sideslip: body speed
+    1.2e-12 m/s (6.7e-14 relative), doublets 2.5e-13, cp 8.5e-14 and CL/CDi
+    1e-13 relative. The tolerances below keep a margin over that.
+    """
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    flow = replace(FLOW, h=0.5, **extra)
+    r, (operator, tangent) = _captured_operator(monkeypatch, flow, grid, wing)
+    assert r.converged, r.details["notes"]
+    inv = make_solver("panel3d").solve(wing, flow, grid)
+    panel = inv.details["panel_result"]
+    n = len(panel.mu)
+    np.testing.assert_allclose(operator.baseline(flow)[:n], np.sum(panel.velocity * tangent, axis=1),
+                               rtol=1e-10, atol=1e-9)
+    res = operator.result(flow, np.zeros(operator.response.shape[0]))
+    np.testing.assert_allclose(res.mu, panel.mu, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(res.cp, panel.cp, rtol=1e-10, atol=1e-12)
+    assert res.CL == pytest.approx(inv.totals.CL, rel=1e-10, abs=1e-12)
+    assert res.CDi_trefftz == pytest.approx(inv.totals.CDi, rel=1e-10, abs=1e-12)
+
+
+def test_ground_strike_refused():
+    """Ground contact is refused as the steady solver refuses it."""
+    with pytest.raises(ValueError, match="ground"):
+        _solve(flow=replace(FLOW, h=0.001), settings=replace(GRID, n_panels=2, n_chord=20))
+
+
+def test_base_drag_option_is_internal():
+    """The base-drag option is on the internal V2 path only."""
+    from ventorum.viscous.strip_ibl import solve_strip_ibl
+
+    # The public solve_viscous does not expose it: the public mesh closes the edge.
+    with pytest.raises(TypeError, match="base_drag"):
+        _solve(base_drag=True)
+    args = (_wing(), FLOW, GRID, 9.0, (1.0, 1.0), 50, 1e-6, 1.0)
+    with pytest.raises(TypeError, match="base_drag"):
+        solve_strip_ibl(*args, base_drag=1)
+
+
+@pytest.mark.slow
+def test_blunt_base_drag_is_opt_in(monkeypatch):
+    """A base mesh accepts a blunt edge; base_drag adds the base loss only."""
+    import ventorum.solvers.panel3d as panel_solver
+    from ventorum.panel2d import vii
+
+    original = panel_solver.mesh_lifting_surface
+
+    def open_base(*args, **kwargs):
+        kwargs["trailing_edge"] = "base"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(panel_solver, "mesh_lifting_surface", open_base)
+    section = airfoil("0012", closed_te=False)
+    wing = _wing(ar=4, shape=section)
+    grid = replace(GRID, n_panels=2, n_chord=40)
+    # The option is internal: call the V2 entry point directly.
+    from ventorum.viscous.strip_ibl import solve_strip_ibl
+
+    args = (wing, FLOW, grid, 9.0, (1.0, 1.0), 50, 1e-6, 1.0)
+    off = solve_strip_ibl(*args)
+    on = solve_strip_ibl(*args, base_drag=True)
+    assert off.converged and on.converged
+    assert all(row["wake_join"] for row in on.details["strip_ibl"])
+    # The base loss changes the reported drag only.
+    assert on.totals.CL == off.totals.CL
+    assert on.totals.CDi == off.totals.CDi
+    assert on.totals.Cm == off.totals.Cm
+    np.testing.assert_array_equal(on.details["cp"], off.details["cp"])
+    assert on.details["CD_friction"] == off.details["CD_friction"]
+    assert on.totals.CDp > off.totals.CDp
+    gap = float(np.hypot(*(section.coords[0] - section.coords[-1])))
+    for cd_off, cd_on in zip(off.spanwise[0].Cd_profile, on.spanwise[0].Cd_profile):
+        assert cd_on - cd_off == pytest.approx(vii._base_drag(gap, 1.0, cd_off), rel=1e-10)
+
+
+@pytest.mark.slow
+def test_ground_height_increment():
+    """Ground raises lift and lowers induced drag, with the steady ground notes."""
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    free = _solve(wing, settings=grid)
+    near = _solve(wing, flow=replace(FLOW, h=0.5), settings=grid)
+    assert free.converged and near.converged
+    assert near.totals.CL > free.totals.CL
+    assert near.totals.CDi < free.totals.CDi
+    assert near.totals.CDp > 0
+    assert 0 < near.details["h_min"] < 0.5
+    assert any("ground" in note.lower() for note in near.details["notes"])
+    assert not any("ground" in note.lower() for note in free.details["notes"])
+
+
+def test_ground_operator_follows_the_configuration():
+    """A sweep at two heights does not reuse the response of the first one."""
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    low = replace(FLOW, h=0.5)
+    high = replace(FLOW, h=1.0)
+    sweep = _solve(wing, flow=[high, low], settings=grid)
+    single_high = _solve(wing, flow=high, settings=grid)
+    single_low = _solve(wing, flow=low, settings=grid)
+    for got, want in ((sweep[0], single_high), (sweep[1], single_low)):
+        assert got.totals.CL == pytest.approx(want.totals.CL, rel=1e-13, abs=1e-15)
+        assert got.totals.CDp == pytest.approx(want.totals.CDp, rel=1e-13, abs=1e-15)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["alpha", "bank", "return"])
+def test_ground_conditions_at_one_height_match_single_solves(kind):
+    """Several conditions at one ground height do not share a Krylov anchor state.
+
+    Every condition must equal its single solve. The 'return' list goes from
+    one height to another and back, so the last condition matches an earlier
+    height.
+    """
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    if kind == "alpha":
+        flows = [replace(FLOW, h=0.5, alpha=a) for a in (np.radians(2.0), np.radians(4.0))]
+    elif kind == "bank":
+        flows = [replace(FLOW, h=0.5, phi=np.radians(a)) for a in (5.0, 10.0)]
+    else:
+        # Back to the first height with another incidence: a new configuration.
+        flows = [replace(FLOW, h=h, alpha=a)
+                 for h, a in ((0.5, np.radians(2.0)), (1.0, np.radians(4.0)), (0.5, np.radians(3.0)))]
+    sweep = _solve(wing, flow=flows, settings=grid)
+    for got, flow in zip(sweep, flows):
+        want = _solve(wing, flow=flow, settings=grid)
+        assert got.converged and want.converged
+        for name in ("CL", "CDi", "CDp", "Cm"):
+            assert getattr(got.totals, name) == getattr(want.totals, name), (kind, name)
+        np.testing.assert_array_equal(got.details["cp"], want.details["cp"])
+
+
+def test_zero_rates_keep_the_result():
+    """Explicit zero rates take the unrated path bit for bit."""
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    plain = _solve(_wing(ar=4), settings=grid)
+    zero = _solve(_wing(ar=4), flow=replace(FLOW, p=0.0, q=0.0, r=0.0), settings=grid)
+    for name in ("CL", "CDi", "CDp", "CD_total", "Cm"):
+        assert getattr(zero.totals, name) == getattr(plain.totals, name)
+    np.testing.assert_array_equal(zero.details["cp"], plain.details["cp"])
+    np.testing.assert_array_equal(zero.spanwise[0].Cl, plain.spanwise[0].Cl)
+
+
+#: Section incidence [deg] and Reynolds number [-] of each strip at a rate of
+#: 0.01 rad/s. The rotation onset adds a small incidence and a small speed
+#: ratio. Without it every strip has the free-stream 2 deg and Re 1e6.
+_ONSET_ALPHA = {
+    "q": [2.007999971625292] * 4,
+    "p": [1.9519985428337407, 1.9839998230183484, 2.015999864925851, 2.0479986486658035],
+}
+_ONSET_RE = {
+    "q": [1000004.8856134873] * 4,
+    "p": [999971.0957359013, 999990.2872600105, 1000009.7907222558, 1000029.606104386],
+}
+
+
+@pytest.mark.parametrize("key", ["q", "p"])
+def test_rate_onset_reaches_the_strip(key):
+    """Pin the section incidence and Reynolds number of a rate solve.
+
+    The rotation onset sets them. Disabling the onset gives 2 deg and
+    Re 1e6 on every strip, 0.4 % and 5e-6 away from the pinned values.
+    """
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    r = _solve(_wing(ar=4), flow=replace(FLOW, **{key: 0.01}), settings=grid)
+    assert r.converged, r.details["notes"]
+    rows = r.details["strip_ibl"]
+    np.testing.assert_allclose([row["alpha"] for row in rows], _ONSET_ALPHA[key], rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose([row["Re"] for row in rows], _ONSET_RE[key], rtol=1e-9)
+
+
+#: Rate derivatives [1/rad] of the viscous solve at step 0.01, from central
+#: differences of converged results: (rate, output) -> value.
+_RATE_DERIVATIVES = {
+    ("q", "CL"): 0.16236591599046724,
+    ("q", "Cm"): -0.05589722698871834,
+    ("p", "Cl"): -0.04437761658707215,
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("key,field", list(_RATE_DERIVATIVES))
+def test_rate_derivative_is_pinned(key, field):
+    """Pin the viscous rate derivative.
+
+    The central difference is stable to about 1e-5 relative across steps of
+    0.005 to 0.02 rad/s. On the recording platform the pinned value repeats
+    to 1e-9; another platform gets 1e-4 for its BLAS round-off.
+    """
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    step = 0.01
+    plus, minus = replace(FLOW, **{key: step}), replace(FLOW, **{key: -step})
+    inv = make_solver("panel3d")
+    inviscid = (getattr(inv.solve(_wing(ar=4), plus, grid).totals, field)
+                - getattr(inv.solve(_wing(ar=4), minus, grid).totals, field)) / (2 * step)
+    a = _solve(_wing(ar=4), flow=plus, settings=grid)
+    b = _solve(_wing(ar=4), flow=minus, settings=grid)
+    assert a.converged and b.converged
+    viscous = (getattr(a.totals, field) - getattr(b.totals, field)) / (2 * step)
+    # The viscous derivative keeps the sign of the inviscid one.
+    assert np.sign(viscous) == np.sign(inviscid)
+    assert viscous == pytest.approx(_RATE_DERIVATIVES[(key, field)], rel=_pin_tolerance(1e-9, 1e-4))
+    # The profile drag changes little at a small rate.
+    assert abs(a.totals.CDp - b.totals.CDp) < 5e-5
+
+
 def test_scope_and_inputs():
     assert _solve(flow=[]) == []
     with pytest.raises(ValueError, match="shape"):
         _solve(_wing(shape=None))
-    with pytest.raises(ValueError, match="blunt|sharp"):
-        _solve(_wing(shape=airfoil("0012", closed_te=False)))
-    with pytest.raises(ValueError, match="free air"):
-        _solve(flow=replace(FLOW, h=1.0))
     with pytest.raises(ValueError, match="incompressible"):
         _solve(flow=replace(FLOW, mach=0.2))
-    with pytest.raises(ValueError, match="rates"):
-        _solve(flow=replace(FLOW, p=0.01))
     with pytest.raises(ValueError, match="Morino"):
         _solve(settings=replace(GRID, panel_kutta="pressure"))
     with pytest.raises(ValueError, match="panel_estimate_mesh_error"):
@@ -182,10 +574,65 @@ def test_blunt_section_cut():
 
     nodes = airfoil("0012", closed_te=False).coords
     lengths = np.linalg.norm(np.diff(nodes, axis=0), axis=1)
-    ids = np.arange(len(nodes))
-    row = strip_ibl._Strip(ids, nodes, np.eye(3)[[0, 2]], 1., lengths, np.array([0., 1.]), np.ones(len(ids)))
-    with pytest.raises(ValueError, match="sharp"):
-        row.bind(np.zeros((len(ids), len(ids))))
+    ids = np.arange(len(lengths) + 3)
+    row = strip_ibl._Strip(ids, nodes, np.eye(3)[[0, 2]], 1., lengths,
+                           np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)))
+    row.bind(np.zeros((len(ids), len(ids))))
+    assert not row.layout.sharp[0]
+    assert row.te_gap == pytest.approx(np.hypot(*(nodes[0] - nodes[-1])), rel=1e-12)
+    # The layer source order is the layout order: skin, gap, wake.
+    assert row.gamma_src.shape[1] == row.layout.n_panels + len(row.wake_s) - 1
+    assert row.q_src.shape == (len(row.wake_s) - 1, row.gamma_src.shape[1])
+    sigma = np.arange(row.gamma_src.shape[1], dtype=float)
+    assert row.without_gap(sigma).shape == (len(ids),)
+    # A sharp section has no gap column.
+    sharp = airfoil("0012", closed_te=True).coords
+    lengths = np.linalg.norm(np.diff(sharp, axis=0), axis=1)
+    ids = np.arange(len(lengths) + 3)
+    row = strip_ibl._Strip(ids, sharp, np.eye(3)[[0, 2]], 1., lengths,
+                           np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)))
+    row.bind(np.zeros((len(ids), len(ids))))
+    assert row.layout.sharp[0] and row.te_gap == 0.0
+    np.testing.assert_array_equal(row.without_gap(sigma), sigma)
+
+
+def test_sharp_layout_has_no_te_gap():
+    """A section that the layout calls sharp has no base, even with a tiny gap."""
+    from ventorum.viscous import strip_ibl
+
+    nodes = SHARP.coords.copy()
+    nodes[0] = nodes[-1] + np.array([1e-5, 1e-5])
+    lengths = np.linalg.norm(np.diff(nodes, axis=0), axis=1)
+    ids = np.arange(len(lengths) + 3)
+    row = strip_ibl._Strip(ids, nodes, np.eye(3)[[0, 2]], 1., lengths,
+                          np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)))
+    row.bind(np.zeros((len(ids), len(ids))))
+    assert row.layout.sharp[0]
+    # The 2D coupling forces zero for a sharp layout (see panel_layout).
+    assert row.te_gap == 0.0
+    assert strip_ibl._te_gap(row.section) > 0.0
+
+
+def test_ground_wake_ignores_the_rates():
+    """In ground effect the section wake follows the free stream, not the onset."""
+    from ventorum.aero.system import freestream_direction
+    from ventorum.viscous import strip_ibl
+
+    section = SHARP.coords
+    lengths = np.linalg.norm(np.diff(section, axis=0), axis=1)
+    ids = np.arange(len(lengths) + 3)
+    row = strip_ibl._Strip(ids, section, np.eye(3)[[0, 2]], 1., lengths,
+                          np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)), origin=np.zeros(3))
+    row.bind(np.zeros((len(ids), len(ids))))
+    row.set_ground((np.array([0., 0., 1.]), -0.5))
+    # A rotated onset, as a rate gives it: it must not turn the steady wake.
+    row.onset_ratio = np.array([1.0, 0.0, 0.3])
+    flow = replace(FLOW, p=0.5)
+    setup = row.setup(np.zeros(len(ids)), np.zeros(len(ids)), flow, 9., (1., 1.))
+    step = setup.sys.wake_nodes[1] - setup.sys.wake_nodes[0]
+    step /= np.linalg.norm(step)
+    free = row.axes @ freestream_direction(flow.alpha, flow.beta)
+    np.testing.assert_allclose(step, free / np.linalg.norm(free), atol=1e-14)
 
 
 def test_twisted_wake_flux(monkeypatch):

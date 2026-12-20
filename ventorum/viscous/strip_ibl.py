@@ -14,7 +14,6 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from ventorum.aero.system import freestream_direction, has_rates
-from ventorum.airfoil import airfoil
 from ventorum.core import trust
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
@@ -72,12 +71,13 @@ def _smooth_centres(length):
     return f
 
 
-def _node_map(length):
+def _node_map(length, sharp=True):
     """Interpolate signed speeds from panel centres to nodes in arc length [m].
 
     At the sharp edge fit one common downstream speed to the two
     adjacent centres. Keep the original centre difference as a diagnostic.
     This condition applies to the layer only. The panel pressure is unchanged.
+    A blunt edge has two independent trailing-edge nodes.
     """
     n = len(length)
     a = np.zeros((n + 1, n))
@@ -85,9 +85,31 @@ def _node_map(length):
     f = length[:-1] / (length[:-1] + length[1:])
     a[j + 1, j] = 1 - f
     a[j + 1, j + 1] = f
-    a[0, 0], a[0, -1] = 0.5, -0.5
-    a[-1] = -a[0]
+    if sharp:
+        a[0, 0], a[0, -1] = 0.5, -0.5
+        a[-1] = -a[0]
+    else:
+        a[0, 0] = 1.0
+        a[-1, -1] = 1.0
     return a
+
+
+def _te_gap(nodes):
+    """Return the trailing-edge gap normal to the bisector [m].
+
+    Use the same definition as the 2D coupling
+    (:func:`ventorum.panel2d.coupling.build_coupling_system`): the gap
+    vector between the upper and the lower trailing-edge node, projected on
+    the normal of the edge bisector. A sharp edge gives zero.
+    """
+    vector = nodes[0] - nodes[-1]
+    if not np.any(vector):
+        return 0.0
+    tu = nodes[0] - nodes[1]
+    tl = nodes[-1] - nodes[-2]
+    bis = tu / np.hypot(*tu) + tl / np.hypot(*tl)
+    bis = bis / np.hypot(*bis)
+    return float(abs(vector[0] * bis[1] - vector[1] * bis[0]))
 
 
 @dataclass
@@ -103,6 +125,38 @@ class _Strip:
     scale: np.ndarray
     sweep_axis: np.ndarray | None = None
     half_surface: tuple | None = None
+    origin: np.ndarray | None = None
+    ground_line: tuple | None = None
+    length_clean: np.ndarray | None = None
+    section_clean: np.ndarray | None = None
+    te_gap: float = 0.0
+    base_drag: bool = False
+    onset_ratio: np.ndarray | None = None
+
+    def set_ground(self, ground):
+        """Store the ground line of this strip's section plane [chord].
+
+        Parameters
+        ----------
+        ground : tuple or None
+            Unit ground normal [m] and offset [m] in geometry axes, or
+            None in free air. The line is the intersection of the ground
+            plane with the section plane: ``n . x = offset``, with the
+            normal and the offset in chord units of the clean section.
+        """
+        if ground is None:
+            self.ground_line = None
+            return
+        normal, offset = ground
+        normal = np.asarray(normal, dtype=float)
+        projected = np.array([normal @ self.axes[0], normal @ self.axes[1]])
+        norm = np.hypot(*projected)
+        if norm < 1e-12:
+            raise InputError("The ground plane has no normal in this 2D section plane.")
+        self.ground_line = (
+            projected / norm,
+            float((offset - normal @ self.origin) / (self.chord * norm)),
+        )
 
     def normal_section(self, condition, ncrit, xtr):
         """Build a starting problem normal to the quarter-chord line.
@@ -111,19 +165,35 @@ class _Strip:
         TN 1402) and J. C. Cooke (1969, ARC CP 1040, appendix 3).
         Project both the chord [m] and the free stream [m/s]. The
         parallel velocity does not enter this two-dimensional solve.
+        A strip with images passes the ground line of its section plane
+        to the 2D solve, as the strip itself uses it.
         """
         normal = np.cross(self.sweep_axis, self.axes[1])
         chord_ratio = normal @ self.axes[0]
-        direction = freestream_direction(condition.alpha, condition.beta)
+        direction = (freestream_direction(condition.alpha, condition.beta)
+                     if self.onset_ratio is None else self.onset_ratio)
         u, w = normal @ direction, self.axes[1] @ direction
         if u <= 0:
             return None
         chord = chord_ratio * self.chord
         re = strip_reynolds_number(condition, chord) * np.hypot(u, w)
-        system = coupling.build_coupling_system(
-            self.section * [chord_ratio, 1.0], np.degrees(np.arctan2(w, u)),
-            chord_ref=chord, n_wake=len(self.wake_s) - 1,
-        )
+        kwargs = {}
+        if self.ground_line is not None:
+            line, offset = self.ground_line
+            scaled = np.array([line[0] / chord_ratio, line[1]])
+            norm = np.hypot(*scaled)
+            pivot = np.array([0.25 * chord, 0.0])
+            # The ground line offset is in chord units of the clean section.
+            kwargs = dict(height=float((pivot @ scaled - offset * self.chord) / norm), pivot=tuple(pivot))
+            if kwargs["height"] <= 0:
+                return None
+        try:
+            system = coupling.build_coupling_system(
+                self.section * [chord_ratio, 1.0], np.degrees(np.arctan2(w, u)),
+                chord_ref=chord, n_wake=len(self.wake_s) - 1, **kwargs,
+            )
+        except InputError:
+            return None
         return vii.CaseSetup(system, re, ncrit, xtr)
 
     def bind(self, response, subdivisions=1):
@@ -135,6 +205,12 @@ class _Strip:
         chapter 10) as in the sharp wake of Ventorum-2D. The signed
         skin tangent points against increasing contour distance.
         """
+        if self.length_clean is None:
+            # A new operator (a ground configuration) can rebind the strip.
+            self.length_clean = self.length
+            self.section_clean = self.section
+        self.length = self.length_clean
+        self.section = self.section_clean
         self.block = response[np.ix_(self.ids, self.ids)]
         self.n_skin = len(self.length)
         self.subdivisions = subdivisions
@@ -149,22 +225,42 @@ class _Strip:
             # A subinterval supplies its fraction of the parent source.
             skin = np.repeat(local[:, :self.n_skin] / subdivisions, subdivisions, axis=1)
             local = np.column_stack([skin, local[:, self.n_skin:]])
-        self.nodes = _node_map(self.length) @ _smooth_centres(self.length)
+        self.layout = panel_layout([self.section])
+        sharp = bool(self.layout.sharp[0])
+        self.nodes = _node_map(self.length, sharp) @ _smooth_centres(self.length)
         if subdivisions > 1:
             self.nodes = self.nodes @ interpolate
-        self.layout = panel_layout([self.section])
-        if not self.layout.sharp[0]:
-            raise InputError("V2 requires a sharp trailing edge on each panel section cut.")
         self.gamma_src = self.nodes @ local[:self.n_skin]
-        self.q_src = local[self.n_skin:]
         j = np.arange(1, len(self.length))
-        self.gamma_src[j, j] += 1.0 / (2.0 * np.pi)
-        self.gamma_src[j, j - 1] -= 1.0 / (2.0 * np.pi)
+        if sharp:
+            self.gamma_src[j, j] += 1.0 / (2.0 * np.pi)
+            self.gamma_src[j, j - 1] -= 1.0 / (2.0 * np.pi)
+        self.q_src = local[self.n_skin:]
+        if not sharp:
+            # The gap panel carries no viscous source (see vii._source_matrix).
+            # Keep its zero column so that the source order is the layout order.
+            self.gamma_src = np.insert(self.gamma_src, len(self.length), 0.0, axis=1)
+            self.q_src = np.insert(self.q_src, len(self.length), 0.0, axis=1)
+        # A layout that is sharp by its tolerance has no base, as in the 2D coupling.
+        self.te_gap = 0.0 if sharp else _te_gap(self.section)
+
+    def without_gap(self, sigma):
+        """Drop the gap panel of a blunt edge from a layer source vector.
+
+        The source order of the layer is the layout order: the skin
+        panels, the gap panel of a blunt edge, then the wake panels. The
+        gap panel has no viscous source (see :func:`ventorum.panel2d.vii._source_matrix`).
+        """
+        if self.layout.sharp[0]:
+            return sigma
+        n = len(self.length)
+        return np.r_[sigma[:n], sigma[n + 1:]]
 
     def sources(self, sigma):
         """Return area-scaled panel sources [-] from layer flux differences."""
+        n = len(self.length)
+        sigma = self.without_gap(sigma)
         if self.subdivisions > 1:
-            n = len(self.length)
             sigma = np.r_[sigma[:n].reshape(self.n_skin, self.subdivisions).mean(axis=1), sigma[n:]]
         return self.scale * sigma
 
@@ -174,18 +270,41 @@ class _Strip:
         # adds its new sources. The other strips retain their influence.
         base = field[self.ids] - self.block @ source[self.ids]
         n = self.n_skin
-        direction = self.axes @ freestream_direction(condition.alpha, condition.beta)
+        if self.onset_ratio is None:
+            direction = self.axes @ freestream_direction(condition.alpha, condition.beta)
+        else:
+            # The rotation onset of the steady panel solution at this strip
+            # (quasi-steady, about the moment reference point).
+            direction = self.axes @ self.onset_ratio
         alpha = np.degrees(np.arctan2(direction[1], direction[0]))
-        wake = self.section[0] + self.wake_s[:, None] * self.axes[:, 0]
+        axis = self.axes[:, 0]
+        speed = np.hypot(*direction)
+        if self.ground_line is not None:
+            # The steady panel wake follows the free stream in ground effect,
+            # projected into this section plane. It does not depend on the
+            # body rates, so the rotation onset does not turn it.
+            free = self.axes @ freestream_direction(condition.alpha, condition.beta)
+            free_speed = np.hypot(*free)
+            if free_speed > 0:
+                axis = free / free_speed
+        elif self.onset_ratio is not None and speed > 0:
+            # The section wake follows the local onset when the rotation
+            # turns it away from the chord.
+            axis = direction / speed
+        wake = self.section[0] + self.wake_s[:, None] * axis
         system = coupling.CouplingSystem(
             alpha=alpha, nodes=self.section, nodes_ref=self.section, layout=self.layout,
             s=np.r_[0.0, np.cumsum(self.length)], x_over_c=self.section[:, 0] / self.chord,
             gamma_inv=self.nodes @ base[:n], gamma_src=self.gamma_src, q_inv=base[n:], q_src=self.q_src,
-            wake_nodes=wake, wake_len=np.diff(self.wake_s), panel_len=self.length, te_gap=0.0,
+            wake_nodes=wake, wake_len=np.diff(self.wake_s), panel_len=self.length, te_gap=self.te_gap,
             chord_ref=self.chord, e_drag=direction, e_lift=np.array([-direction[1], direction[0]]),
             ground=False, x_ref=(0.25 * self.chord, 0.0),
         )
-        return vii.CaseSetup(system, strip_reynolds_number(condition, self.chord), ncrit, xtr)
+        re = strip_reynolds_number(condition, self.chord)
+        if self.onset_ratio is not None:
+            # The local onset speed of a rotating aircraft (as in V1).
+            re *= float(np.linalg.norm(self.onset_ratio))
+        return vii.CaseSetup(system, re, ncrit, xtr, base_drag=self.base_drag)
 
 
 def _sections(solver, maps, lattice, strips, widths):
@@ -227,20 +346,30 @@ def _sections(solver, maps, lattice, strips, widths):
         scale = np.r_[width * length / solver.areas[skin], np.full(_N_WAKE, width / wake_width)]
         axis = lattice.dl[strip] / np.linalg.norm(lattice.dl[strip])
         half_surface = (lattice.strip_surface[strip], lattice.strip_is_right[strip])
-        rows.append(_Strip(indices, section, axes, chord, length, wake_s[k], scale, axis, half_surface))
+        origin = 0.5 * (lattice.le_left[strip] + lattice.le_right[strip])
+        rows.append(_Strip(indices, section, axes, chord, length, wake_s[k], scale, axis, half_surface, origin))
     return rows, tangent, wake_s
 
 
 def _wake_join(setup, result):
-    """Check the common edge speed and both sharp-edge balances [-]."""
+    """Check the trailing-edge balances [-] (common speed at a sharp edge)."""
     if not result.converged:
         return False
     n = setup.n
     u = result.ue[[0, n - 1, n]]
     theta, mass = result.state.x[[0, n - 1, n], :2].T
+    tol = setup.sys.chord_ref * result.residual + 1e-14
+    if setup.sys.te_gap > 0.0:
+        # A blunt edge has a base: the wake start takes the gap mass and
+        # the two trailing-edge speeds differ. The mass balance is one of
+        # the Newton equations (see eq.trailing_edge_residuals), so its
+        # converged residual already covers it. Check positive speeds and
+        # the momentum-thickness balance.
+        return bool(u[0] > 0 and u[1] > 0 and u[2] > 0
+                    and abs(theta[2] - theta[0] - theta[1]) <= tol)
     return bool(u[0] > 0 and u[0] == u[1] == u[2]
-                and abs(mass[2] - mass[0] - mass[1]) <= setup.sys.chord_ref * result.residual + 1e-14
-                and abs(theta[2] - theta[0] - theta[1]) <= setup.sys.chord_ref * result.residual + 1e-14)
+                and abs(mass[2] - mass[0] - mass[1]) <= tol
+                and abs(theta[2] - theta[0] - theta[1]) <= tol)
 
 
 def _unique_stagnation(setup):
@@ -419,7 +548,7 @@ def _diagnostics(row, setup, result, field):
                 te_speed_jump=float(projected[0] + projected[-1]), flux_error=np.nan, momentum_error=np.nan)
     if result.converged:
         _, _, m = vii.host_edge(setup, result.state)
-        sigma = vii._source_matrix(setup, result.state) @ m
+        sigma = row.without_gap(vii._source_matrix(setup, result.state) @ m)
         data["flux_error"] = float((np.r_[row.length, setup.sys.wake_len] @ sigma - m[-1]) / row.chord)
         i = [0, n, n + 1]
         momentum = result.ue[i]**2 * result.state.x[i, 0]
@@ -475,11 +604,13 @@ def _separation_trust(totals, open_tail):
 class _StripCoupling(_PanelCoupling):
     """Use the V1 reporting stations and the native pressure integration."""
 
-    def __init__(self, ncrit, xtr, max_iter, tol, relaxation):
+    def __init__(self, ncrit, xtr, max_iter, tol, relaxation, base_drag=False):
         super().__init__(None, max_iter, tol, relaxation)
         self.ncrit = ncrit
         self.xtr = xtr
+        self.base_drag = bool(base_drag)
         self.operator = None
+        self.operator_key = None
 
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Build the V1 cut sections without a polar target or angle response."""
@@ -496,15 +627,34 @@ class _StripCoupling(_PanelCoupling):
                 values.extend(meta[name][order])
         self.area = self.full(areas)
         self.rows, self.tangent, self.wake_s = _sections(solver, maps, self.lattice, self.strips, widths)
+        for row in self.rows:
+            row.base_drag = self.base_drag
         solver._viscous_evaluator = self.evaluate
 
     def evaluate(self, solver, cfg, condition):
-        """Solve the layer and pressure field of one free-air condition."""
-        if self.operator is None:
+        """Solve the layer and pressure field of one condition.
+
+        The strip response depends on the ground plane (attitude, height
+        and wake direction). Rebuild it when the configuration changes.
+        """
+        key = (None if cfg.ground is None else (np.asarray(cfg.ground[0], float).tobytes(), float(cfg.ground[1])),
+               None if cfg.wake_dir is None else np.asarray(cfg.wake_dir, float).tobytes())
+        if key != self.operator_key:
+            self.operator_key = key
             self.operator = StripPanel(solver, cfg, self.tangent, self.wake_s)
             for row in self.rows:
-                subdivisions = int(np.ceil(2 * _MIN_INTERVALS / len(row.length)))
-                row.bind(self.operator.response, subdivisions)
+                row.set_ground(cfg.ground)
+                clean = row.length if row.length_clean is None else row.length_clean
+                row.bind(self.operator.response, int(np.ceil(2 * _MIN_INTERVALS / len(clean))))
+        # The rotation onset of the steady panel solution at the strip
+        # quarter chords, as a ratio of the free-stream speed. It turns the
+        # section incidence and sets the local Reynolds number.
+        if has_rates(condition):
+            onset = solver._condition_velocity(condition, self.lattice.qc_mid[self.strips]) / condition.V_inf
+        else:
+            onset = [None] * len(self.rows)
+        for row, ratio in zip(self.rows, onset):
+            row.onset_ratio = ratio
         source, field, layers, history, backtracks = _iterate(
             self.rows, self.operator, condition, self.ncrit, self.xtr, self.tol, self.max_iter, self.relaxation,
         )
@@ -561,6 +711,7 @@ class _StripCoupling(_PanelCoupling):
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
             CL=totals.CL, CDi=totals.CDi, CD_total=totals.CD_total, converged=result.converged,
             n_panels=main_n_span, solver_type=result.solver_type, n_chord=d["panel"]["n_chord"],
+            h_over_c=h_min_over_c,
             mesh_stats=geometry.mesh_stats, notes=notes, CD_nearfield=totals.CDi_nearfield,
             n_span=min(len(right) for right, _ in geometry.strip_maps), CY=totals.CY,
             CY_farfield=totals.CY_farfield, Cn_trefftz=totals.Cn_trefftz, CDp=totals.CDp,
@@ -569,8 +720,17 @@ class _StripCoupling(_PanelCoupling):
         _separation_trust(totals, open_tail)
 
 
-def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation):
-    """Dispatch the steady incompressible strip coupling on the CPU in float64."""
+def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation, base_drag=False):
+    """Dispatch the steady incompressible strip coupling on the CPU in float64.
+
+    *base_drag* adds the base pressure loss of a blunt trailing edge to the
+    profile drag of each strip (Hoerner 1965, as applied by Grasso 2014; see
+    :func:`ventorum.panel2d.vii._base_drag`). It changes the reported drag
+    only, not the solution. The public ``solve_viscous`` does not expose it
+    while the public panel mesh always closes an open trailing edge.
+    """
+    if not isinstance(base_drag, (bool, np.bool_)):
+        raise TypeError(f"base_drag must be True or False, got {base_drag!r}.")
     single = isinstance(conditions, FlightCondition)
     cases = [conditions] if single else list(conditions)
     if not cases:
@@ -581,26 +741,21 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
     if settings.panel_estimate_mesh_error:
         raise InputError("V2 does not support panel_estimate_mesh_error. Refine the coupled wing explicitly.")
     for condition in cases:
-        if condition.h is not None:
-            raise InputError("V2 requires free air.")
         if condition.mach:
             raise InputError("V2 requires incompressible flow.")
-        if has_rates(condition):
-            raise InputError("V2 requires zero body rates.")
     for surf in as_aircraft(aircraft).surfaces:
         _check_sweep(surf)
         for sec in surf.sections:
             if sec.shape is None:
                 raise InputError(f"V2 needs a section shape on surface {surf.name}.")
-            if not panel_layout([airfoil(sec.shape).coords]).sharp[0]:
-                raise InputError(f"V2 requires a sharp trailing edge on {surf.name}. Supply a closed section.")
     if _option(settings, "panel_backend", "auto", _BACKEND_OPTIONS) in ("gpu", "auto"):
         settings = replace(settings, panel_backend=_auto_cpu_backend()[0])
     solver = make_solver("panel3d")
-    solver._viscous_coupling = _StripCoupling(ncrit, tuple(xtr), max_iter, tol, relaxation)
+    solver._viscous_coupling = _StripCoupling(ncrit, tuple(xtr), max_iter, tol, relaxation, base_drag)
     try:
         return solver.solve(aircraft, cases[0] if single else cases, settings)
     finally:
         # The panel callback refers back to the coupling. Break this
         # cycle so the next solve need not retain two dense responses.
         solver._viscous_coupling.operator = None
+        solver._viscous_coupling.operator_key = None

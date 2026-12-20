@@ -3644,11 +3644,11 @@ def solve_viscous(
         Use the polar correction by default. With experimental ``"v2_strip_ibl"``,
         solve the strip integral boundary layers on the thick panel mesh
         and update the wall and wake sources. Give None for ``polars``.
-        This option requires Morino Kutta, sharp sections and steady
-        incompressible free air. It refuses a quarter-chord segment with
-        sweep outside -5 to 20 deg. This threshold comes from a screen
-        at 2 deg only and is not an operating envelope. It uses the CPU
-        in float64.
+        This option requires Morino Kutta and steady incompressible flow.
+        It accepts ground effect (``h``), body rates and a blunt section
+        cut. It refuses a quarter-chord segment with sweep outside
+        -5 to 20 deg. This threshold comes from a screen at 2 deg only
+        and is not an operating envelope. It uses the CPU in float64.
     ncrit : float
         Critical amplification exponent [-] for free transition in V2.
     xtr : tuple of float

@@ -273,16 +273,18 @@ attached flow. The default viscous coupling (`"v1"`) uses section
 polars. V2 solves the boundary layers on the panel sections, so pass
 `None` for the polars. Both options use `solve_viscous`.
 
-Supply a shape at every section. The V1 panel mesh automatically closes
-a trailing-edge gap. V2 checks the input coordinates **before** that
-step. It refuses a gap that Ventorum-2D classifies as blunt, even if a
-separate 2D solve can model the base. Use `closed_te=True` when you
-generate a NACA section. The name alone gives a finite gap.
+Supply a shape at every section. The default panel mesh closes a
+trailing-edge gap, so a blunt input section gives a sharp section cut in
+the strip layer. Use `closed_te=True` when you generate a NACA section.
+The name alone gives a finite gap. A cut with an actual base accepts the
+blunt-edge path of Ventorum-2D (two independent trailing-edge stations and
+the gap in the wake start). The base-drag option of that path is internal
+(see below).
 
-Use free air (`h=None`), incompressible flow (`mach=None`), zero body
-rates and `panel_kutta="morino"`. Each strip must have one skin row
-and one shedding edge. A control that splits a strip into several
-rows can prevent a solve.
+Use incompressible flow (`mach=None`) and `panel_kutta="morino"`. V2 also
+solves in ground effect (`h` set, as the steady panel solver) and with body
+rates (`p`, `q`, `r`). Each strip must have one skin row and one shedding
+edge. A control that splits a strip into several rows can prevent a solve.
 
 V2 refuses a wing with quarter-chord sweep outside 5 deg forward to
 20 deg aft on **any segment**. This is a refusal threshold, not an
@@ -310,10 +312,34 @@ failed on both meshes. These checks used a closed NACA 0012 section
 and free transition. The mesh counts give the number of strips per
 semi-span and the number of chordwise panels per side.
 
-The viscous wake sheet follows body `+x` for one local chord. Its
-direction stays fixed at incidence. The cut ends the calculation of
-wake growth. Large wake deflection or further mixing can make the
+The viscous wake sheet follows body `+x` for one local chord in free air.
+In ground effect it follows the free stream, as the steady panel wake
+does. Its direction stays fixed at incidence. The cut ends the calculation
+of wake growth. Large wake deflection or further mixing can make the
 profile drag estimate inaccurate.
+
+Ground effect. The strip source response and its wake carry the ground
+images of the steady panel path, with the same signs and true clearances.
+The strip layer sees the edge velocity of the ground solution. A ground
+strike is refused as in the steady solve. The trust notes of the steady
+ground solver apply (a ground term in the error model, the far-field kernel
+note and the outer-strip note). The image plane models a slip wall, not a
+floor boundary layer.
+
+Body rates. The strip incidence and Reynolds number use the local onset
+at the strip quarter chord, which includes the rotation about the moment
+reference point (quasi-steady). In free air the section wake follows that
+onset when it turns away from the chord. In ground effect the wake keeps
+the free-stream direction of the steady wake, which does not depend on
+the rates. With zero rates the results are bit for bit the unrated ones.
+
+Base drag. The base pressure loss of a blunt trailing edge (Hoerner 1965,
+as applied by Grasso 2014) is an internal option of V2,
+`solve_strip_ibl(..., base_drag=True)`. It is off by default and changes
+only the reported drag, not the solution. A sharp cut has no base loss.
+`solve_viscous` does not expose it: the public panel mesh always closes an
+open trailing edge, so the option would do nothing for its users. It comes
+back when the open edge is exposed.
 
 This example uses a coarse span mesh. The speed sets the chord Reynolds
 number for a chord of 1 m and a density of 1 kg/m³.
