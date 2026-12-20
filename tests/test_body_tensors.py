@@ -196,8 +196,24 @@ def test_body_ground_gradients(settings, h, beta):
     assert all(check["groups"][key]["compared"] > 0 for key in wrt), check["groups"]
 
 
+def test_body_flow_normal_without_offset_raises():
+    """A ground normal without its offset is refused with a clear error."""
+    torch = pytest.importorskip("torch")
+    from ventorum.aero.system import freestream_direction, rotation_vector
+    from ventorum.gpu.bodies import BodyFlow
+
+    ac, fc, st = _ground_case("linear")
+    ac.compute_reference_values()
+    lattice = make_solver("linear").build(ac, st, fc)
+    model = lattice.geom_cache["body_model"]
+    direction = torch.tensor(freestream_direction(fc.alpha, fc.beta))[None]
+    with pytest.raises(ValueError, match="offset"):
+        BodyFlow(model, direction, torch.tensor([fc.V_inf], dtype=torch.float64),
+                 torch.tensor(rotation_vector(fc))[None], torch.tensor(ac.moment_reference()),
+                 normal=torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)[None])
+
+
 def _same_body_results(actual, expected):
-    """Check that two body solves give bit-identical results."""
     """Check that two body solves give bit-identical results."""
     assert actual.totals == expected.totals
     assert np.array_equal(actual.details["gamma"], expected.details["gamma"])

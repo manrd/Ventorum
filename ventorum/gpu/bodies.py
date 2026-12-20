@@ -131,6 +131,8 @@ class BodyFlow:
             normal = speed.new_tensor(np.asarray(model.ground.normal, dtype=float))[None]
             offset = speed.new_tensor(float(model.ground.offset))[None]
         if normal is not None:
+            if offset is None:
+                raise ValueError("BodyFlow needs the ground plane offset [m] with the normal; pass offset.")
             normal = torch.as_tensor(normal).reshape(-1, 3).to(dtype=speed.dtype, device=speed.device)
             offset = torch.as_tensor(offset).reshape(-1).to(dtype=speed.dtype, device=speed.device)
             if normal.shape[0] == 1 and cases > 1:
