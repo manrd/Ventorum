@@ -570,8 +570,11 @@ def _measure_panel3d(quick: bool, say, no_gpu: bool = False) -> tuple[dict[str, 
     cpu_lu_choice, cpu_lu_meas = _measure_cpu_lu(say)
     if reason is not None:
         # No GPU rows: keep the CPU LU entry alone. The profile reader takes
-        # it from settings.gpu.panel3d.cpu_lu.
-        return {"cpu_lu": cpu_lu_choice}, {"skipped": reason, "cpu_lu": cpu_lu_meas}
+        # it from settings.gpu.panel3d.cpu_lu. The record keeps the shape of
+        # the GPU record and names the skipped GPU part.
+        return {"cpu_lu": cpu_lu_choice}, {
+            "rows": [], "seconds": 0.0, "cpu_lu": cpu_lu_meas, "gpu_skipped": reason,
+        }
     entry["cpu_lu"] = cpu_lu_choice
     return {precision: entry, "cpu_lu": cpu_lu_choice}, {"rows": rows, "seconds": elapsed, "cpu_lu": cpu_lu_meas}
 

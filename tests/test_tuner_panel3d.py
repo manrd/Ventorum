@@ -129,7 +129,8 @@ def test_panel_tuner_measures_cpu_lu_without_cuda(monkeypatch):
     assert choice in ("scipy", "torch")
     assert settings == {"cpu_lu": choice}
     assert gpu.get_precision() not in settings
-    assert measurements["skipped"] == "GPU is not available"
+    assert measurements["gpu_skipped"] == "GPU is not available"
+    assert measurements["rows"] == [] and measurements["seconds"] == 0.0
     assert any(line.startswith("cpu_lu") for line in lines)
 
 
@@ -145,7 +146,8 @@ def test_panel_tuner_no_gpu_still_measures_cpu_lu(monkeypatch):
     assert choice in ("scipy", "torch")
     assert settings == {"cpu_lu": choice}
     assert gpu.get_precision() not in settings
-    assert measurements["skipped"] == "GPU rows skipped (--no-gpu)"
+    assert measurements["gpu_skipped"] == "GPU rows skipped (--no-gpu)"
+    assert measurements["rows"] == [] and measurements["seconds"] == 0.0
     assert any(line.startswith("cpu_lu") for line in lines)
 
 
