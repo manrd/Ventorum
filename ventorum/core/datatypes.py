@@ -498,8 +498,8 @@ class TabulatedAirfoil:
 
         The table clamps a lookup outside its range to the end value, so the
         nearest angle (the first or the last) counts there. A read exactly at
-        a knot counts both intervals of that knot. None when the polar has no
-        two-solution flag near *alpha*.
+        a knot counts that knot and the interval above it (not the interval
+        below). None when the polar has no two-solution flag near *alpha*.
 
         Parameters
         ----------

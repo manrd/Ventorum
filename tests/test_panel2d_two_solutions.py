@@ -520,6 +520,22 @@ def test_blend_keeps_the_two_solution_rating():
     assert blend_tabulated(clean, hard, 1.0).two_solution_rating_at(np.radians(0.0)) == "UNRELIABLE"
 
 
+def test_two_solution_rating_at_a_knot_reads_the_knot_and_the_interval_above():
+    """A read exactly at a knot reads that knot and the interval above it, not the one below."""
+    from ventorum.core.datatypes import TabulatedAirfoil
+
+    alpha = np.radians([0.0, 4.0])
+    low = TabulatedAirfoil(name="low", alpha=alpha, Cl_data=np.array([0.1, 0.5]),
+                           Cd_data=np.array([0.01, 0.02]),
+                           two_solution_rating=["UNRELIABLE", None])
+    assert low.two_solution_rating_at(np.radians(3.9)) == "UNRELIABLE"
+    assert low.two_solution_rating_at(np.radians(4.0)) is None
+    high = TabulatedAirfoil(name="high", alpha=alpha, Cl_data=np.array([0.1, 0.5]),
+                            Cd_data=np.array([0.01, 0.02]),
+                            two_solution_rating=[None, "MODERATE"])
+    assert high.two_solution_rating_at(np.radians(4.0)) == "MODERATE"
+
+
 def test_polar_cache_keeps_the_two_solution_rating(tmp_path):
     """A polar written to the disk cache reads back its two-solution rating."""
     from ventorum.aero.polar_cache import PolarCache
