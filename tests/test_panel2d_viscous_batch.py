@@ -270,6 +270,30 @@ def test_batch_cuda():
     assert d_cd.max() < 1e-3
 
 
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_cuda_float32_batch_converges_after_one_ulp_input_changes():
+    """The marginal CUDA float32 case still converges when one input moves by one ULP.
+
+    NACA 0012, forced transition at 0.1, 5 deg, Re 1e6 sits at the float32
+    round-off floor: its largest residual is about 1e-6 and it converges near
+    the iteration limit. A change of the host arithmetic at round-off can
+    decide whether it reaches the tolerance. This test pins that one ULP of
+    the angle or of the Reynolds number still converges on this host.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    shape = airfoil("0012", n_points=161)
+    for name, value in (("alpha", float(np.nextafter(5.0, 6.0))), ("Re", float(np.nextafter(1e6, 2e6)))):
+        settings = dict(coordinates=shape, alpha=5.0, Re=1e6, xtr=(0.1, 0.1))
+        settings[name] = value
+        case = ViscousCase(**settings)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = solve_viscous_batch([case], device="cuda", dtype=torch.float32)[0]
+        assert r.converged, (name, r.residual, r.reason)
+
+
 @pytest.mark.slow
 def test_batch_reference_chord_is_checked():
     """ViscousCase takes the reference chord of solve_viscous; a value that is not positive raises ValueError."""
