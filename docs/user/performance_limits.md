@@ -437,6 +437,16 @@ change: each case gets the same bits as one kernel call per case.
 (and time them against the per-case kernels there, with a profile entry
 of their own), so that the first sweep does not compile them.
 
+## PL-22: The driver check can miss a driver library
+
+**Cause.** Before it imports PyTorch, Ventorum looks for the driver library of the GPU vendor (`ventorum.gpu._driver_library`). The names are the usual ones: `nvcuda.dll` and `amdhip64*.dll` on Windows; `libcuda.so*` and `libamdhip64.so*` on Linux, also in `/usr/lib/wsl/lib`, `/usr/local/nvidia/lib64` and `/opt/rocm/lib`. PyTorch can use a driver with another file name, or one that a container or a custom loader path provides without the usual soname. A library file that exists but cannot load (a missing dependency) also counts as absent.
+
+**What Ventorum does now.** It skips the PyTorch import only when it can load none of these libraries, and the reason says so: `No CUDA or ROCm driver library was found; PyTorch was not imported.` An explicit `VENTORUM_DEVICE=gpu` still imports PyTorch and reports what PyTorch finds. `VENTORUM_GPU_PROBE=0` turns the check off. On macOS the check does not run (MPS is not a GPU pipeline).
+
+**Cost.** With a driver that the check cannot load, the `"auto"` device keeps the solve on the CPU while the GPU could run it. The result is correct; only the time differs. The import that the check saves is about 4 s and 350 MiB on the development machine (measured first-solve time on the 12-core test machine: 5.5 to 5.8 s and 441 MiB with the import, 2.1 s and 104 MiB without).
+
+**How to remove the limit.** Set `VENTORUM_GPU_PROBE=0` on such a machine. A fuller fix would ask the operating system for the device (the driver files of `/proc/driver/nvidia`, or `nvidia-smi`), which needs a platform-specific reader and a test on each system.
+
 ## Ground-sweep solve
 
 The 3D panel ground solve defaults to
