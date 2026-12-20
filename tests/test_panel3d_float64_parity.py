@@ -150,13 +150,18 @@ def test_full_and_half_unit_systems(backend, height, monkeypatch):
     full_cfg = full._new_config(*full._config_key(condition, None))
     wake = full_cfg.wake
     points = full.centroids
-    b, a = kernels.influence_matrices(points, full.body_verts)
-    d = kernels.doublet_potential(points, wake.panels)
+    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # accuracy rule of the far-field card), so this independent reference
+    # assembly uses the ratio of the solver it checks.
+    b, a = kernels.influence_matrices(points, full.body_verts, far_ratio=full.far_ratio)
+    d = kernels.doublet_potential(points, wake.panels, far_ratio=full.far_ratio)
     if full_cfg.ground is not None:
-        bg, ag = kernels.influence_matrices(points, reflect_panels_plane(full.body_verts, *full_cfg.ground))
+        bg, ag = kernels.influence_matrices(
+            points, reflect_panels_plane(full.body_verts, *full_cfg.ground), far_ratio=full.far_ratio)
         b += bg
         a += ag
-        d += kernels.doublet_potential(points, reflect_panels_plane(wake.panels, *full_cfg.ground))
+        d += kernels.doublet_potential(
+            points, reflect_panels_plane(wake.panels, *full_cfg.ground), far_ratio=full.far_ratio)
     strips = strip_influence_matrix(d, wake.strip_panel_indices)
     a[:, wake.wake_up] += strips
     a[:, wake.wake_lo] -= strips
@@ -203,8 +208,10 @@ def test_wide_root_assembly(backend, ns, sweep, monkeypatch):
     solver = PanelSolver(_wing(ns, 36, sweep), backend=backend, dtype="float64",
                          kutta="pressure", cpu_lu="scipy")
     points = solver.centroids
-    b, c = kernels.influence_matrices(points, solver.body_verts)
-    bm, cm = kernels.influence_matrices(points, solver._body_verts_m)
+    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # accuracy rule of the far-field card); compare at the ratio of the solver.
+    b, c = kernels.influence_matrices(points, solver.body_verts, far_ratio=solver.far_ratio)
+    bm, cm = kernels.influence_matrices(points, solver._body_verts_m, far_ratio=solver.far_ratio)
     source, doublet = solver._matrices(points, solver.body_verts)
     _check(source, b, "source")
     _check(doublet, c, "doublet")
@@ -220,7 +227,7 @@ def test_wide_root_assembly(backend, ns, sweep, monkeypatch):
     matrix, rhs = _capture_systems(solver, cfg, ["sym"], monkeypatch)["sym"]
     strips = np.zeros((len(points), ns))
     for name, panels in (("self", cfg.wake.panels), ("m", cfg.wake_panels_m)):
-        d = kernels.doublet_potential(points, panels)
+        d = kernels.doublet_potential(points, panels, far_ratio=solver.far_ratio)
         _check(cfg.strips[name], d, name + " wake")
         strips += d
     expected = _fold_wake(c + cm, strips, cfg.wake)

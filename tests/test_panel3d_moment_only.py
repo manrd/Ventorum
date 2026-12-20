@@ -252,14 +252,17 @@ def test_panel_default_matches_stored_values():
     ac, cond, settings = _case("2412")
     result = solve_viscous(ac, cond, settings, LinearAirfoil(a0=4.0, Cm0=-0.03, Cd0=0.015), model="panel3d")
     assert result.converged
-    totals = {"CL": 0.1790031331137101, "CDi": 0.0015427406969624332, "CDp": 0.015,
-              "CD_total": 0.016542740696962432, "Cm": -0.07275372252371103}
+    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # accuracy rule of the far-field card), so the stored values are taken
+    # again with the new default.
+    totals = {"CL": 0.17900313057987136, "CDi": 0.0015427407359497824, "CDp": 0.015,
+              "CD_total": 0.01654274073594978, "Cm": -0.07275372024664181}
     for key, value in totals.items():
         assert getattr(result.totals, key) == pytest.approx(value, rel=1e-12, abs=1e-14)
     half = {
-        "Cl": [0.1675013424133632, 0.17971151225365423, 0.18979654467411272],
-        "Cm_section": [-0.025731435397579744, -0.0280153476296644, -0.029179157858835625],
-        "delta": [0.06501675951992697, 0.06648404046538696, 0.06769532454388925],
+        "Cl": [0.16750133478807686, 0.1797115115519391, 0.18979654539959773],
+        "Cm_section": [-0.02573143112991806, -0.028015346524911236, -0.029179157871617352],
+        "delta": [0.06501675860334132, 0.06648404038108585, 0.06769532463100761],
     }
     strips = result.spanwise[0]
     for key, values in half.items():

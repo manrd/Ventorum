@@ -141,10 +141,13 @@ def test_solved_wing_spanwise_order_and_cl() -> None:
     # not touch CL, and a real change of the solve is many orders larger than
     # the tolerance.
     # The lift values now include the inverse-distance trailing-edge fit.
+    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # accuracy rule of the far-field card): the pinned values are taken again
+    # with the new default.
     pinned_cl = {
-        20: 0.3377820248534071,
-        40: 0.3370144844178363,
-        80: 0.336621016691331,
+        20: 0.3377836683094316,
+        40: 0.3370178530230146,
+        80: 0.336626000330196,
     }
     surf = _rect_wing(semi_span=4.0, chord=1.0)
     ac = Aircraft(surfaces=[surf])

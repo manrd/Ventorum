@@ -139,7 +139,10 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
     ref, compiled = [_march(ac, cond, 6, backend=b, initial_wake=initial) for b in ("numpy", "numba")]
     solver = ref.solver
     x, normals, wake = solver.centroids, solver.normals, solver.wake
-    b, c = influence_matrices(x, solver.body_verts)
+    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # accuracy rule of the far-field card): the independent reference
+    # assembly below uses the ratio of the march solver.
+    b, c = influence_matrices(x, solver.body_verts, far_ratio=solver.far_ratio)
     up, lo = wake.wake_up, wake.wake_lo
     wind = np.array([freestream_direction(cond.alpha, cond.beta), side_direction(cond.alpha, cond.beta),
                      lift_direction(cond.alpha)])
@@ -155,7 +158,7 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
         # The rates start at time zero. Solve the undisturbed mean state
         # first. Only the sheet aft of its shed line is a material row.
         mat = c.copy()
-        block = doublet_potential(x, wake.panels)
+        block = doublet_potential(x, wake.panels, far_ratio=solver.far_ratio)
         mat[:, up] += block
         mat[:, lo] -= block
         mean = np.linalg.solve(mat, b @ (normals @ (speed * wind[0])))
@@ -194,10 +197,11 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
                 old_rows.append(np.stack([shed[:, 0], far[:, 0], far[:, 1], shed[:, 1]], axis=1))
                 old_strength.append(history[-1][up] - history[-1][lo])
             for row, strength in zip(old_rows, old_strength):
-                rhs -= doublet_potential(x, (row - offset) @ rot + ac.ref_point) @ strength
+                rhs -= doublet_potential(
+                    x, (row - offset) @ rot + ac.ref_point, far_ratio=solver.far_ratio) @ strength
             prev_shed = shed
             row = np.stack([te[:, 0], shed[:, 0], shed[:, 1], te[:, 1]], axis=1)
-            block = doublet_potential(x, (row - offset) @ rot + ac.ref_point)
+            block = doublet_potential(x, (row - offset) @ rot + ac.ref_point, far_ratio=solver.far_ratio)
             mat[:, up] += block
             mat[:, lo] -= block
             _roundoff(a.mu_w, a.mu[up] - a.mu[lo])

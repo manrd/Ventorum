@@ -27,9 +27,9 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 <!-- span-convergence:start -->
 | wing | $C_{Di}$, 8 / 16 / 32 / 64 panels | observed order |
 | --- | --- | --- |
-| rectangular, AR 8 | 0.0051231 / 0.0048252 / 0.0046962 / 0.0046477 | 1.21, 1.41 |
+| rectangular, AR 8 | 0.0051231 / 0.0048252 / 0.0046962 / 0.0046478 | 1.21, 1.41 |
 | swept 30 deg, AR 5 | 0.0057129 / 0.0053103 / 0.0051355 / 0.0050786 | 1.20, 1.62 |
-| tapered 0.5, AR 8 | 0.0051525 / 0.0049087 / 0.0047972 / 0.0047509 | 1.13, 1.27 |
+| tapered 0.5, AR 8 | 0.0051525 / 0.0049088 / 0.0047972 / 0.0047510 | 1.13, 1.27 |
 <!-- span-convergence:end -->
 
 <!-- relaxed-wake-flap:start -->

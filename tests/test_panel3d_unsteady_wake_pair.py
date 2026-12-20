@@ -128,12 +128,16 @@ def test_wake_matrix_follows_the_far_ratio_of_the_solver(kind, monkeypatch):
     march, _ = _case(kind)
     panels = np.concatenate(march._rows) if march._rows else march._sheet
     default = march._wake_matrix(panels)
-    march.solver.far_ratio = np.inf
+    # The default far ratio of the 3D panel solver changed from 5 to 8 (the
+    # accuracy rule of the far-field card). On this small mesh ratio 8 has no
+    # far pair, so use the small ratio 1.0 as the non-default value: it must
+    # give a different matrix from the default.
+    march.solver.far_ratio = 1.0
     with monkeypatch.context() as patch:
         patch.setattr(_PanelStepper, "_wake_matrix", _wake_matrix_frozen)
         expected = march._wake_matrix(panels)
     got = march._wake_matrix(panels)
-    _same_bits(got, expected, f"wake matrix {kind} far=inf")
+    _same_bits(got, expected, f"wake matrix {kind} far=1")
     assert not np.array_equal(got, default)
 
 
