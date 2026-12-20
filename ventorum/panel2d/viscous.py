@@ -484,9 +484,14 @@ class ViscousResult:
         check did not converge). After a closed sharp trailing edge with two
         converged solutions, ``"two_solutions"`` gives ``trust_rating``
         ("UNRELIABLE"), the ``tolerance`` of the comparison [-], the
-        ``selected_route``, the full results of both starts (``primary``,
-        which the public loads keep, and ``other``) and the work of the
-        check (``check_work``). See :data:`TWO_SOLUTION_TOL` and
+        ``selected_route``, the ``note`` (the reason text), the full results
+        of both starts (``primary``, which the public loads keep, and
+        ``other``: row dicts with the fields of this class, the array fields
+        included) and the work of the check (``check_work``: the ``route`` of
+        the other start and its ``newton_iterations``, ``linear_solves`` and
+        ``newton_solves`` [-], which are not in the public counters). An
+        array result has an empty dict when no angle is flagged, and one
+        dict per angle otherwise. See :data:`TWO_SOLUTION_TOL` and
         :func:`_two_solution_check`.
     transition_H_drop : tuple of float or list of tuple
         Largest drop of the shape factor H between two successive stations

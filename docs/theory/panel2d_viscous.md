@@ -944,14 +944,26 @@ round-off and far below the branch differences.
 
 The flag keeps the public loads of the route that the solver used: a case
 with one solution does not change. The reason of the angle names both
-solutions and their routes, and `details["two_solutions"]` holds both full
-results, the selected route, the tolerance, the trust rating `UNRELIABLE`
-and the work of the check. That work is not part of the public work
+solutions and their routes. `details["two_solutions"]` holds:
+
+- `trust_rating`: `UNRELIABLE`;
+- `tolerance`: the comparison limit of Cl, Cd and Cm
+  (`TWO_SOLUTION_TOL`, 1e-4);
+- `selected_route`: the start route that the public loads keep;
+- `note`: the reason text of the flag;
+- `primary` and `other`: the full results of the two starts, as row dicts
+  with the fields of the result class (loads, distributions, status and
+  reason of each);
+- `check_work`: the work of the check, with the `route` of the other start
+  and its `newton_iterations`, `linear_solves` and `newton_solves`.
+
+That work is not part of the public work
 counters. It can be a large part of the cost of a closed sharp-edge solve
 (the check solves the case at least once more). A polar sweep keeps the
 solution of the continuation from the neighbouring angle; the live 2D
 polar source drops a flagged angle, so its interval becomes a gap and the
-V1 coupling reports missing data in its trust note.
+V1 coupling reports missing data in its trust note. An array result has
+`details = {}` when no angle is flagged, and one dict per angle otherwise.
 
 The check finds a second solution only when the tried route reaches it.
 It cannot prove that a solution is unique.
