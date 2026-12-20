@@ -231,7 +231,7 @@ def test_flapped_failed_angle_work_stays_in_both_sweep_directions(monkeypatch):
         row.update(converged=True, Cl=0.5, Cd=0.01, Cm=-0.1, iterations=result.iterations)
         return row
 
-    def finish(body, alpha, re, prev, tol, max_iter, kw, *, rules):
+    def finish(body, alpha, re, prev, tol, max_iter, kw, *, rules, cache=None):
         setup = prepare(body, alpha)
         ctl = viscous._AngleWork(alpha, rules)
         result = viscous._solve_one(setup, object(), tol, max_iter, 1.0, ctl=ctl)
@@ -269,7 +269,7 @@ def test_flapped_array_result_keeps_the_row_details(monkeypatch):
         row.update(converged=True, Cl=0.5, Cd=0.01, Cm=-0.1, iterations=result.iterations)
         return row
 
-    def finish(body, alpha, re, prev, tol, max_iter, kw, *, rules):
+    def finish(body, alpha, re, prev, tol, max_iter, kw, *, rules, cache=None):
         setup = prepare(body, alpha)
         ctl = viscous._AngleWork(alpha, rules)
         result = viscous._solve_one(setup, object(), tol, max_iter, 1.0, ctl=ctl)
