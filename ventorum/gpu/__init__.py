@@ -70,6 +70,13 @@ is in ``details["dispatch"]["reason"]``). See :mod:`ventorum.gpu.memory`.
 The GPU pipelines need the package ``torch`` with a GPU (CUDA or ROCm).
 The package ``warp-lang`` is optional: it adds the Warp kernels on NVIDIA
 GPUs. Without a PyTorch GPU, all solves run on the CPU.
+
+Before it imports PyTorch, Ventorum looks for the CUDA or ROCm driver
+library (Windows and Linux). When it finds none, the GPU pipelines are
+unavailable with that reason, and PyTorch is not imported: its import is
+the largest part of a first solve. ``VENTORUM_DEVICE=gpu`` still imports
+PyTorch, and ``VENTORUM_GPU_PROBE=0`` turns the check off (for a driver in
+an unusual place).
 """
 
 from __future__ import annotations
@@ -124,6 +131,25 @@ DEFAULT_PANEL3D_CROSSOVER = 2000
 PANEL3D_MIN_GAIN = 0.05
 # Dispatch reason of every solve that the device setting "cpu" keeps on the CPU.
 _REASON_DEVICE_CPU = "device setting is cpu"
+# Reason of _check when the driver check finds no CUDA or ROCm driver library.
+_REASON_NO_DRIVER = "No CUDA or ROCm driver library was found; PyTorch was not imported."
+# Environment variable that turns the driver check off (0, false, no or off).
+PROBE_ENV = "VENTORUM_GPU_PROBE"
+# Driver library names to try first, per platform: CUDA, then ROCm.
+_DRIVER_NAMES = {
+    "win32": ("nvcuda.dll", "amdhip64.dll"),
+    "linux": ("libcuda.so.1", "libcuda.so", "libamdhip64.so"),
+}
+# Versioned driver library names, searched in the folders of _driver_folders.
+_DRIVER_PATTERNS = {
+    "win32": ("amdhip64*.dll", "nvcuda*.dll"),
+    "linux": ("libcuda.so*", "libamdhip64.so*"),
+}
+# Folders with a driver library that the loader does not search by default:
+# the CUDA driver of WSL, the driver mount of containers, the ROCm install.
+_DRIVER_FOLDERS = {
+    "linux": ("/usr/lib/wsl/lib", "/usr/local/nvidia/lib64", "/opt/rocm/lib"),
+}
 # Lattice families use work and batch thresholds. The panel family uses a
 # separate panel-count crossover and one cold solve per configuration.
 FAMILIES = ("vlm", "linear", "nonlinear")
@@ -164,19 +190,135 @@ def _warn_once(key: str, message: str) -> None:
     warnings.warn(message, RuntimeWarning, stacklevel=3)
 
 
-def _check() -> tuple[bool, str | None]:
+def _driver_probe_enabled() -> bool:
+    """Return True if the driver check can run (``VENTORUM_GPU_PROBE`` is not off)."""
+    value = os.environ.get(PROBE_ENV, "").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
+def _load_library(name: str):
+    """Load the shared library *name* (a name or a path); return it, or None if it cannot load."""
+    import ctypes
+
+    try:
+        return ctypes.WinDLL(name) if sys.platform == "win32" else ctypes.CDLL(name)
+    except OSError:
+        return None
+
+
+def _rocm_folders() -> list[str]:
+    """Return the library folders of the ROCm installs, the newest install first."""
+    import glob
+    import re
+
+    installs = []
+    for path in glob.glob("/opt/rocm*/lib"):
+        match = re.search(r"rocm-(\d+(?:\.\d+)*)", path)
+        version = tuple(int(part) for part in match.group(1).split(".")) if match else ()
+        installs.append((version, path))
+    return [path for _, path in sorted(installs, reverse=True)]
+
+
+def _driver_folders() -> list[str]:
+    """Return the folders to search for a driver library, besides the loader path."""
+    folders = list(_DRIVER_FOLDERS.get(sys.platform, ()))
+    if sys.platform == "linux":
+        # A ROCm install without the /opt/rocm link is still a driver.
+        folders.extend(path for path in _rocm_folders() if path not in folders)
+    for variable in ("HIP_PATH", "ROCM_PATH"):
+        value = os.environ.get(variable)
+        if value:
+            folders.extend((value, os.path.join(value, "bin"), os.path.join(value, "lib")))
+    if sys.platform == "win32":
+        import glob
+
+        system = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+        if system:
+            folders.append(os.path.join(system, "System32"))
+        program_files = os.environ.get("ProgramFiles")
+        if program_files:
+            # The default install folder of the HIP SDK.
+            folders.extend(sorted(glob.glob(os.path.join(program_files, "AMD", "ROCm", "*", "bin"))))
+    path = "PATH" if sys.platform == "win32" else "LD_LIBRARY_PATH"
+    try:
+        spec = importlib.util.find_spec("torch")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin:
+        # A PyTorch wheel can bundle its driver runtime next to its package.
+        folders.append(os.path.join(os.path.dirname(spec.origin), "lib"))
+    folders.extend(os.environ.get(path, "").split(os.pathsep))
+    return [folder for folder in folders if folder]
+
+
+def _driver_library() -> str | None:
+    """Return a CUDA or ROCm driver library that can be loaded, or None.
+
+    The check tries the usual names of the CUDA driver and of the ROCm HIP
+    runtime first, then the versioned names in the folders of
+    :data:`_DRIVER_FOLDERS` (the WSL CUDA driver is in
+    ``/usr/lib/wsl/lib``), in the ROCm and HIP install folders and on the
+    loader path. It loads each library, so a file that exists but cannot
+    load (a missing dependency) does not count. A platform without known
+    names returns None; :func:`_driver_check_needed` does not use the result
+    there.
+    """
+    import glob
+
+    names = _DRIVER_NAMES.get(sys.platform)
+    if names is None:
+        return None
+    for name in names:
+        if _load_library(name) is not None:
+            return name
+    for folder in _driver_folders():
+        for pattern in _DRIVER_PATTERNS[sys.platform]:
+            for path in sorted(glob.glob(os.path.join(folder, pattern))):
+                if _load_library(path) is not None:
+                    return path
+    return None
+
+
+def _driver_check_needed() -> bool:
+    """Return True if the driver check can decide before the PyTorch import.
+
+    It can on Windows and Linux, with the check enabled (see
+    :data:`PROBE_ENV`), when PyTorch is not imported yet, and when the device
+    setting is not an explicit ``"gpu"`` request. macOS keeps its PyTorch
+    answer: MPS is not a GPU pipeline of Ventorum.
+    """
+    return (
+        sys.platform in _DRIVER_NAMES
+        and _device != "gpu"
+        and "torch" not in sys.modules
+        and _driver_probe_enabled()
+    )
+
+
+def _check(force: bool = False) -> tuple[bool, str | None]:
     """Return (available, reason) for the GPU pipelines; the test runs once per process.
 
     The pipelines can run when PyTorch has a GPU (CUDA or ROCm). Warp is
     not necessary (see :func:`warp_available`).
+
+    Before the PyTorch import (slow), the driver check looks for a CUDA or
+    ROCm driver library (see :func:`_driver_library`). With no driver
+    library the pipelines cannot run, and PyTorch is not imported. *force*
+    turns the driver check off: an explicit GPU request gets the answer of
+    PyTorch (see :func:`set_device`).
     """
     global _status
     with _lock:
-        if _status is not None:
+        # A driver reason is provisional: an explicit request, a turned-off check,
+        # an imported PyTorch or a gpu device setting must get the PyTorch answer.
+        if _status is not None and not (_status[1] == _REASON_NO_DRIVER
+                                        and (force or not _driver_check_needed())):
             return _status
         reason = None
         if importlib.util.find_spec("torch") is None:
             reason = "PyTorch is not installed."
+        elif not force and _driver_check_needed() and _driver_library() is None:
+            reason = _REASON_NO_DRIVER
         else:
             try:
                 import torch
@@ -326,8 +468,10 @@ def set_device(name: str) -> None:
     key = str(name).strip().lower()
     if key not in DEVICES:
         raise ValueError(f"Unknown device {name!r}; use one of {DEVICES}.")
-    if key == "gpu" and not available():
-        raise ValueError(f"The GPU pipelines cannot run: {unavailable_reason()}")
+    if key == "gpu":
+        ok, reason = _check(force=True)
+        if not ok:
+            raise ValueError(f"The GPU pipelines cannot run: {reason}")
     _device = key
 
 

@@ -38,6 +38,8 @@ def test_unavailable_reason_omits_import_paths(monkeypatch, package):
 
     monkeypatch.setattr(gpu, "_status", None if package == "torch" else (True, None))
     monkeypatch.setattr(gpu, "_warp_status", None)
+    # The driver check must not decide here: this test is about the import path of the reason.
+    monkeypatch.setattr(gpu, "_driver_library", lambda: "test-driver", raising=False)
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
     monkeypatch.setattr(builtins, "__import__", broken_import)
     if package == "torch":

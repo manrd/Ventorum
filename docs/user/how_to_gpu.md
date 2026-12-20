@@ -20,6 +20,15 @@ print(gpu.info())
 
 Without a GPU that PyTorch can use, automatic device selection uses the CPU.
 
+### The driver check before the PyTorch import
+
+The import of PyTorch is the largest part of a first solve (about 4 s and 350 MiB on the development machine). On Windows and Linux, Ventorum therefore looks for the driver library of the GPU vendor before it imports PyTorch:
+
+* CUDA: `nvcuda.dll` (Windows), `libcuda.so.1` or `libcuda.so` (Linux, also `/usr/lib/wsl/lib` for WSL and the driver mount of containers);
+* ROCm: `amdhip64*.dll` (Windows), `libamdhip64.so*` (Linux, also `/opt/rocm/lib`).
+
+When none of these libraries can be loaded, the GPU pipelines are unavailable with the reason `No CUDA or ROCm driver library was found; PyTorch was not imported.`, and PyTorch is not imported. A driver in an unusual place gives a false negative: set `VENTORUM_GPU_PROBE=0` to turn the check off. An explicit `VENTORUM_DEVICE=gpu` always imports PyTorch and reports what PyTorch finds. macOS keeps the PyTorch answer: the MPS device is not a GPU pipeline of Ventorum.
+
 ### AMD GPUs: use a ROCm build that contains your GPU
 
 A ROCm build of PyTorch contains code only for a list of GPU architectures. If the architecture of your GPU is not in the list, PyTorch shows no GPU (`torch.cuda.is_available()` is `False`), and Ventorum uses the CPU. To see the list of a build and the architecture of your GPU:
