@@ -953,7 +953,7 @@ def solve_llt_linear_batch(
     step = memory.chunk_size(_llt_batch_case_bytes(n), K, default=_LLT_BATCH_BYTES)
     conds: list[float | None] = [None] * K
     g = np.empty((K, n))
-    v_unknown = None if "section" in sd else np.empty((K, n, 3))
+    v_panel = None if "section" in sd else np.empty((K, lattice.n_panels, 3))
     for k0 in range(0, K, step):
         k1 = min(K, k0 + step)
         # A failed allocation gives the estimate and the memory, not a bare numpy error.
@@ -971,16 +971,16 @@ def solve_llt_linear_batch(
                     g[k0 + j], conds[k0 + j] = lu_solve_with_condition(M[j], rhs[k0 + j])
             else:
                 g[k0:k1] = np.linalg.solve(M, rhs[k0:k1, :, None])[:, :, 0]
-            if v_unknown is not None:
+            if v_panel is not None:
                 def contract(j: int, Vts=Vts, k0=k0) -> np.ndarray:
                     return np.einsum("ijk,j->ik", Vts[j], g[k0 + j])
 
+                # Fill the panel velocity of each case now, so that the
+                # contracted velocities of all cases are not alive at the peak.
                 for j, v in enumerate(_map_cases(contract, k1 - k0, n)):
-                    v_unknown[k0 + j] = v
+                    v_panel[k0 + j] = _panel_velocity(lattice, umap, v)
     if "section" in sd:
         v_panel = _llt_force_velocity_batch(lattice, umap, wake_dirs, grounds, g)
-    else:
-        v_panel = _panel_velocity_batch(lattice, umap, v_unknown)
     out = []
     for k in range(K):
         info = direct_solve_info(g[k], symmetric=umap.symmetric, condition_number=conds[k])
