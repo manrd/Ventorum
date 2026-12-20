@@ -1708,10 +1708,6 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
             row["reason"] += "; " + "; ".join(stops)
     for note in notes:
         row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
-    if ctl.edge_split is None:
-        # Diagnostic work on the final solution only. It adds no note unless a
-        # second converged solution exists, and it does not change this result.
-        _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, ctl.rules, cache)
     # The next angle starts from the first-pass state when the station check
     # changed the set. A corrected state was a worse start in the review grid
     # (warm starts failed where the first-pass state converged). The result
@@ -1726,8 +1722,14 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
         # The next angle starts on the input mesh. Only the start values
         # return to that mesh. All loads and checks use the refined solve.
         seed = _transfer_edge(setup, coarse, res.state if seed is None else seed, index)
-        return row, (coarse, seed)
-    return row, (setup, res.state if seed is None else seed)
+        next_state = (coarse, seed)
+    else:
+        next_state = (setup, res.state if seed is None else seed)
+    # Diagnostic work on the final solution only, after any edge retry. It
+    # adds no note unless a second converged solution exists, and it does not
+    # change this result.
+    _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, ctl.rules, cache)
+    return row, next_state
 
 
 #: Reason note of an angle solved by the wake-weight continuation (see :func:`finish_angle`).
@@ -2051,11 +2053,14 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
                 other_setup, other = _cold_path(body, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)
         else:
             other_route = None
+            # A row after an edge retry is on the refined mesh. Solve the seed
+            # on the same mesh, so that the comparison uses one mesh.
+            seed_body = np.asarray(setup.sys.nodes) if row.get("edge_retry") else body
             for step in TWO_SOLUTION_SEED_STEPS:
                 seed_angle = alpha - step
-                if ground_contact(body, seed_angle, kw) is not None:
+                if ground_contact(seed_body, seed_angle, kw) is not None:
                     continue
-                seed_setup = prepare_case(body, seed_angle, re, **kw)
+                seed_setup = prepare_case(seed_body, seed_angle, re, **kw)
                 seed = _cold_solve(seed_setup, tol, max_iter, bk, ctl)
                 if not seed.converged:
                     continue

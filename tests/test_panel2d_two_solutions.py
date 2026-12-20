@@ -129,6 +129,33 @@ def test_single_sharp_angle_with_two_solutions():
 
 
 @pytest.mark.slow
+def test_edge_retry_angle_is_checked(monkeypatch):
+    """The two-solution check runs on the final refined row after an edge retry.
+
+    Closed NACA 0012, 160 panels, Re 1e6, 6 deg: the sharp-edge energy equation
+    stalls and the solver bisects the last upper panel. The check ran only
+    before the retry, so the final row was never checked (one of the missed
+    cases of the review). The check is recorded, not run.
+    """
+    from ventorum.panel2d import viscous
+
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(args)
+
+    monkeypatch.setattr(viscous, "_two_solution_check", record)
+    r = _solve(_sharp("0012", 160), 6.0, 1e6)
+    assert r.converged and r.edge_retry
+    assert len(calls) == 1
+    setup, row = calls[0][0], calls[0][1]
+    assert row["edge_retry"]
+    assert row["Cl"] == r.Cl
+    # The setup of the check is the refined mesh, one node above the input mesh.
+    assert setup.n == len(r.coordinates) + 1
+
+
+@pytest.mark.slow
 def test_two_solution_warning():
     """A flagged angle gives a UserWarning that starts with the two-solution note."""
     with pytest.warns(UserWarning, match="two converged solutions"):
