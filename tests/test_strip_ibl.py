@@ -5,6 +5,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from parity_platform import on_recording_platform
+
 from ventorum.airfoil import airfoil
 from ventorum.core.constants import MU_SL
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, WingSection
@@ -17,10 +19,23 @@ SHARP = airfoil("0012", closed_te=True)
 FLOW = FlightCondition(V_inf=1e6 * MU_SL, rho=1.0, alpha=np.radians(2.0))
 GRID = SolverSettings(n_panels=3, n_chord=40, spacing="uniform", panel_backend="numba")
 
-#: Relative tolerance of the pinned free-air V2 values [-]. The threaded
-#: BLAS reductions can differ by a few units of round-off between processes,
-#: so the pins use this tolerance instead of bit equality. A reordered
-#: operation stays far below it and a changed model is far above it.
+#: Platform key of the pinned values (see ``tests/parity_platform.py``).
+_RECORDED_PLATFORM = {
+    "platform": "win32", "machine": "amd64", "python": "3.12",
+    "numpy": "2.5", "scipy": "1.18", "numba": "0.68",
+    "blas": "scipy-openblas 0.3.34.0.0", "isa": "avx2",
+}
+
+
+def _pin_tolerance(exact, portable):
+    """Return the tolerance of a pinned value: *exact* on the recording platform, *portable* elsewhere."""
+    return exact if on_recording_platform(_RECORDED_PLATFORM) else portable
+
+
+#: Relative tolerance of the pinned free-air V2 values [-] on another platform.
+#: The threaded BLAS reductions can differ by a few units of round-off between
+#: processes, so the pins use this tolerance instead of bit equality there. A
+#: reordered operation stays far below it and a changed model is far above it.
 PIN_RTOL = 1e-13
 
 # Free-air result of the base commit before the ground, blunt-edge and rate
@@ -142,6 +157,36 @@ def test_ground_inviscid_limit(monkeypatch):
     assert res.CDi_trefftz == pytest.approx(inv.totals.CDi, rel=1e-13, abs=1e-15)
 
 
+#: Response entries [-] of the ground case (AR 4 wing, h = 0.5 m, 2 spanwise and
+#: 20 chordwise panels). The wall rows come first, then the wake rows of each
+#: strip in strip order. Removing the ground images of the source matrix
+#: changes these entries by more than 20 %.
+_GROUND_RESPONSE = {
+    (0, 0): -0.04004638779475857,
+    (0, 40): -0.011091562751927124,
+    (40, 0): 0.004917961634782947,
+    (120, 0): 0.0012634416488261637,
+    (40, 40): 0.09835114470060394,
+    (120, 120): -0.00020203792968240839,
+    (159, 159): -8.613296759058447e-05,
+}
+
+
+def test_ground_source_response_has_the_images(monkeypatch):
+    """Pin response entries of a ground solve.
+
+    The source matrix of the strip operator must carry the ground images.
+    Without them the response changes by more than 20 % (measured), while
+    the pinned entries repeat to round-off.
+    """
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    r, (operator, _) = _captured_operator(monkeypatch, replace(FLOW, h=0.5), grid, _wing(ar=4))
+    assert r.converged, r.details["notes"]
+    for (i, j), want in _GROUND_RESPONSE.items():
+        got = float(operator.response[i, j])
+        assert got == pytest.approx(want, rel=_pin_tolerance(1e-12, 1e-9), abs=1e-15), (i, j)
+
+
 def test_ground_strike_refused():
     """Ground contact is refused as the steady solver refuses it."""
     with pytest.raises(ValueError, match="ground"):
@@ -257,10 +302,52 @@ def test_zero_rates_keep_the_result():
     np.testing.assert_array_equal(zero.spanwise[0].Cl, plain.spanwise[0].Cl)
 
 
+#: Section incidence [deg] and Reynolds number [-] of each strip at a rate of
+#: 0.01 rad/s. The rotation onset adds a small incidence and a small speed
+#: ratio. Without it every strip has the free-stream 2 deg and Re 1e6.
+_ONSET_ALPHA = {
+    "q": [2.007999971625292] * 4,
+    "p": [1.9519985428337407, 1.9839998230183484, 2.015999864925851, 2.0479986486658035],
+}
+_ONSET_RE = {
+    "q": [1000004.8856134873] * 4,
+    "p": [999971.0957359013, 999990.2872600105, 1000009.7907222558, 1000029.606104386],
+}
+
+
+@pytest.mark.parametrize("key", ["q", "p"])
+def test_rate_onset_reaches_the_strip(key):
+    """Pin the section incidence and Reynolds number of a rate solve.
+
+    The rotation onset sets them. Disabling the onset gives 2 deg and
+    Re 1e6 on every strip, 0.4 % and 5e-6 away from the pinned values.
+    """
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    r = _solve(_wing(ar=4), flow=replace(FLOW, **{key: 0.01}), settings=grid)
+    assert r.converged, r.details["notes"]
+    rows = r.details["strip_ibl"]
+    np.testing.assert_allclose([row["alpha"] for row in rows], _ONSET_ALPHA[key], rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose([row["Re"] for row in rows], _ONSET_RE[key], rtol=1e-9)
+
+
+#: Rate derivatives [1/rad] of the viscous solve at step 0.01, from central
+#: differences of converged results: (rate, output) -> value.
+_RATE_DERIVATIVES = {
+    ("q", "CL"): 0.16236591599046724,
+    ("q", "Cm"): -0.05589722698871834,
+    ("p", "Cl"): -0.04437761658707215,
+}
+
+
 @pytest.mark.slow
-@pytest.mark.parametrize("key,field", [("q", "CL"), ("q", "Cm"), ("p", "Cl")])
-def test_rate_derivative_follows_the_inviscid_one(key, field):
-    """A small rate gives the inviscid derivative plus a small viscous increment."""
+@pytest.mark.parametrize("key,field", list(_RATE_DERIVATIVES))
+def test_rate_derivative_is_pinned(key, field):
+    """Pin the viscous rate derivative.
+
+    The central difference is stable to about 1e-5 relative across steps of
+    0.005 to 0.02 rad/s. On the recording platform the pinned value repeats
+    to 1e-9; another platform gets 1e-4 for its BLAS round-off.
+    """
     grid = replace(GRID, n_panels=2, n_chord=20)
     step = 0.01
     plus, minus = replace(FLOW, **{key: step}), replace(FLOW, **{key: -step})
@@ -271,8 +358,9 @@ def test_rate_derivative_follows_the_inviscid_one(key, field):
     b = _solve(_wing(ar=4), flow=minus, settings=grid)
     assert a.converged and b.converged
     viscous = (getattr(a.totals, field) - getattr(b.totals, field)) / (2 * step)
+    # The viscous derivative keeps the sign of the inviscid one.
     assert np.sign(viscous) == np.sign(inviscid)
-    assert viscous == pytest.approx(inviscid, rel=0.15)
+    assert viscous == pytest.approx(_RATE_DERIVATIVES[(key, field)], rel=_pin_tolerance(1e-9, 1e-4))
     # The profile drag changes little at a small rate.
     assert abs(a.totals.CDp - b.totals.CDp) < 5e-5
 
