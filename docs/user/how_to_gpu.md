@@ -42,7 +42,7 @@ print(torch.cuda.get_arch_list())          # the architectures of the build
 print(torch.cuda.get_device_capability())  # your GPU, for example (8, 9)
 ```
 
-A binary image `sm_XY` runs on a card of the same major capability with an equal or higher minor one, and a PTX entry `compute_XY` runs on a card of an equal or higher capability (the driver compiles it). Use a wheel whose list contains your card, or a PTX entry at or below it.
+A binary image `sm_XY` runs on a card of the same major capability with an equal or higher minor one, a PTX entry `compute_XY` runs on a card of an equal or higher capability (the driver compiles it), and an architecture-specific image `sm_XYa` runs only on that exact card. Use a wheel whose list contains your card, or a PTX entry at or below it.
 
 ### AMD GPUs: use a ROCm build that contains your GPU
 
@@ -77,6 +77,8 @@ gpu.set_device("cpu")    # use the CPU for these pipelines
 Three choices can still use a GPU with `"cpu"`. An explicit `panel_backend="gpu"` selects the GPU for the 3D panel method. `solve_viscous_batch` defaults to CUDA when available. The `torch` vortex kernel backend follows `VENTORUM_TORCH_DEVICE` and defaults to CUDA when available.
 
 The environment variable `VENTORUM_DEVICE` (`auto`, `cpu`, `gpu`) sets the start value. An unknown value gives a warning, and Ventorum uses `auto`. When `VENTORUM_DEVICE=gpu` requests an unavailable GPU, the first lattice solve warns once and runs on the CPU. A direct call to `gpu.set_device("gpu")` raises `ValueError` if the GPU is unavailable.
+
+A PyTorch build without a kernel for the card counts as an unavailable GPU. `gpu.set_device("gpu")` then raises `ValueError: The GPU pipelines cannot run: ...` with the reason, `VENTORUM_DEVICE=gpu` warns once and uses the CPU, and `auto` uses the CPU with the same reason in `result.details["dispatch"]["reason"]`.
 
 With `"auto"`, the choice depends on the solver family (`"vlm"`, `"linear"` or `"nonlinear"`), the panel count and the number of cases.
 
@@ -175,7 +177,7 @@ The nonlinear lifting line on the GPU solves all cases together with the Newton 
 
 Large batches are split into chunks of cases, so the GPU memory stays bounded. The results do not depend on the chunks.
 
-The Warp kernels address each array dimension with a 32-bit index. A dimension holds at most 2^31 - 1 elements, and the byte stride of each dimension with more than one element must fit in a signed 32-bit integer (Warp's array limits). The velocity tensors of the lifting lines are the largest arrays: one matrix per case, of the number of unknowns squared. When the case stride of a batch passes the limit, Ventorum passes these matrices folded to two dimensions (`(cases * unknowns, unknowns)`, the same memory and order), so a batch of large lattices stays within the limit. The results do not depend on the fold. The PyTorch kernels are not limited.
+The Warp kernels address each array dimension with a 32-bit index. A dimension holds at most 2^31 - 1 elements, and the byte stride of each dimension with more than one element must fit in a signed 32-bit integer (the Limitations section of the [Warp user guide](https://nvidia.github.io/warp/)). The velocity tensors of the lifting lines are the largest arrays: one matrix per case, of the number of unknowns squared. When the case stride of a batch passes the limit, Ventorum passes these matrices folded to two dimensions (`(cases * unknowns, unknowns)`, the same memory and order), so a batch of large lattices stays within the limit. The results do not depend on the fold. The PyTorch kernels are not limited.
 
 The GPU keeps the data of each cached lattice (the lattice arrays and the GPU kernel cache of the bound vortices and the chordwise legs), so that the next solve of the same geometry does not copy and compute them again. A lattice of 4000 panels keeps about 300 MiB, and the lattice cache holds up to 8 lattices. These rules limit that memory:
 

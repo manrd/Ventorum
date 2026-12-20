@@ -76,12 +76,14 @@ _F64 = torch.float64
 CHUNK_BYTES = 512 * 1024 ** 2
 
 # Largest byte stride of one array dimension that the Warp kernels can
-# address. Warp's array limits: each dimension is at most 2^31 - 1 elements,
-# and "the byte stride of each dimension with more than one element must fit
-# in a signed 32-bit integer". Measured on the reference GPU: a vec3d array
-# whose case stride passed 2^31 bytes gave wrong values without an error. A
-# batched matrix above it is folded to 2-D (K n, n): the same memory, with no
-# large stride. A test lowers it to run the folded path on a small case.
+# address. The Limitations section of the Warp user guide
+# (https://nvidia.github.io/warp/) gives these limits: each dimension is at
+# most 2^31 - 1 elements, and "the byte stride of each dimension with more
+# than one element must fit in a signed 32-bit integer". Measured on the
+# reference GPU: a vec3d array whose case stride passed 2^31 bytes gave wrong
+# values without an error. A batched matrix above it is folded to 2-D
+# (K n, n): the same memory, with no large stride. A test lowers it to run
+# the folded path on a small case.
 MAX_CASE_STRIDE = 2 ** 31
 
 # Number of scalar entries of the Warp vector types the engine passes (see elem_bytes).
