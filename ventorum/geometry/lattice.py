@@ -1380,13 +1380,22 @@ def _surface_count(surf: LiftingSurface, settings: SolverSettings, ref_semi: flo
 
 
 def _check_lattice_size(aircraft: Aircraft, settings: SolverSettings, n_chord: int) -> None:
-    """Check the effective panel count before the mesh allocates any arrays."""
+    """Check the smallest effective work space before the mesh allocates any arrays.
+
+    The count is the smallest that the geometry allows: the panels are folded
+    by the symmetry plane when every surface is symmetric, and the smallest
+    per-solver work space is used (see
+    :func:`ventorum.utils.validation._check_dense_matrix_size`). So a
+    symmetric case does not get a warning before its real work space passes
+    the limit (owner rule: no false memory warning).
+    """
     from ventorum.utils.validation import _check_dense_matrix_size
 
     ref_semi = max(s.semi_span for s in aircraft.surfaces)
     strips = sum((2 if s.is_symmetric else 1) * _surface_count(s, settings, ref_semi)
                  for s in aircraft.surfaces)
-    _check_dense_matrix_size(strips * int(n_chord))
+    _check_dense_matrix_size(strips * int(n_chord),
+                             fold=all(s.is_symmetric for s in aircraft.surfaces))
 
 
 def _surface_mesh_eta(
@@ -2982,9 +2991,12 @@ def build_lattice(
     lattice = _build_lattice(aircraft, settings, collocation=collocation,
                              n_chord=n_chord, chord_spacing=chord_spacing)
     # Check the built lattice before a solver assembles its dense matrix.
+    # The count is the smallest work space of the lattice (the symmetry fold
+    # when every panel has a mirror panel, smallest solver), so this check
+    # never warns before the real solve work space passes the limit.
     from ventorum.utils.validation import _check_dense_matrix_size
 
-    _check_dense_matrix_size(lattice.n_panels)
+    _check_dense_matrix_size(lattice.n_panels, fold=lattice.can_fold_symmetry())
     return lattice
 
 

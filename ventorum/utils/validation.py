@@ -657,24 +657,40 @@ def _dense_matrix_limit() -> int:
     return int(ram_gb * 1024**3) if math.isfinite(ram_gb) and ram_gb > 0.0 else MAX_DENSE_MATRIX_BYTES
 
 
-def _check_dense_matrix_size(n_panels: int) -> None:
-    """Warn when a float64 influence matrix is larger than the physical memory.
+def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
+    """Warn when the smallest dense work space of a mesh is larger than the physical memory.
 
-    This is the early check, before a mesh or a lattice is built: it counts
-    one dense float64 matrix of the full panel count (no symmetry is
-    assumed), so it never warns too early. The solve checks its real work
-    space with :func:`check_solve_memory` when the unknowns are known.
+    This is the early check, before a mesh or a lattice is solved. It counts
+    the smallest dense work space that the geometry allows: the smallest
+    per-solver number of dense float64 work matrices
+    (:data:`DENSE_WORK_MATRICES`) on the unknown count, with the count
+    folded by the symmetry plane when every surface is symmetric (*fold*).
+    It never warns before the real work space of a solve passes the limit: a
+    warning here means that even the smallest solve of this mesh passes the
+    physical memory. The solve checks its exact work space with
+    :func:`check_solve_memory` when the unknown count is known.
 
     The owner decided (decision of 2026-12-19: warn and solve when memory is
     short) that the solve is not refused.
+
+    Parameters
+    ----------
+    n_panels : int
+        Panel count of the mesh (both halves of a symmetric surface).
+    fold : bool, optional
+        True when every surface is symmetric, so the solve can fold the
+        panels by the symmetry plane. Default False.
     """
-    memory = 8 * int(n_panels)**2
+    n = int(n_panels)
+    if fold and n % 2 == 0:
+        n //= 2
+    memory = 8 * n**2 * min(DENSE_WORK_MATRICES.values())
     limit = _dense_matrix_limit()
     if memory > limit:
         from ventorum.utils.memory import warn_memory_short
 
-        warn_memory_short(f"The dense influence matrix of {int(n_panels)} panels", memory, limit,
-                          "the physical memory of this machine")
+        warn_memory_short(f"The dense work space of {int(n_panels)} panels (at least {n} unknowns)",
+                          memory, limit, "the physical memory of this machine")
 
 
 #: Dense float64 work arrays of the size (n_unknowns, n_unknowns) that one

@@ -164,7 +164,7 @@ def test_dense_mesh_guard_uses_the_resolved_solver_name(solver, monkeypatch):
             vt.analyze(_wing(), settings=vt.SolverSettings(solver_type=solver, n_panels=80, n_chord=10**5))
 
 
-@pytest.mark.parametrize("ram_gb,warned", [(64.0, False), (0.0, False), (2.0, True)])
+@pytest.mark.parametrize("ram_gb,warned", [(64.0, False), (0.0, False), (2.0, False), (1.5, True)])
 def test_dense_mesh_limit_is_the_physical_memory(monkeypatch, ram_gb, warned):
     """A 3.4 GB matrix (20480 panels) runs on a machine with the memory for it.
 
@@ -172,6 +172,11 @@ def test_dense_mesh_limit_is_the_physical_memory(monkeypatch, ram_gb, warned):
     test, which ran before. Unknown memory (0) uses the 16 GiB fallback.
     Owner decision (decision of 2026-12-19: warn and solve when memory is
     short): a small machine gets a warning, not a refusal.
+
+    The wing is symmetric, so the early check now counts the folded work
+    space of the smallest solver (2 dense matrices of 10240 unknowns:
+    1.68 GB). With 2 GB of memory there is no warning (owner rule: no false
+    memory warning); 1.5 GB is below that work space and warns.
     """
     from ventorum.hardware import detector
 
