@@ -191,7 +191,23 @@ def test_driver_folders_search_the_versioned_rocm_installs(fresh_status, monkeyp
                         lambda pattern: installs if pattern == "/opt/rocm*/lib" else real_glob(pattern))
     folders = gpu._driver_folders()
     assert folders[:3] == ["/usr/lib/wsl/lib", "/usr/local/nvidia/lib64", "/opt/rocm/lib"]
-    assert folders[3:] == ["/opt/rocm-6.10.0/lib", "/opt/rocm-6.2.0/lib", "/opt/rocm-5.7.1/lib"]
+    assert [path for path in folders if path.startswith("/opt/rocm")] == [
+        "/opt/rocm/lib", "/opt/rocm-6.10.0/lib", "/opt/rocm-6.2.0/lib", "/opt/rocm-5.7.1/lib"]
+
+
+def test_driver_folders_search_the_torch_library_folder(fresh_status, monkeypatch, tmp_path):
+    """The lib folder of the installed PyTorch package is searched, without an import."""
+    import importlib.machinery
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    origin = tmp_path / "site-packages" / "torch" / "__init__.py"
+    origin.parent.mkdir(parents=True)
+    origin.touch()
+    spec = importlib.machinery.ModuleSpec("torch", None, origin=str(origin))
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: spec if name == "torch" else None)
+    imported = "torch" in sys.modules
+    assert os.path.join(str(origin.parent), "lib") in gpu._driver_folders()
+    assert ("torch" in sys.modules) is imported
 
 
 def test_macos_keeps_the_pytorch_answer(fresh_status, monkeypatch):

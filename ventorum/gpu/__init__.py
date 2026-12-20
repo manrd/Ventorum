@@ -234,6 +234,13 @@ def _driver_folders() -> list[str]:
         if system:
             folders.append(os.path.join(system, "System32"))
     path = "PATH" if sys.platform == "win32" else "LD_LIBRARY_PATH"
+    try:
+        spec = importlib.util.find_spec("torch")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin:
+        # A PyTorch wheel can bundle its driver runtime next to its package.
+        folders.append(os.path.join(os.path.dirname(spec.origin), "lib"))
     folders.extend(os.environ.get(path, "").split(os.pathsep))
     return [folder for folder in folders if folder]
 
