@@ -284,6 +284,35 @@ def test_nonlinear_lifting_line_reads_its_own_polars(cuda, precision):
     assert result.totals.CL == pytest.approx(cpu.totals.CL, rel=tol, abs=1e-14)
 
 
+def test_v2_memory_estimate_counts_the_source_response(monkeypatch):
+    """The V2 memory check adds the dense source response to the solve estimate."""
+    from types import SimpleNamespace
+
+    from ventorum.gpu import viscous_panel
+
+    class Fake:
+        centroids = np.zeros((100, 3))
+        _gpu_dtype = None
+        _gpu_device = "cpu"
+        wake = SimpleNamespace(wake_up=np.zeros(2))
+        budget = None
+
+        def _trim_factors(self, budget):
+            self.budget = budget
+
+    fake = Fake()
+    monkeypatch.setattr(viscous_panel.gpu, "required_bytes", lambda *a, **k: 0)
+    # 8 bytes * (100 * 160 + 100 * 160) = 256000 bytes with the source
+    # block (100 body panels and 2 wake strips of 30 panels), against
+    # 160000 bytes without it. 200000 separates the two.
+    monkeypatch.setattr(viscous_panel.gpu, "free_device_bytes", lambda device: 200_000)
+    with pytest.raises(MemoryError, match="MiB"):
+        viscous_panel.ViscousPanelSolver._check_gpu_memory(fake, False, False, 1, False)
+    monkeypatch.setattr(viscous_panel.gpu, "free_device_bytes", lambda device: 400_000)
+    viscous_panel.ViscousPanelSolver._check_gpu_memory(fake, False, False, 1, False)
+    assert fake.budget == (0, 256_000)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("model", ["vlm", "panel3d"])
 def test_memory_refusal_and_release(cuda, monkeypatch, model):

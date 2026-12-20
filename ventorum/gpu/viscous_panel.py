@@ -123,9 +123,31 @@ class ViscousPanelSolver(PanelSolver):
     def _check_gpu_memory(self, half, ground, n_systems, body_cached):
         """Check the dense solve, response blocks and surface work [bytes]."""
         if getattr(self, "_strip_owner", None) is None:
-            # V2 has no strip-angle columns. Its source response blocks are
-            # checked by the allocation itself.
-            return PanelSolver._check_gpu_memory(self, half, ground, n_systems, body_cached)
+            # V2 has no strip-angle columns, but it solves dense source
+            # columns on the device: count the source response (N panels
+            # times Ns source panels in float64) and one block of it.
+            from ventorum.panel3d.kernels_warp import _active_matrix_store
+            from ventorum.viscous.strip_ibl import _N_WAKE
+
+            n = len(self.centroids)
+            # The body panels and the wake source sheet of every strip.
+            columns = n + len(self.wake.wake_up) * _N_WAKE
+            block = max(1, _CHUNK_BUDGET // n)
+            need = gpu.required_bytes(
+                n, self._gpu_dtype, n_systems, half=half, ground=ground,
+                body_cached=body_cached, assembly="fused",
+            ) + 8 * (n * columns + min(n, block) * columns)
+            self._trim_factors((0, need))
+            free = gpu.free_device_bytes(self._gpu_device)
+            if need > free:
+                raise MemoryError(
+                    f"The V2 panel solve needs about {need / 2**20:.1f} MiB, "
+                    f"but only {free / 2**20:.1f} MiB is free on {self._gpu_device}."
+                )
+            store = _active_matrix_store()
+            if store is not None:
+                store.budget = max(int(free) - int(need), 0)
+            return
         n = len(self.centroids)
         need = gpu.required_bytes(
             n, self._gpu_dtype, n_systems, half=half, ground=ground,
