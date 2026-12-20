@@ -187,6 +187,53 @@ def test_ground_source_response_has_the_images(monkeypatch):
         assert got == pytest.approx(want, rel=_pin_tolerance(1e-12, 1e-9), abs=1e-15), (i, j)
 
 
+@pytest.mark.parametrize("twist_deg", [0.0, 8.0])
+def test_swept_start_passes_the_geometric_clearance(monkeypatch, twist_deg):
+    """The swept start passes the ground height in metres, not in chord units.
+
+    The strip section plane holds the chord direction and the section normal.
+    The ground line offset is stored in chord units, so it needs the chord
+    factor before it becomes a height [m]. With chord 2 m, a section tilted
+    8 deg and h = 0.5 m the quarter-chord clearance is 0.430413 m; the old
+    expression passes 0.180413 m.
+    """
+    from ventorum.panel2d import coupling
+    from ventorum.viscous import strip_ibl
+
+    captured = {}
+    original = coupling.build_coupling_system
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(coupling, "build_coupling_system", capture)
+    chord, height = 2.0, 0.5
+    angle = np.radians(twist_deg)
+    axes = np.array([[np.cos(angle), 0.0, -np.sin(angle)], [np.sin(angle), 0.0, np.cos(angle)]])
+    section = SHARP.coords * chord
+    length = np.linalg.norm(np.diff(section, axis=0), axis=1)
+    ids = np.arange(len(length) + 3)
+    row = strip_ibl._Strip(ids, section, axes, chord, length,
+                          np.array([0.0, 0.1, 0.5, 1.0]), np.ones(len(ids)),
+                          sweep_axis=np.array([0.0, 1.0, 0.0]), origin=np.zeros(3))
+    ground = (np.array([0.0, 0.0, 1.0]), -height)
+    row.set_ground(ground)
+    assert row.normal_section(FLOW, 9.0, (1.0, 1.0)) is not None
+    # Perpendicular distance in the section plane from the quarter-chord point
+    # to the line where the ground plane cuts the plane.
+    normal, offset = ground
+    plane = np.cross(axes[0], axes[1])
+    direction = np.cross(plane, normal)
+    direction /= np.linalg.norm(direction)
+    projected = normal - (normal @ direction) * direction
+    # The pivot is the quarter-chord point (x = 0.25 chord, y = 0) of the section frame.
+    pivot = 0.25 * chord * axes[0]
+    expected = abs(normal @ pivot - offset) / np.linalg.norm(projected)
+    assert captured["height"] == pytest.approx(expected, rel=1e-12, abs=1e-15)
+    assert expected == pytest.approx((0.5, 0.4304134495199673)[twist_deg > 0], rel=1e-12)
+
+
 def test_ground_strike_refused():
     """Ground contact is refused as the steady solver refuses it."""
     with pytest.raises(ValueError, match="ground"):

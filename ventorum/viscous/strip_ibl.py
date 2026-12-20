@@ -183,7 +183,8 @@ class _Strip:
             scaled = np.array([line[0] / chord_ratio, line[1]])
             norm = np.hypot(*scaled)
             pivot = np.array([0.25 * chord, 0.0])
-            kwargs = dict(height=float(pivot @ scaled / norm - offset / norm), pivot=tuple(pivot))
+            # The ground line offset is in chord units of the clean section.
+            kwargs = dict(height=float((pivot @ scaled - offset * self.chord) / norm), pivot=tuple(pivot))
             if kwargs["height"] <= 0:
                 return None
         try:
