@@ -118,9 +118,71 @@ def test_panel_entry_does_not_cross_precision(config_dir):
         gpu.set_precision("auto")
 
 
-def test_panel_tuner_skips_without_cuda(monkeypatch):
+def test_panel_tuner_measures_cpu_lu_without_cuda(monkeypatch):
+    """A CPU-only machine gets the CPU LU entry, and no GPU cost model."""
+    pytest.importorskip("numba")
     monkeypatch.setattr(gpu, "available", lambda: False)
-    assert tuner._measure_panel3d(False, print)[0] == {}
+    monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2)])
+    lines = []
+    settings, measurements = tuner._measure_panel3d(False, lines.append)
+    choice = measurements["cpu_lu"]["choice"]
+    assert choice in ("scipy", "torch")
+    assert settings == {"cpu_lu": choice}
+    assert gpu.get_precision() not in settings
+    assert measurements["gpu_skipped"] == "GPU is not available"
+    assert measurements["rows"] == [] and measurements["seconds"] == 0.0
+    assert any(line.startswith("cpu_lu") for line in lines)
+
+
+def test_panel_tuner_no_gpu_still_measures_cpu_lu(monkeypatch):
+    """A --no-gpu run measures the CPU LU step: only the GPU rows are skipped."""
+    pytest.importorskip("numba")
+    monkeypatch.setattr(gpu, "available", lambda: pytest.fail("GPU check in a --no-gpu run"))
+    monkeypatch.setattr(gpu, "has_kernels", lambda family: pytest.fail("GPU check in a --no-gpu run"))
+    monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2)])
+    lines = []
+    settings, measurements = tuner._measure_panel3d(False, lines.append, no_gpu=True)
+    choice = measurements["cpu_lu"]["choice"]
+    assert choice in ("scipy", "torch")
+    assert settings == {"cpu_lu": choice}
+    assert gpu.get_precision() not in settings
+    assert measurements["gpu_skipped"] == "GPU rows skipped (--no-gpu)"
+    assert measurements["rows"] == [] and measurements["seconds"] == 0.0
+    assert any(line.startswith("cpu_lu") for line in lines)
+
+
+def test_panel_tuner_gpu_entries_are_unchanged(monkeypatch):
+    """With a usable GPU the panel entry keeps its keys, next to the CPU LU choice."""
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=count().__next__))
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "has_kernels", lambda family: True)
+    monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2)])
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)
+    monkeypatch.setattr(tuner, "_time_warm", lambda fn, repeats, warm_seconds=0.5: 2.0)
+    monkeypatch.setattr(tuner, "_measure_cpu_lu", lambda say: ("scipy", {"choice": "scipy"}))
+    settings, measurements = tuner._measure_panel3d(False, lambda *args: None)
+    entry = settings[gpu.get_precision()]
+    assert set(settings) == {gpu.get_precision(), "cpu_lu"}
+    assert set(entry) == {"n", "cpu", "gpu", "winner", "crossover_panels", "cpu_lu"}
+    assert entry["cpu_lu"] == settings["cpu_lu"] == "scipy"
+    assert set(measurements) == {"rows", "seconds", "cpu_lu"}
+
+
+def test_panel_tuner_checks_numba_before_gpu(monkeypatch):
+    """A missing Numba is reported before any GPU check."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def without_numba(name, *args, **kwargs):
+        if name == "numba":
+            raise ImportError("Numba is not installed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(gpu, "available", lambda: False)
+    monkeypatch.setattr(gpu, "has_kernels", lambda family: pytest.fail("GPU check before the Numba check"))
+    monkeypatch.setattr(builtins, "__import__", without_numba)
+    assert tuner._measure_panel3d(False, print) == ({}, {"skipped": "Numba is not available"})
 
 
 def test_panel_tuner_quick_keeps_default():

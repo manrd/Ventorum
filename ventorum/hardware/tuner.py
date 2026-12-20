@@ -499,7 +499,7 @@ def _measure_cpu_lu(say) -> tuple[str, dict[str, Any]]:
     return winner, meas
 
 
-def _measure_panel3d(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
+def _measure_panel3d(quick: bool, say, no_gpu: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Measure cold CPU and GPU panel solves and check each GPU winner again.
 
     Return the profile entries per precision and the raw times [s]. A GPU
@@ -507,53 +507,74 @@ def _measure_panel3d(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
     The table keeps the smaller CPU and larger GPU median of the two, so
     interpolation cannot turn a rejected measured GPU row into a winner.
     A quick run keeps the default crossover and does not time panel solves.
+    The CPU LU step runs also without a GPU and in a *no_gpu* run: the GPU
+    rows and the CPU against GPU table need a usable GPU, the CPU LU does not.
     """
     from ventorum import gpu
 
     if quick:
         return {}, {"skipped": "quick mode"}
-    if not gpu.available():
-        return {}, {"skipped": "GPU is not available"}
-    if not gpu.has_kernels("panel3d"):
-        return {}, {"skipped": gpu.kernels_reason("panel3d")}
     try:
         import numba  # noqa: F401 - the measured CPU backend is required
     except ImportError:
         return {}, {"skipped": "Numba is not available"}
-    start = time.perf_counter()
-    precision = gpu.get_precision()
+    # The GPU rows need a GPU and its panel kernels. The CPU LU step below
+    # needs neither.
+    if no_gpu:
+        reason = "GPU rows skipped (--no-gpu)"
+    elif not gpu.available():
+        reason = "GPU is not available"
+    elif not gpu.has_kernels("panel3d"):
+        reason = gpu.kernels_reason("panel3d")
+    else:
+        reason = None
     entry: dict[str, Any] = {"n": [], "cpu": [], "gpu": [], "winner": []}
     rows = []
-    for n_span, n_chord in _PANEL3D_CASES:
-        mesh, cpu_fn = _panel3d_workload(n_span, n_chord, "numba", precision)
-        _, gpu_fn = _panel3d_workload(n_span, n_chord, "gpu", precision)
-        n = len(mesh.panels)
-        cpu = _time(cpu_fn, _PANEL3D_REPEATS)
-        device = _time_warm(gpu_fn, _PANEL3D_REPEATS)
-        row = {"panels": n, "cpu_s": cpu, "gpu_s": device}
-        if device * (1.0 + gpu.PANEL3D_MIN_GAIN) < cpu:
-            # Reverse the order for the independent check. Each timed call
-            # still constructs a cold solver; the GPU stays at active clocks.
-            check_gpu = _time_warm(gpu_fn, _PANEL3D_REPEATS)
-            check_cpu = _time(cpu_fn, _PANEL3D_REPEATS)
-            cpu, device = min(cpu, check_cpu), max(device, check_gpu)
-            kept = device * (1.0 + gpu.PANEL3D_MIN_GAIN) < cpu
-            row["self_check"] = {"cpu_s": check_cpu, "gpu_s": check_gpu, "kept": kept}
-        else:
-            row["self_check"] = {"skipped": "CPU wins the gain gate"}
-        winner = "gpu" if device * (1.0 + gpu.PANEL3D_MIN_GAIN) < cpu else "cpu"
-        entry["n"].append(n)
-        entry["cpu"].append(cpu)
-        entry["gpu"].append(device)
-        entry["winner"].append(winner)
-        rows.append(row)
-        say(f"panel3d {n:5d} panels: CPU {cpu:.4f} s, GPU {device:.4f} s; {winner} after gain gate and self-check")
-    entry["crossover_panels"] = crossover_work(
-        entry["n"], entry["cpu"], [t * (1.0 + gpu.PANEL3D_MIN_GAIN) for t in entry["gpu"]],
-    )
-    elapsed = time.perf_counter() - start
-    say(f"panel3d crossover {entry['crossover_panels']} panels; tuner step {elapsed:.2f} s")
+    precision = None
+    elapsed = 0.0
+    if reason is None:
+        start = time.perf_counter()
+        precision = gpu.get_precision()
+        for n_span, n_chord in _PANEL3D_CASES:
+            mesh, cpu_fn = _panel3d_workload(n_span, n_chord, "numba", precision)
+            _, gpu_fn = _panel3d_workload(n_span, n_chord, "gpu", precision)
+            n = len(mesh.panels)
+            cpu = _time(cpu_fn, _PANEL3D_REPEATS)
+            device = _time_warm(gpu_fn, _PANEL3D_REPEATS)
+            row = {"panels": n, "cpu_s": cpu, "gpu_s": device}
+            if device * (1.0 + gpu.PANEL3D_MIN_GAIN) < cpu:
+                # Reverse the order for the independent check. Each timed call
+                # still constructs a cold solver; the GPU stays at active clocks.
+                check_gpu = _time_warm(gpu_fn, _PANEL3D_REPEATS)
+                check_cpu = _time(cpu_fn, _PANEL3D_REPEATS)
+                cpu, device = min(cpu, check_cpu), max(device, check_gpu)
+                kept = device * (1.0 + gpu.PANEL3D_MIN_GAIN) < cpu
+                row["self_check"] = {"cpu_s": check_cpu, "gpu_s": check_gpu, "kept": kept}
+            else:
+                row["self_check"] = {"skipped": "CPU wins the gain gate"}
+            winner = "gpu" if device * (1.0 + gpu.PANEL3D_MIN_GAIN) < cpu else "cpu"
+            entry["n"].append(n)
+            entry["cpu"].append(cpu)
+            entry["gpu"].append(device)
+            entry["winner"].append(winner)
+            rows.append(row)
+            say(f"panel3d {n:5d} panels: CPU {cpu:.4f} s, GPU {device:.4f} s; {winner} after gain gate and self-check")
+        entry["crossover_panels"] = crossover_work(
+            entry["n"], entry["cpu"], [t * (1.0 + gpu.PANEL3D_MIN_GAIN) for t in entry["gpu"]],
+        )
+        elapsed = time.perf_counter() - start
+        say(f"panel3d crossover {entry['crossover_panels']} panels; tuner step {elapsed:.2f} s")
+    else:
+        note = reason if no_gpu else f"GPU rows skipped ({reason})"
+        say(f"panel3d: {note}")
     cpu_lu_choice, cpu_lu_meas = _measure_cpu_lu(say)
+    if reason is not None:
+        # No GPU rows: keep the CPU LU entry alone. The profile reader takes
+        # it from settings.gpu.panel3d.cpu_lu. The record keeps the shape of
+        # the GPU record and names the skipped GPU part.
+        return {"cpu_lu": cpu_lu_choice}, {
+            "rows": [], "seconds": 0.0, "cpu_lu": cpu_lu_meas, "gpu_skipped": reason,
+        }
     entry["cpu_lu"] = cpu_lu_choice
     return {precision: entry, "cpu_lu": cpu_lu_choice}, {"rows": rows, "seconds": elapsed, "cpu_lu": cpu_lu_meas}
 
@@ -1586,7 +1607,7 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
                 gpu_settings, gpu_meas = ({}, skipped) if no_gpu else _measure_gpu(quick, say)
                 if kernels_choice is not None and gpu_settings.get("available"):
                     gpu_settings["kernels"] = kernels_choice
-                panel_settings, panel_meas = ({}, skipped) if no_gpu else _measure_panel3d(quick, say)
+                panel_settings, panel_meas = _measure_panel3d(quick, say, no_gpu=no_gpu)
                 if panel_settings:
                     gpu_settings["panel3d"] = panel_settings
                 meas["panel3d"] = panel_meas
