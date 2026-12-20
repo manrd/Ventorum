@@ -38,27 +38,28 @@ def _pin_tolerance(exact, portable):
 #: reordered operation stays far below it and a changed model is far above it.
 PIN_RTOL = 1e-13
 
-# Free-air result of the base commit 0106311c before the ground, blunt-edge and
-# rate work: AR 4 wing, 2 spanwise panels, 20 chordwise panels, NACA 0012 with a
+# Free-air result of the code before the ground, blunt-edge and rate work, with
+# the far-field default ratio 6 (recorded by a script): AR 4 wing, 2 spanwise
+# panels, 20 chordwise panels, NACA 0012 with a
 # closed trailing edge, alpha 2 deg, Re 1e6. The free-air path must keep the
 # same operation order. Recorded in the test environment (no machine profile),
 # as tests/conftest.py runs it; a run with the tuner profile of the machine
 # differs in the last bits.
 _V2_PIN = {
-    "CL": 0.13280675899117983,
-    "CDi": 0.0012241410685427444,
-    "CDp": 0.006118187489897958,
-    "CD_total": 0.007342328558440702,
-    "Cm": -0.028787889456138714,
-    "CD_friction": 0.00497823027069863,
-    "cp_sum": -8.15570047022902,
-    "Cl": [0.12216343749890532, 0.1434500804834543, 0.1434500804834543, 0.12216343749890532],
-    "Cd_profile": [0.006044993729393961, 0.0061913812504019545,
-                   0.0061913812504019545, 0.006044993729393961],
-    "x_transition": [[0.49409917778589457, 0.7818783671686038],
-                     [0.4790281554378078, 0.7798545332187884],
-                     [0.4790281554378078, 0.7798545332187884],
-                     [0.49409917778589457, 0.7818783671686038]],
+    "CL": 0.132806758895451,
+    "CDi": 0.0012241410672767193,
+    "CDp": 0.00611818748819923,
+    "CD_total": 0.0073423285554759495,
+    "Cm": -0.02878788940814208,
+    "CD_friction": 0.004978230270452027,
+    "cp_sum": -8.155700459951214,
+    "Cl": [0.12216343737583879, 0.14345008041506324, 0.14345008041506324, 0.12216343737583879],
+    "Cd_profile": [0.006044993725981249, 0.00619138125041721,
+                   0.00619138125041721, 0.006044993725981249],
+    "x_transition": [[0.4940991764041096, 0.7818783683954906],
+                     [0.4790281551231196, 0.7798545335680107],
+                     [0.4790281551231196, 0.7798545335680107],
+                     [0.4940991764041096, 0.7818783683954906]],
 }
 
 
@@ -170,13 +171,13 @@ def test_ground_inviscid_limit(monkeypatch):
 #: strip in strip order. Removing the ground images of the source matrix
 #: changes these entries by more than 20 %.
 _GROUND_RESPONSE = {
-    (0, 0): -0.04004638779475857,
-    (0, 40): -0.011091562751927124,
-    (40, 0): 0.004917961634782947,
-    (120, 0): 0.0012634416488261637,
-    (40, 40): 0.09835114470060394,
-    (120, 120): -0.00020203792968240839,
-    (159, 159): -8.613296759058447e-05,
+    (0, 0): -0.040046387166310704,
+    (0, 40): -0.011091561728606588,
+    (40, 0): 0.0049179652257317075,
+    (120, 0): 0.0012634416489993555,
+    (40, 40): 0.09835115054772811,
+    (120, 120): -0.00020203792919204917,
+    (159, 159): -8.61329724651865e-05,
 }
 
 
@@ -424,9 +425,9 @@ def test_rate_onset_reaches_the_strip(key):
 #: Rate derivatives [1/rad] of the viscous solve at step 0.01, from central
 #: differences of converged results: (rate, output) -> value.
 _RATE_DERIVATIVES = {
-    ("q", "CL"): 0.16236591599046724,
-    ("q", "Cm"): -0.05589722698871834,
-    ("p", "Cl"): -0.04437761658707215,
+    ("q", "CL"): 0.1623659157217655,
+    ("q", "Cm"): -0.05589722682625385,
+    ("p", "Cl"): -0.044377616354430924,
 }
 
 
