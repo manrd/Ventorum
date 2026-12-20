@@ -110,7 +110,6 @@ def test_llt_batch_chunks_equal_one_stack(case, monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         one_stack = solver.solve_sweep(ac, base, st, ALPHAS)
-        has_cap = hasattr(core, "_LLT_BATCH_BYTES")
         stacks = []
         real_solve = np.linalg.solve
 
@@ -118,15 +117,15 @@ def test_llt_batch_chunks_equal_one_stack(case, monkeypatch):
             stacks.append(np.shape(a))
             return real_solve(a, b)
 
-        monkeypatch.setattr(core, "_LLT_BATCH_BYTES", 1, raising=False)
+        # The constant must exist: without it the chunking is gone.
+        monkeypatch.setattr(core, "_LLT_BATCH_BYTES", 1)
         monkeypatch.setattr(np.linalg, "solve", recording_solve)
         chunked = solver.solve_sweep(ac, base, st, ALPHAS)
         monkeypatch.undo()
     for r, s in zip(chunked, one_stack):
         _assert_same_result(r, s)
-    if has_cap:
-        n = stacks[0][-1]
-        assert stacks == [(1, n, n)] * ALPHAS.size
+    n = stacks[0][-1]
+    assert stacks == [(1, n, n)] * ALPHAS.size
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
