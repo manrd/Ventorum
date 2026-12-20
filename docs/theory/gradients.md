@@ -401,7 +401,10 @@ projected on it, so `A`, `B sigma` and the Trefftz factors change with alpha, be
 h. Their derivatives are central differences of the assembly in float64 (the panel
 kernels and the mesh do not change with the condition), assembled on the host for
 every backend so that the precision of the production solve does not enter the
-differences. The far-field switch is a non-smooth choice between the exact and the
+differences. The relative step is 1e-5: the truncation error falls as the square of
+the step, while the round-off of a difference of float64 entries grows as eps / step
+(and the LU solve of the adjoint amplifies it), so a smaller step is less accurate,
+not more. The far-field switch is a non-smooth choice between the exact and the
 far formula: a pair that crosses it inside the step would difference two formulas.
 The near/far choice of every pair (body, mirror, ground images, wake strip panels and
 their images) is therefore frozen at the base geometry on both sides of the

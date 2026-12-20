@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -235,6 +236,27 @@ def test_panel_gradients_gpu_float32() -> None:
         for w in wrt:
             diff = abs(on_gpu.jacobian[o][w] - on_cpu.jacobian[o][w])
             assert diff <= 1e-3 * max(scale, 1e-12), (o, w, diff, scale)
+
+
+def test_assembly_step_is_not_round_off_limited() -> None:
+    """The assembly step of the ground differences is 1e-5 relative.
+
+    The difference of the float64 assembly has a truncation error of order
+    step^2 and a round-off floor of order eps / step, amplified by the LU
+    solve. On the measured ladder of the gradient (h=0.5 m, beta 3 deg,
+    6 x 5 half mesh, all outputs and inputs) the largest relative change
+    between consecutive steps grows from 1e-7 at 1e-5 to 1.5e-6 at 3e-7:
+    below 1e-5 the round-off dominates. The theory page states both terms.
+    """
+    import ventorum.sensitivity.panel3d_adjoint as p3a
+
+    assert p3a._ASSEMBLY_STEP == 1e-5
+    manual = (Path(__file__).resolve().parents[1] / "docs" / "theory" / "gradients.md").read_text(
+        encoding="utf-8")
+    section = manual.split("### 3D panel solver (flight-condition inputs)")[1].split("\n### ")[0]
+    section = " ".join(section.split())
+    assert "square of the step" in section
+    assert "eps / step" in section
 
 
 def _production_values(ac, cond, st) -> dict:

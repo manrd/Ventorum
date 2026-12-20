@@ -104,8 +104,15 @@ _GROUND_INPUTS = ("alpha", "beta", "h")
 _STEP_ANGLE = 1.0e-4
 _STEP_RELATIVE = 1.0e-4
 
-#: Relative step of the assembly differences in ground effect.
-_ASSEMBLY_STEP = 1.0e-6
+#: Relative step of the assembly differences in ground effect. The
+#: difference of the float64 assembly has a truncation error of order
+#: step^2 and a round-off floor of order eps / step (amplified by the LU
+#: solve). Measured on a ground case (h=0.5 m, beta 3 deg, 6 x 5 half
+#: mesh), the largest relative change of the gradient between consecutive
+#: steps of a ladder is 8e-8 from 1e-4 to 3e-5, 1e-7 to 1e-5, 3e-7 to
+#: 3e-6, 7e-7 to 1e-6 and 1.5e-6 to 3e-7: below 1e-5 the round-off grows
+#: as 1/step. The truncation at 1e-5 is below the round-off.
+_ASSEMBLY_STEP = 1.0e-5
 
 
 def _check_panel_names(outputs: Any, wrt: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -798,10 +805,12 @@ def _ground_system_derivative(unit: PanelSolver, condition: FlightCondition, nam
     """Return dA/dx and d(source sums)/dx of a ground system by central differences.
 
     The panel kernels are smooth in the plane offset and in the attitude, so
-    a central difference of the float64 assembly is accurate to the square of
-    the step. The far-field mask is frozen at *base_cfg* (the base
-    condition), so a pair that is within the step of its switch keeps the
-    formula of the base geometry.
+    the truncation error of a central difference of the float64 assembly is
+    of order step^2. The round-off is of order eps / step per entry, and the
+    LU solve of the adjoint amplifies it: the step (_ASSEMBLY_STEP) is large
+    enough that the round-off stays below the truncation. The far-field mask
+    is frozen at *base_cfg* (the base condition), so a pair that is within
+    the step of its switch keeps the formula of the base geometry.
     """
     x0 = float(getattr(condition, name))
     scale = 1.0 if name in ("alpha", "beta") else max(abs(x0), 1.0e-2)
