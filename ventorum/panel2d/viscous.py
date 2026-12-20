@@ -116,6 +116,15 @@ COLD_START_BUDGET = 200
 #: that value with a margin of about 1.3. It is also above the former budget of the whole angle (250),
 #: so a step that the former budget allowed is not cut.
 STEP_BUDGET = 300
+#: Cap of the total work of the continuation path of one angle: PATH_STEP_ITERATIONS per step plus
+#: PATH_ITERATIONS_BASE [-]. Each step of the path has its own budget, so a far angle (a path to
+#: 89 deg has 45 steps) can spend a new STEP_BUDGET on every step. The cap allows 25 Newton
+#: iterations per step on average, far above the sample of free-air far angles and sections: the
+#: largest converging path used 434 iterations (NACA 2412, 200 panels, 24 deg, 22 steps), the
+#: largest path of the sample 1334 (NACA 2412, 200 panels, 40 deg, does not converge). It is a code
+#: setting, like the factor 20 of the deflection path of :func:`solve_viscous_flapped`. 0 removes it.
+PATH_STEP_ITERATIONS = 25
+PATH_ITERATIONS_BASE = 250
 # Keep the former shared limit as a private control for the failure-cost tests.
 # It can stop a converging path. No solver setting selects it.
 _SHARE_PATH_BUDGET = False
@@ -2120,7 +2129,9 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     ``step_budget`` of the stop rules; the solves at the angle itself use
     the budget of the angle. A stage of the path that fails (budget used
     up, or no convergence) is named in a note of the angle, and the cold
-    start at the angle follows.
+    start at the angle follows. The whole path has a total work cap of
+    PATH_STEP_ITERATIONS per step plus PATH_ITERATIONS_BASE: a far angle
+    would otherwise spend a new step budget on every step.
 
     Even a long path needs only its final solve to fit the remaining
     angle budget. The number of intermediate steps gives no lower bound
@@ -2199,7 +2210,15 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
         if r0 is not None and r0.converged:
             prev = (s0, r0.state)
             setup, res = s0, r0
+            # Total work cap of the path (see PATH_STEP_ITERATIONS). It counts the work of the
+            # zero-lift cold start and of the steps. A cap before a step keeps a converged last step.
+            path_cap = PATH_STEP_ITERATIONS * n + PATH_ITERATIONS_BASE if ctl is not None else 0
             for k in range(1, n + 1):
+                if path_cap and ctl.path_iterations >= path_cap:
+                    _path_note(ctl, f"the continuation path reached its work cap of {path_cap} "
+                               "Newton iterations")
+                    res = None
+                    break
                 if ctl is not None and ctl.long_path and ctl.remaining() < n - k + 1:
                     _path_note(ctl, f"the work budget cannot cover the remaining {n - k + 1} steps "
                                "even at one Newton iteration per step")
