@@ -211,9 +211,14 @@ def _refuse_fixed_control_points(lattice: Any) -> None:
         return
     low, high = float(np.min(ratio)), float(np.max(ratio))
     low_dev, high_dev = low - 1.0, high - 1.0
+    if low_dev == high_dev:
+        deviation = f"the deviation a0/(2 pi) minus 1 is {low_dev:.6g}"
+    else:
+        deviation = (f"the deviation a0/(2 pi) minus 1 is from {low_dev:.6g} to "
+                     f"{high_dev:.6g}")
     raise GradientScopeError(
         "The V1 adjoint does not support fixed_control_points=True with a section lift slope "
-        f"other than 2 pi (a0/(2 pi) minus 1 from {low_dev:.6g} to {high_dev:.6g}): the "
+        f"other than 2 pi ({deviation}): the "
         "coupling assembles the raw influence matrix "
         "while the fixed-point reference model recomputes the control points from the section "
         "slope, so the adjoint would not be the derivative of the production matrix. Use "

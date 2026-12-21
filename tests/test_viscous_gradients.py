@@ -603,6 +603,22 @@ def test_fixed_control_points_refusal_shows_small_deviation() -> None:
     assert "1e-09" in message
 
 
+def test_fixed_control_points_refusal_states_single_deviation_as_a_value() -> None:
+    """One shared slope deviation is printed as one value, not as a range."""
+    settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
+                           fixed_control_points=True)
+    wing = make_wing()
+    for section in wing.sections:
+        section.airfoil = LinearAirfoil(a0=2.0 * np.pi * (1.0 + 1.0e-9))
+    with pytest.raises(GradientScopeError, match="fixed_control_points") as info:
+        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                     outputs=("CL",), wrt=("alpha",), coupling="v1",
+                     polars=make_slope_polar(), tol=1e-13)
+    message = str(info.value)
+    assert "a0/(2 pi) minus 1 is 1e-09" in message
+    assert "from 1e-09 to 1e-09" not in message
+
+
 @pytest.mark.slow
 def test_fixed_control_points_default_slope_matches_central_differences() -> None:
     """Fixed control points with the default 2 pi section slope match central differences."""
