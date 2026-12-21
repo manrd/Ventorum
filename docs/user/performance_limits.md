@@ -490,7 +490,7 @@ symmetric.
 | --- | --- | --- |
 | vlm | 2 | 16 |
 | linear | 4 | 32 |
-| nonlinear | 2 | 16 |
+| nonlinear | 11 | 88 |
 | panel3d | 4 | 32 |
 
 The counts come from the code, from the arrays that are alive together at the
@@ -506,12 +506,26 @@ peak, not from a fit:
   the limit, and the batch warns with its own count of 7 per case. The
   warning of either path is conservative when the work space is not larger
   than the limit, and the solve continues (owner decision: warn and solve).
-- `nonlinear`: the Jacobian and its LU copy. The solve works in blocks of
-  target rows (block size `_LLT_BLOCK_ROWS` in `ventorum.solvers.core`): it
-  evaluates a block of the velocity tensor, builds the Jacobian rows and the
-  state vectors block by block, and does not keep the full velocity tensor
-  or the Newton temporaries. The block and the state vectors grow with n,
-  not with n squared, so the count is 2.
+- `nonlinear`: the default path uses the velocity tensor (3), the two
+  velocity contractions `vn` and `va` (2), the two Jacobian terms `dwxn` and
+  `dalpha` (2), the two products of the Jacobian and the Jacobian itself (3).
+  The code count is 10, but the measured slope between 2000 and 4000 unknowns
+  is 10.01 matrices: the estimate was exact, not an upper bound. One more
+  matrix keeps it an upper bound: 11 matrices, 88 bytes per unknown squared.
+  With `SolverSettings.nonlinear_low_memory=True` the solve works in blocks
+  of target rows (block size `_LLT_BLOCK_ROWS` in `ventorum.solvers.core`):
+  it evaluates a block of the velocity tensor, builds the Jacobian rows and
+  the state vectors block by block, and keeps the Jacobian and its LU copy.
+  The estimate is 2 matrices, 16 bytes per unknown squared
+  (`NONLINEAR_LOW_MEMORY_MATRICES`). That count is the coefficient of n
+  squared: the O(n) state vectors and one block add a linear term of about 3
+  bytes per unknown squared at n = 500 (measured peak 19.15 bytes per unknown
+  squared, 19.7 percent above 16). The default path is the fast one. The
+  low-memory path makes bit-identical results, but it is slower: about 1.53 to
+  1.63 times at 500 to 4000 unknowns and 6.3 to 6.7 times on a post-stall
+  case. Use it only when the host memory of the default solve is too large.
+  When the default nonlinear estimate is above the memory limit, the warning
+  names the option and its cost.
 - `panel3d`: the largest measured group is the Trefftz strip terms (about 3.5
   n-by-n arrays: the distance matrix, its denominator and the two returned
   arrays), next to the body system, its work copy (the LU factors), the wake

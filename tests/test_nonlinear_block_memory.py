@@ -20,8 +20,10 @@ import pytest
 
 import ventorum as vt
 from ventorum.aero.system import freestream_direction, ground_plane_from_condition
+from ventorum.core.errors import InputError
 from ventorum.solvers import core
 from ventorum.solvers.factory import make_solver
+from ventorum.utils.validation import validate_solver_settings
 
 FOLD_DEG = np.array([-30., -20., -14., -10., -6., -2., 2., 6., 10., 12., 13., 14., 16., 18., 20., 22., 25., 30.])
 FOLD_CL = np.array([-1.0, -0.9, -0.7, -0.5, -0.3, -0.05, 0.25, 0.6, 1.0, 1.2, 1.25, 0.6, 0.55, 0.55, 0.6, 0.7, 0.9, 1.1])
@@ -105,10 +107,16 @@ def _assert_same(a, b, path: str = "root", seen: set | None = None) -> None:
 
 
 @pytest.mark.parametrize("case", ["plain", "swept", "ground", "beta", "rates", "stall"])
-def test_blockwise_nonlinear_solve_matches_full_tensor_bits(case):
-    """The blockwise solve gives the same bits as the explicit full-tensor solve."""
+def test_blockwise_nonlinear_solve_matches_full_tensor_bits(case, monkeypatch):
+    """The blockwise solve gives the same bits as the explicit full-tensor solve.
+
+    A block size smaller than the unknown count makes the solve use several
+    blocks, so a wrong block boundary or a wrong diagonal column fails here.
+    """
     p = 20
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, use_symmetry=True, max_iterations=60)
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 3)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, use_symmetry=True, max_iterations=60,
+                                 nonlinear_low_memory=True)
     airfoil = _stall_polar() if case == "stall" else None
     wing = _wing(p, airfoil=airfoil, twist=-0.04, sweep_deg=12.0 if case == "swept" else 0.0)
     alpha = np.radians(17.0) if case == "stall" else np.radians(2.5)
@@ -127,7 +135,7 @@ def test_blockwise_nonlinear_solve_matches_full_tensor_bits(case):
     wd = freestream_direction(condition.alpha, condition.beta)
     Vt = core.llt_velocity_tensors(lattice, umap, wd[None, :], [ground])[0]
     ref = core.solve_llt_nonlinear(lattice, condition, ground, use_symmetry=use_sym, Vt=Vt)
-    out = core.solve_llt_nonlinear(lattice, condition, ground, use_symmetry=use_sym)
+    out = core.solve_llt_nonlinear(lattice, condition, ground, use_symmetry=use_sym, low_memory=True)
     for x, y in zip(ref[:2], out[:2]):
         np.testing.assert_array_equal(x, y)
     info_ref, info_out = ref[2], out[2]
@@ -144,7 +152,8 @@ def test_small_block_size_keeps_every_field_bit_identical(monkeypatch, block):
     p = 20
     wing = _wing(p, airfoil=_stall_polar(), twist=-0.04, sweep_deg=8.0)
     condition = vt.FlightCondition(V_inf=40.0, alpha=np.radians(17.0), beta=0.05)
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, use_symmetry=False, max_iterations=60)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, use_symmetry=False, max_iterations=60,
+                                 nonlinear_low_memory=True)
     ac = vt.Aircraft(surfaces=[wing])
     ac.compute_reference_values()
     solver = make_solver("nonlinear")
@@ -155,7 +164,7 @@ def test_small_block_size_keeps_every_field_bit_identical(monkeypatch, block):
     Vt = core.llt_velocity_tensors(lattice, umap, wd[None, :], [None])[0]
     ref = core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=False, Vt=Vt)
     monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", block)
-    out = core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=False)
+    out = core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=False, low_memory=True)
     for x, y in zip(ref[:2], out[:2]):
         np.testing.assert_array_equal(x, y)
     assert ref[2].converged == out[2].converged
@@ -170,7 +179,8 @@ def test_nonlinear_solve_does_not_build_the_full_velocity_tensor(monkeypatch):
 
     wing = _wing(20, airfoil=_stall_polar(), twist=-0.03)
     condition = vt.FlightCondition(V_inf=35.0, alpha=np.radians(10.0))
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=20, max_iterations=40)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=20, max_iterations=40,
+                                 nonlinear_low_memory=True)
     ac = vt.Aircraft(surfaces=[wing])
     ac.compute_reference_values()
     solver = make_solver("nonlinear")
@@ -188,11 +198,42 @@ def test_nonlinear_solve_does_not_build_the_full_velocity_tensor(monkeypatch):
     assert g.shape == (lattice.n_panels,) and alpha.shape == (lattice.n_strips,) and info.converged
 
 
+def test_default_nonlinear_solve_uses_the_full_velocity_tensor(monkeypatch):
+    """The default single solve calls the full-tensor builder and no blockwise one."""
+    import ventorum.solvers.nonlinear as nonlinear
+
+    wing = _wing(20, airfoil=_stall_polar(), twist=-0.03)
+    condition = vt.FlightCondition(V_inf=35.0, alpha=np.radians(10.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=20, max_iterations=40)
+    assert settings.nonlinear_low_memory is False
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    solver = make_solver("nonlinear")
+    rp = ac.moment_reference()
+    lattice = solver.build(ac, settings, condition, None, rp)
+    calls = []
+    real = nonlinear.llt_velocity_tensors
+
+    def recording(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the blockwise influence must not be built on the default path")
+
+    monkeypatch.setattr(nonlinear, "llt_velocity_tensors", recording)
+    monkeypatch.setattr(nonlinear, "_llt_velocity_blocks", forbidden)
+    g, alpha, info = solver.solve_circulation(lattice, condition, settings, None, None)
+    assert calls == [1]
+    assert g.shape == (lattice.n_panels,) and alpha.shape == (lattice.n_strips,) and info.converged
+
+
 def test_single_ground_sideslip_and_rates_paths_match_between_block_sizes(monkeypatch):
     """The single solve paths give the same bits with two block sizes."""
     p = 16
     wing = _wing(p, airfoil=_stall_polar(), twist=-0.02)
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, max_iterations=50)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, max_iterations=50,
+                                 nonlinear_low_memory=True)
     ac = vt.Aircraft(surfaces=[wing])
     ac.compute_reference_values()
     solver = make_solver("nonlinear")
@@ -214,7 +255,8 @@ def test_sweep_and_batch_match_between_block_sizes(monkeypatch):
     """The sweep and the batch paths give the same bits with two block sizes."""
     p = 16
     wing = _wing(p, airfoil=_stall_polar())
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, max_iterations=60)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, max_iterations=60,
+                                 nonlinear_low_memory=True)
     ac = vt.Aircraft(surfaces=[wing])
     ac.compute_reference_values()
     solver = make_solver("nonlinear")
@@ -241,7 +283,8 @@ def test_seeded_and_hysteresis_paths_match_between_block_sizes(monkeypatch):
         vt.WingSection(1.0, 1.0, airfoil=_fold_airfoil())])])
     fold.compute_reference_values()
     solver = make_solver("nonlinear")
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=12, max_iterations=80, tolerance=1e-8)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=12, max_iterations=80, tolerance=1e-8,
+                                 nonlinear_low_memory=True)
     seeded_settings = settings.clone()
     seeded_settings.asymmetric_seed = 0.1
     alphas = np.radians(np.array([6.0, 10.0, 14.0, 18.0]))
@@ -255,6 +298,65 @@ def test_seeded_and_hysteresis_paths_match_between_block_sizes(monkeypatch):
         hyst_small = solver.solve_sweep(fold, vt.FlightCondition(V_inf=30.0), settings, alphas, hysteresis=True)
     _assert_same(seeded_ref, seeded_small)
     _assert_same(hyst_ref, hyst_small)
+
+
+def test_nonlinear_low_memory_option_is_a_boolean_setting():
+    """The option is False by default, clones, and refuses a non-boolean value."""
+    settings = vt.SolverSettings()
+    assert settings.nonlinear_low_memory is False
+    on = vt.SolverSettings(solver_type="nonlinear", nonlinear_low_memory=True)
+    assert on.clone().nonlinear_low_memory is True
+    validate_solver_settings(settings)
+    validate_solver_settings(on)
+    for bad in (1, 0, "true", None):
+        broken = vt.SolverSettings()
+        broken.nonlinear_low_memory = bad
+        with pytest.raises(InputError, match="nonlinear_low_memory"):
+            validate_solver_settings(broken)
+
+
+def test_low_memory_option_matches_default_bits_on_every_path():
+    """The option on gives the same bits as the default on single, sweep, batch and seeded paths."""
+    p = 12
+    wing = _wing(p, airfoil=_stall_polar(), twist=-0.02)
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    solver = make_solver("nonlinear")
+    plain = vt.SolverSettings(solver_type="nonlinear", n_panels=p, max_iterations=50)
+    low = plain.clone()
+    low.nonlinear_low_memory = True
+    condition = vt.FlightCondition(V_inf=35.0, alpha=np.radians(6.0))
+    rp = ac.moment_reference()
+    lattice = solver.build(ac, plain, condition, None, rp)
+    _assert_same(solver.solve(ac, condition, plain), solver.solve(ac, condition, low))
+    alphas = np.radians(np.array([0.0, 4.0, 8.0]))
+    cond = vt.FlightCondition(V_inf=30.0)
+    batch_conditions = [vt.FlightCondition(V_inf=30.0, alpha=float(a)) for a in alphas]
+    for a, b in zip(solver.solve_sweep(ac, cond, plain, alphas),
+                    solver.solve_sweep(ac, cond, low, alphas)):
+        _assert_same(a, b)
+    for a, b in zip(solver.solve_batch(lattice, batch_conditions, plain, ac.S_ref, ac.b_ref, ac.c_ref),
+                    solver.solve_batch(lattice, batch_conditions, low, ac.S_ref, ac.b_ref, ac.c_ref)):
+        _assert_same(a, b)
+    fold = vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=4.0, sections=[
+        vt.WingSection(0.0, 1.0, airfoil=_fold_airfoil()),
+        vt.WingSection(1.0, 1.0, airfoil=_fold_airfoil())])])
+    fold.compute_reference_values()
+    fold_alphas = np.radians(np.array([6.0, 10.0, 14.0, 18.0]))
+    seeded_plain = vt.SolverSettings(solver_type="nonlinear", n_panels=12, max_iterations=80, tolerance=1e-8)
+    seeded_low = seeded_plain.clone()
+    seeded_low.nonlinear_low_memory = True
+    seeded_plain.asymmetric_seed = 0.1
+    seeded_low.asymmetric_seed = 0.1
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        a = solver.solve(fold, vt.FlightCondition(V_inf=30.0, alpha=np.radians(14.0)), seeded_plain)
+        b = solver.solve(fold, vt.FlightCondition(V_inf=30.0, alpha=np.radians(14.0)), seeded_low)
+        _assert_same(a, b)
+        ha = solver.solve_sweep(fold, vt.FlightCondition(V_inf=30.0), seeded_plain, fold_alphas, hysteresis=True)
+        hb = solver.solve_sweep(fold, vt.FlightCondition(V_inf=30.0), seeded_low, fold_alphas, hysteresis=True)
+    for x, y in zip(ha, hb):
+        _assert_same(x, y)
 
 
 _MEASURE_CHILD = """
@@ -287,7 +389,8 @@ def wing(count):
 
 
 vt.analyze(wing(8), condition=condition, settings=vt.SolverSettings(solver_type="nonlinear", n_panels=8))
-settings = vt.SolverSettings(solver_type="nonlinear", n_panels=target, max_iterations=10)
+settings = vt.SolverSettings(solver_type="nonlinear", n_panels=target, max_iterations=10,
+                             nonlinear_low_memory=True)
 ac = vt.Aircraft(surfaces=[wing(target)])
 ac.compute_reference_values()
 solver = make_solver("nonlinear")
@@ -301,7 +404,7 @@ if mode == "old":
     Vt = core.llt_velocity_tensors(lattice, umap, wake_dir[None, :], [None])[0]
     core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=True, Vt=Vt)
 else:
-    core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=True)
+    core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=True, low_memory=True)
 peak = tracemalloc.get_traced_memory()[1]
 tracemalloc.stop()
 print("RESULT", umap.n, peak)

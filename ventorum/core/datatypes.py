@@ -1863,6 +1863,24 @@ class SolverSettings:
         (:data:`ventorum.core.trust.CONDITION_NUMBER_WARNING`): about 10 of
         the 16 significant float64 digits of the circulation can be lost.
         Default False: the solve path and the results do not change.
+    nonlinear_low_memory : bool
+        If True, the nonlinear lifting line on the CPU uses the blockwise
+        form of the velocity-tensor influence (block size
+        ``_LLT_BLOCK_ROWS`` in ``ventorum.solvers.core``) for the single
+        solve, the sweep, the batch, the chunked sweep and the CPU fallback of
+        the GPU nonlinear solve. The default False path keeps the full
+        velocity tensor and its Newton temporaries: its memory estimate is 11
+        dense float64 matrices (88 bytes per unknown squared; the measured
+        host peak is about 80 bytes per unknown squared). The option True path
+        keeps the Jacobian and its LU copy: its estimate is 2 matrices (16
+        bytes per unknown squared; the measured slope is 16.2 to 16.5 bytes
+        per unknown squared at large n, with the O(n) state arrays adding
+        about 3 bytes per unknown squared at n = 500). The option True path
+        gives bit-identical results, but it is slower: 1.53 to 1.63 times in
+        wall time at 500 to 4000 unknowns and 6.3 to 6.7 times on a post-stall
+        case (measured on a shared 12-core machine). Use it only when the host
+        memory of the default solve is too large. The other solvers ignore it.
+        Default False: the fast path and its results do not change.
     """
 
     solver_type: Literal["auto", "vlm", "linear", "nonlinear", "fourier"] | str = "auto"
@@ -1887,6 +1905,7 @@ class SolverSettings:
     panel_ground_solver: str = "auto"
     panel_gust_froude_krylov: bool = False
     report_condition: bool = False
+    nonlinear_low_memory: bool = False
 
     def clone(self) -> SolverSettings:
         """Fast explicit clone.
@@ -1919,6 +1938,7 @@ class SolverSettings:
             panel_ground_solver=self.panel_ground_solver,
             panel_gust_froude_krylov=self.panel_gust_froude_krylov,
             report_condition=self.report_condition,
+            nonlinear_low_memory=self.nonlinear_low_memory,
         )
 
     def __copy__(self) -> SolverSettings:

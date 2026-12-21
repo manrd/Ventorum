@@ -914,8 +914,9 @@ def test_gpu_nonlinear_fallback_stall_18_deg_is_blockwise_and_equals_cpu(gpu_dev
 
     The wing and the polar are the study case: tapered wing, root chord 2 m,
     tip chord 1 m, twist -0.05 rad, polar stalling at 12 deg, alpha 18 deg,
-    symmetric, float32 GPU. The GPU hands the case to the CPU. A small block
-    size makes the CPU fallback use several blocks.
+    symmetric, float32 GPU. The GPU hands the case to the CPU. The option
+    ``nonlinear_low_memory=True`` selects the blockwise CPU solve, and a small
+    block size makes the fallback use several blocks.
     """
     from ventorum.solvers import core
     import ventorum.solvers.nonlinear as nonlinear
@@ -935,7 +936,8 @@ def test_gpu_nonlinear_fallback_stall_18_deg_is_blockwise_and_equals_cpu(gpu_dev
                   vt.WingSection(y_frac=1.0, chord=1.0, x_le=0.25, twist=-0.05, airfoil=polar)],
     )
     condition = vt.FlightCondition(V_inf=50.0, alpha=np.radians(18.0))
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=32, use_symmetry=True)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=32, use_symmetry=True,
+                                 nonlinear_low_memory=True)
     monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 7)
     gpu.set_device("cpu")
     gpu.set_precision("float32")

@@ -163,6 +163,15 @@ def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
                         use_symmetry and bool(model.symmetric), store=False).n
 
 
+def _nonlinear_low_memory(settings: SolverSettings, solver_name: str) -> bool:
+    """Return True when the nonlinear lifting-line low-memory option is on.
+
+    Only the nonlinear lifting line reads ``settings.nonlinear_low_memory``;
+    the other solvers ignore the option.
+    """
+    return solver_name == "nonlinear" and bool(getattr(settings, "nonlinear_low_memory", False))
+
+
 def _memory_ground(lattice: VortexLattice, condition: FlightCondition,
                    ground: GroundPlane | None, ref_point: np.ndarray | None) -> GroundPlane | None:
     """Return the ground plane of the memory check, as the solve derives it.
@@ -673,7 +682,7 @@ class LatticeSolver(BaseSolver):
         check_solve_memory(
             _unknown_count(lattice, condition, _memory_ground(lattice, condition, ground, ref_point),
                            settings),
-            self.name)
+            self.name, low_memory=_nonlinear_low_memory(settings, self.name))
         if aircraft.bodies:
             from ventorum.bodies.lattice import bind_bodies
 
@@ -736,9 +745,10 @@ class LatticeSolver(BaseSolver):
         validate_solver_settings(settings)
         n_unknowns = _unknown_count(lattice, condition,
                                     _memory_ground(lattice, condition, ground, ref_point), settings)
-        check_solve_memory(n_unknowns, self.name)
+        low_memory = _nonlinear_low_memory(settings, self.name)
+        check_solve_memory(n_unknowns, self.name, low_memory=low_memory)
         with solve_threads(lattice.n_panels), memory.allocation_guard(
-                "dense lattice solve", dense_work_bytes(n_unknowns, self.name)):
+                "dense lattice solve", dense_work_bytes(n_unknowns, self.name, low_memory=low_memory)):
             return self._solve_lattice(
                 lattice, condition, settings, S_ref, b_ref, c_ref,
                 ground=ground, ref_point=ref_point, gamma0=gamma0, main_surface=main_surface,
@@ -1328,7 +1338,7 @@ class LatticeSolver(BaseSolver):
         check_solve_memory(
             max(_unknown_count(lattice, c, _memory_ground(lattice, c, g, ref_point), settings)
                 for c, g in zip(conditions, explicit)),
-            self.name, batch=True)
+            self.name, batch=True, low_memory=_nonlinear_low_memory(settings, self.name))
         gpu_reason = None
         if not _cpu_only:
             gpu_results, gpu_reason = self._gpu_batch(

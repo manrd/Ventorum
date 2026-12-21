@@ -172,6 +172,29 @@ limit the rating within these ranges. Compare with `solver="vlm"` for
 strong sweep, low aspect ratio or a crank. Prefer the vortex lattice for
 winglets or chordwise loads.
 
+### Low-memory nonlinear solve
+
+The default nonlinear lifting line on the CPU is the fast path: it keeps the
+full velocity tensor and its Newton temporaries. Its memory estimate is 11
+dense matrices, 88 bytes per unknown squared (measured host peak about 80
+bytes per unknown squared). When that host memory is too large for the
+machine, set `SolverSettings.nonlinear_low_memory=True`. The single solve,
+the sweep, the batch, the chunked sweep and the CPU fallback of the GPU
+nonlinear solve then evaluate the influence in blocks of target rows
+(`_LLT_BLOCK_ROWS` in `ventorum.solvers.core`) and keep only the Jacobian and
+its LU copy. The estimate is 2 dense matrices, 16 bytes per unknown squared
+(measured slope 16.2 to 16.5 bytes per unknown squared at large n; the O(n)
+state arrays add about 3 bytes per unknown squared at n = 500). The results
+are bit-identical to the default results, but the path is slower: about 1.53
+to 1.63 times in wall time at 500 to 4000 unknowns and 6.3 to 6.7 times on a
+post-stall case (measured on a shared 12-core machine). Use it only when the
+default solve does not fit in host memory. The other solvers ignore the
+option, and the warning of the default path above the memory limit names it.
+
+```python
+settings = vt.SolverSettings(solver_type="nonlinear", nonlinear_low_memory=True)
+```
+
 ### Multiple solutions near stall
 
 Past the maximum lift the steady equations can have more than one

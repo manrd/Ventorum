@@ -711,12 +711,17 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   matrices of the cases and their LU copy). The single count is the entry
 #:   of ``DENSE_WORK_MATRICES``; ``DENSE_WORK_MATRICES_BATCH`` adds the batch
 #:   count.
-#: * ``nonlinear``: the Jacobian and its LU copy in
-#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The solve works in
-#:   blocks of target rows (block size ``_LLT_BLOCK_ROWS``) and keeps the
-#:   velocity tensor, ``vn``, ``va``, ``dwxn``, ``dalpha`` and their
-#:   temporaries block by block only. The block and the state vectors grow
-#:   with n, not with n squared, so the count is 2.
+#: * ``nonlinear``: the velocity tensor (3), ``vn`` and ``va`` (2), ``dwxn``
+#:   and ``dalpha`` (2), the two Jacobian products and the Jacobian (3) in
+#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The code count is 10,
+#:   but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
+#:   the estimate was exact, not an upper bound. One more matrix keeps it an
+#:   upper bound. With ``SolverSettings.nonlinear_low_memory=True`` the
+#:   blockwise solve keeps only the Jacobian and its LU copy
+#:   (:data:`NONLINEAR_LOW_MEMORY_MATRICES` = 2, 16 bytes per unknown
+#:   squared). That count is the coefficient of n squared: the O(n) state
+#:   vectors and one block add about 3 bytes per unknown squared at n = 500
+#:   (measured peak 19.15 bytes per unknown squared, 19.7 percent above 16).
 #: * ``panel3d``: at the measured peak, the Trefftz strip terms of
 #:   :func:`ventorum.panel3d.post._trefftz_strip_terms` hold about 3.5 n-by-n
 #:   arrays (the distance matrix, its denominator and the two returned
@@ -729,9 +734,16 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 DENSE_WORK_MATRICES = {
     "vlm": 2,
     "linear": 4,
-    "nonlinear": 2,
+    "nonlinear": 11,
     "panel3d": 4,
 }
+
+#: Dense float64 work arrays [count] of the nonlinear lifting-line low-memory
+#: path (``SolverSettings.nonlinear_low_memory=True``): the Jacobian and its
+#: LU copy, 2 arrays, 16 bytes per unknown squared. The count is the
+#: coefficient of n squared; the O(n) state vectors and one block of the
+#: velocity tensor add about 3 bytes per unknown squared at n = 500.
+NONLINEAR_LOW_MEMORY_MATRICES = 2
 
 #: Dense float64 work arrays of the batch path [count]. The count is the
 #: same as :data:`DENSE_WORK_MATRICES` except for the linear lifting line:
@@ -745,7 +757,8 @@ DENSE_WORK_MATRICES_BATCH = {
 }
 
 
-def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: bool = False) -> int:
+def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: bool = False,
+                     low_memory: bool = False) -> int:
     """Return the estimated peak dense work space of one solve [bytes].
 
     Parameters
@@ -763,6 +776,10 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
     batch : bool, optional
         False (default) for one single solve, True for the batch path (see
         :data:`DENSE_WORK_MATRICES_BATCH`).
+    low_memory : bool, optional
+        False (default). True selects the low-memory count of the nonlinear
+        lifting line (:data:`NONLINEAR_LOW_MEMORY_MATRICES` = 2, 16 bytes per
+        unknown squared). The other solvers ignore it.
 
     Returns
     -------
@@ -784,6 +801,8 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
             f"Unknown solver {solver!r} for a memory estimate; "
             f"use one of {tuple(DENSE_WORK_MATRICES)}."
         ) from None
+    if low_memory and solver == "nonlinear":
+        n_matrices = NONLINEAR_LOW_MEMORY_MATRICES
     return int(itemsize) * int(n_unknowns) ** 2 * int(n_matrices)
 
 
@@ -825,7 +844,7 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
 
 
 def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None,
-                       batch: bool = False) -> None:
+                       batch: bool = False, low_memory: bool = False) -> None:
     """Warn when the dense work space of one solve is larger than the memory.
 
     The estimate is :func:`dense_work_bytes`: the dense arrays that the solver
@@ -836,7 +855,9 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     live in device memory. The other solves are checked against the physical
     memory with float64 arrays. The warning gives the estimate, the limit and
     the memory; the owner decided (decision of 2026-12-19: warn and solve
-    when memory is short) that the solve is not refused.
+    when memory is short) that the solve is not refused. For the default
+    nonlinear lifting-line estimate, the warning adds one sentence that names
+    the low-memory option.
 
     Parameters
     ----------
@@ -855,19 +876,29 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     batch : bool, optional
         False (default) for one single solve, True for the batch path (see
         :func:`dense_work_bytes`).
+    low_memory : bool, optional
+        False (default). True uses the low-memory nonlinear lifting-line
+        estimate (see :func:`dense_work_bytes`).
     """
     dev, limit, source, itemsize = _solve_memory_device(device, dtype)
-    memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
+    memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch, low_memory=low_memory)
     if memory > limit:
         from ventorum.utils.memory import warn_memory_short
 
         table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
+        count = NONLINEAR_LOW_MEMORY_MATRICES if (low_memory and solver == "nonlinear") else table[solver]
         precision = "float32" if itemsize == 4 else "float64"
         where = "device" if dev == "gpu" else "host"
+        hint = None
+        if solver == "nonlinear" and not low_memory:
+            hint = (
+                "The option nonlinear_low_memory=True needs about "
+                f"{8 * NONLINEAR_LOW_MEMORY_MATRICES} bytes per unknown squared and is slower."
+            )
         warn_memory_short(
             f"The {solver} solve with {int(n_unknowns)} unknowns "
-            f"({table[solver]} dense {precision} arrays in {where} memory)",
-            memory, limit, source)
+            f"({count} dense {precision} arrays in {where} memory)",
+            memory, limit, source, hint=hint)
 
 
 def _check_fourier_size(n_terms: int) -> None:
@@ -903,7 +934,8 @@ def _validate_solver_settings(ss: SolverSettings, *, panel_surfaces: Sequence[Li
     """Apply the shared checks to settings or to a direct panel or Fourier call."""
     _check_type("settings", ss, SolverSettings)
     for name in ("use_symmetry", "proportional_panels", "panel_estimate_mesh_error",
-                 "panel_scale_root_thickness", "panel_cache", "report_condition"):
+                 "panel_scale_root_thickness", "panel_cache", "report_condition",
+                 "nonlinear_low_memory"):
         _check_boolean(name, getattr(ss, name))
     from ventorum.solvers.factory import VALID_SOLVER_NAMES as valid_solvers, resolve_solver_type
     if str(ss.solver_type).lower() not in valid_solvers:

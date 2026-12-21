@@ -1244,6 +1244,7 @@ def solve_llt_nonlinear(
     Vt: np.ndarray | _LLTInfluenceBlocks | None = None,
     ref_point: np.ndarray | None = None,
     asymmetric_seed: float = 0.0,
+    low_memory: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
     """Solve the nonlinear lifting line with section polars (Newton's method).
 
@@ -1260,9 +1261,11 @@ def solve_llt_nonlinear(
 
     *Vt* is the velocity tensor per unknown of this case, shape (n, n, 3),
     if the caller has it (from :func:`llt_velocity_tensors`), or the
-    blockwise influence of :func:`_llt_velocity_blocks`; otherwise a
-    blockwise influence is built here. The solve keeps no full velocity
-    tensor: it evaluates the influence a block of target rows at a time.
+    blockwise influence of :func:`_llt_velocity_blocks`. If *Vt* is None,
+    *low_memory* selects the influence: False (default) builds the full
+    velocity tensor (the fast path); True builds the blockwise influence.
+    The blockwise solve keeps no full velocity tensor: it evaluates the
+    influence a block of target rows at a time.
 
     With body rates, ``V_inf`` becomes the local onset ``U_i`` of each strip
     (:func:`llt_onset`, rotation about *ref_point* [m]): ``W_i = U_i +
@@ -1295,7 +1298,10 @@ def solve_llt_nonlinear(
     umap = _unknown_map(lattice, condition, ground, use_symmetry)
     sd = _llt_strip_data(lattice, umap)
     if Vt is None:
-        Vt = _llt_velocity_blocks(lattice, umap, wd, ground)
+        if low_memory:
+            Vt = _llt_velocity_blocks(lattice, umap, wd, ground)
+        else:
+            Vt = llt_velocity_tensors(lattice, umap, wd[None, :], [ground])[0]
     dl, dA, n_vec, a_vec = sd["dl"], sd["area"], sd["normal"], sd["chord_dir"]
     strips = sd["strip"]
     groups = llt_strip_groups(lattice, umap)
@@ -1359,13 +1365,13 @@ def solve_llt_nonlinear(
         Vinf_rows = onset
         scale = np.sum(onset * onset, axis=1) * dA
 
-    def merit(r: np.ndarray) -> float:
-        return 0.5 * float(np.sum((r / scale) ** 2))
-
     if isinstance(Vt, _LLTInfluenceBlocks):
         influence = Vt
         n = umap.n
         uniform_vinf = Vinf_rows.shape[0] == 1
+
+        def merit(r: np.ndarray) -> float:
+            return 0.5 * float(np.sum((r / scale) ** 2))
 
         def dcl_block(alpha_b: np.ndarray, i0: int, i1: int) -> np.ndarray:
             if slopes is not None:
@@ -1590,6 +1596,9 @@ def solve_llt_nonlinear(
     converged = res < tolerance
     vn = np.einsum("ijk,ik->ij", Vt, n_vec)
     va = np.einsum("ijk,ik->ij", Vt, a_vec)
+
+    def merit(r: np.ndarray) -> float:
+        return 0.5 * float(np.sum((r / scale) ** 2))
 
     it = 0
     while not converged and it < max_iterations:

@@ -44,11 +44,12 @@ def _run_patched(monkeypatch, limit: int, call):
     return value, _memory_warnings(caught)
 
 
-def _lattice_solve(solver_name: str, symmetry: bool, condition=None):
+def _lattice_solve(solver_name: str, symmetry: bool, condition=None, *, nonlinear_low_memory: bool = False):
     """Solve one small lattice case; return (solve callable, unknown count, lattice)."""
     wing = _wing()
     condition = vt.FlightCondition(alpha=0.02) if condition is None else condition
-    settings = vt.SolverSettings(n_panels=6, use_symmetry=symmetry, max_iterations=10)
+    settings = vt.SolverSettings(n_panels=6, use_symmetry=symmetry, max_iterations=10,
+                                 nonlinear_low_memory=nonlinear_low_memory)
     aircraft = vt.Aircraft(surfaces=[wing])
     aircraft.compute_reference_values()
     solver = make_solver(solver_name)
@@ -198,6 +199,53 @@ def test_nonlinear_estimate_is_above_one_matrix():
     n = 100
     assert validation.DENSE_WORK_MATRICES["nonlinear"] > 1
     assert validation.dense_work_bytes(n, "nonlinear") > 8 * n**2
+    assert validation.dense_work_bytes(n, "nonlinear") == 88 * n**2
+    assert validation.NONLINEAR_LOW_MEMORY_MATRICES == 2
+    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == 16 * n**2
+
+
+def test_default_nonlinear_memory_warning_names_the_low_memory_option(monkeypatch):
+    """The default warning of the nonlinear lifting line names the low-memory option and its cost."""
+    solve, n_unknowns, _ = _lattice_solve("nonlinear", True)
+    work = validation.dense_work_bytes(n_unknowns, "nonlinear")
+    result, warned = _run_patched(monkeypatch, work - 1, solve)
+    assert result.converged
+    assert warned and f"{work} bytes" in str(warned[0].message)
+    hint = ("The option nonlinear_low_memory=True needs about 16 bytes per unknown squared "
+            "and is slower.")
+    assert hint in str(warned[0].message)
+
+
+@pytest.mark.parametrize("path", ["single", "batch"])
+def test_low_memory_nonlinear_estimate_uses_two_matrices(monkeypatch, path):
+    """With the option on, the check of the nonlinear solve uses 2 matrices and no suggestion."""
+    solve, n_unknowns, lattice = _lattice_solve("nonlinear", True, nonlinear_low_memory=True)
+    matrix = 8 * n_unknowns * n_unknowns
+    work = 2 * matrix
+    assert validation.dense_work_bytes(n_unknowns, "nonlinear", low_memory=True) == work
+    if path == "batch":
+        wing = _wing()
+        condition = vt.FlightCondition(alpha=0.02)
+        aircraft = vt.Aircraft(surfaces=[wing])
+        aircraft.compute_reference_values()
+        settings = vt.SolverSettings(solver_type="nonlinear", n_panels=6, use_symmetry=True, max_iterations=10,
+                                     nonlinear_low_memory=True)
+        solver = make_solver("nonlinear")
+        rp = aircraft.moment_reference()
+
+        def call():
+            return solver.solve_batch(lattice, [condition], settings,
+                                      aircraft.S_ref, aircraft.b_ref, aircraft.c_ref, ref_point=rp)
+    else:
+        call = solve
+    result, warned = _run_patched(monkeypatch, work, call)
+    assert result.converged if path == "single" else result[0].converged
+    assert not warned
+    result, warned = _run_patched(monkeypatch, work - 1, call)
+    assert result.converged if path == "single" else result[0].converged
+    assert warned and f"{work} bytes" in str(warned[0].message)
+    assert "nonlinear_low_memory=True" not in str(warned[0].message)
+    assert "2 dense float64 arrays" in str(warned[0].message)
 
 
 @pytest.mark.parametrize("symmetry", [True, False])
@@ -235,6 +283,25 @@ def test_warning_does_not_change_the_result(monkeypatch, solver):
     assert np.array_equal(patched.details["gamma"], plain.details["gamma"])
 
 
+def test_docs_describe_the_nonlinear_low_memory_option():
+    """The performance page and the nonlinear user page give the option and its cost."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    page = " ".join((root / "docs" / "user" / "performance_limits.md").read_text(encoding="utf-8").split())
+    solvers = " ".join((root / "docs" / "user" / "solvers.md").read_text(encoding="utf-8").split())
+    low = 8 * validation.NONLINEAR_LOW_MEMORY_MATRICES
+    default = 8 * validation.DENSE_WORK_MATRICES["nonlinear"]
+    for text in (page, solvers):
+        assert "nonlinear_low_memory" in text
+        assert f"{low} bytes per unknown squared" in text
+        assert f"{default} bytes per unknown squared" in text
+        assert "1.53 to 1.63" in text
+        assert "6.3 to 6.7" in text
+    assert "default" in page and "fast" in page
+    assert "bit-identical" in solvers
+
+
 def test_docs_work_space_table_matches_the_constants():
     """The table of docs/user/performance_limits.md comes from the code constants.
 
@@ -260,13 +327,16 @@ def test_docs_work_space_table_matches_the_constants():
 def test_work_space_constants_match_the_code_counts():
     """The work-space constants equal the array counts of the solver code.
 
-    These expected counts are stated from the code (the arrays that are
-    alive together at the peak), not taken from the constants or the docs
-    table, so a silent change of a count fails this test.
+    The default counts are stated from the code (the arrays that are alive
+    together at the peak), not taken from the constants or the docs table, so
+    a silent change of a count fails this test. The low-memory nonlinear count
+    is the two dense n by n arrays that the blockwise solve keeps (the
+    Jacobian and its LU copy); the slow slope test and the host-memory test
+    check that count against measurement.
     """
     from ventorum.solvers import core
 
-    expected = {"vlm": 2, "linear": 4, "nonlinear": 2, "panel3d": 4}
+    expected = {"vlm": 2, "linear": 4, "nonlinear": 11, "panel3d": 4}
     assert validation.DENSE_WORK_MATRICES == expected
     assert validation.DENSE_WORK_MATRICES_BATCH == {**expected, "linear": 7}
     # The linear batch count is the code estimate of core._llt_batch_case_bytes:
@@ -286,10 +356,16 @@ def test_work_space_constants_match_the_code_counts():
     Vt = core.llt_velocity_tensors(lattice, umap, np.array([[1.0, 0.0, 0.0]]), [None])[0]
     assert Vt.shape == (umap.n, umap.n, 3)
     assert expected["linear"] == Vt.shape[2] + 1
-    # The nonlinear code count: the Jacobian and its LU copy = 2. The
-    # velocity tensor, the contractions and the Newton temporaries are
-    # block arrays; the block and the state vectors grow with n, not n^2.
-    assert expected["nonlinear"] == 2
+    # The default nonlinear code count: the velocity tensor (3), vn and va
+    # (2), dwxn and dalpha (2), the two Jacobian products and the Jacobian
+    # (3) = 10, plus the one-matrix margin that keeps the estimate an upper
+    # bound (measured slope 10.01 matrices).
+    assert expected["nonlinear"] == 3 + 2 + 2 + 3 + 1
+    # The opt-in low-memory path keeps the Jacobian and its LU copy only.
+    assert validation.NONLINEAR_LOW_MEMORY_MATRICES == 2
+    n = 10
+    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == (
+        8 * n**2 * validation.NONLINEAR_LOW_MEMORY_MATRICES)
     assert int(core._LLT_BLOCK_ROWS) > 0
     # The VLM needs its influence matrix and the LU copy; the 3D panel peak
     # is 3.65 n^2 at 8002 panels, so 4 is an upper bound.
