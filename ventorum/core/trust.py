@@ -362,6 +362,19 @@ _PANEL3D_BODY_POTENTIAL_FLOW_NOTE = (
     "moment is larger than the moment of a real body, and a blunt base separates in real flow."
 )
 
+#: Threshold [-] of the small wing-body gap note in local panel sizes. Set from
+#: the mesh-pair spread measured by validation/panel3d_body_gap.py (the total
+#: lift coefficient change between two mesh levels against the gap): one local
+#: panel size.
+_PANEL3D_BODY_GAP_RATIO = 1.0
+
+#: Trust note of a 3D panel result with bodies when the wing-body gap is small [-].
+_PANEL3D_BODY_GAP_NOTE = (
+    "Small wing-body gap: the smallest wing-body gap is {ratio:.3g} local panel sizes "
+    "(below {threshold:g}). The result depends on the mesh at this gap: refine the wing "
+    "and body meshes and compare."
+)
+
 #: Dihedral root thickness scaling trust warning [-].
 PANEL3D_ROOT_SCALE_WARNING = (
     "The root thickness scaling is not verified above 75 deg dihedral (lift can change by more than 10 %)."

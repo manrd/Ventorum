@@ -109,6 +109,8 @@ from ventorum.core.trust import (
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
     PANEL3D_ROOT_SCALE_WARNING,
     PANEL3D_TOTAL_PANEL_CAP,
+    _PANEL3D_BODY_GAP_NOTE,
+    _PANEL3D_BODY_GAP_RATIO,
     _PANEL3D_BODY_POTENTIAL_FLOW_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_PREFIX,
@@ -1510,7 +1512,7 @@ def _build_geometry(
     # 3. Check mesh quality
     if bodies:
         all_names = [surf.name for surf in ac.surfaces] + [body.name for body in bodies]
-        _refuse_body_surface_contact(mesh, ac)
+        contact_info = _refuse_body_surface_contact(mesh, ac)
         if len(ac.surfaces) > 1:
             _check_surface_contact(mesh, all_names)
         mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
@@ -1518,6 +1520,8 @@ def _build_geometry(
         mesh_stats["body_meshes"] = body_entries
         mesh_stats["n_panels_total"] = int(n_panels_total)
         mesh_stats["body_only"] = not ac.surfaces
+        if ac.surfaces:
+            mesh_stats["wing_body_gap_ratio"] = float(contact_info["min_surface_body_gap_ratio"])
     else:
         _check_surface_contact(mesh, [surf.name for surf in ac.surfaces])
         mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
@@ -2830,6 +2834,11 @@ class PanelMethodSolver(BaseSolver):
                                                                         n_chord=int(n_chord)))
             else:
                 convergence_notes = []
+            if has_bodies and ac.surfaces:
+                gap_ratio = mesh_stats.get("wing_body_gap_ratio")
+                if gap_ratio is not None and float(gap_ratio) < _PANEL3D_BODY_GAP_RATIO:
+                    convergence_notes.append(_PANEL3D_BODY_GAP_NOTE.format(
+                        ratio=float(gap_ratio), threshold=_PANEL3D_BODY_GAP_RATIO))
             # In ground effect the size of a body is its largest diameter, not its length.
             ground_reference = max_chord
             if body_only:

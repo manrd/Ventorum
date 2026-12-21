@@ -12,6 +12,7 @@ import dataclasses
 import json
 import math
 import re
+import warnings
 
 import numpy as np
 import pytest
@@ -964,3 +965,63 @@ def test_body_mesh_resolution_setting_rejects_invalid_counts(field, value):
     settings = SolverSettings(solver_type="panel3d", **{field: value})
     with pytest.raises(InputError, match=field):
         vt.analyze(ac, condition=_condition(), settings=settings)
+
+
+# --------------------------------------------------------------------------
+# Small wing-body gap note
+# --------------------------------------------------------------------------
+
+def _gap_aircraft(gap: float) -> Aircraft:
+    """Return the rectangular NACA 0012 wing above the spheroid body at a nominal skin gap [m]."""
+    wing = LiftingSurface(
+        name="Wing",
+        semi_span=2.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, shape="0012")],
+        is_symmetric=True,
+        position=np.array([2.5, 0.0, 0.5 + 0.06 + gap]),
+    )
+    return Aircraft(name="GapCase", surfaces=[wing], bodies=[_body()])
+
+
+def test_small_wing_body_gap_note_says_the_result_depends_on_the_mesh():
+    """A clear wing-body gap below the threshold solves and gets a note without a penalty."""
+    from ventorum.core import trust as trust_module
+    from ventorum.panel3d.mesh import check_contact
+
+    threshold = float(trust_module._PANEL3D_BODY_GAP_RATIO)
+    settings = _settings(n_panels=8, n_chord=8, panel_cache=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        close = vt.analyze(_gap_aircraft(0.03), condition=_condition(), settings=settings)
+    # The trust note is not a Python runtime warning.
+    assert not any(str(w.message).startswith("Small wing-body gap") for w in caught)
+    close_notes = [msg for msg in close.details["notes"] if msg.startswith("Small wing-body gap")]
+    assert len(close_notes) == 1
+    note = close_notes[0]
+    assert "result depends on the mesh at this gap" in note
+    assert "body mesh" in note
+    assert note in close.totals.trust.warnings
+    ratio = float(close.details["mesh_stats"]["wing_body_gap_ratio"])
+    assert ratio < threshold
+    assert f"{ratio:.3g}" in note
+    # check_contact reports the surface-body gap ratio per component pair.
+    report = check_contact(close.details["mesh"])
+    pair = report["pair_min_gap_ratio"]
+    assert any(key == (0, 1) for key in pair)
+    assert min(pair.values()) == pytest.approx(ratio, rel=1e-12)
+
+    far = vt.analyze(_gap_aircraft(0.6), condition=_condition(), settings=settings)
+    far_ratio = float(far.details["mesh_stats"]["wing_body_gap_ratio"])
+    assert far_ratio > threshold
+    assert not any(msg.startswith("Small wing-body gap") for msg in far.details["notes"])
+    assert not any(msg.startswith("Small wing-body gap") for msg in far.totals.trust.warnings)
+    # The note changes no score, rating or factor.
+    assert close.totals.trust.score == far.totals.trust.score
+    assert close.totals.trust.rating == far.totals.trust.rating
+    assert close.totals.trust.factors == far.totals.trust.factors
+
+    body_only = vt.analyze(_aircraft([], [_body()], **_body_references()),
+                           condition=_condition(), settings=_settings())
+    assert not any(msg.startswith("Small wing-body gap") for msg in body_only.details["notes"])
+    assert "wing_body_gap_ratio" not in body_only.details["mesh_stats"]
