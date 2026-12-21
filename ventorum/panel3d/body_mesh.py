@@ -1,0 +1,523 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Closed quadrilateral surface meshes of slender bodies for the 3D panel method.
+
+The body input is :class:`ventorum.bodies.SlenderBody`: elliptic sections
+normal to a local x axis, with full width and height, an optional centreline
+offset, a body frame (position, roll, pitch, yaw, mirror) and a profile
+("linear" or "spheroid"). The builder lays rings of section nodes along the
+axis and joins neighbour rings with quadrilateral panels. Every panel is a
+plane quad or triangle with outward corner order. The panels carry the kind
+"body" on the lateral surface and "base" on a flat end, so no body edge is a
+lifting trailing edge and the surface gradient cuts only at the flat ends.
+
+Axial stations
+--------------
+The base distribution is a cosine (clustered at the nose and the tail) or a
+uniform distribution over the body length, with ``n_rings`` intervals. The
+stations of the body input are always kept, because the width and the height
+are only piecewise linear between them. So a body with many input stations
+gets at least one ring per station, and ``n_rings`` counts the base intervals
+only. Next to a pointed end, an interval of the zone where the section still
+grows away from the tip is split while its aspect ratio is above
+``_TIP_BAND_ASPECT``: at a cone tip the cosine step shrinks like 1 / n while
+the circumference shrinks like 1 / n, and without the split the last rings
+would be very long and thin.
+
+Circumferential nodes
+---------------------
+Each ring has ``n_circ`` panels around the full section, with equal arc
+length on the ellipse (Hess and Smith 1964 use equal-angle rings; equal arc
+length keeps the panel aspect ratio of a wide, shallow section bounded). An
+even count keeps the section symmetric about its two axes, so the panel
+layout of a symmetric body is symmetric too and a closed body in uniform
+flow gives exactly zero lift.
+
+Closure of the ends
+-------------------
+A pointed end (zero width and height at the end station) is not closed by a
+pole fan. At a pole, every triangle of the fan has two corners at the same
+node and its edges shrink to zero, and the measured Morino system of such a
+mesh is singular. Instead a sequence of rings with geometric size fractions
+(``_CAP_FRACTIONS``) follows the body shape toward the tip, and a flat disk
+of triangles closes the smallest ring. The disk is small enough for its
+stagnation pressure to match the exact tip value. A blunt end (positive
+section at the last station) is closed by a flat base disk at that station.
+All disks carry the kind "base".
+
+Half mesh
+---------
+A body whose plane of symmetry is y = 0 (position y zero, zero roll and yaw,
+no mirror) can be meshed as its right half, open on y = 0, with ``half=True``.
+The solver mirrors it. A body off the centreline, rolled, yawed or mirrored
+uses the full mesh.
+
+Published sources
+-----------------
+* Hess, J. L. and Smith, A. M. O., 1964, Calculation of non-lifting
+  potential flow about arbitrary three-dimensional bodies, Journal of Ship
+  Research, Vol. 8, No. 2, pp. 22-44 (quadrilateral surface panels on a
+  closed body, outward normal convention).
+* Hess, J. L. and Smith, A. M. O., 1967, Calculation of potential flow about
+  arbitrary bodies, Progress in Aeronautical Sciences, Vol. 8, pp. 1-138
+  (panel layout of closed bodies).
+* Lamb, H., 1932, Hydrodynamics, 6th edition, Cambridge University Press,
+  articles 105 and 114 (exact potential flow around spheroids and
+  ellipsoids, inertia coefficients).
+* Katz, J. and Plotkin, A., 2001, Low-Speed Aerodynamics, 2nd edition,
+  Cambridge University Press, chapters 10 to 12 (panel corner order and the
+  internal Dirichlet condition).
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from ventorum.bodies.geometry import SlenderBody, validate_body
+from ventorum.core.errors import InputError
+from ventorum.panel3d.mesh import PanelMesh
+
+__all__ = ["BODY_N_CIRC", "BODY_N_RINGS", "mesh_body"]
+
+#: Default circumferential panels of a full body ring [-]. Chosen by a
+#: convergence study of the Munk moment and the enclosed volume (see the
+#: theory page): 32 x 32 keeps the Munk error below 1 % of the exact Lamb
+#: value for fineness 4 to 16 with 1280 panels (body cap 2000).
+BODY_N_CIRC = 32
+#: Default axial base intervals of the cosine station distribution [-].
+BODY_N_RINGS = 32
+#: Samples of the ellipse parameter for the equal-arc-length nodes [-].
+_ARC_SAMPLES = 2048
+#: Section size fractions of the rounded closure rings at a pointed end,
+#: from the last regular ring to the tiny flat disk. A geometric sequence
+#: keeps the aspect ratio of every closure band at about n_circ / (2 pi).
+#: The disk at 1 / 16 is small enough for its stagnation pressure to match
+#: the exact tip value.
+_CAP_FRACTIONS = (0.5, 0.25, 0.125, 0.0625)
+#: Band aspect ratio (axial length over the smallest circumferential edge)
+#: above which an interval of the tip zone is split [-]. The panels of a
+#: cosine ring mesh have an aspect ratio of about n_circ / (2 pi) anyway, so
+#: this limit only refines cone-like tips, where the axial step would
+#: otherwise grow much faster than the shrinking circumference.
+_TIP_BAND_ASPECT = 10.0
+#: Largest number of splits of the tip intervals of one mesh [-].
+_TIP_SPLIT_LIMIT = 40
+#: Accepted axial distributions.
+_SPACING_OPTIONS = ("cosine", "uniform")
+#: Relative tolerance [-] that decides a plateau of the section size.
+_SIZE_PLATEAU = 1e-9
+
+
+def _section_axes(body: SlenderBody, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the section semi-axes [m] and the centre offset [m] at stations x [m].
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition.
+    x : numpy.ndarray
+        Local axial stations [m] between the first and the last station.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Semi-axis along the local y axis [m], semi-axis along the local z
+        axis [m] and centre offset along the local z axis [m], each of
+        shape (len(x),). The "spheroid" profile uses the exact spheroid
+        section; the "linear" profile interpolates the station table.
+    """
+    x = np.asarray(x, dtype=float)
+    if body.profile == "spheroid":
+        radius_mid = 0.5 * float(body.width[1])
+        centre = 0.5 * (float(body.x[-1]) + float(body.x[0]))
+        half = 0.5 * (float(body.x[-1]) - float(body.x[0]))
+        u = np.clip((x - centre) / half, -1.0, 1.0)
+        radius = radius_mid * np.sqrt(np.maximum(1.0 - u * u, 0.0))
+        z = np.zeros_like(x)
+        if body.centerline_z is not None:
+            z = np.full_like(x, float(body.centerline_z[0]))
+        return radius, radius.copy(), z
+    a = 0.5 * np.interp(x, body.x, body.width)
+    b = 0.5 * np.interp(x, body.x, body.height)
+    z = np.zeros_like(x)
+    if body.centerline_z is not None:
+        z = np.interp(x, body.x, body.centerline_z)
+    return a, b, z
+
+
+def _ellipse_angles(a: float, b: float, n: int, half: bool) -> np.ndarray:
+    """Return the parameter angles [rad] of equal-arc-length ring nodes.
+
+    Parameters
+    ----------
+    a : float
+        Semi-axis along the local y axis [m], positive.
+    b : float
+        Semi-axis along the local z axis [m], positive.
+    n : int
+        Circumferential panels of the full ring [-].
+    half : bool
+        True for the right half of the ring (y >= 0), which has n / 2
+        panels and n / 2 + 1 nodes from the bottom to the top of the
+        section.
+
+    Returns
+    -------
+    numpy.ndarray
+        Parameter angles [rad] of the ring nodes, in increasing order. The
+        full ring has n nodes from 0 to 2 pi (the last one excluded); the
+        half ring has n / 2 + 1 nodes from -pi / 2 to pi / 2.
+    """
+    if half:
+        t_lo, t_hi = -0.5 * math.pi, 0.5 * math.pi
+    else:
+        t_lo, t_hi = 0.0, 2.0 * math.pi
+    t = np.linspace(t_lo, t_hi, _ARC_SAMPLES + 1)
+    points = np.column_stack([a * np.cos(t), b * np.sin(t)])
+    segment = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    cumulative = np.concatenate(([0.0], np.cumsum(segment)))
+    count = n // 2 + 1 if half else n
+    target = float(cumulative[-1]) * np.arange(count, dtype=float) / float(n // 2 if half else n)
+    return np.interp(target, cumulative, t)
+
+
+def _ellipse_perimeter(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Return the perimeter [m] of ellipses with semi-axes a and b [m].
+
+    Uses the Ramanujan approximation, with a relative error below 1e-9 for
+    the section ratios of the bodies (it is exact for a circle).
+
+    Parameters
+    ----------
+    a, b : numpy.ndarray
+        Semi-axes [m], positive.
+
+    Returns
+    -------
+    numpy.ndarray
+        Perimeter [m] of each ellipse.
+    """
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    return np.pi * (3.0 * (a + b) - np.sqrt((3.0 * a + b) * (a + 3.0 * b)))
+
+
+def _axial_stations(body: SlenderBody, n_rings: int, spacing: str) -> tuple[np.ndarray, bool, bool]:
+    """Return the ring stations [m] and the pointed flags of the two ends.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition.
+    n_rings : int
+        Base intervals of the cosine or uniform distribution [-].
+    spacing : str
+        "cosine" or "uniform".
+
+    Returns
+    -------
+    tuple
+        Ring stations [m], increasing, and two flags: True when the nose or
+        the tail is pointed. A pointed end station is removed, because the
+        closure rings follow the body shape toward the tip. The stations of
+        the body input are kept.
+    """
+    x0, x1 = float(body.x[0]), float(body.x[-1])
+    k = np.arange(n_rings + 1, dtype=float)
+    if spacing == "cosine":
+        s = 0.5 * (1.0 - np.cos(np.pi * k / float(n_rings)))
+    else:
+        s = k / float(n_rings)
+    stations = x0 + (x1 - x0) * s
+    # Snap a base station to a body station at the same place. The cosine
+    # value at a half interval is not exactly 0.5, and two rings 1e-16 m
+    # apart would make overlapping panels.
+    stations_at = np.asarray(body.x, dtype=float)
+    for value in stations_at:
+        stations[np.abs(stations - value) <= 1e-9 * max(x1 - x0, 1.0)] = value
+    stations = np.unique(np.concatenate([stations, stations_at[1:-1]]))
+    a_end, b_end, _ = _section_axes(body, np.array([x0, x1]))
+    pointed = []
+    for a, b in ((a_end[0], b_end[0]), (a_end[1], b_end[1])):
+        if a == 0.0 and b == 0.0:
+            pointed.append(True)
+        elif a == 0.0 or b == 0.0:
+            raise InputError(
+                f"Body {body.name!r}: the section at the end has one zero semi-axis "
+                "(it collapses to a line), so the ring is degenerate. Use a positive "
+                "width and height there, or a pointed end with both zero."
+            )
+        else:
+            pointed.append(False)
+    if pointed[0]:
+        stations = stations[stations > x0]
+    if pointed[1]:
+        stations = stations[stations < x1]
+    if stations.size < 2:
+        raise ValueError(
+            f"n_rings={n_rings} gives fewer than two rings for body {body.name!r}; "
+            "increase n_rings."
+        )
+    return stations, pointed[0], pointed[1]
+
+
+def _refine_tip_bands(body: SlenderBody, stations: np.ndarray, n_circ: int) -> np.ndarray:
+    """Split the intervals of the tip zones while their aspect ratio is high.
+
+    The tip zone of an end holds the intervals where the section still grows
+    away from the tip (until the first plateau or maximum). The band aspect
+    ratio is the axial length over the smallest circumferential edge of its
+    two rings (equal-arc-length rings have edges of about the perimeter over
+    ``n_circ``). A split adds the middle station of the worst interval. The
+    cosine distribution clusters like 1 / n at a rounded tip but like
+    1 / n^2 at a cone tip, and the circumference shrinks like 1 / n, so a
+    cone tip needs the extra rings.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition.
+    stations : numpy.ndarray
+        Ring stations [m], increasing, without the pointed end stations.
+    n_circ : int
+        Circumferential panels of a full ring [-].
+
+    Returns
+    -------
+    numpy.ndarray
+        Refined ring stations [m], increasing.
+    """
+    for _ in range(_TIP_SPLIT_LIMIT):
+        a, b, _ = _section_axes(body, stations)
+        size = np.maximum(a, b)
+        edge = _ellipse_perimeter(a, b) / float(n_circ)
+        aspect = np.diff(stations) / np.minimum(edge[:-1], edge[1:])
+        zone = []
+        grow = np.diff(size)
+        j = 0
+        while j < grow.size and grow[j] > _SIZE_PLATEAU * max(float(size[j]), 1e-300):
+            zone.append(j)
+            j += 1
+        j = grow.size - 1
+        while j >= 0 and -grow[j] > _SIZE_PLATEAU * max(float(size[j + 1]), 1e-300):
+            zone.append(j)
+            j -= 1
+        if not zone:
+            break
+        worst = max(zone, key=lambda k: aspect[k])
+        if aspect[worst] <= _TIP_BAND_ASPECT:
+            break
+        stations = np.insert(stations, worst + 1, 0.5 * (stations[worst] + stations[worst + 1]))
+    return stations
+
+
+def _cap_stations(body: SlenderBody, x_tip: float, x_near: float) -> list[float]:
+    """Return the stations of the rounded closure rings at a pointed end.
+
+    The section size at a station is the larger semi-axis over the larger
+    semi-axis of the ring at *x_near*. Each closure ring has one of the
+    fractions of ``_CAP_FRACTIONS``, solved by bisection on the body shape
+    between the tip and *x_near*. A cone and a rounded tip both stay on the
+    body surface.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition.
+    x_tip : float
+        Local axial station [m] of the pointed tip.
+    x_near : float
+        Local axial station [m] of the last regular ring.
+
+    Returns
+    -------
+    list of float
+        Stations [m] of the closure rings.
+    """
+    a_near, b_near, _ = _section_axes(body, np.array([x_near]))
+    lo, hi = min(x_tip, x_near), max(x_tip, x_near)
+    tip_first = x_tip < x_near
+
+    def excess(x: float, fraction: float) -> float:
+        a, b, _ = _section_axes(body, np.array([x]))
+        return max(a[0] / a_near[0], b[0] / b_near[0]) - fraction
+
+    out = []
+    for fraction in _CAP_FRACTIONS:
+        left, right = lo, hi
+        for _ in range(60):
+            mid = 0.5 * (left + right)
+            positive = excess(mid, fraction) > 0.0
+            # From the tip to the middle of the body the section grows: with
+            # the tip first the excess grows with x, else it falls.
+            if positive == tip_first:
+                right = mid
+            else:
+                left = mid
+        out.append(0.5 * (left + right))
+    return out
+
+
+def _half_supported(body: SlenderBody) -> bool:
+    """Return True when the plane of symmetry of the body is y = 0."""
+    return (
+        float(body.position[1]) == 0.0
+        and float(body.roll) == 0.0
+        and float(body.yaw) == 0.0
+        and not bool(body.mirror_y)
+    )
+
+
+def mesh_body(
+    body: SlenderBody,
+    n_rings: int = BODY_N_RINGS,
+    n_circ: int = BODY_N_CIRC,
+    *,
+    spacing: str = "cosine",
+    half: bool = False,
+) -> PanelMesh:
+    """Build a closed quadrilateral mesh of one slender body.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition. Its frame (position, roll, pitch, yaw, mirror [rad]
+        and [m]) places the rings in geometry axes.
+    n_rings : int
+        Base intervals of the axial station distribution [-]. The stations
+        of the body input are kept in addition, and the tip zones can get
+        more rings (see the module notes).
+    n_circ : int
+        Circumferential panels of a full ring [-]. An even count keeps the
+        symmetry of the section. A half mesh needs an even count.
+    spacing : str
+        "cosine" (default, clusters the rings at the nose and the tail) or
+        "uniform" in x.
+    half : bool
+        True keeps only the right half (y >= 0), open on the plane y = 0.
+        The body must be symmetric about that plane (position y zero, zero
+        roll and yaw, no mirror).
+
+    Returns
+    -------
+    PanelMesh
+        Closed mesh (open only on y = 0 for a half mesh) with outward
+        panels, no wake edges, kind "body" on the lateral surface and "base"
+        on the flat end disks, strip index -1 and chord index -1 for every
+        panel.
+
+    Raises
+    ------
+    InputError
+        If the body has a section that collapses to a line, or if a half
+        mesh is requested for a body that is not symmetric about y = 0.
+    ValueError
+        For bad counts or an unknown spacing.
+
+    Notes
+    -----
+    A pointed end is closed by a tiny flat disk and a few rings that follow
+    the body shape, not by a pole fan (see the module notes). The enclosed
+    volume converges to :meth:`ventorum.bodies.SlenderBody.volume` from
+    inside the body, because the flat panels lie inside the curved surface.
+    """
+    validate_body(body)
+    n_rings = int(n_rings)
+    n_circ = int(n_circ)
+    if n_rings < 1:
+        raise ValueError(f"n_rings must be at least 1, got {n_rings}.")
+    if n_circ < 3:
+        raise ValueError(f"n_circ must be at least 3, got {n_circ}.")
+    if spacing not in _SPACING_OPTIONS:
+        raise ValueError(f"Unknown spacing {spacing!r}; use 'cosine' or 'uniform'.")
+    half = bool(half)
+    if half and not _half_supported(body):
+        raise InputError(
+            f"Body {body.name!r} is not symmetric about y = 0 (position y, roll, yaw "
+            "or mirror), so it has no half mesh; use the full mesh."
+        )
+    if half and n_circ % 2:
+        raise ValueError(f"A half body mesh needs an even n_circ, got {n_circ}.")
+
+    stations, nose_pointed, tail_pointed = _axial_stations(body, n_rings, spacing)
+    a_sec, b_sec, z_sec = _section_axes(body, stations)
+    bad = np.flatnonzero((a_sec == 0.0) | (b_sec == 0.0))
+    if bad.size:
+        j = int(bad[0])
+        raise InputError(
+            f"Body {body.name!r}: the section at x = {stations[j]:g} m collapses to a "
+            "line (one zero semi-axis), so the ring is degenerate."
+        )
+    stations = _refine_tip_bands(body, stations, n_circ)
+    caps = []
+    if nose_pointed:
+        caps.extend(_cap_stations(body, float(body.x[0]), stations[0]))
+    if tail_pointed:
+        caps.extend(_cap_stations(body, float(body.x[-1]), stations[-1]))
+    if caps:
+        stations = np.unique(np.concatenate([stations, np.asarray(caps, dtype=float)]))
+    a_sec, b_sec, z_sec = _section_axes(body, stations)
+
+    origin, axes = body._frame()
+    n_ring_nodes = n_circ // 2 + 1 if half else n_circ
+    n_band = n_circ // 2 if half else n_circ
+    rings = np.empty((stations.size, n_ring_nodes, 3))
+    for j in range(stations.size):
+        angles = _ellipse_angles(float(a_sec[j]), float(b_sec[j]), n_circ, half)
+        local = np.column_stack([
+            np.full(angles.size, stations[j]),
+            a_sec[j] * np.cos(angles),
+            z_sec[j] + b_sec[j] * np.sin(angles),
+        ])
+        rings[j] = local @ axes.T + origin
+
+    def node(j: int, k: int) -> int:
+        """Index of ring node k of ring j."""
+        return j * n_ring_nodes + (k % n_ring_nodes)
+
+    panels: list[list[int]] = []
+    kinds: list[str] = []
+    for j in range(stations.size - 1):
+        for k in range(n_band):
+            panels.append([node(j, k), node(j, k + 1), node(j + 1, k + 1), node(j + 1, k)])
+            kinds.append("body")
+
+    node_station = np.repeat(np.arange(stations.size, dtype=np.int64), n_ring_nodes)
+    centres: list[np.ndarray] = []
+    centre_station: list[int] = []
+
+    def add_cap(j: int, downstream: bool) -> None:
+        """Close ring j with a flat disk of triangles, outward toward downstream or not."""
+        centre = int(stations.size * n_ring_nodes + len(centres))
+        centres.append(origin + stations[j] * axes[:, 0] + z_sec[j] * axes[:, 2])
+        centre_station.append(j)
+        for k in range(n_band):
+            p = node(j, k)
+            q = node(j, k + 1)
+            tri = [centre, p, q] if downstream else [centre, q, p]
+            panels.append([tri[0], tri[1], tri[2], tri[2]])
+            kinds.append("base")
+
+    add_cap(0, downstream=False)
+    add_cap(stations.size - 1, downstream=True)
+
+    nodes = np.concatenate([rings.reshape(-1, 3), np.asarray(centres, dtype=float).reshape(-1, 3)])
+    node_station = np.concatenate([node_station, np.asarray(centre_station, dtype=np.int64)])
+    panel_array = np.asarray(panels, dtype=np.int64).reshape(-1, 4)
+    n_panels = panel_array.shape[0]
+    return PanelMesh(
+        nodes=nodes,
+        panels=panel_array,
+        component=np.zeros(n_panels, dtype=np.int64),
+        kind=np.asarray(kinds, dtype=str),
+        wake_edges=np.empty((0, 4), dtype=np.int64),
+        half=half,
+        tip="flat",
+        strip=np.full(n_panels, -1, dtype=np.int64),
+        chord_index=np.full(n_panels, -1, dtype=np.int64),
+        side=np.zeros(n_panels, dtype=np.int64),
+        node_station=node_station,
+        root_scale_warning=False,
+        wake_cp_frac=None,
+    )
