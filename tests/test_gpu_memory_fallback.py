@@ -177,6 +177,150 @@ def test_lattice_pipeline_falls_back_on_short_device_memory(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("solver_name", ["vlm", "linear", "nonlinear"])
+def test_gpu_lattice_falls_back_on_short_device_memory(monkeypatch, solver_name):
+    """A short device memory (patched, real _solve_group) solves the lattice case on the CPU.
+
+    The free device memory is patched to one byte. The GPU pipeline check
+    of _solve_group raises DeviceMemoryShort before it allocates device
+    data; the pipeline releases, tries once more and falls back. The solve
+    warns once about the fallback and gives the device reason in the
+    dispatch record. The result equals the CPU solve bit for bit.
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.gpu import pipeline
+    from ventorum.solvers.factory import make_solver
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    calls = []
+    real_group = pipeline._solve_group
+
+    def counting(*args, **kwargs):
+        calls.append(True)
+        return real_group(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_solve_group", counting)
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver(solver_name)
+    ref_point = aircraft.moment_reference()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        lattice = solver.build(aircraft, settings, condition, None, ref_point)
+        result = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
+                                      aircraft.c_ref, ref_point=ref_point)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "device memory short" in dispatch["reason"] and "solved on the cpu" in dispatch["reason"]
+    assert "MiB free on cuda:0" in dispatch["reason"]
+    fallbacks = [str(w.message) for w in caught if "falls back to the CPU" in str(w.message)]
+    assert len(fallbacks) == 1
+    assert "dense float32 arrays in device memory" in fallbacks[0]
+    assert "MiB of device memory" in fallbacks[0] and "MiB is free on cuda:0" in fallbacks[0]
+    assert len(calls) == 2
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    cpu = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
+                               aircraft.c_ref, ref_point=ref_point)
+    assert result.totals.CL == cpu.totals.CL
+    np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+
+
+def _gpu_winning_model() -> dict:
+    """Return a cost model that sends a small solve to the GPU."""
+    return {
+        "n": [1, 10000],
+        "cpu": {"k": [1, 33], "t": [[1.0, 33.0], [1.0, 33.0]]},
+        "gpu": {"k": [1, 33], "t": [[1e-3, 1.1e-2], [1e-3, 1.1e-2]]},
+    }
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("solver_name", ["vlm", "linear"])
+def test_auto_lattice_solve_falls_back_on_short_device_memory(monkeypatch, solver_name):
+    """Under auto the GPU path falls back to the CPU when the device memory is short.
+
+    The early checks use the host memory and give no device warning. The
+    cost model sends the solve to the GPU; _solve_group then finds the
+    short device memory and raises. The solve warns once, gives the device
+    reason in the dispatch record, and equals the CPU solve bit for bit.
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.solvers.factory import make_solver
+
+    monkeypatch.setattr(gpu, "cost_model", lambda family, **kwargs: _gpu_winning_model())
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver(solver_name)
+    ref_point = aircraft.moment_reference()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        lattice = solver.build(aircraft, settings, condition, None, ref_point)
+        result = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
+                                      aircraft.c_ref, ref_point=ref_point)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "device memory short" in dispatch["reason"] and "solved on the cpu" in dispatch["reason"]
+    device_texts = [str(w.message) for w in caught if "device memory" in str(w.message)]
+    assert len(device_texts) == 1
+    assert "falls back to the CPU" in device_texts[0]
+    assert "dense float32 arrays in device memory" in device_texts[0]
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    cpu = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
+                               aircraft.c_ref, ref_point=ref_point)
+    assert result.totals.CL == cpu.totals.CL
+    np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+
+
+@pytest.mark.gpu
+def test_auto_lattice_batch_falls_back_on_short_device_memory(monkeypatch):
+    """The lattice batch path also falls back to the CPU when the device memory is short."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.solvers.factory import make_solver
+
+    monkeypatch.setattr(gpu, "cost_model", lambda family, **kwargs: _gpu_winning_model())
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver("vlm")
+    ref_point = aircraft.moment_reference()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        lattice = solver.build(aircraft, settings, condition, None, ref_point)
+        result = solver.solve_batch(lattice, [condition], settings, aircraft.S_ref, aircraft.b_ref,
+                                    aircraft.c_ref, ref_point=ref_point)[0]
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "device memory short" in dispatch["reason"] and "solved on the cpu" in dispatch["reason"]
+    device_texts = [str(w.message) for w in caught if "device memory" in str(w.message)]
+    assert len(device_texts) == 1
+    assert "falls back to the CPU" in device_texts[0]
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    cpu = solver.solve_batch(lattice, [condition], settings, aircraft.S_ref, aircraft.b_ref,
+                             aircraft.c_ref, ref_point=ref_point)[0]
+    assert result.totals.CL == cpu.totals.CL
+    np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+
+
+@pytest.mark.gpu
 def test_panel_solve_falls_back_to_the_cpu(monkeypatch):
     """A 3D panel GPU solve with short device memory runs on the CPU with one warning.
 

@@ -994,7 +994,7 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
 
 
 def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None,
-                       batch: bool = False) -> None:
+                       batch: bool = False, raise_short: bool = False) -> None:
     """Warn when the dense work space of one solve is larger than the memory.
 
     The dense estimate is :func:`dense_work_bytes`: the dense arrays that the
@@ -1032,14 +1032,39 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     batch : bool, optional
         False (default) for one single solve, True for the batch path (see
         :func:`dense_work_bytes`).
+    raise_short : bool, optional
+        False (default): a device term larger than the free device memory
+        gives the warning and the solve continues (warn and solve). True:
+        the device check raises
+        :class:`ventorum.gpu.memory.DeviceMemoryShort` with the estimate,
+        the free memory and the device instead of the warning, so the GPU
+        pipeline releases its GPU data, tries once more, and then falls
+        back to the CPU with one warning. The host term still warns and
+        continues. The GPU pipelines pass True after the dispatch decision,
+        before they allocate their device arrays.
+
+    Raises
+    ------
+    ventorum.gpu.memory.DeviceMemoryShort
+        If *raise_short* is True, the device is the GPU, and the device term
+        is larger than the free device memory.
     """
     dev, limit, source, itemsize = _solve_memory_device(device, dtype)
     memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
     if memory > limit:
-        from ventorum.utils.memory import warn_memory_short
-
         table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
         precision = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
+        if dev == "gpu" and raise_short:
+            from ventorum.gpu.memory import DeviceMemoryShort
+
+            raise DeviceMemoryShort(
+                f"The {solver} solve with {int(n_unknowns)} unknowns "
+                f"({table[solver]} dense {precision} arrays in device memory)",
+                memory, limit, "cuda:0",
+                hint="Use a smaller case or a GPU with more memory.",
+            )
+        from ventorum.utils.memory import warn_memory_short
+
         where = "device" if dev == "gpu" else "host"
         warn_memory_short(
             f"The {solver} solve with {int(n_unknowns)} unknowns "

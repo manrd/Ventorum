@@ -422,10 +422,13 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     umap = _case_unknown_map(lattice, conditions[0], grounds[0], use_sym)
     # The dense matrices live in device memory: check the device memory with
     # the element size of the selected precision, not the host memory with
-    # float64 (the host check is not the right limit for a GPU solve).
+    # float64 (the host check is not the right limit for a GPU solve). A
+    # short device memory raises DeviceMemoryShort: solve_batch releases the
+    # GPU data, tries once more, and then solves the case on the CPU with the
+    # device reason. The host term still warns and continues.
     from ventorum.utils.validation import check_solve_memory
 
-    check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision, batch=K > 1)
+    check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision, batch=K > 1, raise_short=True)
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)
