@@ -1106,10 +1106,11 @@ def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False,
         close = [b for b, t in times[dev].items() if t <= best * (1.0 + _TIE)]
         if dev == "gpu":
             # The incumbent (Warp, or PyTorch where Warp cannot run) stays on a tie; Tenuon must win by more than _TIE.
-            order = ("warp", "torch_kernels", "tenuon")
+            # The PyTorch reference copy ("torch") is the fallback when it is the fastest timed name.
+            order = ("warp", "torch_kernels", "tenuon", "torch")
         else:
             order = ("numba", "cython", "tenuon", "numpy", "torch")
-        choices[dev] = next(b for b in order if b in close)
+        choices[dev] = next((b for b in order if b in close), min(close, key=lambda b: times[dev][b]))
         say(f"{cls:6s} gradient VJP {dev}: {choices[dev]} (" + ", ".join(
             f"{b} {1e3 * t:.1f} ms" for b, t in times[dev].items()) + ")")
     return choices, times

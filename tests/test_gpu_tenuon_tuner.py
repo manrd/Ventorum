@@ -265,3 +265,30 @@ def test_tuner_grad_vjp_tie_keeps_the_gpu_incumbent(monkeypatch):
     table["tenuon"] = 1.0
     choices, _ = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
     assert choices["gpu"] == "torch_kernels"
+
+
+def test_tuner_grad_vjp_gpu_torch_reference_fastest_is_chosen(monkeypatch):
+    """The PyTorch reference VJP wins when it is the only GPU backend close to the best."""
+    from ventorum.sensitivity import kernels as K
+
+    state = {"backend": None}
+    table = {"numba": 4.0, "torch": 0.2, "warp": 1.0, "torch_kernels": 1.5, "tenuon": 1.1}
+
+    def grad_fn(ac, st, dev):
+        def fn(backend):
+            state["backend"] = backend
+            return None
+
+        return fn
+
+    def fake_time(fn, reps, warm=0.5):
+        fn()
+        return table[state["backend"]]
+
+    monkeypatch.setattr(tuner, "_grad_fn", grad_fn)
+    monkeypatch.setattr(tuner, "_time_warm", fake_time)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: (fn(), 1.0)[1])
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(K, "available", lambda b, dev: True)
+    choices, times = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
+    assert choices["gpu"] == "torch" and "torch" in times["gpu"]
