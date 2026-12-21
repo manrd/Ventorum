@@ -194,6 +194,108 @@ lift from the table at the section angle of the solve. When the polar gives
 `Cl_circulation_data`, the residual uses the cubic for circulation lift and the
 Newton Jacobian uses its derivative. Otherwise both use the cubic for `Cl_data`.
 
+### Viscous coupling (V1)
+
+The V1 coupling ([Viscous alpha correction](viscous_alpha_correction.md)) adds the
+decambering correction `delta` to the lattice. The strip residual is
+
+```text
+r_i = cl_inv_i - Cl_v_i(alpha_v_i) + cl_offset_i
+cl_inv = S A^-1 (rhs + B delta) scale,   alpha_v = alpha0 + cl_inv / a_sec + delta
+```
+
+with `S` the strip sums, `B` the right-hand-side change per unit correction, `scale`
+the strip factor `2 / (V c)`, `Cl_v` the section polar and `a_sec`, `alpha0`,
+`cl_offset` the section relation of the coupling. Write `J = dr/ddelta` for the
+Jacobian of the coupling Newton step, `J2 = dR2/ddelta = -diag(m)` for its section
+part (the polar slope `m`) and `r_g = dr/dg`. At the converged `delta*` the
+implicit-function theorem gives
+
+```text
+d f / d x = df/dx|delta - lambda . dr/dx,   J^T lambda = (df/ddelta)^T.
+```
+
+The derivative at fixed correction is the adjoint of the coupled system
+`R1 = A g - rhs - B delta` and `r(delta, g, x) = 0`. Its block adjoint solves
+
+```text
+(J2 + r_g A^-1 B)^T lambda_2 = (df/ddelta)^T + (A^-1 B)^T (df/dg)^T
+A^T lambda_1 = (df/dg)^T - r_g^T lambda_2
+```
+
+with one transposed lattice solve and one dense solve of the small `J` (the
+number of independent strips, or twice it with two variables). The matrix
+`J = J2 + r_g A^-1 B` is the Jacobian of the production Newton step, so a converged
+state gives it directly. The lattice part of the derivative is the differentiable reference copy
+of the lattice; the section relation and the correction column `B` are
+differentiated by central differences of the production functions on the
+perturbed lattice (a few lattice builds, no extra coupling solve).
+
+The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
+`"reference"` of the vortex lattice and the lifting line. Decambering is
+`"one_variable"` only in this stage: `"two_variable"`, `"moment_only"` and
+`"fixed_lift"` are refused with `GradientScopeError`. The solver types map as in
+`solve_viscous`: `"vlm"` uses the vortex
+lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
+coupling does not use the nonlinear section law). The 3D panel solver (`"panel3d"`)
+is refused with `GradientScopeError`: its coupling has no adjoint in this stage.
+A vortex lattice with `fixed_control_points=True` and a section lift slope other
+than 2 pi is refused with `GradientScopeError`: the coupling assembles the raw
+influence matrix, while the fixed-point reference model recomputes the control
+points from the section slope, so the adjoint would not be the derivative of the
+production matrix. With the default slope of 2 pi the two matrices agree and the
+gradient is available.
+The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`, `"phi"` and
+the body rates are refused with a reason in this stage (the message names `"phi"`
+without a specific reason). A polar table that varies with a
+requested input is refused with `GradientScopeError`: a table with more than one
+Reynolds number refuses `"V_inf"` and `"rho"` (the strip Reynolds number is
+`rho V c / mu`), and a table with a height axis of more than one entry refuses
+`"h"`. A live polar source (a `SectionPolarSource` with a callable `polar`) runs
+at the strip Reynolds number, and at the strip height when it supports ground
+effect, so its polar also changes with those inputs: live polar sources are
+refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports ground
+effect. The read along those axes is not in the differentiated chain in this
+stage, so the gradient would miss it. In ground effect a height-reading polar
+(a polar table with a height axis, or a ground-capable live polar source) also
+refuses `"alpha"` and `"reference"` with `GradientScopeError` for the vortex
+lattice and the lifting line: the ground-plane normal rotates with `alpha` and
+its offset moves with the reference point, so the VLM strip section images and
+the polar read height of both models change with those inputs, and the adjoint
+freezes that dependence in this stage. `"beta"` stays available at zero bank
+only: with a nonzero bank the ground normal rotates with `beta` and `"beta"` is
+refused too. A
+non-converged state is refused. Each gradient carries a validity record in its
+notes: post-stall strips (the branch may not be unique), the table ends
+(one-sided), bridged polar gaps, extended live polars, more than one converged
+branch, two-solution flagged polar intervals (a strip at the UNRELIABLE level is
+refused: its derivative is not defined), an ill-conditioned `J`, and the frozen
+polar selection. The adjoint differentiates the unseeded converged state: a
+nonzero `asymmetric_seed` is refused with `GradientScopeError` for the inviscid
+and V1 gradients. Hysteresis is not an option of the gradient functions, and the
+coupling state hook of `solve_viscous` refuses hysteresis and a nonzero seed with
+`ValueError`.
+
+### GPU and precision behaviour of the V1 adjoint
+
+The production coupling solve can run in float32 on the GPU pipelines (the device
+and precision selection of `ventorum.gpu`). The V1 adjoint runs in float64 on the
+device of the production solve. The forward-match limit follows the precision of
+the production solve: 1e-8 when the production solve is float64 and 1e-4 when it
+is float32. A float32 production solve differs from the float64 reference copy
+by the float32 round-off, so the float64 limit would raise a false `RuntimeError`.
+The result note gives the precision and the device of the production solve. The
+float32 GPU gradient agrees with the CPU float64 gradient at the float32 level.
+
+`check_gradients` solves its finite differences in the production precision. For
+the V1 coupling the default tolerance follows that precision: 1e-6 for a float64
+production solve and 1e-2 for a float32 one (`RTOL_V1_FLOAT32`). The Richardson
+error bound of a float32 coupling solve reached 2.2e-3 on CL 4.56 for a 160 x 2
+vortex lattice (about 5e-4 relative), above the 0.1 * rtol = 1e-4 relative
+comparison threshold of the 1e-3 float32 gradient tolerance, so 1e-3 would skip
+every component. The 1e-2 tolerance
+compares the gradients at the float32 level.
+
 ### Lifting-line node gradients
 
 The quarter-chord points of a lifting line can lie on the extended lines of
@@ -533,6 +635,13 @@ camber line carries it. The compressibility correction
 lifting lines refuse it, and the `"mach"` input needs a Mach number in the condition. In
 ground effect `h` is the height of the moment reference point, and the ground plane and
 its images follow the inputs; a ground strike raises as in `analyze`.
+
+The forward check and the backward-error check below describe the inviscid gradients.
+The V1 viscous coupling path checks only the forward output difference (limits 1e-8 in
+float64 and 1e-4 in float32; see "GPU and precision behaviour of the V1 adjoint"
+above) and the conditioning of the coupling Jacobian (a reciprocal condition number
+below 1e-12 is refused and below 1e-8 gives a note); it does not compute the
+componentwise backward error of the production circulation.
 
 The forward check runs at every call: the differentiated reference copy also gives the
 output values. Above 1e-10 relative difference (when the gradients and the production

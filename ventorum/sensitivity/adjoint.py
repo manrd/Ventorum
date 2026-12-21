@@ -152,6 +152,24 @@ def _check_names(outputs: Any, wrt: Any) -> tuple[tuple[str, ...], tuple[str, ..
     return outs, ins
 
 
+def _refuse_asymmetric_seed(settings: Any) -> None:
+    """Raise GradientScopeError when settings carry a nonzero asymmetric seed.
+
+    A seeded solve starts from an asymmetric state and can converge to
+    another solution branch. The adjoint differentiates the unseeded
+    converged state, so it refuses a nonzero ``asymmetric_seed``.
+    """
+    seed = getattr(settings, "asymmetric_seed", 0.0)
+    if seed is None:
+        return
+    if float(seed) != 0.0:
+        raise GradientScopeError(
+            "Adjoint gradients do not support a nonzero asymmetric_seed. A seeded solve "
+            "selects a start state and can converge to another solution branch, while the "
+            "adjoint differentiates the unseeded converged state. Set asymmetric_seed to 0, "
+            "or use differences of the production solve on the seeded state.")
+
+
 def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str,
                           wrt: tuple[str, ...] = ()) -> None:
     """Raise GradientScopeError for configurations that the adjoint gradients do not cover.
@@ -1594,6 +1612,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
     ac = Aircraft(name="SingleWing", surfaces=[geometry]) if isinstance(geometry, LiftingSurface) else geometry
     ac = ac.clone()
     st = canonical_settings(settings.clone() if settings is not None else _SolverSettings())
+    _refuse_asymmetric_seed(st)
     validate_flight_condition(condition)
     validate_solver_settings(st)
     canonical = resolve_solver_type(st.solver_type)
@@ -2549,6 +2568,12 @@ def gradients(
     wrt: tuple[str, ...] = ("alpha", "nodes"),
     axes: str = "body",
     method: str = "auto",
+    coupling: str | None = None,
+    polars: Any = None,
+    decambering: str = "one_variable",
+    max_iter: int = 50,
+    tol: float = 1e-6,
+    relaxation: float = 1.0,
 ) -> GradientResult:
     """Compute exact gradients of scalar solver outputs by the discrete adjoint.
 
@@ -2566,6 +2591,10 @@ def gradients(
         :mod:`ventorum.sensitivity.panel3d_adjoint`). The Fourier solver is
         refused (``GradientScopeError``), and so is a nonlinear solve that
         did not converge.
+        A nonzero ``asymmetric_seed`` is refused
+        (``GradientScopeError``): the adjoint differentiates the unseeded
+        converged state. Hysteresis is not an option of the gradient
+        functions.
     outputs : tuple of str
         Scalar outputs from ``"CL", "CY", "CDi", "CDp", "CD", "Cl", "Cm", "Cn"``.
         Vector outputs go through :func:`gradient_vjp`.
@@ -2595,6 +2624,35 @@ def gradients(
         (the compiled vector-Jacobian-product kernels) or ``"reference"``
         (the PyTorch reference copy). All paths give the same gradients to
         round-off.
+    coupling : str or None, optional
+        Viscous coupling of the solve: None (default, inviscid), ``"v1"``
+        (the alpha-correction coupling, see
+        :func:`ventorum.viscous.alpha_correction.solve_viscous`) or
+        ``"v2_strip_ibl"`` (refused: no adjoint yet). With ``"v1"`` the
+        inputs are ``"alpha", "beta", "V_inf", "rho", "h", "reference"`` and
+        ``polars`` is required; ``"nodes"``, ``"planform"``, ``"sections"``,
+        ``"controls"``, ``"mach"``, ``"phi"`` and the rates are refused in
+        this stage. A polar table or a live polar source that varies with the
+        Reynolds number refuses ``"V_inf"`` and ``"rho"``; a height axis or a
+        live polar source that supports ground effect refuses ``"h"``. In
+        ground effect such a height-reading polar also refuses ``"alpha"`` and
+        ``"reference"``: the ground-plane normal rotates with alpha and its
+        offset moves with the reference point, so the VLM strip section images
+        and the polar read height change with those inputs, and the adjoint
+        freezes that dependence in this stage. With a nonzero bank angle the
+        ground normal also rotates with beta, so ``"beta"`` is refused too; at
+        zero bank ``"beta"`` stays available because the ground normal does not
+        depend on beta. The 3D panel solver is refused too. A vortex lattice with
+        ``fixed_control_points=True`` and a section lift slope other than
+        2 pi is refused.
+    polars : object, optional
+        Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
+    decambering : str, optional
+        Decambering mode of the V1 coupling: ``"one_variable"`` (default).
+        ``"two_variable"``, ``"moment_only"`` and ``"fixed_lift"`` are refused
+        in this stage.
+    max_iter, tol, relaxation : int, float, float, optional
+        Settings of the V1 coupling solve.
 
     Returns
     -------
@@ -2630,6 +2688,19 @@ def gradients(
         if o in VECTOR_OUTPUTS:
             raise ValueError(
                 f"Output {o!r} is a vector output; use gradient_vjp with seeds.")
+    if coupling is not None:
+        if polars is None:
+            raise ValueError("The V1 coupling needs the section polars ('polars').")
+        if coupling != "v1":
+            raise GradientScopeError(
+                f"The viscous adjoint of coupling {coupling!r} is not available yet; "
+                "only 'v1' is (see the notes of the gradient documentation).")
+        from ventorum.sensitivity.viscous import viscous_gradients
+
+        return viscous_gradients(
+            geometry, condition, settings, polars=polars, outputs=outs, wrt=ins, axes=axes,
+            method=method, decambering=decambering, max_iter=max_iter, tol=tol,
+            relaxation=relaxation)
     prep = _prepare_case(geometry, condition, settings, axes, ins, outs, method)
 
     def _make(outputs: dict) -> list:
