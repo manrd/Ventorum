@@ -611,6 +611,35 @@ def test_free_air_cache_refuses_an_invalid_lu_factor(monkeypatch):
     _assert_identical(again[1], lu[1])
 
 
+def test_free_air_cache_separates_layouts_with_the_same_nodes(monkeypatch):
+    """Two panel layouts with the same node bytes do not share a free-air cache entry."""
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    coords = AirfoilShape.naca("0012", n_points=21).coords.copy()
+    coords[0] = coords[0] + np.array([0.0, 0.002])  # trailing-edge gap above SHARP_TE_GAP
+    blunt = sv.panel_layout([coords])
+    assert blunt.sharp == [False]
+    sharp = dataclasses.replace(
+        blunt, sharp=[True], idx1=blunt.idx1[:-1], idx2=blunt.idx2[:-1],
+        panel_body=blunt.panel_body[:-1], te_panel=[-1], te_kv=[0.0], te_ks=[0.0])
+    lu_blunt, psi_blunt = cp._free_air_matrices(coords, blunt)
+    lu_sharp, psi_sharp = cp._free_air_matrices(coords, sharp)
+    assert len(cp._free_air) == 2
+    expected_blunt = scipy.linalg.lu_factor(sv.system_matrix(coords, blunt, ground=False))
+    expected_sharp = scipy.linalg.lu_factor(sv.system_matrix(coords, sharp, ground=False))
+    _assert_identical(lu_blunt[0], expected_blunt[0])
+    _assert_identical(lu_blunt[1], expected_blunt[1])
+    _assert_identical(lu_sharp[0], expected_sharp[0])
+    _assert_identical(lu_sharp[1], expected_sharp[1])
+    _assert_identical(psi_blunt, sv.body_source_stream_matrix(coords, blunt, ground=False))
+    _assert_identical(psi_sharp, sv.body_source_stream_matrix(coords, sharp, ground=False))
+    assert not np.array_equal(lu_blunt[0], lu_sharp[0])
+    # A hit for the first layout still returns the first layout's values.
+    lu_again, psi_again = cp._free_air_matrices(coords, blunt)
+    _assert_identical(lu_again[0], expected_blunt[0])
+    _assert_identical(lu_again[1], expected_blunt[1])
+    _assert_identical(psi_again, psi_blunt)
+
+
 def test_lu_pivot_check_accepts_a_valid_factor_and_refuses_a_zero_diagonal():
     """The pivot check passes a LAPACK factor and names the row of a zero diagonal of U."""
     A = np.array([[4.0, 3.0, 2.0], [3.0, 4.0, 3.0], [2.0, 3.0, 4.0]])
