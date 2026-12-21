@@ -550,6 +550,10 @@ def transposed_lu_solve(lu_info, rhs):
     numpy.ndarray
         Solution with the shape of *rhs*, as float64 on the host.
     """
+    if getattr(lu_info, "is_tenuon_factor", False):
+        raise RuntimeError(
+            "The Tenuon DenseLU factorization has no transposed solve; the panel adjoint needs the torch factors."
+        )
     if isinstance(lu_info[0], np.ndarray):
         return scipy.linalg.lu_solve(lu_info, rhs, trans=1)
     import torch
@@ -899,6 +903,9 @@ class PanelSolver:
         """Return bytes held by factors, viscous and pressure Kutta responses [bytes]."""
         host = device = 0
         for factors in cfg.systems.values():
+            if getattr(factors, "is_tenuon_factor", False):
+                device += int(factors.nbytes)
+                continue
             for array in factors or ():
                 if isinstance(array, np.ndarray):
                     host += int(array.nbytes)
@@ -1102,6 +1109,11 @@ class PanelSolver:
         if self.backend == "gpu":
             from ventorum.panel3d import gpu as gpu_mod
 
+            if self._keep_factors_adjoint:
+                # The transposed solve of the adjoint needs the torch factors.
+                import torch
+
+                return torch.linalg.lu_factor(mat_a)
             return gpu_mod.lu_factor_device(mat_a)
         if self.cpu_lu == "torch":
             import torch
@@ -1125,6 +1137,10 @@ class PanelSolver:
 
     def _lu_solve(self, lu_info, rhs):
         """Solve with stored LU factors (numpy or torch right-hand sides)."""
+        if getattr(lu_info, "is_tenuon_factor", False):
+            from ventorum.gpu import linalg_tenuon
+
+            return linalg_tenuon.solve_like(lu_info, rhs)
         if isinstance(lu_info[0], np.ndarray):
             # SciPy factors: the CPU path does not need torch.
             return scipy.linalg.lu_solve(lu_info, rhs)

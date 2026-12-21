@@ -995,17 +995,65 @@ def _lu_solve(LU: torch.Tensor, piv: torch.Tensor, B: torch.Tensor) -> torch.Ten
     return _linalg(torch.linalg.lu_solve, LU, piv, B)
 
 
+def _direct_tenuon(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, kern) -> torch.Tensor:
+    """Solve each case with a Tenuon float32 ``DenseLU`` factor and two float64 residual refinements.
+
+    The results agree with the torch float32 LU and refinement path to
+    round-off. A singular case (the Tenuon factorization raises
+    ``RuntimeError``) or a non-finite solution gets the float64 LU, which
+    raises ``torch.linalg.LinAlgError`` when the system is singular also in
+    float64, as in :func:`_direct`.
+    """
+    from ventorum.gpu import linalg_tenuon
+
+    K, n = rhs.shape
+    A = _system(MT, diag64)
+    x = torch.empty((K, n), dtype=_F64, device=rhs.device)
+    bad = torch.zeros((K,), dtype=torch.bool, device=rhs.device)
+    stream = torch.cuda.current_stream(MT.device)
+    for k in range(K):
+        try:
+            factor = linalg_tenuon.factorize(A[k], stream=stream)
+        except RuntimeError:
+            bad[k] = True
+            x[k] = 0.0
+            continue
+        xk = linalg_tenuon.solve(factor, rhs[k].to(torch.float32), stream=stream).to(_F64)
+        for _ in range(2):
+            r = residual(MT[k:k + 1], xk.unsqueeze(0), rhs[k:k + 1],
+                         None if diag64 is None else diag64[k:k + 1], kern)
+            xk = xk + linalg_tenuon.solve(factor, r.reshape(-1).to(torch.float32), stream=stream).to(_F64)
+        x[k] = xk
+    bad_mask = bad | ~torch.isfinite(x).all(dim=1)
+    pending = _DEFERRED_DIRECT.get()
+    if pending is not None:
+        pending.append(bad_mask)
+        return x
+    bad_idx = torch.nonzero(bad_mask).flatten()
+    if bad_idx.numel():
+        x[bad_idx] = _solve(_system64(MT[bad_idx], None if diag64 is None else diag64[bad_idx]),
+                            rhs[bad_idx].unsqueeze(-1)).squeeze(-1)
+    return x
+
+
 def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, kern) -> torch.Tensor:
     """Solve every case with its own factorisation (float64 LU; large float32 systems: LU and two refinements).
 
     The float64 LU (``torch.linalg.solve``) raises ``torch.linalg.LinAlgError``
     for a singular system. In the float32 LU, a case with a zero pivot
     (``info != 0``) or a non-finite solution gets the float64 LU, which
-    raises when the system is singular also in float64.
+    raises when the system is singular also in float64. With the Tenuon
+    kernel backend selected, the large float32 systems use the Tenuon
+    ``DenseLU`` operator (:func:`_direct_tenuon`).
     """
     if MT.dtype == torch.float64 or (MT.shape[-1] <= DIRECT64_MAX_N
                                      and MT.shape[0] * MT.shape[-1] ** 2 * 8 <= DIRECT64_MAX_BYTES):
         return _solve(_system64(MT, diag64), rhs.unsqueeze(-1)).squeeze(-1)
+    if MT.dtype == torch.float32:
+        from ventorum.gpu import linalg_tenuon
+
+        if linalg_tenuon.ready(MT):
+            return _direct_tenuon(MT, rhs, diag64, kern)
     A = _system(MT, diag64)
     LU, piv, info = _lu_factor_ex(A)
     x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
@@ -1309,6 +1357,27 @@ def newton_solve(JT: torch.Tensor, rhs: torch.Tensor, kern, refine: int | None =
     """
     if refine is None:
         refine = 2 if JT.dtype == torch.float64 else 0
+    from ventorum.gpu import linalg_tenuon
+
+    if linalg_tenuon.ready(JT):
+        K, n = rhs.shape
+        x = torch.empty((K, n), dtype=_F64, device=rhs.device)
+        bad = torch.zeros((K,), dtype=torch.bool, device=rhs.device)
+        stream = torch.cuda.current_stream(JT.device)
+        for k in range(K):
+            try:
+                factor = linalg_tenuon.factorize(JT[k].transpose(0, 1).to(torch.float32), stream=stream)
+            except RuntimeError:
+                bad[k] = True
+                x[k] = 0.0
+                continue
+            xk = linalg_tenuon.solve(factor, rhs[k].to(torch.float32), stream=stream).to(_F64)
+            for _ in range(refine):
+                r = residual(JT[k:k + 1], xk.unsqueeze(0), rhs[k:k + 1], None, kern)
+                xk = xk + linalg_tenuon.solve(factor, r.reshape(-1).to(torch.float32), stream=stream).to(_F64)
+            x[k] = xk
+        bad = bad | ~torch.isfinite(x).all(dim=1)
+        return x, bad
     LU, piv, info = _lu_factor_ex(JT.transpose(1, 2).to(torch.float32))
     x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     held: list = []

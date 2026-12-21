@@ -542,6 +542,9 @@ def solver_bytes(solver: Any) -> tuple[int, int]:
                 seen.add(id(base))
             host += int(base.nbytes)
             continue
+        if getattr(obj, "is_tenuon_factor", False):
+            device += int(obj.nbytes)
+            continue
         if _is_tensor(obj):
             storage = obj.untyped_storage()
             tag = ("storage", obj.device.type, storage.data_ptr())
