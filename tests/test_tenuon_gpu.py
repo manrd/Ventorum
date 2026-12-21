@@ -52,3 +52,24 @@ def test_tenuon_parity_check_passes_and_records(tmp_path, monkeypatch):
         assert state == "ok" and reason is None
     finally:
         prof.reset_profile_cache()
+
+
+@pytest.mark.gpu
+def test_tenuon_parity_check_covers_eval_masked_forward_and_double_sets(tmp_path, monkeypatch):
+    """The GPU parity gate checks the eval, masked-forward and double-sets operators that the wrappers call."""
+    _requires_tenuon()
+    from ventorum.hardware import profile as prof
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    prof.reset_profile_cache()
+    try:
+        report = gpu.check_tenuon_parity(record=False)
+        fam = report["families"]
+        for family, name in (("lattice", "eval_free"), ("lattice", "eval_ground"),
+                             ("vjp", "masked_forward_matrix"), ("vjp", "masked_forward_vector"),
+                             ("panel3d", "double_sets")):
+            rec = fam[family]["cases"][name]
+            assert rec["pass"] is True, (family, name, rec)
+        assert report["ok"] is True, report["errors"]
+    finally:
+        prof.reset_profile_cache()

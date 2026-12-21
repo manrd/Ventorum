@@ -117,20 +117,24 @@ def _check_lattice(vt, V, ops, device) -> dict:
         Nrm = np.ascontiguousarray(lat.normal_bc)
         tg_plain = V.Targets(group=tg.group, rc=tg.rc)
         use_tg = bool(np.unique(tg.group).size > 1)
+        gamma_eval = np.ascontiguousarray(np.random.default_rng(13).uniform(0.2, 1.2, size=n))
         ref_n = np.zeros((K, n, n))
         ref_v = np.zeros((K, n, n, 3))
+        ref_e = np.zeros((K, n, 3))
         for kk in range(K):
             ref_n[kk] = V.influence_matrix(P, Nrm, hs[kk], n, targets=tg_plain, ground=ground_flag).T
             ten = V.horseshoe_velocity_tensor(P, hs[kk], targets=tg_plain)
             acc = np.zeros((n, n, 3))
             np.add.at(acc, hs[kk].column, ten.transpose(1, 0, 2))
             ref_v[kk] = acc
+            ref_e[kk] = V.induced_velocity(P, hs[kk], gamma_eval, targets=tg_plain)
         Pg = _torus(P, dtype=torch.float64, device=device)
         Ng = _torus(Nrm, dtype=torch.float64, device=device)
         tg_group = _torus(np.ascontiguousarray(tg.group.astype(np.int32)), dtype=torch.int32, device=device)
         tg_rc2 = _torus(np.ascontiguousarray(np.asarray(tg.rc, dtype=float) ** 2), dtype=torch.float64, device=device)
         got_n = np.zeros((K, n, n))
         got_v = np.zeros((K, n, n, 3))
+        got_e = np.zeros((K, n, 3))
         for kk in range(K):
             h = hs[kk]
             vertices = _torus(np.ascontiguousarray(_vertices(h)), dtype=torch.float64, device=device)
@@ -150,9 +154,16 @@ def _check_lattice(vt, V, ops, device) -> dict:
             colsum.index_add_(0, _torus(np.ascontiguousarray(h.column.astype(np.int64)), dtype=torch.int64,
                                         device=device), ten_t.permute(1, 0, 2))
             got_v[kk] = colsum.cpu().numpy()
+            strength_e = gamma_eval if not ground_flag else np.concatenate([gamma_eval, -gamma_eval])
+            got_e[kk] = ops.biot_savart_open_polyline_eval(
+                Pg, vertices, ray_dir=ray_dir,
+                strength=_torus(np.ascontiguousarray(strength_e), dtype=torch.float64, device=device),
+                rc2=rc2, src_group=grp, target_group=tg_group, target_rc2=tg_rc2,
+                use_cross_group=use_tg).to(torch.float64).cpu().numpy()
             del ten_t, colsum
         cases[f"normal_{tag}"] = _case(got_n, ref_n, TOLERANCES["float64"])
         cases[f"tensor_{tag}"] = _case(got_v, ref_v, TOLERANCES["float64"])
+        cases[f"eval_{tag}"] = _case(got_e, ref_e, TOLERANCES["float64"])
         proj = np.einsum("kjic,ic->kji", got_v, Nrm)
         cases[f"tensor_projected_{tag}"] = _case(proj, got_n, TOLERANCES["float64"])
     # Deflected chordwise legs (6-vertex polyline, two core groups).
@@ -302,12 +313,17 @@ def _check_panel3d(vt, ops, device) -> dict:
     R_t = ops.laplace_polygon_single_matvec(tg, geom, s6g, far_field_ratio=5.0)
     Cpair_t, Rpair_t = ops.laplace_polygon_pair_system(tg, geom, geom_b, sign, s6g, far_field_ratio=5.0,
                                                        out_dtype="float64")
+    Csets_t = ops.laplace_polygon_double_sets(
+        tg, [geom, geom_b], weights=[1.0, sign], plane_limit="minus_normal", far_field_ratio=5.0,
+        far_field_mode="quadrupole", out_dtype="float64", layout="row_major",
+        stream=torch.cuda.current_stream(device))
     cases = {
         "B": _case(B_t.cpu().numpy(), B_ref, TOLERANCES["float64"]),
         "C": _case(C_t.cpu().numpy(), C_ref, TOLERANCES["float64"]),
         "source_rhs": _case(R_t.cpu().numpy(), R_ref, TOLERANCES["float64"]),
         "pair_C": _case(Cpair_t.cpu().numpy(), Cpair_ref, TOLERANCES["float64"]),
         "pair_R": _case(Rpair_t.cpu().numpy(), Rpair_ref, TOLERANCES["float64"]),
+        "double_sets": _case(Csets_t.cpu().numpy(), Cpair_ref, TOLERANCES["float64"]),
     }
     C_t32, B_t32 = ops.laplace_polygon_matrices(tg, geom, plane_limit="minus_normal", far_field_ratio=5.0,
                                                 far_field_mode="quadrupole", out_dtype="float32")
@@ -391,6 +407,26 @@ def _check_vjp(vt, ops, device) -> dict:
         if i >= len(t2):
             break
         cases[name] = _case(t2[i].cpu().numpy(), ref_t[i], TOLERANCES["float64"])
+    i32 = {"src_group": c["src_group"], "target_group": c["target_group"], "target_id": c["target_id"],
+           "src_id": c["src_id"], "target_edge": c["target_edge"], "edge_a": c["edge_a"], "edge_b": c["edge_b"],
+           "col_index": c["col_index"]}
+    i32 = {key: _torus(value.astype(np.int32), dtype=torch.int32, device=device) for key, value in i32.items()}
+    common = dict(
+        target_rc2=g["target_rc2"], src_group=i32["src_group"], target_group=i32["target_group"],
+        target_id=i32["target_id"], src_id=i32["src_id"], target_edge=i32["target_edge"],
+        edge_a=i32["edge_a"], edge_b=i32["edge_b"], weight=g["weight"], col_index=i32["col_index"],
+        n_cols=int(c["n_cols"]), use_cross_group=True,
+    )
+    for mode, name in ((0, "masked_forward_matrix"), (1, "masked_forward_vector")):
+        ref_m = NV.horseshoe_forward(
+            c["targets"], c["target_vec"], c["seg_a"], c["seg_b"], c["end_a"], c["end_b"], c["ray_dir"],
+            c["src_rc2"], c["target_rc2"], c["src_group"], c["target_group"], c["target_id"], c["src_id"],
+            c["target_edge"], c["edge_a"], c["edge_b"], c["weight"], c["col_index"], c["n_cols"], mode, True)
+        got_m = ops.biot_savart_open_polyline_masked_forward(
+            g["targets"], g["seg_a"], g["seg_b"], g["end_a"], g["end_b"], g["ray_dir"], g["src_rc2"],
+            target_vec=g["target_vec"] if mode == 0 else None, matrix_mode=(mode == 0),
+            stream=torch.cuda.current_stream(device), **common)
+        cases[name] = _case(got_m.to(torch.float64).cpu().numpy(), ref_m, TOLERANCES["float64"])
     return _finish_family("vjp", cases)
 
 
