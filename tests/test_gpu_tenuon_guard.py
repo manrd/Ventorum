@@ -170,6 +170,13 @@ def test_missing_operator_is_unavailable(tenuon_env, monkeypatch):
     assert "lack" in reason or "lacks" in reason
 
 
+def test_missing_vjp_forward_operator_is_unavailable(tenuon_env, monkeypatch):
+    """The masked forward operator of the VJP wrapper is part of the required capability set."""
+    _fake_tenuon(monkeypatch, drop="biot_savart_open_polyline_masked_forward")
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "biot_savart_open_polyline_masked_forward" in reason
+
+
 def test_missing_operator_keyword_is_unavailable(tenuon_env, monkeypatch):
     """A build without a required keyword argument is refused, and the reason names it."""
     _fake_tenuon(monkeypatch, drop_kw=("biot_savart_open_polyline_matrix", "col_index"))

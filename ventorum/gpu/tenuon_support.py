@@ -34,6 +34,9 @@ TENUON_API = {
     "biot_savart_open_polyline_eval": (
         "ray_dir", "strength", "rc2", "src_group", "target_group", "target_rc2", "use_cross_group",
         "include_segments", "include_rays", "out", "stream"),
+    "biot_savart_open_polyline_masked_forward": (
+        "target_vec", "target_rc2", "src_group", "target_group", "target_id", "src_id", "target_edge",
+        "edge_a", "edge_b", "weight", "col_index", "n_cols", "matrix_mode", "use_cross_group", "stream"),
     "biot_savart_open_polyline_vjp": (
         "target_rc2", "src_group", "target_group", "target_id", "src_id", "target_edge", "edge_a",
         "edge_b", "weight", "col_index", "adj_matrix", "use_cross_group", "stream"),
