@@ -1269,8 +1269,11 @@ def parse_settings(spec: Any, where: str = "settings") -> SolverSettings:
         seed = number(d["asymmetric_seed"], f"{where}.asymmetric_seed", minimum=0.0)
         if seed >= 1.0:
             raise InputError(f"'{where}.asymmetric_seed' must be < 1, got {seed}.")
-        if seed != 0.0 and s.solver_type != "nonlinear":
-            raise InputError("asymmetric_seed is supported only by the nonlinear lifting line (solver='nonlinear').")
+        if seed != 0.0 and s.solver_type not in ("nonlinear", "vlm", "linear", "auto"):
+            raise InputError(
+                "asymmetric_seed is supported only by the nonlinear lifting line (solver='nonlinear') "
+                "and the V1 lattice coupling (model 'vlm' or 'llt')."
+            )
         s.asymmetric_seed = seed
     return s
 

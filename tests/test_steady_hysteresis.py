@@ -980,6 +980,29 @@ def test_asymmetric_seed_settings_validation_and_single_analyze():
     assert any("cannot prove" in w for w in res.totals.trust.warnings)
 
 
+def test_asymmetric_seed_validation_and_agent_parser_name_the_v1_coupling():
+    """The refusal names both supported users; the agent settings parser accepts V1 seeds."""
+    from ventorum.agent.schemas import parse_settings
+    from ventorum.utils.validation import validate_solver_settings
+
+    for solver in ("vlm", "linear", "fourier"):
+        s = vt.SolverSettings(solver_type=solver, asymmetric_seed=0.1)
+        with pytest.raises(ValueError) as info:
+            validate_solver_settings(s)
+        message = str(info.value)
+        assert "nonlinear lifting line" in message
+        assert "V1 lattice coupling" in message
+        assert "vlm" in message and "llt" in message
+    for solver in (None, "auto", "vlm", "linear", "nonlinear"):
+        spec = {"asymmetric_seed": 0.1} if solver is None else {"solver": solver, "asymmetric_seed": 0.1}
+        assert parse_settings(spec).asymmetric_seed == pytest.approx(0.1)
+    with pytest.raises(ValueError) as info:
+        parse_settings({"solver": "fourier", "asymmetric_seed": 0.1})
+    message = str(info.value)
+    assert "nonlinear lifting line" in message
+    assert "V1 lattice coupling" in message and "vlm" in message and "llt" in message
+
+
 def test_hysteresis_interface_and_common_schema():
     """The nonlinear hysteresis is a solve_sweep keyword and returns input order."""
     import ventorum.solvers.nonlinear as nl
