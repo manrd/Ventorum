@@ -176,9 +176,9 @@ def test_ground_pole(symmetric):
         SOLVER.solve(_wing(1.34), flow, st)
 
 
-def _compare(actual, ref, tol):
+def _compare(actual, ref, tol, floor=1e-14):
     for name in ("CL", "Cm", "CDi", "CDi_nearfield"):
-        assert getattr(actual.totals, name) == pytest.approx(getattr(ref.totals, name), rel=tol, abs=1e-14)
+        assert getattr(actual.totals, name) == pytest.approx(getattr(ref.totals, name), rel=tol, abs=floor)
     g = ref.details["gamma"]
     np.testing.assert_allclose(actual.details["gamma"], g, rtol=0, atol=tol * np.max(abs(g)))
 
@@ -401,7 +401,28 @@ def test_gpu_stretched_section():
         gpu.set_device("gpu")
         got = SOLVER.solve(ac, flow, st)
         assert got.details["device"] == "gpu"
-        _compare(got, ref, 1e-12)
+        # Round-off derivation of the tolerance [-]: the stretched system has
+        # n_panels = 48 and condition estimate kappa = 8.753 (np.linalg.cond
+        # of the assembled float64 system; ||A|| = 16.02, ||A^-1|| = 2.258).
+        # A backward-stable solve has relative error up to about n * eps *
+        # kappa (with the safety factor 8 for the 48-panel loads and the
+        # different summation order of the GPU): tol = 8 * 48 * eps * 8.753
+        # = 7.46e-13. The coefficients are projections of the force and
+        # moment sums on the lift scale |CL| = 0.7668; CDi_nearfield is a
+        # cancellation of that scale to 0.01931, so its absolute floor is
+        # tol * |CL| = 5.72e-13 (relative 2.96e-11). The old tolerance gave
+        # only 1e-12 * 0.01931 + 1e-14 = 2.93e-14 for CDi_nearfield, below
+        # the round-off floor 5.72e-13; the L4 relative difference 1.3e-11
+        # is 2.51e-13, above that old tolerance and below the derived floor.
+        from ventorum.solvers.core import assemble_vlm
+
+        lattice = ref.details["lattice"]
+        matrix, _, _ = assemble_vlm(lattice, flow, None, True, None, ac.ref_point)
+        kappa = float(np.linalg.cond(matrix))
+        n_panels = int(lattice.n_panels)
+        tol = 8.0 * n_panels * np.finfo(np.float64).eps * kappa
+        floor = tol * max(abs(float(ref.totals.CL)), 1.0e-3)
+        _compare(got, ref, tol, floor=floor)
     finally:
         gpu.set_device(old[0])
         gpu.set_precision(old[1])

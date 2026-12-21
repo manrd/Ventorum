@@ -411,9 +411,41 @@ def test_gpu_matches_numpy(dtype, half):
     """
     torch = _need_cuda()
     conditions = [_beta(), _yaw(), _roll(), FlightCondition(V_inf=V_INF, alpha=ALPHA)]
-    ref = _solver(half=half, backend="numpy").solve_conditions(conditions)
+    ref_solver = _solver(half=half, backend="numpy")
+    conds = []
+    real_factorize = ref_solver._factorize
+
+    def capture_condition(matrix):
+        conds.append(float(np.linalg.cond(np.asarray(matrix, dtype=float))))
+        return real_factorize(matrix)
+
+    ref_solver._factorize = capture_condition
+    ref = ref_solver.solve_conditions(conditions)
     gpu = _solver(half=half, backend="gpu", dtype=getattr(torch, dtype))
-    rel, floor = (1e-10, 1e-14) if dtype == "float64" else (2e-3, 1e-6)
+    if dtype == "float64":
+        # Round-off derivation of the absolute floor [-] for the symmetric
+        # flow (beta = 0, alpha = 4 deg, 10 deg dihedral):
+        # the far-field side force is -2 sum_s Gamma_s (ds_s . u) / (V S_ref).
+        # Mirror strip pairs cancel. Each term has the scale of the lift
+        # carried by the strip times sin(dihedral): the sum of the absolute
+        # terms is |CL| sin(10 deg) = 0.0564 at CL = 0.3232. The full-mesh
+        # doublet solve loses the exact mirror symmetry by about machine
+        # epsilon times the condition estimate of its system, kappa = 297.9
+        # (np.linalg.cond of the captured Morino matrix; half mesh has the
+        # same maximum). With the safety factor 16 for the 128-panel sums,
+        # floor = 16 * eps * kappa * |CL| * sin(dihedral) = 5.94e-14.
+        # The old floor 1e-14 is below the numpy value's own round-off:
+        # |CY_farfield| = 3.47e-14 here (2.27e-14 on the L4 GPU, which gave
+        # GPU -1.7e-15, a difference of 2.44e-14 > 1e-14).
+        sin_dihedral = math.sin(math.radians(10.0))
+        floor = (16.0 * np.finfo(np.float64).eps * max(conds)
+                 * max(abs(float(ref[3].CL)), 1.0e-3) * sin_dihedral)
+        rel = 1e-10
+    else:
+        # float32: the doublets of a full-mesh solve are not symmetric to
+        # rounding (about 1.2e-7 in CY_farfield of the symmetric flow, of
+        # the order of 1e-7 of CL = 0.33).
+        rel, floor = 2e-3, 1e-6
     for cond, a, b in zip(conditions, gpu.solve_conditions(conditions), ref):
         assert a.CY_farfield == pytest.approx(b.CY_farfield, rel=rel, abs=floor)
         key, _, _ = gpu._config_key(cond, None)
