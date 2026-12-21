@@ -205,6 +205,37 @@ def test_ground_sweep_matches_the_uncached_path(backend):
     assert all(r is not None for r in plain.results)
 
 
+def test_ground_sweep_one_case_chunk_agrees_with_a_larger_chunk(monkeypatch):
+    """A one-case ground chunk (no shared fixed-part cache) agrees with a larger chunk to round-off.
+
+    The sweep groups its cases into chunks bounded by the free memory. A
+    chunk of one case opens no shared kernel cache: its matrix adds the real
+    fixed part, the wake and the image part in the order of the full
+    influence kernel. A larger chunk shares the real fixed part and adds the
+    parts in another order. The grid totals and the per-case results must
+    stay at round-off.
+    """
+    from ventorum.ground_effect import sweep as ge_sweep
+
+    V.set_kernel_backend("numba")
+    wing = _wing()
+
+    def run():
+        sweep = vt.GroundEffectSweep(wing, solver="vlm", settings=vt.SolverSettings(n_chord=3), n_jobs=1)
+        return sweep.run_sweep([0.5, 1.25, 2.5], [0.0, 4.0, 8.0], compute_strike_limit=False)
+
+    larger = run()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ge_sweep, "_chunk_cap_bytes", lambda: 1)
+        one_case = run()
+    coeff = max(max(_scale(getattr(larger, name)) for name in ("CL", "CDi", "Cm", "CY")),
+                np.finfo(float).tiny)
+    for name in ("CL", "CDi", "CD", "Cl", "Cm", "Cn", "CY", "L_over_D", "e", "h_min", "h_ref_grid"):
+        _check(getattr(one_case, name), getattr(larger, name), name,
+               scale=max(_scale(getattr(larger, name)), coeff))
+    _check_results([r.solver_result for r in one_case.results], [r.solver_result for r in larger.results])
+
+
 @pytest.mark.slow
 def test_height_derivatives_match_the_uncached_path():
     """The 24 height derivatives agree with the uncached path to round-off."""
