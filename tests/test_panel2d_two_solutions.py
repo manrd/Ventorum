@@ -13,7 +13,7 @@ import pytest
 
 from ventorum.airfoil import airfoil
 from ventorum.panel2d import coupling as cp
-from ventorum.panel2d.viscous import solve_viscous
+from ventorum.panel2d.viscous import TransitionResolutionWarning, solve_viscous
 
 
 @pytest.fixture(autouse=True)
@@ -30,8 +30,23 @@ def _sharp(code, panels):
 
 
 def _solve(*args, **kwargs):
+    """Call solve_viscous and silence only the two known diagnostic warnings.
+
+    The parity and option tests use closed sharp sections whose known
+    two-solution and transition-resolution warnings are not under test here.
+    Every other warning is still reported.
+    """
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+        warnings.filterwarnings(
+            "ignore",
+            message=r"solve_viscous: alpha = .* deg: two converged solutions",
+            category=UserWarning,
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r"solve_viscous: transition resolution: ",
+            category=TransitionResolutionWarning,
+        )
         return solve_viscous(*args, **kwargs)
 
 
