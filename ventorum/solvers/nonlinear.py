@@ -66,13 +66,13 @@ from ventorum.utils.validation import (
 )
 
 # Smallest |CL difference| between the up and the down branch that counts as a
-# hysteresis loop [-]. It is 1000 times the solver tolerance (1e-6 on the
-# section Cl): two converged states of the same branch, reached from different
-# starts, agree much closer than this. Measured on the fold wing (16 panels,
-# 6 to 20 deg): same-branch difference at most 7.7e-8, branch difference at
-# least 0.22. Measured with V1 (stall polar, 8 panels, 10 to 20 deg):
-# same-branch difference 4.4e-11, branch difference 0.12 to 0.52. It is a
-# code setting.
+# hysteresis loop [-], at the default tolerance. The limit of a sweep is
+# max(HYSTERESIS_CL_DIFFERENCE, 1000 * settings.tolerance): two converged
+# states of the same branch, reached from different starts, agree much closer
+# than this. Measured on the fold wing (16 panels, 6 to 20 deg): same-branch
+# difference at most 7.7e-8, branch difference at least 0.22. Measured with V1
+# (stall polar, 8 panels, 10 to 20 deg): same-branch difference 4.4e-11,
+# branch difference 0.12 to 0.52. Both numbers are code settings.
 HYSTERESIS_CL_DIFFERENCE = 1.0e-3
 
 
@@ -455,7 +455,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         down = self._ordered_pass(aircraft, condition, settings, up_alphas[::-1], ref_point,
                                   start=start_vec, asymmetric_seed=seed, seed_exempt_first=top_converged)
         down_by_angle = down[::-1]
-        tolerance = float(HYSTERESIS_CL_DIFFERENCE)
+        tolerance = max(float(HYSTERESIS_CL_DIFFERENCE), 1000.0 * float(settings.tolerance))
         angles_deg = [_clean_deg(np.degrees(a)) for a in up_alphas]
         pairs = []
         for u, d in zip(up, down_by_angle):

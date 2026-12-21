@@ -1044,6 +1044,17 @@ def test_v1_top_not_converged_down_pass_starts_from_highest_converged(monkeypatc
     np.testing.assert_allclose(calls[n][1], ac_mod._independent(res[4]), rtol=0, atol=1e-15)
 
 
+def test_lifting_line_hysteresis_tolerance_follows_settings_tolerance():
+    """The branch limit is max(1e-3, 1000 * tolerance) and the entry reports it."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.array([2.0, 4.0, 6.0]))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=16, max_iterations=80, tolerance=0.01)
+    res = _quiet(NonlinearLLTSolver().solve_sweep, ac, cond, settings, alphas, hysteresis=True)
+    for r in res:
+        assert r.details["hysteresis"]["tolerance"] == pytest.approx(10.0)
+
+
 def test_2d_top_not_converged_down_pass_starts_from_highest_converged(monkeypatch):
     """The first 2D down solve starts from the state of the highest converged angle."""
     body = airfoil("0012").repanel(n_panels=80)
