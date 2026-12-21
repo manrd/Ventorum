@@ -10,7 +10,6 @@ fits, for each solver and with and without symmetry.
 
 from __future__ import annotations
 
-import math
 import warnings
 
 import numpy as np
@@ -404,16 +403,25 @@ def test_gpu_host_term_is_not_in_the_cpu_check(monkeypatch):
 
 
 def test_vlm_fixed_points_cache_terms():
-    """The VLM fixed-points float64 device cache is 72 bytes per unknown squared up to 768 MiB."""
-    assert validation.VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2 == 72
+    """The VLM fixed-points float64 device cache has 3 or 5 point sets up to 768 MiB.
+
+    A lattice without hinge nodes has three point sets (the force points and
+    the two leg midpoints), 72 bytes per unknown squared; a lattice with hinge
+    nodes has five point sets, 120 bytes per unknown squared. The largest
+    unknown count with the cache is 3344 and 2590.
+    """
+    assert validation.VLM_FIXED_POINTS_BYTES_PER_POINT_SET == 24
+    assert validation.VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2 == 3 * 24 == 72
     assert validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES == 768 * 1024**2
-    n_max = math.isqrt(validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES
-                       // validation.VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2)
-    assert 72 * n_max**2 <= validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES
-    assert 72 * (n_max + 1)**2 > validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES
-    assert validation.vlm_fixed_points_bytes(n_max) == 72 * n_max**2
-    assert validation.vlm_fixed_points_bytes(n_max + 1) == 0
+    limit = validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES
+    for point_sets, per_unknown2, n_max in ((3, 72, 3344), (5, 120, 2590)):
+        assert point_sets * validation.VLM_FIXED_POINTS_BYTES_PER_POINT_SET == per_unknown2
+        assert per_unknown2 * n_max**2 <= limit
+        assert per_unknown2 * (n_max + 1)**2 > limit
+        assert validation.vlm_fixed_points_bytes(n_max, point_sets=point_sets) == per_unknown2 * n_max**2
+        assert validation.vlm_fixed_points_bytes(n_max + 1, point_sets=point_sets) == 0
     assert validation.vlm_fixed_points_bytes(2000) == 72 * 2000**2
+    assert validation.vlm_fixed_points_bytes(2000, point_sets=5) == 120 * 2000**2
 
 
 def test_docs_gpu_device_table_matches_the_constants():
@@ -442,6 +450,8 @@ def test_docs_name_the_gpu_host_term_and_the_vlm_cache():
     text = page.read_text(encoding="utf-8")
     assert f"{validation.GPU_HOST_FIXED_BYTES // 2**20} MiB" in text
     assert f"{validation.VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2} bytes per unknown squared" in text
+    hinge = 5 * validation.VLM_FIXED_POINTS_BYTES_PER_POINT_SET
+    assert f"{hinge} bytes per unknown squared" in text
     assert f"{validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES // 2**20} MiB" in text
 
 

@@ -571,9 +571,14 @@ the time marches.
 The device term does not count the additional device caches of the lattice
 paths: the cached device lattice keeps its fixed velocity tensor in the solve
 precision, and the VLM path keeps a float64 fixed-points cache of
-72 bytes per unknown squared while that cache is at most 768 MiB (about
-275 MiB at 2,000 unknowns). Above that limit the VLM path builds no cache
-(`ventorum.utils.validation.vlm_fixed_points_bytes`).
+72 bytes per unknown squared on a lattice without hinge nodes (three point
+sets: the force points and the two leg midpoints; about 275 MiB at 2,000
+unknowns, and at most 3,344 unknowns) and 120 bytes per unknown squared on
+a lattice with hinge nodes (five point sets; about 458 MiB at 2,000 unknowns,
+and at most 2,590 unknowns). While that cache is at most 768 MiB the VLM path
+builds it; above the limit it builds no cache
+(`ventorum.utils.validation.vlm_fixed_points_bytes`, with `point_sets` 3
+without hinge nodes and 5 with them).
 
 The GPU lattice paths (vlm, linear, nonlinear) and the 3D panel path also use
 host memory. The host term of a GPU solve is the constant

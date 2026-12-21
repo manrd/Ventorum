@@ -758,10 +758,18 @@ GPU_PRECISION_ITEMSIZE = {"float32": 4, "float64": 8}
 GPU_HOST_FIXED_BYTES = 281 * 1024 ** 2
 
 #: Bytes per unknown squared [B] of the cached float64 fixed-points tensor of
-#: the VLM GPU path (:func:`ventorum.gpu.engine._fixed_points`): three point
-#: sets (the force point and the two leg midpoints), three components and
-#: 8 bytes per unknown column.
-VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2 = 72
+#: the VLM GPU path (:func:`ventorum.gpu.engine._fixed_points`) for one point
+#: set: three velocity components and 8 bytes per unknown column. A lattice
+#: without hinge nodes has three point sets (the force points and the two leg
+#: midpoints); a lattice with hinge nodes has five point sets (the force
+#: points and the four leg midpoints).
+VLM_FIXED_POINTS_BYTES_PER_POINT_SET = 24
+#: Bytes per unknown squared [B] of the cached float64 fixed-points tensor
+#: without hinge nodes: three point sets of
+#: :data:`VLM_FIXED_POINTS_BYTES_PER_POINT_SET` bytes (72 bytes). With hinge
+#: nodes the tensor has five point sets and 120 bytes per unknown squared
+#: (:func:`vlm_fixed_points_bytes`).
+VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2 = 3 * VLM_FIXED_POINTS_BYTES_PER_POINT_SET
 #: Largest size [B] of the cached float64 VLM fixed-points tensor on the
 #: device. Above it the GPU path keeps no cache
 #: (:data:`ventorum.gpu.engine.FIXED_POINTS_BYTES`).
@@ -850,25 +858,32 @@ def gpu_host_bytes(n_unknowns: int, solver: str, *, batch: bool = False) -> int:
     return int(host)
 
 
-def vlm_fixed_points_bytes(n_unknowns: int) -> int:
+def vlm_fixed_points_bytes(n_unknowns: int, *, point_sets: int = 3) -> int:
     """Return the device bytes [B] of the cached VLM fixed-points tensor.
 
-    The float64 cache has ``72 * n**2`` bytes, with *n* the unknown count
-    after symmetry. The GPU path keeps the cache only when its size is at
-    most :data:`VLM_FIXED_POINTS_CACHE_LIMIT_BYTES`; above that limit the
-    result is 0 (no cache).
+    The float64 cache has ``point_sets * 24 * n**2`` bytes, with *n* the
+    unknown count after symmetry. A lattice without hinge nodes has three
+    point sets (the force points and the two leg midpoints), 72 bytes per
+    unknown squared; a lattice with hinge nodes has five point sets, 120
+    bytes per unknown squared. The GPU path keeps the cache only when its
+    size is at most :data:`VLM_FIXED_POINTS_CACHE_LIMIT_BYTES`; above that
+    limit (n = 3344 without hinge nodes, n = 2590 with them) the result is 0
+    (no cache).
 
     Parameters
     ----------
     n_unknowns : int
         Number of unknowns of the VLM solve after symmetry [-].
+    point_sets : int, optional
+        Number of point sets per panel [-]: 3 (default) without hinge
+        nodes, 5 with hinge nodes.
 
     Returns
     -------
     int
         Device bytes of the cache [bytes], or 0 when the cache is not kept.
     """
-    size = VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2 * int(n_unknowns) ** 2
+    size = int(point_sets) * VLM_FIXED_POINTS_BYTES_PER_POINT_SET * int(n_unknowns) ** 2
     return size if size <= VLM_FIXED_POINTS_CACHE_LIMIT_BYTES else 0
 
 
