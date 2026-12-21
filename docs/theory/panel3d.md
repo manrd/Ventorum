@@ -501,7 +501,7 @@ The two-dimensional gap model of Drela (1989), used by Ventorum-2D, avoids this 
 
 ## Body Surface Mesh
 
-`ventorum.panel3d.body_mesh.mesh_body` turns a `ventorum.bodies.SlenderBody` into a closed quadrilateral mesh for the panel solver. The solver treats the body panels as ordinary source-doublet panels: a closed body carries no wake edge and no Kutta condition, so the internal Dirichlet condition alone determines its doublets. The public `panel3d` solver path still refuses bodies (`check_body_support`); the builder is internal until that path accepts them.
+`ventorum.panel3d.body_mesh.mesh_body` turns a `ventorum.bodies.SlenderBody` into a closed quadrilateral mesh for the panel solver. The solver treats the body panels as ordinary source-doublet panels: a closed body carries no wake edge and no Kutta condition, so the internal Dirichlet condition alone determines its doublets. The public `panel3d` solver path accepts bodies under the release rule: bodies alone and bodies clear of every lifting surface are solved, and a lifting surface that touches or enters a body is refused as a wing-body junction by `check_body_support` with the names of both components. `combine_panel_meshes` refuses a mix of half and full meshes, and `mesh_aircraft` refuses two bodies that touch or overlap for the same near-singular-matrix reason as a wing-body contact.
 
 ### The body surface
 
@@ -522,15 +522,47 @@ A pointed end (zero width and height at the end station) is closed by a sequence
 
 ### Half mesh and merge
 
-A body whose plane of symmetry is $y = 0$ (position $y$ zero, zero roll and yaw, no mirror) can be meshed as its right half, open at $y = 0$, and the solver mirrors it. A body off the centreline, rolled, yawed or mirrored uses the full mesh. `mesh_aircraft` appends the body meshes after the wing meshes: the wing nodes, panels and strip indices do not change, and the body panels get their own component index and the strip index -1. A lifting surface that touches or enters a body is refused with the names of both; the conformal wing-body junction is a separate research item.
+A body whose plane of symmetry is $y = 0$ (position $y$ zero, zero roll and yaw, no mirror) can be meshed as its right half, open at $y = 0$, and the solver mirrors it. A body off the centreline, rolled, yawed or mirrored uses the full mesh. The 3D panel solver uses the half mesh only when every surface is symmetric, no antisymmetric control is deflected, the flow is symmetric about $y = 0$ and every body has its plane of symmetry at $y = 0$; otherwise it builds the full mesh with the bodies. `mesh_aircraft` appends the body meshes after the wing meshes: the wing nodes, panels and strip indices do not change, and the body panels get their own component index and the strip index -1. `mesh_aircraft` with bodies and no lifting surfaces returns the body mesh. A lifting surface that touches or enters a body is refused with the names of both; the conformal wing-body junction is a separate research item.
+
+### Bodies in the 3D panel solve
+
+The body meshes are merged after the lifting-surface panels as separate
+components with strip index -1 and no wake edges. The internal Dirichlet
+condition solves their source and doublet strengths like the panels of a
+closed lifting surface. The pressure integral then gives the force [N],
+the moment [N m] about the reference point and the six pressure
+coefficients of each component (`details["component_loads"]`, a list with
+one `ComponentLoads` entry per surface and per body, in component order):
+the component forces and moments add up to the totals. The bodies carry
+pressure loads only and have no wake in this release, so the Trefftz-plane
+induced drag comes from the lifting-surface wake only and a body alone has
+$CD_i = 0$. The result carries trust notes that state the missing body
+wake and that body carry-over at a junction is not modelled. A body clear
+of every lifting surface has no junction, so no carry-over term is
+missing for it; a wing-body junction is refused before the solve.
+
+A body mesh may have at most 2000 panels (the full body mesh). A
+configuration with bodies that exceeds 8000 solved panels gets a trust
+warning, and a configuration with more than 10000 solved panels is refused
+with `InputError`. A body mesh below the default counts (32 rings by 32
+circumferential panels) gets the trust warning of the factor
+`body_resolution`: the default counts keep the Munk moment error below 1 %
+for fineness 4 to 16. The mesh-error study includes the bodies at every
+level and adds a note that the body mesh keeps its default counts; a
+body-only configuration gets a note and no mesh refinement study.
+
+In ground effect the body panels get the same method-of-images system as
+the lifting surfaces. The clearance of a body above the pitched ground
+plane uses the exact skin of the body (`ventorum.bodies.clearance.probe_gap`),
+not the inscribed panel mesh, and enters `details["h_min"]`; contact raises
+`GroundStrikeError` with the body name. The GPU backend solves the body
+cases with the same influence kernels as the lifting-surface panels.
 
 ### Defaults and published sources
 
 The default counts (32 axial base intervals and 32 circumferential panels) keep the Munk moment of the spheroid within 1 % of the exact Lamb value for fineness 4 to 16 (checked by `tests/test_panel3d_body_mesh.py`), inside the body panel budget of the release.
 
 Sources: Hess and Smith (1967) for quadrilateral panels on closed bodies; Lamb (1932, articles 105 and 114) for the exact spheroid pressure and inertia coefficients (used through `ventorum.reference.analytic3d`).
-
-**User note.** The body builder is internal for now. The public 3D panel path still refuses bodies, and `mesh_aircraft` is the only entry that merges them.
 
 ## Six Unit-Onset Superposition
 

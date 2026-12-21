@@ -424,6 +424,7 @@ print(res["alpha_deg"], res["Cl"], res["converged"])
   - `flight_condition`: one flight condition object (`V_inf_m_s`, `alpha_deg`, optional `beta_deg`, `rho_kg_m3` or `altitude_m`). Optional `h_m` (ground clearance height in metres) activates ground effect. A list of conditions is refused.
   - Optional top-level `n_chord` (chordwise panel count per surface [-], default 40, minimum 4) and `n_span` (spanwise panels per semi-span [-], default 80, minimum 4).
   - Optional reference values in `aircraft`: `S_ref_m2` [m^2], `c_ref_m` [m], `b_ref_m` [m], `ref_point_m` [m].
+  - `aircraft.bodies` accepts slender bodies for the 3D panel method. A body alone or clear of every lifting surface is solved with the default body mesh counts; a body that touches or enters a lifting surface is refused as a wing-body junction. Two contacting bodies are refused too.
   - The optional `settings` object accepts `n_chord` (chordwise panels per surface [-], default 40, minimum 4), `n_panels` (spanwise panels per semi-span [-], default 80, minimum 4), `spacing`, `panel_kutta`, `panel_backend`, `panel_ground_solver` and `panel_cache`.
   - Set `settings.panel_kutta` to `"morino"` for the default linear condition or `"pressure"` for the iterative condition that matches the pressure across the trailing edge.
   - Set `return_mesh` to true to get the solved surface for a plot. The default is false. You can request the mesh with or without `cp` at any detail level.
@@ -432,14 +433,16 @@ print(res["alpha_deg"], res["Cl"], res["converged"])
   - `detail_level`: optional detail level (`"summary"`, `"standard"` (the default), or `"full"`).
 - **Outputs:**
   - Aerodynamic force and moment coefficients: `CL`, `CD`, `CDi`, `CY`, `Cl`, `Cm`, `Cn` for the flight condition. `CD` is the induced drag of the Trefftz plane (equal to `CDi` and `CDi_trefftz`): on a panel mesh it converges faster than the pressure integral. The potential flow has no profile drag, so the metrics have no `CDp`. `CD_pressure` is the drag of the surface pressure integral (the near-field drag). `L_over_D` is `CL / CD`. `drag_basis` states this.
-  - `trust`: trust score and warnings.
+  - `trust`: trust score and warnings. For bodies it includes the notes that the body has no wake in the Trefftz induced drag and that body carry-over at a junction is not modelled, and the warning of a body mesh below the default counts or of a configuration above 8000 solved panels.
+  - `component_loads`: present when the geometry has bodies. One row per surface and per body, with `name`, `kind` (`"surface"` or `"body"`), `component`, `n_panels`, `force_N` [N] in geometry axes, `moment_Nm` [N m] about the reference point and the pressure coefficients `CL`, `CD_pressure`, `CY`, `Cl`, `Cm`, `Cn`. The rows add up to the totals.
   - `dispatch`: execution record (`backend`, `device`, `ground_solver`).
-  - `cp`: surface pressure coefficient array [-] per panel when `cp` is true. With a symmetric solve (no sideslip and every surface symmetric) it covers the solved right half (y >= 0) only.
+  - `cp`: surface pressure coefficient array [-] per panel when `cp` is true. With a symmetric solve (no sideslip and every surface symmetric, and every body on the centreline) it covers the solved right half (y >= 0) only.
   - `panel_centroids_m`: panel centroid coordinates [x, y, z] in metres [m], geometry axes (x aft, y right, z up), when `cp` is true.
   - When `return_mesh` is true, `mesh.nodes_m` gives the node coordinates [x, y, z] in metres in geometry axes, rounded to 6 decimal places. Each row of `mesh.panels` gives four zero-based indices into `mesh.nodes_m`. Draw the corners in that order. A triangle (for example at a tip) repeats its third index in the fourth position. The rows follow the order of `cp`. A symmetric solve returns the right half only.
 - **Work budget and limits:**
-  - Factorization work is N^3 / 3 operations for N solved panels. When sideslip `beta != 0` or any surface has `symmetric: false`, the full mesh is solved instead of the half mesh.
+  - Factorization work is N^3 / 3 operations for N solved panels. When sideslip `beta != 0`, any surface has `symmetric: false` or any body is off the centreline, mirrored, rolled or yawed, the full mesh is solved instead of the half mesh. The body panels of the default body mesh are included in the half-mesh panel count, the solved panel count (`settings_used.solved_panels`), the mesh limit and the work estimate of `ventorum_panel_analysis` and of `ventorum_error_bars` with `method` `panel3d`.
   - The tool refuses a mesh larger than `MAX_PANEL_PANELS = 15000` half-mesh panels.
+  - The 3D panel solver refuses one body mesh above 2000 panels and a configuration with bodies above the hard cap of 10000 solved panels; above 8000 solved panels it adds a trust warning.
   - The tool refuses total call work above `MAX_PANEL_CALL_WORK = 2.0e12` operations before any solve. The refusal message gives the estimate and how to reduce it.
 - **Defaults and unexposed features:**
   - Defaults use backend `"auto"`, ground solver `"auto"`, and the solver cache enabled.
