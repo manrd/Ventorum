@@ -740,6 +740,64 @@ def test_section_difference_indexes_the_height_flag_by_solved_strips() -> None:
     assert section_difference.uses_height.size == state["strips"].size
 
 
+def test_section_difference_terms_include_a_sec_alpha0_and_alpha0_ta() -> None:
+    """_add_section_terms adds the part_a, part_a0 and part_a0ta section differences.
+
+    A height-reading polar table in ground effect gives nonzero height
+    differences of a_sec, alpha0 and alpha0_ta on a cambered twisted VLM wing.
+    The correction entry must contain each dot product; omitting any of the
+    three terms changes the result.
+    """
+    from ventorum.sensitivity.viscous import (
+        _add_section_terms,
+        _SectionDifference,
+    )
+
+    wing = LiftingSurface(
+        name="Wing", semi_span=4.0, sweep_le=np.radians(10.0),
+        sections=[
+            WingSection(y_frac=0.0, chord=1.0, shape="2412", twist=2.0),
+            WingSection(y_frac=1.0, chord=0.5, shape="0012", twist=-2.0),
+        ],
+    )
+    settings = vlm_settings()
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=2.0)
+    polar = make_polar_table(height_axis=True)
+    state: dict = {}
+    solve_viscous(wing, condition, settings, polar, model="vlm", tol=1e-13, _state=state)
+    prep = {
+        "settings": settings, "condition": condition, "canonical": "vlm",
+        "aircraft": Aircraft(name="SingleWing", surfaces=[wing]),
+    }
+    section_difference = _SectionDifference(prep, state, None)
+    da, da0, da0ta, _db = section_difference.terms(("h",))[("h", None)]
+    assert np.max(np.abs(da)) > 1e-2
+    assert np.max(np.abs(da0)) > 1e-6
+    assert np.max(np.abs(da0ta)) > 1e-6
+    n = da.size
+    zero = np.zeros(n)
+    part_a = np.linspace(1.0, 2.0, n)
+    part_a0 = np.linspace(-3.0, -1.0, n)
+    part_a0ta = np.linspace(0.5, 1.5, n)
+    empty_b = np.zeros((0, 0))
+    for label, pa, pa0, pa0ta in (
+            ("part_a", part_a, zero, zero),
+            ("part_a0", zero, part_a0, zero),
+            ("part_a0ta", zero, zero, part_a0ta)):
+        expected = {"part_a": float(np.dot(part_a, da)),
+                    "part_a0": float(np.dot(part_a0, da0)),
+                    "part_a0ta": float(np.dot(part_a0ta, da0ta))}[label]
+        assert abs(expected) > 1e-8, label
+        entry: dict = {}
+        _add_section_terms(entry, section_difference, ("h",), pa, pa0, pa0ta, empty_b)
+        assert entry["h"] == pytest.approx(expected, rel=1e-12, abs=1e-15), label
+    entry = {}
+    _add_section_terms(entry, section_difference, ("h",), part_a, part_a0, part_a0ta, empty_b)
+    expected = (float(np.dot(part_a, da)) + float(np.dot(part_a0, da0))
+                + float(np.dot(part_a0ta, da0ta)))
+    assert entry["h"] == pytest.approx(expected, rel=1e-12, abs=1e-15)
+
+
 @pytest.mark.slow
 def test_leaf_differences_match_central_differences() -> None:
     """The adjoint matches central differences of solve_viscous with a 5.5 polar.
