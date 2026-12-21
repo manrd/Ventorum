@@ -903,11 +903,12 @@ def check_lu_pivots(factor, pivots, name: str, *, base: int | None = None) -> No
     name : str
         Name of the matrix in the error message.
     base : int or None
-        Smallest valid pivot index. LAPACK is 1-based (torch returns its
-        indices unchanged: pass 1). scipy 1.18 returns the indices 0-based
-        (``lu_solve`` documents them so); older scipy passes LAPACK's
-        1-based indices through. None (default) reads the convention from
-        the array: a pivot equal to n can only be 1-based.
+        Smallest valid pivot index of the factorization convention.
+        ``scipy.linalg.lu_factor`` returns 0-based indices (pass 0); torch
+        returns the LAPACK-style 1-based indices unchanged (pass 1). None
+        (default) reads the convention from the array: a pivot equal to n
+        can only be 1-based. A caller that knows its convention passes the
+        base, so a corrupt array cannot change the reading.
     """
     n = factor.shape[-1]
     piv = np.asarray(pivots)
@@ -924,7 +925,13 @@ def check_lu_pivots(factor, pivots, name: str, *, base: int | None = None) -> No
         if bad_diag:
             flat = diag.ravel()
             k = int(np.flatnonzero(flat == 0.0)[0]) if np.any(flat == 0.0) else int(np.argmax(~np.isfinite(flat)))
-            value += f", U[{k}, {k}] = {float(flat[k])!r}"
+            index = np.unravel_index(k, diag.shape)
+            row = int(index[-1])
+            value += f", U[{row}, {row}] = {float(diag[index])!r}"
+            if diag.ndim > 1:
+                batch = tuple(int(v) for v in index[:-1])
+                label = str(batch[0]) if len(batch) == 1 else str(batch)
+                value += f" in matrix {label}"
         raise np.linalg.LinAlgError(
             f"The LU factorization of {name} is invalid ({which}: {value}). "
             "The matrix is singular or its factor is corrupt. Refactor the matrix or report it.")
@@ -1498,7 +1505,8 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         rhs = full_rhs(rhs, layout, columns=True)
         if xp is np:
             lu = scipy.linalg.lu_factor(A)
-            check_lu_pivots(lu[0], lu[1], f"the free-air inviscid influence matrix ({nn + layout.n_bodies} nodes)")
+            check_lu_pivots(lu[0], lu[1], f"the free-air inviscid influence matrix ({nn + layout.n_bodies} nodes)",
+                            base=0)
             sol = scipy.linalg.lu_solve(lu, rhs)
         else:
             sol = _torch_checked_solve(A, rhs, f"the free-air inviscid influence matrix ({nn + layout.n_bodies} nodes)")

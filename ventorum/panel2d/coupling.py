@@ -81,14 +81,14 @@ def _free_air_matrices(b, layout):
             if hit is not None:
                 _free_air.move_to_end(key)
                 try:
-                    sv.check_lu_pivots(hit[0][0], hit[0][1], _describe_section(b))
+                    sv.check_lu_pivots(hit[0][0], hit[0][1], _describe_section(b), base=0)
                 except np.linalg.LinAlgError:
                     del _free_air[key]
                     raise
                 return hit
     A = sv._cached_system_matrix(b, layout) if _FAST else sv.system_matrix(b, layout, ground=False)
     lu = scipy.linalg.lu_factor(A)
-    sv.check_lu_pivots(lu[0], lu[1], _describe_section(b))
+    sv.check_lu_pivots(lu[0], lu[1], _describe_section(b), base=0)
     out = (lu, sv.body_source_stream_matrix(b, layout, ground=False))
     for a in (out[0][0], out[0][1], out[1]):
         a.setflags(write=False)
@@ -430,7 +430,8 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
         else:
             A = sv.system_matrix(nodes, layout, ground=ground)
         lu = scipy.linalg.lu_factor(A)
-        sv.check_lu_pivots(lu[0], lu[1], f"the ground-effect inviscid influence matrix ({len(nodes)} nodes)")
+        sv.check_lu_pivots(lu[0], lu[1], f"the ground-effect inviscid influence matrix ({len(nodes)} nodes)",
+                           base=0)
         psi_body = None
     else:
         lu, psi_body = _free_air_matrices(nodes, layout)

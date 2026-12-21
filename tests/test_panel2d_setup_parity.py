@@ -622,6 +622,59 @@ def test_lu_pivot_check_accepts_a_valid_factor_and_refuses_a_zero_diagonal():
         sv.check_lu_pivots(bad, lu[1], "the test matrix")
 
 
+def _corrupt_zero_based_pivots(real):
+    """Return a lu_factor wrapper that returns 0-based pivots with the first entry equal to n."""
+
+    def corrupt(a, *args, **kwargs):
+        lu, piv = real(a, *args, **kwargs)
+        n = lu.shape[-1]
+        bad = np.ones_like(piv)
+        bad[0] = n
+        return lu, bad
+
+    return corrupt
+
+
+def test_scipy_lu_paths_declare_the_zero_based_pivot_base(monkeypatch):
+    """A corrupt 0-based pivot array with an entry equal to n is refused on each scipy LU path."""
+    coords = AirfoilShape.naca("0012", n_points=81).coords
+    layout = sv.panel_layout([coords])
+    monkeypatch.setattr(scipy.linalg, "lu_factor", _corrupt_zero_based_pivots(scipy.linalg.lu_factor))
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        cp._free_air_matrices(coords, layout)
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        solve_inviscid(coords, [0.0], backend="numpy")
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        cp.build_coupling_system(coords, 2.0, height=1.0)
+
+
+def test_free_air_cache_hit_declares_the_zero_based_pivot_base(monkeypatch):
+    """A corrupt 0-based pivot array with an entry equal to n is refused on a cache hit and the entry is removed."""
+    coords = AirfoilShape.naca("0012", n_points=81).coords
+    layout = sv.panel_layout([coords])
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    lu, psi = cp._free_air_matrices(coords, layout)
+    key = next(iter(cp._free_air))
+    bad = np.ones_like(lu[1])
+    bad[0] = lu[0].shape[-1]
+    cp._free_air[key] = ((lu[0], bad), psi)
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        cp._free_air_matrices(coords, layout)
+    assert key not in cp._free_air
+
+
+def test_batched_lu_factor_error_names_the_matrix_and_row():
+    """The error of a batched factor reports the row inside the failing matrix, not a flat index."""
+    factor = np.broadcast_to(np.eye(4), (2, 4, 4)).copy()
+    factor[1, 2, 2] = 0.0
+    pivots = np.broadcast_to(np.arange(1, 5), (2, 4))
+    with pytest.raises(np.linalg.LinAlgError, match=r"U\[2, 2\] = 0\.0") as err:
+        sv.check_lu_pivots(factor, pivots, "the test batch", base=1)
+    msg = str(err.value)
+    assert "matrix 1" in msg and "U[6, 6]" not in msg
+
+
 def test_torch_checked_solve_keeps_the_bits_of_solve():
     """A valid torch solve keeps the bits of torch.linalg.solve (the check is read only)."""
     A = torch.tensor([[2.0, 1.0], [1.0, 3.0]], dtype=torch.float64)
