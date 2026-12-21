@@ -185,8 +185,10 @@ def test_tenuon_panel2d_solve_matches_numpy(tenuon_backend, monkeypatch, height)
 
     monkeypatch.setattr(tops, "laplace_2d_segment_stream_linear", count)
     ref = solve_inviscid(coords, alphas, height=height)
+    assert ref.details == {}
     out = solve_inviscid(coords, alphas, height=height, backend="torch", device="cuda", dtype=torch.float64)
     assert calls
+    assert out.details == {"dispatch": {"backend": "tenuon"}}
     np.testing.assert_allclose(out.Cl.cpu().numpy(), ref.Cl, rtol=0.0, atol=1.0e-10)
     np.testing.assert_allclose(out.Cm.cpu().numpy(), ref.Cm, rtol=0.0, atol=1.0e-10)
     np.testing.assert_allclose(out.Cp.cpu().numpy(), np.asarray(ref.Cp), rtol=0.0, atol=1.0e-10)

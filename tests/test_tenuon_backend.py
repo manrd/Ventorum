@@ -570,6 +570,22 @@ def test_tenuon_parity_check_reentry_is_refused(fresh_probe, monkeypatch, tmp_pa
         tup.reset_cache()
 
 
+def test_panel2d_results_have_empty_details_by_default():
+    """The inviscid and viscous 2D panel results have an empty details dict without Tenuon."""
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d.solver import solve_inviscid
+    from ventorum.panel2d.viscous import solve_viscous
+
+    af = airfoil("2412", n_points=41)
+    inv = solve_inviscid(af, np.array([0.0, 4.0]))
+    assert inv.details == {}
+    assert "dispatch" not in inv.details
+    vis = solve_viscous(airfoil("0012", n_points=101), 0.0, 1.0e6,
+                        check_two_solutions=False, check_input=False)
+    assert isinstance(vis.details, dict)
+    assert "dispatch" not in vis.details
+
+
 def _ok_record_probe():
     """Return a small valid ok parity record for the installed Tenuon build."""
     result = tp.probe()
@@ -1609,6 +1625,53 @@ def panel2d_backend_state():
     yield ktn
     ktn.set_enabled(old_enabled)
     V._kernel_backend = old_kernel
+
+
+def test_tenuon_panel2d_inviscid_dispatch_record(panel2d_backend_state, monkeypatch):
+    """The inviscid 2D panel result names the Tenuon backend only when its kernels ran."""
+    _require_tenuon()
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d import solver as sv
+
+    ktn = panel2d_backend_state
+    monkeypatch.setattr(sv, "_MATRIX_CACHE", False)
+    af = airfoil("2412", n_points=61)
+    ktn.set_enabled(False)
+    ref = sv.solve_inviscid(af, np.array([0.0, 4.0]))
+    assert ref.details == {}
+    ktn.set_enabled(True)
+    out = sv.solve_inviscid(af, np.array([0.0, 4.0]))
+    assert out.details == {"dispatch": {"backend": "tenuon"}}
+    for name in ("Cl", "Cl_pressure", "Cm"):
+        assert getattr(out, name) == pytest.approx(getattr(ref, name), rel=2e-11, abs=1e-12)
+
+
+def test_tenuon_panel2d_viscous_dispatch_record(panel2d_backend_state):
+    """The viscous 2D panel result names the Tenuon backend only when its kernels ran."""
+    _require_tenuon()
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d.viscous import solve_viscous
+
+    ktn = panel2d_backend_state
+    af = airfoil("0012", n_points=101)
+    ktn.set_enabled(False)
+    ref = solve_viscous(af, 0.0, 1.0e6, check_two_solutions=False, check_input=False)
+    assert ref.converged
+    assert isinstance(ref.details, dict) and "dispatch" not in ref.details
+    ktn.set_enabled(True)
+    out = solve_viscous(af, 0.0, 1.0e6, check_two_solutions=False, check_input=False)
+    assert out.converged
+    assert out.details.get("dispatch") == {"backend": "tenuon"}
+    for name in ("Cl", "Cd", "Cm"):
+        assert getattr(out, name) == pytest.approx(getattr(ref, name), rel=2e-11, abs=1e-12)
+
+    ktn.set_enabled(False)
+    ref_arr = solve_viscous(af, np.array([0.0]), 1.0e6, check_two_solutions=False, check_input=False)
+    assert isinstance(ref_arr.details, list) and all("dispatch" not in d for d in ref_arr.details)
+    ktn.set_enabled(True)
+    out_arr = solve_viscous(af, np.array([0.0]), 1.0e6, check_two_solutions=False, check_input=False)
+    assert isinstance(out_arr.details, list)
+    assert all(d.get("dispatch") == {"backend": "tenuon"} for d in out_arr.details)
 
 
 def _panel2d_sections():

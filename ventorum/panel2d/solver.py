@@ -37,7 +37,7 @@ import contextlib
 import sys
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -119,6 +119,10 @@ class Panel2DResult:
         Node coordinates as solved [m] (rotated and placed in ground effect).
     circulation : float, np.ndarray, or torch.Tensor
         Circulation per body over the free-stream speed [m].
+    details : dict
+        Solver data. It holds ``{"dispatch": {"backend": "tenuon"}}`` when a
+        2D panel Tenuon kernel ran in this solve; otherwise it is an empty
+        dict.
     """
 
     alpha: float | np.ndarray | torch.Tensor
@@ -132,6 +136,7 @@ class Panel2DResult:
     gamma: np.ndarray | torch.Tensor | list
     coordinates: np.ndarray | torch.Tensor | list
     circulation: float | np.ndarray | torch.Tensor
+    details: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1379,11 +1384,15 @@ def solve_inviscid(
         or ``x_ref`` and ``moment_ref`` differ. Also if a body does not have
         positive signed area in Selig order or has a zero-length panel.
     """
-    return _solve_inviscid(
+    _ktn.reset_tenuon_run()
+    result = _solve_inviscid(
         bodies, alpha_deg, height=height, height_reference=height_reference, pivot=pivot,
         sigma=sigma, x_ref=x_ref, chord_ref=chord_ref, moment_ref=moment_ref,
         backend=backend, device=device, dtype=dtype,
     )
+    if _ktn.consume_tenuon_run():
+        result.details["dispatch"] = {"backend": "tenuon"}
+    return result
 
 
 _LU_RUNTIME_ERROR_MARKERS = (

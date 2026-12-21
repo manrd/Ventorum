@@ -164,6 +164,10 @@ def _tenuon_segment_call(kind: str, field, p_start, p_end, mirror_y_sign: float)
                 tg, a, b, mirror_y_sign=mirror, stream=stream)
         first.append(o1)
         second.append(o2)
+    if first:
+        from ventorum.panel2d import kernels_tenuon as _ktn
+
+        _ktn._note_tenuon_run()
     out1 = torch.stack(first, 0).reshape(*lead, *first[0].shape)
     out2 = torch.stack(second, 0).reshape(*lead, *second[0].shape)
     return out1, out2

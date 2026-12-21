@@ -7,6 +7,8 @@ and floating-point accuracy of the NumPy/Numba reference implementations.
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 
 from ventorum.utils import tenuon as _tp
@@ -19,6 +21,24 @@ _I64 = np.dtype(np.int64)
 _BOOL = np.dtype(np.bool_)
 _DAG_CACHE: dict[tuple[bytes, int, int], tuple[np.ndarray, np.ndarray]] = {}
 _DAG_CACHE_MAX = 16
+_run_state = threading.local()
+
+
+def _note_tenuon_run() -> None:
+    """Record that one 2D panel Tenuon kernel call ran in this thread."""
+    _run_state.count = int(getattr(_run_state, "count", 0)) + 1
+
+
+def reset_tenuon_run() -> None:
+    """Forget the 2D panel Tenuon kernel calls of earlier solves in this thread."""
+    _run_state.count = 0
+
+
+def consume_tenuon_run() -> bool:
+    """Return True when a 2D panel Tenuon kernel ran since the reset, and reset the mark."""
+    used = int(getattr(_run_state, "count", 0)) > 0
+    _run_state.count = 0
+    return used
 
 
 def is_enabled() -> bool:
@@ -85,18 +105,20 @@ def _as_contig_bool(arr) -> np.ndarray:
 
 def vortex_stream_matrix_parts(field, ps, pe, ground: bool):
     """Return ``(a1, a2)`` linear-vortex stream influence matrices, shape ``(Nc, Np)``."""
-    return _ops().laplace_2d_segment_stream_linear(
+    out = _ops().laplace_2d_segment_stream_linear(
         _as_contig_f64(field),
         _as_contig_f64(ps),
         _as_contig_f64(pe),
         mirror_y_sign=-1.0 if ground else 0.0,
         clean_eta_tol=1.0e-12,
     )
+    _note_tenuon_run()
+    return out
 
 
 def body_source_stream_matrix(field, ps, pe, ground: bool):
     """Return body constant-source stream influence matrix, shape ``(Nc, Np)``."""
-    return _ops().laplace_2d_segment_stream_const(
+    out = _ops().laplace_2d_segment_stream_const(
         _as_contig_f64(field),
         _as_contig_f64(ps),
         _as_contig_f64(pe),
@@ -105,11 +127,13 @@ def body_source_stream_matrix(field, ps, pe, ground: bool):
         mirror_y_sign=1.0 if ground else 0.0,
         clean_eta_tol=1.0e-12,
     )
+    _note_tenuon_run()
+    return out
 
 
 def wake_source_stream_matrix(field, wps, wpe, ground: bool):
     """Return wake constant-source stream influence matrix, shape ``(Nc, Nw - 1)``."""
-    return _ops().laplace_2d_segment_stream_const(
+    out = _ops().laplace_2d_segment_stream_const(
         _as_contig_f64(field),
         _as_contig_f64(wps),
         _as_contig_f64(wpe),
@@ -118,6 +142,8 @@ def wake_source_stream_matrix(field, wps, wpe, ground: bool):
         mirror_y_sign=1.0 if ground else 0.0,
         clean_eta_tol=1.0e-12,
     )
+    _note_tenuon_run()
+    return out
 
 
 def velocity_matrices_parts(field, ps, pe, wps, wpe, ground: bool):
@@ -136,6 +162,7 @@ def velocity_matrices_parts(field, ps, pe, wps, wpe, ground: bool):
     vs_wake = _ops().laplace_2d_segment_velocity_const(
         f, w_s, w_e, mirror_y_sign=ms_s, clean_eta_tol=1.0e-12
     )
+    _note_tenuon_run()
     return g1, g2, vs_body, vs_wake
 
 
@@ -194,6 +221,7 @@ def vortex_velocity(points, nodes, layout, gamma, ground: bool, v_inf):
         None,
         0,
     )
+    _note_tenuon_run()
     if layout.te_panel[0] >= 0:
         n = nd.shape[0]
         dg = float(ga[0] - ga[n - 1])
@@ -267,7 +295,9 @@ def reduce_stations_steps(jac, rhs, split, wall: int):
     r = _as_contig_f64(rhs)
     n = r.shape[1] // 3
     order, parents = build_dag_order_and_parents(split, n, int(wall))
-    return _ops().block3_schur_reduce(j, r, order, parents)
+    out = _ops().block3_schur_reduce(j, r, order, parents)
+    _note_tenuon_run()
+    return out
 
 
 def reduce_right_side(jac, rhs, split, wall: int, b0, bad, pivots, scale):
@@ -291,27 +321,32 @@ def reduce_right_side(jac, rhs, split, wall: int, b0, bad, pivots, scale):
         None,
         0,
     )
+    _note_tenuon_run()
     return b
 
 
 def recover(rhs, a, b, mass, bad):
     """Recover local station steps from the reduced solution via Tenuon."""
     del rhs
-    return _ops().block3_schur_recover(
+    out = _ops().block3_schur_recover(
         _as_contig_f64(a),
         _as_contig_f64(b),
         _as_contig_f64(mass),
         np.ascontiguousarray(bad, dtype=np.bool_),
     )
+    _note_tenuon_run()
+    return out
 
 
 def check_residual(jac, rhs, step):
     """Run backward-error row residual check via Tenuon."""
-    return _ops().linear_residual_check(
+    out = _ops().linear_residual_check(
         _as_contig_f64(jac),
         _as_contig_f64(rhs),
         _as_contig_f64(step),
     )
+    _note_tenuon_run()
+    return out
 
 
 def newton_matrix_inplace(jac, ju, dd_dx, dd_du, mat_m) -> None:
@@ -323,3 +358,4 @@ def newton_matrix_inplace(jac, ju, dd_dx, dd_du, mat_m) -> None:
         _as_contig_f64(dd_du),
         _as_contig_f64(mat_m),
     )
+    _note_tenuon_run()
