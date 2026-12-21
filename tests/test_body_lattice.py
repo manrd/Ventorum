@@ -394,16 +394,21 @@ def test_body_gradients_in_ground_effect():
     grad = vt.gradients(ac, fc, st, wrt=("alpha",), outputs=("CL",))
     value = grad.jacobian["CL"]["alpha"]
     assert np.isfinite(value) and value > 0.
-    step = np.radians(0.5)
+    step = np.radians(0.05)
     plus = vt.analyze(ac, replace(fc, alpha=fc.alpha + step), st)
     minus = vt.analyze(ac, replace(fc, alpha=fc.alpha - step), st)
     expected = (plus.totals.CL - minus.totals.CL) / (2 * step)
-    # The adjoint gradient is float32: the documented gate is 1e-3 relative.
-    assert value == pytest.approx(expected, rel=1e-3)
+    # The adjoint gradient is float32. Central differences of the production
+    # solve at a step of 0.05 deg agree with it to 1.16e-7 relative (2.5e-8 at
+    # 0.02 deg; the truncation error falls with the square of the step). The
+    # tolerance rel=1e-5 is about 86 times that measured difference.
+    assert value == pytest.approx(expected, rel=1e-5)
     checked = vt.check_gradients(ac, fc, st, outputs=("CL",), wrt=("alpha",))
     assert checked["pass"] and checked["compared"] >= 1
     vjp = vt.gradient_vjp(ac, fc, st, wrt=("alpha",), seeds={"CL": 1.})
-    assert vjp["alpha"] == pytest.approx(value, rel=1e-3)
+    # The reverse-mode VJP must also match the independent central difference,
+    # not only the forward adjoint value.
+    assert vjp["alpha"] == pytest.approx(expected, rel=1e-5)
 
 
 @pytest.mark.parametrize("method", METHODS)
