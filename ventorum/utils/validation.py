@@ -887,6 +887,34 @@ def vlm_fixed_points_bytes(n_unknowns: int, *, point_sets: int = 3) -> int:
     return size if size <= VLM_FIXED_POINTS_CACHE_LIMIT_BYTES else 0
 
 
+def _precision_itemsize(dtype) -> int:
+    """Return the element size [B] of a GPU precision (a name or a dtype)."""
+    if isinstance(dtype, str):
+        name = dtype.strip().lower()
+        for precision, itemsize in GPU_PRECISION_ITEMSIZE.items():
+            if name == precision or name.endswith(precision):
+                return int(itemsize)
+        if name in ("32", "single"):
+            return int(GPU_PRECISION_ITEMSIZE["float32"])
+        if name in ("64", "double"):
+            return int(GPU_PRECISION_ITEMSIZE["float64"])
+        try:
+            return int(np.dtype(dtype).itemsize)
+        except TypeError:
+            return int(GPU_PRECISION_ITEMSIZE["float64"])
+    itemsize = getattr(dtype, "itemsize", None)
+    if isinstance(itemsize, int) and not isinstance(itemsize, bool):
+        return int(itemsize)
+    if not isinstance(dtype, (int, np.integer)):
+        # A numpy scalar type (np.float32) has an itemsize descriptor, not an
+        # int; its dtype gives the element size.
+        try:
+            return int(np.dtype(dtype).itemsize)
+        except TypeError:
+            pass
+    return _precision_itemsize(str(dtype))
+
+
 def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]:
     """Return (device, limit [B], limit source, element size [B]) of the memory check.
 
@@ -908,17 +936,7 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
         from ventorum import gpu
 
         dtype = gpu.get_precision()
-    itemsize = getattr(dtype, "itemsize", None)
-    if not isinstance(itemsize, int) and not isinstance(dtype, (int, np.integer)):
-        # A numpy scalar type (np.float32) has an itemsize descriptor, not an
-        # int; its dtype gives the element size.
-        try:
-            itemsize = np.dtype(dtype).itemsize
-        except TypeError:
-            itemsize = None
-    if itemsize is None:
-        name = str(dtype).strip().lower()
-        itemsize = 4 if name.endswith("float32") or name in ("32", "single") else 8
+    itemsize = _precision_itemsize(dtype)
     from ventorum.gpu import memory as gpu_memory
 
     return "gpu", int(gpu_memory.free_device_bytes()), "the free device memory of this GPU", int(itemsize)
@@ -967,7 +985,7 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         from ventorum.utils.memory import warn_memory_short
 
         table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
-        precision = "float32" if itemsize == 4 else "float64"
+        precision = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
         where = "device" if dev == "gpu" else "host"
         warn_memory_short(
             f"The {solver} solve with {int(n_unknowns)} unknowns "

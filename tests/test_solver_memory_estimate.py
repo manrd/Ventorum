@@ -333,6 +333,30 @@ def test_gpu_device_term_per_precision(monkeypatch):
                        for message in messages), (precision, solver, messages)
 
 
+def test_gpu_precision_itemsize_table_drives_the_device_term(monkeypatch):
+    """The device check maps a precision name through GPU_PRECISION_ITEMSIZE.
+
+    A change of the table value changes the element size and the device
+    estimate of a string precision, so the constant and the check cannot
+    drift apart.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**12)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**12)
+    monkeypatch.setattr(validation, "GPU_PRECISION_ITEMSIZE", {"float32": 2, "float64": 16})
+    assert validation._solve_memory_device("gpu", "float32")[3] == 2
+    assert validation._solve_memory_device("gpu", "float64")[3] == 16
+    n = 120
+    need = 2 * n * n * validation.DENSE_WORK_MATRICES["vlm"]
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32")
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert any(f"{need} bytes" in message and "device memory" in message for message in messages), messages
+
+
 def test_gpu_host_term_constants_and_fallback_count():
     """The GPU host term is the measured constant; nonlinear counts one CPU dense case."""
     assert validation.GPU_HOST_FIXED_BYTES == 281 * 1024**2
