@@ -153,6 +153,7 @@ from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
 from ventorum.utils.validation import (
     _check_array,
     _check_length,
+    _memory_query_scope,
     _validate_solver_settings,
     check_flight_condition_values,
     check_solve_memory,
@@ -2546,40 +2547,41 @@ class PanelMethodSolver(BaseSolver):
             )
             geom_key = panel_cache.geometry_key(ac, section_coords_by_surface, mesh_settings, _geometry_helpers())
             geometry = panel_cache.find_geometry(geom_key)
-        if geometry is None:
-            geometry = _build_geometry(
-                ac, settings, section_coords_by_surface, n_chord, chord_spacing, use_half, scale_root_thickness,
-                check_memory=not _force_cpu,
-            )
-        mesh = geometry.mesh
-        n_panels_total = geometry.n_panels
-        surface_strip_maps = geometry.strip_maps
-        # Each call gets its own strip data and mesh statistics: the results
-        # hold these arrays, and the cached ones must not change.
-        surface_geom_meta = [
-            {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in meta.items()}
-            for meta in geometry.geom_meta
-        ]
-        mesh_stats = copy.deepcopy(geometry.mesh_stats) if use_cache else geometry.mesh_stats
+        with _memory_query_scope():
+            if geometry is None:
+                geometry = _build_geometry(
+                    ac, settings, section_coords_by_surface, n_chord, chord_spacing, use_half, scale_root_thickness,
+                    check_memory=not _force_cpu,
+                )
+            mesh = geometry.mesh
+            n_panels_total = geometry.n_panels
+            surface_strip_maps = geometry.strip_maps
+            # Each call gets its own strip data and mesh statistics: the results
+            # hold these arrays, and the cached ones must not change.
+            surface_geom_meta = [
+                {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in meta.items()}
+                for meta in geometry.geom_meta
+            ]
+            mesh_stats = copy.deepcopy(geometry.mesh_stats) if use_cache else geometry.mesh_stats
 
-        # 4. Solve potential flow with PanelSolver
-        ground_keys = {
-            (tuple(np.round(g.normal, 12)), round(g.offset, 12), round(float(c.alpha), 12), round(float(c.beta), 12))
-            for c, g in zip(cond_list, grounds)
-            if g is not None
-        }
-        n_configs = len(ground_keys) + (1 if any(g is None for g in grounds) else 0)
-        if _force_cpu:
-            # Second pass after a short device memory: solve on the CPU.
-            settings = settings.clone()
-            settings.panel_backend = _auto_cpu_backend()[0]
-        backend, device, precision, reason = self._resolve_backend(
-            settings, n_panels_total, n_configs, bool(ground_keys)
-        )
-        # The dense systems of a GPU solve live in device memory: check that
-        # memory with the element size of the precision (a host check with
-        # float64 would not be the right limit).
-        check_solve_memory(n_panels_total, "panel3d", device=device, dtype=precision)
+            # 4. Solve potential flow with PanelSolver
+            ground_keys = {
+                (tuple(np.round(g.normal, 12)), round(g.offset, 12), round(float(c.alpha), 12), round(float(c.beta), 12))
+                for c, g in zip(cond_list, grounds)
+                if g is not None
+            }
+            n_configs = len(ground_keys) + (1 if any(g is None for g in grounds) else 0)
+            if _force_cpu:
+                # Second pass after a short device memory: solve on the CPU.
+                settings = settings.clone()
+                settings.panel_backend = _auto_cpu_backend()[0]
+            backend, device, precision, reason = self._resolve_backend(
+                settings, n_panels_total, n_configs, bool(ground_keys)
+            )
+            # The dense systems of a GPU solve live in device memory: check that
+            # memory with the element size of the precision (a host check with
+            # float64 would not be the right limit).
+            check_solve_memory(n_panels_total, "panel3d", device=device, dtype=precision)
         if _fallback_reason:
             reason = f"{reason}; {_fallback_reason}"
         t0 = time.perf_counter()

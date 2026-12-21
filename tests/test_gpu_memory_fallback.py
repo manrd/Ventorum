@@ -577,3 +577,26 @@ def test_one_device_memory_query_per_solve(monkeypatch):
     assert result.details["dispatch"]["device"] == "gpu"
     assert len(called) == 1
 
+
+@pytest.mark.gpu
+def test_one_device_memory_query_per_panel_solve(monkeypatch):
+    """The early checks of one 3D panel solve read the free device memory once."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.gpu import memory as gpu_memory
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    called = []
+    real = gpu_memory.free_device_bytes
+
+    def count(device=None):
+        called.append(True)
+        return real(device)
+
+    monkeypatch.setattr(gpu_memory, "free_device_bytes", count)
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend="gpu", panel_cache=False)
+    result = PanelMethodSolver().solve(wing, condition, settings)
+    assert result.details["dispatch"]["device"] == "gpu"
+    assert len(called) == 1
