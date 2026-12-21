@@ -541,26 +541,63 @@ wake and that body carry-over at a junction is not modelled. A body clear
 of every lifting surface has no junction, so no carry-over term is
 missing for it; a wing-body junction is refused before the solve.
 
-A body mesh may have at most 2000 panels (the full body mesh). A
-configuration with bodies that exceeds 8000 solved panels gets a trust
-warning, and a configuration with more than 10000 solved panels is refused
-with `InputError`. A body mesh below the default counts (32 axial base
-intervals by 32 circumferential panels) gets the trust warning of the
-factor `body_resolution`: the default counts keep the Munk moment error
-below 1 % for fineness 4 to 16. The mesh-error study includes the bodies at every
-level and adds a note that the body mesh keeps its default counts; a
-body-only configuration gets a note and no mesh refinement study.
+The solver reads the body mesh counts from
+`SolverSettings.panel_body_n_rings` (axial base intervals [-]) and
+`SolverSettings.panel_body_n_circ` (circumferential panels of a full ring
+[-]). None (the default) keeps the defaults of `mesh_body`: 32 axial base
+intervals by 32 circumferential panels. The default call and its mesh are
+unchanged. The solver cache key includes both counts.
+
+A body mesh may have at most 2000 panels (the full body mesh). The refusal
+message names `panel_body_n_rings` and `panel_body_n_circ` and gives an
+example count with the full panel count it gives (a coarser mesh that fits
+the cap). A configuration with bodies that exceeds 8000 solved panels gets
+a trust warning, and a configuration with more than 10000 solved panels is
+refused with `InputError`. A body mesh below the default counts (32 axial
+base intervals by 32 circumferential panels) gets the trust warning of the
+factor `body_resolution` (penalty 0.20): the default counts keep the Munk
+moment error below 1 % for fineness 4 to 16, checked by the Munk moment
+and enclosed-volume checks in `tests/test_panel3d_body_mesh.py`. The
+mesh-error study includes the bodies at every level and adds a note that
+the body mesh keeps its default counts; a body-only configuration gets a
+note and no mesh refinement study.
+
+A body-only result (no lifting surface) has no wing trust rules. The
+spanwise panel count warning, the calibrated wing error model, the
+chordwise lift bias, the near-field pressure drag rule (`mesh_resolution`),
+the chordwise panels-longer-than-gap rule, the Morino Kutta note and the
+near-field/far-field Trefftz lateral comparison do not apply. The rating
+comes from the body rules: the body mesh resolution factor
+`body_resolution` and the panel validity rules `mesh_adequacy`. A body
+alone at any wing setting that does not change its body mesh keeps the
+same rating and notes. Every result with bodies adds the potential-flow
+limits note: the panel solve has no viscous cross-flow lift, its Munk
+moment is larger than the moment of a real body, and a blunt base
+separates in real flow.
+
+A wing and a body clear of it stay released. When the smallest surface-body
+gap is below the threshold `_PANEL3D_BODY_GAP_RATIO` of
+`ventorum.core.trust` local panel sizes, the result gets a trust note (no
+penalty) that it depends on the mesh at this gap. The threshold comes from
+the mesh-pair spread measured by `validation/panel3d_body_gap.py`: the
+script solves the wing-body case on two mesh levels and tabulates the total
+lift coefficient change against the gap in local panel sizes. The script
+also prints whether the measured spread is in the LOW band of the error
+table; the rating is lowered one band below the threshold only when it is,
+and here it is not, so the note adds no penalty.
 
 In ground effect the body panels get the same method-of-images system as
 the lifting surfaces. The clearance of a body above the pitched ground
 plane uses the exact skin of the body (`ventorum.bodies.clearance.probe_gap`),
 not the inscribed panel mesh, and enters `details["h_min"]`; contact raises
-`GroundStrikeError` with the body name. The GPU backend solves the body
-cases with the same influence kernels as the lifting-surface panels.
+`GroundStrikeError` with the body name. For a body alone the ground
+proximity rule compares the clearance with the largest body diameter, not
+the body length (`h_min/D`). The GPU backend solves the body cases with the
+same influence kernels as the lifting-surface panels.
 
 ### Defaults and published sources
 
-The default counts (32 axial base intervals and 32 circumferential panels) keep the Munk moment of the spheroid within 1 % of the exact Lamb value for fineness 4 to 16 (checked by `tests/test_panel3d_body_mesh.py`), inside the body panel budget of the release.
+The default counts (32 axial base intervals and 32 circumferential panels) keep the Munk moment of the spheroid within 1 % of the exact Lamb value for fineness 4 to 16 (checked by `tests/test_panel3d_body_mesh.py`), inside the body panel budget of the release. `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ` change the body mesh counts; `None` keeps these defaults.
 
 Sources: Hess and Smith (1967) for quadrilateral panels on closed bodies; Lamb (1932, articles 105 and 114) for the exact spheroid pressure and inertia coefficients (used through `ventorum.reference.analytic3d`).
 
