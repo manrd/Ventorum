@@ -550,7 +550,7 @@ def test_fixed_control_points_refusal_shows_small_deviation() -> None:
                      polars=make_slope_polar(), tol=1e-13)
     message = str(info.value)
     assert "from 1 to 1" not in message
-    assert "ratio minus 1" in message
+    assert "a0/(2 pi) minus 1" in message
     assert "1e-09" in message
 
 
