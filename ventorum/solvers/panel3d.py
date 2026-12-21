@@ -126,7 +126,7 @@ from ventorum.panel3d.images import (
     check_ground_clearance,
     ground_plane_parameters,
 )
-from ventorum.panel3d.body_mesh import mesh_body
+from ventorum.panel3d.body_mesh import _base_rings_from_mesh, mesh_body
 from ventorum.panel3d.mesh import (
     CONTACT_GAP_FRACTION,
     CONTROL_TRANSITION,
@@ -198,7 +198,7 @@ _NODE_METADATA = ("node_station",)
 #: replaces one (for example a test that counts calls) never gets mesh data
 #: built with the original. Add each new helper of :func:`_build_geometry`.
 _GEOMETRY_HELPERS = (
-    "_build_geometry", "mesh_lifting_surface", "mesh_body", "_check_mesh", "_surface_strip_maps", "_assign_strips",
+    "_build_geometry", "mesh_lifting_surface", "mesh_body", "_base_rings_from_mesh", "_check_mesh", "_surface_strip_maps", "_assign_strips",
     "_strip_metadata", "_combined_metadata", "_sorted_sections", "_surface_eta", "resolve_spacing",
     "surface_reference_line", "_AirfoilBlender", "airfoil_linear_properties", "_check_self_intersection",
     "_steep_root", "_active_controls", "_transition_edge_lists",
@@ -1375,14 +1375,15 @@ def _build_geometry(
             )
         node_station = np.asarray(sub.node_station, dtype=np.int64)
         base_count = int(np.sum(np.asarray(sub.kind) == "base"))
-        base_rings = getattr(sub, "body_n_rings", None)
-        ring_circ = getattr(sub, "body_n_circ", None)
+        base_rings = _base_rings_from_mesh(body, sub)
+        if base_rings is None:
+            base_rings = int(np.unique(node_station).size)
         body_entries.append({
             "name": body.name,
             "n_panels": int(full_panels),
             "n_panels_solved": sub_panels,
-            "n_rings": int(base_rings) if base_rings is not None else int(np.unique(node_station).size),
-            "n_circ": int(ring_circ) if ring_circ is not None else int(base_count if use_half else base_count // 2),
+            "n_rings": int(base_rings),
+            "n_circ": int(base_count if use_half else base_count // 2),
         })
         node_parts.append(np.asarray(sub.nodes, dtype=float))
         panel_parts.append(np.asarray(sub.panels, dtype=int) + n_nodes_total)

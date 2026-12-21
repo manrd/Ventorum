@@ -563,6 +563,49 @@ def mesh_body(
         node_station=node_station,
         root_scale_warning=False,
         wake_cp_frac=None,
-        body_n_rings=n_rings,
-        body_n_circ=n_circ,
     )
+
+
+def _base_rings_from_mesh(body: SlenderBody, mesh: PanelMesh, spacing: str = "cosine") -> int | None:
+    """Return the base axial interval count [-] of a body mesh from its ring stations.
+
+    The built mesh has more ring stations than the ``n_rings`` argument of
+    :func:`mesh_body` when closure rings or tip splits are present. The base
+    stations of the candidate count are generated with :func:`_axial_stations`
+    and matched against the ring stations of *mesh*. The largest matching
+    count is returned, or None when no count matches.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+    mesh : PanelMesh
+        Body mesh from :func:`mesh_body`.
+    spacing : str, optional
+        Axial spacing of the body mesh, "cosine" (default) or "uniform".
+
+    Returns
+    -------
+    int or None
+        Base axial interval count [-] or None.
+    """
+    node_station = getattr(mesh, "node_station", None)
+    if node_station is None:
+        return None
+    station_ids = np.asarray(node_station, dtype=np.int64)
+    nodes = np.asarray(mesh.nodes, dtype=float)
+    origin, axes = body._frame()
+    local_x = (nodes - origin) @ axes[:, 0]
+    ids = np.unique(station_ids)
+    x_mesh = np.array([local_x[np.flatnonzero(station_ids == sid)[0]] for sid in ids], dtype=float)
+    x_mesh.sort()
+    length = float(body.x[-1] - body.x[0])
+    tol = 1.0e-9 * max(length, 1.0)
+    for count in range(int(x_mesh.size) + 1, 0, -1):
+        base, _, _ = _axial_stations(body, count, spacing)
+        if base.size == 0:
+            continue
+        distance = np.min(np.abs(base[:, None] - x_mesh[None, :]), axis=1)
+        if bool(np.all(distance <= tol)):
+            return int(count)
+    return None
