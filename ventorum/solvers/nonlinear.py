@@ -266,15 +266,18 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         ref_point: np.ndarray | None,
         start: np.ndarray | None = None,
         asymmetric_seed: float = 0.0,
+        seed_exempt_first: bool = False,
     ) -> list[SolverResult]:
         """Solve *alphas* in order, each case by continuation from the case before it.
 
         Each case goes through :meth:`solve_lattice` with ``gamma0`` set to
         the converged circulation of the case before it, so the selected
         device and every single-case check are used. The first case starts
-        from *start* (None: the linear solution). With a non-zero seed the
-        seeded start is built on the host and the symmetry fold stays off
-        for every case of the pass.
+        from *start* (None: the linear solution). With a non-zero seed every
+        case is seeded, except the first case when *seed_exempt_first* is
+        True: then it starts exactly from *start* without a seed. The seeded
+        start is built on the host and the symmetry fold stays off for every
+        case of a seeded pass.
         """
         rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
         S, b, c = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
@@ -290,12 +293,15 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             lattice = self.build(aircraft, settings, condition, None, rp)
             previous = start
             for k, cond in enumerate(conds):
-                if asymmetric_seed > 0.0 and k == 0:
+                exempt = k == 0 and seed_exempt_first and previous is not None
+                if asymmetric_seed > 0.0 and not exempt:
                     gamma0 = self._seeded_start(lattice, cond, settings, rp, c, previous, asymmetric_seed)
                 else:
                     gamma0 = previous
                 res = self.solve_lattice(lattice, cond, settings, S, b, c, ref_point=rp, gamma0=gamma0,
                                          main_surface=main)
+                if asymmetric_seed > 0.0:
+                    _report_asymmetry(res, asymmetric_seed)
                 out.append(res)
                 previous = res.details["gamma"] if res.converged else None
         return out
@@ -337,8 +343,13 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         ref_point : numpy.ndarray or None, optional
             Moment reference point [m], shape (3,).
         asymmetric_seed : float, optional
-            Relative left-right part of the start of the first case of each
-            pass [-], default 0 (off). See
+            Relative left-right part of the start state [-], default 0 (off),
+            in [0, 1). It is applied to every case of the up branch and to
+            every case of the down branch except the top case, which starts
+            exactly from the converged top circulation when it converged.
+            Each result of a seeded pass gives ``details["asymmetry"]`` =
+            ``max|G - G_mirror| / max|G|`` and a note. A seed selects a root;
+            it cannot prove that no asymmetric root exists. See
             :func:`ventorum.solvers.core.solve_llt_nonlinear`.
 
         Returns
@@ -366,9 +377,10 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             # and a seeded pass needs a start vector for every case.
             up = self._ordered_pass(aircraft, condition, settings, up_alphas, ref_point,
                                     asymmetric_seed=seed)
-        start = up[-1].details["gamma"] if up[-1].converged else None
+        top_converged = bool(up[-1].converged)
+        start = up[-1].details["gamma"] if top_converged else None
         down = self._ordered_pass(aircraft, condition, settings, up_alphas[::-1], ref_point,
-                                  start=start, asymmetric_seed=seed)
+                                  start=start, asymmetric_seed=seed, seed_exempt_first=top_converged)
         down_by_angle = down[::-1]
         diffs = []
         for u, d in zip(up, down_by_angle):
@@ -399,6 +411,34 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                     if note not in notes:
                         notes.append(note)
         return HysteresisSweep(up=up, down=down, differing_deg=differing_deg, max_delta_cl=max_diff)
+
+
+def _asymmetry_measure(res: SolverResult) -> float:
+    """Return ``max|G - G_mirror| / max|G|`` of a result on its own lattice."""
+    gamma = np.asarray(res.details["gamma"], dtype=float)
+    mirror = np.asarray(res.details["lattice"].panel_mirror, dtype=int)
+    ok = mirror >= 0
+    scale = float(np.max(np.abs(gamma))) if gamma.size else 0.0
+    if scale == 0.0 or not np.any(ok):
+        return 0.0
+    return float(np.max(np.abs(gamma[ok] - gamma[mirror[ok]])) / scale)
+
+
+def _report_asymmetry(res: SolverResult, seed: float) -> None:
+    """Record the asymmetry measure and a note on a result of a seeded pass."""
+    measure = _asymmetry_measure(res)
+    res.details["asymmetry"] = measure
+    note = (
+        f"Asymmetric seed s={seed:g}: the start state has a left-right part. The result asymmetry "
+        f"max|G - G_mirror| / max|G| is {measure:.3g}. A seed selects a root; it cannot prove that no "
+        "asymmetric root exists."
+    )
+    notes = res.details.setdefault("notes", [])
+    if note not in notes:
+        notes.append(note)
+    trust = getattr(getattr(res, "totals", None), "trust", None)
+    if trust is not None and note not in trust.warnings:
+        trust.warnings.append(note)
 
 
 def _branch_entry(branch: str, other: SolverResult, delta_cl: float, differs: bool) -> dict:

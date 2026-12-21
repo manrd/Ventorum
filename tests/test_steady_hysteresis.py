@@ -120,10 +120,11 @@ def test_hysteresis_down_branch_starts_from_the_top_of_the_up_branch(monkeypatch
     starts = []
     ordered = NonlinearLLTSolver._ordered_pass
 
-    def spy(self, aircraft, condition, settings, angles, ref_point, start=None, asymmetric_seed=0.0):
+    def spy(self, aircraft, condition, settings, angles, ref_point, start=None, asymmetric_seed=0.0,
+            seed_exempt_first=False):
         starts.append(start)
         return ordered(self, aircraft, condition, settings, angles, ref_point, start=start,
-                      asymmetric_seed=asymmetric_seed)
+                      asymmetric_seed=asymmetric_seed, seed_exempt_first=seed_exempt_first)
 
     monkeypatch.setattr(NonlinearLLTSolver, "_ordered_pass", spy)
     sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
@@ -533,3 +534,59 @@ def test_ground_effect_up_branch_is_a_continuation_pass():
         k = int(np.flatnonzero(np.isclose(np.degrees(alphas), deg))[0])
         assert cl[k] == pytest.approx(value, abs=2e-4)
         assert abs(cl[k] - singles[k].totals.CL) > 1e-3
+
+
+def test_seeded_pass_seeds_every_case_except_the_exact_top_start(monkeypatch):
+    """Every seeded case gets the offset; the top down case starts from the exact top state."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    seed = 0.1
+    solver = NonlinearLLTSolver()
+    calls = []
+    orig = NonlinearLLTSolver.solve_lattice
+
+    def spy(self, lattice, condition, settings, *args, **kwargs):
+        res = orig(self, lattice, condition, settings, *args, **kwargs)
+        calls.append((condition, settings, kwargs.get("gamma0"), res))
+        return res
+
+    monkeypatch.setattr(NonlinearLLTSolver, "solve_lattice", spy)
+    sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas, asymmetric_seed=seed)
+    n = alphas.size
+    assert len(calls) == 2 * n
+    lattice = sweep.up[0].details["lattice"]
+    sign = np.where(lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
+    for k in range(1, n):
+        if sweep.up[k - 1].converged:
+            expected = sweep.up[k - 1].details["gamma"] * (1.0 + seed * sign)
+            np.testing.assert_allclose(calls[k][2], expected, rtol=1e-13, atol=1e-14)
+    down_calls = calls[n:]
+    np.testing.assert_array_equal(down_calls[0][2], sweep.up[-1].details["gamma"])
+    assert not any(c[1].use_symmetry for c in calls)
+    for k in range(1, n):
+        if sweep.down[k - 1].converged:
+            expected = sweep.down[k - 1].details["gamma"] * (1.0 + seed * sign)
+            np.testing.assert_allclose(down_calls[k][2], expected, rtol=1e-13, atol=1e-14)
+    # At the top the two branches meet: the down case starts from the exact top state.
+    np.testing.assert_array_equal(sweep.down[0].details["gamma"], sweep.up[-1].details["gamma"])
+    assert sweep.down[0].totals.CL == sweep.up[-1].totals.CL
+
+
+def test_seeded_results_report_asymmetry_and_a_note():
+    """Each result of a seeded pass gives an asymmetry measure and a note."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    sweep = _quiet(NonlinearLLTSolver().solve_hysteresis, ac, cond, _SETTINGS, alphas, asymmetric_seed=0.1)
+    assert max(r.details["asymmetry"] for r in sweep.up) > 1e-2
+    for r in [*sweep.up, *sweep.down]:
+        assert "asymmetry" in r.details
+        gamma = np.asarray(r.details["gamma"], dtype=float)
+        mirror = np.asarray(r.details["lattice"].panel_mirror, dtype=int)
+        ok = mirror >= 0
+        expected = float(np.max(np.abs(gamma[ok] - gamma[mirror[ok]])) / np.max(np.abs(gamma)))
+        assert r.details["asymmetry"] == pytest.approx(expected, rel=1e-12, abs=1e-15)
+        notes = [n for n in r.details["notes"] if "cannot prove" in n]
+        assert notes and "seed" in notes[0].lower()
+        assert any("cannot prove" in w for w in r.totals.trust.warnings)
