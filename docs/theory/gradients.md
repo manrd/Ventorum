@@ -234,6 +234,12 @@ decambering. The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
 lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
 coupling does not use the nonlinear section law). The 3D panel solver (`"panel3d"`)
 is refused with `GradientScopeError`: its coupling has no adjoint in this stage.
+A vortex lattice with `fixed_control_points=True` and a section lift slope other
+than 2 pi is refused with `GradientScopeError`: the coupling assembles the raw
+influence matrix, while the fixed-point reference model recomputes the control
+points from the section slope, so the adjoint would not be the derivative of the
+production matrix. With the default slope of 2 pi the two matrices agree and the
+gradient is available.
 The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`, `"phi"` and
 the body rates are refused with a reason in this stage (the message names `"phi"`
 without a specific reason). A polar table that varies with a

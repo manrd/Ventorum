@@ -176,6 +176,34 @@ def _varying_polar_axes(polars: Any) -> tuple[bool, bool]:
     return re_varies, height_varies
 
 
+def _refuse_fixed_control_points(lattice: Any) -> None:
+    """Refuse fixed control points with a section lift slope other than 2 pi.
+
+    The coupling assembles the raw influence matrix (``fixed_control_points``
+    False) even when the production lattice keeps the fixed points. For the
+    default section slope of 2 pi the fixed control points are the raw control
+    points and the reference model matches the production matrix. For another
+    slope the fixed-point reference model recomputes the control points from
+    the section slope (``CLAF = a0 / (2 pi)``), while the production matrix
+    keeps the fixed points: the two matrices differ and the adjoint would be
+    wrong. The call refuses this case until the coupling formulation is
+    decided.
+    """
+    if not getattr(lattice, "fixed_control_points", False):
+        return
+    a0 = np.asarray(lattice.a0, dtype=float)
+    ratio = a0 / (2.0 * np.pi)
+    if np.all(np.abs(ratio - 1.0) <= 1e-12):
+        return
+    low, high = float(np.min(ratio)), float(np.max(ratio))
+    raise GradientScopeError(
+        "The V1 adjoint does not support fixed_control_points=True with a section lift slope "
+        f"other than 2 pi (a0/(2 pi) from {low:.6g} to {high:.6g}): the coupling assembles the "
+        "raw influence matrix while the fixed-point reference model recomputes the control "
+        "points from the section slope, so the adjoint would not be the derivative of the "
+        "production matrix. Use fixed_control_points=False or a section slope of 2 pi.")
+
+
 def _prepare_viscous(
     geometry: Any,
     condition: Any,
@@ -283,6 +311,7 @@ def _prepare_viscous(
             "the coupling equations is not defined. Change the case (for example the angle of "
             "attack) or the settings (max_iter, tol).")
     lattice = state["lattice"]
+    _refuse_fixed_control_points(lattice)
     assembly = state["assembly_lattice"]
     loads_lattice = state["loads_lattice"]
     production_symmetric = bool(result.symmetry_used)

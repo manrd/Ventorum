@@ -2539,7 +2539,9 @@ def gradients(
         inputs are ``"alpha", "beta", "V_inf", "rho", "h", "reference"`` and
         ``polars`` is required; ``"nodes"``, ``"planform"``, ``"sections"``,
         ``"controls"``, ``"mach"``, ``"phi"`` and the rates are refused in
-        this stage. The 3D panel solver is refused too.
+        this stage. The 3D panel solver is refused too. A vortex lattice with
+        ``fixed_control_points=True`` and a section lift slope other than
+        2 pi is refused.
     polars : object, optional
         Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
     decambering : str, optional

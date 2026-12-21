@@ -348,28 +348,46 @@ def test_height_varying_table_is_refused() -> None:
     assert np.isfinite(result.jacobian["CL"]["alpha"])
 
 
-def test_fixed_control_points_reference_uses_the_assembly_lattice() -> None:
-    """The V1 adjoint builds its reference from the raw assembly lattice.
+def test_fixed_control_points_with_other_slope_is_refused() -> None:
+    """A fixed-control-point VLM gradient with a section slope other than 2 pi is refused.
 
-    The coupling assembles the influence matrix with ``fixed_control_points``
-    False even when the production lattice keeps the fixed points (it supplies
-    its own incidence correction). A reference model built on the production
-    lattice would add the fixed-point section rows a second time. The two
-    matrices differ once the section slope is not 2 pi.
+    The coupling assembles the raw influence matrix (control points at three
+    quarters of the panel), while the fixed-point reference model recomputes
+    the control points from the section slope (CLAF = a0 / (2 pi)). The two
+    matrices differ and the adjoint is wrong by about 10 percent. The call
+    refuses the case until the coupling formulation is decided.
     """
-    from ventorum.sensitivity.viscous import _prepare_viscous
-
     settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
                            fixed_control_points=True)
     wing = make_wing()
     for section in wing.sections:
         section.airfoil = LinearAirfoil(a0=5.5)
-    prep, state = _prepare_viscous(
-        wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings, make_slope_polar(),
-        "body", ("alpha",), ("CL",), "auto", "one_variable", 50, 1e-12, 1.0)
-    assert state["lattice"].fixed_control_points is True
-    assert state["assembly_lattice"].fixed_control_points is False
-    assert prep["model"].b["fixed_control_points"] is False
+    with pytest.raises(GradientScopeError, match="fixed_control_points"):
+        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                     outputs=("CL", "Cm", "CD"), wrt=("alpha",), coupling="v1",
+                     polars=make_slope_polar(), tol=1e-13)
+
+
+@pytest.mark.slow
+def test_fixed_control_points_default_slope_matches_central_differences() -> None:
+    """Fixed control points with the default 2 pi section slope match central differences."""
+    settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
+                           fixed_control_points=True)
+    wing = make_wing()
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    polar = make_slope_polar()
+    outputs = ("CL", "Cm", "CD")
+    gradient = vt.gradients(wing, condition, settings, outputs=outputs, wrt=("alpha",),
+                            coupling="v1", polars=polar, tol=1e-13)
+    step = 1e-5
+    plus = solve_viscous(wing, dataclasses.replace(condition, alpha=condition.alpha + step),
+                         settings, polar, model="vlm", tol=1e-13)
+    minus = solve_viscous(wing, dataclasses.replace(condition, alpha=condition.alpha - step),
+                          settings, polar, model="vlm", tol=1e-13)
+    up, down = output_scalars(plus), output_scalars(minus)
+    difference = {name: (up[name] - down[name]) / (2.0 * step) for name in outputs}
+    adjoint = {name: gradient.jacobian[name]["alpha"] for name in outputs}
+    assert_close_to_differences("fixed_control_points", difference, adjoint, outputs)
 
 
 def test_state_hook_refuses_a_sequence_of_conditions() -> None:
