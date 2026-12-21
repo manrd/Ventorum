@@ -94,7 +94,7 @@ def test_check_option_off_at_a_closed_sharp_edge():
     assert r.Cl == 1.2382901469243826
     assert r.Cd == 0.013672135710005202
     assert r.Cm == -0.07818102724042776
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake"}
     assert "not checked for a second converged solution" in r.reason
     assert "two converged solutions" not in r.reason
 
@@ -104,13 +104,14 @@ def test_check_option_off_at_an_open_edge():
     r = _solve(airfoil("0012", n_points=161), 4.0, 1e6, check_two_solutions=False)
     assert r.converged
     assert r.reason == "converged"
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake"}
 
 
 def test_check_option_off_at_a_blunt_edge():
     """A blunt (open) edge gets no unchecked note either."""
     r = _solve(airfoil("4412", n_points=81, closed_te=False), 2.0, 1e6, check_two_solutions=False)
     assert r.converged
+    assert set(r.details) == {"near_wake"}
     assert "not checked for a second converged solution" not in r.reason
 
 
@@ -126,7 +127,7 @@ def test_batch_check_option_off():
         res = run()
         assert res[0].converged
         assert res[0].Cl == 0.3768203653357364
-        assert "two_solutions" not in res[0].details
+        assert set(res[0].details) == {"near_wake"}
         assert "not checked for a second converged solution" in res[0].reason
 
 
@@ -137,6 +138,7 @@ def test_flapped_check_option_off():
     r = solve_viscous_flapped(_sharp("4412", 160), 4.0, 1e6, x_hinge=0.75, deflection_deg=0.0,
                               check_two_solutions=False)
     assert r.converged
+    assert set(r.details) == {"near_wake", "reached_deflection", "step_history"}
     assert "not checked for a second converged solution" in r.reason
 
 
@@ -158,7 +160,7 @@ def test_parity_blunt_trailing_edge():
     assert r.linear_solves == 15
     assert r.newton_solves == 1
     assert r.reason == "converged"
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake"}
 
 
 def test_single_solution_sharp_angle_is_not_flagged():
@@ -166,7 +168,7 @@ def test_single_solution_sharp_angle_is_not_flagged():
     r = _solve(_sharp("4412", 160), 4.0, 1e6)
     assert r.converged
     assert r.Cl == 0.8927761060095654
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake"}
     assert "two converged solutions" not in r.reason
 
 
@@ -198,7 +200,7 @@ def test_false_branch_of_a_warm_seed_is_not_a_second_solution():
         r = solve_viscous(_sharp("0012", 160), 2.0, 1e6)
     assert r.converged
     assert r.Cl == 0.2026488131715414
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake", "rejected_other"}
     assert "two converged solutions" not in r.reason
     rejected = r.details["rejected_other"]
     assert rejected["route"] == "warm start from 1 deg"
@@ -461,9 +463,9 @@ def test_opened_edge_runs_only_for_a_flag(monkeypatch):
     calls = []
     monkeypatch.setattr(viscous, "_opened_edge_solve", lambda *args, **kwargs: calls.append(args))
     r = _solve(_sharp("4412", 160), 4.0, 1e6)
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake"}
     r = _solve(_sharp("4412", 160), 8.0, 1e6, check_two_solutions=False)
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake"}
     assert calls == []
 
 
@@ -584,8 +586,9 @@ def test_polar_source_keeps_a_two_solution_angle():
     """The live polar keeps a flagged angle with the continuation value and carries the rating.
 
     Closed NACA 4412, 160 panels, Re 1e6, sweep 0 to 8 deg. The sweep flags
-    2, 4 and 8 deg (the other start finds another converged solution at each).
-    8 deg is UNRELIABLE (dCl = 0.092); the others are below the graded limits.
+    2, 4, 6 and 8 deg (the other route finds another converged solution at
+    each). 2 deg is UNRELIABLE (dCl = 0.0109) and 4 deg is MODERATE
+    (dCl = 0.0059); 6 and 8 deg are UNRELIABLE (dCl = 0.041 and 0.092).
     Before this change the flagged angles were dropped and became gaps.
     """
     from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
@@ -597,6 +600,9 @@ def test_polar_source_keeps_a_two_solution_angle():
     assert polar.gap_mask is None
     np.testing.assert_allclose(np.degrees(polar.alpha), [0.0, 2.0, 4.0, 6.0, 8.0], rtol=0.0, atol=1e-12)
     assert polar.two_solution_rating[0] is None
+    assert polar.two_solution_rating[1] == "UNRELIABLE"
+    assert polar.two_solution_rating[2] == "MODERATE"
+    assert polar.two_solution_rating[3] == "UNRELIABLE"
     assert polar.two_solution_rating[-1] == "UNRELIABLE"
     assert polar.two_solution_angles() is not None
     table = build_polar_table(source, _sharp("4412", 160), [1e6], [0.0, 2.0, 4.0, 6.0, 8.0], workers=1)
