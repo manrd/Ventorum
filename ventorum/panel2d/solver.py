@@ -1338,16 +1338,52 @@ def solve_inviscid(
     )
 
 
+_LU_RUNTIME_ERROR_MARKERS = (
+    "pivots given to lu_solve",
+    "lu_factor",
+    "lu_solve",
+    "singular",
+    "diagonal element",
+)
+
+
+def _is_linear_algebra_runtime_error(exc: RuntimeError) -> bool:
+    """Return True when a torch ``RuntimeError`` reports a linear-algebra failure, not a device error.
+
+    The oneMKL LU solve and the torch LAPACK wrappers can raise a plain
+    ``RuntimeError`` beside ``torch.linalg.LinAlgError``. A device error,
+    such as a CUDA out-of-memory error, does not name a linear-algebra or
+    pivot failure. Its type must stay unchanged so that the callers can
+    fall back to host memory.
+
+    Parameters
+    ----------
+    exc : RuntimeError
+        Exception from a linear solve.
+
+    Returns
+    -------
+    bool
+        True when the message names a linear-algebra or pivot failure.
+    """
+    text = str(exc).lower()
+    return any(marker in text for marker in _LU_RUNTIME_ERROR_MARKERS)
+
+
 def _torch_checked_solve(A, rhs, name: str):
     """Solve ``A X = rhs`` with torch under the one-thread CPU LU context.
 
     A near-singular matrix can make the LU factorization of oneMKL return
     an invalid pivot, and its ``lu_solve`` then raises an unclear error
-    ("Pivots given to lu_solve must all be greater or equal to 1"). The
-    exception is turned into a ``numpy.linalg.LinAlgError`` that names the
-    matrix; a diagnostic factorization states the invalid pivot or the zero
-    diagonal. The method and the precision do not change, and a solve with
-    valid pivots keeps the bits of ``torch.linalg.solve``.
+    ("Pivots given to lu_solve must all be greater or equal to 1"); torch
+    can also raise a linear-algebra error for a singular matrix. Such a
+    linear-algebra failure is turned into a ``numpy.linalg.LinAlgError``
+    that names the matrix; a diagnostic factorization states the invalid
+    pivot, the zero diagonal or its own linear-algebra error. Any other
+    runtime error, for example a CUDA out-of-memory error or another device
+    error, passes through unchanged so that the memory fallback of the
+    callers can see it. The method and the precision do not change, and a
+    solve with valid pivots keeps the bits of ``torch.linalg.solve``.
 
     Parameters
     ----------
@@ -1367,22 +1403,32 @@ def _torch_checked_solve(A, rhs, name: str):
 
     from ventorum.utils.parallel import _panel2d_lu
 
+    def linear_solve_error(exc):
+        """Return the LinAlgError of a linear-algebra failure, with the diagnostic LU factorization."""
+        detail = ""
+        try:
+            factor, pivots = torch.linalg.lu_factor(A)
+        except RuntimeError as diag_exc:
+            if not isinstance(diag_exc, torch.linalg.LinAlgError) and not _is_linear_algebra_runtime_error(diag_exc):
+                raise
+            detail = f" Diagnostic LU factorization: {diag_exc}"
+        else:
+            try:
+                check_lu_pivots(factor.detach().cpu().numpy(), pivots.detach().cpu().numpy(), name, base=1)
+            except np.linalg.LinAlgError as bad:
+                detail = f" {bad}"
+        return np.linalg.LinAlgError(f"The linear solve of {name} failed ({exc}).{detail}")
+
     ctx = _panel2d_lu() if A.device.type == "cpu" else contextlib.nullcontext()
     with ctx:
         try:
             return torch.linalg.solve(A, rhs)
+        except torch.linalg.LinAlgError as exc:
+            raise linear_solve_error(exc) from exc
         except RuntimeError as exc:
-            detail = ""
-            try:
-                factor, pivots = torch.linalg.lu_factor(A)
-            except RuntimeError:
-                pass
-            else:
-                try:
-                    check_lu_pivots(factor.detach().cpu().numpy(), pivots.detach().cpu().numpy(), name, base=1)
-                except np.linalg.LinAlgError as bad:
-                    detail = f" {bad}"
-            raise np.linalg.LinAlgError(f"The linear solve of {name} failed ({exc}).{detail}") from exc
+            if not _is_linear_algebra_runtime_error(exc):
+                raise
+            raise linear_solve_error(exc) from exc
 
 
 def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot", pivot=None,

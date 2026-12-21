@@ -645,6 +645,35 @@ def test_torch_checked_solve_names_an_invalid_pivot(monkeypatch):
     assert "pivot index" in str(err.value) and "Pivots given to lu_solve" in str(err.value)
 
 
+def test_torch_checked_solve_lets_a_cuda_out_of_memory_pass_unchanged(monkeypatch):
+    """A CUDA out-of-memory error keeps its type: the memory fallback of the solvers must see it."""
+    A = torch.eye(4, dtype=torch.float64)
+    rhs = torch.ones(4, dtype=torch.float64)
+
+    def fail(a, b):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 1 GiB")
+
+    def no_diagnostic(a):
+        raise AssertionError("the diagnostic factorization must not run for a device error")
+
+    monkeypatch.setattr(torch.linalg, "solve", fail)
+    monkeypatch.setattr(torch.linalg, "lu_factor", no_diagnostic)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="CUDA out of memory") as err:
+        sv._torch_checked_solve(A, rhs, "the free-air inviscid influence matrix (5 nodes)")
+    assert type(err.value) is torch.cuda.OutOfMemoryError
+
+
+def test_torch_checked_solve_reports_a_singular_matrix_with_the_pivot_detail():
+    """A singular matrix gives a LinAlgError that names the matrix and the zero pivot of the diagnostic."""
+    A = torch.tensor([[1.0, 2.0], [2.0, 4.0]], dtype=torch.float64)
+    rhs = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    with pytest.raises(np.linalg.LinAlgError, match="the test matrix") as err:
+        sv._torch_checked_solve(A, rhs, "the test matrix")
+    msg = str(err.value)
+    assert "singular" in msg
+    assert "torch.linalg.lu_factor: U[2,2] is zero" in msg
+
+
 def test_inviscid_torch_path_keeps_the_lu_on_one_thread(monkeypatch):
     """The inviscid torch solve runs under the one-thread LU context (the same rule as the batch)."""
     seen = []
