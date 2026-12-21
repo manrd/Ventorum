@@ -17,8 +17,11 @@ change a result. Two kinds of tests check this:
   ``PIN_RTOL`` of its scale. On the platform that wrote the file (the
   platform key in the file, see ``parity_platform``) the results are the
   same bits. On another platform the numbers have the tolerance of
-  ``_portable_limits``, and three workloads near a stall border are
-  checked by their structure, texts and totals only (see ``SENSITIVE``).
+  ``_portable_limits``. In three workloads near a stall border the angles
+  are split by their recorded stall flags: an attached angle keeps the
+  portable tolerance on totals, arrays and details; a near- or post-stall
+  angle is checked by its recorded state (see ``SENSITIVE`` and
+  ``_compare_workload``).
 * Unit parity. The changed functions give the same bits as the direct
   computation (one solve per strip, one cubic per interval, the general
   lookup), and their caches follow every change of an input.
@@ -100,8 +103,36 @@ _TOTALS_PREFIX = "totals."
 #: 1e-12 beside circulations of 1e2.
 PORTABLE_ATOL = 1e-9
 
+#: Record keys of the flags that classify an angle of a workload in SENSITIVE.
+_STALL_PROXIMITY = "totals.trust.factors.stall_proximity"
+_POST_STALL_BRANCH = "totals.trust.factors.post_stall_branch"
+_NON_UNIQUE = "details.non_unique"
+
 #: Platform key of the pinned file, or None when the file has no key.
 _RECORDED_PLATFORM = json.loads(PIN_FILE.read_text(encoding="utf-8")).get("platform")
+
+
+def _near_or_past_stall(row: dict) -> bool:
+    """Return True when the recorded flags mark an angle near or past stall.
+
+    Parameters
+    ----------
+    row : dict
+        Record keys and values of one pinned result.
+
+    Returns
+    -------
+    bool
+        True when the trust factor ``stall_proximity`` is positive (the peak
+        section lift approaches or passes the polar stall lift), when the
+        trust factor ``post_stall_branch`` is positive (a post-stall solve
+        has more than one converged branch), or when the flag ``non_unique``
+        is True (more than one root). An attached angle has all three flags
+        zero or False.
+    """
+    return (float(row.get(_STALL_PROXIMITY, 0.0)) > 0.0
+            or float(row.get(_POST_STALL_BRANCH, 0.0)) > 0.0
+            or bool(row.get(_NON_UNIQUE, False)))
 
 
 def _portable_limits(name: str) -> tuple[float, float, bool]:
@@ -131,13 +162,19 @@ def _is_number_record(value) -> bool:
 def _compare_workload(actual: dict, expected: dict, name: str) -> None:
     """Compare the records of workload *name* with the limits of the platform.
 
-    On the recording platform, and for a well-conditioned workload, every
+    On the recording platform, and for a workload not in ``SENSITIVE``, every
     entry is compared with ``_portable_limits``. For a workload in
-    ``SENSITIVE`` on another platform, the keys, the number of results and
-    the kind of every entry must be the same; the totals have the limits of
-    ``_portable_limits``; the texts are compared with the digits masked; the
-    other numbers (arrays, details, histories) are not compared (see
-    ``SENSITIVE`` for the measured spread).
+    ``SENSITIVE`` on another platform, the keys and the number of results
+    must be the same. Each row is then classified from its recorded flags
+    (``_near_or_past_stall``):
+
+    * An attached angle is compared entry by entry with the portable limits
+      (``PIN_RTOL``, ``PORTABLE_ATOL``): totals, arrays and details, and
+      exact flags, counts and texts.
+    * A near- or post-stall angle has the totals of ``_portable_limits``,
+      loose integers, booleans and texts (digits masked), and the other
+      numbers (arrays, details, histories) are only checked for their kind.
+      See ``SENSITIVE`` for the measured spread.
     """
     limits = _portable_limits(name)
     if not (limits[2] and name in SENSITIVE):
@@ -145,9 +182,14 @@ def _compare_workload(actual: dict, expected: dict, name: str) -> None:
         return
     assert actual["keys"] == expected["keys"], f"{name}: keys"
     assert len(actual["rows"]) == len(expected["rows"]), f"{name}: number of results"
+    keys = expected["keys"]
+    attached = (PIN_RTOL, PORTABLE_ATOL, False)
     for i, (got_row, want_row) in enumerate(zip(actual["rows"], expected["rows"])):
         assert len(got_row) == len(want_row), f"{name}.rows[{i}]: length"
-        for key, got, want in zip(expected["keys"], got_row, want_row):
+        if not _near_or_past_stall(dict(zip(keys, want_row))):
+            _compare(got_row, want_row, f"{name}.rows[{i}]", attached)
+            continue
+        for key, got, want in zip(keys, got_row, want_row):
             path = f"{name}.rows[{i}].{key}"
             if _is_number_record(want) and not key.startswith(_TOTALS_PREFIX):
                 assert _is_number_record(got) and isinstance(got, float) == isinstance(want, float), path
@@ -495,10 +537,62 @@ def _f(total, total_abs=None):
 
 def _sensitive_record(cdp=0.01769647152673619, cy=-8.655942130998702e-09, fin_gamma=1.4936e-04,
                       history=33, note="converged in 39 iterations across all passes"):
-    """Return a small record in the form of ``_columns`` with values of ``vlm_polar_dict`` at 9 deg."""
-    keys = ["spanwise[1].gamma", "totals.CDp", "totals.CY", "residual_history", "converged", "note"]
-    row = [_f(fin_gamma, abs(fin_gamma) * 1.2), cdp, cy, {"f": [history, 0, 2.077, 2.077, 3.1]}, True, note]
+    """Return a small near-stall record in the form of ``_columns`` with values of ``vlm_polar_dict`` at 9 deg."""
+    keys = ["spanwise[1].gamma", "totals.CDp", "totals.CY", "residual_history", "converged", "note",
+            _STALL_PROXIMITY, _POST_STALL_BRANCH, _NON_UNIQUE, "details.post_stall",
+            "details.post_stall_strips", "totals.trust.rating"]
+    row = [_f(fin_gamma, abs(fin_gamma) * 1.2), cdp, cy, {"f": [history, 0, 2.077, 2.077, 3.1]}, True, note,
+           0.5, 0.0, False, True, {"b": "01"}, "UNRELIABLE"]
     return {"keys": keys, "rows": [row]}
+
+
+def _attached_record(total=0.6239007836909541, gamma=10.0, delta=0.4, stall_proximity=0.0,
+                     post_stall_branch=0.0, non_unique=False, converged=True,
+                     note="converged in 12 iterations across all passes"):
+    """Return a small attached record in the form of ``_columns``."""
+    keys = ["totals.CL", "spanwise[0].gamma", "details.delta", "converged", "note",
+            _STALL_PROXIMITY, _POST_STALL_BRANCH, _NON_UNIQUE]
+    row = [total, _f(gamma, abs(gamma) * 1.2), _f(delta, abs(delta) * 1.1), converged, note,
+           stall_proximity, post_stall_branch, non_unique]
+    return {"keys": keys, "rows": [row]}
+
+
+def test_sensitive_angles_are_classified_from_the_recorded_flags(pinned):
+    """The recorded flags split the angles of the three sensitive workloads into attached and stalled."""
+    expected = {"vlm_polar_dict": [False, True],
+                "llt_flapped_fin_stall": [False, True, True],
+                "llt_post_stall_sweep": [True] * 16}
+    for name, kinds in expected.items():
+        keys = pinned[name]["keys"]
+        rows = [dict(zip(keys, row)) for row in pinned[name]["rows"]]
+        assert [_near_or_past_stall(row) for row in rows] == kinds
+        for row, near in zip(rows, kinds):
+            flags = (row[_STALL_PROXIMITY], row[_POST_STALL_BRANCH], row[_NON_UNIQUE])
+            assert (float(flags[0]) > 0.0 or float(flags[1]) > 0.0 or bool(flags[2])) is near
+
+
+def test_attached_angles_use_the_strict_portable_limits(monkeypatch):
+    """On another platform an attached angle is compared at 1e-9 on totals, arrays and details.
+
+    A change smaller than the old 2 % totals bound (1 % on the total, the array
+    or the detail) must fail. A changed flag, count or digit in a text must
+    also fail.
+    """
+    monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", {"platform": "other"})
+    pinned = _attached_record()
+    _compare_workload(pinned, pinned, "vlm_polar_dict")
+    for change in (_attached_record(total=0.6239007836909541 * 1.01),
+                   _attached_record(gamma=10.0 * 1.000001),
+                   _attached_record(delta=0.4 * 1.01)):
+        with pytest.raises(AssertionError):
+            _compare_workload(change, pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):
+        _compare_workload(_attached_record(non_unique=True), pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):
+        _compare_workload(_attached_record(converged=False), pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):
+        _compare_workload(_attached_record(note="converged in 13 iterations across all passes"),
+                          pinned, "vlm_polar_dict")
 
 
 def test_portable_limits_accept_the_platform_spread_and_refuse_a_real_change(monkeypatch):
