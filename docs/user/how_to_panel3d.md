@@ -551,7 +551,7 @@ Ventorum-3DP supports multiple execution backends via `panel_backend`:
 * `"auto"` (default): uses the GPU when the workload exceeds tuned or default thresholds; otherwise uses the CPU. On the CPU, it chooses compiled Numba kernels if installed, or pure NumPy reference kernels.
 * `"numba"`: compiled CPU kernels with multi-threading.
 * `"numpy"`: pure NumPy reference CPU kernels.
-* `"gpu"`: GPU execution with the influence kernels of the selected GPU kernel backend (NVIDIA Warp or PyTorch, see [Run solves on the GPU](how_to_gpu)) and PyTorch linear algebra.
+* `"gpu"`: GPU execution with the influence kernels of the selected GPU kernel backend (NVIDIA Warp, PyTorch or Tenuon, see [Run solves on the GPU](how_to_gpu)) and PyTorch or Tenuon DenseLU linear algebra.
 
 ```python
 from ventorum import gpu

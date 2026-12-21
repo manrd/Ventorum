@@ -343,10 +343,13 @@ panel3d families.
 backend that the lattice sweeps select. Tenuon must beat the incumbent
 (Warp, or PyTorch where Warp cannot run) by more than the 3 % tie margin;
 on a tie the incumbent stays. Tenuon runs the float64 lattice steps it
-covers (influence, tensor, induced, trefftz) without leg chains; the loads,
-the Newton kernels and the dense solve stay on Warp when it can run, else
-PyTorch. Tenuon has no ring kernels and its ROCm backend does not work yet;
-a batch is one Tenuon call per case and ground images are mirrored sources.
+covers (influence, tensor, induced, trefftz) without leg chains. The loads
+and the Newton residual and trial kernels stay on Warp when it can run,
+else PyTorch. With Tenuon selected, the Newton step solves and the large
+float32 direct solves use Tenuon DenseLU; the batched preconditioner and
+the float64 and small direct solves stay on PyTorch (`torch.linalg`).
+Tenuon has no ring kernels and its ROCm backend does not work yet; a batch
+is one Tenuon call per case and ground images are mirrored sources.
 `VENTORUM_GPU_KERNELS` sets the backend of all families for a process.
 
 **Cost.** On a GPU where the backends rank differently for another family
