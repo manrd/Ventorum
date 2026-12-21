@@ -797,6 +797,103 @@ def _llt_tensors_at(lattice, umap, wake_dirs, grounds, P):
     return out
 
 
+# Number of target rows in one block of the blockwise lifting-line influence.
+# One block of the velocity tensor has ``(rows, n, 3)`` float64 values, so
+# ``24 * rows * n`` bytes: 2.9 MiB at 2,000 unknowns and 5.9 MiB at 4,000
+# unknowns for 64 rows. This stays small against the Jacobian and its LU copy
+# (16 bytes per unknown squared).
+_LLT_BLOCK_ROWS = 64
+# Number of trial vectors of the line search in one blockwise pass. A short
+# batch stops near the accepted trial without a second kernel pass for every
+# rejected damping factor.
+_LLT_TRIAL_BATCH = 4
+
+
+class _LLTInfluenceBlocks:
+    """Velocity-tensor rows of one lifting-line case, evaluated block by block.
+
+    The full ``(n, n, 3)`` tensor of :func:`llt_velocity_tensors` is not
+    stored. Each block holds the rows ``i0:i1`` as an array
+    ``(i1 - i0, n, 3)``. The sources, the targets, the kernel and the section
+    self correction are the ones of the full tensor, so every row has the
+    same bits.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lifting-line lattice.
+    umap : UnknownMap
+        Unknown map of the case.
+    wake_dir : numpy.ndarray
+        Unit wake direction [-], shape (3,).
+    ground : GroundPlane or None
+        Ground plane of the case.
+    P : numpy.ndarray
+        Evaluation points [m], shape (n, 3) (the control points or the
+        section points).
+    self_correction : numpy.ndarray or None
+        Section self correction [1/m], shape (n, 3), added to the diagonal
+        of the tensor, or None.
+    """
+
+    __slots__ = ("lattice", "umap", "P", "self_correction", "n", "targets", "sources")
+
+    def __init__(self, lattice, umap, wake_dir, ground, P, self_correction):
+        self.lattice = lattice
+        self.umap = umap
+        self.P = P
+        self.self_correction = self_correction
+        self.n = umap.n
+        self.targets = panel_targets(lattice, umap.unknown_panels)
+        self.sources = build_sources(lattice, np.asarray(wake_dir, dtype=float), umap, ground)
+
+    def for_each(self, action) -> None:
+        """Call ``action(i0, i1, block)`` for each row block in order.
+
+        The block array is freed before the next kernel call, so only one
+        block is alive at a time.
+        """
+        n = self.n
+        step = max(1, int(_LLT_BLOCK_ROWS))
+        for i0 in range(0, n, step):
+            i1 = min(n, i0 + step)
+            block = velocity_tensor_unknowns(self.P[i0:i1], self.sources, n, self.targets.rows(i0, i1))
+            if self.self_correction is not None:
+                block[np.arange(i1 - i0), np.arange(i0, i1)] += self.self_correction[i0:i1]
+            action(i0, i1, block)
+            del block
+
+
+def _llt_velocity_blocks(
+    lattice: VortexLattice,
+    umap: UnknownMap,
+    wake_dir: np.ndarray,
+    ground: GroundPlane | None,
+) -> _LLTInfluenceBlocks:
+    """Return the blockwise velocity-tensor influence of one lifting-line case.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lifting-line lattice.
+    umap : UnknownMap
+        Unknown map of the case.
+    wake_dir : numpy.ndarray
+        Unit wake direction [-], shape (3,).
+    ground : GroundPlane or None
+        Ground plane of the case.
+
+    Returns
+    -------
+    _LLTInfluenceBlocks
+        The influence object that yields blocks of the velocity tensor [1/m].
+    """
+    sd = _llt_strip_data(lattice, umap)
+    if "section" in sd:
+        return _LLTInfluenceBlocks(lattice, umap, wake_dir, ground, sd["section"], sd["self"])
+    return _LLTInfluenceBlocks(lattice, umap, wake_dir, ground, lattice.cp[umap.unknown_panels], None)
+
+
 # Smallest number of unknowns for which the contractions of a batch run on
 # several threads (numpy releases the GIL in einsum; below this size the
 # thread overhead is larger than the gain).
@@ -1034,6 +1131,62 @@ def linear_llt_from_tensor(
     return np.linalg.solve(M, rhs)
 
 
+def _linear_llt_from_blocks(
+    influence: _LLTInfluenceBlocks,
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    umap: UnknownMap,
+    ref_point: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return the circulation of the unknowns of the linear lifting line from blockwise influence.
+
+    The result is the same, to the last bit, as
+    :func:`linear_llt_from_tensor` on the full velocity tensor. *ref_point* [m]
+    is the centre of the body rates (see :func:`llt_onset`).
+
+    Parameters
+    ----------
+    influence : _LLTInfluenceBlocks
+        Blockwise velocity-tensor influence of the case.
+    lattice : VortexLattice
+        Lifting-line lattice.
+    condition : FlightCondition
+        Flight condition.
+    umap : UnknownMap
+        Unknown map of the case.
+    ref_point : numpy.ndarray or None, optional
+        Centre of the rotation [m] (the moment reference point). None is the
+        origin.
+
+    Returns
+    -------
+    numpy.ndarray
+        Circulation of the unknowns [m^2/s], shape (n,).
+    """
+    sd = _llt_strip_data(lattice, umap)
+    onset = llt_onset(lattice, umap, condition, ref_point)
+    if onset is None:
+        d = freestream_direction(condition.alpha, condition.beta)
+        diag = 2.0 * np.linalg.norm(cross3(d[None, :], sd["dl"]), axis=1) / (sd["a0"] * sd["area"])
+        rhs = condition.V_inf * (sd["normal"] @ d - sd["alpha_L0"])
+    else:
+        diag, rhs = _llt_onset_terms(sd, onset)
+    n = umap.n
+    normal = sd["normal"]
+    M = np.empty((n, n))
+
+    def fill(i0: int, i1: int, block: np.ndarray) -> None:
+        rows = i1 - i0
+        a_ind = np.einsum("ijk,ik->ij", block, normal[i0:i1])
+        # Same entries as np.diag(diag) - a_ind, row block by row block.
+        left = np.zeros((rows, n))
+        left[np.arange(rows), np.arange(i0, i1)] = diag[i0:i1]
+        M[i0:i1] = left - a_ind
+
+    influence.for_each(fill)
+    return np.linalg.solve(M, rhs)
+
+
 def llt_strip_groups(lattice: VortexLattice, umap: UnknownMap) -> list:
     """Return the strips of the unknowns grouped by airfoil (lattice-only, cached on the lattice)."""
     key = ("llt_strip_groups", umap.symmetric)
@@ -1088,7 +1241,7 @@ def solve_llt_nonlinear(
     tolerance: float = 1.0e-8,
     gamma0: np.ndarray | None = None,
     wake_dir: np.ndarray | None = None,
-    Vt: np.ndarray | None = None,
+    Vt: np.ndarray | _LLTInfluenceBlocks | None = None,
     ref_point: np.ndarray | None = None,
     asymmetric_seed: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
@@ -1106,8 +1259,10 @@ def solve_llt_nonlinear(
     the section lift coefficient.
 
     *Vt* is the velocity tensor per unknown of this case, shape (n, n, 3),
-    if the caller has it (from :func:`llt_velocity_tensors`);
-    otherwise it is computed here.
+    if the caller has it (from :func:`llt_velocity_tensors`), or the
+    blockwise influence of :func:`_llt_velocity_blocks`; otherwise a
+    blockwise influence is built here. The solve keeps no full velocity
+    tensor: it evaluates the influence a block of target rows at a time.
 
     With body rates, ``V_inf`` becomes the local onset ``U_i`` of each strip
     (:func:`llt_onset`, rotation about *ref_point* [m]): ``W_i = U_i +
@@ -1140,7 +1295,7 @@ def solve_llt_nonlinear(
     umap = _unknown_map(lattice, condition, ground, use_symmetry)
     sd = _llt_strip_data(lattice, umap)
     if Vt is None:
-        Vt = llt_velocity_tensors(lattice, umap, wd[None, :], [ground])[0]
+        Vt = _llt_velocity_blocks(lattice, umap, wd, ground)
     dl, dA, n_vec, a_vec = sd["dl"], sd["area"], sd["normal"], sd["chord_dir"]
     strips = sd["strip"]
     groups = llt_strip_groups(lattice, umap)
@@ -1204,6 +1359,210 @@ def solve_llt_nonlinear(
         Vinf_rows = onset
         scale = np.sum(onset * onset, axis=1) * dA
 
+    def merit(r: np.ndarray) -> float:
+        return 0.5 * float(np.sum((r / scale) ** 2))
+
+    if isinstance(Vt, _LLTInfluenceBlocks):
+        influence = Vt
+        n = umap.n
+        uniform_vinf = Vinf_rows.shape[0] == 1
+
+        def dcl_block(alpha_b: np.ndarray, i0: int, i1: int) -> np.ndarray:
+            if slopes is not None:
+                return slopes[i0:i1]
+            if single_af is not None:
+                return _dcl(single_af, alpha_b)
+            dcl = np.empty_like(alpha_b)
+            for af, idx in groups:
+                local = idx[(idx >= i0) & (idx < i1)] - i0
+                if local.size:
+                    dcl[local] = _dcl(af, alpha_b[local])
+            return dcl
+
+        def dcl_all(alpha: np.ndarray) -> np.ndarray:
+            if slopes is not None:
+                return slopes
+            if single_af is not None:
+                return _dcl(single_af, alpha)
+            dcl = np.empty_like(alpha)
+            for af, idx in groups:
+                dcl[idx] = _dcl(af, alpha[idx])
+            return dcl
+
+        def jacobian_block(i0: int, i1: int, block: np.ndarray, g_vec: np.ndarray,
+                           wx_b: np.ndarray, wxn_b: np.ndarray, wn_b: np.ndarray,
+                           wa_b: np.ndarray, dcl_b: np.ndarray) -> np.ndarray:
+            # Jacobian dR_i/dG_j
+            # d|W_i x dl_i|/dG_j = u_i . (v_ij x dl_i) with u_i = (W_i x dl_i)/|W_i x dl_i|;
+            # by the scalar triple product this is v_ij . (dl_i x u_i): one cross
+            # product per strip instead of one per (i, j) pair.
+            u_b = wx_b / np.maximum(wxn_b, 1e-300)[:, None]
+            dlxu_b = cross3(dl[i0:i1], u_b)
+            vn_b = np.einsum("ijk,ik->ij", block, n_vec[i0:i1])
+            va_b = np.einsum("ijk,ik->ij", block, a_vec[i0:i1])
+            dwxn_b = np.einsum("ijk,ik->ij", block, dlxu_b)
+            denom_b = np.maximum(wa_b ** 2 + wn_b ** 2, 1e-300)
+            dalpha_b = (wa_b[:, None] * vn_b - wn_b[:, None] * va_b) / denom_b[:, None]
+            J_b = 2.0 * g_vec[i0:i1, None] * dwxn_b - (scale[i0:i1] * dcl_b)[:, None] * dalpha_b
+            J_b[np.arange(i1 - i0), np.arange(i0, i1)] += 2.0 * wxn_b
+            return J_b
+
+        def evaluate_blocks(g_list: list[np.ndarray], build_j_idx: int | None = None):
+            states = []
+            for _ in g_list:
+                states.append([
+                    None,                      # R [N], filled by complete_state
+                    np.empty((n, 3)),          # W [m/s]
+                    np.empty((n, 3)),          # W x dl [m^2/s]
+                    np.empty(n),               # |W x dl| [m^2/s]
+                    np.empty(n),               # W . n [m/s]
+                    np.empty(n),               # W . a [m/s]
+                    np.empty(n),               # alpha [rad]
+                    None,                      # dCl/dalpha [1/rad], computed when needed
+                ])
+            J = None if build_j_idx is None else np.empty((n, n))
+
+            def action(i0: int, i1: int, block: np.ndarray) -> None:
+                for t, g_vec in enumerate(g_list):
+                    if uniform_vinf:
+                        W_b = Vinf_rows + np.einsum("ijk,j->ik", block, g_vec)
+                    else:
+                        W_b = Vinf_rows[i0:i1] + np.einsum("ijk,j->ik", block, g_vec)
+                    wx_b = cross3(W_b, dl[i0:i1])
+                    wxn_b = np.linalg.norm(wx_b, axis=1)
+                    wn_b = np.sum(W_b * n_vec[i0:i1], axis=1)
+                    wa_b = np.sum(W_b * a_vec[i0:i1], axis=1)
+                    alpha_b = np.arctan2(wn_b, wa_b)
+                    state = states[t]
+                    state[1][i0:i1] = W_b
+                    state[2][i0:i1] = wx_b
+                    state[3][i0:i1] = wxn_b
+                    state[4][i0:i1] = wn_b
+                    state[5][i0:i1] = wa_b
+                    state[6][i0:i1] = alpha_b
+                    if t == build_j_idx:
+                        dcl_b = dcl_block(alpha_b, i0, i1)
+                        J[i0:i1] = jacobian_block(i0, i1, block, g_vec, wx_b, wxn_b, wn_b, wa_b, dcl_b)
+
+            influence.for_each(action)
+            return states, J
+
+        def complete_state(state: list, g_vec: np.ndarray):
+            # The section Cl is evaluated on the full vector, as in the
+            # full-tensor path, so the interpolated polars get the same bits
+            # and one call per state.
+            cl = section_cl_all(state[6])
+            state[0] = 2.0 * state[3] * g_vec - scale * cl
+            return state
+
+        def select_trial(candidates: list, f0: float):
+            # Evaluate the trial vectors in order, in short batches so that the
+            # block kernel runs once per batch. Stop at the first accepted one.
+            for c0 in range(0, len(candidates), _LLT_TRIAL_BATCH):
+                part = candidates[c0:c0 + _LLT_TRIAL_BATCH]
+                raw_states = evaluate_blocks([item[2] for item in part])[0]
+                for (kind, factor, vec), out in zip(part, raw_states):
+                    complete_state(out, vec)
+                    if kind == "lambda":
+                        accepted = merit(out[0]) <= (1.0 - 1.0e-4 * factor) * f0
+                    else:
+                        accepted = merit(out[0]) < f0
+                    if accepted:
+                        return out, vec
+            return None, None
+
+        if gamma0 is None:
+            g = _linear_llt_from_blocks(influence, lattice, condition, umap, ref_point)
+        else:
+            g = np.asarray(gamma0, dtype=float)[umap.unknown_panels].copy()
+        if seed > 0.0:
+            g = g * (1.0 + seed * asymmetric_seed_sign(lattice, umap))
+
+        history: list[float] = []
+        states, J = evaluate_blocks([g], build_j_idx=0)
+        complete_state(states[0], g)
+        R, W, wx, wxn, wn, wa, alpha, dcl = states[0]
+        res = float(np.max(np.abs(R) / scale))
+        history.append(res)
+        converged = res < tolerance
+        it = 0
+        while not converged and it < max_iterations:
+            it += 1
+            f0 = merit(R)
+            if it > 1:
+                if dcl is None:
+                    dcl = dcl_all(alpha)
+                J = np.empty((n, n))
+                current_g = g
+
+                def build_j(i0: int, i1: int, block: np.ndarray, J=J, current_g=current_g,
+                            wx=wx, wxn=wxn, wn=wn, wa=wa, dcl=dcl) -> None:
+                    J[i0:i1] = jacobian_block(i0, i1, block, current_g, wx[i0:i1], wxn[i0:i1],
+                                              wn[i0:i1], wa[i0:i1], dcl[i0:i1])
+
+                influence.for_each(build_j)
+            try:
+                step = -np.linalg.solve(J, R)
+            except np.linalg.LinAlgError:
+                step = None
+            J = None
+            accepted = False
+            if step is not None:
+                # Backtracking line search with a sufficient-decrease test.
+                trial_g = g + 1.0 * step
+                out = complete_state(evaluate_blocks([trial_g])[0][0], trial_g)
+                if merit(out[0]) <= (1.0 - 1.0e-4 * 1.0) * f0:
+                    g = trial_g
+                    R, W, wx, wxn, wn, wa, alpha, dcl = out
+                    accepted = True
+                else:
+                    lambdas = []
+                    lam = 0.5
+                    while lam >= 1.0 / 1024.0:
+                        lambdas.append(lam)
+                        lam *= 0.5
+                    g_fp = scale * section_cl_all(alpha) / (2.0 * np.maximum(wxn, 1e-300))
+                    delta_fp = g_fp - g
+                    omegas = (0.5, 0.25, 0.1, 0.05, 0.02)
+                    candidates = ([("lambda", l, g + l * step) for l in lambdas]
+                                  + [("omega", om, g + om * delta_fp) for om in omegas])
+                    out, vec = select_trial(candidates, f0)
+                    if out is not None:
+                        g = vec
+                        R, W, wx, wxn, wn, wa, alpha, dcl = out
+                        accepted = True
+            else:
+                g_fp = scale * section_cl_all(alpha) / (2.0 * np.maximum(wxn, 1e-300))
+                delta_fp = g_fp - g
+                omegas = (0.5, 0.25, 0.1, 0.05, 0.02)
+                candidates = [("omega", om, g + om * delta_fp) for om in omegas]
+                out, vec = select_trial(candidates, f0)
+                if out is not None:
+                    g = vec
+                    R, W, wx, wxn, wn, wa, alpha, dcl = out
+                    accepted = True
+            if not accepted:
+                # No step lowers the residual. The state did not change, so a new
+                # iteration repeats the same steps: stop (the caller can restart
+                # from another first guess).
+                break
+            res = float(np.max(np.abs(R) / scale))
+            history.append(res)
+            converged = res < tolerance
+
+        gamma_full = g[umap.panel_column]
+        alpha_full = np.empty(lattice.n_strips)
+        alpha_full[strips] = alpha
+        if umap.symmetric:
+            left = np.flatnonzero(~lattice.strip_is_right)
+            alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
+        info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric)
+        if "section" in sd:
+            info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
+        else:
+            info.v_control = _panel_velocity(lattice, umap, W - Vinf_rows)
+        return gamma_full, alpha_full, info
+
     def evaluate(g: np.ndarray):
         W = Vinf_rows + np.einsum("ijk,j->ik", Vt, g)
         wx = cross3(W, dl)
@@ -1231,9 +1590,6 @@ def solve_llt_nonlinear(
     converged = res < tolerance
     vn = np.einsum("ijk,ik->ij", Vt, n_vec)
     va = np.einsum("ijk,ik->ij", Vt, a_vec)
-
-    def merit(r: np.ndarray) -> float:
-        return 0.5 * float(np.sum((r / scale) ** 2))
 
     it = 0
     while not converged and it < max_iterations:

@@ -50,11 +50,13 @@ from ventorum.core.trust import (
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.solvers.core import (
     SolveInfo,
+    _linear_llt_from_blocks,
+    _LLTInfluenceBlocks,
+    _llt_velocity_blocks,
     _unknown_map,
     check_asymmetric_seed,
     linear_llt_from_tensor,
     llt_batch_chunk_size,
-    llt_velocity_tensors,
     solve_llt_nonlinear,
 )
 from ventorum.solvers.linear import _NumericalLLTSolver, _section_lattice
@@ -98,15 +100,16 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         ground: GroundPlane | None,
         wake_dir: np.ndarray | None = None,
         gamma0: np.ndarray | None = None,
-        Vt: np.ndarray | None = None,
+        Vt: np.ndarray | _LLTInfluenceBlocks | None = None,
         ref_point: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
         """Solve for the panel circulation with Newton's method.
 
         If the solve does not converge, the method starts again from the
         linear solution and from scaled linear solutions. It keeps the
-        result with the smallest finite residual. The velocity tensor per unknown
-        (*Vt*, computed here if None) is shared by all starts. *ref_point*
+        result with the smallest finite residual. The influence (*Vt*, a
+        velocity tensor or the blockwise influence, built here if None) is
+        shared by all starts and no full velocity tensor is kept. *ref_point*
         [m] is the moment reference point, the centre of the body rates of
         *condition* (the origin if None).
 
@@ -135,7 +138,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         if wake_dir is None:
             wake_dir = freestream_direction(condition.alpha, condition.beta)
         if Vt is None:
-            Vt = llt_velocity_tensors(lattice, umap, np.asarray(wake_dir, dtype=float)[None, :], [ground])[0]
+            Vt = _llt_velocity_blocks(lattice, umap, np.asarray(wake_dir, dtype=float), ground)
         kw = dict(
             use_symmetry=use_sym,
             max_iterations=int(settings.max_iterations),
@@ -151,7 +154,10 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             # minimum of the residual. Start again from the linear solution
             # (if a start value was given) and from scaled linear solutions,
             # and keep the best result.
-            g_lin = linear_llt_from_tensor(lattice, condition, umap, Vt, ref_point)[umap.panel_column]
+            if isinstance(Vt, np.ndarray):
+                g_lin = linear_llt_from_tensor(lattice, condition, umap, Vt, ref_point)[umap.panel_column]
+            else:
+                g_lin = _linear_llt_from_blocks(Vt, lattice, condition, umap, ref_point)[umap.panel_column]
             starts = ([None] if gamma0 is not None else []) + [f * g_lin for f in (0.85, 0.7, 0.55, 1.15)]
             for g_start in starts:
                 g2, a2, i2 = solve_llt_nonlinear(lattice, condition, ground, gamma0=g_start, **kw)
@@ -182,15 +188,16 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         continuation: bool = True,
         ref_point: np.ndarray | None = None,
     ) -> list[tuple[np.ndarray, np.ndarray, SolveInfo]]:
-        """Solve the cases in order; one kernel call gives the velocity tensors of one chunk.
+        """Solve the cases in order, one blockwise influence per case.
 
-        The velocity tensors of the cases are kept for one chunk only, the
-        same chunk of the lifting-line batch (see
-        :func:`ventorum.solvers.core.llt_batch_chunk_size`): the peak of the
-        sweep does not grow with the number of cases. Each case gets the same
-        result, to the last bit, as :meth:`solve_circulation` with the same
-        start value, whatever the chunk size, because each tensor is computed
-        with the same operations as a single evaluation.
+        The blockwise influence keeps no full velocity tensor (see
+        :func:`ventorum.solvers.core.solve_llt_nonlinear`), so the host work
+        space of the sweep does not grow with the number of cases. The cases
+        are grouped with the chunk size of the lifting-line batch (see
+        :func:`ventorum.solvers.core.llt_batch_chunk_size`). Each case gets
+        the same result, to the last bit, as :meth:`solve_circulation` with
+        the same start value, whatever the chunk size, because each block is
+        evaluated with the same operations as a single evaluation.
         """
         lattice = _section_lattice(lattice, settings)
         if not conditions:
@@ -206,10 +213,10 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         g_prev = None
         for k0 in range(0, len(conditions), step):
             k1 = min(len(conditions), k0 + step)
-            Vts = llt_velocity_tensors(lattice, umaps[0], wake_dirs[k0:k1], grounds[k0:k1])
-            for j, k in enumerate(range(k0, k1)):
+            for k in range(k0, k1):
+                influence = _llt_velocity_blocks(lattice, umaps[0], wake_dirs[k], grounds[k])
                 sol = self.solve_circulation(lattice, conditions[k], settings, grounds[k], wake_dirs[k],
-                                             gamma0=g_prev if continuation else None, Vt=Vts[j],
+                                             gamma0=g_prev if continuation else None, Vt=influence,
                                              ref_point=ref_point)
                 g_prev = sol[0] if sol[2].converged else None
                 out.append(sol)
@@ -408,8 +415,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         else:
             ground_map = ground
         umap = _unknown_map(lat, condition, ground_map, False)
-        Vt = llt_velocity_tensors(lat, umap, np.asarray(wd, dtype=float)[None, :], [ground])[0]
-        g = linear_llt_from_tensor(lat, condition, umap, Vt, ref_point)
+        influence = _llt_velocity_blocks(lat, umap, np.asarray(wd, dtype=float), ground)
+        g = _linear_llt_from_blocks(influence, lat, condition, umap, ref_point)
         return g[umap.panel_column]
 
     def _seeded_start(

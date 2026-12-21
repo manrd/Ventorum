@@ -1,8 +1,8 @@
-"""The nonlinear sweep keeps the velocity tensors of one chunk only.
+"""The nonlinear sweep gives the velocity tensor of one case at a time, block by block.
 
-The tensors of the cases grow with the number of angles (one (n, n, 3) array
-per case). The sweep computes them one chunk at a time, under the cap of the
-lifting-line batch, and each case gets the same bits as in one call.
+The velocity tensor of a case has shape (n, n, 3), so its size grows with the
+number of angles. The sweep builds one blockwise influence per case, under the
+cap of the lifting-line batch, and each case gets the same bits as in one call.
 """
 
 from __future__ import annotations
@@ -28,18 +28,18 @@ def test_nonlinear_sweep_chunks_under_the_batch_cap(monkeypatch):
     full = vt.analyze_sweep(wing, alphas, solver="nonlinear", n_panels=12, n_jobs=1)
 
     calls = []
-    real = nonlinear.llt_velocity_tensors
+    real = nonlinear._llt_velocity_blocks
 
-    def recording(lattice, umap, wake_dirs, grounds):
-        calls.append(len(grounds))
-        return real(lattice, umap, wake_dirs, grounds)
+    def recording(lattice, umap, wake_dir, ground):
+        calls.append(ground)
+        return real(lattice, umap, wake_dir, ground)
 
-    monkeypatch.setattr(nonlinear, "llt_velocity_tensors", recording)
+    monkeypatch.setattr(nonlinear, "_llt_velocity_blocks", recording)
     # The cap allows one case only.
     monkeypatch.setattr(core, "_LLT_BATCH_BYTES", 1)
     chunked = vt.analyze_sweep(wing, alphas, solver="nonlinear", n_panels=12, n_jobs=1)
 
-    assert calls and max(calls) == 1
+    assert calls and len(calls) == len(alphas)
     assert len(full) == len(chunked) == len(alphas)
     for one, other in zip(full, chunked):
         assert np.array_equal(one.details["gamma"], other.details["gamma"])
