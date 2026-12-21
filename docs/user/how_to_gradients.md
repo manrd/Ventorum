@@ -324,6 +324,13 @@ ill-conditioned Jacobian and the frozen polar selection. `check_gradients` takes
 same keywords; use a tight coupling `tol` (for example 1e-12) so that the finite
 differences are not noisy.
 
+The production coupling solve can run in float32 on the GPU (`ventorum.gpu`
+device and precision settings). The V1 adjoint runs in float64 on the device of
+the production solve. The forward-match limit is 1e-8 when the production solve is
+float64 and 1e-4 when it is float32; the result note names the precision and the
+device of the production solve. A float32 GPU gradient agrees with the CPU float64
+gradient at the float32 level.
+
 ## Trust
 
 The reference copy also gives the output values. `forward_mismatch` reports the largest

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import dataclasses
+import types
+import warnings
 
 import numpy as np
 import pytest
@@ -450,6 +452,57 @@ def test_fixed_control_points_default_slope_matches_central_differences() -> Non
     difference = {name: (up[name] - down[name]) / (2.0 * step) for name in outputs}
     adjoint = {name: gradient.jacobian[name]["alpha"] for name in outputs}
     assert_close_to_differences("fixed_control_points", difference, adjoint, outputs)
+
+
+def test_forward_check_limit_follows_the_primal_precision() -> None:
+    """The V1 forward check uses 1e-4 for a float32 primal and 1e-8 for float64."""
+    torch = pytest.importorskip("torch")
+    from ventorum.sensitivity.viscous import _forward_difference
+
+    class _Result:
+        def __init__(self, cl: float, cd: float) -> None:
+            self.totals = types.SimpleNamespace(CL=cl, CY=0.0, CDi=cd, CDp=0.0, CD_total=cd)
+
+        def moments(self, axes: str) -> dict[str, float]:
+            return {"Cl": 0.0, "Cm": 0.0, "Cn": 0.0}
+
+    cl, cd = 0.5, 0.05
+    outputs = {"CL": torch.tensor(cl * (1.0 + 5.0e-8), dtype=torch.float64),
+               "CD": torch.tensor(cd * (1.0 + 5.0e-8), dtype=torch.float64)}
+    prep32 = {"result": _Result(cl, cd), "axes": "body", "precision_primal": "float32"}
+    assert _forward_difference(prep32, outputs, ("CL", "CD")) == pytest.approx(5.0e-8, rel=1.0e-3)
+    prep64 = {"result": _Result(cl, cd), "axes": "body", "precision_primal": "float64"}
+    with pytest.raises(RuntimeError, match="above"):
+        _forward_difference(prep64, outputs, ("CL", "CD"))
+
+
+@pytest.mark.gpu
+def test_gpu_float32_primal_keeps_the_v1_gradient_and_names_its_precision() -> None:
+    """A float32 GPU production solve keeps the V1 gradient and the note names its precision."""
+    from ventorum import gpu
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float32")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = vt.gradients(
+                make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
+                vlm_settings(), outputs=("CL", "CD"), wrt=("alpha",), coupling="v1",
+                polars=make_stalling_polar())
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+    assert result.device == "cuda"
+    assert result.precision_primal == "float32"
+    assert result.precision_gradient == "float64"
+    assert result.forward_mismatch <= 1.0e-4
+    note = next(n for n in result.notes if "The gradient runs" in n)
+    assert "float32" in note and "GPU" in note
+    assert np.isfinite(result.jacobian["CL"]["alpha"])
 
 
 def test_state_hook_refuses_a_sequence_of_conditions() -> None:

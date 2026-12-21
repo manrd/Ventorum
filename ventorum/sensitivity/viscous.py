@@ -81,8 +81,13 @@ _FD_STEP = 1e-6
 _RCOND_LIMIT = 1e-12
 
 # Limit of the relative difference between the loads of the reference copy and
-# the production V1 result in float64.
+# the production V1 result when the production coupling solve is float64.
 _FORWARD_TOL = 1e-8
+
+# Limit of the same difference when the production coupling solve is float32
+# (GPU pipelines): the reference copy runs in float64, so its outputs differ
+# from the float32 production values by the float32 round-off.
+_FORWARD_TOL_FLOAT32 = 1e-4
 
 
 def viscous_gradients(
@@ -352,8 +357,9 @@ def _prepare_viscous(
         assembly = state["assembly_lattice"]
         n_solves += 1
     device = _gradient_device(result)
-    # The coupling solves on the CPU in float64: the gradient uses the
-    # precision of the production solve.
+    # The V1 adjoint runs in float64 on the device of the production solve.
+    # The production coupling solve can run in float32 on the GPU; its
+    # precision sets the forward check limit and is reported in the note.
     precision = "float64"
     dispatch = result.details.get("dispatch") or {}
     precision_primal = str(dispatch.get("precision") or result.details.get("precision")
@@ -560,7 +566,8 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
         _add_section_terms(entry, section_diff, wrt, part_a, part_a0, part_a0ta, part_b)
         jacobian[item["name"]] = entry
     prep["forward_mismatch"] = _forward_difference(prep, outputs_t, outputs)
-    notes = _validity_notes(state, rcond, two_variable)
+    notes = _validity_notes(state, rcond, two_variable, prep["precision_primal"],
+                            prep["device"])
     notes.append(
         f"One gradient call: {int(prep['n_solves'])} V1 solve(s), {section_diff.builds} lattice "
         f"build(s) for the leaf differences, 1 transposed lattice solve with {len(outputs)} "
@@ -569,12 +576,24 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     return jacobian, notes
 
 
+def _forward_tolerance(prep: dict) -> float:
+    """Return the forward output difference limit for the precision of the primal.
+
+    The reference copy runs in float64. A float32 production coupling solve
+    (GPU pipelines) differs from it by the float32 round-off, so its limit is
+    :data:`_FORWARD_TOL_FLOAT32` instead of :data:`_FORWARD_TOL`.
+    """
+    return _FORWARD_TOL if prep["precision_primal"] == "float64" else _FORWARD_TOL_FLOAT32
+
+
 def _forward_difference(prep: dict, outputs_t: dict, outputs: tuple[str, ...]) -> float:
     """Return the largest relative difference between the model loads and the V1 result.
 
-    Raises RuntimeError when it is above :data:`_FORWARD_TOL`: the gradient
-    would not be the gradient of the reported result.
+    Raises RuntimeError when it is above :data:`_FORWARD_TOL` for a float64
+    production solve (or :data:`_FORWARD_TOL_FLOAT32` for a float32 one): the
+    gradient would not be the gradient of the reported result.
     """
+    tol = _forward_tolerance(prep)
     prod = _production_values(prep)
     worst = 0.0
     bad = []
@@ -586,12 +605,12 @@ def _forward_difference(prep: dict, outputs_t: dict, outputs: tuple[str, ...]) -
         scale = max(abs(ref), 1e-3)
         rel = abs(value - ref) / scale
         worst = max(worst, rel)
-        if rel > _FORWARD_TOL:
+        if rel > tol:
             bad.append(name)
     if bad:
         raise RuntimeError(
             f"The reference copy differs from the production viscous result above "
-            f"{_FORWARD_TOL:g} (outputs: {', '.join(bad)}; worst {worst:.3g}). "
+            f"{tol:g} (outputs: {', '.join(bad)}; worst {worst:.3g}). "
             "The gradient would not be the gradient of the reported result.")
     return worst
 
@@ -800,8 +819,10 @@ class _SectionDifference:
         return out
 
 
-def _validity_notes(state: dict, rcond: float, two_variable: bool) -> list[str]:
+def _validity_notes(state: dict, rcond: float, two_variable: bool,
+                    precision_primal: str = "float64", device: str = "cpu") -> list[str]:
     """Return the validity notes of one V1 gradient."""
+    where = "GPU" if device == "cuda" else "CPU"
     notes = [
         "Discrete adjoint of the V1 viscous coupling (Martins and Hwang 2013; Martins and Ning 2021, ch. 6).",
         "The converged state of the coupling is the implicit function: the adjoint solves the "
@@ -809,7 +830,8 @@ def _validity_notes(state: dict, rcond: float, two_variable: bool) -> list[str]:
         "The section relation and the correction column use central differences of the production "
         "functions on the perturbed lattice; the polar selection is frozen at the converged state, "
         "and live polar sources are refused for V_inf, rho and ground-supported h.",
-        "The gradient runs in float64, the precision of the CPU coupling solve.",
+        f"The gradient runs in float64; the production coupling solve ran in {precision_primal} "
+        f"on the {where}.",
     ]
     post = np.flatnonzero(np.asarray(state["post_stall"], dtype=bool))
     if post.size:

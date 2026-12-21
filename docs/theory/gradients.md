@@ -263,6 +263,17 @@ and V1 gradients. Hysteresis is not an option of the gradient functions, and the
 coupling state hook of `solve_viscous` refuses hysteresis and a nonzero seed with
 `ValueError`.
 
+### GPU and precision behaviour of the V1 adjoint
+
+The production coupling solve can run in float32 on the GPU pipelines (the device
+and precision selection of `ventorum.gpu`). The V1 adjoint runs in float64 on the
+device of the production solve. The forward-match limit follows the precision of
+the production solve: 1e-8 when the production solve is float64 and 1e-4 when it
+is float32. A float32 production solve differs from the float64 reference copy
+by the float32 round-off, so the float64 limit would raise a false `RuntimeError`.
+The result note gives the precision and the device of the production solve. The
+float32 GPU gradient agrees with the CPU float64 gradient at the float32 level.
+
 ### Lifting-line node gradients
 
 The quarter-chord points of a lifting line can lie on the extended lines of
