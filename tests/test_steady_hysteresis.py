@@ -511,3 +511,25 @@ def test_hysteresis_runs_for_a_body_in_ground_effect():
             for u, d in zip(sweep.up, sweep.down[::-1]):
                 assert abs(u.totals.CL - d.totals.CL) < 1e-12
                 assert "body_loads" in u.details and "body_loads" in d.details
+
+
+def test_ground_effect_up_branch_is_a_continuation_pass():
+    """In ground effect the up branch continues from the angle before it, not from cold starts."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0, h=1.5)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    solver = NonlinearLLTSolver()
+    with _GpuState() as gpu:
+        gpu.set_device("cpu")
+        gpu.set_precision("float64")
+        sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+        singles = [_quiet(solver.solve, ac, vt.FlightCondition(V_inf=30.0, h=1.5, alpha=a), _SETTINGS)
+                   for a in alphas]
+    cl = np.array([r.totals.CL for r in sweep.up])
+    # The ascending continuation states at 15, 17 and 20 deg (measured on the
+    # continuation pass of the review probe; cold single solves give 0.8978,
+    # 0.6529 and 0.6191 there).
+    for deg, value in ((15.0, 0.7461), (17.0, 0.8633), (20.0, 0.6856)):
+        k = int(np.flatnonzero(np.isclose(np.degrees(alphas), deg))[0])
+        assert cl[k] == pytest.approx(value, abs=2e-4)
+        assert abs(cl[k] - singles[k].totals.CL) > 1e-3

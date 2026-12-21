@@ -311,16 +311,18 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
     ) -> HysteresisSweep:
         """Solve an angle sweep up and then down and return both branches.
 
-        The up branch solves the angles in ascending order with
-        :meth:`solve_sweep` (or case by case when *asymmetric_seed* is not
-        zero). The down branch solves them in descending order, the highest
-        angle started from the converged circulation of the top of the up
-        branch (when it converged; else the down branch starts as a first
-        case), then by continuation from case to case. A seeded pass and the
-        down branch run on the CPU, one case at a time, and a seeded pass
-        keeps the symmetry fold off for every case. Both branches are
-        reported for every angle. With one angle the two branches are the
-        same solve.
+        The up branch solves the angles in ascending order. Out of ground
+        effect with a zero seed it uses :meth:`solve_sweep` (one batch). In
+        ground effect, or with a non-zero seed, it solves the cases one at a
+        time with continuation through :meth:`solve_lattice`, so each angle
+        starts from the converged circulation of the angle before it. The
+        down branch solves them in descending order, the highest angle
+        started from the converged circulation of the top of the up branch
+        (when it converged; else the down branch starts as a first case),
+        then by continuation from case to case. Each case runs on the
+        selected device. A seeded pass keeps the symmetry fold off for
+        every case. Both branches are reported for every angle. With one
+        angle the two branches are the same solve.
 
         Parameters
         ----------
@@ -356,10 +358,12 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         check_alpha_sweep_values(condition, alphas)
         order = np.argsort(alphas, kind="stable")
         up_alphas = alphas[order]
-        if seed == 0.0:
-            # The default sweep path (batch, GPU when selected).
+        if seed == 0.0 and condition.h is None:
+            # The default free-air sweep path (batch, GPU when selected).
             up = self.solve_sweep(aircraft, condition, settings, up_alphas, ref_point=ref_point)
         else:
+            # In ground effect the default sweep is not a continuation pass,
+            # and a seeded pass needs a start vector for every case.
             up = self._ordered_pass(aircraft, condition, settings, up_alphas, ref_point,
                                     asymmetric_seed=seed)
         start = up[-1].details["gamma"] if up[-1].converged else None
