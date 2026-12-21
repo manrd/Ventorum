@@ -346,7 +346,7 @@ PANEL3D_OUTER_STRIP_GROUND_NOTE = (
 
 #: Trust note of a 3D panel solve with slender bodies: the bodies carry pressure loads only [-].
 PANEL3D_BODY_NO_WAKE_NOTE = (
-    "The body has no wake in this card: the Trefftz induced drag of the configuration is computed "
+    "The body has no wake in this version: the Trefftz induced drag of the configuration is computed "
     "from the lifting-surface wake only."
 )
 
@@ -354,6 +354,12 @@ PANEL3D_BODY_NO_WAKE_NOTE = (
 PANEL3D_BODY_CARRYOVER_NOTE = (
     "Body carry-over at a junction is not modelled: a body in a 3D panel solve must be clear of "
     "every lifting surface, and the panels of the body carry pressure loads only."
+)
+
+#: Trust note of every 3D panel result with bodies: limits of the potential-flow body model [-].
+_PANEL3D_BODY_POTENTIAL_FLOW_NOTE = (
+    "The body loads use potential flow: the panel solve has no viscous cross-flow lift, the Munk "
+    "moment is larger than the moment of a real body, and a blunt base separates in real flow."
 )
 
 #: Dihedral root thickness scaling trust warning [-].
@@ -2876,7 +2882,7 @@ def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord
         The notes.
     """
     notes: list[str] = []
-    if n_chord is not None and int(n_chord) > 0:
+    if surfaces and n_chord is not None and int(n_chord) > 0:
         lo, hi = (c / int(n_chord) for c in PANEL3D_CHORD_BIAS_COEFFICIENTS)
         notes.append(
             f"Chordwise bias of the panel method: with {int(n_chord)} chordwise panels the lift is probably "
@@ -4068,7 +4074,13 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
         if mach_key not in mach_cache:
             mach_cache[mach_key] = _compressibility_outcome(condition, local_speed)
         hc = case.get("h_over_c")
-        model = model_for(
+        mesh_stats = case.get("mesh_stats")
+        body_only = (
+            bool(mesh_stats and mesh_stats.get("body_only"))
+            and case.get("solver_type") is not None
+            and str(case.get("solver_type")).lower() in ("panel3d", "3dp")
+        )
+        model = None if body_only else model_for(
             solver, case["AR"], _model_sweep(solver, sweep_deg, case.get("notes")), taper, case.get("n_chord"),
             case.get("n_panels", 80) if case.get("n_span") is None else case["n_span"],
             None if hc is None or not _is_finite(hc) else float(hc), control_values,
@@ -4392,6 +4404,11 @@ def _evaluate_aerodynamic_trust_case(
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation."""
+    body_only = (
+        bool(mesh_stats and mesh_stats.get("body_only"))
+        and solver_type is not None
+        and str(solver_type).lower() in ("panel3d", "3dp")
+    )
     # Non-finite result guard: any total coefficient that is not a finite
     # number makes the result UNRELIABLE.
     bad_totals: list[str] = []
@@ -4554,7 +4571,7 @@ def _evaluate_aerodynamic_trust_case(
 
     # 3c. Vortex lift of low-aspect-ratio wings (vortex lattice) ---------------------
     side_pen = 0.0
-    if (not is_llt and condition is not None and 0.0 < AR < LOW_AR_SIDE_EDGE_AR
+    if (not is_llt and not body_only and condition is not None and 0.0 < AR < LOW_AR_SIDE_EDGE_AR
             and abs(np.degrees(condition.alpha)) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
         side_pen = 0.25
         # Sweep changes the message only.
@@ -4583,12 +4600,13 @@ def _evaluate_aerodynamic_trust_case(
     ground_pen = 0.0
     if h_over_c is not None:
         hc = float(h_over_c)
+        size_label = "h_min/D" if body_only else "h_min/c_max"
         if hc < 0.1:
             ground_pen = 0.45
-            proximity = f"Extreme ground proximity (h_min/c_max={hc:.3f} < 0.1)."
+            proximity = f"Extreme ground proximity ({size_label}={hc:.3f} < 0.1)."
         elif hc < 0.3:
             ground_pen = 0.20
-            proximity = f"Strong ground effect (h_min/c_max={hc:.3f} < 0.3)."
+            proximity = f"Strong ground effect ({size_label}={hc:.3f} < 0.3)."
         if ground_pen:
             panel = solver in ("panel3d", "3dp")
             if panel:
@@ -4600,14 +4618,15 @@ def _evaluate_aerodynamic_trust_case(
                 limit += (" Viscous effects in the gap, which this method does not model, can change the loads here."
                           if panel else " Real thick sections can lose lift here.")
             warnings.append(f"{proximity} {limit}")
-        if (hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
+        if (not body_only and hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
             warnings.append(
                 "At high incidence near the ground, the predicted change in Cm with height can have "
                 "the wrong sign. Check measured pitch trends before you use this result for stability "
                 "analysis (Fink and Lastinger, 1961)."
             )
-        if not is_llt and n_chord is not None and n_chord > 0 and (max_chord_over_c / n_chord) > hc:
+        if (not body_only and not is_llt and n_chord is not None and n_chord > 0
+                and (max_chord_over_c / n_chord) > hc):
             warnings.append(
                 f"Chordwise panels ({n_chord} on the largest chord) are longer "
                 f"than the ground gap (h_min/c_max={hc:.3f})."
@@ -4617,14 +4636,14 @@ def _evaluate_aerodynamic_trust_case(
 
     # 5b. Trailing-edge ground clearance (Trefftz CDi far-wake height dependence)
     limits = []
-    if te_clearance is not None and _is_finite(te_clearance) and float(te_clearance) <= _CDI_TE_CLEARANCE:
+    if not body_only and te_clearance is not None and _is_finite(te_clearance) and float(te_clearance) <= _CDI_TE_CLEARANCE:
         warnings.append(
             f"Small trailing-edge clearance (h_te/c={float(te_clearance):.3f} <= {_CDI_TE_CLEARANCE:g}): "
             "Trefftz CDi (and drag-derived outputs) depends on the height of the far wake."
         )
         if float(te_clearance) <= _DRAG_CLEARANCE_LIMIT:
             limits.append(f"local trailing-edge gap h_te/c={float(te_clearance):.3f}")
-    if h_over_c is not None and _is_finite(h_over_c) and hc <= _DRAG_CLEARANCE_LIMIT:
+    if not body_only and h_over_c is not None and _is_finite(h_over_c) and hc <= _DRAG_CLEARANCE_LIMIT:
         limits.append(f"minimum ground clearance h_min/c_max={hc:.3f}")
     if limits:
         warnings.append(
@@ -4663,7 +4682,7 @@ def _evaluate_aerodynamic_trust_case(
     if not converged:
         warnings.append(NONCONVERGENCE_WARNING)
         recommendations.append(NONCONVERGENCE_RECOMMENDATION)
-    if n_panels < 8:
+    if n_panels < 8 and not body_only:
         # A warning only: the error model has the spanwise count.
         warnings.append(f"Coarse spanwise mesh (n_panels={n_panels} < 8).")
     if spanwise_list or spanwise_stats is not None:
@@ -4724,18 +4743,22 @@ def _evaluate_aerodynamic_trust_case(
     warnings.extend(float32_residual_warnings(float32_residuals))
 
     # 6d. Morino Kutta condition of the 3D panel method (a note only, no penalty) ---------------
-    if solver in ("panel3d", "3dp") and kutta is not None and str(kutta).lower() == "morino":
+    if solver in ("panel3d", "3dp") and not body_only and kutta is not None and str(kutta).lower() == "morino":
         warnings.append(morino_kutta_note(kutta_residual))
 
     # 7. Near-field and far-field lateral values (a warning only, no penalty) -------------------
     beta = getattr(condition, "beta", None)
-    warnings.extend(near_far_lateral_warnings(
-        CY, CY_farfield, Cn_stability, Cn_trefftz, beta=beta,
-    ))
+    if not body_only:
+        warnings.extend(near_far_lateral_warnings(
+            CY, CY_farfield, Cn_stability, Cn_trefftz, beta=beta,
+        ))
 
     # 8. 3D panel method: mesh adequacy and discretization-error indicators -------------------
     if solver in ("panel3d", "3dp"):
-        p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(mesh_stats, CDi, CD_nearfield, n_chord, error_model=True)
+        if body_only:
+            p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(mesh_stats, None, None, None, error_model=True)
+        else:
+            p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(mesh_stats, CDi, CD_nearfield, n_chord, error_model=True)
         penalties.update(p3_pen)
         warnings.extend(p3_warn)
         recommendations.extend(r for r in p3_rec if r not in recommendations)
@@ -4768,7 +4791,7 @@ def _evaluate_aerodynamic_trust_case(
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))
     cap_score = max(0.0, 1.0 - cap_penalty)
-    model = (_error_model_outcome(
+    model = None if body_only else (_error_model_outcome(
         solver, AR, _model_sweep(solver, sweep_deg, notes), taper, n_chord,
         n_panels if n_span is None else n_span,
         None if h_over_c is None or not _is_finite(h_over_c) else float(h_over_c),

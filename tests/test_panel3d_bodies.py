@@ -333,6 +333,44 @@ def test_body_resolution_trust_rule_boundary(monkeypatch, n_rings, n_circ, use_s
         assert not warned
 
 
+def _wing_rule_texts(trust) -> list[str]:
+    """Return the warnings of a body result that belong to wing rules only."""
+    markers = (
+        "Coarse spanwise mesh",
+        "Predicted error",
+        "Chordwise bias of the panel method",
+        "Morino Kutta condition",
+        "Near-field pressure drag",
+        "far-field kernel",
+        "Near field and far field do not agree",
+        "The wake length",
+    )
+    return [msg for msg in trust.warnings if any(marker in msg for marker in markers)]
+
+
+def test_body_alone_coarse_body_mesh_lowers_the_rating_by_the_body_rule(monkeypatch):
+    """The body resolution rule, not the wing error model, rates a coarse body mesh."""
+    import ventorum.panel3d.body_mesh as body_mesh_module
+    import ventorum.solvers.panel3d as solver_module
+
+    def coarse(body, half=False):
+        return body_mesh_module.mesh_body(body, n_rings=16, n_circ=16, half=half)
+
+    monkeypatch.setattr(solver_module, "mesh_body", coarse)
+    ac = _aircraft([], [_body()], **_body_references())
+    default = vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    small = vt.analyze(ac, condition=_condition(), settings=_settings())
+    for result in (default, small):
+        trust = result.totals.trust
+        assert trust.factors["body_resolution"] == pytest.approx(0.20)
+        assert trust.score == pytest.approx(0.80, abs=1e-12)
+        assert trust.rating == "MODERATE"
+        assert "error_model" not in trust.factors
+        assert any("Coarse body mesh" in msg and "Fuselage" in msg for msg in trust.warnings)
+        assert _wing_rule_texts(trust) == []
+    assert default.totals.trust.rating == small.totals.trust.rating
+
+
 def test_panel_budget_warning_at_8000_and_no_warning_below():
     """panel3d_mesh_checks warns above 8000 solved panels with bodies and does not warn below."""
     ok = {"body_meshes": [{"name": "Fus", "n_rings": 32, "n_circ": 32}], "n_panels_total": 7900}
@@ -619,3 +657,172 @@ def test_ground_effect_body_cases_free_air_limit_and_contact(case):
     # Exact contact of the sphere with the ground is refused with the body name.
     with pytest.raises(GroundStrikeError, match="Sphere"):
         vt.analyze(ac, condition=_condition(h=0.5), settings=_settings())
+
+
+# --------------------------------------------------------------------------
+# Trust of a body alone, body limits note and parity pins
+# --------------------------------------------------------------------------
+
+_WING_ONLY_WARNINGS_FREE = (
+    "Coarse spanwise mesh (n_panels=6 < 8).",
+    "Morino Kutta condition: the condition is linear, so the panel solve has no Kutta iteration "
+    "(kutta_converged is always True, kutta_iters is 0) and the convergence flag of the panel solve "
+    "refers only to the linear solve. The condition does not set the trailing-edge pressure jump to zero: "
+    "the largest jump of Cp between the upper and the lower trailing-edge panels (kutta_residual) is 0.0173. "
+    "Use panel_kutta=\"pressure\" to remove it.",
+    "Near-field pressure drag (0.0088) and far-field Trefftz induced drag (0.0059) differ by 0.0029 "
+    "(relative difference 48.6%, above 45%): the mesh error is probably above 5 % in CL or 10 % in CDi.",
+    "Near-field pressure drag (CD_pressure) can differ from the far-field value by more than 5 % with "
+    "6 chordwise panels (below 64). Use the Trefftz-plane CDi as the induced drag.",
+    "Predicted error about 18.9 % (calibrated error model of the 3D panel method: probable upper bound of "
+    "max(eCL, eCDi/2, eCm), band UNRELIABLE). The largest term (84 % of the error) comes from the chordwise "
+    "panel count.",
+    "Chordwise bias of the panel method: with 6 chordwise panels the lift is probably 9.2 to 14.2 % low "
+    "(about -(55 to 85)/n_chord % for t/c 6 to 24 %), a property of the constant-strength source and doublet "
+    "panels at a trailing edge with a finite angle. Set panel_estimate_mesh_error=True for a Richardson "
+    "estimate in n_chord.",
+    "For nose Cp on rounded sections, start with cosine chord spacing and n_chord >= 38 per side to fit "
+    "three panels within one nose radius. The predicted error covers integrated loads only. Refine the mesh "
+    "and compare Cp at the same position on the same side of the wing.",
+)
+
+
+def _shaped_wing(z: float = 2.0) -> LiftingSurface:
+    """Return the NACA 0012 test wing with explicit section shapes."""
+    return LiftingSurface(
+        name="Wing",
+        semi_span=2.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, shape="0012")],
+        is_symmetric=True,
+        position=np.array([0.0, 0.0, z]),
+    )
+
+
+def test_parity_wing_only_results_and_trust_are_unchanged():
+    """Pin the wing-only loads and trust of the base for free air and ground effect."""
+    wing = _shaped_wing(z=2.0)
+    settings = _settings(n_panels=6, n_chord=6)
+    free = vt.analyze(_aircraft([wing], []), condition=_condition(), settings=settings)
+    assert free.totals.CL == pytest.approx(0.2628324900201196, rel=1e-12, abs=1e-15)
+    assert free.totals.CDi == pytest.approx(0.005943819102600107, rel=1e-12, abs=1e-15)
+    assert free.totals.Cm == pytest.approx(-0.07898706054988842, rel=1e-10, abs=1e-14)
+    assert free.totals.trust.score == pytest.approx(0.34774815386163066, rel=1e-12)
+    assert free.totals.trust.rating == "UNRELIABLE"
+    assert free.totals.trust.factors == pytest.approx({
+        "aspect_ratio": 0.0, "stall_proximity": 0.0, "polar_range": 0.0, "side_edge_vortex": 0.0,
+        "compressibility": 0.0, "ground_proximity": 0.0, "numerical": 0.0, "mesh_adequacy": 0.0,
+        "mesh_resolution": 0.4, "post_stall_branch": 0.0, "error_model": 0.6522518461383693,
+    }, rel=1e-12, abs=1e-15)
+    assert tuple(free.totals.trust.warnings) == _WING_ONLY_WARNINGS_FREE
+
+    ground = vt.analyze(_aircraft([wing], []), condition=_condition(h=0.8), settings=settings)
+    assert ground.totals.CL == pytest.approx(0.26793998120566437, rel=1e-12, abs=1e-15)
+    assert ground.totals.CDi == pytest.approx(0.005858404238050507, rel=1e-12, abs=1e-15)
+    assert ground.totals.Cm == pytest.approx(-0.0808818068116159, rel=1e-10, abs=1e-14)
+    assert ground.totals.trust.score == pytest.approx(0.34774815386163066, rel=1e-12)
+    assert ground.totals.trust.rating == "UNRELIABLE"
+
+
+def test_parity_default_body_mesh_loads_are_unchanged():
+    """Pin the default body mesh panel count and pressure loads of the base."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    assert result.details["mesh"].panels.shape[0] == 640
+    assert result.totals.CL == pytest.approx(-2.186019558531171e-16, abs=1e-15)
+    assert result.totals.CDi == 0.0
+    assert result.totals.Cm == pytest.approx(0.08016904117294768, rel=1e-12, abs=1e-15)
+    body = result.details["component_loads"][0]
+    assert body.Cm == pytest.approx(0.08016904117294775, rel=1e-12, abs=1e-15)
+    np.testing.assert_allclose(body.force, [0.0, 0.0, 0.0], rtol=0.0, atol=1e-11)
+    np.testing.assert_allclose(body.moment, [-2.342083752419624e-16, 208.25547303801227, -1.3445773793781333e-14],
+                               rtol=1e-12, atol=1e-11)
+
+
+def test_parity_wing_body_default_body_mesh_loads_are_unchanged():
+    """Pin the wing and body component loads of the base with the default body mesh."""
+    ac = _aircraft([_shaped_wing(z=1.5)], [_body()])
+    result = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=6, n_chord=6))
+    assert result.totals.CL == pytest.approx(0.3092258408138095, rel=1e-12, abs=1e-15)
+    assert result.totals.CDi == pytest.approx(0.008328610159951427, rel=1e-12, abs=1e-15)
+    assert result.totals.Cm == pytest.approx(-0.013510593633234614, rel=1e-10, abs=1e-14)
+    wing, body = result.details["component_loads"]
+    assert wing.CL == pytest.approx(0.31312595837448487, rel=1e-12, abs=1e-15)
+    assert wing.Cm == pytest.approx(-0.09053336087072116, rel=1e-10, abs=1e-14)
+    assert body.CL == pytest.approx(-0.003900117560674904, rel=1e-10, abs=1e-14)
+    assert body.Cm == pytest.approx(0.07702276723748654, rel=1e-10, abs=1e-14)
+    np.testing.assert_allclose(np.asarray(body.moment), [0.0, 169.8352017586578, 0.0],
+                               rtol=1e-10, atol=1e-12)
+
+
+def test_body_alone_trust_does_not_depend_on_wing_settings():
+    """A body alone gets the same rating, factors and notes at different wing panel settings."""
+    ac = _aircraft([], [_body()], **_body_references())
+    coarse = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=4, n_chord=4))
+    fine = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=20, n_chord=20))
+    default = vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    for res in (coarse, fine, default):
+        assert res.totals.trust.rating == "HIGH"
+        assert res.totals.trust.score == pytest.approx(1.0, abs=1e-15)
+        assert res.totals.trust.factors == default.totals.trust.factors
+        assert res.totals.trust.warnings == default.totals.trust.warnings
+        assert res.totals.Cm == fine.totals.Cm
+        warnings_text = " ".join(res.totals.trust.warnings)
+        for wing_only in ("Coarse spanwise mesh", "Predicted error", "Chordwise bias",
+                          "Near-field pressure drag", "Morino Kutta condition"):
+            assert wing_only not in warnings_text
+
+
+def test_body_alone_beta_has_no_trefftz_cn_warning():
+    """A body alone in sideslip gets no wing near-field and far-field Trefftz comparison warning."""
+    ac = _aircraft([], [_body()], **_body_references())
+    beta = vt.analyze(ac, condition=_condition(beta=math.radians(4.0)), settings=_settings())
+    trust = beta.totals.trust
+    assert trust.rating == "HIGH"
+    assert not any("Near field and far field do not agree" in msg for msg in trust.warnings)
+
+
+def test_body_alone_high_alpha_has_no_low_aspect_ratio_warning():
+    """A body alone at a high angle of attack gets no wing side-edge vortex warning."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(alpha=math.radians(12.0)), settings=_settings())
+    assert result.totals.trust.rating == "HIGH"
+    assert not any("Low aspect ratio" in msg for msg in result.totals.trust.warnings)
+
+
+def test_body_alone_ground_effect_uses_largest_diameter():
+    """The body ground proximity rule compares the clearance with the body diameter, not its length."""
+    ac = _aircraft([], [_body()], **_body_references())
+    # h = 0.65 m and alpha = 4 deg give a skin clearance of about 0.108 m.
+    # Over the diameter 1 m it is 0.108 (strong ground effect); over the
+    # body length 6 m it would be 0.018 (extreme ground proximity).
+    low = vt.analyze(ac, condition=_condition(h=0.65), settings=_settings())
+    warnings_text = " ".join(low.totals.trust.warnings)
+    assert "Strong ground effect" in warnings_text
+    assert "Extreme ground proximity" not in warnings_text
+    assert "Drag rating UNRELIABLE" not in warnings_text
+    assert "strip loads of the outermost strip" not in warnings_text
+    assert low.totals.trust.factors["ground_proximity"] == pytest.approx(0.20)
+    assert low.totals.trust.rating == "MODERATE"
+
+    far = vt.analyze(ac, condition=_condition(h=1.0), settings=_settings())
+    assert far.totals.trust.rating == "HIGH"
+    far_text = " ".join(far.totals.trust.warnings)
+    assert "ground proximity" not in far_text.lower()
+    assert "far-field kernel" not in far_text
+
+
+def test_every_body_result_has_the_potential_flow_limits_note():
+    """A body alone and a body with a wing carry the potential-flow limits note."""
+    alone = vt.analyze(_aircraft([], [_body()], **_body_references()), condition=_condition(),
+                       settings=_settings())
+    both = vt.analyze(_aircraft([_wing(z=1.5)], [_body()]), condition=_condition(),
+                      settings=_settings())
+    for result in (alone, both):
+        notes = list(result.details["notes"]) + list(result.totals.trust.warnings)
+        text = " ".join(notes)
+        assert "no viscous cross-flow lift" in text
+        assert "Munk moment is larger than the moment of a real body" in text
+        assert "blunt base separates in real flow" in text
+        assert any("in this version" in msg for msg in notes)
+

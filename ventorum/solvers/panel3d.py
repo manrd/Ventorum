@@ -107,6 +107,7 @@ from ventorum.core.trust import (
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
     PANEL3D_ROOT_SCALE_WARNING,
     PANEL3D_TOTAL_PANEL_CAP,
+    _PANEL3D_BODY_POTENTIAL_FLOW_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_PREFIX,
     evaluate_aerodynamic_trust,
@@ -169,6 +170,7 @@ _TRUST_NOTES_NO_WARN = {
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
     PANEL3D_BODY_NO_WAKE_NOTE,
     PANEL3D_BODY_CARRYOVER_NOTE,
+    _PANEL3D_BODY_POTENTIAL_FLOW_NOTE,
 }
 
 #: Default chordwise panel count per surface [-]. A mesh-error study of the
@@ -1446,6 +1448,7 @@ def _build_geometry(
         _check_self_intersection(mesh_stats, all_names)
         mesh_stats["body_meshes"] = body_entries
         mesh_stats["n_panels_total"] = int(n_panels_total)
+        mesh_stats["body_only"] = not ac.surfaces
     else:
         _check_surface_contact(mesh, [surf.name for surf in ac.surfaces])
         mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
@@ -2744,9 +2747,19 @@ class PanelMethodSolver(BaseSolver):
             component_names = [surf.name for surf in ac.surfaces] + [body.name for body in ac.bodies]
             component_kinds = ["surface"] * len(ac.surfaces) + ["body"] * len(ac.bodies)
             # Mesh convergence and local pressure limits give notes without a penalty.
-            convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
-            convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, section_coords_by_surface,
-                                                                    n_chord=int(n_chord)))
+            # A body-only configuration has no lifting surface to refine or bias.
+            if ac.surfaces:
+                convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
+                convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, section_coords_by_surface,
+                                                                        n_chord=int(n_chord)))
+            else:
+                convergence_notes = []
+            # In ground effect the size of a body is its largest diameter, not its length.
+            ground_reference = max_chord
+            if body_only:
+                ground_reference = max(
+                    max(float(np.max(body.width)), float(np.max(body.height))) for body in ac.bodies
+                )
             if ac.surfaces and solver.wake_length < _WARN_WAKE_SPANS * span:
                 convergence_notes.append(
                     f"The wake length ({solver.wake_length:g} m) is below {_WARN_WAKE_SPANS:g} spans "
@@ -2795,7 +2808,7 @@ class PanelMethodSolver(BaseSolver):
                     len(geometry.strip_maps[ac.main_surface_index()][0]) if geometry.strip_maps else 0
                 )
                 far_ratio_active = solver.far_ratio
-                if math.isfinite(far_ratio_active):
+                if math.isfinite(far_ratio_active) and ac.surfaces:
                     if gnd is not None or main_surf_n_span > 80:
                         if far_ratio_active == panel_default_far_ratio:
                             note = (PANEL3D_FAR_FIELD_GROUND_NOTE if gnd is not None
@@ -2805,17 +2818,18 @@ class PanelMethodSolver(BaseSolver):
                                 ratio=far_ratio_active, default=panel_default_far_ratio)
                         all_notes.append(note)
 
-                if gnd is not None and getattr(mesh, "tip", "flat") != "none":
+                if gnd is not None and ac.surfaces and getattr(mesh, "tip", "flat") != "none":
                     all_notes.append(PANEL3D_OUTER_STRIP_GROUND_NOTE)
 
                 if getattr(mesh, "root_scale_warning", False):
                     all_notes.append(PANEL3D_ROOT_SCALE_WARNING)
                 if has_bodies:
-                    for msg in (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE):
+                    for msg in (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE,
+                                _PANEL3D_BODY_POTENTIAL_FLOW_NOTE):
                         if msg not in all_notes:
                             all_notes.append(msg)
                 all_notes.extend(m for m in convergence_notes if m not in all_notes)
-                h_over_c = None if h_min is None else h_min / max_chord
+                h_over_c = None if h_min is None else h_min / ground_reference
 
                 # The chordwise count turns on the chordwise rule of the mesh
                 # checks and the ground rule "chordwise panels longer than the
@@ -2843,7 +2857,7 @@ class PanelMethodSolver(BaseSolver):
                     solver_type="panel3d",
                     h_over_c=h_over_c,
                     te_clearance=te_clearance,
-                    n_chord=int(n_chord),
+                    n_chord=None if body_only else int(n_chord),
                     notes=all_notes,
                     mesh_stats=mesh_stats,
                     CD_nearfield=totals.CDi_nearfield,
