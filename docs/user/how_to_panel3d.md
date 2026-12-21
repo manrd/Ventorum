@@ -136,10 +136,10 @@ body, a sideslip or an antisymmetric control uses the full mesh.
 * One body mesh may have at most 2000 panels (the full body mesh). A
   configuration with bodies gets a trust warning above 8000 solved panels
   and is refused above the hard cap of 10000 solved panels with `InputError`.
-* A body mesh below the default counts (32 rings by 32 circumferential
-  panels) gets the trust warning `Coarse body mesh` and the penalty factor
-  `body_resolution` (0.20). The default counts keep the Munk moment error
-  below 1 % for fineness 4 to 16.
+* A body mesh below the default counts (32 axial base intervals by 32
+  circumferential panels) gets the trust warning `Coarse body mesh` and
+  the penalty factor `body_resolution` (0.20). The default counts keep the
+  Munk moment error below 1 % for fineness 4 to 16.
 * The mesh error option `panel_estimate_mesh_error=True` includes the
   bodies in every level and adds a note that the body mesh keeps its
   default counts. A body-only configuration has no lifting-surface counts

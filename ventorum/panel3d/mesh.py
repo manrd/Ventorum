@@ -392,6 +392,15 @@ class PanelMesh:
         Control-point span fraction along ``na -> nb`` of each wake edge
         with shape (Nw_strips,) [-]. None for user-built meshes without
         spacing data, which fall back to 0.5 during Trefftz evaluation.
+    body_n_rings : int or None
+        Axial base intervals [-], the ``n_rings`` argument of
+        :func:`ventorum.panel3d.body_mesh.mesh_body`, for a body mesh. The
+        built mesh can have more ring stations than this count (closure
+        rings and tip splits). None for lifting surfaces and combined meshes.
+    body_n_circ : int or None
+        Circumferential panels of a full ring [-], the ``n_circ`` argument
+        of :func:`ventorum.panel3d.body_mesh.mesh_body`, for a body mesh.
+        None otherwise.
     """
 
     nodes: np.ndarray
@@ -407,6 +416,8 @@ class PanelMesh:
     node_station: np.ndarray | None = None
     root_scale_warning: bool = False
     wake_cp_frac: np.ndarray | None = None
+    body_n_rings: int | None = None
+    body_n_circ: int | None = None
 
 
 def _target_x(n_chord: int, chord_spacing: str) -> np.ndarray:

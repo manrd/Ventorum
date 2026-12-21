@@ -1755,13 +1755,15 @@ def panel3d_body_checks(
     :func:`ventorum.panel3d.mesh.check_mesh`:
 
     * ``body_meshes``: one dict per body with ``name``, ``n_rings`` (axial
-      ring stations), ``n_circ`` (circumferential panels of a full ring)
-      and ``n_panels`` (full body mesh panels) [-]. A body mesh below the
-      default counts of :data:`ventorum.panel3d.body_mesh.BODY_N_RINGS`
-      and :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` gets a warning and
-      the penalty factor ``body_resolution``
-      (:data:`PANEL3D_PENALTY_BODY_RESOLUTION`): the default counts keep
-      the Munk moment error below 1 % for fineness 4 to 16.
+      base intervals before the closure rings, the ``n_rings`` argument of
+      :func:`ventorum.panel3d.body_mesh.mesh_body`), ``n_circ``
+      (circumferential panels of a full ring) and ``n_panels`` (full body
+      mesh panels) [-]. A body mesh below the default counts of
+      :data:`ventorum.panel3d.body_mesh.BODY_N_RINGS` and
+      :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` gets a warning and the
+      penalty factor ``body_resolution``
+      (:data:`PANEL3D_PENALTY_BODY_RESOLUTION`): the default counts keep the
+      Munk moment error below 1 % for fineness 4 to 16.
     * ``n_panels_total``: solved panels of the configuration [-]. Above
       :data:`PANEL3D_TOTAL_PANEL_WARN` (8000) the result gets a warning
       without a penalty. The hard cap of :data:`PANEL3D_TOTAL_PANEL_CAP`

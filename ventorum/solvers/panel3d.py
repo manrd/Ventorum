@@ -1375,12 +1375,14 @@ def _build_geometry(
             )
         node_station = np.asarray(sub.node_station, dtype=np.int64)
         base_count = int(np.sum(np.asarray(sub.kind) == "base"))
+        base_rings = getattr(sub, "body_n_rings", None)
+        ring_circ = getattr(sub, "body_n_circ", None)
         body_entries.append({
             "name": body.name,
             "n_panels": int(full_panels),
             "n_panels_solved": sub_panels,
-            "n_rings": int(np.unique(node_station).size),
-            "n_circ": int(base_count if use_half else base_count // 2),
+            "n_rings": int(base_rings) if base_rings is not None else int(np.unique(node_station).size),
+            "n_circ": int(ring_circ) if ring_circ is not None else int(base_count if use_half else base_count // 2),
         })
         node_parts.append(np.asarray(sub.nodes, dtype=float))
         panel_parts.append(np.asarray(sub.panels, dtype=int) + n_nodes_total)

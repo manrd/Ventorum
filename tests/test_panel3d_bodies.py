@@ -279,6 +279,38 @@ def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
     assert any("Coarse body mesh" in msg and "Fuselage" in msg for msg in result.totals.trust.warnings)
 
 
+@pytest.mark.parametrize(("n_rings", "n_circ", "use_symmetry", "penalised"), [
+    (31, 32, True, True),
+    (32, 32, True, False),
+    (32, 31, False, True),
+    (32, 32, False, False),
+])
+def test_body_resolution_trust_rule_boundary(monkeypatch, n_rings, n_circ, use_symmetry, penalised):
+    """The trust rule compares the base mesh counts (31 penalised, 32 not)."""
+    import ventorum.panel3d.body_mesh as body_mesh_module
+    import ventorum.solvers.panel3d as solver_module
+
+    def fixed(body, half=False):
+        return body_mesh_module.mesh_body(body, n_rings=n_rings, n_circ=n_circ, half=half)
+
+    monkeypatch.setattr(solver_module, "mesh_body", fixed)
+    result = vt.analyze(
+        _aircraft([], [_body()], **_body_references()),
+        condition=_condition(),
+        settings=_settings(use_symmetry=use_symmetry),
+    )
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert info["n_rings"] == n_rings
+    assert info["n_circ"] == n_circ
+    warned = any("Coarse body mesh" in msg for msg in result.totals.trust.warnings)
+    if penalised:
+        assert result.totals.trust.factors["body_resolution"] == pytest.approx(0.20)
+        assert warned
+    else:
+        assert "body_resolution" not in result.totals.trust.factors
+        assert not warned
+
+
 def test_panel_budget_warning_at_8000_and_no_warning_below():
     """panel3d_mesh_checks warns above 8000 solved panels with bodies and does not warn below."""
     ok = {"body_meshes": [{"name": "Fus", "n_rings": 32, "n_circ": 32}], "n_panels_total": 7900}

@@ -544,10 +544,10 @@ missing for it; a wing-body junction is refused before the solve.
 A body mesh may have at most 2000 panels (the full body mesh). A
 configuration with bodies that exceeds 8000 solved panels gets a trust
 warning, and a configuration with more than 10000 solved panels is refused
-with `InputError`. A body mesh below the default counts (32 rings by 32
-circumferential panels) gets the trust warning of the factor
-`body_resolution`: the default counts keep the Munk moment error below 1 %
-for fineness 4 to 16. The mesh-error study includes the bodies at every
+with `InputError`. A body mesh below the default counts (32 axial base
+intervals by 32 circumferential panels) gets the trust warning of the
+factor `body_resolution`: the default counts keep the Munk moment error
+below 1 % for fineness 4 to 16. The mesh-error study includes the bodies at every
 level and adds a note that the body mesh keeps its default counts; a
 body-only configuration gets a note and no mesh refinement study.
 

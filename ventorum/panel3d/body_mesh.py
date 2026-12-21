@@ -563,4 +563,6 @@ def mesh_body(
         node_station=node_station,
         root_scale_warning=False,
         wake_cp_frac=None,
+        body_n_rings=n_rings,
+        body_n_circ=n_circ,
     )
