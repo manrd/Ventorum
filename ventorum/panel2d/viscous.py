@@ -1218,8 +1218,11 @@ def solve_viscous(
                 # started from the solution at the highest angle. The two-solution
                 # check of the first pass is not repeated.
                 cache["detect_two_solutions"] = False
-                prev = states.get(max(rows_by_angle))
+                top_angle = max(rows_by_angle)
+                prev = states.get(top_angle)
                 start_label = "top" if prev is not None else "cold"
+                if prev is None and states:
+                    prev = states[max(states)]
                 for a in sorted(rows_by_angle, reverse=True):
                     down_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
                     if down_by_angle[a]["converged"]:

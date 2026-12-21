@@ -393,8 +393,10 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         differing angles), ``start`` (``"top"`` or ``"cold"``) and
         ``other_result`` (the full result of the other branch). The down
         branch starts at the top angle from the converged top circulation,
-        then continues downward; in ground effect the up branch is also a
-        continuation pass.
+        then continues downward; when the top angle did not converge it
+        starts from the highest converged lower angle and ``start`` is
+        ``"cold"``. In ground effect the up branch is also a continuation
+        pass.
         """
         if not isinstance(hysteresis, (bool, np.bool_)):
             raise TypeError(f"hysteresis must be True or False, got {hysteresis!r}.")
@@ -445,6 +447,11 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                                     asymmetric_seed=seed)
         top_converged = bool(up[-1].converged)
         start_vec = up[-1].details["gamma"] if top_converged else None
+        if not top_converged:
+            for prev_res in reversed(up[:-1]):
+                if prev_res.converged:
+                    start_vec = prev_res.details["gamma"]
+                    break
         down = self._ordered_pass(aircraft, condition, settings, up_alphas[::-1], ref_point,
                                   start=start_vec, asymmetric_seed=seed, seed_exempt_first=top_converged)
         down_by_angle = down[::-1]

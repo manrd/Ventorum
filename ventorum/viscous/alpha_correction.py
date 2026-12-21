@@ -4034,12 +4034,21 @@ def solve_viscous(
             # Down branch: every condition again, from the highest angle
             # downward, started from the result at the highest angle.
             order_desc = [int(i) for i in np.argsort(-alphas, kind="stable")]
-            start_res = results[order_desc[0]]
+            top_res = results[order_desc[0]]
+            top_converged = top_res is not None and top_res.converged
+            start_res = top_res
+            if not top_converged:
+                start_res = None
+                for i in order_desc:
+                    r = results[i]
+                    if r is not None and r.converged:
+                        start_res = r
+                        break
             seeded = start_res is not None and start_res.converged
             down_results: list = [None] * len(cond_list)
             run(order_desc, _independent(start_res) if seeded else None,
                 start_res if seeded else None, out=down_results)
-            _attach_hysteresis(results, down_results, "top" if seeded else "cold")
+            _attach_hysteresis(results, down_results, "top" if top_converged else "cold")
     finally:
         if fact.device_matrix is not None:
             from ventorum.gpu import memory

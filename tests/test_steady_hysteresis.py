@@ -984,3 +984,86 @@ def test_seed_inside_a_sweep_reaches_an_asymmetric_branch_only_when_asked():
     assert any(r.details["asymmetry"] > 1e-2 for r in seeded)
     assert any("cannot prove" in note for r in seeded for note in r.details["notes"])
     assert all(not r.symmetry_used for r in seeded)
+
+
+# ---------------------------------------------------------------------------
+# Low findings L1 and later
+# ---------------------------------------------------------------------------
+
+def test_top_not_converged_down_pass_starts_from_highest_converged_angle(monkeypatch):
+    """When the top fails, the first down solve starts from the highest converged result."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=16, max_iterations=2, tolerance=1e-8)
+    solver = NonlinearLLTSolver()
+    calls = []
+    orig = NonlinearLLTSolver.solve_lattice
+
+    def spy(self, lattice, condition, settings_, *args, **kwargs):
+        res = orig(self, lattice, condition, settings_, *args, **kwargs)
+        calls.append(kwargs.get("gamma0"))
+        return res
+
+    monkeypatch.setattr(NonlinearLLTSolver, "solve_lattice", spy)
+    ups = _quiet(solver.solve_sweep, ac, cond, settings, alphas, hysteresis=True)
+    assert any(r.converged for r in ups) and not ups[-1].converged
+    highest = max(i for i, r in enumerate(ups) if r.converged)
+    assert ups[-1].details["hysteresis"]["start"] == "cold"
+    assert calls and calls[0] is not None
+    np.testing.assert_array_equal(calls[0], ups[highest].details["gamma"])
+
+
+def test_v1_top_not_converged_down_pass_starts_from_highest_converged(monkeypatch):
+    """The first V1 down condition receives the corrections of the highest converged condition."""
+    ac, conds, settings, polar = _v1_inputs()
+    import ventorum.viscous.alpha_correction as ac_mod
+
+    calls = []
+    marked = {"done": False}
+    orig = ac_mod._solve_condition
+
+    def spy(*args, **kwargs):
+        condition = args[3]
+        delta0 = kwargs.get("delta0", args[9] if len(args) > 9 else None)
+        calls.append((float(np.degrees(condition.alpha)), None if delta0 is None else np.array(delta0)))
+        res = orig(*args, **kwargs)
+        if not marked["done"] and abs(float(np.degrees(condition.alpha)) - 20.0) < 1e-9:
+            res.converged = False
+            marked["done"] = True
+        return res
+
+    monkeypatch.setattr(ac_mod, "_solve_condition", spy)
+    res = _quiet(solve_viscous_v1, ac, conds, settings, polar, model="llt", hysteresis=True)
+    assert not res[5].converged
+    assert res[4].converged
+    assert res[0].details["hysteresis"]["start"] == "cold"
+    n = len(conds)
+    assert calls[n][0] == pytest.approx(20.0)
+    assert calls[n][1] is not None
+    np.testing.assert_allclose(calls[n][1], ac_mod._independent(res[4]), rtol=0, atol=1e-15)
+
+
+def test_2d_top_not_converged_down_pass_starts_from_highest_converged(monkeypatch):
+    """The first 2D down solve starts from the state of the highest converged angle."""
+    body = airfoil("0012").repanel(n_panels=80)
+    alphas = np.array([0.0, 2.0])
+    calls = []
+    marked = {"done": False}
+    orig = vs._solve_angle
+
+    def spy(nodes, a, Re, prev, tol, max_iter, kw, rules, cache):
+        calls.append((float(a), prev is not None))
+        row, state = orig(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
+        if not marked["done"] and abs(float(a) - 2.0) < 1e-9:
+            row["converged"] = False
+            marked["done"] = True
+        return row, state
+
+    monkeypatch.setattr(vs, "_solve_angle", spy)
+    res = _quiet(solve_viscous_2d, body, alphas, 1e6, hysteresis=True)
+    assert not res.converged[1]
+    assert res.details[0]["hysteresis"]["start"] == "cold"
+    # First pass: 0 then 2 deg; the first down solve is at 2 deg from the 0 deg state.
+    assert calls[2][0] == pytest.approx(2.0)
+    assert calls[2][1] is True
