@@ -279,8 +279,11 @@ parity, with all requested outputs as its columns. Read the notes of the result:
 
 * The near/far choice of the far-field switch is frozen at the base geometry in the
   assembly differences; a note gives the smallest relative distance of a pair from its
-  switch, and warns when it is below ten assembly steps (central differences of the
-  production solve can then cross the switch and disagree with the gradient).
+  switch. In ground effect the note also warns when this distance is below ten assembly
+  steps (0.0001): central differences of the production solve can then cross the switch
+  and disagree with the gradient. In free air the system matrix does not depend on the
+  condition, so no pair can cross the switch; the note gives the margin only and adds no
+  warning.
 * In ground effect the gradient call uses the direct LU (not Krylov), and the
   derivatives of the system with respect to `alpha`, `beta` and `h` are central
   differences of the float64 assembly, because the ground plane turns with the attitude.
