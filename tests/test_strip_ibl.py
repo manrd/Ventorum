@@ -266,7 +266,6 @@ def test_swept_start_passes_the_geometric_clearance(monkeypatch, twist_deg):
     assert expected == pytest.approx((0.5, 0.4304134495199673)[twist_deg > 0], rel=1e-12)
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("extra", [{"beta": np.radians(5.0)}, {"phi": np.radians(5.0)}])
 def test_ground_inviscid_limit_asymmetric(monkeypatch, extra):
     """Zero transpiration gives the steady ground solution to round-off.
@@ -312,7 +311,6 @@ def test_base_drag_option_is_internal():
         solve_strip_ibl(*args, base_drag=1)
 
 
-@pytest.mark.slow
 def test_blunt_base_drag_is_opt_in(monkeypatch):
     """A base mesh accepts a blunt edge; base_drag adds the base loss only."""
     import ventorum.solvers.panel3d as panel_solver
@@ -348,7 +346,6 @@ def test_blunt_base_drag_is_opt_in(monkeypatch):
         assert cd_on - cd_off == pytest.approx(vii._base_drag(gap, 1.0, cd_off), rel=1e-10)
 
 
-@pytest.mark.slow
 def test_ground_height_increment():
     """Ground raises lift and lowers induced drag, with the steady ground notes."""
     wing = _wing(ar=4)
@@ -378,8 +375,8 @@ def test_ground_operator_follows_the_configuration():
         assert got.totals.CDp == pytest.approx(want.totals.CDp, rel=1e-13, abs=1e-15)
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize("kind", ["alpha", "bank", "return"])
+@pytest.mark.parametrize("kind", ["alpha", pytest.param("bank", marks=pytest.mark.slow),
+                                  pytest.param("return", marks=pytest.mark.slow)])
 def test_ground_conditions_at_one_height_match_single_solves(kind):
     """Several conditions at one ground height do not share a Krylov anchor state.
 
@@ -458,7 +455,6 @@ _RATE_DERIVATIVES = {
 }
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("key,field", list(_RATE_DERIVATIVES))
 def test_rate_derivative_is_pinned(key, field):
     """Pin the viscous rate derivative.
