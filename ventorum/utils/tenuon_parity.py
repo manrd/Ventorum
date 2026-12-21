@@ -11,6 +11,7 @@ and the same list of checks.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -439,6 +440,7 @@ _CHECKS: dict[str, Callable[[], float]] = {
 _TOL: dict[str, float] = {name: _tolerance(64) for name in _CHECKS}
 
 _last_record: dict[str, Any] | None = None
+_parity_local = threading.local()
 
 
 def check_names() -> list[str]:
@@ -585,7 +587,13 @@ def ensure_parity() -> dict[str, Any]:
         if _record_valid(cand):
             _last_record = cand
             return cand
-    record = run_parity_check()
+    if getattr(_parity_local, "running", False):
+        raise RuntimeError("The Tenuon parity check is already in progress.")
+    _parity_local.running = True
+    try:
+        record = run_parity_check()
+    finally:
+        _parity_local.running = False
     if not record["parity_ok"]:
         raise ValueError(
             "The tenuon parity check failed on this machine: " + failure_text(record)

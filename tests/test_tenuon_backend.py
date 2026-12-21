@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -469,6 +470,46 @@ def test_tenuon_manual_selection_keeps_panel2d_enabled(fresh_probe, restore_kern
         assert calls
     finally:
         ktn.set_enabled(old_enabled)
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+@pytest.mark.slow
+def test_tenuon_env_selection_without_record_does_not_recurse(tmp_path):
+    """VENTORUM_KERNEL=tenuon with an empty config dir runs the parity check and returns."""
+    _require_tenuon()
+    env = os.environ.copy()
+    env["VENTORUM_KERNEL"] = "tenuon"
+    env["VENTORUM_CONFIG_DIR"] = str(tmp_path)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    code = (
+        "from ventorum.aero import vortex as V; "
+        "from ventorum.panel2d import kernels_tenuon as ktn; "
+        "print('RESULT', V.get_kernel_backend(), ktn.is_enabled())"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    result_lines = [line.strip() for line in out.stdout.splitlines() if line.startswith("RESULT")]
+    assert result_lines == ["RESULT tenuon True"], out.stdout
+
+
+def test_tenuon_parity_check_reentry_is_refused(fresh_probe, monkeypatch, tmp_path):
+    """A parity check that calls ensure_parity again is refused instead of recursing."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    profile.reset_profile_cache()
+    tup.reset_cache()
+
+    def reenter():
+        tup.ensure_parity()
+
+    monkeypatch.setattr(tup, "run_parity_check", reenter)
+    try:
+        with pytest.raises(RuntimeError, match="already in progress"):
+            tup.ensure_parity()
+    finally:
         profile.reset_profile_cache()
         tup.reset_cache()
 
