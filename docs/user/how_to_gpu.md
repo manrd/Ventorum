@@ -173,6 +173,8 @@ The float64 throughput differs much between GPU generations. A consumer GPU (for
 
 An individual coefficient can have a larger relative difference than the test tolerance. Use `float64` when you need to compare a sweep with the CPU results to round-off.
 
+For Ventorum-2D, float32 has a further limit at a closed sharp trailing edge. A float32 sweep there can follow the other of the two solution branches and lose its two-solution flag. The 2D polar source and the V1 coupling request float64. Ventorum does not force float64; select it for polars at closed sharp trailing edges.
+
 For a lattice solve on the GPU, `result.details["device"]` is `"gpu"` and `result.details["precision"]` is `"float32"` or `"float64"`. These keys are absent for a CPU solve. On both devices, `result.details["dispatch"]["profile"]` is a boolean that indicates whether a tuning profile was active.
 
 ## What runs on the GPU

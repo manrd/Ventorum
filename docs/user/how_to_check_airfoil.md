@@ -203,8 +203,15 @@ converged angle. The live 2D polar source keeps a flagged angle with that
 solution and carries its rating in `two_solution_rating`. The V1 coupling
 adds a trust note that names the surface, the section polar and the
 flagged angles, and it lowers the trust of the strips that read an
-interval with a flagged end. `build_polar_table` stores the value of the
+interval whose PCHIP interpolation uses a flagged angle. `build_polar_table` stores the value of the
 flagged angle (a table has no rating field).
+
+In float32 (`solve_viscous_batch(..., dtype="float32")`), a sweep at a
+closed sharp trailing edge can follow the other branch of the two
+solutions. The float32 row can then have no two-solution flag, while the
+float64 row has one. Use float64 (the default; the live 2D polar source
+and the V1 coupling use float64) for polars at closed sharp trailing
+edges.
 
 The check finds a second solution only when the tried route reaches it. It
 cannot prove that a solution is unique. Its work is in
