@@ -30,11 +30,10 @@ the split the last rings would be very long and thin.
 Circumferential nodes
 ---------------------
 Each ring has ``n_circ`` panels around the full section, with equal arc
-length on the ellipse (Hess and Smith 1964 use equal-angle rings; equal arc
-length keeps the panel aspect ratio of a wide, shallow section bounded). An
-even count keeps the section symmetric about its two axes, so the panel
-layout of a symmetric body is symmetric too and a closed body in uniform
-flow gives exactly zero lift.
+length on the ellipse. Equal arc length keeps the panel aspect ratio of a
+wide, shallow section bounded. An even count keeps the section symmetric
+about its two axes, so the panel layout of a symmetric body is symmetric too
+and a closed body in uniform flow gives exactly zero lift.
 
 Closure of the ends
 -------------------
@@ -57,19 +56,13 @@ uses the full mesh.
 
 Published sources
 -----------------
-* Hess, J. L. and Smith, A. M. O., 1964, Calculation of non-lifting
-  potential flow about arbitrary three-dimensional bodies, Journal of Ship
-  Research, Vol. 8, No. 2, pp. 22-44 (quadrilateral surface panels on a
-  closed body, outward normal convention).
 * Hess, J. L. and Smith, A. M. O., 1967, Calculation of potential flow about
   arbitrary bodies, Progress in Aeronautical Sciences, Vol. 8, pp. 1-138
   (panel layout of closed bodies).
 * Lamb, H., 1932, Hydrodynamics, 6th edition, Cambridge University Press,
   articles 105 and 114 (exact potential flow around spheroids and
-  ellipsoids, inertia coefficients).
-* Katz, J. and Plotkin, A., 2001, Low-Speed Aerodynamics, 2nd edition,
-  Cambridge University Press, chapters 10 to 12 (panel corner order and the
-  internal Dirichlet condition).
+  ellipsoids, inertia coefficients), used through
+  :mod:`ventorum.reference.analytic3d`.
 """
 
 from __future__ import annotations

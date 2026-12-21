@@ -528,7 +528,7 @@ A body whose plane of symmetry is $y = 0$ (position $y$ zero, zero roll and yaw,
 
 The default counts (32 axial base intervals and 32 circumferential panels) keep the Munk moment of the spheroid within 1 % of the exact Lamb value for fineness 4 to 16 (checked by `tests/test_panel3d_body_mesh.py`), inside the body panel budget of the release.
 
-Sources: Hess and Smith (1964, 1967) for quadrilateral panels on closed bodies; Lamb (1932, articles 105 and 114) for the exact spheroid pressure and inertia coefficients; Katz and Plotkin (2001, chapters 10 to 12) for the internal Dirichlet condition.
+Sources: Hess and Smith (1967) for quadrilateral panels on closed bodies; Lamb (1932, articles 105 and 114) for the exact spheroid pressure and inertia coefficients (used through `ventorum.reference.analytic3d`).
 
 **User note.** The body builder is internal for now. The public 3D panel path still refuses bodies, and `mesh_aircraft` is the only entry that merges them.
 
