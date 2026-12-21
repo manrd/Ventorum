@@ -2546,6 +2546,13 @@ def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, wo
     row.setdefault("details", {})["two_solutions"] = entry
 
 
+def _same_mesh(first, second) -> bool:
+    """Return True when two setups solve the same node coordinates [m]."""
+    a = np.asarray(first.sys.nodes_ref, dtype=np.float64)
+    b = np.asarray(second.sys.nodes_ref, dtype=np.float64)
+    return a.shape == b.shape and bool(np.allclose(a, b, rtol=0.0, atol=1e-12))
+
+
 def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, rules, cache) -> None:
     """Look for a second converged solution at a closed sharp trailing edge (in place).
 
@@ -2584,25 +2591,26 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     check_rules, bounded = _limited_rules(rules, total_limit)
     ctl = _AngleWork(alpha, check_rules)
     ctl.long_path = bounded
+    check_body = np.asarray(getattr(setup.sys, "nodes_ref", body), dtype=np.float64)
+    # The other route stays on the primary mesh: no sharp-edge bisection.
+    cache["refine_edge"] = False
     other_setup = other = None
     try:
         if warm_from is not None:
             other_route = "cold start at the angle"
-            probe = _angle_probe(body, alpha, re, tol, max_iter, kw, bk, ctl)
+            probe = _angle_probe(check_body, alpha, re, tol, max_iter, kw, bk, ctl)
             if probe is not None and probe[1].converged:
                 other_setup, other = probe
             else:
-                other_setup, other = _cold_path(body, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)
+                other_setup, other = _cold_path(check_body, alpha, re, tol, max_iter, kw, bk, ctl=ctl,
+                                                cache=cache)
         else:
             other_route = None
-            # A row after an edge retry is on the refined mesh. Solve the seed
-            # on the same mesh, so that the comparison uses one mesh.
-            seed_body = np.asarray(setup.sys.nodes) if row.get("edge_retry") else body
             for step in TWO_SOLUTION_SEED_STEPS:
                 seed_angle = alpha - step
-                if ground_contact(seed_body, seed_angle, kw) is not None:
+                if ground_contact(check_body, seed_angle, kw) is not None:
                     continue
-                seed_setup = prepare_case(seed_body, seed_angle, re, **kw)
+                seed_setup = prepare_case(check_body, seed_angle, re, **kw)
                 seed = _cold_solve(seed_setup, tol, max_iter, bk, ctl)
                 if not seed.converged:
                     continue
@@ -2621,6 +2629,10 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
         return
     other_row = row_from_result(other_setup, other, alpha)
     if not _solutions_differ(row, other_row, tolerance):
+        return
+    if not _same_mesh(setup, other_setup):
+        _set_details(row, {"two_solution_check": {"skipped": "the other solution is on another mesh",
+                                                  "route": other_route}})
         return
     rejection = _acceptance_note(other_row)
     if rejection is not None:

@@ -931,6 +931,10 @@ from the other start route that it has:
   solution and the 2 deg seed reaches the sweep solution; at 240 panels
   and 6 deg it is the reverse. The check tries each step until one finds a
   second solution.
+- the other route solves the node coordinates of the primary row without
+  the sharp-edge retry, so the comparison always uses one mesh. If a route
+  returns another mesh, the check skips the comparison and records
+  `details["two_solution_check"]`.
 
 A section is a closed sharp edge when the layout marks it sharp (the gap
 is at most `SHARP_TE_GAP` of the chord, and the solver closes it). A blunt

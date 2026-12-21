@@ -157,7 +157,9 @@ select one.
 
 When a solve at a closed sharp edge converges, the solver also solves the
 same case from the other start route that it has: a cold start after a
-warm start, or a warm start from 1 and 2 deg below after a cold start. If
+warm start, or a warm start from 1 and 2 deg below after a cold start. Both
+routes solve the same mesh; a sharp-edge bisection of the other route is
+not a second solution. If
 both converge and Cl, Cd or Cm differ by more than the comparison limit `max(TWO_SOLUTION_TOL, 100 *
 tol)` (1e-4 at the default `tol = 1e-6`), the result is flagged:
 
