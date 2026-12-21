@@ -129,6 +129,31 @@ def test_tenuon_lattice_without_symmetry_matches_cpu(tenuon_gpu):
 
 
 @pytest.mark.gpu
+def test_tenuon_lattice_gpu_data_counts_and_releases(tenuon_gpu):
+    """The Tenuon source tables are part of the cached lattice GPU bytes and leave with gpu.release()."""
+    from ventorum.geometry import lattice_cache
+
+    lattice_cache.clear()
+    try:
+        ac = _aircraft(False)
+        st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=2)
+        _sweep(vt.VortexLatticeSolver(), ac, st, np.radians([2.0]), "gpu", "float64", None)
+        caches = []
+        for lat in lattice_cache.entries():
+            for key, value in lat.geom_cache.items():
+                if key[0] in ("gpu_lattice", "gpu_lattice_mach"):
+                    caches.append(value[1] if isinstance(value, tuple) else value)
+        assert any("tenuon_vertices" in getattr(dl, "_cache", {}) for dl in caches)
+        held = gpu.cache_bytes()
+        assert held > 0
+        assert gpu.release() == held
+        assert gpu.cache_bytes() == 0
+    finally:
+        gpu.release()
+        lattice_cache.clear()
+
+
+@pytest.mark.gpu
 def test_tenuon_float32_lattice_uses_the_fallback(tenuon_gpu):
     """Tenuon has no float32 lattice kernels: float32 lattice solves stay on the fallback backend."""
     ac = _aircraft(False)

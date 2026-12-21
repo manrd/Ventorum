@@ -48,6 +48,9 @@ TENUON_API = {
     "laplace_polygon_matrices": (
         "plane_limit", "far_field_ratio", "far_field_mode", "layout", "out_dtype", "out_double",
         "out_single", "stream"),
+    "laplace_polygon_double_sets": (
+        "poly_geoms", "weights", "plane_limit", "far_field_ratio", "far_field_mode", "layout",
+        "out_dtype", "out", "stream"),
     "laplace_polygon_single_matvec": ("plane_limit", "far_field_ratio", "far_field_mode", "out", "stream"),
     "laplace_polygon_pair_system": (
         "pair_scale", "density", "plane_limit", "far_field_ratio", "far_field_mode", "layout",
@@ -210,7 +213,14 @@ def tenuon_available() -> tuple[bool, str | None]:
     with _lock:
         if _tenuon_status is not None:
             return _tenuon_status
+        old_capabilities = _tenuon_meta.get("capabilities")
         ok, reason, meta = _probe()
+        if old_capabilities is not None and old_capabilities != meta.get("capabilities"):
+            # A new probe with another capability set: the old geometry handles
+            # were built by the old Tenuon build and must not be reused.
+            module = sys.modules.get("ventorum.panel3d.kernels_tenuon")
+            if module is not None:
+                module.release_geometry()
         _tenuon_meta = meta
         _tenuon_status = (ok, reason)
         return _tenuon_status

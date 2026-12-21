@@ -90,10 +90,15 @@ def _kernel_module():
     """
     from ventorum import gpu
 
-    if gpu.kernel_backend("panel3d") == "torch":
+    selected = gpu.kernel_backend("panel3d")
+    if selected == "torch":
         from ventorum.panel3d import kernels_torch as mod
 
         return mod, "_torch"
+    if selected == "tenuon":
+        from ventorum.panel3d import kernels_tenuon as mod
+
+        return mod, "_tenuon"
     from ventorum.panel3d import kernels_warp as mod
 
     return mod, "_warp"
