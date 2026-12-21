@@ -283,6 +283,50 @@ def test_tenuon_bodies_line_velocity_matches_reference(tenuon_backend, monkeypat
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("precision,with_tail,used", [
+    ("float64", True, True),
+    ("float64", False, False),
+    ("float32", True, True),
+    ("float32", False, False),
+])
+def test_tenuon_bodies_gpu_dispatch_record_names_only_the_backend_that_ran(
+        tenuon_backend, monkeypatch, precision, with_tail, used):
+    """The GPU body record says tenuon only when the Tenuon line kernel ran in this solve."""
+    pytest.importorskip("torch")
+    from tenuon import ops as tops
+    from ventorum.bodies import SlenderBody
+
+    calls = []
+    real = tops.laplace_line_singularity_eval
+
+    def count(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tops, "laplace_line_singularity_eval", count)
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    wing = vt.LiftingSurface(name="Wing", semi_span=5.0)
+    surfaces = [wing]
+    if with_tail:
+        surfaces.append(vt.LiftingSurface(
+            name="Tail", semi_span=2.0, position=np.array([4.0, 0.0, 1.2]),
+            sections=[vt.WingSection(y_frac=e, chord=0.7) for e in (0.0, 1.0)],
+        ))
+    body = SlenderBody(name="Fuselage", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0])
+    ac = vt.Aircraft(surfaces=surfaces, ref_point=[0.5, 0.0, 0.0])
+    ac.bodies.append(body)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=16)
+    res = vt.VortexLatticeSolver().solve_sweep(ac, vt.FlightCondition(V_inf=35.0), st, np.radians([2.0, 6.0]))
+    backends = res[0].details["dispatch"]["backends"]
+    if used:
+        assert calls and backends["bodies"] == "tenuon"
+    else:
+        assert calls == [] and backends["bodies"] == "torch"
+
+
+@pytest.mark.gpu
 def test_tenuon_bodies_gpu_solve_matches_cpu(tenuon_backend):
     """A GPU solve with slender bodies on Tenuon matches the CPU result and names the backend."""
     pytest.importorskip("torch")

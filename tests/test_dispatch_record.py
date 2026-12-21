@@ -786,7 +786,7 @@ def test_lifting_line_cpu_dispatch(solver_type):
 
 @pytest.mark.gpu
 def test_panel3d_gpu_dispatch_names_the_kernel_backend():
-    """The 3D panel GPU record keeps backends.kernel = gpu and names the kernel module backend."""
+    """The 3D panel GPU record keeps backends.kernel = gpu and names the kernel backend only when Tenuon ran."""
     if not gpu.available():
         pytest.skip(f"GPU unavailable: {gpu.unavailable_reason()}")
     old_dev = gpu.get_device()
@@ -806,7 +806,10 @@ def test_panel3d_gpu_dispatch_names_the_kernel_backend():
         assert disp["device"] == "gpu"
         assert disp["backends"]["kernel"] == "gpu"
         assert disp["backends"]["solve"] == "torch"
-        assert disp["backends"]["kernel_backend"] == (gpu.kernel_backend("panel3d") or "warp")
+        if gpu.kernel_backend("panel3d") == "tenuon":
+            assert disp["backends"]["kernel_backend"] == "tenuon"
+        else:
+            assert "kernel_backend" not in disp["backends"]
     finally:
         gpu.set_device(old_dev)
         gpu.set_precision(old_prec)

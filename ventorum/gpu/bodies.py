@@ -13,6 +13,7 @@ retain the derivatives of the flow and of each moving target.
 from __future__ import annotations
 
 import math
+import threading
 
 import numpy as np
 import torch
@@ -21,6 +22,32 @@ from ventorum.aero.system import GroundPlane
 from ventorum.bodies.aerodynamics import lamb_factor
 from ventorum.bodies.lattice import _quadrature
 from ventorum.gpu.kernels_torch import BLOCK_BYTES, PAIR_BYTES, pair_budget
+
+_line_tenuon_lock = threading.Lock()
+_line_tenuon_runs = 0
+
+
+def _note_tenuon_line_run() -> None:
+    """Record that one CUDA line-singularity call ran on the Tenuon operator."""
+    global _line_tenuon_runs
+    with _line_tenuon_lock:
+        _line_tenuon_runs += 1
+
+
+def consume_tenuon_line_run() -> bool:
+    """Return True when a Tenuon line-singularity call ran since the last call, and reset the mark."""
+    global _line_tenuon_runs
+    with _line_tenuon_lock:
+        used = _line_tenuon_runs > 0
+        _line_tenuon_runs = 0
+        return used
+
+
+def reset_tenuon_line_run() -> None:
+    """Forget the Tenuon line-singularity marks of earlier GPU solves."""
+    global _line_tenuon_runs
+    with _line_tenuon_lock:
+        _line_tenuon_runs = 0
 
 
 def _added_area(body, x):
@@ -83,6 +110,7 @@ def _line_velocity(targets, points, sources, doublets):
             tg = targets[k] if batched else targets
             parts.append(ops.laplace_line_singularity_eval(
                 tg.contiguous(), points_c, sources[k].contiguous(), doublets[k].contiguous(), stream=stream))
+        _note_tenuon_line_run()
         return torch.stack(parts, dim=0)
     cases = len(sources)
     batched = targets.dim() == 3

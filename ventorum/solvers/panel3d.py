@@ -2643,10 +2643,17 @@ class PanelMethodSolver(BaseSolver):
                 coupling.prepare(panel_solver, geometry, ac, settings, cond_list)
             return panel_solver
 
+        kernel_tag = None
+        if backend == "gpu":
+            from ventorum import gpu as gpu_select
+
+            # The kernel module of the panel3d family is part of the solver key:
+            # a cached solver built under another kernel backend must not be reused.
+            kernel_tag = gpu_select.kernel_backend("panel3d") or "warp"
         key = None
         if use_cache:
             key = panel_cache.solver_key(geom_key, (
-                solver_class, wake_length, far_ratio, n_wake, kutta, backend, _cuda_device_index(backend),
+                solver_class, wake_length, far_ratio, n_wake, kutta, backend, kernel_tag, _cuda_device_index(backend),
                 precision, ground_solver,
                 float(s_ref), float(b_ref), float(c_ref), np.asarray(rp, dtype=float).tobytes(),
             ) + _thread_settings(backend) + _solver_helpers(backend))
@@ -2679,11 +2686,9 @@ class PanelMethodSolver(BaseSolver):
             from ventorum.hardware.profile import active_profile
 
             backends = {"kernel": backend, "solve": "torch" if device == "gpu" else "scipy"}
-            if device == "gpu":
-                from ventorum import gpu as gpu_select
-
-                # Name the GPU kernel module set that the panel kernels used.
-                backends["kernel_backend"] = gpu_select.kernel_backend("panel3d") or "warp"
+            if device == "gpu" and kernel_tag == "tenuon":
+                # The dispatch key appears only when Tenuon runs the panel kernels.
+                backends["kernel_backend"] = "tenuon"
             dispatch = {
                 "backend": backend,
                 "device": device,

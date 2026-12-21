@@ -222,6 +222,87 @@ def test_tenuon_panel3d_dispatch_names_the_kernel_backend(tenuon_backend):
 
 
 @pytest.mark.gpu
+def test_tenuon_panel3d_solver_cache_follows_the_kernel_backend(monkeypatch):
+    """The 3D panel solver cache key contains the kernel backend and the record names only the backend that ran."""
+    _need_tenuon()
+    pytest.importorskip("torch")
+    from tenuon import ops as tops
+    from ventorum.hardware import profile as prof
+    from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.panel3d import kernels_tenuon as KT
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    meta = ts.tenuon_metadata()
+    families = {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
+    record = {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
+              "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
+              "worst": {}, "families": families, "errors": []}
+    real_tuned = profile_mod.tuned_setting
+
+    def fake_tuned(*keys, default=None):
+        if keys == ("gpu", "tenuon"):
+            return record
+        return real_tuned(*keys, default=default)
+
+    monkeypatch.setattr(profile_mod, "tuned_setting", fake_tuned)
+    old_k, old_dev, old_prec = gpu.get_kernel_backend(), gpu.get_device(), gpu.get_precision()
+    monkeypatch.setattr(gpu, "_kernels", old_k)
+    monkeypatch.setattr(gpu, "_device", old_dev)
+    monkeypatch.setattr(gpu, "_precision", old_prec)
+    first_backend = "warp" if gpu.warp_available() else "torch"
+    wing = LiftingSurface(
+        name="wing", semi_span=1.5,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.7, shape="0012")],
+    )
+    ac = Aircraft(name="w", surfaces=[wing])
+    cond = FlightCondition(V_inf=30.0, alpha=float(np.radians(4.0)))
+    st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8, panel_backend="gpu")
+    panel_cache.clear_cache()
+    try:
+        gpu.set_precision("float64")
+        gpu.set_kernel_backend(first_backend)
+        res_first = PanelMethodSolver().solve(ac, cond, st)
+        disp_first = res_first.details["dispatch"]
+        assert disp_first["cached_solver"] is False
+        assert "kernel_backend" not in disp_first["backends"]
+        # Switch to Tenuon: a new solver is built, the kernel operators run and the record names them.
+        calls = []
+        for name in ("laplace_polygon_matrices", "laplace_polygon_double_sets",
+                     "laplace_polygon_single_matvec", "laplace_polygon_pair_system"):
+            real_op = getattr(tops, name)
+
+            def counted(*args, _real=real_op, **kwargs):
+                calls.append(1)
+                return _real(*args, **kwargs)
+
+            monkeypatch.setattr(tops, name, counted)
+        gpu.set_kernel_backend("tenuon")
+        res_tenuon = PanelMethodSolver().solve(ac, cond, st)
+        disp_tenuon = res_tenuon.details["dispatch"]
+        assert disp_tenuon["cached_solver"] is False
+        assert disp_tenuon["backends"]["kernel_backend"] == "tenuon"
+        assert calls
+        # Switch back: a fresh solver of the first backend runs with no Tenuon call and no kernel_backend key.
+        calls.clear()
+        gpu.set_kernel_backend(first_backend)
+        res_back = PanelMethodSolver().solve(ac, cond, st)
+        disp_back = res_back.details["dispatch"]
+        assert calls == []
+        assert "kernel_backend" not in disp_back["backends"]
+        assert res_back.totals.CL == res_first.totals.CL
+        assert res_tenuon.totals.CL == pytest.approx(res_first.totals.CL, rel=1.0e-9, abs=1.0e-12)
+    finally:
+        panel_cache.clear_cache()
+        KT.release_geometry()
+        gpu.set_kernel_backend(old_k)
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+        prof.reset_profile_cache()
+
+
+@pytest.mark.gpu
 def test_tenuon_panel3d_viscous_source_response_matches_cpu(tenuon_backend, monkeypatch):
     """The V2 source response builds its source matrices with the Tenuon single-layer operator."""
     pytest.importorskip("torch")
