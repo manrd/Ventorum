@@ -28,13 +28,15 @@ def is_enabled() -> bool:
     Tenuon is used only after ``set_kernel_backend("tenuon")`` (or the
     environment variable) passed the capability probe and parity gate.
     """
-    if not _tp.available():
-        return False
     if _ENABLED is not None:
-        return bool(_ENABLED)
+        return bool(_ENABLED) and _tp.available()
     from ventorum.aero import vortex as _vortex
 
-    return _vortex._kernel_backend == "tenuon" and _vortex.get_kernel_backend() == "tenuon"
+    if _vortex._kernel_backend != "tenuon":
+        return False
+    if not _tp.available():
+        return False
+    return _vortex.get_kernel_backend() == "tenuon"
 
 
 def set_enabled(enabled: bool | None) -> None:

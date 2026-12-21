@@ -157,6 +157,35 @@ def test_import_does_not_load_tenuon():
     assert out.stdout.strip() == "False"
 
 
+@pytest.mark.parametrize("target", ["panel2d", "bodies"])
+def test_first_ordinary_call_does_not_load_tenuon(tmp_path, target):
+    """With Tenuon installed and not selected, a first panel2d or bodies call does not import it."""
+    _require_tenuon()
+    env = os.environ.copy()
+    env.pop("VENTORUM_KERNEL", None)
+    env["VENTORUM_CONFIG_DIR"] = str(tmp_path)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    if target == "panel2d":
+        code = (
+            "import sys; from ventorum.airfoil import airfoil; "
+            "from ventorum.panel2d.solver import solve_inviscid; "
+            "solve_inviscid(airfoil('2412', n_points=41), [0.0]); "
+            "print('LOADED', 'tenuon' in sys.modules)"
+        )
+    else:
+        code = (
+            "import sys, numpy as np; from ventorum.bodies import aerodynamics as ba; "
+            "t = np.array([[0.0, 0.0, 2.0], [0.5, 0.1, 1.5]]); "
+            "p = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]); "
+            "ba.line_velocity(t, p, np.array([1.0, 1.0]), np.zeros((2, 3))); "
+            "print('LOADED', 'tenuon' in sys.modules)"
+        )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    lines = [line.strip() for line in out.stdout.splitlines() if line.startswith("LOADED")]
+    assert lines == ["LOADED False"], out.stdout
+
+
 @pytest.fixture
 def restore_kernel_backend():
     """Restore the forced vortex kernel backend after a test."""
