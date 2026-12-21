@@ -125,6 +125,47 @@ def test_vectorized_join_search_matches_scalar_loop(case, n_chord):
     assert np.sum(grouped) > 0
 
 
+def _winglet_with_gap(gap: float):
+    """Build a wing and its two winglets shifted outward in y by *gap* [m]."""
+    winglet = {"name": "WL", "ref_point_m": [0.3, 0.0, 0.0], "surfaces": [
+        {"name": "wing", "span_m": 10.0, "chord_m": 1.0},
+        {"name": "winglet", "semi_span_m": 0.8, "chord_m": 1.0, "dihedral_deg": 90.0, "symmetric": False,
+         "mirror": True, "position_m": [0.0, 5.0 + gap, 0.0]}]}
+    return build_lattice(build_aircraft_from_spec(aircraft=winglet),
+                         vt.SolverSettings(n_panels=12, n_chord=1, use_symmetry=False), n_chord=1, collocation="vlm")
+
+
+def test_join_measure_uses_the_full_join_tolerance():
+    """Legs at a gap between half and the full join tolerance still join.
+
+    The winglet root legs at a gap of 0.03 m have a gap of about 0.70 of
+    their join tolerance (0.0427 m). They still share their edge and the
+    hinge kink rule applies, so a join test that cuts the tolerance in half
+    would fail. At a gap above the tolerance the legs do not join and no
+    kink appears.
+    """
+    gap = 0.03
+    lattice = _winglet_with_gap(gap)
+    _, _, kind = loads.leg_force_rules(lattice)
+    kink = kind == loads.LEG_KINK
+    assert np.any(kink)
+    start, _ = loads.leg_segments(lattice)
+    n_p = lattice.n_panels
+    n_rep = start.shape[0] // (2 * n_p)
+    strip = np.tile(lattice.panel_strip, 2 * n_rep)
+    chord = np.asarray(lattice.chord, dtype=float)[strip]
+    _, _, _, narrow = (np.tile(x, (n_rep,) + (1,) * (x.ndim - 1)) for x in loads._leg_edge_data(lattice))
+    tol_join = np.clip(JOIN_TOL_STRIP_FRACTION * narrow, JOIN_TOL_CHORD_FRACTION * chord,
+                       JOIN_TOL_CHORD_MAX_FRACTION * chord)
+    tol = float(np.min(tol_join[kink]))
+    assert 0.5 < gap / tol < 1.0
+    roots = _scalar_roots(replace(lattice, geom_cache={}))
+    assert np.all(np.bincount(roots, minlength=roots.size)[roots[kink]] > 1)
+    separated = _winglet_with_gap(0.045)
+    _, _, kind_above = loads.leg_force_rules(separated)
+    assert not np.any(kind_above == loads.LEG_KINK)
+
+
 def _digest(array: np.ndarray) -> str:
     """Return a short SHA-256 digest of the dtype, the shape and the bytes of *array*."""
     digest = hashlib.sha256()
