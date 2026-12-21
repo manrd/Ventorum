@@ -404,7 +404,9 @@ def test_gpu_stretched_section():
         assert got.details["device"] == "gpu"
         # Round-off derivation of the tolerance [-]: the stretched system has
         # n_panels = 48 and condition estimate kappa = 8.753 (np.linalg.cond
-        # of the assembled float64 system; ||A|| = 16.02, ||A^-1|| = 2.258).
+        # of the assembled float64 system; the 2-norms are ||A||_2 = 9.313
+        # and ||A^-1||_2 = 0.9399, product 8.753; the Frobenius norms are
+        # 16.02 and 2.258).
         # A backward-stable solve has relative error up to about n * eps *
         # kappa (with the safety factor 8 for the 48-panel loads and the
         # different summation order of the GPU): tol = 8 * 48 * eps * 8.753

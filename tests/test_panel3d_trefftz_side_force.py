@@ -428,7 +428,8 @@ def test_gpu_matches_numpy(dtype, half):
         # the far-field side force is -2 sum_s Gamma_s (ds_s . u) / (V S_ref).
         # Mirror strip pairs cancel. Each term has the scale of the lift
         # carried by the strip times sin(dihedral): the sum of the absolute
-        # terms is |CL| sin(10 deg) = 0.0564 at CL = 0.3232. The full-mesh
+        # terms is 0.056436, about |CL| sin(10 deg) = 0.056128 at the
+        # pressure CL = 0.3232 (0.55 % lower). The full-mesh
         # doublet solve loses the exact mirror symmetry by about machine
         # epsilon times the condition estimate of its system, kappa = 297.9
         # (np.linalg.cond of the captured Morino matrix; half mesh has the
