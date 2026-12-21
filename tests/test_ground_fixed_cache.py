@@ -32,7 +32,8 @@ from ventorum.bodies import SlenderBody
 from ventorum.solvers.factory import make_solver
 
 HAVE_CYTHON = importlib.util.find_spec("ventorum.aero.vortex_cython") is not None
-BACKENDS = ["numba"] + (["cython"] if HAVE_CYTHON else [])
+HAVE_TORCH = importlib.util.find_spec("torch") is not None
+BACKENDS = ["numba"] + (["cython"] if HAVE_CYTHON else []) + (["torch"] if HAVE_TORCH else [])
 RTOL = 1e-12
 TOTALS = ("CL", "CDi", "CDp", "CD_total", "e", "Cl", "Cm", "Cn", "CY")
 STRIP_ARRAYS = ("Cl", "Cd_i", "alpha_i", "local_lift", "Cm_section")
@@ -42,6 +43,7 @@ STRIP_ARRAYS = ("Cl", "Cd_i", "alpha_i", "local_lift", "Cm_section")
 def _cpu(monkeypatch):
     """Solve on the CPU and restore the forced kernel backend after each test."""
     monkeypatch.setattr(gpu, "_device", "cpu")
+    monkeypatch.setenv("VENTORUM_TORCH_DEVICE", "cpu")
     old = V._kernel_backend
     yield
     V._kernel_backend = old

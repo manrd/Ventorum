@@ -301,6 +301,49 @@ def test_wake_velocity_at_fused_equals_chunked_real(real_wake):
     assert rel <= KERNEL_RTOL
 
 
+@pytest.mark.parametrize("rc_mode", ["scalar", "strip", "pair"])
+def test_full_row_ring_velocity_sum_matches_numpy_reference(rc_mode):
+    """The full-row Numba ring velocity sum agrees with the numpy reference to round-off."""
+    P, corners, gamma, _ = _random_wake()
+    rows, strips = corners.shape[:2]
+    m = P.shape[0]
+    flat = corners.reshape(-1, 4, 3)
+    g = gamma.ravel()
+    rng = np.random.default_rng(19)
+    if rc_mode == "scalar":
+        rc = rc_all = 0.014
+    elif rc_mode == "strip":
+        rc = rng.uniform(1e-3, 5e-2, strips)
+        rc_all = np.tile(rc, rows)
+    else:
+        rc = rng.uniform(1e-3, 5e-2, (m, strips))
+        rc_all = np.tile(rc, (1, rows))
+    got = VR._ring_velocity_sum(P, flat, rc_all, g, backend="numba")
+    ref = VR._ring_velocity_sum(P, flat, rc_all, g, backend="numpy")
+    rel = float(np.max(np.abs(got - ref))) / max(float(np.max(np.abs(ref))), 1e-300)
+    print(f"full-row ring velocity sum against numpy ({rc_mode}): {rel:.3e}")
+    assert rel <= KERNEL_RTOL
+
+
+def test_full_row_bent_ring_velocity_sum_matches_numpy_reference():
+    """The full-row Numba bent-ring sum agrees with the numpy reference to round-off."""
+    P, corners, gamma, _ = _random_wake()
+    flat = corners.reshape(-1, 4, 3)
+    g = gamma.ravel()
+    n = flat.shape[0]
+    rng = np.random.default_rng(23)
+    side_nodes = rng.normal(size=(n, 2, 2, 3))
+    side_counts = np.full((n, 2), 2, dtype=np.int64)
+    rc = rng.uniform(1e-3, 5e-2, n)
+    got = VR._ring_velocity_sum(
+        P, flat, rc, g, side_nodes=side_nodes, side_counts=side_counts, backend="numba")
+    ref = VR._ring_velocity_sum(
+        P, flat, rc, g, side_nodes=side_nodes, side_counts=side_counts, backend="numpy")
+    rel = float(np.max(np.abs(got - ref))) / max(float(np.max(np.abs(ref))), 1e-300)
+    print(f"full-row bent ring velocity sum against numpy: {rel:.3e}")
+    assert rel <= KERNEL_RTOL
+
+
 def test_wake_velocity_calls_one_kernel_in_free_air(monkeypatch, real_wake):
     """Free air Numba makes one wake ring call; ground and numpy keep the chunks."""
     data = real_wake["v"]
@@ -352,6 +395,47 @@ def test_fused_normal_sum_matches_influence(rc_mode):
     ref = VR.ring_normal_influence(P, normals, flat, rc_all, backend="numba") @ g
     rel = float(np.max(np.abs(got - ref))) / max(float(np.max(np.abs(ref))), 1e-300)
     print(f"fused normal sum against influence ({rc_mode}): {rel:.3e}")
+    assert rel <= KERNEL_RTOL
+
+
+@pytest.mark.parametrize("rc_mode", ["scalar", "strip", "pair"])
+def test_ring_normal_sum_kernel_matches_numpy_reference(rc_mode):
+    """The fused normal-sum Numba kernel agrees with the numpy reference to round-off."""
+    P, corners, gamma, normals = _random_wake()
+    rows, strips = corners.shape[:2]
+    m = P.shape[0]
+    flat = corners.reshape(-1, 4, 3)
+    g = gamma.ravel()
+    rng = np.random.default_rng(13)
+    if rc_mode == "scalar":
+        rc, rc_all = 0.012, 0.012
+    elif rc_mode == "strip":
+        rc = rng.uniform(1e-3, 5e-2, strips)
+        rc_all = np.tile(rc, rows)
+    else:
+        rc = rng.uniform(1e-3, 5e-2, (m, strips))
+        rc_all = np.tile(rc, (1, rows))
+    prepared = td._WakeCoreCache(strips, "numba").get(rc, rows, 0, m)
+    got = td._fused_normal_sum(P, normals, flat, g, prepared)
+    ref = VR.ring_normal_influence(P, normals, flat, rc_all, backend="numpy") @ g
+    rel = float(np.max(np.abs(got - ref))) / max(float(np.max(np.abs(ref))), 1e-300)
+    print(f"ring normal sum kernel against numpy ({rc_mode}): {rel:.3e}")
+    assert rel <= KERNEL_RTOL
+
+
+def test_fused_normal_sum_matches_numpy_reference_real(real_wake):
+    """The fused normal sum agrees with the numpy reference on real wake data to round-off."""
+    data = real_wake["n"]
+    rows, strips = data["wake_corners"].shape[:2]
+    flat = data["wake_corners"].reshape(-1, 4, 3)
+    g = data["wake_gamma"].ravel()
+    prepared = td._WakeCoreCache(strips, "numba").get(data["rc_wake"], rows, 0, data["cp"].shape[0])
+    got = td._fused_normal_sum(data["cp"], data["normal_bc"], flat, g, prepared)
+    rc = np.asarray(data["rc_wake"], dtype=np.float64)
+    rc_all = 0.01 if rc.ndim == 0 else (np.tile(rc, rows) if rc.ndim == 1 else np.tile(rc, (1, rows)))
+    ref = VR.ring_normal_influence(data["cp"], data["normal_bc"], flat, rc_all, backend="numpy") @ g
+    rel = float(np.max(np.abs(got - ref))) / max(float(np.max(np.abs(ref))), 1e-300)
+    print(f"ring normal sum kernel against numpy (real): {rel:.3e}")
     assert rel <= KERNEL_RTOL
 
 

@@ -27,6 +27,7 @@ from test_panel3d_unsteady import _coeffs, _march, _wing
 
 import ventorum as vt
 from ventorum.aero.system import GroundPlane
+from ventorum.panel3d import kernels as K
 from ventorum.panel3d import kernels_numba as nb
 from ventorum.panel3d.images import ground_plane_parameters, mirror_panels_y, reflect_panels_plane
 from ventorum.panel3d.unsteady import _PanelStepper
@@ -183,6 +184,23 @@ def test_stacked_pair_kernel_matches_separate_calls(kind, far_ratio):
         expected = expected + nb.doublet_pair_matrix_numba(points, panels, None, far_ratio=far_ratio)
     got = nb.doublet_pair_sets_numba(points, sets, far_ratio=far_ratio)
     _same_bits(got, expected, f"stacked kernel {kind} far={far_ratio}")
+
+
+@pytest.mark.parametrize("far_ratio", [5.0, np.inf])
+@pytest.mark.parametrize("kind", _KINDS)
+def test_stacked_pair_kernel_matches_numpy_reference(kind, far_ratio):
+    """The stacked Numba kernel agrees with the numpy reference to round-off."""
+    march, _ = _case(kind)
+    sets = _wake_sets(march)
+    points = march.solver.centroids
+    got = nb.doublet_pair_sets_numba(points, sets, far_ratio=far_ratio)
+    ref = K.doublet_pair_matrix(points, sets[0], None, far_ratio=far_ratio)
+    for panels in sets[1:]:
+        ref = ref + K.doublet_pair_matrix(points, panels, None, far_ratio=far_ratio)
+    assert got.shape == ref.shape and got.dtype == ref.dtype
+    rel = float(np.max(np.abs(got - ref))) / max(float(np.max(np.abs(ref))), 1e-300)
+    print(f"stacked pair kernel against numpy {kind} far={far_ratio}: {rel:.3e}")
+    assert rel <= 1e-13
 
 
 @pytest.mark.parametrize("kind", _KINDS)
