@@ -1796,6 +1796,22 @@ class SolverSettings:
         Chordwise panel distribution of the 3D panel solver: ``"cosine"``
         (default) or ``"uniform"``. The other solvers use
         ``chord_spacing``.
+    panel_body_n_rings : int or None
+        Axial base intervals of the body surface mesh [-] of the 3D panel
+        solver (the ``n_rings`` argument of
+        :func:`ventorum.panel3d.body_mesh.mesh_body`). None (default) keeps
+        the default count of 32 intervals. A count below the default gives
+        the coarse body mesh trust warning and the ``body_resolution``
+        penalty. A body mesh above the 2000-panel body cap is refused; the
+        message gives a setting that fits. The other solvers ignore it.
+    panel_body_n_circ : int or None
+        Circumferential panels of a full body ring [-] of the 3D panel
+        solver (the ``n_circ`` argument of
+        :func:`ventorum.panel3d.body_mesh.mesh_body`). None (default) keeps
+        the default count of 32 panels. A half body mesh needs an even
+        count. A count below the default gives the coarse body mesh trust
+        warning and the ``body_resolution`` penalty. The other solvers
+        ignore it.
     panel_estimate_mesh_error : bool
         If True, the 3D panel solver runs a mesh convergence study for each
         condition and adds the error estimate of the given mesh to the
@@ -1881,6 +1897,8 @@ class SolverSettings:
     panel_backend: str = "auto"
     panel_wake_length: float | None = None
     panel_chord_spacing: str = "cosine"
+    panel_body_n_rings: int | None = None
+    panel_body_n_circ: int | None = None
     panel_estimate_mesh_error: bool = False
     panel_scale_root_thickness: bool = True
     panel_cache: bool = True
@@ -1913,6 +1931,8 @@ class SolverSettings:
             panel_backend=self.panel_backend,
             panel_wake_length=self.panel_wake_length,
             panel_chord_spacing=self.panel_chord_spacing,
+            panel_body_n_rings=self.panel_body_n_rings,
+            panel_body_n_circ=self.panel_body_n_circ,
             panel_estimate_mesh_error=self.panel_estimate_mesh_error,
             panel_scale_root_thickness=self.panel_scale_root_thickness,
             panel_cache=self.panel_cache,

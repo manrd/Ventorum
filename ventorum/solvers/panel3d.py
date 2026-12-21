@@ -14,6 +14,8 @@ The panel solver reads these fields of :class:`SolverSettings`:
 ``proportional_panels``, ``min_panels``, ``use_symmetry``,
 ``panel_kutta``, ``panel_backend``, ``panel_ground_solver``, ``panel_wake_length``,
 ``panel_chord_spacing`` (cosine by default),
+``panel_body_n_rings`` and ``panel_body_n_circ`` (body surface mesh counts
+[-], None keeps the body mesh defaults of 32 rings by 32 panels),
 ``panel_estimate_mesh_error``, ``panel_scale_root_thickness`` (True
 by default: the root section of a symmetric surface with dihedral keeps
 its thickness normal to the local surface; see
@@ -1185,6 +1187,46 @@ def _check_self_intersection(mesh_stats: dict, names: list[str]) -> None:
     )
 
 
+def _body_mesh_reduction(body, n_rings: int, n_circ: int, half: bool) -> tuple[int, int, int] | None:
+    """Return a reduced body mesh count under the body panel cap.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+    n_rings, n_circ : int
+        Current body mesh counts [-] (axial base intervals and
+        circumferential panels of a full ring).
+    half : bool
+        True for a half body mesh.
+
+    Returns
+    -------
+    tuple of (int, int, int) or None
+        Axial base intervals [-], circumferential panels of a full ring [-]
+        and full body mesh panels [-] of a coarser mesh that fits the cap,
+        or None when no count in the search fits.
+    """
+    from ventorum.panel3d import body_mesh as body_mesh_module
+
+    for factor in (0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.6, 0.5, 0.4, 0.3):
+        rings = max(1, int(round(n_rings * factor)))
+        circ = max(3, int(round(n_circ * factor)))
+        if half:
+            circ = max(4, circ - (circ % 2))
+        if rings == n_rings and circ == n_circ:
+            continue
+        try:
+            mesh = body_mesh_module.mesh_body(body, n_rings=rings, n_circ=circ, half=half)
+        except ValueError:
+            continue
+        panels = int(np.asarray(mesh.panels).shape[0])
+        full = 2 * panels if half else panels
+        if full <= PANEL3D_BODY_PANEL_CAP:
+            return rings, circ, full
+    return None
+
+
 def _build_geometry(
     ac: Aircraft,
     settings: SolverSettings,
@@ -1195,6 +1237,8 @@ def _build_geometry(
     scale_root_thickness: bool,
     *,
     check_memory: bool = True,
+    body_n_rings: int | None = None,
+    body_n_circ: int | None = None,
 ) -> CachedGeometry:
     """Build the panel mesh, the strip maps and the strip data, and check the mesh.
 
@@ -1224,6 +1268,10 @@ def _build_geometry(
         True (default) checks the memory of the growing mesh. The CPU retry
         after a short device memory sets it False: the solve checks the host
         memory once after its dispatch.
+    body_n_rings, body_n_circ : int or None, optional
+        Body surface mesh counts [-]: axial base intervals and
+        circumferential panels of a full ring. None (default) keeps the
+        default counts of :func:`ventorum.panel3d.body_mesh.mesh_body`.
 
     Returns
     -------
@@ -1391,14 +1439,35 @@ def _build_geometry(
         n_panels_total += int(np.asarray(sub.panels).shape[0])
 
     body_entries = []
+    from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
+
     for b_idx, body in enumerate(bodies):
-        sub = mesh_body(body, half=use_half)
+        body_kwargs = {}
+        if body_n_rings is not None:
+            body_kwargs["n_rings"] = int(body_n_rings)
+        if body_n_circ is not None:
+            body_kwargs["n_circ"] = int(body_n_circ)
+        sub = mesh_body(body, half=use_half, **body_kwargs)
         sub_panels = int(np.asarray(sub.panels).shape[0])
         full_panels = 2 * sub_panels if use_half else sub_panels
         if full_panels > PANEL3D_BODY_PANEL_CAP:
+            current_rings = BODY_N_RINGS if body_n_rings is None else int(body_n_rings)
+            current_circ = BODY_N_CIRC if body_n_circ is None else int(body_n_circ)
+            hint = _body_mesh_reduction(body, current_rings, current_circ, use_half)
+            if hint is None:
+                suggestion = (
+                    "Reduce panel_body_n_rings or panel_body_n_circ so that the body mesh has at most "
+                    f"{PANEL3D_BODY_PANEL_CAP} panels."
+                )
+            else:
+                rings, circ, count = hint
+                suggestion = (
+                    "Reduce panel_body_n_rings or panel_body_n_circ: "
+                    f"panel_body_n_rings={rings} and panel_body_n_circ={circ} gives {count} panels."
+                )
             raise InputError(
                 f"Body {body.name!r} mesh has {full_panels} panels, above the body cap of "
-                f"{PANEL3D_BODY_PANEL_CAP} panels. Use fewer body stations or a coarser body mesh."
+                f"{PANEL3D_BODY_PANEL_CAP} panels. {suggestion}"
             )
         node_station = np.asarray(sub.node_station, dtype=np.int64)
         base_count = int(np.sum(np.asarray(sub.kind) == "base"))
@@ -2505,6 +2574,12 @@ class PanelMethodSolver(BaseSolver):
         kutta = _option(settings, "panel_kutta", "morino", _KUTTA_OPTIONS)
         ground_solver = _option(settings, "panel_ground_solver", "auto", ("auto", "direct", "krylov"))
         chord_spacing = _option(settings, "panel_chord_spacing", "cosine", _CHORD_SPACINGS)
+        body_n_rings = getattr(settings, "panel_body_n_rings", None)
+        body_n_circ = getattr(settings, "panel_body_n_circ", None)
+        if body_n_rings is not None:
+            body_n_rings = int(body_n_rings)
+        if body_n_circ is not None:
+            body_n_circ = int(body_n_circ)
         wake_length = getattr(settings, "panel_wake_length", None)
         if wake_length is not None:
             wake_length = float(wake_length)
@@ -2577,6 +2652,7 @@ class PanelMethodSolver(BaseSolver):
                 int(n_chord), chord_spacing, settings.n_panels, settings.spacing,
                 bool(getattr(settings, "proportional_panels", False)), getattr(settings, "min_panels", 8),
                 scale_root_thickness, use_half, _bodies_cache_key(ac.bodies),
+                body_n_rings, body_n_circ,
             )
             geom_key = panel_cache.geometry_key(ac, section_coords_by_surface, mesh_settings, _geometry_helpers())
             geometry = panel_cache.find_geometry(geom_key)
@@ -2584,7 +2660,7 @@ class PanelMethodSolver(BaseSolver):
             if geometry is None:
                 geometry = _build_geometry(
                     ac, settings, section_coords_by_surface, n_chord, chord_spacing, use_half, scale_root_thickness,
-                    check_memory=not _force_cpu,
+                    check_memory=not _force_cpu, body_n_rings=body_n_rings, body_n_circ=body_n_circ,
                 )
             mesh = geometry.mesh
             n_panels_total = geometry.n_panels

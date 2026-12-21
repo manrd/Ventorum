@@ -8,8 +8,10 @@ above the ground, the GPU parity of the body cases, and the agent tools.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
+import re
 
 import numpy as np
 import pytest
@@ -26,7 +28,7 @@ from ventorum.core.datatypes import (
     WingSection,
 )
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
-from ventorum.core.trust import panel3d_mesh_checks
+from ventorum.core.trust import PANEL3D_BODY_PANEL_CAP, panel3d_mesh_checks
 from ventorum.panel3d.images import ground_plane_parameters
 
 _ALPHA = math.radians(4.0)
@@ -826,3 +828,139 @@ def test_every_body_result_has_the_potential_flow_limits_note():
         assert "blunt base separates in real flow" in text
         assert any("in this version" in msg for msg in notes)
 
+
+
+def _body_m2_cases() -> dict[str, SlenderBody]:
+    """Return the three bodies that the default body mesh refuses above the 2000-panel cap."""
+    return {
+        "spheroid20": SlenderBody(
+            name="F20", x=[0.0, 4.0, 8.0], width=[0.0, 0.4, 0.0], height=[0.0, 0.4, 0.0],
+            profile="spheroid",
+        ),
+        "double_cone": SlenderBody(
+            name="DC", x=[0.0, 3.0, 6.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0],
+        ),
+        "lattice_hull": SlenderBody(
+            name="Hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+            height=[0.0, 0.8, 0.8, 0.0],
+        ),
+    }
+
+
+def _body_aircraft(body: SlenderBody) -> Aircraft:
+    """Return a body-only aircraft with the reference values of its largest section."""
+    length = float(body.x[-1] - body.x[0])
+    s_ref = math.pi / 4.0 * float(np.max(body.width)) * float(np.max(body.height))
+    return Aircraft(name="A", surfaces=[], bodies=[body], S_ref=s_ref,
+                    b_ref=float(np.max(body.width)), c_ref=length,
+                    ref_point=np.array([body.x[0] + 0.5 * length, 0.0, 0.0]) + body.position)
+
+
+def test_body_mesh_resolution_setting_default_mesh_is_bit_identical():
+    """The default setting keeps the body mesh and loads bit-identical."""
+    ac = _aircraft([], [_body()], **_body_references())
+    default = vt.analyze(
+        ac, condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d", panel_cache=False),
+    )
+    explicit = vt.analyze(
+        ac, condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d", panel_cache=False,
+                                panel_body_n_rings=32, panel_body_n_circ=32),
+    )
+    np.testing.assert_array_equal(default.details["mesh"].nodes, explicit.details["mesh"].nodes)
+    np.testing.assert_array_equal(default.details["mesh"].panels, explicit.details["mesh"].panels)
+    assert default.totals.CL == explicit.totals.CL
+    assert default.totals.Cm == explicit.totals.Cm
+    assert default.totals.Cn == explicit.totals.Cn
+    info = default.details["mesh_stats"]["body_meshes"][0]
+    assert info["n_rings"] == 32 and info["n_circ"] == 32 and info["n_panels"] == 1280
+
+
+@pytest.mark.parametrize("case", ["spheroid20", "double_cone", "lattice_hull"])
+def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
+    """The refused M2 bodies solve with a coarser explicit body mesh below the cap."""
+    body = _body_m2_cases()[case]
+    ac = _body_aircraft(body)
+    with pytest.raises(InputError) as exc:
+        vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    message = str(exc.value)
+    assert "2000" in message
+    assert "panel_body_n_rings" in message and "panel_body_n_circ" in message
+    # The refused message gives an example setting and its full panel count.
+    numbers = [int(token) for token in re.findall(r"\d+", message)]
+    assert any(number <= 2000 and number > 100 for number in numbers)
+    result = vt.analyze(
+        ac, condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d", panel_body_n_rings=24, panel_body_n_circ=24),
+    )
+    assert result.converged
+    assert math.isfinite(result.totals.Cm)
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert info["n_rings"] == 24 and info["n_circ"] == 24
+    assert info["n_panels"] <= PANEL3D_BODY_PANEL_CAP
+    trust = result.totals.trust
+    assert trust.factors["body_resolution"] == pytest.approx(0.20)
+    assert trust.rating == "MODERATE"
+    assert any("Coarse body mesh" in msg for msg in trust.warnings)
+
+
+def test_body_cap_refusal_message_gives_the_panel_count_it_would_need():
+    """The body cap message names the setting and a panel count of a mesh under the cap."""
+    body = SlenderBody(
+        name="F20", x=[0.0, 4.0, 8.0], width=[0.0, 0.4, 0.0], height=[0.0, 0.4, 0.0],
+        profile="spheroid",
+    )
+    with pytest.raises(InputError) as exc:
+        vt.analyze(_body_aircraft(body), condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    message = str(exc.value)
+    # Read the example panel_body_n_rings and panel_body_n_circ from the message.
+    match = re.search(r"panel_body_n_rings=(\d+) and panel_body_n_circ=(\d+) gives (\d+) panels", message)
+    assert match is not None, message
+    rings, circ, panels = (int(value) for value in match.groups())
+    assert panels <= PANEL3D_BODY_PANEL_CAP
+    assert (rings, circ) != (32, 32)
+    # The example setting solves the body.
+    result = vt.analyze(
+        _body_aircraft(body), condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d", panel_body_n_rings=rings, panel_body_n_circ=circ),
+    )
+    assert result.converged
+    assert result.details["mesh_stats"]["body_meshes"][0]["n_panels"] == panels
+
+
+def test_body_mesh_resolution_setting_is_in_the_geometry_cache_key():
+    """The solver cache separates body meshes with different resolution settings."""
+    ac = _aircraft([], [_body()], **_body_references())
+    default_settings = SolverSettings(solver_type="panel3d", panel_cache=True)
+    coarse_settings = SolverSettings(solver_type="panel3d", panel_cache=True,
+                                     panel_body_n_rings=16, panel_body_n_circ=16)
+    default = vt.analyze(ac, condition=_condition(), settings=default_settings)
+    coarse = vt.analyze(ac, condition=_condition(), settings=coarse_settings)
+    again = vt.analyze(ac, condition=_condition(), settings=default_settings)
+    replaced = vt.analyze(
+        ac, condition=_condition(),
+        settings=dataclasses.replace(default_settings, panel_body_n_rings=16, panel_body_n_circ=16),
+    )
+    assert default.details["mesh_stats"]["body_meshes"][0]["n_panels"] == 1280
+    assert coarse.details["mesh_stats"]["body_meshes"][0]["n_panels"] == 384
+    assert coarse.details["mesh"].panels.shape[0] != default.details["mesh"].panels.shape[0]
+    np.testing.assert_array_equal(default.details["mesh"].panels, again.details["mesh"].panels)
+    assert default.totals.Cm == again.totals.Cm
+    np.testing.assert_array_equal(coarse.details["mesh"].panels, replaced.details["mesh"].panels)
+    assert coarse.totals.Cm == replaced.totals.Cm
+    cloned = coarse_settings.clone()
+    assert cloned.panel_body_n_rings == 16 and cloned.panel_body_n_circ == 16
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("panel_body_n_rings", 0),
+    ("panel_body_n_rings", -1),
+    ("panel_body_n_circ", 2),
+])
+def test_body_mesh_resolution_setting_rejects_invalid_counts(field, value):
+    """Invalid body mesh counts raise InputError with the setting name."""
+    ac = _aircraft([], [_body()], **_body_references())
+    settings = SolverSettings(solver_type="panel3d", **{field: value})
+    with pytest.raises(InputError, match=field):
+        vt.analyze(ac, condition=_condition(), settings=settings)
