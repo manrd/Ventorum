@@ -635,6 +635,66 @@ def _tip_camber_factors_torch(tr: Any, p: dict, lines: list) -> Any:
     return 1.0 - strength * (1.0 - local)
 
 
+def _reference_branch_turns(camber_frames: list, folds: list, device: str, dtype: Any) -> list:
+    """Return copies of *folds* whose branch turns keep the production angle representation.
+
+    The production build stores the whole turns of the branches and lifts each
+    branch angle in float64. The reference copy lifts the angles again in its
+    own precision: at a joint without a mean direction a branch angle exactly
+    at pi can lift to -pi in float32 (sin(float32(pi)) is negative), which
+    moves the arithmetic mean of the branches and turns the common direction
+    by 90 degrees. Compute the reference lift at the base point in the
+    reference precision and add the whole turns that give each branch the
+    production angle. The turns are constants, so the derivative is the
+    derivative of the branch angle.
+    """
+    if not any("branches" in f for f in folds):
+        return folds
+    import torch
+
+    def _u_numpy(frame: dict) -> np.ndarray:
+        le = np.asarray(frame["le"], dtype=float)
+        te = np.asarray(frame["te"], dtype=float)
+        q = le + 0.25 * (te - le)
+        dq = q[1:] - q[:-1]
+        wi = np.linalg.norm(dq, axis=1)
+        return dq / np.where(wi > 0.0, wi, 1.0)[:, None]
+
+    def _u_torch(frame: dict) -> Any:
+        le = torch.tensor(np.ascontiguousarray(frame["le"]), dtype=dtype, device=device)
+        te = torch.tensor(np.ascontiguousarray(frame["te"]), dtype=dtype, device=device)
+        q = le + 0.25 * (te - le)
+        dq = q[1:] - q[:-1]
+        wi = torch.linalg.norm(dq, dim=-1)
+        return dq / torch.where(wi > 0.0, wi, 1.0 + 0.0 * wi)[:, None]
+
+    prod_u = [_u_numpy(frame) for frame in camber_frames]
+    ref_u = [_u_torch(frame) for frame in camber_frames]
+    out = []
+    for fold in folds:
+        if "branches" not in fold:
+            out.append(fold)
+            continue
+        branches = fold["branches"]
+        a_prod = [float(np.arctan2(prod_u[s][j, 2], prod_u[s][j, 1])) for s, j in branches]
+        first_p = a_prod[0]
+        lifted_p = [float(np.arctan2(np.sin(a - first_p), np.cos(a - first_p))) for a in a_prod]
+        with torch.no_grad():
+            a_ref = [torch.atan2(ref_u[s][j, 2], ref_u[s][j, 1]) for s, j in branches]
+            first_r_t = a_ref[0]
+            lifted_r = [torch.atan2(torch.sin(a - first_r_t), torch.cos(a - first_r_t)).detach().cpu().item()
+                        for a in a_ref]
+            first_r = float(first_r_t.detach().cpu())
+        turns = tuple(
+            int(round((first_p + lp + 2.0 * math.pi * kp - first_r - lr) / (2.0 * math.pi)))
+            for lp, lr, kp in zip(lifted_p, lifted_r, fold["branch_turns"])
+        )
+        copy_fold = dict(fold)
+        copy_fold["branch_turns"] = turns
+        out.append(copy_fold)
+    return out
+
+
 def _camber_matrices(
     lattice: Any,
     xi: np.ndarray,
@@ -753,7 +813,7 @@ def _camber_matrices(
     def _moving_fold(fold: dict) -> dict:
         """Differentiate the profile peaks [chord units] at a fold or junction."""
         if planform is None:
-            return fold
+            return dict(fold)
         # Keep the choice of common profile. Its peak on the lattice
         # sets the turn length. A through section moves with the planform.
         members = []
@@ -917,7 +977,10 @@ def _camber_matrices(
         "W_hfar1": W_hfar1,
         "z_c": torch.as_tensor(z_c, dtype=dtype, device=device),
         "z_target": z_target,
-        "folds": [_moving_fold(f) for frame in camber_frames for f in frame["folds"]],
+        "folds": _reference_branch_turns(
+            camber_frames,
+            [_moving_fold(f) for frame in camber_frames for f in frame["folds"]],
+            device, dtype),
         "slope": torch.as_tensor(slope, dtype=dtype, device=device),
         "strip_camber": torch.as_tensor(strip_camber, dtype=torch.bool, device=device),
         "camber_panel_mask": torch.as_tensor(camber_panel_mask, dtype=torch.bool, device=device),
@@ -1348,17 +1411,19 @@ def _attach_planform(model: TorchReference, t: dict, prep: dict, wrt: tuple[str,
         nn = pt.nodes[name]
 
         def _atm(arr: np.ndarray) -> torch.Tensor:
-            return torch.as_tensor(np.ascontiguousarray(arr), dtype=dtype, device=dev)
+            return torch.tensor(np.ascontiguousarray(arr), dtype=dtype, device=dev)
 
         n_e = int(base_le.shape[0])
         if nn["le"].shape[0] != n_e:
             raise RuntimeError(
                 f"[{name}] the planform port gives {nn['le'].shape[0]} edges, "
                 f"the lattice has {n_e}.")
-        d_le = _atm(base_le - tr.undef["le"])
-        d_te = _atm(base_te - tr.undef["te"])
-        t[f"nodes:{name}:le"] = nn["le"] + d_le
-        t[f"nodes:{name}:te"] = nn["te"] + d_te
+        # The value at the base point is the production lattice node exactly,
+        # including tiny components at a joint branch cut that the float32
+        # port can round to the opposite sign. The detached difference is zero
+        # in value and carries the derivative of the port.
+        t[f"nodes:{name}:le"] = _atm(base_le) + (nn["le"] - nn["le"].detach())
+        t[f"nodes:{name}:te"] = _atm(base_te) + (nn["te"] - nn["te"].detach())
     per = {}
     for prop in ("a0", "alpha_L0", "Cd0", "Cm0"):
         per[prop] = PF.full_strip_tensor(geom, {n: pt.strips[n][prop] for n in geom.order})
