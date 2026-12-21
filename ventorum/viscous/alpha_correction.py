@@ -4039,7 +4039,7 @@ def solve_viscous(
             down_results: list = [None] * len(cond_list)
             run(order_desc, _independent(start_res) if seeded else None,
                 start_res if seeded else None, out=down_results)
-            _attach_hysteresis(results, down_results)
+            _attach_hysteresis(results, down_results, "top" if seeded else "cold")
     finally:
         if fact.device_matrix is not None:
             from ventorum.gpu import memory
@@ -4062,16 +4062,24 @@ def _independent(res: SolverResult) -> np.ndarray:
     return delta
 
 
-def _attach_hysteresis(up_results: list, down_results: list) -> None:
-    """Add the down branch of a hysteresis pass to the up results (in place).
+def _hysteresis_clean_deg(angle_deg: float) -> float:
+    """Return an angle [deg] rounded to remove the radian conversion noise."""
+    return float(round(float(angle_deg), 12)) + 0.0
 
-    Each result gets ``details["hysteresis"]``: the down branch's CL, CDi and
-    Cm [-], their difference to the up branch, ``differ`` (True when both
-    branches converged and the absolute CL difference is above
-    :data:`BRANCH_CL_DIFFERENCE`),
-    ``tolerance`` and ``range_deg`` (the lowest and highest differing angle
-    [deg], None when no angle differs). A differing result gets a note in
-    ``details["notes"]``. The public loads of the results do not change.
+
+def _attach_hysteresis(up_results: list, down_results: list, start: str = "top") -> None:
+    """Add the down branch of a hysteresis pass to the results (in place).
+
+    Each result, up and down, gets ``details["hysteresis"]`` with the common
+    schema: ``branch``, ``other`` (the CL, CDi, Cm, convergence and angle
+    [deg] of the other branch), ``difference`` (signed other minus this
+    branch), ``differ``, ``tolerance``, ``range_deg`` (the lowest and highest
+    differing angle [deg], or None), ``differing_deg`` (the list of differing
+    angles [deg]), ``start`` (``"top"`` or ``"cold"``) and ``other_result``
+    (the full other-branch result). A differing pair adds the down root to
+    ``details["branches"]`` and applies ``post_stall_branch`` to both
+    branches; the trust warning gets one consolidated note. The public loads
+    do not change.
 
     Parameters
     ----------
@@ -4079,33 +4087,53 @@ def _attach_hysteresis(up_results: list, down_results: list) -> None:
         Results of the first pass, in the input order.
     down_results : list of SolverResult or None
         Results of the descending pass, in the same order.
+    start : str, optional
+        ``"top"`` when the down branch started from the converged top
+        result, else ``"cold"``.
     """
     pairs = [(up, down) for up, down in zip(up_results, down_results)
              if up is not None and down is not None]
-    differing: list[float] = []
+    tolerance = float(BRANCH_CL_DIFFERENCE)
+    angles = [_hysteresis_clean_deg(np.degrees(up.condition.alpha)) if up.condition is not None else float("nan")
+              for up, _ in pairs]
+    pair_data = []
     for up, down in pairs:
         diff = {
             "CL": float(down.totals.CL) - float(up.totals.CL),
             "CDi": float(down.totals.CDi) - float(up.totals.CDi),
             "Cm": float(down.totals.Cm) - float(up.totals.Cm),
         }
-        differ = bool(up.converged and down.converged and abs(diff["CL"]) > BRANCH_CL_DIFFERENCE)
-        angle = float(np.degrees(up.condition.alpha)) if up.condition is not None else float("nan")
-        entry = {
-            "branch": "up",
-            "down": {"CL": float(down.totals.CL), "CDi": float(down.totals.CDi),
-                     "Cm": float(down.totals.Cm), "converged": bool(down.converged)},
-            "difference": diff,
-            "differ": differ,
-            "tolerance": BRANCH_CL_DIFFERENCE,
-            "range_deg": None,
+        differ = bool(up.converged and down.converged and abs(diff["CL"]) > tolerance)
+        pair_data.append((diff, differ))
+    differing_angles = sorted({angles[j] for j in range(len(pairs)) if pair_data[j][1]})
+    range_deg = [differing_angles[0], differing_angles[-1]] if differing_angles else None
+
+    def _entry(branch: str, other: SolverResult, difference: dict, differs: bool, angle: float) -> dict:
+        return {
+            "branch": branch,
+            "other": {
+                "CL": float(other.totals.CL),
+                "CDi": float(other.totals.CDi),
+                "Cm": float(other.totals.Cm),
+                "converged": bool(other.converged),
+                "alpha_deg": angle,
+            },
+            "difference": {key: float(value) for key, value in difference.items()},
+            "differ": differs,
+            "tolerance": tolerance,
+            "range_deg": None if range_deg is None else list(range_deg),
+            "differing_deg": list(differing_angles),
+            "start": start,
+            "other_result": other,
         }
-        up.details["hysteresis"] = entry
+
+    for (up, down), angle, (diff, differ) in zip(pairs, angles, pair_data):
+        up.details["hysteresis"] = _entry("up", down, diff, differ, angle)
+        back = {key: -value for key, value in diff.items()}
+        down.details["hysteresis"] = _entry("down", up, back, differ, angle)
         if differ:
-            differing.append(angle)
             roots: list = list(up.details.get("branches", [up]))
-            if not any(abs(float(down.totals.CL) - float(q.totals.CL)) <= BRANCH_CL_DIFFERENCE
-                       for q in roots):
+            if not any(abs(float(down.totals.CL) - float(q.totals.CL)) <= tolerance for q in roots):
                 roots.append(down)
             up.details["branches"] = roots
             down.details["branches"] = roots
@@ -4115,7 +4143,7 @@ def _attach_hysteresis(up_results: list, down_results: list) -> None:
                     totals.trust, float(totals.CL), float(totals.CDi), totals.CD_total)
             note = (
                 f"Non-unique post-stall solution: {len(roots)} converged branches differ in CL by more than "
-                f"{BRANCH_CL_DIFFERENCE:g}; Hysteresis: the descending pass found a different converged "
+                f"{tolerance:g}; Hysteresis: the descending pass found a different converged "
                 f"solution (dCL = {diff['CL']:+.3g}, dCDi = {diff['CDi']:+.3g}, dCm = {diff['Cm']:+.3g}). "
                 "The steady solution is not unique at this angle; see details['branches'] and "
                 "details['hysteresis']."
@@ -4133,10 +4161,6 @@ def _attach_hysteresis(up_results: list, down_results: list) -> None:
                     trust.warnings[:] = [w for w in trust.warnings if not _old_branch_note(w)]
                     if note not in trust.warnings:
                         trust.warnings.append(note)
-    if differing:
-        span = [min(differing), max(differing)]
-        for up, _ in pairs:
-            up.details["hysteresis"]["range_deg"] = span
 
 
 def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,

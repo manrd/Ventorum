@@ -19,7 +19,7 @@ from ventorum.airfoil import AirfoilShape, airfoil
 from ventorum.panel2d import viscous as vs
 from ventorum.panel2d.viscous import TWO_SOLUTION_TOL, solve_viscous as solve_viscous_2d
 from ventorum.solvers.core import check_asymmetric_seed, solve_llt_nonlinear
-from ventorum.solvers.nonlinear import HYSTERESIS_CL_DIFFERENCE, HysteresisSweep, NonlinearLLTSolver
+from ventorum.solvers.nonlinear import HYSTERESIS_CL_DIFFERENCE, NonlinearLLTSolver
 from ventorum.viscous.alpha_correction import BRANCH_CL_DIFFERENCE, solve_viscous as solve_viscous_v1
 
 # A section polar with a lift fold: the lift drops after 13 deg and rises
@@ -53,6 +53,23 @@ def _stall_polar() -> vt.TabulatedAirfoil:
 
 _SETTINGS = vt.SolverSettings(solver_type="nonlinear", n_panels=16, max_iterations=80, tolerance=1e-8)
 
+_HYST_KEYS = {"branch", "other", "difference", "differ", "tolerance", "range_deg",
+              "differing_deg", "start", "other_result"}
+_OTHER_KEYS = {"CL", "CDi", "Cm", "converged", "alpha_deg"}
+_OTHER_KEYS_2D = {"Cl", "Cd", "Cm", "converged", "alpha_deg"}
+
+
+def _with_seed(settings, seed):
+    """Return a clone of *settings* with the asymmetric seed *seed*."""
+    out = settings.clone()
+    out.asymmetric_seed = float(seed)
+    return out
+
+
+def _down(result):
+    """Return the other-branch result of a return of a hysteresis sweep."""
+    return result.details["hysteresis"]["other_result"]
+
 
 def _quiet(call, *args, **kwargs):
     """Call without the non-convergence warnings of a stalling solve."""
@@ -72,20 +89,25 @@ def test_hysteresis_up_branch_equals_the_plain_sweep():
     alphas = np.radians(np.array([2., 4., 6.]))
     solver = NonlinearLLTSolver()
     plain = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas)
-    sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
-    assert isinstance(sweep, HysteresisSweep)
-    assert sweep.differing_deg is None
-    for p, u in zip(plain, sweep.up):
+    res = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
+    assert isinstance(res, list) and len(res) == len(alphas)
+    for p, u in zip(plain, res):
         assert p.totals.CL == u.totals.CL
         assert p.totals.CDi == u.totals.CDi
         np.testing.assert_array_equal(p.details["gamma"], u.details["gamma"])
+        entry = u.details["hysteresis"]
+        assert entry["branch"] == "up"
+        assert entry["tolerance"] == HYSTERESIS_CL_DIFFERENCE
+        assert entry["range_deg"] is None
+        assert entry["differing_deg"] == []
+        assert entry["start"] in ("top", "cold")
 
 
 def test_hysteresis_needs_a_non_empty_angle_range():
     """A wrong angle list is refused."""
     solver = NonlinearLLTSolver()
     with pytest.raises(ValueError, match="alpha_range"):
-        solver.solve_hysteresis(_wing(), vt.FlightCondition(V_inf=30.0), _SETTINGS, np.array([]))
+        solver.solve_sweep(_wing(), vt.FlightCondition(V_inf=30.0), _SETTINGS, np.array([]), hysteresis=True)
 
 
 def test_stalling_wing_gives_two_branches():
@@ -93,22 +115,37 @@ def test_stalling_wing_gives_two_branches():
     ac = _wing()
     cond = vt.FlightCondition(V_inf=30.0)
     alphas = np.radians(np.arange(6.0, 20.01, 1.0))
-    sweep = _quiet(NonlinearLLTSolver().solve_hysteresis, ac, cond, _SETTINGS, alphas)
-    assert sweep.differing_deg is not None
-    lo, hi = sweep.differing_deg
+    res = _quiet(NonlinearLLTSolver().solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
+    downs = [_down(r) for r in res]
+    ranges = {tuple(r.details["hysteresis"]["range_deg"]) for r in res}
+    assert len(ranges) == 1
+    lo, hi = next(iter(ranges))
     assert lo < hi
-    assert sweep.max_delta_cl > HYSTERESIS_CL_DIFFERENCE
+    assert any(r.details["hysteresis"]["differ"] for r in res)
+    max_diff = max(abs(u.totals.CL - d.totals.CL) for u, d in zip(res, downs))
+    assert max_diff > HYSTERESIS_CL_DIFFERENCE
     # Every angle has both branches, one entry per branch.
-    assert len(sweep.up) == len(sweep.down) == alphas.size
-    for u, d in zip(sweep.up, sweep.down[::-1]):
-        assert u.details["hysteresis"]["branch"] == "up"
-        assert d.details["hysteresis"]["branch"] == "down"
-        assert u.details["hysteresis"]["other"]["converged"] == d.converged
-        assert np.isfinite(u.details["hysteresis"]["delta_cl"])
-    # A differing angle has the note in both branches.
-    k = int(np.argmax([abs(u.totals.CL - d.totals.CL) for u, d in zip(sweep.up, sweep.down[::-1])]))
-    for res in (sweep.up[k], sweep.down[::-1][k]):
-        assert any("Hysteresis" in note for note in res.details["notes"])
+    assert len(res) == len(downs) == alphas.size
+    for u, d in zip(res, downs):
+        eu = u.details["hysteresis"]
+        ed = d.details["hysteresis"]
+        assert set(eu) == _HYST_KEYS and set(ed) == _HYST_KEYS
+        assert eu["branch"] == "up" and ed["branch"] == "down"
+        assert set(eu["other"]) == _OTHER_KEYS
+        assert set(eu["difference"]) == {"CL", "CDi", "Cm"}
+        assert eu["other"]["converged"] == d.converged
+        assert ed["other"]["converged"] == u.converged
+        assert eu["other_result"] is d and ed["other_result"] is u
+        assert eu["differ"] == ed["differ"]
+        assert eu["start"] in ("top", "cold")
+        assert eu["range_deg"] == list(eu["range_deg"])
+        assert eu["differing_deg"] == sorted(eu["differing_deg"])
+        assert np.isfinite(eu["difference"]["CL"])
+    # A differing angle has the note in both branches and in the trust warnings.
+    k = int(np.argmax([abs(u.totals.CL - d.totals.CL) for u, d in zip(res, downs)]))
+    for branch in (res[k], downs[k]):
+        assert any("Hysteresis" in note for note in branch.details["notes"])
+        assert any("Hysteresis" in w for w in branch.totals.trust.warnings)
 
 
 def test_hysteresis_down_branch_starts_from_the_top_of_the_up_branch(monkeypatch):
@@ -127,11 +164,11 @@ def test_hysteresis_down_branch_starts_from_the_top_of_the_up_branch(monkeypatch
                       asymmetric_seed=asymmetric_seed, seed_exempt_first=seed_exempt_first)
 
     monkeypatch.setattr(NonlinearLLTSolver, "_ordered_pass", spy)
-    sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    res = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
     # The up branch is the plain sweep; the one case-by-case pass is the down branch.
     assert len(starts) == 1
     assert starts[0] is not None
-    np.testing.assert_array_equal(starts[0], sweep.up[-1].details["gamma"])
+    np.testing.assert_array_equal(starts[0], res[-1].details["gamma"])
 
 
 def test_each_hysteresis_branch_is_a_converged_root():
@@ -140,10 +177,10 @@ def test_each_hysteresis_branch_is_a_converged_root():
     base = vt.FlightCondition(V_inf=30.0)
     solver = NonlinearLLTSolver()
     alphas = np.radians(np.array([10., 12., 14., 16., 18.]))
-    sweep = _quiet(solver.solve_hysteresis, ac, base, _SETTINGS, alphas)
-    # The angle with the largest branch difference.
-    k = int(np.argmax([abs(u.totals.CL - d.totals.CL) for u, d in zip(sweep.up, sweep.down[::-1])]))
-    u, d = sweep.up[k], sweep.down[::-1][k]
+    res = _quiet(solver.solve_sweep, ac, base, _SETTINGS, alphas, hysteresis=True)
+    downs = [_down(r) for r in res]
+    k = int(np.argmax([abs(u.totals.CL - d.totals.CL) for u, d in zip(res, downs)]))
+    u, d = res[k], downs[k]
     assert abs(u.totals.CL - d.totals.CL) > HYSTERESIS_CL_DIFFERENCE
     cond = vt.FlightCondition(V_inf=30.0, alpha=float(alphas[k]))
     lattice = solver.build(ac, _SETTINGS, cond)
@@ -170,16 +207,16 @@ def test_asymmetric_seed_selects_an_asymmetric_state():
     assert info0.symmetric
     assert asymmetry(g0) == 0.0
     # The seed 0 gives the same bits as the call without it.
-    g_zero, _, info_zero = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None, asymmetric_seed=0.0)
+    g_zero, _, info_zero = _quiet(solver.solve_circulation, lattice, cond, _with_seed(_SETTINGS, 0.0), None)
     np.testing.assert_array_equal(g_zero, g0)
     assert info_zero.symmetric
 
-    g1, _, info1 = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None, asymmetric_seed=0.1)
+    g1, _, info1 = _quiet(solver.solve_circulation, lattice, cond, _with_seed(_SETTINGS, 0.1), None)
     assert not info1.symmetric and info1.converged
     assert asymmetry(g1) > 1e-2
     # The asymmetric state is a root: a solve from it with a tiny seed stays there.
-    g2, _, info2 = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None, gamma0=g1,
-                          asymmetric_seed=1e-9)
+    g2, _, info2 = _quiet(solver.solve_circulation, lattice, cond, _with_seed(_SETTINGS, 1e-9), None,
+                          gamma0=g1)
     assert info2.converged and not info2.symmetric
     np.testing.assert_allclose(g2, g1, rtol=1e-4, atol=1e-6)
 
@@ -192,7 +229,7 @@ def test_asymmetric_seed_of_a_symmetric_start_can_decay():
     lattice = solver.build(ac, _SETTINGS, cond)
     mirror = lattice.panel_mirror
     ok = mirror >= 0
-    g, _, info = _quiet(solver.solve_circulation, lattice, cond, _SETTINGS, None, asymmetric_seed=0.02)
+    g, _, info = _quiet(solver.solve_circulation, lattice, cond, _with_seed(_SETTINGS, 0.02), None)
     assert info.converged
     assert np.max(np.abs(g[ok] - g[mirror[ok]])) < 1e-6
 
@@ -229,7 +266,7 @@ def test_seeded_pass_keeps_the_fold_off_for_every_case(monkeypatch):
         return solve_lattice(self, lattice, condition, settings, *args, **kwargs)
 
     monkeypatch.setattr(NonlinearLLTSolver, "solve_lattice", spy)
-    _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas, asymmetric_seed=0.1)
+    _quiet(solver.solve_sweep, ac, cond, _with_seed(_SETTINGS, 0.1), alphas, hysteresis=True)
     # The seeded up pass and the down pass, every case on the full map.
     assert len(seen) == 2 * alphas.size
     assert not any(seen)
@@ -257,11 +294,19 @@ def test_v1_hysteresis_records_the_down_branch():
         # The returned loads are those of the first pass, bit for bit.
         assert p.totals.CL == r.totals.CL
         entry = r.details["hysteresis"]
+        assert set(entry) == _HYST_KEYS
         assert entry["branch"] == "up"
-        assert set(entry["down"]) == {"CL", "CDi", "Cm", "converged"}
+        assert set(entry["other"]) == _OTHER_KEYS
+        assert set(entry["difference"]) == {"CL", "CDi", "Cm"}
         assert entry["tolerance"] == BRANCH_CL_DIFFERENCE
         assert entry["differ"] == (abs(entry["difference"]["CL"]) > BRANCH_CL_DIFFERENCE
-                                   and entry["down"]["converged"] and r.converged)
+                                   and entry["other"]["converged"] and r.converged)
+        down = entry["other_result"]
+        assert isinstance(down, vt.SolverResult)
+        assert down.details["hysteresis"]["branch"] == "down"
+        assert down.details["hysteresis"]["other_result"] is r
+        assert entry["differing_deg"] == sorted(entry["differing_deg"])
+        assert entry["start"] in ("top", "cold")
     # The default call adds no entry.
     assert all("hysteresis" not in p.details for p in plain)
 
@@ -287,21 +332,28 @@ def test_2d_hysteresis_records_the_down_branch():
     res = _quiet(solve_viscous_2d, body, alphas, 1e6, hysteresis=True)
     np.testing.assert_array_equal(res.Cl, plain.Cl)
     np.testing.assert_array_equal(res.Cd, plain.Cd)
-    for entry in res.details:
+    for i, entry in enumerate(res.details):
         h = entry["hysteresis"]
+        assert set(h) == _HYST_KEYS
         assert h["branch"] == "up"
+        assert set(h["other"]) == _OTHER_KEYS_2D
+        assert set(h["difference"]) == {"Cl", "Cd", "Cm"}
         assert h["tolerance"] == TWO_SOLUTION_TOL
-        assert set(h["down"]) == {"Cl", "Cd", "Cm"}
-        assert h["differ"] == (h["down_converged"] and any(
+        assert h["differ"] == (h["other"]["converged"] and any(
             abs(v) > TWO_SOLUTION_TOL for v in h["difference"].values()))
+        down = h["other_result"]
+        assert isinstance(down, dict)
+        assert down["details"]["hysteresis"]["branch"] == "down"
+        assert h["difference"]["Cl"] == pytest.approx(h["other"]["Cl"] - res.Cl[i], abs=1e-12)
+        assert h["start"] in ("top", "cold")
     assert all("hysteresis" not in entry for entry in plain.details)
     # The branch difference at 20 deg is an independent measurement (this
     # worktree and the review): 7.48e-3 in Cl. It is read from the values,
     # not re-derived from the recorded entry.
     k = int(np.flatnonzero(alphas == 20.0)[0])
     h20 = res.details[k]["hysteresis"]
-    assert h20["down_converged"]
-    assert h20["down"]["Cl"] - res.Cl[k] == pytest.approx(7.48e-3, abs=5e-5)
+    assert h20["other"]["converged"]
+    assert h20["other_result"]["Cl"] - res.Cl[k] == pytest.approx(7.48e-3, abs=5e-5)
 
 
 def test_2d_hysteresis_down_branch_starts_from_the_top():
@@ -312,8 +364,8 @@ def test_2d_hysteresis_down_branch_starts_from_the_top():
     # At the top angle the two branches meet: the descending solve starts
     # from the ascending state of that angle, so it gives the same value.
     top = res.details[-1]["hysteresis"]
-    assert top["down_converged"]
-    assert top["down"]["Cl"] == pytest.approx(res.Cl[-1], abs=1e-6)
+    assert top["other"]["converged"]
+    assert top["other_result"]["Cl"] == pytest.approx(res.Cl[-1], abs=1e-6)
 
 
 def test_2d_hysteresis_of_one_angle_adds_no_entry():
@@ -340,9 +392,9 @@ def test_sparse_section_runs_the_hysteresis_pass_once(monkeypatch):
     calls = []
     attach = vs._attach_hysteresis
 
-    def spy(up_rows, down_rows):
+    def spy(up_rows, down_rows, *args, **kwargs):
         calls.append(len(up_rows))
-        return attach(up_rows, down_rows)
+        return attach(up_rows, down_rows, *args, **kwargs)
 
     monkeypatch.setattr(vs, "_attach_hysteresis", spy)
     with pytest.warns(UserWarning, match="sparse"):
@@ -357,9 +409,9 @@ def test_hysteresis_runs_without_the_two_solution_check(monkeypatch):
     calls = []
     attach = vs._attach_hysteresis
 
-    def spy(up_rows, down_rows):
+    def spy(up_rows, down_rows, *args, **kwargs):
         calls.append(len(up_rows))
-        return attach(up_rows, down_rows)
+        return attach(up_rows, down_rows, *args, **kwargs)
 
     monkeypatch.setattr(vs, "_attach_hysteresis", spy)
     _quiet(vs.solve_viscous, airfoil("0012").repanel(n_panels=40), [8., 10.], 1e6,
@@ -418,21 +470,24 @@ def test_down_branch_gpu_matches_cpu():
     with _GpuState() as gpu:
         gpu.set_device("cpu")
         gpu.set_precision("float64")
-        cpu = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+        cpu = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
         gpu.set_device("gpu")
         gpu.set_precision("float64")
-        g64 = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+        g64 = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
         gpu.set_precision("float32")
-        g32 = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+        g32 = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
+    cpu_down = [_down(r) for r in cpu]
+    g64_down = [_down(r) for r in g64]
+    g32_down = [_down(r) for r in g32]
     # The down branch used the GPU; the CPU path is not silently always selected.
-    assert any(r.details["dispatch"]["device"] == "gpu" for r in g64.down)
+    assert any(r.details["dispatch"]["device"] == "gpu" for r in g64_down)
     # Float64 agrees to round-off on both branches.
-    for c, g in zip(cpu.up, g64.up):
+    for c, g in zip(cpu, g64):
         assert abs(c.totals.CL - g.totals.CL) <= 1e-12
-    for c, g in zip(cpu.down, g64.down):
+    for c, g in zip(cpu_down, g64_down):
         assert abs(c.totals.CL - g.totals.CL) <= 1e-12
     # Float32 agrees to the stated bound of 1e-6 in CL on the down branch.
-    for c, g in zip(cpu.down, g32.down):
+    for c, g in zip(cpu_down, g32_down):
         assert abs(c.totals.CL - g.totals.CL) <= 1e-6
 
 
@@ -453,12 +508,12 @@ def test_down_branch_start_reaches_the_first_down_solve_and_a_gpu_case(monkeypat
         return res
 
     monkeypatch.setattr(NonlinearLLTSolver, "solve_lattice", spy)
-    sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    sweep = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
     assert len(calls) == alphas.size
     assert calls[0][1] is not None
-    np.testing.assert_array_equal(calls[0][1], sweep.up[-1].details["gamma"])
+    np.testing.assert_array_equal(calls[0][1], sweep[-1].details["gamma"])
 
-    from ventorum.gpu import engine  # noqa: PLC0415
+    from ventorum.gpu import engine
 
     calls.clear()
     starts = []
@@ -473,8 +528,8 @@ def test_down_branch_start_reaches_the_first_down_solve_and_a_gpu_case(monkeypat
     with _GpuState() as gpu:
         gpu.set_device("gpu")
         gpu.set_precision("float64")
-        gsweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
-    top = gsweep.up[-1].details["gamma"]
+        gsweep = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
+    top = gsweep[-1].details["gamma"]
     assert len(calls) == alphas.size
     first_down = calls[0][2]
     assert first_down.details["dispatch"]["device"] == "gpu" or (
@@ -499,9 +554,10 @@ def test_down_branch_dispatch_record_has_no_silent_cpu_path():
     with _GpuState() as gpu:
         gpu.set_device("gpu")
         gpu.set_precision("float64")
-        sweep = _quiet(NonlinearLLTSolver().solve_hysteresis, ac, cond, _SETTINGS, alphas)
-    assert any(r.details["dispatch"]["device"] == "gpu" for r in sweep.down)
-    for r in sweep.down:
+        sweep = _quiet(NonlinearLLTSolver().solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
+    downs = [_down(r) for r in sweep]
+    assert any(r.details["dispatch"]["device"] == "gpu" for r in downs)
+    for r in downs:
         d = r.details["dispatch"]
         assert d["reason"] != "CPU path selected"
         assert d["reason"] != "device setting is cpu"
@@ -520,10 +576,12 @@ def test_hysteresis_runs_for_a_body_in_ground_effect():
         gpu.set_precision("float64")
         for h in (None, 3.0):
             cond = vt.FlightCondition(V_inf=30.0, h=h)
-            sweep = _quiet(solver.solve_hysteresis, ac, cond, settings, alphas)
-            assert sweep.differing_deg is None
-            assert len(sweep.up) == len(sweep.down) == alphas.size
-            for u, d in zip(sweep.up, sweep.down[::-1]):
+            ups = _quiet(solver.solve_sweep, ac, cond, settings, alphas, hysteresis=True)
+            downs = [_down(r) for r in ups]
+            assert len(ups) == len(downs) == alphas.size
+            assert not any(r.details["hysteresis"]["differ"] for r in ups)
+            for u, d in zip(ups, downs):
+                assert u.details["hysteresis"]["range_deg"] is None
                 assert abs(u.totals.CL - d.totals.CL) < 1e-12
                 assert "body_loads" in u.details and "body_loads" in d.details
 
@@ -537,10 +595,10 @@ def test_ground_effect_up_branch_is_a_continuation_pass():
     with _GpuState() as gpu:
         gpu.set_device("cpu")
         gpu.set_precision("float64")
-        sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+        res = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
         singles = [_quiet(solver.solve, ac, vt.FlightCondition(V_inf=30.0, h=1.5, alpha=a), _SETTINGS)
                    for a in alphas]
-    cl = np.array([r.totals.CL for r in sweep.up])
+    cl = np.array([r.totals.CL for r in res])
     # The ascending continuation states at 15, 17 and 20 deg (measured on the
     # continuation pass of the review probe; cold single solves give 0.8978,
     # 0.6529 and 0.6191 there).
@@ -566,25 +624,26 @@ def test_seeded_pass_seeds_every_case_except_the_exact_top_start(monkeypatch):
         return res
 
     monkeypatch.setattr(NonlinearLLTSolver, "solve_lattice", spy)
-    sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas, asymmetric_seed=seed)
+    ups = _quiet(solver.solve_sweep, ac, cond, _with_seed(_SETTINGS, seed), alphas, hysteresis=True)
+    downs_desc = [_down(r) for r in ups[::-1]]
     n = alphas.size
     assert len(calls) == 2 * n
-    lattice = sweep.up[0].details["lattice"]
+    lattice = ups[0].details["lattice"]
     sign = np.where(lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
     for k in range(1, n):
-        if sweep.up[k - 1].converged:
-            expected = sweep.up[k - 1].details["gamma"] * (1.0 + seed * sign)
+        if ups[k - 1].converged:
+            expected = ups[k - 1].details["gamma"] * (1.0 + seed * sign)
             np.testing.assert_allclose(calls[k][2], expected, rtol=1e-13, atol=1e-14)
     down_calls = calls[n:]
-    np.testing.assert_array_equal(down_calls[0][2], sweep.up[-1].details["gamma"])
+    np.testing.assert_array_equal(down_calls[0][2], ups[-1].details["gamma"])
     assert not any(c[1].use_symmetry for c in calls)
     for k in range(1, n):
-        if sweep.down[k - 1].converged:
-            expected = sweep.down[k - 1].details["gamma"] * (1.0 + seed * sign)
+        if downs_desc[k - 1].converged:
+            expected = downs_desc[k - 1].details["gamma"] * (1.0 + seed * sign)
             np.testing.assert_allclose(down_calls[k][2], expected, rtol=1e-13, atol=1e-14)
     # At the top the two branches meet: the down case starts from the exact top state.
-    np.testing.assert_array_equal(sweep.down[0].details["gamma"], sweep.up[-1].details["gamma"])
-    assert sweep.down[0].totals.CL == sweep.up[-1].totals.CL
+    np.testing.assert_array_equal(downs_desc[0].details["gamma"], ups[-1].details["gamma"])
+    assert downs_desc[0].totals.CL == ups[-1].totals.CL
 
 
 def test_seeded_results_report_asymmetry_and_a_note():
@@ -592,9 +651,11 @@ def test_seeded_results_report_asymmetry_and_a_note():
     ac = _wing()
     cond = vt.FlightCondition(V_inf=30.0)
     alphas = np.radians(np.arange(6.0, 20.01, 1.0))
-    sweep = _quiet(NonlinearLLTSolver().solve_hysteresis, ac, cond, _SETTINGS, alphas, asymmetric_seed=0.1)
-    assert max(r.details["asymmetry"] for r in sweep.up) > 1e-2
-    for r in [*sweep.up, *sweep.down]:
+    ups = _quiet(NonlinearLLTSolver().solve_sweep, ac, cond, _with_seed(_SETTINGS, 0.1), alphas,
+                 hysteresis=True)
+    downs = [_down(r) for r in ups]
+    assert max(r.details["asymmetry"] for r in ups) > 1e-2
+    for r in [*ups, *downs]:
         assert "asymmetry" in r.details
         gamma = np.asarray(r.details["gamma"], dtype=float)
         mirror = np.asarray(r.details["lattice"].panel_mirror, dtype=int)
@@ -634,9 +695,10 @@ def test_lifting_line_hysteresis_applies_the_graded_trust_rule():
     ac = _wing()
     cond = vt.FlightCondition(V_inf=30.0)
     alphas = np.radians(np.arange(6.0, 20.01, 1.0))
-    sweep = _quiet(NonlinearLLTSolver().solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    res = _quiet(NonlinearLLTSolver().solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
+    downs = [_down(r) for r in res]
     k = int(np.flatnonzero(np.isclose(np.degrees(alphas), 16.0))[0])
-    up, down = sweep.up[k], sweep.down[::-1][k]
+    up, down = res[k], downs[k]
     for r in (up, down):
         assert r.totals.trust.rating == "UNRELIABLE"
         assert r.totals.trust.score == 0.0
@@ -725,8 +787,102 @@ def test_2d_hysteresis_merges_an_existing_two_solution_pair():
     two = d["two_solutions"]
     assert two["trust_rating"] == "MODERATE"
     assert two["other"]["Cl"] == pytest.approx(0.8927761060095654, rel=1e-9)
-    assert d["hysteresis"]["down"]["Cl"] == pytest.approx(two["other"]["Cl"], abs=2.0 * TWO_SOLUTION_TOL)
+    assert d["hysteresis"]["other_result"]["Cl"] == pytest.approx(
+        two["other"]["Cl"], abs=2.0 * TWO_SOLUTION_TOL)
     reason = res.reason[k]
     assert reason.count("two converged solutions") == 1
     assert reason.count("Trust rating") == 1
     assert "hysteresis:" not in reason.lower()
+
+
+# ---------------------------------------------------------------------------
+# Public interface: settings field, keywords and common schema
+# ---------------------------------------------------------------------------
+
+def test_asymmetric_seed_settings_validation_and_single_analyze():
+    """The seed is a SolverSettings field in [0, 1); a bad solver is refused."""
+    from ventorum.utils.validation import validate_solver_settings
+
+    for bad in (-0.1, 1.0, 1.5, float("nan")):
+        s = vt.SolverSettings(solver_type="nonlinear", asymmetric_seed=bad)
+        with pytest.raises(ValueError, match="asymmetric_seed"):
+            validate_solver_settings(s)
+    for solver in ("vlm", "linear", "fourier"):
+        s = vt.SolverSettings(solver_type=solver, asymmetric_seed=0.1)
+        with pytest.raises(ValueError, match="nonlinear"):
+            validate_solver_settings(s)
+    assert vt.SolverSettings().asymmetric_seed == 0.0
+    s = _with_seed(_SETTINGS, 0.1)
+    assert s.clone().asymmetric_seed == 0.1
+    ac = _wing()
+    base = _quiet(vt.analyze, ac, alpha_deg=14.0, V_inf=30.0, settings=_SETTINGS)
+    assert base.symmetry_used and "asymmetry" not in base.details
+    res = _quiet(vt.analyze, ac, alpha_deg=14.0, V_inf=30.0, settings=s)
+    assert not res.symmetry_used
+    assert res.details["asymmetry"] > 1e-2
+    assert any("cannot prove" in w for w in res.totals.trust.warnings)
+
+
+def test_hysteresis_interface_and_common_schema():
+    """The nonlinear hysteresis is a solve_sweep keyword and returns input order."""
+    import ventorum.solvers.nonlinear as nl
+
+    solver = NonlinearLLTSolver()
+    assert not hasattr(solver, "solve_hysteresis")
+    assert not hasattr(nl, "HysteresisSweep")
+    assert "HysteresisSweep" not in dir(vt)
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.array([16., 10., 14., 12.]))
+    res = _quiet(solver.solve_sweep, ac, cond, _SETTINGS, alphas, hysteresis=True)
+    assert [round(float(np.degrees(r.condition.alpha)), 6) for r in res] == [16.0, 10.0, 14.0, 12.0]
+    for r in res:
+        e = r.details["hysteresis"]
+        assert set(e) == _HYST_KEYS
+        assert e["branch"] == "up"
+        assert set(e["other"]) == _OTHER_KEYS
+        assert set(e["difference"]) == {"CL", "CDi", "Cm"}
+        assert e["start"] in ("top", "cold")
+        assert isinstance(e["other_result"], vt.SolverResult)
+        assert e["other_result"].details["hysteresis"]["branch"] == "down"
+        assert e["other_result"].details["hysteresis"]["other_result"] is r
+        assert e["other"]["alpha_deg"] == round(float(np.degrees(r.condition.alpha)), 12) or (
+            e["other"]["alpha_deg"] == round(float(np.degrees(r.condition.alpha)), 6))
+        if e["differ"]:
+            assert e["range_deg"] is not None and len(e["range_deg"]) == 2
+            assert e["differing_deg"]
+            assert e["range_deg"] == [min(e["differing_deg"]), max(e["differing_deg"])]
+
+
+def test_analyze_sweep_hysteresis_keyword():
+    """The top-level analyze_sweep takes hysteresis for the nonlinear lifting line."""
+    alphas = np.arange(6.0, 20.01, 1.0)
+    res = _quiet(vt.analyze_sweep, _wing(), alphas, V_inf=30.0, settings=_SETTINGS, hysteresis=True)
+    assert len(res) == len(alphas)
+    assert all("hysteresis" in r.details for r in res)
+    assert any(r.details["hysteresis"]["differ"] for r in res)
+    assert any(r.totals.trust.rating == "UNRELIABLE" for r in res)
+    with pytest.raises(ValueError, match="nonlinear"):
+        vt.analyze_sweep(_wing(), [2.0, 4.0], V_inf=30.0, solver="linear", hysteresis=True)
+    with pytest.raises((TypeError, ValueError), match="hysteresis"):
+        vt.analyze_sweep(_wing(), [2.0], V_inf=30.0, settings=_SETTINGS, hysteresis="yes")
+
+
+def test_agent_polar_tool_hysteresis_schema_and_call():
+    """The agent polar tools expose hysteresis and the settings expose the seed."""
+    from ventorum.agent import call_tool, get_tool_schemas
+
+    schemas = {t["name"]: t["inputSchema"]["properties"] for t in get_tool_schemas("mcp")}
+    props = schemas["ventorum_polar_sweep"]
+    assert props["hysteresis"]["type"] == "boolean"
+    assert "asymmetric_seed" in props["settings"]["properties"]
+    assert schemas["ventorum_airfoil_polar"]["hysteresis"]["type"] == "boolean"
+    got = call_tool("ventorum_polar_sweep", {
+        "wing": {"span_m": 6.0, "chord_m": 1.0},
+        "flight_condition": {"V_inf_m_s": 30.0},
+        "alpha_start_deg": 0.0, "alpha_end_deg": 4.0, "alpha_step_deg": 2.0,
+        "settings": {"solver": "nonlinear", "n_panels": 8},
+        "hysteresis": True,
+    })
+    assert got["status"] == "success", got
+    assert len(got["polar_table"]) == 3

@@ -1219,11 +1219,12 @@ def solve_viscous(
                 # check of the first pass is not repeated.
                 cache["detect_two_solutions"] = False
                 prev = states.get(max(rows_by_angle))
+                start_label = "top" if prev is not None else "cold"
                 for a in sorted(rows_by_angle, reverse=True):
                     down_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
                     if down_by_angle[a]["converged"]:
                         prev = state
-                _attach_hysteresis(rows_by_angle, down_by_angle)
+                _attach_hysteresis(rows_by_angle, down_by_angle, start_label)
         return rows_by_angle
 
     out = sweep(body, detect=bool(check_two_solutions))
@@ -2265,18 +2266,24 @@ def two_solution_limits(row) -> dict[str, float]:
             for key in ("Cl", "Cd", "Cm")}
 
 
-def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
-    """Add the down branch of a hysteresis sweep to the up rows (in place).
+def _hysteresis_clean_deg(angle_deg: float) -> float:
+    """Return an angle [deg] rounded to remove the radian conversion noise."""
+    return float(round(float(angle_deg), 12)) + 0.0
 
-    Each row gets ``details["hysteresis"]``: the down branch's Cl, Cd and Cm
-    [-], their difference to the up branch, and ``differ``, True when both
-    branches converged and one difference is above
-    :data:`TWO_SOLUTION_TOL` (the limit of the two-solution check). A differing
-    pair gets the graded two-solution rating (:func:`grade_two_solutions`) on
-    both rows in ``details["two_solutions"]`` (merged with an existing entry
-    when there is one). The reason of a differing angle gets a note. When some
-    angles differ, every entry gets ``range_deg``, the lowest and highest
-    differing angle [deg]. The public loads of the rows do not change.
+
+def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> None:
+    """Add the down branch of a hysteresis sweep to the rows (in place).
+
+    Each row, up and down, gets ``details["hysteresis"]`` with the common
+    schema: ``branch``, ``other`` (the Cl, Cd, Cm, convergence and angle
+    [deg] of the other branch), ``difference`` (signed other minus this
+    branch), ``differ``, ``tolerance``, ``range_deg``, ``differing_deg``,
+    ``start`` (``"top"`` or ``"cold"``) and ``other_result`` (the full other
+    row). A differing pair gets the graded two-solution rating
+    (:func:`grade_two_solutions`) on both rows in ``details["two_solutions"]``
+    (merged with an existing entry when there is one). The reason of a
+    differing angle gets a note; an existing identical pair keeps its one
+    record and one note. The public loads of the rows do not change.
 
     Parameters
     ----------
@@ -2284,26 +2291,48 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
         Rows of the first pass by angle [deg] (see :func:`row_from_result`).
     down_rows : dict
         Rows of the descending pass by angle [deg].
+    start : str, optional
+        ``"top"`` when the down branch started from the converged top row,
+        else ``"cold"``.
     """
-    differing = []
-    for angle, up in up_rows.items():
-        down = down_rows[angle]
+    angles = sorted(up_rows)
+    pair_data = {}
+    for angle in angles:
+        up, down = up_rows[angle], down_rows[angle]
         diff = {key: float(down[key]) - float(up[key]) for key in ("Cl", "Cd", "Cm")}
         differ = bool(up["converged"] and down["converged"]
                       and any(abs(v) > TWO_SOLUTION_TOL for v in diff.values()))
-        entry = {
-            "branch": "up",
-            "down": {key: float(down[key]) for key in ("Cl", "Cd", "Cm")},
-            "difference": diff,
-            "differ": differ,
-            "down_converged": bool(down["converged"]),
-            "down_reason": down["reason"],
+        pair_data[angle] = (diff, differ)
+    differing_angles = sorted({_hysteresis_clean_deg(a) for a in angles if pair_data[a][1]})
+    range_deg = [differing_angles[0], differing_angles[-1]] if differing_angles else None
+
+    def _entry(branch: str, other: dict, difference: dict, differs: bool, angle: float) -> dict:
+        return {
+            "branch": branch,
+            "other": {
+                "Cl": float(other["Cl"]),
+                "Cd": float(other["Cd"]),
+                "Cm": float(other["Cm"]),
+                "converged": bool(other["converged"]),
+                "alpha_deg": _hysteresis_clean_deg(other.get("alpha", angle)),
+            },
+            "difference": {key: float(value) for key, value in difference.items()},
+            "differ": differs,
             "tolerance": TWO_SOLUTION_TOL,
-            "range_deg": None,
+            "range_deg": None if range_deg is None else list(range_deg),
+            "differing_deg": list(differing_angles),
+            "start": start,
+            "other_result": other,
         }
-        up.setdefault("details", {})["hysteresis"] = entry
+
+    for angle in angles:
+        up, down = up_rows[angle], down_rows[angle]
+        diff, differ = pair_data[angle]
+        clean_angle = _hysteresis_clean_deg(angle)
+        up.setdefault("details", {})["hysteresis"] = _entry("up", down, diff, differ, clean_angle)
+        down.setdefault("details", {})["hysteresis"] = _entry(
+            "down", up, {key: -value for key, value in diff.items()}, differ, clean_angle)
         if differ:
-            differing.append(angle)
             comparison = grade_two_solutions(up, down, ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
             spread, limits = comparison["spread"], comparison["limits"]
             rating, unreliable = comparison["rating"], comparison["unreliable"]
@@ -2319,7 +2348,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
                 if same:
                     # The descending root is already in the existing record:
                     # keep its one record and its one note.
-                    down.setdefault("details", {})["two_solutions"] = existing
+                    down["details"]["two_solutions"] = existing
                 else:
                     existing.setdefault("others", []).append(clean_down)
                     if rating == "UNRELIABLE":
@@ -2327,7 +2356,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
                         existing.pop("uncertainty", None)
                         existing["limits"] = limits
                         existing["spread"] = spread
-                    down.setdefault("details", {})["two_solutions"] = existing
+                    down["details"]["two_solutions"] = existing
                     note = (f"hysteresis: another descending root is a new converged solution "
                             f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
                             f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this "
@@ -2359,10 +2388,6 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
                     if not unreliable:
                         pair_entry["uncertainty"] = dict(spread)
                     row.setdefault("details", {})["two_solutions"] = pair_entry
-    if differing:
-        span = [min(differing), max(differing)]
-        for up in up_rows.values():
-            up["details"]["hysteresis"]["range_deg"] = span
 
 
 def _two_solution_level(rating: str, spread: dict) -> str:

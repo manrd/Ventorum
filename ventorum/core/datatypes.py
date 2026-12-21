@@ -1831,6 +1831,17 @@ class SolverSettings:
         spatial gust adds a trust note. The volume integral uses the closed
         mesh of the current pose (the mean mesh when no control moves).
         The other solvers ignore it.
+    asymmetric_seed : float
+        Left-right part of the start state of a seeded solve, in [0, 1)
+        (default 0, off). For the nonlinear lifting line it is the relative
+        part of the start circulation, dimensionless: each panel gets
+        ``G (1 + s sign(y))`` with ``sign(y) = +1`` at ``y >= 0`` and ``-1``
+        at ``y < 0``. For the V1 lattice coupling it is an absolute
+        antisymmetric offset of the start correction angle in degrees:
+        ``delta_i += s sign(y_i)``. A non-zero seed turns the symmetry fold
+        off. It is supported only by the nonlinear lifting line and the V1
+        lattice coupling; :func:`ventorum.utils.validation.validate_solver_settings`
+        raises ValueError for a non-zero seed with a solver without support.
     report_condition : bool
         If True, the direct CPU solves of the vortex lattice and of the
         linear lifting line factorise the system matrix with
@@ -1862,6 +1873,7 @@ class SolverSettings:
     proportional_panels: bool = False
     min_panels: int = 8
     use_symmetry: bool = True  # Toggle symmetry plane on Y=0 (default True)
+    asymmetric_seed: float = 0.0
     n_chord: int | None = None
     chord_spacing: str = "uniform"
     wake_alignment: str = "freestream"
@@ -1896,6 +1908,7 @@ class SolverSettings:
             proportional_panels=self.proportional_panels,
             min_panels=self.min_panels,
             use_symmetry=self.use_symmetry,
+            asymmetric_seed=self.asymmetric_seed,
             panel_kutta=self.panel_kutta,
             panel_backend=self.panel_backend,
             panel_wake_length=self.panel_wake_length,

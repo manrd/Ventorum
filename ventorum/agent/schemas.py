@@ -200,6 +200,13 @@ AIRFOIL_POLAR_PROPS: dict[str, dict[str, Any]] = {
                        "converged solution (default true). False saves that work; the result then "
                        "says that it was not checked. Only source 'ventorum2d'.",
     },
+    "hysteresis": {
+        "type": "boolean",
+        "default": False,
+        "description": "Run the descending hysteresis pass from the highest angle downward and report "
+                       "the down branch in each result. The returned loads stay those of the first "
+                       "pass. Only source 'ventorum2d'.",
+    },
     "source": {
         "type": "string",
         "enum": ["ventorum2d", "xfoil"],
@@ -465,6 +472,14 @@ SETTINGS_PROPS: dict[str, dict[str, Any]] = {
                                         "condition_number of the reported trim point, "
                                         "ventorum_ground_effect in each row (each height), in free_air and "
                                         "as summary.condition_number_max."},
+    "asymmetric_seed": {
+        "type": "number", "minimum": 0.0, "exclusiveMaximum": 1.0, "default": 0.0,
+        "description": "Left-right part of the start state, in [0, 1), default 0 (off). Nonlinear "
+                       "lifting line: relative part of the start circulation [-]. V1 lattice coupling: "
+                       "absolute antisymmetric offset of the start correction angle [deg]. A non-zero "
+                       "seed turns the symmetry fold off. Supported only by the nonlinear lifting line "
+                       "and the V1 lattice coupling.",
+    },
 }
 
 DETAIL_LEVEL = {"type": "string", "enum": ["summary", "standard", "full"],
@@ -1250,6 +1265,13 @@ def parse_settings(spec: Any, where: str = "settings") -> SolverSettings:
                                   SETTINGS_PROPS["wake_alignment"]["enum"])
     if "report_condition" in d:
         s.report_condition = boolean(d["report_condition"], f"{where}.report_condition")
+    if "asymmetric_seed" in d:
+        seed = number(d["asymmetric_seed"], f"{where}.asymmetric_seed", minimum=0.0)
+        if seed >= 1.0:
+            raise InputError(f"'{where}.asymmetric_seed' must be < 1, got {seed}.")
+        if seed != 0.0 and s.solver_type != "nonlinear":
+            raise InputError("asymmetric_seed is supported only by the nonlinear lifting line (solver='nonlinear').")
+        s.asymmetric_seed = seed
     return s
 
 
@@ -1855,6 +1877,11 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "settings": SETTINGS_SCHEMA,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
                 "axes": {**AXES_SCHEMA, "default": "body"},
+                "hysteresis": {
+                    "type": "boolean", "default": False,
+                    "description": "Run the nonlinear lifting-line hysteresis sweep and report the down "
+                                   "branch in each result. Only solver 'nonlinear' supports it.",
+                },
             },
             "required": ["alpha_start_deg", "alpha_end_deg", "alpha_step_deg"],
             "additionalProperties": False,

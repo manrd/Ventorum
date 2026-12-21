@@ -1256,6 +1256,7 @@ def polar_sweep(
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
     axes: str = "body",
+    hysteresis: bool = False,
 ) -> dict[str, Any]:
     """Sweep of the angle of attack with the lift slope and the maximum L/D.
 
@@ -1285,6 +1286,11 @@ def polar_sweep(
     that is singular). ``polar_summary`` then gives
     ``condition_number_max`` and ``condition_number_alpha_deg_at_max``
     at every detail level.
+
+    With ``hysteresis`` true the sweep is the nonlinear lifting-line
+    hysteresis sweep: the rows are the up branch and each result carries
+    the down branch, which can lower the trust rating. Only solver
+    ``"nonlinear"`` supports the option.
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     missing = [k for k, v in (("alpha_start_deg", alpha_start_deg), ("alpha_end_deg", alpha_end_deg),
@@ -1296,6 +1302,7 @@ def polar_sweep(
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
     ax = parse_axes(axes)
+    hysteresis = boolean(hysteresis, "hysteresis")
     a0 = number(alpha_start_deg, "alpha_start_deg", minimum=-30, maximum=30)
     a1 = number(alpha_end_deg, "alpha_end_deg", minimum=-30, maximum=30)
     da = number(alpha_step_deg, "alpha_step_deg", minimum=MIN_ALPHA_STEP_DEG, maximum=30)
@@ -1306,6 +1313,8 @@ def polar_sweep(
         raise InputError(f"The sweep has {n} angles; the limit is {MAX_POLAR_POINTS}. Use a larger step.")
     alphas = [round(a0 + k * da, 10) for k in range(n)]
     _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
+    if hysteresis and resolve_solver_type(sett.solver_type) != "nonlinear":
+        raise InputError("hysteresis is available only for the nonlinear lifting line (solver='nonlinear').")
 
     def _sweep_work(s: SolverSettings) -> int:
         if c["h_m"] is not None:
@@ -1348,7 +1357,23 @@ def polar_sweep(
             return a, None, exc, s
 
     in_ground = c["h_m"] is not None
-    if in_ground:
+    if hysteresis:
+        if in_ground:
+            fixed, was_capped = _common_settings(ac, sett, strips,
+                                                 [make_flight_condition(c, alpha_deg=a) for a in alphas])
+            if was_capped:
+                capped.append(fixed)
+            use_sett = fixed
+        else:
+            use_sett = sett
+        from ventorum.solvers.factory import make_solver
+
+        solver_inst = make_solver(resolve_solver_type(use_sett.solver_type))
+        cond0 = make_flight_condition(c, alpha_deg=alphas[0])
+        results = solver_inst.solve_sweep(ac.clone(), cond0, use_sett, np.radians(np.asarray(alphas, dtype=float)),
+                                          hysteresis=True)
+        outputs = [(a, r, None, use_sett) for a, r in zip(alphas, results)]
+    elif in_ground:
         # One mesh for all angles: the largest automatic chordwise count over
         # the angles (the angle with the smallest gap to the ground), reduced
         # to the mesh limit if needed. An angle that strikes the ground gives
@@ -6319,7 +6344,7 @@ def _polar_solver_notes(result, angles, converged) -> list[str]:
             # note, including the instruction about use of the loads.
             for part in reason.split("; "):
                 if part.startswith(("near-wake sawtooth:", "transition rule:", "two converged solutions",
-                                    "not checked for a second converged solution",
+                                    "not checked for a second converged solution", "hysteresis:",
                                     "Forced transition at ", "chord Re = ")):
                     text = reason[reason.index(part):].rstrip(".")
                     notes.append(f"{label}: {text}.")
@@ -6347,6 +6372,7 @@ def airfoil_polar(
     moment_ref: list[float] | None = None,
     base_drag: bool = False,
     check_two_solutions: bool = True,
+    hysteresis: bool = False,
 ) -> dict[str, Any]:
     """Lift, drag and pitching moment polar of an airfoil section.
 
@@ -6400,6 +6426,9 @@ def airfoil_polar(
         second converged solution. Default True. False saves that work; the
         reason of the angle then says that it was not checked. Only with
         ``source="ventorum2d"``.
+    hysteresis : bool, optional
+        Run the descending hysteresis pass and report the down branch in each
+        result. Default False. Only with ``source="ventorum2d"``.
 
     Returns
     -------
@@ -6438,6 +6467,7 @@ def airfoil_polar(
     moment_in = _parse_moment_ref(moment_ref, props)
     base_drag = boolean(base_drag, "base_drag")
     check_two_solutions = boolean(check_two_solutions, "check_two_solutions")
+    hysteresis = boolean(hysteresis, "hysteresis")
 
     n_solves = len(alphas)  # one flap and one height per call
     shape = _parse_section(section).normalized()
@@ -6449,9 +6479,12 @@ def airfoil_polar(
             solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
     # The two-solution check runs at each converged angle of a closed sharp edge.
     sharp = solved is not None and check_two_solutions and bool(panel_layout([solved.coords]).sharp[0])
-    _check_airfoil_work(n_solves, iters, n_pan, source=src_name, sharp=sharp)
+    work_solves = n_solves * (2 if hysteresis and len(alphas) > 1 else 1)
+    _check_airfoil_work(work_solves, iters, n_pan, source=src_name, sharp=sharp)
 
     if src_name == "xfoil":
+        if hysteresis:
+            raise ValidityError("hysteresis applies to source='ventorum2d' only.")
         if base_drag:
             raise ValidityError("base_drag applies to source='ventorum2d' only.")
         if h_val is not None:
@@ -6512,6 +6545,7 @@ def airfoil_polar(
                 tol=AIRFOIL_V2D_TOL,
                 base_drag=base_drag,
                 check_two_solutions=check_two_solutions,
+                hysteresis=hysteresis,
                 backend="numpy",
             )
         res_alpha = np.atleast_1d(np.asarray(res.alpha, dtype=float))
@@ -6541,6 +6575,8 @@ def airfoil_polar(
             "base_drag": base_drag,
             "check_two_solutions": check_two_solutions,
         }
+        if hysteresis:
+            opts_out["hysteresis"] = True
         warns = _polar_solver_notes(res, res_alpha, res_conv)
 
     n_unconv = sum(1 for c in conv if not c)
