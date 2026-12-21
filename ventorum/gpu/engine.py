@@ -112,15 +112,57 @@ def _wp_stream():
 
 
 def backend() -> str:
-    """Return the kernel backend of the lattice pipelines: ``"warp"`` or ``"torch"``."""
+    """Return the kernel backend of the lattice pipelines: ``"warp"``, ``"torch"`` or ``"tenuon"``."""
     from ventorum import gpu
 
     return gpu.kernel_backend("lattice") or "torch"
 
 
+def _fallback_backend() -> str:
+    """Return the backend of the lattice steps that Tenuon does not cover: Warp if it can run, else PyTorch."""
+    from ventorum import gpu
+
+    return "warp" if gpu.warp_available() else "torch"
+
+
+# Lattice steps that Tenuon covers (float64 only).
+LATTICE_TENUON_STEPS = frozenset({"influence", "tensor", "induced", "trefftz"})
+
+
+def step_backend(step: str, precision: str | None = None, dl=None, *, chains: bool = False) -> str:
+    """Return the kernel backend that runs the lattice *step* for *precision* (see :func:`backend`).
+
+    Tenuon runs only the steps of :data:`LATTICE_TENUON_STEPS` in float64 on
+    lattices without leg chains. The other steps and precisions use Warp when
+    it can run, else PyTorch.
+    """
+    from ventorum import gpu
+
+    selected = gpu.kernel_backend("lattice") or "torch"
+    if selected != "tenuon":
+        return selected
+    fallback = _fallback_backend()
+    if step not in LATTICE_TENUON_STEPS:
+        return fallback
+    if precision is None:
+        precision = getattr(dl, "precision", None)
+    if precision != "float64":
+        return fallback
+    if chains or (dl is not None and getattr(dl, "leg_next", None) is not None):
+        return fallback
+    return "tenuon"
+
+
 def kernels(precision: str, kinks: bool = False):
-    """Return the lattice kernels of *precision* of the selected backend (see :func:`backend`)."""
-    if backend() == "warp":
+    """Return the lattice kernels of *precision* of the selected backend (see :func:`backend`).
+
+    The selected Tenuon backend uses the fallback kernels (Warp if it can
+    run, else PyTorch) for the steps that Tenuon does not cover.
+    """
+    selected = backend()
+    if selected == "tenuon":
+        selected = _fallback_backend()
+    if selected == "warp":
         from ventorum.gpu.kernels import kernels as warp_kernels
 
         return warp_kernels(precision, kinks=kinks)
@@ -165,7 +207,10 @@ def view(t: torch.Tensor, dtype):
     array view of *t* (see :func:`warp_view`); with the PyTorch kernels it
     is *t* itself.
     """
-    if wp is kernels_torch.TYPES or backend() == "torch":
+    selected = backend()
+    if wp is kernels_torch.TYPES or selected == "torch":
+        return t
+    if selected == "tenuon" and _fallback_backend() == "torch":
         return t
     return warp_view(t, dtype)
 
@@ -1108,6 +1153,16 @@ def llt_tensors(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, wan
 
 def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
     """Evaluate physical or Weissinger points [m]. Store row i, column j at [k, j, i]."""
+    if step_backend("tensor", dl.precision, dl) == "tenuon":
+        from ventorum.gpu import kernels_tenuon
+
+        Vt, An = kernels_tenuon.llt_influence(dl, md, cs, k0, k1, want_v, section=section)
+        if section:
+            pts = md["section"]
+            An.diagonal(dim1=1, dim2=2).add_((md["self"] * pts.N).sum(-1))
+            if want_v:
+                Vt.diagonal(dim1=1, dim2=2).add_(md["self"].T)
+        return Vt, An
     k = dl.k
     view = _argument_view(k)
     K, n = k1 - k0, md["n"]
@@ -1616,6 +1671,10 @@ def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, 
     panels than one, the wake legs come from the wake table (one evaluation
     per wake group and point, :func:`_wake_groups`).
     """
+    if step_backend("influence", dl.precision, dl) == "tenuon":
+        from ventorum.gpu import kernels_tenuon
+
+        return kernels_tenuon.vlm_influence(dl, md, cs, k0, k1)
     k = dl.k
     view = _argument_view(k)
     K, n = k1 - k0, md["n"]
@@ -1791,29 +1850,35 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
     pts = lp["pts"]
     K = G.shape[0]
     out = torch.empty((K, pts.m, 3), dtype=_F64, device=_dev())
-    fixed = _fixed_points(dl, lattice, lp, lp["folded"])
-    elem = 8 if dl.T == torch.float64 else 4
-    if fixed is not None:
-        T, col0 = fixed
-        out.copy_((T @ G[:, col0].T).T.reshape(K, pts.m, 3))
-        wg = _wake_groups(dl, lattice)
-        Gw = torch.zeros((K, wg["n"]), dtype=_F64, device=_dev())
-        Gw.index_add_(1, wg["inverse"], G)
-        for k0, k1 in _chunks(K, pts.m * elem * 64):
-            sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
-            st = sub.struct(pts)
-            o = out[k0:k1]
-            launch(ki.induced_wakes, (k1 - k0, pts.m), [dl.sources, pts.struct, st, view(wg["rep"], wp.int32),
-                                                        view(Gw[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
-            if cs.n_img:
-                launch(k.induced_img_fixed, (k1 - k0, pts.m), [dl.sources, pts.struct, st,
-                                                              view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
+    if step_backend("induced", dl.precision, dl) == "tenuon":
+        from ventorum.gpu import kernels_tenuon
+
+        out = kernels_tenuon.load_velocities(dl, cs, G, lp)
     else:
-        for k0, k1 in _chunks(K, pts.m * elem * 64):
-            sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
-            o = out[k0:k1]
-            launch(ki.induced, (k1 - k0, pts.m), [dl.sources, pts.struct, sub.struct(pts),
-                                                 view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
+        fixed = _fixed_points(dl, lattice, lp, lp["folded"])
+        elem = 8 if dl.T == torch.float64 else 4
+        if fixed is not None:
+            T, col0 = fixed
+            out.copy_((T @ G[:, col0].T).T.reshape(K, pts.m, 3))
+            wg = _wake_groups(dl, lattice)
+            Gw = torch.zeros((K, wg["n"]), dtype=_F64, device=_dev())
+            Gw.index_add_(1, wg["inverse"], G)
+            for k0, k1 in _chunks(K, pts.m * elem * 64):
+                sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
+                st = sub.struct(pts)
+                o = out[k0:k1]
+                launch(ki.induced_wakes, (k1 - k0, pts.m), [dl.sources, pts.struct, st, view(wg["rep"], wp.int32),
+                                                            view(Gw[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
+                if cs.n_img:
+                    launch(k.induced_img_fixed, (k1 - k0, pts.m), [dl.sources, pts.struct, st,
+                                                                  view(G[k0:k1].contiguous(), wp.float64),
+                                                                  view(o, wp.vec3d)])
+        else:
+            for k0, k1 in _chunks(K, pts.m * elem * 64):
+                sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
+                o = out[k0:k1]
+                launch(ki.induced, (k1 - k0, pts.m), [dl.sources, pts.struct, sub.struct(pts),
+                                                     view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
     n_e, n_p = lp["n_e"], lattice.n_panels
     sets = []
     for j in range(len(lp["swap"])):
@@ -1886,6 +1951,10 @@ def trefftz(dl: DeviceLattice, lattice, strip_gamma: torch.Tensor, WD: torch.Ten
         GO = _f64(np.array([g.offset for g in grounds]).reshape(K))
     if GK is None:
         GK, GO = _const("gk1"), _const("go1")
+    if step_backend("trefftz", dl.precision, dl) == "tenuon":
+        from ventorum.gpu import kernels_tenuon
+
+        return kernels_tenuon.trefftz_wash(dl, lattice, tc, strip_gamma, WD, GK, GO, with_img, half)
     nv = (4 if with_img else 2) * n_s
     dev = _dev()
     f32 = torch.float32

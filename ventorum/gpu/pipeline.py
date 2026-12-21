@@ -694,12 +694,12 @@ GPU_BACKENDS = {
 
 
 
-def _backends(name: str) -> dict:
+def _backends(name: str, precision: str | None = None, chains: bool = False) -> dict:
     """Return the kernel backends of the solver *name* (GPU_BACKENDS, with the selected lattice kernel backend)."""
     from ventorum.gpu import engine
 
-    kern = engine.backend()
-    return {step: (kern if value == "warp" else value) for step, value in GPU_BACKENDS[name].items()}
+    return {step: (engine.step_backend(step, precision, chains=chains) if value == "warp" else value)
+            for step, value in GPU_BACKENDS[name].items()}
 
 
 def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_ref: float, c_ref: float,
@@ -732,7 +732,7 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
     dispatch = {
         "device": "gpu",
         "precision": precision,
-        "backends": _backends(solver.name),
+        "backends": _backends(solver.name, precision, chains=getattr(lattice, "leg_next", None) is not None),
         "threads": None,
         "workers": None,
         "plan_source": None,

@@ -635,6 +635,11 @@ def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
         return "stale", "Tenuon is not chosen: the parity record is for another Tenuon capability set.", record
     if record.get("gpu") != meta.get("gpu"):
         return "stale", "Tenuon is not chosen: the parity record is for another GPU.", record
+    from ventorum.gpu.tenuon_parity import FAMILIES
+
+    families = record.get("families")
+    if not isinstance(families, dict) or not all(families.get(name) is True for name in FAMILIES):
+        return "failed", "Tenuon is not chosen: the parity check of this machine is incomplete or failed.", record
     if record.get("parity") != "ok":
         return "failed", "Tenuon is not chosen: the parity check of this machine failed.", record
     return "ok", None, record

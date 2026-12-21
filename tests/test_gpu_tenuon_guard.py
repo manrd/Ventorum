@@ -92,9 +92,14 @@ def tenuon_env(monkeypatch):
     return settings
 
 
+def _all_families_ok():
+    return {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
+
+
 def _valid_record(meta):
     return {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
-            "capabilities": meta["capabilities"], "tolerances": {}, "worst": {}}
+            "capabilities": meta["capabilities"], "tolerances": {}, "worst": {},
+            "families": _all_families_ok(), "errors": []}
 
 
 def test_import_ventorum_does_not_import_tenuon():
@@ -267,7 +272,7 @@ def _fake_check(tenuon_env, monkeypatch, ok=True):
         calls.append({"families": families, "device": device, "record": record})
         report = {"ok": ok, "version": meta["version"], "gpu": meta["gpu"],
                   "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
-                  "worst": {}, "families": {}, "errors": [] if ok else
+                  "worst": {}, "families": _all_families_ok(), "errors": [] if ok else
                   ["lattice.normal_free: relative error 4.200e-05 > tolerance 1.0e-11"],
                   "seconds": 1.0}
         if record:
@@ -343,14 +348,20 @@ def test_record_tenuon_parity_writes_the_profile_record(tmp_path, monkeypatch):
         saved = data["settings"]["gpu"]["tenuon"]
         assert saved == record
         assert saved["parity"] == "failed" and saved["version"] == "0.7.0" and saved["gpu"] == "Test GPU"
-        assert saved["families"] == {"lattice": False, "dense": True}
+        assert saved["families"]["lattice"] is False and saved["families"]["dense"] is True
         assert saved["errors"] == report["errors"] and saved["tolerances"] == report["tolerances"]
         assert prof.active_profile() is not None
+        # A partial check (not every family) is not an ok record.
+        partial = {**report, "ok": True, "errors": [],
+                   "families": {name: {"ok": True} for name in tenuon_parity.FAMILIES if name != "vjp"}}
+        saved = tenuon_parity.record_tenuon_parity(partial)
+        assert saved["parity"] == "failed" and "did not cover every kernel family" in saved["errors"][-1]
         # Without a profile, a minimal schema 4 profile of this machine is written.
         prof.profile_path().unlink()
         prof.reset_profile_cache()
         report["ok"] = True
         report["errors"] = []
+        report["families"] = {name: {"ok": True} for name in tenuon_parity.FAMILIES}
         saved = tenuon_parity.record_tenuon_parity(report)
         data = prof.read_profile()
         assert data["schema"] == prof.SCHEMA_VERSION == 4
@@ -358,6 +369,26 @@ def test_record_tenuon_parity_writes_the_profile_record(tmp_path, monkeypatch):
         assert data["settings"]["gpu"]["tenuon"] == saved and saved["parity"] == "ok"
     finally:
         prof.reset_profile_cache()
+
+
+def test_step_backend_routes_the_tenuon_lattice_steps(tenuon_env, monkeypatch):
+    """Only the float64 lattice steps without leg chains use Tenuon; the others use the fallback backend."""
+    from ventorum.gpu import engine
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family="lattice": "tenuon")
+    monkeypatch.setattr(gpu, "warp_available", lambda: False)
+    assert engine.step_backend("influence", "float64") == "tenuon"
+    assert engine.step_backend("tensor", "float64") == "tenuon"
+    assert engine.step_backend("induced", "float64") == "tenuon"
+    assert engine.step_backend("trefftz", "float64") == "tenuon"
+    assert engine.step_backend("influence", "float32") == "torch"
+    assert engine.step_backend("loads", "float64") == "torch"
+    assert engine.step_backend("influence", "float64", chains=True) == "torch"
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    assert engine.step_backend("influence", "float32") == "warp"
+    assert engine.step_backend("loads", "float64") == "warp"
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family="lattice": "warp")
+    assert engine.step_backend("influence", "float64") == "warp"
 
 
 def test_info_tenuon_reports_parity_record(tenuon_env, monkeypatch):

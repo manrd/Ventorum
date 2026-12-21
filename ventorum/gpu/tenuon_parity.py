@@ -619,15 +619,20 @@ def record_tenuon_parity(report: dict) -> dict:
     from ventorum.hardware import profile as prof
     from ventorum.hardware.detector import get_machine_fingerprint
 
+    families = {name: bool(rep.get("ok")) for name, rep in report.get("families", {}).items()}
+    errors = list(report.get("errors", []))
+    complete = all(families.get(name) is True for name in FAMILIES)
+    if report.get("ok") and not complete:
+        errors.append("The parity check did not cover every kernel family: " + ", ".join(sorted(families)) + ".")
     record = {
-        "parity": "ok" if report.get("ok") else "failed",
+        "parity": "ok" if report.get("ok") and complete else "failed",
         "version": report.get("version"),
         "gpu": report.get("gpu"),
         "capabilities": report.get("capabilities"),
         "tolerances": report.get("tolerances"),
         "worst": {name: report["worst"][name] for name in report.get("worst", {})},
-        "families": {name: bool(rep.get("ok")) for name, rep in report.get("families", {}).items()},
-        "errors": list(report.get("errors", [])),
+        "families": families,
+        "errors": errors,
         "seconds": report.get("seconds"),
     }
     data = prof.read_profile()
