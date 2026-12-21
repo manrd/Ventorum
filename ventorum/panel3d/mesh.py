@@ -2833,12 +2833,14 @@ def mesh_aircraft(
 
 
 def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
-    """Raise InputError when a lifting surface touches or enters a body.
+    """Raise InputError when a lifting surface touches a body or two bodies touch.
 
     The components of *mesh* are the surfaces of the aircraft first and the
     bodies after them. Two components are in contact when a panel of one is
     inside the other or closer than ``CONTACT_GAP_FRACTION`` local panel
-    sizes (see :func:`check_contact`).
+    sizes (see :func:`check_contact`). Both contacts are refused for the
+    same reason: a joined or intersecting closed surface pair makes the
+    influence matrix nearly singular.
 
     Parameters
     ----------
@@ -2850,7 +2852,8 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
     Raises
     ------
     InputError
-        For the first contacting surface-body pair, with both names.
+        For the first contacting surface-body pair or body-body pair, with
+        both names.
     """
     from ventorum.core.errors import InputError
 
@@ -2858,19 +2861,33 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
     n_surf = len(aircraft.surfaces)
     for first, second, count, gap, ratio in info["contact_pairs"]:
         if first < n_surf <= second:
-            surf_i, body_i = first, second - n_surf
-        elif second < n_surf <= first:
-            surf_i, body_i = second, first - n_surf
-        else:
-            continue
-        surf = aircraft.surfaces[surf_i]
-        body = aircraft.bodies[body_i]
-        raise InputError(
-            f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
-            f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
-            f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
-            "The wing-body junction is not supported yet; move the surface away from the body."
-        )
+            surf = aircraft.surfaces[first]
+            body = aircraft.bodies[second - n_surf]
+            raise InputError(
+                f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
+                f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
+                f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
+                "The wing-body junction is not supported yet; move the surface away from the body."
+            )
+        if second < n_surf <= first:
+            surf = aircraft.surfaces[second]
+            body = aircraft.bodies[first - n_surf]
+            raise InputError(
+                f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
+                f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
+                f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
+                "The wing-body junction is not supported yet; move the surface away from the body."
+            )
+        if first >= n_surf and second >= n_surf:
+            body_a = aircraft.bodies[first - n_surf]
+            body_b = aircraft.bodies[second - n_surf]
+            raise InputError(
+                f"Body {body_a.name!r} and body {body_b.name!r} touch or intersect: {count} panel(s) "
+                f"of {body_a.name!r} are inside {body_b.name!r} or closer than the contact gap "
+                f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
+                "Two closed bodies in contact make the influence matrix nearly singular; move the "
+                "bodies apart."
+            )
 
 
 def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:

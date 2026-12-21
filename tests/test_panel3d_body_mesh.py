@@ -502,3 +502,15 @@ def test_mesh_aircraft_body_only_returns_body_mesh():
     assert check_mesh(half_mesh)["watertight"]
     with pytest.raises(InputError):
         mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[_fuselage(y=1.0)]), {}, half=True)
+
+
+def test_mesh_aircraft_refuses_touching_bodies():
+    """Check refusal of two bodies that touch or overlap, with both names."""
+    first = _fuselage(name="PodA")
+    second = _fuselage(name="PodB", y=0.5)
+    with pytest.raises(InputError) as exc:
+        mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[first, second]), [])
+    assert "PodA" in str(exc.value)
+    assert "PodB" in str(exc.value)
+    clear = mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[first, _fuselage(name="PodB", y=1.5)]), [])
+    assert np.unique(clear.component).size == 2
