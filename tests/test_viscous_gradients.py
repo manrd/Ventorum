@@ -692,6 +692,14 @@ def test_gpu_float32_primal_keeps_the_v1_gradient_and_names_its_precision() -> N
     assert np.isfinite(result.jacobian["CL"]["alpha"])
 
 
+def test_gpu_check_gradients_v1_passes_by_default_is_marked_slow() -> None:
+    """The GPU default check takes about 9 s with the GPU visible, so it is marked slow."""
+    test = globals()["test_gpu_float32_check_gradients_v1_passes_by_default"]
+    marks = [getattr(mark, "name", None) for mark in getattr(test, "pytestmark", [])]
+    assert "slow" in marks
+
+
+@pytest.mark.slow
 @pytest.mark.gpu
 def test_gpu_float32_check_gradients_v1_passes_by_default() -> None:
     """check_gradients(coupling='v1') passes by default on a float32 GPU production solve.
