@@ -223,6 +223,7 @@ from ventorum.solvers.core import (
     _llt_strip_data,
     _unknown_map,
     assemble_vlm,
+    check_asymmetric_seed,
 )
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import (
@@ -3958,6 +3959,12 @@ def solve_viscous(
         raise TypeError(f"hysteresis must be True or False, got {hysteresis!r}.")
     if hysteresis and (model_str == "panel3d" or coupling == "v2_strip_ibl"):
         raise ValueError("hysteresis is available only for the V1 lattice coupling (model 'vlm' or 'llt').")
+    seed_value = check_asymmetric_seed(getattr(settings, "asymmetric_seed", 0.0))
+    if seed_value > 0.0 and (model_str == "panel3d" or coupling == "v2_strip_ibl"):
+        raise ValueError(
+            "asymmetric_seed is supported only by the nonlinear lifting line and the V1 lattice coupling "
+            "(model 'vlm' or 'llt')."
+        )
     if int(max_iter) < 0:
         raise ValueError(f"max_iter must not be negative, got {max_iter}.")
     if not float(tol) > 0.0:
@@ -3977,7 +3984,12 @@ def solve_viscous(
 
     from ventorum.utils.validation import validate_solver_settings
 
-    validate_solver_settings(settings)
+    if seed_value > 0.0:
+        probe = settings.clone()
+        probe.asymmetric_seed = 0.0
+        validate_solver_settings(probe)
+    else:
+        validate_solver_settings(settings)
 
     aircraft_obj = as_aircraft(aircraft)
     validate_aircraft(aircraft_obj)
@@ -3990,6 +4002,12 @@ def solve_viscous(
     if not cond_list:
         return []
 
+    seed_on = seed_value > 0.0
+    seed_rad = float(np.radians(seed_value)) if seed_on else 0.0
+    if seed_on:
+        settings = settings.clone()
+        settings.use_symmetry = False
+        settings.asymmetric_seed = 0.0
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
     resolver = _StripPolars(polars, aircraft_obj, coupled=True,
                             fixed_lift=decambering == "fixed_lift")
@@ -4000,23 +4018,37 @@ def solve_viscous(
     alphas = np.array([float(c.alpha) for c in cond_list])
     up = [int(i) for i in np.argsort(alphas, kind="stable") if alphas[i] >= 0.0]
     down = [int(i) for i in np.argsort(-alphas, kind="stable") if alphas[i] < 0.0]
+    seed_sign = None
+    seed_n = 0
+    if seed_on:
+        seed_lattice = solver.build(aircraft_obj, settings, cond_list[0], None, rp)
+        seed_sign = np.where(seed_lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
+        seed_n = int(seed_lattice.n_strips)
 
     def run(order: list[int], start: np.ndarray | None, neighbour=None,
-            out: list | None = None) -> np.ndarray | None:
+            out: list | None = None, *, seed: bool = False, seed_first: bool = True) -> np.ndarray | None:
         out = results if out is None else out
         delta = start
         previous = None
-        for i in order:
+        for k_pos, i in enumerate(order):
             # Keep the adjacent result for branch reporting, even if
             # only an older solution qualifies for a tagged start.
             if neighbour is not None and neighbour.converged and model_str == "llt" and _clean_restart_start(neighbour):
                 previous = neighbour
+            case_delta = delta
+            if seed and seed_on and (seed_first or k_pos > 0):
+                n = seed_n * (2 if decambering == "two_variable" else 1)
+                base = np.zeros(n) if delta is None else np.asarray(delta, dtype=float).copy()
+                base[:seed_n] += seed_rad * seed_sign
+                case_delta = base
             res = _solve_condition(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
-                main_surface, delta, int(max_iter), float(tol), float(relaxation), warned,
+                main_surface, case_delta, int(max_iter), float(tol), float(relaxation), warned,
                 decambering == "two_variable", len(cond_list), in_ground,
                 previous, neighbour, decambering == "fixed_lift",
             )
+            if seed_on:
+                _report_seed_asymmetry(res, seed_value)
             out[i] = res
             neighbour = res
             # A restart must not change the root of a later condition
@@ -4026,10 +4058,10 @@ def solve_viscous(
         return delta
 
     try:
-        first_up = run(up[:1], None) if up else None
+        first_up = run(up[:1], None, seed=seed_on) if up else None
         first = results[up[0]] if up and results[up[0]].converged else None
-        run(up[1:], first_up, first)
-        run(down, first_up, first)
+        run(up[1:], first_up, first, seed=seed_on)
+        run(down, first_up, first, seed=seed_on)
         if hysteresis and len(cond_list) > 1:
             # Down branch: every condition again, from the highest angle
             # downward, started from the result at the highest angle.
@@ -4047,7 +4079,8 @@ def solve_viscous(
             seeded = start_res is not None and start_res.converged
             down_results: list = [None] * len(cond_list)
             run(order_desc, _independent(start_res) if seeded else None,
-                start_res if seeded else None, out=down_results)
+                start_res if seeded else None, out=down_results,
+                seed=seed_on, seed_first=not top_converged)
             _attach_hysteresis(results, down_results, "top" if top_converged else "cold")
     finally:
         if fact.device_matrix is not None:
@@ -4086,6 +4119,28 @@ def _independent(res: SolverResult) -> np.ndarray:
 def _hysteresis_clean_deg(angle_deg: float) -> float:
     """Return an angle [deg] rounded to remove the radian conversion noise."""
     return float(round(float(angle_deg), 12)) + 0.0
+
+
+def _report_seed_asymmetry(res: SolverResult, seed_deg: float) -> None:
+    """Record the asymmetry measure and the seed note on a V1 result."""
+    gamma = np.asarray(res.details["gamma"], dtype=float)
+    mirror = np.asarray(res.details["lattice"].panel_mirror, dtype=int)
+    ok = mirror >= 0
+    scale = float(np.max(np.abs(gamma))) if gamma.size else 0.0
+    measure = 0.0 if scale == 0.0 or not np.any(ok) else float(
+        np.max(np.abs(gamma[ok] - gamma[mirror[ok]])) / scale)
+    res.details["asymmetry"] = measure
+    note = (
+        f"Asymmetric seed s={seed_deg:g} deg: the start correction has a left-right part. The result asymmetry "
+        f"max|G - G_mirror| / max|G| is {measure:.3g}. A seed selects a root; it cannot prove that no "
+        "asymmetric root exists."
+    )
+    notes = res.details.setdefault("notes", [])
+    if note not in notes:
+        notes.append(note)
+    trust = getattr(res.totals, "trust", None)
+    if trust is not None and note not in trust.warnings:
+        trust.warnings.append(note)
 
 
 def _attach_hysteresis(up_results: list, down_results: list, start: str = "top") -> None:

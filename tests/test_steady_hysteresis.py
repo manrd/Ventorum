@@ -1015,6 +1015,81 @@ def test_seed_inside_a_sweep_reaches_an_asymmetric_branch_only_when_asked():
 
 
 # ---------------------------------------------------------------------------
+# V1 asymmetric seed and low findings L1 and later
+# ---------------------------------------------------------------------------
+
+def test_v1_asymmetric_seed_reaches_asymmetric_root_only_when_asked():
+    """A symmetric V1 case reaches an asymmetric root with a degree offset seed only."""
+    ac, conds, settings, polar = _v1_inputs()
+    base = _quiet(solve_viscous_v1, ac, conds[3], settings, polar, model="llt")
+    assert base.symmetry_used and "asymmetry" not in base.details
+    zero = _quiet(solve_viscous_v1, ac, conds[3], _with_seed(settings, 0.0), polar, model="llt")
+    assert zero.totals.CL == base.totals.CL
+    np.testing.assert_array_equal(zero.details["delta"], base.details["delta"])
+    seeded = _quiet(solve_viscous_v1, ac, conds[3], _with_seed(settings, 0.1), polar, model="llt")
+    assert not seeded.symmetry_used
+    assert seeded.details["asymmetry"] > 1e-2
+    assert any("cannot prove" in n for n in seeded.details["notes"])
+    assert any("cannot prove" in w for w in seeded.totals.trust.warnings)
+
+
+def test_v1_seeded_hysteresis_applies_offset_except_exact_top_start(monkeypatch):
+    """Every seeded V1 case gets the offset; the top down case starts from the exact top."""
+    ac, conds, settings, polar = _v1_inputs()
+    import ventorum.viscous.alpha_correction as ac_mod
+
+    calls = []
+    orig = ac_mod._solve_condition
+
+    def spy(*args, **kwargs):
+        condition = args[3]
+        delta0 = kwargs.get("delta0", args[9] if len(args) > 9 else None)
+        calls.append((float(np.degrees(condition.alpha)), bool(args[4].use_symmetry),
+                      None if delta0 is None else np.array(delta0, dtype=float)))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(ac_mod, "_solve_condition", spy)
+    seeded_settings = _with_seed(settings, 0.1)
+    res = _quiet(solve_viscous_v1, ac, conds, seeded_settings, polar, model="llt", hysteresis=True)
+    n = len(conds)
+    assert len(calls) == 2 * n
+    assert not any(c[1] for c in calls)
+    lattice = res[0].details["lattice"]
+    sign = np.where(lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
+    offset = np.radians(0.1) * sign
+    # Up pass: every case starts from the previous result plus the offset.
+    np.testing.assert_allclose(calls[0][2], offset, rtol=0, atol=1e-15)
+    for k in range(1, n):
+        if res[k - 1].converged:
+            expected = ac_mod._independent(res[k - 1]) + offset
+            np.testing.assert_allclose(calls[k][2], expected, rtol=0, atol=1e-15)
+    # Down pass: the top case starts exactly from the top result without offset.
+    np.testing.assert_array_equal(calls[n][2], ac_mod._independent(res[-1]))
+    delta_state = ac_mod._independent(res[-1])
+    prev_down = res[-1].details["hysteresis"]["other_result"]
+    if prev_down.converged and not prev_down.details.get("recovery_runs"):
+        delta_state = ac_mod._independent(prev_down)
+    for k in range(1, n):
+        expected = delta_state + offset
+        np.testing.assert_allclose(calls[n + k][2], expected, rtol=0, atol=1e-15)
+        cur_down = res[n - 1 - k].details["hysteresis"]["other_result"]
+        if cur_down.converged and not cur_down.details.get("recovery_runs"):
+            delta_state = ac_mod._independent(cur_down)
+    # Each result of the seeded pass reports its asymmetry.
+    for r in res:
+        assert "asymmetry" in r.details
+
+
+def test_v1_seed_is_refused_outside_the_v1_lattice_and_out_of_range():
+    """The V1 seed rejects the panel model and a value of 1 or more."""
+    ac, conds, settings, polar = _v1_inputs()
+    with pytest.raises(ValueError, match="asymmetric_seed"):
+        solve_viscous_v1(ac, conds[:1], _with_seed(settings, 0.1), polar, model="panel3d")
+    with pytest.raises(ValueError, match="asymmetric_seed"):
+        solve_viscous_v1(ac, conds[:1], _with_seed(settings, 1.0), polar, model="llt")
+
+
+# ---------------------------------------------------------------------------
 # Low findings L1 and later
 # ---------------------------------------------------------------------------
 
