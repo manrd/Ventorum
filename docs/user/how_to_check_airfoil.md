@@ -228,7 +228,9 @@ cannot prove that a solution is unique. Its work is in
 `details["two_solutions"]["check_work"]`, not in the public work counters,
 and it can be a large part of the cost of a closed sharp-edge solve. The
 check and the opened-edge solve together are bounded by the allowance that
-the agent airfoil tool reserves. The final row of `solve_viscous_flapped` from
+the agent airfoil tool reserves. The estimate reserves two such limits per
+angle, for the first check and for the re-check of a restarted row. The
+final row of `solve_viscous_flapped` from
 the deflection continuation is checked too. See
 {doc}`/theory/panel2d_viscous` for the tolerance and the evidence.
 

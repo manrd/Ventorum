@@ -1,9 +1,14 @@
 """F6 regression: the check work is bounded by the allowance the agent estimate reserves."""
 
+import math
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
+from ventorum.agent import tools
+from ventorum.core.errors import InputError
+from ventorum.panel2d import vii
 from ventorum.panel2d import viscous
 from ventorum.panel2d.viscous import WORK_BUDGET, StopRules
 
@@ -29,3 +34,21 @@ def test_check_work_is_bounded_by_the_reserved_allowance(monkeypatch):
                                 StopRules(), {})
     assert seen["budget"] == 4 * WORK_BUDGET
     assert seen["long_path"] is True
+
+
+def test_agent_work_estimate_reserves_the_restart_check(monkeypatch):
+    """A restarted row is checked again, so the estimate reserves two check limits per angle."""
+    max_iter = 50
+    n_panels = 160
+    warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * max_iter
+    check_limit = viscous.two_solution_work_limit(
+        max_iter, StopRules(work_budget=WORK_BUDGET))
+    iterations = (WORK_BUDGET + min(warm, WORK_BUDGET)) + 2 * check_limit
+    size = 3 * (n_panels + 1 + tools._AIRFOIL_WAKE_PANELS + 1)
+    per_angle = iterations * (1 + vii.LM_TRIALS) * tools._lu_work(size)
+    estimate = math.ceil(per_angle)
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", estimate)
+    tools._check_airfoil_work(1, max_iter, n_panels, sharp=True)
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", estimate - 1)
+    with pytest.raises(InputError, match=str(estimate)):
+        tools._check_airfoil_work(1, max_iter, n_panels, sharp=True)

@@ -6306,8 +6306,10 @@ def _check_airfoil_work(
     two-solution check and of the opened-edge solve, which run at every
     converged angle of such an edge. Together they run with a total work
     limit of :func:`ventorum.panel2d.viscous.two_solution_work_limit`
-    (twice the work budget plus the warm-path allowance), so the reserved
-    allowance is an upper bound for their work.
+    (two times the work budget plus the warm-path allowance). A
+    false-branch restart replaces a flagged row and runs the check again
+    with a new limit, so the estimate reserves two such limits per angle.
+    The reserved allowance is an upper bound for their work.
     """
     if source == "xfoil":
         per_angle = max_iter * n_panels**2
@@ -6322,11 +6324,12 @@ def _check_airfoil_work(
         iterations = viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)
         if sharp:
             # The two-solution check and the minimally opened section that it
-            # solves after a flag each run with a total work limit of
-            # two_solution_work_limit (the work budget plus the warm-path
-            # allowance); the check long-path cap is inside that limit. The
-            # worst case is a flag at every angle, so reserve both limits.
-            iterations += viscous.two_solution_work_limit(
+            # solves after a flag run with a total work limit of
+            # two_solution_work_limit; the check long-path cap is inside that
+            # limit. A false-branch restart replaces a flagged row and checks
+            # the replacement row again with a new limit. The worst case is a
+            # flag and a restart at every angle, so reserve two limits.
+            iterations += 2 * viscous.two_solution_work_limit(
                 max_iter, viscous.StopRules(work_budget=viscous.WORK_BUDGET))
         if steps:
             # Each of the two wake weights can require a cold start (three

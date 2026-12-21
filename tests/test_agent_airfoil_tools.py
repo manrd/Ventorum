@@ -697,7 +697,7 @@ def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
     # repeats the order of _check_airfoil_work.
     before = math.ceil((3 * viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
                        * tools._lu_work(size))
-    sharp = math.ceil((3 * viscous.WORK_BUDGET + 3 * min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
+    sharp = math.ceil((5 * viscous.WORK_BUDGET + 5 * min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
                       * tools._lu_work(size))
     assert sharp > before
     monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", before)
