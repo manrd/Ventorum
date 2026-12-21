@@ -453,6 +453,18 @@ def test_combine_panel_meshes_offsets():
         combine_panel_meshes([])
 
 
+def test_combine_panel_meshes_refuses_half_disagreement():
+    """Check that a half mesh cannot be combined with a full mesh."""
+    half = mesh_body(_spheroid(), half=True)
+    full = mesh_body(_spheroid())
+    with pytest.raises(ValueError):
+        combine_panel_meshes([full, half])
+    with pytest.raises(ValueError):
+        combine_panel_meshes([half, full])
+    combined = combine_panel_meshes([half, mesh_body(_spheroid(), half=True)])
+    assert combined.half is True
+
+
 def test_body_mesh_merges_near_coincident_stations():
     """Check that near-coincident body stations are merged before the rings are built.
 

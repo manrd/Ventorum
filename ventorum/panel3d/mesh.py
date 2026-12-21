@@ -2865,8 +2865,9 @@ def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
     Each input mesh keeps its nodes, panels and per-panel metadata in the
     same order. The component indices, the strip indices, the wake panel
     indices and the wake node indices are offset, so every input mesh keeps
-    its own components and strips. A strip index of -1 stays -1. The result
-    is a half mesh only when every input mesh is a half mesh.
+    its own components and strips. A strip index of -1 stays -1. All input
+    meshes must agree on ``half``: a mix of a half mesh and a full mesh would
+    leave open root edges on a mesh flagged as full, so it is refused.
 
     Parameters
     ----------
@@ -2883,11 +2884,18 @@ def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
     Raises
     ------
     ValueError
-        If the sequence is empty.
+        If the sequence is empty, or if the input meshes do not agree on
+        ``half``.
     """
     meshes = list(meshes)
     if not meshes:
         raise ValueError("combine_panel_meshes needs at least one mesh.")
+    half_values = {bool(m.half) for m in meshes}
+    if len(half_values) > 1:
+        raise ValueError(
+            "combine_panel_meshes needs meshes that all agree on half: "
+            f"got half values {sorted(half_values)}."
+        )
     node_parts = []
     panel_parts = []
     comp_parts = []
