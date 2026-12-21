@@ -436,3 +436,144 @@ def test_panel_device_memory_message_names_the_largest_fit(monkeypatch):
     # The hint is exact: the named size fits and one more panel does not.
     assert panel_gpu.required_bytes(largest, "float32", **options) <= free
     assert panel_gpu.required_bytes(largest + 1, "float32", **options) > free
+
+
+# ------------------------------------------------------------------ query cost and count
+@pytest.mark.gpu
+def test_free_device_bytes_uses_one_driver_query_and_one_stats_read(monkeypatch):
+    """The free device memory query reads the driver once and the allocator counters once."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    import torch
+
+    dev = panel_gpu.resolve_device(None)
+    # Initialize CUDA and the caching allocator, and keep a cached block.
+    holding = torch.zeros(1024 * 1024, device=dev)
+    del holding
+    free, _ = torch.cuda.mem_get_info(dev)
+    expected = int(free) + max(
+        int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)), 0
+    )
+    counts = {"mem_get_info": 0, "stats": 0, "nested": 0, "reserved": 0, "allocated": 0}
+    real_info = torch.cuda.mem_get_info
+    real_stats = torch.cuda.memory_stats
+    real_nested = torch.cuda.memory_stats_as_nested_dict
+    real_reserved = torch.cuda.memory_reserved
+    real_allocated = torch.cuda.memory_allocated
+
+    def info(*args, **kwargs):
+        counts["mem_get_info"] += 1
+        return real_info(*args, **kwargs)
+
+    def stats(*args, **kwargs):
+        counts["stats"] += 1
+        return real_stats(*args, **kwargs)
+
+    def nested(*args, **kwargs):
+        counts["nested"] += 1
+        return real_nested(*args, **kwargs)
+
+    def reserved(*args, **kwargs):
+        counts["reserved"] += 1
+        return real_reserved(*args, **kwargs)
+
+    def allocated(*args, **kwargs):
+        counts["allocated"] += 1
+        return real_allocated(*args, **kwargs)
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", info)
+    monkeypatch.setattr(torch.cuda, "memory_stats", stats)
+    monkeypatch.setattr(torch.cuda, "memory_stats_as_nested_dict", nested)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", reserved)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", allocated)
+
+    value = panel_gpu.free_device_bytes()
+    assert value == expected
+    assert counts["mem_get_info"] == 1
+    assert counts["reserved"] == 0 and counts["allocated"] == 0
+    assert counts["stats"] + counts["nested"] == 1
+
+
+def test_memory_query_scope_reuses_one_query_and_requeries_after(monkeypatch):
+    """One query serves the checks of a scope, and the next scope reads the memory again."""
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    called = []
+    values = iter([10**6, 1])
+
+    def free(device=None):
+        called.append(True)
+        return next(values)
+
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", free)
+    n = 300
+    # float32 fits in 1 MB (4 * n^2 * 2 = 720000), float64 does not (1440000).
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with validation._memory_query_scope():
+            validation.check_solve_memory(n, "vlm", dtype="float32")
+            validation.check_solve_memory(n, "vlm", dtype="float64")
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages) == 1 and "1440000 bytes" in messages[0]
+    assert len(called) == 1
+    # The next scope queries the new memory state (1 B) and warns for float32 too.
+    with pytest.warns(RuntimeWarning, match="device memory"):
+        with validation._memory_query_scope():
+            validation.check_solve_memory(n, "vlm", dtype="float32")
+    assert len(called) == 2
+
+
+@pytest.mark.gpu
+def test_one_device_memory_query_per_llt_sweep(monkeypatch):
+    """A linear lifting-line sweep on the GPU reads the free device memory at most once."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.gpu import memory as gpu_memory
+
+    monkeypatch.setattr(gpu, "_device", "auto")
+    called = []
+    real = gpu_memory.free_device_bytes
+
+    def count(device=None):
+        called.append(True)
+        return real(device)
+
+    monkeypatch.setattr(gpu_memory, "free_device_bytes", count)
+    wing = vt.LiftingSurface(
+        name="W", semi_span=5.0, sweep_le=np.radians(30.0),
+        sections=[vt.WingSection(y_frac=0.0, chord=1.5), vt.WingSection(y_frac=1.0, chord=0.6)],
+    )
+    settings = vt.SolverSettings(solver_type="linear", n_panels=80)
+    results = vt.analyze_sweep(wing, np.linspace(-4.0, 12.0, 33), V_inf=30.0, settings=settings)
+    assert results[0].details["dispatch"]["device"] == "gpu"
+    assert len(called) <= 1
+
+
+@pytest.mark.gpu
+def test_one_device_memory_query_per_solve(monkeypatch):
+    """A single lifting-line solve on the GPU reads the free device memory once."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.gpu import memory as gpu_memory
+    from ventorum.solvers.factory import make_solver
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    called = []
+    real = gpu_memory.free_device_bytes
+
+    def count(device=None):
+        called.append(True)
+        return real(device)
+
+    monkeypatch.setattr(gpu_memory, "free_device_bytes", count)
+    wing = vt.LiftingSurface(
+        name="W", semi_span=5.0, sweep_le=np.radians(30.0),
+        sections=[vt.WingSection(y_frac=0.0, chord=1.5), vt.WingSection(y_frac=1.0, chord=0.6)],
+    )
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    settings = vt.SolverSettings(solver_type="linear", n_panels=40)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    result = make_solver("linear").solve(aircraft, condition, settings)
+    assert result.details["dispatch"]["device"] == "gpu"
+    assert len(called) == 1
+

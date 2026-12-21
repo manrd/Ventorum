@@ -365,7 +365,11 @@ def free_device_bytes(device=None) -> int:
     """Return the device bytes that PyTorch can still use.
 
     The value is the free memory of the driver plus the memory that the
-    PyTorch caching allocator holds but does not use.
+    PyTorch caching allocator holds but does not use. One driver query
+    gives the free memory. When PyTorch has started CUDA and the caching
+    allocator is active, one nested statistics read gives the reserved and
+    allocated counters: the flat dictionaries of ``memory_reserved`` and
+    ``memory_allocated`` are not built.
 
     Parameters
     ----------
@@ -377,11 +381,21 @@ def free_device_bytes(device=None) -> int:
     int
         Usable device memory in bytes.
     """
+    import os
+
     import torch
 
     dev = resolve_device(device)
+    # Read the allocator state before mem_get_info, which can start CUDA.
+    caching = (torch.cuda.is_initialized()
+               and os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING", "").strip() in ("", "0"))
     free, _ = torch.cuda.mem_get_info(dev)
-    cached = int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev))
+    cached = 0
+    if caching:
+        stats = torch.cuda.memory_stats_as_nested_dict(dev)
+        reserved = int(stats.get("reserved_bytes", {}).get("all", {}).get("current", 0))
+        allocated = int(stats.get("allocated_bytes", {}).get("all", {}).get("current", 0))
+        cached = reserved - allocated
     return int(free) + max(cached, 0)
 
 
