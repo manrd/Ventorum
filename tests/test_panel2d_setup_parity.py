@@ -29,6 +29,7 @@ from collections import OrderedDict
 
 import numpy as np
 import pytest
+import scipy.linalg
 import torch
 
 from ventorum.airfoil.geometry import AirfoilShape
@@ -590,6 +591,159 @@ def test_cache_is_safe_with_threads(empty_cache):
         th.join()
     assert not errors
     assert empty_cache["hits"] + empty_cache["builds"] == 48
+
+
+def test_free_air_cache_refuses_an_invalid_lu_factor(monkeypatch):
+    """A cached factor with an invalid pivot is not used: the entry is removed and the error names the matrix."""
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    coords = AirfoilShape.naca("0012", n_points=81).coords
+    layout = sv.panel_layout([coords])
+    lu, psi = cp._free_air_matrices(coords, layout)
+    key = next(iter(cp._free_air))
+    bad_pivots = lu[1].copy()
+    bad_pivots[3] = -1
+    cp._free_air[key] = ((lu[0], bad_pivots), psi)
+    with pytest.raises(np.linalg.LinAlgError, match=r"invalid \(pivot index"):
+        cp._free_air_matrices(coords, layout)
+    assert key not in cp._free_air
+    again, _ = cp._free_air_matrices(coords, layout)
+    _assert_identical(again[0], lu[0])
+    _assert_identical(again[1], lu[1])
+
+
+def test_lu_pivot_check_accepts_a_valid_factor_and_refuses_a_zero_diagonal():
+    """The pivot check passes a LAPACK factor and names the row of a zero diagonal of U."""
+    A = np.array([[4.0, 3.0, 2.0], [3.0, 4.0, 3.0], [2.0, 3.0, 4.0]])
+    lu = scipy.linalg.lu_factor(A)
+    sv.check_lu_pivots(lu[0], lu[1], "the test matrix")
+    bad = lu[0].copy()
+    bad[1, 1] = 0.0
+    with pytest.raises(np.linalg.LinAlgError, match=r"zero or non-finite diagonal: .*U\[1, 1\] = 0.0"):
+        sv.check_lu_pivots(bad, lu[1], "the test matrix")
+
+
+def _corrupt_zero_based_pivots(real):
+    """Return a lu_factor wrapper that returns 0-based pivots with the first entry equal to n."""
+
+    def corrupt(a, *args, **kwargs):
+        lu, piv = real(a, *args, **kwargs)
+        n = lu.shape[-1]
+        bad = np.ones_like(piv)
+        bad[0] = n
+        return lu, bad
+
+    return corrupt
+
+
+def test_scipy_lu_paths_declare_the_zero_based_pivot_base(monkeypatch):
+    """A corrupt 0-based pivot array with an entry equal to n is refused on each scipy LU path."""
+    coords = AirfoilShape.naca("0012", n_points=81).coords
+    layout = sv.panel_layout([coords])
+    monkeypatch.setattr(scipy.linalg, "lu_factor", _corrupt_zero_based_pivots(scipy.linalg.lu_factor))
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        cp._free_air_matrices(coords, layout)
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        solve_inviscid(coords, [0.0], backend="numpy")
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        cp.build_coupling_system(coords, 2.0, height=1.0)
+
+
+def test_free_air_cache_hit_declares_the_zero_based_pivot_base(monkeypatch):
+    """A corrupt 0-based pivot array with an entry equal to n is refused on a cache hit and the entry is removed."""
+    coords = AirfoilShape.naca("0012", n_points=81).coords
+    layout = sv.panel_layout([coords])
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    lu, psi = cp._free_air_matrices(coords, layout)
+    key = next(iter(cp._free_air))
+    bad = np.ones_like(lu[1])
+    bad[0] = lu[0].shape[-1]
+    cp._free_air[key] = ((lu[0], bad), psi)
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        cp._free_air_matrices(coords, layout)
+    assert key not in cp._free_air
+
+
+def test_batched_lu_factor_error_names_the_matrix_and_row():
+    """The error of a batched factor reports the row inside the failing matrix, not a flat index."""
+    factor = np.broadcast_to(np.eye(4), (2, 4, 4)).copy()
+    factor[1, 2, 2] = 0.0
+    pivots = np.broadcast_to(np.arange(1, 5), (2, 4))
+    with pytest.raises(np.linalg.LinAlgError, match=r"U\[2, 2\] = 0\.0") as err:
+        sv.check_lu_pivots(factor, pivots, "the test batch", base=1)
+    msg = str(err.value)
+    assert "matrix 1" in msg and "U[6, 6]" not in msg
+
+
+def test_torch_checked_solve_keeps_the_bits_of_solve():
+    """A valid torch solve keeps the bits of torch.linalg.solve (the check is read only)."""
+    A = torch.tensor([[2.0, 1.0], [1.0, 3.0]], dtype=torch.float64)
+    rhs = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    assert torch.equal(sv._torch_checked_solve(A, rhs, "the test matrix"), torch.linalg.solve(A, rhs))
+
+
+def test_torch_checked_solve_names_an_invalid_pivot(monkeypatch):
+    """The oneMKL pivot error becomes a LinAlgError with the matrix name and the invalid pivot."""
+    A = torch.eye(4, dtype=torch.float64)
+    rhs = torch.ones(4, dtype=torch.float64)
+
+    def fail(a, b):
+        raise RuntimeError("Pivots given to lu_solve must all be greater or equal to 1")
+
+    monkeypatch.setattr(torch.linalg, "solve", fail)
+    monkeypatch.setattr(torch.linalg, "lu_factor",
+                        lambda a: (torch.eye(4, dtype=torch.float64), torch.tensor([1, 2, 0, 4])))
+    with pytest.raises(np.linalg.LinAlgError, match="free-air inviscid influence matrix") as err:
+        sv._torch_checked_solve(A, rhs, "the free-air inviscid influence matrix (5 nodes)")
+    assert "pivot index" in str(err.value) and "Pivots given to lu_solve" in str(err.value)
+
+
+def test_torch_checked_solve_lets_a_cuda_out_of_memory_pass_unchanged(monkeypatch):
+    """A CUDA out-of-memory error keeps its type: the memory fallback of the solvers must see it."""
+    A = torch.eye(4, dtype=torch.float64)
+    rhs = torch.ones(4, dtype=torch.float64)
+
+    def fail(a, b):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 1 GiB")
+
+    def no_diagnostic(a):
+        raise AssertionError("the diagnostic factorization must not run for a device error")
+
+    monkeypatch.setattr(torch.linalg, "solve", fail)
+    monkeypatch.setattr(torch.linalg, "lu_factor", no_diagnostic)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="CUDA out of memory") as err:
+        sv._torch_checked_solve(A, rhs, "the free-air inviscid influence matrix (5 nodes)")
+    assert type(err.value) is torch.cuda.OutOfMemoryError
+
+
+def test_torch_checked_solve_reports_a_singular_matrix_with_the_pivot_detail():
+    """A singular matrix gives a LinAlgError that names the matrix and the zero pivot of the diagnostic."""
+    A = torch.tensor([[1.0, 2.0], [2.0, 4.0]], dtype=torch.float64)
+    rhs = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    with pytest.raises(np.linalg.LinAlgError, match="the test matrix") as err:
+        sv._torch_checked_solve(A, rhs, "the test matrix")
+    msg = str(err.value)
+    assert "singular" in msg
+    assert "torch.linalg.lu_factor: U[2,2] is zero" in msg
+
+
+def test_inviscid_torch_path_keeps_the_lu_on_one_thread(monkeypatch):
+    """The inviscid torch solve runs under the one-thread LU context (the same rule as the batch)."""
+    seen = []
+    real = torch.linalg.solve
+
+    def spy(a, b):
+        seen.append(torch.get_num_threads())
+        return real(a, b)
+
+    monkeypatch.setattr(torch.linalg, "solve", spy)
+    old = torch.get_num_threads()
+    try:
+        torch.set_num_threads(max(2, old))
+        solve_inviscid(AirfoilShape.naca("0012", n_points=81), [0.0, 4.0], backend="torch", device="cpu")
+    finally:
+        torch.set_num_threads(old)
+    assert seen and set(seen) == {1}
 
 
 # ---------------------------------------------------------------------------

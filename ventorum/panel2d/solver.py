@@ -33,6 +33,7 @@ reference chord of a flapped section).
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 from collections import OrderedDict
@@ -884,6 +885,58 @@ def _assembly_unchanged() -> bool:
             and all(ns.get(name) == value for ns, name, value in _ASSEMBLY_CONSTANTS))
 
 
+def check_lu_pivots(factor, pivots, name: str, *, base: int | None = None) -> None:
+    """Raise ``numpy.linalg.LinAlgError`` when an LU factorization is invalid, naming the matrix.
+
+    A valid LAPACK LU factorization has one pivot per row, each in the
+    index range of the caller, a finite factor and a nonzero diagonal of U.
+    A near-singular matrix can give a zero pivot; a corrupted or raced pivot
+    buffer can hold a value out of the range. The check does not change the
+    factor or the solve: it only refuses to use or cache an invalid one.
+
+    Parameters
+    ----------
+    factor : np.ndarray
+        LU factor, shape (..., n, n).
+    pivots : np.ndarray
+        Pivot indices of the factor, shape (..., n).
+    name : str
+        Name of the matrix in the error message.
+    base : int or None
+        Smallest valid pivot index of the factorization convention.
+        ``scipy.linalg.lu_factor`` returns 0-based indices (pass 0); torch
+        returns the LAPACK-style 1-based indices unchanged (pass 1). None
+        (default) reads the convention from the array: a pivot equal to n
+        can only be 1-based. A caller that knows its convention passes the
+        base, so a corrupt array cannot change the reading.
+    """
+    n = factor.shape[-1]
+    piv = np.asarray(pivots)
+    if base is None:
+        base = 1 if piv.size and piv.max() >= n else 0
+    diag = np.diagonal(factor, axis1=-2, axis2=-1)
+    bad_piv = piv.shape != factor.shape[:-1] or bool(np.any(piv < base)) or bool(np.any(piv > base + n - 1))
+    bad_diag = bool(np.any(diag == 0.0)) or not bool(np.all(np.isfinite(diag)))
+    if bad_piv or bad_diag:
+        which = "pivot index" if bad_piv else "zero or non-finite diagonal"
+        value = f"pivots in [{piv.min()}, {piv.max()}]" if piv.size else "an empty pivot array"
+        if bad_piv:
+            value += f" outside [{base}, {base + n - 1}]"
+        if bad_diag:
+            flat = diag.ravel()
+            k = int(np.flatnonzero(flat == 0.0)[0]) if np.any(flat == 0.0) else int(np.argmax(~np.isfinite(flat)))
+            index = np.unravel_index(k, diag.shape)
+            row = int(index[-1])
+            value += f", U[{row}, {row}] = {float(diag[index])!r}"
+            if diag.ndim > 1:
+                batch = tuple(int(v) for v in index[:-1])
+                label = str(batch[0]) if len(batch) == 1 else str(batch)
+                value += f" in matrix {label}"
+        raise np.linalg.LinAlgError(
+            f"The LU factorization of {name} is invalid ({which}: {value}). "
+            "The matrix is singular or its factor is corrupt. Refactor the matrix or report it.")
+
+
 def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     """Return :func:`system_matrix`, from a bounded cache for numpy float64 nodes.
 
@@ -1292,6 +1345,99 @@ def solve_inviscid(
     )
 
 
+_LU_RUNTIME_ERROR_MARKERS = (
+    "pivots given to lu_solve",
+    "lu_factor",
+    "lu_solve",
+    "singular",
+    "diagonal element",
+)
+
+
+def _is_linear_algebra_runtime_error(exc: RuntimeError) -> bool:
+    """Return True when a torch ``RuntimeError`` reports a linear-algebra failure, not a device error.
+
+    The oneMKL LU solve and the torch LAPACK wrappers can raise a plain
+    ``RuntimeError`` beside ``torch.linalg.LinAlgError``. A device error,
+    such as a CUDA out-of-memory error, does not name a linear-algebra or
+    pivot failure. Its type must stay unchanged so that the callers can
+    fall back to host memory.
+
+    Parameters
+    ----------
+    exc : RuntimeError
+        Exception from a linear solve.
+
+    Returns
+    -------
+    bool
+        True when the message names a linear-algebra or pivot failure.
+    """
+    text = str(exc).lower()
+    return any(marker in text for marker in _LU_RUNTIME_ERROR_MARKERS)
+
+
+def _torch_checked_solve(A, rhs, name: str):
+    """Solve ``A X = rhs`` with torch under the one-thread CPU LU context.
+
+    A near-singular matrix can make the LU factorization of oneMKL return
+    an invalid pivot, and its ``lu_solve`` then raises an unclear error
+    ("Pivots given to lu_solve must all be greater or equal to 1"); torch
+    can also raise a linear-algebra error for a singular matrix. Such a
+    linear-algebra failure is turned into a ``numpy.linalg.LinAlgError``
+    that names the matrix; a diagnostic factorization states the invalid
+    pivot, the zero diagonal or its own linear-algebra error. Any other
+    runtime error, for example a CUDA out-of-memory error or another device
+    error, passes through unchanged so that the memory fallback of the
+    callers can see it. The method and the precision do not change, and a
+    solve with valid pivots keeps the bits of ``torch.linalg.solve``.
+
+    Parameters
+    ----------
+    A : torch.Tensor
+        Matrix, shape (..., n, n).
+    rhs : torch.Tensor
+        Right-hand side, shape (..., n) or (..., n, k).
+    name : str
+        Name of the matrix in the error message.
+
+    Returns
+    -------
+    torch.Tensor
+        Solution, the shape of ``rhs``.
+    """
+    import torch
+
+    from ventorum.utils.parallel import _panel2d_lu
+
+    def linear_solve_error(exc):
+        """Return the LinAlgError of a linear-algebra failure, with the diagnostic LU factorization."""
+        detail = ""
+        try:
+            factor, pivots = torch.linalg.lu_factor(A)
+        except RuntimeError as diag_exc:
+            if not isinstance(diag_exc, torch.linalg.LinAlgError) and not _is_linear_algebra_runtime_error(diag_exc):
+                raise
+            detail = f" Diagnostic LU factorization: {diag_exc}"
+        else:
+            try:
+                check_lu_pivots(factor.detach().cpu().numpy(), pivots.detach().cpu().numpy(), name, base=1)
+            except np.linalg.LinAlgError as bad:
+                detail = f" {bad}"
+        return np.linalg.LinAlgError(f"The linear solve of {name} failed ({exc}).{detail}")
+
+    ctx = _panel2d_lu() if A.device.type == "cpu" else contextlib.nullcontext()
+    with ctx:
+        try:
+            return torch.linalg.solve(A, rhs)
+        except torch.linalg.LinAlgError as exc:
+            raise linear_solve_error(exc) from exc
+        except RuntimeError as exc:
+            if not _is_linear_algebra_runtime_error(exc):
+                raise
+            raise linear_solve_error(exc) from exc
+
+
 def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot", pivot=None,
                     sigma=None, x_ref=None, chord_ref=None, moment_ref=None,
                     backend="numpy", device=None, dtype=None, _allow_clockwise=False, _lift_only=False):
@@ -1359,9 +1505,11 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         rhs = full_rhs(rhs, layout, columns=True)
         if xp is np:
             lu = scipy.linalg.lu_factor(A)
+            check_lu_pivots(lu[0], lu[1], f"the free-air inviscid influence matrix ({nn + layout.n_bodies} nodes)",
+                            base=0)
             sol = scipy.linalg.lu_solve(lu, rhs)
         else:
-            sol = xp.linalg.solve(A, rhs)
+            sol = _torch_checked_solve(A, rhs, f"the free-air inviscid influence matrix ({nn + layout.n_bodies} nodes)")
         a_rad = np.radians(alphas)
         if xp is np:
             ca, sa = np.cos(a_rad), np.sin(a_rad)
@@ -1389,7 +1537,9 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         if xp is np:
             sol = np.linalg.solve(A, rhs[..., None])[..., 0]
         else:
-            sol = xp.linalg.solve(A, rhs.unsqueeze(-1)).squeeze(-1)
+            sol = _torch_checked_solve(A, rhs.unsqueeze(-1),
+                                       f"the ground-effect inviscid influence matrix ({nn + layout.n_bodies} nodes)"
+                                       ).squeeze(-1)
         gamma = sol[:, :nn]
         if _lift_only:
             return _loads(xp, gamma, nodes, ref, layout, chord_ref, x_ref, None, True, lift_only=True)

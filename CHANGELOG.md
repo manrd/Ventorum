@@ -472,6 +472,16 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
+  or on CUDA, and a float32 caller of `newton_solve`) now stops at a
+  tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,
+  above the measured converged float32 residual of the test workloads),
+  and the result reason states the floor when it applies. A smaller
+  requested tolerance made the convergence of a float32 case depend on
+  the host CPU arithmetic. More float32 cases converge (62 workload
+  cases: 45 instead of 33 on the CPU and 47 instead of 40 on CUDA, none
+  lost), and the loads of cases that converged before change by at most
+  3e-7 in Cl. Float64 results do not change.
 - The memory warning of a solve uses the dense work space that the solver
   really builds, on the unknown count after the symmetry fold: about 2,
   7, 11 and 4 float64 n-by-n matrices for `vlm`, `linear`, `nonlinear`
@@ -633,6 +643,11 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The inviscid 2D solve checks the LU factors of its influence matrix
+  for an invalid pivot before a factor is cached or used (free air and
+  ground), and gives an error that names the matrix. A GPU
+  out-of-memory error of the PyTorch solve keeps its type, so the memory
+  fallback of the solvers sees it.
 - Large GPU lattice and lifting-line solves no longer fail with "an
   illegal memory access" or give wrong values: Warp stores the byte
   stride of an array dimension as a 32-bit integer, and one case of the

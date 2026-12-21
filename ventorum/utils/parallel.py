@@ -381,31 +381,41 @@ def _panel2d_plan(n_tasks: int, workers: int | None = None) -> ParallelPlan:
 
 
 _panel2d_lock = threading.Lock()
+_local_lu = threading.local()
 
 
 @contextlib.contextmanager
 def _panel2d_lu():
     """Keep torch CPU LU on one thread for bitwise agreement across case splits.
 
-    A multi-threaded LU can sum in a different order. An existing caller
-    can have its own OpenMP limit. Save and restore it on that same
-    thread, also when two callers finish in a different order.
+    A multi-threaded LU can sum in a different order, and it can return
+    invalid pivots for a near-singular float32 matrix. The context is
+    re-entrant: nested calls set the count once and restore it at the last
+    exit. The thread count of torch is thread-local (torch 2.6), so each
+    thread saves and restores its own value; the lock serialises the access
+    for torch versions with a process-wide count.
     """
     try:
         import torch
     except ImportError:  # pragma: no cover - torch is a dependency
         yield
         return
-    with _panel2d_lock:
-        previous = torch.get_num_threads()
-        if previous != 1:
-            torch.set_num_threads(1)
+    depth = getattr(_local_lu, "depth", 0)
+    if depth == 0:
+        with _panel2d_lock:
+            _local_lu.previous = torch.get_num_threads()
+            if _local_lu.previous != 1:
+                torch.set_num_threads(1)
+    _local_lu.depth = depth + 1
     try:
         yield
     finally:
-        if previous != 1:
-            with _panel2d_lock:
-                torch.set_num_threads(previous)
+        _local_lu.depth = depth
+        if depth == 0:
+            previous, _local_lu.previous = _local_lu.previous, None
+            if previous != 1:
+                with _panel2d_lock:
+                    torch.set_num_threads(previous)
 
 
 def _panel2d_parallel_rows() -> bool:

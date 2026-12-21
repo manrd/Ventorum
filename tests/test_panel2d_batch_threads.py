@@ -82,6 +82,32 @@ def test_cpu_float32_batch_stays_within_the_float32_floors():
 
 
 @pytest.mark.slow
+def test_cpu_float32_batch_repeats_are_stable():
+    """The CPU float32 batch finishes without a linear-algebra error and gives the same bits many times.
+
+    Regression guard for the intermittent LU error of the float32 batch (a
+    near-singular Newton matrix can give an invalid pivot). Vary the outer
+    torch thread count between the repeats, as a full test suite does.
+    """
+    cases = [ViscousCase(coordinates=c.coordinates, alpha=c.alpha, Re=c.Re, tol=1e-6) for c in _cases()]
+    old = torch.get_num_threads()
+    first = None
+    try:
+        for k in range(8):
+            torch.set_num_threads((1, 4, 12, 2)[k % 4])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                r = solve_viscous_batch(cases, device="cpu", dtype=torch.float32)
+            assert np.all(r.converged), r.reason
+            got = [(x.converged, x.Cl, x.Cd, x.Cm, x.residual, x.iterations) for x in r]
+            if first is None:
+                first = got
+            assert got == first, k
+    finally:
+        torch.set_num_threads(old)
+
+
+@pytest.mark.slow
 def test_cpu_float64_batch_is_bit_identical_across_outer_thread_counts():
     """The float64 CPU batch result does not depend on the torch thread count outside the call."""
     old = torch.get_num_threads()

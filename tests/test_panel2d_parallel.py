@@ -258,6 +258,29 @@ def test_overlapping_lu_contexts_restore_each_caller():
         assert before == after
 
 
+def test_nested_lu_context_sets_one_thread_once_and_restores_at_the_outer_exit():
+    """Nested entries keep one torch thread inside and restore the saved count after the outer exit."""
+    old = torch.get_num_threads()
+    try:
+        torch.set_num_threads(max(2, old))
+        saved = torch.get_num_threads()
+        assert saved >= 2
+        seen = []
+        with par._panel2d_lu():
+            seen.append(torch.get_num_threads())
+            with par._panel2d_lu():
+                seen.append(torch.get_num_threads())
+                with par._panel2d_lu():
+                    seen.append(torch.get_num_threads())
+            seen.append(torch.get_num_threads())
+            assert par._local_lu.depth == 1
+        assert seen == [1, 1, 1, 1]
+        assert par._local_lu.depth == 0
+        assert torch.get_num_threads() == saved
+    finally:
+        torch.set_num_threads(old)
+
+
 def test_unmeasured_worker_count_does_not_enable_parallel_rows(cpu_plan):
     plan = par.ParallelPlan(2, 1, "user")
     assert par._run_panel2d_cases(lambda _: par._panel2d_parallel_rows(), [0, 1], plan) == [False, False]
