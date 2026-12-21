@@ -18,6 +18,8 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.utils import tenuon_parity_store as _store
+
 #: Round-off bound of the kernel parity checks: 64 * eps * 64 (about 9.1e-13),
 #: a wide margin over the measured errors of the small fixed cases.
 _EPS = float(np.finfo(np.float64).eps)
@@ -549,20 +551,28 @@ def check_names() -> list[str]:
     return sorted(_CHECKS)
 
 
+def _record_matches(record: Any, result: Any) -> bool:
+    """Return True when *record* has the version, capability key and checks of *result*."""
+    if not isinstance(record, dict):
+        return False
+    return (
+        isinstance(record.get("parity_ok"), bool)
+        and record.get("capability_key") == result.capability_key
+        and record.get("version") == result.version
+        and record.get("checks") == check_names()
+    )
+
+
 def _record_valid(record: Any) -> bool:
     """Return True when *record* belongs to the current capability set and build."""
-    if not isinstance(record, dict) or not bool(record.get("parity_ok")):
+    if not isinstance(record, dict) or record.get("parity_ok") is not True:
         return False
     from ventorum.utils import tenuon as tp
 
     result = tp.probe()
     if not result.ok:
         return False
-    return (
-        record.get("capability_key") == result.capability_key
-        and record.get("version") == result.version
-        and record.get("checks") == check_names()
-    )
+    return _record_matches(record, result)
 
 
 def profile_record_valid() -> bool:
@@ -635,31 +645,74 @@ def failure_text(record: dict[str, Any]) -> str:
     return "; ".join(parts) or "unknown error"
 
 
-def _save_active_profile(record: dict[str, Any]) -> None:
+def _record_for_storage(record: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of *record* with the reason text of a failed record."""
+    payload = dict(record)
+    if not payload.get("parity_ok") and not payload.get("reason"):
+        payload["reason"] = failure_text(payload)
+    return payload
+
+
+def _save_active_profile(record: dict[str, Any]) -> bool:
     """Store the parity record in the active profile file when one exists (schema 4 keys)."""
     from ventorum.hardware import profile
 
     if profile.active_profile() is None:
-        return
+        return False
     raw = profile.read_profile()
     if not isinstance(raw, dict) or raw.get("schema") not in profile.ACCEPTED_SCHEMAS:
-        return
+        return False
     settings = raw.setdefault("settings", {})
     measurements = raw.setdefault("measurements", {})
     if not isinstance(settings, dict) or not isinstance(measurements, dict):
-        return
+        return False
+    payload = _record_for_storage(record)
     settings["tenuon"] = {
-        "parity_ok": bool(record["parity_ok"]),
-        "capability_key": record["capability_key"],
-        "version": record["version"],
-        "checks": list(record["checks"]),
+        "parity_ok": bool(payload["parity_ok"]),
+        "capability_key": payload["capability_key"],
+        "version": payload["version"],
+        "checks": list(payload["checks"]),
     }
-    measurements["tenuon"] = dict(record)
-    profile.save_profile(raw)
+    measurements["tenuon"] = payload
+    try:
+        profile.save_profile(raw)
+    except OSError as exc:
+        _store.warn_write_failed(profile.profile_path(), exc)
+        return False
+    return True
+
+
+def _save_parity_file(record: dict[str, Any]) -> bool:
+    """Store the parity record in ``tenuon_parity.json`` (without an active profile)."""
+    payload = _record_for_storage(record)
+    entry = {
+        "version": payload.get("version"),
+        "capability_key": payload.get("capability_key"),
+        "fingerprint": _store.machine_fingerprint(),
+        "record": payload,
+    }
+    try:
+        return _store.save_entry("cpu", entry)
+    except Exception as exc:  # noqa: BLE001 - a record write never fails the solve
+        _store.warn_write_failed(_store.parity_file_path(), exc)
+        return False
+
+
+def _save_record(record: dict[str, Any]) -> bool:
+    """Store *record* in the active profile when one exists, else in the parity file."""
+    from ventorum.hardware import profile
+
+    if profile.active_profile() is not None:
+        return _save_active_profile(record)
+    return _save_parity_file(record)
 
 
 def ensure_parity() -> dict[str, Any]:
     """Return a valid parity record, or run the check once and record it.
+
+    Without an active machine profile, the record is stored in
+    ``tenuon_parity.json`` in the configuration folder. With an active
+    profile, the record goes to the profile (schema 4 keys).
 
     Raises
     ------
@@ -688,6 +741,11 @@ def ensure_parity() -> dict[str, Any]:
         if _record_valid(cand):
             _last_record = cand
             return cand
+    else:
+        cand = _store.load_entry("cpu", result.version, result.capability_key)
+        if _record_valid(cand):
+            _last_record = cand
+            return cand
     if getattr(_parity_local, "running", False):
         raise RuntimeError("The Tenuon parity check is already in progress.")
     _parity_local.running = True
@@ -700,7 +758,7 @@ def ensure_parity() -> dict[str, Any]:
             "The tenuon parity check failed on this machine: " + failure_text(record)
         )
     _last_record = record
-    _save_active_profile(record)
+    _save_record(record)
     return record
 
 
@@ -717,6 +775,7 @@ def remember(record: Any) -> bool:
 
 
 def reset_cache() -> None:
-    """Forget the in-process parity record (for tests and tools)."""
+    """Forget the in-process parity record and the parity file cache (for tests and tools)."""
     global _last_record
     _last_record = None
+    _store.reset_cache()

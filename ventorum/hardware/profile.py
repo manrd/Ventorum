@@ -131,6 +131,11 @@ def reset_profile_cache() -> None:
         _cached = None
         _cached_loaded = False
         _loaded_mtime_ns = None
+    import sys
+
+    store = sys.modules.get("ventorum.utils.tenuon_parity_store")
+    if store is not None:
+        store.reset_cache()
 
 
 def _profile_mtime_ns() -> int | None:

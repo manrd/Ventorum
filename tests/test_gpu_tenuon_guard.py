@@ -9,13 +9,16 @@ the reason when the capability check fails or the parity record is absent.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.machinery
 import inspect
+import json
 import os
 import subprocess
 import sys
 import types
+import warnings
 from pathlib import Path
 
 import pytest
@@ -63,9 +66,31 @@ def _fake_tenuon(monkeypatch, *, backends=("cpu", "cuda"), cuda=True, cusolver=T
     return module, ops
 
 
+def _caps_key(capabilities) -> str:
+    """Return the short stable hash of a Tenuon capability set used to key the parity file."""
+    text = json.dumps(capabilities if isinstance(capabilities, dict) else {}, sort_keys=True, default=str)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _ok_report(meta, ok=True):
+    """Return a complete GPU parity report for *meta*."""
+    families = {name: {"ok": bool(ok), "worst": {}, "cases": {}} for name in (
+        "lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
+    return {
+        "ok": bool(ok), "version": meta["version"], "gpu": meta["gpu"],
+        "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
+        "worst": {}, "families": families,
+        "errors": [] if ok else ["lattice.normal_free: relative error 1.0e-3 > tolerance 1.0e-11"],
+        "seconds": 0.0,
+    }
+
+
 @pytest.fixture
-def tenuon_env(monkeypatch):
+def tenuon_env(monkeypatch, tmp_path):
     """Reset the GPU and Tenuon probes and make the profile settings controllable."""
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile_mod.reset_profile_cache()
     settings: dict = {}
 
     def fake(*keys, default=None):
@@ -89,7 +114,8 @@ def tenuon_env(monkeypatch):
     monkeypatch.setattr(gpu, "_kernels", "auto")
     monkeypatch.setattr(gpu, "_warned", set())
     monkeypatch.setattr(profile_mod, "tuned_setting", fake)
-    return settings
+    yield settings
+    profile_mod.reset_profile_cache()
 
 
 def _all_families_ok():
@@ -333,7 +359,7 @@ def test_manual_tenuon_stale_record_runs_the_check_again(tenuon_env, monkeypatch
 
 
 def test_manual_tenuon_selection_works_with_autotune_disabled(tenuon_env, monkeypatch, tmp_path):
-    """A manual selection reads the parity record from the profile file when autotuning is disabled."""
+    """With autotuning disabled the record goes to the parity file and no profile is created."""
     from ventorum.gpu import tenuon_parity
     from ventorum.hardware import detector
 
@@ -345,12 +371,7 @@ def test_manual_tenuon_selection_works_with_autotune_disabled(tenuon_env, monkey
     try:
         meta = _capable(tenuon_env, monkeypatch)
         calls = []
-        report = {
-            "ok": True, "version": meta["version"], "gpu": meta["gpu"],
-            "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
-            "worst": {}, "families": {name: {"ok": True} for name in tenuon_parity.FAMILIES},
-            "errors": [], "seconds": 1.0,
-        }
+        report = _ok_report(meta)
 
         def check(families=None, device=None, record=True):
             calls.append(record)
@@ -363,7 +384,14 @@ def test_manual_tenuon_selection_works_with_autotune_disabled(tenuon_env, monkey
         assert calls == [True]
         assert gpu.get_kernel_backend() == "tenuon"
         assert gpu.kernel_backend("lattice") == "tenuon"
-        assert profile_mod.read_profile()["settings"]["gpu"]["tenuon"]["parity"] == "ok"
+        assert not (tmp_path / "machine_profile.json").exists()
+        assert profile_mod.active_profile() is None
+        data = json.loads((tmp_path / "tenuon_parity.json").read_text(encoding="utf-8"))
+        assert data["gpu"]["record"]["parity"] == "ok"
+        assert data["gpu"]["version"] == meta["version"]
+        assert data["gpu"]["capability_key"] == _caps_key(meta["capabilities"])
+        assert data["gpu"]["fingerprint"] == "test-fingerprint"
+        assert data["gpu"]["gpu"] == meta["gpu"]
         # The recorded result is used again: a second selection does not run the check again.
         gpu.set_kernel_backend("tenuon")
         assert calls == [True]
@@ -402,19 +430,122 @@ def test_record_tenuon_parity_writes_the_profile_record(tmp_path, monkeypatch):
                    "families": {name: {"ok": True} for name in tenuon_parity.FAMILIES if name != "vjp"}}
         saved = tenuon_parity.record_tenuon_parity(partial)
         assert saved["parity"] == "failed" and "did not cover every kernel family" in saved["errors"][-1]
-        # Without a profile, a minimal schema 4 profile of this machine is written.
+        # Without an active profile the record goes to tenuon_parity.json; no profile is written.
         prof.profile_path().unlink()
         prof.reset_profile_cache()
         report["ok"] = True
         report["errors"] = []
         report["families"] = {name: {"ok": True} for name in tenuon_parity.FAMILIES}
         saved = tenuon_parity.record_tenuon_parity(report)
-        data = prof.read_profile()
-        assert data["schema"] == prof.SCHEMA_VERSION == 4
-        assert data["fingerprint"] == "test-fingerprint"
-        assert data["settings"]["gpu"]["tenuon"] == saved and saved["parity"] == "ok"
+        assert not prof.profile_path().exists()
+        assert prof.active_profile() is None
+        parity_path = tmp_path / "tenuon_parity.json"
+        data = json.loads(parity_path.read_text(encoding="utf-8"))
+        entry = data["gpu"]
+        assert entry["version"] == "0.7.0"
+        assert entry["capability_key"] == _caps_key(report["capabilities"])
+        assert entry["fingerprint"] == "test-fingerprint"
+        assert entry["gpu"] == "Test GPU"
+        assert entry["record"] == saved and saved["parity"] == "ok"
     finally:
         prof.reset_profile_cache()
+
+
+def test_gpu_parity_record_file_without_profile_reads_once(tenuon_env, monkeypatch, tmp_path):
+    """Without an active profile the GPU record goes to tenuon_parity.json and is reused."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    report = _ok_report(meta)
+    record = tenuon_parity.record_tenuon_parity(report)
+    parity_path = tmp_path / "tenuon_parity.json"
+    assert not (tmp_path / "machine_profile.json").exists()
+    assert profile_mod.active_profile() is None
+    assert parity_path.exists()
+    data = json.loads(parity_path.read_text(encoding="utf-8"))
+    entry = data["gpu"]
+    assert entry["version"] == meta["version"]
+    assert entry["capability_key"] == _caps_key(meta["capabilities"])
+    assert entry["fingerprint"] == "test-fingerprint"
+    assert entry["gpu"] == meta["gpu"]
+    assert entry["record"] == record and record["parity"] == "ok"
+
+    # A new process reads the stored record and does not run the check again.
+    profile_mod.reset_profile_cache()
+    state, reason, found = gpu._tenuon_record_state()
+    assert state == "ok" and reason is None and found == record
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append(record)
+        return report
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    gpu.set_kernel_backend("tenuon")
+    assert calls == []
+    assert gpu.get_kernel_backend() == "tenuon"
+    assert not (tmp_path / "machine_profile.json").exists()
+
+    # A stale entry is no record: the selection runs the check again and replaces the file.
+    data = json.loads(parity_path.read_text(encoding="utf-8"))
+    data["gpu"]["capability_key"] = "0000000000000000"
+    parity_path.write_text(json.dumps(data), encoding="utf-8")
+    profile_mod.reset_profile_cache()
+    state, _, _ = gpu._tenuon_record_state()
+    assert state in ("missing", "stale")
+
+    def writing_check(families=None, device=None, record=True):
+        calls.append(record)
+        if record:
+            tenuon_parity.record_tenuon_parity(report)
+        return report
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", writing_check)
+    gpu.set_kernel_backend("tenuon")
+    assert calls == [True]
+    data = json.loads(parity_path.read_text(encoding="utf-8"))
+    assert data["gpu"]["capability_key"] == _caps_key(meta["capabilities"])
+    assert not (tmp_path / "machine_profile.json").exists()
+
+    # An unreadable file is no record: the check runs again and replaces the file.
+    parity_path.write_text("{not json", encoding="utf-8")
+    profile_mod.reset_profile_cache()
+    state, _, _ = gpu._tenuon_record_state()
+    assert state in ("missing", "stale")
+    gpu.set_kernel_backend("tenuon")
+    assert calls == [True, True]
+    data = json.loads(parity_path.read_text(encoding="utf-8"))
+    assert data["gpu"]["record"]["parity"] == "ok"
+    assert not (tmp_path / "machine_profile.json").exists()
+
+
+def test_gpu_parity_file_write_failure_keeps_memory(tenuon_env, monkeypatch, tmp_path):
+    """A failed parity file write warns once and keeps the record in memory."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    target = tmp_path / "tenuon_parity.json"
+
+    def no_replace(src, dst):
+        raise PermissionError("read-only configuration folder")
+
+    monkeypatch.setattr(os, "replace", no_replace)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        record = tenuon_parity.record_tenuon_parity(_ok_report(meta))
+        again = tenuon_parity.record_tenuon_parity(_ok_report(meta))
+    assert record["parity"] == "ok" and again == record
+    text = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(text) == 1
+    assert "tenuon_parity.json" in text[0]
+    assert not target.exists()
+    state, _, found = gpu._tenuon_record_state()
+    assert state == "ok" and found == record
+    assert not (tmp_path / "machine_profile.json").exists()
 
 
 def test_step_backend_routes_the_tenuon_lattice_steps(tenuon_env, monkeypatch):
