@@ -776,19 +776,26 @@ def _measure_kernel_backend(quick: bool, say) -> tuple[str | None, dict[str, Any
                         continue
                     raise
                 seconds[name] = {}
-                for family, n, nc in _KERNEL_BACKEND_CASES:
-                    wing = vt.LiftingSurface(name="TuningWing", semi_span=5.0, sections=[
-                        vt.WingSection(y_frac=0.0, chord=1.6), vt.WingSection(y_frac=1.0, chord=0.9)])
-                    ac = vt.Aircraft(name="TuningWing", surfaces=[wing])
-                    st = vt.SolverSettings(solver_type=family, n_panels=n, n_chord=nc)
-                    solver = solvers[family]()
-                    cond = vt.FlightCondition(V_inf=30.0)
-                    alphas = np.radians(np.linspace(-4.0, 10.0, _KERNEL_BACKEND_SWEEP))
+                try:
+                    for family, n, nc in _KERNEL_BACKEND_CASES:
+                        wing = vt.LiftingSurface(name="TuningWing", semi_span=5.0, sections=[
+                            vt.WingSection(y_frac=0.0, chord=1.6), vt.WingSection(y_frac=1.0, chord=0.9)])
+                        ac = vt.Aircraft(name="TuningWing", surfaces=[wing])
+                        st = vt.SolverSettings(solver_type=family, n_panels=n, n_chord=nc)
+                        solver = solvers[family]()
+                        cond = vt.FlightCondition(V_inf=30.0)
+                        alphas = np.radians(np.linspace(-4.0, 10.0, _KERNEL_BACKEND_SWEEP))
 
-                    def fn(solver=solver, ac=ac, cond=cond, st=st, alphas=alphas):
-                        return solver.solve_sweep(ac, cond, st, alphas)
+                        def fn(solver=solver, ac=ac, cond=cond, st=st, alphas=alphas):
+                            return solver.solve_sweep(ac, cond, st, alphas)
 
-                    seconds[name][f"{family}_{n}"] = _time_warm(fn, reps, warm)
+                        seconds[name][f"{family}_{n}"] = _time_warm(fn, reps, warm)
+                except (RuntimeError, ValueError) as exc:
+                    if name != "tenuon":
+                        raise
+                    del seconds[name]
+                    tenuon_note = f"Tenuon timing failed ({type(exc).__name__})."
+                    continue
     finally:
         gpu.set_kernel_backend(old_kernels)
         gpu.set_device(old_dev)

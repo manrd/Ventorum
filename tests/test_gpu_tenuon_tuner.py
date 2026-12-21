@@ -127,6 +127,31 @@ def test_tuner_tenuon_not_timed_when_parity_failed(gpu_doubles, monkeypatch):
     assert meas["tenuon_record"]["parity"] == "failed"
 
 
+@pytest.mark.parametrize("error", [RuntimeError("CUDA error: out of memory"), ValueError("bad shape")])
+def test_tuner_tenuon_timing_error_skips_the_candidate(gpu_doubles, monkeypatch, error):
+    """An error inside a Tenuon timing call drops Tenuon and keeps the incumbent backend."""
+    say = []
+    state = gpu_doubles
+    calls = {"tenuon": 0}
+
+    def timed(fn, reps, warm=0.5):
+        if state["kb"] == "tenuon":
+            calls["tenuon"] += 1
+            if calls["tenuon"] > 1:
+                raise error
+            return 0.1
+        return state["times"][state["kb"]]
+
+    monkeypatch.setattr(tuner, "_time_warm", timed)
+    choice, meas = tuner._measure_kernel_backend(True, say.append)
+    assert choice == "warp"
+    assert calls["tenuon"] == 2
+    assert set(meas["seconds"]) == {"warp", "torch"}
+    assert "tenuon" not in meas["seconds"]
+    assert "Tenuon" in meas["tenuon_reason"]
+    assert state == {"kb": "auto", "dev": "cpu", "times": state["times"]}
+
+
 def test_tuner_runs_the_parity_check_once_without_writing_a_profile(gpu_doubles, monkeypatch):
     """A missing record runs the parity check (not recorded to the file by the timing step)."""
     say = []
