@@ -490,7 +490,7 @@ symmetric.
 | --- | --- | --- |
 | vlm | 2 | 16 |
 | linear | 4 | 32 |
-| nonlinear | 11 | 88 |
+| nonlinear | 2 | 16 |
 | panel3d | 4 | 32 |
 
 The counts come from the code, from the arrays that are alive together at the
@@ -506,12 +506,12 @@ peak, not from a fit:
   the limit, and the batch warns with its own count of 7 per case. The
   warning of either path is conservative when the work space is not larger
   than the limit, and the solve continues (owner decision: warn and solve).
-- `nonlinear`: the velocity tensor (3), the two velocity contractions `vn`
-  and `va` (2), the two Jacobian terms `dwxn` and `dalpha` (2), the two
-  products of the Jacobian and the Jacobian itself (3). The code count is 10,
-  but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
-  the estimate was exact, not an upper bound. One more matrix keeps it an
-  upper bound.
+- `nonlinear`: the Jacobian and its LU copy. The solve works in blocks of
+  target rows (block size `_LLT_BLOCK_ROWS` in `ventorum.solvers.core`): it
+  evaluates a block of the velocity tensor, builds the Jacobian rows and the
+  state vectors block by block, and does not keep the full velocity tensor
+  or the Newton temporaries. The block and the state vectors grow with n,
+  not with n squared, so the count is 2.
 - `panel3d`: the largest measured group is the Trefftz strip terms (about 3.5
   n-by-n arrays: the distance matrix, its denominator and the two returned
   arrays), next to the body system, its work copy (the LU factors), the wake

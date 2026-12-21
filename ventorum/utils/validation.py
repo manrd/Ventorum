@@ -711,12 +711,12 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   matrices of the cases and their LU copy). The single count is the entry
 #:   of ``DENSE_WORK_MATRICES``; ``DENSE_WORK_MATRICES_BATCH`` adds the batch
 #:   count.
-#: * ``nonlinear``: the velocity tensor (3), ``vn`` and ``va`` (2), ``dwxn``
-#:   and ``dalpha`` (2), the two products and the Jacobian (3) in
-#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The code count is 10,
-#:   but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
-#:   the estimate was exact, not an upper bound. One more matrix keeps it an
-#:   upper bound.
+#: * ``nonlinear``: the Jacobian and its LU copy in
+#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The solve works in
+#:   blocks of target rows (block size ``_LLT_BLOCK_ROWS``) and keeps the
+#:   velocity tensor, ``vn``, ``va``, ``dwxn``, ``dalpha`` and their
+#:   temporaries block by block only. The block and the state vectors grow
+#:   with n, not with n squared, so the count is 2.
 #: * ``panel3d``: at the measured peak, the Trefftz strip terms of
 #:   :func:`ventorum.panel3d.post._trefftz_strip_terms` hold about 3.5 n-by-n
 #:   arrays (the distance matrix, its denominator and the two returned
@@ -729,7 +729,7 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 DENSE_WORK_MATRICES = {
     "vlm": 2,
     "linear": 4,
-    "nonlinear": 11,
+    "nonlinear": 2,
     "panel3d": 4,
 }
 
