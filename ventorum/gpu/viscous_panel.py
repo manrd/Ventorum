@@ -141,9 +141,12 @@ class ViscousPanelSolver(PanelSolver):
             self._trim_factors((0, need))
             free = gpu.free_device_bytes(self._gpu_device)
             if need > free:
-                raise MemoryError(
-                    f"The V2 panel solve needs about {need / 2**20:.1f} MiB, "
-                    f"but only {free / 2**20:.1f} MiB is free on {self._gpu_device}."
+                # The CPU retry of the panel solve takes this error: a short
+                # device memory warns and solves on the CPU, it does not refuse.
+                raise DeviceMemoryShort(
+                    f"The V2 panel solve with {n} panels",
+                    need, free, self._gpu_device,
+                    hint="Use a coarser mesh or a GPU with more memory.",
                 )
             store = _active_matrix_store()
             if store is not None:

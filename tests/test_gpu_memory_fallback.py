@@ -366,6 +366,57 @@ def test_v2_strip_source_response_falls_back_to_the_cpu(monkeypatch):
 
 
 @pytest.mark.gpu
+def test_v2_device_check_falls_back_to_the_cpu(monkeypatch):
+    """A short device memory at the V2 panel check retries on the CPU.
+
+    The V2 check counts the dense source response besides the panel solve.
+    The free memory is short only inside that check, so the earlier checks
+    pass and only the V2 estimate is short. The solve must warn and give the
+    result of a CPU run of the same case, bit for bit (it must not refuse).
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.gpu import viscous_panel
+    from ventorum.viscous.alpha_correction import solve_viscous
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    real_free = panel_gpu.free_device_bytes
+    flag = {"on": False}
+
+    def short_in_check(device=None):
+        return 1 if flag["on"] else real_free(device)
+
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", short_in_check)
+    orig_check = viscous_panel.ViscousPanelSolver._check_gpu_memory
+
+    def check(self, *args, **kwargs):
+        flag["on"] = getattr(self, "_strip_owner", None) is None
+        try:
+            return orig_check(self, *args, **kwargs)
+        finally:
+            flag["on"] = False
+
+    monkeypatch.setattr(viscous_panel.ViscousPanelSolver, "_check_gpu_memory", check)
+    wing = _wing(n_panels=4)
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(2.0))
+    settings = vt.SolverSettings(n_panels=4, n_chord=6, spacing="uniform", panel_backend="gpu")
+    try:
+        with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+            result = solve_viscous(wing, condition, settings, None, model="panel3d", coupling="v2_strip_ibl")
+        dispatch = result.details["dispatch"]
+        assert dispatch["device"] == "cpu"
+        assert "device memory short" in dispatch["reason"] and "V2 panel solve" in dispatch["reason"]
+        cpu_settings = vt.SolverSettings(n_panels=4, n_chord=6, spacing="uniform",
+                                         panel_backend=dispatch["backend"])
+        cpu = solve_viscous(wing, condition, cpu_settings, None, model="panel3d", coupling="v2_strip_ibl")
+        np.testing.assert_array_equal(result.details["cp"], cpu.details["cp"])
+        assert result.totals.CL == cpu.totals.CL
+        assert result.totals.CDi == cpu.totals.CDi
+    finally:
+        gpu.release()
+
+
+@pytest.mark.gpu
 def test_panel_device_memory_message_names_the_largest_fit(monkeypatch):
     """The message of the panel device check names the largest system that fits."""
     if not gpu.available():
