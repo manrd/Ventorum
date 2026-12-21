@@ -1,0 +1,336 @@
+"""The nonlinear lifting line keeps the host arrays bounded, block by block.
+
+The velocity tensor of a lifting-line case has shape (n, n, 3). The blockwise
+solve evaluates a block of target rows at a time and keeps only the Jacobian
+and its LU copy as number-by-number arrays. Every result field must stay
+bit-identical to the full-tensor path.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import subprocess
+import sys
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum.aero.system import freestream_direction, ground_plane_from_condition
+from ventorum.solvers import core
+from ventorum.solvers.factory import make_solver
+
+FOLD_DEG = np.array([-30., -20., -14., -10., -6., -2., 2., 6., 10., 12., 13., 14., 16., 18., 20., 22., 25., 30.])
+FOLD_CL = np.array([-1.0, -0.9, -0.7, -0.5, -0.3, -0.05, 0.25, 0.6, 1.0, 1.2, 1.25, 0.6, 0.55, 0.55, 0.6, 0.7, 0.9, 1.1])
+
+
+def _linear_airfoil():
+    return vt.LinearAirfoil(a0=2.0 * np.pi, alpha_L0=0.0)
+
+
+def _wing(n_panels: int, airfoil=None, twist: float = 0.0, sweep_deg: float = 0.0):
+    af = _linear_airfoil() if airfoil is None else airfoil
+    return vt.LiftingSurface(
+        name="Wing",
+        semi_span=4.0,
+        sweep_le=np.radians(sweep_deg),
+        sections=[vt.WingSection(0.0, 1.5, airfoil=af), vt.WingSection(1.0, 0.8, twist=twist, airfoil=af)],
+        n_panels=n_panels,
+    )
+
+
+def _stall_polar():
+    a_deg = np.linspace(-12.0, 30.0, 85)
+    a_rad = np.radians(a_deg)
+    a_s = np.radians(12.0)
+    slope = 2.0 * np.pi
+    cl = np.where(a_rad <= a_s, slope * a_rad, slope * a_s - 1.5 * (a_rad - a_s))
+    cd = np.where(a_rad <= a_s, 0.01 + 0.005 * a_rad**2, 0.01 + 0.005 * a_s**2 + 0.4 * (a_rad - a_s))
+    return vt.TabulatedAirfoil(name="StallPolar12", alpha=a_rad, Cl_data=cl, Cd_data=cd, Re=1e6)
+
+
+def _fold_airfoil():
+    return vt.TabulatedAirfoil(name="fold", alpha=np.radians(FOLD_DEG), Cl_data=FOLD_CL,
+                               Cd_data=0.01 + 0.02 * FOLD_CL**2)
+
+
+def _assert_same(a, b, path: str = "root", seen: set | None = None) -> None:
+    """Assert that *a* and *b* have the same fields and the same bits."""
+    if seen is None:
+        seen = set()
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        assert isinstance(a, np.ndarray) and isinstance(b, np.ndarray), path
+        assert a.dtype == b.dtype and a.shape == b.shape, path
+        assert np.array_equal(a, b, equal_nan=True), path
+        return
+    if isinstance(a, (float, np.floating)) or isinstance(b, (float, np.floating)):
+        assert isinstance(a, (float, np.floating)) and isinstance(b, (float, np.floating)), path
+        assert (a == b) or (np.isnan(a) and np.isnan(b)), path
+        return
+    if a is None or b is None or isinstance(a, (bool, int, str, np.integer, np.bool_)) or isinstance(
+            b, (bool, int, str, np.integer, np.bool_)):
+        assert type(a) is type(b) and a == b, path
+        return
+    if isinstance(a, dict):
+        assert isinstance(b, dict) and set(a) == set(b), path
+        for key in a:
+            if key in ("lattice", "loads", "ground"):
+                continue
+            _assert_same(a[key], b[key], f"{path}[{key!r}]", seen)
+        return
+    if isinstance(a, (list, tuple)):
+        assert type(a) is type(b) and len(a) == len(b), path
+        for j, (x, y) in enumerate(zip(a, b)):
+            _assert_same(x, y, f"{path}[{j}]", seen)
+        return
+    if dataclasses.is_dataclass(a):
+        assert type(a) is type(b), path
+        key = (id(a), id(b))
+        if key in seen:
+            return
+        seen.add(key)
+        for field in dataclasses.fields(a):
+            if field.name in ("execution_time", "lattice", "loads", "ground"):
+                continue
+            _assert_same(getattr(a, field.name), getattr(b, field.name), f"{path}.{field.name}", seen)
+        return
+    if hasattr(a, "__dict__"):
+        assert type(a) is type(b), path
+        _assert_same(vars(a), vars(b), path, seen)
+        return
+    raise AssertionError(f"Unsupported comparison at {path}: {type(a).__name__}")
+
+
+@pytest.mark.parametrize("case", ["plain", "swept", "ground", "beta", "rates", "stall"])
+def test_blockwise_nonlinear_solve_matches_full_tensor_bits(case):
+    """The blockwise solve gives the same bits as the explicit full-tensor solve."""
+    p = 20
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, use_symmetry=True, max_iterations=60)
+    airfoil = _stall_polar() if case == "stall" else None
+    wing = _wing(p, airfoil=airfoil, twist=-0.04, sweep_deg=12.0 if case == "swept" else 0.0)
+    alpha = np.radians(17.0) if case == "stall" else np.radians(2.5)
+    beta = 0.12 if case == "beta" else 0.0
+    rates = dict(p=0.05, q=-0.02, r=0.03) if case == "rates" else {}
+    h = 1.5 if case == "ground" else None
+    condition = vt.FlightCondition(V_inf=40.0, alpha=alpha, beta=beta, h=h, **rates)
+    use_sym = case not in ("beta", "rates")
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    solver = make_solver("nonlinear")
+    rp = ac.moment_reference()
+    lattice = solver.build(ac, settings, condition, None, rp)
+    ground = ground_plane_from_condition(lattice, condition, rp) if h is not None else None
+    umap = core._unknown_map(lattice, condition, ground, use_sym)
+    wd = freestream_direction(condition.alpha, condition.beta)
+    Vt = core.llt_velocity_tensors(lattice, umap, wd[None, :], [ground])[0]
+    ref = core.solve_llt_nonlinear(lattice, condition, ground, use_symmetry=use_sym, Vt=Vt)
+    out = core.solve_llt_nonlinear(lattice, condition, ground, use_symmetry=use_sym)
+    for x, y in zip(ref[:2], out[:2]):
+        np.testing.assert_array_equal(x, y)
+    info_ref, info_out = ref[2], out[2]
+    assert info_ref.converged == info_out.converged
+    assert info_ref.iterations == info_out.iterations
+    assert info_ref.symmetric == info_out.symmetric
+    assert info_ref.residual_history == info_out.residual_history
+    np.testing.assert_array_equal(info_ref.v_control, info_out.v_control)
+
+
+@pytest.mark.parametrize("block", [1, 3, 17])
+def test_small_block_size_keeps_every_field_bit_identical(monkeypatch, block):
+    """A small block size changes the block boundaries only, not the output."""
+    p = 20
+    wing = _wing(p, airfoil=_stall_polar(), twist=-0.04, sweep_deg=8.0)
+    condition = vt.FlightCondition(V_inf=40.0, alpha=np.radians(17.0), beta=0.05)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, use_symmetry=False, max_iterations=60)
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    solver = make_solver("nonlinear")
+    rp = ac.moment_reference()
+    lattice = solver.build(ac, settings, condition, None, rp)
+    umap = core._unknown_map(lattice, condition, None, False)
+    wd = freestream_direction(condition.alpha, condition.beta)
+    Vt = core.llt_velocity_tensors(lattice, umap, wd[None, :], [None])[0]
+    ref = core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=False, Vt=Vt)
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", block)
+    out = core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=False)
+    for x, y in zip(ref[:2], out[:2]):
+        np.testing.assert_array_equal(x, y)
+    assert ref[2].converged == out[2].converged
+    assert ref[2].iterations == out[2].iterations
+    assert ref[2].residual_history == out[2].residual_history
+    np.testing.assert_array_equal(ref[2].v_control, out[2].v_control)
+
+
+def test_nonlinear_solve_does_not_build_the_full_velocity_tensor(monkeypatch):
+    """The blockwise solve does not call the full-tensor builder."""
+    import ventorum.solvers.nonlinear as nonlinear
+
+    wing = _wing(20, airfoil=_stall_polar(), twist=-0.03)
+    condition = vt.FlightCondition(V_inf=35.0, alpha=np.radians(10.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=20, max_iterations=40)
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    solver = make_solver("nonlinear")
+    rp = ac.moment_reference()
+    lattice = solver.build(ac, settings, condition, None, rp)
+    assert hasattr(core, "_LLT_BLOCK_ROWS") and int(core._LLT_BLOCK_ROWS) > 0
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("llt_velocity_tensors must not be called")
+
+    monkeypatch.setattr(core, "llt_velocity_tensors", forbidden)
+    if hasattr(nonlinear, "llt_velocity_tensors"):
+        monkeypatch.setattr(nonlinear, "llt_velocity_tensors", forbidden)
+    g, alpha, info = solver.solve_circulation(lattice, condition, settings, None, None)
+    assert g.shape == (lattice.n_panels,) and alpha.shape == (lattice.n_strips,) and info.converged
+
+
+def test_single_ground_sideslip_and_rates_paths_match_between_block_sizes(monkeypatch):
+    """The single solve paths give the same bits with two block sizes."""
+    p = 16
+    wing = _wing(p, airfoil=_stall_polar(), twist=-0.02)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, max_iterations=50)
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    solver = make_solver("nonlinear")
+    conditions = [
+        vt.FlightCondition(V_inf=35.0, alpha=np.radians(6.0)),
+        vt.FlightCondition(V_inf=35.0, alpha=np.radians(6.0), h=3.0),
+        vt.FlightCondition(V_inf=35.0, alpha=np.radians(6.0), beta=0.08),
+        vt.FlightCondition(V_inf=35.0, alpha=np.radians(6.0), p=0.02, r=-0.01),
+    ]
+    for condition in conditions:
+        monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 64)
+        default = solver.solve(ac, condition, settings)
+        monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 2)
+        small = solver.solve(ac, condition, settings)
+        _assert_same(default, small)
+
+
+def test_sweep_and_batch_match_between_block_sizes(monkeypatch):
+    """The sweep and the batch paths give the same bits with two block sizes."""
+    p = 16
+    wing = _wing(p, airfoil=_stall_polar())
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=p, max_iterations=60)
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    solver = make_solver("nonlinear")
+    alphas = np.radians(np.array([0.0, 4.0, 8.0, 12.0]))
+    cond = vt.FlightCondition(V_inf=30.0)
+    rp = ac.moment_reference()
+    lattice = solver.build(ac, settings, cond, None, rp)
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=float(a)) for a in alphas]
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 64)
+    sweep_ref = solver.solve_sweep(ac, cond, settings, alphas)
+    batch_ref = solver.solve_batch(lattice, conditions, settings, ac.S_ref, ac.b_ref, ac.c_ref)
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 2)
+    sweep_small = solver.solve_sweep(ac, cond, settings, alphas)
+    batch_small = solver.solve_batch(lattice, conditions, settings, ac.S_ref, ac.b_ref, ac.c_ref)
+    for a, b, c, d in zip(sweep_ref, sweep_small, batch_ref, batch_small):
+        _assert_same(a, b)
+        _assert_same(c, d)
+
+
+def test_seeded_and_hysteresis_paths_match_between_block_sizes(monkeypatch):
+    """The seeded and hysteresis passes give the same bits with two block sizes."""
+    fold = vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=4.0, sections=[
+        vt.WingSection(0.0, 1.0, airfoil=_fold_airfoil()),
+        vt.WingSection(1.0, 1.0, airfoil=_fold_airfoil())])])
+    fold.compute_reference_values()
+    solver = make_solver("nonlinear")
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=12, max_iterations=80, tolerance=1e-8)
+    seeded_settings = settings.clone()
+    seeded_settings.asymmetric_seed = 0.1
+    alphas = np.radians(np.array([6.0, 10.0, 14.0, 18.0]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 64)
+        seeded_ref = solver.solve(fold, vt.FlightCondition(V_inf=30.0, alpha=np.radians(14.0)), seeded_settings)
+        hyst_ref = solver.solve_sweep(fold, vt.FlightCondition(V_inf=30.0), settings, alphas, hysteresis=True)
+        monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 3)
+        seeded_small = solver.solve(fold, vt.FlightCondition(V_inf=30.0, alpha=np.radians(14.0)), seeded_settings)
+        hyst_small = solver.solve_sweep(fold, vt.FlightCondition(V_inf=30.0), settings, alphas, hysteresis=True)
+    _assert_same(seeded_ref, seeded_small)
+    _assert_same(hyst_ref, hyst_small)
+
+
+_MEASURE_CHILD = """
+import gc
+import os
+import tracemalloc
+import warnings
+
+os.environ["VENTORUM_DEVICE"] = "cpu"
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import ventorum as vt
+from ventorum.aero.system import freestream_direction
+from ventorum.solvers import core
+from ventorum.solvers.factory import make_solver
+
+target = {target!r}
+mode = {mode!r}
+af = vt.LinearAirfoil(a0=2.0 * np.pi, alpha_L0=0.0)
+condition = vt.FlightCondition(V_inf=50.0, alpha=np.radians(2.0))
+
+
+def wing(count):
+    return vt.LiftingSurface(
+        semi_span=5.0,
+        sections=[vt.WingSection(0.0, 2.0, airfoil=af), vt.WingSection(1.0, 1.0, airfoil=af)],
+        n_panels=count,
+    )
+
+
+vt.analyze(wing(8), condition=condition, settings=vt.SolverSettings(solver_type="nonlinear", n_panels=8))
+settings = vt.SolverSettings(solver_type="nonlinear", n_panels=target, max_iterations=10)
+ac = vt.Aircraft(surfaces=[wing(target)])
+ac.compute_reference_values()
+solver = make_solver("nonlinear")
+ref_point = ac.moment_reference()
+lattice = solver.build(ac, settings, condition, None, ref_point)
+umap = core._unknown_map(lattice, condition, None, True)
+wake_dir = freestream_direction(condition.alpha, condition.beta)
+gc.collect()
+tracemalloc.start()
+if mode == "old":
+    Vt = core.llt_velocity_tensors(lattice, umap, wake_dir[None, :], [None])[0]
+    core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=True, Vt=Vt)
+else:
+    core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=True)
+peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+print("RESULT", umap.n, peak)
+"""
+
+
+def _measure_host_peak(target: int, mode: str) -> tuple[int, int]:
+    code = _MEASURE_CHILD.format(target=target, mode=mode)
+    env = dict(os.environ, VENTORUM_DEVICE="cpu")
+    tree = str(Path(vt.__file__).resolve().parents[1])
+    env["PYTHONPATH"] = tree + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=600)
+    line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")), None)
+    assert line is not None, proc.stderr[-2000:]
+    _, n, peak = line.split()
+    return int(n), int(peak)
+
+
+@pytest.mark.slow
+def test_blockwise_solve_host_memory_is_bounded():
+    """The old full-tensor path needs at least four times the new host memory.
+
+    The new bound is two dense matrices (16 bytes per unknown squared: J and
+    its LU copy); the old path keeps the velocity tensor and its temporaries.
+    """
+    target = 1000
+    n_old, old_peak = _measure_host_peak(target, "old")
+    n_new, new_peak = _measure_host_peak(target, "new")
+    assert n_old == n_new == target
+    assert old_peak >= 4 * new_peak, (old_peak, new_peak, old_peak / new_peak)
+    assert old_peak >= 4 * 16 * n_new**2, (old_peak, 64 * n_new**2)
+    assert new_peak <= 24 * n_new**2, new_peak

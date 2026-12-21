@@ -909,6 +909,64 @@ def test_gpu_nonlinear_lifting_line_past_stall_follows_the_cpu_branch(gpu_device
 
 
 @pytest.mark.gpu
+def test_gpu_nonlinear_fallback_stall_18_deg_is_blockwise_and_equals_cpu(gpu_device, monkeypatch):
+    """The GPU fallback of the stalling polar at 18 deg uses the blockwise CPU solve.
+
+    The wing and the polar are the study case: tapered wing, root chord 2 m,
+    tip chord 1 m, twist -0.05 rad, polar stalling at 12 deg, alpha 18 deg,
+    symmetric, float32 GPU. The GPU hands the case to the CPU. A small block
+    size makes the CPU fallback use several blocks.
+    """
+    from ventorum.solvers import core
+    import ventorum.solvers.nonlinear as nonlinear
+
+    a_deg = np.linspace(-12.0, 30.0, 85)
+    a_rad = np.radians(a_deg)
+    a_s = np.radians(12.0)
+    slope = 2.0 * np.pi
+    cl = np.where(a_rad <= a_s, slope * a_rad, slope * a_s - 1.5 * (a_rad - a_s))
+    cd = np.where(a_rad <= a_s, 0.01 + 0.005 * a_rad**2,
+                  0.01 + 0.005 * a_s**2 + 0.4 * (a_rad - a_s))
+    polar = vt.TabulatedAirfoil(name="StallPolar12", alpha=a_rad, Cl_data=cl, Cd_data=cd, Re=1e6)
+    wing = vt.LiftingSurface(
+        name="BenchWing",
+        semi_span=5.0,
+        sections=[vt.WingSection(y_frac=0.0, chord=2.0, x_le=0.0, airfoil=polar),
+                  vt.WingSection(y_frac=1.0, chord=1.0, x_le=0.25, twist=-0.05, airfoil=polar)],
+    )
+    condition = vt.FlightCondition(V_inf=50.0, alpha=np.radians(18.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=32, use_symmetry=True)
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 7)
+    gpu.set_device("cpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ref = vt.analyze(wing, condition=condition, settings=settings)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("llt_velocity_tensors must not be called by the CPU fallback")
+
+    monkeypatch.setattr(core, "llt_velocity_tensors", forbidden)
+    if hasattr(nonlinear, "llt_velocity_tensors"):
+        monkeypatch.setattr(nonlinear, "llt_velocity_tensors", forbidden)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        new = vt.analyze(wing, condition=condition, settings=settings)
+    dispatch = new.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "solved again on the cpu" in dispatch["reason"]
+    np.testing.assert_array_equal(new.details["gamma"], ref.details["gamma"])
+    np.testing.assert_array_equal(new.spanwise[0].alpha_eff, ref.spanwise[0].alpha_eff)
+    assert new.converged == ref.converged
+    assert new.iterations == ref.iterations
+    assert new.residual_history == ref.residual_history
+    for name in ("CL", "CDi", "Cm", "CD_total"):
+        np.testing.assert_allclose(getattr(new.totals, name), getattr(ref.totals, name), rtol=1e-7, atol=1e-9)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("tail", [False, True])
 @pytest.mark.parametrize("h,beta", [(None, 0.0), (1.0, 0.0), (None, 0.05)])
