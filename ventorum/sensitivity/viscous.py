@@ -126,7 +126,8 @@ def viscous_gradients(
     method : str
         Path of the partial derivatives.
     decambering : str
-        Decambering mode. ``"moment_only"`` and ``"fixed_lift"`` are refused.
+        Decambering mode. ``"two_variable"``, ``"moment_only"`` and
+        ``"fixed_lift"`` are refused in this stage.
     max_iter, tol, relaxation : int, float, float
         Settings of the coupling solve.
 
@@ -289,9 +290,9 @@ def _prepare_viscous(
 
     if decambering in ("moment_only", "fixed_lift"):
         raise GradientScopeError(
-            f"The V1 adjoint does not support decambering={decambering!r}. The lift-matching modes "
-            "('one_variable', 'two_variable') have a converged residual that the adjoint "
-            "differentiates; this mode does not. Use 'one_variable' or 'two_variable'.")
+            f"The V1 adjoint does not support decambering={decambering!r}. The converged "
+            "residual of the one-variable lift-matching mode ('one_variable') is differentiated "
+            "by the adjoint; this mode does not have that residual. Use decambering='one_variable'.")
     if decambering == "two_variable":
         raise GradientScopeError(
             "The V1 adjoint does not support two-variable decambering yet: the derivative of the "

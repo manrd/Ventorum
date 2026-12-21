@@ -181,6 +181,30 @@ def test_refused_inputs(kwargs: dict, text: str) -> None:
                      vlm_settings(), **opts)
 
 
+@pytest.mark.parametrize("mode", ["moment_only", "fixed_lift"])
+def test_decambering_refusal_names_only_one_variable(mode: str) -> None:
+    """The refusal message names one_variable only, not the refused two_variable mode."""
+    with pytest.raises(GradientScopeError) as info:
+        vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
+                     vlm_settings(), outputs=("CL",), wrt=("alpha",), coupling="v1",
+                     polars=make_stalling_polar(), decambering=mode)
+    message = str(info.value)
+    assert "one_variable" in message
+    assert "two_variable" not in message
+
+
+def test_viscous_gradients_docstring_refuses_all_three_decambering_modes() -> None:
+    """The viscous_gradients docstring lists two_variable with the refused modes."""
+    import inspect
+    from ventorum.sensitivity.viscous import viscous_gradients
+
+    doc = inspect.getdoc(viscous_gradients) or ""
+    start = doc.index("decambering : str")
+    paragraph = doc[start:].split("\n\n", 1)[0].replace("\n", " ")
+    assert "two_variable" in paragraph
+    assert "refused" in paragraph
+
+
 def test_docs_refuse_two_variable_decambering() -> None:
     """The gradients docstring and the theory page refuse two-variable decambering in this stage."""
     import inspect
