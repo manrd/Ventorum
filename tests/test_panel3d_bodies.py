@@ -1,0 +1,621 @@
+"""Tests of slender bodies in the 3D panel method (Ventorum-3DP).
+
+The tests cover the release rule (bodies alone and bodies clear of every
+lifting surface), the per-component loads and the Trefftz drag note, the
+half-mesh selection, the body trust and budget rules, the body clearance
+above the ground, the GPU parity of the body cases, and the agent tools.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum.aero.system import GroundPlane
+from ventorum.bodies import SlenderBody, check_body_clearance
+from ventorum.core.datatypes import (
+    Aircraft,
+    ControlSurface,
+    FlightCondition,
+    LiftingSurface,
+    SolverSettings,
+    WingSection,
+)
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
+from ventorum.core.trust import panel3d_mesh_checks
+from ventorum.panel3d.images import ground_plane_parameters
+
+_ALPHA = math.radians(4.0)
+_V_INF = 30.0
+_RHO = 1.225
+
+
+def _settings(**changes) -> SolverSettings:
+    """Return small 3D panel settings for the body tests."""
+    values = dict(solver_type="panel3d", n_panels=4, n_chord=4)
+    values.update(changes)
+    return SolverSettings(**values)
+
+
+def _condition(**changes) -> FlightCondition:
+    """Return the test flight condition [rad, m/s, kg/m^3]."""
+    values = dict(V_inf=_V_INF, alpha=_ALPHA, rho=_RHO)
+    values.update(changes)
+    return FlightCondition(**values)
+
+
+def _body(name: str = "Fuselage", **changes) -> SlenderBody:
+    """Return a spheroid body of length 6 m and diameter 1 m on the x axis."""
+    values = dict(
+        name=name,
+        x=[0.0, 3.0, 6.0],
+        width=[0.0, 1.0, 0.0],
+        height=[0.0, 1.0, 0.0],
+        profile="spheroid",
+    )
+    values.update(changes)
+    return SlenderBody(**values)
+
+
+def _wing(name: str = "Wing", z: float = 2.0, x: float = 0.0, y: float = 0.0) -> LiftingSurface:
+    """Return a rectangular symmetric wing of semi-span 2 m and chord 1 m."""
+    return LiftingSurface(
+        name=name,
+        semi_span=2.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0), WingSection(y_frac=1.0, chord=1.0)],
+        is_symmetric=True,
+        position=np.array([x, y, z]),
+    )
+
+
+def _aircraft(surfaces, bodies, **changes) -> Aircraft:
+    """Return an aircraft with the given surfaces and bodies."""
+    return Aircraft(name="A", surfaces=list(surfaces), bodies=list(bodies), **changes)
+
+
+def _body_references() -> dict:
+    """Return the reference values of the spheroid body mesh tests."""
+    return dict(S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0, ref_point=np.array([3.0, 0.0, 0.0]))
+
+
+# --------------------------------------------------------------------------
+# Item 1: release rule
+# --------------------------------------------------------------------------
+
+def test_analyze_body_alone():
+    """A body alone is solved by vt.analyze with the 3D panel method."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert result.converged
+    assert abs(result.totals.CL) < 1e-9
+    assert math.isfinite(result.totals.Cm)
+    mesh = result.details["mesh"]
+    assert result.details["cp"].shape[0] == mesh.panels.shape[0]
+    assert np.unique(mesh.component).size == 1
+
+
+def test_analyze_wing_with_clear_body():
+    """A body clear of the wing is solved and merged after the wing mesh."""
+    ac = _aircraft([_wing(z=2.0)], [_body()])
+    result = vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert result.converged
+    assert math.isfinite(result.totals.CL)
+    assert math.isfinite(result.totals.Cm)
+    mesh = result.details["mesh"]
+    assert np.unique(mesh.component).size == 2
+    assert result.details["cp"].shape[0] == mesh.panels.shape[0]
+    assert result.totals.trust is not None
+
+
+def test_analyze_wing_body_junction_is_refused():
+    """A wing that touches or enters a body is refused as a junction."""
+    ac = _aircraft([_wing(z=0.0)], [_body()])
+    with pytest.raises(ValidityError, match="junction") as exc:
+        vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert "Fuselage" in str(exc.value)
+    assert "Wing" in str(exc.value)
+
+
+def test_body_support_refuses_wing_touching_body_top_at_one_point():
+    """A wing that touches the body top at one point is refused by the support check."""
+    from ventorum.airfoil import airfoil
+    from ventorum.bodies import check_body_support
+
+    coords = np.asarray(airfoil("0012").coords)
+    lower = coords[coords[:, 1] <= 0.0]
+    lower = lower[np.argsort(lower[:, 0])]
+    xs = np.linspace(2.5, 3.5, 4001)
+    y_lower = np.interp(xs - 2.5, lower[:, 0], lower[:, 1])
+    body_top = 0.5 * np.sqrt(1.0 - ((xs - 3.0) / 3.0) ** 2)
+    z_touch = float(np.max(body_top - y_lower))
+    wing = _wing(z=z_touch, x=2.5)
+    ac = _aircraft([wing], [_body()])
+    with pytest.raises(ValidityError, match="junction") as exc:
+        check_body_support(ac, "panel3d")
+    assert "Fuselage" in str(exc.value)
+    assert "Wing" in str(exc.value)
+    with pytest.raises(ValidityError, match="junction"):
+        vt.analyze(ac, condition=_condition(), settings=_settings())
+
+
+# --------------------------------------------------------------------------
+# Item 2: loads, component loads and Trefftz note
+# --------------------------------------------------------------------------
+
+def test_component_loads_include_every_surface_and_body():
+    """Check the per-component forces, moments and coefficients of a wing and a body."""
+    ac = _aircraft([_wing(z=1.5)], [_body()])
+    result = vt.analyze(ac, condition=_condition(), settings=_settings())
+    loads = result.details["component_loads"]
+    assert len(loads) == 2
+    assert [load.name for load in loads] == ["Wing", "Fuselage"]
+    assert [load.kind for load in loads] == ["surface", "body"]
+    for load in loads:
+        assert np.asarray(load.force).shape == (3,)
+        assert np.asarray(load.moment).shape == (3,)
+        assert math.isfinite(load.CL) and math.isfinite(load.Cm)
+    body = loads[1]
+    assert np.linalg.norm(body.moment) > 0.0
+    assert abs(body.Cm) > 1e-4
+    # The component loads add up to the totals: forces [N], moments [N m] and coefficients.
+    force = sum(np.asarray(load.force) for load in loads)
+    moment = sum(np.asarray(load.moment) for load in loads)
+    q_inf = 0.5 * _RHO * _V_INF**2
+    alpha = _ALPHA
+    u_hat = np.array([math.cos(alpha), 0.0, math.sin(alpha)])
+    l_hat = np.array([-math.sin(alpha), 0.0, math.cos(alpha)])
+    y_hat = np.cross(l_hat, u_hat)
+    s_ref, b_ref, c_ref = ac.S_ref, ac.b_ref, ac.c_ref
+    assert float(force @ l_hat) / (q_inf * s_ref) == pytest.approx(result.totals.CL, abs=1e-10)
+    assert float(force @ u_hat) / (q_inf * s_ref) == pytest.approx(result.totals.CDi_nearfield, abs=1e-10)
+    assert float(force @ y_hat) / (q_inf * s_ref) == pytest.approx(result.totals.CY, abs=1e-10)
+    assert -moment[0] / (q_inf * s_ref * b_ref) == pytest.approx(result.totals.Cl, abs=1e-10)
+    assert moment[1] / (q_inf * s_ref * c_ref) == pytest.approx(result.totals.Cm, abs=1e-10)
+    assert -moment[2] / (q_inf * s_ref * b_ref) == pytest.approx(result.totals.Cn, abs=1e-10)
+    for load_name, total_name in (("CL", "CL"), ("CD_pressure", "CDi_nearfield"), ("CY", "CY"),
+                                  ("Cl", "Cl"), ("Cm", "Cm"), ("Cn", "Cn")):
+        assert sum(getattr(load, load_name) for load in loads) == pytest.approx(
+            getattr(result.totals, total_name), abs=1e-10
+        )
+
+
+def test_component_loads_of_a_body_alone_and_no_wake():
+    """A body alone has one component load and no Trefftz induced drag (it has no wake)."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(), settings=_settings())
+    loads = result.details["component_loads"]
+    assert len(loads) == 1
+    assert loads[0].name == "Fuselage" and loads[0].kind == "body"
+    assert result.totals.CDi == 0.0
+    assert loads[0].CL == pytest.approx(result.totals.CL, abs=1e-14)
+    notes = list(result.details["notes"]) + list(result.totals.trust.warnings)
+    assert any("no wake" in msg for msg in notes)
+    assert any("carry-over" in msg and "junction" in msg for msg in notes)
+
+
+def test_wing_only_result_has_no_component_loads():
+    """A case without a body keeps the base result fields (no component_loads key)."""
+    ac = _aircraft([_wing(z=1.5)], [])
+    result = vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert "component_loads" not in result.details
+
+
+# --------------------------------------------------------------------------
+# Item 3: half mesh selection
+# --------------------------------------------------------------------------
+
+def test_half_mesh_for_centreline_body_and_symmetric_flow():
+    """A centreline body and a symmetric flow use the half mesh, equal to the full mesh."""
+    ac = _aircraft([_wing(z=1.5)], [_body()])
+    half = vt.analyze(ac, condition=_condition(), settings=_settings())
+    full = vt.analyze(ac, condition=_condition(), settings=_settings(use_symmetry=False))
+    assert half.symmetry_used is True
+    assert half.details["mesh"].half is True
+    assert full.symmetry_used is False
+    assert full.details["mesh"].half is False
+    assert half.totals.CL == pytest.approx(full.totals.CL, rel=1e-8, abs=1e-10)
+    assert half.totals.Cm == pytest.approx(full.totals.Cm, rel=1e-8, abs=1e-10)
+    assert half.totals.CDi == pytest.approx(full.totals.CDi, rel=1e-8, abs=1e-10)
+    # The component loads of the half mesh also match the full mesh.
+    for part_half, part_full in zip(half.details["component_loads"], full.details["component_loads"]):
+        assert part_half.CL == pytest.approx(part_full.CL, rel=1e-8, abs=1e-10)
+        assert part_half.Cm == pytest.approx(part_full.Cm, rel=1e-8, abs=1e-10)
+
+
+def test_half_mesh_for_centreline_body_alone():
+    """A centreline body alone with a symmetric flow uses the half mesh."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert result.symmetry_used is True
+    assert result.details["mesh"].half is True
+
+
+@pytest.mark.parametrize("changes", [
+    {"position": np.array([0.0, 1.0, 0.0])},
+    {"mirror_y": True},
+    {"roll": 0.1},
+    {"yaw": 0.1},
+])
+def test_full_mesh_for_body_off_centreline_or_rotated(changes):
+    """A body off the centreline, mirrored, rolled or yawed uses the full mesh."""
+    ac = _aircraft([_wing(z=1.5)], [_body(**changes)])
+    result = vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert result.symmetry_used is False
+    assert result.details["mesh"].half is False
+
+
+def test_full_mesh_for_sideslip_or_antisymmetric_control():
+    """Sideslip or an antisymmetric control makes the mesh full."""
+    ac = _aircraft([_wing(z=1.5)], [_body()])
+    slipped = vt.analyze(ac, condition=_condition(beta=math.radians(2.0)), settings=_settings())
+    assert slipped.symmetry_used is False
+    assert slipped.details["mesh"].half is False
+
+    wing = _wing(z=1.5)
+    wing.controls = [ControlSurface(
+        name="ail", eta_start=0.5, eta_end=1.0, deflection=0.2, symmetric=False,
+    )]
+    aileron = vt.analyze(_aircraft([wing], [_body()]), condition=_condition(), settings=_settings())
+    assert aileron.symmetry_used is False
+    assert aileron.details["mesh"].half is False
+
+
+# --------------------------------------------------------------------------
+# Item 4: body trust rules, panel budget, mesh-error estimate and clearance
+# --------------------------------------------------------------------------
+
+def _sphere(name: str = "Sphere", radius: float = 0.5, **changes) -> SlenderBody:
+    """Return a spheroid body that is a sphere of the given radius centered at the origin."""
+    values = dict(
+        name=name,
+        x=[-radius, 0.0, radius],
+        width=[0.0, 2.0 * radius, 0.0],
+        height=[0.0, 2.0 * radius, 0.0],
+        profile="spheroid",
+    )
+    values.update(changes)
+    return SlenderBody(**values)
+
+
+def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
+    """A body mesh below the default counts gets the body resolution penalty and warning."""
+    import ventorum.panel3d.body_mesh as body_mesh_module
+    import ventorum.solvers.panel3d as solver_module
+
+    def coarse(body, half=False):
+        return body_mesh_module.mesh_body(body, n_rings=8, n_circ=8, half=half)
+
+    default = vt.analyze(
+        _aircraft([], [_body()], **_body_references()), condition=_condition(), settings=_settings()
+    )
+    assert "body_resolution" not in default.totals.trust.factors
+    monkeypatch.setattr(solver_module, "mesh_body", coarse)
+    result = vt.analyze(
+        _aircraft([], [_body()], **_body_references()), condition=_condition(), settings=_settings()
+    )
+    assert result.totals.trust.factors["body_resolution"] == pytest.approx(0.20)
+    assert any("Coarse body mesh" in msg and "Fuselage" in msg for msg in result.totals.trust.warnings)
+
+
+@pytest.mark.parametrize(("n_rings", "n_circ", "use_symmetry", "penalised"), [
+    (31, 32, True, True),
+    (32, 32, True, False),
+    (32, 31, False, True),
+    (32, 32, False, False),
+])
+def test_body_resolution_trust_rule_boundary(monkeypatch, n_rings, n_circ, use_symmetry, penalised):
+    """The trust rule compares the base mesh counts (31 penalised, 32 not)."""
+    import ventorum.panel3d.body_mesh as body_mesh_module
+    import ventorum.solvers.panel3d as solver_module
+
+    def fixed(body, half=False):
+        return body_mesh_module.mesh_body(body, n_rings=n_rings, n_circ=n_circ, half=half)
+
+    monkeypatch.setattr(solver_module, "mesh_body", fixed)
+    result = vt.analyze(
+        _aircraft([], [_body()], **_body_references()),
+        condition=_condition(),
+        settings=_settings(use_symmetry=use_symmetry),
+    )
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert info["n_rings"] == n_rings
+    assert info["n_circ"] == n_circ
+    warned = any("Coarse body mesh" in msg for msg in result.totals.trust.warnings)
+    if penalised:
+        assert result.totals.trust.factors["body_resolution"] == pytest.approx(0.20)
+        assert warned
+    else:
+        assert "body_resolution" not in result.totals.trust.factors
+        assert not warned
+
+
+def test_panel_budget_warning_at_8000_and_no_warning_below():
+    """panel3d_mesh_checks warns above 8000 solved panels with bodies and does not warn below."""
+    ok = {"body_meshes": [{"name": "Fus", "n_rings": 32, "n_circ": 32}], "n_panels_total": 7900}
+    penalties, warnings, _ = panel3d_mesh_checks(ok)
+    assert not any("8000" in msg for msg in warnings)
+    assert "body_resolution" not in penalties
+    big = {"body_meshes": [{"name": "Fus", "n_rings": 32, "n_circ": 32}], "n_panels_total": 8500}
+    penalties, warnings, recommendations = panel3d_mesh_checks(big)
+    assert any("8000" in msg and "8500" in msg for msg in warnings)
+    assert "body_resolution" not in penalties
+    assert recommendations
+
+
+def test_body_cap_refuses_a_body_over_2000_panels():
+    """A body mesh above the 2000-panel cap is refused with a clear message."""
+    x = np.linspace(0.0, 10.0, 80)
+    width = 0.2 + 0.3 * np.sin(np.pi * x / 10.0)
+    body = SlenderBody(name="Dense", x=x, width=width, height=width)
+    ac = _aircraft([], [body], S_ref=0.2, b_ref=0.5, c_ref=10.0)
+    with pytest.raises(InputError, match="2000") as exc:
+        vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert "Dense" in str(exc.value)
+
+
+def test_hard_cap_refuses_a_body_configuration_over_10000_panels():
+    """A configuration with bodies above 10000 solved panels is refused with a clear message."""
+    bodies = [_body(name=f"Pod{i}", position=np.array([10.0 * i, 0.0, 0.0])) for i in range(8)]
+    ac = _aircraft([], bodies, S_ref=1.0, b_ref=1.0, c_ref=6.0)
+    with pytest.raises(InputError, match="10000") as exc:
+        vt.analyze(ac, condition=_condition(), settings=_settings(use_symmetry=False))
+    assert "hard cap" in str(exc.value).lower()
+
+
+def test_mesh_error_estimate_with_bodies():
+    """The mesh-error option skips a body-only case with a note and includes bodies with a wing."""
+    alone = vt.analyze(
+        _aircraft([], [_body()], **_body_references()),
+        condition=_condition(),
+        settings=_settings(panel_estimate_mesh_error=True),
+    )
+    assert "mesh_convergence" not in alone.details
+    notes = list(alone.details["notes"]) + list(alone.totals.trust.warnings)
+    assert any("body-only" in msg and "mesh error estimate" in msg for msg in notes)
+
+    aircraft = vt.analyze(
+        _aircraft([_wing(z=1.5)], [_body()]),
+        condition=_condition(),
+        settings=_settings(panel_estimate_mesh_error=True),
+    )
+    assert "mesh_convergence" in aircraft.details
+    assert "component_loads" in aircraft.details
+    notes = list(aircraft.details["notes"]) + list(aircraft.totals.trust.warnings)
+    assert any("body mesh" in msg and "default" in msg for msg in notes)
+
+
+def test_body_exact_pitched_clearance_in_ground_effect():
+    """The ground clearance of a body uses its exact skin, also with a tilted ground plane."""
+    body = _sphere()
+    cond = _condition(alpha=math.radians(4.0), h=0.6)
+    ac = _aircraft([], [body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=1.0)
+    result = vt.analyze(ac, condition=cond, settings=_settings())
+    normal, offset = ground_plane_parameters(cond, ac.moment_reference())
+    expected = check_body_clearance(body, GroundPlane(normal=normal, offset=offset))
+    assert expected == pytest.approx(0.1, abs=1e-12)
+    assert result.details["h_min"] == pytest.approx(expected, abs=1e-12)
+
+    # With h = 0.499 m the exact body skin has a negative clearance (-1 mm),
+    # while the inscribed panels are still above the ground.
+    strike = _condition(alpha=math.radians(4.0), h=0.499)
+    with pytest.raises(GroundStrikeError, match="Sphere") as exc:
+        vt.analyze(ac, condition=strike, settings=_settings())
+    assert "clearance" in str(exc.value).lower()
+
+
+# --------------------------------------------------------------------------
+# Item 5: GPU parity of the body cases (6 GB card)
+# --------------------------------------------------------------------------
+
+def _need_cuda(min_free_mb: int = 512):
+    """Return torch on a CUDA GPU with the panel kernels and enough free memory."""
+    torch = pytest.importorskip("torch")
+    from ventorum import gpu as _vgpu
+
+    if not _vgpu.has_kernels("panel3d"):
+        pytest.skip(_vgpu.kernels_reason("panel3d"))
+    if not torch.cuda.is_available():
+        pytest.skip("A CUDA GPU is not available.")
+    free = int(torch.cuda.mem_get_info()[0])
+    if free < min_free_mb * 2**20:
+        pytest.skip(f"Only {free / 2**20:.0f} MiB free on the shared GPU; the body GPU test needs {min_free_mb} MiB.")
+    return torch
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision,tol", [("float32", 1e-6), ("float64", 1e-10)])
+@pytest.mark.parametrize("case", ["body", "wing_body"])
+def test_gpu_body_cases_parity(case, precision, tol):
+    """The GPU body solves match the numpy CPU reference in float32 and float64."""
+    _need_cuda()
+    from ventorum import gpu
+
+    body = _body()
+    if case == "body":
+        ac = _aircraft([], [body], **_body_references())
+    else:
+        ac = _aircraft([_wing(z=1.5)], [body])
+    cond = _condition()
+    ref = vt.analyze(ac, condition=cond, settings=_settings(panel_backend="numpy"))
+    old_device, old_precision = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision(precision)
+        result = vt.analyze(ac, condition=cond, settings=_settings(panel_backend="gpu"))
+    finally:
+        gpu.set_device(old_device)
+        gpu.set_precision(old_precision)
+    dispatch = result.details["dispatch"]
+    assert dispatch["backend"] == "gpu" and dispatch["device"] == "gpu"
+    assert dispatch["dtype"] == precision
+    assert abs(result.totals.CL - ref.totals.CL) <= tol
+    assert "component_loads" in result.details
+    assert abs(result.totals.Cm - ref.totals.Cm) <= max(10.0 * tol, 1e-12)
+
+
+# --------------------------------------------------------------------------
+# Item 6: agent panel tools with bodies
+# --------------------------------------------------------------------------
+
+_CLEAR_BODY_SPEC = {
+    "name": "Fuselage", "x_m": [0.0, 3.0, 6.0], "width_m": [0.0, 1.0, 0.0],
+    "height_m": [0.0, 1.0, 0.0], "profile": "spheroid",
+}
+_CLEAR_WING_SPEC = {
+    "name": "Wing", "span_m": 4.0, "chord_m": 1.0, "position_m": [0.0, 0.0, 1.5],
+}
+
+
+def test_agent_panel_analysis_body_only():
+    """The panel analysis tool solves a body alone and reports its component load."""
+    from ventorum.agent import get_tool_schemas
+    from ventorum.agent.schemas import build_aircraft_from_spec
+    from ventorum.agent.tools import panel_analysis, wing_analysis
+
+    built = build_aircraft_from_spec(aircraft={"surfaces": [], "bodies": [_CLEAR_BODY_SPEC]})
+    assert built.S_ref == pytest.approx(math.pi / 4.0, rel=1e-5)
+    assert built.b_ref == pytest.approx(1.0, rel=1e-5)
+    assert built.c_ref == pytest.approx(6.0, rel=1e-5)
+
+    for spec in ({"surfaces": [], "bodies": [_CLEAR_BODY_SPEC]}, {"bodies": [_CLEAR_BODY_SPEC]}):
+        p = panel_analysis(
+            aircraft=spec, flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4,
+        )
+        json.loads(json.dumps(p, allow_nan=False))
+        assert p["status"] == "success", p
+        loads = p["component_loads"]
+        assert len(loads) == 1
+        assert loads[0]["name"] == "Fuselage" and loads[0]["kind"] == "body"
+        assert len(loads[0]["force_N"]) == 3 and len(loads[0]["moment_Nm"]) == 3
+        geom = p["geometry"]
+        assert geom["S_ref_m2"] == pytest.approx(math.pi / 4.0, rel=1e-5)
+        assert geom["b_ref_m"] == pytest.approx(1.0, rel=1e-5)
+        assert geom["c_ref_m"] == pytest.approx(6.0, rel=1e-5)
+        assert geom["surfaces"] == []
+
+    full = panel_analysis(
+        aircraft={"surfaces": [], "bodies": [_CLEAR_BODY_SPEC]},
+        flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4, detail_level="full",
+    )
+    json.loads(json.dumps(full, allow_nan=False))
+    assert full["status"] == "success", full
+    assert full["spanwise_distributions"] == []
+
+    instance = panel_analysis(
+        aircraft=_aircraft([], [_body()]), flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4,
+    )
+    json.loads(json.dumps(instance, allow_nan=False))
+    assert instance["status"] == "success", instance
+    assert instance["component_loads"][0]["name"] == "Fuselage"
+    assert instance["geometry"]["S_ref_m2"] == pytest.approx(math.pi / 4.0, rel=1e-5)
+
+    # Neither surfaces nor bodies is refused with a clear message.
+    for bad_spec in ({"surfaces": []}, {"surfaces": [], "bodies": []}, {}):
+        bad = panel_analysis(
+            aircraft=bad_spec, flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4,
+        )
+        assert bad["status"] == "error", bad
+        assert bad["error"]["type"] == "invalid_input"
+        msg = bad["error"]["message"].lower()
+        assert "at least one" in msg and "surface" in msg and "body" in msg
+
+    schemas = {s["function"]["name"]: s["function"] for s in get_tool_schemas()}
+    panel_aircraft = schemas["ventorum_panel_analysis"]["parameters"]["properties"]["aircraft"]
+    assert panel_aircraft["properties"]["surfaces"]["minItems"] == 0
+    other = wing_analysis(
+        aircraft={"surfaces": [], "bodies": [_CLEAR_BODY_SPEC]},
+        settings={"n_panels": 4, "n_chord": 2},
+    )
+    assert other["status"] == "error" and other["error"]["type"] == "invalid_input"
+    for name in ("ventorum_wing_analysis", "ventorum_polar_sweep", "ventorum_ground_effect",
+                 "ventorum_stability_derivatives"):
+        other = schemas[name]["parameters"]["properties"]["aircraft"]
+        assert other["properties"]["surfaces"]["minItems"] == 1
+        assert other.get("required") == ["surfaces"]
+        assert "3d panel" not in other["properties"]["bodies"]["description"].lower()
+
+
+def test_agent_panel_analysis_with_clear_body():
+    """The panel analysis tool accepts a clear body, counts its panels and reports the loads."""
+    from ventorum.agent import get_tool_schemas
+    from ventorum.agent.schemas import build_aircraft_from_spec
+    from ventorum.agent.tools import _panel_counts, error_bars, panel_analysis
+    from ventorum.panel3d.body_mesh import mesh_body
+
+    ac_spec = {"surfaces": [_CLEAR_WING_SPEC], "bodies": [_CLEAR_BODY_SPEC]}
+    p = panel_analysis(aircraft=ac_spec, flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4)
+    json.loads(json.dumps(p, allow_nan=False))
+    assert p["status"] == "success", p
+    loads = p["component_loads"]
+    assert [row["name"] for row in loads] == ["Wing", "Fuselage"]
+    assert [row["kind"] for row in loads] == ["surface", "body"]
+    assert len(loads[1]["force_N"]) == 3 and len(loads[1]["moment_Nm"]) == 3
+
+    ac = build_aircraft_from_spec(aircraft=ac_spec)
+    wing_only = build_aircraft_from_spec(aircraft={"surfaces": [_CLEAR_WING_SPEC]})
+    half_with, solved_with = _panel_counts(ac, 4, 4, 0.0)
+    half_wing, solved_wing = _panel_counts(wing_only, 4, 4, 0.0)
+    body_half = mesh_body(ac.bodies[0], half=True).panels.shape[0]
+    body_full = mesh_body(ac.bodies[0], half=False).panels.shape[0]
+    assert solved_with - solved_wing == body_half
+    assert half_with - half_wing == body_half
+    _, solved_slip_with = _panel_counts(ac, 4, 4, 2.0)
+    _, solved_slip_wing = _panel_counts(wing_only, 4, 4, 2.0)
+    assert solved_slip_with - solved_slip_wing == body_full
+
+    junction_spec = {
+        "surfaces": [dict(_CLEAR_WING_SPEC, position_m=[0.0, 0.0, 0.0])],
+        "bodies": [_CLEAR_BODY_SPEC],
+    }
+    bad = panel_analysis(aircraft=junction_spec, flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4)
+    assert bad["status"] == "error", bad
+    assert "junction" in bad["error"]["message"].lower()
+
+    bars = error_bars(aircraft=ac_spec, method="panel3d", panel_settings={"n_chord": 4, "n_panels": 4})
+    json.loads(json.dumps(bars, allow_nan=False))
+    assert bars["status"] == "success", bars
+
+    schemas = {s["function"]["name"]: s["function"] for s in get_tool_schemas()}
+    desc = schemas["ventorum_panel_analysis"]["description"].lower()
+    assert "bodies" in desc and "body panels" in desc and "junction" in desc
+    aircraft_schema = schemas["ventorum_panel_analysis"]["parameters"]["properties"]["aircraft"]
+    body_desc = aircraft_schema["properties"]["bodies"]["description"].lower()
+    assert "3d panel" in body_desc
+
+
+# --------------------------------------------------------------------------
+# Item 7: ground effect of a body and of a body with a clear wing
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("case", ["body", "wing_body"])
+def test_ground_effect_body_cases_free_air_limit_and_contact(case):
+    """Ground effect solves body cases, tends to free air at large height and refuses contact."""
+    body = _sphere()
+    if case == "body":
+        ac = _aircraft([], [body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=1.0)
+    else:
+        ac = _aircraft([_wing(z=2.0)], [body])
+    far = vt.analyze(ac, condition=_condition(h=1000.0), settings=_settings())
+    asymptote = vt.analyze(ac, condition=_condition(h=1.0e5), settings=_settings())
+    assert far.converged and asymptote.converged
+    assert far.details["h_min"] > 0.0
+    assert abs(far.totals.CL - asymptote.totals.CL) <= 1e-5 * max(1.0, abs(asymptote.totals.CL))
+    assert abs(far.totals.Cm - asymptote.totals.Cm) <= 1e-5 * max(1.0, abs(asymptote.totals.Cm))
+    if not ac.surfaces:
+        # A body has no wake: its far-ground limit is the free-air result itself.
+        free = vt.analyze(ac, condition=_condition(), settings=_settings())
+        assert abs(far.totals.CL - free.totals.CL) <= 1e-8 * max(1.0, abs(free.totals.CL))
+        assert abs(far.totals.Cm - free.totals.Cm) <= 1e-8 * max(1.0, abs(free.totals.Cm))
+    near = vt.analyze(ac, condition=_condition(h=1.0), settings=_settings())
+    assert near.converged
+    assert near.details["h_min"] > 0.0
+    assert "component_loads" in near.details
+    if not ac.surfaces:
+        assert near.totals.CDi == 0.0
+    # Exact contact of the sphere with the ground is refused with the body name.
+    with pytest.raises(GroundStrikeError, match="Sphere"):
+        vt.analyze(ac, condition=_condition(h=0.5), settings=_settings())

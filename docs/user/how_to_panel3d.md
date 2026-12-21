@@ -52,13 +52,110 @@ both the gap between bodies and the path of each wake.
   0.1 times the local panel size (`CONTACT_GAP_FRACTION`). To get the local
   size [m], take the square root of the larger area of the two panels.
   The second panel is the one on the other body with the nearest centroid.
-  Leave a gap or define one continuous surface where the geometry permits.
+  The solver refuses a wing-body junction with `ValidityError` before the
+  mesh build. `mesh_aircraft` refuses a wing-body contact and two bodies in
+  contact with `InputError` for the same reason. Leave a gap or define one
+  continuous surface where the geometry permits.
+  The smallest accepted wing-body gap grows with the local panel size: at
+  the default mesh (`n_chord=40`, `n_panels=80`) a 1 m chord wing over a
+  2 m long spheroid of 1 m diameter is refused at a 1 mm nominal vertical
+  offset and is accepted from a nominal vertical offset of 8.75 mm (the
+  centroid gap at the boundary is 0.1 times the 0.0979 m local panel
+  size). The nominal offset is the height of the wing chord plane above
+  0.56 m (the body top plane plus the 0.06 m wing half-thickness), not
+  the distance between the two skins; for a NACA 0012 wing the true
+  smallest skin-to-skin distance at the accepted 8.75 mm offset is
+  13.1 mm.
 * **A surface in another surface's wake.** A rear wing in the wake plane
   of a front wing can intersect its wake sheet. The solver raises
   `ValidityError` if the sheet touches or crosses the other body, including
   overlap in the same plane. A close pass with a clear gap is allowed.
   Check the tail position at each attitude in ground effect, where the
   wake turns with the free stream.
+
+## Slender bodies
+
+The 3D panel method accepts `Aircraft.bodies` (`SlenderBody`) under the
+release rule. A body alone and a body clear of every lifting surface (for
+example a float under a wing, a pod or a nacelle with a gap) are solved.
+A lifting surface that touches or enters a body (a wing-body junction) is
+refused with `ValidityError` and a message that names the surface and the
+body. The junction and its body carry-over are not modelled yet. Two
+bodies that touch or overlap are refused with `InputError`. For the
+contact margin and the smallest accepted gap at the default mesh, see the
+joined-surfaces refusal above.
+
+```python
+from ventorum.bodies import SlenderBody
+
+body = SlenderBody(
+    name="Fuselage",
+    x=[0.0, 3.0, 6.0],
+    width=[0.0, 1.0, 0.0],
+    height=[0.0, 1.0, 0.0],
+    profile="spheroid",
+)
+wing = LiftingSurface(
+    name="Wing",
+    semi_span=2.0,
+    sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+              WingSection(y_frac=1.0, chord=1.0, shape="0012")],
+    position=np.array([0.0, 0.0, 1.5]),
+)
+aircraft_body = Aircraft(
+    name="WingAndBody", surfaces=[wing], bodies=[body],
+    S_ref=4.0, b_ref=4.0, c_ref=1.0, ref_point=np.array([0.5, 0.0, 0.0]),
+)
+cond_body = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+settings_body = SolverSettings(solver_type="panel3d", n_panels=6, n_chord=6)
+res_body = vt.analyze(aircraft_body, condition=cond_body, settings=settings_body)
+for load in res_body.details["component_loads"]:
+    print(load.name, load.kind, load.force, load.moment, load.CL, load.Cm)
+```
+
+The body mesh is built by `ventorum.panel3d.body_mesh.mesh_body` with the
+default counts (32 axial base intervals and 32 circumferential panels) and
+merged after the lifting-surface panels. A body-only aircraft is solved
+too; when `S_ref`, `b_ref` and `c_ref` are not set, they come from the
+body with the largest volume (its largest section area, largest width and
+length).
+
+### Bodies in the half mesh
+
+A centreline body (`position` y zero, roll and yaw zero, no `mirror_y`)
+with a symmetric flow uses the half mesh, and the result matches the full
+mesh to round-off. A body off the centreline, a mirrored, rolled or yawed
+body, a sideslip or an antisymmetric control uses the full mesh.
+
+### Body loads, trust and limits
+
+* The totals include the body pressure loads. `details["component_loads"]`
+  is a list of `ComponentLoads` entries, one per surface and per body, with
+  `name`, `kind` (`"surface"` or `"body"`), `component`, `n_panels`,
+  `force` [N], `moment` [N m] about the reference point in geometry axes
+  and the pressure coefficients `CL`, `CD_pressure`, `CY`, `Cl`, `Cm`, `Cn`.
+  The component loads add up to the totals.
+* A body carries pressure loads only and has no wake in this card, so the
+  Trefftz induced drag `CDi` comes from the lifting-surface wake only. A
+  body alone has `CDi = 0`. The result carries trust notes that state this
+  and that body carry-over at a junction is not modelled.
+* One body mesh may have at most 2000 panels (the full body mesh). A
+  configuration with bodies gets a trust warning above 8000 solved panels
+  and is refused above the hard cap of 10000 solved panels with `InputError`.
+* A body mesh below the default counts (32 axial base intervals by 32
+  circumferential panels) gets the trust warning `Coarse body mesh` and
+  the penalty factor `body_resolution` (0.20). The default counts keep the
+  Munk moment error below 1 % for fineness 4 to 16.
+* The mesh error option `panel_estimate_mesh_error=True` includes the
+  bodies in every level and adds a note that the body mesh keeps its
+  default counts. A body-only configuration has no lifting-surface counts
+  to refine; it gets a note and no mesh convergence study.
+* In ground effect the body panels get the same images as the lifting
+  surfaces, and the ground clearance of a body uses its exact skin with
+  the pitched ground plane (`ventorum.bodies.clearance.probe_gap`).
+  `details["h_min"]` includes the body clearance. Contact with the ground
+  raises `GroundStrikeError` with the body name. The GPU backend solves the
+  body cases in float32 and float64, with parity to the CPU.
 
 ## Run in free air and in ground effect
 

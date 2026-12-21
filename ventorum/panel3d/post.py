@@ -66,6 +66,8 @@ Conventions
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import scipy.sparse
 import scipy.sparse.csgraph
@@ -77,6 +79,7 @@ from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
 from ventorum.panel3d.wake import PanelWake
 
 __all__ = [
+    "ComponentLoads",
     "FOLD_ANGLE_DEG",
     "TREFFTZ_CORE_FRACTION",
     "build_edge_neighbourhood",
@@ -85,6 +88,7 @@ __all__ = [
     "compute_surface_velocity_and_cp",
     "compute_trefftz_induced_drag",
     "compute_trefftz_yawing_moment",
+    "integrate_component_loads",
     "integrate_forces_and_moments",
     "surface_gradient",
 ]
@@ -1815,6 +1819,156 @@ def integrate_forces_and_moments(
         "Cm": c_pitch,
         "Cn": c_yaw,
     }
+
+
+@dataclass(slots=True)
+class ComponentLoads:
+    """Pressure loads of one component of a panel mesh.
+
+    A component is one lifting surface or one slender body. The force [N]
+    and the moment [N m] are in geometry axes about the reference point.
+    The coefficients use the reference values of the configuration and the
+    same conventions as the totals: positive Cl rolls the right wing down,
+    positive Cm is nose up and positive Cn is nose right.
+
+    Attributes
+    ----------
+    name : str
+        Name of the surface or the body.
+    kind : str
+        "surface" or "body".
+    component : int
+        Component index in the combined mesh [-].
+    n_panels : int
+        Number of panels of the component in the full mesh [-].
+    force : numpy.ndarray
+        Pressure force vector [N] in geometry axes, shape (3,).
+    moment : numpy.ndarray
+        Pressure moment vector [N m] in geometry axes about the reference
+        point, shape (3,).
+    CL : float
+        Lift coefficient in wind axes [-].
+    CD_pressure : float
+        Near-field pressure drag coefficient in wind axes [-].
+    CY : float
+        Side-force coefficient in wind axes [-].
+    Cl, Cm, Cn : float
+        Roll, pitch and yaw moment coefficients in flight-dynamics axes [-].
+    """
+
+    name: str
+    kind: str
+    component: int
+    n_panels: int
+    force: np.ndarray
+    moment: np.ndarray
+    CL: float
+    CD_pressure: float
+    CY: float
+    Cl: float
+    Cm: float
+    Cn: float
+
+
+def integrate_component_loads(
+    cp: np.ndarray,
+    areas: np.ndarray,
+    normals: np.ndarray,
+    centroids: np.ndarray,
+    component: np.ndarray,
+    names,
+    kinds,
+    condition: FlightCondition,
+    S_ref: float,
+    b_ref: float,
+    c_ref: float,
+    ref_point: np.ndarray | None = None,
+) -> list[ComponentLoads]:
+    """Integrate the surface pressure of every component into loads.
+
+    Each component index is the index of its name in *names* and its kind in
+    *kinds*. The pressure force of a panel is ``dF = -Cp * q_inf * Area * n``
+    [N] at its area centroid. The component force [N] and moment [N m] are
+    the sums over its panels in geometry axes; the moment is about
+    *ref_point*. The coefficients follow the rules of
+    :func:`integrate_forces_and_moments`.
+
+    Parameters
+    ----------
+    cp : numpy.ndarray
+        Pressure coefficients of the full mesh panels with shape (Np,) [-].
+    areas : numpy.ndarray
+        Panel areas with shape (Np,) in m^2.
+    normals : numpy.ndarray
+        Panel outward unit normals with shape (Np, 3) [-].
+    centroids : numpy.ndarray
+        Points of action of the panel forces with shape (Np, 3) in m.
+    component : numpy.ndarray
+        Component index of each panel with shape (Np,) [-].
+    names : sequence of str
+        Name of each component in component-index order.
+    kinds : sequence of str
+        Kind of each component ("surface" or "body") in component-index order.
+    condition : FlightCondition
+        Flight condition: alpha and beta [rad], V_inf [m/s], rho [kg/m^3].
+    S_ref : float
+        Reference area in m^2.
+    b_ref : float
+        Reference span in m.
+    c_ref : float
+        Reference chord in m.
+    ref_point : numpy.ndarray or None, optional
+        Moment reference point with shape (3,) in m. None is the origin.
+
+    Returns
+    -------
+    list of ComponentLoads
+        One entry per component, in component-index order.
+    """
+    cp = np.asarray(cp, dtype=float)
+    areas = np.asarray(areas, dtype=float)
+    normals = np.asarray(normals, dtype=float)
+    centroids = np.asarray(centroids, dtype=float)
+    comp = np.asarray(component, dtype=int).reshape(-1)
+    rho = float(condition.rho)
+    v_inf = float(condition.V_inf)
+    q_inf = 0.5 * rho * v_inf**2
+    panel_forces = -cp[:, None] * areas[:, None] * normals * q_inf
+    rp = np.zeros(3, dtype=float) if ref_point is None else np.asarray(ref_point, dtype=float)
+    panel_moments = np.cross(centroids - rp[None, :], panel_forces)
+    alpha = float(condition.alpha)
+    beta = float(condition.beta)
+    u_hat = freestream_direction(alpha, beta)
+    l_hat = lift_direction(alpha)
+    y_hat = np.cross(l_hat, u_hat)
+    ref_force = q_inf * S_ref
+    out: list[ComponentLoads] = []
+    for i, (name, kind) in enumerate(zip(names, kinds)):
+        mask = comp == i
+        if np.any(mask):
+            force = np.sum(panel_forces[mask], axis=0)
+            moment = np.sum(panel_moments[mask], axis=0)
+        else:
+            force = np.zeros(3, dtype=float)
+            moment = np.zeros(3, dtype=float)
+        if ref_force != 0.0:
+            cl_val = float(np.dot(force, l_hat) / ref_force)
+            cy_val = float(np.dot(force, y_hat) / ref_force)
+            cd_val = float(np.dot(force, u_hat) / ref_force)
+        else:
+            cl_val = cy_val = cd_val = 0.0
+        if ref_force != 0.0 and b_ref > 1.0e-14 and c_ref > 1.0e-14:
+            c_roll = float(-moment[0] / (ref_force * b_ref))
+            c_pitch = float(moment[1] / (ref_force * c_ref))
+            c_yaw = float(-moment[2] / (ref_force * b_ref))
+        else:
+            c_roll = c_pitch = c_yaw = 0.0
+        out.append(ComponentLoads(
+            name=str(name), kind=str(kind), component=int(i), n_panels=int(np.sum(mask)),
+            force=force, moment=moment, CL=cl_val, CD_pressure=cd_val, CY=cy_val,
+            Cl=c_roll, Cm=c_pitch, Cn=c_yaw,
+        ))
+    return out
 
 
 def _trefftz_plane_basis(wake_dir: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

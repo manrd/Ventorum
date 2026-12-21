@@ -246,6 +246,25 @@ a minor version can change a public interface.
   up branch is a continuation pass in ground effect; the asymmetric seed
   reports `details["asymmetry"]` and a note. Defaults leave every result
   bit-identical.
+- Slender bodies in the 3D panel solver under the release rule: a body alone
+  and bodies clear of every lifting surface are solved with the default
+  `mesh_body` mesh merged after the lifting-surface panels, in free air and
+  in ground effect; a wing-body junction is refused by `check_body_support`
+  with a clear message, and two contacting bodies are refused by the mesh
+  builder. The totals include the body pressure loads, `details["component_loads"]`
+  gives the force [N], the moment [N m] and the coefficients of each surface
+  and body, and trust notes report that a body has no wake in the Trefftz
+  induced drag and that body carry-over at a junction is not modelled. A
+  centreline body with a symmetric flow uses the half mesh; other body cases
+  use the full mesh. The body mesh has a cap of 2000 panels, a trust warning
+  above 8000 solved panels and a hard cap of 10000 solved panels; a body mesh
+  below the default counts gets the `body_resolution` trust warning and
+  penalty; the mesh error estimate includes the bodies (with a note, and no
+  study for a body-only case); the exact body ground clearance is checked
+  with `probe_gap`; the GPU backend agrees with the CPU in float32 and
+  float64; and the 3D panel agent tool accepts bodies and counts their panels
+  in the mesh and work estimates. Cases without a body do not change, bit
+  for bit.
 - Slender bodies in ground effect now run on the GPU path of the lattice
   solvers (the ground image wash and the image loads of the bodies), give
   adjoint gradients (`gradients`, `gradient_vjp`, `check_gradients`, and

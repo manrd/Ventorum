@@ -286,20 +286,29 @@ def test_ellipsoid_zero_lift_and_munk_moment():
 def test_ellipsoid_surface_cp():
     """Check the surface Cp of the spheroid against the exact ellipsoid solution.
 
-    The tolerance is an RMS error of 0.02 at the default mesh, and the RMS
-    must fall with a finer mesh. The largest errors are at the closure rings
-    of the pointed ends, where a flat panel is inside the curved surface.
+    The middle-body Cp RMS (panels at least 0.5 m from either end) must fall
+    over the three meshes (20, 32, 56). The tolerance is a total RMS error of
+    0.02 at the default mesh, and the total RMS must fall from 32 to 56. The
+    largest errors are the tip closure panels of the pointed ends: a flat
+    panel closure at a pointed end falls only slowly with refinement, so the
+    total RMS is not monotone on coarse meshes (see the theory page).
     """
     body = _spheroid()
-    rms = []
-    for n in (32, 56):
+    middle_rms = []
+    total_rms = {}
+    for n in (20, 32, 56):
         solver, result = _solve(mesh_body(body, n, n), body)
         error = np.asarray(result.cp) - _exact_cp(solver, body)
-        rms.append(float(np.sqrt(np.mean(error**2))))
-        assert np.max(np.abs(error)) < 0.1
-    print(f"surface Cp RMS for counts (32, 56): {rms}")
-    assert rms[0] < 0.02
-    assert rms[1] < rms[0]
+        xc = solver.centroids[:, 0]
+        middle = np.minimum(xc, 8.0 - xc) >= 0.5
+        middle_rms.append(float(np.sqrt(np.mean(error[middle] ** 2))))
+        total_rms[n] = float(np.sqrt(np.mean(error**2)))
+        if n >= 32:
+            assert np.max(np.abs(error)) < 0.1
+    print(f"surface Cp RMS for counts (20, 32, 56): total {total_rms}, middle {middle_rms}")
+    assert total_rms[32] < 0.02
+    assert total_rms[56] < total_rms[32]
+    assert middle_rms[0] > middle_rms[1] > middle_rms[2]
 
 
 def test_half_mesh_matches_full_mesh():
@@ -442,3 +451,66 @@ def test_combine_panel_meshes_offsets():
     assert combined.wake_edges.shape == (0, 4)
     with pytest.raises(ValueError):
         combine_panel_meshes([])
+
+
+def test_combine_panel_meshes_refuses_half_disagreement():
+    """Check that a half mesh cannot be combined with a full mesh."""
+    half = mesh_body(_spheroid(), half=True)
+    full = mesh_body(_spheroid())
+    with pytest.raises(ValueError):
+        combine_panel_meshes([full, half])
+    with pytest.raises(ValueError):
+        combine_panel_meshes([half, full])
+    combined = combine_panel_meshes([half, mesh_body(_spheroid(), half=True)])
+    assert combined.half is True
+
+
+def test_body_mesh_merges_near_coincident_stations():
+    """Check that near-coincident body stations are merged before the rings are built.
+
+    Two stations 1e-9 m apart would give a band with an aspect ratio above
+    1e8. The builder merges stations closer than the relative tolerance of
+    the body length and keeps one ring per group.
+    """
+    close = SlenderBody(
+        x=[0.0, 4.0, 4.0 + 1e-9, 8.0],
+        width=[0.0, 1.0, 1.0, 0.0],
+        height=[0.0, 1.0, 1.0, 0.0],
+    )
+    reference = SlenderBody(x=[0.0, 4.0, 8.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0])
+    mesh = mesh_body(close)
+    ref = mesh_body(reference)
+    assert mesh.panels.shape[0] == ref.panels.shape[0]
+    info = check_mesh(mesh)
+    assert info["watertight"]
+    assert info["outward"]
+    assert info["max_aspect_ratio"] <= 60.0
+
+
+def test_mesh_aircraft_body_only_returns_body_mesh():
+    """Check that mesh_aircraft with bodies and no surfaces returns the body mesh."""
+    body = _fuselage()
+    mesh = mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[body]), [])
+    direct = mesh_body(body)
+    np.testing.assert_array_equal(mesh.nodes, direct.nodes)
+    np.testing.assert_array_equal(mesh.panels, direct.panels)
+    np.testing.assert_array_equal(mesh.kind, direct.kind)
+    assert mesh.half is False
+    assert check_mesh(mesh)["watertight"]
+    half_mesh = mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[body]), {}, half=True)
+    assert half_mesh.half is True
+    assert check_mesh(half_mesh)["watertight"]
+    with pytest.raises(InputError):
+        mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[_fuselage(y=1.0)]), {}, half=True)
+
+
+def test_mesh_aircraft_refuses_touching_bodies():
+    """Check refusal of two bodies that touch or overlap, with both names."""
+    first = _fuselage(name="PodA")
+    second = _fuselage(name="PodB", y=0.5)
+    with pytest.raises(InputError) as exc:
+        mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[first, second]), [])
+    assert "PodA" in str(exc.value)
+    assert "PodB" in str(exc.value)
+    clear = mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[first, _fuselage(name="PodB", y=1.5)]), [])
+    assert np.unique(clear.component).size == 2

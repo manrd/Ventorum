@@ -1088,6 +1088,7 @@ def build_aircraft_from_spec(
     wing: Any = None,
     aircraft: Any = None,
     where: str | None = None,
+    allow_bodies_only: bool = False,
 ) -> Aircraft:
     """Build an :class:`Aircraft` from a strict wing or aircraft spec.
 
@@ -1096,33 +1097,64 @@ def build_aircraft_from_spec(
     is also accepted from Python callers under either name. Two surfaces
     with the same name are refused with an :class:`InputError`: the
     inputs and outputs that name a surface would be ambiguous.
+
+    Parameters
+    ----------
+    wing, aircraft : dict, LiftingSurface, Aircraft or None
+        One wing or an aircraft specification.
+    where : str or None, optional
+        Name of the tool argument for error messages.
+    allow_bodies_only : bool, optional
+        Accept an empty or omitted ``surfaces`` list when ``bodies`` is not
+        empty. The 3D panel tools set this. For a body alone, the reference
+        values come from the largest-volume body.
     """
     if (wing is None) == (aircraft is None):
         msg = "Give exactly one of 'wing' (one surface) or 'aircraft' (several surfaces, with 'surfaces')."
         prefix = f"{where}: " if where else ""
         raise InputError(f"{prefix}{msg}")
 
+    active = _ACTIVE_TOOL.get()
+    panel_context = bool(allow_bodies_only) or active == "ventorum_panel_analysis" or active is None
+
     if aircraft is not None:
         spec = aircraft
         w_name = where or "aircraft"
         if isinstance(spec, Aircraft):
             ac = spec.clone()
+            if not ac.surfaces and not panel_context:
+                raise InputError(f"'{w_name}' needs at least one surface.")
         elif isinstance(spec, LiftingSurface):
             ac = Aircraft(name=spec.name, surfaces=[spec.clone()])
         elif isinstance(spec, dict):
             d = check_keys(spec, AIRCRAFT_PROPS, w_name)
-            if "surfaces" not in d:
-                raise InputError(f"'{w_name}': 'surfaces' is required.")
-            surfs_in = d["surfaces"]
-            if not isinstance(surfs_in, list) or not (1 <= len(surfs_in) <= 20):
-                raise InputError(f"'{w_name}.surfaces' must be a list of 1 to 20 surface objects.")
+            if panel_context:
+                if "surfaces" in d:
+                    surfs_in = d["surfaces"]
+                    if not isinstance(surfs_in, list) or len(surfs_in) > 20:
+                        raise InputError(f"'{w_name}.surfaces' must be a list of 0 to 20 surface objects.")
+                else:
+                    surfs_in = []
+                bodies_list = _parse_bodies(d["bodies"], f"{w_name}.bodies") if "bodies" in d else []
+                if not surfs_in and not bodies_list:
+                    raise InputError(
+                        f"'{w_name}' needs at least one surface or at least one body: give 'surfaces' "
+                        "with one or more surface objects, or 'bodies' with one or more body objects."
+                    )
+            else:
+                if "surfaces" not in d:
+                    raise InputError(f"'{w_name}': 'surfaces' is required.")
+                surfs_in = d["surfaces"]
+                if not isinstance(surfs_in, list) or not (1 <= len(surfs_in) <= 20):
+                    raise InputError(f"'{w_name}.surfaces' must be a list of 1 to 20 surface objects.")
+                bodies_list = _parse_bodies(d["bodies"], f"{w_name}.bodies") if "bodies" in d else []
             surfaces: list[LiftingSurface] = []
             for i, s in enumerate(surfs_in):
                 surfaces.extend(parse_surface(s, f"{w_name}.surfaces[{i}]", i))
             ac = Aircraft(
                 name=string(d["name"], f"{w_name}.name") if "name" in d else "Aircraft",
                 surfaces=surfaces,
-                bodies=_parse_bodies(d["bodies"], f"{w_name}.bodies") if "bodies" in d else [],
+                bodies=bodies_list,
                 S_ref=_num_key(d, "S_ref_m2", AIRCRAFT_PROPS, w_name),
                 b_ref=_num_key(d, "b_ref_m", AIRCRAFT_PROPS, w_name),
                 c_ref=_num_key(d, "c_ref_m", AIRCRAFT_PROPS, w_name),
@@ -1156,7 +1188,12 @@ def build_aircraft_from_spec(
     if repeated:
         raise InputError(f"{w_name}: surface names must be unique; these names are used more than once: "
                          f"{repeated}. Give each surface its own 'name'.")
-    ac.compute_reference_values()
+    if ac.surfaces:
+        ac.compute_reference_values()
+    else:
+        from ventorum.solvers.panel3d import _body_auto_reference_values
+
+        ac.compute_reference_values(auto=_body_auto_reference_values(ac.bodies))
     return ac
 
 
@@ -1309,6 +1346,55 @@ _AIRCRAFT_SCHEMA = {
     "additionalProperties": False,
     "description": "Give exactly one of 'wing' (one surface) or 'aircraft' (several surfaces, with 'surfaces'). "
                    "Several lifting surfaces with reference values and a moment reference point.",
+}
+_PANEL_AIRCRAFT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **AIRCRAFT_PROPS,
+        "surfaces": {
+            **AIRCRAFT_PROPS["surfaces"],
+            "minItems": 0,
+            "description": "Lifting surfaces. The surface with the largest projected planform area is the "
+                           "main wing (reference values). Give an empty list (or omit it) when bodies are "
+                           "given: a body alone is solved.",
+        },
+        "bodies": {
+            **AIRCRAFT_PROPS["bodies"],
+            "description": "Slender bodies for the 3D panel method in free air or above flat ground. A body "
+                           "alone (with an empty surfaces list) or clear of every lifting surface is solved; "
+                           "a body that touches or enters a lifting surface is refused as a wing-body "
+                           "junction. The body panels count in the mesh and work estimates and in the "
+                           "reported component loads.",
+        },
+    },
+    "additionalProperties": False,
+    "description": "Give exactly one of 'wing' (one surface) or 'aircraft' (several surfaces, with 'surfaces'). "
+                   "Several lifting surfaces with reference values and a moment reference point, with optional "
+                   "slender bodies clear of every lifting surface. For the 3D panel method, aircraft.surfaces "
+                   "may be an empty list (or omitted) when aircraft.bodies is not empty; an aircraft with "
+                   "neither surfaces nor bodies is refused.",
+}
+
+
+_ERROR_BARS_AIRCRAFT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **AIRCRAFT_PROPS,
+        "bodies": {
+            **AIRCRAFT_PROPS["bodies"],
+            "description": "Slender bodies for steady lattice solves in free air or above flat ground. "
+                           "Use equal station counts for all arrays and at least one section with "
+                           "positive width and height. With method 'panel3d', slender bodies are "
+                           "accepted under the 3D panel release rule (a body alone or clear of every "
+                           "lifting surface; a junction is refused), and the body panels of the default "
+                           "body mesh are counted per mesh in the study's solved panel counts, mesh "
+                           "limit and work estimate.",
+        },
+    },
+    "required": ["surfaces"],
+    "additionalProperties": False,
+    "description": "Several lifting surfaces with reference values and a moment reference point, with "
+                   "optional slender bodies.",
 }
 
 
@@ -2108,12 +2194,14 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "5 solved meshes); CD is the Trefftz-plane CDi. Only the mesh part is given: the "
                        "model-form error is not implemented. The panel study counts N^3 / 3 operations per "
                        f"mesh against the budget {int(MAX_PANEL_CALL_WORK):.0e} operations, and each mesh "
-                       f"against the limit {MAX_PANEL_PANELS} half-mesh panels.",
+                       f"against the limit {MAX_PANEL_PANELS} half-mesh panels. With method 'panel3d', "
+                       "slender bodies in aircraft.bodies are accepted under the 3D panel release rule "
+                       "and their body panels are counted per mesh in the study.",
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
-                "aircraft": _AIRCRAFT_SCHEMA,
+                "aircraft": _ERROR_BARS_AIRCRAFT_SCHEMA,
                 "flight_condition": CONDITION_SCHEMA,
                 "settings": SETTINGS_SCHEMA,
                 "axes": {**_AXES_NO_ALL_SCHEMA, "default": "body"},
@@ -2244,7 +2332,12 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "no profile drag), CD_pressure (the surface pressure integral), L_over_D = CL/CD, "
                        "CY, Cl, Cm and Cn, the trust score, and the execution dispatch record. "
                        "Check trust.drag_rating for CDi, CD and L/D. Ground effect "
-                       "is supported through flight_condition.h_m. Factorization work is N^3 / 3 operations "
+                       "is supported through flight_condition.h_m. Slender bodies are accepted in "
+                       "aircraft.bodies alone or clear of every lifting surface; give aircraft.surfaces as an "
+                       "empty list (or omit it) for a body alone. A wing-body junction is refused, and an "
+                       "aircraft with neither surfaces nor bodies is refused. The body panels count in the "
+                       "N^3 / 3 work estimate and the mesh limit, and component_loads gives the force, the "
+                       "moment and the coefficients of each surface and body. Factorization work is N^3 / 3 operations "
                        f"for N solved panels (the full mesh with sideslip or an asymmetric surface). Refuses "
                        f"meshes above {MAX_PANEL_PANELS} half-mesh panels "
                        f"and calls above {int(MAX_PANEL_CALL_WORK):.0e} operations. Control surfaces are refused.",
@@ -2252,7 +2345,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
-                "aircraft": _AIRCRAFT_SCHEMA,
+                "aircraft": _PANEL_AIRCRAFT_SCHEMA,
                 "flight_condition": _PANEL_CONDITION_SCHEMA,
                 "n_chord": _int("Chordwise panel count per surface [-]. Default 40.", minimum=4, maximum=200),
                 "n_span": _int("Spanwise panels per semi-span [-]. Default 80.", minimum=4, maximum=400),

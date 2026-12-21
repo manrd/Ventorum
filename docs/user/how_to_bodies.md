@@ -136,9 +136,11 @@ including when it checks the final surface mesh.
   `e` uses the lift of the surfaces only, including the effect of wash.
   Compute
   [parasite drag](../theory/parasite_drag.md) separately.
-- Fourier, 3D panel, viscous and unsteady analyses raise `ValidityError`
-  for aircraft with bodies. Agent tools report `invalid_method` for
-  this error.
+- Fourier, viscous and unsteady analyses raise `ValidityError` for aircraft
+  with bodies. Agent tools report `invalid_method` for this error. The 3D
+  panel method accepts bodies alone and bodies clear of every lifting
+  surface and refuses a wing-body junction; see
+  [Slender bodies](how_to_panel3d.md#slender-bodies).
 - The lattice solvers support bodies on the CPU and GPU in free air and in
   ground effect. Check `result.details["dispatch"]` for the selected device
   and precision. The GPU computes the body loads and wash, with their ground

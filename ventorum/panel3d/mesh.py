@@ -2699,8 +2699,10 @@ def mesh_aircraft(
     The lifting surfaces come first, in the order of ``aircraft.surfaces``,
     and the bodies follow, in the order of ``aircraft.bodies``. A body is
     meshed with :func:`ventorum.panel3d.body_mesh.mesh_body` and the default
-    body counts. A lifting surface that touches or enters a body is refused:
-    the wing-body junction is not part of this builder.
+    body counts. With bodies and no lifting surfaces the result is the body
+    mesh (or the combined mesh of the bodies): a body alone is a released
+    case. A lifting surface that touches or enters a body is refused: the
+    wing-body junction is not part of this builder.
 
     Parameters
     ----------
@@ -2730,14 +2732,27 @@ def mesh_aircraft(
         If any surface has non-zero node displacements [m], if a half mesh
         includes a surface without symmetry or a body that is not symmetric
         about y = 0, or if a lifting surface touches or enters a body.
+    ValueError
+        If the aircraft has neither surfaces nor bodies.
     """
     surfs = list(aircraft.surfaces)
+    bodies = list(getattr(aircraft, "bodies", []) or [])
     for s in surfs:
         _check_no_node_displacements(s)
     if kw.get("half", False) and any(not s.is_symmetric for s in surfs):
         from ventorum.core.errors import InputError
 
         raise InputError("A half aircraft mesh needs every surface to be symmetric.")
+    if not surfs:
+        if not bodies:
+            raise ValueError("mesh_aircraft needs at least one surface or body.")
+        from ventorum.panel3d.body_mesh import mesh_body
+
+        half = bool(kw.get("half", False))
+        body_meshes = [mesh_body(body, half=half) for body in bodies]
+        combined = body_meshes[0] if len(body_meshes) == 1 else combine_panel_meshes(body_meshes)
+        _refuse_body_surface_contact(combined, aircraft)
+        return combined
     if isinstance(section_coords_by_surface, dict):
         coord_list = []
         for i, s in enumerate(surfs):
@@ -2806,7 +2821,6 @@ def mesh_aircraft(
         root_scale_warning=bool(root_scale_all),
         wake_cp_frac=wake_cp_all,
     )
-    bodies = list(getattr(aircraft, "bodies", []) or [])
     if not bodies:
         return wing_mesh
     from ventorum.panel3d.body_mesh import mesh_body
@@ -2819,12 +2833,14 @@ def mesh_aircraft(
 
 
 def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
-    """Raise InputError when a lifting surface touches or enters a body.
+    """Raise InputError when a lifting surface touches a body or two bodies touch.
 
     The components of *mesh* are the surfaces of the aircraft first and the
     bodies after them. Two components are in contact when a panel of one is
     inside the other or closer than ``CONTACT_GAP_FRACTION`` local panel
-    sizes (see :func:`check_contact`).
+    sizes (see :func:`check_contact`). Both contacts are refused for the
+    same reason: a joined or intersecting closed surface pair makes the
+    influence matrix nearly singular.
 
     Parameters
     ----------
@@ -2836,7 +2852,8 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
     Raises
     ------
     InputError
-        For the first contacting surface-body pair, with both names.
+        For the first contacting surface-body pair or body-body pair, with
+        both names.
     """
     from ventorum.core.errors import InputError
 
@@ -2844,19 +2861,33 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
     n_surf = len(aircraft.surfaces)
     for first, second, count, gap, ratio in info["contact_pairs"]:
         if first < n_surf <= second:
-            surf_i, body_i = first, second - n_surf
-        elif second < n_surf <= first:
-            surf_i, body_i = second, first - n_surf
-        else:
-            continue
-        surf = aircraft.surfaces[surf_i]
-        body = aircraft.bodies[body_i]
-        raise InputError(
-            f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
-            f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
-            f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
-            "The wing-body junction is not supported yet; move the surface away from the body."
-        )
+            surf = aircraft.surfaces[first]
+            body = aircraft.bodies[second - n_surf]
+            raise InputError(
+                f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
+                f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
+                f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
+                "The wing-body junction is not supported yet; move the surface away from the body."
+            )
+        if second < n_surf <= first:
+            surf = aircraft.surfaces[second]
+            body = aircraft.bodies[first - n_surf]
+            raise InputError(
+                f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
+                f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
+                f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
+                "The wing-body junction is not supported yet; move the surface away from the body."
+            )
+        if first >= n_surf and second >= n_surf:
+            body_a = aircraft.bodies[first - n_surf]
+            body_b = aircraft.bodies[second - n_surf]
+            raise InputError(
+                f"Body {body_a.name!r} and body {body_b.name!r} touch or intersect: {count} panel(s) "
+                f"of {body_a.name!r} are inside {body_b.name!r} or closer than the contact gap "
+                f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
+                "Two closed bodies in contact make the influence matrix nearly singular; move the "
+                "bodies apart."
+            )
 
 
 def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
@@ -2865,8 +2896,9 @@ def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
     Each input mesh keeps its nodes, panels and per-panel metadata in the
     same order. The component indices, the strip indices, the wake panel
     indices and the wake node indices are offset, so every input mesh keeps
-    its own components and strips. A strip index of -1 stays -1. The result
-    is a half mesh only when every input mesh is a half mesh.
+    its own components and strips. A strip index of -1 stays -1. All input
+    meshes must agree on ``half``: a mix of a half mesh and a full mesh would
+    leave open root edges on a mesh flagged as full, so it is refused.
 
     Parameters
     ----------
@@ -2883,11 +2915,18 @@ def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
     Raises
     ------
     ValueError
-        If the sequence is empty.
+        If the sequence is empty, or if the input meshes do not agree on
+        ``half``.
     """
     meshes = list(meshes)
     if not meshes:
         raise ValueError("combine_panel_meshes needs at least one mesh.")
+    half_values = {bool(m.half) for m in meshes}
+    if len(half_values) > 1:
+        raise ValueError(
+            "combine_panel_meshes needs meshes that all agree on half: "
+            f"got half values {sorted(half_values)}."
+        )
     node_parts = []
     panel_parts = []
     comp_parts = []

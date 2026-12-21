@@ -86,7 +86,7 @@ from ventorum.aero.system import (
     rotation_velocity,
 )
 from ventorum.airfoil import airfoil
-from ventorum.core.errors import InputError, ValidityError
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -97,10 +97,16 @@ from ventorum.core.datatypes import (
     SpanwiseResult,
 )
 from ventorum.core.trust import (
+    PANEL3D_BODY_CARRYOVER_NOTE,
+    PANEL3D_BODY_MESH_NOTE,
+    PANEL3D_BODY_NO_WAKE_NOTE,
+    PANEL3D_BODY_ONLY_MESH_NOTE,
+    PANEL3D_BODY_PANEL_CAP,
     PANEL3D_FAR_FIELD_FREE_AIR_NOTE,
     PANEL3D_FAR_FIELD_GROUND_NOTE,
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
     PANEL3D_ROOT_SCALE_WARNING,
+    PANEL3D_TOTAL_PANEL_CAP,
     _PANEL3D_FAR_FIELD_OTHER_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_PREFIX,
     evaluate_aerodynamic_trust,
@@ -122,6 +128,7 @@ from ventorum.panel3d.images import (
     check_ground_clearance,
     ground_plane_parameters,
 )
+from ventorum.panel3d.body_mesh import _base_rings_from_mesh, mesh_body
 from ventorum.panel3d.mesh import (
     CONTACT_GAP_FRACTION,
     CONTROL_TRANSITION,
@@ -129,6 +136,7 @@ from ventorum.panel3d.mesh import (
     _active_controls,
     _check_mesh,
     _check_no_node_displacements,
+    _refuse_body_surface_contact,
     _steep_root,
     _transition_edge_lists,
     check_contact,
@@ -138,7 +146,7 @@ from ventorum.panel3d.mesh import (
 from ventorum.panel3d import cache as panel_cache
 from ventorum.panel3d import solver as panel_solver_module
 from ventorum.panel3d.cache import CachedGeometry
-from ventorum.panel3d.post import _condition_arrays
+from ventorum.panel3d.post import _condition_arrays, integrate_component_loads
 from ventorum.panel3d.solver import PanelResult, PanelSolver
 from ventorum.solvers.base import BaseSolver
 from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
@@ -158,6 +166,8 @@ _TRUST_NOTES_NO_WARN = {
     PANEL3D_FAR_FIELD_GROUND_NOTE,
     PANEL3D_FAR_FIELD_FREE_AIR_NOTE,
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
+    PANEL3D_BODY_NO_WAKE_NOTE,
+    PANEL3D_BODY_CARRYOVER_NOTE,
 }
 
 #: Default chordwise panel count per surface [-]. A mesh-error study of the
@@ -190,11 +200,53 @@ _NODE_METADATA = ("node_station",)
 #: replaces one (for example a test that counts calls) never gets mesh data
 #: built with the original. Add each new helper of :func:`_build_geometry`.
 _GEOMETRY_HELPERS = (
-    "_build_geometry", "mesh_lifting_surface", "_check_mesh", "_surface_strip_maps", "_assign_strips",
+    "_build_geometry", "mesh_lifting_surface", "mesh_body", "_base_rings_from_mesh", "_check_mesh", "_surface_strip_maps", "_assign_strips",
     "_strip_metadata", "_combined_metadata", "_sorted_sections", "_surface_eta", "resolve_spacing",
     "surface_reference_line", "_AirfoilBlender", "airfoil_linear_properties", "_check_self_intersection",
     "_steep_root", "_active_controls", "_transition_edge_lists",
 )
+
+
+def _body_half_supported(body) -> bool:
+    """Return True when the plane of symmetry of the body is y = 0."""
+    return (
+        float(body.position[1]) == 0.0
+        and float(body.roll) == 0.0
+        and float(body.yaw) == 0.0
+        and not bool(body.mirror_y)
+    )
+
+
+def _bodies_cache_key(bodies) -> tuple:
+    """Return a hashable key of the complete geometry of the bodies [m, rad]."""
+    out = []
+    for body in bodies or ():
+        fields = []
+        for fld in dataclasses.fields(body):
+            if fld.name.startswith("_"):
+                continue
+            value = getattr(body, fld.name)
+            if isinstance(value, np.ndarray):
+                arr = np.ascontiguousarray(np.asarray(value))
+                fields.append((fld.name, arr.dtype.str, arr.shape, arr.tobytes()))
+            else:
+                fields.append((fld.name, value))
+        out.append(tuple(fields))
+    return tuple(out)
+
+
+def _body_auto_reference_values(bodies) -> dict[str, float]:
+    """Return automatic reference values [m^2, m, m] of an aircraft with bodies only.
+
+    The reference area is the largest section area (pi / 4 times the largest
+    width times the largest height), the span is the largest width and the
+    chord is the length of the largest body, as in the body mesh tests.
+    """
+    body = max(bodies, key=lambda b: b.volume())
+    width = float(np.max(body.width))
+    height = float(np.max(body.height))
+    length = float(body.x[-1] - body.x[0])
+    return {"S_ref": float(np.pi / 4.0 * width * height), "b_ref": width, "c_ref": length}
 
 
 def _geometry_helpers() -> tuple:
@@ -767,6 +819,8 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
     per-condition SpanwiseResult objects with their documented SI units.
     Quarter-chord arms are formed before reduction, as in the scalar path.
     """
+    if not strip_maps:
+        return [[] for _ in conditions]
     maps, quarter_chords, spans, surfaces = [], [], [], []
     for (right, left), meta in zip(strip_maps, metadata):
         first = len(maps)
@@ -1175,6 +1229,7 @@ def _build_geometry(
     :func:`ventorum.core.trust.panel3d_mesh_checks`).
     """
     # 2. Build panel mesh and track strip-to-panel associations
+    bodies = list(getattr(ac, "bodies", []) or ())
     node_parts = []
     panel_parts = []
     kind_parts = []
@@ -1310,6 +1365,44 @@ def _build_geometry(
         n_nodes_total += int(np.asarray(sub.nodes).shape[0])
         n_panels_total += int(np.asarray(sub.panels).shape[0])
 
+    body_entries = []
+    for b_idx, body in enumerate(bodies):
+        sub = mesh_body(body, half=use_half)
+        sub_panels = int(np.asarray(sub.panels).shape[0])
+        full_panels = 2 * sub_panels if use_half else sub_panels
+        if full_panels > PANEL3D_BODY_PANEL_CAP:
+            raise InputError(
+                f"Body {body.name!r} mesh has {full_panels} panels, above the body cap of "
+                f"{PANEL3D_BODY_PANEL_CAP} panels. Use fewer body stations or a coarser body mesh."
+            )
+        node_station = np.asarray(sub.node_station, dtype=np.int64)
+        base_count = int(np.sum(np.asarray(sub.kind) == "base"))
+        base_rings = _base_rings_from_mesh(body, sub)
+        if base_rings is None:
+            base_rings = int(np.unique(node_station).size)
+        body_entries.append({
+            "name": body.name,
+            "n_panels": int(full_panels),
+            "n_panels_solved": sub_panels,
+            "n_rings": int(base_rings),
+            "n_circ": int(base_count if use_half else base_count // 2),
+        })
+        node_parts.append(np.asarray(sub.nodes, dtype=float))
+        panel_parts.append(np.asarray(sub.panels, dtype=int) + n_nodes_total)
+        kind_parts.append(np.asarray(sub.kind))
+        comp_parts.append(np.full(sub_panels, len(ac.surfaces) + b_idx, dtype=int))
+        wake_parts.append(np.asarray(sub.wake_edges, dtype=int).reshape(-1, 4))
+        n_nodes_total += int(np.asarray(sub.nodes).shape[0])
+        n_panels_total += sub_panels
+        sub_meshes.append(sub)
+
+    if bodies and n_panels_total > PANEL3D_TOTAL_PANEL_CAP:
+        raise InputError(
+            f"The 3D panel configuration with bodies has {n_panels_total} solved panels, above the "
+            f"hard cap of {PANEL3D_TOTAL_PANEL_CAP} panels. Reduce n_panels, n_chord or the body "
+            "mesh size."
+        )
+
     mesh = PanelMesh(
         nodes=np.vstack(node_parts),
         panels=np.vstack(panel_parts),
@@ -1321,9 +1414,19 @@ def _build_geometry(
     )
 
     # 3. Check mesh quality
-    _check_surface_contact(mesh, [surf.name for surf in ac.surfaces])
-    mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
-    _check_self_intersection(mesh_stats, [surf.name for surf in ac.surfaces])
+    if bodies:
+        all_names = [surf.name for surf in ac.surfaces] + [body.name for body in bodies]
+        _refuse_body_surface_contact(mesh, ac)
+        if len(ac.surfaces) > 1:
+            _check_surface_contact(mesh, all_names)
+        mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
+        _check_self_intersection(mesh_stats, all_names)
+        mesh_stats["body_meshes"] = body_entries
+        mesh_stats["n_panels_total"] = int(n_panels_total)
+    else:
+        _check_surface_contact(mesh, [surf.name for surf in ac.surfaces])
+        mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
+        _check_self_intersection(mesh_stats, [surf.name for surf in ac.surfaces])
     mesh_stats["root_scale_warning"] = bool(getattr(mesh, "root_scale_warning", False))
     mesh_stats["steep_root_dihedral"] = bool(steep_root)
     mesh_stats["scale_root_thickness"] = bool(scale_root_thickness)
@@ -2313,8 +2416,16 @@ class PanelMethodSolver(BaseSolver):
         base solve. It is off by default.
         """
         ac = as_aircraft(aircraft)
-        validate_aircraft(ac)
-        if ac.bodies:
+        has_bodies = bool(ac.bodies)
+        body_only = has_bodies and not ac.surfaces
+        if body_only:
+            from ventorum.bodies import validate_body
+
+            for body in ac.bodies:
+                validate_body(body)
+        else:
+            validate_aircraft(ac)
+        if has_bodies:
             from ventorum.bodies import check_body_support
 
             check_body_support(ac, self.name)
@@ -2332,7 +2443,18 @@ class PanelMethodSolver(BaseSolver):
         for surf in ac.surfaces:
             check_symmetric_root_on_plane(surf)
             _check_no_node_displacements(surf)
-        auto = ac._auto_reference_values()
+        if body_only:
+            fallback = _body_auto_reference_values(ac.bodies)
+            auto = {
+                "S_ref": ac.S_ref if ac.S_ref is not None else fallback["S_ref"],
+                "b_ref": ac.b_ref if ac.b_ref is not None else fallback["b_ref"],
+                "c_ref": ac.c_ref if ac.c_ref is not None else fallback["c_ref"],
+            }
+            for key, value in auto.items():
+                if not (math.isfinite(float(value)) and float(value) > 0.0):
+                    raise InputError(f"Aircraft '{ac.name}': {key} must be a positive finite value for a body-only aircraft.")
+        else:
+            auto = ac._auto_reference_values()
         ac.compute_reference_values(auto=auto)
         main_ar = auto["b_ref"] ** 2 / auto["S_ref"]
 
@@ -2360,9 +2482,32 @@ class PanelMethodSolver(BaseSolver):
         scale_root_thickness = bool(getattr(settings, "panel_scale_root_thickness", True))
 
         grounds = [_ground_of(c, ground, rp) for c in cond_list]
+        body_ground_gaps: dict[tuple, list[tuple[str, float]]] = {}
+        if has_bodies:
+            from types import SimpleNamespace
+
+            from ventorum.bodies.clearance import probe_gap
+
+            for gnd in grounds:
+                if gnd is None:
+                    continue
+                gkey = (tuple(gnd.normal), gnd.offset)
+                if gkey in body_ground_gaps:
+                    continue
+                gaps = []
+                for body in ac.bodies:
+                    probe = SimpleNamespace(geom_cache={"probe_bodies": (body.clone(),)})
+                    gap = float(probe_gap(probe, gnd, float("inf")))
+                    if not (math.isfinite(gap) and gap > 0.0):
+                        raise GroundStrikeError(
+                            f"Body {body.name!r} touches or crosses the ground. Minimum clearance {gap:g} m."
+                        )
+                    gaps.append((body.name, gap))
+                body_ground_gaps[gkey] = gaps
         all_surfs_sym = all(s.is_symmetric for s in ac.surfaces) and not _has_antisymmetric_control(ac)
         all_conds_sym = all(is_symmetric_condition(c, g) for c, g in zip(cond_list, grounds))
-        use_half = bool(use_sym_setting and all_surfs_sym and all_conds_sym)
+        all_bodies_sym = all(_body_half_supported(body) for body in ac.bodies)
+        use_half = bool(use_sym_setting and all_surfs_sym and all_conds_sym and all_bodies_sym)
         coupling = getattr(self, "_viscous_coupling", None)
         if use_half and coupling is not None and coupling.mirror_differs(ac, settings):
             # Different polars on the two halves: the half mesh would use the
@@ -2397,7 +2542,7 @@ class PanelMethodSolver(BaseSolver):
             mesh_settings = (
                 int(n_chord), chord_spacing, settings.n_panels, settings.spacing,
                 bool(getattr(settings, "proportional_panels", False)), getattr(settings, "min_panels", 8),
-                scale_root_thickness, use_half,
+                scale_root_thickness, use_half, _bodies_cache_key(ac.bodies),
             )
             geom_key = panel_cache.geometry_key(ac, section_coords_by_surface, mesh_settings, _geometry_helpers())
             geometry = panel_cache.find_geometry(geom_key)
@@ -2490,7 +2635,7 @@ class PanelMethodSolver(BaseSolver):
             # Use the physical span also when the user sets another b_ref.
             # The solver has resolved the default length from the mesh here.
             span = auto["b_ref"]
-            if solver.wake_length < _MIN_WAKE_SPANS * span:
+            if ac.surfaces and solver.wake_length < _MIN_WAKE_SPANS * span:
                 raise InputError(
                     f"panel_wake_length={solver.wake_length} m is below {_MIN_WAKE_SPANS:g} "
                     f"span of the main surface ({span:g} m). Use at least {_MIN_WAKE_SPANS * span:g} m."
@@ -2531,7 +2676,9 @@ class PanelMethodSolver(BaseSolver):
             }
 
             # The ground limit uses the physical chord, including the root and tip.
-            max_chord = max(section.chord for surf in ac.surfaces for section in surf.sections)
+            max_chord = max(
+                (section.chord for surf in ac.surfaces for section in surf.sections), default=float(c_ref)
+            )
 
             # 5. Build SolverResult per condition with strip integration
             dt_per_case = (time.perf_counter() - t0) / max(1, len(cond_list))
@@ -2544,17 +2691,25 @@ class PanelMethodSolver(BaseSolver):
                 if gnd is not None:
                     key = (tuple(gnd.normal), gnd.offset)
                     if key not in clearance:
-                        if not clearance:
+                        h_min = check_ground_clearance(full_mesh.nodes, gnd.normal, gnd.offset)
+                        te_clearance_value = None
+                        if full_mesh.wake_edges.size and surface_geom_meta:
                             endpoints = full_mesh.nodes[full_mesh.wake_edges[:, 2:]]
                             chords = _shedding_chords(full_mesh, surface_geom_meta)
-                        h_min = check_ground_clearance(full_mesh.nodes, gnd.normal, gnd.offset)
-                        clearance[key] = h_min, float(np.min(gnd.height(endpoints) / chords))
+                            te_clearance_value = float(np.min(gnd.height(endpoints) / chords))
+                        if has_bodies:
+                            h_min = min(
+                                [h_min] + [gap for _, gap in body_ground_gaps[key]]
+                            )
+                        clearance[key] = h_min, te_clearance_value
             results: list[SolverResult] = []
+            component_names = [surf.name for surf in ac.surfaces] + [body.name for body in ac.bodies]
+            component_kinds = ["surface"] * len(ac.surfaces) + ["body"] * len(ac.bodies)
             # Mesh convergence and local pressure limits give notes without a penalty.
             convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
             convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, section_coords_by_surface,
                                                                     n_chord=int(n_chord)))
-            if solver.wake_length < _WARN_WAKE_SPANS * span:
+            if ac.surfaces and solver.wake_length < _WARN_WAKE_SPANS * span:
                 convergence_notes.append(
                     f"The wake length ({solver.wake_length:g} m) is below {_WARN_WAKE_SPANS:g} spans "
                     f"of the main surface ({span:g} m). Lift and induced drag can be too low. "
@@ -2598,7 +2753,9 @@ class PanelMethodSolver(BaseSolver):
                     all_notes.append(p_res.trust_note)
                 # The spanwise count of the main surface (largest projected
                 # area), not of the first surface in the list.
-                main_surf_n_span = len(geometry.strip_maps[ac.main_surface_index()][0])
+                main_surf_n_span = (
+                    len(geometry.strip_maps[ac.main_surface_index()][0]) if geometry.strip_maps else 0
+                )
                 far_ratio_active = solver.far_ratio
                 if math.isfinite(far_ratio_active):
                     if gnd is not None or main_surf_n_span > 80:
@@ -2615,6 +2772,10 @@ class PanelMethodSolver(BaseSolver):
 
                 if getattr(mesh, "root_scale_warning", False):
                     all_notes.append(PANEL3D_ROOT_SCALE_WARNING)
+                if has_bodies:
+                    for msg in (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE):
+                        if msg not in all_notes:
+                            all_notes.append(msg)
                 all_notes.extend(m for m in convergence_notes if m not in all_notes)
                 h_over_c = None if h_min is None else h_min / max_chord
 
@@ -2648,7 +2809,8 @@ class PanelMethodSolver(BaseSolver):
                     notes=all_notes,
                     mesh_stats=mesh_stats,
                     CD_nearfield=totals.CDi_nearfield,
-                    n_span=min(len(right) for right, _ in geometry.strip_maps),
+                    n_span=(min(len(right) for right, _ in geometry.strip_maps)
+                            if geometry.strip_maps else int(settings.n_panels or 1)),
                     float32_residuals=dict(cfg.float64_residuals),
                     # Near-field and far-field lateral rule, as for the lattice
                     # (CY in wind axes, Cn in stability axes).
@@ -2695,6 +2857,24 @@ class PanelMethodSolver(BaseSolver):
                     "dispatch": dict(dispatch),
                     "panel": panel_options,
                 }
+                if has_bodies:
+                    full_geom = solver._full_geom
+                    cp_solved = np.asarray(p_res.cp, dtype=float)
+                    cp_full = np.concatenate([cp_solved, cp_solved]) if solver.mesh.half else cp_solved
+                    result.details["component_loads"] = integrate_component_loads(
+                        cp_full,
+                        full_geom.area,
+                        full_geom.normal,
+                        full_geom.far_centre,
+                        np.asarray(solver._full_mesh.component, dtype=int),
+                        component_names,
+                        component_kinds,
+                        cond,
+                        float(s_ref),
+                        float(b_ref),
+                        float(c_ref),
+                        rp,
+                    )
                 result.details["dispatch"].update({
                     "ground_solver": cfg.ground_solver,
                     "ground_solver_reason": cfg.ground_solver_reason,
@@ -2762,25 +2942,38 @@ class PanelMethodSolver(BaseSolver):
                               _force_cpu=True, _fallback_reason=reason)
 
         if estimate_mesh_error:
-            # Keep the default base reuse and pass explicit inputs to every level.
-            reuse = ground is None and ref_point is None
-            estimate_inputs = {}
-            if ground is not None:
-                estimate_inputs["ground"] = ground
-            if ref_point is not None:
-                estimate_inputs["ref_point"] = ref_point
-            conv_reports = _estimate_panel_mesh_error(
-                ac, cond_list, settings, base_results=results if reuse else None, **estimate_inputs,
-            )
-            for result, conv_report in zip(results, conv_reports):
-                result.details["mesh_convergence"] = conv_report.to_dict()
-                result.details["notes"].extend(conv_report.notes)
-                # Study notes add warnings only, as in evaluate_aerodynamic_trust.
-                trust = result.totals.trust
-                for msg in conv_report.notes:
-                    if msg not in trust.warnings:
-                        trust.warnings.append(msg)
-                    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            if not ac.surfaces:
+                for result in results:
+                    if PANEL3D_BODY_ONLY_MESH_NOTE not in result.details["notes"]:
+                        result.details["notes"].append(PANEL3D_BODY_ONLY_MESH_NOTE)
+                    trust = result.totals.trust
+                    if PANEL3D_BODY_ONLY_MESH_NOTE not in trust.warnings:
+                        trust.warnings.append(PANEL3D_BODY_ONLY_MESH_NOTE)
+            else:
+                # Keep the default base reuse and pass explicit inputs to every level.
+                reuse = ground is None and ref_point is None
+                estimate_inputs = {}
+                if ground is not None:
+                    estimate_inputs["ground"] = ground
+                if ref_point is not None:
+                    estimate_inputs["ref_point"] = ref_point
+                conv_reports = _estimate_panel_mesh_error(
+                    ac, cond_list, settings, base_results=results if reuse else None, **estimate_inputs,
+                )
+                for result, conv_report in zip(results, conv_reports):
+                    result.details["mesh_convergence"] = conv_report.to_dict()
+                    result.details["notes"].extend(conv_report.notes)
+                    # Study notes add warnings only, as in evaluate_aerodynamic_trust.
+                    trust = result.totals.trust
+                    for msg in conv_report.notes:
+                        if msg not in trust.warnings:
+                            trust.warnings.append(msg)
+                        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                    if has_bodies:
+                        if PANEL3D_BODY_MESH_NOTE not in result.details["notes"]:
+                            result.details["notes"].append(PANEL3D_BODY_MESH_NOTE)
+                        if PANEL3D_BODY_MESH_NOTE not in trust.warnings:
+                            trust.warnings.append(PANEL3D_BODY_MESH_NOTE)
 
         return results[0] if is_single else results
 

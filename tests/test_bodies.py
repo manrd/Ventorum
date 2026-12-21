@@ -134,13 +134,27 @@ def test_body_fingerprint_tracks_array_and_scalar_edits():
     assert changed != lattice_cache._fingerprint(ac.bodies)
 
 
-@pytest.mark.parametrize("method", ["fourier", "panel3d", "3dp", "FOURIER"])
-def test_unsupported_solver_check(method):
+@pytest.mark.parametrize("method", ["fourier", "FOURIER"])
+def test_fourier_still_refuses_bodies(method):
     ac = vt.Aircraft()
     check_body_support(ac, method)
     ac.bodies.append(_float())
     with pytest.raises(ValidityError, match=method):
         check_body_support(ac, method)
+
+
+@pytest.mark.parametrize("method", ["panel3d", "3dp"])
+def test_panel3d_body_support_release_rule(method):
+    ac = vt.Aircraft()
+    check_body_support(ac, method)
+    # A body alone and a body clear of every lifting surface are accepted.
+    check_body_support(vt.Aircraft(surfaces=[], bodies=[_float()]), method)
+    check_body_support(vt.Aircraft(bodies=[_float(position=[0, 0, -2])]), method)
+    # A lifting surface that touches or enters a body is a refused junction.
+    with pytest.raises(ValidityError, match="junction") as exc:
+        check_body_support(vt.Aircraft(bodies=[_float()]), method)
+    assert "Float" in str(exc.value)
+    assert "Wing" in str(exc.value)
     for supported in ("linear", "nonlinear", "vlm"):
         check_body_support(ac, supported)
 

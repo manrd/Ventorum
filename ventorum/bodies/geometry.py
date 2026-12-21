@@ -22,6 +22,12 @@ from ventorum.utils.validation import (
     _check_type,
 )
 
+#: Outward margin [-] of the coarse junction check, relative to the largest
+#: body section dimension. The skin points of the coarse mesh lie on flat
+#: facets inside the curved wing skin; this small margin catches a surface
+#: that touches the body between the sample points.
+_JUNCTION_SKIN_TOLERANCE = 1.0e-3
+
 
 def _length_array(label: str, value) -> np.ndarray:
     """Convert real lengths [m] without accepting strings or discarding imaginary parts."""
@@ -232,10 +238,221 @@ def validate_body(body: SlenderBody) -> None:
         raise InputError("Use 'linear' or 'spheroid' for the body profile.")
 
 
+def _inside_body_points(body: SlenderBody, points: np.ndarray, tolerance: float = 0.0) -> np.ndarray:
+    """Return a boolean mask of the points that lie inside or on the body.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+    points : numpy.ndarray
+        Point coordinates in geometry axes with shape (N, 3) in m.
+    tolerance : float, optional
+        Outward margin of the section ellipse [m]. A point in the margin
+        counts as inside. Default zero.
+
+    Returns
+    -------
+    numpy.ndarray
+        True for each point inside the body or on its skin, shape (N,).
+    """
+    origin, axes = body._frame()
+    local = (np.asarray(points, dtype=float) - origin) @ axes
+    x, y, z = local[:, 0], local[:, 1], local[:, 2]
+    x0, x1 = float(body.x[0]), float(body.x[-1])
+    span = x1 - x0
+    mask = (x >= x0) & (x <= x1)
+    if body.profile == "spheroid":
+        radius_mid = 0.5 * float(body.width[1])
+        centre = 0.5 * (x0 + x1)
+        half = 0.5 * span
+        u = np.clip((x - centre) / half, -1.0, 1.0)
+        a = radius_mid * np.sqrt(np.maximum(1.0 - u * u, 0.0))
+        b = a.copy()
+        zc = np.full_like(x, float(body.centerline_z[0]) if body.centerline_z is not None else 0.0)
+    else:
+        a = 0.5 * np.interp(x, body.x, body.width)
+        b = 0.5 * np.interp(x, body.x, body.height)
+        zc = (np.interp(x, body.x, body.centerline_z) if body.centerline_z is not None
+              else np.zeros_like(x))
+    valid = mask & (a > 0.0) & (b > 0.0)
+    if tolerance > 0.0:
+        a = a + float(tolerance)
+        b = b + float(tolerance)
+    inside = np.zeros(x.shape[0], dtype=bool)
+    radial = (y[valid] / a[valid]) ** 2 + ((z[valid] - zc[valid]) / b[valid]) ** 2
+    inside[valid] = radial <= 1.0 + 1.0e-7
+    return inside
+
+
+def _body_bounds(body: SlenderBody) -> tuple[np.ndarray, np.ndarray]:
+    """Return a conservative axis-aligned bounding box [m] of a body.
+
+    The box holds every point of the body surface in geometry axes. The
+    stations bound the linear profile exactly; the spheroid middle section
+    bounds the spheroid radius.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Lower and upper corner [m] with shape (3,).
+    """
+    origin, axes = body._frame()
+    xs = np.asarray(body.x, dtype=float)
+    centres = origin[None, :] + np.outer(xs, axes[:, 0])
+    if body.centerline_z is not None:
+        centres = centres + np.outer(np.asarray(body.centerline_z, dtype=float), axes[:, 2])
+    if body.profile == "spheroid":
+        x0, x1 = float(body.x[0]), float(body.x[-1])
+        radius_mid = 0.5 * float(body.width[1])
+        u = np.clip((xs - 0.5 * (x0 + x1)) / (0.5 * (x1 - x0)), -1.0, 1.0)
+        a = radius_mid * np.sqrt(np.maximum(1.0 - u * u, 0.0))
+        b = a
+    else:
+        a = 0.5 * np.interp(xs, body.x, body.width)
+        b = 0.5 * np.interp(xs, body.x, body.height)
+    lo = centres.min(axis=0)
+    hi = centres.max(axis=0)
+    for axis in range(3):
+        g = np.zeros(3)
+        g[axis] = 1.0
+        support = np.hypot(a * (axes[:, 1] @ g), b * (axes[:, 2] @ g))
+        radius = float(np.max(support)) if support.size else 0.0
+        lo[axis] -= radius
+        hi[axis] += radius
+    return lo, hi
+
+
+def _surface_bounds(surface) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return a conservative axis-aligned bounding box [m] of a lifting surface.
+
+    None is returned when the surface has controls or node displacements;
+    the caller then uses the coarse surface mesh of the junction check.
+
+    Parameters
+    ----------
+    surface : LiftingSurface
+        Surface definition [m].
+
+    Returns
+    -------
+    tuple of numpy.ndarray or None
+        Lower and upper corner [m] with shape (3,), or None.
+    """
+    if getattr(surface, "controls", None):
+        return None
+    displacements = getattr(surface, "node_displacements", None)
+    if displacements is not None:
+        return None
+    from ventorum.airfoil import airfoil
+    from ventorum.geometry.lattice import surface_edge_geometry
+
+    secs = sorted(surface.sections, key=lambda s: float(s.y_frac))
+    if len(secs) < 2:
+        return None
+    etas = {float(s.y_frac) for s in secs}
+    etas.update(float(v) for v in np.linspace(0.0, 1.0, 17))
+    eta = np.array(sorted(etas), dtype=float)
+    geom = surface_edge_geometry(surface, eta)
+    le, te, chord = geom["le"], geom["te"], geom["chord"]
+    max_abs = 0.0
+    max_extension = 0.0
+    for sec in secs:
+        shape_spec = getattr(sec, "shape", None)
+        shape_obj = airfoil("0012") if shape_spec is None else airfoil(shape_spec)
+        coords = np.asarray(shape_obj.coords, dtype=float)
+        if coords.ndim != 2 or coords.shape[0] == 0:
+            return None
+        max_abs = max(max_abs, float(np.max(np.abs(coords[:, 1]))))
+        max_extension = max(max_extension, float(max(0.0, -np.min(coords[:, 0]), np.max(coords[:, 0]) - 1.0)))
+    expand = (max_abs + max_extension) * chord
+    lo = np.minimum(le.min(axis=0), te.min(axis=0)) - expand.max()
+    hi = np.maximum(le.max(axis=0), te.max(axis=0)) + expand.max()
+    margin = 1.0e-9 * max(float(np.max(hi - lo)), 1.0)
+    return lo - margin, hi + margin
+
+
+def _bounds_disjoint(a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray) -> bool:
+    """Return True when two closed axis-aligned boxes cannot touch."""
+    return bool(np.any(a_hi < b_lo) or np.any(b_hi < a_lo))
+
+
+def _surface_sample_points(surface) -> np.ndarray:
+    """Return sample skin points [m] of a lifting surface for the junction test.
+
+    The points are the nodes and the edge midpoints of the panels of a
+    coarse closed mesh of the surface. They lie on the skin, not at panel
+    centroids inside the thick section. The coarse mesh is used only to
+    detect a surface that touches or enters a body: the mesh builder later
+    checks the exact mesh contact gap.
+    """
+    from ventorum.airfoil import airfoil
+    from ventorum.panel3d.mesh import mesh_lifting_surface
+
+    coords = []
+    for sec in surface.sections:
+        shape_spec = getattr(sec, "shape", None)
+        shape_obj = airfoil("0012") if shape_spec is None else airfoil(shape_spec)
+        coords.append(shape_obj.coords)
+    mesh = mesh_lifting_surface(surface, coords, n_chord=10, n_span=10, tip="flat", half=False)
+    nodes = np.asarray(mesh.nodes, dtype=float)
+    corners = nodes[np.asarray(mesh.panels, dtype=int)]
+    mids = 0.5 * (corners + np.roll(corners, -1, axis=1))
+    return np.vstack([nodes, mids.reshape(-1, 3)])
+
+
 def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
-    """Raise ValidityError for a body in a Fourier or 3D panel solve."""
-    if aircraft.bodies and resolve_solver_type(solver_type) in ("fourier", "panel3d"):
+    """Raise ValidityError for unsupported slender-body cases of a solver.
+
+    The Fourier solver refuses every body. The 3D panel solver accepts a
+    body alone and a body that is clear of every lifting surface. A lifting
+    surface that touches or enters a body (a wing-body junction) is refused
+    with the names of the body and the surface: the junction is not released
+    until the junction and body-wake research passes its carry-over check.
+
+    Parameters
+    ----------
+    aircraft : Aircraft
+        Geometry with optional lifting surfaces and bodies.
+    solver_type : str
+        Solver name or alias (see :func:`ventorum.solvers.factory.resolve_solver_type`).
+
+    Raises
+    ------
+    ValidityError
+        For a body in a Fourier solve, or for a wing-body junction in a 3D
+        panel solve. The message names the solver or both components.
+    """
+    if not aircraft.bodies:
+        return
+    canonical = resolve_solver_type(solver_type)
+    if canonical == "fourier":
         raise ValidityError(f"The {solver_type} solver does not support slender bodies.")
+    if canonical != "panel3d":
+        return
+    for body in aircraft.bodies:
+        validate_body(body)
+    body_boxes = [_body_bounds(body) for body in aircraft.bodies]
+    for surface in aircraft.surfaces:
+        surface_box = _surface_bounds(surface)
+        points = None
+        for body, (body_lo, body_hi) in zip(aircraft.bodies, body_boxes):
+            if surface_box is not None and _bounds_disjoint(surface_box[0], surface_box[1], body_lo, body_hi):
+                continue
+            if points is None:
+                points = _surface_sample_points(surface)
+            section_size = max(float(np.max(body.width)), float(np.max(body.height)))
+            skin_margin = _JUNCTION_SKIN_TOLERANCE * section_size
+            if bool(np.any(_inside_body_points(body, points, tolerance=skin_margin))):
+                raise ValidityError(
+                    f"Body {body.name!r} and surface {surface.name!r} touch or intersect: "
+                    "the wing-body junction is not supported yet. Move the surface away from the body."
+                )
 
 
 def _clearance_sections(body):

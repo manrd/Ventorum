@@ -155,6 +155,18 @@ def test_panel3d_guide_numbers_match_the_code() -> None:
     assert f"default: {SolverSettings().n_panels})" in text
 
 
+def test_panel3d_guide_states_the_nominal_gap_and_true_skin_distance() -> None:
+    """The gap paragraph calls the threshold a nominal offset and gives the true skin distance."""
+    text = GUIDE_PATH.read_text(encoding="utf-8")
+    section = text.split("* **Joined surfaces.**")[1].split("* **A surface in another")[0]
+    flat = " ".join(section.lower().split())
+    assert "skin gap" not in flat
+    assert "nominal vertical offset" in flat
+    assert "8.75 mm" in flat
+    assert "13.1 mm" in flat
+    assert "true smallest skin-to-skin distance" in flat
+
+
 def test_chordwise_bias_matches_the_trust_rule() -> None:
     """The two pages give the lift bias of the default mesh in percent."""
     from ventorum.core.trust import PANEL3D_CHORD_BIAS_COEFFICIENTS

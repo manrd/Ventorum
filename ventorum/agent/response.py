@@ -315,8 +315,19 @@ def metrics_payload(res: SolverResult) -> dict[str, Any]:
 
 
 def geometry_payload(ac: Aircraft) -> dict[str, Any]:
-    """Return the reference values and the surfaces of the aircraft *ac*."""
-    ac.compute_reference_values()
+    """Return the reference values and the surfaces of the aircraft *ac*.
+
+    A body-only aircraft gets the automatic reference values of its
+    largest-volume body when no lifting surface is present.
+    """
+    if ac.surfaces:
+        ac.compute_reference_values()
+    elif getattr(ac, "bodies", None):
+        from ventorum.solvers.panel3d import _body_auto_reference_values
+
+        ac.compute_reference_values(auto=_body_auto_reference_values(ac.bodies))
+    else:
+        ac.compute_reference_values()
     S, b = float(ac.S_ref), float(ac.b_ref)
     return {
         "S_ref_m2": rnd(S, 5),

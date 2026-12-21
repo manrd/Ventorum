@@ -15,22 +15,25 @@ Axial stations
 The base distribution is a cosine (clustered at the nose and the tail) or a
 uniform distribution over the body length, with ``n_rings`` intervals. The
 stations of the body input are always kept, because the width and the height
-are only piecewise linear between them. So a body with many input stations
-gets at least one ring per station, and ``n_rings`` counts the base intervals
-only. Next to a pointed end, an interval of the zone where the section still
-grows away from the tip is split while its aspect ratio is above
-``_TIP_BAND_ASPECT``: at a cone tip the cosine step shrinks like 1 / n while
-the circumference shrinks like 1 / n, and without the split the last rings
-would be very long and thin.
+are only piecewise linear between them, except that stations closer than
+``_STATION_MERGE_REL`` times the body length are merged into one ring. Such
+a band has an axial length far below its circumferential size (an aspect
+ratio above 1e7 for a gap of 1e-9 of the length), and its influence matrix
+amplifies round-off. The first and the last station are always kept. So a
+body with many input stations gets at least one ring per station, and
+``n_rings`` counts the base intervals only. Next to a pointed end, an interval
+of the zone where the section still grows away from the tip is split while
+its aspect ratio is above ``_TIP_BAND_ASPECT``: at a cone tip the cosine step
+shrinks like 1 / n while the circumference shrinks like 1 / n, and without
+the split the last rings would be very long and thin.
 
 Circumferential nodes
 ---------------------
 Each ring has ``n_circ`` panels around the full section, with equal arc
-length on the ellipse (Hess and Smith 1964 use equal-angle rings; equal arc
-length keeps the panel aspect ratio of a wide, shallow section bounded). An
-even count keeps the section symmetric about its two axes, so the panel
-layout of a symmetric body is symmetric too and a closed body in uniform
-flow gives exactly zero lift.
+length on the ellipse. Equal arc length keeps the panel aspect ratio of a
+wide, shallow section bounded. An even count keeps the section symmetric
+about its two axes, so the panel layout of a symmetric body is symmetric too
+and a closed body in uniform flow gives exactly zero lift.
 
 Closure of the ends
 -------------------
@@ -53,19 +56,13 @@ uses the full mesh.
 
 Published sources
 -----------------
-* Hess, J. L. and Smith, A. M. O., 1964, Calculation of non-lifting
-  potential flow about arbitrary three-dimensional bodies, Journal of Ship
-  Research, Vol. 8, No. 2, pp. 22-44 (quadrilateral surface panels on a
-  closed body, outward normal convention).
 * Hess, J. L. and Smith, A. M. O., 1967, Calculation of potential flow about
   arbitrary bodies, Progress in Aeronautical Sciences, Vol. 8, pp. 1-138
   (panel layout of closed bodies).
 * Lamb, H., 1932, Hydrodynamics, 6th edition, Cambridge University Press,
   articles 105 and 114 (exact potential flow around spheroids and
-  ellipsoids, inertia coefficients).
-* Katz, J. and Plotkin, A., 2001, Low-Speed Aerodynamics, 2nd edition,
-  Cambridge University Press, chapters 10 to 12 (panel corner order and the
-  internal Dirichlet condition).
+  ellipsoids, inertia coefficients), used through
+  :mod:`ventorum.reference.analytic3d`.
 """
 
 from __future__ import annotations
@@ -107,6 +104,12 @@ _TIP_SPLIT_LIMIT = 40
 _SPACING_OPTIONS = ("cosine", "uniform")
 #: Relative tolerance [-] that decides a plateau of the section size.
 _SIZE_PLATEAU = 1e-9
+#: Smallest station spacing as a fraction of the body length [-]. Two
+#: stations closer than this are merged into one ring. A band below 1e-6 of
+#: the body length has an aspect ratio above about 1e4 at the default ring
+#: count (the axial step is far below the circumferential edge) and gives
+#: near-degenerate panels that amplify round-off in the influence matrix.
+_STATION_MERGE_REL = 1e-6
 
 
 def _section_axes(body: SlenderBody, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -203,6 +206,40 @@ def _ellipse_perimeter(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.pi * (3.0 * (a + b) - np.sqrt((3.0 * a + b) * (a + 3.0 * b)))
 
 
+def _merge_near_stations(stations: np.ndarray, tolerance: float) -> np.ndarray:
+    """Return sorted stations [m] with near-coincident stations merged.
+
+    The first and the last station are always kept. An interior station is
+    dropped when it is no more than *tolerance* [m] from the previous kept
+    station or from the last station.
+
+    Parameters
+    ----------
+    stations : numpy.ndarray
+        Stations [m] in any order.
+    tolerance : float
+        Smallest kept spacing [m], non-negative.
+
+    Returns
+    -------
+    numpy.ndarray
+        Increasing stations [m].
+    """
+    values = np.unique(np.asarray(stations, dtype=float))
+    if values.size <= 2:
+        return values
+    keep = [float(values[0])]
+    for value in values[1:-1]:
+        value = float(value)
+        if value - keep[-1] <= tolerance:
+            continue
+        if float(values[-1]) - value <= tolerance:
+            continue
+        keep.append(value)
+    keep.append(float(values[-1]))
+    return np.asarray(keep, dtype=float)
+
+
 def _axial_stations(body: SlenderBody, n_rings: int, spacing: str) -> tuple[np.ndarray, bool, bool]:
     """Return the ring stations [m] and the pointed flags of the two ends.
 
@@ -236,7 +273,10 @@ def _axial_stations(body: SlenderBody, n_rings: int, spacing: str) -> tuple[np.n
     stations_at = np.asarray(body.x, dtype=float)
     for value in stations_at:
         stations[np.abs(stations - value) <= 1e-9 * max(x1 - x0, 1.0)] = value
-    stations = np.unique(np.concatenate([stations, stations_at[1:-1]]))
+    stations = _merge_near_stations(
+        np.concatenate([stations, stations_at[1:-1]]),
+        _STATION_MERGE_REL * (x1 - x0),
+    )
     a_end, b_end, _ = _section_axes(body, np.array([x0, x1]))
     pointed = []
     for a, b in ((a_end[0], b_end[0]), (a_end[1], b_end[1])):
@@ -456,7 +496,10 @@ def mesh_body(
     if tail_pointed:
         caps.extend(_cap_stations(body, float(body.x[-1]), stations[-1]))
     if caps:
-        stations = np.unique(np.concatenate([stations, np.asarray(caps, dtype=float)]))
+        stations = _merge_near_stations(
+            np.concatenate([stations, np.asarray(caps, dtype=float)]),
+            _STATION_MERGE_REL * (float(body.x[-1]) - float(body.x[0])),
+        )
     a_sec, b_sec, z_sec = _section_axes(body, stations)
 
     origin, axes = body._frame()
@@ -521,3 +564,48 @@ def mesh_body(
         root_scale_warning=False,
         wake_cp_frac=None,
     )
+
+
+def _base_rings_from_mesh(body: SlenderBody, mesh: PanelMesh, spacing: str = "cosine") -> int | None:
+    """Return the base axial interval count [-] of a body mesh from its ring stations.
+
+    The built mesh has more ring stations than the ``n_rings`` argument of
+    :func:`mesh_body` when closure rings or tip splits are present. The base
+    stations of the candidate count are generated with :func:`_axial_stations`
+    and matched against the ring stations of *mesh*. The largest matching
+    count is returned, or None when no count matches.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+    mesh : PanelMesh
+        Body mesh from :func:`mesh_body`.
+    spacing : str, optional
+        Axial spacing of the body mesh, "cosine" (default) or "uniform".
+
+    Returns
+    -------
+    int or None
+        Base axial interval count [-] or None.
+    """
+    node_station = getattr(mesh, "node_station", None)
+    if node_station is None:
+        return None
+    station_ids = np.asarray(node_station, dtype=np.int64)
+    nodes = np.asarray(mesh.nodes, dtype=float)
+    origin, axes = body._frame()
+    local_x = (nodes - origin) @ axes[:, 0]
+    ids = np.unique(station_ids)
+    x_mesh = np.array([local_x[np.flatnonzero(station_ids == sid)[0]] for sid in ids], dtype=float)
+    x_mesh.sort()
+    length = float(body.x[-1] - body.x[0])
+    tol = 1.0e-9 * max(length, 1.0)
+    for count in range(int(x_mesh.size) + 1, 0, -1):
+        base, _, _ = _axial_stations(body, count, spacing)
+        if base.size == 0:
+            continue
+        distance = np.min(np.abs(base[:, None] - x_mesh[None, :]), axis=1)
+        if bool(np.all(distance <= tol)):
+            return int(count)
+    return None
