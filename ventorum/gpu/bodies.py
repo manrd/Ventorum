@@ -44,14 +44,41 @@ def _exterior(body, local, centres):
     return outside | ((b*y)**2 + (a*dz)**2 > (a*b)**2) | (np.abs(y) > a) | (np.abs(dz) > b)
 
 
+def _tenuon_line_ready(targets, points, sources, doublets) -> bool:
+    """Return True when the CUDA Tenuon line-singularity operator serves these tensors."""
+    if points.shape[0] == 0 or targets.shape[-2] == 0 or len(sources) == 0:
+        return False
+    for tensor in (targets, points, sources, doublets):
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cuda":
+            return False
+        if tensor.dtype != torch.float64:
+            return False
+    from ventorum.gpu import tenuon_support
+
+    return tenuon_support.tenuon_selected()
+
+
 def _line_velocity(targets, points, sources, doublets):
     """Sum the line field [m/s] at exterior points [m] for each case.
 
     The weighted sources [m^3/s] and doublets [m^4/s] act in body
     coordinates. *targets* is (m, 3), shared by the cases, or (cases, m, 3),
     one set per case (the ground image). Limit the number of simultaneous
-    target-source pairs.
+    target-source pairs. With CUDA float64 tensors and the GPU kernel
+    backend Tenuon, one Tenuon call per case runs the operator in float64.
     """
+    if _tenuon_line_ready(targets, points, sources, doublets):
+        from tenuon import ops
+
+        batched = targets.dim() == 3
+        stream = torch.cuda.current_stream(points.device)
+        points_c = points.contiguous()
+        parts = []
+        for k in range(len(sources)):
+            tg = targets[k] if batched else targets
+            parts.append(ops.laplace_line_singularity_eval(
+                tg.contiguous(), points_c, sources[k].contiguous(), doublets[k].contiguous(), stream=stream))
+        return torch.stack(parts, dim=0)
     cases = len(sources)
     batched = targets.dim() == 3
     count = cases * len(points) * (targets.shape[1] if batched else 1)

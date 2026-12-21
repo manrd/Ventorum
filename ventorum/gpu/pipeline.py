@@ -742,8 +742,9 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
     totals = arrays["totals"].tolist()
     if "body_loads" in arrays:
         from ventorum.bodies.aerodynamics import BodyLoads
+        from ventorum.gpu import tenuon_support
 
-        dispatch["backends"]["bodies"] = "torch"
+        dispatch["backends"]["bodies"] = "tenuon" if tenuon_support.tenuon_selected() else "torch"
         body_rows = arrays["body_loads"].reshape(len(conditions), -1, 11)
     span = arrays["span"]
     gammas = arrays["gamma"]
