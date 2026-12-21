@@ -2633,7 +2633,9 @@ def gradients(
         ``polars`` is required; ``"nodes"``, ``"planform"``, ``"sections"``,
         ``"controls"``, ``"mach"``, ``"phi"`` and the rates are refused in
         this stage. A polar table or a live polar source that varies with the
-        Reynolds number refuses ``"V_inf"`` and ``"rho"``; a height axis or a
+        Reynolds number refuses ``"V_inf"`` and ``"rho"``, and with body rates
+        also ``"alpha"``, ``"beta"`` and ``"reference"`` because the strip
+        Reynolds number uses the local onset speed; a height axis or a
         live polar source that supports ground effect refuses ``"h"``. In
         ground effect such a height-reading polar also refuses ``"alpha"`` and
         ``"reference"``: the ground-plane normal rotates with alpha and its

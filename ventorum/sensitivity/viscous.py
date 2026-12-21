@@ -296,6 +296,7 @@ def _prepare_viscous(
         validate_flight_condition,
         validate_solver_settings,
     )
+    from ventorum.aero.system import has_rates
     from ventorum.viscous.alpha_correction import solve_viscous
 
     from ventorum.sensitivity.adjoint import (
@@ -334,6 +335,18 @@ def _prepare_viscous(
             "from V_inf and rho). The V1 adjoint freezes the polar selection in this stage, so "
             "the gradient with respect to V_inf or rho would miss that term. Request another "
             "input, use a table with one Reynolds number, or use a fixed polar.")
+    if re_varies and has_rates(condition):
+        offending = [w for w in ("alpha", "beta", "reference") if w in wrt]
+        if offending:
+            names = ", ".join(repr(w) for w in offending)
+            raise GradientScopeError(
+                "The section polars change with the Reynolds number (a polar table with more than "
+                "one Reynolds number, or a live polar source evaluated at the strip Reynolds number). "
+                "With body rates (p, q or r not zero) the strip Reynolds number uses the local onset "
+                "speed, which depends on alpha, beta and the reference point. The V1 adjoint freezes "
+                f"the polar selection in this stage, so the gradient with respect to {names} would "
+                "miss that term. Set the body rates to zero, request another input, use a table with "
+                "one Reynolds number, or use a fixed polar.")
     if height_varies and "h" in wrt:
         raise GradientScopeError(
             "The section polars change with the height (a polar table with a height axis of more "
@@ -922,6 +935,8 @@ def _validity_notes(state: dict, rcond: float, two_variable: bool,
         "functions on the perturbed lattice; with body rates the correction column follows the "
         "local onset and includes the reference-point term. The polar selection is frozen at the "
         "converged state, and live polar sources are refused for V_inf, rho and ground-supported h. "
+        "With body rates a polar that changes with the Reynolds number also refuses alpha, beta and "
+        "reference, because the strip Reynolds number uses the local onset speed. "
         "In ground effect, a height-reading polar also refuses alpha and reference, and beta at a "
         "nonzero bank angle.",
         f"The gradient runs in float64; the production coupling solve ran in {precision_primal} "

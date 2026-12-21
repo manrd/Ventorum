@@ -252,14 +252,21 @@ The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`, `"phi"
 the body rates are refused with a reason in this stage (the message names `"phi"`
 without a specific reason). A polar table that varies with a
 requested input is refused with `GradientScopeError`: a table with more than one
-Reynolds number refuses `"V_inf"` and `"rho"` (the strip Reynolds number is
-`rho V c / mu`), and a table with a height axis of more than one entry refuses
-`"h"`. A live polar source (a `SectionPolarSource` with a callable `polar`) runs
-at the strip Reynolds number, and at the strip height when it supports ground
-effect, so its polar also changes with those inputs: live polar sources are
-refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports ground
-effect. The read along those axes is not in the differentiated chain in this
-stage, so the gradient would miss it. In ground effect a height-reading polar
+Reynolds number refuses `"V_inf"` and `"rho"` (without body rates the strip
+Reynolds number is `rho V c / mu`), and a table with a height axis of more than
+one entry refuses `"h"`. A live polar source (a `SectionPolarSource` with a
+callable `polar`) runs at the strip Reynolds number, and at the strip height
+when it supports ground effect, so its polar also changes with those inputs:
+live polar sources are refused for `"V_inf"` and `"rho"`, and for `"h"` when the
+source supports ground effect. With body rates (`p`, `q` or `r` not zero) the
+strip Reynolds number uses the local onset speed
+`|V d(alpha, beta) + omega x (r_s - r_ref)|`, which depends on `alpha`, `beta`
+and the moment reference point. A polar table or live polar source that varies
+with the Reynolds number therefore also refuses `"alpha"`, `"beta"` and
+`"reference"` with `GradientScopeError` in that case; without body rates those
+three inputs stay available in free air. The read along those axes is not in
+the differentiated chain in this stage, so the gradient would miss it. In ground
+effect a height-reading polar
 (a polar table with a height axis, or a ground-capable live polar source) also
 refuses `"alpha"` and `"reference"` with `GradientScopeError` for the vortex
 lattice and the lifting line: the ground-plane normal rotates with `alpha` and

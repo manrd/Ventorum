@@ -446,6 +446,69 @@ def test_reference_point_gradients_with_body_rates_match_central_differences(
         gpu.set_precision(old_prec)
 
 
+@pytest.mark.parametrize("solver_type", ["vlm", "linear"])
+@pytest.mark.parametrize("polars_kind", ["table", "source"])
+@pytest.mark.parametrize("input_name", ["alpha", "beta", "reference"])
+def test_reynolds_varying_polar_with_body_rates_refuses_alpha_beta_reference(
+        solver_type: str, polars_kind: str, input_name: str) -> None:
+    """With body rates a Reynolds-varying polar refuses alpha, beta and reference.
+
+    The strip Reynolds number uses the local onset speed
+    |V d(alpha, beta) + omega x (r_s - r_ref)|, which depends on alpha, beta
+    and the moment reference point r_ref. The V1 adjoint freezes the polar
+    selection at the converged state, so the gradient would miss that
+    dependence.
+    """
+    if polars_kind == "table":
+        polars = make_polar_table(re_axis=True)
+        wing = make_wing()
+    else:
+        polars = _StubPolarSource()
+        wing = make_source_wing()
+    settings = vlm_settings() if solver_type == "vlm" else SolverSettings(
+        solver_type="linear", n_panels=12)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                                p=1.0)
+    with pytest.raises(GradientScopeError, match="Reynolds") as info:
+        vt.gradients(wing, condition, settings, outputs=("CL",), wrt=(input_name,),
+                     coupling="v1", polars=polars)
+    message = str(info.value)
+    assert input_name in message
+    assert "body rates" in message
+    assert "local onset speed" in message
+
+
+@pytest.mark.parametrize("solver_type", ["vlm", "linear"])
+@pytest.mark.parametrize("rates", [
+    {"p": 1.0}, {"q": 0.5}, {"r": 0.5}, {"p": 1.0, "q": 0.5, "r": 0.5}],
+    ids=["p", "q", "r", "p_q_r"])
+def test_reynolds_varying_polar_with_body_rates_refuses_all_three_inputs_together(
+        solver_type: str, rates: dict) -> None:
+    """Each body rate triggers the refusal for alpha, beta and reference together."""
+    settings = vlm_settings() if solver_type == "vlm" else SolverSettings(
+        solver_type="linear", n_panels=12)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                                **rates)
+    with pytest.raises(GradientScopeError, match="Reynolds") as info:
+        vt.gradients(make_wing(), condition, settings, outputs=("CL",),
+                     wrt=("alpha", "beta", "reference"), coupling="v1",
+                     polars=make_polar_table(re_axis=True))
+    message = str(info.value)
+    for name in ("alpha", "beta", "reference"):
+        assert repr(name) in message
+
+
+def test_reynolds_varying_polar_without_rates_keeps_alpha_beta_reference() -> None:
+    """Without body rates the three inputs stay available; only V_inf and rho are refused."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0))
+    result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                          wrt=("alpha", "beta", "reference"), coupling="v1",
+                          polars=make_polar_table(re_axis=True), tol=1e-13)
+    assert np.isfinite(result.jacobian["CL"]["alpha"])
+    assert np.isfinite(result.jacobian["CL"]["beta"])
+    assert np.all(np.isfinite(result.jacobian["CL"]["reference"]["ref_point"]))
+
+
 @pytest.mark.parametrize("solver_type", ["linear", "nonlinear", "fourier"])
 def test_lattice_solver_types_map_as_solve_viscous(solver_type: str) -> None:
     """The coupling maps every lattice solver type as solve_viscous does.
