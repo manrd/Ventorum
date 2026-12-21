@@ -172,13 +172,15 @@ COLD_SKIP_RESIDUAL = 1e-2
 REJECTION_RETRY_STARTS = 3
 REJECTION_RETRY_NOTE = ("sharp-edge retry: a candidate with an excessive wake source was rejected; the angle "
                         "was solved by a warm start from a cold start at a smaller angle")
-#: Largest absolute difference of Cl, Cd or Cm [-] between two converged solutions of the same
-#: closed sharp-edge case that still counts as one solution. Two solves of one route agree to about
+#: Smallest absolute difference of Cl, Cd or Cm [-] between two converged solutions of the same
+#: closed sharp-edge case that still counts as two solutions. Two solves of one route agree to about
 #: the round-off of the solver: measured 3e-11 or less on the sample of the two-solution tests
 #: (NACA 0012, 2412 and 4412, 160 and 240 panels, Re 5e5 and 1e6, 4 to 8 deg). Two discrete
 #: solutions differ much more: 2.7e-2 to 9.2e-2 in Cl on the four cases reproduced here (the
-#: recorded study reports paired differences up to 9.2e-2). The limit is 100 times the Newton
-#: tolerance (1e-6), far above the same-route round-off and far below the branch differences.
+#: recorded study reports paired differences up to 9.2e-2). At the default Newton tolerance
+#: (1e-6) the limit is 100 times the Newton tolerance, far above the same-route round-off and
+#: far below the branch differences. For a looser Newton tolerance the limit scales with it:
+#: max(TWO_SOLUTION_TOL, 100 * tol) (see :func:`two_solution_tolerance`).
 TWO_SOLUTION_TOL = 1e-4
 #: Angle steps [deg] of the seed solves of the two-solution check of a single angle:
 #: the solver solves at this distance below the angle, then warm starts the angle.
@@ -1237,7 +1239,8 @@ def solve_viscous(
                     down_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
                     if down_by_angle[a]["converged"]:
                         prev = state
-                _attach_hysteresis(rows_by_angle, down_by_angle, start_label)
+                _attach_hysteresis(rows_by_angle, down_by_angle, start_label,
+                                   tolerance=two_solution_tolerance(tol))
         return rows_by_angle
 
     out = sweep(body, detect=bool(check_two_solutions))
@@ -2125,10 +2128,31 @@ def _set_details(row, entries: dict) -> None:
     row["details"] = {**row.get("details", {}), **entries}
 
 
-def _solutions_differ(first, second) -> bool:
-    """Return True when one of Cl, Cd or Cm differs by more than :data:`TWO_SOLUTION_TOL`."""
+def two_solution_tolerance(tol: float) -> float:
+    """Return the comparison limit of Cl, Cd and Cm [-] for Newton tolerance *tol* [-].
+
+    The limit is ``max(TWO_SOLUTION_TOL, 100 * tol)``. At the default Newton
+    tolerance (1e-6) it is :data:`TWO_SOLUTION_TOL` (1e-4). A looser
+    tolerance scales the limit, so two solves of one route cannot give a
+    false two-solution flag.
+
+    Parameters
+    ----------
+    tol : float
+        Newton tolerance [-].
+
+    Returns
+    -------
+    float
+        Comparison limit of Cl, Cd and Cm [-].
+    """
+    return max(TWO_SOLUTION_TOL, 100.0 * float(tol))
+
+
+def _solutions_differ(first, second, tolerance: float = TWO_SOLUTION_TOL) -> bool:
+    """Return True when one of Cl, Cd or Cm differs by more than *tolerance* [-]."""
     gap = [abs(float(second[key]) - float(first[key])) for key in ("Cl", "Cd", "Cm")]
-    return all(np.isfinite(gap)) and max(gap) > TWO_SOLUTION_TOL
+    return all(np.isfinite(gap)) and max(gap) > float(tolerance)
 
 
 def _te_bisector(coords) -> tuple[np.ndarray, np.ndarray]:
@@ -2294,7 +2318,8 @@ def _append_reason(row: dict, note: str) -> None:
     row["reason"] = f"{reason}; {note}" if reason else note
 
 
-def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> None:
+def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top",
+                       tolerance: float = TWO_SOLUTION_TOL) -> None:
     """Add the down branch of a hysteresis sweep to the rows (in place).
 
     Each row, up and down, gets ``details["hysteresis"]`` with the common
@@ -2317,6 +2342,9 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
     start : str, optional
         ``"top"`` when the down branch started from the converged top row,
         else ``"cold"``.
+    tolerance : float, optional
+        Comparison limit of Cl, Cd and Cm [-] (see
+        :func:`two_solution_tolerance`). Default :data:`TWO_SOLUTION_TOL`.
     """
     angles = sorted(up_rows)
     pair_data = {}
@@ -2324,7 +2352,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
         up, down = up_rows[angle], down_rows[angle]
         diff = {key: float(down[key]) - float(up[key]) for key in ("Cl", "Cd", "Cm")}
         differ = bool(up["converged"] and down["converged"]
-                      and any(abs(v) > TWO_SOLUTION_TOL for v in diff.values()))
+                      and any(abs(v) > float(tolerance) for v in diff.values()))
         pair_data[angle] = (diff, differ)
     differing_angles = sorted({_hysteresis_clean_deg(a) for a in angles if pair_data[a][1]})
     range_deg = [differing_angles[0], differing_angles[-1]] if differing_angles else None
@@ -2341,7 +2369,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
             },
             "difference": {key: float(value) for key, value in difference.items()},
             "differ": differs,
-            "tolerance": TWO_SOLUTION_TOL,
+            "tolerance": float(tolerance),
             "range_deg": None if range_deg is None else list(range_deg),
             "differing_deg": list(differing_angles),
             "start": start,
@@ -2366,7 +2394,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
             if existing is not None:
                 known = [existing.get("primary"), existing.get("other"), *existing.get("others", [])]
                 same = any(row is not None and max(abs(float(down[key]) - float(row[key]))
-                                                   for key in ("Cl", "Cd", "Cm")) <= TWO_SOLUTION_TOL
+                                                   for key in ("Cl", "Cd", "Cm")) <= float(tolerance)
                            for row in known)
                 if same:
                     # The descending root is already in the existing record:
@@ -2397,14 +2425,14 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
                     down["details"]["two_solutions"] = existing
                     note = (f"hysteresis: another descending root is a new converged solution "
                             f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
-                            f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this "
+                            f"tolerance {float(tolerance):g}). The steady solution is not unique at this "
                             f"angle. {level}")
                     _append_reason(up, note)
                     _append_reason(down, note)
             else:
                 note = (f"hysteresis: the descending pass found a different solution "
                         f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
-                        f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this angle. "
+                        f"tolerance {float(tolerance):g}). The steady solution is not unique at this angle. "
                         f"{level}")
                 up["reason"] = f"{up['reason']}; {note}" if up["reason"] else note
                 for row, primary, other, route in (
@@ -2416,7 +2444,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
                                  + level)
                     pair_entry = {
                         "trust_rating": rating,
-                        "tolerance": TWO_SOLUTION_TOL,
+                        "tolerance": float(tolerance),
                         "limits": limits,
                         "spread": spread,
                         "selected_route": route,
@@ -2439,7 +2467,8 @@ def _two_solution_level(rating: str, spread: dict) -> str:
             f"dCm = {spread['Cm']:.3g}).")
 
 
-def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, work: dict) -> None:
+def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, work: dict,
+                        tolerance: float = TWO_SOLUTION_TOL) -> None:
     """Add the two-solution note and both full results to a row (in place).
 
     The public loads of the row do not change: the row keeps the solution of
@@ -2448,7 +2477,8 @@ def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, wo
     The trust rating is UNRELIABLE when the spread of Cl, Cd or Cm is above
     its graded limit (:func:`two_solution_limits`). A smaller spread gives
     MODERATE (one step below the highest rating) and the spread as an
-    uncertainty in the details.
+    uncertainty in the details. ``tolerance`` is the comparison limit of
+    Cl, Cd and Cm [-].
     """
     comparison = _grade_two_solutions(row, other_row, ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
     spread = comparison["spread"]
@@ -2465,7 +2495,7 @@ def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, wo
     other = {k: v for k, v in other_row.items() if not k.startswith("_") and k != "details"}
     entry = {
         "trust_rating": rating,
-        "tolerance": TWO_SOLUTION_TOL,
+        "tolerance": float(tolerance),
         "limits": limits,
         "spread": spread,
         "selected_route": primary_route,
@@ -2512,6 +2542,7 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     if layout is None or not layout.sharp[0]:
         return
     alpha = float(row["alpha"])
+    tolerance = two_solution_tolerance(tol)
     ctl = _AngleWork(alpha, rules)
     other_setup = other = None
     try:
@@ -2540,7 +2571,7 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
                 if not trial.converged:
                     continue
                 trial_row = row_from_result(trial_setup, trial, alpha)
-                if _solutions_differ(row, trial_row):
+                if _solutions_differ(row, trial_row, tolerance):
                     other_setup, other = trial_setup, trial
                     other_route = f"warm start from {seed_angle:g} deg"
                     break
@@ -2549,7 +2580,7 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     if other is None or not other.converged or other_route is None:
         return
     other_row = row_from_result(other_setup, other, alpha)
-    if not _solutions_differ(row, other_row):
+    if not _solutions_differ(row, other_row, tolerance):
         return
     rejection = _acceptance_note(other_row)
     if rejection is not None:
@@ -2559,7 +2590,7 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
                                                  Cl=float(other_row["Cl"]), Cd=float(other_row["Cd"]),
                                                  Cm=float(other_row["Cm"]))})
         return
-    _flag_two_solutions(row, other_row, _start_route(warm_from), other_route, ctl.counters())
+    _flag_two_solutions(row, other_row, _start_route(warm_from), other_route, ctl.counters(), tolerance)
     _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache)
 
 

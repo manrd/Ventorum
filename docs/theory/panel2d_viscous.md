@@ -952,7 +952,10 @@ round-off of the solver: the largest difference in the sample was 3e-11
 to 9.2e-2 in Cl on the four cases reproduced in the tests (the recorded
 study reports paired differences up to 9.2e-2). `TWO_SOLUTION_TOL` = 1e-4
 is 100 times the Newton tolerance (1e-6). It is far above the same-route
-round-off and far below the branch differences.
+round-off and far below the branch differences. For another Newton
+tolerance the comparison limit scales with it:
+`max(TWO_SOLUTION_TOL, 100 * tol)` (`two_solution_tolerance`). At
+`tol = 1e-4` the limit is 1e-2.
 
 A pair above this limit is always flagged, with the note and both results.
 Its trust rating is graded. The rating is `UNRELIABLE` when Cl, Cd or Cm
@@ -1009,7 +1012,7 @@ solutions and their routes. `details["two_solutions"]` holds:
 
 - `trust_rating`: `UNRELIABLE` or `MODERATE` (the graded rating above);
 - `tolerance`: the comparison limit of Cl, Cd and Cm
-  (`TWO_SOLUTION_TOL`, 1e-4);
+  (`max(TWO_SOLUTION_TOL, 100 * tol)`, 1e-4 at tol = 1e-6);
 - `limits`: the graded limit of Cl, Cd and Cm [-];
 - `spread`: the absolute differences of Cl, Cd and Cm between the two
   solutions [-];
@@ -1072,7 +1075,8 @@ solvers:
 - `difference`: the signed other value minus this branch value, for Cl, Cd
   and Cm;
 - `differ`: True when both passes converged and one difference is above
-  `TWO_SOLUTION_TOL` (the same limit as the two-solution check);
+  the comparison limit (`max(TWO_SOLUTION_TOL, 100 * tol)`, the same limit
+  as the two-solution check);
 - `tolerance`, `range_deg` and `differing_deg`: the limit, the lowest and
   highest differing angle (None when no angle differs) and the list of
   differing angles [deg];
