@@ -543,6 +543,44 @@ def test_tenuon_parity_check_reentry_is_refused(fresh_probe, monkeypatch, tmp_pa
         tup.reset_cache()
 
 
+def test_tenuon_parity_gate_covers_ring_and_panel2d_kernels(fresh_probe, monkeypatch):
+    """The parity gate exercises every ring wrapper and every 2D panel wrapper."""
+    _require_tenuon()
+    from ventorum.aero import vortex_ring_tenuon as vrt
+    from ventorum.panel2d import kernels_tenuon as ktn
+
+    ring_names = (
+        "ring_velocity_tenuon", "ring_velocity_sum_tenuon", "ring_normal_influence_tenuon",
+        "ring_normal_sum_tenuon", "steady_wake_velocity_tenuon", "steady_wake_normal_influence_tenuon",
+    )
+    panel_names = (
+        "vortex_stream_matrix_parts", "body_source_stream_matrix", "wake_source_stream_matrix",
+        "velocity_matrices_parts", "vortex_velocity", "reduce_stations_steps", "reduce_right_side",
+        "recover", "check_residual", "newton_matrix_inplace",
+    )
+    assert "ring.kernels" in tup.check_names()
+    calls = []
+
+    def counted(module_name, name, real):
+        def wrapper(*args, **kwargs):
+            calls.append((module_name, name))
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    for name in ring_names:
+        monkeypatch.setattr(vrt, name, counted("ring", name, getattr(vrt, name)))
+    for name in panel_names:
+        monkeypatch.setattr(ktn, name, counted("panel2d", name, getattr(ktn, name)))
+    record = tup.run_parity_check()
+    assert record["parity_ok"], record["failed"]
+    assert all(value <= record["tolerance"][name] for name, value in record["max_rel"].items())
+    for name in ring_names:
+        assert ("ring", name) in calls
+    for name in panel_names:
+        assert ("panel2d", name) in calls
+
+
 def _ring_case():
     """Return a small set of straight and bent rings and evaluation points."""
     rng = np.random.default_rng(404)

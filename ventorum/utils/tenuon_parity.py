@@ -18,9 +18,8 @@ from typing import Any
 
 import numpy as np
 
-#: Maximum relative error allowed for each check. The values are round-off
-#: bounds: kernel values use a few hundred machine epsilon (64 eps * O(log n)
-#: leaves a wide margin for summation order), derived solver totals use 1e-11.
+#: Round-off bound of the kernel parity checks: 64 * eps * 64 (about 9.1e-13),
+#: a wide margin over the measured errors of the small fixed cases.
 _EPS = float(np.finfo(np.float64).eps)
 
 
@@ -346,6 +345,8 @@ def _check_panel2d() -> float:
     field = nodes[:12] + np.array([0.01, 0.02])
     wake = np.array([nodes[-1], nodes[-1] + [0.3, 0.01], nodes[-1] + [0.8, 0.02]])
     ground = False
+    gamma = np.linspace(0.1, 0.5, len(nodes))
+    v_inf = np.array([1.0, 0.0])
     old = ktn._ENABLED
     try:
         ktn.set_enabled(False)
@@ -354,7 +355,7 @@ def _check_panel2d() -> float:
             "body": sv.body_source_stream_matrix(nodes, layout, field=field, ground=ground),
             "wake": sv.wake_source_stream_matrix(field, wake, ground=ground),
             "vel": coupling._velocity_matrices(field, nodes, layout, wake, ground),
-            "vortex_vel": coupling._vortex_velocity(field, nodes, layout, np.linspace(0.1, 0.5, len(nodes)), ground, np.array([1.0, 0.0])),
+            "vortex_vel": coupling._vortex_velocity(field, nodes, layout, gamma, ground, v_inf),
         }
         ktn.set_enabled(True)
         new = {
@@ -362,7 +363,7 @@ def _check_panel2d() -> float:
             "body": sv.body_source_stream_matrix(nodes, layout, field=field, ground=ground),
             "wake": sv.wake_source_stream_matrix(field, wake, ground=ground),
             "vel": coupling._velocity_matrices(field, nodes, layout, wake, ground),
-            "vortex_vel": coupling._vortex_velocity(field, nodes, layout, np.linspace(0.1, 0.5, len(nodes)), ground, np.array([1.0, 0.0])),
+            "vortex_vel": coupling._vortex_velocity(field, nodes, layout, gamma, ground, v_inf),
         }
     finally:
         ktn.set_enabled(old)
@@ -371,26 +372,125 @@ def _check_panel2d() -> float:
         worst = max(worst, _rel(new[name], ref[name]))
     for got, want in zip(new["vel"], ref["vel"]):
         worst = max(worst, _rel(got, want))
+
     rng = np.random.default_rng(20261226)
     nb, n = 2, 5
     jac = rng.normal(size=(nb, 3 * n, 3 * n))
-    jac += 3.0 * np.eye(3 * n)[None, :, :]
+    jac += 4.0 * np.eye(3 * n)[None, :, :]
     rhs = rng.normal(size=(nb, 3 * n))
     split = np.array([2, 1], dtype=np.int64)
     wall = 3
-    ktn.set_enabled(False)
+    mass = rng.normal(size=(nb, n))
+    step = rng.normal(size=(nb, 3 * n))
+    ju = rng.normal(size=(nb, 3 * n, n))
+    dd_dx = rng.normal(size=(nb, n))
+    dd_du = rng.normal(size=(nb, n))
+    mat_m = rng.normal(size=(nb, n, n))
+    jac_ref = jac.copy()
+    jd = jac_ref[:, :, 1::3]
+    jac_ref[:, :, 1::3] = jd * dd_dx[:, None, :] + (ju + jd * dd_du[:, None, :]) @ mat_m
     try:
-        ref_a, ref_b, ref_bad, ref_piv, ref_scale = elim.reduce_stations_steps(jac, rhs, split, wall)
-        ref_b2 = elim.reduce_right_side(jac, rhs * 0.5, split, wall, ref_b, ref_bad, ref_piv, ref_scale)
-    finally:
-        ktn.set_enabled(old)
-    ktn.set_enabled(True)
-    try:
+        ktn.set_enabled(False)
+        ref_steps = elim.reduce_stations_steps(jac, rhs, split, wall)
+        ref_b2 = elim.reduce_right_side(
+            jac, rhs * 0.5, split, wall, ref_steps[1], ref_steps[2], ref_steps[3], ref_steps[4]
+        )
+        ref_rec = elim.recover(rhs, ref_steps[0], ref_steps[1], mass, ref_steps[2])
+        ref_cs = elim.check_serial(jac, rhs, step)
+        ref_cp = elim.check_parallel(jac, rhs, step)
+        ktn.set_enabled(True)
         a, b, bad, piv, scale = elim.reduce_stations_steps(jac, rhs, split, wall)
         b2 = elim.reduce_right_side(jac, rhs * 0.5, split, wall, b, bad, piv, scale)
+        rec = elim.recover(rhs, a, b, mass, bad)
+        cs = elim.check_serial(jac, rhs, step)
+        cp = elim.check_parallel(jac, rhs, step)
+        jac_tn = jac.copy()
+        ktn.newton_matrix_inplace(jac_tn, ju, dd_dx, dd_du, mat_m)
     finally:
         ktn.set_enabled(old)
-    worst = max(worst, _rel(a, ref_a), _rel(b, ref_b), _rel(b2, ref_b2))
+    worst = max(
+        worst,
+        _rel(a, ref_steps[0]),
+        _rel(b, ref_steps[1]),
+        _rel(b2, ref_b2),
+        _rel(bad.astype(np.float64), ref_steps[2].astype(np.float64)),
+        _rel(piv.astype(np.float64), ref_steps[3].astype(np.float64)),
+        _rel(scale, ref_steps[4]),
+        _rel(rec, ref_rec),
+        _rel(cs.astype(np.float64), ref_cs.astype(np.float64)),
+        _rel(cp.astype(np.float64), ref_cp.astype(np.float64)),
+        _rel(jac_tn, jac_ref),
+    )
+    return worst
+
+
+def _check_rings() -> float:
+    from ventorum.aero import vortex_ring as VR
+    from ventorum.aero import vortex_ring_tenuon as vrt
+
+    from ventorum.utils import tenuon as tp
+
+    tp.require()
+    rng = np.random.default_rng(20261228)
+    m, n = 19, 12
+    P = rng.uniform(-1.5, 4.0, size=(m, 3))
+    normals = rng.normal(size=(m, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    y = np.linspace(-2.0, 2.0, n)
+    c0 = np.column_stack((np.zeros(n), y, 0.05 * y))
+    c1 = c0 + np.array([0.0, 0.35, 0.02])
+    c2 = c1 + np.array([0.9, 0.0, -0.03])
+    c3 = c0 + np.array([0.9, 0.0, -0.03])
+    corners = np.stack((c0, c1, c2, c3), axis=1)
+    gamma = rng.normal(size=n)
+    side_nodes = np.zeros((n, 2, 3, 3), dtype=np.float64)
+    side_counts = np.zeros((n, 2), dtype=np.int64)
+    for j in range(0, n, 2):
+        cnt_r = (j % 3) + 1
+        cnt_l = ((j + 1) % 3) + 1
+        side_counts[j, 0] = cnt_r
+        side_counts[j, 1] = cnt_l
+        for s in range(cnt_r):
+            frac = (s + 1) / (cnt_r + 1)
+            side_nodes[j, 0, s] = (
+                (1.0 - frac) * c1[j] + frac * c2[j] + np.array([0.0, 0.02, 0.04 * (s + 1)])
+            )
+        for s in range(cnt_l):
+            frac = (s + 1) / (cnt_l + 1)
+            side_nodes[j, 1, s] = (
+                (1.0 - frac) * c3[j] + frac * c0[j] + np.array([0.0, -0.02, -0.03 * (s + 1)])
+            )
+    rc = rng.uniform(0.01, 0.05, size=n)
+    rc2, _ = vrt.pack_rc2(rc, m, n)
+    worst = 0.0
+    for bent in (False, True):
+        kw = {"side_nodes": side_nodes, "side_counts": side_counts} if bent else {}
+        ref = VR.ring_velocity(P, corners, rc, backend="numpy", **kw)
+        got = vrt.ring_velocity_tenuon(P, corners, rc2, **kw)
+        worst = max(worst, _rel(got, ref))
+        ref = VR._ring_velocity_sum(P, corners, rc, gamma, backend="numpy", **kw)
+        got = vrt.ring_velocity_sum_tenuon(P, corners, gamma, rc2, **kw)
+        worst = max(worst, _rel(got, ref))
+        ref = VR.ring_normal_influence(P, normals, corners, rc, backend="numpy", **kw)
+        got = vrt.ring_normal_influence_tenuon(P, normals, corners, rc2, **kw)
+        worst = max(worst, _rel(got, ref))
+    v_sum = VR._ring_velocity_sum(P, corners, rc, gamma, backend="numpy")
+    ref_dot = (
+        v_sum[:, 0] * normals[:, 0] + v_sum[:, 1] * normals[:, 1] + v_sum[:, 2] * normals[:, 2]
+    )
+    got_dot = vrt.ring_normal_sum_tenuon(P, normals, corners, gamma, rc2)
+    worst = max(worst, _rel(got_dot, ref_dot))
+    wake_dir = np.array([1.0, 0.0, 0.05])
+    wake_dir /= np.linalg.norm(wake_dir)
+    wake_dir_n = np.ascontiguousarray(np.broadcast_to(wake_dir, (n, 3)))
+    for rc_w in (0.04, rc):
+        rc2_w, _ = vrt.pack_rc2(rc_w, m, n)
+        ref = VR.steady_wake_velocity(P, c3, c2, wake_dir, rc_w, backend="numpy")
+        got = vrt.steady_wake_velocity_tenuon(P, c3, c2, wake_dir_n, rc2_w)
+        worst = max(worst, _rel(got, ref))
+        ref = VR.steady_wake_normal_influence(P, normals, c3, c2, wake_dir, rc_w, backend="numpy")
+        got = vrt.steady_wake_normal_influence_tenuon(P, normals, c3, c2, wake_dir_n, rc2_w)
+        worst = max(worst, _rel(got, ref))
     return worst
 
 
@@ -430,6 +530,7 @@ _CHECKS: dict[str, Callable[[], float]] = {
     "vortex.influence": _check_vortex_influence,
     "vortex.induced": _check_vortex_induced,
     "vortex.trefftz": _check_vortex_trefftz,
+    "ring.kernels": _check_rings,
     "wake.polyline_diff": _check_wake_polyline_diff,
     "vjp.kernels": _check_vjp,
     "panel3d.kernels": _check_panel3d,
