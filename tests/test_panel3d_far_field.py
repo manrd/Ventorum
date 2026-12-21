@@ -494,7 +494,7 @@ def test_full_test_set_meets_the_accuracy_rule():
 
     Test set: AR 4, 8 and 16 rectangular wings, NACA 0012 and 2412, 4 deg,
     free air and h/c 0.2 and 0.1, ns 20, 40, 80 and 160 with cosine spacing,
-    default chordwise count. It takes tens of minutes.
+    40 chordwise panels (n_chord=40). It takes tens of minutes.
     """
     bad = []
     for ar in (4, 8, 16):
