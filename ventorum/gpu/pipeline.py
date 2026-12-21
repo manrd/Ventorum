@@ -684,8 +684,10 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
 # "trefftz" (Trefftz plane, engine.trefftz) and "loads" (engine.loads). The
 # dense solves (engine.batched_solve, engine.newton_solve) use the PyTorch
 # linear algebra (torch.linalg) on the GPU. The value "warp" is the kernel
-# backend: the dispatch record gives "torch" in its place when the PyTorch
-# kernels run (see ventorum.gpu.kernel_backend).
+# backend placeholder: the dispatch record gives the backend of each step as
+# it ran (see ventorum.gpu.engine.step_backend): "tenuon" for the float64
+# lattice steps it covers, else "warp" or "torch". The loads, newton and
+# dense_solve entries keep their backend names ("torch" for the dense solve).
 GPU_BACKENDS = {
     "vlm": {"influence": "warp", "induced": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
     "linear": {"tensor": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},

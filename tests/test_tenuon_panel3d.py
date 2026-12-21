@@ -195,6 +195,33 @@ def test_tenuon_panel3d_solver_matches_numpy(tenuon_backend):
 
 
 @pytest.mark.gpu
+def test_tenuon_panel3d_dispatch_names_the_kernel_backend(tenuon_backend):
+    """The 3D panel GPU record names Tenuon as the kernel backend when it selected Tenuon."""
+    pytest.importorskip("torch")
+    from ventorum import gpu as gpu_select
+    from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    wing = LiftingSurface(
+        name="wing", semi_span=1.5,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.7, shape="0012")],
+    )
+    ac = Aircraft(name="w", surfaces=[wing])
+    cond = FlightCondition(V_inf=30.0, alpha=float(np.radians(4.0)))
+    gpu_select.set_precision("float64")
+    cpu = PanelMethodSolver().solve(ac, cond, SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8,
+                                                             panel_backend="numpy"))
+    res = PanelMethodSolver().solve(ac, cond, SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8,
+                                                             panel_backend="gpu"))
+    disp = res.details["dispatch"]
+    assert disp["device"] == "gpu" and disp["backends"]["kernel"] == "gpu"
+    assert disp["backends"]["kernel_backend"] == "tenuon"
+    assert res.totals.CL == pytest.approx(cpu.totals.CL, rel=1.0e-9, abs=1.0e-12)
+    assert res.totals.Cm == pytest.approx(cpu.totals.Cm, rel=1.0e-9, abs=1.0e-12)
+
+
+@pytest.mark.gpu
 def test_tenuon_panel3d_viscous_source_response_matches_cpu(tenuon_backend, monkeypatch):
     """The V2 source response builds its source matrices with the Tenuon single-layer operator."""
     pytest.importorskip("torch")

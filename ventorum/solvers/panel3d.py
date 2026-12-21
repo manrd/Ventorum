@@ -2646,6 +2646,12 @@ class PanelMethodSolver(BaseSolver):
 
             from ventorum.hardware.profile import active_profile
 
+            backends = {"kernel": backend, "solve": "torch" if device == "gpu" else "scipy"}
+            if device == "gpu":
+                from ventorum import gpu as gpu_select
+
+                # Name the GPU kernel module set that the panel kernels used.
+                backends["kernel_backend"] = gpu_select.kernel_backend("panel3d") or "warp"
             dispatch = {
                 "backend": backend,
                 "device": device,
@@ -2655,7 +2661,7 @@ class PanelMethodSolver(BaseSolver):
                 "configurations_evicted": int(solver._configurations_evicted),
                 "cached_solver": bool(lease.cached),
                 "precision": precision,
-                "backends": {"kernel": backend, "solve": "torch" if device == "gpu" else "scipy"},
+                "backends": backends,
                 "threads": 1,
                 "workers": 1,
                 "plan_source": "default",

@@ -64,9 +64,14 @@ def _assert_dispatch(dispatch: dict, expected_device: str | None = None) -> None
         # The GPU record: the kernel groups that ran and no CPU thread plan.
         assert dispatch["backends"]["dense_solve"] == "torch"
         assert {"trefftz", "loads"} <= set(dispatch["backends"])
-        # The kernel groups name the selected lattice kernel backend ("warp" or "torch").
+        # The kernel groups name the selected lattice kernel backend ("warp" or "torch"),
+        # or the backend of each step ("tenuon" for the steps it covers, Warp or PyTorch for the others).
         kern = gpu.kernel_backend("lattice")
-        assert all(v == kern for k, v in dispatch["backends"].items() if k != "dense_solve")
+        if kern == "tenuon":
+            assert all(v in ("warp", "torch", "tenuon") for k, v in dispatch["backends"].items()
+                       if k != "dense_solve")
+        else:
+            assert all(v == kern for k, v in dispatch["backends"].items() if k != "dense_solve")
         assert dispatch["threads"] is None
         assert dispatch["workers"] is None
         assert dispatch["plan_source"] is None
@@ -732,6 +737,59 @@ def test_lifting_line_cpu_dispatch(solver_type):
         assert sweep[0].details["dispatch"]["plan_source"] in ("profile", "default")
     finally:
         gpu.set_device(old_dev)
+
+
+@pytest.mark.gpu
+def test_panel3d_gpu_dispatch_names_the_kernel_backend():
+    """The 3D panel GPU record keeps backends.kernel = gpu and names the kernel module backend."""
+    if not gpu.available():
+        pytest.skip(f"GPU unavailable: {gpu.unavailable_reason()}")
+    old_dev = gpu.get_device()
+    old_prec = gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        wing = vt.LiftingSurface(
+            name="wing", semi_span=1.5,
+            sections=[vt.WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                      vt.WingSection(y_frac=1.0, chord=0.7, shape="0012")],
+        )
+        ac = vt.Aircraft(surfaces=[wing])
+        st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8, panel_backend="gpu")
+        res = vt.analyze(ac, FlightCondition(V_inf=30.0, alpha=np.radians(4.0)), st)
+        disp = res.details["dispatch"]
+        assert disp["device"] == "gpu"
+        assert disp["backends"]["kernel"] == "gpu"
+        assert disp["backends"]["solve"] == "torch"
+        assert disp["backends"]["kernel_backend"] == (gpu.kernel_backend("panel3d") or "warp")
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+
+
+@pytest.mark.gpu
+def test_gpu_dispatch_without_tenuon_names_no_tenuon():
+    """Without the Tenuon backend selected the GPU record names only Warp or PyTorch."""
+    if not gpu.available():
+        pytest.skip(f"GPU unavailable: {gpu.unavailable_reason()}")
+    if gpu.get_kernel_backend() == "tenuon" or gpu.kernel_backend("lattice") == "tenuon":
+        pytest.skip("Tenuon is the selected kernel backend on this machine.")
+    old_dev = gpu.get_device()
+    old_prec = gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        res = VortexLatticeSolver().solve(
+            _rect_aircraft(), FlightCondition(V_inf=30.0, alpha=np.radians(4.0)),
+            SolverSettings(solver_type="vlm", n_panels=16),
+        )
+        backends = res.details["dispatch"]["backends"]
+        assert "tenuon" not in backends.values()
+        assert "bodies" not in backends
+        assert backends["dense_solve"] == "torch"
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
 
 
 @pytest.mark.gpu
