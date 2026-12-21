@@ -398,7 +398,7 @@ def test_tenuon_full_analyze_and_sweep_parity(fresh_probe, restore_kernel_backen
 
 
 def test_tenuon_not_selected_keeps_results_bit_identical(restore_kernel_backend):
-    """With Tenuon installed and not selected, the numpy and numba paths keep their bits."""
+    """With Tenuon installed and not selected, the numpy and numba paths keep their validated results."""
     ac = _wing_and_tail()
     st = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=2)
     # Importing the probe must not change any default backend choice.
@@ -412,8 +412,16 @@ def test_tenuon_not_selected_keeps_results_bit_identical(restore_kernel_backend)
     assert all(v == "numpy" for v in V._kernel_backends_for(8).values())
     V.set_kernel_backend("numba")
     assert all(v == "numba" for v in V._kernel_backends_for(8).values())
-    assert out["numba"].totals.CL != out["numpy"].totals.CL or np.array_equal(
-        out["numba"].totals.CL, out["numpy"].totals.CL)
+    expected = {"CL": 0.3639322025552291, "CDi": 0.004978221603335919, "Cm": -0.19015618280129779}
+    for backend in ("numpy", "numba"):
+        totals = out[backend].totals
+        for name, value in expected.items():
+            assert getattr(totals, name) == pytest.approx(value, rel=1.0e-12, abs=1.0e-14), (backend, name)
+        gamma = np.asarray(out[backend].details["gamma"])
+        assert gamma.shape == (32,)
+        assert gamma.sum() == pytest.approx(63.81682435060739, rel=1.0e-12)
+        assert gamma.min() == pytest.approx(0.09719155045736862, rel=1.0e-12)
+        assert gamma.max() == pytest.approx(7.208474482613679, rel=1.0e-12)
 
 
 def test_tenuon_cache_key_includes_backend_and_rejects_stale_results(fresh_probe):
@@ -1531,6 +1539,18 @@ def test_tenuon_tuner_gate_and_pick_order(fresh_probe):
     # More than 3 % faster selects Tenuon; Cython stays before Tenuon too.
     assert tuner._pick_backend({"numba": 1.04, "tenuon": 1.0, "numpy": 10.0}) == "tenuon"
     assert tuner._pick_backend({"numba": 2.0, "cython": 1.8, "tenuon": 1.0, "numpy": 10.0}) == "tenuon"
+    # Cython wins inside the 3 % tie window: Tenuon must beat Cython too.
+    assert tuner._pick_backend({"numba": 4.0, "cython": 1.02, "tenuon": 1.0, "numpy": 10.0}) == "cython"
+    assert tuner._pick_backend({"numba": 4.0, "cython": 1.0, "tenuon": 1.0, "numpy": 10.0}) == "cython"
+
+
+def test_tuner_pick_backend_cython_wins_the_tie_with_tenuon():
+    """Cython stays before Tenuon inside the 3 % tie window, also without Tenuon installed."""
+    from ventorum.hardware import tuner
+
+    assert tuner._pick_backend({"numba": 4.0, "cython": 1.02, "tenuon": 1.0, "numpy": 10.0}) == "cython"
+    assert tuner._pick_backend({"numba": 4.0, "cython": 1.0, "tenuon": 1.0, "numpy": 10.0}) == "cython"
+    assert tuner._pick_backend({"numba": 1.04, "tenuon": 1.0, "numpy": 10.0}) == "tenuon"
 
 
 def test_tenuon_tuner_gate_failure_excludes_tenuon(fresh_probe, monkeypatch):
@@ -1614,6 +1634,35 @@ def test_tenuon_panel3d_cpu_choice_uses_tie_rule(monkeypatch):
     choice2, _ = tuner._measure_panel3d_cpu(False, lines.append)
     assert choice2 == "numba"
     assert tuner._measure_panel3d_cpu(True, lines.append) == (None, {"skipped": "quick mode"})
+
+
+def test_tenuon_panel3d_cpu_choice_requires_every_mesh(monkeypatch):
+    """The panel3d CPU tuner step chooses Tenuon only when it beats Numba on every mesh."""
+    from types import SimpleNamespace
+
+    from ventorum.hardware import tuner
+
+    monkeypatch.setattr(tuner, "_tenuon_ok", lambda: True)
+    monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2), (3, 2)])
+    monkeypatch.setattr(tuner, "_PANEL3D_REPEATS", 1)
+
+    def fake_workload(n_span, n_chord, backend, precision):
+        mesh = SimpleNamespace(panels=list(range(n_span * n_chord)))
+
+        def run():
+            return backend
+
+        run.backend = backend
+        run.span = n_span
+        return mesh, run
+
+    monkeypatch.setattr(tuner, "_panel3d_workload", fake_workload)
+    # Tenuon is more than 3 % faster on the first mesh and slower on the second mesh.
+    table = {(2, "numba"): 1.0, (2, "tenuon"): 0.5, (3, "numba"): 1.0, (3, "tenuon"): 1.2}
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: table[(fn.span, fn.backend)])
+    choice, meas = tuner._measure_panel3d_cpu(False, [].append)
+    assert choice == "numba" and meas["choice"] == "numba"
+    assert meas["numba_s"] == [1.0, 1.0] and meas["tenuon_s"] == [0.5, 1.2]
 
 
 def test_tenuon_stale_profile_entry_without_parity_record_falls_back(fresh_probe, monkeypatch, tmp_path):

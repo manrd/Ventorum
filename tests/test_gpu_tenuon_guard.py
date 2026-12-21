@@ -109,9 +109,10 @@ def test_import_ventorum_does_not_import_tenuon():
     env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
     code = ("import sys, ventorum, ventorum.gpu\n"
             "assert 'tenuon' not in sys.modules, sorted(m for m in sys.modules if 'tenuon' in m)\n"
-            "print(ventorum.__file__)\n")
+            "print('IMPORT_OK')\n")
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr[-3000:]
+    assert "IMPORT_OK" in proc.stdout
     assert "tenuon" not in proc.stdout
 
 
