@@ -325,6 +325,138 @@ def test_body_gpu_batch_is_one_group(gpu_device, monkeypatch, method):
     assert all(r.details.get("device") == "gpu" for r in results)
 
 
+def _assert_body_batch_matches_single(actual, ref, tol):
+    """Compare a grouped body batch result with the single-case result at round-off *tol*."""
+    assert actual.details.get("device") == "gpu" and ref.details.get("device") == "gpu"
+    assert actual.converged == ref.converged
+    gamma_ref = np.asarray(ref.details["gamma"], dtype=float)
+    np.testing.assert_allclose(actual.details["gamma"], gamma_ref, rtol=0.0,
+                               atol=tol * np.max(np.abs(gamma_ref)))
+    cl_scale = max(abs(float(ref.totals.CL)), 1e-3)
+    for name in ("CL", "CY", "CDi", "CDp", "CD_total", "Cl", "Cm", "Cn", "CDi_nearfield", "e"):
+        a, b = getattr(actual.totals, name), getattr(ref.totals, name)
+        if a is None and b is None:
+            continue
+        assert a is not None and b is not None, name
+        scale = max(abs(float(b)), 1e-3 if name in ("CDi", "CDp", "CD_total") else cl_scale)
+        assert abs(float(a) - float(b)) <= tol * scale, (name, a, b, tol * scale)
+    loads_a, loads_b = actual.details["loads"], ref.details["loads"]
+    for key in ("alpha_eff", "strip_force"):
+        a = getattr(loads_a, key, None)
+        b = getattr(loads_b, key, None)
+        if a is None and b is None:
+            continue
+        assert a is not None and b is not None, key
+        b_arr = np.asarray(b, dtype=float)
+        bound = tol * max(float(np.max(np.abs(b_arr))), 1e-12)
+        assert float(np.max(np.abs(np.asarray(a, dtype=float) - b_arr))) <= bound, key
+    for key in ("force_total_body", "moment_total_geometry_axes"):
+        ea, eb = loads_a.extras or {}, loads_b.extras or {}
+        if key not in ea and key not in eb:
+            continue
+        assert key in ea and key in eb, key
+        b_arr = np.asarray(eb[key], dtype=float)
+        bound = tol * max(float(np.max(np.abs(b_arr))), 1e-12)
+        assert float(np.max(np.abs(np.asarray(ea[key], dtype=float) - b_arr))) <= bound, key
+    bodies_a = actual.details.get("body_loads") or []
+    bodies_b = ref.details.get("body_loads") or []
+    assert len(bodies_a) == len(bodies_b)
+    for ba, bb in zip(bodies_a, bodies_b, strict=True):
+        for key in ("force", "moment"):
+            b_arr = np.asarray(getattr(bb, key), dtype=float)
+            bound = tol * max(float(np.max(np.abs(b_arr))), 1e-12)
+            assert float(np.max(np.abs(np.asarray(getattr(ba, key), dtype=float) - b_arr))) <= bound, key
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("method", ["vlm", "linear", "nonlinear"])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("h", [None, 2.5])
+def test_body_gpu_k2_group_parity_with_single_cases(gpu_device, monkeypatch, method, precision, h):
+    """A grouped K = 2 body GPU batch agrees with the K = 1 solves to round-off.
+
+    The grouping fix makes the two cases of a body batch one GPU group
+    instead of two single-case groups. The batched solve and the single-case
+    solve factor the same matrix with a different summation order, so the
+    results differ by round-off only. The round-off tolerance [-]: the body
+    system has n_u = 10 unknowns and condition estimate kappa =
+    np.linalg.cond(assemble_system_matrix(...)), about 28 to 29 here. A
+    backward-stable solve has relative error up to about n_u * eps * kappa;
+    the panel loads add about n_panels * eps (20 panels, negligible against
+    kappa). With the safety factor 8: tol = 8 * n_u * eps * kappa =
+    5.2e-13 for float64 and 2.8e-4 for float32. The small systems (n_u <=
+    DIRECT64_MAX_N = 512) solve the linear system with the float64 LU
+    (_system64) also in the float32 setting, so the measured float32
+    differences are the same float64 round-off; the float32 bound also
+    covers a float32 batched Newton step of another GPU. Measured largest
+    differences on the GTX 1660 SUPER (torch): strip_force 5.4e-15
+    relative, gamma 4.2e-16 relative, alpha_eff 3.5e-15 relative, totals up
+    to 6 ulp (1.1e-15 relative), symmetry zeros at 1e-20 absolute.
+    """
+    from ventorum.bodies import SlenderBody
+    from ventorum.gpu import engine, pipeline
+    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.lattice_base import assemble_system_matrix
+
+    wing = vt.LiftingSurface(
+        name="wing", semi_span=5.0, position=np.array([0.0, 0.0, 0.5]),
+        sections=[vt.WingSection(y_frac=y, chord=1.0, airfoil=vt.LinearAirfoil(Cd0=0.008, Cm0=-0.04))
+                  for y in (0, 1)])
+    tail = vt.LiftingSurface(
+        name="tail", semi_span=1.7, position=np.array([4.0, 0.0, 0.9]),
+        sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=vt.LinearAirfoil(Cd0=0.008, Cm0=-0.04))
+                  for y in (0, 1)])
+    body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1],
+                       separation_x=4.5)
+    ac = vt.Aircraft(surfaces=[wing, tail], bodies=[body], ref_point=[0.5, 0.0, 0.0])
+    ac.compute_reference_values()
+    st = vt.SolverSettings(solver_type=method, n_panels=5, n_chord=1, tolerance=1e-11,
+                           max_iterations=40,
+                           wake_alignment="freestream" if h is not None else "body")
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=alpha, h=h) for alpha in (0.05, 0.07)]
+    matrices = [assemble_system_matrix(ac, c, st) for c in conditions]
+    n_unknowns = int(matrices[0].shape[0])
+    assert all(m.shape == (n_unknowns, n_unknowns) for m in matrices)
+    assert n_unknowns <= engine.DIRECT64_MAX_N
+    kappa = max(float(np.linalg.cond(m)) for m in matrices)
+    eps = float(np.finfo(np.float64).eps if precision == "float64" else np.finfo(np.float32).eps)
+    tol = 8.0 * n_unknowns * eps * kappa
+
+    solver = make_solver(method)
+    lattice = solver.build(ac, st, conditions[0], None, ac.moment_reference())
+    sizes = []
+    real = pipeline._solve_group
+
+    def spy(solver_, lattice_, conditions_, *args, **kwargs):
+        sizes.append(len(conditions_))
+        return real(solver_, lattice_, conditions_, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_solve_group", spy)
+    old_backend = gpu.get_kernel_backend()
+    try:
+        gpu.set_kernel_backend("torch")
+        gpu.set_precision(precision)
+        gpu.set_device("gpu")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            single = [solver.solve_batch(lattice, [c], st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                         ref_point=ac.moment_reference(),
+                                         continuation=False)[0] for c in conditions]
+            sizes_single = list(sizes)
+            sizes.clear()
+            paired = solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                        ref_point=ac.moment_reference(),
+                                        continuation=False)
+    finally:
+        gpu.set_kernel_backend(old_backend)
+    assert sizes_single == [1, 1]
+    assert sizes == [2]
+    for got, ref in zip(paired, single, strict=True):
+        _assert_body_batch_matches_single(got, ref, tol)
+
+
 @pytest.mark.gpu
 def test_nonlinear_body_sweep_with_continuation_runs_on_the_gpu(gpu_device, monkeypatch):
     """A nonlinear body sweep with continuation keeps all cases in one GPU group."""
