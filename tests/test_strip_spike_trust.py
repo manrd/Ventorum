@@ -24,6 +24,8 @@ from ventorum.core.trust import (
 
 # Public module-level names of ventorum.core.trust at parent commit 593a6d64.
 _PARENT_TRUST_PUBLIC_NAMES = frozenset({
+    # Body constants of the 3D panel solver (public since the slender bodies of the panel solver).
+    "PANEL3D_BODY_ONLY_MESH_NOTE", "PANEL3D_PENALTY_BODY_RESOLUTION",
     "A_SL", "CONDITION_NUMBER_WARNING", "DEFAULT_LLT_SECTION_POINT", "DIHEDRAL_BREAK_NOTE_DEG",
     "DiscretizedSurface", "ERROR_BAND_HIGH", "ERROR_BAND_LOW", "ERROR_BAND_MODERATE",
     "ERROR_K_LIFTING_LINE", "ERROR_K_PANEL3D", "ERROR_K_VLM", "ERROR_LL_AR_EXP", "ERROR_LL_LOG_C",
