@@ -290,6 +290,70 @@ def test_body_ground_work_reaches_all_public_device_decisions(monkeypatch):
     assert "body" in calls[0][1] and f"{pairs} pairs" in calls[0][1]
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("method", ["vlm", "linear", "nonlinear"])
+def test_body_gpu_batch_is_one_group(gpu_device, monkeypatch, method):
+    """A body batch with the same map is one GPU group, not arbitrary split groups.
+
+    The surface view of a body lattice was a new temporary object on every
+    call, so the unknown map was new and the group key (the map identity)
+    split the batch.
+    """
+    from ventorum.gpu import pipeline
+    from ventorum.solvers.factory import make_solver
+
+    ac = _body_aircraft()
+    st = vt.SolverSettings(solver_type=method, n_panels=5, n_chord=1, tolerance=1e-11, max_iterations=40)
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=0.05 + 0.02 * k) for k in range(3)]
+    solver = make_solver(method)
+    lattice = solver.build(ac, st, conditions[0], None, ac.moment_reference())
+    sizes = []
+    real = pipeline._solve_group
+
+    def spy(solver_, lattice_, conditions_, *args, **kwargs):
+        sizes.append(len(conditions_))
+        return real(solver_, lattice_, conditions_, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_solve_group", spy)
+    gpu.set_device("gpu")
+    gpu.set_precision("float64")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        results = solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                     ref_point=ac.moment_reference(), continuation=False)
+    assert sizes == [3]
+    assert all(r.details.get("device") == "gpu" for r in results)
+
+
+@pytest.mark.gpu
+def test_nonlinear_body_sweep_with_continuation_runs_on_the_gpu(gpu_device, monkeypatch):
+    """A nonlinear body sweep with continuation keeps all cases in one GPU group."""
+    from ventorum.gpu import pipeline
+
+    ac = _body_aircraft()
+    st = vt.SolverSettings(solver_type="nonlinear", n_panels=5, n_chord=1, tolerance=1e-11, max_iterations=40)
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=0.05 + 0.02 * k) for k in range(5)]
+    solver = vt.NonlinearLLTSolver()
+    lattice = solver.build(ac, st, conditions[0], None, ac.moment_reference())
+    sizes = []
+    real = pipeline._solve_group
+
+    def spy(solver_, lattice_, conditions_, *args, **kwargs):
+        sizes.append(len(conditions_))
+        return real(solver_, lattice_, conditions_, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_solve_group", spy)
+    gpu.set_device("gpu")
+    gpu.set_precision("float64")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        results = solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                     ref_point=ac.moment_reference(), continuation=True)
+    assert sizes == [5]
+    assert all(r.details.get("device") == "gpu" for r in results)
+    assert all("solved again on the cpu" not in r.details["dispatch"]["reason"] for r in results)
+
+
 def test_body_ground_crossover_without_a_cost_model(monkeypatch):
     """A body case without a cost model uses the measured panel crossover, not min_work alone."""
     monkeypatch.setattr(gpu, "available", lambda: True)

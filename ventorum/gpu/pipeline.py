@@ -276,13 +276,16 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
             setups = [solver._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
             # Groups of cases with the same unknown map, ground presence and symmetry:
             # each group is one GPU batch. Cases with different Mach numbers or
-            # different free-stream directions form separate groups.
+            # different free-stream directions form separate groups. The map is
+            # identified by its content (the unknown count and symmetry flag),
+            # because a body lattice gets a new map object on every call.
             groups: dict[tuple, list[int]] = {}
             for k, (c, st) in enumerate(zip(conditions, setups)):
                 umap = _case_unknown_map(lattice, c, st[0], use_sym)
                 has_mach = getattr(c, "mach", None) is not None and c.mach > 0.0
                 mach_key = (float(c.mach), float(c.alpha), float(c.beta)) if has_mach else None
-                key = (id(umap), st[0] is not None, is_symmetric_condition(c, st[0]), mach_key)
+                key = (int(umap.n), bool(umap.symmetric), st[0] is not None,
+                       is_symmetric_condition(c, st[0]), mach_key)
                 groups.setdefault(key, []).append(k)
             if len(groups) > 1 and continuation and solver.name == "nonlinear":
                 return (None, "continuation needs the cases in order: the CPU path") if return_reason else None
