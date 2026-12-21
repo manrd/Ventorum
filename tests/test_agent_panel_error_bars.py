@@ -190,6 +190,24 @@ def test_error_bars_schema_has_the_panel_arguments():
     assert mcp["ventorum_error_bars"]["inputSchema"]["additionalProperties"] is False
 
 
+def test_error_bars_schema_documents_panel3d_bodies():
+    """The error-bars schema says bodies are counted per mesh with method panel3d."""
+    mcp = {t["name"]: t for t in get_tool_schemas("mcp")}
+    tool = mcp["ventorum_error_bars"]
+    desc = " ".join(tool["description"].lower().split())
+    assert "panel3d" in desc and "method" in desc and "bod" in desc and "per mesh" in desc
+    aircraft = tool["inputSchema"]["properties"]["aircraft"]
+    body_desc = " ".join(aircraft["properties"]["bodies"]["description"].lower().split())
+    assert "panel3d" in body_desc and "method" in body_desc and "per mesh" in body_desc
+    for name in ("ventorum_wing_analysis", "ventorum_polar_sweep", "ventorum_ground_effect",
+                 "ventorum_stability_derivatives"):
+        other = mcp[name]["inputSchema"]["properties"]["aircraft"]
+        other_desc = other["properties"]["bodies"]["description"].lower()
+        assert other_desc.startswith("slender bodies for steady lattice solves")
+        assert "3d panel" not in other_desc
+        assert other["properties"]["surfaces"]["minItems"] == 1
+
+
 def test_error_bars_dispatcher_refuses_unknown_panel_key():
     """The dispatcher refuses a key that the panel settings schema does not have."""
     out = call_tool("ventorum_error_bars", {"wing": RECT, "method": "panel3d",

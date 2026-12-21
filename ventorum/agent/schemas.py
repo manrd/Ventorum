@@ -1351,6 +1351,28 @@ _PANEL_AIRCRAFT_SCHEMA = {
 }
 
 
+_ERROR_BARS_AIRCRAFT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **AIRCRAFT_PROPS,
+        "bodies": {
+            **AIRCRAFT_PROPS["bodies"],
+            "description": "Slender bodies for steady lattice solves in free air or above flat ground. "
+                           "Use equal station counts for all arrays and at least one section with "
+                           "positive width and height. With method 'panel3d', slender bodies are "
+                           "accepted under the 3D panel release rule (a body alone or clear of every "
+                           "lifting surface; a junction is refused), and the body panels of the default "
+                           "body mesh are counted per mesh in the study's solved panel counts, mesh "
+                           "limit and work estimate.",
+        },
+    },
+    "required": ["surfaces"],
+    "additionalProperties": False,
+    "description": "Several lifting surfaces with reference values and a moment reference point, with "
+                   "optional slender bodies.",
+}
+
+
 def _obj(props: dict[str, Any], desc: str) -> dict[str, Any]:
     return {"type": "object", "properties": props, "additionalProperties": False, "description": desc}
 
@@ -2141,12 +2163,14 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "5 solved meshes); CD is the Trefftz-plane CDi. Only the mesh part is given: the "
                        "model-form error is not implemented. The panel study counts N^3 / 3 operations per "
                        f"mesh against the budget {int(MAX_PANEL_CALL_WORK):.0e} operations, and each mesh "
-                       f"against the limit {MAX_PANEL_PANELS} half-mesh panels.",
+                       f"against the limit {MAX_PANEL_PANELS} half-mesh panels. With method 'panel3d', "
+                       "slender bodies in aircraft.bodies are accepted under the 3D panel release rule "
+                       "and their body panels are counted per mesh in the study.",
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
-                "aircraft": _AIRCRAFT_SCHEMA,
+                "aircraft": _ERROR_BARS_AIRCRAFT_SCHEMA,
                 "flight_condition": CONDITION_SCHEMA,
                 "settings": SETTINGS_SCHEMA,
                 "axes": {**_AXES_NO_ALL_SCHEMA, "default": "body"},
