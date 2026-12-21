@@ -229,7 +229,10 @@ number of independent strips, or twice it with two variables). The matrix
 state gives it directly. The lattice part of the derivative is the differentiable reference copy
 of the lattice; the section relation and the correction column `B` are
 differentiated by central differences of the production functions on the
-perturbed lattice (a few lattice builds, no extra coupling solve).
+perturbed lattice (a few lattice builds, no extra coupling solve). With body
+rates the correction column uses the local strip onset
+`V d(alpha, beta) + omega x (r_s - r_ref)`, so its central differences also
+cover the rotation centre `r_ref` (the `"reference"` input).
 
 The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
 `"reference"` of the vortex lattice and the lifting line. Decambering is

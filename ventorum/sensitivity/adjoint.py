@@ -2642,9 +2642,11 @@ def gradients(
         freezes that dependence in this stage. With a nonzero bank angle the
         ground normal also rotates with beta, so ``"beta"`` is refused too; at
         zero bank ``"beta"`` stays available because the ground normal does not
-        depend on beta. The 3D panel solver is refused too. A vortex lattice with
-        ``fixed_control_points=True`` and a section lift slope other than
-        2 pi is refused.
+        depend on beta. With body rates the correction column uses the local
+        strip onset, so the ``"reference"`` gradient includes the rotation centre
+        (the moment reference point). The 3D panel solver is refused too. A
+        vortex lattice with ``fixed_control_points=True`` and a section lift
+        slope other than 2 pi is refused.
     polars : object, optional
         Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
     decambering : str, optional

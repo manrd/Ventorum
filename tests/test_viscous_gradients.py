@@ -309,6 +309,143 @@ def assert_close_to_differences(label: str, difference: dict[str, float],
         assert abs(adj - fd) <= rtol * scale, (label, name, adj, fd)
 
 
+def test_v1_gradients_without_rates_stay_bit_identical() -> None:
+    """Pin the V1 gradients without body rates to the base commit bit for bit.
+
+    The reference-point term of the correction column is added only with body
+    rates, and the Reynolds refusal for alpha, beta and the reference point
+    applies only with body rates. The no-rate gradients, in free air and in
+    ground effect, and a Reynolds-varying table without rates must stay the
+    same.
+    """
+    from ventorum import gpu
+
+    old_dev, old_prec = gpu.get_device(), gpu.get_precision()
+    gpu.set_device("cpu")
+    gpu.set_precision("float64")
+    try:
+        wing = make_wing()
+        aircraft = Aircraft(name="AC", surfaces=[wing], ref_point=np.array([0.3, 0.0, 0.1]))
+        aircraft.compute_reference_values()
+        condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(2.0))
+        polar = make_slope_polar()
+        outputs = ("CL", "CD", "Cm", "Cl", "Cn")
+        g = vt.gradients(aircraft, condition, vlm_settings(), outputs=outputs,
+                         wrt=("alpha", "beta", "V_inf", "rho", "reference"), coupling="v1",
+                         polars=polar, tol=1e-13)
+        assert float(g.jacobian["CL"]["alpha"]) == 4.1147749806121094
+        assert float(g.jacobian["CL"]["beta"]) == -0.025670791154930254
+        assert float(g.jacobian["Cm"]["alpha"]) == 0.24955637445589682
+        assert float(g.jacobian["Cl"]["beta"]) == -0.009745238491251251
+        assert float(g.jacobian["Cn"]["alpha"]) == 0.0011692672088692883
+        ref = g.jacobian["Cm"]["reference"]
+        assert float(ref["S_ref"]) == 0.010191085882896252
+        assert float(ref["c_ref"]) == 0.08152868706317001
+        assert [float(x) for x in ref["ref_point"]] == [
+            0.3597340917407833, 0.0, 0.016058234299912495]
+
+        llt = SolverSettings(solver_type="linear", n_panels=12)
+        l = vt.gradients(aircraft, condition, llt, outputs=outputs,
+                         wrt=("alpha", "beta", "reference"), coupling="v1",
+                         polars=polar, tol=1e-13)
+        assert float(l.jacobian["CL"]["alpha"]) == 4.09679250633546
+        assert float(l.jacobian["CL"]["beta"]) == -0.016786985489929476
+        lref = l.jacobian["Cm"]["reference"]
+        assert float(lref["S_ref"]) == 0.010460334444225904
+        assert float(lref["c_ref"]) == 0.08368267555380723
+        assert [float(x) for x in lref["ref_point"]] == [
+            0.3583458371758043, 0.0, 0.015993123410028433]
+
+        ground = dataclasses.replace(condition, h=2.0)
+        gl = vt.gradients(aircraft, ground, llt, outputs=outputs,
+                          wrt=("alpha", "beta", "V_inf", "rho", "h", "reference"), coupling="v1",
+                          polars=polar, tol=1e-13)
+        assert float(gl.jacobian["CL"]["alpha"]) == 4.22618062257364
+        assert float(gl.jacobian["CL"]["h"]) == -0.010207251185235437
+        glref = gl.jacobian["Cm"]["reference"]
+        assert float(glref["S_ref"]) == 0.010359956014402164
+        assert [float(x) for x in glref["ref_point"]] == [
+            0.37315273759489104, 0.0, 0.018672550113371784]
+
+        table = make_polar_table(re_axis=True)
+        t = vt.gradients(aircraft, condition, vlm_settings(), outputs=outputs,
+                         wrt=("alpha", "beta", "reference"), coupling="v1",
+                         polars=table, tol=1e-13)
+        assert float(t.jacobian["CL"]["alpha"]) == 4.691043746124897
+        assert float(t.jacobian["Cl"]["beta"]) == -0.011483846274124496
+        tref = t.jacobian["Cl"]["reference"]
+        assert [float(x) for x in tref["ref_point"]] == [
+            0.0, 0.05130698599547497, 4.935585214495958e-05]
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+
+
+@pytest.mark.parametrize(
+    "label, settings, condition, slope, model",
+    [
+        ("vlm_free", vlm_settings(),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), q=0.5), 5.5, "vlm"),
+        ("vlm_ground", vlm_settings(),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=0.8, r=0.4, h=2.0), 5.5, "vlm"),
+        ("llt_free", SolverSettings(solver_type="linear", n_panels=12),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=0.8, q=0.4, r=0.3), 5.5, "llt"),
+        ("llt_ground", SolverSettings(solver_type="linear", n_panels=12),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, r=0.5, h=2.0), 4.0, "llt"),
+    ],
+)
+def test_reference_point_gradients_with_body_rates_match_central_differences(
+        label: str, settings: SolverSettings, condition: FlightCondition, slope: float,
+        model: str) -> None:
+    """With body rates the reference-point gradient includes the rotation centre of B.
+
+    The local onset of each strip has the rotation velocity about the moment
+    reference point. The correction column B is linear in that onset, so its
+    dependence on the reference point enters the coupling adjoint as a new
+    central-difference term. Without it dCL/dref_point_z is 9 percent wrong
+    for the vortex lattice and 1.7 to 2.4 percent for the lifting line in
+    ground effect (slope other than 2 pi).
+    """
+    from ventorum import gpu
+
+    old_dev, old_prec = gpu.get_device(), gpu.get_precision()
+    gpu.set_device("cpu")
+    gpu.set_precision("float64")
+    try:
+        wing = make_wing()
+        aircraft = Aircraft(name="SingleWing", surfaces=[wing])
+        aircraft.compute_reference_values()
+        polar = make_slope_polar(slope)
+        outputs = ("CL", "CD", "Cm", "Cl", "Cn")
+        gradient = vt.gradients(aircraft, condition, settings, outputs=outputs,
+                                wrt=("reference",), coupling="v1", polars=polar, tol=1e-13)
+        ref_point = np.asarray(aircraft.moment_reference(), dtype=float)
+        step = 1e-5 * float(aircraft.c_ref)
+        for k in range(3):
+            def solve_at(value: float, kk: int = k) -> dict[str, float]:
+                ac = aircraft.clone()
+                point = ref_point.copy()
+                point[kk] = value
+                ac.ref_point = point
+                return output_scalars(solve_viscous(ac, condition, settings, polar,
+                                                    model=model, tol=1e-13))
+
+            plus = solve_at(ref_point[k] + step)
+            minus = solve_at(ref_point[k] - step)
+            for name in outputs:
+                fd = (plus[name] - minus[name]) / (2.0 * step)
+                adj = float(np.asarray(
+                    gradient.jacobian[name]["reference"]["ref_point"]).reshape(3)[k])
+                scale = max(abs(fd), abs(adj), 1e-3)
+                assert abs(adj - fd) <= 1e-8 * scale, (label, k, name, adj, fd)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+
+
 @pytest.mark.parametrize("solver_type", ["linear", "nonlinear", "fourier"])
 def test_lattice_solver_types_map_as_solve_viscous(solver_type: str) -> None:
     """The coupling maps every lattice solver type as solve_viscous does.
@@ -869,6 +1006,62 @@ def test_section_difference_terms_include_a_sec_alpha0_and_alpha0_ta() -> None:
     expected = (float(np.dot(part_a, da)) + float(np.dot(part_a0, da0))
                 + float(np.dot(part_a0ta, da0ta)))
     assert entry["h"] == pytest.approx(expected, rel=1e-12, abs=1e-15)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("solver_type", ["vlm", "linear"])
+@pytest.mark.parametrize("ground", [False, True], ids=["free_air", "ground"])
+def test_reference_point_gradient_with_body_rates_matches_central_differences(
+        solver_type: str, ground: bool) -> None:
+    """With body rates the reference-point gradient includes the rotation centre.
+
+    The local onset of each strip is V d(alpha, beta) + omega x (r_s - r_ref),
+    so the correction column B changes with the moment reference point r_ref.
+    The V1 adjoint adds the central-difference term of B for the three
+    coordinates of ref_point. Central differences of solve_viscous with a
+    polar slope of 5.5 (not 2 pi) check the result at 1e-8 in float64, for
+    the vortex lattice and the lifting line, in free air and in ground effect.
+    """
+    from ventorum import gpu
+
+    wing = make_wing(aspect_ratio=8.0)
+    aircraft = Aircraft(name="SingleWing", surfaces=[wing])
+    aircraft.compute_reference_values()
+    condition = FlightCondition(
+        V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+        p=1.0, q=0.5, r=0.5, h=2.0 if ground else None)
+    settings = SolverSettings(solver_type=solver_type, n_panels=12, n_chord=2)
+    polar = make_slope_polar(5.5)
+    model = "vlm" if solver_type == "vlm" else "llt"
+    outputs = ("CL", "CD", "Cm")
+    old = gpu.get_precision()
+    gpu.set_precision("float64")
+    try:
+        gradient = vt.gradients(
+            aircraft, condition, settings, outputs=outputs, wrt=("reference",),
+            coupling="v1", polars=polar, tol=1e-13)
+    finally:
+        gpu.set_precision(old)
+
+    def solve(ac: Aircraft) -> dict[str, float]:
+        return output_scalars(solve_viscous(ac, condition, settings, polar, model=model, tol=1e-13))
+
+    ref_point = np.asarray(aircraft.moment_reference(), dtype=float)
+    step = 1e-5 * float(aircraft.c_ref)
+    for k in range(3):
+        def at_point(value: float, kk: int = k) -> dict[str, float]:
+            ac = aircraft.clone()
+            point = ref_point.copy()
+            point[kk] = value
+            ac.ref_point = point
+            return solve(ac)
+
+        plus, minus = at_point(ref_point[k] + step), at_point(ref_point[k] - step)
+        difference = {name: (plus[name] - minus[name]) / (2.0 * step) for name in outputs}
+        adjoint = {name: float(np.asarray(gradient.jacobian[name]["reference"]["ref_point"])
+                              .reshape(3)[k]) for name in outputs}
+        assert_close_to_differences(
+            f"{solver_type} ground={ground} ref_point[{k}]", difference, adjoint, outputs)
 
 
 @pytest.mark.slow

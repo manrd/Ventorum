@@ -725,6 +725,12 @@ def _add_section_terms(entry: dict, fd: _SectionDifference, wrt: tuple[str, ...]
     if part_a.size == 0:
         return
     for key, (da, da0, da0ta, db) in fd.terms(wrt).items():
+        if db.size and key == ("reference", "ref_point"):
+            # db holds dB/dref_point[k] for k = 0, 1, 2.
+            target = entry["reference"]["ref_point"]
+            for k in range(db.shape[0]):
+                target[k] = float(target[k]) + float(np.dot(part_b.ravel(), db[k].ravel()))
+            continue
         value = 0.0
         if da.size:
             value += float(np.dot(part_a, da))
@@ -785,7 +791,8 @@ class _SectionDifference:
 
         Only the quantities that depend on the parameter are evaluated:
         the section relation depends on the height, the correction column on
-        the flow direction and the speed. The density changes neither.
+        the flow direction, the speed and, with body rates, the rotation
+        centre (the reference point). The density changes neither.
         """
         out: dict[tuple[str, str | None], tuple] = {}
         condition = self.prep["condition"]
@@ -795,6 +802,15 @@ class _SectionDifference:
                                             need=("B",))
         if "h" in wrt and condition.h is not None:
             out[("h", None)] = self.diff(("h", None), float(condition.h), need=("section",))
+        from ventorum.aero.system import has_rates
+
+        if "reference" in wrt and has_rates(condition):
+            rp = np.asarray(self.prep["aircraft"].moment_reference(), dtype=float).reshape(3)
+            components = [self.diff(("reference", k), float(rp[k]), need=("B",))[3]
+                          for k in range(3)]
+            empty = np.empty(0)
+            out[("reference", "ref_point")] = (
+                empty, empty, empty, np.stack(components))
         return out
 
     def diff(self, key: tuple[str, str | None], x0: float, need: tuple[str, ...]) -> tuple:
@@ -818,10 +834,20 @@ class _SectionDifference:
             return self.cache[cache_key]
         self.builds += 1
         prep = self.prep
-        ac = prep["aircraft"].clone()
-        cond = dataclasses.replace(prep["condition"], **{key[0]: value})
-        ac.compute_reference_values()
-        rp = ac.moment_reference()
+        if key[0] == "reference":
+            # Perturb one coordinate of the moment reference point [m].
+            ac = prep["aircraft"].clone()
+            cond = prep["condition"]
+            point = np.asarray(ac.moment_reference(), dtype=float).reshape(3).copy()
+            point[int(key[1])] = float(value)
+            ac.ref_point = point
+            ac.compute_reference_values()
+            rp = ac.moment_reference()
+        else:
+            ac = prep["aircraft"].clone()
+            cond = dataclasses.replace(prep["condition"], **{key[0]: value})
+            ac.compute_reference_values()
+            rp = ac.moment_reference()
         st = prep["settings"]
         lattice = self.solver.build(ac, st, cond, None, rp)
         if prep["canonical"] == "vlm" and lattice.fixed_control_points:
@@ -855,10 +881,23 @@ class _SectionDifference:
         else:
             a_sec = alpha0 = alpha0_ta = np.empty(0)
         if "B" in need:
-            direction = freestream_direction(cond.alpha, cond.beta)
-            u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
-            B = _rhs_derivative(lattice, model, self.state["umap"], float(cond.V_inf), u_strip,
-                                strips)
+            from ventorum.aero.system import has_rates, rotation_velocity
+
+            if key[0] == "reference" and has_rates(cond):
+                # Body rates: the production correction column uses the local
+                # onset with the rotation about the moment reference point.
+                direction = freestream_direction(cond.alpha, cond.beta)
+                onset = float(cond.V_inf) * direction[None, :] + rotation_velocity(
+                    cond, lattice.qc_mid[strips], rp)
+                speed = np.linalg.norm(onset, axis=1)
+                u_strip = _section_onset_derivative(
+                    onset / speed[:, None], _strip_span_axes(lattice, strips))
+                B = _rhs_derivative(lattice, model, self.state["umap"], speed, u_strip, strips)
+            else:
+                direction = freestream_direction(cond.alpha, cond.beta)
+                u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
+                B = _rhs_derivative(lattice, model, self.state["umap"], float(cond.V_inf), u_strip,
+                                    strips)
             if self.two_variable:
                 B = np.hstack((B, self.shape[:, None] * B))
             prod_col, model_col, n_model = self.unknown_map
@@ -880,10 +919,11 @@ def _validity_notes(state: dict, rcond: float, two_variable: bool,
         "The converged state of the coupling is the implicit function: the adjoint solves the "
         "coupling Jacobian at the converged corrections.",
         "The section relation and the correction column use central differences of the production "
-        "functions on the perturbed lattice; the polar selection is frozen at the converged state, "
-        "and live polar sources are refused for V_inf, rho and ground-supported h. In ground "
-        "effect, a height-reading polar also refuses alpha and reference, and beta at a nonzero "
-        "bank angle.",
+        "functions on the perturbed lattice; with body rates the correction column follows the "
+        "local onset and includes the reference-point term. The polar selection is frozen at the "
+        "converged state, and live polar sources are refused for V_inf, rho and ground-supported h. "
+        "In ground effect, a height-reading polar also refuses alpha and reference, and beta at a "
+        "nonzero bank angle.",
         f"The gradient runs in float64; the production coupling solve ran in {precision_primal} "
         f"on the {where}.",
     ]

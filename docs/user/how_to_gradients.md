@@ -338,7 +338,9 @@ print(f"dCL/dalpha = {vresult.jacobian['CL']['alpha']:.4f} per rad")
 
 The supported inputs are `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"` and
 `"reference"`, for the vortex lattice and the lifting line, with one-variable
-decambering. The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
+decambering. With body rates the correction column uses the local strip onset,
+so the `"reference"` gradient includes the rotation centre (the moment
+reference point). The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
 lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
 coupling does not use the nonlinear section law). The 3D panel solver
 (`"panel3d"`) raises `GradientScopeError`: its coupling has no adjoint in this
