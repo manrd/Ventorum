@@ -52,9 +52,10 @@ both the gap between bodies and the path of each wake.
   0.1 times the local panel size (`CONTACT_GAP_FRACTION`). To get the local
   size [m], take the square root of the larger area of the two panels.
   The second panel is the one on the other body with the nearest centroid.
-  A wing-body contact is refused as a junction with `InputError`, and two
-  bodies in contact are refused with `InputError` for the same reason.
-  Leave a gap or define one continuous surface where the geometry permits.
+  The solver refuses a wing-body junction with `ValidityError` before the
+  mesh build. `mesh_aircraft` refuses a wing-body contact and two bodies in
+  contact with `InputError` for the same reason. Leave a gap or define one
+  continuous surface where the geometry permits.
   The smallest accepted wing-body gap grows with the local panel size: at
   the default mesh (`n_chord=40`, `n_panels=80`) a 1 m chord wing over a
   2 m long spheroid of 1 m diameter is refused at a 1 mm nominal vertical

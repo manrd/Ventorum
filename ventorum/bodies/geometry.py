@@ -22,6 +22,12 @@ from ventorum.utils.validation import (
     _check_type,
 )
 
+#: Outward margin [-] of the coarse junction check, relative to the largest
+#: body section dimension. The skin points of the coarse mesh lie on flat
+#: facets inside the curved wing skin; this small margin catches a surface
+#: that touches the body between the sample points.
+_JUNCTION_SKIN_TOLERANCE = 1.0e-3
+
 
 def _length_array(label: str, value) -> np.ndarray:
     """Convert real lengths [m] without accepting strings or discarding imaginary parts."""
@@ -232,7 +238,7 @@ def validate_body(body: SlenderBody) -> None:
         raise InputError("Use 'linear' or 'spheroid' for the body profile.")
 
 
-def _inside_body_points(body: SlenderBody, points: np.ndarray) -> np.ndarray:
+def _inside_body_points(body: SlenderBody, points: np.ndarray, tolerance: float = 0.0) -> np.ndarray:
     """Return a boolean mask of the points that lie inside or on the body.
 
     Parameters
@@ -241,6 +247,9 @@ def _inside_body_points(body: SlenderBody, points: np.ndarray) -> np.ndarray:
         Body definition [m].
     points : numpy.ndarray
         Point coordinates in geometry axes with shape (N, 3) in m.
+    tolerance : float, optional
+        Outward margin of the section ellipse [m]. A point in the margin
+        counts as inside. Default zero.
 
     Returns
     -------
@@ -267,6 +276,9 @@ def _inside_body_points(body: SlenderBody, points: np.ndarray) -> np.ndarray:
         zc = (np.interp(x, body.x, body.centerline_z) if body.centerline_z is not None
               else np.zeros_like(x))
     valid = mask & (a > 0.0) & (b > 0.0)
+    if tolerance > 0.0:
+        a = a + float(tolerance)
+        b = b + float(tolerance)
     inside = np.zeros(x.shape[0], dtype=bool)
     radial = (y[valid] / a[valid]) ** 2 + ((z[valid] - zc[valid]) / b[valid]) ** 2
     inside[valid] = radial <= 1.0 + 1.0e-7
@@ -373,10 +385,11 @@ def _bounds_disjoint(a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi:
 def _surface_sample_points(surface) -> np.ndarray:
     """Return sample skin points [m] of a lifting surface for the junction test.
 
-    The points are the nodes and panel centroids of a coarse closed mesh of
-    the surface. The coarse mesh is used only to detect a surface that
-    touches or enters a body: the mesh builder later checks the exact mesh
-    contact gap.
+    The points are the nodes and the edge midpoints of the panels of a
+    coarse closed mesh of the surface. They lie on the skin, not at panel
+    centroids inside the thick section. The coarse mesh is used only to
+    detect a surface that touches or enters a body: the mesh builder later
+    checks the exact mesh contact gap.
     """
     from ventorum.airfoil import airfoil
     from ventorum.panel3d.mesh import mesh_lifting_surface
@@ -389,8 +402,8 @@ def _surface_sample_points(surface) -> np.ndarray:
     mesh = mesh_lifting_surface(surface, coords, n_chord=10, n_span=10, tip="flat", half=False)
     nodes = np.asarray(mesh.nodes, dtype=float)
     corners = nodes[np.asarray(mesh.panels, dtype=int)]
-    centroids = corners.mean(axis=1)
-    return np.vstack([nodes, centroids])
+    mids = 0.5 * (corners + np.roll(corners, -1, axis=1))
+    return np.vstack([nodes, mids.reshape(-1, 3)])
 
 
 def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
@@ -433,7 +446,9 @@ def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
                 continue
             if points is None:
                 points = _surface_sample_points(surface)
-            if bool(np.any(_inside_body_points(body, points))):
+            section_size = max(float(np.max(body.width)), float(np.max(body.height)))
+            skin_margin = _JUNCTION_SKIN_TOLERANCE * section_size
+            if bool(np.any(_inside_body_points(body, points, tolerance=skin_margin))):
                 raise ValidityError(
                     f"Body {body.name!r} and surface {surface.name!r} touch or intersect: "
                     "the wing-body junction is not supported yet. Move the surface away from the body."

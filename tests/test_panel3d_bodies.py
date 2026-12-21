@@ -120,6 +120,28 @@ def test_analyze_wing_body_junction_is_refused():
     assert "Wing" in str(exc.value)
 
 
+def test_body_support_refuses_wing_touching_body_top_at_one_point():
+    """A wing that touches the body top at one point is refused by the support check."""
+    from ventorum.airfoil import airfoil
+    from ventorum.bodies import check_body_support
+
+    coords = np.asarray(airfoil("0012").coords)
+    lower = coords[coords[:, 1] <= 0.0]
+    lower = lower[np.argsort(lower[:, 0])]
+    xs = np.linspace(2.5, 3.5, 4001)
+    y_lower = np.interp(xs - 2.5, lower[:, 0], lower[:, 1])
+    body_top = 0.5 * np.sqrt(1.0 - ((xs - 3.0) / 3.0) ** 2)
+    z_touch = float(np.max(body_top - y_lower))
+    wing = _wing(z=z_touch, x=2.5)
+    ac = _aircraft([wing], [_body()])
+    with pytest.raises(ValidityError, match="junction") as exc:
+        check_body_support(ac, "panel3d")
+    assert "Fuselage" in str(exc.value)
+    assert "Wing" in str(exc.value)
+    with pytest.raises(ValidityError, match="junction"):
+        vt.analyze(ac, condition=_condition(), settings=_settings())
+
+
 # --------------------------------------------------------------------------
 # Item 2: loads, component loads and Trefftz note
 # --------------------------------------------------------------------------
