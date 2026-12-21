@@ -546,6 +546,61 @@ def test_rate_profile_drag_gives_v1_yaw_damping():
     assert cnr_v2 == pytest.approx(cnr_v1, rel=0.20)
 
 
+def test_v2_trust_sees_a_reverse_flow_strip(monkeypatch):
+    """V2 passes the pressure Kutta reverse-flow cap to the trust evaluation."""
+    from ventorum.panel3d import solver as psolver
+
+    sharp = airfoil("0012", closed_te=True)
+    wing = LiftingSurface(name="Wing", semi_span=2.0,
+                          sections=[WingSection(y_frac=y, chord=1.0, shape=sharp) for y in (0, 1)])
+    flow = FlightCondition(V_inf=1e6 * MU_SL, rho=1.0, alpha=np.radians(2.0))
+    grid = SolverSettings(n_panels=2, n_chord=20, spacing="uniform", panel_backend="numba",
+                          panel_kutta="pressure")
+    plain = _solve(wing, flow=flow, settings=grid)
+    assert plain.converged, plain.details["notes"]
+    assert plain.totals.trust.rating == "LOW"
+    assert plain.details["panel_result"].reverse_flow_strips == ()
+    original = psolver._pressure_diagnostics
+
+    def forced(edge, panel_cp, velocity):
+        out = original(edge, panel_cp, velocity)
+        out["reverse_flow_strips"] = (0,)
+        out["trust_note"] = ("Pressure Kutta found reverse flow or stagnation on full-wake strips 0 "
+                             "(zero-based). " + out["trust_note"])
+        return out
+
+    monkeypatch.setattr(psolver, "_pressure_diagnostics", forced)
+    result = _solve(wing, flow=flow, settings=grid)
+    assert result.converged, result.details["notes"]
+    assert result.details["panel_result"].reverse_flow_strips == (0,)
+    trust = result.totals.trust
+    assert trust.rating == "UNRELIABLE"
+    assert trust.score == 0.0
+    assert trust.factors["pressure_kutta_reverse_flow"] == pytest.approx(plain.totals.trust.score)
+    assert any("reverse flow" in warning for warning in trust.warnings)
+
+
+def test_v2_trust_receives_ground_clearance_and_local_speed(monkeypatch):
+    """V2 passes the trailing-edge clearance and the largest onset speed to trust."""
+    from ventorum.viscous import strip_ibl
+
+    captured = {}
+    original = strip_ibl.trust.evaluate_aerodynamic_trust
+
+    def capture(**kwargs):
+        captured.update(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setattr(strip_ibl.trust, "evaluate_aerodynamic_trust", capture)
+    flow = replace(FLOW, h=0.5, q=0.01)
+    grid = replace(GRID, n_panels=2, n_chord=10)
+    result = _solve(_wing(ar=4), flow=flow, settings=grid)
+    assert result.converged, result.details["notes"]
+    assert "reverse_flow_strips" in captured
+    assert captured["te_clearance"] is not None
+    assert captured["local_speed_max"] > flow.V_inf
+
+
 def test_scope_and_inputs():
     assert _solve(flow=[]) == []
     with pytest.raises(ValueError, match="shape"):

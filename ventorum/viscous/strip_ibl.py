@@ -22,7 +22,13 @@ from ventorum.panel2d import coupling, vii, viscous
 from ventorum.panel2d.solver import panel_layout
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import as_aircraft
-from ventorum.solvers.panel3d import _BACKEND_OPTIONS, _auto_cpu_backend, _option, _panel_section_polygons
+from ventorum.solvers.panel3d import (
+    _BACKEND_OPTIONS,
+    _auto_cpu_backend,
+    _max_onset_speed,
+    _option,
+    _panel_section_polygons,
+)
 from ventorum.viscous.alpha_correction import (
     REFINEMENT_FLOOR_PANEL,
     _PanelCoupling,
@@ -901,13 +907,15 @@ class _StripCoupling(_PanelCoupling):
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
             CL=totals.CL, CDi=totals.CDi, CD_total=totals.CD_total, converged=result.converged,
             n_panels=main_n_span, solver_type=result.solver_type, n_chord=d["panel"]["n_chord"],
-            h_over_c=h_min_over_c,
+            h_over_c=h_min_over_c, te_clearance=te_clearance,
             mesh_stats=geometry.mesh_stats, notes=notes, CD_nearfield=totals.CDi_nearfield,
             n_span=min(len(right) for right, _ in geometry.strip_maps), CY=totals.CY,
             CY_farfield=totals.CY_farfield, Cn_trefftz=totals.Cn_trefftz, CDp=totals.CDp,
             Cl=totals.Cl, Cm=totals.Cm, Cn=totals.Cn,
             kutta="pressure" if kutta is not None else "morino",
             kutta_residual=d["panel_result"].kutta_residual,
+            reverse_flow_strips=d["panel_result"].reverse_flow_strips,
+            local_speed_max=_max_onset_speed(result.condition, solver),
         )
         _separation_trust(totals, open_tail)
         _record_refinement(result, refinement, REFINEMENT_FLOOR_PANEL)
