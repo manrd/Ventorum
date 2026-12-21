@@ -68,6 +68,28 @@ def test_tenuon_extra_is_bounded_and_documented():
     assert "tenuon>=0.7.0,<1.0" in text and "experimental" in text
 
 
+def test_unsteady_backend_docstrings_name_tenuon():
+    """The panel and ring backend docstrings list the Tenuon backend."""
+    from ventorum.core.datatypes import SolverSettings
+    from ventorum.panel3d.unsteady import _PanelStepper
+    from ventorum.unsteady import flight, freeflight, response, timedomain
+
+    docs = (
+        SolverSettings.__doc__,
+        _PanelStepper.from_aircraft.__doc__,
+        flight.free_flight.__doc__,
+        flight.free_flight_batch.__doc__,
+        response.time_response.__doc__,
+        response.time_response_batch.__doc__,
+        response.indicial_response.__doc__,
+        timedomain._ring_velocity_sum_pair.__doc__,
+        timedomain._solve_time_rings.__doc__,
+        freeflight._solve_free_flight.__doc__,
+    )
+    for doc in docs:
+        assert doc is not None and "tenuon" in doc.lower()
+
+
 def test_capability_probe_reports_the_installed_build(fresh_probe):
     """Probe passes on the installed Tenuon, reports its version and backends and a key."""
     _require_tenuon()

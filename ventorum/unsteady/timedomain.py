@@ -2589,7 +2589,7 @@ def _ring_velocity_sum_pair(
     side_counts : numpy.ndarray or None, optional
         Active node counts [-], shape ``(N, 2)``.
     backend : str or None, optional
-        ``"auto"``, ``"numba"`` or ``"numpy"``.
+        ``"auto"``, ``"tenuon"``, ``"numba"`` or ``"numpy"``.
 
     Returns
     -------
@@ -5895,7 +5895,7 @@ def _solve_time_rings(
     wake_alignment : {'freestream', 'body'}, optional
         Wake convection direction rule when *wake_dir* is None. Default
         ``'freestream'``.
-    backend : {'auto', 'numba', 'numpy'} or None, optional
+    backend : {'auto', 'tenuon', 'numba', 'numpy'} or None, optional
         Ring-kernel backend override. None follows
         :mod:`ventorum.aero.vortex`.
     control_increments : bool, optional

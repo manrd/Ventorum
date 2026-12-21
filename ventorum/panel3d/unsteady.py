@@ -401,8 +401,8 @@ class _PanelStepper:
         settings : SolverSettings
             Chord count, spacing and panel settings.
         backend : str
-            Kernel backend for this stepper. Use "numpy" or "numba" on
-            the CPU and "gpu" in the CUDA subclass.
+            Kernel backend for this stepper. Use "numpy", "numba" or
+            "tenuon" on the CPU and "gpu" in the CUDA subclass.
         dt : float, optional
             Time step [s]. The default is the strip-width-weighted mean
             chord [m] divided by the chord count and mean speed [m/s].
