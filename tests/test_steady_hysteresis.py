@@ -234,9 +234,9 @@ def test_asymmetric_seed_of_a_symmetric_start_can_decay():
     assert np.max(np.abs(g[ok] - g[mirror[ok]])) < 1e-6
 
 
-@pytest.mark.parametrize("bad", [-0.1, np.nan, np.inf, "x", None])
+@pytest.mark.parametrize("bad", [-0.1, 1.0, 2.0, 10.0, np.nan, np.inf, "x", None])
 def test_asymmetric_seed_validation(bad):
-    """A seed that is not finite and >= 0 is refused."""
+    """A seed that is not finite and in [0, 1) is refused."""
     with pytest.raises(ValueError, match="asymmetric_seed"):
         check_asymmetric_seed(bad)
 
