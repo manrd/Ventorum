@@ -145,6 +145,16 @@ REASON_REPORT_CONDITION = ("auto: settings.report_condition asks for the conditi
                            "CPU solve gives")
 
 
+def _dispatch_reason(base: str) -> str:
+    """Return the GPU dispatch reason *base*, with the Warp reason appended when Warp cannot run."""
+    if gpu.warp_available():
+        return base
+    reason = gpu._check_warp()[1]
+    if reason and reason not in base:
+        return f"{base}; {reason}"
+    return base
+
+
 def _case_unknown_map(lattice, condition, ground, use_symmetry):
     """Return the unknown map of a case, with the symmetry decision of the CPU coupling.
 
@@ -298,7 +308,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
                 solved.append((idx, sub))
             share = (time.perf_counter() - t0) / K
             out: list = [None] * K
-            reason = use_gpu_reason if gpu.get_device() == "auto" else "device setting is gpu"
+            reason = _dispatch_reason(use_gpu_reason if gpu.get_device() == "auto" else "device setting is gpu")
             for idx, (arrays, infos, umap, cpu_cases) in solved:
                 res = _results(solver, lattice, [conditions[k] for k in idx], arrays, [setups[k] for k in idx], umap, b_ref,
                                c_ref, main_surface, t0, share, precision, infos=infos, ref_point=ref_point, S_ref=S_ref,

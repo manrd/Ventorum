@@ -90,6 +90,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import re
 import sys
 import threading
 import warnings
@@ -484,15 +485,32 @@ def _warp_archs(wp) -> list[int]:
     return [75] if toolkit is not None and toolkit[0] >= 13 else []
 
 
-#: What to install on a GPU below sm_75 (the reason of the Warp check).
-_WARP_CU12 = ("Install the CUDA 12 build of Warp (a +cu12 wheel) from the NVIDIA release page "
-              "for GPUs below sm_75.")
+def _warp_cu12_advice(arch: int | None = None) -> str:
+    """Return what to install when the Warp build cannot run on a GPU below *arch* (compute capability, or None)."""
+    below = f" for GPUs below sm_{arch}" if arch is not None else ""
+    return ("Install the CUDA 12 build of Warp (a +cu12 wheel) from the NVIDIA release page "
+            f"(https://github.com/NVIDIA/warp/releases){below}.")
 
 
 def _warp_capability_name(capability: tuple[int, int]) -> str:
     """Return the plain name of a compute capability: ``compute capability 6.1 (sm_61)``."""
     major, minor = capability
     return f"compute capability {major}.{minor} (sm_{major}{minor})"
+
+
+def _exception_summary(exc: BaseException) -> str:
+    """Return the type and the first message line of *exc*, without absolute paths."""
+    text = str(exc).strip()
+    line = next((part.strip() for part in text.splitlines() if part.strip()), "")
+    # Remove absolute paths (Windows drive paths, UNC paths and POSIX paths).
+    line = re.sub(r"[A-Za-z]:[\\/][^\s'\"()]*", "", line)
+    line = re.sub(r"\\\\[^\s'\"()]+", "", line)
+    line = re.sub(r"(?<![\w.])/[^\s'\"()]+", "", line)
+    line = " ".join(line.split())
+    if len(line) > 200:
+        line = line[:197].rstrip() + "..."
+    name = type(exc).__name__
+    return f"{name}: {line}" if line else name
 
 
 def _warp_arch_check(wp) -> tuple[bool | None, str | None]:
@@ -511,7 +529,7 @@ def _warp_arch_check(wp) -> tuple[bool | None, str | None]:
     if capability[0] * 10 + capability[1] >= archs[0]:
         return True, None
     reason = (f"NVIDIA Warp cannot run on this GPU: {_warp_capability_name(capability)} is below "
-              f"sm_{archs[0]}, the lowest architecture of {_warp_build(wp)}. {_WARP_CU12}")
+              f"sm_{archs[0]}, the lowest architecture of {_warp_build(wp)}. {_warp_cu12_advice(archs[0])}")
     return False, reason
 
 
@@ -535,8 +553,10 @@ def _warp_launch_check(wp) -> str | None:
     except Exception as exc:  # noqa: BLE001 - the launch is the check
         capability = _warp_capability(wp)
         where = f" on {_warp_capability_name(capability)}" if capability is not None else ""
+        archs = _warp_archs(wp)
+        advice = _warp_cu12_advice(archs[0] if archs else None)
         return (f"NVIDIA Warp cannot run{where}: the first kernel launch failed "
-                f"({type(exc).__name__}). The build is {_warp_build(wp)}. {_WARP_CU12}")
+                f"({_exception_summary(exc)}). The build is {_warp_build(wp)}. {advice}")
     return None
 
 
@@ -582,7 +602,11 @@ def _check_warp() -> tuple[bool, str | None]:
 
 
 def warp_available() -> bool:
-    """Return True if the Warp kernels can run on this machine (NVIDIA Warp with a CUDA device)."""
+    """Return True if the Warp kernels can run on this machine.
+
+    Warp needs NVIDIA Warp with a CUDA device and a Warp build that can run
+    on the compute capability of the device (see :func:`_check_warp`).
+    """
     return _check_warp()[0]
 
 

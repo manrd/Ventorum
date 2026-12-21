@@ -130,7 +130,7 @@ The environment variable `VENTORUM_GPU_KERNELS` (`auto`, `warp`, `torch`) sets t
 
 ### NVIDIA GPUs below sm_75 (Pascal, Volta)
 
-NVIDIA Warp can initialise and report a CUDA device on a GPU that its build cannot run on. The `warp-lang` wheel of PyPI can be a CUDA 13 build, and CUDA 13 removed the support below sm_75: the first kernel launch then fails with `CUDA 13.x requires sm_75 or higher`. Install the CUDA 12 build of Warp from the NVIDIA release page (a wheel named with `+cu12`), and a PyTorch wheel that contains your GPU architecture (see [NVIDIA GPUs: use a PyTorch wheel that contains your GPU](#nvidia-gpus-use-a-pytorch-wheel-that-contains-your-gpu)).
+NVIDIA Warp can initialise and report a CUDA device on a GPU that its build cannot run on. The `warp-lang` wheel of PyPI can be a CUDA 13 build, and CUDA 13 removed the support below sm_75: the first kernel launch then fails with `CUDA 13.x requires sm_75 or higher`. Install the CUDA 12 build of Warp from the [NVIDIA release page](https://github.com/NVIDIA/warp/releases) (a wheel named with `+cu12`), and a PyTorch wheel that contains your GPU architecture (see [NVIDIA GPUs: use a PyTorch wheel that contains your GPU](#nvidia-gpus-use-a-pytorch-wheel-that-contains-your-gpu)).
 
 Ventorum compares the compute capability of the GPU with the lowest architecture of the Warp build before it uses Warp. When the build gives no architecture list, one tiny kernel launch decides. Both checks run once per process, and only when a GPU path asks for Warp. When the build cannot run:
 
