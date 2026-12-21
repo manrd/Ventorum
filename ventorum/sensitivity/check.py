@@ -62,6 +62,16 @@ _NOISE_FACTOR = 6.0
 RTOL_FLOAT64 = 1e-6
 RTOL_FLOAT32 = 1e-3
 
+# Default relative tolerance of check_gradients for the V1 coupling when the
+# production coupling solve (and so the finite differences) runs in float32.
+# The V1 adjoint runs in float64, but the finite differences solve the
+# coupling in the production precision, whose round-off sets the error bound
+# of the reference. On the GPU in float32 the measured bound reaches 2.2e-3
+# for CL 4.56 (5e-4 relative) on a 160 x 2 vortex lattice, above the
+# 0.1 * RTOL_FLOAT32 threshold of the comparison. 1e-2 compares the gradients
+# at the float32 level without skipping every component.
+RTOL_V1_FLOAT32 = 1e-2
+
 
 def _production_scalars(geometry: Any, condition: Any, settings: Any, axes: str) -> dict[str, float]:
     """Return the scalar outputs of one production solve in *axes*."""
@@ -311,8 +321,16 @@ def check_gradients(
         (1e-3) for float32 gradients (the default precision). A float32
         gradient cannot meet 1e-6: the reference copy holds the geometry in
         float32, and the rounding of the coordinates alone changes the
-        gradients by up to about 1e-4 (see ``RTOL_FLOAT32``). The tolerance
-        in use is in the ``"rtol"`` item of the result.
+        gradients by up to about 1e-4 (see ``RTOL_FLOAT32``). For the V1
+        coupling (``coupling="v1"``) the default follows the precision of
+        the production coupling solve, whose finite differences give the
+        reference: ``RTOL_FLOAT64`` (1e-6) for a float64 production solve
+        and ``RTOL_V1_FLOAT32`` (1e-2) for a float32 production solve
+        (the GPU in float32). The finite differences of a float32 coupling
+        solve have a reference error bound of up to about 5e-4 relative to
+        the output, above the threshold of ``RTOL_FLOAT32``, so that
+        tolerance would skip every component. The tolerance in use is in the
+        ``"rtol"`` item of the result.
     seed : int
         Seed of the random node directions.
     method : str
@@ -326,7 +344,9 @@ def check_gradients(
         (default, inviscid) or ``"v1"`` (see
         :func:`ventorum.sensitivity.gradients`). The finite differences then
         solve the coupling (:func:`ventorum.viscous.alpha_correction.solve_viscous`)
-        with the same settings. *polars* is required.
+        with the same settings in the production precision. *polars* is
+        required. With a float32 production solve the default *rtol* is
+        ``RTOL_V1_FLOAT32`` (1e-2).
     polars : object, optional
         Section polars of the V1 coupling.
     decambering : str, optional
@@ -395,7 +415,10 @@ def check_gradients(
     (each scalar input, ``"sections"``, ``"reference"``, ``"nodes"``) has
     no compared component: such a group is not verified. With a float32
     production solve (the GPU in float32) the differences do not resolve
-    the node directions, and the check reports that group.
+    the node directions, and the check reports that group. For the V1
+    coupling the default tolerance follows the precision of the production
+    coupling solve, which sets the precision of the finite differences:
+    ``RTOL_FLOAT64`` for float64 and ``RTOL_V1_FLOAT32`` (1e-2) for float32.
 
     With an automatic chordwise count (``settings.n_chord`` None), all
     finite-difference evaluations of the vortex lattice use the count of the
@@ -448,10 +471,15 @@ def check_gradients(
                          coupling=coupling, polars=polars, decambering=decambering,
                          max_iter=max_iter, tol=tol, relaxation=relaxation)
     jac = grad_res.jacobian
-    if rtol is None:
-        rtol = RTOL_FLOAT64 if grad_res.precision_gradient == "float64" else RTOL_FLOAT32
     base_res = _production(ac, condition, st)
     prec = str(base_res.details.get("precision", "float64"))
+    if rtol is None:
+        if coupling is None:
+            rtol = RTOL_FLOAT64 if grad_res.precision_gradient == "float64" else RTOL_FLOAT32
+        else:
+            # The V1 adjoint is float64, but the finite differences solve the
+            # coupling in the production precision.
+            rtol = RTOL_FLOAT64 if prec == "float64" else RTOL_V1_FLOAT32
     eps = float(np.finfo(np.float32 if prec == "float32" else np.float64).eps)
     rng = np.random.default_rng(seed)
     details: dict[str, Any] = {}

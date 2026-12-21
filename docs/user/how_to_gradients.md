@@ -338,6 +338,14 @@ float64 and 1e-4 when it is float32; the result note names the precision and the
 device of the production solve. A float32 GPU gradient agrees with the CPU float64
 gradient at the float32 level.
 
+`check_gradients` with `coupling="v1"` solves its finite differences in the
+production precision, so its default tolerance follows the production solve:
+`rtol=1e-6` for a float64 production solve and `rtol=1e-2` (`RTOL_V1_FLOAT32`) for
+a float32 production solve. The finite differences of a float32 coupling solve have
+a reference error bound of up to about 5e-4 relative to the output, above the
+threshold of the 1e-3 float32 gradient tolerance, so 1e-3 would skip every
+component. The result gives the tolerance in use in `check["rtol"]`.
+
 ## Trust
 
 The reference copy also gives the output values. `forward_mismatch` reports the largest

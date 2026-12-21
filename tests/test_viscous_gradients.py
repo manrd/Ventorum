@@ -569,6 +569,37 @@ def test_gpu_float32_primal_keeps_the_v1_gradient_and_names_its_precision() -> N
     assert np.isfinite(result.jacobian["CL"]["alpha"])
 
 
+@pytest.mark.gpu
+def test_gpu_float32_check_gradients_v1_passes_by_default() -> None:
+    """check_gradients(coupling='v1') passes by default on a float32 GPU production solve.
+
+    The V1 gradient runs in float64, but the finite differences solve the
+    coupling in the float32 production precision. The default tolerance must
+    follow the production precision, or every component is skipped.
+    """
+    from ventorum import gpu
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float32")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out = vt.check_gradients(
+                make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
+                vlm_settings(), outputs=("CL", "CD"), wrt=("alpha",), coupling="v1",
+                polars=make_stalling_polar())
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+    assert out["pass"], out["reasons"]
+    assert out["rtol"] == pytest.approx(1e-2)
+    assert out["compared"] == 2
+    assert out["details"]["CL:alpha"]["mode"] in ("relative", "column")
+
+
 def test_state_hook_refuses_a_sequence_of_conditions() -> None:
     """The private state hook holds the state of one condition only."""
     conditions = [FlightCondition(V_inf=40.0, alpha=np.radians(3.0)),

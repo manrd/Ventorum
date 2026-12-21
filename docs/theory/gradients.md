@@ -283,6 +283,14 @@ by the float32 round-off, so the float64 limit would raise a false `RuntimeError
 The result note gives the precision and the device of the production solve. The
 float32 GPU gradient agrees with the CPU float64 gradient at the float32 level.
 
+`check_gradients` solves its finite differences in the production precision. For
+the V1 coupling the default tolerance follows that precision: 1e-6 for a float64
+production solve and 1e-2 for a float32 one (`RTOL_V1_FLOAT32`). The Richardson
+error bound of a float32 coupling solve reached 2.2e-3 on CL 4.56 for a 160 x 2
+vortex lattice (about 5e-4 relative), above the threshold of the 1e-3 float32
+gradient tolerance, so 1e-3 would skip every component. The 1e-2 tolerance
+compares the gradients at the float32 level.
+
 ### Lifting-line node gradients
 
 The quarter-chord points of a lifting line can lie on the extended lines of
