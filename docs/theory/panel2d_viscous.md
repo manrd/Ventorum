@@ -1056,8 +1056,11 @@ trust note that names the surface, the section polar and the flagged
 angles. A strip that reads an interval with a flagged end gets the
 penalty of the polar range rule at the UNRELIABLE level (0.30 times the
 larger fraction of span or absolute lift), or a rating one step lower at
-a smaller level. A `PolarTable` keeps the loads of the flagged angles but
-not the rating.
+a smaller level. A `PolarTable` keeps the rating of every (Re, flap, height, alpha)
+knot; `at` gives the worst rating of the bracketing knots that the
+interpolation reads (a corner with zero weight does not count), and
+`to_npz` and `from_npz` keep the rating (an older file without it reads
+None).
 
 The check finds a second solution only when the tried route reaches it.
 It cannot prove that a solution is unique.

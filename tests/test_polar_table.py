@@ -988,6 +988,103 @@ def test_gap_mask_on_a_descending_alpha_axis():
             np.testing.assert_array_equal(got, ref)
 
 
+def _rated_table():
+    """Return a small table with a planted two-solution rating per (Re, flap, alpha) knot."""
+    alpha = np.array([0.0, 2.0, 4.0, 6.0])
+    shape = (2, 2, alpha.size)
+    values = np.broadcast_to(0.1 * alpha, shape).copy()
+    ratings = np.full(shape, None, dtype=object)
+    ratings[0, 0, 2] = "MODERATE"
+    ratings[1, 0, 2] = "UNRELIABLE"
+    ratings[0, 1, 1] = "MODERATE"
+    return PolarTable(
+        Re=np.array([5e5, 1e6]), flap_deg=np.array([0.0, 10.0]), alpha_deg=alpha,
+        Cl=values, Cd=values + 0.01, Cm=-0.05 * np.ones(shape),
+        two_solution_rating=ratings, source_info={"source": "test"},
+    )
+
+
+def test_polar_table_at_keeps_the_worst_rating_of_the_bracketing_knots():
+    """F4: at() carries the worst two-solution rating of the used table corners."""
+    table = _rated_table()
+    assert table.two_solution_rating.shape == (2, 2, 4)
+    low = table.at(5e5, 0.0)
+    assert low.two_solution_rating_at(np.radians(4.0)) == "MODERATE"
+    high = table.at(1e6, 0.0)
+    assert high.two_solution_rating_at(np.radians(4.0)) == "UNRELIABLE"
+    # A midpoint query uses all four corners and takes the worst rating.
+    mid_re = table.at(float(np.sqrt(5e5 * 1e6)), 5.0)
+    assert mid_re.two_solution_rating_at(np.radians(4.0)) == "UNRELIABLE"
+    # A zero-weight corner does not spread its rating (Re = 5e5 only uses
+    # the low-Re corners, so the UNRELIABLE value at 1e6 is not read).
+    low_flap_mid = table.at(5e5, 5.0)
+    assert low_flap_mid.two_solution_rating_at(np.radians(4.0)) == "MODERATE"
+    # A clean alpha knot gives None.
+    assert table.at(1e6, 0.0).two_solution_rating_at(np.radians(6.0)) is None
+    table.at(5e5, 0.0)  # a table read does not drop the rating of the table
+    assert table.two_solution_rating[0, 0, 2] == "MODERATE"
+
+
+def test_polar_table_rejects_a_bad_rating_field():
+    """F4: the rating array has the table shape and valid rating names."""
+    alpha = np.array([0.0, 2.0])
+    shape = (2, 2, alpha.size)
+    values = np.zeros(shape)
+    with pytest.raises(ValueError, match="shape"):
+        PolarTable(Re=np.array([5e5, 1e6]), flap_deg=np.array([0.0, 10.0]), alpha_deg=alpha,
+                   Cl=values, Cd=values, Cm=values,
+                   two_solution_rating=np.full((2, 2, 3), None, dtype=object))
+    bad = np.full(shape, None, dtype=object)
+    bad[0, 0, 0] = "WRONG"
+    with pytest.raises(ValueError, match="two_solution_rating"):
+        PolarTable(Re=np.array([5e5, 1e6]), flap_deg=np.array([0.0, 10.0]), alpha_deg=alpha,
+                   Cl=values, Cd=values, Cm=values, two_solution_rating=bad)
+
+
+def test_build_polar_table_keeps_and_extends_the_two_solution_rating():
+    """F4: build_polar_table stores the source rating per knot and keeps it on extension."""
+    class _RatedSource(_AnalyticSource):
+        def _make_polar(self, Re, flap_deg, alphas_deg):
+            polar = super()._make_polar(Re, flap_deg, alphas_deg)
+            if abs(float(Re) - 1e6) < 1.0 and float(flap_deg) == 0.0:
+                ratings = np.full(len(polar.alpha), None, dtype=object)
+                ratings[int(np.argmin(np.abs(np.degrees(polar.alpha) - 4.0)))] = "UNRELIABLE"
+                polar.two_solution_rating = ratings
+            return polar
+
+    table = build_polar_table(_RatedSource(), "naca 0012", [5e5, 1e6], [0.0, 2.0, 4.0, 6.0], workers=1)
+    assert table.two_solution_rating.shape == (2, 1, 4)
+    assert table.two_solution_rating[1, 0, 2] == "UNRELIABLE"
+    assert table.two_solution_rating[0, 0, 2] is None
+    row = table.at(1e6, 0.0)
+    assert row.two_solution_rating_at(np.radians(4.0)) == "UNRELIABLE"
+    mid = table.at(float(np.sqrt(5e5 * 1e6)), 0.0)
+    assert mid.two_solution_rating_at(np.radians(4.0)) == "UNRELIABLE"
+    assert _std_table(workers=1).two_solution_rating is None
+    extended = table._extend(np.array([8.0]))
+    assert list(extended.alpha_deg) == [0.0, 2.0, 4.0, 6.0, 8.0]
+    assert extended.two_solution_rating[1, 0, 2] == "UNRELIABLE"
+    assert extended.at(1e6, 0.0).two_solution_rating_at(np.radians(4.0)) == "UNRELIABLE"
+
+
+def test_polar_table_npz_roundtrip_keeps_the_two_solution_rating(tmp_path):
+    """F4: to_npz/from_npz keep the rating; an old file without it reads None."""
+    table = _rated_table()
+    path = table.to_npz(tmp_path / "rated.npz")
+    loaded = PolarTable.from_npz(path)
+    np.testing.assert_array_equal(loaded.two_solution_rating, table.two_solution_rating)
+    assert loaded.at(1e6, 0.0).two_solution_rating_at(np.radians(2.0)) == "UNRELIABLE"
+    # An old file: the same arrays without the two_solution_rating key.
+    stored = np.load(path, allow_pickle=False)
+    arrays = {key: stored[key] for key in stored.files if key != "two_solution_rating"}
+    stored.close()
+    old = tmp_path / "old.npz"
+    np.savez(old, **arrays)
+    back = PolarTable.from_npz(old)
+    assert back.two_solution_rating is None
+    assert back.at(1e6, 0.0).two_solution_rating_at(np.radians(2.0)) is None
+
+
 def test_viscous_table_keeps_the_original_lu_for_low_reynolds_jobs(monkeypatch):
     """A mixed grid must not change the LU thread count for a sensitive polar."""
     import torch
