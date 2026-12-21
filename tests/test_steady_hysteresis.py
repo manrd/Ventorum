@@ -950,6 +950,59 @@ def test_2d_hysteresis_merges_an_existing_two_solution_pair():
     assert reason.count("two converged solutions") == 1
     assert reason.count("Trust rating") == 1
     assert "hysteresis:" not in reason.lower()
+    down_reason = d["hysteresis"]["other_result"]["reason"]
+    assert down_reason.count("two converged solutions") == 1
+    assert two["note"] in down_reason
+
+
+def _synthetic_2d_row(alpha, cl, reason="converged", details=None):
+    """Return a minimal result row for the 2D hysteresis merge tests."""
+    row = {"alpha": alpha, "Cl": cl, "Cd": 0.02, "Cm": -0.1, "converged": True,
+           "reason": reason}
+    if details is not None:
+        row["details"] = details
+    return row
+
+
+def test_2d_hysteresis_merge_appends_the_pair_note_to_the_down_row():
+    """A descending root already in the record adds the pair note to the down-row reason once."""
+    spread = {"Cl": 1.5e-4, "Cd": 0.0, "Cm": 0.0}
+    limits = {"Cl": 0.01, "Cd": 1e-4, "Cm": 2e-3}
+    existing = {
+        "trust_rating": "MODERATE", "tolerance": TWO_SOLUTION_TOL, "limits": limits,
+        "spread": spread, "selected_route": "cold start at the angle", "note": "two converged solutions old note",
+        "primary": {"Cl": 1.0, "Cd": 0.02, "Cm": -0.1},
+        "other": {"Cl": 1.00015, "Cd": 0.02, "Cm": -0.1}, "uncertainty": dict(spread),
+    }
+    up = _synthetic_2d_row(4.0, 1.0, details={"two_solutions": existing})
+    down = _synthetic_2d_row(4.0, 1.00015)
+    vs._attach_hysteresis({4.0: up}, {4.0: down}, "top")
+    assert down["details"]["two_solutions"] is existing
+    assert down["reason"] == f"converged; {existing['note']}"
+    assert up["reason"] == "converged"
+
+
+def test_2d_hysteresis_merge_keeps_the_worst_moderate_spread():
+    """A new MODERATE descending root with a worse spread updates the merged record and both reasons."""
+    spread = {"Cl": 1.5e-4, "Cd": 0.0, "Cm": 0.0}
+    limits = {"Cl": 0.01, "Cd": 1e-4, "Cm": 2e-3}
+    existing = {
+        "trust_rating": "MODERATE", "tolerance": TWO_SOLUTION_TOL, "limits": limits,
+        "spread": spread, "selected_route": "cold start at the angle", "note": "two converged solutions old note",
+        "primary": {"Cl": 1.0, "Cd": 0.02, "Cm": -0.1},
+        "other": {"Cl": 1.00015, "Cd": 0.02, "Cm": -0.1}, "uncertainty": dict(spread),
+    }
+    up = _synthetic_2d_row(4.0, 1.0, details={"two_solutions": existing})
+    down = _synthetic_2d_row(4.0, 1.0008)
+    vs._attach_hysteresis({4.0: up}, {4.0: down}, "top")
+    assert down["details"]["two_solutions"] is existing
+    assert existing["trust_rating"] == "MODERATE"
+    assert existing["spread"]["Cl"] == pytest.approx(0.0008, abs=1e-12)
+    assert existing["limits"]["Cl"] == pytest.approx(0.01, abs=1e-12)
+    assert existing["uncertainty"]["Cl"] == pytest.approx(0.0008, abs=1e-12)
+    assert len(existing["others"]) == 1
+    assert "another descending root" in up["reason"]
+    assert down["reason"].count("another descending root") == 1
 
 
 # ---------------------------------------------------------------------------

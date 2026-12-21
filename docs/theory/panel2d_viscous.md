@@ -1082,9 +1082,13 @@ A differing pair gets the graded two-solution rule on both rows in
 `details["two_solutions"]`: UNRELIABLE above `max(1 % of the value, the
 absolute floor)` for Cl, Cd or Cm, else MODERATE with the spread as an
 uncertainty. The descending pair merges with an existing two-solution
-record when it is the same root; a new root is added to that record. One
-note per root stays in the reason. The angle lists and entries are
-rounded to 12 decimal places to remove radian conversion noise. The
+record when it is the same root; the pair note is then also on the down
+row reason. A new root is added to that record and gets one note on the
+up and down row reasons. When a new MODERATE pair is worse than the
+existing one, the record keeps the worst spread and limits as the
+uncertainty; a new UNRELIABLE pair sets the record UNRELIABLE. The angle
+lists and entries are rounded to 12 decimal places to remove radian
+conversion noise. The
 two-solution check runs on the first pass only. The option needs two
 distinct angles and costs one more solve per angle. A difference means
 that the steady solution depends on the direction of the sweep: the two

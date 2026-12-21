@@ -2284,6 +2284,16 @@ def _hysteresis_clean_deg(angle_deg: float) -> float:
     return float(round(float(angle_deg), 12)) + 0.0
 
 
+def _append_reason(row: dict, note: str) -> None:
+    """Append *note* to the row reason once (in place)."""
+    if not note:
+        return
+    reason = row.get("reason", "")
+    if note in reason:
+        return
+    row["reason"] = f"{reason}; {note}" if reason else note
+
+
 def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> None:
     """Add the down branch of a hysteresis sweep to the rows (in place).
 
@@ -2360,8 +2370,10 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
                            for row in known)
                 if same:
                     # The descending root is already in the existing record:
-                    # keep its one record and its one note.
+                    # keep its one record and its one note, and put the pair
+                    # note on the down row reason too.
                     down["details"]["two_solutions"] = existing
+                    _append_reason(down, str(existing.get("note", "")))
                 else:
                     existing.setdefault("others", []).append(clean_down)
                     if rating == "UNRELIABLE":
@@ -2369,12 +2381,26 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
                         existing.pop("uncertainty", None)
                         existing["limits"] = limits
                         existing["spread"] = spread
+                    elif existing.get("trust_rating") != "UNRELIABLE":
+                        # A worse MODERATE pair keeps the worst spread on the
+                        # one record as the uncertainty.
+                        old_spread = existing.get("spread", {})
+                        old_limits = existing.get("limits", {})
+                        worst_spread = {key: max(float(old_spread.get(key, 0.0)), float(spread[key]))
+                                        for key in ("Cl", "Cd", "Cm")}
+                        worst_limits = {key: max(float(old_limits.get(key, 0.0)), float(limits[key]))
+                                        for key in ("Cl", "Cd", "Cm")}
+                        existing["spread"] = worst_spread
+                        existing["limits"] = worst_limits
+                        existing["trust_rating"] = "MODERATE"
+                        existing["uncertainty"] = dict(worst_spread)
                     down["details"]["two_solutions"] = existing
                     note = (f"hysteresis: another descending root is a new converged solution "
                             f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
                             f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this "
                             f"angle. {level}")
-                    up["reason"] = f"{up['reason']}; {note}" if up["reason"] else note
+                    _append_reason(up, note)
+                    _append_reason(down, note)
             else:
                 note = (f"hysteresis: the descending pass found a different solution "
                         f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
