@@ -80,6 +80,50 @@ def test_lattice_warning_at_the_real_work_space(monkeypatch, solver, symmetry):
     assert warned and f"{work} bytes" in str(warned[0].message)
 
 
+def test_linear_single_solve_and_batch_use_their_own_matrix_count(monkeypatch):
+    """A single linear solve counts 4 matrices; the batch path counts 7.
+
+    The single solve holds the velocity tensor (3 arrays of n by n values)
+    and its system matrix (1). The batch path holds 7 matrices per case (the
+    measured 56 bytes per unknown squared of core._llt_batch_case_bytes).
+    The check at limits of 4 to 7 matrices must follow the path: the single
+    solve warns only below 4 and the batch only below 7.
+    """
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver("linear")
+    rp = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, condition, None, rp)
+    n_unknowns = core._unknown_map(lattice, condition, None, True).n
+    S, b, c = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
+    matrix = 8 * n_unknowns * n_unknowns
+
+    def single():
+        return solver.solve_lattice(lattice, condition, settings, S, b, c, ref_point=rp)
+
+    def batch():
+        return solver.solve_batch(lattice, [condition], settings, S, b, c, ref_point=rp)
+
+    for limit_matrices in range(4, 8):
+        result, warned = _run_patched(monkeypatch, limit_matrices * matrix, single)
+        assert result.converged
+        assert not warned, f"single solve warned at {limit_matrices} matrices"
+    result, warned = _run_patched(monkeypatch, 4 * matrix - 1, single)
+    assert result.converged
+    assert warned and f"{4 * matrix} bytes" in str(warned[0].message)
+    assert validation.dense_work_bytes(n_unknowns, "linear") == 4 * matrix
+
+    for limit_matrices in range(4, 7):
+        result, warned = _run_patched(monkeypatch, limit_matrices * matrix, batch)
+        assert warned and f"{7 * matrix} bytes" in str(warned[0].message), f"batch silent at {limit_matrices}"
+    result, warned = _run_patched(monkeypatch, 7 * matrix, batch)
+    assert not warned, "batch warned at 7 matrices"
+    assert validation.dense_work_bytes(n_unknowns, "linear", batch=True) == 7 * matrix
+
+
 @pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
 def test_lattice_estimate_uses_the_folded_unknowns(monkeypatch, solver):
     """With symmetry the estimate uses the unknowns after folding, not the panels.
@@ -211,6 +255,46 @@ def test_docs_work_space_table_matches_the_constants():
         rows[cells[0]] = (int(cells[1]), int(cells[2]))
     assert rows == {name: (count, 8 * count)
                     for name, count in validation.DENSE_WORK_MATRICES.items()}
+
+
+def test_work_space_constants_match_the_code_counts():
+    """The work-space constants equal the array counts of the solver code.
+
+    These expected counts are stated from the code (the arrays that are
+    alive together at the peak), not taken from the constants or the docs
+    table, so a silent change of a count fails this test.
+    """
+    from ventorum.solvers import core
+
+    expected = {"vlm": 2, "linear": 4, "nonlinear": 11, "panel3d": 4}
+    assert validation.DENSE_WORK_MATRICES == expected
+    assert validation.DENSE_WORK_MATRICES_BATCH == {**expected, "linear": 7}
+    # The linear batch count is the code estimate of core._llt_batch_case_bytes:
+    # 56 bytes per unknown squared is 7 float64 matrices.
+    assert core._llt_batch_case_bytes(1) == 56
+    assert 8 * validation.DENSE_WORK_MATRICES_BATCH["linear"] == core._llt_batch_case_bytes(1)
+    # One linear solve: the velocity tensor has 3 arrays of n by n values
+    # (its last dimension is 3) plus the system matrix.
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver("linear")
+    lattice = solver.build(aircraft, settings, condition, None, aircraft.moment_reference())
+    umap = core._unknown_map(lattice, condition, None, True)
+    Vt = core.llt_velocity_tensors(lattice, umap, np.array([[1.0, 0.0, 0.0]]), [None])[0]
+    assert Vt.shape == (umap.n, umap.n, 3)
+    assert expected["linear"] == Vt.shape[2] + 1
+    # The nonlinear code count: velocity tensor (3), vn and va (2), dwxn and
+    # dalpha (2), the two Jacobian products and the Jacobian (3) = 10, plus
+    # the one-matrix margin that keeps the estimate an upper bound (measured
+    # slope 10.01 matrices).
+    assert expected["nonlinear"] == 3 + 2 + 2 + 3 + 1
+    # The VLM needs its influence matrix and the LU copy; the 3D panel peak
+    # is 3.65 n^2 at 8002 panels, so 4 is an upper bound.
+    assert expected["vlm"] == 2
+    assert expected["panel3d"] == 4
 
 
 def test_dense_work_bytes_refuses_an_unknown_solver():

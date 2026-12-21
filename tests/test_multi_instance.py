@@ -232,6 +232,19 @@ def test_error_isolation(sample_wings):
     assert inst_good2.result is not None
 
 
+def test_parallel_instance_failure_is_reported_in_progress(sample_wings, capsys):
+    """The final progress line names a failed instance and its error instead of reporting all complete."""
+    inst_good = Ventorum("Good", geometry=sample_wings["rect"], alpha_deg=5.0, n_panels=20)
+    inst_bad = Ventorum("Bad", geometry=None, alpha_deg=5.0, n_panels=20)
+    run_parallel_instances([inst_good, inst_bad], max_concurrent_instances=2, show_progress=True)
+    out = capsys.readouterr().out
+    assert inst_good.status == "completed"
+    assert inst_bad.status == "failed" and inst_bad.error
+    assert "Failed 1" in out
+    assert "Bad" in out
+    assert "All instances executed." not in out
+
+
 def test_case_manager_analytics_and_optimization(sample_wings):
     """Test VentorumCaseManager analytics methods: table, polars, optimization, and dataframe."""
     mgr = VentorumCaseManager("AeroOptimizationStudy")
