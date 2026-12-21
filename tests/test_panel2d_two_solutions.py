@@ -322,6 +322,10 @@ def test_two_solution_check_does_not_write_the_sweep_cache(monkeypatch):
 
     monkeypatch.setattr(viscous, "_angle_probe", lambda *a, **k: None)
     monkeypatch.setattr(viscous, "_cold_path", cold)
+    # This test isolates the cache copy of the cold route; the wider seed
+    # window is covered by the miss regression tests.
+    monkeypatch.setattr(viscous, "TWO_SOLUTION_SEED_STEPS", ())
+    monkeypatch.setattr(viscous, "_two_solution_seed_angles", lambda *a, **k: [])
     cache = {"detect_two_solutions": True, "zero_lift": 0.5}
     viscous._two_solution_check(setup, row, 6.0, np.zeros((3, 2)), 1e6, 1e-6, 50, {}, None,
                                 viscous.StopRules(), cache)

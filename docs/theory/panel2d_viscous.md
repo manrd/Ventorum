@@ -924,12 +924,15 @@ from the other start route that it has:
 - after a warm start (an angle of a sweep), a cold start at the angle: the
   angle probe from the quasi-simultaneous first estimate; when that does
   not converge, the cold path of the angle;
-- after a cold start (a single angle), a warm start from the angle 1 deg
-  below, then from 2 deg below (each seed is solved cold). The seed
+- both entries (warm and cold primary) also try warm seeds below the
+  angle: the solver solves a seed angle cold, then warm starts the angle.
+  The seed angles are those of `TWO_SOLUTION_SEED_STEPS` below the angle
+  (1, 2, 3 and 4 deg, with the 0 deg seed for small positive angles) and
+  the previous converged angle of a sweep, nearest first. The seed
   distance changes the branch that the warm start reaches: on a closed
   NACA 4412 (160 panels, Re 1e6, 8 deg) the 1 deg seed keeps the cold
   solution and the 2 deg seed reaches the sweep solution; at 240 panels
-  and 6 deg it is the reverse. The check tries each step until one finds a
+  and 6 deg it is the reverse. The check tries each seed until one finds a
   second solution.
 - the other route solves the node coordinates of the primary row without
   the sharp-edge retry, so the comparison always uses one mesh. If a route
@@ -1071,7 +1074,14 @@ interpolation reads (a corner with zero weight does not count), and
 None).
 
 The check finds a second solution only when the tried route reaches it.
-It cannot prove that a solution is unique.
+It cannot prove that a solution is unique. On the audit matrix (three
+sections, 160 and 240 panels, Re 5e5, 1e6 and 3e6, 0 to 12 deg, 43
+converged rows with a known second solution per entry) the 1 to 2 deg
+seed window misses 4 sweep rows (9.3 %) and 8 single rows (18.6 %), the
+1 to 3 deg window misses 2 (4.7 %) and 3 (7.0 %), and the 1 to 4 deg
+window misses 1 (2.3 %) and 1 (2.3 %). The mean check and opened-edge
+work per converged row rises from 226 to 309 Newton iterations for a
+sweep and from 146 to 235 for a single solve across the three windows.
 
 ### The hysteresis option
 

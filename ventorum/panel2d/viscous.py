@@ -182,13 +182,16 @@ REJECTION_RETRY_NOTE = ("sharp-edge retry: a candidate with an excessive wake so
 #: far below the branch differences. For a looser Newton tolerance the limit scales with it:
 #: max(TWO_SOLUTION_TOL, 100 * tol) (see :func:`two_solution_tolerance`).
 TWO_SOLUTION_TOL = 1e-4
-#: Angle steps [deg] of the seed solves of the two-solution check of a single angle:
-#: the solver solves at this distance below the angle, then warm starts the angle.
-#: The branch that a warm start reaches depends on the seed: at a closed NACA 4412
-#: (160 panels, Re 1e6, 8 deg) the 1 deg seed keeps the cold solution and the 2 deg
-#: seed reaches the sweep solution; at 240 panels and 6 deg it is the reverse. The
-#: check tries each step until one finds a second solution.
-TWO_SOLUTION_SEED_STEPS = (1.0, 2.0)
+#: Angle steps [deg] of the seed solves of the two-solution check: the solver solves
+#: at this distance below the angle, then warm starts the angle. Both the sweep
+#: (warm-primary) and the single-angle (cold-primary) entries try these seeds; a
+#: step below 0 deg for a positive angle uses the 0 deg seed, and a sweep also
+#: tries its previous converged angle. The branch that a warm start reaches
+#: depends on the seed: at a closed NACA 4412 (160 panels, Re 1e6, 8 deg) the
+#: 1 deg seed keeps the cold solution and the 2 deg seed reaches the sweep
+#: solution; at 240 panels and 6 deg it is the reverse. The check tries each
+#: seed until one finds a second solution.
+TWO_SOLUTION_SEED_STEPS = (1.0, 2.0, 3.0, 4.0)
 #: Start of the reason note of an angle with two converged solutions.
 TWO_SOLUTION_NOTE = "two converged solutions"
 #: Note of a converged angle of a closed sharp edge when the two-solution check is off
@@ -2560,6 +2563,42 @@ def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, wo
     row.setdefault("details", {})["two_solutions"] = entry
 
 
+def _two_solution_seed_angles(alpha: float, warm_from) -> list[float]:
+    """Return the seed angles [deg] of the check, nearest to *alpha* first.
+
+    The steps of :data:`TWO_SOLUTION_SEED_STEPS` below the angle; a step
+    below 0 deg for a positive angle uses the 0 deg seed. The previous
+    converged angle of a sweep (``warm_from``) is also a seed when given.
+
+    Parameters
+    ----------
+    alpha : float
+        Angle of the row [deg].
+    warm_from : float or None
+        Start angle of the warm start of the primary row [deg], or None for
+        a cold start.
+
+    Returns
+    -------
+    list of float
+        Seed angles [deg], nearest first, without repeated values.
+    """
+    alpha = float(alpha)
+    seeds: list[float] = []
+    for step in TWO_SOLUTION_SEED_STEPS:
+        seed_angle = alpha - float(step)
+        if alpha > 0.0 and seed_angle <= 0.0:
+            seed_angle = 0.0
+        if seed_angle != alpha and seed_angle not in seeds:
+            seeds.append(seed_angle)
+    if warm_from is not None:
+        previous = float(warm_from)
+        if previous != alpha and previous not in seeds:
+            seeds.append(previous)
+    seeds.sort(key=lambda a: abs(alpha - a))
+    return seeds
+
+
 def _same_mesh(first, second) -> bool:
     """Return True when two setups solve the same node coordinates [m]."""
     a = np.asarray(first.sys.nodes_ref, dtype=np.float64)
@@ -2570,28 +2609,36 @@ def _same_mesh(first, second) -> bool:
 def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, rules, cache) -> None:
     """Look for a second converged solution at a closed sharp trailing edge (in place).
 
-    The check solves the same case from the other start route that the
-    solver has: a cold start at the angle after a warm start, or a warm start
-    from 1 or 2 deg below after a cold start. It runs only for a
-    converged angle of a closed sharp edge (the layout marks it sharp), and
-    only when ``cache["detect_two_solutions"]`` is not False. It does not
-    change the returned solution. If both solves converge and one of Cl, Cd
-    or Cm differs by more than :data:`TWO_SOLUTION_TOL`, and the other
-    solution passes the acceptance tests that the solver applies to its own
-    rows (see :func:`_acceptance_note`), it adds the note and
-    ``details["two_solutions"]`` (see :func:`_flag_two_solutions`). The
-    trust rating of the flag is UNRELIABLE when a difference is above its
-    graded limit (:func:`two_solution_limits`), else MODERATE with the
-    spread as an uncertainty. An other
-    solution that fails these tests is not a second solution: it is recorded
-    in ``details["rejected_other"]`` (route, reason, loads and work) and no
-    note is added. The work of the check is in these entries and not in the
-    public counters.
+    The check runs only for a converged angle of a closed sharp edge (the
+    layout marks it sharp), and only when ``cache["detect_two_solutions"]``
+    is not False. It does not change the returned solution. The sweep
+    (warm-primary) entry tries a cold start at the angle first (the angle
+    probe from the quasi-simultaneous first estimate, then the cold path).
+    Both entries also try warm seeds below the angle: each seed angle of
+    :func:`_two_solution_seed_angles` is solved cold, then warm started to the
+    angle. The first route that gives a different converged solution is the
+    other route. If one of Cl, Cd or Cm differs by more than the comparison
+    limit :func:`two_solution_tolerance` (max(TWO_SOLUTION_TOL, 100 * tol)),
+    and the other solution passes the acceptance tests that the solver
+    applies to its own rows (see :func:`_acceptance_note`), the check adds
+    the note and ``details["two_solutions"]`` (see
+    :func:`_flag_two_solutions`). The trust rating of the flag is UNRELIABLE
+    when a difference is above its graded limit
+    (:func:`two_solution_limits`), else MODERATE with the spread as an
+    uncertainty. An other solution that fails these tests is not a second
+    solution: it is recorded in ``details["rejected_other"]`` (route, reason,
+    loads and work) and no note is added. The work of the check is in these
+    entries and not in the public counters.
 
-    The check finds a second solution when the tried route reaches it. It
-    cannot prove that a solution is unique. It works on a copy of the sweep
-    cache, so it cannot store a start value that the next primary angle
-    reuses.
+    The other route solves the primary node coordinates (``setup.sys.nodes_ref``)
+    without the sharp-edge retry, so the comparison uses one mesh. The check
+    and the opened-edge solve together run with a total work limit of
+    :func:`two_solution_work_limit` (the allowance that the agent work
+    estimate reserves); the opened-edge solve gets the part that the check
+    left. The check finds a second solution when the tried
+    route reaches it. It cannot prove that a solution is unique. It works on
+    a copy of the sweep cache, so it cannot store a start value that the
+    next primary angle reuses.
     """
     cache = dict(cache)
     if not row.get("converged") or not cache.get("detect_two_solutions", True):
@@ -2609,6 +2656,8 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     # The other route stays on the primary mesh: no sharp-edge bisection.
     cache["refine_edge"] = False
     other_setup = other = None
+    other_route = None
+    found = False
     try:
         if warm_from is not None:
             other_route = "cold start at the angle"
@@ -2618,10 +2667,11 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
             else:
                 other_setup, other = _cold_path(check_body, alpha, re, tol, max_iter, kw, bk, ctl=ctl,
                                                 cache=cache)
-        else:
-            other_route = None
-            for step in TWO_SOLUTION_SEED_STEPS:
-                seed_angle = alpha - step
+            if other is not None and other.converged:
+                other_row = row_from_result(other_setup, other, alpha)
+                found = _solutions_differ(row, other_row, tolerance)
+        if not found:
+            for seed_angle in _two_solution_seed_angles(alpha, warm_from):
                 if ground_contact(check_body, seed_angle, kw) is not None:
                     continue
                 seed_setup = prepare_case(check_body, seed_angle, re, **kw)
@@ -2629,17 +2679,19 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
                 if not seed.converged:
                     continue
                 trial_setup = setup
-                trial = _solve_one(setup, warm_state(setup, seed_setup, seed.state), tol, max_iter, 1.0, bk, ctl)
+                trial = _solve_one(setup, warm_state(setup, seed_setup, seed.state), tol, max_iter, 1.0,
+                                   bk, ctl)
                 if not trial.converged:
                     continue
                 trial_row = row_from_result(trial_setup, trial, alpha)
                 if _solutions_differ(row, trial_row, tolerance):
                     other_setup, other = trial_setup, trial
                     other_route = f"warm start from {seed_angle:g} deg"
+                    found = True
                     break
     except (_BudgetUsedUp, _StageBudgetUsedUp, cp.WakeGroundError, *vii.linalg_errors((bk or _NUMPY)["xp"])):
         return
-    if other is None or not other.converged or other_route is None:
+    if not found or other is None or not other.converged or other_route is None:
         return
     other_row = row_from_result(other_setup, other, alpha)
     if not _solutions_differ(row, other_row, tolerance):
