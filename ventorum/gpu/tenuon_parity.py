@@ -607,6 +607,32 @@ def check_tenuon_parity(families=None, device=None) -> dict:
     }
 
 
+def parity_record(report: dict) -> dict:
+    """Return the profile record of a parity *report* without writing the profile.
+
+    The record holds the parity result (``"ok"`` only when the report is ok
+    and covers every family), the version, the GPU name, the capability set,
+    the tolerances, the worst errors, the family results, the errors and the
+    run time.
+    """
+    families = {name: bool(rep.get("ok")) for name, rep in report.get("families", {}).items()}
+    errors = list(report.get("errors", []))
+    complete = all(families.get(name) is True for name in FAMILIES)
+    if report.get("ok") and not complete:
+        errors.append("The parity check did not cover every kernel family: " + ", ".join(sorted(families)) + ".")
+    return {
+        "parity": "ok" if report.get("ok") and complete else "failed",
+        "version": report.get("version"),
+        "gpu": report.get("gpu"),
+        "capabilities": report.get("capabilities"),
+        "tolerances": report.get("tolerances"),
+        "worst": {name: report["worst"][name] for name in report.get("worst", {})},
+        "families": families,
+        "errors": errors,
+        "seconds": report.get("seconds"),
+    }
+
+
 def record_tenuon_parity(report: dict) -> dict:
     """Write the parity summary of *report* into the machine profile and return the record.
 
@@ -619,22 +645,7 @@ def record_tenuon_parity(report: dict) -> dict:
     from ventorum.hardware import profile as prof
     from ventorum.hardware.detector import get_machine_fingerprint
 
-    families = {name: bool(rep.get("ok")) for name, rep in report.get("families", {}).items()}
-    errors = list(report.get("errors", []))
-    complete = all(families.get(name) is True for name in FAMILIES)
-    if report.get("ok") and not complete:
-        errors.append("The parity check did not cover every kernel family: " + ", ".join(sorted(families)) + ".")
-    record = {
-        "parity": "ok" if report.get("ok") and complete else "failed",
-        "version": report.get("version"),
-        "gpu": report.get("gpu"),
-        "capabilities": report.get("capabilities"),
-        "tolerances": report.get("tolerances"),
-        "worst": {name: report["worst"][name] for name in report.get("worst", {})},
-        "families": families,
-        "errors": errors,
-        "seconds": report.get("seconds"),
-    }
+    record = parity_record(report)
     data = prof.read_profile()
     fingerprint = get_machine_fingerprint()
     if (not isinstance(data, dict) or data.get("schema") not in prof.ACCEPTED_SCHEMAS
