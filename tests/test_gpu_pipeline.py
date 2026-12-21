@@ -389,10 +389,13 @@ def test_body_gpu_k2_group_parity_with_single_cases(gpu_device, monkeypatch, met
     DIRECT64_MAX_N = 512) solve the linear system with the float64 LU
     (_system64) also in the float32 setting, so the measured float32
     differences are the same float64 round-off; the float32 bound also
-    covers a float32 batched Newton step of another GPU. Measured largest
-    differences on the GTX 1660 SUPER (torch): strip_force 5.4e-15
-    relative, gamma 4.2e-16 relative, alpha_eff 3.5e-15 relative, totals up
-    to 6 ulp (1.1e-15 relative), symmetry zeros at 1e-20 absolute.
+    covers a float32 batched Newton step of another GPU. Measured
+    differences on the GTX 1660 SUPER (torch): relative to the field
+    maximum strip_force 8.6e-17, componentwise up to 1.3e-13 on a small
+    strip-force component (1.8e-15 N absolute) and 5.4e-15 on a 0.016 N
+    component; gamma 4.2e-16 relative; alpha_eff 3.5e-15 relative;
+    nonzero totals up to 6 ulp (1.1e-15 relative); symmetry zeros up to
+    2.6e-19 absolute.
     """
     from ventorum.bodies import SlenderBody
     from ventorum.gpu import engine, pipeline
