@@ -322,6 +322,16 @@ def test_v1_hysteresis_is_refused_outside_the_v1_lattice_coupling():
         solve_viscous_v1(ac, conds, settings, polar, model="llt", hysteresis="yes")
 
 
+def test_v1_hysteresis_with_one_condition_reports_no_branch():
+    """One condition cannot have two branches; the result says so in a note."""
+    ac, conds, settings, polar = _v1_inputs()
+    res = _quiet(solve_viscous_v1, ac, conds[:1], settings, polar, model="llt", hysteresis=True)
+    assert len(res) == 1
+    assert "hysteresis" not in res[0].details
+    assert any("two" in n.lower() and "hysteresis" in n.lower() for n in res[0].details["notes"])
+    assert any("hysteresis" in w.lower() for w in res[0].totals.trust.warnings)
+
+
 # ---------------------------------------------------------------------------
 # 2D coupled solve
 # ---------------------------------------------------------------------------

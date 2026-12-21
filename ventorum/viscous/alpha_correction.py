@@ -4058,6 +4058,18 @@ def solve_viscous(
     for res in results:
         for branch in res.details.get("branches", [res]):  # type: ignore[union-attr]
             branch.details["factorization_count"] = fact.count
+    if hysteresis and len(cond_list) == 1:
+        note = ("hysteresis: the option needs at least two conditions; with one condition "
+                "no descending pass is solved.")
+        for res in results:
+            if res is None:
+                continue
+            notes = res.details.setdefault("notes", [])
+            if note not in notes:
+                notes.append(note)
+            trust = getattr(res.totals, "trust", None)
+            if trust is not None and note not in trust.warnings:
+                trust.warnings.append(note)
     return results if is_seq else results[0]  # type: ignore[return-value]
 
 
