@@ -241,6 +241,38 @@ PANEL3D_N_CHORD_STRONG = 14
 PANEL3D_PENALTY_RESOLUTION_WARN = 0.20
 PANEL3D_PENALTY_RESOLUTION_STRONG = 0.40
 
+#: Body panel budget of the 3D panel method with slender bodies [-] and
+#: bodies per body [-]: one body mesh has at most 2000 panels (the full
+#: body mesh), a configuration above 8000 solved panels gets a trust
+#: warning, and a configuration above 10000 solved panels is refused. The
+#: body mesh defaults (32 rings by 32 circumferential panels) give 1280
+#: panels for the spheroid.
+PANEL3D_BODY_PANEL_CAP = 2000
+PANEL3D_TOTAL_PANEL_WARN = 8000
+PANEL3D_TOTAL_PANEL_CAP = 10000
+
+#: Penalty [-] of the factor ``body_resolution`` of a 3D panel solve with
+#: slender bodies when a body mesh is below the default counts of
+#: :data:`ventorum.panel3d.body_mesh.BODY_N_RINGS` and
+#: :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` (the default keeps the
+#: Munk moment error below 1 % for fineness 4 to 16). The same value as the
+#: warning level of the wing mesh resolution, a cap rule not calibrated.
+PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
+
+#: Trust note of a 3D panel solve with bodies when the mesh-error study is
+#: requested [-].
+PANEL3D_BODY_MESH_NOTE = (
+    "The mesh error estimate refines the lifting-surface counts only; the body mesh keeps its "
+    "default counts."
+)
+
+#: Trust note of a body-only 3D panel solve when the mesh-error study is
+#: requested [-].
+PANEL3D_BODY_ONLY_MESH_NOTE = (
+    "A body-only configuration has no lifting-surface mesh counts to refine, so no mesh error "
+    "estimate is computed."
+)
+
 #: Smallest chordwise panel count per surface [-] at which the near-field
 #: pressure drag (``CD_pressure``, ``CDi_nearfield``) of the 3D panel method
 #: is within 5 % of the Trefftz CDi of the same mesh. The surface gradient
@@ -1714,6 +1746,75 @@ def _percentile_name(percentile: float, quantity: str) -> str:
     return f"the {percentile:g}th percentile of the {quantity}"
 
 
+def panel3d_body_checks(
+    mesh_stats: dict | None,
+) -> tuple[dict[str, float], list[str], list[str]]:
+    """Return the body rules of the 3D panel method: penalties, warnings and recommendations.
+
+    The rules read the body entries of the mesh statistics of
+    :func:`ventorum.panel3d.mesh.check_mesh`:
+
+    * ``body_meshes``: one dict per body with ``name``, ``n_rings`` (axial
+      ring stations), ``n_circ`` (circumferential panels of a full ring)
+      and ``n_panels`` (full body mesh panels) [-]. A body mesh below the
+      default counts of :data:`ventorum.panel3d.body_mesh.BODY_N_RINGS`
+      and :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` gets a warning and
+      the penalty factor ``body_resolution``
+      (:data:`PANEL3D_PENALTY_BODY_RESOLUTION`): the default counts keep
+      the Munk moment error below 1 % for fineness 4 to 16.
+    * ``n_panels_total``: solved panels of the configuration [-]. Above
+      :data:`PANEL3D_TOTAL_PANEL_WARN` (8000) the result gets a warning
+      without a penalty. The hard cap of :data:`PANEL3D_TOTAL_PANEL_CAP`
+      (10000) is refused by the solver before the solve.
+
+    Parameters
+    ----------
+    mesh_stats : dict or None
+        Mesh statistics. A dict without the body entries gives no rules.
+
+    Returns
+    -------
+    tuple of (dict, list of str, list of str)
+        Penalties by factor name, warnings and recommendations.
+    """
+    penalties: dict[str, float] = {}
+    warnings: list[str] = []
+    recommendations: list[str] = []
+    if not mesh_stats:
+        return penalties, warnings, recommendations
+    body_meshes = mesh_stats.get("body_meshes") or []
+    if body_meshes:
+        from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
+
+        coarse = []
+        for info in body_meshes:
+            n_rings = int(info.get("n_rings", BODY_N_RINGS))
+            n_circ = int(info.get("n_circ", BODY_N_CIRC))
+            if n_rings < BODY_N_RINGS or n_circ < BODY_N_CIRC:
+                coarse.append((str(info.get("name", "Body")), n_rings, n_circ))
+        if coarse:
+            parts = ", ".join(f"{name!r} ({rings} x {circ})" for name, rings, circ in coarse)
+            warnings.append(
+                f"Coarse body mesh: body {parts} is below the default body mesh counts "
+                f"{BODY_N_RINGS} rings x {BODY_N_CIRC} circumferential panels. The default "
+                "counts keep the Munk moment error below 1 % for fineness 4 to 16."
+            )
+            recommendations.append(
+                "Use the default body mesh counts (n_rings and n_circ of mesh_body) and check "
+                "the moment with a finer body mesh."
+            )
+            penalties["body_resolution"] = PANEL3D_PENALTY_BODY_RESOLUTION
+        total = mesh_stats.get("n_panels_total")
+        if total is not None and int(total) > PANEL3D_TOTAL_PANEL_WARN:
+            warnings.append(
+                f"Large panel configuration with bodies: {int(total)} solved panels is above "
+                f"{PANEL3D_TOTAL_PANEL_WARN} panels. The dense factorization cost grows with the "
+                f"cube of the panel count; the hard cap is {PANEL3D_TOTAL_PANEL_CAP} panels."
+            )
+            recommendations.append("Reduce n_panels, n_chord or the number of body stations.")
+    return penalties, warnings, recommendations
+
+
 def panel3d_mesh_checks(
     mesh_stats: dict | None,
     CDi: float | None = None,
@@ -1886,6 +1987,10 @@ def panel3d_mesh_checks(
                 "Increase n_chord: the chordwise panel count controls most of the 3D panel mesh error. "
                 "Set panel_estimate_mesh_error=True for an error estimate of this mesh."
             )
+    body_penalties, body_warnings, body_recommendations = panel3d_body_checks(mesh_stats)
+    penalties.update(body_penalties)
+    warnings.extend(body_warnings)
+    recommendations.extend(body_recommendations)
     return penalties, warnings, recommendations
 
 

@@ -14,7 +14,8 @@ import numpy as np
 import pytest
 
 import ventorum as vt
-from ventorum.bodies import SlenderBody
+from ventorum.aero.system import GroundPlane
+from ventorum.bodies import SlenderBody, check_body_clearance
 from ventorum.core.datatypes import (
     Aircraft,
     ControlSurface,
@@ -23,7 +24,9 @@ from ventorum.core.datatypes import (
     SolverSettings,
     WingSection,
 )
-from ventorum.core.errors import ValidityError
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
+from ventorum.core.trust import panel3d_mesh_checks
+from ventorum.panel3d.images import ground_plane_parameters
 
 _ALPHA = math.radians(4.0)
 _V_INF = 30.0
@@ -236,3 +239,114 @@ def test_full_mesh_for_sideslip_or_antisymmetric_control():
     aileron = vt.analyze(_aircraft([wing], [_body()]), condition=_condition(), settings=_settings())
     assert aileron.symmetry_used is False
     assert aileron.details["mesh"].half is False
+
+
+# --------------------------------------------------------------------------
+# Item 4: body trust rules, panel budget, mesh-error estimate and clearance
+# --------------------------------------------------------------------------
+
+def _sphere(name: str = "Sphere", radius: float = 0.5, **changes) -> SlenderBody:
+    """Return a spheroid body that is a sphere of the given radius centered at the origin."""
+    values = dict(
+        name=name,
+        x=[-radius, 0.0, radius],
+        width=[0.0, 2.0 * radius, 0.0],
+        height=[0.0, 2.0 * radius, 0.0],
+        profile="spheroid",
+    )
+    values.update(changes)
+    return SlenderBody(**values)
+
+
+def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
+    """A body mesh below the default counts gets the body resolution penalty and warning."""
+    import ventorum.panel3d.body_mesh as body_mesh_module
+    import ventorum.solvers.panel3d as solver_module
+
+    def coarse(body, half=False):
+        return body_mesh_module.mesh_body(body, n_rings=8, n_circ=8, half=half)
+
+    default = vt.analyze(
+        _aircraft([], [_body()], **_body_references()), condition=_condition(), settings=_settings()
+    )
+    assert "body_resolution" not in default.totals.trust.factors
+    monkeypatch.setattr(solver_module, "mesh_body", coarse)
+    result = vt.analyze(
+        _aircraft([], [_body()], **_body_references()), condition=_condition(), settings=_settings()
+    )
+    assert result.totals.trust.factors["body_resolution"] == pytest.approx(0.20)
+    assert any("Coarse body mesh" in msg and "Fuselage" in msg for msg in result.totals.trust.warnings)
+
+
+def test_panel_budget_warning_at_8000_and_no_warning_below():
+    """panel3d_mesh_checks warns above 8000 solved panels with bodies and does not warn below."""
+    ok = {"body_meshes": [{"name": "Fus", "n_rings": 32, "n_circ": 32}], "n_panels_total": 7900}
+    penalties, warnings, _ = panel3d_mesh_checks(ok)
+    assert not any("8000" in msg for msg in warnings)
+    assert "body_resolution" not in penalties
+    big = {"body_meshes": [{"name": "Fus", "n_rings": 32, "n_circ": 32}], "n_panels_total": 8500}
+    penalties, warnings, recommendations = panel3d_mesh_checks(big)
+    assert any("8000" in msg and "8500" in msg for msg in warnings)
+    assert "body_resolution" not in penalties
+    assert recommendations
+
+
+def test_body_cap_refuses_a_body_over_2000_panels():
+    """A body mesh above the 2000-panel cap is refused with a clear message."""
+    x = np.linspace(0.0, 10.0, 80)
+    width = 0.2 + 0.3 * np.sin(np.pi * x / 10.0)
+    body = SlenderBody(name="Dense", x=x, width=width, height=width)
+    ac = _aircraft([], [body], S_ref=0.2, b_ref=0.5, c_ref=10.0)
+    with pytest.raises(InputError, match="2000") as exc:
+        vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert "Dense" in str(exc.value)
+
+
+def test_hard_cap_refuses_a_body_configuration_over_10000_panels():
+    """A configuration with bodies above 10000 solved panels is refused with a clear message."""
+    bodies = [_body(name=f"Pod{i}", position=np.array([10.0 * i, 0.0, 0.0])) for i in range(8)]
+    ac = _aircraft([], bodies, S_ref=1.0, b_ref=1.0, c_ref=6.0)
+    with pytest.raises(InputError, match="10000") as exc:
+        vt.analyze(ac, condition=_condition(), settings=_settings(use_symmetry=False))
+    assert "hard cap" in str(exc.value).lower()
+
+
+def test_mesh_error_estimate_with_bodies():
+    """The mesh-error option skips a body-only case with a note and includes bodies with a wing."""
+    alone = vt.analyze(
+        _aircraft([], [_body()], **_body_references()),
+        condition=_condition(),
+        settings=_settings(panel_estimate_mesh_error=True),
+    )
+    assert "mesh_convergence" not in alone.details
+    notes = list(alone.details["notes"]) + list(alone.totals.trust.warnings)
+    assert any("body-only" in msg and "mesh error estimate" in msg for msg in notes)
+
+    aircraft = vt.analyze(
+        _aircraft([_wing(z=1.5)], [_body()]),
+        condition=_condition(),
+        settings=_settings(panel_estimate_mesh_error=True),
+    )
+    assert "mesh_convergence" in aircraft.details
+    assert "component_loads" in aircraft.details
+    notes = list(aircraft.details["notes"]) + list(aircraft.totals.trust.warnings)
+    assert any("body mesh" in msg and "default" in msg for msg in notes)
+
+
+def test_body_exact_pitched_clearance_in_ground_effect():
+    """The ground clearance of a body uses its exact skin, also with a tilted ground plane."""
+    body = _sphere()
+    cond = _condition(alpha=math.radians(4.0), h=0.6)
+    ac = _aircraft([], [body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=1.0)
+    result = vt.analyze(ac, condition=cond, settings=_settings())
+    normal, offset = ground_plane_parameters(cond, ac.moment_reference())
+    expected = check_body_clearance(body, GroundPlane(normal=normal, offset=offset))
+    assert expected == pytest.approx(0.1, abs=1e-12)
+    assert result.details["h_min"] == pytest.approx(expected, abs=1e-12)
+
+    # With h = 0.499 m the exact body skin has a negative clearance (-1 mm),
+    # while the inscribed panels are still above the ground.
+    strike = _condition(alpha=math.radians(4.0), h=0.499)
+    with pytest.raises(GroundStrikeError, match="Sphere") as exc:
+        vt.analyze(ac, condition=strike, settings=_settings())
+    assert "clearance" in str(exc.value).lower()
