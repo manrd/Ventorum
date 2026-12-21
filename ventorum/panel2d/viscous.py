@@ -3589,9 +3589,6 @@ def solve_viscous_flapped(
     # setting, not from a source; no measurement in the code or its tests
     # supports the factor 20.
     total_cap = 20 * work_budget if work_budget > 0 else 0
-    kw = dict(ncrit=ncrit, xtr=xtr, height=height, height_reference=height_reference,
-              wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
-              base_drag=bool(base_drag))
 
     yh = 0.5 if y_hinge is None else float(y_hinge)
     # Deflected shapes of this call, by the exact deflection value. The continuation of each
@@ -3612,6 +3609,11 @@ def solve_viscous_flapped(
                 n_panels=n_panels,
             )
         return shapes[key]
+
+    target_shape = _deflect(float(deflection_deg))
+    kw = dict(ncrit=ncrit, xtr=xtr, height=height, height_reference=height_reference,
+              wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
+              reference=getattr(target_shape, "reference", None), base_drag=bool(base_drag))
 
     def _continue_deflection(alpha: float) -> tuple[dict, tuple | None]:
         total_iterations = 0
@@ -3796,13 +3798,8 @@ def solve_viscous_flapped(
         })
         # The final row of the deflection continuation is a converged row of
         # the target shape; it needs the same two-solution check as a row of
-        # finish_angle. Keep the reference geometry of the target shape for
-        # the seed and trial setups of the check.
-        check_kw = dict(kw)
-        reference = getattr(target_shape, "reference", None)
-        if reference is not None and check_kw.get("reference") is None:
-            check_kw["reference"] = reference
-        _two_solution_check(last_setup, row, None, target_shape.coords, Re, tol, max_iter, check_kw, _NUMPY,
+        # finish_angle.
+        _two_solution_check(last_setup, row, None, target_shape.coords, Re, tol, max_iter, kw, _NUMPY,
                             rules, dict(detect_cache))
         return row, (last_setup, last_res.state)
 
@@ -3816,7 +3813,6 @@ def solve_viscous_flapped(
     with lu, blas_single_thread():
         first_state = None
         prev = None
-        target_shape = _deflect(float(deflection_deg))
         zero_shape = target_shape if abs(float(deflection_deg)) < 1e-12 else _deflect(0.0)
         for a in order_up:
             if prev is not None:

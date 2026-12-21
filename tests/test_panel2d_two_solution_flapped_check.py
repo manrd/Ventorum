@@ -38,7 +38,7 @@ def test_flapped_continuation_final_row_is_checked(monkeypatch):
 
     def spy(setup, row, warm_from, body, re, tol, max_iter, kw, bk, rules, cache):
         coords = np.asarray(getattr(body, "coords", body), dtype=float)
-        calls.append((float(row["alpha"]), np.allclose(coords, target_coords)))
+        calls.append((float(row["alpha"]), np.allclose(coords, target_coords), kw.get("reference")))
         return original(setup, row, warm_from, body, re, tol, max_iter, kw, bk, rules, cache)
 
     monkeypatch.setattr(viscous, "_two_solution_check", spy)
@@ -48,4 +48,7 @@ def test_flapped_continuation_final_row_is_checked(monkeypatch):
         res = solve_viscous_flapped(shape, [0.0, 4.0], 1e6, x_hinge=0.75, deflection_deg=5.0)
     assert res.converged[0] and res.converged[1]
     assert res.details[0]["reached_deflection"] == pytest.approx(5.0)
-    assert any(alpha == 0.0 and target for alpha, target in calls), calls
+    assert any(alpha == 0.0 and on_target for alpha, on_target, _ in calls), calls
+    # Every check of the flapped solve keeps the reference geometry of the
+    # undeflected target section in its case settings.
+    assert all(reference == target.reference for _, _, reference in calls), calls
