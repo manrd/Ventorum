@@ -37,6 +37,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -54,6 +57,54 @@ PORTABLE_RTOL = 1e-7
 PORTABLE_ATOL = 1e-12
 
 _GOLDEN_PATH = Path(__file__).resolve().parent / "data" / "unsteady_speed_parity.json"
+
+#: Fixed numba and BLAS thread count of the harmonic parity process [-].
+#: The harmonic result of the base solver changes in the last bits with the
+#: thread count. The pinned values are the bits at 4 threads; a new process
+#: sets the thread count before the first Numba or BLAS use.
+HARMONIC_THREADS = "4"
+_THREAD_ENV = ("NUMBA_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+
+
+def _harmonic_parts_in_fixed_threads() -> dict[str, np.ndarray]:
+    """Run the harmonic case in a new process with the pinned thread count.
+
+    The child process gets the thread environment before Python starts, the
+    tree of this test on ``PYTHONPATH`` and the CPU device. It computes the
+    parts of ``harmonic_dd`` and writes them to a JSON file; floats keep their
+    exact value through the JSON round trip.
+    """
+    tests_dir = Path(__file__).resolve().parent
+    root = tests_dir.parent
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import numpy as np\n"
+        f"sys.path.insert(0, {str(tests_dir)!r})\n"
+        "import test_unsteady_speed_parity as m\n"
+        "from ventorum import gpu\n"
+        "gpu.set_device('cpu')\n"
+        "parts = m._case_parts('harmonic_dd')\n"
+        "out = {k: [list(np.shape(v)), np.asarray(v, dtype=np.float64).tolist()] "
+        "for k, v in parts.items()}\n"
+        "Path(sys.argv[1]).write_text(json.dumps(out), encoding='utf-8')\n"
+    )
+    import tempfile
+
+    env = os.environ.copy()
+    for name in _THREAD_ENV:
+        env[name] = HARMONIC_THREADS
+    env["VENTORUM_DEVICE"] = "cpu"
+    env["PYTHONPATH"] = str(root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    with tempfile.TemporaryDirectory() as folder:
+        out_path = Path(folder) / "harmonic_dd.json"
+        done = subprocess.run(
+            [sys.executable, "-c", code, str(out_path)],
+            env=env, capture_output=True, text=True, cwd=str(root),
+        )
+        assert done.returncode == 0, f"harmonic child failed:\n{done.stdout}\n{done.stderr}"
+        data = json.loads(out_path.read_text(encoding="utf-8"))
+    return {k: np.asarray(v[1], dtype=np.float64).reshape(v[0]) for k, v in data.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -568,18 +619,36 @@ def test_flap_march_parity():
 
 @pytest.mark.slow
 def test_harmonic_parity():
-    """The harmonic derivatives keep their base results within a thread-independent tolerance.
+    """The harmonic derivatives keep their base results bit for bit.
 
     The solver result of this case changes in the last bits with the number
     of numba and BLAS threads; the base commit shows the same dependence.
-    Measured against the pinned values at 1, 2, 4 and 12 threads: the largest
-    relative difference of a field that is not numerically zero is 2.8e-10
-    (a field of magnitude 2.5e-7), the largest absolute difference is 3.6e-15,
-    and the largest absolute difference of a field below 1e-8 is 2.1e-16.
-    ``rtol=1e-9`` and ``atol=1e-15`` cover these with margin. Every other case
-    stays bit-exact.
+    On the recording platform the test runs the case in a new process with
+    the thread count fixed to ``HARMONIC_THREADS`` before the first Numba or
+    BLAS use, the thread count of the pinned values, and compares every part
+    bit for bit. On another platform the last bits also differ with the CPU
+    family, vector level and BLAS build: the test then uses the portable
+    limits of ``_assert_case`` (``PORTABLE_RTOL`` 1e-7 of the largest field
+    value and ``PORTABLE_ATOL`` 1e-12 of the largest value of the case), as
+    the other unsteady pins do. ``PORTABLE_RTOL`` is 33 times the largest
+    spread (3e-9) measured on the CI runners; the measured spread of this
+    case across 1, 2, 4 and 12 threads on the recording platform is 2.8e-10
+    relative and 3.6e-15 absolute, so a reordered operation inside the
+    contour or harmonic path fails the portable limit with margin.
     """
-    _assert_case("harmonic_dd", rtol=1e-9, atol=1e-15)
+    pinned = _load_golden()
+    if not on_recording_platform(pinned.get("_platform")):
+        _assert_case("harmonic_dd", exact=True)
+        return
+    parts = _harmonic_parts_in_fixed_threads()
+    saved = _CACHE.pop("harmonic_dd", None)
+    _CACHE["harmonic_dd"] = parts
+    try:
+        _assert_case("harmonic_dd", exact=True)
+    finally:
+        _CACHE.pop("harmonic_dd", None)
+        if saved is not None:
+            _CACHE["harmonic_dd"] = saved
 
 
 @pytest.mark.slow
