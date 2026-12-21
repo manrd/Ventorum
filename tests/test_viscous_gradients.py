@@ -381,6 +381,48 @@ def test_state_hook_refuses_a_sequence_of_conditions() -> None:
                       model="vlm", _state={})
 
 
+def test_state_hook_refuses_hysteresis_and_seed() -> None:
+    """The state hook holds one unseeded state and refuses hysteresis."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    with pytest.raises(ValueError, match="hysteresis"):
+        solve_viscous(make_wing(), condition, vlm_settings(), make_stalling_polar(),
+                      model="vlm", hysteresis=True, _state={})
+    with pytest.raises(ValueError, match="asymmetric_seed"):
+        solve_viscous(make_wing(), condition, vlm_settings(asymmetric_seed=0.1),
+                      make_stalling_polar(), model="vlm", _state={})
+
+
+@pytest.mark.parametrize("solver_type", ["vlm", "nonlinear"])
+def test_nonzero_asymmetric_seed_is_refused(solver_type: str) -> None:
+    """A seeded solve has no adjoint: every gradient entry point refuses the seed."""
+    settings = SolverSettings(solver_type=solver_type, n_panels=12, n_chord=2,
+                              asymmetric_seed=0.1)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    polar = make_stalling_polar()
+    with pytest.raises(GradientScopeError, match="asymmetric_seed"):
+        vt.gradients(make_wing(), condition, settings, outputs=("CL",), wrt=("alpha",),
+                     coupling="v1", polars=polar)
+    with pytest.raises(GradientScopeError, match="asymmetric_seed"):
+        vt.gradients(make_wing(), condition, settings, outputs=("CL",), wrt=("alpha",))
+    with pytest.raises(GradientScopeError, match="asymmetric_seed"):
+        vt.gradient_vjp(make_wing(), condition, settings, seeds={"CL": 1.0}, wrt=("alpha",))
+    with pytest.raises(GradientScopeError, match="asymmetric_seed"):
+        vt.check_gradients(make_wing(), condition, settings, outputs=("CL",), wrt=("alpha",),
+                           coupling="v1", polars=polar)
+
+
+def test_gradients_have_no_hysteresis_option() -> None:
+    """Hysteresis is not a keyword of the gradient functions."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    polar = make_stalling_polar()
+    with pytest.raises(TypeError, match="hysteresis"):
+        vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",),
+                     coupling="v1", polars=polar, hysteresis=True)
+    with pytest.raises(TypeError, match="hysteresis"):
+        vt.check_gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                           wrt=("alpha",), coupling="v1", polars=polar, hysteresis=True)
+
+
 def test_solve_count_note() -> None:
     """The notes give the real work of one gradient call, not just one solve."""
     result = vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),

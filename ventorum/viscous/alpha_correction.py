@@ -4067,8 +4067,10 @@ def solve_viscous(
     The private keyword ``_state`` fills a dict with the converged coupling
     state of one condition (the gradient code passes one condition and reads
     it after the call, see :func:`_solve_condition`). A sequence of
-    conditions or hysteresis raises ``ValueError``: the dict would hold the
-    state of the last solved condition, not of each result.
+    conditions, hysteresis or a nonzero ``asymmetric_seed`` raises
+    ``ValueError``: the dict would hold the state of the last solved
+    condition, not of each result, or the state of a seeded branch that the
+    adjoint does not differentiate.
 
     For ``panel3d``, free-air conditions share the fixed panel wake and
     one body factorization. Strip lift comes from surface pressure. The
@@ -4174,11 +4176,18 @@ def solve_viscous(
     cond_list = list(conditions) if is_seq else [conditions]
     if not cond_list:
         return []
-    if _state is not None and (len(cond_list) > 1 or hysteresis):
+    if _state is not None and (len(cond_list) > 1 or hysteresis or seed_value > 0.0):
+        reasons = []
+        if len(cond_list) > 1:
+            reasons.append(f"{len(cond_list)} conditions")
+        if hysteresis:
+            reasons.append("hysteresis")
+        if seed_value > 0.0:
+            reasons.append("asymmetric_seed")
         raise ValueError(
-            "The private _state hook holds the coupling state of one condition. "
-            f"Got {len(cond_list)} condition(s)" + (" and hysteresis" if hysteresis else "")
-            + ". Use one condition without hysteresis (the gradient code does).")
+            "The private _state hook holds the coupling state of one unseeded condition "
+            "without hysteresis. Got " + ", ".join(reasons) + ". Use one condition without "
+            "hysteresis and with asymmetric_seed=0 (the gradient code does).")
 
     seed_on = seed_value > 0.0
     seed_rad = float(np.radians(seed_value)) if seed_on else 0.0

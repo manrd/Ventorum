@@ -298,6 +298,14 @@ with a height axis of more than one entry refuses `"h"`. The read of the table
 along those axes is not in the differentiated chain in this stage, so the gradient
 would miss it. The other inputs stay available with such a table.
 
+The gradient functions differentiate the unseeded converged state: a nonzero
+`SolverSettings.asymmetric_seed` raises `GradientScopeError` (also for the inviscid
+gradients). A seeded solve selects a start state and can converge to another
+solution branch, so its derivative is not defined by the unseeded adjoint. Set
+`asymmetric_seed` to 0. The hysteresis option is not a keyword of `gradients`,
+`gradient_vjp` or `check_gradients`; the private state hook of `solve_viscous`
+refuses hysteresis and a nonzero seed with `ValueError`.
+
 The call refuses a coupling that did not converge, a converged state at a fold of
 the decambering loop (a singular Jacobian), and a strip that reads a polar interval
 with an UNRELIABLE two-solution flag (the derivative is not defined there). Read the

@@ -247,7 +247,11 @@ notes: post-stall strips (the branch may not be unique), the table ends
 (one-sided), bridged polar gaps, extended live polars, more than one converged
 branch, two-solution flagged polar intervals (a strip at the UNRELIABLE level is
 refused: its derivative is not defined), an ill-conditioned `J`, and the frozen
-polar selection.
+polar selection. The adjoint differentiates the unseeded converged state: a
+nonzero `asymmetric_seed` is refused with `GradientScopeError` for the inviscid
+and V1 gradients. Hysteresis is not an option of the gradient functions, and the
+coupling state hook of `solve_viscous` refuses hysteresis and a nonzero seed with
+`ValueError`.
 
 ### Lifting-line node gradients
 

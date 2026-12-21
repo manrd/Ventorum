@@ -278,7 +278,9 @@ def check_gradients(
         Solver settings. For the nonlinear lifting line, the check limits
         the Newton tolerance on the section lift coefficient to 1e-12.
         The adjoint and the finite differences use the same limit.
-        The check does not change the caller's settings.
+        The check does not change the caller's settings. A nonzero
+        ``asymmetric_seed`` is refused with ``GradientScopeError``; the
+        check has no hysteresis option.
     outputs : tuple of str
         Scalar outputs to check.
     wrt : tuple of str
@@ -403,13 +405,14 @@ def check_gradients(
     """
     import ventorum as vt
     from ventorum.core.datatypes import Aircraft, LiftingSurface, SolverSettings
-    from ventorum.sensitivity.adjoint import _check_names, gradients
+    from ventorum.sensitivity.adjoint import _check_names, _refuse_asymmetric_seed, gradients
     from ventorum.sensitivity.errors import GradientScopeError
     from ventorum.solvers.factory import resolve_solver_type
     from ventorum.utils.validation import validate_solver_settings
 
     outs, ins = _check_names(outputs, wrt)
     st = settings.clone() if settings is not None else SolverSettings()
+    _refuse_asymmetric_seed(st)
     validate_solver_settings(st)
     canonical = resolve_solver_type(st.solver_type)
     mach = getattr(condition, "mach", None)

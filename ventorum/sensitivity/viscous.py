@@ -47,6 +47,7 @@ from ventorum.sensitivity.adjoint import (
     _gradient_device,
     _pack_jacobian,
     _production_values,
+    _refuse_asymmetric_seed,
     _refuse_configuration,
     _torch_dtype,
 )
@@ -254,6 +255,7 @@ def _prepare_viscous(
     ac = Aircraft(name="SingleWing", surfaces=[geometry]) if isinstance(geometry, LiftingSurface) else geometry
     ac = ac.clone()
     st = canonical_settings(settings.clone() if settings is not None else SolverSettings())
+    _refuse_asymmetric_seed(st)
     validate_flight_condition(condition)
     validate_solver_settings(st)
     canonical = resolve_solver_type(st.solver_type)

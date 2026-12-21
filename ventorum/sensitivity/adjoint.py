@@ -152,6 +152,24 @@ def _check_names(outputs: Any, wrt: Any) -> tuple[tuple[str, ...], tuple[str, ..
     return outs, ins
 
 
+def _refuse_asymmetric_seed(settings: Any) -> None:
+    """Raise GradientScopeError when settings carry a nonzero asymmetric seed.
+
+    A seeded solve starts from an asymmetric state and can converge to
+    another solution branch. The adjoint differentiates the unseeded
+    converged state, so it refuses a nonzero ``asymmetric_seed``.
+    """
+    seed = getattr(settings, "asymmetric_seed", 0.0)
+    if seed is None:
+        return
+    if float(seed) != 0.0:
+        raise GradientScopeError(
+            "Adjoint gradients do not support a nonzero asymmetric_seed. A seeded solve "
+            "selects a start state and can converge to another solution branch, while the "
+            "adjoint differentiates the unseeded converged state. Set asymmetric_seed to 0, "
+            "or use differences of the production solve on the seeded state.")
+
+
 def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str,
                           wrt: tuple[str, ...] = ()) -> None:
     """Raise GradientScopeError for configurations that the adjoint gradients do not cover.
@@ -1522,6 +1540,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
     ac = Aircraft(name="SingleWing", surfaces=[geometry]) if isinstance(geometry, LiftingSurface) else geometry
     ac = ac.clone()
     st = canonical_settings(settings.clone() if settings is not None else _SolverSettings())
+    _refuse_asymmetric_seed(st)
     validate_flight_condition(condition)
     validate_solver_settings(st)
     canonical = resolve_solver_type(st.solver_type)
@@ -2479,7 +2498,10 @@ def gradients(
         linear or tabulated airfoils, control deflections and body rates.
         The Fourier solver and the 3D panel solver are refused
         (``GradientScopeError``), and so is a nonlinear solve that did not
-        converge.
+        converge. A nonzero ``asymmetric_seed`` is refused
+        (``GradientScopeError``): the adjoint differentiates the unseeded
+        converged state. Hysteresis is not an option of the gradient
+        functions.
     outputs : tuple of str
         Scalar outputs from ``"CL", "CY", "CDi", "CDp", "CD", "Cl", "Cm", "Cn"``.
         Vector outputs go through :func:`gradient_vjp`.
