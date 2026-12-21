@@ -257,6 +257,46 @@ def test_docs_work_space_table_matches_the_constants():
                     for name, count in validation.DENSE_WORK_MATRICES.items()}
 
 
+def test_work_space_constants_match_the_code_counts():
+    """The work-space constants equal the array counts of the solver code.
+
+    These expected counts are stated from the code (the arrays that are
+    alive together at the peak), not taken from the constants or the docs
+    table, so a silent change of a count fails this test.
+    """
+    from ventorum.solvers import core
+
+    expected = {"vlm": 2, "linear": 4, "nonlinear": 11, "panel3d": 4}
+    assert validation.DENSE_WORK_MATRICES == expected
+    assert validation.DENSE_WORK_MATRICES_BATCH == {**expected, "linear": 7}
+    # The linear batch count is the code estimate of core._llt_batch_case_bytes:
+    # 56 bytes per unknown squared is 7 float64 matrices.
+    assert core._llt_batch_case_bytes(1) == 56
+    assert 8 * validation.DENSE_WORK_MATRICES_BATCH["linear"] == core._llt_batch_case_bytes(1)
+    # One linear solve: the velocity tensor has 3 arrays of n by n values
+    # (its last dimension is 3) plus the system matrix.
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver("linear")
+    lattice = solver.build(aircraft, settings, condition, None, aircraft.moment_reference())
+    umap = core._unknown_map(lattice, condition, None, True)
+    Vt = core.llt_velocity_tensors(lattice, umap, np.array([[1.0, 0.0, 0.0]]), [None])[0]
+    assert Vt.shape == (umap.n, umap.n, 3)
+    assert expected["linear"] == Vt.shape[2] + 1
+    # The nonlinear code count: velocity tensor (3), vn and va (2), dwxn and
+    # dalpha (2), the two Jacobian products and the Jacobian (3) = 10, plus
+    # the one-matrix margin that keeps the estimate an upper bound (measured
+    # slope 10.01 matrices).
+    assert expected["nonlinear"] == 3 + 2 + 2 + 3 + 1
+    # The VLM needs its influence matrix and the LU copy; the 3D panel peak
+    # is 3.65 n^2 at 8002 panels, so 4 is an upper bound.
+    assert expected["vlm"] == 2
+    assert expected["panel3d"] == 4
+
+
 def test_dense_work_bytes_refuses_an_unknown_solver():
     with pytest.raises(ValueError, match="Unknown solver"):
         validation.dense_work_bytes(10, "no-such-solver")

@@ -96,6 +96,15 @@ def test_cpu_device_exceptions():
         assert 'panel_backend="gpu"' in text and "solve_viscous_batch" in text and "VENTORUM_TORCH_DEVICE" in text
 
 
+def test_explicit_gpu_backends_document_the_architecture_check_limit():
+    """The GPU guide states that the architecture check does not cover explicit GPU backends."""
+    text = " ".join(_page("user/how_to_gpu").lower().split())
+    assert "architecture check" in text
+    assert "explicit" in text and 'panel_backend="gpu"' in text
+    assert "solve_viscous_batch" in text and "ventorum_torch_device" in text
+    assert "no kernel image is available for execution on the device" in text
+
+
 def test_post_stall_cpu_restart_precision():
     text = _page("user/how_to_gpu").split("The nonlinear lifting line on the GPU")[1].split("## ")[0]
     assert "float64" in text and "float32" in text and "starting" in text
