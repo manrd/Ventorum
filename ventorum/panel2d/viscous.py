@@ -82,9 +82,9 @@ import numpy as np
 from ventorum.airfoil.geometry import AirfoilShape
 from ventorum.core.errors import InputError
 from ventorum.core.trust import (
-    TWO_SOLUTION_ABSOLUTE_LIMIT as _TRUST_TWO_SOLUTION_ABSOLUTE_LIMIT,
-    TWO_SOLUTION_RELATIVE_LIMIT as _TRUST_TWO_SOLUTION_RELATIVE_LIMIT,
-    grade_two_solutions,
+    _TWO_SOLUTION_ABSOLUTE_LIMIT as _TRUST_TWO_SOLUTION_ABSOLUTE_LIMIT,
+    _TWO_SOLUTION_RELATIVE_LIMIT as _TRUST_TWO_SOLUTION_RELATIVE_LIMIT,
+    _grade_two_solutions,
 )
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
@@ -2244,10 +2244,10 @@ def _acceptance_note(row) -> str | None:
 #: Relative part of the graded limit of Cl, Cd and Cm [-] of a two-solution pair. Above
 #: ``max(relative * |value|, absolute)`` the trust rating of the flag is UNRELIABLE. The
 #: relative part is 1 % of the coefficient. The shared rule is in
-#: :data:`ventorum.core.trust.TWO_SOLUTION_RELATIVE_LIMIT`.
+#: :data:`ventorum.core.trust._TWO_SOLUTION_RELATIVE_LIMIT`.
 TWO_SOLUTION_RELATIVE_LIMIT = _TRUST_TWO_SOLUTION_RELATIVE_LIMIT
 #: Absolute part of the graded limit of Cl, Cd and Cm [-]; the shared rule is in
-#: :data:`ventorum.core.trust.TWO_SOLUTION_ABSOLUTE_LIMIT`.
+#: :data:`ventorum.core.trust._TWO_SOLUTION_ABSOLUTE_LIMIT`.
 TWO_SOLUTION_ABSOLUTE_LIMIT = dict(_TRUST_TWO_SOLUTION_ABSOLUTE_LIMIT)
 
 
@@ -2293,7 +2293,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
     branch), ``differ``, ``tolerance``, ``range_deg``, ``differing_deg``,
     ``start`` (``"top"`` or ``"cold"``) and ``other_result`` (the full other
     row). A differing pair gets the graded two-solution rating
-    (:func:`grade_two_solutions`) on both rows in ``details["two_solutions"]``
+    (:func:`_grade_two_solutions`) on both rows in ``details["two_solutions"]``
     (merged with an existing entry when there is one). The reason of a
     differing angle gets a note; an existing identical pair keeps its one
     record and one note. The public loads of the rows do not change.
@@ -2346,7 +2346,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> No
         down.setdefault("details", {})["hysteresis"] = _entry(
             "down", up, {key: -value for key, value in diff.items()}, differ, clean_angle)
         if differ:
-            comparison = grade_two_solutions(up, down, ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
+            comparison = _grade_two_solutions(up, down, ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
             spread, limits = comparison["spread"], comparison["limits"]
             rating, unreliable = comparison["rating"], comparison["unreliable"]
             level = _two_solution_level(rating, spread)
@@ -2424,7 +2424,7 @@ def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, wo
     MODERATE (one step below the highest rating) and the spread as an
     uncertainty in the details.
     """
-    comparison = grade_two_solutions(row, other_row, ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
+    comparison = _grade_two_solutions(row, other_row, ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
     spread = comparison["spread"]
     limits = comparison["limits"]
     unreliable = comparison["unreliable"]

@@ -332,17 +332,17 @@ PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE = (
 #: Penalty for non-unique post-stall solution branches in viscous coupling.
 POST_STALL_BRANCH_PENALTY = 0.35
 #: Relative part of the graded two-solution limit of a coefficient [-]. Above
-#: ``max(TWO_SOLUTION_RELATIVE_LIMIT * |value|, TWO_SOLUTION_ABSOLUTE_LIMIT)``
+#: ``max(_TWO_SOLUTION_RELATIVE_LIMIT * |value|, _TWO_SOLUTION_ABSOLUTE_LIMIT)``
 #: the two-solution evidence gives the trust rating UNRELIABLE; else one band lower.
-TWO_SOLUTION_RELATIVE_LIMIT = 0.01
+_TWO_SOLUTION_RELATIVE_LIMIT = 0.01
 #: Absolute floors of the graded two-solution limit of Cl, Cd and Cm [-]. Cl is
 #: the owner rule (0.01); Cd and Cm come from the matrix scan of branch pairs
 #: (largest branch differences 9.2e-2, 9.0e-4 and 2.0e-2; each floor is a tenth,
 #: the ratio of the Cl floor to its largest difference).
-TWO_SOLUTION_ABSOLUTE_LIMIT = {"Cl": 0.01, "Cd": 1e-4, "Cm": 2e-3}
+_TWO_SOLUTION_ABSOLUTE_LIMIT = {"Cl": 0.01, "Cd": 1e-4, "Cm": 2e-3}
 #: Absolute floors of the same graded rule for the lattice coefficients [-] of
 #: CL, CDi and Cm. The values use the same coefficient floors as the 2D rule.
-TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT = {"CL": 0.01, "CDi": 1e-4, "Cm": 2e-3}
+_TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT = {"CL": 0.01, "CDi": 1e-4, "Cm": 2e-3}
 #: Cap penalty of a vortex lattice with fixed control points whose strip
 #: incidence feedback amplifies a mode by 2 to 10 in ground effect (see
 #: :mod:`ventorum.aero.section_slope`). The same size as the post-stall
@@ -3340,9 +3340,9 @@ def _rating_from_score(score: float) -> str:
     return "UNRELIABLE"
 
 
-def grade_two_solutions(primary: dict, other: dict, keys: tuple[str, ...],
+def _grade_two_solutions(primary: dict, other: dict, keys: tuple[str, ...],
                         absolute_limits: dict[str, float],
-                        relative_limit: float = TWO_SOLUTION_RELATIVE_LIMIT) -> dict:
+                        relative_limit: float = _TWO_SOLUTION_RELATIVE_LIMIT) -> dict:
     """Return the graded comparison of two converged solutions.
 
     One rule compares the two roots for the two-solution check, the 2D
@@ -3364,7 +3364,7 @@ def grade_two_solutions(primary: dict, other: dict, keys: tuple[str, ...],
         Absolute floor of each key [-].
     relative_limit : float, optional
         Relative part of each limit [-]. Default
-        :data:`TWO_SOLUTION_RELATIVE_LIMIT`.
+        :data:`_TWO_SOLUTION_RELATIVE_LIMIT`.
 
     Returns
     -------
@@ -3383,7 +3383,7 @@ def grade_two_solutions(primary: dict, other: dict, keys: tuple[str, ...],
     }
 
 
-def apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
     """Apply the post-stall branch cap to an existing trust score.
 
     Add the penalty :data:`POST_STALL_BRANCH_PENALTY` to the factors when it is
@@ -3434,7 +3434,7 @@ def apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_t
     )
 
 
-def apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CDi: float,
+def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CDi: float,
                              CD_total: float | None) -> TrustScore:
     """Apply the graded two-solution rating to an existing trust score.
 
@@ -3448,7 +3448,7 @@ def apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CDi
     trust : TrustScore
         Trust of the result (modified copy returned).
     comparison : dict
-        Result of :func:`grade_two_solutions`.
+        Result of :func:`_grade_two_solutions`.
     CL, CDi : float
         Lift and induced-drag coefficients of the uncertainty bands [-].
     CD_total : float or None

@@ -194,7 +194,7 @@ from ventorum.core.trust import (
     _sign_change_run,
     _evaluate_aerodynamic_trust_case,
     _strip_spike_note,
-    apply_post_stall_branch_trust,
+    _apply_post_stall_branch_trust,
     cap_refinement_trust,
     _llt_sweep_notes,
     evaluate_aerodynamic_trust,
@@ -4231,7 +4231,7 @@ def _attach_hysteresis(up_results: list, down_results: list, start: str = "top")
             down.details["branches"] = roots
             for res in (up, down):
                 totals = res.totals
-                totals.trust = apply_post_stall_branch_trust(
+                totals.trust = _apply_post_stall_branch_trust(
                     totals.trust, float(totals.CL), float(totals.CDi), totals.CD_total)
             note = (
                 f"Non-unique post-stall solution: {len(roots)} converged branches differ in CL by more than "

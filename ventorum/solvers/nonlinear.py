@@ -43,9 +43,9 @@ from ventorum.aero.system import GroundPlane, freestream_direction
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverResult, SolverSettings
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
-    TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT,
-    apply_two_solution_trust,
-    grade_two_solutions,
+    _TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT,
+    _apply_two_solution_trust,
+    _grade_two_solutions,
 )
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.solvers.core import (
@@ -478,10 +478,10 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             d.details["hysteresis"] = _branch_entry(
                 "down", u, back, differs, tolerance, range_deg, differing_angles, start_label, angle)
             if differs:
-                comparison = grade_two_solutions(cu, cd, ("CL", "CDi", "Cm"),
-                                                 TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT)
+                comparison = _grade_two_solutions(cu, cd, ("CL", "CDi", "Cm"),
+                                                 _TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT)
                 for res, totals in ((u, u.totals), (d, d.totals)):
-                    res.totals.trust = apply_two_solution_trust(
+                    res.totals.trust = _apply_two_solution_trust(
                         totals.trust, comparison, float(totals.CL), float(totals.CDi), totals.CD_total)
                 if comparison["unreliable"]:
                     level = ("Trust rating UNRELIABLE: a load differs by more than its limit, so the loads "

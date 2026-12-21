@@ -692,18 +692,18 @@ def test_seeded_results_report_asymmetry_and_a_note():
 
 def test_graded_two_solution_rule_limits():
     """The graded rule uses max(1 % of the value, the absolute floor)."""
-    from ventorum.core.trust import TWO_SOLUTION_ABSOLUTE_LIMIT, grade_two_solutions
+    from ventorum.core.trust import _TWO_SOLUTION_ABSOLUTE_LIMIT, _grade_two_solutions
 
-    small = grade_two_solutions({"Cl": 0.5, "Cd": 0.02, "Cm": -0.1},
+    small = _grade_two_solutions({"Cl": 0.5, "Cd": 0.02, "Cm": -0.1},
                                 {"Cl": 0.505, "Cd": 0.02001, "Cm": -0.0995},
-                                ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
+                                ("Cl", "Cd", "Cm"), _TWO_SOLUTION_ABSOLUTE_LIMIT)
     assert small["rating"] == "MODERATE"
     assert small["spread"]["Cl"] == pytest.approx(0.005)
     assert small["limits"]["Cl"] == pytest.approx(0.01)
     assert small["unreliable"] is False
-    large = grade_two_solutions({"Cl": 2.0, "Cd": 0.02, "Cm": -0.1},
+    large = _grade_two_solutions({"Cl": 2.0, "Cd": 0.02, "Cm": -0.1},
                                 {"Cl": 2.025, "Cd": 0.02, "Cm": -0.1},
-                                ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
+                                ("Cl", "Cd", "Cm"), _TWO_SOLUTION_ABSOLUTE_LIMIT)
     assert large["rating"] == "UNRELIABLE"
     assert large["limits"]["Cl"] == pytest.approx(0.02)
     assert large["unreliable"] is True
