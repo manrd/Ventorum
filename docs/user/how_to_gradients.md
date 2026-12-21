@@ -343,8 +343,9 @@ production precision, so its default tolerance follows the production solve:
 `rtol=1e-6` for a float64 production solve and `rtol=1e-2` (`RTOL_V1_FLOAT32`) for
 a float32 production solve. The finite differences of a float32 coupling solve have
 a reference error bound of up to about 5e-4 relative to the output, above the
-threshold of the 1e-3 float32 gradient tolerance, so 1e-3 would skip every
-component. The result gives the tolerance in use in `check["rtol"]`.
+0.1 * rtol = 1e-4 relative comparison threshold of the 1e-3 float32 gradient
+tolerance, so 1e-3 would skip every component. The result gives the tolerance
+in use in `check["rtol"]`.
 
 ## Trust
 

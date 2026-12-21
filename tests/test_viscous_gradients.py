@@ -237,6 +237,23 @@ def test_docs_trust_sections_distinguish_v1() -> None:
     assert "conditioning of the coupling Jacobian" in theory
 
 
+def test_docs_state_the_float32_comparison_threshold() -> None:
+    """The V1 float32 tolerance text names the 0.1 * rtol relative comparison threshold."""
+    import inspect
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    phrase = "above the 0.1 * rtol = 1e-4 relative comparison threshold of the 1e-3 float32"
+    for name in ("theory/gradients.md", "user/how_to_gradients.md"):
+        text = " ".join((root / "docs" / name).read_text(
+            encoding="utf-8").split()).replace("`", "")
+        assert phrase in text, name
+        assert "above the threshold of the 1e-3 float32" not in text, name
+    doc = " ".join((inspect.getdoc(vt.check_gradients) or "").split()).replace("``", "")
+    assert phrase in doc
+    assert "above the threshold of" not in doc
+
+
 def test_polars_are_required() -> None:
     """The V1 dispatch needs the section polars."""
     with pytest.raises(ValueError, match="polars"):

@@ -328,9 +328,10 @@ def check_gradients(
         and ``RTOL_V1_FLOAT32`` (1e-2) for a float32 production solve
         (the GPU in float32). The finite differences of a float32 coupling
         solve have a reference error bound of up to about 5e-4 relative to
-        the output, above the threshold of ``RTOL_FLOAT32``, so that
-        tolerance would skip every component. The tolerance in use is in the
-        ``"rtol"`` item of the result.
+        the output, above the 0.1 * rtol = 1e-4 relative comparison threshold
+        of the 1e-3 float32 gradient tolerance, so that tolerance would skip
+        every component. The tolerance in use is in the ``"rtol"`` item of the
+        result.
     seed : int
         Seed of the random node directions.
     method : str
@@ -346,7 +347,9 @@ def check_gradients(
         solve the coupling (:func:`ventorum.viscous.alpha_correction.solve_viscous`)
         with the same settings in the production precision. *polars* is
         required. With a float32 production solve the default *rtol* is
-        ``RTOL_V1_FLOAT32`` (1e-2).
+        ``RTOL_V1_FLOAT32`` (1e-2): the reference error bound of up to about
+        5e-4 relative is above the 0.1 * rtol = 1e-4 relative comparison
+        threshold of the 1e-3 float32 gradient tolerance.
     polars : object, optional
         Section polars of the V1 coupling.
     decambering : str, optional
