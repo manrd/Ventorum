@@ -65,11 +65,24 @@ def _assert_dispatch(dispatch: dict, expected_device: str | None = None) -> None
         assert dispatch["backends"]["dense_solve"] == "torch"
         assert {"trefftz", "loads"} <= set(dispatch["backends"])
         # The kernel groups name the selected lattice kernel backend ("warp" or "torch"),
-        # or the backend of each step ("tenuon" for the steps it covers, Warp or PyTorch for the others).
+        # or the backend of each step ("tenuon" for the float64 steps it covers,
+        # Warp or PyTorch for the others).
         kern = gpu.kernel_backend("lattice")
         if kern == "tenuon":
-            assert all(v in ("warp", "torch", "tenuon") for k, v in dispatch["backends"].items()
-                       if k != "dense_solve")
+            fallback = "warp" if gpu.warp_available() else "torch"
+            tenuon_steps = ({"influence", "tensor", "induced", "trefftz"}
+                            if dispatch["precision"] == "float64" else set())
+            expected = {}
+            for step in dispatch["backends"]:
+                if step == "dense_solve":
+                    expected[step] = "torch"
+                elif step == "bodies":
+                    expected[step] = "tenuon"
+                elif step in tenuon_steps:
+                    expected[step] = "tenuon"
+                else:
+                    expected[step] = fallback
+            assert dispatch["backends"] == expected
         else:
             assert all(v == kern for k, v in dispatch["backends"].items() if k != "dense_solve")
         assert dispatch["threads"] is None
@@ -85,6 +98,38 @@ def _assert_dispatch(dispatch: dict, expected_device: str | None = None) -> None
     assert isinstance(dispatch["profile"], bool)
     assert isinstance(dispatch["reason"], str)
     assert len(dispatch["reason"]) > 0
+
+
+def test_assert_dispatch_pins_the_step_backends_with_tenuon_selected(monkeypatch):
+    """The dispatch checker pins the exact Tenuon step backends, not just a set of backend names."""
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family="lattice": "tenuon")
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    record = {
+        "device": "gpu", "precision": "float64",
+        "backends": {"influence": "tenuon", "induced": "tenuon", "trefftz": "tenuon",
+                     "loads": "warp", "dense_solve": "torch"},
+        "threads": None, "workers": None, "plan_source": None, "profile": False, "reason": "test",
+    }
+    _assert_dispatch(record)
+    wrong_loads = {**record, "backends": {**record["backends"], "loads": "tenuon"}}
+    with pytest.raises(AssertionError):
+        _assert_dispatch(wrong_loads)
+    wrong_step = {**record, "backends": {**record["backends"], "induced": "torch"}}
+    with pytest.raises(AssertionError):
+        _assert_dispatch(wrong_step)
+    float32 = {**record, "precision": "float32",
+               "backends": {"influence": "warp", "induced": "warp", "trefftz": "warp",
+                            "loads": "warp", "dense_solve": "torch"}}
+    _assert_dispatch(float32)
+    wrong_float32 = {**float32, "backends": {**float32["backends"], "influence": "tenuon"}}
+    with pytest.raises(AssertionError):
+        _assert_dispatch(wrong_float32)
+    nonlinear = {**record, "backends": {"tensor": "tenuon", "newton": "warp", "trefftz": "tenuon",
+                                        "loads": "warp", "dense_solve": "torch"}}
+    _assert_dispatch(nonlinear)
+    wrong_newton = {**nonlinear, "backends": {**nonlinear["backends"], "newton": "tenuon"}}
+    with pytest.raises(AssertionError):
+        _assert_dispatch(wrong_newton)
 
 
 def test_single_solve_cpu_dispatch():
