@@ -9,7 +9,7 @@ from parity_platform import on_recording_platform
 
 from ventorum.airfoil import airfoil
 from ventorum.core.constants import MU_SL
-from ventorum.core.datatypes import FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, WingSection
+from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, WingSection
 from ventorum.panel2d import viscous
 from ventorum.panel2d.solver import solve_inviscid
 from ventorum.solvers.factory import make_solver
@@ -599,6 +599,28 @@ def test_v2_trust_receives_ground_clearance_and_local_speed(monkeypatch):
     assert "reverse_flow_strips" in captured
     assert captured["te_clearance"] is not None
     assert captured["local_speed_max"] > flow.V_inf
+
+
+def test_ground_effect_accepts_a_vertical_fin_at_zero_pitch():
+    """A section plane parallel to the ground has no ground line and is not refused.
+
+    A wing with a vertical fin in ground effect at 0 deg incidence (a sweep
+    through zero) must converge: only the swept-start helper needs the
+    ground line; the strip layer receives the ground through the 3D
+    response.
+    """
+    sharp = airfoil("0012", closed_te=True)
+    wing = LiftingSurface(name="Wing", semi_span=2.0,
+                          sections=[WingSection(y_frac=y, chord=1.0, shape=sharp) for y in (0, 1)])
+    fin = LiftingSurface(name="Fin", semi_span=0.8, position=np.array([0.0, 3.0, 0.0]),
+                         dihedral=np.radians(90.0), is_symmetric=False,
+                         sections=[WingSection(y_frac=y, chord=0.8, shape=sharp) for y in (0, 1)])
+    aircraft = Aircraft(surfaces=[wing, fin])
+    grid = SolverSettings(n_panels=2, n_chord=16, spacing="uniform", panel_backend="numba")
+    free = _solve(aircraft, flow=FLOW, settings=grid)
+    ground_two = _solve(aircraft, flow=replace(FLOW, h=1.0), settings=grid)
+    ground_zero = _solve(aircraft, flow=replace(FLOW, h=1.0, alpha=0.0), settings=grid)
+    assert free.converged and ground_two.converged and ground_zero.converged
 
 
 def test_scope_and_inputs():

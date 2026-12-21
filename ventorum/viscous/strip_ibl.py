@@ -163,6 +163,11 @@ class _Strip:
             None in free air. The line is the intersection of the ground
             plane with the section plane: ``n . x = offset``, with the
             normal and the offset in chord units of the clean section.
+            A section plane parallel to the ground (a vertical fin, an
+            end plate or a 90 deg winglet) has no ground line; the strip
+            keeps ground_line None and the layer receives the ground
+            through the 3D response. Only the swept-start helper uses the
+            ground line.
         """
         if ground is None:
             self.ground_line = None
@@ -172,7 +177,8 @@ class _Strip:
         projected = np.array([normal @ self.axes[0], normal @ self.axes[1]])
         norm = np.hypot(*projected)
         if norm < 1e-12:
-            raise InputError("The ground plane has no normal in this 2D section plane.")
+            self.ground_line = None
+            return
         self.ground_line = (
             projected / norm,
             float((offset - normal @ self.origin) / (self.chord * norm)),

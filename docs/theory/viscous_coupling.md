@@ -487,9 +487,13 @@ o_s=\frac{o-\mathbf k\cdot\mathbf x_0}{c\,|\cdot|},
 ```
 
 with $c$ [m] the strip chord and $\mathbf x_0$ [m] the origin of the clean
-section frame. The distance of a point to this line is its true distance to
-the ground plane divided by $\cos\gamma_g$, where $\gamma_g$ is the angle
-between the span axis and the ground plane. The body and the wake operators
+section frame. A section plane parallel to the ground (for example a
+vertical fin or an end plate) has no ground line; the strip keeps no line
+and the layer receives the ground through the 3D response. Only the swept
+normal-section start uses the ground line. The distance of a point to this
+line is its true distance to the ground plane divided by $\cos\gamma_g$,
+where $\gamma_g$ is the angle between the span axis and the ground plane.
+The body and the wake operators
 use the ground images of the steady path: equal source and doublet
 strengths on reflected panels, with the images of the mirror panels on a
 half mesh. The wake follows the free stream on the ground, and the axial
