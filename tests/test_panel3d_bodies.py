@@ -17,6 +17,7 @@ import ventorum as vt
 from ventorum.bodies import SlenderBody
 from ventorum.core.datatypes import (
     Aircraft,
+    ControlSurface,
     FlightCondition,
     LiftingSurface,
     SolverSettings,
@@ -175,3 +176,63 @@ def test_wing_only_result_has_no_component_loads():
     ac = _aircraft([_wing(z=1.5)], [])
     result = vt.analyze(ac, condition=_condition(), settings=_settings())
     assert "component_loads" not in result.details
+
+
+# --------------------------------------------------------------------------
+# Item 3: half mesh selection
+# --------------------------------------------------------------------------
+
+def test_half_mesh_for_centreline_body_and_symmetric_flow():
+    """A centreline body and a symmetric flow use the half mesh, equal to the full mesh."""
+    ac = _aircraft([_wing(z=1.5)], [_body()])
+    half = vt.analyze(ac, condition=_condition(), settings=_settings())
+    full = vt.analyze(ac, condition=_condition(), settings=_settings(use_symmetry=False))
+    assert half.symmetry_used is True
+    assert half.details["mesh"].half is True
+    assert full.symmetry_used is False
+    assert full.details["mesh"].half is False
+    assert half.totals.CL == pytest.approx(full.totals.CL, rel=1e-8, abs=1e-10)
+    assert half.totals.Cm == pytest.approx(full.totals.Cm, rel=1e-8, abs=1e-10)
+    assert half.totals.CDi == pytest.approx(full.totals.CDi, rel=1e-8, abs=1e-10)
+    # The component loads of the half mesh also match the full mesh.
+    for part_half, part_full in zip(half.details["component_loads"], full.details["component_loads"]):
+        assert part_half.CL == pytest.approx(part_full.CL, rel=1e-8, abs=1e-10)
+        assert part_half.Cm == pytest.approx(part_full.Cm, rel=1e-8, abs=1e-10)
+
+
+def test_half_mesh_for_centreline_body_alone():
+    """A centreline body alone with a symmetric flow uses the half mesh."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert result.symmetry_used is True
+    assert result.details["mesh"].half is True
+
+
+@pytest.mark.parametrize("changes", [
+    {"position": np.array([0.0, 1.0, 0.0])},
+    {"mirror_y": True},
+    {"roll": 0.1},
+    {"yaw": 0.1},
+])
+def test_full_mesh_for_body_off_centreline_or_rotated(changes):
+    """A body off the centreline, mirrored, rolled or yawed uses the full mesh."""
+    ac = _aircraft([_wing(z=1.5)], [_body(**changes)])
+    result = vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert result.symmetry_used is False
+    assert result.details["mesh"].half is False
+
+
+def test_full_mesh_for_sideslip_or_antisymmetric_control():
+    """Sideslip or an antisymmetric control makes the mesh full."""
+    ac = _aircraft([_wing(z=1.5)], [_body()])
+    slipped = vt.analyze(ac, condition=_condition(beta=math.radians(2.0)), settings=_settings())
+    assert slipped.symmetry_used is False
+    assert slipped.details["mesh"].half is False
+
+    wing = _wing(z=1.5)
+    wing.controls = [ControlSurface(
+        name="ail", eta_start=0.5, eta_end=1.0, deflection=0.2, symmetric=False,
+    )]
+    aileron = vt.analyze(_aircraft([wing], [_body()]), condition=_condition(), settings=_settings())
+    assert aileron.symmetry_used is False
+    assert aileron.details["mesh"].half is False
