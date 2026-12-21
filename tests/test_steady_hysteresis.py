@@ -221,13 +221,13 @@ def test_seeded_pass_keeps_the_fold_off_for_every_case(monkeypatch):
     alphas = np.radians(np.array([6., 8., 10., 12.]))
     solver = NonlinearLLTSolver()
     seen = []
-    one_case = NonlinearLLTSolver._one_case
+    solve_lattice = NonlinearLLTSolver.solve_lattice
 
-    def spy(self, *args, **kwargs):
-        seen.append(bool(args[2].use_symmetry))
-        return one_case(self, *args, **kwargs)
+    def spy(self, lattice, condition, settings, *args, **kwargs):
+        seen.append(bool(settings.use_symmetry))
+        return solve_lattice(self, lattice, condition, settings, *args, **kwargs)
 
-    monkeypatch.setattr(NonlinearLLTSolver, "_one_case", spy)
+    monkeypatch.setattr(NonlinearLLTSolver, "solve_lattice", spy)
     _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas, asymmetric_seed=0.1)
     # The seeded up pass and the down pass, every case on the full map.
     assert len(seen) == 2 * alphas.size
@@ -364,3 +364,150 @@ def test_hysteresis_runs_without_the_two_solution_check(monkeypatch):
     _quiet(vs.solve_viscous, airfoil("0012").repanel(n_panels=40), [8., 10.], 1e6,
            hysteresis=True, check_two_solutions=False)
     assert calls == [2]
+
+
+# ---------------------------------------------------------------------------
+# Device path of the down branch and of a seeded pass
+# ---------------------------------------------------------------------------
+
+class _GpuState:
+    """Save and restore the device and precision settings of the tests."""
+
+    def __enter__(self):
+        from ventorum import gpu
+
+        self.device = gpu.get_device()
+        self.precision = gpu.get_precision()
+        return gpu
+
+    def __exit__(self, *exc):
+        from ventorum import gpu
+
+        gpu.set_device(self.device)
+        gpu.set_precision(self.precision)
+        return False
+
+
+def _body_in_ground_aircraft():
+    """Return the slender body and tail aircraft of the review, with no stall loop."""
+    from ventorum.bodies import SlenderBody
+
+    tail = vt.LiftingSurface(name="Tail", position=[4., 0., 0.45], semi_span=1.5,
+                             sections=[vt.WingSection(y_frac=y, chord=0.6) for y in (0., 1.)])
+    body = SlenderBody(x=[-3., 1., 6.], width=[0., 0.4, 0.], height=[0., 0.4, 0.], name="Hull")
+    return vt.Aircraft(surfaces=[vt.LiftingSurface(), tail], bodies=[body])
+
+
+def test_down_branch_gpu_matches_cpu():
+    """The down branch runs on the selected device and matches the CPU branch."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    solver = NonlinearLLTSolver()
+    with _GpuState() as gpu:
+        gpu.set_device("cpu")
+        gpu.set_precision("float64")
+        cpu = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        g64 = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+        gpu.set_precision("float32")
+        g32 = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    # The down branch used the GPU; the CPU path is not silently always selected.
+    assert any(r.details["dispatch"]["device"] == "gpu" for r in g64.down)
+    # Float64 agrees to round-off on both branches.
+    for c, g in zip(cpu.up, g64.up):
+        assert abs(c.totals.CL - g.totals.CL) <= 1e-12
+    for c, g in zip(cpu.down, g64.down):
+        assert abs(c.totals.CL - g.totals.CL) <= 1e-12
+    # Float32 agrees to the stated bound of 1e-6 in CL on the down branch.
+    for c, g in zip(cpu.down, g32.down):
+        assert abs(c.totals.CL - g.totals.CL) <= 1e-6
+
+
+def test_down_branch_start_reaches_the_first_down_solve_and_a_gpu_case(monkeypatch):
+    """The top circulation reaches the first down solve and the GPU Newton solve."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    solver = NonlinearLLTSolver()
+    calls = []
+    orig = NonlinearLLTSolver.solve_lattice
+
+    def spy(self, lattice, condition, settings, *args, **kwargs):
+        res = orig(self, lattice, condition, settings, *args, **kwargs)
+        calls.append((float(condition.alpha), kwargs.get("gamma0"), res))
+        return res
+
+    monkeypatch.setattr(NonlinearLLTSolver, "solve_lattice", spy)
+    sweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    assert len(calls) == alphas.size
+    assert calls[0][1] is not None
+    np.testing.assert_array_equal(calls[0][1], sweep.up[-1].details["gamma"])
+
+    from ventorum.gpu import engine  # noqa: PLC0415
+
+    calls.clear()
+    starts = []
+    orig_engine = engine.llt_nonlinear
+
+    def engine_spy(prep, tol, max_iter, g_start=None, **kwargs):
+        if g_start is not None:
+            starts.append(g_start.detach().cpu().numpy().copy())
+        return orig_engine(prep, tol, max_iter, g_start, **kwargs)
+
+    monkeypatch.setattr(engine, "llt_nonlinear", engine_spy)
+    with _GpuState() as gpu:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        gsweep = _quiet(solver.solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    top = gsweep.up[-1].details["gamma"]
+    assert len(calls) == alphas.size
+    first_down = calls[0][2]
+    assert first_down.details["dispatch"]["device"] == "gpu" or (
+        first_down.details["dispatch"]["reason"].startswith("gpu:"))
+    np.testing.assert_array_equal(calls[0][1], top)
+    from ventorum.solvers.core import _unknown_map
+
+    umap = _unknown_map(first_down.details["lattice"], first_down.condition, first_down.details["ground"],
+                        first_down.symmetry_used)
+    single = [s for s in starts if s.ndim == 2 and s.shape[0] == 1]
+    assert single
+    np.testing.assert_array_equal(single[0].ravel(), top[umap.unknown_panels])
+
+
+def test_down_branch_dispatch_record_has_no_silent_cpu_path():
+    """With the GPU selected, no down case reports the silent CPU path reason."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    with _GpuState() as gpu:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        sweep = _quiet(NonlinearLLTSolver().solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    assert any(r.details["dispatch"]["device"] == "gpu" for r in sweep.down)
+    for r in sweep.down:
+        d = r.details["dispatch"]
+        assert d["reason"] != "CPU path selected"
+        assert d["reason"] != "device setting is cpu"
+        if d["device"] == "cpu":
+            assert d["reason"].startswith("gpu:")
+
+
+def test_hysteresis_runs_for_a_body_in_ground_effect():
+    """The body and tail in ground effect use the same coupling on both branches."""
+    ac = _body_in_ground_aircraft()
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=6, n_chord=1, tolerance=1e-10)
+    solver = NonlinearLLTSolver()
+    alphas = np.radians(np.array([0.0, 2.0, 4.0]))
+    with _GpuState() as gpu:
+        gpu.set_device("cpu")
+        gpu.set_precision("float64")
+        for h in (None, 3.0):
+            cond = vt.FlightCondition(V_inf=30.0, h=h)
+            sweep = _quiet(solver.solve_hysteresis, ac, cond, settings, alphas)
+            assert sweep.differing_deg is None
+            assert len(sweep.up) == len(sweep.down) == alphas.size
+            for u, d in zip(sweep.up, sweep.down[::-1]):
+                assert abs(u.totals.CL - d.totals.CL) < 1e-12
+                assert "body_loads" in u.details and "body_loads" in d.details

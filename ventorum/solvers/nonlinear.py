@@ -35,13 +35,11 @@ Limitations
 from __future__ import annotations
 
 import dataclasses
-import time
 import warnings
 from dataclasses import dataclass
 
 import numpy as np
 
-from ventorum.aero.loads import compute_loads
 from ventorum.aero.system import GroundPlane, freestream_direction
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverResult, SolverSettings
 from ventorum.core.errors import ValidityError
@@ -56,7 +54,6 @@ from ventorum.solvers.core import (
 )
 from ventorum.solvers.linear import _NumericalLLTSolver, _section_lattice
 from ventorum.solvers.lattice_base import as_aircraft
-from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
     check_alpha_sweep_values,
     checked_conditions,
@@ -219,42 +216,46 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             out.append(sol)
         return out
 
-    def _one_case(
+    def _linear_start_full(
         self,
         lattice: VortexLattice,
         condition: FlightCondition,
         settings: SolverSettings,
-        S_ref: float,
-        b_ref: float,
-        c_ref: float,
         ref_point: np.ndarray,
-        main_surface: int,
-        gamma0: np.ndarray | None = None,
-        asymmetric_seed: float = 0.0,
-    ) -> SolverResult:
-        """Solve one case on a built lattice and return its result.
+        c_ref: float,
+    ) -> np.ndarray:
+        """Return the linear lifting-line circulation of every panel on the full map."""
+        from ventorum.bodies.coupling import surface_lattice
 
-        This is the single-case CPU step of :meth:`solve_hysteresis`: the
-        same circulation solve, loads and trust evaluation as
-        :meth:`solve_batch`, with the start value and the seed.
-        """
-        setup = self._case_setup(lattice, condition, settings, c_ref, None, ref_point)
-        ground, h_min, notes, wd = setup
-        with solve_threads(lattice.n_panels, batch=1, family=self.name):
-            gamma, alpha_eff, info = self.solve_circulation(
-                lattice, condition, settings, ground, wd, gamma0=gamma0, ref_point=ref_point,
-                asymmetric_seed=asymmetric_seed,
-            )
-            loads = compute_loads(
-                lattice, gamma, condition, S_ref, b_ref, c_ref,
-                ground=ground, ref_point=ref_point, alpha_eff_strip=alpha_eff, wake_dir=wd,
-                v_control=getattr(info, "v_control", None),
-            )
-            res = self._case_result(
-                lattice, condition, loads, info, gamma, ground, h_min, notes, wd,
-                b_ref, c_ref, main_surface, time.perf_counter(), ref_point=ref_point,
-            )
-        return res
+        lat = _section_lattice(lattice, settings)
+        model = lattice.geom_cache.get("body_model")
+        ground, _, _, wd = self._case_setup(lattice, condition, settings, c_ref, None, ref_point)
+        if model is not None and ground is not None:
+            lat = surface_lattice(lat)
+            ground_map = None
+        else:
+            ground_map = ground
+        umap = _unknown_map(lat, condition, ground_map, False)
+        Vt = llt_velocity_tensors(lat, umap, np.asarray(wd, dtype=float)[None, :], [ground])[0]
+        g = linear_llt_from_tensor(lat, condition, umap, Vt, ref_point)
+        return g[umap.panel_column]
+
+    def _seeded_start(
+        self,
+        lattice: VortexLattice,
+        condition: FlightCondition,
+        settings: SolverSettings,
+        ref_point: np.ndarray,
+        c_ref: float,
+        base: np.ndarray | None,
+        seed: float,
+    ) -> np.ndarray:
+        """Return the seeded full-panel start: base or linear circulation times 1 + s sign(y)."""
+        if base is None:
+            base = self._linear_start_full(lattice, condition, settings, ref_point, c_ref)
+        gamma = np.asarray(base, dtype=float).copy()
+        sign = np.where(lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
+        return gamma * (1.0 + seed * sign)
 
     def _ordered_pass(
         self,
@@ -268,10 +269,12 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
     ) -> list[SolverResult]:
         """Solve *alphas* in order, each case by continuation from the case before it.
 
-        The first case starts from *start* (None: the linear solution) and
-        gets *asymmetric_seed*. The cases are solved one at a time on the CPU,
-        because the batch entry point has no start value for its first case.
-        A non-zero seed keeps the symmetry fold off for every case.
+        Each case goes through :meth:`solve_lattice` with ``gamma0`` set to
+        the converged circulation of the case before it, so the selected
+        device and every single-case check are used. The first case starts
+        from *start* (None: the linear solution). With a non-zero seed the
+        seeded start is built on the host and the symmetry fold stays off
+        for every case of the pass.
         """
         rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
         S, b, c = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
@@ -287,8 +290,12 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             lattice = self.build(aircraft, settings, condition, None, rp)
             previous = start
             for k, cond in enumerate(conds):
-                res = self._one_case(lattice, cond, settings, S, b, c, rp, main, gamma0=previous,
-                                     asymmetric_seed=asymmetric_seed if k == 0 else 0.0)
+                if asymmetric_seed > 0.0 and k == 0:
+                    gamma0 = self._seeded_start(lattice, cond, settings, rp, c, previous, asymmetric_seed)
+                else:
+                    gamma0 = previous
+                res = self.solve_lattice(lattice, cond, settings, S, b, c, ref_point=rp, gamma0=gamma0,
+                                         main_surface=main)
                 out.append(res)
                 previous = res.details["gamma"] if res.converged else None
         return out
