@@ -8,6 +8,7 @@ Ventorum can solve the vortex lattice and the linear and nonlinear lifting lines
   * an NVIDIA GPU with a CUDA driver and the CUDA build of PyTorch, or
   * an AMD GPU with a ROCm build of PyTorch (ROCm on Linux, or the ROCm build of PyTorch for Windows). PyTorch shows a ROCm GPU as a `"cuda"` device.
 * NVIDIA Warp (optional, NVIDIA GPUs only): `pip install "ventorum[gpu]"` (or `pip install warp-lang`). Without Warp, the GPU pipelines use their PyTorch kernels.
+* Tenuon (optional, experimental, NVIDIA CUDA GPUs only): `pip install "ventorum[tenuon]"` installs the `tenuon` package (version 0.7 or later below 1.0) with its CUDA build. Tenuon is a third GPU kernel set beside Warp and PyTorch. Without it the GPU pipelines use Warp or PyTorch as before. On Windows the CUDA build needs the `CUDA_PATH` environment variable set to the CUDA toolkit folder before the import; without it the probe reports Tenuon as unavailable with the reason.
 
 Check the machine:
 
@@ -118,15 +119,30 @@ with the default panel backend.
 
 ## Select the kernel backend
 
-The GPU kernels have two backends with the same results to round-off: NVIDIA Warp (CUDA only) and PyTorch tensor code (any GPU of PyTorch, also AMD GPUs).
+The GPU kernels have three backends with the same results to round-off: NVIDIA Warp (CUDA only), PyTorch tensor code (any GPU of PyTorch, also AMD GPUs) and the optional Tenuon library (CUDA, experimental until wheels).
 
 ```python
 gpu.set_kernel_backend("auto")    # default: the profile value, else Warp when it can run, else PyTorch
 gpu.set_kernel_backend("torch")   # the PyTorch kernels
 gpu.set_kernel_backend("warp")    # the Warp kernels (an error when Warp cannot run)
+gpu.set_kernel_backend("tenuon")  # the Tenuon kernels (an error when unavailable or the parity check fails)
 ```
 
-The environment variable `VENTORUM_GPU_KERNELS` (`auto`, `warp`, `torch`) sets the start value. With `"auto"`, the backend is the value that the tuner stored in the machine profile (key `gpu`, `kernels`): where Warp can run, `ventorum-tune` times sweeps with both backends and stores the faster one. `gpu.info()["kernels"]` shows the active backend, and `gpu.kernel_backend(family)` the backend of one kernel family (`"lattice"`, `"ring"`, `"vjp"`, `"panel3d"`).
+The environment variable `VENTORUM_GPU_KERNELS` (`auto`, `warp`, `torch`, `tenuon`) sets the start value. With `"auto"`, the backend is the value that the tuner stored in the machine profile (key `gpu`, `kernels`): where Warp can run, `ventorum-tune` times sweeps with the candidates and stores the winner. `gpu.info()["kernels"]` shows the active backend, and `gpu.kernel_backend(family)` the backend of one kernel family (`"lattice"`, `"ring"`, `"vjp"`, `"panel3d"`).
+
+### The optional Tenuon kernel set
+
+Tenuon is optional and inert: importing Ventorum does not import Tenuon, and without Tenuon or with Tenuon not selected every result is unchanged. `gpu.tenuon_available()` returns `(available, reason)` from a capability probe (the operator functions and signatures that the wrappers call, a CUDA or ROCm backend, the compiled solver support and the version range `0.7.0 <= v < 1.0`). `gpu.info()["tenuon"]` gives the answer, the version, the compiled flags and the parity record.
+
+Tenuon runs only after its parity check on the machine: `gpu.check_tenuon_parity()` runs fixed small cases of every kernel family on the GPU against the Ventorum reference kernels (float64 to round-off, float32 to the documented tolerance, about 10 s) and records the summary in `settings.gpu.tenuon` of the machine profile (schema 4). A manual `gpu.set_kernel_backend("tenuon")` runs the check once when the record is missing or stale, records the result and raises `ValueError` with the measured errors when the check fails. A record of another Tenuon capability set or another GPU is stale; with a missing, stale or failed record Tenuon is never selected. `gpu.info()["tenuon"]["parity"]` gives the record.
+
+What Tenuon runs: the float64 lattice steps `influence` (normal-velocity matrix), `tensor` (velocity tensor and normal influence), `induced` (load-point velocities) and `trefftz` (Trefftz-plane wash) on lattices without leg chains; the loads, the nonlinear Newton kernels and the dense solve stay on Warp when it can run, else PyTorch. Tenuon also covers the float64 VJP kernels, the 3D panel kernels (assembly in float64, float32 output allowed), the 2D panel linear vortex stream and velocity matrices and the body line velocity. The 2D panel and body paths follow the kernel backend switch and stay off with the default backend. Tenuon has no ring kernels: the ring family uses Warp or PyTorch. A batch is one Tenuon call per case (Tenuon has no batch axis) and ground images are added as mirrored sources.
+
+The float32 lattice kernels stay on Warp or PyTorch: the Tenuon float32 lattice operators round the coordinates to float32 and miss the documented tolerance on a wing and tail (the Ventorum float32 kernels keep the geometry in float64). The tuner times Tenuon at the solved precision, so a float64 solve can choose it and a float32 solve keeps the incumbent.
+
+In the tuner, where Warp can run, `ventorum-tune` times the lattice sweeps with Warp, PyTorch and, when its capability probe and parity record are ok, Tenuon. Tenuon must beat the incumbent (Warp, or PyTorch where Warp cannot run) by more than 3 %; on a tie the incumbent stays. The tuner runs the parity check once when the record is missing or stale and writes the ok or failed record to the profile; the GPU VJP step times Tenuon with the same tie rule. The 2D panel and the body paths are manual choices (they follow the selected kernel backend), not timed separately.
+
+AMD GPUs: Warp needs CUDA and the Tenuon ROCm/HIP backend is not working yet, so AMD GPUs use the PyTorch kernels. The capability probe accepts a ROCm build when it reports the ROCm and rocSOLVER support, and the parity check and tuner then work in the same way.
 
 ### NVIDIA GPUs below sm_75 (Pascal, Volta)
 
@@ -167,7 +183,7 @@ For a lattice solve on the GPU, `result.details["device"]` is `"gpu"` and `resul
 | Linear lifting line | yes | yes |
 | Nonlinear lifting line | yes | yes |
 | Fourier lifting line | no (CPU) | no (CPU) |
-| 3D panel method (`"panel3d"`) | see the guide | yes (assembly with the Warp or PyTorch kernels, dense solve with PyTorch; see [the 3D panel guide](how_to_panel3d)) |
+| 3D panel method (`"panel3d"`) | see the guide | yes (assembly with the Warp, PyTorch or Tenuon kernels, dense solve with PyTorch or Tenuon DenseLU; see [the 3D panel guide](how_to_panel3d)) |
 | Harmonic vortex rings (`dynamic_derivatives`) | the reduced frequencies of one call | yes (see [the dynamic-derivative guide](how_to_dynamic_derivatives)) |
 | Time-domain vortex rings (`time_response`, `free_flight`, `indicial_response`, the batch functions) | the cases of a batch run one after another | yes (see [the time-response guide](how_to_time_response)) |
 | Time-domain 3D panels (`solver_type="panel3d"`) | the GPU runs one case at a time | yes (CUDA and Warp for the wake, PyTorch for the solve and loads, see [the panel time response](how_to_time_response.md#use-the-3d-panel-method)) |
@@ -190,6 +206,8 @@ The nonlinear lifting line on the GPU solves all cases together with the Newton 
 ## Memory
 
 Large batches are split into chunks of cases, so the GPU memory stays bounded. The results do not depend on the chunks.
+
+The Tenuon lattice tables (vertex tables and column maps) are kept in the GPU data of the cached lattice and leave with it; the Tenuon panel geometry handles count in `gpu.cache_bytes()` and leave with `gpu.release()`. A change of the Tenuon capability set drops the cached geometry handles.
 
 The Warp kernels address each array dimension with a 32-bit index. A dimension holds at most 2^31 - 1 elements, and the byte stride of each dimension with more than one element must fit in a signed 32-bit integer (the Limitations section of the [Warp user guide](https://nvidia.github.io/warp/)). The velocity tensors of the lifting lines are the largest arrays: one matrix per case, of the number of unknowns squared. When the case stride of a batch passes the limit, Ventorum passes these matrices folded to two dimensions (`(cases * unknowns, unknowns)`, the same memory and order), so a batch of large lattices stays within the limit. The results do not depend on the fold. The PyTorch kernels are not limited.
 

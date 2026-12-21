@@ -237,7 +237,7 @@ GPU would be faster. To see the crossovers on a machine, run
 
 **What happens.** The panel kernels use a tolerance to decide whether a target point lies on a panel plane. The half-width of the band is 32 times the machine epsilon of the input type times the panel scale. The scale is the distance from the origin to the centroid plus the panel diameter. In float32 the half-width is about 3.8e-6 of that scale. The default wake length is 50 times the largest chord. On a fine mesh, body points near the trailing edge can lie inside the band of a long wake panel. Their wake influence then becomes zero, which can remove most of the computed lift.
 
-**What Ventorum does now.** The numpy, Numba, Warp and PyTorch panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. Results of the solver do not change.
+**What Ventorum does now.** The numpy, Numba, Warp and PyTorch panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. The optional Tenuon panel kernels also assemble in float64 and can store their output in float32. Results of the solver do not change.
 
 **Cost.** The GPU assembly runs in float64, which consumer GPUs run at a fraction of their float32 rate.
 
@@ -334,16 +334,26 @@ be shown on ROCm and on CUDA before the port can replace the float64 product.
 
 **Cause.** Where NVIDIA Warp and the PyTorch kernels can both run, the
 tuner (`ventorum-tune`) times sweeps of the lattice pipelines with each
-backend and stores one choice, `gpu.kernels`. The choice applies to the
-four families with PyTorch kernels (lattice, ring, vjp and panel3d).
+backend and stores one choice, `gpu.kernels`. The optional Tenuon kernel set
+is a third candidate when its capability probe passes and the machine
+parity check passes. The choice applies to the lattice, ring, vjp and
+panel3d families.
 
-**What Ventorum does now.** The ring, vjp and panel3d families use the
-backend that the lattice sweeps select. `VENTORUM_GPU_KERNELS` sets the
-backend of all families for a process.
+**What Ventorum does now.** The ring, vjp and panel3d families follow the
+backend that the lattice sweeps select. Tenuon must beat the incumbent
+(Warp, or PyTorch where Warp cannot run) by more than the 3 % tie margin;
+on a tie the incumbent stays. Tenuon runs the float64 lattice steps it
+covers (influence, tensor, induced, trefftz) without leg chains; the loads,
+the Newton kernels and the dense solve stay on Warp when it can run, else
+PyTorch. Tenuon has no ring kernels and its ROCm backend does not work yet;
+a batch is one Tenuon call per case and ground images are mirrored sources.
+`VENTORUM_GPU_KERNELS` sets the backend of all families for a process.
 
 **Cost.** On a GPU where the backends rank differently for another family
 (for example the 3D panel assembly), that family can run on the slower
-backend. Without Warp (AMD GPUs) there is no choice and no cost.
+backend. The 2D panel and the body paths are manual choices and are not
+timed. Without Warp and without a working Tenuon build (AMD GPUs today)
+there is no choice and no cost.
 
 **How to remove the limit.** Time each family with a case of its own and
 store one choice per family, with a test that the stored choice of each
