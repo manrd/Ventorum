@@ -516,8 +516,9 @@ a minor version can change a public interface.
   3e-7 in Cl. Float64 results do not change.
 - The memory warning of a solve uses the dense work space that the solver
   really builds, on the unknown count after the symmetry fold: about 2,
-  7, 11 and 4 float64 n-by-n matrices for `vlm`, `linear`, `nonlinear`
-  and `panel3d` (see the user guide, "Work space of one solve"). The
+  4, 11 and 4 float64 n-by-n matrices for `vlm`, `linear`, `nonlinear`
+  and `panel3d`, and 7 per case for the linear batch path (see the user
+  guide, "Work space of one solve"). The
   early check before the lattice exists uses the smallest work space that
   the geometry allows, so a symmetric case no longer gets a warning at
   half the memory it needs, and the nonlinear solver gets its warning
