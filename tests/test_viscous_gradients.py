@@ -181,6 +181,21 @@ def test_refused_inputs(kwargs: dict, text: str) -> None:
                      vlm_settings(), **opts)
 
 
+def test_docs_refuse_two_variable_decambering() -> None:
+    """The gradients docstring and the theory page refuse two-variable decambering in this stage."""
+    import inspect
+    from pathlib import Path
+
+    doc = inspect.getdoc(vt.gradients) or ""
+    start = doc.index("Decambering mode of the V1 coupling")
+    paragraph = doc[start:].split("\n\n", 1)[0].replace("\n", " ")
+    sentences = [s.strip() for s in paragraph.split(".") if "two_variable" in s]
+    assert sentences and all("refused" in s for s in sentences), sentences
+    page = Path(__file__).resolve().parents[1] / "docs" / "theory" / "gradients.md"
+    text = " ".join(page.read_text(encoding="utf-8").split()).replace("`", "")
+    assert '"two_variable", "moment_only" and "fixed_lift" are refused' in text
+
+
 def test_polars_are_required() -> None:
     """The V1 dispatch needs the section polars."""
     with pytest.raises(ValueError, match="polars"):

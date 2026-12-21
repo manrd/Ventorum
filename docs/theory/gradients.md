@@ -229,8 +229,10 @@ differentiated by central differences of the production functions on the
 perturbed lattice (a few lattice builds, no extra coupling solve).
 
 The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
-`"reference"` of the vortex lattice and the lifting line, with one-variable
-decambering. The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
+`"reference"` of the vortex lattice and the lifting line. Decambering is
+`"one_variable"` only in this stage: `"two_variable"`, `"moment_only"` and
+`"fixed_lift"` are refused with `GradientScopeError`. The solver types map as in
+`solve_viscous`: `"vlm"` uses the vortex
 lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
 coupling does not use the nonlinear section law). The 3D panel solver (`"panel3d"`)
 is refused with `GradientScopeError`: its coupling has no adjoint in this stage.

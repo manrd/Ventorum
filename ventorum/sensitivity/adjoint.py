@@ -2548,8 +2548,9 @@ def gradients(
     polars : object, optional
         Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
     decambering : str, optional
-        Decambering mode of the V1 coupling: ``"one_variable"`` (default) or
-        ``"two_variable"``. ``"moment_only"`` and ``"fixed_lift"`` are refused.
+        Decambering mode of the V1 coupling: ``"one_variable"`` (default).
+        ``"two_variable"``, ``"moment_only"`` and ``"fixed_lift"`` are refused
+        in this stage.
     max_iter, tol, relaxation : int, float, float, optional
         Settings of the V1 coupling solve.
 
