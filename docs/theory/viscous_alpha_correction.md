@@ -607,15 +607,47 @@ start of a later primary solve.
 
 With `hysteresis=True` (default False; model `"vlm"` or `"llt"`), the
 call then makes one more pass: every condition again, in descending
-angle order, started from the result at the highest angle. The
-returned results stay those of the first pass, in the input order.
-`details["hysteresis"]` of each result gives the down branch's $C_L$,
-$C_{D_i}$ and $C_m$, their difference to the up branch, a `differ`
-flag that is True when both branches converged and $|\Delta C_L|$ is
-above `BRANCH_CL_DIFFERENCE` ($10^{-3}$), and `range_deg`, the angle
-range of the differing conditions. A note gives the same data. The
-down branch is the state reached from above; a difference means that
-the steady solution depends on the direction of the sweep.
+angle order, started from the result at the highest angle. If the top
+condition did not converge, the down branch starts from the highest
+converged lower condition and the entry records `start = "cold"`; else
+`start = "top"`. The returned results stay those of the first pass, in
+the input order. `details["hysteresis"]` of each result has the common
+schema of the three solvers: `branch`, `other` ($C_L$, $C_{D_i}$, $C_m$,
+convergence and angle [deg] of the other branch), `difference` (signed
+other minus this branch), `differ` (True when both branches converged
+and $|\Delta C_L|$ is above `tolerance`), `tolerance`
+(`BRANCH_CL_DIFFERENCE`, $10^{-3}$), `range_deg` (lowest and highest
+differing angle [deg], or None), `differing_deg` (the list of differing
+angles [deg]), `start` and `other_result` (the full other-branch
+result). A difference means that the steady solution depends on the
+direction of the sweep.
+
+The down branch is this sequence, not a strict adjacent continuation:
+the primary correction start changes only after a clean converged
+condition without restarts, so a condition can start from the last
+clean correction two angles away. The down pass also repeats the branch
+search of the condition. For negative angles the first pass already
+runs downward from 0 deg, so the descending pass does not explore a
+negative-stall loop; both passes use the same start rule there.
+
+With `hysteresis=True`, a differing pair sets the `post_stall_branch`
+cap (0.35) on both branches and adds the down root to
+`details["branches"]` when it is a new root. One record is kept for each
+root: the branch count note gives the full count and one consolidated
+note goes into `details["notes"]` and `totals.trust.warnings`. With one
+condition no descending pass runs; the result carries a note that says
+so. The option needs at least two conditions and costs one more solve
+per condition.
+
+With `SolverSettings.asymmetric_seed` in (0, 1) (public unit deg), the
+V1 lattice coupling starts from the correction
+$\delta_i \leftarrow \delta_i + s\,\operatorname{sign}(y_i)$ on all
+strips (`use_symmetry=False`). The offset is applied to every case of a
+seeded pass except the exact top start of the down branch when the top
+converged. Each result of a seeded pass reports
+`details["asymmetry"]` and a note that a seed selects a root and cannot
+prove that no asymmetric root exists. The default zero seed keeps the
+path and results unchanged. The panel model and V2 refuse the option.
 
 ## Lifting-line restart past stall
 

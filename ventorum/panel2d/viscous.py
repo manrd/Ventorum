@@ -1116,15 +1116,25 @@ def solve_viscous(
     hysteresis : bool
         False (default): one pass over the angles, as today. True: after
         that pass, a second pass solves every angle again from the highest
-        one downward, started from the solution at the highest angle, and
-        keeps it as the down branch. The returned loads stay those of the
-        first pass. ``details["hysteresis"]`` of each angle gives the down
-        branch (Cl, Cd, Cm, converged), the differences and a flag that is
-        True when the two branches differ by more than
-        :data:`TWO_SOLUTION_TOL` in Cl, Cd or Cm. The reason of such an
-        angle names the difference. The two-solution check of the first
-        pass is not repeated in the second pass. The option needs two
-        distinct angles and costs one more solve per angle.
+        one downward, started from the solution at the highest angle, or
+        from the highest converged lower angle when the top did not
+        converge, and keeps it as the down branch. For negative angles the
+        first pass already runs downward from 0 deg, so the descending pass
+        does not explore a negative-stall loop. The returned loads stay
+        those of the first pass. Each row, up and down, has
+        ``details["hysteresis"]`` with the common schema: ``branch``,
+        ``other`` (Cl, Cd, Cm, converged and alpha_deg), signed
+        ``difference`` (other minus this branch), ``differ`` (True when the
+        two branches converged and a difference is above
+        :data:`TWO_SOLUTION_TOL` in Cl, Cd or Cm), ``tolerance``,
+        ``range_deg``, ``differing_deg`` (the list of differing angles
+        [deg]), ``start`` (``"top"`` or ``"cold"``) and ``other_result``
+        (the full other row). A differing pair gets the graded
+        two-solution rating on both rows in ``details["two_solutions"]``
+        and merges with an existing pair for the same root; one note per
+        root stays in the reason. The two-solution check of the first pass
+        is not repeated in the second pass. The option needs two distinct
+        angles and costs one more solve per angle.
 
     Returns
     -------

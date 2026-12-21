@@ -1057,24 +1057,40 @@ both directions instead of comparing two routes at one angle. After the
 usual pass (up from the smallest non-negative angle, then down through
 the negative angles) and its false-branch restarts, the solver solves
 every angle again from the highest one downward, started from the solution
-at the highest angle. The returned loads stay those of the first pass.
-`details["hysteresis"]` of each angle holds:
+at the highest angle. If the top angle did not converge, it starts from
+the highest converged lower angle and records `start = "cold"`; else
+`start = "top"`. For negative angles the first pass already runs downward
+from 0 deg, so the descending pass does not explore a negative-stall
+loop. The returned loads stay those of the first pass. Each result, up
+and down, has `details["hysteresis"]` with the common schema of the three
+solvers:
 
-- `down`: the Cl, Cd and Cm of the descending pass [-];
-- `difference`: the descending value minus the ascending value, for Cl, Cd
+- `branch`: `"up"` or `"down"`;
+- `other`: the Cl, Cd, Cm, convergence and angle [deg] of the other branch
+  [-];
+- `difference`: the signed other value minus this branch value, for Cl, Cd
   and Cm;
 - `differ`: True when both passes converged and one difference is above
   `TWO_SOLUTION_TOL` (the same limit as the two-solution check);
-- `down_converged`, `down_reason`: the status of the descending solve;
-- `tolerance` and `range_deg`: the limit, and the lowest and highest
-  differing angle (None when no angle differs).
+- `tolerance`, `range_deg` and `differing_deg`: the limit, the lowest and
+  highest differing angle (None when no angle differs) and the list of
+  differing angles [deg];
+- `start`: `"top"` or `"cold"`;
+- `other_result`: the full other-branch row.
 
-The reason of a differing angle gets a note. The two-solution check runs
-on the first pass only. The option needs two distinct angles and costs one
-more solve per angle. A difference means that the steady solution depends
-on the direction of the sweep: the two values are two states of the same
-equations, not an error. The option is on `solve_viscous` only:
-`solve_viscous_batch` and `solve_viscous_flapped` do not take it.
+A differing pair gets the graded two-solution rule on both rows in
+`details["two_solutions"]`: UNRELIABLE above `max(1 % of the value, the
+absolute floor)` for Cl, Cd or Cm, else MODERATE with the spread as an
+uncertainty. The descending pair merges with an existing two-solution
+record when it is the same root; a new root is added to that record. One
+note per root stays in the reason. The angle lists and entries are
+rounded to 12 decimal places to remove radian conversion noise. The
+two-solution check runs on the first pass only. The option needs two
+distinct angles and costs one more solve per angle. A difference means
+that the steady solution depends on the direction of the sweep: the two
+values are two states of the same equations, not an error. The option is
+on `solve_viscous` only: `solve_viscous_batch` and
+`solve_viscous_flapped` do not take it.
 
 ## Transition near the leading edge
 

@@ -3794,17 +3794,33 @@ def solve_viscous(
     hysteresis : bool
         False (default): one pass over the conditions, as today. True: a
         second pass solves every condition again, in descending angle
-        order, started from the result at the highest angle, and keeps it
-        as the down branch. Only the V1 lattice coupling (model ``"vlm"``
-        or ``"llt"``) supports it; the panel method and V2 raise
+        order, started from the result at the highest angle, or from the
+        highest converged lower result when the top did not converge, and
+        keeps it as the down branch. Only the V1 lattice coupling (model
+        ``"vlm"`` or ``"llt"``) supports it; the panel method and V2 raise
         ValueError. The returned results stay those of the first pass, in
-        the input order. ``details["hysteresis"]`` of each result gives the
-        down branch's CL, CDi and Cm, their difference to the up branch, a
-        ``differ`` flag (True when both branches converged and the
-        absolute CL difference is
-        above :data:`BRANCH_CL_DIFFERENCE`) and the angle range [deg] of
-        the differing conditions. A note gives the same data. The option
-        needs two conditions and costs one more solve per condition.
+        the input order. ``details["hysteresis"]`` of each result, up and
+        down, has the common schema: ``branch``, ``other`` (CL, CDi, Cm,
+        converged and alpha_deg of the other branch), signed
+        ``difference`` (other minus this branch), ``differ`` (True when both
+        branches converged and the absolute CL difference is above
+        ``tolerance`` = :data:`BRANCH_CL_DIFFERENCE`), ``range_deg``,
+        ``differing_deg`` (the list of differing angles [deg]),
+        ``start`` (``"top"`` or ``"cold"``) and ``other_result`` (the full
+        other-branch result). A differing pair sets ``post_stall_branch``
+        on both branches, adds the down root to ``details["branches"]`` when
+        new, keeps one record per root and puts the note into the trust
+        warnings. With one condition no descending pass runs and the result
+        carries a note. The option needs at least two conditions and costs
+        one more solve per condition. For negative angles the first pass
+        already runs downward from 0 deg, so the descending pass does not
+        explore a negative-stall loop. With a non-zero
+        ``SolverSettings.asymmetric_seed`` (public unit deg, range [0, 1))
+        the lattice coupling starts from
+        ``delta_i += s sign(y_i)`` on the full map and applies the offset
+        to every case of a seeded pass except the exact top start of the
+        down branch; each seeded result reports ``details["asymmetry"]``
+        and a note. The default zero seed leaves the results unchanged.
 
     Returns
     -------
