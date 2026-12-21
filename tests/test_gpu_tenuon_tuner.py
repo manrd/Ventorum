@@ -65,6 +65,7 @@ def gpu_doubles(monkeypatch, config_dir):
     monkeypatch.setattr(ts, "tenuon_capabilities", lambda: _record()["capabilities"])
     monkeypatch.setattr(gpu, "tenuon_available", lambda: (True, None))
     monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: ("ok", None, _record()))
+    monkeypatch.setattr(gpu, "check_tenuon_parity", lambda families=None, device=None, record=True: _report(True))
     return state
 
 
@@ -106,6 +107,7 @@ def test_tuner_tenuon_without_warp_keeps_torch_on_a_tie(monkeypatch, config_dir)
     monkeypatch.setattr(ts, "tenuon_capabilities", lambda: _record()["capabilities"])
     monkeypatch.setattr(gpu, "tenuon_available", lambda: (True, None))
     monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: ("ok", None, _record()))
+    monkeypatch.setattr(gpu, "check_tenuon_parity", lambda families=None, device=None, record=True: _report(True))
     say = []
     choice, meas = tuner._measure_kernel_backend(True, say.append)
     assert choice == "torch" and set(meas["seconds"]) == {"torch", "tenuon"}
@@ -114,17 +116,42 @@ def test_tuner_tenuon_without_warp_keeps_torch_on_a_tie(monkeypatch, config_dir)
 
 
 def test_tuner_tenuon_not_timed_when_parity_failed(gpu_doubles, monkeypatch):
-    """A failed parity record keeps Tenuon out of the timings and gives the reason."""
+    """The tuner measures again after a failed record: a failed check keeps Tenuon out of the timings."""
     say = []
     state = gpu_doubles
+    calls = []
+
+    def recheck(families=None, device=None, record=True):
+        calls.append(record)
+        return _report(False)
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", recheck)
     monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: (
         "failed", "Tenuon is not chosen: the parity check of this machine failed.", _record(ok=False)))
     state["times"] = {"warp": 1.0, "torch": 2.0, "tenuon": 0.1}
     choice, meas = tuner._measure_kernel_backend(True, say.append)
+    assert calls == [False]
     assert choice == "warp"
     assert set(meas["seconds"]) == {"warp", "torch"}
-    assert "parity check" in meas["tenuon_reason"]
+    assert "lattice.normal_free" in meas["tenuon_reason"]
     assert meas["tenuon_record"]["parity"] == "failed"
+
+
+def test_tuner_remeasures_and_returns_the_new_record(gpu_doubles, monkeypatch):
+    """A tuner measurement runs the parity check even when an ok record is stored."""
+    say = []
+    calls = []
+
+    def recheck(families=None, device=None, record=True):
+        calls.append(record)
+        return _report(True)
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", recheck)
+    monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: ("ok", None, _record(True)))
+    choice, meas = tuner._measure_kernel_backend(True, say.append)
+    assert calls == [False]
+    assert choice == "tenuon"
+    assert meas["tenuon_record"]["parity"] == "ok"
 
 
 @pytest.mark.parametrize("error", [RuntimeError("CUDA error: out of memory"), ValueError("bad shape")])
@@ -221,6 +248,9 @@ def test_tuner_stores_the_tenuon_record_in_the_profile(monkeypatch, tmp_path):
     monkeypatch.setattr(vt, "analyze", lambda ac, alpha_deg, settings: alpha_deg)
     monkeypatch.setattr(vt, "analyze_sweep", lambda ac, alphas, settings, n_jobs: n_jobs)
     monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)
+    prof.save_profile({"schema": prof.SCHEMA_VERSION, "fingerprint": "test",
+                       "settings": {"gpu": {"tenuon": _record(False)}}, "measurements": {}})
+    prof.reset_profile_cache()
     data = tuner.tune_machine(quick=True, save=True, verbose=False)
     assert data["settings"]["gpu"]["tenuon"] == record
     assert data["measurements"]["gpu_tenuon_parity"] == record

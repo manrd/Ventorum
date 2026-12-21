@@ -548,6 +548,42 @@ def test_gpu_parity_file_write_failure_keeps_memory(tenuon_env, monkeypatch, tmp
     assert not (tmp_path / "machine_profile.json").exists()
 
 
+def test_gpu_failed_parity_record_file_saved_and_reused(tenuon_env, monkeypatch, tmp_path):
+    """A failed GPU check without a profile is saved in tenuon_parity.json and refused with its reason."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    failed = _ok_report(meta, ok=False)
+    record = tenuon_parity.record_tenuon_parity(failed)
+    parity_path = tmp_path / "tenuon_parity.json"
+    assert not (tmp_path / "machine_profile.json").exists()
+    assert profile_mod.active_profile() is None
+    entry = json.loads(parity_path.read_text(encoding="utf-8"))["gpu"]
+    assert entry["fingerprint"] == "test-fingerprint"
+    assert entry["record"] == record
+    assert record["parity"] == "failed"
+    assert record["families"]["lattice"] is False
+    assert record["errors"] == failed["errors"]
+
+    # A new process reuses the matching failed record and never runs the check again.
+    profile_mod.reset_profile_cache()
+    state, reason, found = gpu._tenuon_record_state()
+    assert state == "failed" and "failed" in reason and found == record
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append(record)
+        return failed
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    with pytest.raises(ValueError, match="lattice.normal_free"):
+        gpu.set_kernel_backend("tenuon")
+    assert calls == []
+    assert gpu.get_kernel_backend() == "auto"
+
+
 def test_step_backend_routes_the_tenuon_lattice_steps(tenuon_env, monkeypatch):
     """Only the float64 lattice steps without leg chains use Tenuon; the others use the fallback backend."""
     from ventorum.gpu import engine

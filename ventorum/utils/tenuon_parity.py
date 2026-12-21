@@ -543,6 +543,7 @@ _CHECKS: dict[str, Callable[[], float]] = {
 _TOL: dict[str, float] = {name: _tolerance(64) for name in _CHECKS}
 
 _last_record: dict[str, Any] | None = None
+_last_failed: dict[str, Any] | None = None
 _parity_local = threading.local()
 
 
@@ -653,6 +654,23 @@ def _record_for_storage(record: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _failed_reason(record: dict[str, Any]) -> str:
+    """Return the saved failure reason of *record*, or its computed failure text."""
+    reason = record.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason
+    return failure_text(record)
+
+
+def _matching_failed(record: Any, result: Any) -> dict[str, Any] | None:
+    """Return the failed payload of *record* when it matches *result*, or None."""
+    if not isinstance(record, dict) or record.get("parity_ok") is not False:
+        return None
+    if not _record_matches(record, result):
+        return None
+    return _record_for_storage(record)
+
+
 def _save_active_profile(record: dict[str, Any]) -> bool:
     """Store the parity record in the active profile file when one exists (schema 4 keys)."""
     from ventorum.hardware import profile
@@ -667,12 +685,16 @@ def _save_active_profile(record: dict[str, Any]) -> bool:
     if not isinstance(settings, dict) or not isinstance(measurements, dict):
         return False
     payload = _record_for_storage(record)
-    settings["tenuon"] = {
+    summary = {
         "parity_ok": bool(payload["parity_ok"]),
         "capability_key": payload["capability_key"],
         "version": payload["version"],
         "checks": list(payload["checks"]),
     }
+    if not payload["parity_ok"]:
+        summary["failed"] = dict(payload.get("failed", {}))
+        summary["reason"] = _failed_reason(payload)
+    settings["tenuon"] = summary
     measurements["tenuon"] = payload
     try:
         profile.save_profile(raw)
@@ -720,7 +742,7 @@ def ensure_parity() -> dict[str, Any]:
         When Tenuon is not available, or when the parity check fails. The
         message includes the measured relative errors of each failed check.
     """
-    global _last_record
+    global _last_record, _last_failed
     from ventorum.hardware import profile
     from ventorum.utils import tenuon as tp
 
@@ -737,15 +759,36 @@ def ensure_parity() -> dict[str, Any]:
             _last_record = cand
             return cand
         measurements = prof.get("measurements") if isinstance(prof.get("measurements"), dict) else {}
-        cand = measurements.get("tenuon")
-        if _record_valid(cand):
-            _last_record = cand
-            return cand
+        cand_m = measurements.get("tenuon")
+        if _record_valid(cand_m):
+            _last_record = cand_m
+            return cand_m
+        for candidate in (cand_m, cand):
+            failed = _matching_failed(candidate, result)
+            if failed is not None:
+                _last_failed = failed
+                raise ValueError(
+                    "The tenuon parity check failed on this machine: " + _failed_reason(failed)
+                )
+        if _last_failed is not None and _matching_failed(_last_failed, result) is not None:
+            raise ValueError(
+                "The tenuon parity check failed on this machine: " + _failed_reason(_last_failed)
+            )
     else:
+        if _last_failed is not None and _matching_failed(_last_failed, result) is not None:
+            raise ValueError(
+                "The tenuon parity check failed on this machine: " + _failed_reason(_last_failed)
+            )
         cand = _store.load_entry("cpu", result.version, result.capability_key)
         if _record_valid(cand):
             _last_record = cand
             return cand
+        failed = _matching_failed(cand, result)
+        if failed is not None:
+            _last_failed = failed
+            raise ValueError(
+                "The tenuon parity check failed on this machine: " + _failed_reason(failed)
+            )
     if getattr(_parity_local, "running", False):
         raise RuntimeError("The Tenuon parity check is already in progress.")
     _parity_local.running = True
@@ -754,28 +797,56 @@ def ensure_parity() -> dict[str, Any]:
     finally:
         _parity_local.running = False
     if not record["parity_ok"]:
+        payload = _record_for_storage(record)
+        _last_failed = payload
+        _save_record(payload)
         raise ValueError(
-            "The tenuon parity check failed on this machine: " + failure_text(record)
+            "The tenuon parity check failed on this machine: " + _failed_reason(payload)
         )
     _last_record = record
+    _last_failed = None
     _save_record(record)
     return record
 
 
 def remember(record: Any) -> bool:
-    """Keep *record* as the valid parity record of this process if it is valid.
+    """Keep *record* as the parity record of this process when it matches this build.
 
-    Return True when the record is valid for the current capability set.
+    A matching ok record is kept for reuse and returns True. A matching failed
+    record is kept to refuse the selection without a new check and returns
+    False.
+
+    Parameters
+    ----------
+    record : dict or None
+        Parity record from the check.
+
+    Returns
+    -------
+    bool
+        True when *record* is a valid ok record for the current capability set.
     """
-    global _last_record
-    if _record_valid(record):
+    global _last_record, _last_failed
+    if not isinstance(record, dict):
+        return False
+    from ventorum.utils import tenuon as tp
+
+    result = tp.probe()
+    if not result.ok or not _record_matches(record, result):
+        return False
+    if record.get("parity_ok") is True:
         _last_record = record
+        _last_failed = None
         return True
+    if record.get("parity_ok") is False:
+        _last_failed = _record_for_storage(record)
+        _last_record = None
     return False
 
 
 def reset_cache() -> None:
-    """Forget the in-process parity record and the parity file cache (for tests and tools)."""
-    global _last_record
+    """Forget the in-process parity records and the parity file cache (for tests and tools)."""
+    global _last_record, _last_failed
     _last_record = None
+    _last_failed = None
     _store.reset_cache()

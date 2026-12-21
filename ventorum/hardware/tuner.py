@@ -204,8 +204,7 @@ def _tenuon_gate(refresh: bool = False) -> dict[str, Any]:
             "seconds": 0.0,
         }
     ok = bool(record.get("parity_ok"))
-    if ok:
-        tup.remember(record)
+    tup.remember(record)
     _tenuon_gate_cache = {
         "available": True,
         "version": result.version,
@@ -235,6 +234,9 @@ def _tenuon_profile_keys(gate: dict[str, Any]) -> tuple[dict[str, Any], dict[str
         "version": gate.get("version"),
         "checks": list(gate.get("checks", [])),
     }
+    if not settings["parity_ok"]:
+        settings["failed"] = dict(gate.get("failed", {}))
+        settings["reason"] = gate.get("reason")
     measurements = dict(gate)
     return settings, measurements
 
@@ -861,35 +863,31 @@ def _measure_kernel_backend(quick: bool, say) -> tuple[str | None, dict[str, Any
         from ventorum.gpu import tenuon_parity
         from ventorum.gpu.tenuon_support import tenuon_capabilities, tenuon_metadata
 
-        state, state_reason, record = gpu._tenuon_record_state()
-        if state in ("missing", "stale"):
-            try:
-                report = gpu.check_tenuon_parity(record=False)
-                record = tenuon_parity.parity_record(report)
-            except Exception as exc:  # noqa: BLE001 - a failed check only skips Tenuon
-                tenuon_note = f"Tenuon parity check failed ({type(exc).__name__})."
-                record = None
-                report = None
-            if record is not None:
-                meta = tenuon_metadata()
-                if (record.get("capabilities") != tenuon_capabilities() or record.get("gpu") != meta.get("gpu")
-                        or record.get("parity") != "ok"):
-                    state = "failed"
-                else:
-                    state = "ok"
-                if state != "ok":
-                    detail = "; ".join(str(e) for e in record.get("errors", [])[:2])
-                    if not detail and report is not None:
-                        detail = "; ".join(str(e) for e in report.get("errors", [])[:2])
-                    tenuon_note = "Tenuon parity check failed" + (f": {detail}" if detail else ".")
-        if state == "ok" and isinstance(record, dict):
+        record = None
+        report = None
+        try:
+            report = gpu.check_tenuon_parity(record=False)
+            record = tenuon_parity.parity_record(report)
+        except Exception as exc:  # noqa: BLE001 - a failed check only skips Tenuon
+            tenuon_note = f"Tenuon parity check failed ({type(exc).__name__})."
+            record = None
+        if isinstance(record, dict):
+            meta = tenuon_metadata()
+            ok_record = (
+                record.get("capabilities") == tenuon_capabilities()
+                and record.get("gpu") == meta.get("gpu")
+                and record.get("parity") == "ok"
+            )
             tenuon_record = record
-            candidates.append("tenuon")
-        else:
-            if tenuon_record is None and isinstance(record, dict):
-                tenuon_record = record
-            if tenuon_note is None:
-                tenuon_note = state_reason or "Tenuon is not chosen."
+            if ok_record:
+                candidates.append("tenuon")
+            else:
+                detail = "; ".join(str(e) for e in record.get("errors", [])[:2])
+                if not detail and report is not None:
+                    detail = "; ".join(str(e) for e in report.get("errors", [])[:2])
+                tenuon_note = "Tenuon parity check failed" + (f": {detail}" if detail else ".")
+        elif tenuon_note is None:
+            tenuon_note = "Tenuon is not chosen."
     if not warp_ok and "tenuon" not in candidates:
         reason = gpu._check_warp()[1] or "NVIDIA Warp cannot run"
         say(f"gpu    kernels: torch (NVIDIA Warp cannot run, not measured: {reason})")
@@ -1759,6 +1757,7 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True, *
         if verbose:
             print(message, flush=True)
 
+    reset_tenuon_gate()
     t_start = time.perf_counter()
     hw = scan_hardware(detect_gpu=True)
     classes = ["small", "medium"] if quick else ["small", "medium", "large"]
