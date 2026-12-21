@@ -1038,7 +1038,12 @@ An other solution that fails an acceptance test is recorded as
 
 That work is not part of the public work
 counters. It can be a large part of the cost of a closed sharp-edge solve
-(the check solves the case at least once more). A polar sweep keeps the
+(the check solves the case at least once more). The check and the
+opened-edge solve together have a total work limit `two_solution_work_limit`
+= `2 * (work_budget + min(warm, work_budget))`, with `warm` the longest
+warm path of `SUBSTEP_DEPTH` halvings; the check uses this limit and the
+opened-edge solve gets the rest. This is the allowance that the agent
+airfoil tool reserves per angle. A polar sweep keeps the
 solution of the continuation from the neighbouring angle. The live 2D
 polar source keeps a flagged angle with that solution: the polar field
 `two_solution_rating` holds the rating of each flagged angle

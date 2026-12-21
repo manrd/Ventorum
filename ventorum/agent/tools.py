@@ -6302,8 +6302,12 @@ def _check_airfoil_work(
 ) -> None:
     """Check the work at the requested angles, then include the longest continuation path.
 
-    ``sharp`` (a closed sharp trailing edge) adds the angle work budget of the
-    two-solution check, which runs at every converged angle of such an edge.
+    ``sharp`` (a closed sharp trailing edge) adds the work allowance of the
+    two-solution check and of the opened-edge solve, which run at every
+    converged angle of such an edge. Together they run with a total work
+    limit of :func:`ventorum.panel2d.viscous.two_solution_work_limit`
+    (twice the work budget plus the warm-path allowance), so the reserved
+    allowance is an upper bound for their work.
     """
     if source == "xfoil":
         per_angle = max_iter * n_panels**2
@@ -6317,11 +6321,13 @@ def _check_airfoil_work(
         # The false-branch restart has its own angle budget.
         iterations = viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)
         if sharp:
-            # The two-solution check has its own angle work budget, and so has
-            # the minimally opened section that it solves after a flag (the
-            # worst case: every angle is flagged). Each of them can also run
-            # a continuation path, as the primary solve does.
-            iterations += 2 * (viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET))
+            # The two-solution check and the minimally opened section that it
+            # solves after a flag each run with a total work limit of
+            # two_solution_work_limit (the work budget plus the warm-path
+            # allowance); the check long-path cap is inside that limit. The
+            # worst case is a flag at every angle, so reserve both limits.
+            iterations += viscous.two_solution_work_limit(
+                max_iter, viscous.StopRules(work_budget=viscous.WORK_BUDGET))
         if steps:
             # Each of the two wake weights can require a cold start (three
             # initial states) and a separate budget for each path step.

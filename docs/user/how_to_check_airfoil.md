@@ -209,7 +209,9 @@ flagged angle (a table has no rating field).
 The check finds a second solution only when the tried route reaches it. It
 cannot prove that a solution is unique. Its work is in
 `details["two_solutions"]["check_work"]`, not in the public work counters,
-and it can be a large part of the cost of a closed sharp-edge solve. See
+and it can be a large part of the cost of a closed sharp-edge solve. The
+check and the opened-edge solve together are bounded by the allowance that
+the agent airfoil tool reserves. See
 {doc}`/theory/panel2d_viscous` for the tolerance and the evidence.
 
 ## Inspect a sparse section

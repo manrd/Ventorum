@@ -2149,6 +2149,43 @@ def two_solution_tolerance(tol: float) -> float:
     return max(TWO_SOLUTION_TOL, 100.0 * float(tol))
 
 
+def two_solution_work_limit(max_iter: int, rules: StopRules) -> int:
+    """Return the largest total Newton work of one angle's check and opened-edge solve [-].
+
+    The limit is the allowance that the agent work estimate reserves for
+    the two-solution check and the opened-edge solve together:
+    ``2 * (rules.work_budget + min(warm, rules.work_budget))`` with
+    ``warm = ((1 << (SUBSTEP_DEPTH + 1)) - 1) * max_iter``. The check runs
+    with this work limit (all stages included), and the opened-edge solve
+    gets the part that the check left. Their total work therefore stays
+    inside the reserved allowance. A zero work budget removes the limits
+    and gives 0.
+
+    Parameters
+    ----------
+    max_iter : int
+        Stage iteration limit of one Newton solve [-].
+    rules : StopRules
+        Stop rules of the solve (its work budget is used).
+
+    Returns
+    -------
+    int
+        Largest total Newton iterations of one check and one opened-edge
+        solve at one angle [-], or 0 when the work budget is off.
+    """
+    budget = int(rules.work_budget)
+    if budget <= 0:
+        return 0
+    warm = ((1 << (SUBSTEP_DEPTH + 1)) - 1) * int(max_iter)
+    return 2 * (budget + min(warm, budget))
+
+
+def _limited_rules(rules, limit: int):
+    """Return (rules with work_budget=limit, True) or (rules, False) when limit is off."""
+    return (rules, False) if int(limit) <= 0 else (replace(rules, work_budget=int(limit)), True)
+
+
 def _solutions_differ(first, second, tolerance: float = TWO_SOLUTION_TOL) -> bool:
     """Return True when one of Cl, Cd or Cm differs by more than *tolerance* [-]."""
     gap = [abs(float(second[key]) - float(first[key])) for key in ("Cl", "Cd", "Cm")]
@@ -2543,7 +2580,10 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
         return
     alpha = float(row["alpha"])
     tolerance = two_solution_tolerance(tol)
-    ctl = _AngleWork(alpha, rules)
+    total_limit = two_solution_work_limit(max_iter, rules)
+    check_rules, bounded = _limited_rules(rules, total_limit)
+    ctl = _AngleWork(alpha, check_rules)
+    ctl.long_path = bounded
     other_setup = other = None
     try:
         if warm_from is not None:
@@ -2591,10 +2631,14 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
                                                  Cm=float(other_row["Cm"]))})
         return
     _flag_two_solutions(row, other_row, _start_route(warm_from), other_route, ctl.counters(), tolerance)
-    _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache)
+    spent = int(ctl.counters()["newton_iterations"])
+    opened_limit = None if total_limit <= 0 else max(0, total_limit - spent)
+    _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache,
+                       work_limit=opened_limit)
 
 
-def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache) -> None:
+def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache,
+                       work_limit: int | None = None) -> None:
     """Solve the minimally opened section of a flagged angle and record it (in place).
 
     The minimally opened section has a gap just above
@@ -2636,16 +2680,35 @@ def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, 
     cache : dict
         Copy of the sweep cache of the primary solve. The opened solves use it
         and cannot store a start value for the next primary angle.
+    work_limit : int or None, optional
+        Newton-iteration limit of the opened solve [-]. None uses
+        :func:`two_solution_work_limit` of the given rules. Zero records a
+        failed opened solve (the check used the combined allowance).
     """
     entry = row["details"]["two_solutions"]
     alpha = float(row["alpha"])
     opened = open_trailing_edge(setup.sys.nodes_ref)
     route = _start_route(warm_from)
-    ctl = _AngleWork(alpha, rules)
+    skip_reason = None
+    if int(rules.work_budget) <= 0:
+        limit = 0
+    elif work_limit is None:
+        limit = two_solution_work_limit(max_iter, rules)
+    else:
+        limit = max(0, int(work_limit))
+    if int(rules.work_budget) > 0 and limit <= 0:
+        opened_rules, bounded = rules, False
+        skip_reason = "the two-solution check allowance was used up before the opened-edge solve"
+    else:
+        opened_rules, bounded = _limited_rules(rules, limit)
+    ctl = _AngleWork(alpha, opened_rules)
+    ctl.long_path = bounded
     record = {"gap": OPENED_EDGE_GAP, "route": route}
     result = opened_setup = None
-    reason = None
+    reason = skip_reason
     try:
+        if skip_reason is not None:
+            raise _BudgetUsedUp()
         contact = ground_contact(opened, alpha, kw)
         if contact is not None:
             reason = contact
@@ -2666,7 +2729,8 @@ def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, 
                     result = _solve_one(opened_setup, warm_state(opened_setup, seed_setup, seed.state),
                                         tol, max_iter, 1.0, bk, ctl)
     except (_BudgetUsedUp, _StageBudgetUsedUp):
-        reason = f"the work budget of {rules.work_budget} Newton iterations was used up"
+        if skip_reason is None:
+            reason = f"the work budget of {opened_rules.work_budget} Newton iterations was used up"
     except (cp.WakeGroundError, ValueError, *vii.linalg_errors((bk or _NUMPY)["xp"])) as exc:
         reason = str(exc) or type(exc).__name__
     if result is not None and result.converged:
