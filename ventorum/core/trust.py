@@ -302,6 +302,18 @@ PANEL3D_OUTER_STRIP_GROUND_NOTE = (
     "resolved (sharp-edge feature); CL and Cm are not affected by more than the mesh error."
 )
 
+#: Trust note of a 3D panel solve with slender bodies: the bodies carry pressure loads only [-].
+PANEL3D_BODY_NO_WAKE_NOTE = (
+    "The body has no wake in this card: the Trefftz induced drag of the configuration is computed "
+    "from the lifting-surface wake only."
+)
+
+#: Trust note of a 3D panel solve with slender bodies: the body carry-over is not modelled [-].
+PANEL3D_BODY_CARRYOVER_NOTE = (
+    "Body carry-over at a junction is not modelled: a body in a 3D panel solve must be clear of "
+    "every lifting surface, and the panels of the body carry pressure loads only."
+)
+
 #: Dihedral root thickness scaling trust warning [-].
 PANEL3D_ROOT_SCALE_WARNING = (
     "The root thickness scaling is not verified above 75 deg dihedral (lift can change by more than 10 %)."

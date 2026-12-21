@@ -97,6 +97,8 @@ from ventorum.core.datatypes import (
     SpanwiseResult,
 )
 from ventorum.core.trust import (
+    PANEL3D_BODY_CARRYOVER_NOTE,
+    PANEL3D_BODY_NO_WAKE_NOTE,
     PANEL3D_FAR_FIELD_FREE_AIR_NOTE,
     PANEL3D_FAR_FIELD_GROUND_NOTE,
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
@@ -138,7 +140,7 @@ from ventorum.panel3d.mesh import (
 from ventorum.panel3d import cache as panel_cache
 from ventorum.panel3d import solver as panel_solver_module
 from ventorum.panel3d.cache import CachedGeometry
-from ventorum.panel3d.post import _condition_arrays
+from ventorum.panel3d.post import _condition_arrays, integrate_component_loads
 from ventorum.panel3d.solver import PanelResult, PanelSolver
 from ventorum.solvers.base import BaseSolver
 from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
@@ -158,6 +160,8 @@ _TRUST_NOTES_NO_WARN = {
     PANEL3D_FAR_FIELD_GROUND_NOTE,
     PANEL3D_FAR_FIELD_FREE_AIR_NOTE,
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
+    PANEL3D_BODY_NO_WAKE_NOTE,
+    PANEL3D_BODY_CARRYOVER_NOTE,
 }
 
 #: Default chordwise panel count per surface [-]. A mesh-error study of the
@@ -2636,6 +2640,8 @@ class PanelMethodSolver(BaseSolver):
                         h_min = check_ground_clearance(full_mesh.nodes, gnd.normal, gnd.offset)
                         clearance[key] = h_min, float(np.min(gnd.height(endpoints) / chords))
             results: list[SolverResult] = []
+            component_names = [surf.name for surf in ac.surfaces] + [body.name for body in ac.bodies]
+            component_kinds = ["surface"] * len(ac.surfaces) + ["body"] * len(ac.bodies)
             # Mesh convergence and local pressure limits give notes without a penalty.
             convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
             convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, section_coords_by_surface,
@@ -2699,6 +2705,10 @@ class PanelMethodSolver(BaseSolver):
 
                 if getattr(mesh, "root_scale_warning", False):
                     all_notes.append(PANEL3D_ROOT_SCALE_WARNING)
+                if has_bodies:
+                    for msg in (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE):
+                        if msg not in all_notes:
+                            all_notes.append(msg)
                 all_notes.extend(m for m in convergence_notes if m not in all_notes)
                 h_over_c = None if h_min is None else h_min / max_chord
 
@@ -2780,6 +2790,24 @@ class PanelMethodSolver(BaseSolver):
                     "dispatch": dict(dispatch),
                     "panel": panel_options,
                 }
+                if has_bodies:
+                    full_geom = solver._full_geom
+                    cp_solved = np.asarray(p_res.cp, dtype=float)
+                    cp_full = np.concatenate([cp_solved, cp_solved]) if solver.mesh.half else cp_solved
+                    result.details["component_loads"] = integrate_component_loads(
+                        cp_full,
+                        full_geom.area,
+                        full_geom.normal,
+                        full_geom.far_centre,
+                        np.asarray(solver._full_mesh.component, dtype=int),
+                        component_names,
+                        component_kinds,
+                        cond,
+                        float(s_ref),
+                        float(b_ref),
+                        float(c_ref),
+                        rp,
+                    )
                 result.details["dispatch"].update({
                     "ground_solver": cfg.ground_solver,
                     "ground_solver_reason": cfg.ground_solver_reason,
