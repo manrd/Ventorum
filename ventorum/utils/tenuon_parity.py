@@ -4,9 +4,10 @@
 The tuner may choose Tenuon only after this check has passed on the machine.
 A manual Tenuon selection without a valid record runs this check once, stores
 the record in the active machine profile (schema 4, ``settings["tenuon"]`` and
-``measurements["tenuon"]``) and refuses the selection with the measured
-errors if a kernel fails. A record is valid only for the same capability set
-and the same list of checks.
+``measurements["tenuon"]``) or in ``tenuon_parity.json`` without an active
+profile, and refuses the selection with the measured errors if a kernel
+fails. A failed record is stored and reused. A record is valid only for the
+same capability set and the same list of checks.
 """
 
 from __future__ import annotations

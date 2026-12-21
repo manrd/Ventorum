@@ -7,8 +7,9 @@ and compares the Tenuon results with the Ventorum numpy reference kernels
 report with the largest error of every case, the tolerance table and the
 capability set of the installed Tenuon build. :func:`record_tenuon_parity`
 writes the report summary into the machine profile (keys ``gpu.tenuon`` of
-schema 4); the GPU kernel choice accepts Tenuon only with an ok record of the
-installed capability set and the current GPU.
+schema 4) when one is active, or into ``tenuon_parity.json`` in the
+configuration folder otherwise. The GPU kernel choice accepts Tenuon only
+with an ok record of the installed capability set and the current GPU.
 """
 
 from __future__ import annotations

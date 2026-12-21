@@ -233,6 +233,11 @@ a minor version can change a public interface.
 
 ### Added
 
+- `Panel2DResult` has a new optional `details` dict field (empty by default).
+  The 2D panel inviscid and viscous results record
+  `details["dispatch"] = {"backend": "tenuon"}` only when a 2D panel Tenuon
+  kernel ran in the solve; other results have no `dispatch` entry. The other
+  result fields do not change.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
@@ -504,6 +509,12 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Without an active machine profile, the CPU and GPU Tenuon parity records
+  are stored in `tenuon_parity.json` in the Ventorum configuration folder
+  instead of memory only or a new minimal machine profile. A failed check is
+  saved and reused until `ventorum-tune` runs again or the file is deleted;
+  the tuner always measures again and replaces the record. Results do not
+  change.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,

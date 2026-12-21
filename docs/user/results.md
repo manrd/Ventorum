@@ -52,6 +52,10 @@ At `detail_level="full"`, each agent tool that runs a lattice solve gives the ke
 
 `batch_evaluate` has no `detail_level` input, so it gives no dispatch record.
 
+## 2D panel results
+
+`Panel2DResult` (the inviscid 2D panel result) has an optional `details` dict field (empty by default). `ViscousResult` has its `details` dict (a list of dicts, one per angle, for an array of angles). When a 2D panel Tenuon kernel ran in the solve, `details["dispatch"]` is `{"backend": "tenuon"}` (in each per-angle dict for `ViscousResult` with an angle array). Otherwise there is no `dispatch` key and a new `Panel2DResult.details` stays empty. The other result fields do not change.
+
 
 ## Trust score
 

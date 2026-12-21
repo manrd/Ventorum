@@ -685,7 +685,8 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
         PyTorch device of the cases. None uses the current CUDA device.
     record : bool, optional
         If True (default), write the parity record to ``settings.gpu.tenuon``
-        of the machine profile.
+        of the active machine profile, or to ``tenuon_parity.json`` in the
+        configuration folder when no profile is active.
 
     Returns
     -------
@@ -705,9 +706,10 @@ def set_kernel_backend(name: str) -> None:
     """Select the kernel backend of the GPU pipelines: ``"auto"``, ``"warp"``, ``"torch"`` or ``"tenuon"``.
 
     Tenuon is an optional GPU kernel set. A manual ``"tenuon"`` selection
-    runs the parity check once when the machine profile has no valid parity
-    record for the installed Tenuon capability set and this GPU, records the
-    result, and refuses with the measured errors when the check fails.
+    runs the parity check once when there is no valid parity record for the
+    installed Tenuon capability set and this GPU, records the result in the
+    active profile or in ``tenuon_parity.json``, and refuses with the
+    measured errors when the check fails. A matching failed record is reused.
 
     Raises
     ------
