@@ -493,6 +493,20 @@ symmetric.
 | nonlinear | 11 | 88 |
 | panel3d | 4 | 32 |
 
+On the GPU path the dense arrays have the element size of the selected
+precision: 4 bytes in float32 and 8 bytes in float64 (`GPU_PRECISION_ITEMSIZE`
+in `ventorum.utils.validation`). The GPU device term of the estimate is:
+
+| solver | GPU float32 bytes per n^2 | GPU float64 bytes per n^2 |
+| --- | --- | --- |
+| vlm | 8 | 16 |
+| linear | 16 | 32 |
+| nonlinear | 44 | 88 |
+| panel3d | 16 | 32 |
+
+A single linear solve counts 4 arrays; the linear batch path counts 7 arrays
+(28 bytes per n^2 in float32 and 56 bytes per n^2 in float64).
+
 The counts come from the code, from the arrays that are alive together at the
 peak, not from a fit:
 
@@ -534,16 +548,16 @@ and lifting-line batches), so the stack of a batch does not grow with the
 number of cases.
 
 On a GPU solve the dense arrays live in the device memory, and their element
-size is the one of the selected precision (4 bytes in float32, 8 in float64).
-The check of such a solve therefore compares the estimate with the free device
-memory, and the warning names the device memory. The device is known when the
-device setting is forced to `"gpu"` (the check then runs at every entry point),
-and always after the GPU dispatch decision (the GPU paths check again before
-they allocate). With the `"auto"` setting the early checks use the device
-memory too when a GPU is available, because the dispatch can send the solve
-to it.
+size is the one of the selected precision (4 bytes in float32, 8 in float64,
+the device term of the table above). The check of such a solve compares this
+device term with the free device memory, and the warning names the device
+memory. The device is known when the device setting is forced to `"gpu"` (the
+check then runs at every entry point), and always after the GPU dispatch
+decision (the GPU paths check again before they allocate). With the `"auto"`
+setting the early checks use the device memory too when a GPU is available,
+because the dispatch can send the solve to it.
 
-When the free device memory is below the estimate, the GPU path does not
+When the free device memory is below the device term, the GPU path does not
 refuse the case: it warns once and solves the case on the CPU (owner decision:
 a case that needs more memory than is available is not refused). This holds
 for a GPU that the user forced too. The warning gives the estimate, the free
@@ -553,6 +567,27 @@ viscous or 3D panel result gives the same reason
 notes give the reason. The CPU result is the result of a CPU run of the same
 case. This covers the lattice, lifting-line, viscous and 3D panel solves and
 the time marches.
+
+The device term does not count the additional device caches of the lattice
+paths: the cached device lattice keeps its fixed velocity tensor in the solve
+precision, and the VLM path keeps a float64 fixed-points cache of
+72 bytes per unknown squared while that cache is at most 768 MiB (about
+275 MiB at 2,000 unknowns). Above that limit the VLM path builds no cache
+(`ventorum.utils.validation.vlm_fixed_points_bytes`).
+
+The GPU lattice paths (vlm, linear, nonlinear) and the 3D panel path also use
+host memory. The host term of a GPU solve is the constant
+`GPU_HOST_FIXED_BYTES` = 281 * 1024^2 bytes (281 MiB), the measured cold host
+peak of the one-time runtime buffers of PyTorch, CUDA, cuSOLVER and NVIDIA
+Warp (12.52 to 280.96 MiB per process over the GPU cases, rounded up). A GPU
+nonlinear solve can hand an unsettled case to the CPU (see PL-2). The CPU then
+solves one case with dense float64 arrays, so the host term of the nonlinear
+solver adds one CPU dense case of host memory: the `nonlinear` row of the
+float64 table above. The host term is compared with the physical memory (the
+total RAM) of the machine. When it is larger, Ventorum gives a
+`RuntimeWarning` with the host estimate, its parts and the limit, and the
+solve continues (warn and solve). The 3D panel path uses its own device
+estimate (`ventorum.panel3d.gpu`).
 
 ## Batch memory caps
 
