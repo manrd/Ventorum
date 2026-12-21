@@ -253,7 +253,14 @@ at the strip Reynolds number, and at the strip height when it supports ground
 effect, so its polar also changes with those inputs: live polar sources are
 refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports ground
 effect. The read along those axes is not in the differentiated chain in this
-stage, so the gradient would miss it. A
+stage, so the gradient would miss it. In ground effect a height-reading polar
+(a polar table with a height axis, or a ground-capable live polar source) also
+refuses `"alpha"` and `"reference"` with `GradientScopeError` for the vortex
+lattice and the lifting line: the ground-plane normal rotates with `alpha` and
+its offset moves with the reference point, so the VLM strip section images and
+the polar read height of both models change with those inputs, and the adjoint
+freezes that dependence in this stage. `"beta"` stays available: the ground
+normal does not depend on `beta` at zero bank. A
 non-converged state is refused. Each gradient carries a validity record in its
 notes: post-stall strips (the branch may not be unique), the table ends
 (one-sided), bridged polar gaps, extended live polars, more than one converged

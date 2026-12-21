@@ -2541,8 +2541,13 @@ def gradients(
         ``"controls"``, ``"mach"``, ``"phi"`` and the rates are refused in
         this stage. A polar table or a live polar source that varies with the
         Reynolds number refuses ``"V_inf"`` and ``"rho"``; a height axis or a
-        live polar source that supports ground effect refuses ``"h"``. The 3D
-        panel solver is refused too. A vortex lattice with
+        live polar source that supports ground effect refuses ``"h"``. In
+        ground effect such a height-reading polar also refuses ``"alpha"`` and
+        ``"reference"``: the ground-plane normal rotates with alpha and its
+        offset moves with the reference point, so the VLM strip section images
+        and the polar read height change with those inputs, and the adjoint
+        freezes that dependence in this stage. ``"beta"`` stays available at
+        zero bank. The 3D panel solver is refused too. A vortex lattice with
         ``fixed_control_points=True`` and a section lift slope other than
         2 pi is refused.
     polars : object, optional

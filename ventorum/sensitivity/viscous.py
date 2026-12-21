@@ -217,6 +217,39 @@ def _refuse_fixed_control_points(lattice: Any) -> None:
         "production matrix. Use fixed_control_points=False or a section slope of 2 pi.")
 
 
+def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ...]) -> None:
+    """Refuse alpha and reference in ground effect with a height-reading polar.
+
+    In ground effect the normal of the ground plane rotates with alpha and its
+    offset moves with the moment reference point. A polar that reads the height
+    (a polar table with a height axis, or a live polar source with ground
+    effect) gives more than the polar itself: the VLM strip section lines add
+    the section ground images to ``a_sec``, ``alpha0`` and ``alpha0_ta``, and
+    the polar read height of both models depends on the ground plane. The V1
+    adjoint freezes that dependence in this stage, so the gradient with respect
+    to alpha or reference would miss it. Beta stays available: the ground
+    normal does not depend on beta at zero bank.
+    """
+    if condition.h is None:
+        return
+    offending = [w for w in ("alpha", "reference") if w in wrt]
+    if not offending:
+        return
+    uses_height = np.asarray(state.get("uses_height", ()), dtype=bool)
+    strips = np.asarray(state.get("strips", ()), dtype=int)
+    if not uses_height.size or not bool(np.any(uses_height[strips])):
+        return
+    names = ", ".join(repr(w) for w in offending)
+    raise GradientScopeError(
+        f"The V1 adjoint does not support the input(s) {names} in ground effect when the "
+        "section polars read the height (a polar table with a height axis or a live polar "
+        "source with ground effect). The ground plane rotates with alpha and its offset moves "
+        "with the moment reference point, so the strip section images (VLM) and the polar read "
+        "height (VLM and lifting line) depend on those inputs. The V1 adjoint freezes that "
+        "dependence in this stage. Request 'beta' (the ground normal does not depend on beta at "
+        "zero bank), a polar without a height axis, or a free-air condition.")
+
+
 def _prepare_viscous(
     geometry: Any,
     condition: Any,
@@ -356,6 +389,7 @@ def _prepare_viscous(
         loads_lattice = state["loads_lattice"]
         assembly = state["assembly_lattice"]
         n_solves += 1
+    _refuse_ground_height_inputs(state, condition, wrt)
     device = _gradient_device(result)
     # The V1 adjoint runs in float64 on the device of the production solve.
     # The production coupling solve can run in float32 on the GPU; its
@@ -829,7 +863,8 @@ def _validity_notes(state: dict, rcond: float, two_variable: bool,
         "coupling Jacobian at the converged corrections.",
         "The section relation and the correction column use central differences of the production "
         "functions on the perturbed lattice; the polar selection is frozen at the converged state, "
-        "and live polar sources are refused for V_inf, rho and ground-supported h.",
+        "and live polar sources are refused for V_inf, rho and ground-supported h. In ground "
+        "effect, a height-reading polar also refuses alpha and reference.",
         f"The gradient runs in float64; the production coupling solve ran in {precision_primal} "
         f"on the {where}.",
     ]

@@ -303,8 +303,15 @@ with a height axis of more than one entry refuses `"h"`. A live polar source (a
 and at the strip height when it supports ground effect, so live polar sources
 are refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports
 ground effect. The read along those axes is not in the differentiated chain in
-this stage, so the gradient would miss it. The other inputs stay available with
-such a table or source.
+this stage, so the gradient would miss it. In free air the other inputs stay
+available with such a table or source. In ground effect a height-reading polar
+(a polar table with a height axis, or a ground-capable live polar source) also
+refuses `"alpha"` and `"reference"` with `GradientScopeError`: the ground-plane
+normal rotates with `alpha` and its offset moves with the reference point, so
+the VLM strip section images and the polar read height of the vortex lattice
+and the lifting line change with those inputs, and that dependence is frozen in
+this stage. `"beta"` stays available: the ground normal does not depend on
+`beta` at zero bank.
 
 The gradient functions differentiate the unseeded converged state: a nonzero
 `SolverSettings.asymmetric_seed` raises `GradientScopeError` (also for the inviscid

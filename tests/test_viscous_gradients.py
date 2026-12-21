@@ -401,6 +401,51 @@ def test_live_ground_polar_source_is_refused_for_height() -> None:
                      wrt=("h",), coupling="v1", polars=source)
 
 
+def height_reading_cases() -> list[tuple[str, object, LiftingSurface]]:
+    """Return (label, polars, wing) for a height-axis table and a ground-capable source."""
+    return [
+        ("table", make_polar_table(height_axis=True), make_wing()),
+        ("source", _StubGroundPolarSource(), make_source_wing()),
+    ]
+
+
+@pytest.mark.parametrize("solver_type", ["vlm", "linear"])
+@pytest.mark.parametrize("input_name", ["alpha", "reference"])
+@pytest.mark.parametrize("label, polars, wing", height_reading_cases(),
+                         ids=["height_table", "ground_source"])
+def test_height_reading_polar_refuses_ground_plane_inputs(
+        label: str, polars: object, wing: LiftingSurface, solver_type: str,
+        input_name: str) -> None:
+    """In ground effect a height-reading polar refuses alpha and reference.
+
+    The ground-plane normal rotates with alpha and its offset moves with the
+    reference point. The VLM section images and the polar read height change
+    with those inputs, and the V1 adjoint freezes that dependence: the
+    gradient would be wrong by 0.3 to 1.6 percent without a note.
+    """
+    del label
+    settings = SolverSettings(solver_type=solver_type, n_panels=12, n_chord=2)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=2.0)
+    with pytest.raises(GradientScopeError, match="ground plane") as info:
+        vt.gradients(wing, condition, settings, outputs=("CL",), wrt=(input_name,),
+                     coupling="v1", polars=polars)
+    assert input_name in str(info.value)
+
+
+@pytest.mark.parametrize("solver_type", ["vlm", "linear"])
+@pytest.mark.parametrize("label, polars, wing", height_reading_cases(),
+                         ids=["height_table", "ground_source"])
+def test_height_reading_polar_keeps_beta_in_ground_effect(
+        label: str, polars: object, wing: LiftingSurface, solver_type: str) -> None:
+    """Beta stays available in ground effect: the ground normal does not depend on beta."""
+    del label
+    settings = SolverSettings(solver_type=solver_type, n_panels=12, n_chord=2)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(2.0), h=2.0)
+    result = vt.gradients(wing, condition, settings, outputs=("CL",), wrt=("beta",),
+                          coupling="v1", polars=polars)
+    assert np.isfinite(result.jacobian["CL"]["beta"])
+
+
 @pytest.mark.parametrize("input_name", ["V_inf", "rho"])
 def test_reynolds_varying_table_is_refused(input_name: str) -> None:
     """A polar table that varies with the Reynolds number refuses V_inf and rho."""
@@ -416,15 +461,19 @@ def test_reynolds_varying_table_is_refused(input_name: str) -> None:
 
 
 def test_height_varying_table_is_refused() -> None:
-    """A polar table with a height axis refuses the height input."""
+    """A polar table with a height axis refuses h in ground effect and keeps beta."""
     table = make_polar_table(height_axis=True)
     condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=2.0)
     with pytest.raises(GradientScopeError, match="height"):
         vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("h",),
                      coupling="v1", polars=table)
+    for input_name in ("alpha", "reference"):
+        with pytest.raises(GradientScopeError, match="ground plane"):
+            vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                         wrt=(input_name,), coupling="v1", polars=table)
     result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
-                          wrt=("alpha",), coupling="v1", polars=table)
-    assert np.isfinite(result.jacobian["CL"]["alpha"])
+                          wrt=("beta",), coupling="v1", polars=table)
+    assert np.isfinite(result.jacobian["CL"]["beta"])
 
 
 def test_fixed_control_points_with_other_slope_is_refused() -> None:
