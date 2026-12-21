@@ -494,12 +494,17 @@ class TabulatedAirfoil:
         return out if np.ndim(alpha) else bool(out)
 
     def two_solution_rating_at(self, alpha: float | np.ndarray) -> str | None:
-        """Return the worst two-solution rating of the interval ends that hold *alpha* [rad].
+        """Return the worst two-solution rating of the PCHIP stencil that holds *alpha* [rad].
 
-        The table clamps a lookup outside its range to the end value, so the
-        nearest angle (the first or the last) counts there. A read exactly at
-        a knot counts that knot and the interval above it (not the interval
-        below). None when the polar has no two-solution flag near *alpha*.
+        The shape-preserving cubic (PCHIP) slope at knot k uses the values
+        at knots k-1, k and k+1. Its cubic on the interval [a_k, a_{k+1}]
+        thus uses the values at knots k-1, k, k+1 and k+2. A flagged point
+        flags every interval whose PCHIP interpolation uses it.
+
+        The table clamps a lookup outside its range to the end value, so
+        only the nearest end knot counts there. A read exactly at a knot
+        uses the interval above it (knots k-1 to k+2, not the interval
+        below). None when the polar has no two-solution flag in the stencil.
 
         Parameters
         ----------
@@ -509,20 +514,26 @@ class TabulatedAirfoil:
         Returns
         -------
         str or None
-            The worst rating (see :data:`TRUST_RATING_ORDER`) of the ends
-            of the interval that holds *alpha*, or None.
+            The worst rating (see :data:`TRUST_RATING_ORDER`) of the knots
+            of the PCHIP stencil of *alpha*, or None.
         """
         a = self._prepare_arrays()[0]
         ratings = self._prepared_two_solution
         if ratings is None or a.size == 0:
             return None
+        n = a.size
         x = np.asarray(alpha, dtype=float)
         j = np.searchsorted(a, x, side="right") - 1
         out = np.full(x.shape, None, dtype=object)
         for flat in range(x.size):
             k = int(j.flat[flat])
-            ends = [e for e in (k, k + 1) if 0 <= e < a.size]
-            values = [ratings[e] for e in ends if ratings[e] is not None]
+            if k < 0:
+                stencil = (0,)
+            elif k >= n - 1:
+                stencil = (n - 1,)
+            else:
+                stencil = [e for e in range(k - 1, k + 3) if 0 <= e < n]
+            values = [ratings[e] for e in stencil if ratings[e] is not None]
             if values:
                 out.flat[flat] = min(values, key=_rating_rank)
         return out if np.ndim(alpha) else out.item()
