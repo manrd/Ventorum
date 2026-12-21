@@ -325,6 +325,52 @@ def test_manual_tenuon_without_record_runs_the_check_once(tenuon_env, monkeypatc
     assert len(calls) == 1
 
 
+def test_env_tenuon_selection_runs_the_parity_check_on_first_use(tenuon_env, monkeypatch):
+    """A manual tenuon start value (VENTORUM_GPU_KERNELS=tenuon) runs the parity check on first use."""
+    calls = _fake_check(tenuon_env, monkeypatch, ok=True)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    monkeypatch.setattr(gpu, "_kernels", "tenuon")
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    assert len(calls) == 1 and calls[0]["record"] is True
+    # The recorded ok result is used again: no second check.
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    assert len(calls) == 1
+
+
+def test_env_tenuon_selection_failed_check_refuses_with_measured_errors(tenuon_env, monkeypatch):
+    """A manual tenuon start value refuses with the measured errors when the parity check fails."""
+    calls = _fake_check(tenuon_env, monkeypatch, ok=False)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    monkeypatch.setattr(gpu, "_kernels", "tenuon")
+    with pytest.raises(ValueError, match="4.200e-05"):
+        gpu.kernel_backend("lattice")
+    assert len(calls) == 1 and calls[0]["record"] is True
+    assert gpu.get_kernel_backend() == "tenuon"
+
+
+def test_env_tenuon_selection_without_tenuon_refuses(tenuon_env, monkeypatch):
+    """A manual tenuon start value is refused when Tenuon is not available."""
+    monkeypatch.setattr(gpu, "tenuon_available",
+                        lambda: (False, "Tenuon is not installed (optional package 'tenuon')."))
+    monkeypatch.setattr(gpu, "_kernels", "tenuon")
+    with pytest.raises(ValueError, match="Tenuon is not installed"):
+        gpu.kernel_backend("lattice")
+
+
+def test_forced_vjp_tenuon_on_gpu_falls_back_with_a_warning(tenuon_env, monkeypatch):
+    """A forced GPU Tenuon VJP backend without a GPU parity record falls back with a warning that gives the reason."""
+    from ventorum.sensitivity import kernels as K
+
+    _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    monkeypatch.setattr(K, "_HAVE_TORCH", True)
+    monkeypatch.setattr(K.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(K, "_forced", "tenuon")
+    with pytest.warns(RuntimeWarning, match="parity record"):
+        path, backend = K.resolve("auto", "cuda")
+    assert path == "kernels" and backend == "warp"
+
+
 def test_manual_tenuon_failed_check_refuses_with_measured_errors(tenuon_env, monkeypatch):
     """A failed parity check is recorded once and the selection raises with the measured errors."""
     calls = _fake_check(tenuon_env, monkeypatch, ok=False)

@@ -46,8 +46,10 @@ Kernel backends
 :func:`kernel_backend` gives the kernels of a family: ``"warp"`` (NVIDIA
 Warp, CUDA only) or ``"torch"`` (PyTorch tensor code, any PyTorch GPU).
 :func:`set_kernel_backend` (or the environment variable
-``VENTORUM_GPU_KERNELS``) selects ``"auto"`` (default), ``"warp"`` or
-``"torch"``. With ``"auto"``, the backend is the one that the tuner stored
+``VENTORUM_GPU_KERNELS``) selects ``"auto"`` (default), ``"warp"``,
+``"torch"`` or ``"tenuon"``. A manual ``"tenuon"`` selection through the
+environment variable runs the parity check on first use, as
+:func:`set_kernel_backend` does. With ``"auto"``, the backend is the one that the tuner stored
 in the machine profile (key ``"gpu"``, ``"kernels"``) when it can run, else
 Warp when Warp has a CUDA device, else PyTorch. A family that has no
 kernels in the selected backend uses the other backend, and a family that
@@ -711,13 +713,38 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
     return report
 
 
+def _ensure_manual_tenuon_selection() -> None:
+    """Check a manual Tenuon selection and run the parity check when the record is missing or stale.
+
+    Raises
+    ------
+    ValueError
+        If Tenuon cannot run or its parity check fails. The message gives
+        the reason or the measured errors.
+    """
+    ok, reason = tenuon_available()
+    if not ok:
+        raise ValueError(f"The Tenuon kernels cannot run: {reason}")
+    state, reason, record = _tenuon_record_state()
+    if state in ("missing", "stale"):
+        check_tenuon_parity(record=True)
+        state, reason, record = _tenuon_record_state()
+    if state != "ok":
+        detail = _tenuon_failure_detail(record)
+        if detail:
+            raise ValueError(f"The Tenuon parity check failed: {detail}")
+        raise ValueError(reason or "The Tenuon kernels cannot be used.")
+
+
 def set_kernel_backend(name: str) -> None:
     """Select the kernel backend of the GPU pipelines: ``"auto"``, ``"warp"``, ``"torch"`` or ``"tenuon"``.
 
     Tenuon is an optional GPU kernel set. A manual ``"tenuon"`` selection
-    runs the parity check once when the machine profile has no valid parity
-    record for the installed Tenuon capability set and this GPU, records the
-    result, and refuses with the measured errors when the check fails.
+    (also through ``VENTORUM_GPU_KERNELS=tenuon``, which runs the check on
+    first use) runs the parity check once when the machine profile has no
+    valid parity record for the installed Tenuon capability set and this
+    GPU, records the result, and refuses with the measured errors when the
+    check fails.
 
     Raises
     ------
@@ -732,18 +759,7 @@ def set_kernel_backend(name: str) -> None:
     if key == "warp" and not warp_available():
         raise ValueError(f"The Warp kernels cannot run: {_check_warp()[1]}")
     if key == "tenuon":
-        ok, reason = tenuon_available()
-        if not ok:
-            raise ValueError(f"The Tenuon kernels cannot run: {reason}")
-        state, reason, record = _tenuon_record_state()
-        if state in ("missing", "stale"):
-            check_tenuon_parity(record=True)
-            state, reason, record = _tenuon_record_state()
-        if state != "ok":
-            detail = _tenuon_failure_detail(record)
-            if detail:
-                raise ValueError(f"The Tenuon parity check failed: {detail}")
-            raise ValueError(reason or "The Tenuon kernels cannot be used.")
+        _ensure_manual_tenuon_selection()
     _kernels = key
 
 
@@ -757,10 +773,10 @@ def _preferred_backend() -> str | None:
     if not _check()[0]:
         return None
     if _kernels == "tenuon":
-        ok, _, _ = _tenuon_record_status()
-        if ok:
-            return "tenuon"
-        return "warp" if warp_available() else "torch"
+        # A manual selection through set_kernel_backend or VENTORUM_GPU_KERNELS
+        # runs the parity check on first use and refuses when the check fails.
+        _ensure_manual_tenuon_selection()
+        return "tenuon"
     if _kernels != "auto":
         if _kernels == "warp" and not warp_available():
             return "torch"

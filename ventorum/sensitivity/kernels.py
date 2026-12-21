@@ -35,6 +35,7 @@ default compiled backend: Numba on the CPU; on the GPU the backend that
 from __future__ import annotations
 
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -216,8 +217,26 @@ def tuned_backend(device: Any, n_panels: int | None) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _tenuon_gpu_reason() -> str:
+    """Return the reason why the GPU Tenuon VJP backend cannot run on this machine."""
+    if not (_HAVE_TORCH and torch.cuda.is_available()):
+        return "PyTorch finds no CUDA GPU."
+    from ventorum import gpu
+
+    ok, reason = gpu.tenuon_available()
+    if not ok:
+        return str(reason or "Tenuon is not available.")
+    state, state_reason, _ = gpu._tenuon_record_state()
+    if state != "ok":
+        return str(state_reason or "The GPU Tenuon parity record is not valid.")
+    return "Tenuon is not available on the GPU."
+
+
 def resolve(method: str, device: Any, n_panels: int | None = None) -> tuple[str, str]:
     """Return (path, backend) of a gradient call.
+
+    A forced ``"tenuon"`` backend that cannot run on the GPU falls back to
+    the default GPU backend and gives one RuntimeWarning with the reason.
 
     Parameters
     ----------
@@ -237,29 +256,36 @@ def resolve(method: str, device: Any, n_panels: int | None = None) -> tuple[str,
         raise ValueError(f"Unknown gradient method {method!r}; use one of {list(METHODS)}.")
     if method == "reference":
         return "reference", "torch"
-    forced = _forced if (_forced is not None and available(_forced, device)) else None
+    dev_gpu = _device_key(device) == "gpu"
+    forced_ok = _forced is not None and available(_forced, device)
+    forced = _forced if forced_ok else None
     if method == "kernels":
         if forced is not None and forced != "torch":
-            return "kernels", forced
-        backend = default_backend(device)
-        if backend == "torch":
-            raise ValueError(f"No compiled VJP backend is available on the device {device!r}.")
-        return "kernels", backend
-    backend = forced
-    if backend is None:
-        tuned = tuned_backend(device, n_panels)
-        if tuned == "tenuon" and _device_key(device) == "cpu":
-            from ventorum.utils import tenuon_parity as _tup
+            result = ("kernels", forced)
+        else:
+            backend = default_backend(device)
+            if backend == "torch":
+                raise ValueError(f"No compiled VJP backend is available on the device {device!r}.")
+            result = ("kernels", backend)
+    else:
+        backend = forced
+        if backend is None:
+            tuned = tuned_backend(device, n_panels)
+            if tuned == "tenuon" and not dev_gpu:
+                from ventorum.utils import tenuon_parity as _tup
 
-            if not _tup.tuned_tenuon_allowed():
-                tuned = None
-        if tuned is not None and available(tuned, device):
-            backend = tuned
-    if backend is None:
-        backend = default_backend(device)
-    if backend == "torch":
-        return "reference", "torch"
-    return "kernels", backend
+                if not _tup.tuned_tenuon_allowed():
+                    tuned = None
+            if tuned is not None and available(tuned, device):
+                backend = tuned
+        if backend is None:
+            backend = default_backend(device)
+        result = ("reference", "torch") if backend == "torch" else ("kernels", backend)
+    if _forced == "tenuon" and dev_gpu and not forced_ok:
+        warnings.warn(
+            f"The forced VJP backend 'tenuon' cannot run on the GPU ({_tenuon_gpu_reason()}); "
+            f"the gradient uses {result[1]!r} instead.", RuntimeWarning, stacklevel=2)
+    return result
 
 
 # --------------------------------------------------------------------------

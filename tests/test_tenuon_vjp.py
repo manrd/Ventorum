@@ -118,3 +118,28 @@ def test_tenuon_vjp_horseshoe_and_trefftz(tenuon_backend):
     # The VJP backend selection names Tenuon.
     assert K.available("tenuon", "cuda")
     assert K.resolve("kernels", "cuda", 40)[1] == "tenuon"
+
+
+@pytest.mark.gpu
+def test_forced_vjp_tenuon_on_gpu_without_gpu_record_warns(tmp_path, monkeypatch):
+    """set_vjp_backend('tenuon') on a CUDA call without a GPU parity record falls back with a warning."""
+    _need_tenuon()
+    pytest.importorskip("torch")
+    from ventorum.hardware import profile as prof
+    from ventorum.sensitivity import kernels as K
+    from ventorum.utils import tenuon_parity as tup
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    prof.reset_profile_cache()
+    tup.reset_cache()
+    old_forced = K.get_forced_backend()
+    try:
+        K.set_vjp_backend("tenuon")
+        with pytest.warns(RuntimeWarning, match="parity record"):
+            path, backend = K.resolve("auto", "cuda")
+        fallback = "warp" if gpu.warp_available() else "torch_kernels"
+        assert path == "kernels" and backend == fallback
+    finally:
+        K.set_vjp_backend(old_forced)
+        prof.reset_profile_cache()
+        tup.reset_cache()

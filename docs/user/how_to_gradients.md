@@ -466,7 +466,9 @@ rows, load points, Trefftz points) are made:
   `set_vjp_backend("tenuon")` selects the optional Tenuon kernels of the device; Tenuon is
   never a default, and a tuned or manual Tenuon choice needs a valid parity record on the
   machine. The CPU and GPU Tenuon backends have separate parity records (see
-  [Force a kernel backend](how_to_backends)).
+  [Force a kernel backend](how_to_backends)). If the forced `"tenuon"` backend cannot run on
+  the GPU (no valid GPU parity record), a GPU gradient call falls back to the GPU default
+  (`"warp"` or `"torch_kernels"`) and gives a `RuntimeWarning` with the reason.
 * `"kernels"`: the compiled vector-Jacobian-product kernels of the device (a
   `ValueError` when the device has none).
 * `"reference"`: the PyTorch reference copy (slower; the correctness reference).
