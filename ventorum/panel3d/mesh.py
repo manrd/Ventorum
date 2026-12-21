@@ -2699,8 +2699,10 @@ def mesh_aircraft(
     The lifting surfaces come first, in the order of ``aircraft.surfaces``,
     and the bodies follow, in the order of ``aircraft.bodies``. A body is
     meshed with :func:`ventorum.panel3d.body_mesh.mesh_body` and the default
-    body counts. A lifting surface that touches or enters a body is refused:
-    the wing-body junction is not part of this builder.
+    body counts. With bodies and no lifting surfaces the result is the body
+    mesh (or the combined mesh of the bodies): a body alone is a released
+    case. A lifting surface that touches or enters a body is refused: the
+    wing-body junction is not part of this builder.
 
     Parameters
     ----------
@@ -2730,14 +2732,27 @@ def mesh_aircraft(
         If any surface has non-zero node displacements [m], if a half mesh
         includes a surface without symmetry or a body that is not symmetric
         about y = 0, or if a lifting surface touches or enters a body.
+    ValueError
+        If the aircraft has neither surfaces nor bodies.
     """
     surfs = list(aircraft.surfaces)
+    bodies = list(getattr(aircraft, "bodies", []) or [])
     for s in surfs:
         _check_no_node_displacements(s)
     if kw.get("half", False) and any(not s.is_symmetric for s in surfs):
         from ventorum.core.errors import InputError
 
         raise InputError("A half aircraft mesh needs every surface to be symmetric.")
+    if not surfs:
+        if not bodies:
+            raise ValueError("mesh_aircraft needs at least one surface or body.")
+        from ventorum.panel3d.body_mesh import mesh_body
+
+        half = bool(kw.get("half", False))
+        body_meshes = [mesh_body(body, half=half) for body in bodies]
+        combined = body_meshes[0] if len(body_meshes) == 1 else combine_panel_meshes(body_meshes)
+        _refuse_body_surface_contact(combined, aircraft)
+        return combined
     if isinstance(section_coords_by_surface, dict):
         coord_list = []
         for i, s in enumerate(surfs):
@@ -2806,7 +2821,6 @@ def mesh_aircraft(
         root_scale_warning=bool(root_scale_all),
         wake_cp_frac=wake_cp_all,
     )
-    bodies = list(getattr(aircraft, "bodies", []) or [])
     if not bodies:
         return wing_mesh
     from ventorum.panel3d.body_mesh import mesh_body

@@ -485,3 +485,20 @@ def test_body_mesh_merges_near_coincident_stations():
     assert info["watertight"]
     assert info["outward"]
     assert info["max_aspect_ratio"] <= 60.0
+
+
+def test_mesh_aircraft_body_only_returns_body_mesh():
+    """Check that mesh_aircraft with bodies and no surfaces returns the body mesh."""
+    body = _fuselage()
+    mesh = mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[body]), [])
+    direct = mesh_body(body)
+    np.testing.assert_array_equal(mesh.nodes, direct.nodes)
+    np.testing.assert_array_equal(mesh.panels, direct.panels)
+    np.testing.assert_array_equal(mesh.kind, direct.kind)
+    assert mesh.half is False
+    assert check_mesh(mesh)["watertight"]
+    half_mesh = mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[body]), {}, half=True)
+    assert half_mesh.half is True
+    assert check_mesh(half_mesh)["watertight"]
+    with pytest.raises(InputError):
+        mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[_fuselage(y=1.0)]), {}, half=True)
