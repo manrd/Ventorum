@@ -734,8 +734,9 @@ class GroundEffectSweep:
 
         cases = [(hi, ai, pi) for hi in range(shape[0]) for ai in range(shape[1]) for pi in range(shape[2])]
         gpu_reason: list[str] = []
+        prepared_cache: dict = {}
         batch = _gpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref,
-                           reason_out=gpu_reason)
+                           reason_out=gpu_reason, prepared_cache=prepared_cache)
 
         def run(case: tuple[int, int, int]):
             hi, ai, pi = case
@@ -751,7 +752,8 @@ class GroundEffectSweep:
 
         if batch is None:
             batch = _cpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref, backend=backend,
-                               gpu_reason=gpu_reason[0] if gpu_reason else None)
+                               gpu_reason=gpu_reason[0] if gpu_reason else None,
+                               prepared_cache=prepared_cache)
         if batch is not None:
             outputs = batch
         elif backend == "serial":
@@ -869,7 +871,7 @@ def _prepare_sweep_cases(
 
 
 def _gpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref,
-               reason_out: list[str] | None = None) -> list | None:
+               reason_out: list[str] | None = None, prepared_cache: dict | None = None) -> list | None:
     """Solve all cases of a sweep as one GPU batch; return the outputs ``(case, result, error)`` or None.
 
     The GPU takes the batch when :func:`ventorum.gpu.use_gpu` selects it
@@ -883,7 +885,10 @@ def _gpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref,
     device decision (one plain sentence, for example
     ``"device setting is cpu"``) when it returns None for a sweep with
     cases. The CPU batch records this reason in the dispatch record of
-    each result (see :func:`_cpu_batch`).
+    each result (see :func:`_cpu_batch`). When *prepared_cache* is a dict,
+    the prepared cases of a body sweep and their errors are stored in it
+    under ``"prepared"`` for :func:`_cpu_batch`, so the CPU path does not
+    prepare them again.
     """
     from ventorum import gpu
     from ventorum.gpu.pipeline import body_work_estimate, work_estimate
@@ -919,6 +924,8 @@ def _gpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref,
         # The body work needs the explicit ground planes of the sweep cases.
         _, prepared_early, outputs_early = _prepare_sweep_cases(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp,
                                                                 height_ref)
+        if prepared_cache is not None:
+            prepared_cache["prepared"] = (prepared_early, outputs_early)
         if prepared_early:
             body_work = float(body_work_estimate(
                 lattice, [p["condition"] for _, p in prepared_early], canonical, rp,
@@ -991,6 +998,7 @@ def _cpu_batch(
     height_ref: str,
     backend: str = "auto",
     gpu_reason: str | None = None,
+    prepared_cache: dict | None = None,
 ) -> list | None:
     """Solve the cases of a sweep as batches on the CPU, or return None.
 
@@ -1036,6 +1044,10 @@ def _cpu_batch(
         Reason why the sweep does not run on the GPU (from
         :func:`_gpu_batch`). It goes into the ``reason`` of the dispatch
         record of each result. None gives the reason of the CPU-only flag.
+    prepared_cache : dict or None, optional
+        Cache from :func:`_gpu_batch` with the prepared cases under
+        ``"prepared"``; when present, use it instead of preparing the
+        cases again.
 
     Returns
     -------
@@ -1063,7 +1075,10 @@ def _cpu_batch(
         return None
 
     t0 = time.perf_counter()
-    _, prepared, outputs = _prepare_sweep_cases(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref)
+    if prepared_cache is not None and "prepared" in prepared_cache:
+        prepared, outputs = prepared_cache["prepared"]
+    else:
+        _, prepared, outputs = _prepare_sweep_cases(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref)
     if prepared:
         # One batch needs one unknown map (the same object, as the batch
         # solvers check): group the cases by their map. The symmetric map

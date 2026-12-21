@@ -354,6 +354,38 @@ def test_nonlinear_body_sweep_with_continuation_runs_on_the_gpu(gpu_device, monk
     assert all("solved again on the cpu" not in r.details["dispatch"]["reason"] for r in results)
 
 
+def test_body_sweep_prepares_cases_once(monkeypatch):
+    """A body sweep that decides CPU reuses the cases prepared for the body-work gate."""
+    from ventorum.ground_effect import GroundEffectSweep
+    from ventorum.ground_effect import sweep as sweep_mod
+
+    ac = _body_aircraft()
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=2)
+    old_dev = gpu.get_device()
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "has_kernels", lambda family: True)
+    monkeypatch.setattr(gpu, "cost_model", lambda family: None)
+    calls = []
+    real = sweep_mod._prepare_sweep_cases
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sweep_mod, "_prepare_sweep_cases", spy)
+    try:
+        gpu.set_device("auto")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = GroundEffectSweep(ac, settings=st, backend="serial").run_sweep(
+                heights=[2.5], alphas_deg=[4.0], V_inf=30.0, compute_strike_limit=False, progress=False,
+            )
+    finally:
+        gpu.set_device(old_dev)
+    assert not res.is_strike.any()
+    assert len(calls) == 1
+
+
 def test_body_ground_crossover_without_a_cost_model(monkeypatch):
     """A body case without a cost model uses the measured panel crossover, not min_work alone."""
     monkeypatch.setattr(gpu, "available", lambda: True)
