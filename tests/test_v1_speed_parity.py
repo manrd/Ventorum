@@ -828,11 +828,35 @@ def test_stall_bounds_come_from_the_measured_spread():
 
 
 def test_recording_platform_keeps_the_exact_limits(monkeypatch):
-    """On the recording platform, the flags and counts are exact and the numbers have PIN_RTOL."""
+    """On the recording platform, the flags and counts are exact and the numbers have PIN_RTOL.
+
+    The sensitive workloads take the whole-record exact path on the recording
+    platform: a changed iteration count, residual-history length, note or
+    number fails there, while the same change passes the near-stall path off
+    the recording platform.
+    """
+    from parity_platform import on_recording_platform as real_on_recording_platform
+
+    monkeypatch.setattr("test_v1_speed_parity.on_recording_platform", real_on_recording_platform)
     monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", platform_key())
     assert _portable_limits("llt_post_stall_sweep") == (PIN_RTOL, PIN_ATOL, False)
+    assert _portable_limits("vlm_linear_single") == (PIN_RTOL, PIN_ATOL, False)
     with pytest.raises(AssertionError):
         _compare(3, 4, "count", _portable_limits("llt_post_stall_sweep"))
+    pinned = _sensitive_record()
+    _compare_workload(pinned, pinned, "vlm_polar_dict")
+    for change in (_sensitive_record(note="converged in 44 iterations across all passes"),
+                   _sensitive_record(history=34),
+                   _sensitive_record(iterations=33),
+                   _sensitive_record(cdp=0.01769647152673619 * (1.0 + 1e-6)),
+                   _sensitive_record(converged=True),
+                   _sensitive_record(rating="LOW")):
+        with pytest.raises(AssertionError):
+            _compare_workload(change, pinned, "vlm_polar_dict")
+    monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", {"platform": "other"})
+    spread = _sensitive_record(note="converged in 44 iterations across all passes",
+                               history=34, iterations=33)
+    _compare_workload(spread, pinned, "vlm_polar_dict")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
