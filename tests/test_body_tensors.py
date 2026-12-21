@@ -1,5 +1,6 @@
 """Check the free-air GPU and adjoint equations against the CPU lattice solves."""
 
+import warnings
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -148,6 +149,78 @@ def test_body_ground_gpu_batch(settings, method, backend, precision, tol):
         _close(actual.details["gamma"], ref.details["gamma"], tol)
         for key in ("force_total_body", "moment_total_geometry_axes"):
             _close(actual.details["loads"].extras[key], ref.details["loads"].extras[key], tol)
+        for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
+            _close(a.force, b.force, 1e-12)
+            _close(a.moment, b.moment, 1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
+def test_body_ground_nonlinear_gpu_converged_matches_cpu(settings, backend, precision, tol):
+    """A converged nonlinear body case in ground effect agrees with the CPU path."""
+    if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
+        pytest.skip("This CUDA backend is unavailable.")
+    ac, fc, st = _ground_case("nonlinear")
+    solver = make_solver("nonlinear")
+    ac.compute_reference_values()
+    lattice = solver.build(ac, st, fc)
+    conditions = [fc, replace(fc, alpha=0.05, h=3.2)]
+
+    def solve(device):
+        gpu.set_device(device)
+        return solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                  ref_point=ac.moment_reference(), continuation=False)
+
+    gpu.set_kernel_backend(backend)
+    gpu.set_precision(precision)
+    cpu = solve("cpu")
+    gpu_results = solve("gpu")
+    for actual, ref in zip(gpu_results, cpu, strict=True):
+        assert actual.converged and ref.converged
+        assert actual.details["device"] == "gpu" and actual.details["precision"] == precision
+        _close(actual.details["gamma"], ref.details["gamma"], tol)
+        _close_totals(actual.totals, ref.totals, precision, tol)
+        for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
+            _close(a.force, b.force, 1e-12)
+            _close(a.moment, b.moment, 1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
+def test_body_ground_nonlinear_gpu_redo_matches_cpu(settings, backend, precision, tol):
+    """A nonlinear body case in ground effect that the CPU solves again agrees with the CPU path.
+
+    With one Newton iteration the GPU case does not converge, so the CPU
+    redo path runs for a body with a ground plane. Before the fix it raised
+    ``ValidityError`` from ``solve_circulation``.
+    """
+    if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
+        pytest.skip("This CUDA backend is unavailable.")
+    ac, fc, st = _ground_case("nonlinear")
+    st = replace(st, max_iterations=1)
+    solver = make_solver("nonlinear")
+    ac.compute_reference_values()
+    lattice = solver.build(ac, st, fc)
+    conditions = [fc, replace(fc, alpha=0.05, h=3.2)]
+
+    def solve(device):
+        gpu.set_device(device)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                      ref_point=ac.moment_reference(), continuation=False)
+
+    gpu.set_kernel_backend(backend)
+    gpu.set_precision(precision)
+    cpu = solve("cpu")
+    gpu_results = solve("gpu")
+    for actual, ref in zip(gpu_results, cpu, strict=True):
+        assert not ref.converged
+        assert "solved again on the cpu" in actual.details["dispatch"]["reason"]
+        _close(actual.details["gamma"], ref.details["gamma"], tol)
+        _close_totals(actual.totals, ref.totals, precision, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)

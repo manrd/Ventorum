@@ -53,6 +53,7 @@ Ventorum tuner (ventorum.legacy.hardware).
 from __future__ import annotations
 
 import contextlib
+import copy
 import datetime as _dt
 import math
 import os
@@ -141,8 +142,109 @@ def _kernel_backend(name: str):
         vortex._kernel_backend = old
 
 
+_tenuon_gate_cache: dict[str, Any] | None = None
+
+
+def reset_tenuon_gate() -> None:
+    """Forget the cached Tenuon capability and parity gate of this process."""
+    global _tenuon_gate_cache
+    _tenuon_gate_cache = None
+
+
+def _tenuon_gate(refresh: bool = False) -> dict[str, Any]:
+    """Run the capability probe and the fixed-input parity check of Tenuon once.
+
+    The parity check compares every wrapped kernel family against the numpy
+    reference kernels on small fixed inputs. The result is kept for the
+    process, so that the tuner times Tenuon only after one check. A failed
+    capability probe or parity check gives ``parity_ok`` False and a reason.
+
+    Returns
+    -------
+    dict
+        Keys ``available``, ``version``, ``capabilities``, ``capability_key``,
+        ``parity_ok``, ``checks``, ``max_rel``, ``tolerance``, ``failed``,
+        ``seconds`` and ``reason``.
+    """
+    global _tenuon_gate_cache
+    if _tenuon_gate_cache is not None and not refresh:
+        return _tenuon_gate_cache
+    from ventorum.utils import tenuon as tp
+
+    result = tp.probe(refresh=refresh)
+    if not result.ok:
+        detail = result.error or ", ".join(result.missing) or "unknown reason"
+        _tenuon_gate_cache = {
+            "available": False,
+            "version": result.version,
+            "capabilities": dict(result.capabilities),
+            "capability_key": result.capability_key,
+            "parity_ok": False,
+            "checks": [],
+            "max_rel": {},
+            "tolerance": {},
+            "failed": {},
+            "seconds": 0.0,
+            "reason": f"Tenuon is not available: {detail}",
+        }
+        return _tenuon_gate_cache
+    from ventorum.utils import tenuon_parity as tup
+
+    try:
+        record = tup.run_parity_check()
+    except Exception as exc:  # noqa: BLE001 - a failed check excludes Tenuon
+        record = {
+            "version": result.version,
+            "capability_key": result.capability_key,
+            "parity_ok": False,
+            "checks": tup.check_names(),
+            "max_rel": {},
+            "tolerance": {},
+            "failed": {"probe": f"{type(exc).__name__}: {exc}"},
+            "seconds": 0.0,
+        }
+    ok = bool(record.get("parity_ok"))
+    if ok:
+        tup.remember(record)
+    _tenuon_gate_cache = {
+        "available": True,
+        "version": result.version,
+        "capabilities": dict(result.capabilities),
+        "capability_key": result.capability_key,
+        "parity_ok": ok,
+        "checks": list(record.get("checks", [])),
+        "max_rel": dict(record.get("max_rel", {})),
+        "tolerance": dict(record.get("tolerance", {})),
+        "failed": dict(record.get("failed", {})),
+        "seconds": float(record.get("seconds", 0.0)),
+        "reason": None if ok else "Tenuon parity check failed: " + tup.failure_text(record),
+    }
+    return _tenuon_gate_cache
+
+
+def _tenuon_ok() -> bool:
+    """Return True when the Tenuon capability probe and parity check pass on this machine."""
+    return bool(_tenuon_gate()["parity_ok"])
+
+
+def _tenuon_profile_keys(gate: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the profile ``settings`` and ``measurements`` entries of a Tenuon gate record."""
+    settings = {
+        "parity_ok": bool(gate.get("parity_ok")),
+        "capability_key": gate.get("capability_key"),
+        "version": gate.get("version"),
+        "checks": list(gate.get("checks", [])),
+    }
+    measurements = dict(gate)
+    return settings, measurements
+
+
 def _available_backends() -> list[str]:
-    """Return the available kernel backends in preference order."""
+    """Return the available kernel backends in preference order.
+
+    Tenuon is added only when its capability probe and parity check pass on
+    this machine.
+    """
     from ventorum.aero import vortex as V
 
     backends = []
@@ -150,6 +252,8 @@ def _available_backends() -> list[str]:
         backends.append("numba")
     if V._HAVE_CYTHON:
         backends.append("cython")
+    if _tenuon_ok():
+        backends.append("tenuon")
     if V._HAVE_TORCH:
         backends.append("torch")
     backends.append("numpy")
@@ -157,13 +261,14 @@ def _available_backends() -> list[str]:
 
 
 def _pick_backend(timings: dict[str, float]) -> str:
-    """Return the fastest backend; numba wins a tie, then cython, then torch, then numpy.
+    """Return the fastest backend; numba wins a tie, then cython, then tenuon, then torch, then numpy.
 
-    Numba comes first because it needs no C compiler on reinstall.
+    Numba comes first because it needs no C compiler on reinstall. Tenuon
+    must beat the earlier backends by more than the tie window ``_TIE``.
     """
     best = min(timings.values())
     close = [b for b, t in timings.items() if t <= best * (1.0 + _TIE)]
-    for pref in ("numba", "cython", "torch", "numpy"):
+    for pref in ("numba", "cython", "tenuon", "torch", "numpy"):
         if pref in close:
             return pref
     return min(timings, key=timings.get)
@@ -579,6 +684,51 @@ def _measure_panel3d(quick: bool, say, no_gpu: bool = False) -> tuple[dict[str, 
     return {precision: entry, "cpu_lu": cpu_lu_choice}, {"rows": rows, "seconds": elapsed, "cpu_lu": cpu_lu_meas}
 
 
+def _measure_panel3d_cpu(quick: bool, say) -> tuple[str | None, dict[str, Any]]:
+    """Choose the CPU kernel backend of the 3D panel solver between Numba and Tenuon.
+
+    One cold free-air panel solve of each half mesh is timed with both
+    backends. Tenuon is chosen only when the capability probe and parity
+    check pass and it is faster than Numba by more than the tie window
+    ``_TIE`` for every mesh (A3 rule). A quick run and a machine without
+    Numba keep the default backend (no entry).
+
+    Returns
+    -------
+    tuple of (str or None, dict)
+        The chosen backend and the measurements dict.
+    """
+    if quick:
+        return None, {"skipped": "quick mode"}
+    try:
+        import numba  # noqa: F401 - the incumbent CPU backend is Numba
+    except ImportError:
+        return None, {"skipped": "Numba is not available"}
+    if not _tenuon_ok():
+        return None, {"skipped": _tenuon_gate().get("reason") or "Tenuon is not available"}
+    sizes = []
+    numba_times: list[float] = []
+    tenuon_times: list[float] = []
+    start = time.perf_counter()
+    for n_span, n_chord in _PANEL3D_CASES:
+        mesh, numba_fn = _panel3d_workload(n_span, n_chord, "numba", "float64")
+        _, tenuon_fn = _panel3d_workload(n_span, n_chord, "tenuon", "float64")
+        n = len(mesh.panels)
+        t_numba = _time(numba_fn, _PANEL3D_REPEATS)
+        t_tenuon = _time(tenuon_fn, _PANEL3D_REPEATS)
+        sizes.append(n)
+        numba_times.append(t_numba)
+        tenuon_times.append(t_tenuon)
+        say(f"panel3d CPU {n:5d} panels: Numba {t_numba:.4f} s, Tenuon {t_tenuon:.4f} s")
+    won = all(t_t * (1.0 + _TIE) < t_n for t_n, t_t in zip(numba_times, tenuon_times, strict=True))
+    choice = "tenuon" if won else "numba"
+    elapsed = time.perf_counter() - start
+    say(f"panel3d CPU winner: {choice}; step {elapsed:.2f} s")
+    return choice, {
+        "choice": choice, "n": sizes, "numba_s": numba_times, "tenuon_s": tenuon_times, "seconds": elapsed,
+    }
+
+
 def crossover_work(works: list[float], cpu_times: list[float], gpu_times: list[float]) -> float | None:
     """Return the smallest work where the GPU median beats the CPU median, or None.
 
@@ -686,48 +836,133 @@ def _measure_kernel_backend(quick: bool, say) -> tuple[str | None, dict[str, Any
     Where NVIDIA Warp and the PyTorch kernels can both run, the step times
     sweeps of the lattice pipelines on a few lattices with each backend
     (after a warm-up, the median of the repeats) and chooses the smaller
-    sum of the times; Warp wins a tie (``_TIE``). Elsewhere the choice is
-    ``"torch"`` without a measurement. Without a GPU the choice is None.
+    sum of the times; Warp wins a tie (``_TIE``). The optional Tenuon
+    kernel set is a candidate only when its capability probe passes and the
+    machine parity check passes (a missing or stale record runs the check
+    and records it in the profile). Tenuon must beat the incumbent backend
+    (Warp when it can run, else PyTorch) by more than the tie margin
+    (``_TIE``); on a tie the incumbent stays. Elsewhere (no Warp and no
+    usable Tenuon) the choice is ``"torch"`` without a measurement. Without
+    a GPU the choice is None.
     """
     import ventorum as vt
     from ventorum import gpu
 
     if not gpu.available():
         return None, {"reason": gpu.unavailable_reason()}
-    if not gpu.warp_available():
+    warp_ok = gpu.warp_available()
+    candidates = ["warp", "torch"] if warp_ok else ["torch"]
+    tenuon_record = None
+    tenuon_note = None
+    ok_t, reason_t = gpu.tenuon_available()
+    if not ok_t:
+        tenuon_note = f"Tenuon is not available: {reason_t}"
+    else:
+        from ventorum.gpu import tenuon_parity
+        from ventorum.gpu.tenuon_support import tenuon_capabilities, tenuon_metadata
+
+        state, state_reason, record = gpu._tenuon_record_state()
+        if state in ("missing", "stale"):
+            try:
+                report = gpu.check_tenuon_parity(record=False)
+                record = tenuon_parity.parity_record(report)
+            except Exception as exc:  # noqa: BLE001 - a failed check only skips Tenuon
+                tenuon_note = f"Tenuon parity check failed ({type(exc).__name__})."
+                record = None
+                report = None
+            if record is not None:
+                meta = tenuon_metadata()
+                if (record.get("capabilities") != tenuon_capabilities() or record.get("gpu") != meta.get("gpu")
+                        or record.get("parity") != "ok"):
+                    state = "failed"
+                else:
+                    state = "ok"
+                if state != "ok":
+                    detail = "; ".join(str(e) for e in record.get("errors", [])[:2])
+                    if not detail and report is not None:
+                        detail = "; ".join(str(e) for e in report.get("errors", [])[:2])
+                    tenuon_note = "Tenuon parity check failed" + (f": {detail}" if detail else ".")
+        if state == "ok" and isinstance(record, dict):
+            tenuon_record = record
+            candidates.append("tenuon")
+        else:
+            if tenuon_record is None and isinstance(record, dict):
+                tenuon_record = record
+            if tenuon_note is None:
+                tenuon_note = state_reason or "Tenuon is not chosen."
+    if not warp_ok and "tenuon" not in candidates:
         reason = gpu._check_warp()[1] or "NVIDIA Warp cannot run"
         say(f"gpu    kernels: torch (NVIDIA Warp cannot run, not measured: {reason})")
-        return "torch", {"choice": "torch", "reason": f"NVIDIA Warp cannot run: {reason}; not measured"}
+        out: dict[str, Any] = {"choice": "torch", "reason": f"NVIDIA Warp cannot run: {reason}; not measured"}
+        if tenuon_note is not None:
+            out["tenuon_reason"] = tenuon_note
+        return "torch", out
     solvers = {"vlm": vt.VortexLatticeSolver, "linear": vt.LinearLLTSolver}
     reps = 3 if quick else 5
     warm = 0.3 if quick else 0.5
     old_dev, old_kernels = gpu.get_device(), gpu.get_kernel_backend()
     seconds: dict[str, dict[str, float]] = {}
+    from ventorum.hardware import profile as prof
+
+    base_profile = prof.active_profile()
+    temp_profile = copy.deepcopy(base_profile) if isinstance(base_profile, dict) else {
+        "schema": prof.SCHEMA_VERSION, "fingerprint": None, "settings": {}, "measurements": {}}
+    if tenuon_record is not None:
+        settings_node = temp_profile.setdefault("settings", {})
+        if isinstance(settings_node, dict):
+            gpu_node = settings_node.setdefault("gpu", {})
+            if isinstance(gpu_node, dict):
+                gpu_node["tenuon"] = tenuon_record
     try:
-        gpu.set_device("gpu")
-        for name in ("warp", "torch"):
-            gpu.set_kernel_backend(name)
-            seconds[name] = {}
-            for family, n, nc in _KERNEL_BACKEND_CASES:
-                wing = vt.LiftingSurface(name="TuningWing", semi_span=5.0, sections=[
-                    vt.WingSection(y_frac=0.0, chord=1.6), vt.WingSection(y_frac=1.0, chord=0.9)])
-                ac = vt.Aircraft(name="TuningWing", surfaces=[wing])
-                st = vt.SolverSettings(solver_type=family, n_panels=n, n_chord=nc)
-                solver = solvers[family]()
-                cond = vt.FlightCondition(V_inf=30.0)
-                alphas = np.radians(np.linspace(-4.0, 10.0, _KERNEL_BACKEND_SWEEP))
+        with _profile_in_process(temp_profile):
+            gpu.set_device("gpu")
+            for name in candidates:
+                try:
+                    gpu.set_kernel_backend(name)
+                except ValueError as exc:
+                    if name == "tenuon":
+                        tenuon_note = str(exc)
+                        continue
+                    raise
+                seconds[name] = {}
+                try:
+                    for family, n, nc in _KERNEL_BACKEND_CASES:
+                        wing = vt.LiftingSurface(name="TuningWing", semi_span=5.0, sections=[
+                            vt.WingSection(y_frac=0.0, chord=1.6), vt.WingSection(y_frac=1.0, chord=0.9)])
+                        ac = vt.Aircraft(name="TuningWing", surfaces=[wing])
+                        st = vt.SolverSettings(solver_type=family, n_panels=n, n_chord=nc)
+                        solver = solvers[family]()
+                        cond = vt.FlightCondition(V_inf=30.0)
+                        alphas = np.radians(np.linspace(-4.0, 10.0, _KERNEL_BACKEND_SWEEP))
 
-                def fn(solver=solver, ac=ac, cond=cond, st=st, alphas=alphas):
-                    return solver.solve_sweep(ac, cond, st, alphas)
+                        def fn(solver=solver, ac=ac, cond=cond, st=st, alphas=alphas):
+                            return solver.solve_sweep(ac, cond, st, alphas)
 
-                seconds[name][f"{family}_{n}"] = _time_warm(fn, reps, warm)
+                        seconds[name][f"{family}_{n}"] = _time_warm(fn, reps, warm)
+                except (RuntimeError, ValueError) as exc:
+                    if name != "tenuon":
+                        raise
+                    del seconds[name]
+                    tenuon_note = f"Tenuon timing failed ({type(exc).__name__})."
+                    continue
     finally:
         gpu.set_kernel_backend(old_kernels)
         gpu.set_device(old_dev)
     total = {name: sum(t.values()) for name, t in seconds.items()}
-    choice = "warp" if total["warp"] <= total["torch"] * (1.0 + _TIE) else "torch"
+    if "warp" in total:
+        base = "warp" if total["warp"] <= total["torch"] * (1.0 + _TIE) else "torch"
+    else:
+        base = "torch"
+    choice = base
+    if "tenuon" in total and total["tenuon"] * (1.0 + _TIE) < total[base]:
+        choice = "tenuon"
     say(f"gpu    kernels: {choice} (" + ", ".join(f"{k} {1e3 * t:.1f} ms" for k, t in total.items()) + ")")
-    return choice, {"choice": choice, "seconds": seconds}
+    out = {"choice": choice, "seconds": seconds}
+    if tenuon_note is not None:
+        out["tenuon_reason"] = tenuon_note
+    if tenuon_record is not None:
+        out["tenuon_record"] = tenuon_record
+    return choice, out
 
 
 def _measure_gpu(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -857,6 +1092,8 @@ def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False,
         torch_dev = "cuda" if dev == "gpu" else "cpu"
         names = list(K.GPU_BACKENDS if dev == "gpu" else K.CPU_BACKENDS) + ["torch"]
         names = [b for b in names if K.available(b, torch_dev) and b not in _GRAD_SKIP[dev].get(cls, ())]
+        if dev == "cpu" and "tenuon" in names and not _tenuon_ok():
+            names = [b for b in names if b != "tenuon"]
         fn = _grad_fn(ac, st, torch_dev)
         times[dev] = {}
         for backend in names:
@@ -867,7 +1104,11 @@ def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False,
                     times[dev][backend] = _time(lambda b=backend, f=fn: f(b), reps)
         best = min(times[dev].values())
         close = [b for b, t in times[dev].items() if t <= best * (1.0 + _TIE)]
-        order = ("numba", "cython", "warp", "torch_kernels", "numpy", "torch")
+        if dev == "gpu":
+            # The incumbent (Warp, or PyTorch where Warp cannot run) stays on a tie; Tenuon must win by more than _TIE.
+            order = ("warp", "torch_kernels", "tenuon")
+        else:
+            order = ("numba", "cython", "tenuon", "numpy", "torch")
         choices[dev] = next(b for b in order if b in close)
         say(f"{cls:6s} gradient VJP {dev}: {choices[dev]} (" + ", ".join(
             f"{b} {1e3 * t:.1f} ms" for b, t in times[dev].items()) + ")")
@@ -1295,7 +1536,7 @@ def _measure_chunks(quick: bool, say, grad_choice: dict[str, Any]) -> tuple[dict
     ac, st = _wing(*_CASES["small"])
     fn = _grad_fn(ac, st, "cpu")
     backend = (grad_choice.get("small", {}).get("cpu") if isinstance(grad_choice, dict) else None)
-    if backend not in ("numba", "cython", "warp", "numpy", "torch"):
+    if backend not in ("numba", "cython", "tenuon", "warp", "numpy", "torch"):
         backend = "numba"
     old_env = os.environ.get("VENTORUM_GRAD_CHUNK")
     try:
@@ -1594,20 +1835,32 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
             if panel2d:
                 settings["panel2d_batch"] = panel2d
 
+            # 3d. The CPU kernel backend of the 3D panel solver (Numba or Tenuon).
+            panel3d_cpu, meas["panel3d_cpu"] = _measure_panel3d_cpu(quick, say)
+            if panel3d_cpu is not None:
+                settings["panel3d_cpu"] = {"backend": panel3d_cpu}
+
             # 4. GPU pipelines: the cost model of the CPU and GPU paths. The
             # CPU times use the settings of steps 1 to 3.
             # 4a. Kernel backend of the GPU. The later GPU steps run with it
             # (the gpu.kernels entry of the in-process profile).
             skipped = {"skipped": "--no-gpu"}
             kernels_choice, meas["gpu_kernels"] = (None, skipped) if no_gpu else _measure_kernel_backend(quick, say)
+            kernels_record = meas["gpu_kernels"].get("tenuon_record") if not no_gpu else None
+            if kernels_record is not None:
+                meas["gpu_tenuon_parity"] = kernels_record
             step3_settings = {k: dict(settings[k]) for k in ("kernels", "single", "batch", "sweep")}
             if kernels_choice is not None:
                 step3_settings["gpu"] = {"kernels": kernels_choice}
+                if kernels_record is not None:
+                    step3_settings["gpu"]["tenuon"] = kernels_record
             step3 = _make_profile(prof, step3_settings, {}, hw, quick, 0.0, vt)
             with _profile_in_process(step3):
                 gpu_settings, gpu_meas = ({}, skipped) if no_gpu else _measure_gpu(quick, say)
                 if kernels_choice is not None and gpu_settings.get("available"):
                     gpu_settings["kernels"] = kernels_choice
+                if kernels_record is not None:
+                    gpu_settings["tenuon"] = kernels_record
                 panel_settings, panel_meas = _measure_panel3d(quick, say, no_gpu=no_gpu)
                 if panel_settings:
                     gpu_settings["panel3d"] = panel_settings
@@ -1659,4 +1912,6 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
     settings["chunk_mib"] = chunk_mib
     settings["cython_threads"] = _cython_threads()
     settings["torch_device"] = _torch_device()
+    if _tenuon_gate_cache is not None:
+        settings["tenuon"], meas["tenuon"] = _tenuon_profile_keys(_tenuon_gate_cache)
     return _make_profile(prof, settings, meas, hw, quick, time.perf_counter() - t_start, vt)

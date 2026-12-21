@@ -20,11 +20,22 @@ def test_influence_matrices_backend_docstring_quotes_the_solver_default() -> Non
 
 
 def test_ground_far_field_note_summary_matches_its_recorded_values() -> None:
-    """The ground note summary quotes the largest moment error of its detailed values."""
+    """The ground note figures equal the recorded maxima and its summary rounds them.
+
+    The recorded data are the far-field accuracy tables at ratio 6 against
+    exact integration (ground cases). The tables are not in the repository, so
+    the test quotes their largest relative errors [%] below. It checks the
+    detailed figures of the note against these recorded values and checks that
+    the summary rounds the largest detailed value.
+    """
     import re
 
     from ventorum.core.trust import PANEL3D_FAR_FIELD_GROUND_NOTE
 
+    # Largest relative error [%] of the recorded ground cases: lift, moment,
+    # induced drag at h/c 0.2 and at h/c 0.1.
+    recorded_h02 = (0.004440, 0.034699, 0.007263)
+    recorded_h01 = (0.029092, 0.022053, 0.030761)
     text = PANEL3D_FAR_FIELD_GROUND_NOTE
     summary = re.search(
         r"within about ([\d.]+) % in lift and induced drag and about ([\d.]+) % in the moment "
@@ -37,13 +48,18 @@ def test_ground_far_field_note_summary_matches_its_recorded_values() -> None:
     assert h02 and h01, text
     a02 = [float(v) for v in h02.groups()]
     a01 = [float(v) for v in h01.groups()]
+    # The detailed figures round the recorded maxima to their quoted decimals.
+    for got, want, half_unit in zip(a02, recorded_h02, (5e-5, 5e-4, 5e-5)):
+        assert abs(got - want) <= half_unit, (got, want)
+    for got, want in zip(a01, recorded_h01):
+        assert abs(got - want) <= 5e-4, (got, want)
     lift_max = max(a02[0], a01[0])
     moment_max = max(a02[1], a01[1])
     drag_max = max(a02[2], a01[2])
     # Each summary value rounds its largest detailed value to the quoted decimals.
     assert abs(lift_summary - lift_max) <= 0.005
     assert abs(lift_summary - drag_max) <= 0.005
-    assert abs(moment_summary - moment_max) <= 0.005
+    assert abs(moment_summary - moment_max) <= 0.0005
 
 
 def test_free_air_gradient_has_no_far_field_switch_warning(monkeypatch) -> None:

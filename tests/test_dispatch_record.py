@@ -64,9 +64,27 @@ def _assert_dispatch(dispatch: dict, expected_device: str | None = None) -> None
         # The GPU record: the kernel groups that ran and no CPU thread plan.
         assert dispatch["backends"]["dense_solve"] == "torch"
         assert {"trefftz", "loads"} <= set(dispatch["backends"])
-        # The kernel groups name the selected lattice kernel backend ("warp" or "torch").
+        # The kernel groups name the selected lattice kernel backend ("warp" or "torch"),
+        # or the backend of each step ("tenuon" for the float64 steps it covers,
+        # Warp or PyTorch for the others).
         kern = gpu.kernel_backend("lattice")
-        assert all(v == kern for k, v in dispatch["backends"].items() if k != "dense_solve")
+        if kern == "tenuon":
+            fallback = "warp" if gpu.warp_available() else "torch"
+            tenuon_steps = ({"influence", "tensor", "induced", "trefftz"}
+                            if dispatch["precision"] == "float64" else set())
+            expected = {}
+            for step in dispatch["backends"]:
+                if step == "dense_solve":
+                    expected[step] = "torch"
+                elif step == "bodies":
+                    expected[step] = "tenuon"
+                elif step in tenuon_steps:
+                    expected[step] = "tenuon"
+                else:
+                    expected[step] = fallback
+            assert dispatch["backends"] == expected
+        else:
+            assert all(v == kern for k, v in dispatch["backends"].items() if k != "dense_solve")
         assert dispatch["threads"] is None
         assert dispatch["workers"] is None
         assert dispatch["plan_source"] is None
@@ -80,6 +98,38 @@ def _assert_dispatch(dispatch: dict, expected_device: str | None = None) -> None
     assert isinstance(dispatch["profile"], bool)
     assert isinstance(dispatch["reason"], str)
     assert len(dispatch["reason"]) > 0
+
+
+def test_assert_dispatch_pins_the_step_backends_with_tenuon_selected(monkeypatch):
+    """The dispatch checker pins the exact Tenuon step backends, not just a set of backend names."""
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family="lattice": "tenuon")
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    record = {
+        "device": "gpu", "precision": "float64",
+        "backends": {"influence": "tenuon", "induced": "tenuon", "trefftz": "tenuon",
+                     "loads": "warp", "dense_solve": "torch"},
+        "threads": None, "workers": None, "plan_source": None, "profile": False, "reason": "test",
+    }
+    _assert_dispatch(record)
+    wrong_loads = {**record, "backends": {**record["backends"], "loads": "tenuon"}}
+    with pytest.raises(AssertionError):
+        _assert_dispatch(wrong_loads)
+    wrong_step = {**record, "backends": {**record["backends"], "induced": "torch"}}
+    with pytest.raises(AssertionError):
+        _assert_dispatch(wrong_step)
+    float32 = {**record, "precision": "float32",
+               "backends": {"influence": "warp", "induced": "warp", "trefftz": "warp",
+                            "loads": "warp", "dense_solve": "torch"}}
+    _assert_dispatch(float32)
+    wrong_float32 = {**float32, "backends": {**float32["backends"], "influence": "tenuon"}}
+    with pytest.raises(AssertionError):
+        _assert_dispatch(wrong_float32)
+    nonlinear = {**record, "backends": {"tensor": "tenuon", "newton": "warp", "trefftz": "tenuon",
+                                        "loads": "warp", "dense_solve": "torch"}}
+    _assert_dispatch(nonlinear)
+    wrong_newton = {**nonlinear, "backends": {**nonlinear["backends"], "newton": "tenuon"}}
+    with pytest.raises(AssertionError):
+        _assert_dispatch(wrong_newton)
 
 
 def test_single_solve_cpu_dispatch():
@@ -732,6 +782,59 @@ def test_lifting_line_cpu_dispatch(solver_type):
         assert sweep[0].details["dispatch"]["plan_source"] in ("profile", "default")
     finally:
         gpu.set_device(old_dev)
+
+
+@pytest.mark.gpu
+def test_panel3d_gpu_dispatch_names_the_kernel_backend():
+    """The 3D panel GPU record keeps backends.kernel = gpu and names the kernel module backend."""
+    if not gpu.available():
+        pytest.skip(f"GPU unavailable: {gpu.unavailable_reason()}")
+    old_dev = gpu.get_device()
+    old_prec = gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        wing = vt.LiftingSurface(
+            name="wing", semi_span=1.5,
+            sections=[vt.WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                      vt.WingSection(y_frac=1.0, chord=0.7, shape="0012")],
+        )
+        ac = vt.Aircraft(surfaces=[wing])
+        st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8, panel_backend="gpu")
+        res = vt.analyze(ac, FlightCondition(V_inf=30.0, alpha=np.radians(4.0)), st)
+        disp = res.details["dispatch"]
+        assert disp["device"] == "gpu"
+        assert disp["backends"]["kernel"] == "gpu"
+        assert disp["backends"]["solve"] == "torch"
+        assert disp["backends"]["kernel_backend"] == (gpu.kernel_backend("panel3d") or "warp")
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+
+
+@pytest.mark.gpu
+def test_gpu_dispatch_without_tenuon_names_no_tenuon():
+    """Without the Tenuon backend selected the GPU record names only Warp or PyTorch."""
+    if not gpu.available():
+        pytest.skip(f"GPU unavailable: {gpu.unavailable_reason()}")
+    if gpu.get_kernel_backend() == "tenuon" or gpu.kernel_backend("lattice") == "tenuon":
+        pytest.skip("Tenuon is the selected kernel backend on this machine.")
+    old_dev = gpu.get_device()
+    old_prec = gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        res = VortexLatticeSolver().solve(
+            _rect_aircraft(), FlightCondition(V_inf=30.0, alpha=np.radians(4.0)),
+            SolverSettings(solver_type="vlm", n_panels=16),
+        )
+        backends = res.details["dispatch"]["backends"]
+        assert "tenuon" not in backends.values()
+        assert "bodies" not in backends
+        assert backends["dense_solve"] == "torch"
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
 
 
 @pytest.mark.gpu

@@ -665,7 +665,12 @@ def run_parallel_instances(
         run_cases(_execute_instance, instances, None, max_workers)
 
     if tracker:
-        tracker.finish("All instances executed.")
+        failed = [inst for inst in instances if inst.status == "failed"]
+        if failed:
+            details = "; ".join(f"{inst.name}: {inst.error}" for inst in failed)
+            tracker.finish(f"Failed {len(failed)} of {total_instances} instances: {details}")
+        else:
+            tracker.finish("All instances executed.")
 
     return list(instances)
 

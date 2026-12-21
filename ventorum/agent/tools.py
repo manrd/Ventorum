@@ -1133,7 +1133,7 @@ def panel_analysis(
     est_ops = n_configs * (float(solved_panels) ** 3 / 3.0)
     _check_panel_work(est_ops, n_configs, solved_panels)
 
-    backend = string(sett_dict.get("panel_backend", "auto"), "settings.panel_backend", ["auto", "numpy", "numba", "gpu"])
+    backend = string(sett_dict.get("panel_backend", "auto"), "settings.panel_backend", ["auto", "numpy", "numba", "tenuon", "gpu"])
     ground_solver = string(sett_dict.get("panel_ground_solver", "auto"), "settings.panel_ground_solver", ["auto", "direct", "krylov"])
     cache = boolean(sett_dict["panel_cache"], "settings.panel_cache") if "panel_cache" in sett_dict else True
 
@@ -3507,7 +3507,7 @@ def _panel_error_bars(
                   minimum=4, maximum=400)
           if "n_panels" in sett_dict else 80)
     backend = string(sett_dict.get("panel_backend", "auto"), "panel_settings.panel_backend",
-                     ["auto", "numpy", "numba", "gpu"])
+                     ["auto", "numpy", "numba", "tenuon", "gpu"])
     ground_solver = string(sett_dict.get("panel_ground_solver", "auto"), "panel_settings.panel_ground_solver",
                            ["auto", "direct", "krylov"])
     cache = boolean(sett_dict["panel_cache"], "panel_settings.panel_cache") if "panel_cache" in sett_dict else True

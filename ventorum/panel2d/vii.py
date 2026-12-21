@@ -97,6 +97,7 @@ from ventorum.ibl2d import march as mr
 from ventorum.ibl2d import transition as tr
 from ventorum.ibl2d.dual import variables
 from ventorum.ibl2d.dual import variables as _SEED_VARIABLES
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d import viscous_numba as _vnb
 from ventorum.panel2d import _elimination
 from ventorum.panel2d.coupling import CouplingSystem
@@ -1367,13 +1368,18 @@ def _residual_m(be: _Backend, lists: _Lists, X, ue_inv, D, re_b, S, drop_b, drop
     M = a_solve(D * coef[:, None, :])
     dd_dx = S + (1.0 - S) / safe
     dd_du = -(1.0 - S) * x2 / (safe * safe)
-    if _FAST and _vnb.HAVE_NUMBA and _host_float64(be):
+    Jm = None
+    if _FAST and _host_float64(be) and (_ktn.is_enabled() or _vnb.HAVE_NUMBA):
         # The same terms, with the product by M over the nonzero entries of each row only (see
         # ventorum.panel2d.viscous_numba.newton_matrix); J is changed in place and returned.
         h = [a.numpy() if be.torch else a for a in (J, Ju, dd_dx, dd_du, M)]
-        _vnb.newton_matrix(h[0], h[1], *(np.ascontiguousarray(a) for a in h[2:]))
-        Jm = J
-    else:
+        if _ktn.is_enabled() and h[0].flags.c_contiguous:
+            _ktn.newton_matrix_inplace(h[0], h[1], h[2], h[3], h[4])
+            Jm = J
+        elif _vnb.HAVE_NUMBA:
+            _vnb.newton_matrix(h[0], h[1], *(np.ascontiguousarray(a) for a in h[2:]))
+            Jm = J
+    if Jm is None:
         Jd = J[:, :, 1::3]
         Jm = J * 1.0
         Jm[:, :, 1::3] = Jd * dd_dx[:, None, :] + (Ju + Jd * dd_du[:, None, :]) @ M

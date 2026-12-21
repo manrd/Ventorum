@@ -1484,7 +1484,7 @@ PANEL_SETTINGS_PROPS: dict[str, dict[str, Any]] = {
     },
     "panel_backend": {
         "type": "string",
-        "enum": ["auto", "numpy", "numba", "gpu"],
+        "enum": ["auto", "numpy", "numba", "tenuon", "gpu"],
         "description": "Kernel backend. Default 'auto'.",
     },
     "panel_ground_solver": {

@@ -76,6 +76,22 @@ def test_panel_plane_band_uses_input_precision():
     assert "centroid" in text and "diameter" in text
 
 
+def test_tenuon_dense_solve_documentation_matches_the_code():
+    """The GPU documents state that Tenuon DenseLU runs the Newton step and large float32 direct solves."""
+    guide = " ".join(_page("user/how_to_gpu").split())
+    tenuon_text = guide.split("What Tenuon runs:")[1].split(" Tenuon also covers")[0]
+    assert "Newton step solves" in tenuon_text and "large float32 direct solves" in tenuon_text
+    assert "Tenuon `DenseLU`" in tenuon_text
+    assert "batched preconditioner" in tenuon_text and "stay on PyTorch" in tenuon_text
+    limits = " ".join(_page("user/performance_limits").split())
+    pl12 = limits.split("## PL-12:")[1].split(" ## Other macOS limits")[0]
+    assert "Newton step solves" in pl12 and "large float32 direct solves" in pl12
+    assert "Tenuon DenseLU" in pl12
+    arch = " ".join(_page("design/performance_architecture").split())
+    assert "`dense_solve` is the documented placeholder" in arch
+    assert "Tenuon `DenseLU`" in arch
+
+
 def test_environment_lists_gpu_kernel_backends():
     row = next(line for line in _page("user/environment").splitlines() if "`VENTORUM_GPU_KERNELS`" in line)
     assert all(f"`{value}`" in row for value in gpu.KERNEL_BACKENDS)
@@ -94,6 +110,15 @@ def test_pipeline_requirements_in_performance_limits():
 def test_cpu_device_exceptions():
     for text in (_page("user/how_to_gpu"), gpu.__doc__):
         assert 'panel_backend="gpu"' in text and "solve_viscous_batch" in text and "VENTORUM_TORCH_DEVICE" in text
+
+
+def test_explicit_gpu_backends_document_the_architecture_check_limit():
+    """The GPU guide states that the architecture check does not cover explicit GPU backends."""
+    text = " ".join(_page("user/how_to_gpu").lower().split())
+    assert "architecture check" in text
+    assert "explicit" in text and 'panel_backend="gpu"' in text
+    assert "solve_viscous_batch" in text and "ventorum_torch_device" in text
+    assert "no kernel image is available for execution on the device" in text
 
 
 def test_post_stall_cpu_restart_precision():

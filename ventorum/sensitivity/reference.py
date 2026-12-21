@@ -693,13 +693,18 @@ class TorchReference:
         shift_strip = None
         cm_shift_strip = None
         cs = b.get("ctrl_section")
+        # Viscous coupling: the section polar already includes the flap, and
+        # the section angle comes from the coupling (t["viscous_alpha"]), so
+        # the polar reads take no further shift or flap moment.
+        viscous = "viscous_alpha" in t
         if cs is not None and inc is not None:
             inc_s = inc[cs["ctrl"]]
             aL0 = aL0.index_add(0, cs["strips"], -cs["tau_sign"] * inc_s)
-            cm0 = cm0.index_add(0, cs["strips"], cs["dcm_sign"] * inc_s)
-            zero = torch.zeros(n_s, dtype=self.dtype, device=self.device)
-            shift_strip = zero.index_add(0, cs["strips"], cs["tau_sign"] * inc_s)
-            cm_shift_strip = zero.index_add(0, cs["strips"], cs["dcm_sign"] * inc_s)
+            if not viscous:
+                cm0 = cm0.index_add(0, cs["strips"], cs["dcm_sign"] * inc_s)
+                zero = torch.zeros(n_s, dtype=self.dtype, device=self.device)
+                shift_strip = zero.index_add(0, cs["strips"], cs["tau_sign"] * inc_s)
+                cm_shift_strip = zero.index_add(0, cs["strips"], cs["dcm_sign"] * inc_s)
         normal_bc_strip = rod_rot(normal, span_yz, -aL0)
         if cd is not None:
             normal_bc_strip = torch.where(cd["strip_camber"][:, None], normal, normal_bc_strip)
@@ -1339,7 +1344,10 @@ class TorchReference:
         nd = (normal * d).sum(-1)
         cd_ = (cdir * d).sum(-1)
         alpha_geom = torch.atan2(nd, cd_)
-        if alpha_u_nl is not None:
+        if "viscous_alpha" in t:
+            # Viscous coupling: the section angle of the coupling [rad].
+            alpha_eff = t["viscous_alpha"]
+        elif alpha_u_nl is not None:
             # Nonlinear lifting line: the section angle of the solve (one
             # panel per strip; a left strip of the fold takes its mirror).
             alpha_eff = alpha_u_nl[b["panel_column_full"]]

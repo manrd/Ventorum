@@ -181,8 +181,8 @@ def prepare_panel(geometry, condition, settings, *, resolution=1.0, controls=(),
         raise InputError("Use Morino or pressure Kutta for the unsteady panel method.")
     if sett.panel_chord_spacing not in ("uniform", "cosine"):
         raise InputError("Use panel_chord_spacing='uniform' or 'cosine'.")
-    if sett.panel_backend not in ("auto", "gpu", "numba", "numpy"):
-        raise InputError("Use panel_backend='auto', 'numpy', 'numba' or 'gpu'.")
+    if sett.panel_backend not in ("auto", "gpu", "numba", "numpy", "tenuon"):
+        raise InputError("Use panel_backend='auto', 'numpy', 'numba', 'tenuon' or 'gpu'.")
     _check_incompressible_mach(condition)
     validate_flight_condition(condition)
     if condition.mach:

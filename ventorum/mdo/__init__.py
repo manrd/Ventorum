@@ -418,6 +418,10 @@ class VentorumComponent(_VentorumBase):
     central differences to about 1e-6 relative or better; in float32 (the
     default precision, also on a machine with no GPU) to about 1e-3. Use
     ``ventorum.gpu.set_precision("float64")`` for the float64 partials.
+
+    The components do not expose the V1 viscous coupling: ``coupling`` and
+    ``polars`` are not options. Call :func:`ventorum.gradients` directly for
+    the V1 gradients.
     """
 
     def setup(self) -> None:

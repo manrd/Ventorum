@@ -1066,8 +1066,8 @@ def time_response(
         ``trust_notes`` for pressure Kutta convergence.
 
         With ``panel_backend="auto"``, the march follows the device
-        setting. Use ``"numpy"`` or ``"numba"`` for the CPU, or ``"gpu"``
-        for CUDA. If CUDA or Warp is unavailable, the march uses the
+        setting. Use ``"numpy"``, ``"numba"`` or ``"tenuon"`` for the
+        CPU, or ``"gpu"`` for CUDA. If CUDA or Warp is unavailable, the march uses the
         CPU. If GPU memory is insufficient, automatic selection uses
         the CPU and an explicit GPU request raises ``MemoryError``.
         The result notes give the reason for the device choice.
@@ -1290,8 +1290,8 @@ def time_response_batch(
         ``trust_notes`` for pressure Kutta convergence.
 
         With ``panel_backend="auto"``, the march follows the device
-        setting. Use ``"numpy"`` or ``"numba"`` for the CPU, or ``"gpu"``
-        for CUDA. If CUDA or Warp is unavailable, the march uses the
+        setting. Use ``"numpy"``, ``"numba"`` or ``"tenuon"`` for the
+        CPU, or ``"gpu"`` for CUDA. If CUDA or Warp is unavailable, the march uses the
         CPU. If GPU memory is insufficient, automatic selection uses
         the CPU and an explicit GPU request raises ``MemoryError``.
         The result notes give the reason for the device choice.
@@ -1541,8 +1541,8 @@ def indicial_response(
         ``trust_notes`` for pressure Kutta convergence.
 
         With ``panel_backend="auto"``, the march follows the device
-        setting. Use ``"numpy"`` or ``"numba"`` for the CPU, or ``"gpu"``
-        for CUDA. If CUDA or Warp is unavailable, the march uses the
+        setting. Use ``"numpy"``, ``"numba"`` or ``"tenuon"`` for the
+        CPU, or ``"gpu"`` for CUDA. If CUDA or Warp is unavailable, the march uses the
         CPU. If GPU memory is insufficient, automatic selection uses
         the CPU and an explicit GPU request raises ``MemoryError``.
         The result notes give the reason for the device choice.

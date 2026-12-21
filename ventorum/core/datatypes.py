@@ -1787,7 +1787,7 @@ class SolverSettings:
         Backend of the 3D panel solver: ``"auto"`` (default: the device
         and precision selection of :mod:`ventorum.gpu`, the Numba kernels
         on the CPU, or the numpy kernels when Numba is not installed),
-        ``"numpy"``, ``"numba"`` or ``"gpu"``. The other
+        ``"numpy"``, ``"numba"``, ``"tenuon"`` or ``"gpu"``. The other
         solvers ignore it.
     panel_wake_length : float or None
         Wake length of the 3D panel solver [m]. None (default) gives 50

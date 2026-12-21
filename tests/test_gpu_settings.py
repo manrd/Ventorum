@@ -220,6 +220,7 @@ def test_tuner_kernel_backend_step(monkeypatch):
     say = []
     monkeypatch.setattr(gpu_mod, "available", lambda: False)
     monkeypatch.setattr(gpu_mod, "unavailable_reason", lambda: "no GPU (test)")
+    monkeypatch.setattr(gpu_mod, "tenuon_available", lambda: (False, "Tenuon is not available (test)."))
     assert tuner._measure_kernel_backend(True, say.append)[0] is None
 
     monkeypatch.setattr(gpu_mod, "available", lambda: True)
@@ -264,6 +265,7 @@ def test_tuner_saves_a_profile_without_warp(tmp_path, monkeypatch):
             "cuda_version": None, "compute_capability": None})
         monkeypatch.setattr(gpu, "available", lambda: True)
         monkeypatch.setattr(gpu, "warp_available", lambda: False)
+        monkeypatch.setattr(gpu, "tenuon_available", lambda: (False, "Tenuon is not available (test)."))
         monkeypatch.setattr(gpu, "_check_warp",
                             lambda: (False, "NVIDIA Warp cannot run on this GPU (test)."))
 

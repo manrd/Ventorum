@@ -312,7 +312,7 @@ lift directions can differ between surfaces.
 
 Ventorum-3DP adds notes or warnings to `totals.trust` for specific aerodynamic and geometric edge cases:
 
-* **Far-field kernel**: finite `far_ratio` in ground effect adds a trust note. The far-field kernel is a second-moment expansion about the panel centroid; in the tested cases it agreed with exact integration within about 0.03 % in lift and induced drag and about 0.1 % in the moment, also at fine spanwise meshes. In ground effect the largest differences are 0.0044 % in lift, 0.035 % in the moment and 0.0073 % in induced drag at h/c 0.2, and 0.029 %, 0.022 % and 0.031 % at h/c 0.1. In free air, the note appears when the spanwise panel count exceeds 80. For reference values, use exact integration: `far_ratio=np.inf` on the low-level `ventorum.panel3d.solver.PanelSolver`.
+* **Far-field kernel**: the far-field kernel is a second-moment expansion about the panel centroid. With the default finite `far_ratio` (6) in ground effect, a trust note reports that it agreed with exact integration within about 0.03 % in lift and induced drag and about 0.035 % in the moment in the tested ground cases, also at fine spanwise meshes. In ground effect the largest differences are 0.0044 % in lift, 0.035 % in the moment and 0.0073 % in induced drag at h/c 0.2, and 0.029 %, 0.022 % and 0.031 % at h/c 0.1. With the default ratio in free air, the note appears when the spanwise panel count of the main surface exceeds 80 and quotes the tested free-air agreement (about 0.03 % in lift and induced drag and about 0.1 % in the moment). In the same cases, a finite `far_ratio` other than the default gets a note that names the active ratio and the default ratio and says that the default-ratio accuracy figures do not apply; the note quotes no default figures. An infinite ratio adds no note. For reference values, use exact integration: `far_ratio=np.inf` on the low-level `ventorum.panel3d.solver.PanelSolver`.
 * **Outer strip of closed tip**: in ground effect with a closed tip (`tip="flat"` or `"round"`), a trust note reports that outermost strip loads are not resolved due to the sharp-edge feature, though total $C_L$ and $C_m$ remain within normal mesh error.
 * **Dihedral root thickness scaling**: when station root-thickness scaling exceeds $1/\cos(75^\circ) \approx 3.86$ (from dihedral or fold-guard tilt with `scale_root_thickness=True`), the solver raises a `RuntimeWarning` and records a trust warning because root thickness scaling is not verified above 75 deg dihedral (lift can change by more than 10 %).
 * **Steep root, default scaling**: when the first panel row of a symmetric surface has a dihedral of 60 deg or more (`ventorum.panel3d.mesh.STEEP_ROOT_DIHEDRAL_DEG`), the trust score gets a note: the lift converges slowly with the spanwise panel count, so the result needs a spanwise convergence study. Solve with at least two values of `n_panels` and compare the lift.
@@ -548,10 +548,11 @@ wake panel counts.
 
 Ventorum-3DP supports multiple execution backends via `panel_backend`:
 
-* `"auto"` (default): uses the GPU when the workload exceeds tuned or default thresholds; otherwise uses the CPU. On the CPU, it chooses compiled Numba kernels if installed, or pure NumPy reference kernels.
+* `"auto"` (default): uses the GPU when the workload exceeds tuned or default thresholds; otherwise uses the CPU. On the CPU, it chooses compiled Numba kernels if installed, or pure NumPy reference kernels. In a full tune, the tuner can choose Tenuon kernels instead of Numba after its parity check.
 * `"numba"`: compiled CPU kernels with multi-threading.
+* `"tenuon"`: optional Tenuon CPU kernels. Needs the `tenuon` extra and a passed parity check; see [Force a kernel backend](how_to_backends).
 * `"numpy"`: pure NumPy reference CPU kernels.
-* `"gpu"`: GPU execution with the influence kernels of the selected GPU kernel backend (NVIDIA Warp or PyTorch, see [Run solves on the GPU](how_to_gpu)) and PyTorch linear algebra.
+* `"gpu"`: GPU execution with the influence kernels of the selected GPU kernel backend (NVIDIA Warp, PyTorch or Tenuon, see [Run solves on the GPU](how_to_gpu)) and PyTorch or Tenuon DenseLU linear algebra.
 
 ```python
 from ventorum import gpu
@@ -596,7 +597,7 @@ The panel solver accepts the following knobs in `SolverSettings`:
 * `n_panels`: spanwise panel count per semi-span (default: 80).
 * `panel_chord_spacing`: `"cosine"` (default, clustered at leading and trailing edges) or `"uniform"`.
 * `panel_kutta` selects `"morino"` (default, linear potential jump) or `"pressure"` (equal pressure for the edge-reconstructed trailing-edge velocity). With `"morino"` there is no Kutta iteration. The linear solve sets `result.converged` to True and `result.iterations` to zero. The largest remaining $|\Delta C_p|$ between the upper and lower trailing-edge panels is `result.details["panel_result"].kutta_residual`, also in `result.residual_history[0]`.
-* `panel_backend`: `"auto"` (default), `"numba"`, `"numpy"`, or `"gpu"`.
+* `panel_backend`: `"auto"` (default), `"numba"`, `"tenuon"`, `"numpy"`, or `"gpu"`.
 * `panel_ground_solver`: `"auto"` (default), `"direct"`, or `"krylov"`. Reuses an anchor LU factorization with GMRES for CPU ground sweeps with Morino Kutta. Free air, GPU backends, and pressure Kutta use direct LU solves.
 * `panel_cache`: `True` (default) or `False`. Caches mesh, mesh check, and factorized solvers in memory. Free the cache with `ventorum.panel3d.clear_cache()`.
 * `panel_wake_length`: wake length [m] (default: 50 times the largest streamwise chord).
