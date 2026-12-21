@@ -609,6 +609,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
             records = {why: _cpu_dispatch(lattice.n_panels, 1, why)
                        for why in {_REASON_NL_NOT_CONVERGED if not conv_h[k] else _REASON_NL_NOT_SETTLED
                                    for k in redo}}
+            model = lattice.geom_cache.get("body_model")
             for k in redo:
                 cpu_cases[int(k)] = records[_REASON_NL_NOT_CONVERGED if not conv_h[k] else _REASON_NL_NOT_SETTLED]
                 g_prev = None
@@ -616,11 +617,35 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                     g_prev = np.asarray(gamma0, dtype=float)
                 elif continuation and k > 0 and infos[k - 1].converged:
                     g_prev = G[k - 1].cpu().numpy()
-                gk, ak, info = solver.solve_circulation(lattice, conditions[k], settings, grounds[k], wds[k],
-                                                        gamma0=g_prev, ref_point=ref_point)
+                ground = grounds[k]
+                case = lattice
+                if model is not None and ground is not None:
+                    from ventorum.bodies.coupling import case_lattice, ground_circulation
+
+                    # The body coupling of the CPU single-case path.
+                    case = case_lattice(lattice, ground)
+                    gk, ak, info = ground_circulation(
+                        solver, case, conditions[k], settings, ground, wds[k], g_prev, ref_point)
+                else:
+                    gk, ak, info = solver.solve_circulation(lattice, conditions[k], settings, ground, wds[k],
+                                                            gamma0=g_prev, ref_point=ref_point)
+                v_control = info.v_control
+                if v_control is None:
+                    # ground_circulation clears v_control on a washed tail:
+                    # find the force velocity with the image plane, as the
+                    # CPU loads do from gamma.
+                    from ventorum.bodies.coupling import surface_lattice
+                    from ventorum.solvers.core import _llt_force_velocity, _unknown_map
+
+                    surface = surface_lattice(case)
+                    sym = (getattr(settings, "use_symmetry", True)
+                           and case.geom_cache["body_model"].symmetric)
+                    umap_k = _unknown_map(surface, conditions[k], ground, sym)
+                    v_control = _llt_force_velocity(
+                        surface, umap_k, wds[k], ground, gk[umap_k.panel_column])
                 G[k] = engine._f64(gk)
                 alpha_full[k] = engine._f64(ak)
-                vp[k] = engine._f64(info.v_control)
+                vp[k] = engine._f64(v_control)
                 info.v_control = None
                 infos[k] = info
     return G, vp, alpha_full, infos, cpu_cases
