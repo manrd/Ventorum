@@ -157,8 +157,13 @@ def _varying_polar_axes(polars: Any) -> tuple[bool, bool]:
     A polar table (or a dict, list or tuple of them) with more than one
     Reynolds number gives another polar at each Reynolds number; a table with
     a height axis of more than one entry gives another polar at each height.
+    A live polar source (an object with a callable ``polar`` method, the
+    :class:`~ventorum.aero.polar_source.SectionPolarSource` protocol) runs at
+    the strip Reynolds number on each solve, so its polar varies with the
+    Reynolds number; a source that supports ground effect also runs at the
+    strip height and varies with the height.
     """
-    from ventorum.aero.polar_table import PolarTable
+    from ventorum.aero.polar_table import PolarTable, source_supports_ground
 
     re_varies = False
     height_varies = False
@@ -169,6 +174,9 @@ def _varying_polar_axes(polars: Any) -> tuple[bool, bool]:
             re_varies = re_varies or np.asarray(item.Re).size > 1
             height_varies = height_varies or (
                 item.h_over_c is not None and np.asarray(item.h_over_c).size > 1)
+        elif callable(getattr(item, "polar", None)):
+            re_varies = True
+            height_varies = height_varies or source_supports_ground(item)
         elif isinstance(item, dict):
             stack.extend(item.values())
         elif isinstance(item, (list, tuple)):
@@ -265,17 +273,18 @@ def _prepare_viscous(
     re_varies, height_varies = _varying_polar_axes(polars)
     if re_varies and ("V_inf" in wrt or "rho" in wrt):
         raise GradientScopeError(
-            "The section polars are a polar table with more than one Reynolds number, and the "
-            "polar read changes with the Reynolds number (from V_inf and rho). The V1 adjoint "
-            "freezes the polar selection in this stage, so the gradient with respect to V_inf or "
-            "rho would miss that term. Request another input or use a table with one Reynolds "
-            "number.")
+            "The section polars change with the Reynolds number (a polar table with more than "
+            "one Reynolds number, or a live polar source evaluated at the strip Reynolds number "
+            "from V_inf and rho). The V1 adjoint freezes the polar selection in this stage, so "
+            "the gradient with respect to V_inf or rho would miss that term. Request another "
+            "input, use a table with one Reynolds number, or use a fixed polar.")
     if height_varies and "h" in wrt:
         raise GradientScopeError(
-            "The section polars are a polar table with a height axis of more than one entry, and "
-            "the polar read changes with the height. The V1 adjoint freezes the polar selection "
-            "in this stage, so the gradient with respect to h would miss that term. Request "
-            "another input or use a table with one height entry.")
+            "The section polars change with the height (a polar table with a height axis of more "
+            "than one entry, or a live polar source with ground effect). The V1 adjoint freezes "
+            "the polar selection in this stage, so the gradient with respect to h would miss that "
+            "term. Request another input, use a table with one height entry, or use a source "
+            "without ground effect.")
     if axes not in ("body", "stability", "wind"):
         raise ValueError(f"'axes' must be one of ['body', 'stability', 'wind'], got {axes!r}.")
     if method not in METHODS:
@@ -798,7 +807,8 @@ def _validity_notes(state: dict, rcond: float, two_variable: bool) -> list[str]:
         "The converged state of the coupling is the implicit function: the adjoint solves the "
         "coupling Jacobian at the converged corrections.",
         "The section relation and the correction column use central differences of the production "
-        "functions on the perturbed lattice; the polar selection is frozen at the converged state.",
+        "functions on the perturbed lattice; the polar selection is frozen at the converged state, "
+        "and live polar sources are refused for V_inf, rho and ground-supported h.",
         "The gradient runs in float64, the precision of the CPU coupling solve.",
     ]
     post = np.flatnonzero(np.asarray(state["post_stall"], dtype=bool))

@@ -2539,7 +2539,10 @@ def gradients(
         inputs are ``"alpha", "beta", "V_inf", "rho", "h", "reference"`` and
         ``polars`` is required; ``"nodes"``, ``"planform"``, ``"sections"``,
         ``"controls"``, ``"mach"``, ``"phi"`` and the rates are refused in
-        this stage. The 3D panel solver is refused too. A vortex lattice with
+        this stage. A polar table or a live polar source that varies with the
+        Reynolds number refuses ``"V_inf"`` and ``"rho"``; a height axis or a
+        live polar source that supports ground effect refuses ``"h"``. The 3D
+        panel solver is refused too. A vortex lattice with
         ``fixed_control_points=True`` and a section lift slope other than
         2 pi is refused.
     polars : object, optional

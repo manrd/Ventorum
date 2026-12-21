@@ -246,8 +246,12 @@ without a specific reason). A polar table that varies with a
 requested input is refused with `GradientScopeError`: a table with more than one
 Reynolds number refuses `"V_inf"` and `"rho"` (the strip Reynolds number is
 `rho V c / mu`), and a table with a height axis of more than one entry refuses
-`"h"`. The read of the table along those axes is not in the differentiated chain
-in this stage, so the gradient would miss it. A
+`"h"`. A live polar source (a `SectionPolarSource` with a callable `polar`) runs
+at the strip Reynolds number, and at the strip height when it supports ground
+effect, so its polar also changes with those inputs: live polar sources are
+refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports ground
+effect. The read along those axes is not in the differentiated chain in this
+stage, so the gradient would miss it. A
 non-converged state is refused. Each gradient carries a validity record in its
 notes: post-stall strips (the branch may not be unique), the table ends
 (one-sided), bridged polar gaps, extended live polars, more than one converged

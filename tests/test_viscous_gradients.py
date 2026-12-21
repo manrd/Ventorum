@@ -311,6 +311,39 @@ def make_polar_table(re_axis: bool = False, height_axis: bool = False) -> PolarT
                       Cm=cm, h_over_c=h_over_c)
 
 
+class _StubPolarSource:
+    """Protocol-conforming live polar source whose slope depends on Reynolds number."""
+
+    def polar(self, section: object, Re: float, alphas_deg: object, *, mach: float = 0.0,
+              flap: tuple[float, float, float] | None = None, **options: object) -> TabulatedAirfoil:
+        """Return a polar with a slope that grows with the Reynolds number."""
+        del section, mach, flap, options
+        alpha = np.radians(np.asarray(alphas_deg, dtype=float))
+        slope = 2.0 * np.pi * (float(Re) / 1.0e6) ** 0.1
+        return TabulatedAirfoil(
+            name="StubPolar", alpha=alpha, Cl_data=slope * alpha,
+            Cd_data=0.01 + 0.005 * alpha**2, Cm_data=-0.1 - 0.05 * alpha, Re=float(Re))
+
+
+class _StubGroundPolarSource(_StubPolarSource):
+    """Live polar source that accepts a ground height."""
+
+    def polar(self, section: object, Re: float, alphas_deg: object, *, mach: float = 0.0,
+              flap: tuple[float, float, float] | None = None, height: float | None = None,
+              **options: object) -> TabulatedAirfoil:
+        """Return the stub polar; the height keyword marks ground-effect support."""
+        del height
+        return super().polar(section, Re, alphas_deg, mach=mach, flap=flap, **options)
+
+
+def make_source_wing() -> LiftingSurface:
+    """Return a rectangular wing with a shape for the live polar source."""
+    return LiftingSurface(
+        name="Wing", semi_span=4.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, shape="0012")])
+
+
 def test_varying_polar_axes() -> None:
     """The table axes that vary with an input are detected."""
     from ventorum.sensitivity.viscous import _varying_polar_axes
@@ -320,6 +353,35 @@ def test_varying_polar_axes() -> None:
     # The height table also has two Reynolds numbers (they cover the test wing).
     assert _varying_polar_axes(make_polar_table(height_axis=True)) == (True, True)
     assert _varying_polar_axes({"Wing": [make_polar_table(re_axis=True, height_axis=True)]}) == (True, True)
+    # A live polar source runs at the strip Reynolds number; a ground source also at the height.
+    source = _StubPolarSource()
+    assert _varying_polar_axes(source) == (True, False)
+    assert _varying_polar_axes({"Wing": [source]}) == (True, False)
+    assert _varying_polar_axes(_StubGroundPolarSource()) == (True, True)
+
+
+@pytest.mark.parametrize("input_name", ["V_inf", "rho"])
+def test_live_polar_source_is_refused_for_reynolds_inputs(input_name: str) -> None:
+    """A live polar source changes with the strip Reynolds number, so it refuses V_inf and rho."""
+    source = _StubPolarSource()
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    with pytest.raises(GradientScopeError, match="Reynolds"):
+        vt.gradients(make_source_wing(), condition, vlm_settings(), outputs=("CL",),
+                     wrt=(input_name,), coupling="v1", polars=source)
+    result = vt.gradients(make_source_wing(), condition, vlm_settings(), outputs=("CL",),
+                          wrt=("alpha",), coupling="v1", polars=source)
+    assert np.isfinite(result.jacobian["CL"]["alpha"])
+    assert any("live polar sources are refused for V_inf, rho and ground-supported h" in note
+               for note in result.notes)
+
+
+def test_live_ground_polar_source_is_refused_for_height() -> None:
+    """A live polar source with ground effect also changes with the height, so it refuses h."""
+    source = _StubGroundPolarSource()
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=2.0)
+    with pytest.raises(GradientScopeError, match="height"):
+        vt.gradients(make_source_wing(), condition, vlm_settings(), outputs=("CL",),
+                     wrt=("h",), coupling="v1", polars=source)
 
 
 @pytest.mark.parametrize("input_name", ["V_inf", "rho"])

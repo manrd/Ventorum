@@ -298,9 +298,13 @@ The OpenMDAO components of `ventorum.mdo` do not expose the coupling: call
 A polar table that varies with a requested input is refused with
 `GradientScopeError`: a table with more than one Reynolds number refuses
 `"V_inf"` and `"rho"` (the strip Reynolds number is `rho V c / mu`), and a table
-with a height axis of more than one entry refuses `"h"`. The read of the table
-along those axes is not in the differentiated chain in this stage, so the gradient
-would miss it. The other inputs stay available with such a table.
+with a height axis of more than one entry refuses `"h"`. A live polar source (a
+`SectionPolarSource` with a callable `polar`) runs at the strip Reynolds number,
+and at the strip height when it supports ground effect, so live polar sources
+are refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports
+ground effect. The read along those axes is not in the differentiated chain in
+this stage, so the gradient would miss it. The other inputs stay available with
+such a table or source.
 
 The gradient functions differentiate the unseeded converged state: a nonzero
 `SolverSettings.asymmetric_seed` raises `GradientScopeError` (also for the inviscid
