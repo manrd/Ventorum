@@ -106,6 +106,24 @@ print("OK")
 """
 
 
+_ANALYZE_SWEEP = r"""
+import sys
+
+import numpy as np
+
+import ventorum as vt
+
+wing = vt.LiftingSurface(
+    name="wing", semi_span=3.0,
+    sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=0.6)],
+)
+results = vt.analyze_sweep(wing, np.array([2.0, 4.0]), n_panels=10, n_jobs=1)
+assert len(results) == 2
+assert "matplotlib" not in sys.modules, "analyze_sweep imported matplotlib"
+print("OK")
+"""
+
+
 def _run(code: str) -> subprocess.CompletedProcess:
     """Run *code* in a new process that imports this tree of ventorum."""
     env = dict(os.environ)
@@ -130,6 +148,12 @@ def test_every_public_name_in_a_fresh_process():
 def test_import_does_not_load_the_heavy_modules():
     """``import ventorum`` loads no heavy module; the first access of a name loads it."""
     _check(_run(_LAZY))
+
+
+@pytest.mark.slow
+def test_analyze_sweep_does_not_import_matplotlib():
+    """An angle sweep without plots does not load matplotlib."""
+    _check(_run(_ANALYZE_SWEEP))
 
 
 _GROUND_EFFECT = r"""

@@ -745,6 +745,40 @@ DENSE_WORK_MATRICES_BATCH = {
     "linear": 7,
 }
 
+#: Element size [B] of one value of the dense work arrays on the GPU path, by
+#: precision name [-]. float32 stores 4 bytes and float64 stores 8 bytes.
+GPU_PRECISION_ITEMSIZE = {"float32": 4, "float64": 8}
+
+#: Constant host memory of one GPU solve process [B]: the one-time runtime
+#: buffers of PyTorch, CUDA, cuSOLVER and NVIDIA Warp (their first calls, the
+#: CUDA context and the loaded modules). The measurements over the GPU cases
+#: gave cold host peaks of 12.52 to 280.96 MiB per process; this term is the
+#: largest value rounded up to the next MiB (281 MiB). The largest peak
+#: (280.96 MiB) is a sweep case that imported matplotlib through
+#: analyze_sweep; a sweep that does not plot no longer imports matplotlib, so
+#: this term is an upper bound for a process that does not plot and covers a
+#: process that plots. The O(n) host arrays of a lattice and the transient
+#: leg join arrays are not in this term.
+GPU_HOST_FIXED_BYTES = 281 * 1024 ** 2
+
+#: Bytes per unknown squared [B] of the cached float64 fixed-points tensor of
+#: the VLM GPU path (:func:`ventorum.gpu.engine._fixed_points`) for one point
+#: set: three velocity components and 8 bytes per unknown column. A lattice
+#: without hinge nodes has three point sets (the force points and the two leg
+#: midpoints); a lattice with hinge nodes has five point sets (the force
+#: points and the four leg midpoints).
+VLM_FIXED_POINTS_BYTES_PER_POINT_SET = 24
+#: Bytes per unknown squared [B] of the cached float64 fixed-points tensor
+#: without hinge nodes: three point sets of
+#: :data:`VLM_FIXED_POINTS_BYTES_PER_POINT_SET` bytes (72 bytes). With hinge
+#: nodes the tensor has five point sets and 120 bytes per unknown squared
+#: (:func:`vlm_fixed_points_bytes`).
+VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2 = 3 * VLM_FIXED_POINTS_BYTES_PER_POINT_SET
+#: Largest size [B] of the cached float64 VLM fixed-points tensor on the
+#: device. Above it the GPU path keeps no cache
+#: (:data:`ventorum.gpu.engine.FIXED_POINTS_BYTES`).
+VLM_FIXED_POINTS_CACHE_LIMIT_BYTES = 768 * 1024 ** 2
+
 
 def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: bool = False) -> int:
     """Return the estimated peak dense work space of one solve [bytes].
@@ -837,6 +871,103 @@ def _free_device_memory() -> int:
     return int(value)
 
 
+def gpu_host_bytes(n_unknowns: int, solver: str, *, batch: bool = False) -> int:
+    """Return the estimated host memory of one GPU solve [bytes].
+
+    The estimate is :data:`GPU_HOST_FIXED_BYTES`, the measured one-time
+    runtime buffers of a GPU solve process, plus one CPU dense case for the
+    nonlinear lifting line (:func:`dense_work_bytes` with float64 arrays):
+    the GPU Newton solve can hand an unsettled case to the CPU, and the CPU
+    then solves that case on the host.
+
+    Parameters
+    ----------
+    n_unknowns : int
+        Number of unknowns of the solve after symmetry [-].
+    solver : str
+        Solver name (see :func:`dense_work_bytes`).
+    batch : bool, optional
+        False (default) for one single solve, True for the batch path (the
+        nonlinear solver has the same count on both paths).
+
+    Returns
+    -------
+    int
+        Host memory estimate [bytes].
+
+    Raises
+    ------
+    ValueError
+        If *solver* is not a key of :data:`DENSE_WORK_MATRICES`.
+    """
+    if solver not in DENSE_WORK_MATRICES:
+        raise ValueError(
+            f"Unknown solver {solver!r} for a memory estimate; "
+            f"use one of {tuple(DENSE_WORK_MATRICES)}."
+        )
+    host = GPU_HOST_FIXED_BYTES
+    if solver == "nonlinear":
+        host += dense_work_bytes(n_unknowns, solver, itemsize=8, batch=batch)
+    return int(host)
+
+
+def vlm_fixed_points_bytes(n_unknowns: int, *, point_sets: int = 3) -> int:
+    """Return the device bytes [B] of the cached VLM fixed-points tensor.
+
+    The float64 cache has ``point_sets * 24 * n**2`` bytes, with *n* the
+    unknown count after symmetry. A lattice without hinge nodes has three
+    point sets (the force points and the two leg midpoints), 72 bytes per
+    unknown squared; a lattice with hinge nodes has five point sets, 120
+    bytes per unknown squared. The GPU path keeps the cache only when its
+    size is at most :data:`VLM_FIXED_POINTS_CACHE_LIMIT_BYTES`; above that
+    limit (n = 3344 without hinge nodes, n = 2590 with them) the result is 0
+    (no cache).
+
+    Parameters
+    ----------
+    n_unknowns : int
+        Number of unknowns of the VLM solve after symmetry [-].
+    point_sets : int, optional
+        Number of point sets per panel [-]: 3 (default) without hinge
+        nodes, 5 with hinge nodes.
+
+    Returns
+    -------
+    int
+        Device bytes of the cache [bytes], or 0 when the cache is not kept.
+    """
+    size = int(point_sets) * VLM_FIXED_POINTS_BYTES_PER_POINT_SET * int(n_unknowns) ** 2
+    return size if size <= VLM_FIXED_POINTS_CACHE_LIMIT_BYTES else 0
+
+
+def _precision_itemsize(dtype) -> int:
+    """Return the element size [B] of a GPU precision (a name or a dtype)."""
+    if isinstance(dtype, str):
+        name = dtype.strip().lower()
+        for precision, itemsize in GPU_PRECISION_ITEMSIZE.items():
+            if name == precision or name.endswith(precision):
+                return int(itemsize)
+        if name in ("32", "single"):
+            return int(GPU_PRECISION_ITEMSIZE["float32"])
+        if name in ("64", "double"):
+            return int(GPU_PRECISION_ITEMSIZE["float64"])
+        try:
+            return int(np.dtype(dtype).itemsize)
+        except TypeError:
+            return int(GPU_PRECISION_ITEMSIZE["float64"])
+    itemsize = getattr(dtype, "itemsize", None)
+    if isinstance(itemsize, int) and not isinstance(itemsize, bool):
+        return int(itemsize)
+    if not isinstance(dtype, (int, np.integer)):
+        # A numpy scalar type (np.float32) has an itemsize descriptor, not an
+        # int; its dtype gives the element size.
+        try:
+            return int(np.dtype(dtype).itemsize)
+        except TypeError:
+            pass
+    return _precision_itemsize(str(dtype))
+
+
 def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]:
     """Return (device, limit [B], limit source, element size [B]) of the memory check.
 
@@ -858,17 +989,7 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
         from ventorum import gpu
 
         dtype = gpu.get_precision()
-    itemsize = getattr(dtype, "itemsize", None)
-    if not isinstance(itemsize, int) and not isinstance(dtype, (int, np.integer)):
-        # A numpy scalar type (np.float32) has an itemsize descriptor, not an
-        # int; its dtype gives the element size.
-        try:
-            itemsize = np.dtype(dtype).itemsize
-        except TypeError:
-            itemsize = None
-    if itemsize is None:
-        name = str(dtype).strip().lower()
-        itemsize = 4 if name.endswith("float32") or name in ("32", "single") else 8
+    itemsize = _precision_itemsize(dtype)
     return "gpu", _free_device_memory(), "the free device memory of this GPU", int(itemsize)
 
 
@@ -876,15 +997,20 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
                        batch: bool = False) -> None:
     """Warn when the dense work space of one solve is larger than the memory.
 
-    The estimate is :func:`dense_work_bytes`: the dense arrays that the solver
-    holds at its peak, on the unknown count after symmetry. *device* and
-    *dtype* select the memory and the element size: a solve that runs on the
-    GPU is checked against the free device memory with the element size of
-    the selected precision (float32 or float64), because its dense matrices
-    live in device memory. The other solves are checked against the physical
-    memory with float64 arrays. The warning gives the estimate, the limit and
-    the memory; the owner decided (decision of 2026-12-19: warn and solve
-    when memory is short) that the solve is not refused.
+    The dense estimate is :func:`dense_work_bytes`: the dense arrays that the
+    solver holds at its peak, on the unknown count after symmetry. *device*
+    and *dtype* select the memory and the element size: a solve that runs on
+    the GPU is checked against the free device memory with the element size
+    of the selected precision (float32 or float64), because its dense
+    matrices live in device memory. The other dense solves are checked
+    against the physical memory with float64 arrays. A GPU solve also has a
+    host term (:func:`gpu_host_bytes`): the constant one-time runtime
+    buffers and, for the nonlinear lifting line, one CPU dense case for a
+    case that the solve can hand to the CPU. The host term is checked
+    against the physical memory of the machine. The warning gives the
+    estimate, the limit and the memory; the owner decided (decision of
+    2026-12-19: warn and solve when memory is short) that the solve is not
+    refused.
 
     Parameters
     ----------
@@ -910,12 +1036,29 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         from ventorum.utils.memory import warn_memory_short
 
         table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
-        precision = "float32" if itemsize == 4 else "float64"
+        precision = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
         where = "device" if dev == "gpu" else "host"
         warn_memory_short(
             f"The {solver} solve with {int(n_unknowns)} unknowns "
             f"({table[solver]} dense {precision} arrays in {where} memory)",
             memory, limit, source)
+    if dev == "gpu":
+        host = gpu_host_bytes(n_unknowns, solver, batch=batch)
+        host_limit = _dense_matrix_limit()
+        if host > host_limit:
+            from ventorum.utils.memory import warn_memory_short
+
+            fallback = ""
+            if solver == "nonlinear":
+                fallback = (
+                    f", plus {dense_work_bytes(n_unknowns, solver, itemsize=8, batch=batch)} bytes "
+                    "of one CPU dense case if the nonlinear solve hands a case to the CPU"
+                )
+            what = (
+                f"The GPU {solver} solve with {int(n_unknowns)} unknowns (host memory: "
+                f"{GPU_HOST_FIXED_BYTES} bytes of one-time GPU runtime buffers{fallback})"
+            )
+            warn_memory_short(what, host, host_limit, "the physical memory of this machine")
 
 
 def _check_fourier_size(n_terms: int) -> None:

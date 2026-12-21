@@ -7,6 +7,9 @@ and checks that both give identical leg groups on lattices with controls,
 kinks, a tail and a fin.
 """
 
+import gc
+import hashlib
+import tracemalloc
 from dataclasses import replace
 
 import numpy as np
@@ -15,12 +18,15 @@ from scipy.spatial import cKDTree
 
 import ventorum as vt
 from ventorum.aero import loads
+from ventorum.agent.schemas import build_aircraft_from_spec
+from ventorum.geometry import lattice_cache
 from ventorum.geometry.lattice import (
     JOIN_TOL_CHORD_FRACTION,
     JOIN_TOL_CHORD_MAX_FRACTION,
     JOIN_TOL_STRIP_FRACTION,
     build_lattice,
 )
+from ventorum.solvers.factory import make_solver
 
 pytestmark = pytest.mark.filterwarnings("ignore")
 
@@ -117,3 +123,182 @@ def test_vectorized_join_search_matches_scalar_loop(case, n_chord):
         assert np.unique(scale[members]).size == 1
     assert np.array_equal(normal[kind == loads.LEG_FREE], np.zeros_like(normal[kind == loads.LEG_FREE]))
     assert np.sum(grouped) > 0
+
+
+def _winglet_with_gap(gap: float):
+    """Build a wing and its two winglets shifted outward in y by *gap* [m]."""
+    winglet = {"name": "WL", "ref_point_m": [0.3, 0.0, 0.0], "surfaces": [
+        {"name": "wing", "span_m": 10.0, "chord_m": 1.0},
+        {"name": "winglet", "semi_span_m": 0.8, "chord_m": 1.0, "dihedral_deg": 90.0, "symmetric": False,
+         "mirror": True, "position_m": [0.0, 5.0 + gap, 0.0]}]}
+    return build_lattice(build_aircraft_from_spec(aircraft=winglet),
+                         vt.SolverSettings(n_panels=12, n_chord=1, use_symmetry=False), n_chord=1, collocation="vlm")
+
+
+def test_join_measure_uses_the_full_join_tolerance():
+    """Legs at a gap between half and the full join tolerance still join.
+
+    The winglet root legs at a gap of 0.03 m have a gap of about 0.70 of
+    their join tolerance (0.0427 m). They still share their edge and the
+    hinge kink rule applies, so a join test that cuts the tolerance in half
+    would fail. At a gap above the tolerance the legs do not join and no
+    kink appears.
+    """
+    gap = 0.03
+    lattice = _winglet_with_gap(gap)
+    _, _, kind = loads.leg_force_rules(lattice)
+    kink = kind == loads.LEG_KINK
+    assert np.any(kink)
+    start, _ = loads.leg_segments(lattice)
+    n_p = lattice.n_panels
+    n_rep = start.shape[0] // (2 * n_p)
+    strip = np.tile(lattice.panel_strip, 2 * n_rep)
+    chord = np.asarray(lattice.chord, dtype=float)[strip]
+    _, _, _, narrow = (np.tile(x, (n_rep,) + (1,) * (x.ndim - 1)) for x in loads._leg_edge_data(lattice))
+    tol_join = np.clip(JOIN_TOL_STRIP_FRACTION * narrow, JOIN_TOL_CHORD_FRACTION * chord,
+                       JOIN_TOL_CHORD_MAX_FRACTION * chord)
+    tol = float(np.min(tol_join[kink]))
+    assert 0.5 < gap / tol < 1.0
+    roots = _scalar_roots(replace(lattice, geom_cache={}))
+    assert np.all(np.bincount(roots, minlength=roots.size)[roots[kink]] > 1)
+    separated = _winglet_with_gap(0.045)
+    _, _, kind_above = loads.leg_force_rules(separated)
+    assert not np.any(kind_above == loads.LEG_KINK)
+
+
+def _digest(array: np.ndarray) -> str:
+    """Return a short SHA-256 digest of the dtype, the shape and the bytes of *array*."""
+    digest = hashlib.sha256()
+    digest.update(str(array.dtype).encode())
+    digest.update(str(array.shape).encode())
+    digest.update(np.ascontiguousarray(array).tobytes())
+    return digest.hexdigest()[:16]
+
+
+def _pin_lattices() -> dict:
+    """Return lattices with controls, hinge kinks, joined surfaces, a dihedral kink and several panels."""
+    wing = vt.LiftingSurface(
+        name="wing", semi_span=4.0,
+        sections=[vt.WingSection(0.0, 1.2, shape="4412"), vt.WingSection(0.5, 1.0, shape="4412"),
+                  vt.WingSection(1.0, 0.6, shape="4412")],
+        controls=[vt.ControlSurface("flap", 0.0, 0.5, hinge_x_c=0.72, deflection=0.2),
+                  vt.ControlSurface("aileron", 0.5, 1.0, hinge_x_c=0.8, deflection=-0.1, symmetric=False)],
+    )
+    main = vt.LiftingSurface(name="main", semi_span=4.0, sweep_le=0.5, dihedral=0.1,
+                             sections=[vt.WingSection(0.0, 1.2), vt.WingSection(1.0, 0.5)])
+    tail = vt.LiftingSurface(name="tail", semi_span=1.5, position=np.array([4.0, 0.0, 0.5]),
+                             sections=[vt.WingSection(0.0, 0.6), vt.WingSection(1.0, 0.4)])
+    fin = vt.LiftingSurface(name="fin", semi_span=1.2, is_symmetric=False, dihedral=np.pi / 2,
+                            position=np.array([4.0, 0.0, 0.5]),
+                            sections=[vt.WingSection(0.0, 0.7), vt.WingSection(1.0, 0.4)])
+    fin_tail = {"name": "F", "ref_point_m": [0.3, 0.0, 0.0], "surfaces": [
+        {"name": "wing", "span_m": 10.0, "chord_m": 1.0},
+        {"name": "htail", "span_m": 3.0, "chord_m": 0.6, "position_m": [4.0, 0.0, 0.0]},
+        {"name": "fin", "semi_span_m": 1.2, "chord_m": 0.6, "dihedral_deg": 90.0, "symmetric": False,
+         "mirror": True, "position_m": [4.0, 1.5, 0.0]}]}
+    winglet = {"name": "WL", "ref_point_m": [0.3, 0.0, 0.0], "surfaces": [
+        {"name": "wing", "span_m": 10.0, "chord_m": 1.0},
+        {"name": "winglet", "semi_span_m": 0.8, "chord_m": 1.0, "dihedral_deg": 90.0, "symmetric": False,
+         "mirror": True, "position_m": [0.0, 5.0, 0.0]}]}
+    lattices = {}
+    for label, surfaces, collation in (
+        ("controls_vlm", [wing], "vlm"), ("controls_llt", [wing], "llt"),
+        ("wing_tail_fin_vlm", [main, tail, fin], "vlm"),
+    ):
+        settings = vt.SolverSettings(solver_type="vlm" if collation == "vlm" else "linear",
+                                     n_panels=12, n_chord=4 if collation == "vlm" else 1, use_symmetry=False)
+        lattices[label] = build_lattice(vt.Aircraft(surfaces=surfaces), settings,
+                                        n_chord=settings.n_chord, collocation=collation)
+    lattices["fin_tail_joined"] = build_lattice(
+        build_aircraft_from_spec(aircraft=fin_tail),
+        vt.SolverSettings(n_panels=12, n_chord=3, use_symmetry=False), n_chord=3, collocation="vlm")
+    lattices["winglet"] = build_lattice(
+        build_aircraft_from_spec(aircraft=winglet),
+        vt.SolverSettings(n_panels=12, n_chord=3, use_symmetry=False), n_chord=3, collocation="vlm")
+    dihedral = vt.LiftingSurface(name="dihedral", semi_span=4.0, dihedral=0.1,
+                                 sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 0.8)])
+    aircraft = vt.Aircraft(surfaces=[dihedral])
+    aircraft.compute_reference_values()
+    lattices["dihedral_sym"] = make_solver("vlm").build(
+        aircraft, vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=3, use_symmetry=False),
+        vt.FlightCondition(V_inf=30.0, alpha=0.05), None, aircraft.moment_reference())
+    return lattices
+
+
+#: Pinned array digests of ``(normal, scale, kind)`` and the counts ``(n_legs, n_kink, n_free)``
+#: on the lattices of :func:`_pin_lattices`, recorded before the candidate pairs got row blocks.
+_PINNED_RULES = {
+    "controls_vlm": (("38b8c8bba0cff3ef", "530f4875487dff76", "a373b911f47f7ef3"), (384, 0, 16)),
+    "controls_llt": (("bcdd6e66be7be649", "556ade379f13745e", "9392c22c6b05eead"), (48, 0, 2)),
+    "wing_tail_fin_vlm": (("20cb93f5defc5578", "d7d46f706300d903", "98b10d57017ba092"), (480, 8, 24)),
+    "fin_tail_joined": (("f74f4f29d77873d9", "18aaf25726fac0e8", "e04f1156319af735"), (432, 12, 12)),
+    "winglet": (("ba92789f0a8c16ae", "29f46b02ec8cfb4b", "0f1215b45a18589c"), (288, 12, 6)),
+    "dihedral_sym": (("7f4d39e07e660784", "9b1c7cd467153b34", "09563f795fdcb88a"), (144, 6, 6)),
+}
+
+
+def test_leg_force_rules_arrays_are_pinned():
+    """The rule arrays stay bit-identical to the recorded values on kinks, joins and controls."""
+    lattices = _pin_lattices()
+    assert set(lattices) == set(_PINNED_RULES)
+    for label, lattice in lattices.items():
+        lattice.geom_cache.pop("leg_force_rules", None)
+        normal, scale, kind = loads.leg_force_rules(lattice)
+        expected_digests, expected_counts = _PINNED_RULES[label]
+        assert (_digest(normal), _digest(scale), _digest(kind)) == expected_digests, label
+        counts = (int(kind.size), int(np.sum(kind == loads.LEG_KINK)), int(np.sum(kind == loads.LEG_FREE)))
+        assert counts == expected_counts, label
+
+
+def test_leg_force_rules_are_equal_with_a_small_pair_block(monkeypatch):
+    """A block of a few pair rows gives the same rule arrays as the default block."""
+    lattices = _pin_lattices()
+    for label, lattice in lattices.items():
+        lattice.geom_cache.pop("leg_force_rules", None)
+        reference = loads.leg_force_rules(lattice)
+        lattice.geom_cache.pop("leg_force_rules", None)
+        with monkeypatch.context() as patch:
+            patch.setattr(loads, "LEG_RULE_PAIR_BLOCK", 5)
+            blocked = loads.leg_force_rules(lattice)
+        for name, expected, got in zip(("normal", "scale", "kind"), reference, blocked):
+            assert got.dtype == expected.dtype and got.shape == expected.shape, (label, name)
+            assert np.array_equal(got, expected), (label, name)
+
+
+@pytest.mark.parametrize(
+    ("solver", "n_panels", "n_chord", "peak_before_mib", "peak_after_mib"),
+    [("linear", 6000, None, 41.54, 10.26), ("vlm", 375, 16, 31.63, 10.22)],
+)
+def test_leg_force_rules_peak_memory_at_12000_panels(solver, n_panels, n_chord, peak_before_mib, peak_after_mib):
+    """The first leg_force_rules call on a 12,000-panel lattice stays under the tracemalloc bound.
+
+    The candidate-pair join measure used about 41.5 MiB (linear) and 31.6 MiB
+    (VLM) of transient arrays before the pair rows were blocked, and about
+    10.3 MiB (linear) and 10.2 MiB (VLM) after. The bound of 14 MiB leaves a
+    margin of about 3.7 MiB over the blocked peak and is far below the old
+    peak.
+    """
+    from scipy.sparse import csgraph  # noqa: F401  (import before measuring)
+
+    sections = [vt.WingSection(y_frac=0.0, chord=2.0, x_le=0.0, shape="0012"),
+                vt.WingSection(y_frac=1.0, chord=1.0, x_le=0.25, twist=-0.05, shape="0012")]
+    wing = vt.LiftingSurface(name="BenchWing", semi_span=5.0, sections=sections)
+    aircraft = vt.Aircraft(name="SingleWing", surfaces=[wing])
+    aircraft.compute_reference_values()
+    condition = vt.FlightCondition(V_inf=50.0, alpha=np.radians(5.0))
+    settings = vt.SolverSettings(solver_type=solver, n_panels=n_panels, use_symmetry=True,
+                                 **({"n_chord": n_chord} if n_chord else {}))
+    lattice_cache.clear()
+    lattice = make_solver(solver).build(aircraft, settings, condition, None, aircraft.moment_reference())
+    lattice.geom_cache.pop("leg_force_rules", None)
+    gc.collect()
+    tracemalloc.start()
+    try:
+        normal, _, _ = loads.leg_force_rules(lattice)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert normal.shape == (24000, 3)
+    bound = 14 * 1024**2
+    assert peak_before_mib > bound / 2**20 > peak_after_mib
+    assert peak <= bound, f"tracemalloc peak {peak / 2**20:.2f} MiB is above the bound of 14 MiB"
