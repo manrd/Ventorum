@@ -479,6 +479,21 @@ def test_docs_name_the_gpu_host_term_and_the_vlm_cache():
     assert f"{validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES // 2**20} MiB" in text
 
 
+def test_docs_gpu_host_term_notes_the_matplotlib_import():
+    """The GPU host constant notes that the largest phase-A peak included the matplotlib import.
+
+    A sweep that does not plot no longer imports matplotlib, so the constant
+    stays an upper bound for every process and covers a process that plots.
+    """
+    from pathlib import Path
+
+    page = Path(__file__).resolve().parents[1] / "docs" / "user" / "performance_limits.md"
+    text = " ".join(page.read_text(encoding="utf-8").split())
+    assert "280.96 MiB" in text
+    assert "A sweep that does not plot no longer imports matplotlib" in text
+    assert "upper bound for every process" in text
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear", "panel3d"])
 def test_estimate_is_at_least_the_measured_slope(solver):

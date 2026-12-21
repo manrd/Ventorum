@@ -584,7 +584,12 @@ The GPU lattice paths (vlm, linear, nonlinear) and the 3D panel path also use
 host memory. The host term of a GPU solve is the constant
 `GPU_HOST_FIXED_BYTES` = 281 * 1024^2 bytes (281 MiB), the measured cold host
 peak of the one-time runtime buffers of PyTorch, CUDA, cuSOLVER and NVIDIA
-Warp (12.52 to 280.96 MiB per process over the GPU cases, rounded up). A GPU
+Warp (12.52 to 280.96 MiB per process over the GPU cases, rounded up). The
+largest peak (280.96 MiB) is a sweep case of the phase-A data that imported
+matplotlib through `analyze_sweep` (70.7 MiB peak in the phase-A probe). A
+sweep that does not plot no longer imports matplotlib, so a process that does
+not plot stays below that peak. The constant stays an upper bound for every
+process, including a process that plots. A GPU
 nonlinear solve can hand an unsettled case to the CPU (see PL-2). The CPU then
 solves one case with dense float64 arrays, so the host term of the nonlinear
 solver adds one CPU dense case of host memory: the `nonlinear` row of the

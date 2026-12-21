@@ -752,9 +752,12 @@ GPU_PRECISION_ITEMSIZE = {"float32": 4, "float64": 8}
 #: buffers of PyTorch, CUDA, cuSOLVER and NVIDIA Warp (their first calls, the
 #: CUDA context and the loaded modules). The measurements over the GPU cases
 #: gave cold host peaks of 12.52 to 280.96 MiB per process; this term is the
-#: largest value rounded up to the next MiB (281 MiB). The O(n)
-#: host arrays of a lattice and the transient leg join arrays are not in this
-#: term.
+#: largest value rounded up to the next MiB (281 MiB). The largest peak
+#: (280.96 MiB) is a sweep case that imported matplotlib through
+#: analyze_sweep; a sweep that does not plot no longer imports matplotlib, so
+#: this term is an upper bound for a process that does not plot and covers a
+#: process that plots. The O(n) host arrays of a lattice and the transient
+#: leg join arrays are not in this term.
 GPU_HOST_FIXED_BYTES = 281 * 1024 ** 2
 
 #: Bytes per unknown squared [B] of the cached float64 fixed-points tensor of
