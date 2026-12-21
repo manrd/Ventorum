@@ -205,10 +205,14 @@ converged angle. The live 2D polar source keeps a flagged angle with that
 solution and carries its rating in `two_solution_rating`. The V1 coupling
 adds a trust note that names the surface, the section polar and the
 flagged angles, and it lowers the trust of the strips that read an
-interval with a flagged end. `build_polar_table` stores the rating per
-(Re, flap, height, alpha) knot; `at` gives the worst rating of the
-bracketing knots that the interpolation reads, and `to_npz`/`from_npz`
-keep it (an older file reads None).
+interval with a flagged end. The note lists the flagged angles of every
+section polar of the strips of a multi-section wing, also of a polar
+that no flagged strip reads; the strip count, the UNRELIABLE level and
+the trust penalty come from the flagged strips only. The moment-only 3D
+panel coupling records no two-solution strips, note or trust factor.
+`build_polar_table` stores the rating per (Re, flap, height, alpha) knot;
+`at` gives the worst rating of the bracketing knots that the interpolation
+reads, and `to_npz`/`from_npz` keep it (an older file reads None).
 
 The check finds a second solution only when the tried route reaches it. It
 cannot prove that a solution is unique. Its work is in

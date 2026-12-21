@@ -1050,16 +1050,21 @@ opened-edge solve together have a total work limit `two_solution_work_limit`
 = `2 * (work_budget + min(warm, work_budget))`, with `warm` the longest
 warm path of `SUBSTEP_DEPTH` halvings; the check uses this limit and the
 opened-edge solve gets the rest. This is the allowance that the agent
-airfoil tool reserves per angle. A polar sweep keeps the
-solution of the continuation from the neighbouring angle. The live 2D
-polar source keeps a flagged angle with that solution: the polar field
-`two_solution_rating` holds the rating of each flagged angle
-(`TabulatedAirfoil`), and no gap is made for it. The V1 coupling adds a
-trust note that names the surface, the section polar and the flagged
-angles. A strip that reads an interval with a flagged end gets the
-penalty of the polar range rule at the UNRELIABLE level (0.30 times the
-larger fraction of span or absolute lift), or a rating one step lower at
-a smaller level. A `PolarTable` keeps the rating of every (Re, flap, height, alpha)
+airfoil tool reserves per angle. `restart_false_branches` checks a replaced row
+again. A polar sweep keeps the solution of the continuation from the
+neighbouring angle. The live 2D polar source keeps a flagged angle with
+that solution: the polar field `two_solution_rating` holds the rating of
+each flagged angle (`TabulatedAirfoil`), and no gap is made for it. The
+V1 coupling adds a trust note that names the surface, the section polar
+and the flagged angles. The note lists the flagged angles of every
+section polar of the strips of a multi-section wing, also of a polar
+that no flagged strip reads; the strip count, the UNRELIABLE level and
+the trust penalty come from the flagged strips only. The moment-only 3D
+panel coupling records no two-solution strips, note or trust factor. A
+strip that reads an interval with a flagged end gets the penalty of the
+polar range rule at the UNRELIABLE level (0.30 times the larger fraction
+of span or absolute lift), or a rating one step lower at a smaller
+level. A `PolarTable` keeps the rating of every (Re, flap, height, alpha)
 knot; `at` gives the worst rating of the bracketing knots that the
 interpolation reads (a corner with zero weight does not count), and
 `to_npz` and `from_npz` keep the rating (an older file without it reads

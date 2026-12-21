@@ -354,6 +354,8 @@ def test_restart_drops_the_two_solution_details(monkeypatch):
 
     monkeypatch.setattr(viscous, "_warm_path", lambda *a, **k: (object(), Res()))
     monkeypatch.setattr(viscous, "row_from_result", lambda setup, res, alpha: row(alpha, smooth))
+    # The replacement row is checked again; this test isolates the details merge.
+    monkeypatch.setattr(viscous, "_two_solution_check", lambda *a, **k: None)
     viscous.restart_false_branches(rows, states, np.zeros((3, 2)), 1e6, 1e-6, 50, {})
     assert "two_solutions" not in rows[2.0]["details"]
     assert rows[2.0]["details"]["reached_deflection"] == 2.0

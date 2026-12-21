@@ -867,10 +867,14 @@ def _cold_solve(setup, tol, max_iter, bk=None, ctl=None, *, retry=True):
     converged, and each one used its full stage limit.
 
     The angle probe has the same first estimate and the same Newton
-    steps as the second attempt until a residual-window stop. Reuse its
-    result only if that stop did not occur and the remaining allowance
-    reaches the same stopping test. Otherwise repeat the solve from a
-    copy of the initial state to keep the full retry history.
+    steps as the second attempt until a residual-window stop, with one
+    difference: the probe extends an unusable sweep set (up to
+    :data:`ventorum.panel2d.vii.QS_EXTRA_SWEEPS` more sweeps, see
+    :func:`ventorum.panel2d.vii.initial_state`), while the cold start and
+    the restart pass ``extend=False``. Reuse the probe result only if that
+    stop did not occur and the remaining allowance reaches the same
+    stopping test. Otherwise repeat the solve from a copy of the initial
+    state to keep the full retry history.
     """
     best = None
     direct = None
@@ -1224,7 +1228,8 @@ def solve_viscous(
                 rows_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
                 if rows_by_angle[a]["converged"]:
                     prev = states[a] = state
-            restart_false_branches(rows_by_angle, states, nodes, Re, tol, max_iter, kw, rules=rules)
+            restart_false_branches(rows_by_angle, states, nodes, Re, tol, max_iter, kw, rules=rules,
+                                   cache=cache)
             if hysteresis and hysteresis_pass and len(rows_by_angle) > 1:
                 # Down branch: every angle again, from the highest one downward,
                 # started from the solution at the highest angle. The two-solution
@@ -2012,7 +2017,7 @@ def _qs_restart(setup, res, row, alpha, tol, max_iter, bk, ctl):
     return setup, res, row, note
 
 
-def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, rules=None):
+def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, rules=None, cache=None):
     """Solve again the flagged angles of a sweep by a warm start from an angle closer to 0 deg (in place).
 
     A converged angle with a near-wake sawtooth (see
@@ -2057,9 +2062,15 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
         Array backend of the Newton solves (numpy when None).
     rules : StopRules, optional
         Stop rules (default values when None).
+    cache : dict, optional
+        Sweep cache of the solve (see :func:`finish_angle`). The check of a
+        replaced row uses a copy of it; when ``cache["detect_two_solutions"]``
+        is False, the replacement row is not checked. None checks the
+        replacement row.
     """
     _check_viscous_inputs(tol=tol, max_iter=max_iter)
     rules = StopRules() if rules is None else rules
+    check_cache = {"detect_two_solutions": True} if cache is None else dict(cache)
     angles = sorted(rows)
     up, down = sweep_order(angles)
     for a in up + down:
@@ -2106,6 +2117,9 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
             # entries of the new row win over the old ones.
             old = {k: v for k, v in row["details"].items() if k != "two_solutions"}
             new_row["details"] = {**old, **new_row.get("details", {})}
+        # The old row was checked before the restart. Check the replacement row
+        # again (the old two-solution entries were dropped above).
+        _two_solution_check(setup, new_row, b, body, re, tol, max_iter, kw, bk, rules, check_cache)
         rows[a] = new_row
         states[a] = (setup, res.state)
 
@@ -3794,7 +3808,8 @@ def solve_viscous_flapped(
             out[a] = row
             if row["converged"]:
                 prev = states[a] = state
-        restart_false_branches(out, states, target_shape, Re, tol, max_iter, kw, rules=rules)
+        restart_false_branches(out, states, target_shape, Re, tol, max_iter, kw, rules=rules,
+                               cache=dict(detect_cache))
 
     rows = [out[float(a)] for a in alphas]
     add_note(rows, wake_note)
