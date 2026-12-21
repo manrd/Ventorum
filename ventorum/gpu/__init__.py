@@ -625,9 +625,23 @@ def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
     ok, reason = tenuon_available()
     if not ok:
         return "unavailable", f"Tenuon cannot run: {reason}", None
-    from ventorum.hardware.profile import tuned_setting
+    from ventorum.hardware import profile as prof
 
-    record = tuned_setting("gpu", "tenuon", default=None)
+    if prof.autotune_disabled():
+        # active_profile() is None when autotuning is disabled, but a manual
+        # Tenuon selection still uses the parity record of the profile file.
+        # Apply the schema and fingerprint checks of active_profile().
+        from ventorum.hardware.detector import get_machine_fingerprint
+
+        data = prof.read_profile()
+        record = None
+        if (isinstance(data, dict) and data.get("schema") in prof.ACCEPTED_SCHEMAS
+                and data.get("fingerprint") == get_machine_fingerprint()):
+            settings = data.get("settings")
+            gpu_node = settings.get("gpu") if isinstance(settings, dict) else None
+            record = gpu_node.get("tenuon") if isinstance(gpu_node, dict) else None
+    else:
+        record = prof.tuned_setting("gpu", "tenuon", default=None)
     if not isinstance(record, dict):
         return "missing", "Tenuon is not chosen: the machine profile has no Tenuon parity record.", None
     meta = tenuon_support.tenuon_metadata()

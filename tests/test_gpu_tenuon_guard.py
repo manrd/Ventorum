@@ -332,6 +332,45 @@ def test_manual_tenuon_stale_record_runs_the_check_again(tenuon_env, monkeypatch
     assert gpu.get_kernel_backend() == "tenuon"
 
 
+def test_manual_tenuon_selection_works_with_autotune_disabled(tenuon_env, monkeypatch, tmp_path):
+    """A manual selection reads the parity record from the profile file when autotuning is disabled."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "1")
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    profile_mod.reset_profile_cache()
+    try:
+        meta = _capable(tenuon_env, monkeypatch)
+        calls = []
+        report = {
+            "ok": True, "version": meta["version"], "gpu": meta["gpu"],
+            "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
+            "worst": {}, "families": {name: {"ok": True} for name in tenuon_parity.FAMILIES},
+            "errors": [], "seconds": 1.0,
+        }
+
+        def check(families=None, device=None, record=True):
+            calls.append(record)
+            if record:
+                tenuon_parity.record_tenuon_parity(report)
+            return report
+
+        monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+        gpu.set_kernel_backend("tenuon")
+        assert calls == [True]
+        assert gpu.get_kernel_backend() == "tenuon"
+        assert gpu.kernel_backend("lattice") == "tenuon"
+        assert profile_mod.read_profile()["settings"]["gpu"]["tenuon"]["parity"] == "ok"
+        # The recorded result is used again: a second selection does not run the check again.
+        gpu.set_kernel_backend("tenuon")
+        assert calls == [True]
+    finally:
+        profile_mod.reset_profile_cache()
+
+
 def test_record_tenuon_parity_writes_the_profile_record(tmp_path, monkeypatch):
     """record_tenuon_parity keeps the other profile keys and writes the parity summary under gpu.tenuon."""
     from ventorum.hardware import detector
