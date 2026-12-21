@@ -1041,10 +1041,10 @@ polar source keeps a flagged angle with that solution: the polar field
 `two_solution_rating` holds the rating of each flagged angle
 (`TabulatedAirfoil`), and no gap is made for it. The V1 coupling adds a
 trust note that names the surface, the section polar and the flagged
-angles. A strip that reads an interval with a flagged end gets the
-penalty of the polar range rule at the UNRELIABLE level (0.30 times the
-larger fraction of span or absolute lift), or a rating one step lower at
-a smaller level. A `PolarTable` keeps the loads of the flagged angles but
+angles. A strip that reads an interval whose PCHIP interpolation uses a
+flagged angle gets a rating one step lower. An UNRELIABLE-level flag also
+adds the penalty of the polar range rule (0.30 times the larger fraction
+of span or absolute lift). A `PolarTable` keeps the loads of the flagged angles but
 not the rating. An array result has
 `details = {}` when no angle has details, and one dict per angle otherwise.
 
