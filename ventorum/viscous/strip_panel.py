@@ -78,6 +78,10 @@ def _axial_velocity(solver, points, sources, wake, ground=None, direction=None):
         from ventorum.panel3d.kernels_numba import doublet_velocity_numba, source_velocity_numba
 
         source, doublet = source_velocity_numba, doublet_velocity_numba
+    elif solver.backend == "tenuon":
+        from ventorum.panel3d.kernels_tenuon import doublet_velocity_tenuon, source_velocity_tenuon
+
+        source, doublet = source_velocity_tenuon, doublet_velocity_tenuon
 
     def images(panels):
         """Yield the panel sets of the half mesh and of the ground, as the solve does."""
@@ -124,6 +128,10 @@ def _split_maps(solver, points, sources, wake, ground=None, direction=None):
         from ventorum.panel3d.kernels_numba import doublet_velocity_numba, source_velocity_numba
 
         source, doublet = source_velocity_numba, doublet_velocity_numba
+    elif solver.backend == "tenuon":
+        from ventorum.panel3d.kernels_tenuon import doublet_velocity_tenuon, source_velocity_tenuon
+
+        source, doublet = source_velocity_tenuon, doublet_velocity_tenuon
 
     def axial(kernel, panels):
         return _image_sum(kernel, list(_images(panels, solver, ground)), points, solver, direction)

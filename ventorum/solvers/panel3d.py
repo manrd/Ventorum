@@ -182,7 +182,7 @@ _WARN_WAKE_SPANS = 2.0
 
 #: Accepted values of the panel options of :class:`SolverSettings`.
 _KUTTA_OPTIONS = ("morino", "pressure")
-_BACKEND_OPTIONS = ("auto", "numpy", "numba", "gpu")
+_BACKEND_OPTIONS = ("auto", "numpy", "numba", "tenuon", "gpu")
 _CHORD_SPACINGS = ("cosine", "uniform")
 
 #: Names of a per-panel strip index that a mesh may carry (attribute of
@@ -280,6 +280,13 @@ _SOLVER_HELPERS = {
     "scipy.sparse.linalg": ("gmres",),
 }
 _SOLVER_HELPERS_NUMBA = {"ventorum.panel3d.kernels_numba": ("influence_matrices_numba",)}
+_SOLVER_HELPERS_TENUON = {
+    "ventorum.panel3d.kernels_tenuon": (
+        "influence_matrices_tenuon", "doublet_pair_matrix_tenuon", "doublet_pair_sets_tenuon",
+        "pair_system_tenuon", "source_velocity_tenuon", "doublet_velocity_tenuon",
+        "copy_to_fortran_tenuon", "add_to_fortran_tenuon",
+    ),
+}
 _SOLVER_HELPERS_GPU = {
     "ventorum.panel3d.gpu": (
         "influence_matrices_device", "doublet_potential_device", "strip_sum", "lu_factor_device",
@@ -295,6 +302,8 @@ def _solver_helpers(backend: str) -> tuple:
     table = dict(_SOLVER_HELPERS)
     if backend == "numba":
         table.update(_SOLVER_HELPERS_NUMBA)
+    elif backend == "tenuon":
+        table.update(_SOLVER_HELPERS_TENUON)
     elif backend == "gpu":
         table.update(_SOLVER_HELPERS_GPU)
     out = []
@@ -347,6 +356,8 @@ def _thread_settings(backend: str) -> tuple:
         return (None, None)
     from ventorum.utils import parallel
 
+    # Tenuon keeps its own thread pool (all threads by default), so its
+    # thread count does not enter the solver cache key.
     numba_threads = parallel.kernel_threads() if backend == "numba" else None
     return (numba_threads, parallel._blas_depth > 0)
 
@@ -404,18 +415,29 @@ def _auto_cpu_backend() -> tuple[str, str]:
 
     The compiled Numba kernels agree with the numpy reference kernels to
     round-off and run on all kernel threads, so "auto" uses them on the
-    CPU. Without Numba it uses the numpy reference kernels.
+    CPU. Without Numba it uses the numpy reference kernels. A machine
+    profile can choose the Tenuon backend for the CPU panel kernels after
+    the tuner parity check; its record must be valid for the current
+    Tenuon capability set.
 
     Returns
     -------
     tuple of str
-        ("numba", "; CPU kernels: numba") or ("numpy", "; CPU kernels:
-        numpy (Numba is not available)").
+        ("numba", "; CPU kernels: numba"), ("tenuon", "; CPU kernels:
+        tenuon") or ("numpy", "; CPU kernels: numpy (Numba is not
+        available)").
     """
     try:
         import numba  # noqa: F401
     except ImportError:
         return "numpy", "; CPU kernels: numpy (Numba is not available)"
+    from ventorum.hardware.profile import tuned_setting
+
+    if tuned_setting("panel3d_cpu", "backend", default=None) == "tenuon":
+        from ventorum.utils import tenuon_parity as _tup
+
+        if _tup.tuned_tenuon_allowed():
+            return "tenuon", "; CPU kernels: tenuon"
     return "numba", "; CPU kernels: numba"
 
 
@@ -2320,6 +2342,14 @@ class PanelMethodSolver(BaseSolver):
         choice = _option(settings, "panel_backend", "auto", _BACKEND_OPTIONS)
         if choice in ("numpy", "numba"):
             return choice, "cpu", "float64", f"panel_backend setting is {choice}"
+        if choice == "tenuon":
+            from ventorum.utils import tenuon as _tp
+            from ventorum.utils import tenuon_parity as _tup
+
+            if not _tp.available():
+                raise ValueError("The tenuon panel backend needs the tenuon package.")
+            _tup.ensure_parity()
+            return "tenuon", "cpu", "float64", "panel_backend setting is tenuon"
         if choice == "gpu":
             return "gpu", "gpu", gpu.get_precision(), "panel_backend setting is gpu"
         cpu_backend, cpu_note = _auto_cpu_backend()

@@ -809,7 +809,7 @@ def _solve_free_flight(
         Include trailing-edge boundary load correction. Default True.
     wake_alignment : {'freestream', 'body'}, optional
         Wake convection alignment rule. Default ``'freestream'``.
-    backend : {'auto', 'numba', 'numpy'} or None, optional
+    backend : {'auto', 'tenuon', 'numba', 'numpy'} or None, optional
         Ring-kernel backend override.
     coupling_tol : float, optional
         Relative state convergence tolerance for implicit sub-iterations [-].

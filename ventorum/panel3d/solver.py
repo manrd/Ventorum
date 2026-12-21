@@ -627,8 +627,9 @@ class PanelSolver:
         Kutta condition option: "morino" (linear, default) or "pressure"
         (iterative, reconstructs the velocity if the edge is common).
     backend : str, default="numpy"
-        Kernel backend: "numpy" (reference), "numba" (compiled CPU) or
-        "gpu" (Warp assembly and torch solve on the CUDA device).
+        Kernel backend: "numpy" (reference), "numba" (compiled CPU),
+        "tenuon" (the optional Tenuon CPU library) or "gpu" (Warp assembly
+        and torch solve on the CUDA device).
     device : optional
         CUDA device of the "gpu" backend (for example ``"cuda:0"``).
         None selects the current CUDA device. Other backends ignore it.
@@ -681,10 +682,18 @@ class PanelSolver:
         if kutta not in ("morino", "pressure"):
             raise ValueError(f"Unknown kutta option {kutta!r}; use 'morino' or 'pressure'.")
         key = str(backend).strip().lower()
-        if key not in ("numpy", "numba", "gpu"):
+        if key not in ("numpy", "numba", "tenuon", "gpu"):
             raise ValueError(
-                f"Unknown panel backend {backend!r}; use 'numpy', 'numba' or 'gpu'."
+                f"Unknown panel backend {backend!r}; use 'numpy', 'numba', 'tenuon' or 'gpu'."
             )
+        if key == "tenuon":
+            from ventorum.utils import tenuon as _tp
+
+            if not _tp.available():
+                raise RuntimeError("The tenuon panel backend needs the tenuon package.")
+            from ventorum.utils import tenuon_parity as _tup
+
+            _tup.ensure_parity()
         if int(n_wake) < 1:
             raise ValueError(f"n_wake must be at least 1, got {n_wake}.")
         if ground_solver not in ("auto", "direct", "krylov"):
@@ -1249,6 +1258,14 @@ class PanelSolver:
                 np.asarray(panels),
                 far_ratio=self.far_ratio,
             )
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import influence_matrices_tenuon
+
+            return influence_matrices_tenuon(
+                np.asarray(collocation),
+                np.asarray(panels),
+                far_ratio=self.far_ratio,
+            )
         return influence_matrices(
             collocation, panels, far_ratio=self.far_ratio
         )
@@ -1282,6 +1299,12 @@ class PanelSolver:
             from ventorum.panel3d.kernels_numba import pair_system_numba
 
             return pair_system_numba(
+                self.centroids, panels_a, panels_b, sign, sigma, far_ratio=self.far_ratio
+            )
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import pair_system_tenuon
+
+            return pair_system_tenuon(
                 self.centroids, panels_a, panels_b, sign, sigma, far_ratio=self.far_ratio
             )
         return pair_system(self.centroids, panels_a, panels_b, sign, sigma, far_ratio=self.far_ratio)
@@ -1403,6 +1426,15 @@ class PanelSolver:
                 None,
                 far_ratio=self.far_ratio,
             )
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import doublet_pair_matrix_tenuon
+
+            return doublet_pair_matrix_tenuon(
+                np.asarray(points),
+                np.asarray(panels),
+                None,
+                far_ratio=self.far_ratio,
+            )
         return doublet_potential(points, panels, far_ratio=self.far_ratio)
 
     def _strip_matrix(self, wake_panels: np.ndarray, wake: PanelWake) -> tuple:
@@ -1446,6 +1478,10 @@ class PanelSolver:
             from ventorum.panel3d.kernels_numba import copy_to_fortran_numba
 
             return copy_to_fortran_numba(mat)
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import copy_to_fortran_tenuon
+
+            return copy_to_fortran_tenuon(mat)
         return np.array(mat, order="F", copy=True)
 
     def _add(self, mat_a, mat_b):
@@ -1456,6 +1492,10 @@ class PanelSolver:
             from ventorum.panel3d.kernels_numba import add_to_fortran_numba
 
             return add_to_fortran_numba(mat_a, mat_b)
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import add_to_fortran_tenuon
+
+            return add_to_fortran_tenuon(mat_a, mat_b)
         return np.add(mat_a, mat_b, order="F")
 
     def _check_gpu_memory(self, half: bool, ground: bool, n_systems: int, body_cached: bool) -> None:

@@ -37,6 +37,7 @@ from dataclasses import dataclass
 import numpy as np
 import scipy.linalg
 
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d import solver as sv
 from ventorum.panel2d import viscous_numba as _vnb
 from ventorum.panel2d.influence import (
@@ -281,30 +282,35 @@ def _velocity_matrices(field, nodes, layout, wake_nodes, ground):
     ps, pe = sv.panel_ends(nodes, layout)
     wps, wpe = wake_nodes[:-1], wake_nodes[1:]
 
-    def panel_vel(p_s, p_e, vortex):
-        xi, eta, L, _ = compute_panel_local_coordinates_numpy(field, p_s, p_e)
-        d = p_e - p_s
-        ln = np.hypot(d[:, 0], d[:, 1])
-        tx = (d[:, 0] / ln)[None, :]
-        ty = (d[:, 1] / ln)[None, :]
-        if vortex:
-            u1, v1, u2, v2 = linear_vortex_velocity_influence(xi, eta, L)
-            g1 = np.stack([u1 * tx - v1 * ty, u1 * ty + v1 * tx], 1)
-            g2 = np.stack([u2 * tx - v2 * ty, u2 * ty + v2 * tx], 1)
-            return g1, g2
-        u, v = source_panel_velocity_influence(xi, eta, L)
-        return np.stack([u * tx - v * ty, u * ty + v * tx], 1)
+    if _ktn.is_enabled() and isinstance(field, np.ndarray) and field.ndim == 2:
+        g1, g2, vs_body, vs_wake = _ktn.velocity_matrices_parts(
+            field, ps, pe, wps, wpe, bool(ground)
+        )
+    else:
+        def panel_vel(p_s, p_e, vortex):
+            xi, eta, L, _ = compute_panel_local_coordinates_numpy(field, p_s, p_e)
+            d = p_e - p_s
+            ln = np.hypot(d[:, 0], d[:, 1])
+            tx = (d[:, 0] / ln)[None, :]
+            ty = (d[:, 1] / ln)[None, :]
+            if vortex:
+                u1, v1, u2, v2 = linear_vortex_velocity_influence(xi, eta, L)
+                g1_l = np.stack([u1 * tx - v1 * ty, u1 * ty + v1 * tx], 1)
+                g2_l = np.stack([u2 * tx - v2 * ty, u2 * ty + v2 * tx], 1)
+                return g1_l, g2_l
+            u, v = source_panel_velocity_influence(xi, eta, L)
+            return np.stack([u * tx - v * ty, u * ty + v * tx], 1)
 
-    g1, g2 = panel_vel(ps, pe, True)
-    vs_body = panel_vel(ps, pe, False)
-    vs_wake = panel_vel(wps, wpe, False)
-    if ground:
-        mps, mpe = sv._mirror(ps), sv._mirror(pe)
-        h1, h2 = panel_vel(mps, mpe, True)
-        g1 = g1 - h1
-        g2 = g2 - h2
-        vs_body = vs_body + panel_vel(mps, mpe, False)
-        vs_wake = vs_wake + panel_vel(sv._mirror(wps), sv._mirror(wpe), False)
+        g1, g2 = panel_vel(ps, pe, True)
+        vs_body = panel_vel(ps, pe, False)
+        vs_wake = panel_vel(wps, wpe, False)
+        if ground:
+            mps, mpe = sv._mirror(ps), sv._mirror(pe)
+            h1, h2 = panel_vel(mps, mpe, True)
+            g1 = g1 - h1
+            g2 = g2 - h2
+            vs_body = vs_body + panel_vel(mps, mpe, False)
+            vs_wake = vs_wake + panel_vel(sv._mirror(wps), sv._mirror(wpe), False)
     vg = sv.panel_to_node(g1, g2, layout)
     for b, p in enumerate(layout.te_panel):
         if p >= 0:
@@ -317,6 +323,8 @@ def _velocity_matrices(field, nodes, layout, wake_nodes, ground):
 
 def _vortex_velocity(points, nodes, layout, gamma, ground, v_inf):
     """Return the inviscid velocity at points (free stream plus the gamma sheets)."""
+    if _ktn.is_enabled() and len(layout.node_ranges) == 1:
+        return _ktn.vortex_velocity(points, nodes, layout, gamma, bool(ground), v_inf)
     if _FAST and _vnb.HAVE_NUMBA and len(layout.node_ranges) == 1:
         blunt = layout.te_panel[0] >= 0
         out = [_vnb.sheet_velocity(float(p[0]), float(p[1]), nodes, gamma, float(layout.te_kv[0]),

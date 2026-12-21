@@ -358,7 +358,8 @@ def _out_of_memory_note(results: list, reason: str | None) -> list:
     return results
 
 
-def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None, batched=()) -> dict:
+def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None, batched=(),
+                  bodies: bool = False) -> dict:
     """Return the dispatch record of a CPU solve, for all cases of one batch.
 
     Call it inside :func:`ventorum.utils.parallel.solve_threads`, so that the
@@ -394,10 +395,16 @@ def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | N
 
     prof = active_profile()
     workers, threads, plan_source = _dispatch_plan(n_panels, batch, family)
+    backends = _kernel_backends_for(n_panels, batched)
+    if bodies:
+        from ventorum.bodies import aerodynamics as _body_aero
+
+        if _body_aero.consume_tenuon_run():
+            backends["bodies"] = "tenuon"
     return {
         "device": "cpu",
         "precision": "float64",
-        "backends": _kernel_backends_for(n_panels, batched),
+        "backends": backends,
         "threads": threads,
         "workers": workers,
         "plan_source": plan_source,
@@ -777,6 +784,10 @@ class LatticeSolver(BaseSolver):
         """Solve one checked CPU case with its own image plane and body onset."""
         ground, h_min, notes, wd = setup
         model = lattice.geom_cache.get("body_model")
+        if model is not None:
+            from ventorum.bodies import aerodynamics as _body_aero
+
+            _body_aero.reset_tenuon_run()
         case = lattice
         if model is not None and ground is not None:
             from ventorum.bodies.coupling import case_lattice, ground_circulation
@@ -797,7 +808,8 @@ class LatticeSolver(BaseSolver):
         res = self._case_result(
             lattice, condition, loads, info, gamma, ground, h_min, notes, wd,
             b_ref, c_ref, main_surface, t0, ref_point=ref_point,
-            dispatch=_cpu_dispatch(lattice.n_panels, 1, gpu_reason),
+            dispatch=_cpu_dispatch(lattice.n_panels, 1, gpu_reason,
+                                    bodies="body_model" in lattice.geom_cache),
         )
         return _out_of_memory_note(_report_condition([res], [info], settings), gpu_reason)[0]
 
@@ -1085,7 +1097,8 @@ class LatticeSolver(BaseSolver):
             c_ref=float(c_ref),
         )
         if dispatch is None:
-            dispatch = _cpu_dispatch(lattice.n_panels, 1, None)
+            dispatch = _cpu_dispatch(lattice.n_panels, 1, None,
+                                     bodies="body_model" in lattice.geom_cache)
         # Kept for advanced use (plots, diagnostics, ground-effect post-processing).
         res.details = {
             "lattice": lattice,
@@ -1347,6 +1360,10 @@ class LatticeSolver(BaseSolver):
                 setups = [self._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
                 grounds = [st[0] for st in setups]
                 model = lattice.geom_cache.get("body_model")
+                if model is not None:
+                    from ventorum.bodies import aerodynamics as _body_aero
+
+                    _body_aero.reset_tenuon_run()
                 if model is not None and (model.ground is not None or any(g is not None for g in grounds)):
                     # The same condition can occur with different explicit planes.
                     # Bind the image for both the circulation and the force points.
@@ -1372,7 +1389,8 @@ class LatticeSolver(BaseSolver):
                         alpha_eff_strips=alpha_effs, wake_dirs=wds,
                         v_controls=None if any(v is None for v in vcs) else np.array(vcs),
                     )
-                dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched)
+                dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched,
+                                         bodies="body_model" in lattice.geom_cache)
                 share = (time.perf_counter() - t0) / len(conditions)
                 stats = _batch_spanwise_stats(lattice, loads)
                 trust_batch = _TrustBatch(self)

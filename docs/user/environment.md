@@ -10,7 +10,7 @@ grep -rn "os.environ" ventorum
 
 | Variable | Read at | Effect |
 | --- | --- | --- |
-| `VENTORUM_KERNEL` | Start of `ventorum.aero.vortex` | Start value of the kernel backend: `auto` (default), `numba`, `numpy`, `cython` or `torch`. Same as `set_kernel_backend`. Unknown values fall back to `auto`. |
+| `VENTORUM_KERNEL` | Start of `ventorum.aero.vortex` | Start value of the kernel backend: `auto` (default), `numba`, `numpy`, `cython`, `torch` or `tenuon`. Same as `set_kernel_backend`. Unknown values, and `tenuon` without the Tenuon package, fall back to `auto`. |
 | `VENTORUM_TORCH_DEVICE` | Each torch call (`ventorum.aero.vortex_torch`) | Torch device: `cpu`, `cuda` or `cuda:N`. Default is `cuda` when a CUDA GPU is available, else `cpu`. Apple `mps` is not used (no float64). |
 | `VENTORUM_TORCH_CHUNK` | Each torch call (`ventorum.aero.vortex_torch`) | Target number of float64 values in the largest temporary of one torch chunk (default `2.0e7`). The results do not depend on it. |
 | `VENTORUM_DEVICE` | Start of `ventorum.gpu` | Select `auto` (default), `cpu` or `gpu` for lattice solves. An unknown value gives a warning and selects `auto`. If `gpu` is unavailable, the first lattice solve warns once and uses the CPU. See [Run solves on the GPU](how_to_gpu). |

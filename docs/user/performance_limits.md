@@ -464,6 +464,16 @@ of their own), so that the first sweep does not compile them.
 
 **How to remove the limit.** Set `VENTORUM_GPU_PROBE=0` on such a machine. A fuller fix would ask the operating system for the device (the driver files of `/proc/driver/nvidia`, or `nvidia-smi`), which needs a platform-specific reader and a test on each system.
 
+## PL-23: Tenuon is experimental and builds from source
+
+**Cause.** Tenuon is an optional CPU kernel library with no binary wheels yet. Installing the optional extra `tenuon>=0.7.0,<1.0` builds it from source on the host, and the build targets the host CPU features. The tuner cannot assume that Tenuon is faster or present on every machine.
+
+**What Ventorum does now.** Tenuon is optional and inert. Without Tenuon, or with Tenuon installed and not selected, every result and every test stays the same. A capability probe checks the required functions, keywords and smoke calls; the version string alone does not decide availability. The tuner may choose Tenuon for the lattice kernels, the VJP kernels and the 3D panel CPU kernels only after the parity check passes on the machine, and it requires Tenuon to beat the earlier backends by more than the 3 % tie window. The 2D panel and the bodies kernels are manual choices. All wrapped kernels run in float64.
+
+**Cost.** A user who wants Tenuon needs the build tools of the host. A source build takes time and can fail on a machine without a compatible compiler. On an unmeasured machine the tuner does not select Tenuon.
+
+**How to remove the limit.** Ship binary wheels for the supported platforms. Then the extra can lose its experimental note, and the tie order can change only by an owner decision.
+
 ## Ground-sweep solve
 
 The 3D panel ground solve defaults to
