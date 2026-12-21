@@ -2675,6 +2675,11 @@ def gradients(
         # dispatch comes before the generic vector-output check: gradient_vjp
         # refuses the panel solver, so the panel message must name the covered
         # outputs instead of recommending it.
+        if coupling is not None:
+            raise GradientScopeError(
+                "The 3D panel solver has no adjoint of a viscous coupling in this "
+                f"stage (coupling={coupling!r}): use the vortex lattice or the "
+                "lifting line for the coupling gradients.")
         if method != "auto":
             raise GradientScopeError(
                 f"The 3D panel adjoint has one path of the partial derivatives; "
