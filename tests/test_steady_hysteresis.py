@@ -100,7 +100,7 @@ def test_hysteresis_up_branch_equals_the_plain_sweep():
         assert entry["tolerance"] == HYSTERESIS_CL_DIFFERENCE
         assert entry["range_deg"] is None
         assert entry["differing_deg"] == []
-        assert entry["start"] in ("top", "cold")
+        assert entry["start"] == "top"
 
 
 def test_hysteresis_needs_a_non_empty_angle_range():
@@ -137,7 +137,7 @@ def test_stalling_wing_gives_two_branches():
         assert ed["other"]["converged"] == u.converged
         assert eu["other_result"] is d and ed["other_result"] is u
         assert eu["differ"] == ed["differ"]
-        assert eu["start"] in ("top", "cold")
+        assert eu["start"] == "top"
         assert eu["range_deg"] == list(eu["range_deg"])
         assert eu["differing_deg"] == sorted(eu["differing_deg"])
         assert np.isfinite(eu["difference"]["CL"])
@@ -308,7 +308,7 @@ def test_v1_hysteresis_records_the_down_branch():
         assert down.details["hysteresis"]["branch"] == "down"
         assert down.details["hysteresis"]["other_result"] is r
         assert entry["differing_deg"] == sorted(entry["differing_deg"])
-        assert entry["start"] in ("top", "cold")
+        assert entry["start"] == "top"
     # The default call adds no entry.
     assert all("hysteresis" not in p.details for p in plain)
 
@@ -366,7 +366,7 @@ def test_2d_hysteresis_records_the_down_branch(monkeypatch):
         assert isinstance(down, dict)
         assert down["details"]["hysteresis"]["branch"] == "down"
         assert h["difference"]["Cl"] == pytest.approx(h["other"]["Cl"] - res.Cl[i], abs=1e-12)
-        assert h["start"] in ("top", "cold")
+        assert h["start"] == "top"
     assert all("hysteresis" not in entry for entry in plain.details)
     # The first descending solve (the top angle) starts from the top state,
     # not from a cold start.
@@ -383,6 +383,7 @@ def test_2d_hysteresis_down_branch_starts_from_the_top():
     # At the top angle the two branches meet: the descending solve starts
     # from the ascending state of that angle, so it gives the same value.
     top = res.details[-1]["hysteresis"]
+    assert top["start"] == "top"
     assert top["other"]["converged"]
     assert top["other_result"]["Cl"] == pytest.approx(res.Cl[-1], abs=1e-6)
 
@@ -1004,6 +1005,7 @@ def test_hysteresis_interface_and_common_schema():
         assert e["other_result"].details["hysteresis"]["other_result"] is r
         assert e["other"]["alpha_deg"] == round(float(np.degrees(r.condition.alpha)), 12) or (
             e["other"]["alpha_deg"] == round(float(np.degrees(r.condition.alpha)), 6))
+        assert e["start"] == "top"
         if e["differ"]:
             assert e["range_deg"] is not None and len(e["range_deg"]) == 2
             assert e["differing_deg"]
