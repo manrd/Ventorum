@@ -75,16 +75,18 @@ _F64 = torch.float64
 # chunks of cases.
 CHUNK_BYTES = 512 * 1024 ** 2
 
-# Largest byte stride of one array dimension that the Warp kernels can
-# address. The Limitations section of the Warp user guide
+# Largest byte stride of one array dimension that the Warp kernels can use.
+# The Limitations section of the Warp user guide
 # (https://nvidia.github.io/warp/) gives these limits: each dimension is at
 # most 2^31 - 1 elements, and "the byte stride of each dimension with more
-# than one element must fit in a signed 32-bit integer". Measured on the
-# reference GPU: a vec3d array whose case stride passed 2^31 bytes gave wrong
-# values without an error. A batched matrix above it is folded to 2-D
-# (K n, n): the same memory, with no large stride. A test lowers it to run
-# the folded path on a small case.
-MAX_CASE_STRIDE = 2 ** 31
+# than one element must fit in a signed 32-bit integer". The largest byte
+# stride is therefore 2^31 - 1. Measured on the reference GPU: a vec3d array
+# whose case stride was exactly 2^31 bytes gave an illegal memory access (a
+# stride of 2^31 - 4096 bytes was correct), and a stride above 2^31 bytes
+# gave wrong values without an error. A batched matrix above the limit is
+# folded to 2-D (K n, n): the same memory, with no large stride. A test
+# lowers it to run the folded path on a small case.
+MAX_CASE_STRIDE = 2 ** 31 - 1
 
 # Number of scalar entries of the Warp vector types the engine passes (see elem_bytes).
 _VEC_ENTRIES = {"vec3d": 3, "vec3f": 3}
@@ -240,11 +242,12 @@ def fold_cases(n: int, elem: int) -> bool:
     Returns
     -------
     bool
-        True when the byte stride of the case dimension, ``n^2 elem``,
-        passes :data:`MAX_CASE_STRIDE`. The number of cases does not enter:
-        the stride of the case dimension is the size of one case, for every
-        number of cases, so one case above the limit is folded too. A fold
-        of one case changes only the shape.
+        True when the byte stride of the case dimension, ``n^2 elem``, is
+        larger than :data:`MAX_CASE_STRIDE` (2^31 - 1 bytes), so a stride
+        of at least 2^31 bytes is folded. The number of cases does not
+        enter: the stride of the case dimension is the size of one case, for
+        every number of cases, so one case at or above the limit is folded
+        too. A fold of one case changes only the shape.
     """
     return n * n * elem > MAX_CASE_STRIDE
 

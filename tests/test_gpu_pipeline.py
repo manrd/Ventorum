@@ -780,6 +780,28 @@ def test_gpu_folded_vlm_wake_table_matches_the_cpu(gpu_device, monkeypatch, back
     _assert_close(ref, new, tol)
 
 
+def test_fold_cases_folds_a_case_stride_of_exactly_2_31_bytes():
+    """A case stride of 2^31 bytes or more is folded; the largest stride below it is not.
+
+    The Warp kernels fail at a case stride of exactly 2^31 bytes (measured:
+    an illegal memory access; 2^31 - 4096 bytes was correct). A float64
+    matrix with n = 16384 has a case stride of 2^31 bytes and must fold;
+    n = 16383 (2^31 - 262136 bytes) must not. Element sizes 4 and 1 cover
+    the other boundaries.
+    """
+    from ventorum.gpu import engine
+
+    assert engine.MAX_CASE_STRIDE == 2**31 - 1
+    assert engine.fold_cases(16384, 8) is True     # 2^31 bytes (float64)
+    assert engine.fold_cases(16383, 8) is False    # 2^31 - 262136 bytes
+    assert engine.fold_cases(46341, 1) is True     # 2^31 + 4633 bytes
+    assert engine.fold_cases(46340, 1) is False    # 2^31 - 88048 bytes
+    assert engine.fold_cases(23171, 4) is True     # 2^31 + 97316 bytes (float32)
+    assert engine.fold_cases(23170, 4) is False    # 2^31 - 88048 bytes
+    assert engine.fold_cases(16384, 4) is False    # 2^30 bytes
+    assert engine.fold_cases(8192, 8) is False     # 2^29 bytes
+
+
 def test_fold_decision_uses_the_vector_element_size():
     """The case stride of a vec3d view is n^2 * 24 bytes, not the scalar 8.
 
