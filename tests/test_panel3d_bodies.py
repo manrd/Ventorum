@@ -448,6 +448,75 @@ _CLEAR_WING_SPEC = {
 }
 
 
+def test_agent_panel_analysis_body_only():
+    """The panel analysis tool solves a body alone and reports its component load."""
+    from ventorum.agent import get_tool_schemas
+    from ventorum.agent.schemas import build_aircraft_from_spec
+    from ventorum.agent.tools import panel_analysis, wing_analysis
+
+    built = build_aircraft_from_spec(aircraft={"surfaces": [], "bodies": [_CLEAR_BODY_SPEC]})
+    assert built.S_ref == pytest.approx(math.pi / 4.0, rel=1e-5)
+    assert built.b_ref == pytest.approx(1.0, rel=1e-5)
+    assert built.c_ref == pytest.approx(6.0, rel=1e-5)
+
+    for spec in ({"surfaces": [], "bodies": [_CLEAR_BODY_SPEC]}, {"bodies": [_CLEAR_BODY_SPEC]}):
+        p = panel_analysis(
+            aircraft=spec, flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4,
+        )
+        json.loads(json.dumps(p, allow_nan=False))
+        assert p["status"] == "success", p
+        loads = p["component_loads"]
+        assert len(loads) == 1
+        assert loads[0]["name"] == "Fuselage" and loads[0]["kind"] == "body"
+        assert len(loads[0]["force_N"]) == 3 and len(loads[0]["moment_Nm"]) == 3
+        geom = p["geometry"]
+        assert geom["S_ref_m2"] == pytest.approx(math.pi / 4.0, rel=1e-5)
+        assert geom["b_ref_m"] == pytest.approx(1.0, rel=1e-5)
+        assert geom["c_ref_m"] == pytest.approx(6.0, rel=1e-5)
+        assert geom["surfaces"] == []
+
+    full = panel_analysis(
+        aircraft={"surfaces": [], "bodies": [_CLEAR_BODY_SPEC]},
+        flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4, detail_level="full",
+    )
+    json.loads(json.dumps(full, allow_nan=False))
+    assert full["status"] == "success", full
+    assert full["spanwise_distributions"] == []
+
+    instance = panel_analysis(
+        aircraft=_aircraft([], [_body()]), flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4,
+    )
+    json.loads(json.dumps(instance, allow_nan=False))
+    assert instance["status"] == "success", instance
+    assert instance["component_loads"][0]["name"] == "Fuselage"
+    assert instance["geometry"]["S_ref_m2"] == pytest.approx(math.pi / 4.0, rel=1e-5)
+
+    # Neither surfaces nor bodies is refused with a clear message.
+    for bad_spec in ({"surfaces": []}, {"surfaces": [], "bodies": []}, {}):
+        bad = panel_analysis(
+            aircraft=bad_spec, flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4,
+        )
+        assert bad["status"] == "error", bad
+        assert bad["error"]["type"] == "invalid_input"
+        msg = bad["error"]["message"].lower()
+        assert "at least one" in msg and "surface" in msg and "body" in msg
+
+    schemas = {s["function"]["name"]: s["function"] for s in get_tool_schemas()}
+    panel_aircraft = schemas["ventorum_panel_analysis"]["parameters"]["properties"]["aircraft"]
+    assert panel_aircraft["properties"]["surfaces"]["minItems"] == 0
+    other = wing_analysis(
+        aircraft={"surfaces": [], "bodies": [_CLEAR_BODY_SPEC]},
+        settings={"n_panels": 4, "n_chord": 2},
+    )
+    assert other["status"] == "error" and other["error"]["type"] == "invalid_input"
+    for name in ("ventorum_wing_analysis", "ventorum_polar_sweep", "ventorum_ground_effect",
+                 "ventorum_stability_derivatives"):
+        other = schemas[name]["parameters"]["properties"]["aircraft"]
+        assert other["properties"]["surfaces"]["minItems"] == 1
+        assert other.get("required") == ["surfaces"]
+        assert "3d panel" not in other["properties"]["bodies"]["description"].lower()
+
+
 def test_agent_panel_analysis_with_clear_body():
     """The panel analysis tool accepts a clear body, counts its panels and reports the loads."""
     from ventorum.agent import get_tool_schemas

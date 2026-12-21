@@ -39,7 +39,7 @@ Every tool that takes a geometry takes exactly one of `wing` or `aircraft`.
 The schema has no `anyOf` for `wing` and `aircraft`, because some clients drop its keys: the tool checks that exactly one is given.
 
 - `wing`: one lifting surface (for example a main wing).
-- `aircraft`: several surfaces, with reference values and a moment reference point (`surfaces` is required).
+- `aircraft`: several surfaces, with reference values and a moment reference point (`surfaces` is required). For `ventorum_panel_analysis` only, `surfaces` may be an empty list (or omitted) when `bodies` is not empty: a body alone is solved and an aircraft with neither surfaces nor bodies is refused.
 - Give `shape` on a surface to set the airfoil shape for all its sections. A section can override this value. Give a NACA designation such as `"2412"`, multiline coordinate text in Selig or Lednicer format, or a file path with an extension such as `"wing.dat"`. The file must exist on the machine that runs the tool. For a remote server, send the text. It has the same point and text limits as the 2D airfoil tools.
 - The vortex lattice follows the mean camber line. A symmetric section has a flat mean line. A specified mean line raises the automatic chordwise panel count even for a symmetric section. Set the same `n_chord` when you compare shapes. The 3D panel solver uses the section shapes for the closed surface mesh.
 
@@ -424,7 +424,7 @@ print(res["alpha_deg"], res["Cl"], res["converged"])
   - `flight_condition`: one flight condition object (`V_inf_m_s`, `alpha_deg`, optional `beta_deg`, `rho_kg_m3` or `altitude_m`). Optional `h_m` (ground clearance height in metres) activates ground effect. A list of conditions is refused.
   - Optional top-level `n_chord` (chordwise panel count per surface [-], default 40, minimum 4) and `n_span` (spanwise panels per semi-span [-], default 80, minimum 4).
   - Optional reference values in `aircraft`: `S_ref_m2` [m^2], `c_ref_m` [m], `b_ref_m` [m], `ref_point_m` [m].
-  - `aircraft.bodies` accepts slender bodies for the 3D panel method. A body alone or clear of every lifting surface is solved with the default body mesh counts; a body that touches or enters a lifting surface is refused as a wing-body junction. Two contacting bodies are refused too.
+  - `aircraft.bodies` accepts slender bodies for the 3D panel method. A body alone (give `aircraft.surfaces` as `[]` or omit it) or a body clear of every lifting surface is solved with the default body mesh counts. When `S_ref_m2`, `b_ref_m` and `c_ref_m` are omitted for a body-only aircraft, they come from the body with the largest volume. A body that touches or enters a lifting surface is refused as a wing-body junction. Two contacting bodies are refused too. An aircraft with neither surfaces nor bodies is refused with `invalid_input`.
   - The optional `settings` object accepts `n_chord` (chordwise panels per surface [-], default 40, minimum 4), `n_panels` (spanwise panels per semi-span [-], default 80, minimum 4), `spacing`, `panel_kutta`, `panel_backend`, `panel_ground_solver` and `panel_cache`.
   - Set `settings.panel_kutta` to `"morino"` for the default linear condition or `"pressure"` for the iterative condition that matches the pressure across the trailing edge.
   - Set `return_mesh` to true to get the solved surface for a plot. The default is false. You can request the mesh with or without `cp` at any detail level.

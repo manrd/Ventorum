@@ -1048,6 +1048,8 @@ def panel_analysis(
         One surface specification.
     aircraft : dict or None
         Several surfaces with reference values and moment reference point.
+        A body alone is given with an empty or omitted ``surfaces`` list
+        and ``bodies``.
     flight_condition : dict or None
         Free-stream flight condition (speed, angles, density, optional ground height).
     n_chord : int or None
@@ -1066,7 +1068,7 @@ def panel_analysis(
         Include the solved mesh. Its ``nodes_m`` are coordinates [m] in
         geometry axes. Its ``panels`` are zero-based node indices in Cp order.
     """
-    ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
+    ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft, allow_bodies_only=True)
     for surf in ac.surfaces:
         if getattr(surf, "controls", None):
             raise InputError(
