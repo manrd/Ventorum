@@ -732,7 +732,7 @@ DENSE_WORK_MATRICES = {
 }
 
 
-def dense_work_bytes(n_unknowns: int, solver: str) -> int:
+def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8) -> int:
     """Return the estimated peak dense work space of one solve [bytes].
 
     Parameters
@@ -744,11 +744,14 @@ def dense_work_bytes(n_unknowns: int, solver: str) -> int:
     solver : str
         Solver name: ``"vlm"``, ``"linear"``, ``"nonlinear"`` or
         ``"panel3d"`` (the keys of :data:`DENSE_WORK_MATRICES`).
+    itemsize : int, optional
+        Bytes of one element of the dense arrays [B]: 8 (default) for the
+        float64 CPU arrays, 4 for a float32 GPU solve.
 
     Returns
     -------
     int
-        ``8 * n_unknowns**2 * DENSE_WORK_MATRICES[solver]`` [bytes].
+        ``itemsize * n_unknowns**2 * DENSE_WORK_MATRICES[solver]`` [bytes].
 
     Raises
     ------
@@ -762,17 +765,58 @@ def dense_work_bytes(n_unknowns: int, solver: str) -> int:
             f"Unknown solver {solver!r} for a memory estimate; "
             f"use one of {tuple(DENSE_WORK_MATRICES)}."
         ) from None
-    return 8 * int(n_unknowns) ** 2 * int(n_matrices)
+    return int(itemsize) * int(n_unknowns) ** 2 * int(n_matrices)
 
 
-def check_solve_memory(n_unknowns: int, solver: str) -> None:
-    """Warn when the dense work space of one solve is larger than the physical memory.
+def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]:
+    """Return (device, limit [B], limit source, element size [B]) of the memory check.
+
+    The solve device is *device*, or the Ventorum device setting: a
+    ``"gpu"`` setting checks the free device memory with the element size of
+    the selected precision. The ``"auto"`` setting checks the device memory
+    too when a GPU is available, because the dispatch can send the solve to
+    it; without a GPU, and for every CPU solve, the check uses the physical
+    memory with float64.
+    """
+    if device is None:
+        from ventorum import gpu
+
+        setting = gpu.get_device()
+        device = "gpu" if setting == "gpu" or (setting == "auto" and gpu.available()) else "cpu"
+    if str(device).strip().lower() != "gpu":
+        return "cpu", _dense_matrix_limit(), "the physical memory of this machine", 8
+    if dtype is None:
+        from ventorum import gpu
+
+        dtype = gpu.get_precision()
+    itemsize = getattr(dtype, "itemsize", None)
+    if not isinstance(itemsize, int) and not isinstance(dtype, (int, np.integer)):
+        # A numpy scalar type (np.float32) has an itemsize descriptor, not an
+        # int; its dtype gives the element size.
+        try:
+            itemsize = np.dtype(dtype).itemsize
+        except TypeError:
+            itemsize = None
+    if itemsize is None:
+        name = str(dtype).strip().lower()
+        itemsize = 4 if name.endswith("float32") or name in ("32", "single") else 8
+    from ventorum.gpu import memory as gpu_memory
+
+    return "gpu", int(gpu_memory.free_device_bytes()), "the free device memory of this GPU", int(itemsize)
+
+
+def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None) -> None:
+    """Warn when the dense work space of one solve is larger than the memory.
 
     The estimate is :func:`dense_work_bytes`: the dense arrays that the solver
-    holds at its peak, on the unknown count after symmetry. The warning gives
-    the estimate, the limit and the memory; the owner decided (decision of
-    2026-12-19: warn and solve when memory is short) that the solve is not
-    refused.
+    holds at its peak, on the unknown count after symmetry. *device* and
+    *dtype* select the memory and the element size: a solve that runs on the
+    GPU is checked against the free device memory with the element size of
+    the selected precision (float32 or float64), because its dense matrices
+    live in device memory. The other solves are checked against the physical
+    memory with float64 arrays. The warning gives the estimate, the limit and
+    the memory; the owner decided (decision of 2026-12-19: warn and solve
+    when memory is short) that the solve is not refused.
 
     Parameters
     ----------
@@ -780,16 +824,26 @@ def check_solve_memory(n_unknowns: int, solver: str) -> None:
         Number of unknowns of the solve after symmetry [-].
     solver : str
         Solver name (see :func:`dense_work_bytes`).
+    device : str or None, optional
+        ``"gpu"`` for a solve on the GPU, ``"cpu"`` for a host solve. None
+        (default) reads the Ventorum device setting: a forced ``"gpu"``
+        setting checks the device memory.
+    dtype : optional
+        Arithmetic of the solve: a torch or numpy dtype, or a name with
+        float32 or float64. None reads :func:`ventorum.gpu.get_precision` for
+        a GPU solve.
     """
-    memory = dense_work_bytes(n_unknowns, solver)
-    limit = _dense_matrix_limit()
+    dev, limit, source, itemsize = _solve_memory_device(device, dtype)
+    memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize)
     if memory > limit:
         from ventorum.utils.memory import warn_memory_short
 
+        precision = "float32" if itemsize == 4 else "float64"
+        where = "device" if dev == "gpu" else "host"
         warn_memory_short(
             f"The {solver} solve with {int(n_unknowns)} unknowns "
-            f"({DENSE_WORK_MATRICES[solver]} dense float64 arrays)",
-            memory, limit, "the physical memory of this machine")
+            f"({DENSE_WORK_MATRICES[solver]} dense {precision} arrays in {where} memory)",
+            memory, limit, source)
 
 
 def _check_fourier_size(n_terms: int) -> None:

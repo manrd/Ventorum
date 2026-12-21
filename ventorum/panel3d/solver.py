@@ -2948,6 +2948,11 @@ class PanelSolver:
     def solve_relaxed(self, condition: FlightCondition, ground=None, *, tol: float = 1e-5, max_iter: int = 200):
         """Solve one condition with an experimental relaxed doublet wake.
 
+        On the GPU backend, a short device memory or a GPU out-of-memory
+        error warns once and solves the same case on the CPU: the owner
+        decided that a case that needs more memory than is available is not
+        refused.
+
         Parameters
         ----------
         condition : FlightCondition
@@ -2966,7 +2971,42 @@ class PanelSolver:
         """
         from ventorum.panel3d.relaxation import solve_relaxed
 
-        return solve_relaxed(self, condition, ground, tol, max_iter)
+        try:
+            return solve_relaxed(self, condition, ground, tol, max_iter)
+        except Exception as exc:  # noqa: BLE001 - only the memory errors are caught
+            if self.backend != "gpu":
+                raise
+            from ventorum.gpu import memory
+            from ventorum.gpu.pipeline import is_out_of_memory
+
+            if isinstance(exc, memory.DeviceMemoryShort):
+                memory.warn_device_memory_fallback(exc, "The relaxed-wake 3D panel solve")
+            elif is_out_of_memory(exc):
+                memory.warn_out_of_memory_fallback(exc, "The relaxed-wake 3D panel solve")
+            else:
+                raise
+            return solve_relaxed(self._cpu_solver(), condition, ground, tol, max_iter)
+
+    def _cpu_solver(self) -> PanelSolver:
+        """Return a solver of the same mesh and options on the automatic CPU backend."""
+        from ventorum.solvers.panel3d import _auto_cpu_backend
+
+        solver = PanelSolver(
+            self.mesh,
+            wake_length=self.wake_length,
+            n_wake=self.n_wake,
+            far_ratio=self.far_ratio,
+            S_ref=self.S_ref,
+            b_ref=self.b_ref,
+            c_ref=self.c_ref,
+            ref_point=self.ref_point,
+            kutta=self.kutta,
+            backend=_auto_cpu_backend()[0],
+            ground_solver=self.ground_solver,
+            cpu_lu=self.cpu_lu,
+        )
+        solver._keep_factors_adjoint = self._keep_factors_adjoint
+        return solver
 
     def solve(self, condition: FlightCondition, ground=None) -> PanelResult:
         """Solve potential flow for a given flight condition.

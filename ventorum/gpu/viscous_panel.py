@@ -8,6 +8,7 @@ strip equations and the edge conditions stay in the coupling.
 
 import numpy as np
 
+from ventorum.gpu.memory import DeviceMemoryShort
 from ventorum.panel3d import gpu
 from ventorum.panel3d.kernels import _CHUNK_BUDGET
 from ventorum.panel3d.solver import PanelSolver
@@ -167,9 +168,10 @@ class ViscousPanelSolver(PanelSolver):
         self._trim_factors((0, need))
         free = gpu.free_device_bytes(self._gpu_device)
         if need > free:
-            raise MemoryError(
-                f"The viscous panel solve needs about {need / 2**20:.1f} MiB, "
-                f"but only {free / 2**20:.1f} MiB is free on {self._gpu_device}."
+            raise DeviceMemoryShort(
+                f"The viscous panel solve with {n} panels",
+                need, free, self._gpu_device,
+                hint="Use a coarser mesh or a GPU with more memory.",
             )
 
     def _pair_system(self, panels_a, panels_b, sign, cols):

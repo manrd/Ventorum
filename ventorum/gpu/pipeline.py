@@ -244,6 +244,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         return (None, use_gpu_reason) if return_reason else None
     from ventorum.aero.system import is_symmetric_condition
     from ventorum.gpu import memory
+    from ventorum.gpu.memory import DeviceMemoryShort
 
     if solver.name in ("linear", "nonlinear"):
         from ventorum.solvers.linear import _section_lattice
@@ -255,6 +256,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     # error sends the cases to the CPU path. The loop is in this function,
     # so the warnings of the solve keep their stack levels.
     message = ""
+    short = None
     for _attempt in range(2):
         try:
             precision = gpu.get_precision()
@@ -292,14 +294,23 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
                     out[k] = r
             memory.trim()
             return (out, reason) if return_reason else out
+        except DeviceMemoryShort as exc:
+            # A short device memory is not a refusal (owner decision):
+            # release the GPU data and try once more; then solve on the CPU.
+            # Drop the traceback: it can hold device tensors.
+            short, message = exc.with_traceback(None), exc.message()
         except Exception as exc:  # noqa: BLE001 - only the out-of-memory errors are caught
             if not is_out_of_memory(exc):
                 raise
+            short = None
             message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
         # Outside the except block: the traceback (and the tensors of its
         # frames) is free before the GPU data are released.
         memory.drop(lattice)
         memory.release()
+    if short is not None:
+        reason = memory.warn_device_memory_fallback(short, "The GPU lattice solve")
+        return (None, reason) if return_reason else None
     warnings.warn(f"The GPU ran out of memory twice ({message}). The cases are solved on the CPU; the "
                   "results give the reason in details['dispatch']['reason'].", RuntimeWarning, stacklevel=4)
     return (None, REASON_OUT_OF_MEMORY) if return_reason else None
@@ -344,7 +355,9 @@ def is_out_of_memory(exc: BaseException) -> bool:
     Returns
     -------
     bool
-        True for ``torch.OutOfMemoryError``, and for a RuntimeError or a
+        True for ``torch.OutOfMemoryError``, for
+        :class:`ventorum.gpu.memory.DeviceMemoryShort` (the dense work space
+        does not fit in the free device memory), and for a RuntimeError or a
         MemoryError whose message says "out of memory" or "ALLOC_FAILED".
     """
     torch = sys.modules.get("torch")
@@ -352,6 +365,10 @@ def is_out_of_memory(exc: BaseException) -> bool:
         oom = getattr(torch, "OutOfMemoryError", None) or getattr(torch.cuda, "OutOfMemoryError", None)
         if oom is not None and isinstance(exc, oom):
             return True
+    from ventorum.gpu.memory import DeviceMemoryShort
+
+    if isinstance(exc, DeviceMemoryShort):
+        return True
     if isinstance(exc, (RuntimeError, MemoryError)):
         text = str(exc).lower()
         return "out of memory" in text or "alloc_failed" in text
@@ -380,6 +397,12 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     grounds = [st[0] for st in setups]
     wds = np.array([st[3] for st in setups], dtype=float).reshape(K, 3)
     umap = _case_unknown_map(lattice, conditions[0], grounds[0], use_sym)
+    # The dense matrices live in device memory: check the device memory with
+    # the element size of the selected precision, not the host memory with
+    # float64 (the host check is not the right limit for a GPU solve).
+    from ventorum.utils.validation import check_solve_memory
+
+    check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision)
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)

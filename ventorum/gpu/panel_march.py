@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from ventorum.core.errors import GroundStrikeError
+from ventorum.gpu.memory import DeviceMemoryShort
 from ventorum.gpu.panel_march_solve import PanelMarchSolve
 from ventorum.gpu.panel_march_wake import _march_wake, _wake_workspace, _wake_workspace_bytes
 from ventorum.panel3d import gpu as panel_gpu
@@ -57,7 +58,7 @@ class _Trial:
     residual: float
 
 
-class _MarchMemoryError(MemoryError):
+class _MarchMemoryError(DeviceMemoryShort):
     """The estimated panel system and wake exceed the free CUDA memory."""
 
 
@@ -81,8 +82,9 @@ def _check_memory(solver, rows, dense, ground, gust):
     free = panel_gpu.free_device_bytes(solver._gpu_device)
     if size > free:
         raise _MarchMemoryError(
-            f"The CUDA panel march needs about {size / 2**20:.1f} MiB for the system and wake. "
-            f"Only {free / 2**20:.1f} MiB is free. Use a coarser mesh or fewer steps."
+            "The CUDA panel march for the system and wake",
+            size, free, solver._gpu_device,
+            hint="Use a coarser mesh or fewer steps.",
         )
 
 
