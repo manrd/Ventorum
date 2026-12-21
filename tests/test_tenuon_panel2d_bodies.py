@@ -87,6 +87,61 @@ def test_panel2d_and_bodies_tenuon_off_by_default(monkeypatch):
 
 
 @pytest.mark.gpu
+def test_tuned_tenuon_choice_does_not_switch_panel2d_and_bodies(monkeypatch):
+    """A tuned Tenuon choice leaves the 2D panel and body kernels on the fallback backend."""
+    _need_tenuon()
+    torch = pytest.importorskip("torch")
+    from tenuon import ops as tops
+    from ventorum.airfoil import airfoil
+    from ventorum.gpu import bodies as GB
+    from ventorum.panel2d import influence as inf
+    from ventorum.panel2d.solver import solve_inviscid
+
+    meta = ts.tenuon_metadata()
+    families = {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
+    record = {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
+              "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
+              "worst": {}, "families": families, "errors": []}
+    real = profile_mod.tuned_setting
+
+    def fake(*keys, default=None):
+        if keys == ("gpu", "kernels"):
+            return "tenuon"
+        if keys == ("gpu", "tenuon"):
+            return record
+        return real(*keys, default=default)
+
+    monkeypatch.setattr(profile_mod, "tuned_setting", fake)
+    monkeypatch.setattr(gpu, "_kernels", "auto")
+    assert ts.tenuon_selected() is True and gpu.kernel_backend("lattice") == "tenuon"
+    assert ts.tenuon_manual_selected() is False
+    field = torch.zeros((4, 2), dtype=torch.float64, device="cuda:0")
+    p_start = torch.tensor([[0.0, 0.0], [1.0, 0.0]], dtype=torch.float64, device="cuda:0")
+    p_end = torch.tensor([[1.0, 0.0], [1.0, 1.0]], dtype=torch.float64, device="cuda:0")
+    assert inf._tenuon_2d_ready(field, p_start, p_end) is False
+    targets = torch.tensor([[0.0, 1.0, 0.0], [1.0, 1.0, 0.5]], dtype=torch.float64, device="cuda:0")
+    points = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64, device="cuda:0")
+    sources = torch.ones((1, 2), dtype=torch.float64, device="cuda:0")
+    doublets = torch.zeros((1, 2, 3), dtype=torch.float64, device="cuda:0")
+    assert GB._tenuon_line_ready(targets, points, sources, doublets) is False
+    # A full inviscid 2D solve on CUDA under the tuned choice does not call Tenuon and matches numpy.
+    calls = []
+    real_stream = tops.laplace_2d_segment_stream_linear
+
+    def count_stream(*args, **kwargs):
+        calls.append(1)
+        return real_stream(*args, **kwargs)
+
+    monkeypatch.setattr(tops, "laplace_2d_segment_stream_linear", count_stream)
+    coords = airfoil("2412", n_points=61).coords
+    alphas = [0.0, 4.0]
+    ref = solve_inviscid(coords, alphas)
+    out = solve_inviscid(coords, alphas, backend="torch", device="cuda", dtype=torch.float64)
+    assert calls == []
+    np.testing.assert_allclose(out.Cl.cpu().numpy(), ref.Cl, rtol=0.0, atol=1.0e-10)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("ground", [False, True])
 def test_tenuon_panel2d_segment_kernels_match_closed_form(tenuon_backend, monkeypatch, precision, ground):

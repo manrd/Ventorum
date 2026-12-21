@@ -253,3 +253,21 @@ def tenuon_selected() -> bool:
     if not gpu.available():
         return False
     return gpu.kernel_backend("lattice") == "tenuon"
+
+
+def tenuon_manual_selected() -> bool:
+    """Return True when the user selected Tenuon for the GPU kernels by hand.
+
+    A manual selection is ``gpu.set_kernel_backend("tenuon")`` or the
+    environment variable ``VENTORUM_GPU_KERNELS=tenuon``. A tuned Tenuon
+    choice of the machine profile gives False: the 2D panel and body kernels
+    use Tenuon only by a manual selection. Without a GPU the result is False
+    and Tenuon is not imported.
+    """
+    from ventorum import gpu
+
+    if not gpu.available():
+        return False
+    if gpu.get_kernel_backend() != "tenuon":
+        return False
+    return gpu.kernel_backend("lattice") == "tenuon"

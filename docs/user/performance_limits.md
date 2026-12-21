@@ -354,8 +354,9 @@ is one Tenuon call per case and ground images are mirrored sources.
 
 **Cost.** On a GPU where the backends rank differently for another family
 (for example the 3D panel assembly), that family can run on the slower
-backend. The 2D panel and the body paths are manual choices and are not
-timed. Without Warp and without a working Tenuon build (AMD GPUs today)
+backend. The 2D panel and the body paths are manual choices: they use
+Tenuon only after a manual kernel backend selection, not by the tuned
+choice, and are not timed. Without Warp and without a working Tenuon build (AMD GPUs today)
 there is no choice and no cost.
 
 **How to remove the limit.** Time each family with a case of its own and

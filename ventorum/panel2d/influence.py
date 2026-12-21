@@ -100,8 +100,10 @@ def _tenuon_2d_ready(field, p_start, p_end) -> bool:
     """Return True when the CUDA Tenuon 2D segment kernels serve these tensors.
 
     The path needs three CUDA torch tensors of one dtype (float32 or float64)
-    and the resolved GPU kernel backend Tenuon. Without Tenuon, or with the
-    default kernel backend, the check returns False and Tenuon is not imported.
+    and a manual Tenuon selection of the GPU kernel backend (see
+    :func:`ventorum.gpu.tenuon_support.tenuon_manual_selected`). A tuned
+    Tenuon choice does not switch this family. Without Tenuon, or without a
+    manual selection, the check returns False and Tenuon is not imported.
     """
     torch = sys.modules.get("torch")
     if torch is None:
@@ -118,7 +120,7 @@ def _tenuon_2d_ready(field, p_start, p_end) -> bool:
             return False
     from ventorum.gpu import tenuon_support
 
-    return tenuon_support.tenuon_selected()
+    return tenuon_support.tenuon_manual_selected()
 
 
 def _tenuon_segment_call(kind: str, field, p_start, p_end, mirror_y_sign: float):

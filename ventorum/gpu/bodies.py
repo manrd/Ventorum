@@ -45,7 +45,11 @@ def _exterior(body, local, centres):
 
 
 def _tenuon_line_ready(targets, points, sources, doublets) -> bool:
-    """Return True when the CUDA Tenuon line-singularity operator serves these tensors."""
+    """Return True when the CUDA Tenuon line-singularity operator serves these tensors.
+
+    The path needs CUDA float64 tensors and a manual Tenuon selection of the
+    GPU kernel backend. A tuned Tenuon choice does not switch the body path.
+    """
     if points.shape[0] == 0 or targets.shape[-2] == 0 or len(sources) == 0:
         return False
     for tensor in (targets, points, sources, doublets):
@@ -55,7 +59,7 @@ def _tenuon_line_ready(targets, points, sources, doublets) -> bool:
             return False
     from ventorum.gpu import tenuon_support
 
-    return tenuon_support.tenuon_selected()
+    return tenuon_support.tenuon_manual_selected()
 
 
 def _line_velocity(targets, points, sources, doublets):
@@ -64,8 +68,9 @@ def _line_velocity(targets, points, sources, doublets):
     The weighted sources [m^3/s] and doublets [m^4/s] act in body
     coordinates. *targets* is (m, 3), shared by the cases, or (cases, m, 3),
     one set per case (the ground image). Limit the number of simultaneous
-    target-source pairs. With CUDA float64 tensors and the GPU kernel
-    backend Tenuon, one Tenuon call per case runs the operator in float64.
+    target-source pairs. With CUDA float64 tensors and a manual Tenuon
+    selection of the GPU kernel backend, one Tenuon call per case runs the
+    operator in float64.
     """
     if _tenuon_line_ready(targets, points, sources, doublets):
         from tenuon import ops

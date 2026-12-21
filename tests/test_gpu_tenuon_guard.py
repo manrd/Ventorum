@@ -243,6 +243,25 @@ def test_tuned_tenuon_needs_a_valid_parity_record(tenuon_env, monkeypatch):
     assert gpu.kernel_backend("ring") == "warp"
 
 
+def test_tuned_tenuon_choice_does_not_select_manual_only_families(tenuon_env, monkeypatch):
+    """A tuned Tenuon choice leaves the manual-only 2D panel and body families off."""
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    tenuon_env["gpu"] = {"kernels": "tenuon", "tenuon": _valid_record(meta)}
+    assert gpu.get_kernel_backend() == "auto"
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    assert ts.tenuon_selected() is True
+    assert ts.tenuon_manual_selected() is False
+    # A manual selection switches the manual-only families on.
+    gpu.set_kernel_backend("tenuon")
+    assert gpu.get_kernel_backend() == "tenuon"
+    assert ts.tenuon_manual_selected() is True
+    # The automatic switch keeps the tuned choice and the manual-only families off.
+    gpu.set_kernel_backend("auto")
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    assert ts.tenuon_manual_selected() is False
+
+
 def test_ring_family_falls_back_to_torch_without_warp(tenuon_env, monkeypatch):
     """With Tenuon selected and no Warp, the ring family uses the PyTorch kernels."""
     meta = _capable(tenuon_env, monkeypatch)
