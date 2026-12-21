@@ -205,6 +205,9 @@ def test_out_of_memory_errors_are_recognised():
 
 def test_release_without_gpu_data_does_nothing():
     lattice_cache.clear()
+    # An earlier test in the same process can leave GPU data in another cache
+    # (for example the 3D panel cache); release it first so the test starts empty.
+    gpu.release()
     vt.analyze_sweep(_wing(), ALPHAS[:2], solver="vlm", n_panels=10, n_jobs=1)
     assert gpu.release() == 0
     assert gpu.cache_bytes() == 0
