@@ -211,7 +211,12 @@ def test_a_change_of_an_airfoil_between_solves_reaches_the_polar_tables(gpu_devi
     lin = vt.LinearAirfoil(Cd0=0.008, Cm0=-0.04)
     lattice, batch = _retained(kind, "float64", _tabulated() if kind == "nonlinear" else lin)
     first = batch("gpu")
-    assert first[1].totals.CD_total == pytest.approx(batch("cpu")[1].totals.CD_total, rel=1e-11)
+    # Before the edit the polars give no profile drag, so neither device
+    # gives a total drag. Compare None directly: pytest.approx with a
+    # relative tolerance refuses None in some pytest versions that
+    # pyproject.toml allows (TypeError on a GPU test machine).
+    assert first[1].totals.CD_total is None
+    assert batch("cpu")[1].totals.CD_total is None
     built = []
     real_struct = engine.polar_struct
 
@@ -261,7 +266,12 @@ def test_a_change_of_an_airfoil_reaches_the_camber_loads(gpu_device):
             return solver.solve_batch(lattice, conds, settings, ac.S_ref, ac.b_ref, ac.c_ref)
 
     first = batch("gpu")
-    assert first[1].totals.CD_total == pytest.approx(batch("cpu")[1].totals.CD_total, rel=1e-11)
+    # Before the edit the polars give no profile drag, so neither device
+    # gives a total drag. Compare None directly: pytest.approx with a
+    # relative tolerance refuses None in some pytest versions that
+    # pyproject.toml allows (TypeError on a GPU test machine).
+    assert first[1].totals.CD_total is None
+    assert batch("cpu")[1].totals.CD_total is None
     for af in {id(a): a for a in lattice.airfoils}.values():
         af.Cd0 = 0.03
         af.Cm0 = -0.07
