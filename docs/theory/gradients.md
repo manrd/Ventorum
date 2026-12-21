@@ -259,8 +259,9 @@ refuses `"alpha"` and `"reference"` with `GradientScopeError` for the vortex
 lattice and the lifting line: the ground-plane normal rotates with `alpha` and
 its offset moves with the reference point, so the VLM strip section images and
 the polar read height of both models change with those inputs, and the adjoint
-freezes that dependence in this stage. `"beta"` stays available: the ground
-normal does not depend on `beta` at zero bank. A
+freezes that dependence in this stage. `"beta"` stays available at zero bank
+only: with a nonzero bank the ground normal rotates with `beta` and `"beta"` is
+refused too. A
 non-converged state is refused. Each gradient carries a validity record in its
 notes: post-stall strips (the branch may not be unique), the table ends
 (one-sided), bridged polar gaps, extended live polars, more than one converged

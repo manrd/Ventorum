@@ -2546,8 +2546,10 @@ def gradients(
         ``"reference"``: the ground-plane normal rotates with alpha and its
         offset moves with the reference point, so the VLM strip section images
         and the polar read height change with those inputs, and the adjoint
-        freezes that dependence in this stage. ``"beta"`` stays available at
-        zero bank. The 3D panel solver is refused too. A vortex lattice with
+        freezes that dependence in this stage. With a nonzero bank angle the
+        ground normal also rotates with beta, so ``"beta"`` is refused too; at
+        zero bank ``"beta"`` stays available because the ground normal does not
+        depend on beta. The 3D panel solver is refused too. A vortex lattice with
         ``fixed_control_points=True`` and a section lift slope other than
         2 pi is refused.
     polars : object, optional

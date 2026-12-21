@@ -221,21 +221,24 @@ def _refuse_fixed_control_points(lattice: Any) -> None:
 
 
 def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ...]) -> None:
-    """Refuse alpha and reference in ground effect with a height-reading polar.
+    """Refuse ground-plane inputs in ground effect with a height-reading polar.
 
-    In ground effect the normal of the ground plane rotates with alpha and its
-    offset moves with the moment reference point. A polar that reads the height
-    (a polar table with a height axis, or a live polar source with ground
-    effect) gives more than the polar itself: the VLM strip section lines add
-    the section ground images to ``a_sec``, ``alpha0`` and ``alpha0_ta``, and
-    the polar read height of both models depends on the ground plane. The V1
-    adjoint freezes that dependence in this stage, so the gradient with respect
-    to alpha or reference would miss it. Beta stays available: the ground
-    normal does not depend on beta at zero bank.
+    In ground effect the normal of the ground plane rotates with alpha, with
+    beta when the bank angle is not zero, and its offset moves with the moment
+    reference point. A polar that reads the height (a polar table with a height
+    axis, or a live polar source with ground effect) gives more than the polar
+    itself: the VLM strip section lines add the section ground images to
+    ``a_sec``, ``alpha0`` and ``alpha0_ta``, and the polar read height of both
+    models depends on the ground plane. The V1 adjoint freezes that dependence
+    in this stage, so the gradient with respect to alpha, reference or (with a
+    nonzero bank) beta would miss it. At zero bank the ground normal does not
+    depend on beta, so beta stays available.
     """
     if condition.h is None:
         return
-    offending = [w for w in ("alpha", "reference") if w in wrt]
+    banked = float(getattr(condition, "phi", 0.0)) != 0.0
+    checked = ("alpha", "reference", "beta") if banked else ("alpha", "reference")
+    offending = [w for w in checked if w in wrt]
     if not offending:
         return
     uses_height = np.asarray(state.get("uses_height", ()), dtype=bool)
@@ -243,14 +246,21 @@ def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ..
     if not uses_height.size or not bool(np.any(uses_height[strips])):
         return
     names = ", ".join(repr(w) for w in offending)
-    raise GradientScopeError(
+    message = (
         f"The V1 adjoint does not support the input(s) {names} in ground effect when the "
         "section polars read the height (a polar table with a height axis or a live polar "
         "source with ground effect). The ground plane rotates with alpha and its offset moves "
         "with the moment reference point, so the strip section images (VLM) and the polar read "
-        "height (VLM and lifting line) depend on those inputs. The V1 adjoint freezes that "
-        "dependence in this stage. Request 'beta' (the ground normal does not depend on beta at "
-        "zero bank), a polar without a height axis, or a free-air condition.")
+        "height (VLM and lifting line) depend on those inputs.")
+    if banked:
+        message += (
+            " The bank angle is not zero, so the ground normal also rotates with beta and the "
+            "beta gradient is refused too.")
+    message += (
+        " The V1 adjoint freezes that dependence in this stage. Request 'beta' at zero bank "
+        "(the ground normal does not depend on beta at zero bank), a polar without a height "
+        "axis, or a free-air condition.")
+    raise GradientScopeError(message)
 
 
 def _prepare_viscous(
@@ -867,7 +877,8 @@ def _validity_notes(state: dict, rcond: float, two_variable: bool,
         "The section relation and the correction column use central differences of the production "
         "functions on the perturbed lattice; the polar selection is frozen at the converged state, "
         "and live polar sources are refused for V_inf, rho and ground-supported h. In ground "
-        "effect, a height-reading polar also refuses alpha and reference.",
+        "effect, a height-reading polar also refuses alpha and reference, and beta at a nonzero "
+        "bank angle.",
         f"The gradient runs in float64; the production coupling solve ran in {precision_primal} "
         f"on the {where}.",
     ]

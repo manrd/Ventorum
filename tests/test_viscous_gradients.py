@@ -478,12 +478,44 @@ def test_height_reading_polar_refuses_ground_plane_inputs(
                          ids=["height_table", "ground_source"])
 def test_height_reading_polar_keeps_beta_in_ground_effect(
         label: str, polars: object, wing: LiftingSurface, solver_type: str) -> None:
-    """Beta stays available in ground effect: the ground normal does not depend on beta."""
+    """Beta stays available in ground effect at zero bank: the ground normal does not depend on beta."""
     del label
     settings = SolverSettings(solver_type=solver_type, n_panels=12, n_chord=2)
     condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(2.0), h=2.0)
     result = vt.gradients(wing, condition, settings, outputs=("CL",), wrt=("beta",),
                           coupling="v1", polars=polars)
+    assert np.isfinite(result.jacobian["CL"]["beta"])
+
+
+@pytest.mark.parametrize("solver_type", ["vlm", "linear"])
+@pytest.mark.parametrize("label, polars, wing", height_reading_cases(),
+                         ids=["height_table", "ground_source"])
+def test_height_reading_polar_refuses_beta_with_bank(
+        label: str, polars: object, wing: LiftingSurface, solver_type: str) -> None:
+    """With a nonzero bank a height-reading polar refuses beta in ground effect.
+
+    The ground-plane normal rotates with beta when the bank angle is not zero,
+    so the VLM strip section images and the polar read height depend on beta.
+    The V1 adjoint freezes that dependence: the beta gradient would be wrong.
+    """
+    del label
+    settings = SolverSettings(solver_type=solver_type, n_panels=12, n_chord=2)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(2.0),
+                                phi=np.radians(10.0), h=2.0)
+    with pytest.raises(GradientScopeError, match="ground plane") as info:
+        vt.gradients(wing, condition, settings, outputs=("CL",), wrt=("beta",),
+                     coupling="v1", polars=polars)
+    message = str(info.value)
+    assert "'beta'" in message
+    assert "bank" in message
+
+
+def test_plain_polar_keeps_beta_at_nonzero_bank() -> None:
+    """A polar without a height axis keeps beta at a nonzero bank in ground effect."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(2.0),
+                                h=2.0, phi=np.radians(10.0))
+    result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                          wrt=("beta",), coupling="v1", polars=make_stalling_polar())
     assert np.isfinite(result.jacobian["CL"]["beta"])
 
 

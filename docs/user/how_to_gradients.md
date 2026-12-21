@@ -310,8 +310,8 @@ refuses `"alpha"` and `"reference"` with `GradientScopeError`: the ground-plane
 normal rotates with `alpha` and its offset moves with the reference point, so
 the VLM strip section images and the polar read height of the vortex lattice
 and the lifting line change with those inputs, and that dependence is frozen in
-this stage. `"beta"` stays available: the ground normal does not depend on
-`beta` at zero bank.
+this stage. `"beta"` stays available at zero bank only: with a nonzero bank the
+ground normal rotates with `beta` and `"beta"` is refused too.
 
 The gradient functions differentiate the unseeded converged state: a nonzero
 `SolverSettings.asymmetric_seed` raises `GradientScopeError` (also for the inviscid
