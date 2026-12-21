@@ -258,6 +258,108 @@ def test_bad_backend_name_still_refused(tenuon_env):
         gpu.set_kernel_backend("triton")
 
 
+def _fake_check(tenuon_env, monkeypatch, ok=True):
+    """Replace the parity check and its record write with a fake that updates the test settings."""
+    meta = _capable(tenuon_env, monkeypatch)
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append({"families": families, "device": device, "record": record})
+        report = {"ok": ok, "version": meta["version"], "gpu": meta["gpu"],
+                  "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
+                  "worst": {}, "families": {}, "errors": [] if ok else
+                  ["lattice.normal_free: relative error 4.200e-05 > tolerance 1.0e-11"],
+                  "seconds": 1.0}
+        if record:
+            tenuon_env.setdefault("gpu", {})["tenuon"] = {
+                "parity": "ok" if ok else "failed", "version": meta["version"], "gpu": meta["gpu"],
+                "capabilities": meta["capabilities"], "tolerances": report["tolerances"],
+                "worst": report["worst"], "families": report["families"], "errors": report["errors"]}
+        return report
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    return calls
+
+
+def test_manual_tenuon_without_record_runs_the_check_once(tenuon_env, monkeypatch):
+    """A manual selection without a parity record runs the check once, records it and selects Tenuon."""
+    calls = _fake_check(tenuon_env, monkeypatch, ok=True)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1 and calls[0]["record"] is True
+    assert gpu.get_kernel_backend() == "tenuon"
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    # The recorded ok result of the same capability set is used again: no second check.
+    gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1
+
+
+def test_manual_tenuon_failed_check_refuses_with_measured_errors(tenuon_env, monkeypatch):
+    """A failed parity check is recorded once and the selection raises with the measured errors."""
+    calls = _fake_check(tenuon_env, monkeypatch, ok=False)
+    with pytest.raises(ValueError, match="4.200e-05"):
+        gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1
+    assert gpu.get_kernel_backend() == "auto"
+    assert tenuon_env["gpu"]["tenuon"]["parity"] == "failed"
+    # The recorded failed result is refused again without a new check.
+    with pytest.raises(ValueError, match="parity check failed"):
+        gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1
+
+
+def test_manual_tenuon_stale_record_runs_the_check_again(tenuon_env, monkeypatch):
+    """A record of another capability set is stale: the check runs again and replaces it."""
+    calls = _fake_check(tenuon_env, monkeypatch, ok=True)
+    meta = ts.tenuon_metadata()
+    tenuon_env["gpu"] = {"tenuon": {**_valid_record(meta), "capabilities": dict(meta["capabilities"], version="0.6.0")}}
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1
+    assert tenuon_env["gpu"]["tenuon"]["capabilities"] == meta["capabilities"]
+    assert gpu.get_kernel_backend() == "tenuon"
+
+
+def test_record_tenuon_parity_writes_the_profile_record(tmp_path, monkeypatch):
+    """record_tenuon_parity keeps the other profile keys and writes the parity summary under gpu.tenuon."""
+    from ventorum.hardware import detector
+    from ventorum.hardware import profile as prof
+    from ventorum.gpu import tenuon_parity
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    prof.reset_profile_cache()
+    try:
+        prof.save_profile({"schema": 4, "fingerprint": "test-fingerprint",
+                           "settings": {"gpu": {"kernels": "torch"}}, "measurements": {}})
+        report = {"ok": False, "version": "0.7.0", "gpu": "Test GPU",
+                  "capabilities": {"version": "0.7.0", "backends": ["cpu", "cuda"]},
+                  "tolerances": {"float64": 1.0e-11}, "worst": {"lattice": {"case": "normal_free", "rel": 4.2e-5}},
+                  "families": {"lattice": {"ok": False}, "dense": {"ok": True}},
+                  "errors": ["lattice.normal_free: relative error 4.200e-05 > tolerance 1.0e-11"], "seconds": 8.0}
+        record = tenuon_parity.record_tenuon_parity(report)
+        data = prof.read_profile()
+        assert data["settings"]["gpu"]["kernels"] == "torch"
+        saved = data["settings"]["gpu"]["tenuon"]
+        assert saved == record
+        assert saved["parity"] == "failed" and saved["version"] == "0.7.0" and saved["gpu"] == "Test GPU"
+        assert saved["families"] == {"lattice": False, "dense": True}
+        assert saved["errors"] == report["errors"] and saved["tolerances"] == report["tolerances"]
+        assert prof.active_profile() is not None
+        # Without a profile, a minimal schema 4 profile of this machine is written.
+        prof.profile_path().unlink()
+        prof.reset_profile_cache()
+        report["ok"] = True
+        report["errors"] = []
+        saved = tenuon_parity.record_tenuon_parity(report)
+        data = prof.read_profile()
+        assert data["schema"] == prof.SCHEMA_VERSION == 4
+        assert data["fingerprint"] == "test-fingerprint"
+        assert data["settings"]["gpu"]["tenuon"] == saved and saved["parity"] == "ok"
+    finally:
+        prof.reset_profile_cache()
+
+
 def test_info_tenuon_reports_parity_record(tenuon_env, monkeypatch):
     """gpu.info() reports the Tenuon availability, version, compiled flags and parity record."""
     meta = _capable(tenuon_env, monkeypatch)

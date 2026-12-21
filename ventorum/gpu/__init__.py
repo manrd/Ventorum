@@ -613,46 +613,98 @@ def warp_available() -> bool:
     return _check_warp()[0]
 
 
-def _tenuon_record_status() -> tuple[bool, str | None, dict | None]:
-    """Return whether the machine profile has a valid parity record for the installed Tenuon.
+def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
+    """Return (state, reason, record) of the Tenuon parity record of this machine.
 
-    The record is valid when it is present, its parity result is ``"ok"``,
-    its capability set equals the installed Tenuon capability set (version,
-    backends and compiled support) and it names the current GPU.
+    The states are ``"ok"`` (a valid ok record), ``"missing"`` (no record),
+    ``"stale"`` (another capability set or GPU), ``"failed"`` (a recorded
+    failed parity check) and ``"unavailable"`` (Tenuon cannot run).
     """
     from ventorum.gpu import tenuon_support
 
     ok, reason = tenuon_available()
     if not ok:
-        return False, f"Tenuon cannot run: {reason}", None
+        return "unavailable", f"Tenuon cannot run: {reason}", None
     from ventorum.hardware.profile import tuned_setting
 
     record = tuned_setting("gpu", "tenuon", default=None)
     if not isinstance(record, dict):
-        return False, "Tenuon is not chosen: the machine profile has no Tenuon parity record.", None
-    if record.get("parity") != "ok":
-        return False, "Tenuon is not chosen: the parity check of this machine failed.", record
+        return "missing", "Tenuon is not chosen: the machine profile has no Tenuon parity record.", None
     meta = tenuon_support.tenuon_metadata()
     if record.get("capabilities") != tenuon_support.tenuon_capabilities():
-        return False, "Tenuon is not chosen: the parity record is for another Tenuon capability set.", record
+        return "stale", "Tenuon is not chosen: the parity record is for another Tenuon capability set.", record
     if record.get("gpu") != meta.get("gpu"):
-        return False, "Tenuon is not chosen: the parity record is for another GPU.", record
-    return True, None, record
+        return "stale", "Tenuon is not chosen: the parity record is for another GPU.", record
+    if record.get("parity") != "ok":
+        return "failed", "Tenuon is not chosen: the parity check of this machine failed.", record
+    return "ok", None, record
+
+
+def _tenuon_record_status() -> tuple[bool, str | None, dict | None]:
+    """Return whether the machine profile has a valid parity record for the installed Tenuon."""
+    state, reason, record = _tenuon_record_state()
+    return state == "ok", reason, record
+
+
+def _tenuon_failure_detail(record: dict | None) -> str:
+    """Return the measured errors of a failed Tenuon parity record, or an empty string."""
+    if not isinstance(record, dict):
+        return ""
+    errors = record.get("errors")
+    if isinstance(errors, list) and errors:
+        return "; ".join(str(e) for e in errors[:5])
+    worst = record.get("worst")
+    if isinstance(worst, dict) and worst:
+        parts = []
+        for family, item in list(worst.items())[:5]:
+            if isinstance(item, dict) and "rel" in item:
+                parts.append(f"{family} {item.get('case', '')}: relative error {item['rel']:.3e} "
+                             f"over tolerance {item.get('tolerance', 1.0):.1e}")
+        return "; ".join(parts)
+    return ""
+
+
+def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict:
+    """Run the fixed Tenuon parity check on the GPU and record its result in the machine profile.
+
+    Parameters
+    ----------
+    families : sequence of str or None, optional
+        Kernel families to check (subset of :data:`ventorum.gpu.tenuon_parity.FAMILIES`);
+        None checks all families.
+    device : str or None, optional
+        PyTorch device of the cases. None uses the current CUDA device.
+    record : bool, optional
+        If True (default), write the parity record to ``settings.gpu.tenuon``
+        of the machine profile.
+
+    Returns
+    -------
+    dict
+        The parity report (``ok``, ``worst``, ``errors``, ``tolerances``,
+        ``version``, ``gpu``, ``capabilities`` and the case details).
+    """
+    from ventorum.gpu import tenuon_parity
+
+    report = tenuon_parity.check_tenuon_parity(families=families, device=device)
+    if record:
+        tenuon_parity.record_tenuon_parity(report)
+    return report
 
 
 def set_kernel_backend(name: str) -> None:
     """Select the kernel backend of the GPU pipelines: ``"auto"``, ``"warp"``, ``"torch"`` or ``"tenuon"``.
 
     Tenuon is an optional GPU kernel set. A manual ``"tenuon"`` selection
-    needs an ok parity record for the installed Tenuon capability set and this
-    GPU in the machine profile.
+    runs the parity check once when the machine profile has no valid parity
+    record for the installed Tenuon capability set and this GPU, records the
+    result, and refuses with the measured errors when the check fails.
 
     Raises
     ------
     ValueError
         If *name* is not known, if it is ``"warp"`` and Warp cannot run, or
-        if it is ``"tenuon"`` and Tenuon cannot run or has no valid parity
-        record.
+        if it is ``"tenuon"`` and Tenuon cannot run or its parity check fails.
     """
     global _kernels
     key = str(name).strip().lower()
@@ -664,9 +716,15 @@ def set_kernel_backend(name: str) -> None:
         ok, reason = tenuon_available()
         if not ok:
             raise ValueError(f"The Tenuon kernels cannot run: {reason}")
-        ok, reason, _ = _tenuon_record_status()
-        if not ok:
-            raise ValueError(reason)
+        state, reason, record = _tenuon_record_state()
+        if state in ("missing", "stale"):
+            check_tenuon_parity(record=True)
+            state, reason, record = _tenuon_record_state()
+        if state != "ok":
+            detail = _tenuon_failure_detail(record)
+            if detail:
+                raise ValueError(f"The Tenuon parity check failed: {detail}")
+            raise ValueError(reason or "The Tenuon kernels cannot be used.")
     _kernels = key
 
 
