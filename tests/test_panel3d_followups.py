@@ -110,3 +110,22 @@ def test_far_field_note_names_the_active_ratio_when_not_default(monkeypatch, gro
     assert any(active[0] == w for w in res.totals.trust.warnings)
     assert not any(issubclass(w.category, RuntimeWarning) and "far-field" in str(w.message).lower()
                    for w in caught)
+
+
+@pytest.mark.parametrize("use_symmetry", [True, False])
+def test_panel_forward_mismatch_uses_the_vector_scale_rule(use_symmetry) -> None:
+    """Symmetry-zero outputs give a small panel forward_mismatch with the vector scale."""
+    import numpy as np
+
+    import ventorum as vt
+
+    wing = vt.LiftingSurface(
+        name="Wing", semi_span=3.0, is_symmetric=True,
+        sections=[vt.WingSection(y_frac=e, chord=1.0, shape="2412") for e in (0.0, 1.0)])
+    ac = vt.Aircraft(surfaces=[wing])
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    st = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=3, use_symmetry=use_symmetry)
+    grad = vt.gradients(
+        ac, cond, st, outputs=("CL", "CY", "CDi", "Cl", "Cm", "Cn"), wrt=("alpha",))
+    assert np.isfinite(grad.forward_mismatch)
+    assert grad.forward_mismatch <= 1e-10, grad.forward_mismatch

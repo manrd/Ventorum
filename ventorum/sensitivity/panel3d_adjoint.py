@@ -906,15 +906,31 @@ def _adjoint(case: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> tuple[d
             jacobian[o][name] = float(total)
 
     # Forward mismatch: the production result against the post-processing of
-    # its own doublets.
+    # its own doublets. As in the lattice forward check, force components
+    # share the scale of the force vector and moment components share the
+    # scale of the moment vector, with the same force floor; the Trefftz
+    # drag uses its own value, or the force floor at an exact zero.
+    from ventorum.sensitivity.adjoint import _FORCE_SCALE_FLOOR, _FORCE_VECTOR, _MOMENT_VECTOR
+
     again = _post_outputs(unit, condition, case["mu_full"], case["gamma"],
                           case["trefftz_factors"], cfg.ground is not None)
+    force_scale = max(max(abs(values[k]) for k in _FORCE_VECTOR), _FORCE_SCALE_FLOOR)
+    moment_scale = max(max(abs(values[k]) for k in _MOMENT_VECTOR), force_scale)
     worst = 0.0
     for o in outs:
         ref = values[o]
         got = again.get(o, ref)
-        denom = max(abs(ref), 1e-300)
-        worst = max(worst, abs(got - ref) / denom)
+        if o in _FORCE_VECTOR:
+            denom = force_scale
+        elif o in _MOMENT_VECTOR:
+            denom = moment_scale
+        else:
+            denom = abs(ref) if ref != 0.0 else force_scale
+        if not (np.isfinite(got) and np.isfinite(ref)):
+            worst = float("inf")
+            continue
+        rel = abs(got - ref) / denom if denom > 0.0 else (0.0 if got == ref else float("inf"))
+        worst = max(worst, rel)
     return values, jacobian, worst
 
 
