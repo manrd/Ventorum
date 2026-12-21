@@ -1051,6 +1051,52 @@ not the rating. An array result has
 The check finds a second solution only when the tried route reaches it.
 It cannot prove that a solution is unique.
 
+### The hysteresis option
+
+`hysteresis=True` (default False) of `solve_viscous` follows one route in
+both directions instead of comparing two routes at one angle. After the
+usual pass (up from the smallest non-negative angle, then down through
+the negative angles) and its false-branch restarts, the solver solves
+every angle again from the highest one downward, started from the solution
+at the highest angle. If the top angle did not converge, it starts from
+the highest converged lower angle and records `start = "cold"`; else
+`start = "top"`. For negative angles the first pass already runs downward
+from 0 deg, so the descending pass does not explore a negative-stall
+loop. The returned loads stay those of the first pass. Each result, up
+and down, has `details["hysteresis"]` with the common schema of the three
+solvers:
+
+- `branch`: `"up"` or `"down"`;
+- `other`: the Cl, Cd, Cm, convergence and angle [deg] of the other branch
+  [-];
+- `difference`: the signed other value minus this branch value, for Cl, Cd
+  and Cm;
+- `differ`: True when both passes converged and one difference is above
+  `TWO_SOLUTION_TOL` (the same limit as the two-solution check);
+- `tolerance`, `range_deg` and `differing_deg`: the limit, the lowest and
+  highest differing angle (None when no angle differs) and the list of
+  differing angles [deg];
+- `start`: `"top"` or `"cold"`;
+- `other_result`: the full other-branch row.
+
+A differing pair gets the graded two-solution rule on both rows in
+`details["two_solutions"]`: UNRELIABLE above `max(1 % of the value, the
+absolute floor)` for Cl, Cd or Cm, else MODERATE with the spread as an
+uncertainty. The descending pair merges with an existing two-solution
+record when it is the same root; the pair note is then also on the down
+row reason. A new root is added to that record and gets one note on the
+up and down row reasons. When a new MODERATE pair is worse than the
+existing one, the record keeps the worst spread and limits as the
+uncertainty; a new UNRELIABLE pair sets the record UNRELIABLE. The angle
+lists and entries are rounded to 12 decimal places to remove radian
+conversion noise. The
+two-solution check runs on the first pass only. The option needs two
+distinct angles and costs one more solve per angle. A difference means
+that the steady solution depends on the direction of the sweep: the two
+values are two states of the same equations, not an error. The option is
+on `solve_viscous` only: `solve_viscous_batch` and
+`solve_viscous_flapped` do not take it.
+
 ## Transition near the leading edge
 
 A value of zero in `xtr` requests a trip at the leading edge on that side.

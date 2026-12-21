@@ -172,6 +172,69 @@ limit the rating within these ranges. Compare with `solver="vlm"` for
 strong sweep, low aspect ratio or a crank. Prefer the vortex lattice for
 winglets or chordwise loads.
 
+### Multiple solutions near stall
+
+Past the maximum lift the steady equations can have more than one
+solution, and the start state selects the one you get. Two options make
+that explicit: a hysteresis sweep and an asymmetric seed. All are off by
+default, so default results do not change.
+
+```python
+import numpy as np
+import ventorum as vt
+
+# A wing whose section stalls and loses lift.
+deg = np.array([-10., 0., 8., 12., 14., 16., 20., 30.])
+cl = np.array([-0.8, 0.0, 0.9, 1.2, 0.7, 0.6, 0.7, 1.0])
+polar = vt.TabulatedAirfoil(alpha=np.radians(deg), Cl_data=cl, Cd_data=0.01 + 0.02 * cl**2)
+wing = vt.LiftingSurface(semi_span=4.0, sections=[
+    vt.WingSection(y_frac=0.0, chord=1.0, airfoil=polar),
+    vt.WingSection(y_frac=1.0, chord=1.0, airfoil=polar),
+])
+aircraft = vt.Aircraft(surfaces=[wing])
+settings = vt.SolverSettings(solver_type="nonlinear", n_panels=16)
+
+# Both branches of a sweep: the up branch is returned, the down branch is in details.
+results = vt.analyze_sweep(aircraft, np.arange(6.0, 19.0), V_inf=30.0, settings=settings,
+                           hysteresis=True)
+for r in results:
+    h = r.details["hysteresis"]
+    if h["differ"]:
+        print(h["range_deg"], h["differing_deg"])
+        break
+
+# One solve with a left-right start (the seed is a settings field).
+seeded = settings.clone()
+seeded.asymmetric_seed = 0.1
+stalled = vt.analyze(aircraft, alpha_deg=14.0, V_inf=30.0, settings=seeded)
+print(stalled.symmetry_used, stalled.details["asymmetry"])
+
+# V1 coupling: the same schema; the seed is an absolute offset in degrees.
+from ventorum.viscous.alpha_correction import solve_viscous
+conditions = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a)) for a in (10., 12., 14., 16.)]
+result = solve_viscous(aircraft, conditions, settings, polar, model="llt", hysteresis=True)
+print([r.details["hysteresis"]["differ"] for r in result])
+seeded_v1 = settings.clone()
+seeded_v1.asymmetric_seed = 0.1
+one = solve_viscous(aircraft, conditions[3], seeded_v1, polar, model="llt")
+print(one.details["asymmetry"])
+```
+
+`solve_sweep(..., hysteresis=True)` and `analyze_sweep(..., hysteresis=True)`
+return the up branch as a list in the input order. Each result has
+`details["hysteresis"]` with `branch`, `other` (the other branch's CL,
+CDi or Cd, Cm, convergence and angle), `difference` (signed other minus
+this branch), `differ`, `tolerance`, `range_deg`, `differing_deg`,
+`start` and the full `other_result`. A differing pair lowers the trust
+rating on both branches and adds its note to the trust warnings. A loop
+means the answer depends on the sweep direction. The asymmetric seed is a
+start state, not a physical asymmetry: use it to ask whether an asymmetric
+stall state exists. It selects a root and cannot prove that no asymmetric
+root exists. Its range is [0, 1); it is relative for the nonlinear lifting
+line and an absolute angle in degrees for the V1 coupling. See
+[Multiple solutions, hysteresis and asymmetric seeds](../theory/numerical_lifting_line.md#multiple-solutions-hysteresis-and-asymmetric-seeds)
+and the [2D solver notes](../theory/panel2d_viscous.md#the-hysteresis-option).
+
 ## Old names
 
 | Old name | Canonical name | Status |

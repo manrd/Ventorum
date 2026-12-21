@@ -194,6 +194,7 @@ from ventorum.core.trust import (
     _sign_change_run,
     _evaluate_aerodynamic_trust_case,
     _strip_spike_note,
+    _apply_post_stall_branch_trust,
     cap_refinement_trust,
     _llt_sweep_notes,
     evaluate_aerodynamic_trust,
@@ -222,6 +223,7 @@ from ventorum.solvers.core import (
     _llt_strip_data,
     _unknown_map,
     assemble_vlm,
+    check_asymmetric_seed,
 )
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import (
@@ -255,6 +257,14 @@ SOURCE_ALPHAS_DEG = np.arange(-15.0, 25.0 + 1e-9, 0.5)
 #: times the default convergence tolerance of the strip Cl residual (1e-6),
 #: so two solutions of the same branch do not count as two branches.
 BRANCH_CL_DIFFERENCE = 1e-3
+
+#: Smallest asymmetry measure max|G - G_mirror| / max|G| [-] of a converged
+#: seeded result that counts as an asymmetric root for the post-stall branch
+#: rule. A seeded start can decay to the symmetric root (below 1e-6 on the
+#: fold wing, 16 panels, 6 deg, seed 0.02), while the measured asymmetric
+#: roots are 0.019 to 0.56 with the V1 lattice coupling. The limit 1e-3 sits
+#: in this gap.
+_ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 
 #: The branch search starts once with every strip this angle [deg] past
 #: the stall extremum of its polar (stalled start) and once with every
@@ -3716,6 +3726,7 @@ def solve_viscous(
     max_iter: int = 50,
     tol: float = 1e-6,
     relaxation: float = 1.0,
+    hysteresis: bool = False,
 ) -> SolverResult | list[SolverResult]:
     """Solve the viscous-inviscid coupling of a lifting surface.
 
@@ -3803,6 +3814,36 @@ def solve_viscous(
         In V2 this sets the initial source relaxation. With the pressure
         Kutta condition the Aitken update can raise it to 5 (see the theory
         page of the viscous coupling).
+    hysteresis : bool
+        False (default): one pass over the conditions, as today. True: a
+        second pass solves every condition again, in descending angle
+        order, started from the result at the highest angle, or from the
+        highest converged lower result when the top did not converge, and
+        keeps it as the down branch. Only the V1 lattice coupling (model
+        ``"vlm"`` or ``"llt"``) supports it; the panel method and V2 raise
+        ValueError. The returned results stay those of the first pass, in
+        the input order. ``details["hysteresis"]`` of each result, up and
+        down, has the common schema: ``branch``, ``other`` (CL, CDi, Cm,
+        converged and alpha_deg of the other branch), signed
+        ``difference`` (other minus this branch), ``differ`` (True when both
+        branches converged and the absolute CL difference is above
+        ``tolerance`` = :data:`BRANCH_CL_DIFFERENCE`), ``range_deg``,
+        ``differing_deg`` (the list of differing angles [deg]),
+        ``start`` (``"top"`` or ``"cold"``) and ``other_result`` (the full
+        other-branch result). A differing pair sets ``post_stall_branch``
+        on both branches, adds the down root to ``details["branches"]`` when
+        new, keeps one record per root and puts the note into the trust
+        warnings. With one condition no descending pass runs and the result
+        carries a note. The option needs at least two conditions and costs
+        one more solve per condition. For negative angles the first pass
+        already runs downward from 0 deg, so the descending pass does not
+        explore a negative-stall loop. With a non-zero
+        ``SolverSettings.asymmetric_seed`` (public unit deg, range [0, 1))
+        the lattice coupling starts from
+        ``delta_i += s sign(y_i)`` on the full map and applies the offset
+        to every case of a seeded pass except the exact top start of the
+        down branch; each seeded result reports ``details["asymmetry"]``
+        and a note. The default zero seed leaves the results unchanged.
 
     Returns
     -------
@@ -3953,6 +3994,16 @@ def solve_viscous(
         )
     if not 0.0 < float(relaxation) <= 1.0:
         raise ValueError(f"relaxation must lie in (0, 1], got {relaxation}.")
+    if not isinstance(hysteresis, (bool, np.bool_)):
+        raise TypeError(f"hysteresis must be True or False, got {hysteresis!r}.")
+    if hysteresis and (model_str == "panel3d" or coupling == "v2_strip_ibl"):
+        raise ValueError("hysteresis is available only for the V1 lattice coupling (model 'vlm' or 'llt').")
+    seed_value = check_asymmetric_seed(getattr(settings, "asymmetric_seed", 0.0))
+    if seed_value > 0.0 and (model_str == "panel3d" or coupling == "v2_strip_ibl"):
+        raise ValueError(
+            "asymmetric_seed is supported only by the nonlinear lifting line and the V1 lattice coupling "
+            "(model 'vlm' or 'llt')."
+        )
     if int(max_iter) < 0:
         raise ValueError(f"max_iter must not be negative, got {max_iter}.")
     if not float(tol) > 0.0:
@@ -3972,7 +4023,12 @@ def solve_viscous(
 
     from ventorum.utils.validation import validate_solver_settings
 
-    validate_solver_settings(settings)
+    if seed_value > 0.0:
+        probe = settings.clone()
+        probe.asymmetric_seed = 0.0
+        validate_solver_settings(probe)
+    else:
+        validate_solver_settings(settings)
 
     aircraft_obj = as_aircraft(aircraft)
     validate_aircraft(aircraft_obj)
@@ -3985,6 +4041,14 @@ def solve_viscous(
     if not cond_list:
         return []
 
+    seed_on = seed_value > 0.0
+    seed_rad = float(np.radians(seed_value)) if seed_on else 0.0
+    if seed_on:
+        sym_settings = settings.clone()
+        sym_settings.asymmetric_seed = 0.0
+        settings = settings.clone()
+        settings.use_symmetry = False
+        settings.asymmetric_seed = 0.0
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
     resolver = _StripPolars(polars, aircraft_obj, coupled=True,
                             fixed_lift=decambering == "fixed_lift")
@@ -3995,22 +4059,57 @@ def solve_viscous(
     alphas = np.array([float(c.alpha) for c in cond_list])
     up = [int(i) for i in np.argsort(alphas, kind="stable") if alphas[i] >= 0.0]
     down = [int(i) for i in np.argsort(-alphas, kind="stable") if alphas[i] < 0.0]
+    seed_sign = None
+    seed_n = 0
+    seed_cache: dict[int, SolverResult] = {}
+    if seed_on:
+        seed_lattice = solver.build(aircraft_obj, settings, cond_list[0], None, rp)
+        seed_sign = np.where(seed_lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
+        seed_n = int(seed_lattice.n_strips)
 
-    def run(order: list[int], start: np.ndarray | None, neighbour=None) -> np.ndarray | None:
+    def report_seed(res: SolverResult, index: int) -> None:
+        measure = _report_seed_asymmetry(res, seed_value)
+        if not (res.converged and measure > _ASYMMETRIC_ROOT_LIMIT):
+            return
+        if index not in seed_cache:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                seed_cache[index] = _solve_condition(
+                    solver, model_str, aircraft_obj, cond_list[index], sym_settings, resolver,
+                    _Factorization(), rp, main_surface, None, int(max_iter), float(tol),
+                    float(relaxation), set(), decambering == "two_variable", len(cond_list),
+                    in_ground, None, None, decambering == "fixed_lift",
+                )
+        sym = seed_cache[index]
+        if sym is None or not sym.converged or _seed_asymmetry_measure(sym) > _ASYMMETRIC_ROOT_LIMIT:
+            return
+        _apply_seed_branch_rule(res, sym)
+
+    def run(order: list[int], start: np.ndarray | None, neighbour=None,
+            out: list | None = None, *, seed: bool = False, seed_first: bool = True) -> np.ndarray | None:
+        out = results if out is None else out
         delta = start
         previous = None
-        for i in order:
+        for k_pos, i in enumerate(order):
             # Keep the adjacent result for branch reporting, even if
             # only an older solution qualifies for a tagged start.
             if neighbour is not None and neighbour.converged and model_str == "llt" and _clean_restart_start(neighbour):
                 previous = neighbour
+            case_delta = delta
+            if seed and seed_on and (seed_first or k_pos > 0):
+                n = seed_n * (2 if decambering == "two_variable" else 1)
+                base = np.zeros(n) if delta is None else np.asarray(delta, dtype=float).copy()
+                base[:seed_n] += seed_rad * seed_sign
+                case_delta = base
             res = _solve_condition(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
-                main_surface, delta, int(max_iter), float(tol), float(relaxation), warned,
+                main_surface, case_delta, int(max_iter), float(tol), float(relaxation), warned,
                 decambering == "two_variable", len(cond_list), in_ground,
                 previous, neighbour, decambering == "fixed_lift",
             )
-            results[i] = res
+            if seed_on:
+                report_seed(res, i)
+            out[i] = res
             neighbour = res
             # A restart must not change the root of a later condition
             # that converged from the last successful primary start.
@@ -4019,10 +4118,30 @@ def solve_viscous(
         return delta
 
     try:
-        first_up = run(up[:1], None) if up else None
+        first_up = run(up[:1], None, seed=seed_on) if up else None
         first = results[up[0]] if up and results[up[0]].converged else None
-        run(up[1:], first_up, first)
-        run(down, first_up, first)
+        run(up[1:], first_up, first, seed=seed_on)
+        run(down, first_up, first, seed=seed_on)
+        if hysteresis and len(cond_list) > 1:
+            # Down branch: every condition again, from the highest angle
+            # downward, started from the result at the highest angle.
+            order_desc = [int(i) for i in np.argsort(-alphas, kind="stable")]
+            top_res = results[order_desc[0]]
+            top_converged = top_res is not None and top_res.converged
+            start_res = top_res
+            if not top_converged:
+                start_res = None
+                for i in order_desc:
+                    r = results[i]
+                    if r is not None and r.converged:
+                        start_res = r
+                        break
+            seeded = start_res is not None and start_res.converged
+            down_results: list = [None] * len(cond_list)
+            run(order_desc, _independent(start_res) if seeded else None,
+                start_res if seeded else None, out=down_results,
+                seed=seed_on, seed_first=not top_converged)
+            _attach_hysteresis(results, down_results, "top" if top_converged else "cold")
     finally:
         if fact.device_matrix is not None:
             from ventorum.gpu import memory
@@ -4032,6 +4151,18 @@ def solve_viscous(
     for res in results:
         for branch in res.details.get("branches", [res]):  # type: ignore[union-attr]
             branch.details["factorization_count"] = fact.count
+    if hysteresis and len(cond_list) == 1:
+        note = ("hysteresis: the option needs at least two conditions; with one condition "
+                "no descending pass is solved.")
+        for res in results:
+            if res is None:
+                continue
+            notes = res.details.setdefault("notes", [])
+            if note not in notes:
+                notes.append(note)
+            trust = getattr(res.totals, "trust", None)
+            if trust is not None and note not in trust.warnings:
+                trust.warnings.append(note)
     return results if is_seq else results[0]  # type: ignore[return-value]
 
 
@@ -4043,6 +4174,195 @@ def _independent(res: SolverResult) -> np.ndarray:
     if "delta2" in res.details:
         return np.r_[delta, res.details["delta2"][idx]]
     return delta
+
+
+def _hysteresis_clean_deg(angle_deg: float) -> float:
+    """Return an angle [deg] rounded to remove the radian conversion noise."""
+    return float(round(float(angle_deg), 12)) + 0.0
+
+
+def _seed_asymmetry_measure(res: SolverResult) -> float:
+    """Return max|G - G_mirror| / max|G| of a V1 result [-]."""
+    gamma = np.asarray(res.details["gamma"], dtype=float)
+    mirror = np.asarray(res.details["lattice"].panel_mirror, dtype=int)
+    ok = mirror >= 0
+    scale = float(np.max(np.abs(gamma))) if gamma.size else 0.0
+    return 0.0 if scale == 0.0 or not np.any(ok) else float(
+        np.max(np.abs(gamma[ok] - gamma[mirror[ok]])) / scale)
+
+
+def _report_seed_asymmetry(res: SolverResult, seed_deg: float) -> float:
+    """Record the asymmetry measure and the seed note on a V1 result; return the measure."""
+    measure = _seed_asymmetry_measure(res)
+    res.details["asymmetry"] = measure
+    note = (
+        f"Asymmetric seed s={seed_deg:g} deg: the start correction has a left-right part. The result asymmetry "
+        f"max|G - G_mirror| / max|G| is {measure:.3g}. A seed selects a root; it cannot prove that no "
+        "asymmetric root exists."
+    )
+    notes = res.details.setdefault("notes", [])
+    if note not in notes:
+        notes.append(note)
+    trust = getattr(res.totals, "trust", None)
+    if trust is not None and note not in trust.warnings:
+        trust.warnings.append(note)
+    return measure
+
+
+def _old_branch_note(text: str) -> bool:
+    """Return True for a branch evidence note that is consolidated on update."""
+    return text.startswith(("Non-unique post-stall solution:", "Hysteresis:"))
+
+
+def _branch_note_causes(note: str | None) -> list[str]:
+    """Return the cause clauses of a consolidated branch note."""
+    if not note:
+        return []
+    start = note.find("; ")
+    end = note.find(". The steady solution")
+    if start < 0 or end < 0 or end <= start:
+        return []
+    body = note[start + 2:end]
+    return [part.strip().rstrip(".") for part in body.split("; ") if part.strip()]
+
+
+def _set_branch_note(roots: list, note: str) -> None:
+    """Keep one consolidated branch note on every root result."""
+    for res in roots:
+        notes = [n for n in res.details.get("notes", []) if not _old_branch_note(n)]
+        notes.append(note)
+        res.details["notes"] = notes
+        trust = getattr(getattr(res, "totals", None), "trust", None)
+        if trust is not None:
+            trust.warnings[:] = [w for w in trust.warnings if not _old_branch_note(w)]
+            if note not in trust.warnings:
+                trust.warnings.append(note)
+
+
+def _apply_seed_branch_rule(res: SolverResult, symmetric: SolverResult) -> None:
+    """Add the symmetric root to the branch record and apply the V1 branch rule.
+
+    The seeded result *res* and the unseeded *symmetric* root of the same
+    condition are converged roots. Both go into ``details["branches"]`` when
+    the symmetric root is new, every root gets the ``post_stall_branch`` cap,
+    and one consolidated note with the full root count stays on every root.
+    """
+    tolerance = float(BRANCH_CL_DIFFERENCE)
+    roots: list = list(res.details.get("branches", [res]))
+    if not any(r is res for r in roots):
+        roots.insert(0, res)
+    old_note = next((n for n in res.details.get("notes", []) if _old_branch_note(n)), None)
+    causes = _branch_note_causes(old_note)
+    diff = {
+        "CL": float(res.totals.CL) - float(symmetric.totals.CL),
+        "CDi": float(res.totals.CDi) - float(symmetric.totals.CDi),
+        "Cm": float(res.totals.Cm) - float(symmetric.totals.Cm),
+    }
+    seed_cause = (
+        "Asymmetric seed: the seeded root and the symmetric root of the same condition both converged "
+        f"(dCL = {diff['CL']:+.3g}, dCDi = {diff['CDi']:+.3g}, dCm = {diff['Cm']:+.3g})"
+    )
+    if not any(cause.startswith("Asymmetric seed: the seeded root") for cause in causes):
+        causes.append(seed_cause)
+    if not any(abs(float(symmetric.totals.CL) - float(root.totals.CL)) <= tolerance for root in roots):
+        roots.append(symmetric)
+    for root in roots:
+        root.details["branches"] = roots
+        totals = root.totals
+        totals.trust = _apply_post_stall_branch_trust(
+            totals.trust, float(totals.CL), float(totals.CDi), totals.CD_total)
+    has_hysteresis = any(cause.startswith("Hysteresis:") for cause in causes)
+    note = (
+        f"Non-unique post-stall solution: {len(roots)} converged branches differ in CL by more than "
+        f"{tolerance:g}; {'; '.join(causes)}. The steady solution is not unique at this angle; see "
+        "details['branches']" + (" and details['hysteresis']." if has_hysteresis else ".")
+    )
+    _set_branch_note(roots, note)
+
+
+def _attach_hysteresis(up_results: list, down_results: list, start: str = "top") -> None:
+    """Add the down branch of a hysteresis pass to the results (in place).
+
+    Each result, up and down, gets ``details["hysteresis"]`` with the common
+    schema: ``branch``, ``other`` (the CL, CDi, Cm, convergence and angle
+    [deg] of the other branch), ``difference`` (signed other minus this
+    branch), ``differ``, ``tolerance``, ``range_deg`` (the lowest and highest
+    differing angle [deg], or None), ``differing_deg`` (the list of differing
+    angles [deg]), ``start`` (``"top"`` or ``"cold"``) and ``other_result``
+    (the full other-branch result). A differing pair adds the down root to
+    ``details["branches"]`` and applies ``post_stall_branch`` to both
+    branches; the trust warning gets one consolidated note. The public loads
+    do not change.
+
+    Parameters
+    ----------
+    up_results : list of SolverResult
+        Results of the first pass, in the input order.
+    down_results : list of SolverResult or None
+        Results of the descending pass, in the same order.
+    start : str, optional
+        ``"top"`` when the down branch started from the converged top
+        result, else ``"cold"``.
+    """
+    pairs = [(up, down) for up, down in zip(up_results, down_results)
+             if up is not None and down is not None]
+    tolerance = float(BRANCH_CL_DIFFERENCE)
+    angles = [_hysteresis_clean_deg(np.degrees(up.condition.alpha)) if up.condition is not None else float("nan")
+              for up, _ in pairs]
+    pair_data = []
+    for up, down in pairs:
+        diff = {
+            "CL": float(down.totals.CL) - float(up.totals.CL),
+            "CDi": float(down.totals.CDi) - float(up.totals.CDi),
+            "Cm": float(down.totals.Cm) - float(up.totals.Cm),
+        }
+        differ = bool(up.converged and down.converged and abs(diff["CL"]) > tolerance)
+        pair_data.append((diff, differ))
+    differing_angles = sorted({angles[j] for j in range(len(pairs)) if pair_data[j][1]})
+    range_deg = [differing_angles[0], differing_angles[-1]] if differing_angles else None
+
+    def _entry(branch: str, other: SolverResult, difference: dict, differs: bool, angle: float) -> dict:
+        return {
+            "branch": branch,
+            "other": {
+                "CL": float(other.totals.CL),
+                "CDi": float(other.totals.CDi),
+                "Cm": float(other.totals.Cm),
+                "converged": bool(other.converged),
+                "alpha_deg": angle,
+            },
+            "difference": {key: float(value) for key, value in difference.items()},
+            "differ": differs,
+            "tolerance": tolerance,
+            "range_deg": None if range_deg is None else list(range_deg),
+            "differing_deg": list(differing_angles),
+            "start": start,
+            "other_result": other,
+        }
+
+    for (up, down), angle, (diff, differ) in zip(pairs, angles, pair_data):
+        up.details["hysteresis"] = _entry("up", down, diff, differ, angle)
+        back = {key: -value for key, value in diff.items()}
+        down.details["hysteresis"] = _entry("down", up, back, differ, angle)
+        if differ:
+            roots: list = list(up.details.get("branches", [up]))
+            if not any(root is up for root in roots):
+                roots.insert(0, up)
+            if not any(abs(float(down.totals.CL) - float(q.totals.CL)) <= tolerance for q in roots):
+                roots.append(down)
+            for root in roots:
+                root.details["branches"] = roots
+                totals = root.totals
+                totals.trust = _apply_post_stall_branch_trust(
+                    totals.trust, float(totals.CL), float(totals.CDi), totals.CD_total)
+            note = (
+                f"Non-unique post-stall solution: {len(roots)} converged branches differ in CL by more than "
+                f"{tolerance:g}; Hysteresis: the descending pass found a different converged "
+                f"solution (dCL = {diff['CL']:+.3g}, dCDi = {diff['CDi']:+.3g}, dCm = {diff['Cm']:+.3g}). "
+                "The steady solution is not unique at this angle; see details['branches'] and "
+                "details['hysteresis']."
+            )
+            _set_branch_note(roots, note)
 
 
 def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,

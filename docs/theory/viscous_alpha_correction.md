@@ -605,6 +605,68 @@ or a restart for the pass with stall tags. A clean correction passes
 the restart range and span checks below. A restart cannot change the
 start of a later primary solve.
 
+With `hysteresis=True` (default False; model `"vlm"` or `"llt"`), the
+call then makes one more pass: every condition again, in descending
+angle order, started from the result at the highest angle. If the top
+condition did not converge, the down branch starts from the highest
+converged lower condition and the entry records `start = "cold"`; else
+`start = "top"`. The returned results stay those of the first pass, in
+the input order. `details["hysteresis"]` of each result has the common
+schema of the three solvers: `branch`, `other` ($C_L$, $C_{D_i}$, $C_m$,
+convergence and angle [deg] of the other branch), `difference` (signed
+other minus this branch), `differ` (True when both branches converged
+and $|\Delta C_L|$ is above `tolerance`), `tolerance`
+(`BRANCH_CL_DIFFERENCE`, $10^{-3}$), `range_deg` (lowest and highest
+differing angle [deg], or None), `differing_deg` (the list of differing
+angles [deg]), `start` and `other_result` (the full other-branch
+result). A difference means that the steady solution depends on the
+direction of the sweep.
+
+The down branch is this sequence, not a strict adjacent continuation:
+the primary correction start changes only after a clean converged
+condition without restarts, so a condition can start from the last
+clean correction two angles away. The down pass also repeats the branch
+search of the condition. For negative angles the first pass already
+runs downward from 0 deg, so the descending pass does not explore a
+negative-stall loop; both passes use the same start rule there.
+
+With `hysteresis=True`, a differing pair sets the `post_stall_branch`
+cap (0.35) on both branches and adds the down root to
+`details["branches"]` when it is a new root. One record is kept for each
+root: the branch count note gives the full count and one consolidated
+note goes into `details["notes"]` and `totals.trust.warnings`. With one
+condition no descending pass runs; the result carries a note that says
+so. The option needs at least two conditions and costs one more solve
+per condition.
+
+With `SolverSettings.asymmetric_seed` in (0, 1) (public unit deg), the
+V1 lattice coupling starts from the correction
+$\delta_i \leftarrow \delta_i + s\,\operatorname{sign}(y_i)$ on all
+strips (`use_symmetry=False`). The offset is applied to every case of a
+seeded pass except the exact top start of the down branch when the top
+converged. Each result of a seeded pass reports
+`details["asymmetry"]` and a note that a seed selects a root and cannot
+prove that no asymmetric root exists. The default zero seed keeps the
+path and results unchanged. The panel model and V2 refuse the option.
+
+An asymmetric root found by a seed on a symmetric case is the same
+evidence as a hysteresis pair when the symmetric root of the same
+condition also converges. When a seeded result converged, its asymmetry
+measure is above the stated limit $10^{-3}$ and the unseeded (symmetric)
+root of the same condition also converges, V1 applies the post-stall
+branch rule: it sets the `post_stall_branch` cap (0.35) on the seeded
+root and the symmetric root, puts the symmetric root into
+`details["branches"]` when it is a new root, and writes one consolidated
+note with the full root count into `details["notes"]` and
+`totals.trust.warnings`. The limit $10^{-3}$ sits in the measured gap: a
+seeded start that decays to the symmetric root has an asymmetry below
+$10^{-6}$ (fold wing, 16 panels, 6 deg, seed 0.02), while the measured
+asymmetric roots with V1 are 0.019 to 0.56. The solver solves the
+unseeded start once for each condition when it is needed and reuses it
+for the other branch of a seeded sweep. One record and one note stay per
+root, also when a hysteresis pair already exists: the branch list has
+each distinct root once and the note gives the full count.
+
 ## Lifting-line restart past stall
 
 The line search can stop at a nonzero residual where the lift curve

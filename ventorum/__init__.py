@@ -239,6 +239,7 @@ def analyze_sweep(
     progress: bool = False,
     settings: SolverSettings | None = None,
     use_symmetry: bool | None = None,
+    hysteresis: bool = False,
 ) -> list[SolverResult]:
     """Run the solver over a range of angles of attack.
 
@@ -268,6 +269,11 @@ def analyze_sweep(
         Custom solver settings if desired.
     use_symmetry : bool or None
         Use the y = 0 symmetry plane when the geometry and flow allow it.
+    hysteresis : bool
+        If True, run the nonlinear lifting-line hysteresis sweep. Each result
+        of the returned up branch (input order) carries the down branch in
+        ``details["hysteresis"]``. Only the nonlinear lifting line supports
+        the option; another solver raises ValueError. Default False.
 
     Returns
     -------
@@ -277,8 +283,14 @@ def analyze_sweep(
     ------
     ValueError
         The flight condition or an angle of the sweep is not valid (the
-        same check and text as :func:`analyze`).
+        same check and text as :func:`analyze`), or a solver that does not
+        support *hysteresis* is selected with it.
+    TypeError
+        *hysteresis* is not a boolean.
     """
+    from ventorum.utils.validation import _check_boolean
+
+    _check_boolean("hysteresis", hysteresis)
     if isinstance(geometry, LiftingSurface):
         aircraft = Aircraft(name="SingleWing", surfaces=[geometry])
     else:
@@ -319,7 +331,7 @@ def analyze_sweep(
 
     return alpha_sweep(
         aircraft, condition, settings, alpha_range,
-        n_jobs=n_jobs, backend=backend, progress=progress,
+        n_jobs=n_jobs, backend=backend, progress=progress, hysteresis=bool(hysteresis),
     )
 
 __version__ = "0.7.2"
