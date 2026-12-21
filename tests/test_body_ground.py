@@ -573,13 +573,16 @@ def test_tilted_spheroid_uncertainty_uses_true_gap():
     # The coverage factor is 2 and the bar holds the adjoint h gradient.
     adjoint = vt.gradients(ac, fc, st, wrt=("h",), outputs=("CL", "CD", "CY", "Cl", "Cm", "Cn"))
     assert half / (2 * sigma) == pytest.approx(abs(adjoint.jacobian["CL"]["h"]), rel=1e-12, abs=1e-12)
-    # The adjoint gradient agrees with central differences at the documented
-    # float32 gate of the gradients (1e-3); the step is 5 % of the true gap.
+    # The adjoint gradient is float32. Central differences of the production
+    # solve at a step of 5 % of the true gap agree with it to 1.05e-7 relative
+    # (9.4e-8 to 1.5e-7 over steps 0.02 to 0.1 of the gap). The tolerance
+    # rel=1e-5 is about 95 times that measured difference, so it pins the
+    # agreement instead of the generic float32 gate of 1e-3.
     step = 0.05 * gap
     plus = vt.analyze(ac, replace(fc, h=fc.h + step), st)
     minus = vt.analyze(ac, replace(fc, h=fc.h - step), st)
     expected = (plus.totals.CL - minus.totals.CL) / (2 * step)
-    assert half / (2 * sigma) == pytest.approx(abs(expected), rel=1e-3, abs=1e-12)
+    assert half / (2 * sigma) == pytest.approx(abs(expected), rel=1e-5, abs=1e-12)
     with pytest.raises(GroundStrikeError):
         vt.input_error_bars(ac, replace(fc, h=contact - 0.002), st, uncertainties={"h": sigma})
 

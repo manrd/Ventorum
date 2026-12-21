@@ -13,7 +13,7 @@ import pytest
 
 from ventorum.airfoil import airfoil
 from ventorum.panel2d import coupling as cp
-from ventorum.panel2d.viscous import solve_viscous
+from ventorum.panel2d.viscous import TransitionResolutionWarning, solve_viscous
 
 
 @pytest.fixture(autouse=True)
@@ -30,8 +30,23 @@ def _sharp(code, panels):
 
 
 def _solve(*args, **kwargs):
+    """Call solve_viscous and silence only the two known diagnostic warnings.
+
+    The parity and option tests use closed sharp sections whose known
+    two-solution and transition-resolution warnings are not under test here.
+    Every other warning is still reported.
+    """
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+        warnings.filterwarnings(
+            "ignore",
+            message=r"solve_viscous: alpha = .* deg: two converged solutions",
+            category=UserWarning,
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r"solve_viscous: transition resolution: ",
+            category=TransitionResolutionWarning,
+        )
         return solve_viscous(*args, **kwargs)
 
 
@@ -48,6 +63,7 @@ def test_parity_single_sharp_angle():
     assert r.newton_solves == 1
 
 
+@pytest.mark.slow
 def test_parity_sweep_over_a_sharp_angle():
     """Pin every angle of a sweep that crosses a two-solution angle (the low-lift branch)."""
     r = _solve(_sharp("4412", 160), [0.0, 2.0, 4.0, 6.0, 8.0], 1e6)
@@ -219,6 +235,7 @@ def test_single_sharp_angle_with_two_solutions():
     assert f"Cl = {r.Cl:.6g}" in r.reason and f"Cl = {two['other']['Cl']:.6g}" in r.reason
 
 
+@pytest.mark.slow
 def test_small_spread_keeps_the_flag_with_an_uncertainty():
     """A flagged pair below the graded limits gets MODERATE and the spread as an uncertainty.
 
@@ -414,6 +431,7 @@ def test_opened_edge_entry_of_a_flagged_angle():
     assert two["check_work"]["newton_solves"] >= 2
 
 
+@pytest.mark.slow
 def test_opened_edge_of_a_warm_flagged_angle_repeats_the_route():
     """The opened solve of a sweep angle starts like the primary row (warm from 6 deg).
 
@@ -467,6 +485,7 @@ def test_opened_edge_failure_is_recorded(monkeypatch):
     assert row["details"]["two_solutions"]["check_work"]["newton_iterations"] >= 0
 
 
+@pytest.mark.slow
 def test_sweep_selects_by_continuation_and_flags():
     """A sweep that crosses a two-solution angle keeps the continuation solution and flags it.
 

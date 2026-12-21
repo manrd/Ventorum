@@ -237,7 +237,12 @@ def test_panel_adjoint_forces_direct_ground_lu() -> None:
 
 @pytest.mark.gpu
 def test_panel_gradients_gpu_float32() -> None:
-    """The GPU float32 adjoint meets the 1e-3 gate against the CPU float64 adjoint."""
+    """The GPU float32 adjoint meets a 1e-5 per-component gate against the CPU float64 adjoint.
+
+    The measured relative differences of the 14 components of the two GPU
+    adjoint tests are 2.1e-8 to 2.9e-6, so the gate 1e-5 is at least 3.4
+    times the worst measurement.
+    """
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
@@ -251,10 +256,12 @@ def test_panel_gradients_gpu_float32() -> None:
     assert on_gpu.device == "cuda"
     for o in outs:
         assert on_gpu.values[o] == pytest.approx(on_cpu.values[o], rel=5e-3, abs=1e-6)
-        scale = max((abs(v) for v in on_cpu.jacobian[o].values()), default=0.0)
         for w in wrt:
-            diff = abs(on_gpu.jacobian[o][w] - on_cpu.jacobian[o][w])
-            assert diff <= 1e-3 * max(scale, 1e-12), (o, w, diff, scale)
+            cpu = on_cpu.jacobian[o][w]
+            diff = abs(on_gpu.jacobian[o][w] - cpu)
+            # Measured relative differences are 2.1e-8 to 2.9e-6; the gate
+            # 1e-5 is 3.4 times the worst of them.
+            assert diff <= 1e-5 * max(abs(cpu), 1e-12), (o, w, diff, cpu)
 
 
 def test_assembly_step_is_not_round_off_limited() -> None:
@@ -352,10 +359,13 @@ def test_panel_ground_far_field_mask_frozen_is_a_no_op_away_from_the_switch() ->
 
 @pytest.mark.gpu
 def test_panel_gradients_gpu_ground() -> None:
-    """The GPU float32 ground adjoint meets the 1e-3 gate against the CPU float64 adjoint.
+    """The GPU float32 ground adjoint meets a 1e-5 per-component gate against the CPU float64 adjoint.
 
-    Regression: the ground assembly folded the numpy strip system into a
-    CUDA matrix, so ``index_add_`` got a numpy array.
+    The measured relative differences of the 14 components of the two GPU
+    adjoint tests are 2.1e-8 to 2.9e-6, so the gate 1e-5 is at least 3.4
+    times the worst measurement. Regression: the ground assembly folded the
+    numpy strip system into a CUDA matrix, so ``index_add_`` got a numpy
+    array.
     """
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
@@ -370,10 +380,12 @@ def test_panel_gradients_gpu_ground() -> None:
     assert on_gpu.device == "cuda"
     for o in outs:
         assert on_gpu.values[o] == pytest.approx(on_cpu.values[o], rel=5e-3, abs=1e-6)
-        scale = max((abs(v) for v in on_cpu.jacobian[o].values()), default=0.0)
         for w in wrt:
-            diff = abs(on_gpu.jacobian[o][w] - on_cpu.jacobian[o][w])
-            assert diff <= 1e-3 * max(scale, 1e-12), (o, w, diff, scale)
+            cpu = on_cpu.jacobian[o][w]
+            diff = abs(on_gpu.jacobian[o][w] - cpu)
+            # Measured relative differences are 2.1e-8 to 2.9e-6; the gate
+            # 1e-5 is 3.4 times the worst of them.
+            assert diff <= 1e-5 * max(abs(cpu), 1e-12), (o, w, diff, cpu)
 
 
 @pytest.mark.gpu

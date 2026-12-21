@@ -205,7 +205,6 @@ def test_body_work_without_exposed_tail():
     assert tools._lattice_work(ac, panels, st, condition=ground) > panels**2 + 3 * (len(_BODY["x_m"]) - 1)
 
 
-@pytest.mark.slow
 def test_body_wash_budget_covers_ground_pairs(monkeypatch):
     """The ground estimate covers the real and the image line evaluations."""
     from ventorum.bodies import lattice
