@@ -1025,20 +1025,25 @@ def asymmetric_seed_sign(lattice: VortexLattice, umap: UnknownMap) -> np.ndarray
 
 
 def check_asymmetric_seed(asymmetric_seed: float) -> float:
-    """Return *asymmetric_seed* as a float; raise ValueError if it is not finite and >= 0.
+    """Return *asymmetric_seed* as a float; raise ValueError if it is not finite and in [0, 1).
 
     Parameters
     ----------
     asymmetric_seed : float
-        Relative size of the left-right part of a start state [-].
+        Relative size of the left-right part of a start state [-], or the
+        absolute offset [deg] of the V1 start correction. Range [0, 1);
         0 means off.
     """
     try:
         seed = float(asymmetric_seed)
     except (TypeError, ValueError):
-        raise ValueError(f"asymmetric_seed must be a finite number >= 0, got {asymmetric_seed!r}.") from None
-    if not np.isfinite(seed) or seed < 0.0:
-        raise ValueError(f"asymmetric_seed must be a finite number >= 0, got {asymmetric_seed!r}.")
+        raise ValueError(
+            f"asymmetric_seed must be a finite number with 0 <= asymmetric_seed < 1, got {asymmetric_seed!r}."
+        ) from None
+    if not np.isfinite(seed) or seed < 0.0 or seed >= 1.0:
+        raise ValueError(
+            f"asymmetric_seed must be a finite number with 0 <= asymmetric_seed < 1, got {asymmetric_seed!r}."
+        )
     return seed
 
 

@@ -720,6 +720,14 @@ def _validate_solver_settings(ss: SolverSettings, *, panel_surfaces: Sequence[Li
         solver = "panel3d"
     elif direct_fourier:
         solver = "fourier"
+    seed = _finite_value("asymmetric_seed", getattr(ss, "asymmetric_seed", 0.0))
+    if not (0.0 <= seed < 1.0):
+        raise InputError(f"asymmetric_seed={seed!r} must be a finite number with 0 <= asymmetric_seed < 1.")
+    if seed != 0.0 and solver != "nonlinear":
+        raise InputError(
+            "asymmetric_seed is supported only by the nonlinear lifting line (solver_type='nonlinear') "
+            "and the V1 lattice coupling (solve_viscous with model 'vlm' or 'llt')."
+        )
     minimum = 1 if direct_panel else 4
     if ss.n_panels is None:
         if panel_surfaces is None or any(s.n_panels is None for s in panel_surfaces):

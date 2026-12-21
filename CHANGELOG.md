@@ -224,6 +224,19 @@ a minor version can change a public interface.
 
 ### Added
 
+- Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
+  of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
+  solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
+  [0, 1) (relative for the nonlinear lifting line, an absolute offset in
+  degrees for the V1 coupling). The three solvers return the up branch in
+  input order with one `details["hysteresis"]` schema (`branch`, `other`,
+  signed `difference`, `differ`, `tolerance`, `range_deg`, `differing_deg`,
+  `start`, `other_result`); the trust rating follows the solver's existing
+  rule for a second root, the note goes into the trust warnings, and one
+  record per root is kept. The down branch uses the selected device and the
+  up branch is a continuation pass in ground effect; the asymmetric seed
+  reports `details["asymmetry"]` and a note. Defaults leave every result
+  bit-identical.
 - Slender bodies in ground effect now run on the GPU path of the lattice
   solvers (the ground image wash and the image loads of the bodies), give
   adjoint gradients (`gradients`, `gradient_vjp`, `check_gradients`, and
