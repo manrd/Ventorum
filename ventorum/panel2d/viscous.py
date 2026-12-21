@@ -2663,7 +2663,9 @@ def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, 
     added to ``details["two_solutions"]["check_work"]``, not to the public
     counters. A failure of the opened solve (no convergence, ground contact,
     a work budget) is recorded with ``converged=False`` and its reason, and
-    never changes the primary result.
+    never changes the primary result. The opened solve runs inside the
+    combined work limit of :func:`two_solution_work_limit` and does not
+    reuse the closed-section seed entries of the sweep cache.
 
     Parameters
     ----------
@@ -2715,6 +2717,14 @@ def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, 
         opened_rules, bounded = _limited_rules(rules, limit)
     ctl = _AngleWork(alpha, opened_rules)
     ctl.long_path = bounded
+    # A closed-section start value of the sweep cache is not valid for the
+    # opened body. Drop the seed entries; the opened solve writes its own.
+    opened_cache = {
+        key: value for key, value in cache.items()
+        if key != "zero_lift" and not (
+            isinstance(key, tuple) and len(key) == 2 and key[1] in ("length", "first_mean"))
+    }
+    opened_cache["refine_edge"] = False
     record = {"gap": OPENED_EDGE_GAP, "route": route}
     result = opened_setup = None
     reason = skip_reason
@@ -2725,7 +2735,8 @@ def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, 
         if contact is not None:
             reason = contact
         elif warm_from is None:
-            opened_setup, result = _cold_path(opened, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)
+            opened_setup, result = _cold_path(opened, alpha, re, tol, max_iter, kw, bk, ctl=ctl,
+                                              cache=opened_cache)
         else:
             seed_angle = float(warm_from)
             contact = ground_contact(opened, seed_angle, kw)

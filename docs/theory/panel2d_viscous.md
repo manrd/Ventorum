@@ -1002,7 +1002,8 @@ trailing-edge bisector until the gap is `OPENED_EDGE_GAP` = 1.01e-4 of the
 chord (1 % above `SHARP_TE_GAP`, so the edge is blunt and the inviscid
 system is regular). The solve repeats the start route of the primary row:
 a cold start at the angle, or a cold start at the warm-start angle and a
-warm start to the angle. The entry is information only: it does not
+warm start to the angle. The opened solve does not reuse a start value
+from the closed-section sweep cache. The entry is information only: it does not
 change the public loads, the trust rating, the spread or the V1 trust,
 and its work is in `check_work`, not in the public counters. A study of
 the opening found that a small gap gives one solution, but it is not a
