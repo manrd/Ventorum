@@ -42,6 +42,7 @@ from ventorum.agent.response import (
     result_device_precision,
     rnd,
     row_warnings,
+    ROW_WARNINGS_CAP,
     sectional_payload,
     settings_payload,
     spanwise_payload,
@@ -1289,8 +1290,10 @@ def polar_sweep(
 
     With ``hysteresis`` true the sweep is the nonlinear lifting-line
     hysteresis sweep: the rows are the up branch and each result carries
-    the down branch, which can lower the trust rating. Only solver
-    ``"nonlinear"`` supports the option.
+    the down branch, which can lower the trust rating. Each row gives
+    ``hysteresis`` with ``other_CL``, ``differ`` and ``differing_deg``; the
+    row ``warnings`` keeps the ``Hysteresis`` label when the branches
+    differ. Only solver ``"nonlinear"`` supports the option.
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     missing = [k for k, v in (("alpha_start_deg", alpha_start_deg), ("alpha_end_deg", alpha_end_deg),
@@ -1412,7 +1415,17 @@ def polar_sweep(
                                   ax, b_ref=b_ref, c_ref=c_ref)
         device, precision = result_device_precision(res)
         tr = res.totals.trust
-        labels, n_more = row_warnings(list(tr.warnings)) if tr else ([], 0)
+        trust_warnings = list(tr.warnings) if tr else []
+        labels, n_more = row_warnings(trust_warnings) if tr else ([], 0)
+        if hysteresis and tr:
+            # Keep the branch-pair note label within the row cap.
+            all_labels = list(dict.fromkeys(warning_label(w) for w in trust_warnings))
+            priority = list(dict.fromkeys(
+                warning_label(w) for w in trust_warnings
+                if w.startswith(("Hysteresis:", "Two converged solutions:"))))
+            if priority:
+                labels = list(dict.fromkeys([*priority, *labels]))[:ROW_WARNINGS_CAP]
+                n_more = max(0, len(all_labels) - len(labels))
         row: dict[str, Any] = {
             "alpha_deg": a, "CL": m["CL"], "CDi": m["CDi"], "CD": m["CD"],
             **_body_summary(ac, res),
@@ -1422,6 +1435,14 @@ def polar_sweep(
             "drag_rating": tr.drag_rating if tr else None,
             "warnings": labels,
             "status": "ok", "device": device, "precision": precision}
+        if hysteresis:
+            entry = res.details.get("hysteresis")
+            if entry is not None:
+                row["hysteresis"] = {
+                    "other_CL": rnd(float(entry["other"]["CL"])),
+                    "differ": bool(entry["differ"]),
+                    "differing_deg": [float(v) for v in entry["differing_deg"]],
+                }
         if n_more:
             row["warnings_not_shown"] = n_more
         if in_ground:

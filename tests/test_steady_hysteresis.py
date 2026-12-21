@@ -1149,6 +1149,37 @@ def test_agent_polar_tool_hysteresis_schema_and_call():
     assert len(got["polar_table"]) == 3
 
 
+def test_agent_polar_sweep_hysteresis_row_field_and_warning_label():
+    """The polar sweep rows give the short hysteresis field and keep the Hysteresis warning label."""
+    from ventorum.agent.tools import polar_sweep
+
+    args = {
+        "wing": _wing(),
+        "flight_condition": {"V_inf_m_s": 30.0},
+        "alpha_start_deg": 6.0, "alpha_end_deg": 20.0, "alpha_step_deg": 2.0,
+        "settings": {"solver": "nonlinear", "n_panels": 16},
+        "hysteresis": True, "detail_level": "full",
+    }
+    got = _quiet(polar_sweep, **args)
+    assert got["status"] == "success", got
+    rows = {round(float(r["alpha_deg"]), 6): r for r in got["polar_table"]}
+    assert len(rows) == 8
+    for row in rows.values():
+        field = row["hysteresis"]
+        assert set(field) == {"other_CL", "differ", "differing_deg"}
+        assert isinstance(field["other_CL"], float)
+        assert isinstance(field["differ"], bool)
+        assert field["differing_deg"] == [16.0, 18.0]
+    for angle in (16.0, 18.0):
+        row = rows[angle]
+        assert row["hysteresis"]["differ"] is True
+        assert "Hysteresis" in row["warnings"]
+        assert row["warnings"].count("Hysteresis") == 1
+    # The default call has no such field.
+    plain = _quiet(polar_sweep, **{**args, "hysteresis": False})
+    assert all("hysteresis" not in row for row in plain["polar_table"])
+
+
 # ---------------------------------------------------------------------------
 # Missing behaviour tests of the review
 # ---------------------------------------------------------------------------

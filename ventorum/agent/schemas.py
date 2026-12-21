@@ -1883,7 +1883,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "hysteresis": {
                     "type": "boolean", "default": False,
                     "description": "Run the nonlinear lifting-line hysteresis sweep and report the down "
-                                   "branch in each result. Only solver 'nonlinear' supports it.",
+                                   "branch in each row (hysteresis: other_CL, differ, differing_deg). "
+                                   "Only solver 'nonlinear' supports it.",
                 },
             },
             "required": ["alpha_start_deg", "alpha_end_deg", "alpha_step_deg"],
