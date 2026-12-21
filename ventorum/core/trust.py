@@ -4594,11 +4594,11 @@ def _evaluate_aerodynamic_trust_case(
             if panel:
                 limit = ("The 3D panel method includes section thickness. It does not model viscous flow "
                          "in the gap. Check the loads with a finer mesh near the ground.")
+                if hc < 0.1:
+                    limit += " Viscous effects in the gap, which this method does not model, can change the loads here."
             else:
-                limit = "The ground model uses thin-wing theory without thickness or viscous effects in the gap."
-            if hc < 0.1:
-                limit += (" Viscous effects in the gap, which this method does not model, can change the loads here."
-                          if panel else " Real thick sections can lose lift here.")
+                limit = ("The ground model uses thin-wing theory without thickness or viscous effects in the gap."
+                         " Real thick sections can lose lift here.")
             warnings.append(f"{proximity} {limit}")
         if (hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
