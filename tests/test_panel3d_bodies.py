@@ -462,3 +462,37 @@ def test_agent_panel_analysis_with_clear_body():
     aircraft_schema = schemas["ventorum_panel_analysis"]["parameters"]["properties"]["aircraft"]
     body_desc = aircraft_schema["properties"]["bodies"]["description"].lower()
     assert "3d panel" in body_desc
+
+
+# --------------------------------------------------------------------------
+# Item 7: ground effect of a body and of a body with a clear wing
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("case", ["body", "wing_body"])
+def test_ground_effect_body_cases_free_air_limit_and_contact(case):
+    """Ground effect solves body cases, tends to free air at large height and refuses contact."""
+    body = _sphere()
+    if case == "body":
+        ac = _aircraft([], [body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=1.0)
+    else:
+        ac = _aircraft([_wing(z=2.0)], [body])
+    far = vt.analyze(ac, condition=_condition(h=1000.0), settings=_settings())
+    asymptote = vt.analyze(ac, condition=_condition(h=1.0e5), settings=_settings())
+    assert far.converged and asymptote.converged
+    assert far.details["h_min"] > 0.0
+    assert abs(far.totals.CL - asymptote.totals.CL) <= 1e-5 * max(1.0, abs(asymptote.totals.CL))
+    assert abs(far.totals.Cm - asymptote.totals.Cm) <= 1e-5 * max(1.0, abs(asymptote.totals.Cm))
+    if not ac.surfaces:
+        # A body has no wake: its far-ground limit is the free-air result itself.
+        free = vt.analyze(ac, condition=_condition(), settings=_settings())
+        assert abs(far.totals.CL - free.totals.CL) <= 1e-8 * max(1.0, abs(free.totals.CL))
+        assert abs(far.totals.Cm - free.totals.Cm) <= 1e-8 * max(1.0, abs(free.totals.Cm))
+    near = vt.analyze(ac, condition=_condition(h=1.0), settings=_settings())
+    assert near.converged
+    assert near.details["h_min"] > 0.0
+    assert "component_loads" in near.details
+    if not ac.surfaces:
+        assert near.totals.CDi == 0.0
+    # Exact contact of the sphere with the ground is refused with the body name.
+    with pytest.raises(GroundStrikeError, match="Sphere"):
+        vt.analyze(ac, condition=_condition(h=0.5), settings=_settings())
