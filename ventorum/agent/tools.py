@@ -6508,9 +6508,11 @@ def airfoil_polar(
         Only with ``source="ventorum2d"``.
     check_two_solutions : bool, optional
         Check each converged angle of a closed sharp trailing edge for a
-        second converged solution. Default True. False saves that work; the
-        reason of the angle then says that it was not checked. Only with
-        ``source="ventorum2d"``.
+        second converged solution. Default True. The tool solves with
+        ``tol = 1e-4``, which is not well below the comparison limit of
+        the check; the check is refused and the reason of the angle says
+        that it was not checked. False saves the work estimate of the
+        check. Only with ``source="ventorum2d"``.
     hysteresis : bool, optional
         Run the descending hysteresis pass and report the down branch in each
         result. Default False. Only with ``source="ventorum2d"``.

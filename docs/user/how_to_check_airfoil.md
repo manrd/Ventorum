@@ -161,8 +161,7 @@ warm start, and for both entries warm seeds 1 to 4 deg below the angle
 (with the 0 deg seed for small angles, and the previous converged angle
 of a sweep). Both routes solve the same mesh; a sharp-edge bisection of
 the other route is not a second solution. If both converge and Cl, Cd or
-Cm differ by more than the comparison limit `max(TWO_SOLUTION_TOL, 100 *
-tol)` (1e-4 at the default `tol = 1e-6`), the result is flagged:
+Cm differ by more than `TWO_SOLUTION_TOL` (1e-4), the result is flagged:
 
 - the reason of the angle holds a note that starts with
   `two converged solutions` and names both solutions (Cl, Cd and Cm of
@@ -172,6 +171,13 @@ tol)` (1e-4 at the default `tol = 1e-6`), the result is flagged:
   `limits` and `spread` of Cl, Cd and Cm, and the trust rating;
 - the loads of the row stay those of the start route that the solver used,
   so a case with one solution does not change.
+
+The check runs only when the Newton tolerance `tol` is well below this
+limit (`100 * tol <= TWO_SOLUTION_TOL`, for example `tol <= 1e-6`). With
+a larger tolerance (the agent airfoil tool uses `tol = 1e-4`) the solver
+refuses the check and the reason of each converged angle of a closed
+sharp edge gets the note "not checked for a second converged solution:
+the Newton tolerance is too large for the comparison limit".
 
 The trust rating is graded. It is `UNRELIABLE` when Cl, Cd or Cm differs
 by more than `max(1 % of |value|, absolute limit)`, with the absolute
@@ -198,8 +204,10 @@ The check costs work. Set `check_two_solutions=False` (on `solve_viscous`,
 on a `ViscousCase` of the batch, on `solve_viscous_flapped`, on
 `Ventorum2DPolarSource.polar` or on the agent airfoil tool) to skip it.
 The reason of each converged angle of a closed sharp edge then ends with
-"not checked for a second converged solution". An open or blunt edge is
-never checked and gets no note. The option does not change the loads.
+"not checked for a second converged solution". A Newton tolerance above
+`TWO_SOLUTION_TOL / 100` gives the same note with the reason that the
+tolerance is too large. An open or blunt edge is never checked and gets
+no note. The option does not change the loads.
 
 A polar sweep keeps the solution of the continuation from the neighbouring
 converged angle. The live 2D polar source keeps a flagged angle with that

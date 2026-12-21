@@ -491,6 +491,9 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         vs.warn_two_solutions(p["rows"].values(), "solve_viscous_batch")
         if not c.check_two_solutions:
             vs._unchecked_two_solution_note(p["rows"].values(), p["body"])
+        elif not vs.two_solution_check_allowed(c.tol):
+            vs._unchecked_two_solution_note(p["rows"].values(), p["body"],
+                                            vs.TWO_SOLUTION_TOLERANCE_NOTE)
         vs._warn_transition_resolution(p["rows"].values(), "solve_viscous_batch")
         for a in dict.fromkeys(float(parsed[i].alpha) for i in p["idx"]):
             r = p["rows"][a]

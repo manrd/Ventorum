@@ -177,10 +177,11 @@ REJECTION_RETRY_NOTE = ("sharp-edge retry: a candidate with an excessive wake so
 #: the round-off of the solver: measured 3e-11 or less on the sample of the two-solution tests
 #: (NACA 0012, 2412 and 4412, 160 and 240 panels, Re 5e5 and 1e6, 4 to 8 deg). Two discrete
 #: solutions differ much more: 2.7e-2 to 9.2e-2 in Cl on the four cases reproduced here (the
-#: recorded study reports paired differences up to 9.2e-2). At the default Newton tolerance
-#: (1e-6) the limit is 100 times the Newton tolerance, far above the same-route round-off and
-#: far below the branch differences. For a looser Newton tolerance the limit scales with it:
-#: max(TWO_SOLUTION_TOL, 100 * tol) (see :func:`two_solution_tolerance`).
+#: recorded study reports paired differences up to 9.2e-2). The limit is 100 times the default
+#: Newton tolerance (1e-6), far above the same-route round-off and far below the branch
+#: differences. It does not scale with the Newton tolerance: the check runs only when the
+#: tolerance is well below the limit, 100 * tol <= TWO_SOLUTION_TOL (see
+#: :func:`two_solution_check_allowed`).
 TWO_SOLUTION_TOL = 1e-4
 #: Angle steps [deg] of the seed solves of the two-solution check: the solver solves
 #: at this distance below the angle, then warm starts the angle. Both the sweep
@@ -195,8 +196,12 @@ TWO_SOLUTION_SEED_STEPS = (1.0, 2.0, 3.0, 4.0)
 #: Start of the reason note of an angle with two converged solutions.
 TWO_SOLUTION_NOTE = "two converged solutions"
 #: Note of a converged angle of a closed sharp edge when the two-solution check is off
-#: (``check_two_solutions=False``).
+#: (``check_two_solutions=False``) or refused because the Newton tolerance is too large.
 TWO_SOLUTION_UNCHECKED_NOTE = "not checked for a second converged solution"
+#: Note of a converged angle of a closed sharp edge when the Newton tolerance is not well
+#: below the comparison limit (see :func:`two_solution_check_allowed`).
+TWO_SOLUTION_TOLERANCE_NOTE = (f"{TWO_SOLUTION_UNCHECKED_NOTE}: "
+                               "the Newton tolerance is too large for the comparison limit")
 #: Gap of the minimally opened section of the two-solution check, as a fraction of the section
 #: chord [-]. It is 1 % above :data:`ventorum.panel2d.solver.SHARP_TE_GAP`, so the layout takes the
 #: blunt-edge path (one gap panel, a regular inviscid system).
@@ -1117,11 +1122,15 @@ def solve_viscous(
         angle of a closed sharp trailing edge (see
         :func:`_two_solution_check`): the same case is solved once more
         from the other start route, and a second converged solution gives
-        a note and a trust flag. False skips the check: the reason of each
-        converged angle of a closed sharp edge then ends with "not checked
-        for a second converged solution". An open or blunt edge is never
-        checked and gets no note. The check adds work but does not change
-        the returned loads.
+        a note and a trust flag. The check runs only when the Newton
+        tolerance ``tol`` is well below the comparison limit
+        (``100 * tol <= TWO_SOLUTION_TOL``, see
+        :func:`two_solution_check_allowed`); a looser tolerance refuses
+        the check and notes that. False skips the check. In both cases the
+        reason of each converged angle of a closed sharp edge then ends
+        with "not checked for a second converged solution". An open or
+        blunt edge is never checked and gets no note. The check adds work
+        but does not change the returned loads.
     hysteresis : bool
         False (default): one pass over the angles, as today. True: after
         that pass, a second pass solves every angle again from the highest
@@ -1279,6 +1288,8 @@ def solve_viscous(
     warn_two_solutions(rows, "solve_viscous")
     if not check_two_solutions:
         _unchecked_two_solution_note(rows, body)
+    elif not two_solution_check_allowed(tol):
+        _unchecked_two_solution_note(rows, body, TWO_SOLUTION_TOLERANCE_NOTE)
     _warn_transition_resolution(rows, "solve_viscous")
     # The details of each angle: the near-wake diagnostic of a converged angle, and the continuation
     # or internal-mesh data when there is one. The two-solution entries ride in the same dicts.
@@ -1611,11 +1622,13 @@ def warn_two_solutions(rows, solver: str, stacklevel: int = 3):
             warnings.warn(f"{solver}: alpha = {r['alpha']:g} deg: {note}.", UserWarning, stacklevel=stacklevel)
 
 
-def _unchecked_two_solution_note(rows, body) -> None:
-    """Add :data:`TWO_SOLUTION_UNCHECKED_NOTE` to the converged rows of a closed sharp edge (in place).
+def _unchecked_two_solution_note(rows, body, note: str = TWO_SOLUTION_UNCHECKED_NOTE) -> None:
+    """Add an unchecked note to the converged rows of a closed sharp edge (in place).
 
-    The check is off (``check_two_solutions=False``). An open or blunt edge is
-    never checked, so it gets no note. The note says that the loads were not
+    The check is off (``check_two_solutions=False``) or refused because the
+    Newton tolerance is not well below the comparison limit (see
+    :func:`two_solution_check_allowed`). An open or blunt edge is never
+    checked, so it gets no note. The note says that the loads were not
     tested for a second solution.
 
     Parameters
@@ -1624,6 +1637,8 @@ def _unchecked_two_solution_note(rows, body) -> None:
         Result rows (see :func:`row_from_result`).
     body : np.ndarray
         Section coordinates of the solve [m].
+    note : str, optional
+        Text added to the reason. Default :data:`TWO_SOLUTION_UNCHECKED_NOTE`.
     """
     layout = panel_layout([np.asarray(body, dtype=np.float64)])
     if not layout.sharp[0]:
@@ -1631,8 +1646,7 @@ def _unchecked_two_solution_note(rows, body) -> None:
     for row in rows:
         if not row.get("converged") or TWO_SOLUTION_UNCHECKED_NOTE in row.get("reason", ""):
             continue
-        row["reason"] = (f"{row['reason']}; {TWO_SOLUTION_UNCHECKED_NOTE}"
-                         if row["reason"] else TWO_SOLUTION_UNCHECKED_NOTE)
+        row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
 
 
 def _warn_low_re(rows, re: float, solver: str):
@@ -2148,10 +2162,12 @@ def _set_details(row, entries: dict) -> None:
 def two_solution_tolerance(tol: float) -> float:
     """Return the comparison limit of Cl, Cd and Cm [-] for Newton tolerance *tol* [-].
 
-    The limit is ``max(TWO_SOLUTION_TOL, 100 * tol)``. At the default Newton
-    tolerance (1e-6) it is :data:`TWO_SOLUTION_TOL` (1e-4). A looser
-    tolerance scales the limit, so two solves of one route cannot give a
-    false two-solution flag.
+    The limit is :data:`TWO_SOLUTION_TOL` (1e-4) and does not scale with
+    *tol*. The check runs only when the Newton tolerance is well below the
+    limit, 100 * tol <= TWO_SOLUTION_TOL (see
+    :func:`two_solution_check_allowed`). A looser tolerance could make two
+    solves of one route differ by more than the limit, so the solver refuses
+    the check instead of raising the limit.
 
     Parameters
     ----------
@@ -2163,7 +2179,28 @@ def two_solution_tolerance(tol: float) -> float:
     float
         Comparison limit of Cl, Cd and Cm [-].
     """
-    return max(TWO_SOLUTION_TOL, 100.0 * float(tol))
+    return TWO_SOLUTION_TOL
+
+
+def two_solution_check_allowed(tol: float) -> bool:
+    """Return True when the Newton tolerance *tol* [-] is well below the two-solution limit.
+
+    The condition is ``100 * tol <= TWO_SOLUTION_TOL``. At the default
+    tolerance (1e-6) the check runs. At a looser tolerance the solver
+    refuses the check and adds :data:`TWO_SOLUTION_TOLERANCE_NOTE` to the
+    converged angles of a closed sharp edge.
+
+    Parameters
+    ----------
+    tol : float
+        Newton tolerance [-].
+
+    Returns
+    -------
+    bool
+        True when the two-solution check runs for *tol*.
+    """
+    return 100.0 * float(tol) <= TWO_SOLUTION_TOL
 
 
 def two_solution_work_limit(max_iter: int, rules: StopRules) -> int:
@@ -2610,25 +2647,26 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     """Look for a second converged solution at a closed sharp trailing edge (in place).
 
     The check runs only for a converged angle of a closed sharp edge (the
-    layout marks it sharp), and only when ``cache["detect_two_solutions"]``
-    is not False. It does not change the returned solution. The sweep
-    (warm-primary) entry tries a cold start at the angle first (the angle
-    probe from the quasi-simultaneous first estimate, then the cold path).
-    Both entries also try warm seeds below the angle: each seed angle of
+    layout marks it sharp), only when ``cache["detect_two_solutions"]`` is
+    not False, and only when the Newton tolerance is well below the
+    comparison limit (:func:`two_solution_check_allowed`). It does not
+    change the returned solution. The sweep (warm-primary) entry tries a
+    cold start at the angle first (the angle probe from the
+    quasi-simultaneous first estimate, then the cold path). Both entries
+    also try warm seeds below the angle: each seed angle of
     :func:`_two_solution_seed_angles` is solved cold, then warm started to the
     angle. The first route that gives a different converged solution is the
     other route. If one of Cl, Cd or Cm differs by more than the comparison
-    limit :func:`two_solution_tolerance` (max(TWO_SOLUTION_TOL, 100 * tol)),
-    and the other solution passes the acceptance tests that the solver
-    applies to its own rows (see :func:`_acceptance_note`), the check adds
-    the note and ``details["two_solutions"]`` (see
-    :func:`_flag_two_solutions`). The trust rating of the flag is UNRELIABLE
-    when a difference is above its graded limit
-    (:func:`two_solution_limits`), else MODERATE with the spread as an
-    uncertainty. An other solution that fails these tests is not a second
-    solution: it is recorded in ``details["rejected_other"]`` (route, reason,
-    loads and work) and no note is added. The work of the check is in these
-    entries and not in the public counters.
+    limit :func:`two_solution_tolerance` (:data:`TWO_SOLUTION_TOL`), and the
+    other solution passes the acceptance tests that the solver applies to
+    its own rows (see :func:`_acceptance_note`), the check adds the note
+    and ``details["two_solutions"]`` (see :func:`_flag_two_solutions`). The
+    trust rating of the flag is UNRELIABLE when a difference is above its
+    graded limit (:func:`two_solution_limits`), else MODERATE with the
+    spread as an uncertainty. An other solution that fails these tests is
+    not a second solution: it is recorded in ``details["rejected_other"]``
+    (route, reason, loads and work) and no note is added. The work of the
+    check is in these entries and not in the public counters.
 
     The other route solves the primary node coordinates (``setup.sys.nodes_ref``)
     without the sharp-edge retry, so the comparison uses one mesh. The check
@@ -2642,6 +2680,8 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     """
     cache = dict(cache)
     if not row.get("converged") or not cache.get("detect_two_solutions", True):
+        return
+    if not two_solution_check_allowed(tol):
         return
     layout = getattr(setup.sys, "layout", None)
     if layout is None or not layout.sharp[0]:
@@ -3871,6 +3911,8 @@ def solve_viscous_flapped(
     warn_two_solutions(rows, "solve_viscous_flapped")
     if not check_two_solutions:
         _unchecked_two_solution_note(rows, target_shape.coords)
+    elif not two_solution_check_allowed(tol):
+        _unchecked_two_solution_note(rows, target_shape.coords, TWO_SOLUTION_TOLERANCE_NOTE)
     _warn_transition_resolution(rows, "solve_viscous_flapped")
     if is_scalar:
         r = rows[0]

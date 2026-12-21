@@ -948,11 +948,12 @@ on every entry point: `solve_viscous`, `solve_viscous_batch` (the field of
 `ViscousCase`), `solve_viscous_flapped`, the live 2D polar source and the
 agent airfoil polar tool. With False, a closed sharp edge gets no check,
 and the reason of each converged angle ends with "not checked for a second
-converged solution". An open or blunt edge is never checked, so it never
-gets that note. The final row of `solve_viscous_flapped` from the
-deflection continuation is checked on the target section. The check adds
-work but does not change the returned loads: the default results are the
-same.
+converged solution". A Newton tolerance above `TWO_SOLUTION_TOL / 100`
+also refuses the check and adds the tolerance note above. An open or
+blunt edge is never checked, so it never gets that note. The final row of
+`solve_viscous_flapped` from the deflection continuation is checked on
+the target section. The check adds work but does not change the returned
+loads: the default results are the same.
 
 The comparison uses Cl, Cd and Cm. Two solves of one route agree to the
 round-off of the solver: the largest difference in the sample was 3e-11
@@ -960,11 +961,15 @@ round-off of the solver: the largest difference in the sample was 3e-11
 4 to 8 deg, both routes). Two discrete solutions differ much more: 2.7e-2
 to 9.2e-2 in Cl on the four cases reproduced in the tests (the recorded
 study reports paired differences up to 9.2e-2). `TWO_SOLUTION_TOL` = 1e-4
-is 100 times the Newton tolerance (1e-6). It is far above the same-route
-round-off and far below the branch differences. For another Newton
-tolerance the comparison limit scales with it:
-`max(TWO_SOLUTION_TOL, 100 * tol)` (`two_solution_tolerance`). At
-`tol = 1e-4` the limit is 1e-2.
+is 100 times the default Newton tolerance (1e-6). It is far above the
+same-route round-off and far below the branch differences. The limit does
+not scale with the Newton tolerance. The check runs only when the Newton
+tolerance is well below the limit (`100 * tol <= TWO_SOLUTION_TOL`, so
+`tol <= 1e-6` at the default limit; `two_solution_check_allowed`). A
+looser tolerance can make two solves of one route differ by more than the
+limit, so the solver refuses the check: each converged angle of a closed
+sharp edge gets the note "not checked for a second converged solution:
+the Newton tolerance is too large for the comparison limit" and no flag.
 
 A pair above this limit is always flagged, with the note and both results.
 Its trust rating is graded. The rating is `UNRELIABLE` when Cl, Cd or Cm
@@ -1022,7 +1027,7 @@ solutions and their routes. `details["two_solutions"]` holds:
 
 - `trust_rating`: `UNRELIABLE` or `MODERATE` (the graded rating above);
 - `tolerance`: the comparison limit of Cl, Cd and Cm
-  (`max(TWO_SOLUTION_TOL, 100 * tol)`, 1e-4 at tol = 1e-6);
+  (`TWO_SOLUTION_TOL`, 1e-4);
 - `limits`: the graded limit of Cl, Cd and Cm [-];
 - `spread`: the absolute differences of Cl, Cd and Cm between the two
   solutions [-];
@@ -1104,8 +1109,7 @@ solvers:
 - `difference`: the signed other value minus this branch value, for Cl, Cd
   and Cm;
 - `differ`: True when both passes converged and one difference is above
-  the comparison limit (`max(TWO_SOLUTION_TOL, 100 * tol)`, the same limit
-  as the two-solution check);
+  `TWO_SOLUTION_TOL` (1e-4, the same limit as the two-solution check);
 - `tolerance`, `range_deg` and `differing_deg`: the limit, the lowest and
   highest differing angle (None when no angle differs) and the list of
   differing angles [deg];
