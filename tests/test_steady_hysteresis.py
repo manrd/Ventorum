@@ -1102,6 +1102,33 @@ def test_analyze_sweep_hysteresis_keyword():
         vt.analyze_sweep(_wing(), [2.0], V_inf=30.0, settings=_SETTINGS, hysteresis="yes")
 
 
+def test_agent_airfoil_polar_tool_hysteresis_call_and_xfoil_refusal():
+    """The airfoil polar tool runs the 2D hysteresis pass, reports its entries and refuses XFOIL."""
+    from ventorum.agent import call_tool
+
+    got = call_tool("ventorum_airfoil_polar", {
+        "section": "0012", "Re": 1e6, "alphas_deg": [0.0, 2.0], "n_panels": 80,
+        "check_two_solutions": False, "hysteresis": True,
+    })
+    assert got["status"] == "success", got
+    assert got["options"]["hysteresis"] is True
+    assert got["converged"] == [True, True]
+    entries = got["hysteresis"]
+    assert isinstance(entries, list) and len(entries) == 2
+    for entry in entries:
+        assert set(entry) == {"other_Cl", "other_Cd", "other_Cm", "differ", "differing_deg", "start"}
+        assert entry["start"] == "top"
+        assert isinstance(entry["differ"], bool)
+        assert isinstance(entry["differing_deg"], list)
+        assert entry["other_Cl"] is not None
+    refused = call_tool("ventorum_airfoil_polar", {
+        "section": "0012", "Re": 1e6, "alphas_deg": [0.0, 2.0], "source": "xfoil", "hysteresis": True,
+    })
+    assert refused["status"] == "error", refused
+    assert refused["error"]["type"] == "invalid_method"
+    assert "hysteresis" in refused["error"]["message"]
+
+
 def test_agent_polar_tool_hysteresis_schema_and_call():
     """The agent polar tools expose hysteresis and the settings expose the seed."""
     from ventorum.agent import call_tool, get_tool_schemas

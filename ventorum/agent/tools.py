@@ -6437,9 +6437,12 @@ def airfoil_polar(
         ``transition_positions``, ``converged``, ``source``, ``chord_ref``
         and ``moment_ref`` (the values used; null for XFOIL),
         ``options`` and ``warnings``.
-        Ventorum-2D reports ``options.base_drag`` and uses one section
-        chord for the wake. The transition positions are fractions of
-        the section chord before flap deflection.
+        With ``hysteresis=True`` it also gives ``hysteresis``: one entry per
+        angle with ``other_Cl``, ``other_Cd``, ``other_Cm``, ``differ``,
+        ``differing_deg`` and ``start`` (or null for an angle without an
+        entry). Ventorum-2D reports ``options.base_drag`` and uses one
+        section chord for the wake. The transition positions are fractions
+        of the section chord before flap deflection.
     """
     from ventorum.aero.polar_cache import PolarCache
     from ventorum.aero.polar_source import XfoilPolarSource
@@ -6472,6 +6475,7 @@ def airfoil_polar(
     n_solves = len(alphas)  # one flap and one height per call
     shape = _parse_section(section).normalized()
     solved = None
+    hyst_entries: list[Any] | None = None
     if src_name != "xfoil":
         solved = shape.repanel(n_panels=n_pan)
         # The flapped shape holds the reference geometry of the section before the deflection.
@@ -6577,12 +6581,28 @@ def airfoil_polar(
         }
         if hysteresis:
             opts_out["hysteresis"] = True
+            hyst_entries = [None] * len(alphas)
+            details = res.details if isinstance(res.details, (list, tuple)) else [res.details] * len(alphas)
+            for j, (i, ok) in enumerate(zip(idx, conv)):
+                if i is None or not ok or i >= len(details) or not isinstance(details[i], dict):
+                    continue
+                entry = details[i].get("hysteresis")
+                if entry is None:
+                    continue
+                hyst_entries[j] = {
+                    "other_Cl": rnd(float(entry["other"]["Cl"]), 6),
+                    "other_Cd": rnd(float(entry["other"]["Cd"]), 7),
+                    "other_Cm": rnd(float(entry["other"]["Cm"]), 6),
+                    "differ": bool(entry["differ"]),
+                    "differing_deg": [float(v) for v in entry["differing_deg"]],
+                    "start": str(entry["start"]),
+                }
         warns = _polar_solver_notes(res, res_alpha, res_conv)
 
     n_unconv = sum(1 for c in conv if not c)
     if n_unconv:
         warns.append(f"{n_unconv} of {len(alphas)} angles did not converge; their values are null.")
-    return {
+    payload = {
         "status": "success",
         "source": src_name,
         "alpha_deg": alphas,
@@ -6598,3 +6618,6 @@ def airfoil_polar(
         "options": opts_out,
         "warnings": warns,
     }
+    if hysteresis:
+        payload["hysteresis"] = hyst_entries
+    return payload
