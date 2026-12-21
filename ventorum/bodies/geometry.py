@@ -232,10 +232,109 @@ def validate_body(body: SlenderBody) -> None:
         raise InputError("Use 'linear' or 'spheroid' for the body profile.")
 
 
+def _inside_body_points(body: SlenderBody, points: np.ndarray) -> np.ndarray:
+    """Return a boolean mask of the points that lie inside or on the body.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+    points : numpy.ndarray
+        Point coordinates in geometry axes with shape (N, 3) in m.
+
+    Returns
+    -------
+    numpy.ndarray
+        True for each point inside the body or on its skin, shape (N,).
+    """
+    origin, axes = body._frame()
+    local = (np.asarray(points, dtype=float) - origin) @ axes
+    x, y, z = local[:, 0], local[:, 1], local[:, 2]
+    x0, x1 = float(body.x[0]), float(body.x[-1])
+    span = x1 - x0
+    mask = (x >= x0) & (x <= x1)
+    if body.profile == "spheroid":
+        radius_mid = 0.5 * float(body.width[1])
+        centre = 0.5 * (x0 + x1)
+        half = 0.5 * span
+        u = np.clip((x - centre) / half, -1.0, 1.0)
+        a = radius_mid * np.sqrt(np.maximum(1.0 - u * u, 0.0))
+        b = a.copy()
+        zc = np.full_like(x, float(body.centerline_z[0]) if body.centerline_z is not None else 0.0)
+    else:
+        a = 0.5 * np.interp(x, body.x, body.width)
+        b = 0.5 * np.interp(x, body.x, body.height)
+        zc = (np.interp(x, body.x, body.centerline_z) if body.centerline_z is not None
+              else np.zeros_like(x))
+    valid = mask & (a > 0.0) & (b > 0.0)
+    inside = np.zeros(x.shape[0], dtype=bool)
+    radial = (y[valid] / a[valid]) ** 2 + ((z[valid] - zc[valid]) / b[valid]) ** 2
+    inside[valid] = radial <= 1.0 + 1.0e-7
+    return inside
+
+
+def _surface_sample_points(surface) -> np.ndarray:
+    """Return sample skin points [m] of a lifting surface for the junction test.
+
+    The points are the nodes and panel centroids of a coarse closed mesh of
+    the surface. The coarse mesh is used only to detect a surface that
+    touches or enters a body: the mesh builder later checks the exact mesh
+    contact gap.
+    """
+    from ventorum.airfoil import airfoil
+    from ventorum.panel3d.mesh import mesh_lifting_surface
+
+    coords = []
+    for sec in surface.sections:
+        shape_spec = getattr(sec, "shape", None)
+        shape_obj = airfoil("0012") if shape_spec is None else airfoil(shape_spec)
+        coords.append(shape_obj.coords)
+    mesh = mesh_lifting_surface(surface, coords, n_chord=10, n_span=10, tip="flat", half=False)
+    nodes = np.asarray(mesh.nodes, dtype=float)
+    corners = nodes[np.asarray(mesh.panels, dtype=int)]
+    centroids = corners.mean(axis=1)
+    return np.vstack([nodes, centroids])
+
+
 def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
-    """Raise ValidityError for a body in a Fourier or 3D panel solve."""
-    if aircraft.bodies and resolve_solver_type(solver_type) in ("fourier", "panel3d"):
+    """Raise ValidityError for unsupported slender-body cases of a solver.
+
+    The Fourier solver refuses every body. The 3D panel solver accepts a
+    body alone and a body that is clear of every lifting surface. A lifting
+    surface that touches or enters a body (a wing-body junction) is refused
+    with the names of the body and the surface: the junction is not released
+    until the junction and body-wake research passes its carry-over check.
+
+    Parameters
+    ----------
+    aircraft : Aircraft
+        Geometry with optional lifting surfaces and bodies.
+    solver_type : str
+        Solver name or alias (see :func:`ventorum.solvers.factory.resolve_solver_type`).
+
+    Raises
+    ------
+    ValidityError
+        For a body in a Fourier solve, or for a wing-body junction in a 3D
+        panel solve. The message names the solver or both components.
+    """
+    if not aircraft.bodies:
+        return
+    canonical = resolve_solver_type(solver_type)
+    if canonical == "fourier":
         raise ValidityError(f"The {solver_type} solver does not support slender bodies.")
+    if canonical != "panel3d":
+        return
+    for body in aircraft.bodies:
+        validate_body(body)
+    for surface in aircraft.surfaces:
+        points = _surface_sample_points(surface)
+        for body in aircraft.bodies:
+            if bool(np.any(_inside_body_points(body, points))):
+                raise ValidityError(
+                    f"Body {body.name!r} and surface {surface.name!r} touch or intersect: "
+                    "the wing-body junction is not supported yet. Move the surface away from the body."
+                )
 
 
 def _clearance_sections(body):
