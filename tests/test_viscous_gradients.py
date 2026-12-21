@@ -220,6 +220,23 @@ def test_docs_refuse_two_variable_decambering() -> None:
     assert '"two_variable", "moment_only" and "fixed_lift" are refused' in text
 
 
+def test_docs_trust_sections_distinguish_v1() -> None:
+    """The Trust sections say that the inviscid checks do not apply to the V1 path."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    user = " ".join((root / "docs" / "user" / "how_to_gradients.md").read_text(
+        encoding="utf-8").split())
+    assert "This section describes the inviscid gradients." in user
+    assert "the V1 path checks only the forward output difference" in user
+    assert "conditioning of the coupling Jacobian" in user
+    theory = " ".join((root / "docs" / "theory" / "gradients.md").read_text(
+        encoding="utf-8").split())
+    assert "The forward check and the backward-error check below describe the inviscid gradients." in theory
+    assert "The V1 viscous coupling path checks only the forward output difference" in theory
+    assert "conditioning of the coupling Jacobian" in theory
+
+
 def test_polars_are_required() -> None:
     """The V1 dispatch needs the section polars."""
     with pytest.raises(ValueError, match="polars"):

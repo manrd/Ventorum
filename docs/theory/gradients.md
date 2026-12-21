@@ -563,6 +563,13 @@ lifting lines refuse it, and the `"mach"` input needs a Mach number in the condi
 ground effect `h` is the height of the moment reference point, and the ground plane and
 its images follow the inputs; a ground strike raises as in `analyze`.
 
+The forward check and the backward-error check below describe the inviscid gradients.
+The V1 viscous coupling path checks only the forward output difference (limits 1e-8 in
+float64 and 1e-4 in float32; see "GPU and precision behaviour of the V1 adjoint"
+above) and the conditioning of the coupling Jacobian (a reciprocal condition number
+below 1e-12 is refused and below 1e-8 gives a note); it does not compute the
+componentwise backward error of the production circulation.
+
 The forward check runs at every call: the differentiated reference copy also gives the
 output values. Above 1e-10 relative difference (when the gradients and the production
 solve are both float64; else above 1e-4) the call raises `RuntimeError` with the names

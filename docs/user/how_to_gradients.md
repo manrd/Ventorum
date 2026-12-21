@@ -348,6 +348,13 @@ component. The result gives the tolerance in use in `check["rtol"]`.
 
 ## Trust
 
+This section describes the inviscid gradients. The V1 viscous coupling
+gradients use their own checks described in the V1 section above: the V1 path
+checks only the forward output difference (limit 1e-8 in float64 and 1e-4 in
+float32) and the conditioning of the coupling Jacobian (a singular Jacobian is
+refused and an ill-conditioned one gives a note). It does not run the
+circulation backward-error check below.
+
 The reference copy also gives the output values. `forward_mismatch` reports the largest
 relative difference to the production result. Above 1e-10 (when the gradients and the
 production solve are both float64; else above 1e-4) the call raises `RuntimeError`: the gradient would not be the gradient of the reported
