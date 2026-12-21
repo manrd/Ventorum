@@ -452,6 +452,37 @@ def test_gpu_single_case_fold_is_bit_identical(gpu_device, monkeypatch, kind):
         assert r.totals.Cm == s.totals.Cm
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("h", [None, 2.5])
+def test_gpu_folded_vlm_wake_table_matches_the_cpu(gpu_device, monkeypatch, backend, h):
+    """The folded VLM wake table gives the CPU result for every case of a batch.
+
+    With four chordwise panels the VLM matrix uses the wake table, which has
+    nw rows per case (one per wake group), not n. A folded kernel that offsets
+    case k by k n rows reads and writes the rows of another case: the later
+    cases of a batch then get wrong values (11.6 % in CL was measured) or an
+    illegal memory access. The fold is forced with a small case-stride limit,
+    and four cases make the wrong offset reach past the first case.
+    """
+    from ventorum.gpu import engine
+
+    solver = vt.VortexLatticeSolver()
+    ac = _aircraft(False)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=4, spacing="cosine")
+    alphas = np.radians([3.0, 4.0, 5.0, 6.0])
+    ref = _sweep(solver, ac, st, alphas, "cpu", "float64", h=h)
+    old = gpu._kernels
+    gpu.set_kernel_backend(backend)
+    try:
+        monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 1)
+        new = _sweep(solver, ac, st, alphas, "gpu", "float64", h=h)
+    finally:
+        gpu.set_kernel_backend(old)
+    assert all(r.details["device"] == "gpu" for r in new)
+    _assert_close(ref, new, 1e-10)
+
+
 def test_fold_decision_uses_the_vector_element_size():
     """The case stride of a vec3d view is n^2 * 24 bytes, not the scalar 8.
 

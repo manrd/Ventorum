@@ -903,7 +903,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
             else:
                 v = hs_img_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
             if wp.static(fold):
-                out[k * out.shape[1] + w, i] = wp.dot(v, pts.N[i])
+                # The table has nw rows per case (one per wake group, the
+                # length of rep_panel), not n: case k starts at row k nw.
+                out[k * rep_panel.shape[0] + w, i] = wp.dot(v, pts.N[i])
             else:
                 out[k, w, i] = wp.dot(v, pts.N[i])
 
@@ -925,15 +927,18 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
             k, j, i = wp.tid()
             acc = T(0.0)
             if wp.static(fold):
+                # out_nT has n rows per case (it is square per case), the
+                # tables have nw rows per case: case k starts at row k nw.
+                nw = table.shape[0] // (out_nT.shape[0] // out_nT.shape[1])
                 for q in range(src_of.shape[1]):
-                    acc = acc + table[k * table.shape[1] + wgroup[src_of[j, q]], i]
+                    acc = acc + table[k * nw + wgroup[src_of[j, q]], i]
                 if wp.static(images):
                     if cs.n_img != 0:
                         n = pts.N[i]
                         for q in range(src_of.shape[1]):
                             s = src_of[j, q]
                             acc = acc - (wp.dot(hs_img_fixed(src, pts, cs, k, i, s, core2(src, s, pts, i)), n)
-                                         + table_img[k * table_img.shape[1] + wgroup[s], i])
+                                         + table_img[k * nw + wgroup[s], i])
                 out_nT[k * out_nT.shape[1] + j, i] = fixed_nT[j, i] + acc
             else:
                 for q in range(src_of.shape[1]):
