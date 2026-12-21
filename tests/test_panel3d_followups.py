@@ -42,3 +42,25 @@ def test_ground_far_field_note_summary_matches_its_recorded_values() -> None:
     assert abs(lift_summary - lift_max) <= 0.005
     assert abs(lift_summary - drag_max) <= 0.005
     assert abs(moment_summary - moment_max) <= 0.005
+
+
+def test_free_air_gradient_has_no_far_field_switch_warning(monkeypatch) -> None:
+    """The far-field switch warning appears only in ground effect, where a pair can cross it."""
+    import numpy as np
+
+    import ventorum as vt
+    from ventorum.sensitivity import panel3d_adjoint as adj
+
+    wing = vt.LiftingSurface(
+        name="Wing", semi_span=3.0, is_symmetric=True,
+        sections=[vt.WingSection(y_frac=e, chord=1.0, shape="2412") for e in (0.0, 1.0)])
+    ac = vt.Aircraft(surfaces=[wing])
+    st = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=3)
+    monkeypatch.setattr(adj, "_far_margin", lambda unit, cfg=None: 1e-6)
+    free = vt.gradients(ac, vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0)), st,
+                        outputs=("CL", "Cm"), wrt=("alpha",))
+    assert not any("cross the switch" in note for note in free.notes)
+    assert any("closest pair is 1e-06" in note for note in free.notes)
+    ground = vt.gradients(ac, vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=1.0), st,
+                          outputs=("CL", "Cm"), wrt=("alpha",))
+    assert any("cross the switch" in note for note in ground.notes)

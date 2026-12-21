@@ -31,8 +31,10 @@ far-field switch is a non-smooth choice between two formulas, so the
 near/far choice of every pair is frozen at the base geometry on both sides
 of the difference: the derivative is then the one of the selected smooth
 branch. The result notes report the smallest relative distance of a pair
-from its switch, and warn when it is below ten assembly steps, where a
-central difference of the production solve can cross the switch.
+from its switch. In ground effect they also warn when it is below ten
+assembly steps, where a central difference of the production solve can
+cross the switch; in free air the matrix does not depend on the condition,
+so no pair can cross it and the note gives the margin only.
 
 On a half mesh the symmetric and the antisymmetric systems solve the two
 parity parts of the doublets. The full-mesh doublet vector is
@@ -991,7 +993,7 @@ def gradients_panel3d(
         f"(the closest pair is {margin:.3g} relative from its switch).",
         "The panel result has no profile drag: CD is the Trefftz induced drag.",
     ]
-    if margin < 10.0 * _ASSEMBLY_STEP:
+    if cfg.ground is not None and margin < 10.0 * _ASSEMBLY_STEP:
         notes.append(
             f"The closest pair is {margin:.3g} relative from the far-field switch, below "
             f"ten assembly steps ({10.0 * _ASSEMBLY_STEP:.3g}): central differences of the "
