@@ -526,7 +526,14 @@ so the two adjoint right-hand sides are the sum and the difference of the body a
 mirror parts of `df/dmu`. A lateral input or output needs the antisymmetric system,
 also when the base condition is symmetric (the production solve does not need it then,
 and the gradient call assembles it). When the production solve of a lateral condition
-uses the full-mesh sub-solver, the adjoint uses that sub-solver. The transposed solve
+uses the full-mesh sub-solver, the adjoint uses that sub-solver. In ground effect a
+lateral input (`beta`, and `p` or `r` with a reference point off the symmetry plane)
+needs the full-mesh assembly for its matrix and source-sum derivative: a beta step
+turns both wake sheets to the same side, not as a mirror pair, and an off-plane rate
+onset mixes the parities. The half-mesh factors and adjoint vectors give the two parity
+parts; the full-mesh residual maps to them as `(X_right + X_left) / 2` and
+`(X_right - X_left) / 2`. Longitudinal inputs keep the half-mesh path, and the free-air
+path is unchanged. The transposed solve
 `A^T x = b` reuses the factors: `lu_solve(trans=1)` for the SciPy factors; for the torch
 factors, two triangular solves with the LU data and the inverse row permutation
 (`A = P L U`, so `A^T = U^T L^T P^T`), on the CPU and on the device.
@@ -873,9 +880,12 @@ smaller finite-difference step.
 * `tests/test_panel3d_adjoint.py`: the transposed solve against a dense solve for the
   SciPy and torch factors (and the dot-product identity), the Trefftz wash transpose
   against an explicit matrix, `check_gradients` of the panel solver in free air (full and
-  half mesh), in ground effect at two heights, on a wing and tail, the refusals, the
-  unchanged plain solve (factors still dropped), the forced direct ground LU, and the
-  GPU float32 path against the CPU float64 gradients (1e-3 gate).
+  half mesh), in ground effect at two heights, on a wing and tail, lateral ground
+  gradients on a half mesh against full-mesh central differences (1e-8, also with an
+  off-plane reference point) and their symmetry zeros, parity pins of the ground
+  longitudinal and free-air gradients, the refusals, the unchanged plain solve (factors
+  still dropped), the forced direct ground LU, and the GPU float32 path against the CPU
+  float64 gradients (1e-5 per-component gate).
 * `tests/test_vjp_kernels.py`: each VJP backend (numpy, Numba, Cython, Warp) against
   the PyTorch reference VJP for the products and all input gradients (1e-12 float64,
   1e-5 float32), the thread paths, the backend selection and the machine profile.

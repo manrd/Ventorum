@@ -19,13 +19,14 @@ from ventorum.sensitivity.panel3d_adjoint import (
 )
 
 
-def _wing(name: str = "Wing", semi_span: float = 3.0, chord: float = 1.0) -> LiftingSurface:
+def _wing(name: str = "Wing", semi_span: float = 3.0, chord: float = 1.0,
+          shape: str = "2412") -> LiftingSurface:
     """Return a small rectangular wing."""
     return LiftingSurface(
         name=name,
         semi_span=semi_span,
         is_symmetric=True,
-        sections=[WingSection(y_frac=e, chord=chord, shape="2412") for e in (0.0, 1.0)],
+        sections=[WingSection(y_frac=e, chord=chord, shape=shape) for e in (0.0, 1.0)],
     )
 
 
@@ -430,3 +431,164 @@ def test_panel_gradient_result_record() -> None:
     assert any("near/far choice" in n for n in res.notes)
     # The aircraft of the caller is not changed.
     assert ac.surfaces[0].semi_span == 3.0
+
+
+def _panel_all_values(ac, cond, st):
+    """Return the production panel outputs of one condition."""
+    res = vt.analyze(ac, cond, st)
+    if isinstance(res, list):
+        res = res[0]
+    totals = res.totals
+    return {
+        "CL": float(totals.CL),
+        "CY": float(totals.CY),
+        "CDi": float(totals.CDi),
+        "Cl": float(totals.Cl),
+        "Cm": float(totals.Cm),
+        "Cn": float(totals.Cn),
+    }
+
+
+@pytest.mark.parametrize("ref_y", [0.0, 0.3])
+def test_panel_gradients_ground_lateral_match_full_mesh_differences(ref_y) -> None:
+    """Lateral ground gradients on a half mesh match full-mesh central differences.
+
+    At beta = 0 in ground effect the perturbed wake turns both halves to the
+    same side, so the half-mesh mirror wake is not the production geometry.
+    The adjoint uses the full-mesh assembly for the lateral input.
+    """
+    ac = vt.Aircraft(surfaces=[_wing(shape="0012")],
+                     ref_point=np.array([0.5, ref_y, 0.0]))
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=0.8)
+    st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend="numpy")
+    outs = ("CL", "CY", "CDi", "Cl", "Cm", "Cn")
+    wrt = ("beta", "p", "r")
+    grad = vt.gradients(ac, cond, st, outputs=outs, wrt=wrt)
+    assert grad.symmetric and grad.n_adjoint == 2
+    ref_st = st.clone()
+    ref_st.use_symmetry = False
+    steps = {"beta": 1e-5, "p": 1e-4, "r": 1e-4}
+    for name in wrt:
+        x0 = float(getattr(cond, name))
+        step = steps[name]
+        plus = _panel_all_values(ac, dataclasses.replace(cond, **{name: x0 + step}), ref_st)
+        minus = _panel_all_values(ac, dataclasses.replace(cond, **{name: x0 - step}), ref_st)
+        for o in outs:
+            fd = (plus[o] - minus[o]) / (2.0 * step)
+            adj = grad.jacobian[o][name]
+            # Relative error 1e-8 for components with a resolved reference;
+            # symmetry zeros are checked below.
+            if abs(fd) > 1e-9:
+                assert abs(adj - fd) <= 1e-8 * abs(fd), (ref_y, name, o, adj, fd)
+            else:
+                assert abs(adj - fd) <= 1e-9, (ref_y, name, o, adj, fd)
+
+
+def test_panel_gradients_ground_lateral_symmetry_zeros() -> None:
+    """The lateral ground derivative keeps the symmetry zeros of a symmetric wing."""
+    ac = vt.Aircraft(surfaces=[_wing(shape="0012")])
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=0.8)
+    st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend="numpy")
+    grad = vt.gradients(ac, cond, st, outputs=("CL", "CDi", "Cm"), wrt=("beta",))
+    for o in ("CL", "CDi", "Cm"):
+        assert abs(grad.jacobian[o]["beta"]) <= 1e-10, (o, grad.jacobian[o]["beta"])
+
+
+@pytest.mark.gpu
+def test_panel_gradients_gpu_ground_lateral() -> None:
+    """The GPU float32 lateral ground adjoint meets the 1e-5 gate of the CPU one."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    ac = vt.Aircraft(surfaces=[_wing(shape="0012")])
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=1.0)
+    outs = ("CL", "CY", "CDi", "Cl", "Cm", "Cn")
+    wrt = ("beta", "p", "r")
+    on_gpu = vt.gradients(ac, cond, _settings(panel_backend="gpu"), outputs=outs, wrt=wrt)
+    on_cpu = vt.gradients(ac, cond, _settings(panel_backend="numpy"), outputs=outs, wrt=wrt)
+    assert on_gpu.precision_gradient == "float32"
+    assert on_gpu.device == "cuda"
+    for o in outs:
+        assert on_gpu.values[o] == pytest.approx(on_cpu.values[o], rel=5e-3, abs=1e-6)
+        for w in wrt:
+            cpu = on_cpu.jacobian[o][w]
+            diff = abs(on_gpu.jacobian[o][w] - cpu)
+            # Nonzero components differ by at most 3.3e-6 relative (gate
+            # 1e-5). A symmetry zero has no relative scale of its own: its
+            # measured absolute difference is 1.2e-12, against the 1e-11
+            # floor of the 1e-6 scale used here.
+            assert diff <= 1e-5 * max(abs(cpu), 1e-6), (o, w, diff, cpu)
+
+
+_GROUND_LONGITUDINAL_BASELINE = {
+    "CL": {"alpha": 4.996241567375001, "h": -0.06262776115198543,
+           "V_inf": -3.119206282153897e-14, "rho": -2.416812026394898e-12,
+           "p": -2.0355271362162932e-13, "q": 0.11318960520063524,
+           "r": 1.7578710040797093e-13},
+    "CY": {"alpha": 9.401613752541132e-16, "h": -2.5672114589855918e-20,
+           "V_inf": 3.3164196067412025e-17, "rho": -6.277283242807775e-17,
+           "p": -0.00021887753000713708, "q": 2.9302380381066627e-20,
+           "r": -0.00016223052235197588},
+    "CDi": {"alpha": 0.13441737831261202, "h": 0.0007182764514530749,
+            "V_inf": -3.0726289568239196e-16, "rho": -9.44067197810507e-15,
+            "p": 0.0, "q": 0.0031342654147654414, "r": 0.0},
+    "Cl": {"alpha": 1.725198774308178e-13, "h": -1.2473464073886087e-18,
+           "V_inf": 4.655222362608648e-15, "rho": 1.206812119850516e-13,
+           "p": -0.04692941797655385, "q": 5.653213531501994e-15,
+           "r": 0.00500085732433663},
+    "Cm": {"alpha": -1.2892681399643362, "h": 0.01813135236247687,
+           "V_inf": 2.3595275039367536e-14, "rho": -3.3986419121178253e-13,
+           "p": -7.63308118832379e-14,
+           "q": -0.03886774987647108, "r": -1.1796208043183868e-13},
+    "Cn": {"alpha": 3.204055882634598e-14, "h": -4.107520009832216e-19,
+           "V_inf": -1.3158040619437277e-16, "rho": 5.280734486957732e-16,
+           "p": -0.0024383295656538366, "q": 4.476417617444633e-16,
+           "r": 6.762499812994552e-05},
+}
+_FREE_AIR_BASELINE = {
+    "CL": {"alpha": 4.334711255963004, "beta": 2.1279271718143794e-12,
+           "V_inf": -1.1905754160324022e-13, "rho": 8.307791340732462e-13,
+           "p": 1.295165010850804e-13, "q": 0.0988926204724682,
+           "r": 1.202749402720915e-13},
+    "CY": {"alpha": -3.0769131127280073e-16, "beta": 0.015704519920909862,
+           "V_inf": -1.783905606377673e-17, "rho": -1.54149975121826e-16,
+           "p": 8.497434526855141e-18, "q": -1.532844633472263e-34,
+           "r": -0.00018160188852359035},
+    "CDi": {"alpha": 0.1598561819424013, "beta": 0.0,
+            "V_inf": -1.4609624274242172e-16, "rho": 1.1800839972631338e-15,
+            "p": 0.0, "q": 0.0036778644127306026, "r": 0.0},
+    "Cl": {"alpha": -2.3487471302647934e-13, "beta": -0.01896707193914977,
+           "V_inf": -1.1626058872589443e-14, "rho": -1.2932076895465012e-13,
+           "p": -0.041544639682853914, "q": -4.005013996323177e-15,
+           "r": 0.004399797204634384},
+    "Cm": {"alpha": -1.0697947653305517, "beta": -2.0816768399219898e-13,
+           "V_inf": 2.4537663567691936e-14, "rho": 2.265761274745217e-13,
+           "p": -1.1563276180825018e-14, "q": -0.03417892689284612,
+           "r": -5.088557938430472e-14},
+    "Cn": {"alpha": -2.849717693809098e-15, "beta": 0.001052368808296404,
+           "V_inf": -1.6998044457371082e-15, "rho": 2.2948706620326907e-15,
+           "p": -0.001967901616253353, "q": -2.3424645805972157e-16,
+           "r": 5.433757914673128e-05},
+}
+
+
+def test_panel_gradient_parity_for_untouched_paths() -> None:
+    """Pin the ground longitudinal and free-air gradients of the half-mesh adjoint."""
+    ac = vt.Aircraft(surfaces=[_wing(shape="0012")])
+    st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend="numpy")
+    ground = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=0.8)
+    free = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    outs = ("CL", "CY", "CDi", "Cl", "Cm", "Cn")
+    for cond, wrt, baseline in (
+        (ground, ("alpha", "h", "V_inf", "rho", "p", "q", "r"), _GROUND_LONGITUDINAL_BASELINE),
+        (free, ("alpha", "beta", "V_inf", "rho", "p", "q", "r"), _FREE_AIR_BASELINE),
+    ):
+        grad = vt.gradients(ac, cond, st, outputs=outs, wrt=wrt)
+        for o in outs:
+            for w in wrt:
+                want = baseline[o][w]
+                got = grad.jacobian[o][w]
+                if abs(want) < 1e-10:
+                    assert abs(got) <= 1e-9, (o, w, got, want)
+                else:
+                    assert got == pytest.approx(want, rel=1e-12), (o, w, got, want)
