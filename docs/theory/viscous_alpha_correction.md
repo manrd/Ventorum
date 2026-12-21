@@ -649,6 +649,24 @@ converged. Each result of a seeded pass reports
 prove that no asymmetric root exists. The default zero seed keeps the
 path and results unchanged. The panel model and V2 refuse the option.
 
+An asymmetric root found by a seed on a symmetric case is the same
+evidence as a hysteresis pair when the symmetric root of the same
+condition also converges. When a seeded result converged, its asymmetry
+measure is above the stated limit $10^{-3}$ and the unseeded (symmetric)
+root of the same condition also converges, V1 applies the post-stall
+branch rule: it sets the `post_stall_branch` cap (0.35) on the seeded
+root and the symmetric root, puts the symmetric root into
+`details["branches"]` when it is a new root, and writes one consolidated
+note with the full root count into `details["notes"]` and
+`totals.trust.warnings`. The limit $10^{-3}$ sits in the measured gap: a
+seeded start that decays to the symmetric root has an asymmetry below
+$10^{-6}$ (fold wing, 16 panels, 6 deg, seed 0.02), while the measured
+asymmetric roots with V1 are 0.019 to 0.56. The solver solves the
+unseeded start once for each condition when it is needed and reuses it
+for the other branch of a seeded sweep. One record and one note stay per
+root, also when a hysteresis pair already exists: the branch list has
+each distinct root once and the note gives the full count.
+
 ## Lifting-line restart past stall
 
 The line search can stop at a nonzero residual where the lift curve

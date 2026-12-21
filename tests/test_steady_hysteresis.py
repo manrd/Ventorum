@@ -752,6 +752,132 @@ def test_v1_hysteresis_sets_post_stall_branch_trust_on_both_branches(monkeypatch
     assert any("Hysteresis" in w for w in down.totals.trust.warnings)
 
 
+def test_lifting_line_seeded_asymmetric_root_gets_the_graded_trust_rule():
+    """A seeded asymmetric root with the symmetric root converged is graded as a second root."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(10.0))
+    solver = NonlinearLLTSolver()
+    base = _quiet(solver.solve, ac, cond, _SETTINGS)
+    seeded = _quiet(solver.solve, ac, cond, _with_seed(_SETTINGS, 0.3))
+    assert seeded.converged and seeded.details["asymmetry"] > 1e-3
+    assert seeded.totals.trust.rating == "UNRELIABLE"
+    assert seeded.totals.trust.score == 0.0
+    assert "two_solution_pair" in seeded.totals.trust.factors
+    record = seeded.details["two_solutions"]
+    assert record["trust_rating"] == "UNRELIABLE"
+    assert record["spread"]["CL"] == pytest.approx(abs(base.totals.CL - seeded.totals.CL), rel=1e-9)
+    assert record["limits"]["CL"] == pytest.approx(max(0.01 * abs(base.totals.CL), 0.01), rel=1e-9)
+    notes = [n for n in seeded.details["notes"] if "asymmetric-seed root" in n]
+    assert len(notes) == 1
+    assert notes[0].count("Trust rating") == 1
+    warnings_ = [w for w in seeded.totals.trust.warnings if "asymmetric-seed root" in w]
+    assert len(warnings_) == 1
+    assert "UNRELIABLE" in warnings_[0]
+    assert record["note"] == notes[0]
+
+
+def test_seeded_hysteresis_sweep_up_and_down_agreeing_on_asymmetric_root_gets_the_rule():
+    """When up and down agree on the asymmetric root, the symmetric root gives the pair evidence."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    res = _quiet(NonlinearLLTSolver().solve_sweep, ac, cond, _with_seed(_SETTINGS, 0.3), alphas,
+                 hysteresis=True)
+    k = int(np.flatnonzero(np.isclose(np.degrees(alphas), 10.0))[0])
+    up = res[k]
+    down = _down(up)
+    assert up.details["hysteresis"]["differ"] is False
+    assert down.details["hysteresis"]["differ"] is False
+    assert up.converged and down.converged
+    assert up.details["asymmetry"] > 1e-3 and down.details["asymmetry"] > 1e-3
+    for root in (up, down):
+        assert root.totals.trust.rating == "UNRELIABLE"
+        assert root.totals.trust.score == 0.0
+        record = root.details["two_solutions"]
+        assert record["trust_rating"] == "UNRELIABLE"
+        notes = [n for n in root.details["notes"] if "asymmetric-seed root" in n]
+        assert len(notes) == 1
+        warnings_ = [w for w in root.totals.trust.warnings if "asymmetric-seed root" in w]
+        assert len(warnings_) == 1 and "UNRELIABLE" in warnings_[0]
+
+
+def test_v1_seeded_asymmetric_root_sets_post_stall_branch_rule():
+    """A V1 seeded asymmetric root adds the symmetric root to branches and applies the cap."""
+    ac, conds, settings, polar = _v1_inputs()
+    res = _quiet(solve_viscous_v1, ac, conds[4], _with_seed(settings, 0.5), polar, model="llt")
+    assert res.converged and res.details["asymmetry"] > 1e-3
+    assert res.totals.CL == pytest.approx(0.6115, abs=2e-3)
+    assert res.totals.trust.factors.get("post_stall_branch") == pytest.approx(0.35)
+    assert res.totals.trust.rating == "UNRELIABLE"
+    roots = res.details["branches"]
+    assert len(roots) == 2
+    assert any(r is res for r in roots)
+    sym = next(r for r in roots if r is not res)
+    assert sym.converged and sym.totals.CL == pytest.approx(0.5701, abs=2e-3)
+    assert sym.totals.trust.factors.get("post_stall_branch") == pytest.approx(0.35)
+    notes = [n for n in res.details["notes"]
+             if n.startswith(("Non-unique post-stall solution:", "Hysteresis:"))]
+    assert len(notes) == 1
+    assert "2 converged branches" in notes[0]
+    warnings_ = [w for w in res.totals.trust.warnings
+                 if w.startswith(("Non-unique post-stall solution:", "Hysteresis:"))]
+    assert len(warnings_) == 1 and "2 converged branches" in warnings_[0]
+    assert notes[0] in sym.details["notes"]
+
+
+def test_lifting_line_seeded_hysteresis_keeps_one_record_and_one_note_per_root():
+    """A seeded hysteresis pair with the symmetric root converged keeps one merged record and note."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    res = _quiet(NonlinearLLTSolver().solve_sweep, ac, cond, _with_seed(_SETTINGS, 0.3), alphas,
+                 hysteresis=True)
+    k = int(np.flatnonzero(np.isclose(np.degrees(alphas), 12.0))[0])
+    up = res[k]
+    down = _down(up)
+    assert up.details["hysteresis"]["differ"] is True
+    for root in (up, down):
+        records = [root.details["two_solutions"]]
+        assert len(records) == 1
+        record = records[0]
+        assert record["trust_rating"] == "UNRELIABLE"
+        notes = [n for n in root.details["notes"]
+                 if n.startswith(("Hysteresis:", "Two converged solutions:"))]
+        assert len(notes) == 1
+        assert "asymmetric-seed root" in notes[0] and "Hysteresis:" in notes[0]
+        warnings_ = [w for w in root.totals.trust.warnings
+                     if w.startswith(("Hysteresis:", "Two converged solutions:"))]
+        assert warnings_ == notes
+        assert record["note"] == notes[0]
+
+
+def test_v1_seeded_hysteresis_keeps_one_record_and_one_note_per_root():
+    """With a hysteresis pair, the V1 branch record holds every root once and one consolidated note."""
+    ac, conds, settings, polar = _v1_inputs()
+    res = _quiet(solve_viscous_v1, ac, conds, _with_seed(settings, 0.5), polar, model="llt",
+                 hysteresis=True)
+    r14 = res[2]
+    assert r14.details["hysteresis"]["differ"] is True
+    roots = r14.details["branches"]
+    assert len(roots) >= 3
+    cls = [float(root.totals.CL) for root in roots]
+    assert len(cls) == len(set(round(v, 6) for v in cls))
+    assert any(root is r14 for root in roots)
+    note_texts = []
+    for root in roots:
+        assert root.details["branches"] == roots
+        assert root.totals.trust.factors.get("post_stall_branch") == pytest.approx(0.35)
+        notes = [n for n in root.details["notes"]
+                 if n.startswith(("Non-unique post-stall solution:", "Hysteresis:"))]
+        assert len(notes) == 1
+        assert f"{len(roots)} converged branches" in notes[0]
+        warnings_ = [w for w in root.totals.trust.warnings
+                     if w.startswith(("Non-unique post-stall solution:", "Hysteresis:"))]
+        assert warnings_ == notes
+        note_texts.append(notes[0])
+    assert len(set(note_texts)) == 1
+
+
 def test_v1_hysteresis_adds_the_down_root_to_the_branches_record():
     """The V1 lifting-line down root is a third converged branch at 16 deg."""
     ac, conds, settings, polar = _v1_inputs()
@@ -1052,26 +1178,32 @@ def test_v1_seeded_hysteresis_applies_offset_except_exact_top_start(monkeypatch)
     seeded_settings = _with_seed(settings, 0.1)
     res = _quiet(solve_viscous_v1, ac, conds, seeded_settings, polar, model="llt", hysteresis=True)
     n = len(conds)
-    assert len(calls) == 2 * n
-    assert not any(c[1] for c in calls)
+    # The seeded pass uses the full map (use_symmetry=False). The unseeded
+    # symmetric-root probes of the graded rule use the fold and a cold start.
+    pass_calls = [c for c in calls if not c[1]]
+    probe_calls = [c for c in calls if c[1]]
+    assert len(pass_calls) == 2 * n
+    assert probe_calls
+    assert all(c[2] is None for c in probe_calls)
+    assert all(any(abs(c[0] - s[0]) < 1e-9 for s in pass_calls) for c in probe_calls)
     lattice = res[0].details["lattice"]
     sign = np.where(lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
     offset = np.radians(0.1) * sign
     # Up pass: every case starts from the previous result plus the offset.
-    np.testing.assert_allclose(calls[0][2], offset, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(pass_calls[0][2], offset, rtol=0, atol=1e-15)
     for k in range(1, n):
         if res[k - 1].converged:
             expected = ac_mod._independent(res[k - 1]) + offset
-            np.testing.assert_allclose(calls[k][2], expected, rtol=0, atol=1e-15)
+            np.testing.assert_allclose(pass_calls[k][2], expected, rtol=0, atol=1e-15)
     # Down pass: the top case starts exactly from the top result without offset.
-    np.testing.assert_array_equal(calls[n][2], ac_mod._independent(res[-1]))
+    np.testing.assert_array_equal(pass_calls[n][2], ac_mod._independent(res[-1]))
     delta_state = ac_mod._independent(res[-1])
     prev_down = res[-1].details["hysteresis"]["other_result"]
     if prev_down.converged and not prev_down.details.get("recovery_runs"):
         delta_state = ac_mod._independent(prev_down)
     for k in range(1, n):
         expected = delta_state + offset
-        np.testing.assert_allclose(calls[n + k][2], expected, rtol=0, atol=1e-15)
+        np.testing.assert_allclose(pass_calls[n + k][2], expected, rtol=0, atol=1e-15)
         cur_down = res[n - 1 - k].details["hysteresis"]["other_result"]
         if cur_down.converged and not cur_down.details.get("recovery_runs"):
             delta_state = ac_mod._independent(cur_down)

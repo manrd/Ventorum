@@ -74,6 +74,14 @@ from ventorum.utils.validation import (
 # (stall polar, 8 panels, 10 to 20 deg): same-branch difference 4.4e-11,
 # branch difference 0.12 to 0.52. Both numbers are code settings.
 HYSTERESIS_CL_DIFFERENCE = 1.0e-3
+#: Smallest asymmetry measure max|G - G_mirror| / max|G| [-] of a converged
+#: seeded result that counts as an asymmetric root for the two-solution trust
+#: rule. A seeded start can decay to the symmetric root: on the fold wing (16
+#: panels, 6 deg, seed 0.02) the asymmetry is below 1e-6, while the measured
+#: asymmetric roots of the review cases are 0.24 to 0.55 on the fold wing
+#: (10 to 19 deg, seed 0.1 to 0.5) and 0.019 to 0.56 with V1. The limit 1e-3
+#: sits in this gap.
+_ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 
 
 class NonlinearLLTSolver(_NumericalLLTSolver):
@@ -237,8 +245,97 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             lattice, condition, local, S_ref, b_ref, c_ref, ground=ground,
             ref_point=ref_point, gamma0=gamma, main_surface=main_surface,
         )
-        _report_asymmetry(res, seed)
+        self._report_seeded_result(
+            res, seed, lattice, condition, settings, S_ref, b_ref, c_ref,
+            ground=ground, ref_point=ref_point, main_surface=main_surface,
+        )
         return res
+
+    def _solve_unseeded_root(
+        self,
+        lattice: VortexLattice,
+        condition: FlightCondition,
+        settings: SolverSettings,
+        S_ref: float,
+        b_ref: float,
+        c_ref: float,
+        ground: GroundPlane | None,
+        ref_point: np.ndarray | None,
+        main_surface: int,
+    ) -> SolverResult:
+        """Solve the same condition from the unseeded start on the allowed symmetry map."""
+        sym_settings = settings.clone()
+        sym_settings.asymmetric_seed = 0.0
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return super().solve_lattice(
+                lattice, condition, sym_settings, S_ref, b_ref, c_ref,
+                ground=ground, ref_point=ref_point, gamma0=None, main_surface=main_surface,
+            )
+
+    def _report_seeded_result(
+        self,
+        res: SolverResult,
+        seed: float,
+        lattice: VortexLattice,
+        condition: FlightCondition,
+        settings: SolverSettings,
+        S_ref: float,
+        b_ref: float,
+        c_ref: float,
+        *,
+        ground: GroundPlane | None = None,
+        ref_point: np.ndarray | None = None,
+        main_surface: int = 0,
+        cache: dict | None = None,
+    ) -> None:
+        """Record the asymmetry and apply the graded pair rule when the symmetric root converges.
+
+        A seeded result that converged with an asymmetry measure above
+        :data:`_ASYMMETRIC_ROOT_LIMIT` gives the same evidence as a
+        hysteresis pair when the unseeded (symmetric) root of the same
+        condition also converges. The unseeded solve runs once for each
+        condition when it is needed and is cached in *cache* for the other
+        branch of a seeded sweep.
+        """
+        measure = _report_asymmetry(res, seed)
+        if not (res.converged and measure > _ASYMMETRIC_ROOT_LIMIT):
+            return
+        key = (float(condition.alpha), float(condition.V_inf), float(condition.beta),
+               condition.h, condition.mach)
+        if cache is not None and key in cache:
+            symmetric = cache[key]
+        else:
+            symmetric = self._solve_unseeded_root(
+                lattice, condition, settings, S_ref, b_ref, c_ref, ground, ref_point, main_surface)
+            if cache is not None:
+                cache[key] = symmetric
+        if symmetric is None or not symmetric.converged:
+            return
+        if _asymmetry_measure(symmetric) > _ASYMMETRIC_ROOT_LIMIT:
+            return
+        seeded = {"CL": float(res.totals.CL), "CDi": float(res.totals.CDi), "Cm": float(res.totals.Cm)}
+        other = {"CL": float(symmetric.totals.CL), "CDi": float(symmetric.totals.CDi),
+                 "Cm": float(symmetric.totals.Cm)}
+        comparison = _grade_two_solutions(
+            other, seeded, ("CL", "CDi", "Cm"), _TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT)
+        spread = comparison["spread"]
+        if comparison["unreliable"]:
+            level = ("Trust rating UNRELIABLE: a load differs by more than its limit, so the loads depend on "
+                     "the start route.")
+        else:
+            level = ("Trust rating MODERATE: each load difference is within its limit, so the loads are usable "
+                     f"with the spread as an uncertainty (dCL = {spread['CL']:.3g}, dCDi = {spread['CDi']:.3g}, "
+                     f"dCm = {spread['Cm']:.3g}).")
+        note = (
+            "Two converged solutions: the asymmetric-seed root and the symmetric root of the same condition "
+            f"both converged (dCL = {seeded['CL'] - other['CL']:+.3g}, "
+            f"dCDi = {seeded['CDi'] - other['CDi']:+.3g}, dCm = {seeded['Cm'] - other['Cm']:+.3g}). "
+            f"The steady solution is not unique at this angle. {level}"
+        )
+        tolerance = max(float(HYSTERESIS_CL_DIFFERENCE), 1000.0 * float(settings.tolerance))
+        record = _pair_record(comparison, tolerance, "asymmetric seed", note)
+        _merge_pair_evidence(res, comparison, record, note)
 
     def solve_batch(
         self,
@@ -330,6 +427,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         start: np.ndarray | None = None,
         asymmetric_seed: float = 0.0,
         seed_exempt_first: bool = False,
+        seed_cache: dict | None = None,
     ) -> list[SolverResult]:
         """Solve *alphas* in order, each case by continuation from the case before it.
 
@@ -345,6 +443,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
         S, b, c = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
         main = aircraft.main_surface_index()
+        base_settings = settings
         if asymmetric_seed > 0.0:
             # Keep the symmetry fold off for the whole pass, not only the
             # first case: a folded map cannot hold an asymmetric branch. The
@@ -352,6 +451,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             settings = settings.clone()
             settings.use_symmetry = False
             settings.asymmetric_seed = 0.0
+            if seed_cache is None:
+                seed_cache = {}
         conds = [dataclasses.replace(condition, alpha=float(a)) for a in alphas]
         out = []
         with checked_conditions(conds):
@@ -366,7 +467,10 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                 res = self.solve_lattice(lattice, cond, settings, S, b, c, ref_point=rp, gamma0=gamma0,
                                          main_surface=main)
                 if asymmetric_seed > 0.0:
-                    _report_asymmetry(res, asymmetric_seed)
+                    self._report_seeded_result(
+                        res, asymmetric_seed, lattice, cond, base_settings, S, b, c,
+                        ref_point=rp, main_surface=main, cache=seed_cache,
+                    )
                 out.append(res)
                 previous = res.details["gamma"] if res.converged else None
         return out
@@ -437,6 +541,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         check_alpha_sweep_values(condition, alphas)
         order = np.argsort(alphas, kind="stable")
         up_alphas = alphas[order]
+        seed_cache: dict | None = {} if seed > 0.0 else None
         if seed == 0.0 and condition.h is None:
             # The default free-air sweep path (batch, GPU when selected).
             up = super().solve_sweep(aircraft, condition, settings, up_alphas, ref_point=ref_point)
@@ -444,7 +549,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             # In ground effect the default sweep is not a continuation pass,
             # and a seeded pass needs a start vector for every case.
             up = self._ordered_pass(aircraft, condition, settings, up_alphas, ref_point,
-                                    asymmetric_seed=seed)
+                                    asymmetric_seed=seed, seed_cache=seed_cache)
         top_converged = bool(up[-1].converged)
         start_vec = up[-1].details["gamma"] if top_converged else None
         if not top_converged:
@@ -452,8 +557,14 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                 if prev_res.converged:
                     start_vec = prev_res.details["gamma"]
                     break
-        down = self._ordered_pass(aircraft, condition, settings, up_alphas[::-1], ref_point,
-                                  start=start_vec, asymmetric_seed=seed, seed_exempt_first=top_converged)
+        if seed > 0.0:
+            down = self._ordered_pass(aircraft, condition, settings, up_alphas[::-1], ref_point,
+                                      start=start_vec, asymmetric_seed=seed,
+                                      seed_exempt_first=top_converged, seed_cache=seed_cache)
+        else:
+            down = self._ordered_pass(aircraft, condition, settings, up_alphas[::-1], ref_point,
+                                      start=start_vec, asymmetric_seed=seed,
+                                      seed_exempt_first=top_converged)
         down_by_angle = down[::-1]
         tolerance = max(float(HYSTERESIS_CL_DIFFERENCE), 1000.0 * float(settings.tolerance))
         angles_deg = [_clean_deg(np.degrees(a)) for a in up_alphas]
@@ -480,9 +591,6 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             if differs:
                 comparison = _grade_two_solutions(cu, cd, ("CL", "CDi", "Cm"),
                                                  _TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT)
-                for res, totals in ((u, u.totals), (d, d.totals)):
-                    res.totals.trust = _apply_two_solution_trust(
-                        totals.trust, comparison, float(totals.CL), float(totals.CDi), totals.CD_total)
                 if comparison["unreliable"]:
                     level = ("Trust rating UNRELIABLE: a load differs by more than its limit, so the loads "
                              "depend on the start route.")
@@ -497,23 +605,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                     f"unique there. {level} Both branches are in details['hysteresis']."
                 )
                 for res, route in ((u, "hysteresis ascending pass"), (d, "hysteresis descending pass")):
-                    notes = res.details.setdefault("notes", [])
-                    if note not in notes:
-                        notes.append(note)
-                    trust = res.totals.trust
-                    if trust is not None and note not in trust.warnings:
-                        trust.warnings.append(note)
-                    pair_entry = {
-                        "trust_rating": comparison["rating"],
-                        "tolerance": tolerance,
-                        "limits": dict(comparison["limits"]),
-                        "spread": dict(comparison["spread"]),
-                        "selected_route": route,
-                        "note": note,
-                    }
-                    if not comparison["unreliable"]:
-                        pair_entry["uncertainty"] = dict(comparison["spread"])
-                    res.details["two_solutions"] = pair_entry
+                    pair_entry = _pair_record(comparison, tolerance, route, note)
+                    _merge_pair_evidence(res, comparison, pair_entry, note)
         out: list[SolverResult | None] = [None] * len(alphas)
         for j, input_index in enumerate(order):
             out[int(input_index)] = up[j]
@@ -531,8 +624,8 @@ def _asymmetry_measure(res: SolverResult) -> float:
     return float(np.max(np.abs(gamma[ok] - gamma[mirror[ok]])) / scale)
 
 
-def _report_asymmetry(res: SolverResult, seed: float) -> None:
-    """Record the asymmetry measure and a note on a result of a seeded pass."""
+def _report_asymmetry(res: SolverResult, seed: float) -> float:
+    """Record the asymmetry measure and a note on a result of a seeded pass; return the measure."""
     measure = _asymmetry_measure(res)
     res.details["asymmetry"] = measure
     note = (
@@ -546,6 +639,96 @@ def _report_asymmetry(res: SolverResult, seed: float) -> None:
     trust = getattr(getattr(res, "totals", None), "trust", None)
     if trust is not None and note not in trust.warnings:
         trust.warnings.append(note)
+    return measure
+
+
+_PAIR_NOTE_PREFIXES = ("Hysteresis:", "Two converged solutions:")
+
+
+def _pair_record(comparison: dict, tolerance: float, route: str, note: str) -> dict:
+    """Return the ``details["two_solutions"]`` record of one pair comparison."""
+    record = {
+        "trust_rating": comparison["rating"],
+        "tolerance": float(tolerance),
+        "limits": dict(comparison["limits"]),
+        "spread": dict(comparison["spread"]),
+        "selected_route": route,
+        "note": note,
+    }
+    if not comparison["unreliable"]:
+        record["uncertainty"] = dict(comparison["spread"])
+    return record
+
+
+def _combine_pair_notes(old: str | None, new: str) -> str:
+    """Return one consolidated pair note for two detectors of the same root."""
+    if not old:
+        return new
+    if new in old:
+        return old
+    if old in new:
+        return new
+    return f"{old} {new}"
+
+
+def _replace_pair_note(res: SolverResult, note: str) -> None:
+    """Keep one pair note in the details and the trust warnings of *res*."""
+    notes = [n for n in res.details.get("notes", []) if not n.startswith(_PAIR_NOTE_PREFIXES)]
+    notes.append(note)
+    res.details["notes"] = notes
+    trust = getattr(getattr(res, "totals", None), "trust", None)
+    if trust is not None:
+        warnings_ = [w for w in trust.warnings if not w.startswith(_PAIR_NOTE_PREFIXES)]
+        warnings_.append(note)
+        trust.warnings[:] = warnings_
+
+
+def _merge_pair_evidence(res: SolverResult, comparison: dict, record: dict, note: str) -> None:
+    """Apply a graded pair comparison to *res* and keep one record and one note.
+
+    When the result already carries a pair record from another detector (the
+    hysteresis pair or the asymmetric-seed pair), the record merges the
+    evidence. The trust rating is lowered one band once for a MODERATE
+    comparison and set to UNRELIABLE for an UNRELIABLE comparison. The worst
+    spread and limit of the pairs stay in the one record, and one consolidated
+    note stays in the details and the trust warnings.
+    """
+    existing = res.details.get("two_solutions")
+    if existing is None:
+        totals = res.totals
+        res.totals.trust = _apply_two_solution_trust(
+            totals.trust, comparison, float(totals.CL), float(totals.CDi), totals.CD_total)
+        res.details["two_solutions"] = record
+        _replace_pair_note(res, note)
+        return
+    old_note = existing.get("note")
+    old_unreliable = existing.get("trust_rating") == "UNRELIABLE"
+    new_unreliable = bool(comparison["unreliable"])
+    if new_unreliable and not old_unreliable:
+        totals = res.totals
+        res.totals.trust = _apply_two_solution_trust(
+            totals.trust, comparison, float(totals.CL), float(totals.CDi), totals.CD_total)
+    if new_unreliable and not old_unreliable:
+        chosen = record
+    elif old_unreliable and not new_unreliable:
+        chosen = existing
+    else:
+        chosen = dict(existing)
+        chosen["spread"] = {key: max(float(existing["spread"][key]), float(record["spread"][key]))
+                            for key in record["spread"]}
+        chosen["limits"] = {key: max(float(existing["limits"][key]), float(record["limits"][key]))
+                            for key in record["limits"]}
+    merged = dict(chosen)
+    merged["trust_rating"] = "UNRELIABLE" if (old_unreliable or new_unreliable) else "MODERATE"
+    merged["selected_route"] = record.get("selected_route", existing.get("selected_route"))
+    if merged["trust_rating"] != "UNRELIABLE":
+        merged["uncertainty"] = dict(merged["spread"])
+    else:
+        merged.pop("uncertainty", None)
+    merged_note = _combine_pair_notes(old_note, note)
+    merged["note"] = merged_note
+    res.details["two_solutions"] = merged
+    _replace_pair_note(res, merged_note)
 
 
 def _clean_deg(angle_deg: float) -> float:
