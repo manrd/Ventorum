@@ -696,3 +696,37 @@ def test_2d_hysteresis_applies_the_graded_two_solution_rule():
     assert two["trust_rating"] == "UNRELIABLE"
     assert two["spread"]["Cl"] > 0.0
     assert "UNRELIABLE" in res.reason[k]
+
+
+def test_v1_hysteresis_has_one_branch_note_with_the_correct_count():
+    """At 16 deg the V1 lifting-line record has three roots and one note with the count."""
+    ac, conds, settings, polar = _v1_inputs()
+    res = _quiet(solve_viscous_v1, ac, conds, settings, polar, model="llt", hysteresis=True)
+    r16 = res[3]
+    assert len(r16.details["branches"]) == 3
+    notes = [n for n in r16.details["notes"]
+             if "Non-unique post-stall solution" in n or "Hysteresis:" in n]
+    assert len(notes) == 1
+    assert "3 converged branches" in notes[0]
+    warnings = [w for w in r16.totals.trust.warnings
+                if "converged branches differ" in w or "Hysteresis:" in w]
+    assert len(warnings) == 1
+    assert "3 converged branches" in warnings[0]
+
+
+def test_2d_hysteresis_merges_an_existing_two_solution_pair():
+    """The closed 4412 at 4 deg keeps one two-solution record and one note for the same root."""
+    sharp = airfoil("4412", n_points=161, closed_te=True).repanel(n_panels=160)
+    alphas = [0.0, 2.0, 4.0, 6.0, 8.0]
+    res = _quiet(solve_viscous_2d, sharp, alphas, 1e6, hysteresis=True)
+    k = 2
+    d = res.details[k]
+    assert d["hysteresis"]["differ"]
+    two = d["two_solutions"]
+    assert two["trust_rating"] == "MODERATE"
+    assert two["other"]["Cl"] == pytest.approx(0.8927761060095654, rel=1e-9)
+    assert d["hysteresis"]["down"]["Cl"] == pytest.approx(two["other"]["Cl"], abs=2.0 * TWO_SOLUTION_TOL)
+    reason = res.reason[k]
+    assert reason.count("two converged solutions") == 1
+    assert reason.count("Trust rating") == 1
+    assert "hysteresis:" not in reason.lower()

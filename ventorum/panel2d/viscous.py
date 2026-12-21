@@ -2308,13 +2308,37 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
             spread, limits = comparison["spread"], comparison["limits"]
             rating, unreliable = comparison["rating"], comparison["unreliable"]
             level = _two_solution_level(rating, spread)
-            note = (f"hysteresis: the descending pass found a different solution "
-                    f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
-                    f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this angle. {level}")
-            up["reason"] = f"{up['reason']}; {note}" if up["reason"] else note
-            if "two_solutions" not in up.setdefault("details", {}):
-                clean_up = {k: v for k, v in up.items() if not k.startswith("_") and k != "details"}
-                clean_down = {k: v for k, v in down.items() if not k.startswith("_") and k != "details"}
+            clean_up = {k: v for k, v in up.items() if not k.startswith("_") and k != "details"}
+            clean_down = {k: v for k, v in down.items() if not k.startswith("_") and k != "details"}
+            existing = up["details"].get("two_solutions")
+            if existing is not None:
+                known = [existing.get("primary"), existing.get("other"), *existing.get("others", [])]
+                same = any(row is not None and max(abs(float(down[key]) - float(row[key]))
+                                                   for key in ("Cl", "Cd", "Cm")) <= TWO_SOLUTION_TOL
+                           for row in known)
+                if same:
+                    # The descending root is already in the existing record:
+                    # keep its one record and its one note.
+                    down.setdefault("details", {})["two_solutions"] = existing
+                else:
+                    existing.setdefault("others", []).append(clean_down)
+                    if rating == "UNRELIABLE":
+                        existing["trust_rating"] = "UNRELIABLE"
+                        existing.pop("uncertainty", None)
+                        existing["limits"] = limits
+                        existing["spread"] = spread
+                    down.setdefault("details", {})["two_solutions"] = existing
+                    note = (f"hysteresis: another descending root is a new converged solution "
+                            f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
+                            f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this "
+                            f"angle. {level}")
+                    up["reason"] = f"{up['reason']}; {note}" if up["reason"] else note
+            else:
+                note = (f"hysteresis: the descending pass found a different solution "
+                        f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
+                        f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this angle. "
+                        f"{level}")
+                up["reason"] = f"{up['reason']}; {note}" if up["reason"] else note
                 for row, primary, other, route in (
                         (up, clean_up, clean_down, "hysteresis ascending pass"),
                         (down, clean_down, clean_up, "hysteresis descending pass")):
@@ -2335,12 +2359,6 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
                     if not unreliable:
                         pair_entry["uncertainty"] = dict(spread)
                     row.setdefault("details", {})["two_solutions"] = pair_entry
-            else:
-                existing = up["details"]["two_solutions"]
-                down.setdefault("details", {})["two_solutions"] = {
-                    **existing,
-                    "selected_route": "hysteresis descending pass",
-                }
     if differing:
         span = [min(differing), max(differing)]
         for up in up_rows.values():

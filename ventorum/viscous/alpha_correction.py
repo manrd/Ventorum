@@ -4103,28 +4103,36 @@ def _attach_hysteresis(up_results: list, down_results: list) -> None:
         up.details["hysteresis"] = entry
         if differ:
             differing.append(angle)
+            roots: list = list(up.details.get("branches", [up]))
+            if not any(abs(float(down.totals.CL) - float(q.totals.CL)) <= BRANCH_CL_DIFFERENCE
+                       for q in roots):
+                roots.append(down)
+            up.details["branches"] = roots
+            down.details["branches"] = roots
             for res in (up, down):
                 totals = res.totals
                 totals.trust = apply_post_stall_branch_trust(
                     totals.trust, float(totals.CL), float(totals.CDi), totals.CD_total)
-            roots = list(up.details.get("branches", [up]))
-            if not any(abs(float(down.totals.CL) - float(r.totals.CL)) <= BRANCH_CL_DIFFERENCE for r in roots):
-                roots.append(down)
-            up.details["branches"] = roots
-            down.details["branches"] = roots
             note = (
-                f"Hysteresis: the descending pass found a different converged solution "
-                f"(dCL = {diff['CL']:+.3g}, dCDi = {diff['CDi']:+.3g}, dCm = {diff['Cm']:+.3g}; "
-                f"branch difference above {BRANCH_CL_DIFFERENCE:g}). The steady solution is not unique "
-                "at this angle; see details['hysteresis']."
+                f"Non-unique post-stall solution: {len(roots)} converged branches differ in CL by more than "
+                f"{BRANCH_CL_DIFFERENCE:g}; Hysteresis: the descending pass found a different converged "
+                f"solution (dCL = {diff['CL']:+.3g}, dCDi = {diff['CDi']:+.3g}, dCm = {diff['Cm']:+.3g}). "
+                "The steady solution is not unique at this angle; see details['branches'] and "
+                "details['hysteresis']."
             )
+
+            def _old_branch_note(text: str) -> bool:
+                return text.startswith(("Non-unique post-stall solution:", "Hysteresis:"))
+
             for res in (up, down):
-                notes = res.details.setdefault("notes", [])
-                if note not in notes:
-                    notes.append(note)
+                notes = [n for n in res.details.get("notes", []) if not _old_branch_note(n)]
+                notes.append(note)
+                res.details["notes"] = notes
                 trust = res.totals.trust
-                if trust is not None and note not in trust.warnings:
-                    trust.warnings.append(note)
+                if trust is not None:
+                    trust.warnings[:] = [w for w in trust.warnings if not _old_branch_note(w)]
+                    if note not in trust.warnings:
+                        trust.warnings.append(note)
     if differing:
         span = [min(differing), max(differing)]
         for up, _ in pairs:
