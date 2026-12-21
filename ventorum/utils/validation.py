@@ -971,18 +971,18 @@ def _precision_itemsize(dtype) -> int:
 def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]:
     """Return (device, limit [B], limit source, element size [B]) of the memory check.
 
-    The solve device is *device*, or the Ventorum device setting: a
+    The solve device is *device*, or the Ventorum device setting: a forced
     ``"gpu"`` setting checks the free device memory with the element size of
-    the selected precision. The ``"auto"`` setting checks the device memory
-    too when a GPU is available, because the dispatch can send the solve to
-    it; without a GPU, and for every CPU solve, the check uses the physical
-    memory with float64.
+    the selected precision. The ``"auto"`` setting and every CPU solve use
+    the physical memory with float64 arrays, because the device is not known
+    before the GPU dispatch decision: the early checks do not import PyTorch
+    or ask the GPU. The GPU pipeline checks the device memory after its
+    dispatch decision (see :func:`ventorum.gpu.pipeline.solve_batch`).
     """
     if device is None:
         from ventorum import gpu
 
-        setting = gpu.get_device()
-        device = "gpu" if setting == "gpu" or (setting == "auto" and gpu.available()) else "cpu"
+        device = "gpu" if gpu.get_device() == "gpu" else "cpu"
     if str(device).strip().lower() != "gpu":
         return "cpu", _dense_matrix_limit(), "the physical memory of this machine", 8
     if dtype is None:
@@ -1021,7 +1021,10 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     device : str or None, optional
         ``"gpu"`` for a solve on the GPU, ``"cpu"`` for a host solve. None
         (default) reads the Ventorum device setting: a forced ``"gpu"``
-        setting checks the device memory.
+        setting checks the device memory. With the ``"auto"`` setting the
+        check uses the physical memory and float64 arrays, without asking
+        the GPU: the GPU pipeline checks the device memory after its
+        dispatch decision.
     dtype : optional
         Arithmetic of the solve: a torch or numpy dtype, or a name with
         float32 or float64. None reads :func:`ventorum.gpu.get_precision` for

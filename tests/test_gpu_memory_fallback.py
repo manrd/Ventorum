@@ -62,34 +62,34 @@ def test_check_solve_memory_on_the_cpu_is_unchanged(monkeypatch):
     assert not called
 
 
-def test_auto_device_early_check_does_not_warn_about_host_memory(monkeypatch):
-    """Under auto with a GPU the early check uses the device memory and the GPU host term.
+def test_auto_device_early_check_uses_host_memory_and_does_not_ask_the_gpu(monkeypatch):
+    """Under auto the early check uses the host memory and float64 arrays, without asking the GPU.
 
-    The dense float64 work space of the CPU is not the limit of a GPU case:
-    the device holds the dense arrays in the solve precision, and the host
-    term is the constant GPU runtime term (plus the CPU dense case for the
-    nonlinear solver). A case that fits the device and the host term gives
-    no warning, even when the CPU dense estimate is above the host limit. A
-    host term above the physical memory warns; a short device memory gives
-    the device warning (then the solve falls back, see the GPU test below).
+    It does not call gpu.available() or query the free device memory: the
+    GPU path checks the device memory after its dispatch decision. With the
+    host limit at the float64 dense work space the check gives no warning;
+    one byte less warns about the host memory.
     """
     monkeypatch.setattr(gpu, "_device", "auto")
-    monkeypatch.setattr(gpu, "available", lambda: True)
+
+    def refused(*args, **kwargs):
+        raise AssertionError("the auto early memory check asked the GPU")
+
+    monkeypatch.setattr(gpu, "available", refused)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", refused)
     n = 6000
-    assert validation.dense_work_bytes(n, "vlm") > validation.GPU_HOST_FIXED_BYTES
-    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: validation.GPU_HOST_FIXED_BYTES)
-    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**12)
+    work = validation.dense_work_bytes(n, "vlm")
+    assert work == 8 * n**2 * validation.DENSE_WORK_MATRICES["vlm"]
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: work)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         validation.check_solve_memory(n, "vlm")
     assert _memory_warnings(caught) == []
-    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: validation.GPU_HOST_FIXED_BYTES - 1)
-    with pytest.warns(RuntimeWarning, match="host memory"):
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: work - 1)
+    with pytest.warns(RuntimeWarning, match="float64") as caught:
         validation.check_solve_memory(n, "vlm")
-    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: validation.GPU_HOST_FIXED_BYTES)
-    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
-    with pytest.warns(RuntimeWarning, match="device memory"):
-        validation.check_solve_memory(n, "vlm")
+    message = str(caught[0].message)
+    assert f"{work} bytes" in message and "host memory" in message
 
 
 def test_check_solve_memory_accepts_a_numpy_scalar_type(monkeypatch):
@@ -206,8 +206,8 @@ def test_panel_solve_falls_back_to_the_cpu(monkeypatch):
 
 
 @pytest.mark.gpu
-def test_auto_panel_solve_uses_the_device_check(monkeypatch):
-    """Under auto the early check uses the device memory and the GPU host term.
+def test_auto_panel_solve_checks_the_device_after_dispatch(monkeypatch):
+    """Under auto the GPU path checks the device memory and the GPU host term after its dispatch.
 
     With the host limit at the constant GPU host term and a large device,
     the GPU case gives no host warning. A host limit below the constant

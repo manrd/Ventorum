@@ -577,8 +577,9 @@ device term with the free device memory, and the warning names the device
 memory. The device is known when the device setting is forced to `"gpu"` (the
 check then runs at every entry point), and always after the GPU dispatch
 decision (the GPU paths check again before they allocate). With the `"auto"`
-setting the early checks use the device memory too when a GPU is available,
-because the dispatch can send the solve to it.
+setting the early checks use the physical memory and float64 arrays and do
+not import PyTorch or ask the GPU; the GPU path checks the device memory after
+its dispatch decision, when the solve really runs on the GPU.
 
 When the free device memory is below the device term, the GPU path does not
 refuse the case: it warns once and solves the case on the CPU (owner decision:
