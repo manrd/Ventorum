@@ -3728,6 +3728,16 @@ def solve_viscous_flapped(
             "reached_deflection": float(current_d),
             "step_history": step_history,
         })
+        # The final row of the deflection continuation is a converged row of
+        # the target shape; it needs the same two-solution check as a row of
+        # finish_angle. Keep the reference geometry of the target shape for
+        # the seed and trial setups of the check.
+        check_kw = dict(kw)
+        reference = getattr(target_shape, "reference", None)
+        if reference is not None and check_kw.get("reference") is None:
+            check_kw["reference"] = reference
+        _two_solution_check(last_setup, row, None, target_shape.coords, Re, tol, max_iter, check_kw, _NUMPY,
+                            rules, dict(detect_cache))
         return row, (last_setup, last_res.state)
 
     is_scalar = np.ndim(alpha_deg) == 0

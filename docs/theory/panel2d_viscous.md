@@ -946,8 +946,10 @@ on every entry point: `solve_viscous`, `solve_viscous_batch` (the field of
 agent airfoil polar tool. With False, a closed sharp edge gets no check,
 and the reason of each converged angle ends with "not checked for a second
 converged solution". An open or blunt edge is never checked, so it never
-gets that note. The check adds work but does not change the returned
-loads: the default results are the same.
+gets that note. The final row of `solve_viscous_flapped` from the
+deflection continuation is checked on the target section. The check adds
+work but does not change the returned loads: the default results are the
+same.
 
 The comparison uses Cl, Cd and Cm. Two solves of one route agree to the
 round-off of the solver: the largest difference in the sample was 3e-11
