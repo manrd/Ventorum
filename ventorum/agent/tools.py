@@ -866,8 +866,22 @@ def _check_panel_work(estimate: float, n_configs: int, n_panels: int, detail: st
         )
 
 
+def _panel_body_half_supported(body) -> bool:
+    """Return True when the plane of symmetry of a body is y = 0."""
+    return (
+        float(body.position[1]) == 0.0
+        and float(body.roll) == 0.0
+        and float(body.yaw) == 0.0
+        and not bool(body.mirror_y)
+    )
+
+
 def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> tuple[int, int]:
     """Return the half-mesh and the solved panel counts of a 3D panel mesh, without solving.
+
+    The body panels of ``ac.bodies`` (the default body mesh of
+    :func:`ventorum.panel3d.body_mesh.mesh_body`) are included in both
+    counts.
 
     Parameters
     ----------
@@ -885,25 +899,64 @@ def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> t
     tuple of int
         (half-mesh panels, solved panels) [-]. The solver folds the
         symmetry (solves the half mesh) only when every surface is
-        symmetric and the sideslip is zero.
+        symmetric, every body has the plane of symmetry y = 0 and the
+        sideslip is zero.
     """
+    from ventorum.panel3d.body_mesh import mesh_body
+
     total_half_panels = sum(
         (2 * int(s.n_panels if s.n_panels is not None else n_span) + 1) * int(n_chord)
         for s in ac.surfaces
     )
+    bodies = list(getattr(ac, "bodies", []) or ())
+    body_half = 0
+    body_full = 0
+    for body in bodies:
+        full_count = int(np.asarray(mesh_body(body, half=False).panels).shape[0])
+        body_full += full_count
+        body_half += full_count // 2 if _panel_body_half_supported(body) else full_count
     is_symmetric_mesh = (
         all(s.is_symmetric for s in ac.surfaces)
         and abs(float(beta_deg)) <= 1e-12
+        and all(_panel_body_half_supported(body) for body in bodies)
     )
     if is_symmetric_mesh:
+        total_half_panels += body_half
         return total_half_panels, total_half_panels
+    total_half_panels += body_half
     solved_panels = sum(
         (2 * (2 * int(s.n_panels if s.n_panels is not None else n_span) + 1) * int(n_chord))
         if s.is_symmetric
         else ((2 * int(s.n_panels if s.n_panels is not None else n_span) + 2) * int(n_chord))
         for s in ac.surfaces
     )
+    solved_panels += body_full
     return total_half_panels, solved_panels
+
+
+def _panel_component_loads_payload(result: Any) -> list[dict[str, Any]] | None:
+    """Return the per-component loads of a 3D panel result as JSON-safe rows."""
+    details = getattr(result, "details", None)
+    loads = details.get("component_loads") if isinstance(details, dict) else None
+    if loads is None:
+        return None
+    rows: list[dict[str, Any]] = []
+    for load in loads:
+        rows.append({
+            "name": str(load.name),
+            "kind": str(load.kind),
+            "component": int(load.component),
+            "n_panels": int(load.n_panels),
+            "force_N": [rnd(float(v)) for v in np.asarray(load.force, dtype=float).reshape(3)],
+            "moment_Nm": [rnd(float(v)) for v in np.asarray(load.moment, dtype=float).reshape(3)],
+            "CL": rnd(load.CL),
+            "CD_pressure": rnd(load.CD_pressure),
+            "CY": rnd(load.CY),
+            "Cl": rnd(load.Cl),
+            "Cm": rnd(load.Cm),
+            "Cn": rnd(load.Cn),
+        })
+    return rows
 
 
 def _panel_ignored_airfoil_note(wing: Any, aircraft: Any, ac: Aircraft) -> str | None:
@@ -1177,6 +1230,9 @@ def panel_analysis(
         },
         "axes": ax,
     }
+    component_loads = _panel_component_loads_payload(res)
+    if component_loads is not None:
+        out["component_loads"] = component_loads
     if include_mesh:
         mesh = res.details["mesh"]
         nodes = [[rnd(coord, 6) for coord in point] for point in np.asarray(mesh.nodes)]

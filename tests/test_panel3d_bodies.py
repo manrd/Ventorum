@@ -8,6 +8,7 @@ above the ground, the GPU parity of the body cases, and the agent tools.
 
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -400,3 +401,64 @@ def test_gpu_body_cases_parity(case, precision, tol):
     assert abs(result.totals.CL - ref.totals.CL) <= tol
     assert "component_loads" in result.details
     assert abs(result.totals.Cm - ref.totals.Cm) <= max(10.0 * tol, 1e-12)
+
+
+# --------------------------------------------------------------------------
+# Item 6: agent panel tools with bodies
+# --------------------------------------------------------------------------
+
+_CLEAR_BODY_SPEC = {
+    "name": "Fuselage", "x_m": [0.0, 3.0, 6.0], "width_m": [0.0, 1.0, 0.0],
+    "height_m": [0.0, 1.0, 0.0], "profile": "spheroid",
+}
+_CLEAR_WING_SPEC = {
+    "name": "Wing", "span_m": 4.0, "chord_m": 1.0, "position_m": [0.0, 0.0, 1.5],
+}
+
+
+def test_agent_panel_analysis_with_clear_body():
+    """The panel analysis tool accepts a clear body, counts its panels and reports the loads."""
+    from ventorum.agent import get_tool_schemas
+    from ventorum.agent.schemas import build_aircraft_from_spec
+    from ventorum.agent.tools import _panel_counts, error_bars, panel_analysis
+    from ventorum.panel3d.body_mesh import mesh_body
+
+    ac_spec = {"surfaces": [_CLEAR_WING_SPEC], "bodies": [_CLEAR_BODY_SPEC]}
+    p = panel_analysis(aircraft=ac_spec, flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4)
+    json.loads(json.dumps(p, allow_nan=False))
+    assert p["status"] == "success", p
+    loads = p["component_loads"]
+    assert [row["name"] for row in loads] == ["Wing", "Fuselage"]
+    assert [row["kind"] for row in loads] == ["surface", "body"]
+    assert len(loads[1]["force_N"]) == 3 and len(loads[1]["moment_Nm"]) == 3
+
+    ac = build_aircraft_from_spec(aircraft=ac_spec)
+    wing_only = build_aircraft_from_spec(aircraft={"surfaces": [_CLEAR_WING_SPEC]})
+    half_with, solved_with = _panel_counts(ac, 4, 4, 0.0)
+    half_wing, solved_wing = _panel_counts(wing_only, 4, 4, 0.0)
+    body_half = mesh_body(ac.bodies[0], half=True).panels.shape[0]
+    body_full = mesh_body(ac.bodies[0], half=False).panels.shape[0]
+    assert solved_with - solved_wing == body_half
+    assert half_with - half_wing == body_half
+    _, solved_slip_with = _panel_counts(ac, 4, 4, 2.0)
+    _, solved_slip_wing = _panel_counts(wing_only, 4, 4, 2.0)
+    assert solved_slip_with - solved_slip_wing == body_full
+
+    junction_spec = {
+        "surfaces": [dict(_CLEAR_WING_SPEC, position_m=[0.0, 0.0, 0.0])],
+        "bodies": [_CLEAR_BODY_SPEC],
+    }
+    bad = panel_analysis(aircraft=junction_spec, flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4)
+    assert bad["status"] == "error", bad
+    assert "junction" in bad["error"]["message"].lower()
+
+    bars = error_bars(aircraft=ac_spec, method="panel3d", panel_settings={"n_chord": 4, "n_panels": 4})
+    json.loads(json.dumps(bars, allow_nan=False))
+    assert bars["status"] == "success", bars
+
+    schemas = {s["function"]["name"]: s["function"] for s in get_tool_schemas()}
+    desc = schemas["ventorum_panel_analysis"]["description"].lower()
+    assert "bodies" in desc and "body panels" in desc and "junction" in desc
+    aircraft_schema = schemas["ventorum_panel_analysis"]["parameters"]["properties"]["aircraft"]
+    body_desc = aircraft_schema["properties"]["bodies"]["description"].lower()
+    assert "3d panel" in body_desc

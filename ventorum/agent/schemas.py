@@ -1285,6 +1285,24 @@ _AIRCRAFT_SCHEMA = {
     "description": "Give exactly one of 'wing' (one surface) or 'aircraft' (several surfaces, with 'surfaces'). "
                    "Several lifting surfaces with reference values and a moment reference point.",
 }
+_PANEL_AIRCRAFT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **AIRCRAFT_PROPS,
+        "bodies": {
+            **AIRCRAFT_PROPS["bodies"],
+            "description": "Slender bodies for the 3D panel method in free air or above flat ground. A body "
+                           "alone or clear of every lifting surface is solved; a body that touches or enters a "
+                           "lifting surface is refused as a wing-body junction. The body panels count in the "
+                           "mesh and work estimates and in the reported component loads.",
+        },
+    },
+    "required": ["surfaces"],
+    "additionalProperties": False,
+    "description": "Give exactly one of 'wing' (one surface) or 'aircraft' (several surfaces, with 'surfaces'). "
+                   "Several lifting surfaces with reference values and a moment reference point, with optional "
+                   "slender bodies clear of every lifting surface.",
+}
 
 
 def _obj(props: dict[str, Any], desc: str) -> dict[str, Any]:
@@ -2213,7 +2231,11 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "no profile drag), CD_pressure (the surface pressure integral), L_over_D = CL/CD, "
                        "CY, Cl, Cm and Cn, the trust score, and the execution dispatch record. "
                        "Check trust.drag_rating for CDi, CD and L/D. Ground effect "
-                       "is supported through flight_condition.h_m. Factorization work is N^3 / 3 operations "
+                       "is supported through flight_condition.h_m. Slender bodies are accepted in "
+                       "aircraft.bodies alone or clear of every lifting surface; a wing-body junction is "
+                       "refused. The body panels count in the N^3 / 3 work estimate and the mesh limit, and "
+                       "component_loads gives the force, the moment and the coefficients of each surface and "
+                       "body. Factorization work is N^3 / 3 operations "
                        f"for N solved panels (the full mesh with sideslip or an asymmetric surface). Refuses "
                        f"meshes above {MAX_PANEL_PANELS} half-mesh panels "
                        f"and calls above {int(MAX_PANEL_CALL_WORK):.0e} operations. Control surfaces are refused.",
@@ -2221,7 +2243,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
-                "aircraft": _AIRCRAFT_SCHEMA,
+                "aircraft": _PANEL_AIRCRAFT_SCHEMA,
                 "flight_condition": _PANEL_CONDITION_SCHEMA,
                 "n_chord": _int("Chordwise panel count per surface [-]. Default 40.", minimum=4, maximum=200),
                 "n_span": _int("Spanwise panels per semi-span [-]. Default 80.", minimum=4, maximum=400),
