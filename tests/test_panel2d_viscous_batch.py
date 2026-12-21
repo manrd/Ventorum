@@ -431,3 +431,44 @@ def test_float32_batch_above_the_floor_is_bit_identical(monkeypatch):
                (b.Cl, b.Cd, b.Cm, b.residual, b.iterations, b.reason)
         assert "Float32 tolerance floor" not in a.reason
         np.testing.assert_array_equal(a.transition_positions, b.transition_positions)
+
+
+def _numpy_backend_setup():
+    """Return a small 2D coupled setup for a direct numpy Newton solve."""
+    from ventorum.panel2d import coupling, vii
+
+    coords = airfoil("0012").repanel(n_panels=80).coords
+    return vii, vii.CaseSetup(coupling.build_coupling_system(coords, 2.0), 1e6, 9.0, (1.0, 1.0))
+
+
+@pytest.mark.slow
+def test_numpy_backend_float32_gets_the_tolerance_floor():
+    """The floor follows the dtype on the numpy backend: a numpy float32 caller gets the floor and the note."""
+    vii, setup = _numpy_backend_setup()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        res = vii.newton_solve([setup], [vii.initial_state(setup)], tol=1e-6, xp=np, dtype=np.float32)[0]
+    assert res.converged, res.reason
+    assert "Float32 tolerance floor" in res.reason
+
+
+@pytest.mark.slow
+def test_numpy_backend_float64_does_not_get_the_float32_floor(monkeypatch):
+    """The numpy float64 backend keeps the requested tolerance: no floor note and the bits stay under a changed floor."""
+    vii, setup = _numpy_backend_setup()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        one = vii.newton_solve([setup], [vii.initial_state(setup)], tol=1e-6, xp=np, dtype=np.float64)[0]
+        monkeypatch.setattr(vii, "FLOAT32_TOL_FLOOR", 1e3)
+        two = vii.newton_solve([setup], [vii.initial_state(setup)], tol=1e-6, xp=np, dtype=np.float64)[0]
+    assert one.converged and two.converged, (one.reason, two.reason)
+    assert "Float32 tolerance floor" not in one.reason and "Float32 tolerance floor" not in two.reason
+    assert (one.residual, one.iterations, one.linear_solves, one.reason, one.status) == \
+           (two.residual, two.iterations, two.linear_solves, two.reason, two.status)
+    out1 = vii.case_outputs(setup, one.state, one.ue)
+    out2 = vii.case_outputs(setup, two.state, two.ue)
+    assert (out1["Cl"], out1["Cd"], out1["Cm"]) == (out2["Cl"], out2["Cd"], out2["Cm"])
+    np.testing.assert_array_equal(one.ue, two.ue)
+    np.testing.assert_array_equal(one.state.x, two.state.x)
+    assert (one.state.i_s, one.state.drop, tuple(one.state.itr), one.state.panel) == \
+           (two.state.i_s, two.state.drop, tuple(two.state.itr), two.state.panel)

@@ -2193,7 +2193,9 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
     xp : module
         numpy or torch.
     device, dtype : optional
-        Torch device and dtype.
+        Torch device and dtype. The dtype selects the float32 tolerance
+        floor on every backend: a numpy caller with ``np.float32`` gets
+        the floor too.
     verbose : bool
         Print the residual history.
     omega0 : list of float, optional
@@ -2261,7 +2263,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
     """
     if int(lm_trials) != lm_trials or lm_trials < 1:
         raise ValueError(f"lm_trials must be an integer >= 1, got {lm_trials}.")
-    tol_eff, floor = _tol_with_floor(tol, dtype if xp is not np else None)
+    tol_eff, floor = _tol_with_floor(tol, dtype)
     controls = dict(tol=tol_eff, xp=xp, device=device, dtype=dtype, verbose=verbose, stall_window=stall_window,
                     stall_factor=stall_factor, divergence_factor=divergence_factor, lm_trials=lm_trials)
     results = _newton_iterations(setups, states, max_iter=max_iter, omega0=omega0, retry_window=retry_window, **controls)
