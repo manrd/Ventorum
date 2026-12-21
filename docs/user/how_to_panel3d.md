@@ -457,7 +457,9 @@ refinement step (the residual is reported in
 CPU: rough single-run timings on a shared machine (one solve per point, so
 the ratios are not reproducible) showed no GPU gain in float64 at 100, 360
 and 1360 panels, because the host strip work dominates; only the smallest
-float32 case was faster on the GPU. Use "gpu" only when the panel solves
+float32 case was faster on the GPU. An explicit global `gpu` device setting
+(`ventorum.gpu.set_device("gpu")`) runs the panel responses on the GPU, as
+the steady panel solve does. Use "gpu" only when the panel solves
 dominate on your case.
 
 This example uses a coarse span mesh. The speed sets the chord Reynolds
@@ -542,9 +544,11 @@ before a trip. The trip model omits the drag of the roughness itself.
   [coupling equations and limits](../theory/viscous_coupling.md#strip-displacement-feedback).
 
 `panel_backend="auto"` keeps the CPU for V2, because the strip layers and
-the field updates run on the host in float64. `panel_backend="gpu"` runs
-the panel source solves on the device. `details["dispatch"]["reason"]`
-states the device and why. Allow extra memory for a dense response matrix.
+the field updates run on the host in float64. An explicit global `gpu`
+device setting (`ventorum.gpu.set_device("gpu")`) runs the panel responses
+on the device, and `panel_backend="gpu"` does too.
+`details["dispatch"]["reason"]` states the device and why. Allow extra
+memory for a dense response matrix.
 Its row count and column count each equal the sum of the body and viscous
 wake panel counts.
 

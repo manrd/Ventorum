@@ -665,7 +665,7 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
 - Alpha-correction coupling: `ventorum.viscous.alpha_correction.solve_viscous`, `strip_reynolds_number`.
 - Parasite-drag build-up: `ventorum.aero.parasite.parasite_drag`, `DragComponent`, `flat_plate_cf`, `form_factor_lifting`, `form_factor_body`, `wetted_area_lifting_surface`.
 - V1 can solve the influence systems on the CPU or GPU. The CPU reads the section polars and solves the strip equations. See [V1 precision and refinement](viscous_alpha_correction.md#hardware).
-- V2 runs the strip equations on the host in float64. The panel responses use the selected device: CPU float64, or the GPU (float64 LU factors, or float32 factors with one float64 refinement step). The automatic choice keeps the CPU, because the host strip work outweighs the device solve at the measured sizes (see the user guide).
+- V2 runs the strip equations on the host in float64. The panel responses use the selected device: CPU float64, or the GPU (float64 LU factors, or float32 factors with one float64 refinement step). The automatic choice keeps the CPU, because the host strip work outweighs the device solve at the measured sizes (see the user guide). An explicit global `gpu` device setting (`ventorum.gpu.set_device("gpu")`) runs the panel responses on the GPU, as the steady panel solve does.
 
 ## Verification
 

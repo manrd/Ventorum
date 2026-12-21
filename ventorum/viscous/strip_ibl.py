@@ -716,6 +716,7 @@ class _StripCoupling(_PanelCoupling):
         self.operator = None
         self.operator_key = None
         self.panel_solver = None
+        self.auto_backend = False
 
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Build the V1 cut sections without a polar target or angle response."""
@@ -899,9 +900,15 @@ class _StripCoupling(_PanelCoupling):
                 + d["dispatch"]["reason"]
             )
         else:
+            reason = d["dispatch"]["reason"]
+            if self.auto_backend:
+                # The user kept panel_backend="auto"; name it in the reason.
+                label = f"panel_backend setting is {_auto_cpu_backend()[0]}"
+                if reason.startswith(label):
+                    reason = "panel_backend setting is auto; V2 keeps the CPU for auto" + reason[len(label):]
             d["dispatch"]["reason"] = (
                 "V2 uses CPU float64 because the strip layers and the field updates run on the host. "
-                + d["dispatch"]["reason"]
+                + reason
             )
         totals.trust = trust.evaluate_aerodynamic_trust(
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
@@ -950,12 +957,18 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
         for sec in surf.sections:
             if sec.shape is None:
                 raise InputError(f"V2 needs a section shape on surface {surf.name}.")
-    if _option(settings, "panel_backend", "auto", _BACKEND_OPTIONS) == "auto":
+    from ventorum import gpu
+
+    requested = _option(settings, "panel_backend", "auto", _BACKEND_OPTIONS)
+    if requested == "auto" and gpu.get_device() != "gpu":
         # The strip layers and the field updates run on the host. The automatic
-        # device choice keeps the CPU (see the dispatch reason).
+        # device choice keeps the CPU (see the dispatch reason). An explicit
+        # global gpu device setting is followed, as the steady panel solve does.
         settings = replace(settings, panel_backend=_auto_cpu_backend()[0])
     solver = make_solver("panel3d")
-    solver._viscous_coupling = _StripCoupling(ncrit, tuple(xtr), max_iter, tol, relaxation, base_drag)
+    coupling = _StripCoupling(ncrit, tuple(xtr), max_iter, tol, relaxation, base_drag)
+    coupling.auto_backend = requested == "auto"
+    solver._viscous_coupling = coupling
     try:
         return solver.solve(aircraft, cases[0] if single else cases, settings)
     finally:

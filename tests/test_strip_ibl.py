@@ -638,6 +638,16 @@ def test_cpu_dispatch_reason_states_the_host_work():
     assert "unavailable" not in reason
 
 
+def test_auto_backend_reason_states_auto():
+    """With panel_backend auto, V2 keeps the CPU and the reason names auto."""
+    r = _solve(settings=replace(GRID, n_panels=2, n_chord=20, panel_backend="auto"))
+    assert r.converged, r.details["notes"]
+    dispatch = r.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "panel_backend setting is auto" in dispatch["reason"]
+    assert "panel_backend setting is numba" not in dispatch["reason"]
+
+
 def test_strip_solver_markers_do_not_leak(monkeypatch):
     """The V2 markers on the panel solver are cleared when the solve ends."""
     from ventorum.viscous import strip_ibl
