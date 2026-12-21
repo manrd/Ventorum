@@ -15,13 +15,17 @@ Axial stations
 The base distribution is a cosine (clustered at the nose and the tail) or a
 uniform distribution over the body length, with ``n_rings`` intervals. The
 stations of the body input are always kept, because the width and the height
-are only piecewise linear between them. So a body with many input stations
-gets at least one ring per station, and ``n_rings`` counts the base intervals
-only. Next to a pointed end, an interval of the zone where the section still
-grows away from the tip is split while its aspect ratio is above
-``_TIP_BAND_ASPECT``: at a cone tip the cosine step shrinks like 1 / n while
-the circumference shrinks like 1 / n, and without the split the last rings
-would be very long and thin.
+are only piecewise linear between them, except that stations closer than
+``_STATION_MERGE_REL`` times the body length are merged into one ring. Such
+a band has an axial length far below its circumferential size (an aspect
+ratio above 1e7 for a gap of 1e-9 of the length), and its influence matrix
+amplifies round-off. The first and the last station are always kept. So a
+body with many input stations gets at least one ring per station, and
+``n_rings`` counts the base intervals only. Next to a pointed end, an interval
+of the zone where the section still grows away from the tip is split while
+its aspect ratio is above ``_TIP_BAND_ASPECT``: at a cone tip the cosine step
+shrinks like 1 / n while the circumference shrinks like 1 / n, and without
+the split the last rings would be very long and thin.
 
 Circumferential nodes
 ---------------------
@@ -107,6 +111,12 @@ _TIP_SPLIT_LIMIT = 40
 _SPACING_OPTIONS = ("cosine", "uniform")
 #: Relative tolerance [-] that decides a plateau of the section size.
 _SIZE_PLATEAU = 1e-9
+#: Smallest station spacing as a fraction of the body length [-]. Two
+#: stations closer than this are merged into one ring. A band below 1e-6 of
+#: the body length has an aspect ratio above about 1e4 at the default ring
+#: count (the axial step is far below the circumferential edge) and gives
+#: near-degenerate panels that amplify round-off in the influence matrix.
+_STATION_MERGE_REL = 1e-6
 
 
 def _section_axes(body: SlenderBody, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -203,6 +213,40 @@ def _ellipse_perimeter(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.pi * (3.0 * (a + b) - np.sqrt((3.0 * a + b) * (a + 3.0 * b)))
 
 
+def _merge_near_stations(stations: np.ndarray, tolerance: float) -> np.ndarray:
+    """Return sorted stations [m] with near-coincident stations merged.
+
+    The first and the last station are always kept. An interior station is
+    dropped when it is no more than *tolerance* [m] from the previous kept
+    station or from the last station.
+
+    Parameters
+    ----------
+    stations : numpy.ndarray
+        Stations [m] in any order.
+    tolerance : float
+        Smallest kept spacing [m], non-negative.
+
+    Returns
+    -------
+    numpy.ndarray
+        Increasing stations [m].
+    """
+    values = np.unique(np.asarray(stations, dtype=float))
+    if values.size <= 2:
+        return values
+    keep = [float(values[0])]
+    for value in values[1:-1]:
+        value = float(value)
+        if value - keep[-1] <= tolerance:
+            continue
+        if float(values[-1]) - value <= tolerance:
+            continue
+        keep.append(value)
+    keep.append(float(values[-1]))
+    return np.asarray(keep, dtype=float)
+
+
 def _axial_stations(body: SlenderBody, n_rings: int, spacing: str) -> tuple[np.ndarray, bool, bool]:
     """Return the ring stations [m] and the pointed flags of the two ends.
 
@@ -236,7 +280,10 @@ def _axial_stations(body: SlenderBody, n_rings: int, spacing: str) -> tuple[np.n
     stations_at = np.asarray(body.x, dtype=float)
     for value in stations_at:
         stations[np.abs(stations - value) <= 1e-9 * max(x1 - x0, 1.0)] = value
-    stations = np.unique(np.concatenate([stations, stations_at[1:-1]]))
+    stations = _merge_near_stations(
+        np.concatenate([stations, stations_at[1:-1]]),
+        _STATION_MERGE_REL * (x1 - x0),
+    )
     a_end, b_end, _ = _section_axes(body, np.array([x0, x1]))
     pointed = []
     for a, b in ((a_end[0], b_end[0]), (a_end[1], b_end[1])):
@@ -456,7 +503,10 @@ def mesh_body(
     if tail_pointed:
         caps.extend(_cap_stations(body, float(body.x[-1]), stations[-1]))
     if caps:
-        stations = np.unique(np.concatenate([stations, np.asarray(caps, dtype=float)]))
+        stations = _merge_near_stations(
+            np.concatenate([stations, np.asarray(caps, dtype=float)]),
+            _STATION_MERGE_REL * (float(body.x[-1]) - float(body.x[0])),
+        )
     a_sec, b_sec, z_sec = _section_axes(body, stations)
 
     origin, axes = body._frame()

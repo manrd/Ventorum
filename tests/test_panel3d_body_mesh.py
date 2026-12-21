@@ -442,3 +442,25 @@ def test_combine_panel_meshes_offsets():
     assert combined.wake_edges.shape == (0, 4)
     with pytest.raises(ValueError):
         combine_panel_meshes([])
+
+
+def test_body_mesh_merges_near_coincident_stations():
+    """Check that near-coincident body stations are merged before the rings are built.
+
+    Two stations 1e-9 m apart would give a band with an aspect ratio above
+    1e8. The builder merges stations closer than the relative tolerance of
+    the body length and keeps one ring per group.
+    """
+    close = SlenderBody(
+        x=[0.0, 4.0, 4.0 + 1e-9, 8.0],
+        width=[0.0, 1.0, 1.0, 0.0],
+        height=[0.0, 1.0, 1.0, 0.0],
+    )
+    reference = SlenderBody(x=[0.0, 4.0, 8.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0])
+    mesh = mesh_body(close)
+    ref = mesh_body(reference)
+    assert mesh.panels.shape[0] == ref.panels.shape[0]
+    info = check_mesh(mesh)
+    assert info["watertight"]
+    assert info["outward"]
+    assert info["max_aspect_ratio"] <= 60.0
