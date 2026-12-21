@@ -414,18 +414,29 @@ def _auto_cpu_backend() -> tuple[str, str]:
 
     The compiled Numba kernels agree with the numpy reference kernels to
     round-off and run on all kernel threads, so "auto" uses them on the
-    CPU. Without Numba it uses the numpy reference kernels.
+    CPU. Without Numba it uses the numpy reference kernels. A machine
+    profile can choose the Tenuon backend for the CPU panel kernels after
+    the tuner parity check; its record must be valid for the current
+    Tenuon capability set.
 
     Returns
     -------
     tuple of str
-        ("numba", "; CPU kernels: numba") or ("numpy", "; CPU kernels:
-        numpy (Numba is not available)").
+        ("numba", "; CPU kernels: numba"), ("tenuon", "; CPU kernels:
+        tenuon") or ("numpy", "; CPU kernels: numpy (Numba is not
+        available)").
     """
     try:
         import numba  # noqa: F401
     except ImportError:
         return "numpy", "; CPU kernels: numpy (Numba is not available)"
+    from ventorum.hardware.profile import tuned_setting
+
+    if tuned_setting("panel3d_cpu", "backend", default=None) == "tenuon":
+        from ventorum.utils import tenuon_parity as _tup
+
+        if _tup.tuned_tenuon_allowed():
+            return "tenuon", "; CPU kernels: tenuon"
     return "numba", "; CPU kernels: numba"
 
 

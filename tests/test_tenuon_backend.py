@@ -1321,3 +1321,176 @@ def test_tenuon_vjp_backend_selection_and_default(fresh_probe, monkeypatch):
     finally:
         K.set_vjp_backend(old)
 
+
+def test_tenuon_tuner_gate_and_pick_order(fresh_probe):
+    """The tuner gate runs the parity check once and records it; ties go to Numba."""
+    _require_tenuon()
+    from ventorum.hardware import tuner
+
+    tuner.reset_tenuon_gate()
+    try:
+        gate = tuner._tenuon_gate(refresh=True)
+        assert gate["available"] and gate["parity_ok"]
+        assert gate["version"] == tp.probe().version
+        assert gate["capability_key"] == tp.probe().capability_key
+        assert set(gate["max_rel"]) == set(tup.check_names())
+        assert all(value <= gate["tolerance"][name] for name, value in gate["max_rel"].items())
+        assert gate["reason"] is None
+        assert tuner._tenuon_ok()
+        assert tuner._tenuon_gate() is gate
+        assert "tenuon" in tuner._available_backends()
+        settings_entry, measurements_entry = tuner._tenuon_profile_keys(gate)
+        assert settings_entry["parity_ok"] is True
+        assert settings_entry["capability_key"] == gate["capability_key"]
+        assert settings_entry["checks"] == gate["checks"]
+        assert measurements_entry["max_rel"] == gate["max_rel"]
+    finally:
+        tuner.reset_tenuon_gate()
+
+    # Equal times and wins within the 3 % tie window keep Numba first.
+    assert tuner._pick_backend({"numba": 1.0, "tenuon": 1.0, "numpy": 10.0}) == "numba"
+    assert tuner._pick_backend({"numba": 1.01, "tenuon": 1.0, "numpy": 10.0}) == "numba"
+    assert tuner._pick_backend({"numba": 1.03, "tenuon": 1.0, "numpy": 10.0}) == "numba"
+    # More than 3 % faster selects Tenuon; Cython stays before Tenuon too.
+    assert tuner._pick_backend({"numba": 1.04, "tenuon": 1.0, "numpy": 10.0}) == "tenuon"
+    assert tuner._pick_backend({"numba": 2.0, "cython": 1.8, "tenuon": 1.0, "numpy": 10.0}) == "tenuon"
+
+
+def test_tenuon_tuner_gate_failure_excludes_tenuon(fresh_probe, monkeypatch):
+    """A failed parity check excludes Tenuon from the tuner and records the reason."""
+    _require_tenuon()
+    from ventorum.hardware import tuner
+
+    def failing_run():
+        result = tp.probe()
+        names = tup.check_names()
+        return {
+            "version": result.version,
+            "capability_key": result.capability_key,
+            "parity_ok": False,
+            "checks": names,
+            "max_rel": {**{name: 0.0 for name in names}, "vortex.tensor": 1.0},
+            "tolerance": {name: 1e-12 for name in names},
+            "failed": {"panel3d.kernels": "RuntimeError: boom"},
+            "seconds": 0.0,
+        }
+
+    tuner.reset_tenuon_gate()
+    monkeypatch.setattr(tup, "run_parity_check", failing_run)
+    try:
+        gate = tuner._tenuon_gate(refresh=True)
+        assert gate["available"] and not gate["parity_ok"]
+        assert "vortex.tensor" in gate["reason"]
+        assert "panel3d.kernels" in gate["reason"]
+        assert "bodies.line_velocity" not in gate["reason"]
+        assert "tenuon" not in tuner._available_backends()
+    finally:
+        tuner.reset_tenuon_gate()
+        tup.reset_cache()
+
+
+def test_tenuon_tuner_gate_hidden_package(fresh_probe, monkeypatch):
+    """With Tenuon hidden the tuner gate reports unavailable and never selects Tenuon."""
+    from ventorum.hardware import tuner
+
+    monkeypatch.setitem(sys.modules, "tenuon", None)
+    monkeypatch.setitem(sys.modules, "tenuon.ops", None)
+    monkeypatch.setitem(sys.modules, "tenuon._tenuon", None)
+    tuner.reset_tenuon_gate()
+    tp.reset()
+    try:
+        gate = tuner._tenuon_gate(refresh=True)
+        assert not gate["available"] and not gate["parity_ok"]
+        assert "not available" in gate["reason"]
+        assert "tenuon" not in tuner._available_backends()
+    finally:
+        tuner.reset_tenuon_gate()
+        tp.reset()
+
+
+def test_tenuon_panel3d_cpu_choice_uses_tie_rule(monkeypatch):
+    """The panel3d CPU tuner step chooses Tenuon only when more than 3 % faster on every mesh."""
+    from ventorum.hardware import tuner
+
+    monkeypatch.setattr(tuner, "_tenuon_ok", lambda: True)
+    monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2), (3, 2)])
+    monkeypatch.setattr(tuner, "_PANEL3D_REPEATS", 1)
+
+    def fake_workload(n_span, n_chord, backend, precision):
+        mesh = SimpleNamespace(panels=list(range(n_span * n_chord)))
+
+        def run():
+            return backend
+
+        run.backend = backend
+        return mesh, run
+
+    monkeypatch.setattr(tuner, "_panel3d_workload", fake_workload)
+    times = {"numba": 1.0, "tenuon": 0.5}
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: times[fn.backend])
+    lines = []
+    choice, meas = tuner._measure_panel3d_cpu(False, lines.append)
+    assert choice == "tenuon" and meas["choice"] == "tenuon"
+    assert meas["n"] == [4, 6]
+    assert meas["numba_s"] == [1.0, 1.0] and meas["tenuon_s"] == [0.5, 0.5]
+    times["tenuon"] = 0.98  # 2 % faster: inside the tie window, Numba stays
+    choice2, _ = tuner._measure_panel3d_cpu(False, lines.append)
+    assert choice2 == "numba"
+    assert tuner._measure_panel3d_cpu(True, lines.append) == (None, {"skipped": "quick mode"})
+
+
+def test_tenuon_stale_profile_entry_without_parity_record_falls_back(fresh_probe, monkeypatch, tmp_path):
+    """A tuned tenuon entry without a valid parity record and capability set is ignored."""
+    _require_tenuon()
+    from ventorum.aero import vortex as V
+    from ventorum.hardware import profile as prof
+    from ventorum.hardware import tuner
+    from ventorum.hardware.detector import get_machine_fingerprint
+    from ventorum.sensitivity import kernels as K
+    from ventorum.solvers import panel3d as sp
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    fp = get_machine_fingerprint()
+    tuned = {k: "tenuon" for k in V.KERNELS}
+    base = {"schema": prof.SCHEMA_VERSION, "fingerprint": fp}
+    prof.save_profile({**base, "settings": {
+        "kernels": {"small": tuned}, "grad_vjp": {"small": {"cpu": "tenuon"}},
+        "panel3d_cpu": {"backend": "tenuon"},
+    }})
+    prof.reset_profile_cache()
+    try:
+        assert V.kernel_backend_for("tensor") != "tenuon"
+        assert "tenuon" not in {V.kernel_backend_for(k) for k in V.KERNELS}
+        assert K.resolve("auto", "cpu", 160)[1] == K.default_backend("cpu")
+        assert sp._auto_cpu_backend()[0] == "numba"
+
+        tuner.reset_tenuon_gate()
+        gate = tuner._tenuon_gate(refresh=True)
+        assert gate["parity_ok"]
+        settings_entry, measurements_entry = tuner._tenuon_profile_keys(gate)
+        prof.save_profile({**base,
+            "settings": {
+                "kernels": {"small": tuned}, "grad_vjp": {"small": {"cpu": "tenuon"}},
+                "panel3d_cpu": {"backend": "tenuon"}, "tenuon": settings_entry,
+            },
+            "measurements": {"tenuon": measurements_entry},
+        })
+        prof.reset_profile_cache()
+        assert all(V.kernel_backend_for(k) == "tenuon" for k in V.KERNELS)
+        assert K.resolve("auto", "cpu", 160)[1] == "tenuon"
+        assert sp._auto_cpu_backend() == ("tenuon", "; CPU kernels: tenuon")
+
+        # A record of another capability set (for example after a Tenuon update) is not valid.
+        stale = dict(settings_entry)
+        stale["capability_key"] = "0000000000000000"
+        prof.save_profile({**base, "settings": {
+            "kernels": {"small": tuned}, "panel3d_cpu": {"backend": "tenuon"}, "tenuon": stale,
+        }})
+        prof.reset_profile_cache()
+        assert V.kernel_backend_for("tensor") != "tenuon"
+        assert sp._auto_cpu_backend()[0] == "numba"
+    finally:
+        prof.reset_profile_cache()
+        tuner.reset_tenuon_gate()
+        tup.reset_cache()
