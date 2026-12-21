@@ -350,3 +350,53 @@ def test_body_exact_pitched_clearance_in_ground_effect():
     with pytest.raises(GroundStrikeError, match="Sphere") as exc:
         vt.analyze(ac, condition=strike, settings=_settings())
     assert "clearance" in str(exc.value).lower()
+
+
+# --------------------------------------------------------------------------
+# Item 5: GPU parity of the body cases (6 GB card)
+# --------------------------------------------------------------------------
+
+def _need_cuda(min_free_mb: int = 512):
+    """Return torch on a CUDA GPU with the panel kernels and enough free memory."""
+    torch = pytest.importorskip("torch")
+    from ventorum import gpu as _vgpu
+
+    if not _vgpu.has_kernels("panel3d"):
+        pytest.skip(_vgpu.kernels_reason("panel3d"))
+    if not torch.cuda.is_available():
+        pytest.skip("A CUDA GPU is not available.")
+    free = int(torch.cuda.mem_get_info()[0])
+    if free < min_free_mb * 2**20:
+        pytest.skip(f"Only {free / 2**20:.0f} MiB free on the shared GPU; the body GPU test needs {min_free_mb} MiB.")
+    return torch
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision,tol", [("float32", 1e-6), ("float64", 1e-10)])
+@pytest.mark.parametrize("case", ["body", "wing_body"])
+def test_gpu_body_cases_parity(case, precision, tol):
+    """The GPU body solves match the numpy CPU reference in float32 and float64."""
+    _need_cuda()
+    from ventorum import gpu
+
+    body = _body()
+    if case == "body":
+        ac = _aircraft([], [body], **_body_references())
+    else:
+        ac = _aircraft([_wing(z=1.5)], [body])
+    cond = _condition()
+    ref = vt.analyze(ac, condition=cond, settings=_settings(panel_backend="numpy"))
+    old_device, old_precision = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision(precision)
+        result = vt.analyze(ac, condition=cond, settings=_settings(panel_backend="gpu"))
+    finally:
+        gpu.set_device(old_device)
+        gpu.set_precision(old_precision)
+    dispatch = result.details["dispatch"]
+    assert dispatch["backend"] == "gpu" and dispatch["device"] == "gpu"
+    assert dispatch["dtype"] == precision
+    assert abs(result.totals.CL - ref.totals.CL) <= tol
+    assert "component_loads" in result.details
+    assert abs(result.totals.Cm - ref.totals.Cm) <= max(10.0 * tol, 1e-12)
