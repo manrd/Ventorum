@@ -210,12 +210,14 @@ def _refuse_fixed_control_points(lattice: Any) -> None:
     if np.all(np.abs(ratio - 1.0) <= 1e-12):
         return
     low, high = float(np.min(ratio)), float(np.max(ratio))
+    low_dev, high_dev = low - 1.0, high - 1.0
     raise GradientScopeError(
         "The V1 adjoint does not support fixed_control_points=True with a section lift slope "
-        f"other than 2 pi (a0/(2 pi) from {low:.6g} to {high:.6g}): the coupling assembles the "
-        "raw influence matrix while the fixed-point reference model recomputes the control "
-        "points from the section slope, so the adjoint would not be the derivative of the "
-        "production matrix. Use fixed_control_points=False or a section slope of 2 pi.")
+        f"other than 2 pi (a0/(2 pi) from {low:.6g} to {high:.6g}, ratio minus 1 from "
+        f"{low_dev:.6g} to {high_dev:.6g}): the coupling assembles the raw influence matrix "
+        "while the fixed-point reference model recomputes the control points from the section "
+        "slope, so the adjoint would not be the derivative of the production matrix. Use "
+        "fixed_control_points=False or a section slope of 2 pi.")
 
 
 def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ...]) -> None:

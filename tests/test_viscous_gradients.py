@@ -537,6 +537,23 @@ def test_fixed_control_points_with_other_slope_is_refused() -> None:
                      polars=make_slope_polar(), tol=1e-13)
 
 
+def test_fixed_control_points_refusal_shows_small_deviation() -> None:
+    """The fixed-control-point refusal prints the small deviation from 2 pi."""
+    settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
+                           fixed_control_points=True)
+    wing = make_wing()
+    for section in wing.sections:
+        section.airfoil = LinearAirfoil(a0=2.0 * np.pi * (1.0 + 1.0e-9))
+    with pytest.raises(GradientScopeError, match="fixed_control_points") as info:
+        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                     outputs=("CL",), wrt=("alpha",), coupling="v1",
+                     polars=make_slope_polar(), tol=1e-13)
+    message = str(info.value)
+    assert "from 1 to 1" not in message
+    assert "ratio minus 1" in message
+    assert "1e-09" in message
+
+
 @pytest.mark.slow
 def test_fixed_control_points_default_slope_matches_central_differences() -> None:
     """Fixed control points with the default 2 pi section slope match central differences."""
