@@ -1057,8 +1057,7 @@ angles. A strip that reads an interval with a flagged end gets the
 penalty of the polar range rule at the UNRELIABLE level (0.30 times the
 larger fraction of span or absolute lift), or a rating one step lower at
 a smaller level. A `PolarTable` keeps the loads of the flagged angles but
-not the rating. An array result has
-`details = {}` when no angle has details, and one dict per angle otherwise.
+not the rating.
 
 The check finds a second solution only when the tried route reaches it.
 It cannot prove that a solution is unique.
