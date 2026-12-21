@@ -415,7 +415,7 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     # float64 (the host check is not the right limit for a GPU solve).
     from ventorum.utils.validation import check_solve_memory
 
-    check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision)
+    check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision, batch=K > 1)
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)

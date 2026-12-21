@@ -80,6 +80,50 @@ def test_lattice_warning_at_the_real_work_space(monkeypatch, solver, symmetry):
     assert warned and f"{work} bytes" in str(warned[0].message)
 
 
+def test_linear_single_solve_and_batch_use_their_own_matrix_count(monkeypatch):
+    """A single linear solve counts 4 matrices; the batch path counts 7.
+
+    The single solve holds the velocity tensor (3 arrays of n by n values)
+    and its system matrix (1). The batch path holds 7 matrices per case (the
+    measured 56 bytes per unknown squared of core._llt_batch_case_bytes).
+    The check at limits of 4 to 7 matrices must follow the path: the single
+    solve warns only below 4 and the batch only below 7.
+    """
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver("linear")
+    rp = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, condition, None, rp)
+    n_unknowns = core._unknown_map(lattice, condition, None, True).n
+    S, b, c = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
+    matrix = 8 * n_unknowns * n_unknowns
+
+    def single():
+        return solver.solve_lattice(lattice, condition, settings, S, b, c, ref_point=rp)
+
+    def batch():
+        return solver.solve_batch(lattice, [condition], settings, S, b, c, ref_point=rp)
+
+    for limit_matrices in range(4, 8):
+        result, warned = _run_patched(monkeypatch, limit_matrices * matrix, single)
+        assert result.converged
+        assert not warned, f"single solve warned at {limit_matrices} matrices"
+    result, warned = _run_patched(monkeypatch, 4 * matrix - 1, single)
+    assert result.converged
+    assert warned and f"{4 * matrix} bytes" in str(warned[0].message)
+    assert validation.dense_work_bytes(n_unknowns, "linear") == 4 * matrix
+
+    for limit_matrices in range(4, 7):
+        result, warned = _run_patched(monkeypatch, limit_matrices * matrix, batch)
+        assert warned and f"{7 * matrix} bytes" in str(warned[0].message), f"batch silent at {limit_matrices}"
+    result, warned = _run_patched(monkeypatch, 7 * matrix, batch)
+    assert not warned, "batch warned at 7 matrices"
+    assert validation.dense_work_bytes(n_unknowns, "linear", batch=True) == 7 * matrix
+
+
 @pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
 def test_lattice_estimate_uses_the_folded_unknowns(monkeypatch, solver):
     """With symmetry the estimate uses the unknowns after folding, not the panels.
