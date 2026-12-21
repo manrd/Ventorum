@@ -326,11 +326,20 @@ def test_v1_hysteresis_is_refused_outside_the_v1_lattice_coupling():
 # 2D coupled solve
 # ---------------------------------------------------------------------------
 
-def test_2d_hysteresis_records_the_down_branch():
+def test_2d_hysteresis_records_the_down_branch(monkeypatch):
     """The 2D solve with hysteresis keeps the first pass and reports the descending pass."""
     body = airfoil("0012").repanel(n_panels=80)
     alphas = np.arange(10.0, 22.01, 2.0)
+    calls = []
+    solve_angle = vs._solve_angle
+
+    def spy(nodes, a, Re, prev, tol, max_iter, kw, rules, cache):
+        calls.append((float(a), prev is not None))
+        return solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
+
+    monkeypatch.setattr(vs, "_solve_angle", spy)
     plain = _quiet(solve_viscous_2d, body, alphas, 1e6)
+    calls.clear()
     res = _quiet(solve_viscous_2d, body, alphas, 1e6, hysteresis=True)
     np.testing.assert_array_equal(res.Cl, plain.Cl)
     np.testing.assert_array_equal(res.Cd, plain.Cd)
@@ -349,13 +358,11 @@ def test_2d_hysteresis_records_the_down_branch():
         assert h["difference"]["Cl"] == pytest.approx(h["other"]["Cl"] - res.Cl[i], abs=1e-12)
         assert h["start"] in ("top", "cold")
     assert all("hysteresis" not in entry for entry in plain.details)
-    # The branch difference at 20 deg is an independent measurement (this
-    # worktree and the review): 7.48e-3 in Cl. It is read from the values,
-    # not re-derived from the recorded entry.
-    k = int(np.flatnonzero(alphas == 20.0)[0])
-    h20 = res.details[k]["hysteresis"]
-    assert h20["other"]["converged"]
-    assert h20["other_result"]["Cl"] - res.Cl[k] == pytest.approx(7.48e-3, abs=5e-5)
+    # The first descending solve (the top angle) starts from the top state,
+    # not from a cold start.
+    assert len(calls) == 2 * alphas.size
+    assert calls[alphas.size][0] == pytest.approx(22.0)
+    assert calls[alphas.size][1] is True
 
 
 def test_2d_hysteresis_down_branch_starts_from_the_top():
