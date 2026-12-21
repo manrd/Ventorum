@@ -288,6 +288,21 @@ def test_polars_are_required() -> None:
                      vlm_settings(), outputs=("CL",), wrt=("alpha",), coupling="v1")
 
 
+def test_polars_without_coupling_raise_value_error() -> None:
+    """A polar given without a coupling raises a clear ValueError instead of being ignored."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    polar = make_stalling_polar()
+    with pytest.raises(ValueError, match="polars") as info:
+        vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",),
+                     polars=polar)
+    message = str(info.value)
+    assert "coupling" in message
+    assert "ignored" in message
+    with pytest.raises(ValueError, match="polars"):
+        vt.check_gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                           wrt=("alpha",), polars=polar)
+
+
 def tapered_swept_wing() -> LiftingSurface:
     """Return a tapered swept wing (AR about 8, 20 deg of leading-edge sweep)."""
     return LiftingSurface(

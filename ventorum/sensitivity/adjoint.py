@@ -2651,6 +2651,8 @@ def gradients(
         slope other than 2 pi is refused.
     polars : object, optional
         Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
+        Used only with ``coupling='v1'``; a non-None value without a coupling raises
+        ``ValueError``.
     decambering : str, optional
         Decambering mode of the V1 coupling: ``"one_variable"`` (default).
         ``"two_variable"``, ``"moment_only"`` and ``"fixed_lift"`` are refused
@@ -2674,6 +2676,11 @@ def gradients(
         the tolerance: the gradient would not match the reported result.
     """
     outs, ins = _check_names(outputs, wrt)
+    if coupling is None and polars is not None:
+        raise ValueError(
+            "The keyword 'polars' is used only by the V1 viscous coupling "
+            "(coupling='v1'). It was given without a coupling and would be ignored. "
+            "Set coupling='v1' or remove 'polars'.")
     if _is_panel3d(settings):
         # Stage B: the 3D panel adjoint of the flight-condition inputs. The
         # dispatch comes before the generic vector-output check: gradient_vjp
