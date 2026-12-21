@@ -249,7 +249,7 @@ def _check_parity(case_id: str, backend: str, device: str, precision: str) -> No
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
-@pytest.mark.parametrize("backend", ["numpy", "numba", "cython"])
+@pytest.mark.parametrize("backend", ["numpy", "numba", "cython", "tenuon"])
 @pytest.mark.parametrize("case_id", _CASE_IDS)
 def test_vjp_parity(case_id: str, backend: str, precision: str) -> None:
     """Each CPU VJP backend equals the PyTorch reference VJP (products and all input gradients)."""
@@ -258,6 +258,15 @@ def test_vjp_parity(case_id: str, backend: str, precision: str) -> None:
         pytest.skip("float64 only (see _FLOAT64_ONLY)")
     if backend == "cython":
         pytest.importorskip("ventorum.aero.vortex_vjp_cython")
+    if backend == "tenuon":
+        from ventorum.utils import tenuon as tp
+
+        result = tp.probe()
+        if not result.ok:
+            pytest.skip(f"Tenuon is not available: {result.error or ', '.join(result.missing)}")
+        from ventorum.utils import tenuon_parity as tup
+
+        tup.ensure_parity()
     _check_parity(case_id, backend, "cpu", precision)
 
 
@@ -458,7 +467,11 @@ def test_trefftz_vjp_backends_agree() -> None:
     args = (q, qn, p, gamma, d, rc2, tgrc2, sg, tg, True)
     want_f = ref.trefftz_forward(*args)
     want_g = ref.trefftz_vjp(*args, gw)
-    backends = ["numba"] + (["cython"] if K.available("cython", "cpu") else [])
+    backends = (
+        ["numba"]
+        + (["cython"] if K.available("cython", "cpu") else [])
+        + (["tenuon"] if K.available("tenuon", "cpu") else [])
+    )
     for backend in backends:
         _, _, tfwd, tvjp = K._cpu_impl(backend)
         assert float(np.max(np.abs(tfwd(*args) - want_f))) <= 1e-12 * float(np.max(np.abs(want_f)))
@@ -582,13 +595,17 @@ def _determinism_inputs() -> tuple[tuple, tuple]:
     return horseshoe, trefftz
 
 
-@pytest.mark.parametrize("backend", ["numba", "cython"])
+@pytest.mark.parametrize("backend", ["numba", "cython", "tenuon"])
 def test_vjp_bitwise_equal_for_any_thread_count(backend: str) -> None:
     """Regression: the CPU VJP gives bitwise the same arrays with 1 and N kernel threads."""
     import numba
 
     if not K.available(backend, "cpu"):
         pytest.skip(f"The {backend} VJP backend is not available.")
+    if backend == "tenuon":
+        from ventorum.utils import tenuon_parity as tup
+
+        tup.ensure_parity()
     n_max = int(numba.config.NUMBA_NUM_THREADS)
     if n_max < 2:
         pytest.skip("Numba has only one thread on this machine.")

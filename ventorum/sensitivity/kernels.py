@@ -8,9 +8,11 @@ points. This module gives them as PyTorch autograd functions whose forward
 pass and backward pass (the vector-Jacobian product, VJP) run in a compiled
 kernel backend:
 
-* ``"numba"``, ``"cython"`` and ``"numpy"`` on the CPU
-  (:mod:`ventorum.aero.vortex_vjp_numba`, :mod:`ventorum.aero.vortex_vjp_cython`
-  and the numpy reference :mod:`ventorum.aero.vortex_vjp`);
+* ``"numba"``, ``"cython"``, ``"tenuon"`` and ``"numpy"`` on the CPU
+  (:mod:`ventorum.aero.vortex_vjp_numba`, :mod:`ventorum.aero.vortex_vjp_cython`,
+  the optional :mod:`ventorum.aero.vortex_vjp_tenuon` and the numpy reference
+  :mod:`ventorum.aero.vortex_vjp`); Tenuon is never a default: it is used only
+  when forced or selected by the tuner after its parity record;
 * ``"warp"`` on a CUDA GPU (:mod:`ventorum.gpu.vjp_kernels`, NVIDIA Warp,
   float32 and float64);
 * ``"torch_kernels"`` on any PyTorch GPU, CUDA or ROCm
@@ -46,7 +48,10 @@ except ImportError:  # pragma: no cover - torch is optional
     torch = None  # type: ignore[assignment]
     _HAVE_TORCH = False
 
-CPU_BACKENDS = ("numba", "cython", "numpy")
+CPU_BACKENDS = ("numba", "cython", "tenuon", "numpy")
+#: Default preference order of :func:`default_backend`; Tenuon is never a default.
+DEFAULT_CPU_BACKENDS = ("numba", "cython", "numpy")
+TUNABLE_CPU_BACKENDS = CPU_BACKENDS
 GPU_BACKENDS = ("warp", "torch_kernels")
 BACKENDS = CPU_BACKENDS + GPU_BACKENDS + ("torch",)
 METHODS = ("auto", "kernels", "reference")
@@ -57,10 +62,15 @@ _forced: str | None = None
 def set_vjp_backend(name: str | None) -> None:
     """Force the VJP backend of ``method="auto"`` and ``"kernels"``; None removes the force.
 
+    A manual ``"tenuon"`` choice needs the optional Tenuon package and a valid
+    parity record on this machine; without a record the parity check runs
+    once and is recorded, and a failed check raises ``ValueError`` with the
+    measured errors.
+
     Parameters
     ----------
     name : str or None
-        One of ``"numba"``, ``"cython"``, ``"numpy"``, ``"warp"``,
+        One of ``"numba"``, ``"cython"``, ``"tenuon"``, ``"numpy"``, ``"warp"``,
         ``"torch_kernels"``, ``"torch"``, or None.
     """
     global _forced
@@ -70,6 +80,13 @@ def set_vjp_backend(name: str | None) -> None:
     key = str(name).lower()
     if key not in BACKENDS:
         raise ValueError(f"Unknown VJP backend {name!r}; use one of {BACKENDS} or None.")
+    if key == "tenuon":
+        from ventorum.utils import tenuon as _tp
+        from ventorum.utils import tenuon_parity as _tup
+
+        if not _tp.available():
+            raise ValueError("The tenuon VJP backend needs the tenuon package.")
+        _tup.ensure_parity()
     _forced = key
 
 
@@ -96,6 +113,10 @@ def available(backend: str, device: Any = "cpu") -> bool:
             return bool(nb.HAVE_NUMBA)
         if backend == "cython":
             return _cython() is not None
+        if backend == "tenuon":
+            from ventorum.utils import tenuon as _tp
+
+            return bool(_tp.available())
         return False
     if backend == "warp":
         return _warp_ok()
@@ -137,9 +158,10 @@ def _torch_gpu_ok() -> bool:
 def default_backend(device: Any) -> str:
     """Return the built-in default VJP backend of *device*.
 
-    Numba on the CPU (else Cython, else numpy). On the GPU the kernels of
-    the backend that :func:`ventorum.gpu.kernel_backend` selects for the
-    ``"vjp"`` family: ``"warp"`` (NVIDIA Warp) or ``"torch_kernels"``;
+    Numba on the CPU (else Cython, else numpy). Tenuon is never the default:
+    it is used only when forced or when the tuner selects it. On the GPU the
+    kernels of the backend that :func:`ventorum.gpu.kernel_backend` selects
+    for the ``"vjp"`` family: ``"warp"`` (NVIDIA Warp) or ``"torch_kernels"``;
     without GPU kernels the PyTorch reference copy (``"torch"``).
     """
     if _device_key(device) == "gpu":
@@ -153,7 +175,7 @@ def default_backend(device: Any) -> str:
         if kb == "torch" and _torch_gpu_ok():
             return "torch_kernels"
         return "torch"
-    for b in CPU_BACKENDS:
+    for b in DEFAULT_CPU_BACKENDS:
         if available(b, "cpu"):
             return b
     return "numpy"
@@ -204,6 +226,11 @@ def resolve(method: str, device: Any, n_panels: int | None = None) -> tuple[str,
     backend = forced
     if backend is None:
         tuned = tuned_backend(device, n_panels)
+        if tuned == "tenuon":
+            from ventorum.utils import tenuon_parity as _tup
+
+            if not _tup.tuned_tenuon_allowed():
+                tuned = None
         if tuned is not None and available(tuned, device):
             backend = tuned
     if backend is None:
@@ -360,6 +387,10 @@ def _cpu_impl(backend: str):  # type: ignore[no-untyped-def]
         return fwd, vjp, tfwd, tvjp
     if backend == "cython":
         return _cython_impl()
+    if backend == "tenuon":
+        from ventorum.aero import vortex_vjp_tenuon as tn
+
+        return tn.horseshoe_forward, tn.horseshoe_vjp, tn.trefftz_forward, tn.trefftz_vjp
     raise ValueError(f"Unknown CPU VJP backend {backend!r}.")
 
 

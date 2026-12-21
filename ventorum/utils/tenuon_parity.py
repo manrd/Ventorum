@@ -1,0 +1,613 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Parity check of the Tenuon CPU backend against the numpy reference kernels.
+
+The tuner may choose Tenuon only after this check has passed on the machine.
+A manual Tenuon selection without a valid record runs this check once, stores
+the record in the active machine profile (schema 4, ``settings["tenuon"]`` and
+``measurements["tenuon"]``) and refuses the selection with the measured
+errors if a kernel fails. A record is valid only for the same capability set
+and the same list of checks.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+
+#: Maximum relative error allowed for each check. The values are round-off
+#: bounds: kernel values use a few hundred machine epsilon (64 eps * O(log n)
+#: leaves a wide margin for summation order), derived solver totals use 1e-11.
+_EPS = float(np.finfo(np.float64).eps)
+
+
+def _rel(new: np.ndarray, ref: np.ndarray) -> float:
+    """Return max |new - ref| / max |ref| (or the largest absolute error if ref is zero)."""
+    new = np.asarray(new, dtype=np.float64)
+    ref = np.asarray(ref, dtype=np.float64)
+    scale = float(np.max(np.abs(ref))) if ref.size else 0.0
+    diff = float(np.max(np.abs(new - ref))) if ref.size else 0.0
+    return diff if scale == 0.0 else diff / scale
+
+
+def _vortex_cases():
+    """Return packed arguments of the small vortex cases used by the parity checks."""
+    from ventorum.aero import vortex as V
+    from ventorum.aero import vortex_numba as nb
+
+    rng = np.random.default_rng(20261221)
+    m, n = 10, 6
+    P = rng.uniform(-1.0, 4.0, size=(m, 3))
+    N = rng.normal(size=(m, 3))
+    N /= np.linalg.norm(N, axis=1, keepdims=True)
+    a = np.column_stack((np.zeros(n), np.linspace(-2.0, 2.0, n), np.zeros(n)))
+    b = a + np.array([0.0, 0.4, 0.05])
+    a_te = a + np.array([1.0, 0.0, -0.02])
+    b_te = b + np.array([1.0, 0.0, -0.02])
+    a_kink = 0.5 * (a + a_te) + np.array([0.0, 0.0, 0.08])
+    b_kink = 0.5 * (b + b_te) + np.array([0.0, 0.0, -0.05])
+    leg_next = np.zeros(n, dtype=bool)
+    leg_next[0] = True
+    leg_next[3] = True
+    d = np.tile(np.array([1.0, 0.0, 0.05]), (n, 1))
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+    rc = rng.uniform(0.01, 0.05, size=n)
+    col = np.arange(n, dtype=np.int64)
+    sign = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)
+    group = np.array([0, 0, 0, 1, 1, 1], dtype=np.int64)
+    hs = V.HorseshoeSet(
+        a=a, b=b, a_te=a_te, b_te=b_te, wake_dir=d, rc=rc, sign=sign, column=col,
+        group=group, a_kink=a_kink, b_kink=b_kink, leg_next=leg_next,
+    )
+    tg = V.Targets(group=np.array([0, 1] * (m // 2), dtype=np.int64), rc=np.full(m, 0.03))
+    gamma = rng.normal(size=n)
+    return V, nb, P, N, hs, tg, gamma
+
+
+def _check_vortex_tensor() -> float:
+    from ventorum.utils import tenuon as tp
+
+    V, nb, P, N, hs, tg, gamma = _vortex_cases()
+    a, b, a_te, b_te, d, rc2, grp, sign = nb.pack_sources(hs)
+    tg_group, tg_rc2, use_tg = nb.pack_targets(P.shape[0], hs, tg)
+    kin = nb.pack_kinks(hs)
+    args = (np.ascontiguousarray(P, dtype=float), a, b, a_te, b_te, d, rc2, grp, sign, tg_group, tg_rc2, use_tg)
+    old = V._kernel_backend
+    try:
+        V._kernel_backend = "numpy"
+        ref = V.horseshoe_velocity_tensor(P, hs, tg)
+    finally:
+        V._kernel_backend = old
+    tp.require()
+    new = V._kernel_call("velocity_tensor_kernel", "tenuon", args, 0, kin)
+    return _rel(new, ref)
+
+
+def _check_vortex_influence() -> float:
+    from ventorum.utils import tenuon as tp
+
+    V, nb, P, N, hs, tg, gamma = _vortex_cases()
+    a, b, a_te, b_te, d, rc2, grp, sign = nb.pack_sources(hs)
+    tg_group, tg_rc2, use_tg = nb.pack_targets(P.shape[0], hs, tg)
+    kin = nb.pack_kinks(hs)
+    args = (
+        np.ascontiguousarray(P, dtype=float), np.ascontiguousarray(N, dtype=float),
+        a, b, a_te, b_te, d, rc2, grp, sign, np.ascontiguousarray(hs.column, dtype=np.int64),
+        6, tg_group, tg_rc2, use_tg,
+    )
+    old = V._kernel_backend
+    try:
+        V._kernel_backend = "numpy"
+        ref = V.influence_matrix(P, N, hs, 6, tg)
+    finally:
+        V._kernel_backend = old
+    tp.require()
+    new = V._kernel_call("normal_influence_kernel", "tenuon", args, 0, kin)
+    return _rel(new, ref)
+
+
+def _check_vortex_induced() -> float:
+    from ventorum.utils import tenuon as tp
+
+    V, nb, P, N, hs, tg, gamma = _vortex_cases()
+    a, b, a_te, b_te, d, rc2, grp, sign = nb.pack_sources(hs)
+    tg_group, tg_rc2, use_tg = nb.pack_targets(P.shape[0], hs, tg)
+    kin = nb.pack_kinks(hs)
+    g_src = gamma[hs.column] * sign
+    args = (
+        np.ascontiguousarray(P, dtype=float), a, b, a_te, b_te, d, rc2, grp, g_src,
+        tg_group, tg_rc2, use_tg,
+    )
+    old = V._kernel_backend
+    try:
+        V._kernel_backend = "numpy"
+        ref = V.induced_velocity(P, hs, gamma, tg)
+    finally:
+        V._kernel_backend = old
+    tp.require()
+    new = V._kernel_call("induced_velocity_kernel", "tenuon", args, 0, kin)
+    return _rel(new, ref)
+
+
+def _check_vortex_trefftz() -> float:
+    from ventorum.utils import tenuon as tp
+
+    rng = np.random.default_rng(20261222)
+    q = rng.normal(size=(24, 3))
+    qn = rng.normal(size=(24, 3))
+    p = rng.normal(size=(30, 3))
+    g = rng.normal(size=30)
+    d = np.array([1.0, 0.0, 0.0])
+    rc = rng.uniform(0.01, 0.1, size=30)
+    from ventorum.aero import vortex as V
+    prep = V.trefftz_prepare(q.shape[0], p.shape[0], rc)
+    old = V._kernel_backend
+    try:
+        V._kernel_backend = "numpy"
+        ref = V.trefftz_normalwash(q, qn, p, g, d, rc)
+    finally:
+        V._kernel_backend = old
+    tp.require()
+    args = (
+        np.ascontiguousarray(q, dtype=float), np.ascontiguousarray(qn, dtype=float),
+        np.ascontiguousarray(p, dtype=float), np.ascontiguousarray(g, dtype=float),
+        np.ascontiguousarray(d, dtype=float), prep[0], prep[1], prep[2], prep[3], prep[4],
+    )
+    from ventorum.aero import vortex_tenuon as vtn
+
+    new = vtn.trefftz_normalwash_kernel(*args)
+    return _rel(new, ref)
+
+
+def _check_wake_polyline_diff() -> float:
+    from ventorum.aero import vortex_tenuon as vtn
+    from ventorum.aero._wake_paths import _difference
+
+    from ventorum.utils import tenuon as tp
+
+    rng = np.random.default_rng(20261223)
+    m, n_path, n_node, n_edge = 9, 4, 5, 6
+    points = rng.uniform(-1.0, 2.0, size=(m, 3))
+    group = np.array([0, 1, 0, 1, 0, 1, 0, 1, 0], dtype=np.int64)
+    extra = rng.uniform(0.001, 0.004, size=m)
+    paths = rng.uniform(-1.0, 2.0, size=(n_path, n_node, 3))
+    edge = np.array([0, 1, 2, 3, 0, 1], dtype=np.int64)
+    src = np.array([0, 0, 1, 1, 0, 1], dtype=np.int64)
+    rc2 = rng.uniform(0.001, 0.004, size=n_edge)
+    direction = np.array([1.0, 0.0, 0.1])
+    direction /= np.linalg.norm(direction)
+    weight = rng.normal(size=n_edge)
+    ref_eval = _difference(points, group, extra, paths, edge, src, rc2, direction, weight, False)
+    ref_tensor = _difference(points, group, extra, paths, edge, src, rc2, direction, np.ones(n_edge), True)
+    tp.require()
+    new_eval = vtn.polyline_diff_eval_kernel(points, group, extra, paths, edge, src, rc2, direction, weight)
+    new_tensor = vtn.polyline_diff_tensor_kernel(points, group, extra, paths, edge, src, rc2, direction)
+    return max(_rel(new_eval, ref_eval), _rel(new_tensor, ref_tensor))
+
+
+def _check_vjp() -> float:
+    from ventorum.sensitivity import kernels as K
+
+    from ventorum.utils import tenuon as tp
+
+    tp.require()
+    rng = np.random.default_rng(20261224)
+    m, n, nu = 17, 8, 4
+    P = rng.uniform(-2.0, 2.0, size=(m, 3))
+    X = rng.normal(size=(m, 3))
+    a = rng.uniform(-2.0, 2.0, size=(n, 3))
+    b = rng.uniform(-2.0, 2.0, size=(n, 3))
+    at = rng.uniform(-2.0, 2.0, size=(n, 3))
+    bt = rng.uniform(-2.0, 2.0, size=(n, 3))
+    ak = rng.uniform(-2.0, 2.0, size=(n, 3))
+    bk = rng.uniform(-2.0, 2.0, size=(n, 3))
+    ae = rng.uniform(-2.0, 2.0, size=(n, 3))
+    be = rng.uniform(-2.0, 2.0, size=(n, 3))
+    d = rng.normal(size=(n, 3))
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+    rc2s = rng.uniform(5e-3, 5e-2, size=n)
+    tgrc2 = rng.uniform(5e-3, 5e-2, size=m)
+    sg = (np.arange(n) % 2).astype(np.int64)
+    tg = (np.arange(m) % 2).astype(np.int64)
+    own = (np.arange(m) % 3).astype(np.int64)
+    sp = (np.arange(n) % 3).astype(np.int64)
+    edge = (np.arange(m) % 5).astype(np.int64)
+    sea = ((np.arange(n) * 2) % 5).astype(np.int64)
+    seb = ((np.arange(n) * 2 + 1) % 5).astype(np.int64)
+    seka = ((np.arange(n) * 3) % 5).astype(np.int64)
+    sekb = ((np.arange(n) * 3 + 2) % 5).astype(np.int64)
+    s = rng.normal(size=n)
+    col = (np.arange(n) % nu).astype(np.int64)
+    W = rng.normal(size=(m, nu))
+    kfl = (np.arange(n) % 3 != 0).astype(np.int8)
+    ak[kfl == 0] = at[kfl == 0]
+    bk[kfl == 0] = bt[kfl == 0]
+    nxt = np.zeros(n, dtype=np.int8)
+    nxt[1:-1:4] = 1
+    kink5 = (ak, bk, kfl, seka, sekb)
+    kink8 = (ak, bk, kfl, seka, sekb, ae, be, nxt)
+    f_ref, v_ref, tf_ref, tv_ref = K._cpu_impl("numpy")
+    f_tn, v_tn, tf_tn, tv_tn = K._cpu_impl("tenuon")
+    worst = 0.0
+    for use_tg in (False, True):
+        for mode in (0, 1):
+            for kin in (None, kink5, kink8):
+                args = (mode, P, X, a, b, at, bt, d, rc2s, tgrc2, sg, tg, own, sp, edge, sea, seb, s, col, nu, use_tg, kin)
+                worst = max(worst, _rel(f_tn(*args), f_ref(*args)))
+        for warp in (W, None):
+            for kin in (None, kink5, kink8):
+                args = (P, X, a, b, at, bt, d, rc2s, tgrc2, sg, tg, own, sp, edge, sea, seb, s, col, warp, use_tg, kin)
+                for got, ref in zip(v_tn(*args), v_ref(*args)):
+                    worst = max(worst, _rel(got, ref))
+    q = rng.normal(size=(m, 3))
+    qn = rng.normal(size=(m, 3))
+    p = rng.normal(size=(n, 3))
+    gamma = rng.normal(size=n)
+    gdir = np.array([1.0, 0.0, 0.0])
+    gw = rng.normal(size=m)
+    for use_tg in (False, True):
+        worst = max(worst, _rel(tf_tn(q, qn, p, gamma, gdir, rc2s, tgrc2, sg, tg, use_tg),
+                                tf_ref(q, qn, p, gamma, gdir, rc2s, tgrc2, sg, tg, use_tg)))
+        for got, ref in zip(
+            tv_tn(q, qn, p, gamma, gdir, rc2s, tgrc2, sg, tg, use_tg, gw),
+            tv_ref(q, qn, p, gamma, gdir, rc2s, tgrc2, sg, tg, use_tg, gw),
+        ):
+            worst = max(worst, _rel(got, ref))
+    return worst
+
+
+def _panel3d_case():
+    """Return small planar quad panels [m] and target points [m] for the 3-D panel checks."""
+    nx, ny = 3, 2
+    panels = []
+    for iy in range(ny):
+        for ix in range(nx):
+            x0, x1 = ix / nx, (ix + 1) / nx
+            y0, y1 = iy / ny, (iy + 1) / ny
+            panels.append([[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]])
+    panels = np.asarray(panels, dtype=np.float64)
+    rng = np.random.default_rng(20261225)
+    points = np.column_stack((rng.uniform(0.0, 1.0, 8), rng.uniform(0.0, 1.0, 8), rng.uniform(0.15, 0.5, 8)))
+    return points, panels
+
+
+def _check_panel3d() -> float:
+    from ventorum.panel3d import kernels as pk
+
+    from ventorum.utils import tenuon as tp
+
+    tp.require()
+    from ventorum.panel3d import kernels_tenuon as pkt
+
+    points, panels = _panel3d_case()
+    sigma = np.linspace(-0.5, 0.5, len(panels))
+    sigma2 = np.column_stack((sigma, sigma * 0.5))
+    worst = 0.0
+    for far_ratio in (5.0, 6.0, np.inf):
+        b_ref, c_ref = pk.influence_matrices(points, panels, far_ratio=far_ratio)
+        b_tn, c_tn = pkt.influence_matrices_tenuon(points, panels, far_ratio=far_ratio)
+        worst = max(worst, _rel(b_tn, b_ref), _rel(c_tn, c_ref))
+        worst = max(
+            worst,
+            _rel(pkt.doublet_pair_matrix_tenuon(points, panels, None, far_ratio=far_ratio),
+                 pk.doublet_potential(points, panels, far_ratio=far_ratio)),
+            _rel(pkt.doublet_pair_matrix_tenuon(points, panels, panels, -1.0, far_ratio=far_ratio),
+                 pk.doublet_pair_matrix(points, panels, panels, -1.0, far_ratio=far_ratio)),
+        )
+        for sig in (sigma, sigma2):
+            worst = max(
+                worst,
+                _rel(pkt.source_rhs_tenuon(points, panels, sig, far_ratio=far_ratio),
+                     pk.source_rhs(points, panels, sig, far_ratio=far_ratio)),
+                _rel(pkt.source_pair_rhs_tenuon(points, panels, panels, -1.0, sig, far_ratio=far_ratio),
+                     pk.source_pair_rhs(points, panels, panels, -1.0, sig, far_ratio=far_ratio)),
+            )
+            c_tn, r_tn = pkt.pair_system_tenuon(points, panels, panels, -1.0, sig, far_ratio=far_ratio)
+            c_ref, r_ref = pk.pair_system(points, panels, panels, -1.0, sig, far_ratio=far_ratio)
+            worst = max(worst, _rel(c_tn, c_ref), _rel(r_tn, r_ref))
+        mirror = panels[:, ::-1, :].copy()
+        mirror[:, :, 1] *= -1.0
+        image = panels.copy()
+        image[:, :, 2] = -2.0 - image[:, :, 2]
+        sets = [panels, mirror, image, mirror.copy()]
+        sets[3][:, :, 2] = -2.0 - sets[3][:, :, 2]
+        ref_sets = sum(pk.doublet_potential(points, p, far_ratio=far_ratio) for p in sets)
+        worst = max(worst, _rel(pkt.doublet_pair_sets_tenuon(points, sets, far_ratio=far_ratio), ref_sets))
+        worst = max(
+            worst,
+            _rel(pkt.source_velocity_tenuon(points, panels, far_ratio=far_ratio),
+                 pk.source_velocity(points, panels, far_ratio=far_ratio)),
+            _rel(pkt.doublet_velocity_tenuon(points, panels, far_ratio=far_ratio),
+                 pk.doublet_velocity(points, panels, far_ratio=far_ratio)),
+        )
+    a = np.arange(20.0, dtype=np.float64).reshape(4, 5)
+    b = a * 0.5
+    worst = max(
+        worst,
+        _rel(pkt.copy_to_fortran_tenuon(a), np.array(a, order="F", copy=True)),
+        _rel(pkt.add_to_fortran_tenuon(a, b), np.add(a, b, order="F")),
+    )
+    return worst
+
+
+def _check_panel2d() -> float:
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d import _elimination as elim
+    from ventorum.panel2d import coupling, kernels_tenuon as ktn, solver as sv
+
+    from ventorum.utils import tenuon as tp
+
+    tp.require()
+    nodes = airfoil("2412", n_points=41).coords
+    layout = sv.panel_layout([nodes])
+    field = nodes[:12] + np.array([0.01, 0.02])
+    wake = np.array([nodes[-1], nodes[-1] + [0.3, 0.01], nodes[-1] + [0.8, 0.02]])
+    ground = False
+    old = ktn.is_enabled()
+    try:
+        ktn.set_enabled(False)
+        ref = {
+            "vortex": sv.vortex_stream_matrix(nodes, layout, field=field, ground=ground),
+            "body": sv.body_source_stream_matrix(nodes, layout, field=field, ground=ground),
+            "wake": sv.wake_source_stream_matrix(field, wake, ground=ground),
+            "vel": coupling._velocity_matrices(field, nodes, layout, wake, ground),
+            "vortex_vel": coupling._vortex_velocity(field, nodes, layout, np.linspace(0.1, 0.5, len(nodes)), ground, np.array([1.0, 0.0])),
+        }
+        ktn.set_enabled(True)
+        new = {
+            "vortex": sv.vortex_stream_matrix(nodes, layout, field=field, ground=ground),
+            "body": sv.body_source_stream_matrix(nodes, layout, field=field, ground=ground),
+            "wake": sv.wake_source_stream_matrix(field, wake, ground=ground),
+            "vel": coupling._velocity_matrices(field, nodes, layout, wake, ground),
+            "vortex_vel": coupling._vortex_velocity(field, nodes, layout, np.linspace(0.1, 0.5, len(nodes)), ground, np.array([1.0, 0.0])),
+        }
+    finally:
+        ktn.set_enabled(old)
+    worst = 0.0
+    for name in ("vortex", "body", "wake", "vortex_vel"):
+        worst = max(worst, _rel(new[name], ref[name]))
+    for got, want in zip(new["vel"], ref["vel"]):
+        worst = max(worst, _rel(got, want))
+    rng = np.random.default_rng(20261226)
+    nb, n = 2, 5
+    jac = rng.normal(size=(nb, 3 * n, 3 * n))
+    jac += 3.0 * np.eye(3 * n)[None, :, :]
+    rhs = rng.normal(size=(nb, 3 * n))
+    split = np.array([2, 1], dtype=np.int64)
+    wall = 3
+    ktn.set_enabled(False)
+    try:
+        ref_a, ref_b, ref_bad, ref_piv, ref_scale = elim.reduce_stations_steps(jac, rhs, split, wall)
+        ref_b2 = elim.reduce_right_side(jac, rhs * 0.5, split, wall, ref_b, ref_bad, ref_piv, ref_scale)
+    finally:
+        ktn.set_enabled(old)
+    ktn.set_enabled(True)
+    try:
+        a, b, bad, piv, scale = elim.reduce_stations_steps(jac, rhs, split, wall)
+        b2 = elim.reduce_right_side(jac, rhs * 0.5, split, wall, b, bad, piv, scale)
+    finally:
+        ktn.set_enabled(old)
+    worst = max(worst, _rel(a, ref_a), _rel(b, ref_b), _rel(b2, ref_b2))
+    return worst
+
+
+def _check_bodies() -> float:
+    from ventorum.utils import tenuon as tp
+
+    tp.require()
+    core = tp.core()
+    rng = np.random.default_rng(20261227)
+    targets = rng.uniform(-2.0, 2.0, size=(23, 3))
+    targets[:, 2] += 2.5
+    points = rng.uniform(-1.5, 1.5, size=(11, 3))
+    sources = rng.normal(size=11)
+    doublets = rng.normal(size=(11, 3))
+    out = np.empty((len(targets), 3), dtype=np.float64)
+    core.laplace_line_singularity_eval_into(
+        np.ascontiguousarray(targets), np.ascontiguousarray(points),
+        np.ascontiguousarray(sources), np.ascontiguousarray(doublets), out, None, 0,
+    )
+    ref = np.empty_like(targets)
+    for i, target in enumerate(targets):
+        delta = target - points
+        r2 = np.einsum("ij,ij->i", delta, delta)
+        radial = sources - 3 * np.einsum("ij,ij->i", doublets, delta) / r2
+        ref[i] = np.sum((radial[:, None] * delta + doublets) / (r2 * np.sqrt(r2))[:, None], axis=0)
+    return _rel(out, ref / (4.0 * np.pi))
+
+
+def _tolerance(scale_n: int) -> float:
+    """Return the round-off tolerance of a kernel parity check for *scale_n* terms."""
+    return float(64.0 * _EPS * max(1, scale_n))
+
+
+#: Check name -> callable returning the largest relative error.
+_CHECKS: dict[str, Callable[[], float]] = {
+    "vortex.tensor": _check_vortex_tensor,
+    "vortex.influence": _check_vortex_influence,
+    "vortex.induced": _check_vortex_induced,
+    "vortex.trefftz": _check_vortex_trefftz,
+    "wake.polyline_diff": _check_wake_polyline_diff,
+    "vjp.kernels": _check_vjp,
+    "panel3d.kernels": _check_panel3d,
+    "panel2d.kernels": _check_panel2d,
+    "bodies.line_velocity": _check_bodies,
+}
+#: Check name -> tolerance.
+_TOL: dict[str, float] = {name: _tolerance(64) for name in _CHECKS}
+
+_last_record: dict[str, Any] | None = None
+
+
+def check_names() -> list[str]:
+    """Return the sorted names of the parity checks of this build."""
+    return sorted(_CHECKS)
+
+
+def _record_valid(record: Any) -> bool:
+    """Return True when *record* belongs to the current capability set and build."""
+    if not isinstance(record, dict) or not bool(record.get("parity_ok")):
+        return False
+    from ventorum.utils import tenuon as tp
+
+    result = tp.probe()
+    if not result.ok:
+        return False
+    return (
+        record.get("capability_key") == result.capability_key
+        and record.get("version") == result.version
+        and record.get("checks") == check_names()
+    )
+
+
+def profile_record_valid() -> bool:
+    """Return True when the active machine profile holds a valid Tenuon parity record."""
+    from ventorum.hardware import profile
+
+    prof = profile.active_profile()
+    if prof is None:
+        return False
+    settings = prof.get("settings")
+    if not isinstance(settings, dict):
+        return False
+    return _record_valid(settings.get("tenuon"))
+
+
+def tuned_tenuon_allowed() -> bool:
+    """Return True when a tuned profile entry may select Tenuon (capability and parity record match)."""
+    from ventorum.utils import tenuon as tp
+
+    return bool(tp.available() and profile_record_valid())
+
+
+def run_parity_check() -> dict[str, Any]:
+    """Run every wrapped-kernel parity check against the numpy reference and return the record.
+
+    The record has the keys ``version``, ``capability_key``, ``parity_ok``,
+    ``max_rel`` (largest relative error per check), ``tolerance``, ``failed``
+    (error text per failed check), ``checks`` and ``seconds``.
+    """
+    from ventorum.utils import tenuon as tp
+
+    result = tp.probe()
+    if not result.ok:
+        detail = result.error or ", ".join(result.missing) or "unknown reason"
+        raise RuntimeError(f"The Tenuon backend is not available: {detail}")
+    start = time.perf_counter()
+    max_rel: dict[str, float] = {}
+    failed: dict[str, str] = {}
+    for name in check_names():
+        try:
+            max_rel[name] = float(_CHECKS[name]())
+        except Exception as exc:  # noqa: BLE001 - report any failure in the record
+            failed[name] = f"{type(exc).__name__}: {exc}"
+    parity_ok = not failed and all(max_rel[name] <= _TOL[name] for name in check_names())
+    return {
+        "version": result.version,
+        "capability_key": result.capability_key,
+        "parity_ok": bool(parity_ok),
+        "checks": check_names(),
+        "max_rel": max_rel,
+        "tolerance": {name: _TOL[name] for name in check_names()},
+        "failed": failed,
+        "seconds": float(time.perf_counter() - start),
+    }
+
+
+def failure_text(record: dict[str, Any]) -> str:
+    """Return a short sentence with the measured errors of a failed parity record."""
+    failed = record.get("failed", {})
+    max_rel = record.get("max_rel", {})
+    parts = []
+    for name in record.get("checks", ()):
+        if name in failed:
+            continue
+        value = max_rel.get(name)
+        tol = _TOL.get(name)
+        if value is None or tol is None or value > tol:
+            parts.append(f"{name}: {value!r} > {tol!r}")
+    parts += [f"{name}: {text}" for name, text in failed.items()]
+    return "; ".join(parts) or "unknown error"
+
+
+def _save_active_profile(record: dict[str, Any]) -> None:
+    """Store the parity record in the active profile file when one exists (schema 4 keys)."""
+    from ventorum.hardware import profile
+
+    if profile.active_profile() is None:
+        return
+    raw = profile.read_profile()
+    if not isinstance(raw, dict) or raw.get("schema") not in profile.ACCEPTED_SCHEMAS:
+        return
+    settings = raw.setdefault("settings", {})
+    measurements = raw.setdefault("measurements", {})
+    if not isinstance(settings, dict) or not isinstance(measurements, dict):
+        return
+    settings["tenuon"] = {
+        "parity_ok": bool(record["parity_ok"]),
+        "capability_key": record["capability_key"],
+        "version": record["version"],
+        "checks": list(record["checks"]),
+    }
+    measurements["tenuon"] = dict(record)
+    profile.save_profile(raw)
+
+
+def ensure_parity() -> dict[str, Any]:
+    """Return a valid parity record, or run the check once and record it.
+
+    Raises
+    ------
+    ValueError
+        When Tenuon is not available, or when the parity check fails. The
+        message includes the measured relative errors of each failed check.
+    """
+    global _last_record
+    from ventorum.hardware import profile
+    from ventorum.utils import tenuon as tp
+
+    result = tp.probe()
+    if not result.ok:
+        raise ValueError("The tenuon kernel backend needs the tenuon package.")
+    if _record_valid(_last_record):
+        return _last_record  # type: ignore[return-value]
+    prof = profile.active_profile()
+    if prof is not None:
+        settings = prof.get("settings") if isinstance(prof.get("settings"), dict) else {}
+        cand = settings.get("tenuon")
+        if _record_valid(cand):
+            _last_record = cand
+            return cand
+        measurements = prof.get("measurements") if isinstance(prof.get("measurements"), dict) else {}
+        cand = measurements.get("tenuon")
+        if _record_valid(cand):
+            _last_record = cand
+            return cand
+    record = run_parity_check()
+    if not record["parity_ok"]:
+        raise ValueError(
+            "The tenuon parity check failed on this machine: " + failure_text(record)
+        )
+    _last_record = record
+    _save_active_profile(record)
+    return record
+
+
+def remember(record: Any) -> bool:
+    """Keep *record* as the valid parity record of this process if it is valid.
+
+    Return True when the record is valid for the current capability set.
+    """
+    global _last_record
+    if _record_valid(record):
+        _last_record = record
+        return True
+    return False
+
+
+def reset_cache() -> None:
+    """Forget the in-process parity record (for tests and tools)."""
+    global _last_record
+    _last_record = None

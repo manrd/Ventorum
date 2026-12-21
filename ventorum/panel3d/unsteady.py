@@ -259,7 +259,7 @@ class _PanelStepper:
         of the current pose (the mean mesh when no control moves).
     """
 
-    _backends = ("numpy", "numba")
+    _backends = ("numpy", "numba", "tenuon")
 
     def __init__(
         self,
@@ -634,10 +634,13 @@ class _PanelStepper:
         """Include the current images of the attached or shed panels [m]."""
         solver = self.solver
         half = solver.mesh.half
-        if solver.backend == "numba" and (half or self._plane is not None):
+        if solver.backend in ("numba", "tenuon") and (half or self._plane is not None):
             # Sum every set in one kernel call. The kernel adds the sets
             # left to right, as the separate calls below, so the bits stay.
-            from ventorum.panel3d.kernels_numba import doublet_pair_sets_numba
+            if solver.backend == "tenuon":
+                from ventorum.panel3d.kernels_tenuon import doublet_pair_sets_tenuon as doublet_sets
+            else:
+                from ventorum.panel3d.kernels_numba import doublet_pair_sets_numba as doublet_sets
 
             sets = [panels]
             if half:
@@ -647,7 +650,7 @@ class _PanelStepper:
                 sets.append(image)
                 if half:
                     sets.append(mirror_panels_y(image))
-            return doublet_pair_sets_numba(solver.centroids, sets, far_ratio=solver.far_ratio)
+            return doublet_sets(solver.centroids, sets, far_ratio=solver.far_ratio)
         d = solver._doublet(solver.centroids, panels)
         if half:
             d += solver._doublet(solver.centroids, mirror_panels_y(panels))

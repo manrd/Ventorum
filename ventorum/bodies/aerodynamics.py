@@ -8,6 +8,7 @@ in the pitching moment integral. See the theory chapter on bodies.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -26,6 +27,42 @@ from ventorum.utils.validation import (
 
 #: Largest number of (target, point) pairs in one chunk of :func:`line_velocity`.
 _PAIR_CHUNK = 200_000
+
+_line_tenuon_lock = threading.Lock()
+_line_tenuon_runs = 0
+
+
+def _tenuon_selected() -> bool:
+    """Return True when the manual Tenuon kernel backend selection is active."""
+    from ventorum.aero import vortex as _vortex
+    from ventorum.utils import tenuon as _tp
+
+    if not _tp.available():
+        return False
+    return _vortex._kernel_backend == "tenuon" and _vortex.get_kernel_backend() == "tenuon"
+
+
+def _note_tenuon_run() -> None:
+    """Record that one :func:`line_velocity` call ran on the Tenuon kernel."""
+    global _line_tenuon_runs
+    with _line_tenuon_lock:
+        _line_tenuon_runs += 1
+
+
+def consume_tenuon_run() -> bool:
+    """Return True when a Tenuon ``line_velocity`` call ran since the last call, and reset the mark."""
+    global _line_tenuon_runs
+    with _line_tenuon_lock:
+        used = _line_tenuon_runs > 0
+        _line_tenuon_runs = 0
+        return used
+
+
+def reset_tenuon_run() -> None:
+    """Forget the Tenuon ``line_velocity`` marks of earlier solves."""
+    global _line_tenuon_runs
+    with _line_tenuon_lock:
+        _line_tenuon_runs = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +264,28 @@ def line_velocity(
     # same order for every memory layout of the input, as in a loop over
     # the targets.
     targets = np.ascontiguousarray(targets)
+    if _tenuon_selected():
+        from ventorum.utils import tenuon as _tp
+
+        targets_c = np.ascontiguousarray(targets, dtype=np.float64)
+        if len(targets_c) == 0:
+            _note_tenuon_run()
+            return np.empty((0, 3), dtype=np.float64)
+        if len(points) == 0:
+            _note_tenuon_run()
+            return np.zeros_like(targets_c)
+        points_c = np.ascontiguousarray(points, dtype=np.float64)
+        sources_c = np.ascontiguousarray(sources, dtype=np.float64)
+        doublets_c = np.ascontiguousarray(doublets, dtype=np.float64)
+        velocity = np.empty((len(targets_c), 3), dtype=np.float64)
+        try:
+            _tp.core().laplace_line_singularity_eval_into(
+                targets_c, points_c, sources_c, doublets_c, velocity, None, 0,
+            )
+        except ValueError as exc:
+            raise InputError("A velocity target coincides with a line singularity.") from exc
+        _note_tenuon_run()
+        return velocity
     velocity = np.empty_like(targets)
     # One temporary of about _PAIR_CHUNK entries holds a target chunk.
     step = max(1, min(len(targets), _PAIR_CHUNK // max(1, len(points))))
