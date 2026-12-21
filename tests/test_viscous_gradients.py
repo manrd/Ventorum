@@ -111,7 +111,7 @@ def test_check_gradients_alpha_vlm() -> None:
     """The V1 gradient of the vortex lattice matches finite differences."""
     out = vt.check_gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                              vlm_settings(), outputs=("CL", "CD", "Cm"), wrt=("alpha",),
-                             coupling="v1", polars=make_stalling_polar(), tol=1e-12)
+                             coupling="v1", polars=make_slope_polar(), tol=1e-12)
     assert out["pass"], out["reasons"]
 
 
@@ -120,7 +120,7 @@ def test_check_gradients_beta_vlm() -> None:
     """The V1 gradient of a sideslip matches finite differences."""
     out = vt.check_gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                              vlm_settings(), outputs=("CL", "CY", "Cm"), wrt=("beta",),
-                             coupling="v1", polars=make_stalling_polar(), tol=1e-12)
+                             coupling="v1", polars=make_slope_polar(), tol=1e-12)
     assert out["pass"], out["reasons"]
 
 
@@ -130,7 +130,7 @@ def test_check_gradients_ground_effect() -> None:
     condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=2.0)
     out = vt.check_gradients(make_wing(), condition, vlm_settings(),
                              outputs=("CL", "CD"), wrt=("h",),
-                             coupling="v1", polars=make_stalling_polar(), tol=1e-12)
+                             coupling="v1", polars=make_slope_polar(), tol=1e-12)
     assert out["pass"], out["reasons"]
 
 
@@ -140,8 +140,35 @@ def test_check_gradients_lifting_line() -> None:
     settings = SolverSettings(solver_type="linear", n_panels=12, n_chord=2)
     out = vt.check_gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                              settings, outputs=("CL", "CD", "Cm"), wrt=("alpha",),
-                             coupling="v1", polars=make_stalling_polar(), tol=1e-12)
+                             coupling="v1", polars=make_slope_polar(), tol=1e-12)
     assert out["pass"], out["reasons"]
+
+
+def test_coupling_gradient_slope_5_5_matches_central_differences() -> None:
+    """The default run checks the coupling terms of the V1 adjoint with a slope-5.5 polar.
+
+    The attached slope 2 pi of the slow check tests equals the section slope,
+    so the coupling terms nearly vanish and a broken coupling adjoint can pass
+    them. This fast test uses the slope 5.5 polar, where the coupling terms are
+    measurable, and is not marked slow, so the default test run sees a broken
+    coupling adjoint.
+    """
+    wing = make_wing()
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    settings = vlm_settings()
+    polar = make_slope_polar()
+    outputs = ("CL", "CD", "Cm")
+    gradient = vt.gradients(wing, condition, settings, outputs=outputs, wrt=("alpha",),
+                            coupling="v1", polars=polar, tol=1e-13)
+    step = 1e-5
+    plus = solve_viscous(wing, dataclasses.replace(condition, alpha=condition.alpha + step),
+                         settings, polar, model="vlm", tol=1e-13)
+    minus = solve_viscous(wing, dataclasses.replace(condition, alpha=condition.alpha - step),
+                          settings, polar, model="vlm", tol=1e-13)
+    up, down = output_scalars(plus), output_scalars(minus)
+    difference = {name: (up[name] - down[name]) / (2.0 * step) for name in outputs}
+    adjoint = {name: gradient.jacobian[name]["alpha"] for name in outputs}
+    assert_close_to_differences("slope 5.5", difference, adjoint, outputs)
 
 
 def test_table_end_gives_a_one_sided_note() -> None:
