@@ -779,6 +779,17 @@ def test_2d_hysteresis_applies_the_graded_two_solution_rule():
     assert "UNRELIABLE" in res.reason[k]
 
 
+def test_v1_hysteresis_lists_the_differing_angles_not_only_the_span():
+    """The V1 llt sweep lists 10, 14 and 16 deg; 12 deg agrees in both passes."""
+    ac, conds, settings, polar = _v1_inputs()
+    res = _quiet(solve_viscous_v1, ac, conds, settings, polar, model="llt", hysteresis=True)
+    entry = res[0].details["hysteresis"]
+    assert entry["range_deg"] == [10.0, 16.0]
+    assert entry["differing_deg"] == [10.0, 14.0, 16.0]
+    flags = [r.details["hysteresis"]["differ"] for r in res]
+    assert flags == [True, False, True, True, False, False]
+
+
 def test_v1_hysteresis_has_one_branch_note_with_the_correct_count():
     """At 16 deg the V1 lifting-line record has three roots and one note with the count."""
     ac, conds, settings, polar = _v1_inputs()
