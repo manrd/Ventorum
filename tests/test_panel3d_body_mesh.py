@@ -286,20 +286,29 @@ def test_ellipsoid_zero_lift_and_munk_moment():
 def test_ellipsoid_surface_cp():
     """Check the surface Cp of the spheroid against the exact ellipsoid solution.
 
-    The tolerance is an RMS error of 0.02 at the default mesh, and the RMS
-    must fall with a finer mesh. The largest errors are at the closure rings
-    of the pointed ends, where a flat panel is inside the curved surface.
+    The middle-body Cp RMS (panels at least 0.5 m from either end) must fall
+    over the three meshes (20, 32, 56). The tolerance is a total RMS error of
+    0.02 at the default mesh, and the total RMS must fall from 32 to 56. The
+    largest errors are the tip closure panels of the pointed ends: a flat
+    panel closure at a pointed end falls only slowly with refinement, so the
+    total RMS is not monotone on coarse meshes (see the theory page).
     """
     body = _spheroid()
-    rms = []
-    for n in (32, 56):
+    middle_rms = []
+    total_rms = {}
+    for n in (20, 32, 56):
         solver, result = _solve(mesh_body(body, n, n), body)
         error = np.asarray(result.cp) - _exact_cp(solver, body)
-        rms.append(float(np.sqrt(np.mean(error**2))))
-        assert np.max(np.abs(error)) < 0.1
-    print(f"surface Cp RMS for counts (32, 56): {rms}")
-    assert rms[0] < 0.02
-    assert rms[1] < rms[0]
+        xc = solver.centroids[:, 0]
+        middle = np.minimum(xc, 8.0 - xc) >= 0.5
+        middle_rms.append(float(np.sqrt(np.mean(error[middle] ** 2))))
+        total_rms[n] = float(np.sqrt(np.mean(error**2)))
+        if n >= 32:
+            assert np.max(np.abs(error)) < 0.1
+    print(f"surface Cp RMS for counts (20, 32, 56): total {total_rms}, middle {middle_rms}")
+    assert total_rms[32] < 0.02
+    assert total_rms[56] < total_rms[32]
+    assert middle_rms[0] > middle_rms[1] > middle_rms[2]
 
 
 def test_half_mesh_matches_full_mesh():
