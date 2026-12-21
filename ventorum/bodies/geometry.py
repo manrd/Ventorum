@@ -273,6 +273,103 @@ def _inside_body_points(body: SlenderBody, points: np.ndarray) -> np.ndarray:
     return inside
 
 
+def _body_bounds(body: SlenderBody) -> tuple[np.ndarray, np.ndarray]:
+    """Return a conservative axis-aligned bounding box [m] of a body.
+
+    The box holds every point of the body surface in geometry axes. The
+    stations bound the linear profile exactly; the spheroid middle section
+    bounds the spheroid radius.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Lower and upper corner [m] with shape (3,).
+    """
+    origin, axes = body._frame()
+    xs = np.asarray(body.x, dtype=float)
+    centres = origin[None, :] + np.outer(xs, axes[:, 0])
+    if body.centerline_z is not None:
+        centres = centres + np.outer(np.asarray(body.centerline_z, dtype=float), axes[:, 2])
+    if body.profile == "spheroid":
+        x0, x1 = float(body.x[0]), float(body.x[-1])
+        radius_mid = 0.5 * float(body.width[1])
+        u = np.clip((xs - 0.5 * (x0 + x1)) / (0.5 * (x1 - x0)), -1.0, 1.0)
+        a = radius_mid * np.sqrt(np.maximum(1.0 - u * u, 0.0))
+        b = a
+    else:
+        a = 0.5 * np.interp(xs, body.x, body.width)
+        b = 0.5 * np.interp(xs, body.x, body.height)
+    lo = centres.min(axis=0)
+    hi = centres.max(axis=0)
+    for axis in range(3):
+        g = np.zeros(3)
+        g[axis] = 1.0
+        support = np.hypot(a * (axes[:, 1] @ g), b * (axes[:, 2] @ g))
+        radius = float(np.max(support)) if support.size else 0.0
+        lo[axis] -= radius
+        hi[axis] += radius
+    return lo, hi
+
+
+def _surface_bounds(surface) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return a conservative axis-aligned bounding box [m] of a lifting surface.
+
+    None is returned when the surface has controls or node displacements;
+    the caller then uses the coarse surface mesh of the junction check.
+
+    Parameters
+    ----------
+    surface : LiftingSurface
+        Surface definition [m].
+
+    Returns
+    -------
+    tuple of numpy.ndarray or None
+        Lower and upper corner [m] with shape (3,), or None.
+    """
+    if getattr(surface, "controls", None):
+        return None
+    displacements = getattr(surface, "node_displacements", None)
+    if displacements is not None:
+        return None
+    from ventorum.airfoil import airfoil
+    from ventorum.geometry.lattice import surface_edge_geometry
+
+    secs = sorted(surface.sections, key=lambda s: float(s.y_frac))
+    if len(secs) < 2:
+        return None
+    etas = {float(s.y_frac) for s in secs}
+    etas.update(float(v) for v in np.linspace(0.0, 1.0, 17))
+    eta = np.array(sorted(etas), dtype=float)
+    geom = surface_edge_geometry(surface, eta)
+    le, te, chord = geom["le"], geom["te"], geom["chord"]
+    max_abs = 0.0
+    max_extension = 0.0
+    for sec in secs:
+        shape_spec = getattr(sec, "shape", None)
+        shape_obj = airfoil("0012") if shape_spec is None else airfoil(shape_spec)
+        coords = np.asarray(shape_obj.coords, dtype=float)
+        if coords.ndim != 2 or coords.shape[0] == 0:
+            return None
+        max_abs = max(max_abs, float(np.max(np.abs(coords[:, 1]))))
+        max_extension = max(max_extension, float(max(0.0, -np.min(coords[:, 0]), np.max(coords[:, 0]) - 1.0)))
+    expand = (max_abs + max_extension) * chord
+    lo = np.minimum(le.min(axis=0), te.min(axis=0)) - expand.max()
+    hi = np.maximum(le.max(axis=0), te.max(axis=0)) + expand.max()
+    margin = 1.0e-9 * max(float(np.max(hi - lo)), 1.0)
+    return lo - margin, hi + margin
+
+
+def _bounds_disjoint(a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray) -> bool:
+    """Return True when two closed axis-aligned boxes cannot touch."""
+    return bool(np.any(a_hi < b_lo) or np.any(b_hi < a_lo))
+
+
 def _surface_sample_points(surface) -> np.ndarray:
     """Return sample skin points [m] of a lifting surface for the junction test.
 
@@ -327,9 +424,15 @@ def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
         return
     for body in aircraft.bodies:
         validate_body(body)
+    body_boxes = [_body_bounds(body) for body in aircraft.bodies]
     for surface in aircraft.surfaces:
-        points = _surface_sample_points(surface)
-        for body in aircraft.bodies:
+        surface_box = _surface_bounds(surface)
+        points = None
+        for body, (body_lo, body_hi) in zip(aircraft.bodies, body_boxes):
+            if surface_box is not None and _bounds_disjoint(surface_box[0], surface_box[1], body_lo, body_hi):
+                continue
+            if points is None:
+                points = _surface_sample_points(surface)
             if bool(np.any(_inside_body_points(body, points))):
                 raise ValidityError(
                     f"Body {body.name!r} and surface {surface.name!r} touch or intersect: "
