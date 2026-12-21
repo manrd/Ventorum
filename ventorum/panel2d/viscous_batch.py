@@ -477,7 +477,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
                 # Flagged angles: a warm start from the next angle closer to 0 deg without a sawtooth (sequential rule).
                 c = p["case"]
                 vs.restart_false_branches(p["rows"], p["states"], p["body"], c.Re, c.tol, c.max_iter, p["kw"], bk,
-                                          rules=p["rules"])
+                                          rules=p["rules"], cache=p["cache"])
     out = [None] * len(parsed)
     for p in ordered:
         c = p["case"]
@@ -519,7 +519,8 @@ def _cpu_sequence(plan):
                 prev = states[a] = state
                 if first is None:
                     first = state
-    vs.restart_false_branches(rows, states, body, c.Re, c.tol, c.max_iter, kw, rules=rules)
+    vs.restart_false_branches(rows, states, body, c.Re, c.tol, c.max_iter, kw, rules=rules,
+                              cache=plan["cache"])
     return rows
 
 
