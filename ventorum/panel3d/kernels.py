@@ -1636,7 +1636,7 @@ def influence_matrices_backend(
         (numpy and numba) or reads the inputs (warp, torch).
     far_ratio : float, default=5.0
         Distance-to-diameter ratio of the far-field transition, forwarded to
-        the chosen backend. The 3D panel solver defaults to 8.0 and passes
+        the chosen backend. The 3D panel solver defaults to 6.0 and passes
         its value explicitly; ``numpy.inf`` uses exact integration.
 
     Returns

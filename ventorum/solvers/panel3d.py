@@ -101,6 +101,8 @@ from ventorum.core.trust import (
     PANEL3D_FAR_FIELD_GROUND_NOTE,
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
     PANEL3D_ROOT_SCALE_WARNING,
+    _PANEL3D_FAR_FIELD_OTHER_NOTE,
+    _PANEL3D_FAR_FIELD_OTHER_PREFIX,
     evaluate_aerodynamic_trust,
     panel3d_convergence_notes,
     panel3d_swept_nose_notes,
@@ -2445,6 +2447,7 @@ class PanelMethodSolver(BaseSolver):
         # defaults. They are in the cache key, so a cached solver never
         # serves a solve with other values.
         far_ratio, n_wake = _solver_defaults(solver_class)
+        panel_default_far_ratio = _solver_defaults(panel_solver_module.PanelSolver)[0]
 
         def build_solver():
             panel_solver = solver_class(
@@ -2598,10 +2601,14 @@ class PanelMethodSolver(BaseSolver):
                 main_surf_n_span = len(geometry.strip_maps[ac.main_surface_index()][0])
                 far_ratio_active = solver.far_ratio
                 if math.isfinite(far_ratio_active):
-                    if gnd is not None:
-                        all_notes.append(PANEL3D_FAR_FIELD_GROUND_NOTE)
-                    elif main_surf_n_span > 80:
-                        all_notes.append(PANEL3D_FAR_FIELD_FREE_AIR_NOTE)
+                    if gnd is not None or main_surf_n_span > 80:
+                        if far_ratio_active == panel_default_far_ratio:
+                            note = (PANEL3D_FAR_FIELD_GROUND_NOTE if gnd is not None
+                                    else PANEL3D_FAR_FIELD_FREE_AIR_NOTE)
+                        else:
+                            note = _PANEL3D_FAR_FIELD_OTHER_NOTE.format(
+                                ratio=far_ratio_active, default=panel_default_far_ratio)
+                        all_notes.append(note)
 
                 if gnd is not None and getattr(mesh, "tip", "flat") != "none":
                     all_notes.append(PANEL3D_OUTER_STRIP_GROUND_NOTE)
@@ -2717,7 +2724,8 @@ class PanelMethodSolver(BaseSolver):
                     # Trust notes only, no Python warning (as for the far-field notes).
                     if msg == p_res.trust_note and not (p_res.reverse_flow_strips or p_res.kutta_error):
                         continue
-                    if msg in _TRUST_NOTES_NO_WARN or msg in convergence_notes:
+                    if (msg in _TRUST_NOTES_NO_WARN or msg in convergence_notes
+                            or msg.startswith(_PANEL3D_FAR_FIELD_OTHER_PREFIX)):
                         continue
                     if msg == PANEL3D_ROOT_SCALE_WARNING:
                         continue

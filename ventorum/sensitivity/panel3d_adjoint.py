@@ -31,8 +31,10 @@ far-field switch is a non-smooth choice between two formulas, so the
 near/far choice of every pair is frozen at the base geometry on both sides
 of the difference: the derivative is then the one of the selected smooth
 branch. The result notes report the smallest relative distance of a pair
-from its switch, and warn when it is below ten assembly steps, where a
-central difference of the production solve can cross the switch.
+from its switch. In ground effect they also warn when it is below ten
+assembly steps, where a central difference of the production solve can
+cross the switch; in free air the matrix does not depend on the condition,
+so no pair can cross it and the note gives the margin only.
 
 On a half mesh the symmetric and the antisymmetric systems solve the two
 parity parts of the doublets. The full-mesh doublet vector is
@@ -904,15 +906,31 @@ def _adjoint(case: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> tuple[d
             jacobian[o][name] = float(total)
 
     # Forward mismatch: the production result against the post-processing of
-    # its own doublets.
+    # its own doublets. As in the lattice forward check, force components
+    # share the scale of the force vector and moment components share the
+    # scale of the moment vector, with the same force floor; the Trefftz
+    # drag uses its own value, or the force floor at an exact zero.
+    from ventorum.sensitivity.adjoint import _FORCE_SCALE_FLOOR, _FORCE_VECTOR, _MOMENT_VECTOR
+
     again = _post_outputs(unit, condition, case["mu_full"], case["gamma"],
                           case["trefftz_factors"], cfg.ground is not None)
+    force_scale = max(max(abs(values[k]) for k in _FORCE_VECTOR), _FORCE_SCALE_FLOOR)
+    moment_scale = max(max(abs(values[k]) for k in _MOMENT_VECTOR), force_scale)
     worst = 0.0
     for o in outs:
         ref = values[o]
         got = again.get(o, ref)
-        denom = max(abs(ref), 1e-300)
-        worst = max(worst, abs(got - ref) / denom)
+        if o in _FORCE_VECTOR:
+            denom = force_scale
+        elif o in _MOMENT_VECTOR:
+            denom = moment_scale
+        else:
+            denom = abs(ref) if ref != 0.0 else force_scale
+        if not (np.isfinite(got) and np.isfinite(ref)):
+            worst = float("inf")
+            continue
+        rel = abs(got - ref) / denom if denom > 0.0 else (0.0 if got == ref else float("inf"))
+        worst = max(worst, rel)
     return values, jacobian, worst
 
 
@@ -991,7 +1009,7 @@ def gradients_panel3d(
         f"(the closest pair is {margin:.3g} relative from its switch).",
         "The panel result has no profile drag: CD is the Trefftz induced drag.",
     ]
-    if margin < 10.0 * _ASSEMBLY_STEP:
+    if cfg.ground is not None and margin < 10.0 * _ASSEMBLY_STEP:
         notes.append(
             f"The closest pair is {margin:.3g} relative from the far-field switch, below "
             f"ten assembly steps ({10.0 * _ASSEMBLY_STEP:.3g}): central differences of the "

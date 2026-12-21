@@ -434,7 +434,8 @@ read-only), so each kernel is compiled once.
 
 **Cost.** On a machine with a profile, the first sweep after an
 installation or an upgrade waits for the compilation. The results do not
-change: each case gets the same bits as one kernel call per case.
+change: each case agrees to round-off with one kernel call per case (the
+same bits with the Numba backend).
 
 **How to remove the limit.** Compile the batched kernels in `ventorum-tune`
 (and time them against the per-case kernels there, with a profile entry
@@ -566,9 +567,15 @@ a chunk as in one stack. The lifting-line batch is bit-identical. The VLM
 batch is bit-identical in free air and agrees to round-off in ground
 effect, where the fixed part and the wake part of the matrix are added in a
 different order. A ground chunk of one case does not use the shared
-fixed-part kernel cache, so it also agrees only to round-off. The
-difference comes from the chunk size and not from the chunk loop: a direct
-batch call with several ground cases is bit-identical for every chunk size.
+fixed-part kernel cache, so it also agrees only to round-off. Thus the
+result of a ground sweep can change at round-off with the free memory of
+the machine. Measured on a 12-panel tapered wing ground sweep (3 heights
+by 3 angles, 3 chordwise panels), a one-case chunk differs from one larger
+chunk by at most 2.1e-15 relative in the grid coefficients (CL 1.7e-16,
+Cm 8.3e-17, e 2.1e-15) and by at most 1.2e-14 relative in the per-case
+circulation and strip loads. The difference comes from the chunk size and
+not from the chunk loop: a direct batch call with several ground cases is
+bit-identical for every chunk size.
 
 Before a batch allocates, it estimates one case (matrix and factor). If one
 case needs more than half of the available memory, Ventorum gives a

@@ -70,11 +70,12 @@ def _describe_section(b) -> str:
 def _free_air_matrices(b, layout):
     """Return the inviscid matrix LU factorization and the airfoil source stream functions of a section in free air.
 
-    The values are computed once per section (node coordinates) and kept
-    in a small cache; they are the same as a new computation. An entry
-    with an invalid LU factor is removed and an error names the matrix.
+    The values are computed once per section (node coordinates) and panel
+    layout and kept in a small cache; they are the same as a new
+    computation. An entry with an invalid LU factor is removed and an
+    error names the matrix.
     """
-    key = (b.shape, b.tobytes())
+    key = (b.shape, b.tobytes(), sv._layout_key(layout))
     if _FAST:
         with _free_air_lock:
             hit = _free_air.get(key)
