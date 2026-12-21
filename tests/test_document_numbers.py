@@ -21,6 +21,8 @@ DOCS = ROOT / "docs"
     ("theory/ventorum_3dp", "yaw-damping"),
     ("theory/panel3d", "span-convergence"),
     ("theory/ventorum_2d", "panel2d-reynolds"),
+    ("user/ground_effect", "ground-spread"),
+    ("theory/trust_score", "ground-spread"),
 ])
 def test_page_includes_the_measured_section(page, section):
     text = (DOCS / f"{page}.md").read_text(encoding="utf-8")

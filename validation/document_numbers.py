@@ -420,6 +420,47 @@ def relaxed_wake_sections() -> dict[str, str]:
     return {"relaxed-wake-flap": flap, "relaxed-wake-length": free_length, "relaxed-wake-clearance": clearance}
 
 
+def _load_ground_spread():
+    """Load the ground-spread measurement script from validation."""
+    path = ROOT / "validation" / "panel3d_ground_spread.py"
+    spec = importlib.util.spec_from_file_location("_panel3d_ground_spread", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def ground_spread_text(spread, data: dict) -> str:
+    """Return the measured ground-spread paragraph [text] of both height definitions."""
+    low_a, high_a = spread.below_range(data["min_clearance"], gaps=spread.SUMMARY_GAPS)
+    low_b, high_b = spread.below_range(data["chord_line"], gaps=spread.SUMMARY_GAPS)
+    first = float(spread.AR_VALUES[0])
+    panel = data["min_clearance"]["panel3d"][first]
+    lattice = data["min_clearance"]["vlm"][first]
+    offset = (panel["h_offset"] - lattice["h_offset"]) / spread.CHORD
+    n_panels, n_chord = spread.SUMMARY_MESH
+    ar_text = " and ".join(f"{float(ar):g}" for ar in spread.AR_VALUES)
+    gap_text = ", ".join(f"{float(gap):g}" for gap in spread.SUMMARY_GAPS)
+    return (
+        f"The script `validation/panel3d_ground_spread.py` measures rectangular NACA 0012 wings "
+        f"of aspect ratio {ar_text} at {float(spread.ALPHA_DEG):g} deg on the "
+        f"{n_panels} x {n_chord} mesh for gaps h/c = {gap_text}. "
+        f"The 3D panel ground increment is {low_a:.1f} % to {high_a:.1f} % below the "
+        "vortex-lattice ground increment under definition (a) (the same minimum clearance) "
+        f"and {low_b:.1f} % to {high_b:.1f} % below it under definition (b) (the same "
+        "chord-line height). Under definition (a) the chord line (mid-surface) of the "
+        f"thick panel wing sits {offset:.4f} c_max higher than the lattice sheet, so part "
+        "of the difference under (a) comes from the height definition."
+    )
+
+
+def _ground_spread() -> str:
+    """Measure both height definitions and return the manual paragraph."""
+    spread = _load_ground_spread()
+    data = spread.measure_level(spread.SUMMARY_MESH, ar_values=spread.AR_VALUES,
+                                gaps=spread.SUMMARY_GAPS)
+    return ground_spread_text(spread, data)
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     return {
@@ -430,6 +471,7 @@ def measurements() -> dict[str, str]:
         "span-convergence": _span_convergence(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
+        "ground-spread": _ground_spread(),
     }
 
 

@@ -61,3 +61,7 @@ The change in `Cm` from the rigid value was -0.0010562 at 2 chords and +0.000416
 <!-- relaxed-wake-clearance:start -->
 For example, take a plain rectangular wing with 1 m chord and aspect ratio 6 at alpha = 8 deg and h/c = 0.25. Use 8 strips per half-span on the default spacing and 4 chordwise panels. The wake stopped after 13 updates with the message "Nonpositive or invalid downstream velocity."
 <!-- relaxed-wake-clearance:end -->
+
+<!-- ground-spread:start -->
+The script `validation/panel3d_ground_spread.py` measures rectangular NACA 0012 wings of aspect ratio 4 and 8 at 4 deg on the 32 x 32 mesh for gaps h/c = 0.3, 0.2, 0.12. The 3D panel ground increment is 31.2 % to 66.0 % below the vortex-lattice ground increment under definition (a) (the same minimum clearance) and 29.5 % to 68.6 % below it under definition (b) (the same chord-line height). Under definition (a) the chord line (mid-surface) of the thick panel wing sits 0.0179 c_max higher than the lattice sheet, so part of the difference under (a) comes from the height definition.
+<!-- ground-spread:end -->
