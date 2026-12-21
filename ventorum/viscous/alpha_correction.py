@@ -3349,7 +3349,7 @@ def _solve_condition(
             # The trust rules read the flag from the polar record.
             polar["two_solution"] = {"hard_span": coverage.get("two_span", 0.0),
                                      "hard_lift": coverage.get("two_lift", 0.0),
-                                     "soft_reads": int((two_flags & ~two_unreliable).sum()),
+                                     "flagged_reads": int(two_flags.sum()),
                                      "note": two_note}
         trust_inputs = dict(
             AR=lattice.geom_cache["main_aspect_ratio"],
@@ -5364,7 +5364,7 @@ class _PanelCoupling:
                     # The trust rules read the flag from the polar record.
                     stats["two_solution"] = {"hard_span": coverage.get("two_span", 0.0),
                                              "hard_lift": coverage.get("two_lift", 0.0),
-                                             "soft_reads": int((two_flags & ~two_unreliable).sum()),
+                                             "flagged_reads": int(two_flags.sum()),
                                              "note": state["two_note"]}
             res.totals.trust = evaluate_aerodynamic_trust(
                 AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,

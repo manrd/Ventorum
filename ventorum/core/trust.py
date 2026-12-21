@@ -4529,8 +4529,10 @@ def _evaluate_aerodynamic_trust_case(
     penalties["polar_range"] = range_pen
 
     # 3b2. Two converged solutions at a closed sharp edge of a section polar -----------------
-    # Same strength as a gap read of the rule above: the fraction of span or of absolute
-    # lift that reads a load which depends on the start route of its source. The polar
+    # Any strip that reads a flagged interval lowers the rating one band (see the
+    # composite score below). An UNRELIABLE-level read also adds the strength of a
+    # gap read of the rule above: the fraction of span or of absolute lift that
+    # reads a load which depends on the start route of its source. The polar
     # entry is set by the viscous coupling (see _StripPolars.two_solution_note).
     two = None if polar is None else polar.get("two_solution")
     if two is not None:
@@ -4792,8 +4794,10 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
-    if two is not None and int(two.get("soft_reads", 0)) > 0:
-        # A flag below the UNRELIABLE level lowers the rating one step.
+    if two is not None and (int(two.get("flagged_reads", two.get("soft_reads", 0))) > 0
+                            or float(two.get("hard_span", 0.0)) > 0.0
+                            or float(two.get("hard_lift", 0.0)) > 0.0):
+        # Any strip that reads a flagged interval lowers the rating one band.
         score = _lower_rating_one_step(score, penalties, "two_solution_rating")
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)

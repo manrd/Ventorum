@@ -900,6 +900,67 @@ def test_two_solution_flag_of_the_polar_lowers_the_trust(model):
 
 
 @pytest.mark.parametrize("model", ["vlm", "llt", "panel3d"])
+def test_two_solution_flag_rule_is_monotone(model):
+    """An UNRELIABLE flag never rates better than a MODERATE flag on the same strips.
+
+    Any strip that reads a flagged polar interval lowers the rating one
+    band. An UNRELIABLE-level read also adds 0.30 times the larger fraction
+    of span or absolute lift on such reads. The loads do not change.
+    """
+    from ventorum.core.datatypes import TRUST_RATING_ORDER
+    from ventorum.core.trust import RATING_SCORE_LOW
+
+    wing = LiftingSurface(
+        name="Wing", semi_span=4.0, spacing="uniform",
+        sections=[WingSection(y_frac=0.0, chord=1.0, x_le=-0.25, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, x_le=-0.25, shape="0012")],
+    )
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(6.0))
+    flags = np.arange(-4.0, 12.5, 0.5)
+    settings = _key_settings(model)
+    if model == "panel3d":
+        # A finer mesh gives a rating above UNRELIABLE, so the one-band drop shows.
+        settings = SolverSettings(solver_type="panel3d", n_panels=8, n_chord=20, spacing="uniform",
+                                  panel_backend="numpy", panel_cache=False)
+    clean = _rated_polar(None, flags)
+    base = solve_viscous(wing, cond, settings, clean, model=model, tol=1e-10)
+    rank = TRUST_RATING_ORDER.index
+    assert rank(base.totals.trust.rating) > 0
+    for strips in ((0,), "all"):
+        results = {}
+        for rating in ("MODERATE", "UNRELIABLE"):
+            if strips == "all":
+                polars = _rated_polar(rating, flags)
+            else:
+                polars = {"default": clean, **{s: _rated_polar(rating, flags) for s in strips}}
+            results[rating] = solve_viscous(wing, cond, settings, polars, model=model, tol=1e-10)
+        soft, hard = results["MODERATE"], results["UNRELIABLE"]
+        # The flag changes the trust only; the loads stay at round-off of the solve.
+        for result in (soft, hard):
+            assert result.totals.CL == pytest.approx(base.totals.CL, rel=1e-12, abs=1e-14)
+            assert result.totals.Cm == pytest.approx(base.totals.Cm, rel=1e-12, abs=1e-14)
+        assert rank(soft.totals.trust.rating) == rank(base.totals.trust.rating) - 1
+        assert "two_solution_rating" in soft.totals.trust.factors
+        assert "polar_two_solution" not in soft.totals.trust.factors
+        # The worse flag gives the same or the lower rating, never a better one.
+        assert rank(hard.totals.trust.rating) <= rank(soft.totals.trust.rating)
+        hard_factors = hard.totals.trust.factors
+        capped = sum(value for key, value in hard_factors.items()
+                     if key not in ("error_model", "two_solution_rating"))
+        before_drop = min(1.0 - hard_factors.get("error_model", 0.0), max(0.0, 1.0 - capped))
+        if before_drop >= RATING_SCORE_LOW:
+            assert "two_solution_rating" in hard_factors
+        else:
+            assert hard.totals.trust.rating == "UNRELIABLE"
+        coverage = hard.details["polar_coverage"]
+        expected = 0.30 * min(1.0, max(coverage["two_span"], coverage["two_lift"]))
+        assert expected > 0.0
+        assert hard.totals.trust.factors["polar_two_solution"] == pytest.approx(expected)
+        if strips == "all" and rank(base.totals.trust.rating) >= 2:
+            assert rank(hard.totals.trust.rating) < rank(soft.totals.trust.rating)
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt", "panel3d"])
 def test_polar_dict_fallback_has_a_trust_note(model):
     """Strips without a dict entry use their section airfoil and the result says so."""
     cond = FlightCondition(V_inf=30.0, alpha=np.radians(6.0))
