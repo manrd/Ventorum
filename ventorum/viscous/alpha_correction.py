@@ -194,6 +194,7 @@ from ventorum.core.trust import (
     _sign_change_run,
     _evaluate_aerodynamic_trust_case,
     _strip_spike_note,
+    apply_post_stall_branch_trust,
     cap_refinement_trust,
     _llt_sweep_notes,
     evaluate_aerodynamic_trust,
@@ -4102,15 +4103,28 @@ def _attach_hysteresis(up_results: list, down_results: list) -> None:
         up.details["hysteresis"] = entry
         if differ:
             differing.append(angle)
+            for res in (up, down):
+                totals = res.totals
+                totals.trust = apply_post_stall_branch_trust(
+                    totals.trust, float(totals.CL), float(totals.CDi), totals.CD_total)
+            roots = list(up.details.get("branches", [up]))
+            if not any(abs(float(down.totals.CL) - float(r.totals.CL)) <= BRANCH_CL_DIFFERENCE for r in roots):
+                roots.append(down)
+            up.details["branches"] = roots
+            down.details["branches"] = roots
             note = (
                 f"Hysteresis: the descending pass found a different converged solution "
                 f"(dCL = {diff['CL']:+.3g}, dCDi = {diff['CDi']:+.3g}, dCm = {diff['Cm']:+.3g}; "
                 f"branch difference above {BRANCH_CL_DIFFERENCE:g}). The steady solution is not unique "
                 "at this angle; see details['hysteresis']."
             )
-            notes = up.details.setdefault("notes", [])
-            if note not in notes:
-                notes.append(note)
+            for res in (up, down):
+                notes = res.details.setdefault("notes", [])
+                if note not in notes:
+                    notes.append(note)
+                trust = res.totals.trust
+                if trust is not None and note not in trust.warnings:
+                    trust.warnings.append(note)
     if differing:
         span = [min(differing), max(differing)]
         for up, _ in pairs:

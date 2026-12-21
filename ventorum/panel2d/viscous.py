@@ -81,6 +81,11 @@ import numpy as np
 
 from ventorum.airfoil.geometry import AirfoilShape
 from ventorum.core.errors import InputError
+from ventorum.core.trust import (
+    TWO_SOLUTION_ABSOLUTE_LIMIT as _TRUST_TWO_SOLUTION_ABSOLUTE_LIMIT,
+    TWO_SOLUTION_RELATIVE_LIMIT as _TRUST_TWO_SOLUTION_RELATIVE_LIMIT,
+    grade_two_solutions,
+)
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
 from ventorum.panel2d._conditioning import _sparse_mesh, _viscous_input
@@ -2224,14 +2229,12 @@ def _acceptance_note(row) -> str | None:
 
 #: Relative part of the graded limit of Cl, Cd and Cm [-] of a two-solution pair. Above
 #: ``max(relative * |value|, absolute)`` the trust rating of the flag is UNRELIABLE. The
-#: relative part is 1 % of the coefficient.
-TWO_SOLUTION_RELATIVE_LIMIT = 0.01
-#: Absolute part of the graded limit of Cl, Cd and Cm [-]. Cl is the owner's rule (1e-2).
-#: Cd and Cm come from the matrix scan of the branch pairs (see the theory manual): the
-#: largest branch differences were 9.2e-2 (Cl), 9.0e-4 (Cd) and 2.0e-2 (Cm). Each
-#: absolute part is a tenth of its largest branch difference, the ratio of the owner's
-#: Cl floor (1e-2 against 9.2e-2).
-TWO_SOLUTION_ABSOLUTE_LIMIT = {"Cl": 0.01, "Cd": 1e-4, "Cm": 2e-3}
+#: relative part is 1 % of the coefficient. The shared rule is in
+#: :data:`ventorum.core.trust.TWO_SOLUTION_RELATIVE_LIMIT`.
+TWO_SOLUTION_RELATIVE_LIMIT = _TRUST_TWO_SOLUTION_RELATIVE_LIMIT
+#: Absolute part of the graded limit of Cl, Cd and Cm [-]; the shared rule is in
+#: :data:`ventorum.core.trust.TWO_SOLUTION_ABSOLUTE_LIMIT`.
+TWO_SOLUTION_ABSOLUTE_LIMIT = dict(_TRUST_TWO_SOLUTION_ABSOLUTE_LIMIT)
 
 
 def two_solution_spread(first, second) -> dict[str, float]:
@@ -2268,10 +2271,12 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
     Each row gets ``details["hysteresis"]``: the down branch's Cl, Cd and Cm
     [-], their difference to the up branch, and ``differ``, True when both
     branches converged and one difference is above
-    :data:`TWO_SOLUTION_TOL` (the limit of the two-solution check). The
-    reason of a differing angle gets a note. When some angles differ, every
-    entry gets ``range_deg``, the lowest and highest differing angle [deg].
-    The public loads of the rows do not change.
+    :data:`TWO_SOLUTION_TOL` (the limit of the two-solution check). A differing
+    pair gets the graded two-solution rating (:func:`grade_two_solutions`) on
+    both rows in ``details["two_solutions"]`` (merged with an existing entry
+    when there is one). The reason of a differing angle gets a note. When some
+    angles differ, every entry gets ``range_deg``, the lowest and highest
+    differing angle [deg]. The public loads of the rows do not change.
 
     Parameters
     ----------
@@ -2299,15 +2304,57 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict) -> None:
         up.setdefault("details", {})["hysteresis"] = entry
         if differ:
             differing.append(angle)
+            comparison = grade_two_solutions(up, down, ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
+            spread, limits = comparison["spread"], comparison["limits"]
+            rating, unreliable = comparison["rating"], comparison["unreliable"]
+            level = _two_solution_level(rating, spread)
             note = (f"hysteresis: the descending pass found a different solution "
                     f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
-                    f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this angle; "
-                    "see details['hysteresis'].")
+                    f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this angle. {level}")
             up["reason"] = f"{up['reason']}; {note}" if up["reason"] else note
+            if "two_solutions" not in up.setdefault("details", {}):
+                clean_up = {k: v for k, v in up.items() if not k.startswith("_") and k != "details"}
+                clean_down = {k: v for k, v in down.items() if not k.startswith("_") and k != "details"}
+                for row, primary, other, route in (
+                        (up, clean_up, clean_down, "hysteresis ascending pass"),
+                        (down, clean_down, clean_up, "hysteresis descending pass")):
+                    pair_note = (f"{TWO_SOLUTION_NOTE}: {route}: "
+                                 f"Cl = {primary['Cl']:.6g}, Cd = {primary['Cd']:.6g}, Cm = {primary['Cm']:.6g}; "
+                                 f"other: Cl = {other['Cl']:.6g}, Cd = {other['Cd']:.6g}, Cm = {other['Cm']:.6g}. "
+                                 + level)
+                    pair_entry = {
+                        "trust_rating": rating,
+                        "tolerance": TWO_SOLUTION_TOL,
+                        "limits": limits,
+                        "spread": spread,
+                        "selected_route": route,
+                        "note": pair_note,
+                        "primary": primary,
+                        "other": other,
+                    }
+                    if not unreliable:
+                        pair_entry["uncertainty"] = dict(spread)
+                    row.setdefault("details", {})["two_solutions"] = pair_entry
+            else:
+                existing = up["details"]["two_solutions"]
+                down.setdefault("details", {})["two_solutions"] = {
+                    **existing,
+                    "selected_route": "hysteresis descending pass",
+                }
     if differing:
         span = [min(differing), max(differing)]
         for up in up_rows.values():
             up["details"]["hysteresis"]["range_deg"] = span
+
+
+def _two_solution_level(rating: str, spread: dict) -> str:
+    """Return the trust text of a graded two-solution pair of rating *rating*."""
+    if rating == "UNRELIABLE":
+        return ("Trust rating UNRELIABLE: a load differs by more than its limit, so the loads depend on "
+                "the start route, and the wake checks do not select one solution.")
+    return ("Trust rating MODERATE: each load difference is within its limit, so the loads are usable "
+            f"with the spread as an uncertainty (dCl = {spread['Cl']:.3g}, dCd = {spread['Cd']:.3g}, "
+            f"dCm = {spread['Cm']:.3g}).")
 
 
 def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, work: dict) -> None:
@@ -2321,17 +2368,12 @@ def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, wo
     MODERATE (one step below the highest rating) and the spread as an
     uncertainty in the details.
     """
-    spread = two_solution_spread(row, other_row)
-    limits = two_solution_limits(row)
-    unreliable = any(spread[key] > limits[key] for key in ("Cl", "Cd", "Cm"))
-    rating = "UNRELIABLE" if unreliable else "MODERATE"
-    if unreliable:
-        level = ("Trust rating UNRELIABLE: a load differs by more than its limit, so the loads depend on "
-                 "the start route, and the wake checks do not select one solution.")
-    else:
-        level = ("Trust rating MODERATE: each load difference is within its limit, so the loads are usable "
-                 f"with the spread as an uncertainty (dCl = {spread['Cl']:.3g}, dCd = {spread['Cd']:.3g}, "
-                 f"dCm = {spread['Cm']:.3g}).")
+    comparison = grade_two_solutions(row, other_row, ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
+    spread = comparison["spread"]
+    limits = comparison["limits"]
+    unreliable = comparison["unreliable"]
+    rating = comparison["rating"]
+    level = _two_solution_level(rating, spread)
     note = (f"{TWO_SOLUTION_NOTE} at this closed sharp trailing edge: {primary_route}: "
             f"Cl = {row['Cl']:.6g}, Cd = {row['Cd']:.6g}, Cm = {row['Cm']:.6g}; {other_route}: "
             f"Cl = {other_row['Cl']:.6g}, Cd = {other_row['Cd']:.6g}, Cm = {other_row['Cm']:.6g}. "

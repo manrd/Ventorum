@@ -331,6 +331,18 @@ PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE = (
 
 #: Penalty for non-unique post-stall solution branches in viscous coupling.
 POST_STALL_BRANCH_PENALTY = 0.35
+#: Relative part of the graded two-solution limit of a coefficient [-]. Above
+#: ``max(TWO_SOLUTION_RELATIVE_LIMIT * |value|, TWO_SOLUTION_ABSOLUTE_LIMIT)``
+#: the two-solution evidence gives the trust rating UNRELIABLE; else one band lower.
+TWO_SOLUTION_RELATIVE_LIMIT = 0.01
+#: Absolute floors of the graded two-solution limit of Cl, Cd and Cm [-]. Cl is
+#: the owner rule (0.01); Cd and Cm come from the matrix scan of branch pairs
+#: (largest branch differences 9.2e-2, 9.0e-4 and 2.0e-2; each floor is a tenth,
+#: the ratio of the Cl floor to its largest difference).
+TWO_SOLUTION_ABSOLUTE_LIMIT = {"Cl": 0.01, "Cd": 1e-4, "Cm": 2e-3}
+#: Absolute floors of the same graded rule for the lattice coefficients [-] of
+#: CL, CDi and Cm. The values use the same coefficient floors as the 2D rule.
+TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT = {"CL": 0.01, "CDi": 1e-4, "Cm": 2e-3}
 #: Cap penalty of a vortex lattice with fixed control points whose strip
 #: incidence feedback amplifies a mode by 2 to 10 in ground effect (see
 #: :mod:`ventorum.aero.section_slope`). The same size as the post-stall
@@ -3315,6 +3327,156 @@ def _lower_rating_one_step(score, penalties, name):
             penalties[name] = score - lower
             return lower
     return score
+
+
+def _rating_from_score(score: float) -> str:
+    """Return the trust rating name of a score [-]."""
+    if score >= RATING_SCORE_HIGH:
+        return "HIGH"
+    if score >= RATING_SCORE_MODERATE:
+        return "MODERATE"
+    if score >= RATING_SCORE_LOW:
+        return "LOW"
+    return "UNRELIABLE"
+
+
+def grade_two_solutions(primary: dict, other: dict, keys: tuple[str, ...],
+                        absolute_limits: dict[str, float],
+                        relative_limit: float = TWO_SOLUTION_RELATIVE_LIMIT) -> dict:
+    """Return the graded comparison of two converged solutions.
+
+    One rule compares the two roots for the two-solution check, the 2D
+    hysteresis pair and the lifting-line hysteresis pair. For each key the
+    spread is ``|other - primary|`` and the limit is
+    ``max(relative_limit * |primary|, absolute_limits[key])``. A spread above
+    a limit gives the rating UNRELIABLE; a smaller spread gives MODERATE (one
+    rating band lower than HIGH) with the spread as the uncertainty.
+
+    Parameters
+    ----------
+    primary : dict
+        Coefficients of the primary solution, keys in *keys* [-].
+    other : dict
+        Coefficients of the other solution, keys in *keys* [-].
+    keys : tuple of str
+        Coefficient names to compare (for example ``("Cl", "Cd", "Cm")``).
+    absolute_limits : dict
+        Absolute floor of each key [-].
+    relative_limit : float, optional
+        Relative part of each limit [-]. Default
+        :data:`TWO_SOLUTION_RELATIVE_LIMIT`.
+
+    Returns
+    -------
+    dict
+        ``spread`` and ``limits`` (dicts by key), ``unreliable`` (bool) and
+        ``rating`` (``"UNRELIABLE"`` or ``"MODERATE"``).
+    """
+    spread = {key: abs(float(other[key]) - float(primary[key])) for key in keys}
+    limits = {key: max(relative_limit * abs(float(primary[key])), absolute_limits[key]) for key in keys}
+    unreliable = any(spread[key] > limits[key] for key in keys)
+    return {
+        "spread": spread,
+        "limits": limits,
+        "unreliable": unreliable,
+        "rating": "UNRELIABLE" if unreliable else "MODERATE",
+    }
+
+
+def apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+    """Apply the post-stall branch cap to an existing trust score.
+
+    Add the penalty :data:`POST_STALL_BRANCH_PENALTY` to the factors when it is
+    not present, and add its warning and recommendation. The new score is the
+    lower of the old error-model score and the new cap ``1 - sum(penalties)``
+    (the error model is not in the cap sum). The rating follows the score; a
+    lower existing rating is kept. A trust that already has a positive
+    ``post_stall_branch`` factor is returned unchanged.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the result (modified copy returned).
+    CL, CDi : float
+        Lift and induced-drag coefficients of the uncertainty bands [-].
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The capped trust.
+    """
+    if trust is None or float(trust.factors.get("post_stall_branch", 0.0)) > 0.0:
+        return trust
+    factors = dict(trust.factors)
+    factors["post_stall_branch"] = POST_STALL_BRANCH_PENALTY
+    model_score = 1.0 - float(factors.get("error_model", 0.0))
+    cap_pen = min(1.0, sum(value for name, value in factors.items() if name != "error_model"))
+    score = min(model_score, max(0.0, 1.0 - cap_pen))
+    rating = _rating_from_score(score)
+    if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
+        rating = trust.rating
+    warnings = list(trust.warnings)
+    message = ("Non-unique post-stall solution branches: section slope dCl/dalpha is at or below "
+               "zero and multiple solutions exist.")
+    if message not in warnings:
+        warnings.append(message)
+    recommendations = list(trust.recommendations)
+    rec = "Treat post-stall aerodynamic forces with caution; compare both solution branches."
+    if rec not in recommendations:
+        recommendations.append(rec)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    return dataclasses.replace(
+        trust, score=score, rating=rating, factors=factors,
+        uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
+        warnings=warnings, recommendations=recommendations,
+    )
+
+
+def apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CDi: float,
+                             CD_total: float | None) -> TrustScore:
+    """Apply the graded two-solution rating to an existing trust score.
+
+    An UNRELIABLE comparison gives score 0 and the rating UNRELIABLE. A
+    comparison below the limits lowers the rating one band with
+    :func:`_lower_rating_one_step` and keeps the old rating when it was already
+    lower. The score change is recorded in the factor ``two_solution_pair``.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the result (modified copy returned).
+    comparison : dict
+        Result of :func:`grade_two_solutions`.
+    CL, CDi : float
+        Lift and induced-drag coefficients of the uncertainty bands [-].
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The updated trust.
+    """
+    if trust is None:
+        return trust
+    factors = dict(trust.factors)
+    if comparison["unreliable"]:
+        score = 0.0
+        rating = "UNRELIABLE"
+        factors["two_solution_pair"] = float(trust.score)
+    else:
+        score = _lower_rating_one_step(float(trust.score), factors, "two_solution_pair")
+        rating = _rating_from_score(score)
+        if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
+            rating = trust.rating
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    return dataclasses.replace(
+        trust, score=score, rating=rating, factors=factors,
+        uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
+        warnings=list(trust.warnings), recommendations=list(trust.recommendations),
+    )
 
 
 def _pressure_kutta_note_score(score, penalties):

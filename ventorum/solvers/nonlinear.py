@@ -43,6 +43,11 @@ import numpy as np
 from ventorum.aero.system import GroundPlane, freestream_direction
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverResult, SolverSettings
 from ventorum.core.errors import ValidityError
+from ventorum.core.trust import (
+    TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT,
+    apply_two_solution_trust,
+    grade_two_solutions,
+)
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.solvers.core import (
     SolveInfo,
@@ -395,21 +400,52 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         if any(differ):
             angles = np.degrees(up_alphas)
             differing_deg = (float(angles[differ].min()), float(angles[differ].max()))
-        # Record both branches on every result. The note does not change the
-        # trust score that the result already carries.
+        # Record both branches on every result. A differing pair gives the
+        # graded two-solution trust rating to both branches and its note goes
+        # into the trust warnings.
         for u, d, x, differs in zip(up, down_by_angle, diffs, differ):
             u.details["hysteresis"] = _branch_entry("up", d, x, differs)
             d.details["hysteresis"] = _branch_entry("down", u, x, differs)
             if differs:
+                cu = {"CL": float(u.totals.CL), "CDi": float(u.totals.CDi), "Cm": float(u.totals.Cm)}
+                cd = {"CL": float(d.totals.CL), "CDi": float(d.totals.CDi), "Cm": float(d.totals.Cm)}
+                comparison = grade_two_solutions(cu, cd, ("CL", "CDi", "Cm"),
+                                                 TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT)
+                for res, totals in ((u, u.totals), (d, d.totals)):
+                    res.totals.trust = apply_two_solution_trust(
+                        totals.trust, comparison, float(totals.CL), float(totals.CDi), totals.CD_total)
+                if comparison["unreliable"]:
+                    level = ("Trust rating UNRELIABLE: a load differs by more than its limit, so the loads "
+                             "depend on the start route.")
+                else:
+                    sp = comparison["spread"]
+                    level = ("Trust rating MODERATE: each load difference is within its limit, so the loads "
+                             f"are usable with the spread as an uncertainty (dCL = {sp['CL']:.3g}, "
+                             f"dCDi = {sp['CDi']:.3g}, dCm = {sp['Cm']:.3g}).")
+                signed = cd["CL"] - cu["CL"]
                 note = (
                     f"Hysteresis: the up and down sweeps differ in CL at this angle "
-                    f"(dCL = {x:.3g}, threshold {HYSTERESIS_CL_DIFFERENCE:g}). The steady solution is not "
-                    "unique there. Both branches are in details['hysteresis']."
+                    f"(dCL = {signed:+.3g}, threshold {HYSTERESIS_CL_DIFFERENCE:g}). The steady solution is not "
+                    f"unique there. {level} Both branches are in details['hysteresis']."
                 )
-                for res in (u, d):
+                for res, route in ((u, "hysteresis ascending pass"), (d, "hysteresis descending pass")):
                     notes = res.details.setdefault("notes", [])
                     if note not in notes:
                         notes.append(note)
+                    trust = res.totals.trust
+                    if trust is not None and note not in trust.warnings:
+                        trust.warnings.append(note)
+                    pair_entry = {
+                        "trust_rating": comparison["rating"],
+                        "tolerance": HYSTERESIS_CL_DIFFERENCE,
+                        "limits": dict(comparison["limits"]),
+                        "spread": dict(comparison["spread"]),
+                        "selected_route": route,
+                        "note": note,
+                    }
+                    if not comparison["unreliable"]:
+                        pair_entry["uncertainty"] = dict(comparison["spread"])
+                    res.details["two_solutions"] = pair_entry
         return HysteresisSweep(up=up, down=down, differing_deg=differing_deg, max_delta_cl=max_diff)
 
 

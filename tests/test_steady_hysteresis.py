@@ -399,8 +399,18 @@ def _body_in_ground_aircraft():
     return vt.Aircraft(surfaces=[vt.LiftingSurface(), tail], bodies=[body])
 
 
+def _require_gpu():
+    """Skip a GPU test when no GPU is available in this test session."""
+    from ventorum import gpu
+
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+
+
+@pytest.mark.gpu
 def test_down_branch_gpu_matches_cpu():
     """The down branch runs on the selected device and matches the CPU branch."""
+    _require_gpu()
     ac = _wing()
     cond = vt.FlightCondition(V_inf=30.0)
     alphas = np.radians(np.arange(6.0, 20.01, 1.0))
@@ -426,8 +436,10 @@ def test_down_branch_gpu_matches_cpu():
         assert abs(c.totals.CL - g.totals.CL) <= 1e-6
 
 
+@pytest.mark.gpu
 def test_down_branch_start_reaches_the_first_down_solve_and_a_gpu_case(monkeypatch):
     """The top circulation reaches the first down solve and the GPU Newton solve."""
+    _require_gpu()
     ac = _wing()
     cond = vt.FlightCondition(V_inf=30.0)
     alphas = np.radians(np.arange(6.0, 20.01, 1.0))
@@ -477,8 +489,10 @@ def test_down_branch_start_reaches_the_first_down_solve_and_a_gpu_case(monkeypat
     np.testing.assert_array_equal(single[0].ravel(), top[umap.unknown_panels])
 
 
+@pytest.mark.gpu
 def test_down_branch_dispatch_record_has_no_silent_cpu_path():
     """With the GPU selected, no down case reports the silent CPU path reason."""
+    _require_gpu()
     ac = _wing()
     cond = vt.FlightCondition(V_inf=30.0)
     alphas = np.radians(np.arange(6.0, 20.01, 1.0))
@@ -590,3 +604,95 @@ def test_seeded_results_report_asymmetry_and_a_note():
         notes = [n for n in r.details["notes"] if "cannot prove" in n]
         assert notes and "seed" in notes[0].lower()
         assert any("cannot prove" in w for w in r.totals.trust.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Trust rule for a second root (graded two-solution rule and V1 branches)
+# ---------------------------------------------------------------------------
+
+def test_graded_two_solution_rule_limits():
+    """The graded rule uses max(1 % of the value, the absolute floor)."""
+    from ventorum.core.trust import TWO_SOLUTION_ABSOLUTE_LIMIT, grade_two_solutions
+
+    small = grade_two_solutions({"Cl": 0.5, "Cd": 0.02, "Cm": -0.1},
+                                {"Cl": 0.505, "Cd": 0.02001, "Cm": -0.0995},
+                                ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
+    assert small["rating"] == "MODERATE"
+    assert small["spread"]["Cl"] == pytest.approx(0.005)
+    assert small["limits"]["Cl"] == pytest.approx(0.01)
+    assert small["unreliable"] is False
+    large = grade_two_solutions({"Cl": 2.0, "Cd": 0.02, "Cm": -0.1},
+                                {"Cl": 2.025, "Cd": 0.02, "Cm": -0.1},
+                                ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
+    assert large["rating"] == "UNRELIABLE"
+    assert large["limits"]["Cl"] == pytest.approx(0.02)
+    assert large["unreliable"] is True
+
+
+def test_lifting_line_hysteresis_applies_the_graded_trust_rule():
+    """A differing lifting-line pair lowers both branches and warns in trust.warnings."""
+    ac = _wing()
+    cond = vt.FlightCondition(V_inf=30.0)
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    sweep = _quiet(NonlinearLLTSolver().solve_hysteresis, ac, cond, _SETTINGS, alphas)
+    k = int(np.flatnonzero(np.isclose(np.degrees(alphas), 16.0))[0])
+    up, down = sweep.up[k], sweep.down[::-1][k]
+    for r in (up, down):
+        assert r.totals.trust.rating == "UNRELIABLE"
+        assert r.totals.trust.score == 0.0
+        assert any("Hysteresis" in w for w in r.totals.trust.warnings)
+    assert up.details.get("two_solutions", {}).get("trust_rating") == "UNRELIABLE"
+    assert down.details.get("two_solutions", {}).get("trust_rating") == "UNRELIABLE"
+
+
+def test_v1_hysteresis_sets_post_stall_branch_trust_on_both_branches(monkeypatch):
+    """V1 sets the post-stall branch penalty on the up and the down branch."""
+    ac, conds, settings, polar = _v1_inputs()
+    import ventorum.viscous.alpha_correction as ac_mod
+
+    captured = []
+    attach = ac_mod._attach_hysteresis
+
+    def spy(up_results, down_results, *args, **kwargs):
+        captured.append((list(up_results), list(down_results)))
+        out = attach(up_results, down_results, *args, **kwargs)
+        return out
+
+    monkeypatch.setattr(ac_mod, "_attach_hysteresis", spy)
+    res = _quiet(solve_viscous_v1, ac, conds, settings, polar, model="llt", hysteresis=True)
+    up_list, down_list = captured[0]
+    k = 0
+    up, down = up_list[k], down_list[k]
+    assert res[k].totals.CL == up.totals.CL
+    assert up.details["hysteresis"]["differ"]
+    assert up.totals.trust.factors.get("post_stall_branch") == pytest.approx(0.35)
+    assert down.totals.trust.factors.get("post_stall_branch") == pytest.approx(0.35)
+    assert any("Hysteresis" in w for w in up.totals.trust.warnings)
+    assert any("Hysteresis" in w for w in down.totals.trust.warnings)
+
+
+def test_v1_hysteresis_adds_the_down_root_to_the_branches_record():
+    """The V1 lifting-line down root is a third converged branch at 16 deg."""
+    ac, conds, settings, polar = _v1_inputs()
+    res = _quiet(solve_viscous_v1, ac, conds, settings, polar, model="llt", hysteresis=True)
+    r16 = res[3]
+    branches = r16.details.get("branches", [])
+    assert len(branches) == 3
+    cls = sorted(float(b.totals.CL) for b in branches)
+    assert cls[0] == pytest.approx(0.6650, abs=2e-3)
+    assert cls[1] == pytest.approx(0.7872, abs=2e-3)
+    assert cls[2] == pytest.approx(0.8103, abs=2e-3)
+
+
+def test_2d_hysteresis_applies_the_graded_two_solution_rule():
+    """A differing 2D hysteresis pair gets the graded two-solution rating."""
+    body = airfoil("0012").repanel(n_panels=80)
+    alphas = np.arange(10.0, 22.01, 2.0)
+    res = _quiet(solve_viscous_2d, body, alphas, 1e6, hysteresis=True)
+    k = int(np.flatnonzero(alphas == 20.0)[0])
+    assert res.details[k]["hysteresis"]["differ"]
+    two = res.details[k].get("two_solutions")
+    assert two is not None
+    assert two["trust_rating"] == "UNRELIABLE"
+    assert two["spread"]["Cl"] > 0.0
+    assert "UNRELIABLE" in res.reason[k]
