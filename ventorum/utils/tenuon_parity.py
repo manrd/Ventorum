@@ -345,7 +345,7 @@ def _check_panel2d() -> float:
     field = nodes[:12] + np.array([0.01, 0.02])
     wake = np.array([nodes[-1], nodes[-1] + [0.3, 0.01], nodes[-1] + [0.8, 0.02]])
     ground = False
-    old = ktn.is_enabled()
+    old = ktn._ENABLED
     try:
         ktn.set_enabled(False)
         ref = {

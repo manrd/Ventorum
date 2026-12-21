@@ -438,6 +438,41 @@ def test_tenuon_manual_selection_runs_parity_and_records_it(fresh_probe, restore
         V.set_kernel_backend("tenuon")
 
 
+def test_tenuon_manual_selection_keeps_panel2d_enabled(fresh_probe, restore_kernel_backend, monkeypatch, tmp_path):
+    """A manual selection without a record leaves the panel2d Tenuon path active in this process."""
+    _require_tenuon()
+    from ventorum.airfoil import airfoil
+    from ventorum.hardware import profile
+    from ventorum.panel2d import kernels_tenuon as ktn
+    from ventorum.panel2d.solver import solve_inviscid
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    old_enabled = ktn._ENABLED
+    ktn.set_enabled(None)
+    try:
+        V.set_kernel_backend("tenuon")
+        assert V.get_kernel_backend() == "tenuon"
+        assert ktn.is_enabled()
+        calls = []
+        real = ktn.vortex_stream_matrix_parts
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(ktn, "vortex_stream_matrix_parts", counting)
+        af = airfoil("2412", n_points=41)
+        res = solve_inviscid(af, np.array([0.0]))
+        assert np.all(np.isfinite(res.Cl))
+        assert calls
+    finally:
+        ktn.set_enabled(old_enabled)
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
 def _ring_case():
     """Return a small set of straight and bent rings and evaluation points."""
     rng = np.random.default_rng(404)
