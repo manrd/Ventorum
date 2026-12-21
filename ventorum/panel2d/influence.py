@@ -32,10 +32,12 @@ import numpy as np
 
 __all__ = [
     "linear_vortex_stream_influence",
+    "linear_vortex_stream_matrix",
     "source_panel_stream_influence",
     "wake_source_stream_influence",
     "image_source_stream_influence",
     "linear_vortex_velocity_influence",
+    "linear_vortex_velocity_matrix",
     "source_panel_velocity_influence",
     "compute_panel_local_coordinates_numpy",
     "compute_panel_local_coordinates_torch",
@@ -92,6 +94,102 @@ def _tiny(xp, a):
 def _clean_eta(xp, eta, length):
     """Return eta with round-off values set to +0 (the inner side of a body panel)."""
     return xp.where(abs(eta) < 1e-12 * length, 0.0 * eta + 0.0, eta)
+
+
+def _tenuon_2d_ready(field, p_start, p_end) -> bool:
+    """Return True when the CUDA Tenuon 2D segment kernels serve these tensors.
+
+    The path needs three CUDA torch tensors of one dtype (float32 or float64)
+    and the resolved GPU kernel backend Tenuon. Without Tenuon, or with the
+    default kernel backend, the check returns False and Tenuon is not imported.
+    """
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return False
+    dtype = None
+    for tensor in (field, p_start, p_end):
+        if not _is_tensor(tensor) or tensor.device.type != "cuda":
+            return False
+        if tensor.dtype not in (torch.float32, torch.float64):
+            return False
+        if dtype is None:
+            dtype = tensor.dtype
+        elif tensor.dtype != dtype:
+            return False
+    from ventorum.gpu import tenuon_support
+
+    return tenuon_support.tenuon_selected()
+
+
+def _tenuon_segment_call(kind: str, field, p_start, p_end, mirror_y_sign: float):
+    """Call a Tenuon 2D segment operator on batched CUDA tensors (one call per leading case).
+
+    Parameters
+    ----------
+    kind : str
+        ``"stream"`` or ``"velocity"``.
+    field : torch.Tensor
+        Field points, shape (..., Nc, 2) [m].
+    p_start, p_end : torch.Tensor
+        Panel end points, shape (..., Np, 2) [m].
+    mirror_y_sign : float
+        Multiplier of the reflected image segment about y = 0 [-]; 0 disables it.
+
+    Returns
+    -------
+    tuple of torch.Tensor
+        ``(psi_1, psi_2)`` of shape (..., Nc, Np) [m] for ``"stream"``, or
+        ``(g_1, g_2)`` of shape (..., Nc, 2, Np) [-] for ``"velocity"``.
+    """
+    from tenuon import ops
+
+    torch = sys.modules["torch"]
+    lead = torch.broadcast_shapes(field.shape[:-2], p_start.shape[:-2], p_end.shape[:-2])
+    n_c, n_p = int(field.shape[-2]), int(p_start.shape[-2])
+    targets = field.expand(*lead, n_c, 2).reshape(-1, n_c, 2)
+    starts = p_start.expand(*lead, n_p, 2).reshape(-1, n_p, 2)
+    ends = p_end.expand(*lead, n_p, 2).reshape(-1, n_p, 2)
+    stream = torch.cuda.current_stream(field.device)
+    mirror = float(mirror_y_sign)
+    first, second = [], []
+    for k in range(int(targets.shape[0])):
+        tg = targets[k].contiguous()
+        a = starts[k].contiguous()
+        b = ends[k].contiguous()
+        if kind == "stream":
+            o1, o2 = ops.laplace_2d_segment_stream_linear(
+                tg, a, b, mirror_y_sign=mirror, clean_eta_tol=1e-12, stream=stream)
+        else:
+            o1, o2 = ops.laplace_2d_segment_velocity_linear(
+                tg, a, b, mirror_y_sign=mirror, stream=stream)
+        first.append(o1)
+        second.append(o2)
+    out1 = torch.stack(first, 0).reshape(*lead, *first[0].shape)
+    out2 = torch.stack(second, 0).reshape(*lead, *second[0].shape)
+    return out1, out2
+
+
+def _mirror_y(points):
+    """Return a copy of the 2D points [m] reflected about y = 0."""
+    out = points * 1.0
+    out[..., 1] = -out[..., 1]
+    return out
+
+
+def _global_velocity_matrix(xp, xi, eta, length, p_start, p_end):
+    """Return the global velocity tensors ``(g_1, g_2)`` from the local influences."""
+    u1, v1, u2, v2 = linear_vortex_velocity_influence(xi, eta, length)
+    d = p_end - p_start
+    ln = xp.hypot(d[..., 0], d[..., 1])
+    tx = (d[..., 0] / ln)[..., None, :]
+    ty = (d[..., 1] / ln)[..., None, :]
+    if xp is np:
+        g1 = np.stack([u1 * tx - v1 * ty, u1 * ty + v1 * tx], axis=-2)
+        g2 = np.stack([u2 * tx - v2 * ty, u2 * ty + v2 * tx], axis=-2)
+    else:
+        g1 = xp.stack([u1 * tx - v1 * ty, u1 * ty + v1 * tx], dim=-2)
+        g2 = xp.stack([u2 * tx - v2 * ty, u2 * ty + v2 * tx], dim=-2)
+    return g1, g2
 
 
 def _f0(xp, t, eta):
@@ -243,6 +341,52 @@ def linear_vortex_stream_influence(xi, eta, length):
     psi1 = xp.where(far, far1, near1)
     psi2 = xp.where(far, far2, near2)
     return _scalar_out((psi1, psi2), xi, eta, length)
+
+
+def linear_vortex_stream_matrix(field, p_start, p_end, mirror_y_sign: float = 0.0):
+    """Return the stream-function influence matrix of linear-strength vortex panels.
+
+    Same results as :func:`linear_vortex_stream_influence` on the panel-local
+    coordinates of the field points, with the round-off normal distance
+    snapped to +0 as in the inviscid stream matrix. With CUDA torch tensors
+    and the GPU kernel backend Tenuon, one Tenuon call per case runs the
+    2D segment operator; otherwise the closed-form influences run.
+
+    Parameters
+    ----------
+    field : array
+        Field points, shape (..., Nc, 2) [m].
+    p_start, p_end : array
+        Panel start and end points, shape (..., Np, 2) [m].
+    mirror_y_sign : float, optional
+        Multiplier of the reflected image segments about y = 0 [-]. The
+        inviscid ground-effect matrix uses -1; 0 (default) disables images.
+
+    Returns
+    -------
+    tuple
+        ``(psi_1, psi_2)``: stream-function influences [m] of shape
+        (..., Nc, Np) per unit strength at the panel start and end nodes.
+    """
+    xp = _xp_of(field, p_start, p_end)
+    if _tenuon_2d_ready(field, p_start, p_end):
+        return _tenuon_segment_call("stream", field, p_start, p_end, mirror_y_sign)
+    if xp is np:
+        xi, eta, length, _ = compute_panel_local_coordinates_numpy(field, p_start, p_end)
+    else:
+        xi, eta, length, _ = compute_panel_local_coordinates_torch(field, p_start, p_end)
+    eta = _clean_eta(xp, eta, length)
+    psi1, psi2 = linear_vortex_stream_influence(xi, eta, length)
+    if mirror_y_sign != 0.0:
+        m_start, m_end = _mirror_y(p_start), _mirror_y(p_end)
+        if xp is np:
+            mxi, meta, mlen, _ = compute_panel_local_coordinates_numpy(field, m_start, m_end)
+        else:
+            mxi, meta, mlen, _ = compute_panel_local_coordinates_torch(field, m_start, m_end)
+        b1, b2 = linear_vortex_stream_influence(mxi, meta, mlen)
+        psi1 = psi1 + mirror_y_sign * b1
+        psi2 = psi2 + mirror_y_sign * b2
+    return psi1, psi2
 
 
 def _source_standard(xp, x, e, L):
@@ -441,6 +585,54 @@ def linear_vortex_velocity_influence(xi, eta, length):
     v1 = -k * (j0 - j1 / L)
     v2 = -k * (j1 / L)
     return _scalar_out((u1, v1, u2, v2), xi, eta, length)
+
+
+def linear_vortex_velocity_matrix(field, p_start, p_end, mirror_y_sign: float = 0.0):
+    """Return the global velocity influence tensors of linear-strength vortex panels.
+
+    Same results as :func:`linear_vortex_velocity_influence` on the
+    panel-local coordinates of the field points, with the local components
+    turned into the global axes. With CUDA torch tensors and the GPU kernel
+    backend Tenuon, one Tenuon call per case runs the 2D segment operator;
+    otherwise the closed-form influences run. The Tenuon velocity operator
+    has no round-off normal-distance snap: a field point on a panel line with
+    a round-off normal distance can take either side of the velocity jump.
+    Off the panels the two paths agree to round-off.
+
+    Parameters
+    ----------
+    field : array
+        Field points, shape (..., Nc, 2) [m].
+    p_start, p_end : array
+        Panel start and end points, shape (..., Np, 2) [m].
+    mirror_y_sign : float, optional
+        Multiplier of the reflected image segments about y = 0 [-]; 0
+        (default) disables images.
+
+    Returns
+    -------
+    tuple
+        ``(g_1, g_2)``: velocity influences per unit strength at the panel
+        start and end nodes [-] of shape (..., Nc, 2, Np) in global axes.
+    """
+    xp = _xp_of(field, p_start, p_end)
+    if _tenuon_2d_ready(field, p_start, p_end):
+        return _tenuon_segment_call("velocity", field, p_start, p_end, mirror_y_sign)
+    if xp is np:
+        xi, eta, length, _ = compute_panel_local_coordinates_numpy(field, p_start, p_end)
+    else:
+        xi, eta, length, _ = compute_panel_local_coordinates_torch(field, p_start, p_end)
+    g1, g2 = _global_velocity_matrix(xp, xi, eta, length, p_start, p_end)
+    if mirror_y_sign != 0.0:
+        m_start, m_end = _mirror_y(p_start), _mirror_y(p_end)
+        if xp is np:
+            mxi, meta, mlen, _ = compute_panel_local_coordinates_numpy(field, m_start, m_end)
+        else:
+            mxi, meta, mlen, _ = compute_panel_local_coordinates_torch(field, m_start, m_end)
+        h1, h2 = _global_velocity_matrix(xp, mxi, meta, mlen, m_start, m_end)
+        g1 = g1 + mirror_y_sign * h1
+        g2 = g2 + mirror_y_sign * h2
+    return g1, g2
 
 
 def source_panel_velocity_influence(xi, eta, length):

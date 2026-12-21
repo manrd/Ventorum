@@ -14,7 +14,9 @@ kernel backend:
 * ``"warp"`` on a CUDA GPU (:mod:`ventorum.gpu.vjp_kernels`, NVIDIA Warp,
   float32 and float64);
 * ``"torch_kernels"`` on any PyTorch GPU, CUDA or ROCm
-  (:mod:`ventorum.gpu.vjp_kernels_torch`, float32 and float64).
+  (:mod:`ventorum.gpu.vjp_kernels_torch`, float32 and float64);
+* ``"tenuon"`` on a CUDA GPU (:mod:`ventorum.gpu.vjp_kernels_tenuon`, the
+  optional Tenuon kernel library, float64 only).
 
 The PyTorch reference copy (backend ``"torch"``, path ``"reference"``) stays
 the correctness reference: every backend agrees with it to round-off.
@@ -47,7 +49,7 @@ except ImportError:  # pragma: no cover - torch is optional
     _HAVE_TORCH = False
 
 CPU_BACKENDS = ("numba", "cython", "numpy")
-GPU_BACKENDS = ("warp", "torch_kernels")
+GPU_BACKENDS = ("warp", "torch_kernels", "tenuon")
 BACKENDS = CPU_BACKENDS + GPU_BACKENDS + ("torch",)
 METHODS = ("auto", "kernels", "reference")
 
@@ -61,7 +63,7 @@ def set_vjp_backend(name: str | None) -> None:
     ----------
     name : str or None
         One of ``"numba"``, ``"cython"``, ``"numpy"``, ``"warp"``,
-        ``"torch_kernels"``, ``"torch"``, or None.
+        ``"torch_kernels"``, ``"tenuon"``, ``"torch"``, or None.
     """
     global _forced
     if name is None:
@@ -101,6 +103,8 @@ def available(backend: str, device: Any = "cpu") -> bool:
         return _warp_ok()
     if backend == "torch_kernels":
         return _torch_gpu_ok()
+    if backend == "tenuon":
+        return _tenuon_ok()
     return False
 
 
@@ -134,12 +138,26 @@ def _torch_gpu_ok() -> bool:
     return bool(_HAVE_TORCH and torch.cuda.is_available())
 
 
+def _tenuon_ok() -> bool:
+    """Return True when the Tenuon VJP kernels can run on this machine (available and parity recorded)."""
+    if not (_HAVE_TORCH and torch.cuda.is_available()):
+        return False
+    from ventorum import gpu
+
+    ok, _ = gpu.tenuon_available()
+    if not ok:
+        return False
+    ok, _, _ = gpu._tenuon_record_status()
+    return ok
+
+
 def default_backend(device: Any) -> str:
     """Return the built-in default VJP backend of *device*.
 
     Numba on the CPU (else Cython, else numpy). On the GPU the kernels of
     the backend that :func:`ventorum.gpu.kernel_backend` selects for the
-    ``"vjp"`` family: ``"warp"`` (NVIDIA Warp) or ``"torch_kernels"``;
+    ``"vjp"`` family: ``"warp"`` (NVIDIA Warp), ``"torch_kernels"`` or
+    ``"tenuon"`` (the optional Tenuon kernel library, float64 only);
     without GPU kernels the PyTorch reference copy (``"torch"``).
     """
     if _device_key(device) == "gpu":
@@ -152,6 +170,8 @@ def default_backend(device: Any) -> str:
             return "warp"
         if kb == "torch" and _torch_gpu_ok():
             return "torch_kernels"
+        if kb == "tenuon" and _tenuon_ok():
+            return "tenuon"
         return "torch"
     for b in CPU_BACKENDS:
         if available(b, "cpu"):
@@ -515,6 +535,10 @@ def _gpu_impl(backend: str):  # type: ignore[no-untyped-def]
         from ventorum.gpu import vjp_kernels_torch as mt
 
         return mt
+    if backend == "tenuon":
+        from ventorum.gpu import vjp_kernels_tenuon as mu
+
+        return mu
     raise ValueError(f"Unknown GPU VJP backend {backend!r}.")
 
 

@@ -47,6 +47,8 @@ from ventorum.airfoil.geometry import AirfoilShape, SectionReference, leading_ed
 from ventorum.panel2d import influence as _influence
 from ventorum.panel2d.influence import (
     _is_tensor,
+    _tenuon_2d_ready,
+    _tenuon_segment_call,
     compute_panel_local_coordinates_numpy,
     compute_panel_local_coordinates_torch,
     image_source_stream_influence,
@@ -665,14 +667,20 @@ def vortex_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bool = 
     if field_is_nodes:
         field = nodes
     ps, pe = panel_ends(nodes, layout)
-    xi, eta, L, _ = _local(xp, field, ps, pe)
-    eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
-    a1, a2 = linear_vortex_stream_influence(xi, eta, L)
-    if ground:
-        mxi, meta, mL, _ = _local(xp, field, _mirror(ps), _mirror(pe))
-        b1, b2 = linear_vortex_stream_influence(mxi, meta, mL)
-        a1 = a1 - b1
-        a2 = a2 - b2
+    if _tenuon_2d_ready(field, ps, pe):
+        a1, a2 = _tenuon_segment_call("stream", field, ps, pe, -1.0 if ground else 0.0)
+        if any(p >= 0 for p in layout.te_panel):
+            xi, eta, L, _ = _local(xp, field, ps, pe)
+            eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
+    else:
+        xi, eta, L, _ = _local(xp, field, ps, pe)
+        eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
+        a1, a2 = linear_vortex_stream_influence(xi, eta, L)
+        if ground:
+            mxi, meta, mL, _ = _local(xp, field, _mirror(ps), _mirror(pe))
+            b1, b2 = linear_vortex_stream_influence(mxi, meta, mL)
+            a1 = a1 - b1
+            a2 = a2 - b2
     out = panel_to_node(a1, a2, layout)
     if any(p >= 0 for p in layout.te_panel):
         if xp is np and layout.n_bodies == 1:

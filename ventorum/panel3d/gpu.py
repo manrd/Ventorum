@@ -90,10 +90,15 @@ def _kernel_module():
     """
     from ventorum import gpu
 
-    if gpu.kernel_backend("panel3d") == "torch":
+    selected = gpu.kernel_backend("panel3d")
+    if selected == "torch":
         from ventorum.panel3d import kernels_torch as mod
 
         return mod, "_torch"
+    if selected == "tenuon":
+        from ventorum.panel3d import kernels_tenuon as mod
+
+        return mod, "_tenuon"
     from ventorum.panel3d import kernels_warp as mod
 
     return mod, "_warp"
@@ -899,6 +904,11 @@ def _strip_sums(mat_cw, strip_panel_indices, n_sets: int) -> list:
 def lu_factor_device(mat_a):
     """Return the LU factors of A on the device.
 
+    With the Tenuon kernel backend selected, a CUDA float32 or float64 matrix
+    is factorized with the Tenuon ``DenseLU`` operator (a
+    :class:`ventorum.gpu.linalg_tenuon.TenuonFactor`; the caller's matrix is
+    not changed). Otherwise the torch factors are returned.
+
     Parameters
     ----------
     mat_a : torch.Tensor
@@ -906,11 +916,15 @@ def lu_factor_device(mat_a):
 
     Returns
     -------
-    tuple
-        ``(LU, piv)`` of ``torch.linalg.lu_factor``.
+    tuple or ventorum.gpu.linalg_tenuon.TenuonFactor
+        ``(LU, piv)`` of ``torch.linalg.lu_factor``, or the Tenuon
+        factorization.
     """
     import torch
+    from ventorum.gpu import linalg_tenuon
 
+    if linalg_tenuon.ready(mat_a):
+        return linalg_tenuon.factorize(mat_a, stream=torch.cuda.current_stream(mat_a.device))
     return torch.linalg.lu_factor(mat_a)
 
 
@@ -919,8 +933,8 @@ def lu_solve_device(lu_info, rhs):
 
     Parameters
     ----------
-    lu_info : tuple
-        ``(LU, piv)`` on the CUDA device.
+    lu_info : tuple or ventorum.gpu.linalg_tenuon.TenuonFactor
+        ``(LU, piv)`` on the CUDA device, or the Tenuon factorization.
     rhs : torch.Tensor
         Right-hand sides with shape (N, K) on the same device.
 
@@ -931,7 +945,10 @@ def lu_solve_device(lu_info, rhs):
         columns.
     """
     import torch
+    from ventorum.gpu import linalg_tenuon
 
+    if linalg_tenuon.is_factor(lu_info):
+        return linalg_tenuon.solve(lu_info, rhs, stream=torch.cuda.current_stream(lu_info.device))
     lu, piv = lu_info
     return torch.linalg.lu_solve(lu, piv, rhs)
 
@@ -949,9 +966,10 @@ def factorize_solve(mat_a, rhs):
     Returns
     -------
     tuple
-        (solution, (LU, piv)): the solution with shape (N, K) and the
-        factorization for reuse (for example pressure Kutta sensitivities).
-        One ``lu_solve`` call solves all K columns.
+        (solution, factors): the solution with shape (N, K) and the
+        factorization for reuse (for example pressure Kutta sensitivities):
+        ``(LU, piv)`` of :func:`lu_factor_device`, or its Tenuon
+        factorization. One ``lu_solve`` call solves all K columns.
     """
     lu_info = lu_factor_device(mat_a)
     return lu_solve_device(lu_info, rhs), lu_info
