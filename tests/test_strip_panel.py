@@ -19,8 +19,12 @@ def _wing():
     return mesh_lifting_surface(wing, naca4("0012", closed_te=True), n_chord=6, n_span=3, half=True)
 
 
-def _response(solver, condition):
-    """Build the map in the steady evaluator and verify zero displacement."""
+def _response(solver, condition, refactorize=True):
+    """Build the map in the steady evaluator and verify zero displacement.
+
+    *refactorize* is True when the ordinary solve drops its factors, so the
+    evaluator needs one new factorization. The pressure Kutta keeps them.
+    """
     reference = solver.solve(condition)
     tangent = np.cross([0.0, 1.0, 0.0], solver.normals)
     tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-15)
@@ -38,7 +42,7 @@ def _response(solver, condition):
     count = solver.factorization_count
     solver._viscous_evaluator = evaluate
     actual, _ = solver.solve_conditions([condition, FlightCondition(V_inf=9.0, alpha=0.1)])
-    assert solver.factorization_count == count + 1
+    assert solver.factorization_count == count + (1 if refactorize else 0)
     for key in ("CL", "CD_pressure", "CDi_trefftz", "Cm", "CY", "Cl", "Cn", "mu", "sigma", "mu_w", "velocity", "cp"):
         np.testing.assert_allclose(getattr(actual, key), getattr(reference, key), rtol=1e-12, atol=1e-14)
     return operator, tangent, wake_s
@@ -99,3 +103,15 @@ def test_mirrored_transpiration():
     a, b = folded.result(condition, source), complete.result(condition, mirrored)
     np.testing.assert_allclose(a.cp, b.cp[:n], rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose([a.CL, a.Cm, a.CDi_trefftz], [b.CL, b.Cm, b.CDi_trefftz], rtol=1e-12, atol=1e-14)
+
+
+def test_pressure_kutta_zero_source():
+    """Zero transpiration gives the steady pressure Kutta result to round-off.
+
+    The half-mesh operator uses the symmetric wake response and the edge
+    fit of the steady solver. Its zero-source result must agree with the
+    ordinary pressure Kutta solve on the same mesh (checked inside
+    ``_response`` for the loads, doublets, wake strengths and Cp).
+    """
+    solver = PanelSolver(_wing(), kutta="pressure")
+    _response(solver, FlightCondition(V_inf=13.0, alpha=0.06), refactorize=False)

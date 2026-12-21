@@ -281,7 +281,13 @@ blunt-edge path of Ventorum-2D (two independent trailing-edge stations and
 the gap in the wake start). The base-drag option of that path is internal
 (see below).
 
-Use incompressible flow (`mach=None`) and `panel_kutta="morino"`. V2 also
+Use incompressible flow (`mach=None`). Both panel Kutta conditions are
+available: `panel_kutta="morino"` (default) and `panel_kutta="pressure"`.
+With the pressure condition the wake strip strengths are unknowns of the
+coupled solution (see the theory page). Its trailing-edge pressure jump is
+reported in `details["panel_result"].kutta_residual` and enters the
+convergence test. A thick trailing edge keeps a pressure jump with the
+default Morino condition. V2 also
 solves in ground effect (`h` set, as the steady panel solver) and with body
 rates (`p`, `q`, `r`). Each strip must have one skin row and one shedding
 edge. A control that splits a strip into several rows can prevent a solve.
@@ -340,6 +346,18 @@ only the reported drag, not the solution. A sharp cut has no base loss.
 `solve_viscous` does not expose it: the public panel mesh always closes an
 open trailing edge, so the option would do nothing for its users. It comes
 back when the open edge is exposed.
+
+Device. `panel_backend="gpu"` runs the panel source solves on the GPU. The
+strip layers, the field assembly and the Kutta Newton stay on the host in
+float64. The GPU factors are float64, or float32 with one float64
+refinement step (the residual is reported in
+`details["dispatch"]["refinement_residual"]`, with the floor
+`details["dispatch"]["refinement_floor"]`). `panel_backend="auto"` keeps the
+CPU: rough single-run timings on a shared machine (one solve per point, so
+the ratios are not reproducible) showed no GPU gain in float64 at 100, 360
+and 1360 panels, because the host strip work dominates; only the smallest
+float32 case was faster on the GPU. Use "gpu" only when the panel solves
+dominate on your case.
 
 This example uses a coarse span mesh. The speed sets the chord Reynolds
 number for a chord of 1 m and a density of 1 kg/m³.
@@ -422,10 +440,12 @@ before a trip. The trip model omits the drag of the roughness itself.
   not bound the error in transition or profile drag. See the
   [coupling equations and limits](../theory/viscous_coupling.md#strip-displacement-feedback).
 
-V2 runs on the CPU in float64. For a GPU request,
-`details["dispatch"]["reason"]` explains the CPU selection. Allow
-extra memory for a dense response matrix. Its row count and column
-count each equal the sum of the body and viscous wake panel counts.
+`panel_backend="auto"` keeps the CPU for V2, because the strip layers and
+the field updates run on the host in float64. `panel_backend="gpu"` runs
+the panel source solves on the device. `details["dispatch"]["reason"]`
+states the device and why. Allow extra memory for a dense response matrix.
+Its row count and column count each equal the sum of the body and viscous
+wake panel counts.
 
 ## Choose the backend and device
 

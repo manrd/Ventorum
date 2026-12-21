@@ -22,12 +22,26 @@ from ventorum.panel2d import coupling, vii, viscous
 from ventorum.panel2d.solver import panel_layout
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import as_aircraft
-from ventorum.solvers.panel3d import _BACKEND_OPTIONS, _KUTTA_OPTIONS, _auto_cpu_backend, _option, _panel_section_polygons
-from ventorum.viscous.alpha_correction import _PanelCoupling, strip_reynolds_number
+from ventorum.solvers.panel3d import _BACKEND_OPTIONS, _auto_cpu_backend, _option, _panel_section_polygons
+from ventorum.viscous.alpha_correction import (
+    REFINEMENT_FLOOR_PANEL,
+    _PanelCoupling,
+    _record_refinement,
+    strip_reynolds_number,
+)
 from ventorum.viscous.strip_panel import StripPanel
 
 _N_WAKE = 30  # Ventorum-2D default, over one reference chord.
 _MIN_INTERVALS = 40  # Layer intervals per side on the panel section.
+# Upper bound of the Aitken factor on the pressure Kutta path [1]. The
+# exact Kutta Newton leaves a strong global mode of the outer fixed
+# point, so the requested factor alone is too small. Measured on eight
+# cases (cambered wing 0 to 8 deg, ground, rates, swept tapered wing,
+# sideslip) with bounds 1, 2, 3 and 5: 5 took no more sweeps than 3 in
+# any case and nine fewer on the slowest one (cambered wing at 8 deg:
+# 25 against 34); the converged loads agree within the tolerance. Bounds
+# above 5 were not measured.
+_PRESSURE_AITKEN_UPPER = 5.0
 # Refusal threshold, not an operating envelope. A two-grid convergence
 # screen on a swept rectangular wing at 2 deg only set these limits.
 # Convergence can fail inside them at other incidences and on finer grids.
@@ -461,15 +475,28 @@ def _retry_strip(i, rows, layers, accepted, condition, tol, max_iter):
     return retry if retry is not None and retry.converged else result
 
 
-def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation):
-    """Solve the strip blocks and check the full wing residual after each sweep."""
+def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation, field_of=None):
+    """Solve the strip blocks and check the full wing residual after each sweep.
+
+    *field_of* maps a source vector to ``(field, kutta)`` for the pressure
+    Kutta path: the field is the strip field of that source and *kutta*
+    holds its residual. None keeps the fixed Morino response.
+    """
     onset = panel.baseline(condition) / condition.V_inf
     source = np.zeros_like(onset)
-    field = onset
+    field = onset if field_of is None else field_of(source)
+    if field is None:
+        return source, onset, [], [np.inf], 0
+    if field_of is not None:
+        field = field[0]
     previous = [None] * len(rows)
     last_step = None
     omega = relaxation
     lower = min(0.05, relaxation)
+    # The pressure Kutta adds a strong global mode. Its exact Newton solve
+    # lets Aitken over-relax beyond the requested factor (see
+    # _PRESSURE_AITKEN_UPPER for the measured bound).
+    upper = relaxation if field_of is None else max(relaxation, _PRESSURE_AITKEN_UPPER)
     backtracks = 0
     history = []
     for _ in range(max_iter):
@@ -497,13 +524,27 @@ def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation):
                 # A failed strip supplies neither a seed nor a source.
                 reduced = max(0.5 * omega, lower)
                 source -= (omega - reduced) * last_step
-                field = onset + panel.response @ source
+                if field_of is None:
+                    field = onset + panel.response @ source
+                else:
+                    out = field_of(source)
+                    if out is None:
+                        break
+                    field = out[0]
                 omega = reduced
                 backtracks += 1
                 continue
             break
 
-        updated = onset + panel.response @ trial
+        kutta = None
+        if field_of is None:
+            updated = onset + panel.response @ trial
+        else:
+            out = field_of(trial)
+            if out is None:
+                history.append(np.inf)
+                break
+            updated, kutta = out
         error = 0.0
         for i, (row, (setup, result)) in enumerate(zip(rows, layers)):
             previous[i] = (setup, result.state)
@@ -515,6 +556,9 @@ def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation):
                 residual = np.inf
             mismatch = np.max(np.abs(exact.base - setup.base))
             error = max(error, residual, mismatch, result.residual)
+        if kutta is not None:
+            # The Kutta equations close on the same source vector.
+            error = max(error, float(kutta.result.residual))
         history.append(error)
         if error < tol:
             source = trial
@@ -528,10 +572,19 @@ def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation):
             norm = change @ change
             if norm > 0:
                 weight = -omega * (last_step @ change) / norm
-                omega = float(np.clip(weight, lower, relaxation))
+                omega = float(np.clip(weight, lower, upper))
         last_step = step
         source += omega * step
-        field = onset + panel.response @ source
+        if field_of is None:
+            field = onset + panel.response @ source
+        elif omega == 1.0:
+            field = updated
+        else:
+            out = field_of(source)
+            if out is None:
+                history.append(np.inf)
+                break
+            field = out[0]
     return source, field, layers, history, backtracks
 
 
@@ -611,6 +664,7 @@ class _StripCoupling(_PanelCoupling):
         self.base_drag = bool(base_drag)
         self.operator = None
         self.operator_key = None
+        self.panel_solver = None
 
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Build the V1 cut sections without a polar target or angle response."""
@@ -630,6 +684,12 @@ class _StripCoupling(_PanelCoupling):
         for row in self.rows:
             row.base_drag = self.base_drag
         solver._viscous_evaluator = self.evaluate
+        # V2 needs the stored factors of every configuration for the source
+        # response, also on the GPU (see PanelSolver._ensure). Keep the
+        # solver that carries this marker so that the solve can clear it
+        # (the public solver wraps it).
+        self.panel_solver = solver
+        solver._v2_strip_layers = True
 
     def evaluate(self, solver, cfg, condition):
         """Solve the layer and pressure field of one condition.
@@ -655,20 +715,48 @@ class _StripCoupling(_PanelCoupling):
             onset = [None] * len(self.rows)
         for row, ratio in zip(self.rows, onset):
             row.onset_ratio = ratio
+        kutta_state = {}
+
+        def field_of(source):
+            out = self.operator.pressure_field(condition, source)
+            if out is not None:
+                kutta_state["last"] = out
+            return None if out is None else (out.field, out)
+
+        pressure = solver.kutta == "pressure"
         source, field, layers, history, backtracks = _iterate(
             self.rows, self.operator, condition, self.ncrit, self.xtr, self.tol, self.max_iter, self.relaxation,
+            field_of=field_of if pressure else None,
         )
+        if pressure:
+            # Make the field and the Kutta state belong to the returned source.
+            # At convergence the last solve already used it.
+            out = kutta_state.get("last")
+            if out is None or not history or history[-1] >= self.tol:
+                out = self.operator.pressure_field(condition, source)
+            if out is not None:
+                kutta_state["last"] = out
+                field = out.field
+            else:
+                kutta_state.pop("last", None)
+            if "last" not in kutta_state:
+                history.append(np.inf)
         data = [_diagnostics(row, *layer, field) for row, layer in zip(self.rows, layers)]
+        if len(data) != len(self.rows):
+            reason = "The pressure Kutta condition did not close."
+            data = [dict(wake_join=False, converged=False, reason=reason, Cd=np.nan, Cd_friction=np.nan,
+                         transition_positions=np.zeros(2), separation_flags=(False, False)) for _ in self.rows]
         separation = [
             _strip_separation(setup, layer.state, row["Cf"]) if row["wake_join"] else (False, False)
             for row, (setup, layer) in zip(data, layers)
-        ]
-        self.states[id(condition)] = (data, history, backtracks, separation)
-        return self.operator.result(condition, source * condition.V_inf)
+        ] if len(layers) == len(self.rows) else [(False, False)] * len(self.rows)
+        self.states[id(condition)] = (data, history, backtracks, separation, kutta_state.get("last"),
+                                      getattr(cfg, "refinement_residual", None))
+        return self.operator.result(condition, source * condition.V_inf, kutta_state.get("last"))
 
     def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance):
         """Add the Squire-Young profile drag once and keep pressure moments."""
-        data, history, backtracks, separation = self.states[id(result.condition)]
+        data, history, backtracks, separation, kutta, refinement = self.states[id(result.condition)]
         d, totals = result.details, result.totals
         result.solver_type = "viscous_panel3d"
         result.iterations = len(history)
@@ -687,6 +775,8 @@ class _StripCoupling(_PanelCoupling):
             notes.append(f"Strip {i} has a closed separation bubble. Skin friction becomes positive again downstream.")
         for i in np.flatnonzero(open_tail):
             notes.append(f"Strip {i} has open separation. No reattachment follows the last negative skin friction value.")
+        if d["panel_result"].trust_note:
+            notes.append(d["panel_result"].trust_note)
         if not result.converged:
             # Every wing load comes from the invalid source field.
             for name in ("CL", "CDi", "e", "Cl", "Cm", "Cn", "CY", "CDi_nearfield", "CY_farfield", "Cn_trefftz"):
@@ -706,7 +796,16 @@ class _StripCoupling(_PanelCoupling):
                  strip_ibl=full, cd_profile=cd, CD_friction=float(self.area @ friction / aircraft.S_ref),
                  x_transition=np.array([r["transition_positions"] for r in full]),
                  separated=np.array([r["separation_flags"] for r in full]))
-        d["dispatch"]["reason"] = "V2 uses CPU float64. GPU strip coupling is unavailable. " + d["dispatch"]["reason"]
+        if d["dispatch"]["device"] == "gpu":
+            d["dispatch"]["reason"] = (
+                f"V2 uses GPU panel responses in {d['dispatch']['precision']} and host float64 strip layers. "
+                + d["dispatch"]["reason"]
+            )
+        else:
+            d["dispatch"]["reason"] = (
+                "V2 uses CPU float64 because the strip layers and the field updates run on the host. "
+                + d["dispatch"]["reason"]
+            )
         totals.trust = trust.evaluate_aerodynamic_trust(
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
             CL=totals.CL, CDi=totals.CDi, CD_total=totals.CD_total, converged=result.converged,
@@ -715,13 +814,19 @@ class _StripCoupling(_PanelCoupling):
             mesh_stats=geometry.mesh_stats, notes=notes, CD_nearfield=totals.CDi_nearfield,
             n_span=min(len(right) for right, _ in geometry.strip_maps), CY=totals.CY,
             CY_farfield=totals.CY_farfield, Cn_trefftz=totals.Cn_trefftz, CDp=totals.CDp,
-            Cl=totals.Cl, Cm=totals.Cm, Cn=totals.Cn, kutta="morino", kutta_residual=d["panel_result"].kutta_residual,
+            Cl=totals.Cl, Cm=totals.Cm, Cn=totals.Cn,
+            kutta="pressure" if kutta is not None else "morino",
+            kutta_residual=d["panel_result"].kutta_residual,
         )
         _separation_trust(totals, open_tail)
+        _record_refinement(result, refinement, REFINEMENT_FLOOR_PANEL)
 
 
 def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation, base_drag=False):
-    """Dispatch the steady incompressible strip coupling on the CPU in float64.
+    """Solve the steady incompressible strip coupling.
+
+    The strip layers run on the host in float64. The panel responses use the
+    selected device of the settings.
 
     *base_drag* adds the base pressure loss of a blunt trailing edge to the
     profile drag of each strip (Hoerner 1965, as applied by Grasso 2014; see
@@ -736,8 +841,6 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
     if not cases:
         return []
     viscous._check_viscous_inputs(ncrit=ncrit, xtr=xtr, max_iter=max_iter, tol=tol)
-    if _option(settings, "panel_kutta", "morino", _KUTTA_OPTIONS) != "morino":
-        raise InputError("V2 requires Morino Kutta.")
     if settings.panel_estimate_mesh_error:
         raise InputError("V2 does not support panel_estimate_mesh_error. Refine the coupled wing explicitly.")
     for condition in cases:
@@ -748,7 +851,9 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
         for sec in surf.sections:
             if sec.shape is None:
                 raise InputError(f"V2 needs a section shape on surface {surf.name}.")
-    if _option(settings, "panel_backend", "auto", _BACKEND_OPTIONS) in ("gpu", "auto"):
+    if _option(settings, "panel_backend", "auto", _BACKEND_OPTIONS) == "auto":
+        # The strip layers and the field updates run on the host. The automatic
+        # device choice keeps the CPU (see the dispatch reason).
         settings = replace(settings, panel_backend=_auto_cpu_backend()[0])
     solver = make_solver("panel3d")
     solver._viscous_coupling = _StripCoupling(ncrit, tuple(xtr), max_iter, tol, relaxation, base_drag)
@@ -757,5 +862,12 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
     finally:
         # The panel callback refers back to the coupling. Break this
         # cycle so the next solve need not retain two dense responses.
-        solver._viscous_coupling.operator = None
-        solver._viscous_coupling.operator_key = None
+        coupling = solver._viscous_coupling
+        coupling.operator = None
+        coupling.operator_key = None
+        # These markers belong to this solve only. Clear them on the
+        # solver that carries them (the public solver wraps it), so that a
+        # later plain solve drops its factors again.
+        if coupling.panel_solver is not None:
+            coupling.panel_solver._v2_strip_layers = False
+            coupling.panel_solver = None

@@ -471,8 +471,6 @@ def test_scope_and_inputs():
         _solve(_wing(shape=None))
     with pytest.raises(ValueError, match="incompressible"):
         _solve(flow=replace(FLOW, mach=0.2))
-    with pytest.raises(ValueError, match="Morino"):
-        _solve(settings=replace(GRID, panel_kutta="pressure"))
     with pytest.raises(ValueError, match="panel_estimate_mesh_error"):
         _solve(settings=replace(GRID, panel_estimate_mesh_error=True))
     with pytest.raises(ValueError, match="decambering"):
@@ -485,6 +483,127 @@ def test_scope_and_inputs():
         solve_viscous(_wing(), FLOW, GRID, None, model="vlm", coupling="v2_strip_ibl")
     with pytest.raises(ValueError, match="coupling"):
         solve_viscous(_wing(), FLOW, GRID, None, model="panel3d", coupling="fixed")
+
+
+def test_pressure_kutta_option_is_accepted():
+    """The pressure Kutta condition now runs with the strip layers."""
+    r = _solve(settings=replace(GRID, n_panels=2, n_chord=20, panel_kutta="pressure"))
+    assert r.converged, r.details["notes"]
+    assert r.details["panel_result"].kutta == "pressure"
+    assert r.details["panel_result"].kutta_residual < 1e-8
+
+
+def test_cpu_dispatch_reason_states_the_host_work():
+    """The CPU choice names the host strip work, not a missing GPU coupling."""
+    r = _solve(settings=replace(GRID, n_panels=2, n_chord=20))
+    assert r.converged, r.details["notes"]
+    reason = r.details["dispatch"]["reason"]
+    assert "host" in reason and "strip layers" in reason
+    assert "unavailable" not in reason
+
+
+def test_strip_solver_markers_do_not_leak(monkeypatch):
+    """The V2 markers on the panel solver are cleared when the solve ends."""
+    from ventorum.viscous import strip_ibl
+
+    seen = []
+    original = strip_ibl._StripCoupling.prepare
+
+    def capture(self, solver, *args, **kwargs):
+        out = original(self, solver, *args, **kwargs)
+        seen.append(solver)
+        return out
+
+    monkeypatch.setattr(strip_ibl._StripCoupling, "prepare", capture)
+    r = _solve(_wing(ar=4), settings=replace(GRID, n_panels=2, n_chord=20))
+    assert r.converged, r.details["notes"]
+    assert seen
+    solver = seen[-1]
+    assert not solver._v2_strip_layers
+
+
+@pytest.mark.parametrize("height", [None, 0.5])
+def test_pressure_kutta_inviscid_limit(monkeypatch, height):
+    """Zero transpiration gives the steady pressure Kutta solution to round-off.
+
+    The strip operator uses the same wake response, edge fit and Kutta
+    iteration as the steady 3D panel solver, so the doublets, the wake
+    strengths and the pressure agree at the round-off level. The ground
+    case adds the image panels of the body and the wake.
+    """
+    wing = _wing(ar=4)
+    grid = replace(GRID, n_panels=2, n_chord=20, panel_kutta="pressure")
+    flow = replace(FLOW, h=height)
+    r, (operator, _) = _captured_operator(monkeypatch, flow, grid, wing)
+    assert r.converged, r.details["notes"]
+    inv = make_solver("panel3d").solve(wing, flow, grid)
+    panel = inv.details["panel_result"]
+    res = operator.result(flow, np.zeros(operator.response.shape[0]))
+    assert res.kutta == "pressure" and panel.kutta == "pressure"
+    np.testing.assert_array_equal(res.cp, panel.cp)
+    np.testing.assert_array_equal(res.mu_w, panel.mu_w)
+    np.testing.assert_allclose(res.mu, panel.mu, rtol=1e-13, atol=1e-14)
+    assert res.CL == pytest.approx(inv.totals.CL, rel=1e-13, abs=1e-15)
+    assert res.Cm == pytest.approx(inv.totals.Cm, rel=1e-13, abs=1e-15)
+    assert res.CDi_trefftz == pytest.approx(inv.totals.CDi, rel=1e-13, abs=1e-15)
+
+
+@pytest.mark.parametrize("deg", [0.0, 4.0, 8.0])
+def test_pressure_kutta_cambered_wing(deg):
+    """The pressure Kutta gives a small load change on a cambered wing.
+
+    Measured with the default grid (AR 4, 2 spanwise and 20 chordwise
+    panels, NACA 2412): the pressure condition removes the trailing-edge
+    pressure jump of the Morino condition (3.1e-3 to 1.9e-2) and changes
+    CL by up to 5.3e-3, Cm by up to 2.9e-3 and CDp by up to 2.8e-5. The
+    bounds below keep a margin of at least 3 over those measured changes.
+    """
+    flow = replace(FLOW, alpha=np.radians(deg))
+    wing = _wing(ar=4, shape=airfoil("2412", closed_te=True))
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    morino = _solve(wing, flow=flow, settings=grid)
+    pressure = _solve(wing, flow=flow, settings=replace(grid, panel_kutta="pressure"))
+    assert morino.converged and pressure.converged
+    assert abs(pressure.totals.CL - morino.totals.CL) < 0.02
+    assert abs(pressure.totals.CDp - morino.totals.CDp) < 4e-4
+    assert abs(pressure.totals.Cm - morino.totals.Cm) < 0.01
+    assert abs(pressure.details["panel_result"].kutta_residual) < 1e-8
+    assert abs(morino.details["panel_result"].kutta_residual) > 1e-6
+
+
+def test_outer_test_counts_the_kutta_residual(monkeypatch):
+    """The outer convergence test includes the pressure Kutta residual.
+
+    Report a Kutta residual above the outer tolerance after every exact
+    Kutta solve. The strip residuals alone fall below the tolerance, so the
+    iteration must not declare convergence. Without the Kutta term in the
+    convergence test it does.
+    """
+    from ventorum.viscous import strip_panel
+
+    original = strip_panel.solve_pressure_kutta
+
+    def reported(*args, **kwargs):
+        return replace(original(*args, **kwargs), residual=1e-3)
+
+    monkeypatch.setattr(strip_panel, "solve_pressure_kutta", reported)
+    grid = replace(GRID, n_panels=2, n_chord=20, panel_kutta="pressure")
+    r = _solve(_wing(ar=4), settings=grid, max_iter=15)
+    assert not r.converged
+    assert r.residual_history[-1] >= 1e-3
+    assert r.details["panel_result"].kutta_residual >= 1e-3
+
+
+@pytest.mark.parametrize("extra", [{"h": 0.5}, {"q": 0.01}, {"p": 0.01}, {"beta": np.radians(5.0)}])
+def test_pressure_kutta_converges_with_layers(extra):
+    """The coupled strip and Kutta iteration closes in the stage 1 and 2 cases."""
+    grid = GRID if "beta" not in extra else replace(GRID, use_symmetry=False)
+    r = _solve(_wing(ar=4), flow=replace(FLOW, **extra), settings=replace(grid, n_panels=2, n_chord=20,
+                                                                        panel_kutta="pressure"))
+    assert r.converged, r.details["notes"]
+    assert r.details["panel_result"].kutta_residual < 1e-8
+    for row in r.details["strip_ibl"]:
+        assert row["converged"] and row["wake_join"]
 
 
 def test_v1_is_default():
@@ -556,9 +675,8 @@ def test_feedback_and_loads():
 
 def test_panel_option_spelling_and_section_inputs():
     """The panel factory accepts either case for a backend and Kutta rule."""
-    r = _solve(settings=replace(GRID, panel_backend="GPU", panel_kutta="Morino"), xtr=(0.1, 0.1))
+    r = _solve(settings=replace(GRID, panel_backend="Numba", panel_kutta="Morino"), xtr=(0.1, 0.1))
     assert r.converged and r.details["device"] == "cpu"
-    assert "GPU" in r.details["dispatch"]["reason"]
     for row in r.details["strip_ibl"]:
         assert row["Re"] == pytest.approx(1e6)
         assert row["wake"]["ue"][0] == pytest.approx(row["ue"][0], rel=1e-12, abs=1e-14)
@@ -689,12 +807,12 @@ def test_release_response_after_solve(monkeypatch):
 @pytest.mark.slow
 def test_full_span_and_sweep():
     trip = (0.1, 0.1)
-    a, b = _solve(flow=[FLOW, replace(FLOW, alpha=-FLOW.alpha)], xtr=trip, settings=replace(GRID, panel_backend="gpu"))
+    a, b = _solve(flow=[FLOW, replace(FLOW, alpha=-FLOW.alpha)], xtr=trip, settings=replace(GRID, panel_backend="numba"))
     assert a.converged and b.converged
     assert a.totals.CL == pytest.approx(-b.totals.CL, abs=1e-5)
     assert a.totals.CDp == pytest.approx(b.totals.CDp, abs=1e-6)
     assert a.details["device"] == "cpu" and a.details["precision"] == "float64"
-    assert "GPU" in a.details["dispatch"]["reason"]
+    assert "numba" in a.details["dispatch"]["reason"]
     assert a.details["dispatch"]["factorization_count"] == 1
     np.testing.assert_allclose(a.details["x_transition"], 0.1, atol=1e-6)
     full = _solve(settings=replace(GRID, use_symmetry=False, panel_backend="numpy"), xtr=trip)

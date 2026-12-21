@@ -313,6 +313,58 @@ smaller of that input and the free-flight solver's lower limit of 0.05.
 If a source update prevents a strip solve, halve the update down to
 this limit and retry from the last complete state.
 
+### Pressure Kutta condition
+
+The Morino condition sets each wake strip strength from the doublet jump at
+the trailing edge. A thick or blunt trailing edge then keeps a pressure jump
+between the upper and the lower trailing-edge panels. The pressure Kutta
+condition instead requires equal pressure there and adjusts the wake strip
+strengths (Kinnas and Hsin, 1992; Katz and Plotkin, 2001, section 12.4).
+
+Ventorum uses the edge potential of Bose (1994) to reconstruct the
+trailing-edge velocity from the two adjacent panels. It fits the transverse
+derivative on the side with the larger attainable pressure and keeps the
+choice fixed during the Newton solve. On a half mesh with a symmetric flow,
+one correction per right strip also applies to its mirror strip. The strip
+sources change the body doublets and the surface velocity, so the Kutta
+equations depend on the boundary-layer solution. With $\mathbf w$ the strip
+sources and $\boldsymbol\delta$ [m²/s] the wake corrections, write
+
+```{math}
+\mathbf R_K(\mathbf w,\boldsymbol\delta)=0,\qquad
+\mathbf R_S(\mathbf w,\boldsymbol\delta)=0,
+```
+
+with $\mathbf R_S$ the strip station equations and the wake join. V2 solves
+this system by an outer fixed point. One strip sweep solves
+$\mathbf R_S=0$ at fixed $\boldsymbol\delta$. One Newton solve then closes
+$\mathbf R_K=0$ at fixed $\mathbf w$, with the exact Jacobian of the pressure
+rows from the linear wake response $Z$ of the body doublets,
+$\boldsymbol\mu=\boldsymbol\mu_0+Z\boldsymbol\delta$ (one triangular solve
+per wake strip, with the body factorization reused). The strip field of the
+next sweep includes the corrected body doublets and the corrected wake
+strengths. The convergence test adds the largest trailing-edge pressure jump
+to the strip residual. Aitken relaxation applies to the source vector only.
+The pressure path lets its factor exceed the requested one up to 5, because
+the Kutta Newton solve is exact. On a case matrix with bounds 1, 2, 3 and 5
+(cambered wing 0 to 8 deg, ground, rates, swept tapered wing, sideslip) the
+bound 5 took no more sweeps than 3 in any case and nine fewer on the
+cambered wing at 8 deg (25 against 34), with the same converged loads. Measured on the
+rectangular AR 4 wing with 2 spanwise and 20 chordwise panels, the coupled
+iteration converged in 7 to 8 sweeps in free air, in ground effect, with
+body rates and with sideslip. The pressure jump at the last sweep was below
+$10^{-12}$ in all measured cases (0 to $7\times10^{-13}$).
+
+With zero transpiration the iteration is the pressure Kutta solve of the
+steady panel solver. Its doublets, wake strengths and pressures agree to
+round-off ([V2 user guide](../user/how_to_panel3d.md#use-strip-boundary-layers)).
+On the cambered NACA 2412 wing at 0, 4 and 8 deg, the pressure condition
+changed $C_L$ by at most $5.4\times10^{-3}$, $C_m$ by at most
+$2.9\times10^{-3}$ and $C_{D_p}$ by at most $2.9\times10^{-5}$ against V2 with
+the Morino condition. Its wake correction removes the trailing-edge pressure
+jump of the Morino solution (from $3.1\times10^{-3}$ to $1.9\times10^{-2}$ on
+that mesh) and keeps the same boundary-layer model.
+
 ### Start a swept strip
 
 After a failed cold start, try a direct transfer from the nearest
@@ -593,7 +645,7 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
 - Alpha-correction coupling: `ventorum.viscous.alpha_correction.solve_viscous`, `strip_reynolds_number`.
 - Parasite-drag build-up: `ventorum.aero.parasite.parasite_drag`, `DragComponent`, `flat_plate_cf`, `form_factor_lifting`, `form_factor_body`, `wetted_area_lifting_surface`.
 - V1 can solve the influence systems on the CPU or GPU. The CPU reads the section polars and solves the strip equations. See [V1 precision and refinement](viscous_alpha_correction.md#hardware).
-- V2 uses CPU float64 for both the panel response and the strip equations.
+- V2 runs the strip equations on the host in float64. The panel responses use the selected device: CPU float64, or the GPU (float64 LU factors, or float32 factors with one float64 refinement step). The automatic choice keeps the CPU, because the host strip work outweighs the device solve at the measured sizes (see the user guide).
 
 ## Verification
 
@@ -623,6 +675,8 @@ The methods in this chapter are verified by tests in the test suite:
 - S. O. Kjelgaard and J. L. Thomas, [Comparison of Three-Dimensional Panel Methods with Strip Boundary-Layer Simulations to Experiment](https://ntrs.nasa.gov/citations/19790022971), NASA TM-80088, 1979.
 - M. J. Lighthill, [On displacement thickness](https://doi.org/10.1017/S0022112058000525), *Journal of Fluid Mechanics* 4, 1958, pp. 383-392.
 - B. Maskew, [Program VSAERO Theory Document](https://ntrs.nasa.gov/citations/19900004884), NASA CR-4023, 1987, eq. (12).
+- N. Bose, Explicit Kutta condition for an unsteady two-dimensional constant potential panel method, *AIAA Journal* 32(5), 1994, pp. 1078-1080, DOI 10.2514/3.12097.
+- S. A. Kinnas and C. Y. Hsin, Boundary element method for the analysis of the unsteady flow around extreme propeller geometries, *AIAA Journal* 30(3), 1992.
 - L. Morino and C. C. Kuo, "Subsonic potential aerodynamics for complex configurations: A general theory", *AIAA Journal* 12, 1974, pp. 191-197.
 - H. B. Squire and A. D. Young, [The Calculation of the Profile Drag of Aerofoils](https://aerade.cranfield.ac.uk/handle/1826.2/1429), ARC R&M 1838, eq. (18).
 - A. E. P. Veldman, [Quasi-Simultaneous Viscous-Inviscid Interaction for Transonic Airfoil Flow](https://www.math.rug.nl/~veldman/preprints/AIAA2005-4801.pdf), AIAA 2005-4801.

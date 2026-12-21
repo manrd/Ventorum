@@ -261,6 +261,14 @@ a minor version can change a public interface.
   supported on the internal strip path; the public panel mesh closes the
   trailing edge, so the option is not public yet. Free-air results with
   a sharp edge and no rates do not change.
+- The V2 strip boundary layer of the 3D panel method accepts the pressure
+  Kutta condition: the trailing-edge pressure equality joins the coupled
+  strip solution, and the outer convergence test includes its residual.
+  The panel source responses of V2 also run on the selected device, with
+  the strip layers, the field assembly and the Kutta Newton on the host
+  in float64; the automatic device choice keeps the CPU because the host
+  strip work dominates. The V2 results with the Morino condition do not
+  change.
 - The 2D coupled viscous solve checks a closed sharp trailing edge for a
   second converged solution (`check_two_solutions`, default True, on
   every 2D entry point, the live polar source and the agent airfoil
