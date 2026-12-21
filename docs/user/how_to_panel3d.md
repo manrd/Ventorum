@@ -429,12 +429,16 @@ ground solver apply (a ground term in the error model, the far-field kernel
 note and the outer-strip note). The image plane models a slip wall, not a
 floor boundary layer.
 
-Body rates. The strip incidence and Reynolds number use the local onset
-at the strip quarter chord, which includes the rotation about the moment
-reference point (quasi-steady). In free air the section wake follows that
-onset when it turns away from the chord. In ground effect the wake keeps
-the free-stream direction of the steady wake, which does not depend on
-the rates. With zero rates the results are bit for bit the unrated ones.
+Body rates. The strip incidence uses the local onset at the strip
+quarter chord, which includes the rotation about the moment reference
+point (quasi-steady). The strip Reynolds number is the chord Reynolds
+number of `V_inf`; the edge speeds carry the local onset. The strip
+profile drag is estimated in the local stream, and its force and moment
+follow the local onset (see the theory page). In free air the section
+wake follows that onset when it turns away from the chord. In ground
+effect the wake keeps the free-stream direction of the steady wake,
+which does not depend on the rates. With zero rates the results are bit
+for bit the unrated ones.
 
 Base drag. The base pressure loss of a blunt trailing edge (Hoerner 1965,
 as applied by Grasso 2014) is an internal option of V2,

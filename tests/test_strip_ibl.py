@@ -422,8 +422,8 @@ _ONSET_ALPHA = {
     "p": [1.9519985428337407, 1.9839998230183484, 2.015999864925851, 2.0479986486658035],
 }
 _ONSET_RE = {
-    "q": [1000004.8856134873] * 4,
-    "p": [999971.0957359013, 999990.2872600105, 1000009.7907222558, 1000029.606104386],
+    "q": [1000000.0] * 4,
+    "p": [1000000.0] * 4,
 }
 
 
@@ -449,9 +449,9 @@ def test_rate_onset_reaches_the_strip(key):
 #: Rate derivatives [1/rad] of the viscous solve at step 0.01, from central
 #: differences of converged results: (rate, output) -> value.
 _RATE_DERIVATIVES = {
-    ("q", "CL"): 0.1623659157217655,
-    ("q", "Cm"): -0.05589722682625385,
-    ("p", "Cl"): -0.044377616354430924,
+    ("q", "CL"): 0.162447642108296,
+    ("q", "Cm"): -0.055916970534281886,
+    ("p", "Cl"): -0.044479962743562855,
 }
 
 
@@ -481,6 +481,69 @@ def test_rate_derivative_is_pinned(key, field):
                                    rel=_pin_tolerance(PIN_RTOL_RATE_RECORDED, 1e-4), abs=0.0)
     # The profile drag changes little at a small rate.
     assert abs(a.totals.CDp - b.totals.CDp) < 5e-5
+
+
+def test_squire_young_drag_uses_the_local_stream_speed():
+    """The strip wake drag matches the unscaled layer when edge speeds scale by s.
+
+    Squire and Young (1938, eq. 18). A section with edge speeds scaled by s
+    and the Reynolds number of the local stream (Re_loc / s, the consistent
+    layer) has the same layer as the unscaled section; its profile drag
+    relative to the free-stream dynamic pressure is s^2 times the unscaled
+    drag. The strip helper uses the local edge speed u / s, not u.
+    """
+    from ventorum.panel2d import coupling, vii
+    from ventorum.viscous import strip_ibl
+
+    coords = airfoil("0012", n_points=121, closed_te=True).repanel(n_panels=120).coords
+    re_loc = 1e6
+    base_sys = coupling.build_coupling_system(coords, 2.0)
+
+    def run(sys_s, re):
+        setup = vii.CaseSetup(sys_s, re, 9.0, (1.0, 1.0))
+        res = vii.newton_solve([setup], [vii.initial_state(setup)], tol=1e-10, max_iter=80)[0]
+        assert res.converged
+        out = vii.case_outputs(setup, res.state, res.ue)
+        n = setup.n
+        thw = res.state.x[n:, 0]
+        uew = res.ue[n:]
+        hw = res.state.x[n:, 1] / (uew * thw)
+        return out, float(thw[-1]), float(hw[-1]), float(uew[-1]), float(sys_s.chord_ref)
+
+    out0, _, _, _, _ = run(base_sys, re_loc)
+    for s in (1.1, 0.9):
+        sys_s = replace(base_sys, gamma_inv=base_sys.gamma_inv * s, q_inv=base_sys.q_inv * s)
+        out, theta, H, ue, chord = run(sys_s, re_loc / s)
+        np.testing.assert_allclose(out["xtr"], out0["xtr"], rtol=0.0, atol=1e-12)
+        drag = strip_ibl._local_wake_drag(theta, H, ue, chord, s)
+        assert drag == pytest.approx(s * s * out0["Cd"], rel=1e-12, abs=1e-15)
+
+
+def test_rate_profile_drag_gives_v1_yaw_damping():
+    """V2 includes the strip profile-drag force and moment with body rates.
+
+    On the AR 4 closed NACA 0012 wing at 4 deg the yaw damping dCn/dr must
+    have the sign of the V1 panel coupling (negative), not the opposite
+    sign that the pressure moments alone give.
+    """
+    sharp = airfoil("0012", closed_te=True)
+    wing = LiftingSurface(name="Wing", semi_span=2.0,
+                          sections=[WingSection(y_frac=y, chord=1.0, shape=sharp) for y in (0, 1)])
+    flow = FlightCondition(V_inf=1e6 * MU_SL, rho=1.0, alpha=np.radians(4.0))
+    grid = SolverSettings(n_panels=2, n_chord=20, spacing="uniform", panel_backend="numba")
+    step = 0.01
+    plus, minus = replace(flow, r=step), replace(flow, r=-step)
+    v1 = [solve_viscous(wing, f, grid, LinearAirfoil(a0=2 * np.pi, Cd0=0.0067), model="panel3d")
+          for f in (plus, minus)]
+    v2 = [_solve(wing, flow=f, settings=grid) for f in (plus, minus)]
+    assert all(r.converged for r in (*v1, *v2))
+    cnr_v1 = (v1[0].totals.Cn - v1[1].totals.Cn) / (2 * step)
+    cnr_v2 = (v2[0].totals.Cn - v2[1].totals.Cn) / (2 * step)
+    assert cnr_v1 < 0.0
+    assert cnr_v2 < 0.0
+    # V1 uses a constant Cd0; the V2 strip drag follows the local Reynolds
+    # number, which moves its value by about 15 % on this wing.
+    assert cnr_v2 == pytest.approx(cnr_v1, rel=0.20)
 
 
 def test_scope_and_inputs():

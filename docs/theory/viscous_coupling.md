@@ -423,19 +423,35 @@ or a crossflow transition prediction on a finite wing.
 
 Integrate the final pressure over the whole body, including tip caps,
 for lift and moments. Use the final doublet jumps for Trefftz drag.
-With $e$ the last viscous wake station and $S_j$ [m²] the planform
-area of strip $j$, the Squire and Young estimate gives
+With $e$ the last viscous wake station, $S_j$ [m²] the planform area
+of strip $j$ and $u_e$ the wake-end edge speed divided by $V_\infty$,
+the Squire and Young (1938, eq. 18) estimate in the local stream of the
+strip gives
 
 ```{math}
-c_{d,j}=\frac{2\theta_e}{c_j}u_e^{(H_e+5)/2},\qquad
+s_j=\frac{|\mathbf V_{\rm loc,plane}|}{V_\infty},\qquad
+c_{d,j}=\frac{2\theta_e}{c_j}\,s_j^2\left(\frac{u_{e}}{s_j}\right)^{(H_e+5)/2},\qquad
 C_{D_p}=\frac{\sum_j S_j c_{d,j}}{S_{\rm ref}},\qquad
-C_D=C_{D_i}^{\rm Trefftz}+C_{D_p}.
+C_D=C_{D_i}^{\rm Trefftz}+C_{D_p},
 ```
 
-This estimate assumes that each strip wake recovers independently
-to the free stream. It includes the loss from skin friction. Keep the
-friction and near-field pressure drag as separate diagnostics. V2 adds
-no polar force or moment. Use the pressure force to transfer the
+with $s_j=1$ without body rates and $|\mathbf V_{\rm loc,plane}|$ [m/s]
+the local onset speed in the section plane of the strip. The factor
+$s_j^2$ refers the drag to the free-stream dynamic pressure and the edge
+speed ratio is the local one. The estimate assumes that each strip wake
+recovers independently to its local stream. It includes the loss from
+skin friction. Keep the friction and near-field pressure drag as
+separate diagnostics.
+
+Without body rates V2 adds no polar force or moment: the pressure force
+and moment stand, and $C_{D_p}$ enters $C_D$ only. With body rates the
+profile-drag force of each strip acts at its quarter chord along the
+local onset, with coefficient $c_{d,j}$ on the free-stream dynamic
+pressure. Its moment about the reference point is added to $C_l$, $C_m$
+and $C_n$ with the AVL convention (Katz and Plotkin, 2001, chapter 12,
+as in the V1 panel coupling). Its projection on the free-stream drag
+axis gives $C_{D_p}$ (see :math:`C_{D_p}` above), and its lift and side
+components enter $C_L$ and $C_Y$. Use the pressure force to transfer the
 pressure moment to another reference point.
 
 ### Separation and reattachment on a strip
@@ -502,11 +518,15 @@ Body rates. The onset at a point $\mathbf x$ [m] is
 $\mathbf V=\mathbf V_\infty-\boldsymbol\Omega\times(\mathbf x-\mathbf x_{\rm ref})$
 [m/s] (quasi-steady), with $\mathbf x_{\rm ref}$ [m] the moment reference
 point. The section incidence and the normal start use the projection of
-$\mathbf V$ on the section plane. The Reynolds number uses $|\mathbf V|$
-instead of $V_\infty$. In free air the wake direction follows the local
-onset when it turns away from the chord. In ground effect it keeps the
-free-stream direction of the steady wake, which does not depend on the
-rates. With zero rates the result is bit for bit the unrated result.
+$\mathbf V$ on the section plane. The layer uses the chord Reynolds
+number of $V_\infty$, $\rho V_\infty c/\mu$; the local onset speed enters
+through the strip edge speeds, which are divided by $V_\infty$ (see
+:math:`s_j` above). With body rates the profile-drag force and moment
+follow the local onset (see [Wing loads](#wing-loads)). In free air the
+wake direction follows the local onset when it turns away from the
+chord. In ground effect it keeps the free-stream direction of the steady
+wake, which does not depend on the rates. With zero rates the result is
+bit for bit the unrated result.
 
 ## Parasite-drag build-up
 
