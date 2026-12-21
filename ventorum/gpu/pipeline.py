@@ -58,7 +58,7 @@ def work_estimate(lattice, n_cases: int, in_ground: bool, body_work: float = 0.0
     return float(n_cases) * n_p * n_p * (2.0 if in_ground else 1.0) + float(body_work)
 
 
-def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None) -> int:
+def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None, grounds=None) -> int:
     """Return the body pair evaluations of a batch in ground effect.
 
     The targets and the station count follow the work estimate of the agent
@@ -85,6 +85,11 @@ def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None) ->
         Canonical solver name (``"vlm"``, ``"linear"`` or ``"nonlinear"``).
     ref_point : array-like or None, optional
         Moment reference point [m] of the ground plane.
+    grounds : sequence of GroundPlane or None, optional
+        Explicit ground plane of each case, as in
+        :func:`solve_batch`: a plane replaces ``condition.h`` and None uses
+        the plane of ``condition.h``. None (default) uses ``condition.h``
+        for every case.
 
     Returns
     -------
@@ -97,8 +102,13 @@ def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None) ->
         return 0
     from ventorum.aero.system import ground_plane_from_condition
 
-    planes = [g for g in (ground_plane_from_condition(lattice, c, ref_point) for c in conditions)
-              if g is not None]
+    explicit = [None] * len(conditions) if grounds is None else list(grounds)
+    planes = []
+    for condition, plane in zip(conditions, explicit):
+        if plane is None:
+            plane = ground_plane_from_condition(lattice, condition, ref_point)
+        if plane is not None:
+            planes.append(plane)
     if not planes:
         return 0
     from ventorum.aero.loads import leg_segments
@@ -233,8 +243,10 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         return (None, "called inside a CPU worker thread") if return_reason else None
     if gpu.get_device() == "auto" and report_condition_on_cpu(solver.name, settings):
         return (None, REASON_REPORT_CONDITION) if return_reason else None
-    in_ground = any(c.h is not None for c in conditions) or (grounds is not None and any(g is not None for g in grounds))
-    body_work = body_work_estimate(lattice, conditions, solver.name, ref_point)
+    K = len(conditions)
+    explicit = [None] * K if grounds is None else list(grounds)
+    in_ground = any(c.h is not None for c in conditions) or any(g is not None for g in explicit)
+    body_work = body_work_estimate(lattice, conditions, solver.name, ref_point, grounds=explicit)
     work = work_estimate(lattice, len(conditions), in_ground, body_work)
     use_gpu_dec, use_gpu_reason = gpu.use_gpu(work, solver.name, len(conditions),
                                               lattice.n_panels, return_reason=True, body_work=body_work)
@@ -260,9 +272,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     for _attempt in range(2):
         try:
             precision = gpu.get_precision()
-            K = len(conditions)
             use_sym = getattr(settings, "use_symmetry", True)
-            explicit = [None] * K if grounds is None else list(grounds)
             setups = [solver._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
             # Groups of cases with the same unknown map, ground presence and symmetry:
             # each group is one GPU batch. Cases with different Mach numbers or

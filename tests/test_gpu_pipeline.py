@@ -233,6 +233,63 @@ def test_work_estimate_counts_the_body_ground_work():
     assert pipeline.body_work_estimate(bare, [fc], "vlm", None) == 0
 
 
+def test_body_ground_work_reaches_all_public_device_decisions(monkeypatch):
+    """The body work reaches the device decision of every public ground-effect entry point.
+
+    The explicit ground plane of analyze_ground_effect and of the sweep, and
+    the condition height of vt.analyze, must give the same device decision
+    and body work. Before the fix the explicit-plane entry points passed no
+    body work to the decision.
+    """
+    from ventorum.aero.system import make_ground_plane
+    from ventorum.ground_effect import GroundEffectSweep, analyze_ground_effect
+    from ventorum.gpu import pipeline
+
+    ac = _body_aircraft()
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=2)
+    rp = ac.moment_reference()
+    alpha = np.radians(4.0)
+    cond_h = vt.FlightCondition(V_inf=30.0, alpha=alpha, h=2.5)
+    cond_free = vt.FlightCondition(V_inf=30.0, alpha=alpha)
+    solver = vt.VortexLatticeSolver()
+    lattice = solver.build(ac, st, cond_h)
+    plane = make_ground_plane(lattice, 2.5, alpha, 0.0, 0.0, ref_point=rp, height_ref="ref")
+    pairs = pipeline.body_work_estimate(lattice, [cond_h], "vlm", rp)
+    assert pairs > 0
+    assert pipeline.body_work_estimate(lattice, [cond_free], "vlm", rp, grounds=[plane]) == pairs
+    assert pipeline.body_work_estimate(lattice, [cond_h], "vlm", rp, grounds=[None]) == pairs
+
+    old_dev = gpu.get_device()
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "has_kernels", lambda family: True)
+    monkeypatch.setattr(gpu, "cost_model", lambda family: None)
+    real_use_gpu = gpu.use_gpu
+    calls = []
+
+    def spy(work, family="vlm", n_cases=1, n_panels=None, return_reason=False, *, body_work=0.0):
+        use, reason = real_use_gpu(work, family, n_cases, n_panels, return_reason=True, body_work=body_work)
+        calls.append((use, reason, work, body_work))
+        return (False, "test: the solve stays on the CPU") if return_reason else False
+
+    monkeypatch.setattr(gpu, "use_gpu", spy)
+    try:
+        gpu.set_device("auto")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            vt.analyze(ac, cond_h, st)
+            analyze_ground_effect(ac, 2.5, alpha_deg=4.0, V_inf=30.0, settings=st)
+            GroundEffectSweep(ac, settings=st, backend="serial").run_sweep(
+                heights=[2.5], alphas_deg=[4.0], V_inf=30.0, compute_strike_limit=False, progress=False,
+            )
+    finally:
+        gpu.set_device(old_dev)
+    assert len(calls) == 3
+    assert all(c[3] == pairs for c in calls), calls
+    assert all(c[2] == calls[0][2] for c in calls), calls
+    assert all(c[:2] == calls[0][:2] for c in calls), calls
+    assert "body" in calls[0][1] and f"{pairs} pairs" in calls[0][1]
+
+
 def test_body_ground_crossover_without_a_cost_model(monkeypatch):
     """A body case without a cost model uses the measured panel crossover, not min_work alone."""
     monkeypatch.setattr(gpu, "available", lambda: True)

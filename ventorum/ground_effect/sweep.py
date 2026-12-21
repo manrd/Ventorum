@@ -886,7 +886,7 @@ def _gpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref,
     each result (see :func:`_cpu_batch`).
     """
     from ventorum import gpu
-    from ventorum.gpu.pipeline import work_estimate
+    from ventorum.gpu.pipeline import body_work_estimate, work_estimate
     from ventorum.ground_effect.solver import ground_case_result
     from ventorum.solvers.factory import make_solver, resolve_solver_type
 
@@ -912,13 +912,27 @@ def _gpu_batch(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref,
     first = cases[0]
     probe_cond = FlightCondition(V_inf=V_inf, alpha=float(np.radians(a_arr[first[1]])), rho=rho)
     lattice = solver.build(ac, sett, probe_cond, None, rp)
-    use, reason = gpu.use_gpu(work_estimate(lattice, len(cases), True), canonical, len(cases), lattice.n_panels,
-                              return_reason=True)
+    body_work = 0.0
+    prepared_early = None
+    outputs_early: dict = {}
+    if ac.bodies:
+        # The body work needs the explicit ground planes of the sweep cases.
+        _, prepared_early, outputs_early = _prepare_sweep_cases(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp,
+                                                                height_ref)
+        if prepared_early:
+            body_work = float(body_work_estimate(
+                lattice, [p["condition"] for _, p in prepared_early], canonical, rp,
+                grounds=[p["ground"] for _, p in prepared_early]))
+    use, reason = gpu.use_gpu(work_estimate(lattice, len(cases), True, body_work), canonical, len(cases),
+                              lattice.n_panels, return_reason=True, body_work=body_work)
     if not use:
         fallback(reason)
         return None
     t0 = time.perf_counter()
-    _, prepared, outputs = _prepare_sweep_cases(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref)
+    if prepared_early is None:
+        _, prepared, outputs = _prepare_sweep_cases(ac, sett, cases, h_arr, a_arr, p_arr, V_inf, rho, rp, height_ref)
+    else:
+        prepared, outputs = prepared_early, outputs_early
     if prepared:
         conds = [p["condition"] for _, p in prepared]
         grounds = [p["ground"] for _, p in prepared]
