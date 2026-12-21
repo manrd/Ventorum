@@ -17,6 +17,8 @@ pip install -e .
 
 The required dependencies are `numpy`, `scipy`, `matplotlib`, `numba` (compiled CPU kernels), `threadpoolctl` (thread limits of the BLAS and OpenMP pools in the parallel plan) and `torch` (PyTorch CPU and GPU kernels, GPU pipelines and adjoint gradients). PyTorch stays a required dependency because the hardware tuner can only select installed backends. The GPU pipelines also need a GPU that PyTorch can use: an NVIDIA GPU with a CUDA driver and the CUDA build of PyTorch, or an AMD GPU with a ROCm build of PyTorch. The CUDA or ROCm build must contain the architecture of your GPU: PyTorch then reports the GPU as available, and Ventorum checks it (see [Run solves on the GPU](how_to_gpu)). The `gpu` extra (NVIDIA Warp) is optional and adds the Warp kernels on NVIDIA GPUs (see [Run solves on the GPU](how_to_gpu)).
 
+On an NVIDIA GPU below sm_75 (Pascal, Volta), install the CUDA 12 build of NVIDIA Warp from the NVIDIA release page (a wheel named with `+cu12`): the `warp-lang` wheel of PyPI can be a CUDA 13 build, which needs sm_75 or higher. Install also a PyTorch wheel that contains your GPU architecture (check `torch.cuda.get_arch_list()`; for example the CUDA 12.6 wheel has the older generations). When the Warp build cannot run on your GPU, Ventorum uses the PyTorch kernels and `gpu.info()` gives the reason.
+
 On a machine without a GPU, install the CPU-only PyTorch wheel from the PyTorch index first, then install Ventorum. This route avoids the large CUDA download on Linux:
 
 ```bash

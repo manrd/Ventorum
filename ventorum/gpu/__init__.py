@@ -54,6 +54,12 @@ kernels in the selected backend uses the other backend, and a family that
 has no kernels in a backend that can run stays on the CPU (see
 :data:`TORCH_FAMILIES` and :func:`has_kernels`).
 
+The Warp build must also run on the GPU: the CUDA 13 build of PyPI needs
+sm_75 or higher, so it cannot run on a Pascal or Volta GPU. Install the
+CUDA 12 build of Warp there. When the build cannot run, :func:`warp_available`
+is False, the PyTorch kernels are used where the family has them, and
+:func:`info` gives the reason.
+
 Memory
 ------
 The GPU data of the cached lattices (lattice arrays and the GPU kernel
@@ -411,8 +417,139 @@ def _check(force: bool = False) -> tuple[bool, str | None]:
         return _status
 
 
+def _warp_toolkit(wp) -> tuple[int, int] | None:
+    """Return the CUDA toolkit version [major, minor] of the Warp build, or None."""
+    get_version = getattr(wp, "get_cuda_toolkit_version", None)
+    if get_version is None:
+        return None
+    try:
+        version = get_version()
+        if not version:
+            return None
+        return int(version[0]), int(version[1])
+    except Exception:  # noqa: BLE001 - an old or broken Warp
+        return None
+
+
+def _warp_build(wp) -> str:
+    """Return the name of the Warp build: its version and its CUDA toolkit."""
+    version = getattr(wp, "__version__", None)
+    name = f"NVIDIA Warp {version}" if version else "the NVIDIA Warp build"
+    toolkit = _warp_toolkit(wp)
+    if toolkit is None:
+        return name
+    return f"{name} (CUDA {toolkit[0]}.{toolkit[1]})"
+
+
+def _warp_capability(wp) -> tuple[int, int] | None:
+    """Return the compute capability (major, minor) of the CUDA device, or None."""
+    get_device = getattr(wp, "get_cuda_device", None)
+    arch = None
+    if get_device is not None:
+        try:
+            arch = getattr(get_device(), "arch", None)
+        except Exception:  # noqa: BLE001 - no CUDA context
+            arch = None
+    if isinstance(arch, int) and not isinstance(arch, bool) and arch > 0:
+        return divmod(arch, 10)
+    try:
+        import torch
+
+        capability = torch.cuda.get_device_capability()
+        return int(capability[0]), int(capability[1])
+    except Exception:  # noqa: BLE001 - no device, or an old PyTorch
+        return None
+
+
+def _warp_archs(wp) -> list[int]:
+    """Return the compute capabilities that the Warp build supports, lowest first."""
+    get_archs = getattr(wp, "get_cuda_supported_archs", None)
+    archs = []
+    if get_archs is not None:
+        try:
+            values = get_archs()
+        except Exception:  # noqa: BLE001 - an old or broken Warp
+            values = ()
+        for value in values or ():
+            try:
+                arch = int(value)
+            except (TypeError, ValueError):
+                continue
+            if arch > 0:
+                archs.append(arch)
+    if archs:
+        return sorted(set(archs))
+    # No architecture list: CUDA 13 needs sm_75 or higher (its release notes).
+    toolkit = _warp_toolkit(wp)
+    return [75] if toolkit is not None and toolkit[0] >= 13 else []
+
+
+#: What to install on a GPU below sm_75 (the reason of the Warp check).
+_WARP_CU12 = ("Install the CUDA 12 build of Warp (a +cu12 wheel) from the NVIDIA release page "
+              "for GPUs below sm_75.")
+
+
+def _warp_capability_name(capability: tuple[int, int]) -> str:
+    """Return the plain name of a compute capability: ``compute capability 6.1 (sm_61)``."""
+    major, minor = capability
+    return f"compute capability {major}.{minor} (sm_{major}{minor})"
+
+
+def _warp_arch_check(wp) -> tuple[bool | None, str | None]:
+    """Return (Warp can run, reason) from the architecture list of the Warp build.
+
+    Warp compiles its kernels for the architectures of
+    ``wp.get_cuda_supported_archs()``. A device at or above the lowest one can
+    run them; a device below it cannot (a CUDA 13 build needs sm_75 or
+    higher). Without a list or without the device architecture the answer is
+    (None, None): the caller launches one tiny kernel instead.
+    """
+    archs = _warp_archs(wp)
+    capability = _warp_capability(wp)
+    if not archs or capability is None:
+        return None, None
+    if capability[0] * 10 + capability[1] >= archs[0]:
+        return True, None
+    reason = (f"NVIDIA Warp cannot run on this GPU: {_warp_capability_name(capability)} is below "
+              f"sm_{archs[0]}, the lowest architecture of {_warp_build(wp)}. {_WARP_CU12}")
+    return False, reason
+
+
+def _warp_launch_check(wp) -> str | None:
+    """Launch one tiny Warp kernel; return a reason if it fails, or None if it runs.
+
+    This is the fallback when the architecture list does not decide. The
+    result is cached with the other Warp answers (see :func:`_check_warp`).
+    """
+    try:
+        @wp.kernel
+        def check(x: wp.array(dtype=wp.int32)):
+            i = wp.tid()
+            x[i] = i
+
+        get_device = getattr(wp, "get_cuda_device", None)
+        device = get_device() if get_device is not None else "cuda:0"
+        array = wp.zeros(1, dtype=wp.int32, device=device)
+        wp.launch(check, dim=1, inputs=[array], device=device)
+        wp.synchronize_device(device)
+    except Exception as exc:  # noqa: BLE001 - the launch is the check
+        capability = _warp_capability(wp)
+        where = f" on {_warp_capability_name(capability)}" if capability is not None else ""
+        return (f"NVIDIA Warp cannot run{where}: the first kernel launch failed "
+                f"({type(exc).__name__}). The build is {_warp_build(wp)}. {_WARP_CU12}")
+    return None
+
+
 def _check_warp() -> tuple[bool, str | None]:
-    """Return (available, reason) for the Warp kernels; the test runs once per process."""
+    """Return (available, reason) for the Warp kernels; the test runs once per process.
+
+    Warp is available when it has a CUDA device and its build can run on it.
+    The build must support the compute capability of the device (see
+    :func:`_warp_arch_check`): the PyPI CUDA 13 build needs sm_75 or higher,
+    so it cannot run on a Pascal or Volta GPU. When the architecture list does
+    not decide, one tiny kernel launch does (see :func:`_warp_launch_check`).
+    The reason names the device, the build and what to install.
+    """
     global _warp_status
     ok, reason = _check()
     if not ok:
@@ -434,6 +571,10 @@ def _check_warp() -> tuple[bool, str | None]:
                 wp.init()
                 if not wp.is_cuda_available():
                     reason = "NVIDIA Warp finds no CUDA device."
+                else:
+                    can_run, reason = _warp_arch_check(wp)
+                    if can_run is None:
+                        reason = _warp_launch_check(wp)
             except Exception as exc:  # noqa: BLE001 - a broken installation
                 reason = f"NVIDIA Warp cannot be initialised ({type(exc).__name__})."
         _warp_status = (reason is None, reason)
@@ -977,6 +1118,8 @@ def info() -> dict:
         out.update(name=props.name, memory_gb=round(props.total_memory / 1024 ** 3, 2),
                    compute_capability=f"{props.major}.{props.minor}",
                    kernels={f: kernel_backend(f) for f in KERNEL_FAMILIES})
+        warp_ok, warp_reason = _check_warp()
+        out["warp"] = {"available": warp_ok, "reason": warp_reason}
         if torch.version.hip is not None:
             out.update(hip=torch.version.hip, gfx_arch=getattr(props, "gcnArchName", None))
     return out

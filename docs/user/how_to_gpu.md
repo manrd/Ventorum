@@ -128,6 +128,18 @@ gpu.set_kernel_backend("warp")    # the Warp kernels (an error when Warp cannot 
 
 The environment variable `VENTORUM_GPU_KERNELS` (`auto`, `warp`, `torch`) sets the start value. With `"auto"`, the backend is the value that the tuner stored in the machine profile (key `gpu`, `kernels`): where Warp can run, `ventorum-tune` times sweeps with both backends and stores the faster one. `gpu.info()["kernels"]` shows the active backend, and `gpu.kernel_backend(family)` the backend of one kernel family (`"lattice"`, `"ring"`, `"vjp"`, `"panel3d"`).
 
+### NVIDIA GPUs below sm_75 (Pascal, Volta)
+
+NVIDIA Warp can initialise and report a CUDA device on a GPU that its build cannot run on. The `warp-lang` wheel of PyPI can be a CUDA 13 build, and CUDA 13 removed the support below sm_75: the first kernel launch then fails with `CUDA 13.x requires sm_75 or higher`. Install the CUDA 12 build of Warp from the NVIDIA release page (a wheel named with `+cu12`), and a PyTorch wheel that contains your GPU architecture (see [NVIDIA GPUs: use a PyTorch wheel that contains your GPU](#nvidia-gpus-use-a-pytorch-wheel-that-contains-your-gpu)).
+
+Ventorum compares the compute capability of the GPU with the lowest architecture of the Warp build before it uses Warp. When the build gives no architecture list, one tiny kernel launch decides. Both checks run once per process, and only when a GPU path asks for Warp. When the build cannot run:
+
+* `gpu.warp_available()` is False and `gpu.info()["warp"]` gives the reason, with the compute capability, the Warp build and the wheel to install;
+* the GPU pipelines use the PyTorch kernels where the kernel family has them, else the CPU, and `details["dispatch"]["backends"]` of a result names the backend that ran;
+* `gpu.set_kernel_backend("warp")` raises `ValueError` with the reason.
+
+A profile that names Warp on such a machine keeps the PyTorch kernels: `"auto"` uses a stored Warp choice only when Warp can run.
+
 ## Select the precision
 
 ```python
@@ -139,7 +151,9 @@ gpu.set_precision("auto")      # default: the profile precision, else float32
 The environment variable `VENTORUM_GPU_PRECISION` (`auto`, `float32`, `float64`) sets the start value. An unknown value gives a warning, and Ventorum uses `auto`. With `"auto"`, the precision is the value that the tuner stored in the machine profile (key `gpu`, `precision`). When the profile has no valid value (`float32` or `float64`), the precision is float32. A profile tuned with `VENTORUM_GPU_PRECISION=float64` therefore makes `"auto"` float64.
 
 * `float64` gives the results of the CPU solvers to round-off (the order of the sums differs).
-* `float32` computes the vortex kernels in single precision. The kernels keep the digits that matter in float64 (point differences, the distance of a wake leg to a point, a point on the line of a bound vortex). The linear systems are solved with float64 residuals until the error of the solve is far below the float32 error of the matrix; the Newton steps of the nonlinear lifting line use the float32 factorisation of the Jacobian (its entries have float32 errors of the same size). With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests). Consumer GPUs have much less float64 than float32 throughput, so `float32` is much faster there.
+* `float32` computes the vortex kernels in single precision. The kernels keep the digits that matter in float64 (point differences, the distance of a wake leg to a point, a point on the line of a bound vortex). The linear systems are solved with float64 residuals until the error of the solve is far below the float32 error of the matrix; the Newton steps of the nonlinear lifting line use the float32 factorisation of the Jacobian (its entries have float32 errors of the same size). With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests).
+
+The float64 throughput differs much between GPU generations. A consumer GPU (for example a GeForce) calculates float64 at a small fraction of its float32 rate, so a float64 solve there can be many times slower than the same solve in float32. A data-centre GPU runs float64 at half its float32 rate. Use `float32` for speed and `float64` when you need the CPU results to round-off.
 
 An individual coefficient can have a larger relative difference than the test tolerance. Use `float64` when you need to compare a sweep with the CPU results to round-off.
 
