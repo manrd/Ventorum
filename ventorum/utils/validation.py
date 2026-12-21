@@ -13,6 +13,7 @@ import contextvars
 import dataclasses
 import math
 import numbers
+import threading
 from collections.abc import Iterator, Sequence
 
 import numpy as np
@@ -787,6 +788,55 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
     return int(itemsize) * int(n_unknowns) ** 2 * int(n_matrices)
 
 
+#: Thread-local free device memory value of one solve or sweep (see :func:`_memory_query_scope`).
+_memory_query = threading.local()
+
+
+@contextlib.contextmanager
+def _memory_query_scope() -> Iterator[None]:
+    """Reuse the free device memory value of all checks in one solve or sweep.
+
+    The memory check of a solve runs at the lattice build, at the solve and
+    in the GPU pipeline, and the early mesh check of the 3D panel solver
+    runs for each surface and once more after the dispatch. The first check
+    in the block queries the free device memory and the other checks reuse
+    that value. A nested block shares the value of the outer block. Outside
+    the block every check reads the current memory state.
+
+    Yields
+    ------
+    None
+    """
+    depth = getattr(_memory_query, "depth", 0)
+    if depth:
+        _memory_query.depth = depth + 1
+        try:
+            yield
+        finally:
+            _memory_query.depth = depth
+        return
+    _memory_query.depth = 1
+    _memory_query.free_bytes = None
+    try:
+        yield
+    finally:
+        _memory_query.depth = 0
+        _memory_query.free_bytes = None
+
+
+def _free_device_memory() -> int:
+    """Return the free device memory [B], reused inside :func:`_memory_query_scope`."""
+    from ventorum.gpu import memory as gpu_memory
+
+    if not getattr(_memory_query, "depth", 0):
+        return int(gpu_memory.free_device_bytes())
+    value = getattr(_memory_query, "free_bytes", None)
+    if value is None:
+        value = int(gpu_memory.free_device_bytes())
+        _memory_query.free_bytes = value
+    return int(value)
+
+
 def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]:
     """Return (device, limit [B], limit source, element size [B]) of the memory check.
 
@@ -819,9 +869,7 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
     if itemsize is None:
         name = str(dtype).strip().lower()
         itemsize = 4 if name.endswith("float32") or name in ("32", "single") else 8
-    from ventorum.gpu import memory as gpu_memory
-
-    return "gpu", int(gpu_memory.free_device_bytes()), "the free device memory of this GPU", int(itemsize)
+    return "gpu", _free_device_memory(), "the free device memory of this GPU", int(itemsize)
 
 
 def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None,
