@@ -434,7 +434,8 @@ read-only), so each kernel is compiled once.
 
 **Cost.** On a machine with a profile, the first sweep after an
 installation or an upgrade waits for the compilation. The results do not
-change: each case gets the same bits as one kernel call per case.
+change: each case agrees to round-off with one kernel call per case (the
+same bits with the Numba backend).
 
 **How to remove the limit.** Compile the batched kernels in `ventorum-tune`
 (and time them against the per-case kernels there, with a profile entry
