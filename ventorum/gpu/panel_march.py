@@ -53,6 +53,8 @@ class _Trial:
     shift: np.ndarray
     prev_gust: np.ndarray
     prev_gust2: np.ndarray
+    prev_gust_uniform: bool
+    prev_gust2_uniform: bool
     mesh: PanelMesh
     angles: dict | None
     residual: float
@@ -411,6 +413,9 @@ class GPUPanelStepper(_PanelStepper):
         t["mu2"], t["mu"], t["cp"], t["sigma"] = t["mu"], mu, cp, sigma
         self._steady = steady
         self._prev_gust2, self._prev_gust = self._prev_gust, gust.copy()
+        self._prev_gust2_uniform, self._prev_gust_uniform = (
+            self._prev_gust_uniform, self._gust_uniform_now
+        )
         self._shift = shift
         self.step += 1
         return loads
@@ -478,7 +483,9 @@ class GPUPanelStepper(_PanelStepper):
             for key in ("rows", "strengths"):
                 saved.tensors[key] = t[key][:self.n_rows].clone()
         return _Trial(saved, self.step, self.n_initial_wake, self.n_rows, self._steady, self._shift,
-                      self._prev_gust, self._prev_gust2, self.solver.mesh,
+                      self._prev_gust, self._prev_gust2,
+                      self._prev_gust_uniform, self._prev_gust2_uniform,
+                      self.solver.mesh,
                       None if self._rig is None else self._rig.current, self.max_residual)
 
     def restore_state(self, saved):
@@ -487,6 +494,8 @@ class GPUPanelStepper(_PanelStepper):
             self.step, self.n_initial_wake = saved.step, saved.n_initial_wake
             self._n_rows, self._steady = saved.n_rows, saved.steady
             self._shift, self._prev_gust, self._prev_gust2 = saved.shift, saved.prev_gust, saved.prev_gust2
+            self._prev_gust_uniform = saved.prev_gust_uniform
+            self._prev_gust2_uniform = saved.prev_gust2_uniform
             self.max_residual = saved.residual
             t = self._state.tensors
             for key, value in saved.device.tensors.items():

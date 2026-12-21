@@ -750,6 +750,50 @@ def test_froude_krylov_ground_has_no_image_term():
     _roundoff(on_g.F_tot - off_g.F_tot, on_a.F_tot - off_a.F_tot)
 
 
+def test_froude_krylov_skips_a_convected_sharp_edged_gust():
+    """A convected sharp-edged gust gives no Froude-Krylov load, also after the front.
+
+    When the front has passed the body all samples agree, but the backward
+    difference history still includes the non-uniform front. The term must
+    be skipped and the trust note reported.
+    """
+    ac = _wing(section="0012", n_span=4)
+    ac.ref_point = np.array([3.0, 0.0, 0.0])
+    ac.compute_reference_values()
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(2.0))
+    gust = vt.sharp_edged(amplitude=1.0, direction="vertical", x_front=0.0)
+    on = vt.SolverSettings(solver_type="panel3d", n_chord=6, panel_gust_froude_krylov=True)
+    off = on.clone()
+    off.panel_gust_froude_krylov = False
+    a = vt.time_response(ac, cond, on, n_steps=22, gust=gust)
+    b = vt.time_response(ac, cond, off, n_steps=22, gust=gust)
+    assert any("Froude-Krylov" in note and "non-uniform" in note for note in a.trust_notes)
+    for key in ("CL", "Cm", "strip_cl"):
+        _roundoff(getattr(a, key), getattr(b, key))
+    march = _PanelStepper.from_aircraft(ac, cond, on, backend="numba", gust=gust)
+    for _ in range(22):
+        march.advance()
+        if march._fk_load is not None:
+            assert np.max(np.abs(march._fk_load[0])) <= 1e-9
+
+
+def test_froude_krylov_uniform_gust_values_are_unchanged():
+    """A uniform gust keeps the recorded Froude-Krylov load values."""
+    ac = _wing(section="0012", n_span=4)
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(2.0))
+    march = _march(ac, cond, 6, froude_krylov=True,
+                   uniform_gust=lambda t: np.array([0.0, 0.0, 0.2 + 0.5 * t]))
+    loads = None
+    for _ in range(7):
+        loads = march.advance()
+    _roundoff(loads.F_tot, [-11.091385578689378, -2.6471880243406076e-15, 252.12131009273506],
+              scale_floor=1.0)
+    _roundoff(loads.M_tot, [-3.387601737848031e-11, -0.9168524545470963, -3.5548278730368477e-13],
+              scale_floor=1.0)
+    _roundoff(_coeffs(loads), [0.17166993767152788, -0.00155491304494042, -1.8008081798235424e-18,
+                              3.840818296879853e-15, -0.0006237091527531266, 4.030417089610938e-17])
+
+
 def test_froude_krylov_uniform_field_equals_uniform_gust():
     """A uniform time-varying field gives the same term as uniform_gust."""
     from ventorum.panel3d.unsteady import _body_volume_and_centroid

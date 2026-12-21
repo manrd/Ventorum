@@ -915,7 +915,9 @@ second and the three-point formula later. The term is first order only
 for a gust that is uniform in space, because a frozen non-uniform gust
 has a second-order background acceleration. Thus for a spatial field the
 march checks whether its samples agree (relative limit $10^{-12}$ of the
-speed). If they do not, it gives a trust note and no term. In ground
+speed) at every time level used by the backward difference. If they do
+not, it gives a trust note and no term; this also excludes a convected
+gust front from the difference. In ground
 effect the integral stays over the real body, since the ground does not
 change the volume. A normal uniform gust still violates the ground
 boundary condition, as described below. In free air the gust convects

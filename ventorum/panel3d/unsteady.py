@@ -160,6 +160,8 @@ class _PanelState:
     shift: np.ndarray
     prev_gust: np.ndarray
     prev_gust2: np.ndarray
+    prev_gust_uniform: bool
+    prev_gust2_uniform: bool
     prev_mu: np.ndarray | None
     prev2_mu: np.ndarray | None
     prev_jump: np.ndarray | None
@@ -253,10 +255,12 @@ class _PanelStepper:
     rig : _ControlRig, optional
         Sealed controls on the mesh owned by the aircraft builder.
     froude_krylov : bool
-        Include the Froude-Krylov load of a uniform gust, ``rho V dw/dt``
-        at the volume centroid [N]. False (default) omits it, so the
-        results do not change. The volume integral uses the closed mesh
-        of the current pose (the mean mesh when no control moves).
+        Include the Froude-Krylov load of a gust that is uniform in space
+        at every time level of its time derivative, ``rho V dw/dt`` at the
+        volume centroid [N]. False (default) omits it, so the results do not
+        change. A spatial gust adds a trust note when its samples disagree.
+        The volume integral uses the closed mesh of the current pose (the
+        mean mesh when no control moves).
     """
 
     _backends = ("numpy", "numba", "tenuon")
@@ -333,6 +337,9 @@ class _PanelStepper:
         self._shift = np.zeros(3)
         self._prev_gust = np.zeros(3)
         self._prev_gust2 = np.zeros(3)
+        self._prev_gust_uniform = True
+        self._prev_gust2_uniform = True
+        self._gust_uniform_now = True
         self._prev_mu = self._prev2_mu = self._prev_jump = None
         self._froude_krylov = bool(froude_krylov)
         self._fk_load = None
@@ -452,7 +459,9 @@ class _PanelStepper:
         """
         return _PanelState(
             self.step, self.n_initial_wake, self._steady, self._fixed,
-            self._shift, self._prev_gust, self._prev_gust2, self._prev_mu, self._prev2_mu, self._prev_jump,
+            self._shift, self._prev_gust, self._prev_gust2,
+            self._prev_gust_uniform, self._prev_gust2_uniform,
+            self._prev_mu, self._prev2_mu, self._prev_jump,
             self._previous_edge, self._previous_shed, self._rows.copy(),
             self._strengths.copy(), self._age_blocks.copy(), self.solver.mesh,
             None if self._rig is None else self._rig.current,
@@ -463,6 +472,8 @@ class _PanelStepper:
         self.step, self.n_initial_wake = saved.step, saved.n_initial_wake
         self._steady, self._fixed = saved.steady, saved.fixed
         self._shift, self._prev_gust, self._prev_gust2 = saved.shift, saved.prev_gust, saved.prev_gust2
+        self._prev_gust_uniform = saved.prev_gust_uniform
+        self._prev_gust2_uniform = saved.prev_gust2_uniform
         self._prev_mu, self._prev2_mu = saved.prev_mu, saved.prev2_mu
         self._prev_jump = saved.prev_jump
         self._previous_edge, self._previous_shed = saved.previous_edge, saved.previous_shed
@@ -795,13 +806,22 @@ class _PanelStepper:
         Use the same second-order backward difference as the doublet rate:
         zero at the first sample, a backward difference at the second and
         the three-point formula later. A spatial field applies the term only
-        if all its samples agree, because a frozen non-uniform gust has no
-        first-order background acceleration.
+        if all its samples agree at every time level used by the backward
+        difference, because a non-uniform gust has no first-order background
+        acceleration and a convected front must not enter the difference.
         """
+        uniform = True
         if field is not None and len(field) > 1:
-            if np.max(np.abs(field[:-1] - gust)) > 1e-12 * self.speed:
-                self.fk_skipped = True
-                return None
+            uniform = bool(np.max(np.abs(field[:-1] - gust)) <= 1e-12 * self.speed)
+        self._gust_uniform_now = uniform
+        used_uniform = uniform
+        if self.step >= 1:
+            used_uniform = used_uniform and self._prev_gust_uniform
+        if self.step >= 2:
+            used_uniform = used_uniform and self._prev_gust2_uniform
+        if not used_uniform:
+            self.fk_skipped = True
+            return None
         if self.step == 0:
             return np.zeros(3)
         if self.step == 1:
@@ -1085,6 +1105,9 @@ class _PanelStepper:
         self._steady = steady
         self._prev2_mu, self._prev_mu = self._prev_mu, mu.copy()
         self._prev_gust2, self._prev_gust = self._prev_gust, gust.copy()
+        self._prev_gust2_uniform, self._prev_gust_uniform = (
+            self._prev_gust_uniform, self._gust_uniform_now
+        )
         self._shift = shift
         self.step += 1
         return loads
