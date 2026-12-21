@@ -113,19 +113,59 @@ def test_sm75_with_a_cuda13_build_keeps_warp(auto_selection, monkeypatch):
 
 
 def test_a_failing_tiny_launch_gives_the_reason(auto_selection, monkeypatch):
-    """Without an architecture list, one tiny launch decides; a failure gives the reason."""
+    """Without an architecture list, one tiny launch decides; a failure gives the reason and the message."""
     calls: dict = {}
     _fake_warp(monkeypatch, arch=61, archs=(), toolkit=(12, 9), calls=calls,
                launch_error=RuntimeError("CUDA 13.x requires sm_75 or higher"))
     ok, reason = gpu._check_warp()
     assert ok is False
-    assert "first kernel launch failed (RuntimeError)" in reason
+    assert "first kernel launch failed (RuntimeError: CUDA 13.x requires sm_75 or higher)" in reason
     assert "compute capability 6.1" in reason and "NVIDIA Warp 1.17.0" in reason
     assert "CUDA 12 build of Warp" in reason
     assert gpu.warp_available() is False
     # The answer is cached: one initialisation and one launch per process.
     assert gpu._check_warp() == (False, reason)
     assert len(calls["init"]) == 1 and len(calls["launch"]) == 1
+
+
+def test_a_launch_failure_message_omits_paths(auto_selection, monkeypatch):
+    """The launch failure reason names the error line but not the absolute paths of the message."""
+    _fake_warp(monkeypatch, arch=61, archs=(), toolkit=(12, 9),
+               launch_error=RuntimeError("Cannot open C:\\private\\cache\\k.bin or /home/private/lib/k.so\nmore"))
+    ok, reason = gpu._check_warp()
+    assert ok is False
+    assert "Cannot open" in reason and "private" not in reason
+    assert "first kernel launch failed (RuntimeError" in reason
+
+
+def test_the_launch_success_path_has_no_reason(auto_selection, monkeypatch):
+    """A successful tiny launch with no architecture list makes Warp available with no reason."""
+    calls: dict = {}
+    _fake_warp(monkeypatch, arch=75, archs=(), toolkit=(12, 9), calls=calls)
+    assert gpu._check_warp() == (True, None)
+    assert gpu.warp_available() is True
+    assert "launch" in calls and len(calls["launch"]) == 1
+
+
+def test_the_advice_names_the_lowest_architecture_of_the_build(auto_selection, monkeypatch):
+    """The advice uses the lowest architecture of the build, not a fixed sm_75."""
+    _fake_warp(monkeypatch, arch=61, archs=(80, 86, 89), toolkit=(13, 0))
+    ok, reason = gpu._check_warp()
+    assert ok is False
+    assert "below sm_80" in reason and "below sm_75" not in reason
+
+
+def test_dispatch_reason_names_the_warp_fallback(monkeypatch):
+    """The GPU dispatch reason names the Warp reason when Warp cannot run and PyTorch runs the kernels."""
+    from ventorum.gpu import pipeline
+
+    assert pipeline._dispatch_reason.__name__ == "_dispatch_reason"
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    assert pipeline._dispatch_reason("device setting is gpu") == "device setting is gpu"
+    monkeypatch.setattr(gpu, "warp_available", lambda: False)
+    monkeypatch.setattr(gpu, "_check_warp", lambda: (False, "NVIDIA Warp cannot run on this GPU (test)."))
+    reason = pipeline._dispatch_reason("device setting is gpu")
+    assert reason == "device setting is gpu; NVIDIA Warp cannot run on this GPU (test)."
 
 
 def test_the_toolkit_rule_decides_without_an_architecture_list(auto_selection, monkeypatch):

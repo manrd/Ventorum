@@ -402,14 +402,28 @@ def _cached_lattices() -> list:
     return lattice_cache.entries()
 
 
+def tenuon_geometry_bytes() -> int:
+    """Return the corner bytes of the cached Tenuon panel geometry handles [B].
+
+    The Tenuon panel kernels cache one geometry handle per panel set (see
+    :mod:`ventorum.panel3d.kernels_tenuon`). Without a loaded panel Tenuon
+    module the result is 0. The value counts the float64 corner array of each
+    handle, the part of the handle memory that its interface exposes.
+    """
+    module = sys.modules.get("ventorum.panel3d.kernels_tenuon")
+    if module is None:
+        return 0
+    return int(module.geometry_bytes())
+
+
 def cache_bytes() -> int:
-    """Return the bytes of the GPU data of all cached lattices [B]."""
+    """Return the bytes of the GPU data of all cached lattices and Tenuon panel geometry handles [B]."""
     seen: set = set()
     total = 0
     for lat in _cached_lattices():
         cache = getattr(lat, "geom_cache", None) or {}
         total += sum(_tensor_bytes(v, seen) for k, v in list(cache.items()) if _is_gpu_key(k))
-    return total
+    return total + tenuon_geometry_bytes()
 
 
 def _allocated_bytes() -> int | None:
@@ -507,20 +521,30 @@ def _release_ring_kernels() -> int:
     return int(ring_kernels.release_gpu())
 
 
+def _release_tenuon_geometry() -> int:
+    """Release the cached Tenuon panel geometry handles if the module is loaded [B]."""
+    module = sys.modules.get("ventorum.panel3d.kernels_tenuon")
+    if module is None:
+        return 0
+    return int(module.release_geometry())
+
+
 def release() -> int:
-    """Release cached GPU data (lattices, 3D panel cache and vortex-ring arrays) and empty the PyTorch pool.
+    """Release cached GPU data (lattices, 3D panel cache, ring arrays and Tenuon panel geometry) and empty the pool.
 
     The CPU lattices stay in the lattice cache, and CPU-only entries stay in
-    the 3D panel cache. GPU entries of the 3D panel cache and registered
-    vortex-ring device arrays are removed because they keep matrices and
-    factorisations on the GPU. A later GPU solve builds its GPU data again;
+    the 3D panel cache. GPU entries of the 3D panel cache, registered
+    vortex-ring device arrays and cached Tenuon panel geometry handles are
+    removed because they keep matrices, factorisations and geometry on the
+    GPU. The Tenuon lattice tables are part of the GPU data of the cached
+    lattices and leave with them. A later GPU solve builds its GPU data again;
     its results do not change. Without a GPU, the function does nothing.
 
     Returns
     -------
     int
-        The bytes of the released GPU data (cached lattices, 3D panel cache
-        and vortex-ring arrays) [B].
+        The bytes of the released GPU data (cached lattices, 3D panel cache,
+        vortex-ring arrays and Tenuon panel geometry) [B].
     """
     freed = 0
     for lat in _cached_lattices():
@@ -529,5 +553,6 @@ def release() -> int:
             freed += size
     freed += _release_panel3d()
     freed += _release_ring_kernels()
+    freed += _release_tenuon_geometry()
     _empty_pool()
     return freed

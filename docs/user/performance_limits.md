@@ -237,7 +237,7 @@ GPU would be faster. To see the crossovers on a machine, run
 
 **What happens.** The panel kernels use a tolerance to decide whether a target point lies on a panel plane. The half-width of the band is 32 times the machine epsilon of the input type times the panel scale. The scale is the distance from the origin to the centroid plus the panel diameter. In float32 the half-width is about 3.8e-6 of that scale. The default wake length is 50 times the largest chord. On a fine mesh, body points near the trailing edge can lie inside the band of a long wake panel. Their wake influence then becomes zero, which can remove most of the computed lift.
 
-**What Ventorum does now.** The numpy, Numba, Warp and PyTorch panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. Results of the solver do not change.
+**What Ventorum does now.** The numpy, Numba, Warp and PyTorch panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. The optional Tenuon panel kernels also assemble in float64 and can store their output in float32. Results of the solver do not change.
 
 **Cost.** The GPU assembly runs in float64, which consumer GPUs run at a fraction of their float32 rate.
 
@@ -334,16 +334,29 @@ be shown on ROCm and on CUDA before the port can replace the float64 product.
 
 **Cause.** Where NVIDIA Warp and the PyTorch kernels can both run, the
 tuner (`ventorum-tune`) times sweeps of the lattice pipelines with each
-backend and stores one choice, `gpu.kernels`. The choice applies to the
-four families with PyTorch kernels (lattice, ring, vjp and panel3d).
+backend and stores one choice, `gpu.kernels`. The optional Tenuon kernel set
+is a third candidate when its capability probe passes and the machine
+parity check passes. The choice applies to the lattice, ring, vjp and
+panel3d families.
 
-**What Ventorum does now.** The ring, vjp and panel3d families use the
-backend that the lattice sweeps select. `VENTORUM_GPU_KERNELS` sets the
-backend of all families for a process.
+**What Ventorum does now.** The ring, vjp and panel3d families follow the
+backend that the lattice sweeps select. Tenuon must beat the incumbent
+(Warp, or PyTorch where Warp cannot run) by more than the 3 % tie margin;
+on a tie the incumbent stays. Tenuon runs the float64 lattice steps it
+covers (influence, tensor, induced, trefftz) without leg chains. The loads
+and the Newton residual and trial kernels stay on Warp when it can run,
+else PyTorch. With Tenuon selected, the Newton step solves and the large
+float32 direct solves use Tenuon DenseLU; the batched preconditioner and
+the float64 and small direct solves stay on PyTorch (`torch.linalg`).
+Tenuon has no ring kernels and its ROCm backend does not work yet; a batch
+is one Tenuon call per case and ground images are mirrored sources.
+`VENTORUM_GPU_KERNELS` sets the backend of all families for a process.
 
 **Cost.** On a GPU where the backends rank differently for another family
 (for example the 3D panel assembly), that family can run on the slower
-backend. Without Warp (AMD GPUs) there is no choice and no cost.
+backend. The 2D panel and the body paths are manual choices and are not
+timed. Without Warp and without a working Tenuon build (AMD GPUs today)
+there is no choice and no cost.
 
 **How to remove the limit.** Time each family with a case of its own and
 store one choice per family, with a test that the stored choice of each
@@ -451,6 +464,16 @@ of their own), so that the first sweep does not compile them.
 
 **How to remove the limit.** Set `VENTORUM_GPU_PROBE=0` on such a machine. A fuller fix would ask the operating system for the device (the driver files of `/proc/driver/nvidia`, or `nvidia-smi`), which needs a platform-specific reader and a test on each system.
 
+## PL-23: Tenuon is experimental and builds from source
+
+**Cause.** Tenuon is an optional CPU kernel library with no binary wheels yet. Installing the optional extra `tenuon>=0.7.0,<1.0` builds it from source on the host, and the build targets the host CPU features. The tuner cannot assume that Tenuon is faster or present on every machine.
+
+**What Ventorum does now.** Tenuon is optional and inert. Without Tenuon, or with Tenuon installed and not selected, every result and every test stays the same. A capability probe checks the required functions, keywords and smoke calls; the version string alone does not decide availability. The tuner may choose Tenuon for the lattice kernels, the VJP kernels and the 3D panel CPU kernels only after the parity check passes on the machine, and it requires Tenuon to beat the earlier backends by more than the 3 % tie window. The 2D panel and the bodies kernels are manual choices. All wrapped kernels run in float64.
+
+**Cost.** A user who wants Tenuon needs the build tools of the host. A source build takes time and can fail on a machine without a compatible compiler. On an unmeasured machine the tuner does not select Tenuon.
+
+**How to remove the limit.** Ship binary wheels for the supported platforms. Then the extra can lose its experimental note, and the tie order can change only by an owner decision.
+
 ## Ground-sweep solve
 
 The 3D panel ground solve defaults to
@@ -492,6 +515,20 @@ symmetric.
 | linear | 4 | 32 |
 | nonlinear | 11 | 88 |
 | panel3d | 4 | 32 |
+
+On the GPU path the dense arrays have the element size of the selected
+precision: 4 bytes in float32 and 8 bytes in float64 (`GPU_PRECISION_ITEMSIZE`
+in `ventorum.utils.validation`). The GPU device term of the estimate is:
+
+| solver | GPU float32 bytes per n^2 | GPU float64 bytes per n^2 |
+| --- | --- | --- |
+| vlm | 8 | 16 |
+| linear | 16 | 32 |
+| nonlinear | 44 | 88 |
+| panel3d | 16 | 32 |
+
+A single linear solve counts 4 arrays; the linear batch path counts 7 arrays
+(28 bytes per n^2 in float32 and 56 bytes per n^2 in float64).
 
 The counts come from the code, from the arrays that are alive together at the
 peak, not from a fit:
@@ -548,16 +585,16 @@ and lifting-line batches), so the stack of a batch does not grow with the
 number of cases.
 
 On a GPU solve the dense arrays live in the device memory, and their element
-size is the one of the selected precision (4 bytes in float32, 8 in float64).
-The check of such a solve therefore compares the estimate with the free device
-memory, and the warning names the device memory. The device is known when the
-device setting is forced to `"gpu"` (the check then runs at every entry point),
-and always after the GPU dispatch decision (the GPU paths check again before
-they allocate). With the `"auto"` setting the early checks use the device
-memory too when a GPU is available, because the dispatch can send the solve
-to it.
+size is the one of the selected precision (4 bytes in float32, 8 in float64,
+the device term of the table above). The check of such a solve compares this
+device term with the free device memory, and the warning names the device
+memory. The device is known when the device setting is forced to `"gpu"` (the
+check then runs at every entry point), and always after the GPU dispatch
+decision (the GPU paths check again before they allocate). With the `"auto"`
+setting the early checks use the device memory too when a GPU is available,
+because the dispatch can send the solve to it.
 
-When the free device memory is below the estimate, the GPU path does not
+When the free device memory is below the device term, the GPU path does not
 refuse the case: it warns once and solves the case on the CPU (owner decision:
 a case that needs more memory than is available is not refused). This holds
 for a GPU that the user forced too. The warning gives the estimate, the free
@@ -567,6 +604,40 @@ viscous or 3D panel result gives the same reason
 notes give the reason. The CPU result is the result of a CPU run of the same
 case. This covers the lattice, lifting-line, viscous and 3D panel solves and
 the time marches.
+
+The device term does not count the additional device caches of the lattice
+paths: the cached device lattice keeps its fixed velocity tensor in the solve
+precision, and the VLM path keeps a float64 fixed-points cache of
+72 bytes per unknown squared on a lattice without hinge nodes (three point
+sets: the force points and the two leg midpoints; about 275 MiB at 2,000
+unknowns, and at most 3,344 unknowns) and 120 bytes per unknown squared on
+a lattice with hinge nodes (five point sets; about 458 MiB at 2,000 unknowns,
+and at most 2,590 unknowns). While that cache is at most 768 MiB the VLM path
+builds it; above the limit it builds no cache
+(`ventorum.utils.validation.vlm_fixed_points_bytes`, with `point_sets` 3
+without hinge nodes and 5 with them).
+
+The GPU lattice paths (vlm, linear, nonlinear) and the 3D panel path also use
+host memory. The host term of a GPU solve is the constant
+`GPU_HOST_FIXED_BYTES` = 281 * 1024^2 bytes (281 MiB), the measured cold host
+peak of the one-time runtime buffers of PyTorch, CUDA, cuSOLVER and NVIDIA
+Warp (12.52 to 280.96 MiB per process over the GPU cases, rounded up). The
+largest peak (280.96 MiB) is a sweep case of the phase-A data that imported
+matplotlib through `analyze_sweep` (70.7 MiB peak in the phase-A probe). A
+sweep that does not plot no longer imports matplotlib, so a process that does
+not plot stays below that peak. The constant stays an upper bound for every
+process, including a process that plots. A GPU
+nonlinear solve can hand an unsettled case to the CPU (see PL-2). The CPU then
+solves one case with dense float64 arrays, so the host term of the nonlinear
+solver adds one CPU dense case of host memory: the `nonlinear` row of the
+float64 table above. With `SolverSettings.nonlinear_low_memory=True` the CPU
+fallback case uses the low-memory count of 2 matrices (16 bytes per unknown
+squared), while the GPU device term stays on the default nonlinear count
+because the GPU pipeline is unchanged. The host term is compared with the physical memory (the
+total RAM) of the machine. When it is larger, Ventorum gives a
+`RuntimeWarning` with the host estimate, its parts and the limit, and the
+solve continues (warn and solve). The 3D panel path uses its own device
+estimate (`ventorum.panel3d.gpu`).
 
 ## Batch memory caps
 

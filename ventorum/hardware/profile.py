@@ -31,7 +31,10 @@ PROFILE_FILENAME = "machine_profile.json"
 SCHEMA_VERSION = 4
 ACCEPTED_SCHEMAS = (2, 3, SCHEMA_VERSION)
 # Schemas 2 and 3 still load. Schema 4 adds the GPU ``panel3d`` cost model,
-# per precision. Without that entry the panel method uses its fixed default
+# per precision, and the optional ``gpu.tenuon`` parity record (the Tenuon
+# capability set, GPU name, tolerances, worst errors and family results of
+# the machine parity check; a missing, stale or failed record keeps Tenuon
+# unselected). Without that entry the panel method uses its fixed default
 # crossover. Schema 2 lacks the keys of schema 3 (the GPU
 # thresholds ``min_work`` and ``min_cases``, ``chunk_mib`` per path and
 # ``batch_threads`` per solver family and size class); readers use built-in

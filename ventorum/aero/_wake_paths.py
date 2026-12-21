@@ -87,10 +87,24 @@ class Paths:
         p = points if self.ground is None else np.vstack((points, self.ground.reflect_points(points)))
         if self.ground is not None:
             group, extra = np.tile(group, 2), np.tile(extra, 2)
+        from ventorum.aero import vortex as _vortex
+
         for w, (idx, inv, edge, src, rc2) in zip(nodes, self.sheets, strict=True):
             weight = np.ones(len(edge)) if tensor else np.bincount(inv, np.r_[-gamma[idx], gamma[idx]])
             paths = np.ascontiguousarray(w.transpose(1, 0, 2))
-            v = _difference(p, group, extra, paths, edge, src, rc2, self.direction, weight, tensor)
+            if _vortex.kernel_backend_for("induced", len(edge)) == "tenuon":
+                from ventorum.aero import vortex_tenuon as _vtn
+
+                if tensor:
+                    v = _vtn.polyline_diff_tensor_kernel(
+                        p, group, extra, paths, edge, src, rc2, self.direction
+                    )
+                else:
+                    v = _vtn.polyline_diff_eval_kernel(
+                        p, group, extra, paths, edge, src, rc2, self.direction, weight
+                    )
+            else:
+                v = _difference(p, group, extra, paths, edge, src, rc2, self.direction, weight, tensor)
             if self.ground is not None:
                 # This reflection includes the negative image circulation.
                 v = v[: len(points)] + self.ground.reflect_directions(v[len(points) :])

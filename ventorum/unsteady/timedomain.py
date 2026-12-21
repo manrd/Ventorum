@@ -1099,7 +1099,7 @@ class _WakeCoreCache:
 
     def get(self, rc: np.ndarray | float, n_chunk: int, i0: int, i1: int) -> _PreparedRingCore:
         """Return prepared cores for fixed source *rc* [m] and one block."""
-        compact = _ring_backend(self.backend) == "numba"
+        compact = _ring_backend(self.backend) in ("numba", "tenuon")
         row0, row1 = (i0, i1) if np.ndim(rc) == 2 else (0, 0)
         key = (id(rc), 0 if compact else n_chunk, row0, row1)
         block = self._blocks.get(key)
@@ -2589,7 +2589,7 @@ def _ring_velocity_sum_pair(
     side_counts : numpy.ndarray or None, optional
         Active node counts [-], shape ``(N, 2)``.
     backend : str or None, optional
-        ``"auto"``, ``"numba"`` or ``"numpy"``.
+        ``"auto"``, ``"tenuon"``, ``"numba"`` or ``"numpy"``.
 
     Returns
     -------
@@ -2718,14 +2718,22 @@ def _wake_normal_rhs(
     if core_cache is None:
         core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     vn = np.zeros(cp.shape[0], dtype=np.float64)
-    if n_active > 0 and ground is None and _ring_backend(backend) == "numba":
-        # Numba, straight rings, no ground: one fused kernel call over all
-        # active rows. It accumulates gamma_j (v_ij . n_i) per point, so the
+    chosen_rb = _ring_backend(backend)
+    if n_active > 0 and ground is None and chosen_rb in ("numba", "tenuon"):
+        # Straight rings, no ground: one fused kernel call over all active
+        # rows. It accumulates gamma_j (v_ij . n_i) per point, so the
         # (M, N) influence matrix is never written.
         wc = wake_corners[:n_active].reshape(-1, 4, 3)
         wg = wake_gamma[:n_active].ravel()
         rc_c = core_cache.get(rc_wake, n_active, 0, cp.shape[0])
-        vn += _fused_normal_sum(cp, normal_bc, wc, wg, rc_c)
+        if chosen_rb == "tenuon":
+            from ventorum.aero import vortex_ring_tenuon as _ring_tn
+
+            if rc_c.packed is None:
+                rc_c.packed = _ring_tn.pack_rc2(rc_c.rc, cp.shape[0], wc.shape[0])
+            vn += _ring_tn.ring_normal_sum_tenuon(cp, normal_bc, wc, wg, rc_c.packed[0])
+        else:
+            vn += _fused_normal_sum(cp, normal_bc, wc, wg, rc_c)
         return vn
     for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
         r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
@@ -2761,7 +2769,7 @@ def _wake_velocity_at(
         core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     m = P.shape[0]
     v_out = np.zeros((m, 3), dtype=np.float64)
-    if n_active > 0 and ground is None and _ring_backend(backend) == "numba":
+    if n_active > 0 and ground is None and _ring_backend(backend) in ("numba", "tenuon"):
         # Numba, straight rings, no ground: one ring kernel call over all
         # active rows. The prepared core repeats over the rows, so the chunk
         # loop would only add kernel launches.
@@ -5887,7 +5895,7 @@ def _solve_time_rings(
     wake_alignment : {'freestream', 'body'}, optional
         Wake convection direction rule when *wake_dir* is None. Default
         ``'freestream'``.
-    backend : {'auto', 'numba', 'numpy'} or None, optional
+    backend : {'auto', 'tenuon', 'numba', 'numpy'} or None, optional
         Ring-kernel backend override. None follows
         :mod:`ventorum.aero.vortex`.
     control_increments : bool, optional

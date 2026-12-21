@@ -9,6 +9,7 @@ and C. F. Van Loan, Matrix Computations, 4th ed., algorithm 3.4.1).
 
 import numpy as np
 
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d.viscous_numba import HAVE_NUMBA, njit
 
 if HAVE_NUMBA:
@@ -17,7 +18,6 @@ else:  # pragma: no cover - Numba is a dependency
     prange = range
 
 
-@njit(cache=True, nogil=True)
 def reduce_stations(jac, rhs, split, wall):
     """Return the reduced system and the equations that recover the two local steps.
 
@@ -55,8 +55,28 @@ def _neighbours(g, split, wall):
     return (g - 1 if g - 1 > split else -1), (g - 2 if g - 2 > split else -1)
 
 
-@njit(cache=True, nogil=True)
 def reduce_stations_steps(jac, rhs, split, wall):
+    """Return the results of :func:`reduce_stations` and its row operations.
+
+    The row operations depend on the Newton matrix only: the two pivot
+    rows of each station and the factors of the elimination. With them,
+    :func:`reduce_right_side` applies the same operations to a new right
+    side (the same floats as a new reduction).
+
+    Returns
+    -------
+    tuple
+        a, b and bad of :func:`reduce_stations`, the pivot rows (B, n, 2)
+        and the factors (B, n, 2, 3): the pivot at [.., v, v] and the
+        elimination factor of row r at [.., v, r].
+    """
+    if _ktn.is_enabled():
+        return _ktn.reduce_stations_steps(jac, rhs, split, wall)
+    return _reduce_stations_steps_numba(jac, rhs, split, wall)
+
+
+@njit(cache=True, nogil=True)
+def _reduce_stations_steps_numba(jac, rhs, split, wall):
     """Return the results of :func:`reduce_stations` and its row operations.
 
     The row operations depend on the Newton matrix only: the two pivot
@@ -138,8 +158,42 @@ def reduce_stations_steps(jac, rhs, split, wall):
     return a, b, bad, pivots, scale
 
 
-@njit(cache=True, nogil=True)
 def reduce_right_side(jac, rhs, split, wall, b0, bad, pivots, scale):
+    """Return the right sides b of :func:`reduce_stations` for a new right side of the same matrices.
+
+    The operations on the right-side column are those of
+    :func:`reduce_stations_steps`, in the same order, with its pivot rows
+    and factors; the result is the same as a new reduction. The
+    coefficients a do not change. Cases marked in ``bad`` keep the right
+    sides ``b0`` of their harmless system.
+
+    Parameters
+    ----------
+    jac, rhs : np.ndarray
+        Newton matrices and the new right sides [-], shapes (B, 3 n, 3 n)
+        and (B, 3 n).
+    split : np.ndarray
+        Last upper node in storage order for each case.
+    wall : int
+        Number of surface nodes.
+    b0 : np.ndarray
+        Right sides of the first reduction, shape (3, B, n).
+    bad, pivots, scale : np.ndarray
+        The marks, pivot rows and factors of :func:`reduce_stations_steps`.
+
+    Returns
+    -------
+    np.ndarray
+        Right sides for theta, the third variable and the reduced system,
+        shape (3, B, n).
+    """
+    if _ktn.is_enabled():
+        return _ktn.reduce_right_side(jac, rhs, split, wall, b0, bad, pivots, scale)
+    return _reduce_right_side_numba(jac, rhs, split, wall, b0, bad, pivots, scale)
+
+
+@njit(cache=True, nogil=True)
+def _reduce_right_side_numba(jac, rhs, split, wall, b0, bad, pivots, scale):
     """Return the right sides b of :func:`reduce_stations` for a new right side of the same matrices.
 
     The operations on the right-side column are those of
@@ -201,8 +255,35 @@ def reduce_right_side(jac, rhs, split, wall, b0, bad, pivots, scale):
     return b
 
 
-@njit(cache=True, nogil=True)
 def recover(rhs, a, b, mass, bad):
+    """Recover the other two increments from the mixed mass step.
+
+    Parameters
+    ----------
+    rhs : np.ndarray
+        Negative residuals [-], shape (B, 3 n).
+    a, b : np.ndarray
+        Coefficients and right sides from ``reduce_stations``, shapes
+        (3, B, n, n) and (3, B, n).
+    mass : np.ndarray
+        Mass defect or displacement thickness increments [m], shape (B, n).
+    bad : np.ndarray
+        Mask of cases with a failed elimination or solve, shape (B,).
+
+    Returns
+    -------
+    np.ndarray
+        Steps in station order (theta [m], mixed variable [m], N or
+        square root of the shear coefficient [-]), shape (B, 3 n).
+        Failed cases have zero steps.
+    """
+    if _ktn.is_enabled():
+        return _ktn.recover(rhs, a, b, mass, bad)
+    return _recover_numba(rhs, a, b, mass, bad)
+
+
+@njit(cache=True, nogil=True)
+def _recover_numba(rhs, a, b, mass, bad):
     """Recover the other two increments from the mixed mass step.
 
     Parameters
@@ -268,8 +349,29 @@ def _row_ok(jac, rhs, step, k, r):
     return np.isfinite(error) and np.isfinite(scale) and abs(error) <= bound * scale
 
 
-@njit(cache=True, nogil=True)
 def check_serial(jac, rhs, step):
+    """Check each case in order until a row fails or all rows pass.
+
+    Parameters
+    ----------
+    jac, rhs : np.ndarray
+        Full Newton matrices and negative residuals [-], shapes
+        (B, 3 n, 3 n) and (B, 3 n).
+    step : np.ndarray
+        Station increments ([m], [m], [-]), shape (B, 3 n).
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask of cases that meet the bound in every row, shape (B,).
+    """
+    if _ktn.is_enabled():
+        return _ktn.check_residual(jac, rhs, step)
+    return _check_serial_numba(jac, rhs, step)
+
+
+@njit(cache=True, nogil=True)
+def _check_serial_numba(jac, rhs, step):
     """Check each case in order until a row fails or all rows pass.
 
     Parameters
@@ -295,8 +397,29 @@ def check_serial(jac, rhs, step):
     return ok
 
 
-@njit(cache=True, nogil=True, parallel=True)
 def check_parallel(jac, rhs, step):
+    """Run independent row checks in parallel with the same summation order.
+
+    Parameters
+    ----------
+    jac, rhs : np.ndarray
+        Full Newton matrices and negative residuals [-], shapes (B, 3 n, 3 n)
+        and (B, 3 n).
+    step : np.ndarray
+        Station increments ([m], [m], [-]), shape (B, 3 n).
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask of cases that meet the bound in every row, shape (B,).
+    """
+    if _ktn.is_enabled():
+        return _ktn.check_residual(jac, rhs, step)
+    return _check_parallel_numba(jac, rhs, step)
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _check_parallel_numba(jac, rhs, step):
     """Run independent row checks in parallel with the same summation order.
 
     Parameters

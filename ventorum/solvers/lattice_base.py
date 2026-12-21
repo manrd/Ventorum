@@ -78,6 +78,7 @@ from ventorum.solvers.base import BaseSolver
 from ventorum.utils import memory
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
+    _memory_query_scope,
     check_alpha_sweep_values,
     check_flight_condition_values,
     check_solve_memory,
@@ -366,7 +367,8 @@ def _out_of_memory_note(results: list, reason: str | None) -> list:
     return results
 
 
-def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None, batched=()) -> dict:
+def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None, batched=(),
+                  bodies: bool = False) -> dict:
     """Return the dispatch record of a CPU solve, for all cases of one batch.
 
     Call it inside :func:`ventorum.utils.parallel.solve_threads`, so that the
@@ -402,10 +404,16 @@ def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | N
 
     prof = active_profile()
     workers, threads, plan_source = _dispatch_plan(n_panels, batch, family)
+    backends = _kernel_backends_for(n_panels, batched)
+    if bodies:
+        from ventorum.bodies import aerodynamics as _body_aero
+
+        if _body_aero.consume_tenuon_run():
+            backends["bodies"] = "tenuon"
     return {
         "device": "cpu",
         "precision": "float64",
-        "backends": _kernel_backends_for(n_panels, batched),
+        "backends": backends,
         "threads": threads,
         "workers": workers,
         "plan_source": plan_source,
@@ -746,13 +754,14 @@ class LatticeSolver(BaseSolver):
         n_unknowns = _unknown_count(lattice, condition,
                                     _memory_ground(lattice, condition, ground, ref_point), settings)
         low_memory = _nonlinear_low_memory(settings, self.name)
-        check_solve_memory(n_unknowns, self.name, low_memory=low_memory)
-        with solve_threads(lattice.n_panels), memory.allocation_guard(
-                "dense lattice solve", dense_work_bytes(n_unknowns, self.name, low_memory=low_memory)):
-            return self._solve_lattice(
-                lattice, condition, settings, S_ref, b_ref, c_ref,
-                ground=ground, ref_point=ref_point, gamma0=gamma0, main_surface=main_surface,
-            )
+        with _memory_query_scope():
+            check_solve_memory(n_unknowns, self.name, low_memory=low_memory)
+            with solve_threads(lattice.n_panels), memory.allocation_guard(
+                    "dense lattice solve", dense_work_bytes(n_unknowns, self.name, low_memory=low_memory)):
+                return self._solve_lattice(
+                    lattice, condition, settings, S_ref, b_ref, c_ref,
+                    ground=ground, ref_point=ref_point, gamma0=gamma0, main_surface=main_surface,
+                )
 
     def _solve_lattice(
         self,
@@ -785,6 +794,10 @@ class LatticeSolver(BaseSolver):
         """Solve one checked CPU case with its own image plane and body onset."""
         ground, h_min, notes, wd = setup
         model = lattice.geom_cache.get("body_model")
+        if model is not None:
+            from ventorum.bodies import aerodynamics as _body_aero
+
+            _body_aero.reset_tenuon_run()
         case = lattice
         if model is not None and ground is not None:
             from ventorum.bodies.coupling import case_lattice, ground_circulation
@@ -805,7 +818,8 @@ class LatticeSolver(BaseSolver):
         res = self._case_result(
             lattice, condition, loads, info, gamma, ground, h_min, notes, wd,
             b_ref, c_ref, main_surface, t0, ref_point=ref_point,
-            dispatch=_cpu_dispatch(lattice.n_panels, 1, gpu_reason),
+            dispatch=_cpu_dispatch(lattice.n_panels, 1, gpu_reason,
+                                    bodies="body_model" in lattice.geom_cache),
         )
         return _out_of_memory_note(_report_condition([res], [info], settings), gpu_reason)[0]
 
@@ -1093,7 +1107,8 @@ class LatticeSolver(BaseSolver):
             c_ref=float(c_ref),
         )
         if dispatch is None:
-            dispatch = _cpu_dispatch(lattice.n_panels, 1, None)
+            dispatch = _cpu_dispatch(lattice.n_panels, 1, None,
+                                     bodies="body_model" in lattice.geom_cache)
         # Kept for advanced use (plots, diagnostics, ground-effect post-processing).
         res.details = {
             "lattice": lattice,
@@ -1182,15 +1197,16 @@ class LatticeSolver(BaseSolver):
         geo = lattice_cache.geometry_info(fp, aircraft)
         aircraft.compute_reference_values(auto=geo["auto_ref"])
         rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
-        lattice = self.build(aircraft, settings, condition, ground, rp, fingerprint=fp)
-        # This entry point or analyze already checked the condition.
-        # Share that check with case setup and loads as in a sweep.
-        with checked_conditions((condition,)):
-            return self.solve_lattice(
-                lattice, condition, settings,
-                aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
-                ground=ground, ref_point=rp, main_surface=geo["main"],
-            )
+        with _memory_query_scope():
+            lattice = self.build(aircraft, settings, condition, ground, rp, fingerprint=fp)
+            # This entry point or analyze already checked the condition.
+            # Share that check with case setup and loads as in a sweep.
+            with checked_conditions((condition,)):
+                return self.solve_lattice(
+                    lattice, condition, settings,
+                    aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                    ground=ground, ref_point=rp, main_surface=geo["main"],
+                )
 
     def solve_sweep(
         self,
@@ -1226,7 +1242,7 @@ class LatticeSolver(BaseSolver):
         conds = [dataclasses.replace(condition, alpha=float(a)) for a in alphas]
         check_alpha_sweep_values(condition, alphas)
         # The cases are checked: the solve does not check them again for each case.
-        with checked_conditions(conds):
+        with checked_conditions(conds), _memory_query_scope():
             return self._solve_sweep_checked(aircraft, condition, settings, conds, ref_point)
 
     def _solve_sweep_checked(
@@ -1331,67 +1347,73 @@ class LatticeSolver(BaseSolver):
         validate_solver_settings(settings)
         if not conditions:
             return []
-        explicit = [None] * len(conditions) if grounds is None else list(grounds)
-        # The largest unknown count of the cases (a case with sideslip, rates
-        # or a banked ground plane does not fold the symmetry). The ground
-        # plane is the one of the solve (condition.h with its bank).
-        check_solve_memory(
-            max(_unknown_count(lattice, c, _memory_ground(lattice, c, g, ref_point), settings)
-                for c, g in zip(conditions, explicit)),
-            self.name, batch=True, low_memory=_nonlinear_low_memory(settings, self.name))
-        gpu_reason = None
-        if not _cpu_only:
-            gpu_results, gpu_reason = self._gpu_batch(
-                lattice, conditions, settings, S_ref, b_ref, c_ref, ref_point,
-                main_surface, continuation, t0, grounds=grounds, return_reason=True,
-            )
-            if gpu_results is not None:
-                return _report_condition(gpu_results, None, settings)
-        else:
-            gpu_reason = _cpu_reason or "caller requested cpu only"
-        with solve_threads(lattice.n_panels, batch=len(conditions), family=self.name):
-            setups = [self._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
-            grounds = [st[0] for st in setups]
-            model = lattice.geom_cache.get("body_model")
-            if model is not None and (model.ground is not None or any(g is not None for g in grounds)):
-                # The same condition can occur with different explicit planes.
-                # Bind the image for both the circulation and the force points.
-                results = []
-                previous = None
-                for condition, setup in zip(conditions, setups):
-                    case = self._solve_prepared(lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
-                                                previous, main_surface, setup, time.perf_counter(), gpu_reason)
-                    results.append(case)
-                    previous = case.details["gamma"] if continuation and case.converged else None
-                return results
-            wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
-            # The record names the kernels that ran as one batched Numba call.
-            with _batch_lattice(self.collocation, lattice, grounds) as work, _batch_kernel_record() as batched:
-                with memory.allocation_guard("dense lattice batch", 8 * lattice.n_panels**2 * len(conditions)):
-                    sols = self.solve_circulation_batch(work, conditions, settings, grounds, wds, continuation,
-                                                        ref_point=ref_point)
-                gammas = np.array([g for g, _, _ in sols], dtype=float)
-                alpha_effs = None if any(a is None for _, a, _ in sols) else np.array([a for _, a, _ in sols])
-                vcs = [getattr(info, "v_control", None) for _, _, info in sols]
-                loads = compute_loads_batch(
-                    work, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
-                    alpha_eff_strips=alpha_effs, wake_dirs=wds,
-                    v_controls=None if any(v is None for v in vcs) else np.array(vcs),
+        with _memory_query_scope():
+            explicit = [None] * len(conditions) if grounds is None else list(grounds)
+            # The largest unknown count of the cases (a case with sideslip, rates
+            # or a banked ground plane does not fold the symmetry). The ground
+            # plane is the one of the solve (condition.h with its bank).
+            check_solve_memory(
+                max(_unknown_count(lattice, c, _memory_ground(lattice, c, g, ref_point), settings)
+                    for c, g in zip(conditions, explicit)),
+                self.name, batch=True, low_memory=_nonlinear_low_memory(settings, self.name))
+            gpu_reason = None
+            if not _cpu_only:
+                gpu_results, gpu_reason = self._gpu_batch(
+                    lattice, conditions, settings, S_ref, b_ref, c_ref, ref_point,
+                    main_surface, continuation, t0, grounds=grounds, return_reason=True,
                 )
-            dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched)
-            share = (time.perf_counter() - t0) / len(conditions)
-            stats = _batch_spanwise_stats(lattice, loads)
-            trust_batch = _TrustBatch(self)
-            results = [
-                trust_batch._case_result(
-                    lattice, cond, ld, info, g, st[0], st[1], st[2], st[3], b_ref, c_ref, main_surface,
-                    t0, execution_time=share, spanwise_stats=sw_stats, ref_point=ref_point, dispatch=dispatch,
-                )
-                for cond, ld, (g, _, info), st, sw_stats in zip(conditions, loads, sols, setups, stats)
-            ]
-            trust_batch.finish(results)
-            return _out_of_memory_note(_report_condition(results, [info for _, _, info in sols], settings),
-                                       gpu_reason)
+                if gpu_results is not None:
+                    return _report_condition(gpu_results, None, settings)
+            else:
+                gpu_reason = _cpu_reason or "caller requested cpu only"
+            with solve_threads(lattice.n_panels, batch=len(conditions), family=self.name):
+                setups = [self._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
+                grounds = [st[0] for st in setups]
+                model = lattice.geom_cache.get("body_model")
+                if model is not None:
+                    from ventorum.bodies import aerodynamics as _body_aero
+
+                    _body_aero.reset_tenuon_run()
+                if model is not None and (model.ground is not None or any(g is not None for g in grounds)):
+                    # The same condition can occur with different explicit planes.
+                    # Bind the image for both the circulation and the force points.
+                    results = []
+                    previous = None
+                    for condition, setup in zip(conditions, setups):
+                        case = self._solve_prepared(lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
+                                                    previous, main_surface, setup, time.perf_counter(), gpu_reason)
+                        results.append(case)
+                        previous = case.details["gamma"] if continuation and case.converged else None
+                    return results
+                wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
+                # The record names the kernels that ran as one batched Numba call.
+                with _batch_lattice(self.collocation, lattice, grounds) as work, _batch_kernel_record() as batched:
+                    with memory.allocation_guard("dense lattice batch", 8 * lattice.n_panels**2 * len(conditions)):
+                        sols = self.solve_circulation_batch(work, conditions, settings, grounds, wds, continuation,
+                                                            ref_point=ref_point)
+                    gammas = np.array([g for g, _, _ in sols], dtype=float)
+                    alpha_effs = None if any(a is None for _, a, _ in sols) else np.array([a for _, a, _ in sols])
+                    vcs = [getattr(info, "v_control", None) for _, _, info in sols]
+                    loads = compute_loads_batch(
+                        work, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
+                        alpha_eff_strips=alpha_effs, wake_dirs=wds,
+                        v_controls=None if any(v is None for v in vcs) else np.array(vcs),
+                    )
+                dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched,
+                                         bodies="body_model" in lattice.geom_cache)
+                share = (time.perf_counter() - t0) / len(conditions)
+                stats = _batch_spanwise_stats(lattice, loads)
+                trust_batch = _TrustBatch(self)
+                results = [
+                    trust_batch._case_result(
+                        lattice, cond, ld, info, g, st[0], st[1], st[2], st[3], b_ref, c_ref, main_surface,
+                        t0, execution_time=share, spanwise_stats=sw_stats, ref_point=ref_point, dispatch=dispatch,
+                    )
+                    for cond, ld, (g, _, info), st, sw_stats in zip(conditions, loads, sols, setups, stats)
+                ]
+                trust_batch.finish(results)
+                return _out_of_memory_note(_report_condition(results, [info for _, _, info in sols], settings),
+                                           gpu_reason)
 
     def _gpu_batch(
         self,

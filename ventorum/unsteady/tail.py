@@ -718,9 +718,10 @@ def _displaced_contour_integrals(a: np.ndarray, rho2: np.ndarray, kappa: float) 
     Use the same 64-node rule as :func:`_displaced_ray_contour`. Select the
     compiled backend with the existing ring-kernel backend policy.
     """
+    from ventorum.aero import vortex_ring_numba as _nb
     from ventorum.aero.vortex_ring import _ring_backend
 
-    if _ring_backend() == "numba":
+    if _ring_backend() in ("numba", "tenuon") and _nb.HAVE_NUMBA:
         from ventorum.unsteady.tail_numba import displaced_contour_integrals
 
         return displaced_contour_integrals(

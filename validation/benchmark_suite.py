@@ -296,6 +296,12 @@ def benchmark_symmetry(
     return {"records": records}
 
 
+def _result_device(result) -> tuple[str, str]:
+    """Return the (device, precision) of the dispatch record of *result*."""
+    dispatch = getattr(result, "details", {}).get("dispatch", {})
+    return str(dispatch.get("device", "unknown")), str(dispatch.get("precision", "unknown"))
+
+
 def benchmark_multi_instance(
     n_cases: int = 8,
     alphas_per_case: int = 15,
@@ -303,7 +309,65 @@ def benchmark_multi_instance(
     test_configs: list[tuple[int, int]] | None = None,
     n_repeats: int = 2,
 ) -> dict[str, Any]:
-    """Benchmark parallel execution across multiple independent instances."""
+    """Benchmark parallel execution across multiple independent instances.
+
+    The serial baselines and the concurrent configurations run on the CPU
+    in float64: the device setting is saved, set to ``"cpu"`` for the run
+    and restored at the end. With the automatic device and a GPU present,
+    the serial baseline in the main thread uses the GPU in float32 while
+    the concurrent instances in worker threads use the CPU in float64 (the
+    GPU dispatch refuses worker threads). The interference check would then
+    compare two devices. Each record reports the device and precision of
+    the serial baseline and of the concurrent run (from the dispatch record
+    of each result), and ``same_device`` is True when they agree.
+
+    Parameters
+    ----------
+    n_cases : int, default=8
+        Number of independent instances.
+    alphas_per_case : int, default=15
+        Number of angles of attack of each sweep.
+    n_panels : int, default=40
+        Spanwise panel count of each case.
+    test_configs : list of (int, int) or None, optional
+        Pairs of (concurrent instances, workers per instance). None uses
+        the default configurations that fit the machine.
+    n_repeats : int, default=2
+        Number of timed repeats per configuration.
+
+    Returns
+    -------
+    dict
+        Keys ``n_cases``, ``alphas_per_case``, ``total_solves``,
+        ``n_panels``, ``cpu_max``, ``records``, ``device`` (``"cpu"``),
+        ``precision`` (``"float64"``), ``device_forced`` (True when the
+        saved device setting was not already ``"cpu"``) and ``device_before``.
+    """
+    from ventorum import gpu as _gpu
+
+    previous = _gpu.get_device()
+    if previous != "cpu":
+        _gpu.set_device("cpu")
+    try:
+        result = _benchmark_multi_instance(n_cases, alphas_per_case, n_panels, test_configs, n_repeats)
+    finally:
+        if previous != "cpu":
+            _gpu.set_device(previous)
+    result["device"] = "cpu"
+    result["precision"] = "float64"
+    result["device_forced"] = previous != "cpu"
+    result["device_before"] = previous
+    return result
+
+
+def _benchmark_multi_instance(
+    n_cases: int = 8,
+    alphas_per_case: int = 15,
+    n_panels: int = 40,
+    test_configs: list[tuple[int, int]] | None = None,
+    n_repeats: int = 2,
+) -> dict[str, Any]:
+    """Run the multi-instance benchmark on the CPU (see :func:`benchmark_multi_instance`)."""
     cpu_max = cpu_cores()
     alphas = np.linspace(-2.0, 10.0, alphas_per_case)
 
@@ -352,6 +416,8 @@ def benchmark_multi_instance(
 
     # Step 1: Serial baselines
     serial_results_map = {}
+    serial_devices: set[str] = set()
+    serial_precisions: set[str] = set()
     baseline_instances = _create_cases()
     for inst in baseline_instances:
         inst.n_jobs = 1
@@ -360,6 +426,12 @@ def benchmark_multi_instance(
             (r.totals.CL, r.totals.CDi, r.totals.e, np.copy(r.spanwise[0].gamma))
             for r in inst.sweep_results
         ]
+        for r in inst.sweep_results:
+            device, precision = _result_device(r)
+            serial_devices.add(device)
+            serial_precisions.add(precision)
+    serial_device = ",".join(sorted(serial_devices)) or "unknown"
+    serial_precision = ",".join(sorted(serial_precisions)) or "unknown"
 
     # Default configs
     if test_configs is None:
@@ -379,6 +451,8 @@ def benchmark_multi_instance(
         active_workers = inst_c * w_per_inst
         run_times = []
         max_discrepancy = 0.0
+        run_devices: set[str] = set()
+        run_precisions: set[str] = set()
 
         for _ in range(n_repeats):
             cases = _create_cases()
@@ -392,6 +466,12 @@ def benchmark_multi_instance(
             )
             t1 = time.perf_counter()
             run_times.append(t1 - t0)
+
+            for c in cases:
+                for r in c.sweep_results:
+                    device, precision = _result_device(r)
+                    run_devices.add(device)
+                    run_precisions.add(precision)
 
             # Verify non-interference
             for c in cases:
@@ -412,7 +492,10 @@ def benchmark_multi_instance(
         solves_sec = total_solves / best_time_s if best_time_s > 0 else 0.0
         denom_workers = min(active_workers, cpu_max)
         efficiency = (speedup / max(1, denom_workers)) * 100.0
-        zero_interference = max_discrepancy < 1e-12  # zero interference means agreement to round-off
+        run_device = ",".join(sorted(run_devices)) or "unknown"
+        run_precision = ",".join(sorted(run_precisions)) or "unknown"
+        same_device = serial_device == run_device and serial_precision == run_precision
+        zero_interference = same_device and max_discrepancy < 1e-12  # agreement to round-off
 
         results_records.append({
             "concurrent_instances": inst_c,
@@ -422,6 +505,11 @@ def benchmark_multi_instance(
             "speedup": speedup,
             "efficiency": efficiency,
             "solves_per_sec": solves_sec,
+            "serial_device": serial_device,
+            "serial_precision": serial_precision,
+            "run_device": run_device,
+            "run_precision": run_precision,
+            "same_device": same_device,
             "max_discrepancy": max_discrepancy,
             "zero_interference_verified": zero_interference,
         })
@@ -533,6 +621,8 @@ def _print_multi_instance(res: dict[str, Any]) -> None:
     records = res["records"]
     print("\n" + "=" * 98)
     print(f" Multi-Instance Benchmark ({res['n_cases']} Cases, {res['total_solves']} Total Solves, CPUs={res['cpu_max']})")
+    print(f" Device: {res.get('device', 'unknown')} / {res.get('precision', 'unknown')} "
+          "(same device and precision for serial and concurrent runs)")
     print("=" * 98)
     header = f"{'Config (Inst x Workers)':<25} | {'Active W':>8} | {'Time (s)':>9} | {'Throughput':>12} | {'Speedup':>8} | {'Eff (%)':>8} | {'Max Diff':>10} | {'Interference':<10}"
     print(header)
@@ -644,6 +734,9 @@ def _write_markdown_report(
 
     # Multi-instance
     lines.append("## Multi-Instance Parallel Execution")
+    lines.append("")
+    lines.append(f"Interference check device: {mi_res.get('device', 'unknown')} / "
+                 f"{mi_res.get('precision', 'unknown')} (same device and precision for serial and concurrent runs).")
     lines.append("")
     header = ["Config (Inst x Workers)", "Active W", "Time (s)", "Throughput", "Speedup", "Eff (%)", "Max Diff", "Interference"]
     lines.append("| " + " | ".join(header) + " |")

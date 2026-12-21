@@ -182,6 +182,15 @@ def test_lattice_cache_drops_gpu_data_of_lattices_that_leave_it():
     assert kept[0].details["lattice"].geom_cache   # the CPU data stay
 
 
+def test_vlm_fixed_points_limits_match_the_engine_constant():
+    """The memory estimate and the GPU engine use the same VLM fixed-points cache limit."""
+    pytest.importorskip("torch")
+    from ventorum.gpu import engine
+    from ventorum.utils import validation
+
+    assert engine.FIXED_POINTS_BYTES == validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES
+
+
 def test_out_of_memory_errors_are_recognised():
     torch = pytest.importorskip("torch")
     from ventorum.gpu.pipeline import is_out_of_memory
@@ -196,6 +205,9 @@ def test_out_of_memory_errors_are_recognised():
 
 def test_release_without_gpu_data_does_nothing():
     lattice_cache.clear()
+    # An earlier test in the same process can leave GPU data in another cache
+    # (for example the 3D panel cache); release it first so the test starts empty.
+    gpu.release()
     vt.analyze_sweep(_wing(), ALPHAS[:2], solver="vlm", n_panels=10, n_jobs=1)
     assert gpu.release() == 0
     assert gpu.cache_bytes() == 0

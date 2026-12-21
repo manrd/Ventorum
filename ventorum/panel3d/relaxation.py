@@ -158,6 +158,10 @@ def _velocity(solver, points, result, wake, ground):
         from ventorum.panel3d.kernels_numba import doublet_velocity_numba, source_velocity_numba
 
         source, doublet = source_velocity_numba, doublet_velocity_numba
+    elif solver.backend == "tenuon":
+        from ventorum.panel3d.kernels_tenuon import doublet_velocity_tenuon, source_velocity_tenuon
+
+        source, doublet = source_velocity_tenuon, doublet_velocity_tenuon
     body = solver._full_mesh.nodes[solver._standardized_full_panels]
     triangles = _wake_triangles(wake).panels
     copies = 2 if solver.mesh.half else 1

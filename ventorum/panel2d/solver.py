@@ -45,8 +45,11 @@ import scipy.linalg
 
 from ventorum.airfoil.geometry import AirfoilShape, SectionReference, leading_edge_index
 from ventorum.panel2d import influence as _influence
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d.influence import (
     _is_tensor,
+    _tenuon_2d_ready,
+    _tenuon_segment_call,
     compute_panel_local_coordinates_numpy,
     compute_panel_local_coordinates_torch,
     image_source_stream_influence,
@@ -665,20 +668,40 @@ def vortex_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bool = 
     if field_is_nodes:
         field = nodes
     ps, pe = panel_ends(nodes, layout)
-    xi, eta, L, _ = _local(xp, field, ps, pe)
-    eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
-    a1, a2 = linear_vortex_stream_influence(xi, eta, L)
-    if ground:
-        mxi, meta, mL, _ = _local(xp, field, _mirror(ps), _mirror(pe))
-        b1, b2 = linear_vortex_stream_influence(mxi, meta, mL)
-        a1 = a1 - b1
-        a2 = a2 - b2
+    use_tenuon_cpu = (
+        xp is np
+        and _ktn.is_enabled()
+        and isinstance(field, np.ndarray)
+        and isinstance(nodes, np.ndarray)
+        and field.ndim == 2
+        and nodes.ndim == 2
+    )
+    if use_tenuon_cpu:
+        a1, a2 = _ktn.vortex_stream_matrix_parts(field, ps, pe, bool(ground))
+        xi = eta = L = None
+    elif _tenuon_2d_ready(field, ps, pe):
+        a1, a2 = _tenuon_segment_call("stream", field, ps, pe, -1.0 if ground else 0.0)
+        if any(p >= 0 for p in layout.te_panel):
+            xi, eta, L, _ = _local(xp, field, ps, pe)
+            eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
+    else:
+        xi, eta, L, _ = _local(xp, field, ps, pe)
+        eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
+        a1, a2 = linear_vortex_stream_influence(xi, eta, L)
+        if ground:
+            mxi, meta, mL, _ = _local(xp, field, _mirror(ps), _mirror(pe))
+            b1, b2 = linear_vortex_stream_influence(mxi, meta, mL)
+            a1 = a1 - b1
+            a2 = a2 - b2
     out = panel_to_node(a1, a2, layout)
     if any(p >= 0 for p in layout.te_panel):
         if xp is np and layout.n_bodies == 1:
             # One body: the gap panel needs only its own column of the source matrix.
             src_cols = [_body_source_column(field, ps, pe, layout.te_panel[0], ground)]
         else:
+            if xi is None:
+                xi, eta, L, _ = _local(xp, field, ps, pe)
+                eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
             src = _te_source_stream_matrix(xp, nodes, layout, field, xi, eta, L, ground,
                                            field_is_nodes=field_is_nodes)
             src_cols = [src[..., :, p] for p in layout.te_panel]
@@ -722,6 +745,15 @@ def body_source_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bo
     if field_is_nodes:
         field = nodes
     ps, pe = panel_ends(nodes, layout)
+    if (
+        xp is np
+        and _ktn.is_enabled()
+        and isinstance(field, np.ndarray)
+        and isinstance(nodes, np.ndarray)
+        and field.ndim == 2
+        and nodes.ndim == 2
+    ):
+        return _ktn.body_source_stream_matrix(field, ps, pe, bool(ground))
     xi, eta, L, _ = _local(xp, field, ps, pe)
     out = source_panel_stream_influence(xi, eta, L)
     if ground:
@@ -782,6 +814,15 @@ def wake_source_stream_matrix(field, wake_nodes, ground: bool = False):
     xp = _xp(field)
     ps = wake_nodes[..., :-1, :]
     pe = wake_nodes[..., 1:, :]
+    if (
+        xp is np
+        and _ktn.is_enabled()
+        and isinstance(field, np.ndarray)
+        and isinstance(wake_nodes, np.ndarray)
+        and field.ndim == 2
+        and wake_nodes.ndim == 2
+    ):
+        return _ktn.wake_source_stream_matrix(field, ps, pe, bool(ground))
     xi, eta, L, _ = _local(xp, field, ps, pe)
     out = wake_source_stream_influence(xi, eta, L)
     if ground:
