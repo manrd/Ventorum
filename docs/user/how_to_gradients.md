@@ -344,10 +344,12 @@ rows, load points, Trefftz points) are made:
 * `"auto"` (the default): the backend that `set_vjp_backend` forces, else the choice of
   the machine profile (`ventorum-tune` measures it per case size and device), else the
   default backend: Numba (then Cython, then numpy) on the CPU; on the GPU the kernels of
-  the selected GPU kernel backend (`"warp"`, NVIDIA Warp, or `"torch_kernels"`, PyTorch,
-  any GPU of PyTorch; see [Run solves on the GPU](how_to_gpu)).
-  `set_vjp_backend("tenuon")` selects the optional Tenuon CPU kernels; Tenuon is never a
-  default, and a tuned Tenuon choice needs a valid parity record on the machine (see
+  the selected GPU kernel backend (`"warp"`, NVIDIA Warp, `"torch_kernels"`, PyTorch,
+  any GPU of PyTorch, or `"tenuon"`, the optional Tenuon GPU kernels; see
+  [Run solves on the GPU](how_to_gpu)).
+  `set_vjp_backend("tenuon")` selects the optional Tenuon kernels of the device; Tenuon is
+  never a default, and a tuned or manual Tenuon choice needs a valid parity record on the
+  machine. The CPU and GPU Tenuon backends have separate parity records (see
   [Force a kernel backend](how_to_backends)).
 * `"kernels"`: the compiled vector-Jacobian-product kernels of the device (a
   `ValueError` when the device has none).

@@ -691,6 +691,8 @@ def test_default_backends() -> None:
         expected = "warp"
     elif kb == "torch" and K.available("torch_kernels", "cuda"):
         expected = "torch_kernels"
+    elif kb == "tenuon" and K.available("tenuon", "cuda"):
+        expected = "tenuon"
     else:
         expected = "torch"
     assert K.default_backend("cuda") == expected

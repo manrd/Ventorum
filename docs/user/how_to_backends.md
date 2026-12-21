@@ -39,7 +39,7 @@ The tuner measures the torch backend where torch is installed and stores the dev
 
 ## The Tenuon backend
 
-Tenuon is an optional CPU kernel library. Install the optional extra `tenuon` to use it. It stays experimental until it ships binary wheels. Ventorum imports it lazily, on the first call of a Tenuon kernel; with Tenuon absent or not selected, every result is unchanged.
+Tenuon is an optional kernel library for the CPU and the GPU. Install the optional extra `tenuon` to use it. It stays experimental until it ships binary wheels. Ventorum imports it lazily, on the first call of a Tenuon kernel; with Tenuon absent or not selected, every result is unchanged. The CPU part uses `ventorum.utils.tenuon` and the CPU parity record; the GPU part uses `ventorum.gpu.tenuon_support` and the separate GPU parity record. The CPU part is described here; the GPU part is in [The GPU kernel backends](#the-gpu-kernel-backends).
 
 Tenuon is never a default. Select it with `set_kernel_backend("tenuon")` or `VENTORUM_KERNEL=tenuon`. The selection covers the lattice kernels (`tensor`, `influence`, `induced`, `trefftz`), the vortex-ring kernels and the steady wake, the relaxed-wake polyline correction, and the vector-Jacobian product kernels (`set_vjp_backend("tenuon")`). The 3D panel solver takes `PanelSolver(backend="tenuon")` or `SolverSettings(panel_backend="tenuon")`. The 2D panel solver follows the kernel backend switch and stays off by default. The bodies line velocity follows the same manual selection.
 
@@ -50,6 +50,10 @@ Two paths stay on Numba when Tenuon is selected: the steady-wake kernels with 2-
 ## The Cython thread paths
 
 With OpenMP (Linux and Windows builds) the Cython kernels split their rows themselves. Without OpenMP (the default macOS build) Ventorum splits the rows into blocks and runs one kernel call per block on Python threads. Both paths give the same result. See [Known performance limits](performance_limits).
+
+## The GPU kernel backends
+
+The GPU pipelines have their own kernel backend switch: `ventorum.gpu.set_kernel_backend` and `VENTORUM_GPU_KERNELS` select NVIDIA Warp, PyTorch or the optional Tenuon library. The tuner selects the GPU backend after the machine parity check (Tenuon) and the lattice sweep timings; a manual `"tenuon"` selection runs the parity check once when the machine profile has no valid record. The CPU kernel backends above (`VENTORUM_KERNEL`) are separate. When the Tenuon GPU backend is selected, the steps it does not cover use Warp (when it can run) or PyTorch, except the Newton step solves and the large float32 direct solves, which use Tenuon DenseLU; the CPU kernels keep their Numba, Cython, numpy or PyTorch backends. In the CPU Tenuon path, the loads and the nonlinear Newton kernels have no Tenuon operator and use the two Numba fallbacks. See [Run solves on the GPU](how_to_gpu.md#select-the-kernel-backend).
 
 ## All variables in one place
 

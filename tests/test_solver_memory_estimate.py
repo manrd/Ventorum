@@ -302,6 +302,198 @@ def test_dense_work_bytes_refuses_an_unknown_solver():
         validation.dense_work_bytes(10, "no-such-solver")
 
 
+def test_gpu_device_term_per_precision(monkeypatch):
+    """The device term is 4 bytes per value in float32 and 8 bytes in float64.
+
+    For every solver the device check uses the count of dense work arrays of
+    the table and the element size of the precision. A free device memory of
+    exactly the estimate fits; one byte less gives the device warning with
+    the estimate, the precision name and the device memory.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    assert validation.GPU_PRECISION_ITEMSIZE == {"float32": 4, "float64": 8}
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**12)
+    n = 120
+    for precision, itemsize in validation.GPU_PRECISION_ITEMSIZE.items():
+        for solver, count in validation.DENSE_WORK_MATRICES.items():
+            need = itemsize * n * n * count
+            assert validation.dense_work_bytes(n, solver, itemsize=itemsize) == need
+            monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need: v)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                validation.check_solve_memory(n, solver, device="gpu", dtype=precision)
+            assert _memory_warnings(caught) == [], (precision, solver)
+            monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                validation.check_solve_memory(n, solver, device="gpu", dtype=precision)
+            messages = [str(w.message) for w in _memory_warnings(caught)]
+            assert any(f"{need} bytes" in message and precision in message and "device memory" in message
+                       for message in messages), (precision, solver, messages)
+
+
+def test_gpu_precision_itemsize_table_drives_the_device_term(monkeypatch):
+    """The device check maps a precision name through GPU_PRECISION_ITEMSIZE.
+
+    A change of the table value changes the element size and the device
+    estimate of a string precision, so the constant and the check cannot
+    drift apart.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**12)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**12)
+    monkeypatch.setattr(validation, "GPU_PRECISION_ITEMSIZE", {"float32": 2, "float64": 16})
+    assert validation._solve_memory_device("gpu", "float32")[3] == 2
+    assert validation._solve_memory_device("gpu", "float64")[3] == 16
+    n = 120
+    need = 2 * n * n * validation.DENSE_WORK_MATRICES["vlm"]
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32")
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert any(f"{need} bytes" in message and "device memory" in message for message in messages), messages
+
+
+def test_gpu_host_term_constants_and_fallback_count():
+    """The GPU host term is the measured constant; nonlinear counts one CPU dense case."""
+    assert validation.GPU_HOST_FIXED_BYTES == 281 * 1024**2
+    n = 300
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    assert validation.gpu_host_bytes(n, "vlm") == fixed
+    assert validation.gpu_host_bytes(n, "linear") == fixed
+    assert validation.gpu_host_bytes(n, "panel3d") == fixed
+    cpu_case = validation.dense_work_bytes(n, "nonlinear")
+    assert validation.gpu_host_bytes(n, "nonlinear") == fixed + cpu_case
+    assert validation.gpu_host_bytes(0, "nonlinear") == fixed
+    with pytest.raises(ValueError, match="Unknown solver"):
+        validation.gpu_host_bytes(n, "no-such-solver")
+
+
+def test_gpu_host_term_warning_text(monkeypatch):
+    """The host term is compared with the physical memory and warns with its parts.
+
+    The limit fits the constant term for the linear and VLM solvers and does
+    not fit the nonlinear host term with its one CPU dense case. The warning
+    texts are pinned.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**15)
+    n = 300
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32")
+    assert _memory_warnings(caught) == []
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32")
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    expected = (
+        f"The GPU vlm solve with {n} unknowns (host memory: {fixed} bytes of one-time GPU runtime buffers) "
+        f"needs about {fixed} bytes of memory; the limit is {fixed - 1} bytes "
+        "(the physical memory of this machine). The solve continues and it may be slow because memory is short."
+    )
+    assert messages == [expected]
+    cpu_case = validation.dense_work_bytes(n, "nonlinear")
+    host = fixed + cpu_case
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: host - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "linear", device="gpu", dtype="float32")
+        validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32")
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    expected = (
+        f"The GPU nonlinear solve with {n} unknowns (host memory: {fixed} bytes of one-time GPU runtime buffers, "
+        f"plus {cpu_case} bytes of one CPU dense case if the nonlinear solve hands a case to the CPU) "
+        f"needs about {host} bytes of memory; the limit is {host - 1} bytes "
+        "(the physical memory of this machine). The solve continues and it may be slow because memory is short."
+    )
+    assert messages == [expected]
+
+
+def test_gpu_host_term_is_not_in_the_cpu_check(monkeypatch):
+    """The CPU check counts only the dense CPU work space."""
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: validation.GPU_HOST_FIXED_BYTES)
+    with pytest.warns(RuntimeWarning) as caught:
+        validation.check_solve_memory(6000, "vlm", device="cpu")
+    work = validation.dense_work_bytes(6000, "vlm")
+    assert any(f"{work} bytes" in str(w.message) for w in caught)
+
+
+def test_vlm_fixed_points_cache_terms():
+    """The VLM fixed-points float64 device cache has 3 or 5 point sets up to 768 MiB.
+
+    A lattice without hinge nodes has three point sets (the force points and
+    the two leg midpoints), 72 bytes per unknown squared; a lattice with hinge
+    nodes has five point sets, 120 bytes per unknown squared. The largest
+    unknown count with the cache is 3344 and 2590.
+    """
+    assert validation.VLM_FIXED_POINTS_BYTES_PER_POINT_SET == 24
+    assert validation.VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2 == 3 * 24 == 72
+    assert validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES == 768 * 1024**2
+    limit = validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES
+    for point_sets, per_unknown2, n_max in ((3, 72, 3344), (5, 120, 2590)):
+        assert point_sets * validation.VLM_FIXED_POINTS_BYTES_PER_POINT_SET == per_unknown2
+        assert per_unknown2 * n_max**2 <= limit
+        assert per_unknown2 * (n_max + 1)**2 > limit
+        assert validation.vlm_fixed_points_bytes(n_max, point_sets=point_sets) == per_unknown2 * n_max**2
+        assert validation.vlm_fixed_points_bytes(n_max + 1, point_sets=point_sets) == 0
+    assert validation.vlm_fixed_points_bytes(2000) == 72 * 2000**2
+    assert validation.vlm_fixed_points_bytes(2000, point_sets=5) == 120 * 2000**2
+
+
+def test_docs_gpu_device_table_matches_the_constants():
+    """The GPU device table of docs/user/performance_limits.md comes from the code constants."""
+    from pathlib import Path
+
+    page = Path(__file__).resolve().parents[1] / "docs" / "user" / "performance_limits.md"
+    lines = page.read_text(encoding="utf-8").splitlines()
+    start = lines.index("| solver | GPU float32 bytes per n^2 | GPU float64 bytes per n^2 |")
+    rows = {}
+    for line in lines[start + 2:]:
+        if not line.startswith("|"):
+            break
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        rows[cells[0]] = (int(cells[1]), int(cells[2]))
+    itemsize = validation.GPU_PRECISION_ITEMSIZE
+    assert rows == {name: (itemsize["float32"] * count, itemsize["float64"] * count)
+                    for name, count in validation.DENSE_WORK_MATRICES.items()}
+
+
+def test_docs_name_the_gpu_host_term_and_the_vlm_cache():
+    """The GPU host term and the VLM fixed-points cache numbers come from the constants."""
+    from pathlib import Path
+
+    page = Path(__file__).resolve().parents[1] / "docs" / "user" / "performance_limits.md"
+    text = page.read_text(encoding="utf-8")
+    assert f"{validation.GPU_HOST_FIXED_BYTES // 2**20} MiB" in text
+    assert f"{validation.VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2} bytes per unknown squared" in text
+    hinge = 5 * validation.VLM_FIXED_POINTS_BYTES_PER_POINT_SET
+    assert f"{hinge} bytes per unknown squared" in text
+    assert f"{validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES // 2**20} MiB" in text
+
+
+def test_docs_gpu_host_term_notes_the_matplotlib_import():
+    """The GPU host constant notes that the largest phase-A peak included the matplotlib import.
+
+    A sweep that does not plot no longer imports matplotlib, so the constant
+    stays an upper bound for every process and covers a process that plots.
+    """
+    from pathlib import Path
+
+    page = Path(__file__).resolve().parents[1] / "docs" / "user" / "performance_limits.md"
+    text = " ".join(page.read_text(encoding="utf-8").split())
+    assert "280.96 MiB" in text
+    assert "A sweep that does not plot no longer imports matplotlib" in text
+    assert "upper bound for every process" in text
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear", "panel3d"])
 def test_estimate_is_at_least_the_measured_slope(solver):

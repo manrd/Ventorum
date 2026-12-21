@@ -1,0 +1,452 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Regression tests of the Tenuon GPU capability check and kernel-backend name.
+
+Tenuon is optional and inert: without Tenuon, or with Tenuon not selected,
+``import ventorum`` does not import it, the backend list and the kernel
+choices stay unchanged, and a manual ``"tenuon"`` selection is refused with
+the reason when the capability check fails or the parity record is absent.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.machinery
+import inspect
+import os
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from ventorum import gpu
+from ventorum.gpu import tenuon_support as ts
+from ventorum.hardware import profile as profile_mod
+
+
+def _signature(keywords):
+    params = [inspect.Parameter("targets", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    params += [inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=None) for name in keywords]
+    return inspect.Signature(params)
+
+
+def _fake_tenuon(monkeypatch, *, backends=("cpu", "cuda"), cuda=True, cusolver=True, version="0.7.0",
+                 drop=None, drop_kw=None):
+    """Put a fake Tenuon package in sys.modules with the required operator signatures."""
+    module = types.ModuleType("tenuon")
+    module.__spec__ = importlib.machinery.ModuleSpec("tenuon", None)
+    module.__version__ = version
+    module.available_backends = lambda: list(backends)
+    module.cuda_compiled = lambda: cuda
+    module.cusolver_compiled = lambda: cusolver
+    module.rocm_compiled = lambda: False
+    module.rocsolver_compiled = lambda: False
+    ops = types.ModuleType("tenuon.ops")
+    for name, keywords in ts.TENUON_API.items():
+        if name == drop:
+            continue
+        keys = [key for key in keywords if not (drop_kw and (name, key) == drop_kw)]
+        sig = _signature(keys)
+
+        def fn(*args, **kwargs):
+            return None
+
+        fn.__signature__ = sig
+        setattr(ops, name, fn)
+    if drop != "DenseLU":
+        ops.DenseLU = type("DenseLU", (), {"factorize": lambda self, *a, **k: None,
+                                            "solve": lambda self, *a, **k: None})
+    module.ops = ops
+    monkeypatch.setitem(sys.modules, "tenuon", module)
+    monkeypatch.setitem(sys.modules, "tenuon.ops", ops)
+    return module, ops
+
+
+@pytest.fixture
+def tenuon_env(monkeypatch):
+    """Reset the GPU and Tenuon probes and make the profile settings controllable."""
+    settings: dict = {}
+
+    def fake(*keys, default=None):
+        node = settings
+        for key in keys:
+            if not isinstance(node, dict) or key not in node:
+                return default
+            node = node[key]
+        return node
+
+    import torch
+
+    props = types.SimpleNamespace(name="Test GPU", total_memory=8 * 1024 ** 3, major=7, minor=5, gcnArchName=None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: props)
+    monkeypatch.setattr(ts, "_tenuon_status", None)
+    monkeypatch.setattr(ts, "_tenuon_meta", {})
+    monkeypatch.setattr(gpu, "_status", (True, None))
+    monkeypatch.setattr(gpu, "_warp_status", None)
+    monkeypatch.setattr(gpu, "_check_warp", lambda: (False, "NVIDIA Warp is not used in this test."))
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "_kernels", "auto")
+    monkeypatch.setattr(gpu, "_warned", set())
+    monkeypatch.setattr(profile_mod, "tuned_setting", fake)
+    return settings
+
+
+def _all_families_ok():
+    return {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
+
+
+def _valid_record(meta):
+    return {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
+            "capabilities": meta["capabilities"], "tolerances": {}, "worst": {},
+            "families": _all_families_ok(), "errors": []}
+
+
+def test_import_ventorum_does_not_import_tenuon():
+    """Importing Ventorum and its GPU module does not load the optional Tenuon package."""
+    root = Path(__import__("ventorum").__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
+    code = ("import sys, ventorum, ventorum.gpu\n"
+            "assert 'tenuon' not in sys.modules, sorted(m for m in sys.modules if 'tenuon' in m)\n"
+            "print(ventorum.__file__)\n")
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    assert "tenuon" not in proc.stdout
+
+
+def test_missing_tenuon_is_unavailable_and_refused(tenuon_env, monkeypatch):
+    """Without the package, the reason says it is not installed and the setting is refused."""
+    monkeypatch.delitem(sys.modules, "tenuon", raising=False)
+    real_find = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: None if name == "tenuon" else real_find(name, *a, **k))
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "Tenuon is not installed" in reason
+    assert gpu.tenuon_available() == (False, reason)
+    info = gpu.info()
+    assert info["tenuon"]["available"] is False and info["tenuon"]["reason"] == reason
+    assert info["tenuon"]["version"] is None and info["tenuon"]["parity"] is None
+    with pytest.raises(ValueError, match="Tenuon is not installed"):
+        gpu.set_kernel_backend("tenuon")
+    assert gpu.get_kernel_backend() == "auto"
+    assert gpu.kernel_backend("lattice") != "tenuon"
+
+
+def test_cpu_only_build_is_unavailable(tenuon_env, monkeypatch):
+    """The CPU-only Tenuon build is not a GPU kernel set; the info gives its version."""
+    _fake_tenuon(monkeypatch, backends=("cpu",), cuda=False, cusolver=False, version="0.7.0")
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "no GPU backend" in reason and "cpu" in reason
+    info = gpu.info()["tenuon"]
+    assert info["available"] is False and info["version"] == "0.7.0"
+    assert info["cuda_compiled"] is False and info["cusolver_compiled"] is False
+    with pytest.raises(ValueError, match="no GPU backend"):
+        gpu.set_kernel_backend("tenuon")
+
+
+def test_cuda_build_without_cusolver_is_unavailable(tenuon_env, monkeypatch):
+    """A CUDA build without cuSOLVER lacks DenseLU and is refused."""
+    _fake_tenuon(monkeypatch, cuda=True, cusolver=False)
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "CUDA or cuSOLVER" in reason
+
+
+def test_outside_version_range_is_unavailable(tenuon_env, monkeypatch):
+    """A Tenuon version outside the supported range is refused (capabilities are checked too)."""
+    _fake_tenuon(monkeypatch, version="0.6.9")
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "outside the supported range" in reason
+    _fake_tenuon(monkeypatch, version="1.0.0")
+    monkeypatch.setattr(ts, "_tenuon_status", None)
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "outside the supported range" in reason
+
+
+def test_missing_operator_is_unavailable(tenuon_env, monkeypatch):
+    """A build without a required operator is refused, and the reason names it."""
+    _fake_tenuon(monkeypatch, drop="laplace_polygon_matrices")
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "laplace_polygon_matrices" in reason
+    assert "lack" in reason or "lacks" in reason
+
+
+def test_missing_vjp_forward_operator_is_unavailable(tenuon_env, monkeypatch):
+    """The masked forward operator of the VJP wrapper is part of the required capability set."""
+    _fake_tenuon(monkeypatch, drop="biot_savart_open_polyline_masked_forward")
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "biot_savart_open_polyline_masked_forward" in reason
+
+
+def test_missing_operator_keyword_is_unavailable(tenuon_env, monkeypatch):
+    """A build without a required keyword argument is refused, and the reason names it."""
+    _fake_tenuon(monkeypatch, drop_kw=("biot_savart_open_polyline_matrix", "col_index"))
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "biot_savart_open_polyline_matrix(col_index)" in reason
+
+
+def test_import_failure_is_unavailable_without_paths(tenuon_env, monkeypatch):
+    """An import failure (for example a missing CUDA library) is unavailable, without the message paths."""
+    monkeypatch.delitem(sys.modules, "tenuon", raising=False)
+
+    def broken(name, *args, **kwargs):
+        raise ImportError("DLL load failed: C:\\private\\cuda.dll and /home/private/libcuda.so")
+
+    monkeypatch.setattr(importlib, "import_module", broken)
+    ok, reason = gpu.tenuon_available()
+    assert ok is False and "Tenuon cannot be imported (ImportError)" in reason
+    assert "private" not in reason and "cuda.dll" not in reason
+
+
+def test_capable_build_probes_available_with_metadata(tenuon_env, monkeypatch):
+    """A capable build is available with the version, backends and capability set."""
+    _fake_tenuon(monkeypatch)
+    ok, reason = gpu.tenuon_available()
+    assert ok is True and reason is None
+    meta = ts.tenuon_metadata()
+    assert meta["version"] == "0.7.0" and meta["backends"] == ["cpu", "cuda"]
+    assert meta["cuda_compiled"] is True and meta["cusolver_compiled"] is True
+    caps = ts.tenuon_capabilities()
+    assert caps == meta["capabilities"] and caps["version"] == "0.7.0"
+
+
+def _capable(tenuon_env, monkeypatch):
+    _fake_tenuon(monkeypatch)
+    ok, reason = gpu.tenuon_available()
+    assert ok is True and reason is None
+    return ts.tenuon_metadata()
+
+
+def test_tuned_tenuon_needs_a_valid_parity_record(tenuon_env, monkeypatch):
+    """A tuned Tenuon choice is used only with an ok record of the same capability set and GPU."""
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    tenuon_env["gpu"] = {"kernels": "tenuon"}
+    # No record: Warp (the other backend that can run) stays chosen.
+    assert gpu.kernel_backend("lattice") == "warp"
+    # Failed parity record: never chosen.
+    tenuon_env["gpu"]["tenuon"] = {**_valid_record(meta), "parity": "failed"}
+    assert gpu.kernel_backend("lattice") == "warp"
+    # Another capability set: never chosen.
+    caps = dict(meta["capabilities"], version="0.7.1")
+    tenuon_env["gpu"]["tenuon"] = {**_valid_record(meta), "capabilities": caps}
+    assert gpu.kernel_backend("lattice") == "warp"
+    assert gpu.kernel_backend("vjp") == "warp"
+    # Another GPU: never chosen.
+    tenuon_env["gpu"]["tenuon"] = {**_valid_record(meta), "gpu": "Another GPU"}
+    assert gpu.kernel_backend("lattice") == "warp"
+    # The valid record of this capability set and GPU selects Tenuon for its families.
+    tenuon_env["gpu"]["tenuon"] = _valid_record(meta)
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    assert gpu.kernel_backend("vjp") == "tenuon"
+    assert gpu.kernel_backend("panel3d") == "tenuon"
+    # Tenuon has no ring kernels: the ring family uses Warp when it can run.
+    assert gpu.kernel_backend("ring") == "warp"
+
+
+def test_ring_family_falls_back_to_torch_without_warp(tenuon_env, monkeypatch):
+    """With Tenuon selected and no Warp, the ring family uses the PyTorch kernels."""
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: False)
+    monkeypatch.setattr(gpu, "_check_warp", lambda: (False, "NVIDIA Warp cannot run (test)."))
+    tenuon_env["gpu"] = {"kernels": "tenuon", "tenuon": _valid_record(meta)}
+    assert gpu.kernel_backend("ring") == "torch"
+    assert gpu.kernel_backend("lattice") == "tenuon"
+
+
+def test_manual_tenuon_with_valid_record_is_selected(tenuon_env, monkeypatch):
+    """A manual tenuon setting with an ok parity record selects it; families without Tenuon kernels fall back."""
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    tenuon_env["gpu"] = {"tenuon": _valid_record(meta)}
+    gpu.set_kernel_backend("tenuon")
+    assert gpu.get_kernel_backend() == "tenuon"
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    assert gpu.kernel_backend("ring") == "warp"
+
+
+def test_bad_backend_name_still_refused(tenuon_env):
+    """The new name does not change the unknown-backend error."""
+    with pytest.raises(ValueError, match="Unknown kernel backend"):
+        gpu.set_kernel_backend("triton")
+
+
+def _fake_check(tenuon_env, monkeypatch, ok=True):
+    """Replace the parity check and its record write with a fake that updates the test settings."""
+    meta = _capable(tenuon_env, monkeypatch)
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append({"families": families, "device": device, "record": record})
+        report = {"ok": ok, "version": meta["version"], "gpu": meta["gpu"],
+                  "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
+                  "worst": {}, "families": _all_families_ok(), "errors": [] if ok else
+                  ["lattice.normal_free: relative error 4.200e-05 > tolerance 1.0e-11"],
+                  "seconds": 1.0}
+        if record:
+            tenuon_env.setdefault("gpu", {})["tenuon"] = {
+                "parity": "ok" if ok else "failed", "version": meta["version"], "gpu": meta["gpu"],
+                "capabilities": meta["capabilities"], "tolerances": report["tolerances"],
+                "worst": report["worst"], "families": report["families"], "errors": report["errors"]}
+        return report
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    return calls
+
+
+def test_manual_tenuon_without_record_runs_the_check_once(tenuon_env, monkeypatch):
+    """A manual selection without a parity record runs the check once, records it and selects Tenuon."""
+    calls = _fake_check(tenuon_env, monkeypatch, ok=True)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1 and calls[0]["record"] is True
+    assert gpu.get_kernel_backend() == "tenuon"
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    # The recorded ok result of the same capability set is used again: no second check.
+    gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1
+
+
+def test_manual_tenuon_failed_check_refuses_with_measured_errors(tenuon_env, monkeypatch):
+    """A failed parity check is recorded once and the selection raises with the measured errors."""
+    calls = _fake_check(tenuon_env, monkeypatch, ok=False)
+    with pytest.raises(ValueError, match="4.200e-05"):
+        gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1
+    assert gpu.get_kernel_backend() == "auto"
+    assert tenuon_env["gpu"]["tenuon"]["parity"] == "failed"
+    # The recorded failed result is refused again without a new check.
+    with pytest.raises(ValueError, match="parity check failed"):
+        gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1
+
+
+def test_manual_tenuon_stale_record_runs_the_check_again(tenuon_env, monkeypatch):
+    """A record of another capability set is stale: the check runs again and replaces it."""
+    calls = _fake_check(tenuon_env, monkeypatch, ok=True)
+    meta = ts.tenuon_metadata()
+    tenuon_env["gpu"] = {"tenuon": {**_valid_record(meta), "capabilities": dict(meta["capabilities"], version="0.6.0")}}
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    gpu.set_kernel_backend("tenuon")
+    assert len(calls) == 1
+    assert tenuon_env["gpu"]["tenuon"]["capabilities"] == meta["capabilities"]
+    assert gpu.get_kernel_backend() == "tenuon"
+
+
+def test_manual_tenuon_selection_works_with_autotune_disabled(tenuon_env, monkeypatch, tmp_path):
+    """A manual selection reads the parity record from the profile file when autotuning is disabled."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "1")
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    profile_mod.reset_profile_cache()
+    try:
+        meta = _capable(tenuon_env, monkeypatch)
+        calls = []
+        report = {
+            "ok": True, "version": meta["version"], "gpu": meta["gpu"],
+            "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
+            "worst": {}, "families": {name: {"ok": True} for name in tenuon_parity.FAMILIES},
+            "errors": [], "seconds": 1.0,
+        }
+
+        def check(families=None, device=None, record=True):
+            calls.append(record)
+            if record:
+                tenuon_parity.record_tenuon_parity(report)
+            return report
+
+        monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+        gpu.set_kernel_backend("tenuon")
+        assert calls == [True]
+        assert gpu.get_kernel_backend() == "tenuon"
+        assert gpu.kernel_backend("lattice") == "tenuon"
+        assert profile_mod.read_profile()["settings"]["gpu"]["tenuon"]["parity"] == "ok"
+        # The recorded result is used again: a second selection does not run the check again.
+        gpu.set_kernel_backend("tenuon")
+        assert calls == [True]
+    finally:
+        profile_mod.reset_profile_cache()
+
+
+def test_record_tenuon_parity_writes_the_profile_record(tmp_path, monkeypatch):
+    """record_tenuon_parity keeps the other profile keys and writes the parity summary under gpu.tenuon."""
+    from ventorum.hardware import detector
+    from ventorum.hardware import profile as prof
+    from ventorum.gpu import tenuon_parity
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    prof.reset_profile_cache()
+    try:
+        prof.save_profile({"schema": 4, "fingerprint": "test-fingerprint",
+                           "settings": {"gpu": {"kernels": "torch"}}, "measurements": {}})
+        report = {"ok": False, "version": "0.7.0", "gpu": "Test GPU",
+                  "capabilities": {"version": "0.7.0", "backends": ["cpu", "cuda"]},
+                  "tolerances": {"float64": 1.0e-11}, "worst": {"lattice": {"case": "normal_free", "rel": 4.2e-5}},
+                  "families": {"lattice": {"ok": False}, "dense": {"ok": True}},
+                  "errors": ["lattice.normal_free: relative error 4.200e-05 > tolerance 1.0e-11"], "seconds": 8.0}
+        record = tenuon_parity.record_tenuon_parity(report)
+        data = prof.read_profile()
+        assert data["settings"]["gpu"]["kernels"] == "torch"
+        saved = data["settings"]["gpu"]["tenuon"]
+        assert saved == record
+        assert saved["parity"] == "failed" and saved["version"] == "0.7.0" and saved["gpu"] == "Test GPU"
+        assert saved["families"]["lattice"] is False and saved["families"]["dense"] is True
+        assert saved["errors"] == report["errors"] and saved["tolerances"] == report["tolerances"]
+        assert prof.active_profile() is not None
+        # A partial check (not every family) is not an ok record.
+        partial = {**report, "ok": True, "errors": [],
+                   "families": {name: {"ok": True} for name in tenuon_parity.FAMILIES if name != "vjp"}}
+        saved = tenuon_parity.record_tenuon_parity(partial)
+        assert saved["parity"] == "failed" and "did not cover every kernel family" in saved["errors"][-1]
+        # Without a profile, a minimal schema 4 profile of this machine is written.
+        prof.profile_path().unlink()
+        prof.reset_profile_cache()
+        report["ok"] = True
+        report["errors"] = []
+        report["families"] = {name: {"ok": True} for name in tenuon_parity.FAMILIES}
+        saved = tenuon_parity.record_tenuon_parity(report)
+        data = prof.read_profile()
+        assert data["schema"] == prof.SCHEMA_VERSION == 4
+        assert data["fingerprint"] == "test-fingerprint"
+        assert data["settings"]["gpu"]["tenuon"] == saved and saved["parity"] == "ok"
+    finally:
+        prof.reset_profile_cache()
+
+
+def test_step_backend_routes_the_tenuon_lattice_steps(tenuon_env, monkeypatch):
+    """Only the float64 lattice steps without leg chains use Tenuon; the others use the fallback backend."""
+    from ventorum.gpu import engine
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family="lattice": "tenuon")
+    monkeypatch.setattr(gpu, "warp_available", lambda: False)
+    assert engine.step_backend("influence", "float64") == "tenuon"
+    assert engine.step_backend("tensor", "float64") == "tenuon"
+    assert engine.step_backend("induced", "float64") == "tenuon"
+    assert engine.step_backend("trefftz", "float64") == "tenuon"
+    assert engine.step_backend("influence", "float32") == "torch"
+    assert engine.step_backend("loads", "float64") == "torch"
+    assert engine.step_backend("influence", "float64", chains=True) == "torch"
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    assert engine.step_backend("influence", "float32") == "warp"
+    assert engine.step_backend("loads", "float64") == "warp"
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family="lattice": "warp")
+    assert engine.step_backend("influence", "float64") == "warp"
+
+
+def test_info_tenuon_reports_parity_record(tenuon_env, monkeypatch):
+    """gpu.info() reports the Tenuon availability, version, compiled flags and parity record."""
+    meta = _capable(tenuon_env, monkeypatch)
+    record = _valid_record(meta)
+    tenuon_env["gpu"] = {"tenuon": record}
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    monkeypatch.setattr(gpu, "_check_warp", lambda: (True, None))
+    info = gpu.info()
+    t = info["tenuon"]
+    assert t["available"] is True and t["reason"] is None and t["version"] == "0.7.0"
+    assert t["cuda_compiled"] is True and t["cusolver_compiled"] is True
+    assert t["parity"] == record
+    assert info["kernels"]["lattice"] == "warp"  # auto with no tuned kernel choice keeps Warp

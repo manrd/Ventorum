@@ -54,6 +54,7 @@ def source_response(solver, cfg, parity, sources):
     """
     import torch
 
+    from ventorum import gpu as gpu_select
     from ventorum.panel3d import gpu as gpu_mod
     from ventorum.panel3d.images import mirror_panels_y, reflect_panels_plane
 
@@ -70,9 +71,16 @@ def source_response(solver, cfg, parity, sources):
         block = slice(start, start + size)
         part = None
         for panels in sets:
-            mat = gpu_mod.influence_matrices_device(
-                solver.centroids[block], panels, device=device, dtype=torch.float64, far_ratio=solver.far_ratio,
-            )[0]
+            if gpu_select.kernel_backend("panel3d") == "tenuon":
+                from ventorum.panel3d import kernels_tenuon as kt
+
+                mat = kt.source_matrix_tenuon(
+                    solver.centroids[block], panels, device=device, dtype=torch.float64, far_ratio=solver.far_ratio,
+                )
+            else:
+                mat = gpu_mod.influence_matrices_device(
+                    solver.centroids[block], panels, device=device, dtype=torch.float64, far_ratio=solver.far_ratio,
+                )[0]
             part = mat if part is None else part + mat
         b[block] = part
     lu_info = cfg.systems[parity]

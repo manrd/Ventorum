@@ -194,6 +194,65 @@ def test_multi_instance_zero_interference():
         )
 
 
+def test_multi_instance_benchmark_uses_one_device(monkeypatch):
+    """The serial baseline and concurrent runs report the same device and precision."""
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "_device", "auto")
+    res = benchmark_multi_instance(
+        n_cases=2,
+        alphas_per_case=4,
+        n_panels=40,
+        test_configs=[(1, 1), (2, 1)],
+        n_repeats=1,
+    )
+    assert res["device"] == "cpu"
+    assert res["precision"] == "float64"
+    assert gpu.get_device() == "auto"
+    assert len(res["records"]) == 2
+    for r in res["records"]:
+        assert r["serial_device"] == "cpu"
+        assert r["run_device"] == "cpu"
+        assert r["serial_precision"] == "float64"
+        assert r["run_precision"] == "float64"
+        assert r["same_device"] is True
+        assert r["zero_interference_verified"], r["max_discrepancy"]
+        assert r["max_discrepancy"] < 1e-12
+
+
+def test_multi_instance_check_catches_a_patched_result(monkeypatch):
+    """A changed concurrent result fails the check with a nonzero discrepancy."""
+    from ventorum import gpu
+    from ventorum.instance import Ventorum
+
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    real_run = Ventorum.run
+    calls = {"n": 0}
+
+    def patched(self, progress=False):
+        out = real_run(self, progress=progress)
+        calls["n"] += 1
+        if calls["n"] > 2:
+            # The two serial baseline runs come first; change a concurrent one.
+            out[0].totals.CL += 1e-4
+        return out
+
+    monkeypatch.setattr(Ventorum, "run", patched)
+    res = benchmark_multi_instance(
+        n_cases=2,
+        alphas_per_case=3,
+        n_panels=10,
+        test_configs=[(2, 1)],
+        n_repeats=1,
+    )
+    assert res["device"] == "cpu"
+    rec = res["records"][0]
+    assert rec["serial_device"] == "cpu" and rec["run_device"] == "cpu"
+    assert rec["same_device"] is True
+    assert rec["zero_interference_verified"] is False
+    assert rec["max_discrepancy"] > 5e-5
+
+
 def test_multi_instance_detailed_verification():
     """Detailed non-interference test with multiple alphas and full result comparison."""
     alphas = np.linspace(-2.0, 6.0, 9)

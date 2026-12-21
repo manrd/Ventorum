@@ -145,6 +145,16 @@ REASON_REPORT_CONDITION = ("auto: settings.report_condition asks for the conditi
                            "CPU solve gives")
 
 
+def _dispatch_reason(base: str) -> str:
+    """Return the GPU dispatch reason *base*, with the Warp reason appended when Warp cannot run."""
+    if gpu.warp_available():
+        return base
+    reason = gpu._check_warp()[1]
+    if reason and reason not in base:
+        return f"{base}; {reason}"
+    return base
+
+
 def _case_unknown_map(lattice, condition, ground, use_symmetry):
     """Return the unknown map of a case, with the symmetry decision of the CPU coupling.
 
@@ -298,7 +308,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
                 solved.append((idx, sub))
             share = (time.perf_counter() - t0) / K
             out: list = [None] * K
-            reason = use_gpu_reason if gpu.get_device() == "auto" else "device setting is gpu"
+            reason = _dispatch_reason(use_gpu_reason if gpu.get_device() == "auto" else "device setting is gpu")
             for idx, (arrays, infos, umap, cpu_cases) in solved:
                 res = _results(solver, lattice, [conditions[k] for k in idx], arrays, [setups[k] for k in idx], umap, b_ref,
                                c_ref, main_surface, t0, share, precision, infos=infos, ref_point=ref_point, S_ref=S_ref,
@@ -672,10 +682,16 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
 # the vortex lattice, engine.vlm_load_velocities), "newton" (Newton
 # iterations of the nonlinear lifting line, engine.llt_nonlinear),
 # "trefftz" (Trefftz plane, engine.trefftz) and "loads" (engine.loads). The
-# dense solves (engine.batched_solve, engine.newton_solve) use the PyTorch
-# linear algebra (torch.linalg) on the GPU. The value "warp" is the kernel
-# backend: the dispatch record gives "torch" in its place when the PyTorch
-# kernels run (see ventorum.gpu.kernel_backend).
+# dense solves use the PyTorch linear algebra (torch.linalg) on the GPU,
+# except with Tenuon selected: the Newton step solves (engine.newton_solve)
+# and the large float32 direct solves (engine._direct_tenuon) use Tenuon
+# DenseLU; the batched preconditioner (engine.batched_solve) and the float64
+# and small direct solves stay on torch. The value "warp" is the kernel
+# backend placeholder: the dispatch record gives the backend of each step as
+# it ran (see ventorum.gpu.engine.step_backend): "tenuon" for the float64
+# lattice steps it covers, else "warp" or "torch". The loads and newton
+# entries name the backend that ran; "dense_solve" is the documented
+# placeholder with the value "torch".
 GPU_BACKENDS = {
     "vlm": {"influence": "warp", "induced": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
     "linear": {"tensor": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
@@ -684,12 +700,12 @@ GPU_BACKENDS = {
 
 
 
-def _backends(name: str) -> dict:
+def _backends(name: str, precision: str | None = None, chains: bool = False) -> dict:
     """Return the kernel backends of the solver *name* (GPU_BACKENDS, with the selected lattice kernel backend)."""
     from ventorum.gpu import engine
 
-    kern = engine.backend()
-    return {step: (kern if value == "warp" else value) for step, value in GPU_BACKENDS[name].items()}
+    return {step: (engine.step_backend(step, precision, chains=chains) if value == "warp" else value)
+            for step, value in GPU_BACKENDS[name].items()}
 
 
 def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_ref: float, c_ref: float,
@@ -722,7 +738,7 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
     dispatch = {
         "device": "gpu",
         "precision": precision,
-        "backends": _backends(solver.name),
+        "backends": _backends(solver.name, precision, chains=getattr(lattice, "leg_next", None) is not None),
         "threads": None,
         "workers": None,
         "plan_source": None,
@@ -732,8 +748,9 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
     totals = arrays["totals"].tolist()
     if "body_loads" in arrays:
         from ventorum.bodies.aerodynamics import BodyLoads
+        from ventorum.gpu import tenuon_support
 
-        dispatch["backends"]["bodies"] = "torch"
+        dispatch["backends"]["bodies"] = "tenuon" if tenuon_support.tenuon_selected() else "torch"
         body_rows = arrays["body_loads"].reshape(len(conditions), -1, 11)
     span = arrays["span"]
     gammas = arrays["gamma"]

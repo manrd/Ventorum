@@ -552,7 +552,7 @@ Ventorum-3DP supports multiple execution backends via `panel_backend`:
 * `"numba"`: compiled CPU kernels with multi-threading.
 * `"tenuon"`: optional Tenuon CPU kernels. Needs the `tenuon` extra and a passed parity check; see [Force a kernel backend](how_to_backends).
 * `"numpy"`: pure NumPy reference CPU kernels.
-* `"gpu"`: GPU execution with the influence kernels of the selected GPU kernel backend (NVIDIA Warp or PyTorch, see [Run solves on the GPU](how_to_gpu)) and PyTorch linear algebra.
+* `"gpu"`: GPU execution with the influence kernels of the selected GPU kernel backend (NVIDIA Warp, PyTorch or Tenuon, see [Run solves on the GPU](how_to_gpu)) and PyTorch or Tenuon DenseLU linear algebra.
 
 ```python
 from ventorum import gpu

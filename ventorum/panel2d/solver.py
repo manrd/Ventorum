@@ -48,6 +48,8 @@ from ventorum.panel2d import influence as _influence
 from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d.influence import (
     _is_tensor,
+    _tenuon_2d_ready,
+    _tenuon_segment_call,
     compute_panel_local_coordinates_numpy,
     compute_panel_local_coordinates_torch,
     image_source_stream_influence,
@@ -666,7 +668,7 @@ def vortex_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bool = 
     if field_is_nodes:
         field = nodes
     ps, pe = panel_ends(nodes, layout)
-    use_tenuon = (
+    use_tenuon_cpu = (
         xp is np
         and _ktn.is_enabled()
         and isinstance(field, np.ndarray)
@@ -674,9 +676,14 @@ def vortex_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bool = 
         and field.ndim == 2
         and nodes.ndim == 2
     )
-    if use_tenuon:
+    if use_tenuon_cpu:
         a1, a2 = _ktn.vortex_stream_matrix_parts(field, ps, pe, bool(ground))
         xi = eta = L = None
+    elif _tenuon_2d_ready(field, ps, pe):
+        a1, a2 = _tenuon_segment_call("stream", field, ps, pe, -1.0 if ground else 0.0)
+        if any(p >= 0 for p in layout.te_panel):
+            xi, eta, L, _ = _local(xp, field, ps, pe)
+            eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
     else:
         xi, eta, L, _ = _local(xp, field, ps, pe)
         eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)

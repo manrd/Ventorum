@@ -4,10 +4,9 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import TYPE_CHECKING
 
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.figure import Figure
 
 from ventorum.core.datatypes import (
     Aircraft,
@@ -15,6 +14,10 @@ from ventorum.core.datatypes import (
     SolverResult,
     SolverSettings,
 )
+
+if TYPE_CHECKING:
+    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
 
 
 def alpha_sweep(
@@ -195,6 +198,8 @@ def plot_drag_polar(
     for result in results:
         _check_type("results item", result, SolverResult)
 
+    import matplotlib.pyplot as plt
+
     if ax is None:
         fig, ax = plt.subplots(figsize=(8, 6))
     else:
@@ -277,6 +282,8 @@ def plot_cl_vs_alpha(
     -------
     Figure
     """
+    import matplotlib.pyplot as plt
+
     CLs = [r.totals.CL for r in results]
     alphas_deg = sweep_alphas_deg(results, alpha_range)
 
@@ -340,6 +347,8 @@ def plot_sweep_summary(
         raise ValueError("results must contain at least one SolverResult.")
     for result in results:
         _check_type("results item", result, SolverResult)
+
+    import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
     plot_cl_vs_alpha(results, alpha_range, ax=axes[0])
