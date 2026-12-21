@@ -346,6 +346,9 @@ rows, load points, Trefftz points) are made:
   default backend: Numba (then Cython, then numpy) on the CPU; on the GPU the kernels of
   the selected GPU kernel backend (`"warp"`, NVIDIA Warp, or `"torch_kernels"`, PyTorch,
   any GPU of PyTorch; see [Run solves on the GPU](how_to_gpu)).
+  `set_vjp_backend("tenuon")` selects the optional Tenuon CPU kernels; Tenuon is never a
+  default, and a tuned Tenuon choice needs a valid parity record on the machine (see
+  [Force a kernel backend](how_to_backends)).
 * `"kernels"`: the compiled vector-Jacobian-product kernels of the device (a
   `ValueError` when the device has none).
 * `"reference"`: the PyTorch reference copy (slower; the correctness reference).

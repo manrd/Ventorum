@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -53,6 +54,17 @@ def fresh_probe():
     tp.reset()
     yield
     tp.reset()
+
+
+def test_tenuon_extra_is_bounded_and_documented():
+    """The optional extra pins a bounded Tenuon version and the installation page explains it."""
+    import tomllib
+
+    root = Path(__file__).resolve().parents[1]
+    data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert data["project"]["optional-dependencies"]["tenuon"] == ["tenuon>=0.7.0,<1.0"]
+    text = (root / "docs" / "user" / "installation.md").read_text(encoding="utf-8").lower()
+    assert "tenuon>=0.7.0,<1.0" in text and "experimental" in text
 
 
 def test_capability_probe_reports_the_installed_build(fresh_probe):
