@@ -626,15 +626,19 @@ def test_harmonic_parity():
     On the recording platform the test runs the case in a new process with
     the thread count fixed to ``HARMONIC_THREADS`` before the first Numba or
     BLAS use, the thread count of the pinned values, and compares every part
-    bit for bit. On another platform the last bits also differ with the CPU
-    family, vector level and BLAS build: the test then uses the portable
-    limits of ``_assert_case`` (``PORTABLE_RTOL`` 1e-7 of the largest field
-    value and ``PORTABLE_ATOL`` 1e-12 of the largest value of the case), as
-    the other unsteady pins do. ``PORTABLE_RTOL`` is 33 times the largest
-    spread (3e-9) measured on the CI runners; the measured spread of this
-    case across 1, 2, 4 and 12 threads on the recording platform is 2.8e-10
-    relative and 3.6e-15 absolute, so a reordered operation inside the
-    contour or harmonic path fails the portable limit with margin.
+    bit for bit (the exact branch). On another platform the last bits also
+    differ with the CPU family, vector level and BLAS build: the test keeps
+    the portable limits of ``_assert_case`` (``PORTABLE_RTOL`` 1e-7 of the
+    largest field value and ``PORTABLE_ATOL`` 1e-12 of the largest value of
+    the case), as the other unsteady pins do. ``PORTABLE_RTOL`` is 33 times
+    the largest spread (3e-9) measured on the CI runners; the measured spread
+    of this case across 1, 2, 4 and 12 threads on the recording platform is
+    2.8e-10 relative (of a field that is not numerically zero) and 3.6e-15
+    absolute. The portable limits accept that thread spread (the largest
+    difference over the 115 fields at 2 threads is 4.7e-5 of its limit) and
+    they also accept a 1e-10 change of the contour weights, so off the
+    recording platform they do not catch a reordered operation inside the
+    contour or harmonic path.
     """
     pinned = _load_golden()
     if not on_recording_platform(pinned.get("_platform")):

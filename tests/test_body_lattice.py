@@ -529,6 +529,9 @@ def test_matrix_and_strip_onset():
     np.testing.assert_array_equal(vt.assemble_system_matrix(ac, fc, st), expected)
     with pytest.raises(ValidityError, match="free air"):
         assemble_llt_linear(lattice, replace(fc, h=8.))
-    for method in ("fourier", "panel3d"):
-        with pytest.raises(ValidityError, match="bodies"):
+    # The Fourier solver refuses every body. The 3D panel solver accepts a
+    # body clear of the surfaces, and refuses this one because the wing
+    # touches the body (the wing-body junction is not modelled yet).
+    for method, message in (("fourier", "bodies"), ("panel3d", "junction")):
+        with pytest.raises(ValidityError, match=message):
             vt.assemble_system_matrix(ac, fc, vt.SolverSettings(solver_type=method))

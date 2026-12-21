@@ -58,7 +58,7 @@ def work_estimate(lattice, n_cases: int, in_ground: bool, body_work: float = 0.0
     return float(n_cases) * n_p * n_p * (2.0 if in_ground else 1.0) + float(body_work)
 
 
-def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None) -> int:
+def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None, grounds=None) -> int:
     """Return the body pair evaluations of a batch in ground effect.
 
     The targets and the station count follow the work estimate of the agent
@@ -85,6 +85,11 @@ def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None) ->
         Canonical solver name (``"vlm"``, ``"linear"`` or ``"nonlinear"``).
     ref_point : array-like or None, optional
         Moment reference point [m] of the ground plane.
+    grounds : sequence of GroundPlane or None, optional
+        Explicit ground plane of each case, as in
+        :func:`solve_batch`: a plane replaces ``condition.h`` and None uses
+        the plane of ``condition.h``. None (default) uses ``condition.h``
+        for every case.
 
     Returns
     -------
@@ -97,8 +102,13 @@ def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None) ->
         return 0
     from ventorum.aero.system import ground_plane_from_condition
 
-    planes = [g for g in (ground_plane_from_condition(lattice, c, ref_point) for c in conditions)
-              if g is not None]
+    explicit = [None] * len(conditions) if grounds is None else list(grounds)
+    planes = []
+    for condition, plane in zip(conditions, explicit):
+        if plane is None:
+            plane = ground_plane_from_condition(lattice, condition, ref_point)
+        if plane is not None:
+            planes.append(plane)
     if not planes:
         return 0
     from ventorum.aero.loads import leg_segments
@@ -233,8 +243,10 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         return (None, "called inside a CPU worker thread") if return_reason else None
     if gpu.get_device() == "auto" and report_condition_on_cpu(solver.name, settings):
         return (None, REASON_REPORT_CONDITION) if return_reason else None
-    in_ground = any(c.h is not None for c in conditions) or (grounds is not None and any(g is not None for g in grounds))
-    body_work = body_work_estimate(lattice, conditions, solver.name, ref_point)
+    K = len(conditions)
+    explicit = [None] * K if grounds is None else list(grounds)
+    in_ground = any(c.h is not None for c in conditions) or any(g is not None for g in explicit)
+    body_work = body_work_estimate(lattice, conditions, solver.name, ref_point, grounds=explicit)
     work = work_estimate(lattice, len(conditions), in_ground, body_work)
     use_gpu_dec, use_gpu_reason = gpu.use_gpu(work, solver.name, len(conditions),
                                               lattice.n_panels, return_reason=True, body_work=body_work)
@@ -260,19 +272,20 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     for _attempt in range(2):
         try:
             precision = gpu.get_precision()
-            K = len(conditions)
             use_sym = getattr(settings, "use_symmetry", True)
-            explicit = [None] * K if grounds is None else list(grounds)
             setups = [solver._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
             # Groups of cases with the same unknown map, ground presence and symmetry:
             # each group is one GPU batch. Cases with different Mach numbers or
-            # different free-stream directions form separate groups.
+            # different free-stream directions form separate groups. The map is
+            # identified by its content (the unknown count and symmetry flag),
+            # because a body lattice gets a new map object on every call.
             groups: dict[tuple, list[int]] = {}
             for k, (c, st) in enumerate(zip(conditions, setups)):
                 umap = _case_unknown_map(lattice, c, st[0], use_sym)
                 has_mach = getattr(c, "mach", None) is not None and c.mach > 0.0
                 mach_key = (float(c.mach), float(c.alpha), float(c.beta)) if has_mach else None
-                key = (id(umap), st[0] is not None, is_symmetric_condition(c, st[0]), mach_key)
+                key = (int(umap.n), bool(umap.symmetric), st[0] is not None,
+                       is_symmetric_condition(c, st[0]), mach_key)
                 groups.setdefault(key, []).append(k)
             if len(groups) > 1 and continuation and solver.name == "nonlinear":
                 return (None, "continuation needs the cases in order: the CPU path") if return_reason else None
@@ -402,7 +415,7 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     # float64 (the host check is not the right limit for a GPU solve).
     from ventorum.utils.validation import check_solve_memory
 
-    check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision)
+    check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision, batch=K > 1)
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)
@@ -609,6 +622,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
             records = {why: _cpu_dispatch(lattice.n_panels, 1, why)
                        for why in {_REASON_NL_NOT_CONVERGED if not conv_h[k] else _REASON_NL_NOT_SETTLED
                                    for k in redo}}
+            model = lattice.geom_cache.get("body_model")
             for k in redo:
                 cpu_cases[int(k)] = records[_REASON_NL_NOT_CONVERGED if not conv_h[k] else _REASON_NL_NOT_SETTLED]
                 g_prev = None
@@ -616,11 +630,35 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                     g_prev = np.asarray(gamma0, dtype=float)
                 elif continuation and k > 0 and infos[k - 1].converged:
                     g_prev = G[k - 1].cpu().numpy()
-                gk, ak, info = solver.solve_circulation(lattice, conditions[k], settings, grounds[k], wds[k],
-                                                        gamma0=g_prev, ref_point=ref_point)
+                ground = grounds[k]
+                case = lattice
+                if model is not None and ground is not None:
+                    from ventorum.bodies.coupling import case_lattice, ground_circulation
+
+                    # The body coupling of the CPU single-case path.
+                    case = case_lattice(lattice, ground)
+                    gk, ak, info = ground_circulation(
+                        solver, case, conditions[k], settings, ground, wds[k], g_prev, ref_point)
+                else:
+                    gk, ak, info = solver.solve_circulation(lattice, conditions[k], settings, ground, wds[k],
+                                                            gamma0=g_prev, ref_point=ref_point)
+                v_control = info.v_control
+                if v_control is None:
+                    # ground_circulation clears v_control on a washed tail:
+                    # find the force velocity with the image plane, as the
+                    # CPU loads do from gamma.
+                    from ventorum.bodies.coupling import surface_lattice
+                    from ventorum.solvers.core import _llt_force_velocity, _unknown_map
+
+                    surface = surface_lattice(case)
+                    sym = (getattr(settings, "use_symmetry", True)
+                           and case.geom_cache["body_model"].symmetric)
+                    umap_k = _unknown_map(surface, conditions[k], ground, sym)
+                    v_control = _llt_force_velocity(
+                        surface, umap_k, wds[k], ground, gk[umap_k.panel_column])
                 G[k] = engine._f64(gk)
                 alpha_full[k] = engine._f64(ak)
-                vp[k] = engine._f64(info.v_control)
+                vp[k] = engine._f64(v_control)
                 info.v_control = None
                 infos[k] = info
     return G, vp, alpha_full, infos, cpu_cases

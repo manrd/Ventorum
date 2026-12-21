@@ -1332,7 +1332,7 @@ class LatticeSolver(BaseSolver):
             check_solve_memory(
                 max(_unknown_count(lattice, c, _memory_ground(lattice, c, g, ref_point), settings)
                     for c, g in zip(conditions, explicit)),
-                self.name)
+                self.name, batch=True)
             gpu_reason = None
             if not _cpu_only:
                 gpu_results, gpu_reason = self._gpu_batch(

@@ -704,12 +704,14 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   and the LU copy of the dense solve in :func:`ventorum.solvers.core.solve_vlm`.
 #: * ``linear``: the velocity tensor (n, n, 3) of
 #:   :func:`ventorum.solvers.core._assemble_llt_linear` (3 arrays) and the
-#:   system matrix of :func:`ventorum.solvers.core._linear_llt_matrix`. The
-#:   estimate takes the larger value of the two paths: one solve peaks at 4
-#:   (the dense solve reuses the memory of the assembly temporaries), and
-#:   the batch peaks at 7 per case (the measured 56 bytes per unknown
-#:   squared of :func:`ventorum.solvers.core._llt_batch_case_bytes`, which
-#:   stacks the matrices of the cases and their LU copy).
+#:   system matrix of :func:`ventorum.solvers.core._linear_llt_matrix`. One
+#:   single solve peaks at 4 (the dense solve reuses the memory of the
+#:   assembly temporaries); the batch path peaks at 7 per case (the measured
+#:   56 bytes per unknown squared of
+#:   :func:`ventorum.solvers.core._llt_batch_case_bytes`, which stacks the
+#:   matrices of the cases and their LU copy). The single count is the entry
+#:   of ``DENSE_WORK_MATRICES``; ``DENSE_WORK_MATRICES_BATCH`` adds the batch
+#:   count.
 #: * ``nonlinear``: the velocity tensor (3), ``vn`` and ``va`` (2), ``dwxn``
 #:   and ``dalpha`` (2), the two products and the Jacobian (3) in
 #:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The code count is 10,
@@ -727,13 +729,24 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   3.59 at 12002, so 4 is an upper bound.
 DENSE_WORK_MATRICES = {
     "vlm": 2,
-    "linear": 7,
+    "linear": 4,
     "nonlinear": 11,
     "panel3d": 4,
 }
 
+#: Dense float64 work arrays of the batch path [count]. The count is the
+#: same as :data:`DENSE_WORK_MATRICES` except for the linear lifting line:
+#: its batch stacks the matrices of the cases and their LU copy (7 per case,
+#: the 56 bytes per unknown squared of
+#: :func:`ventorum.solvers.core._llt_batch_case_bytes`), against 4 for one
+#: single solve.
+DENSE_WORK_MATRICES_BATCH = {
+    **DENSE_WORK_MATRICES,
+    "linear": 7,
+}
 
-def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8) -> int:
+
+def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: bool = False) -> int:
     """Return the estimated peak dense work space of one solve [bytes].
 
     Parameters
@@ -748,19 +761,25 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8) -> int:
     itemsize : int, optional
         Bytes of one element of the dense arrays [B]: 8 (default) for the
         float64 CPU arrays, 4 for a float32 GPU solve.
+    batch : bool, optional
+        False (default) for one single solve, True for the batch path (see
+        :data:`DENSE_WORK_MATRICES_BATCH`).
 
     Returns
     -------
     int
-        ``itemsize * n_unknowns**2 * DENSE_WORK_MATRICES[solver]`` [bytes].
+        ``itemsize * n_unknowns**2 * count`` [bytes], with *count* the entry
+        of :data:`DENSE_WORK_MATRICES` (or :data:`DENSE_WORK_MATRICES_BATCH`
+        with *batch* True) for *solver*.
 
     Raises
     ------
     ValueError
         If *solver* is not a key of :data:`DENSE_WORK_MATRICES`.
     """
+    table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
     try:
-        n_matrices = DENSE_WORK_MATRICES[solver]
+        n_matrices = table[solver]
     except KeyError:
         raise ValueError(
             f"Unknown solver {solver!r} for a memory estimate; "
@@ -853,7 +872,8 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
     return "gpu", _free_device_memory(), "the free device memory of this GPU", int(itemsize)
 
 
-def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None) -> None:
+def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None,
+                       batch: bool = False) -> None:
     """Warn when the dense work space of one solve is larger than the memory.
 
     The estimate is :func:`dense_work_bytes`: the dense arrays that the solver
@@ -880,17 +900,21 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         Arithmetic of the solve: a torch or numpy dtype, or a name with
         float32 or float64. None reads :func:`ventorum.gpu.get_precision` for
         a GPU solve.
+    batch : bool, optional
+        False (default) for one single solve, True for the batch path (see
+        :func:`dense_work_bytes`).
     """
     dev, limit, source, itemsize = _solve_memory_device(device, dtype)
-    memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize)
+    memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
     if memory > limit:
         from ventorum.utils.memory import warn_memory_short
 
+        table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
         precision = "float32" if itemsize == 4 else "float64"
         where = "device" if dev == "gpu" else "host"
         warn_memory_short(
             f"The {solver} solve with {int(n_unknowns)} unknowns "
-            f"({DENSE_WORK_MATRICES[solver]} dense {precision} arrays in {where} memory)",
+            f"({table[solver]} dense {precision} arrays in {where} memory)",
             memory, limit, source)
 
 

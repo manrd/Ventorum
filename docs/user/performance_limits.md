@@ -489,7 +489,7 @@ symmetric.
 | solver | matrices | bytes per n^2 |
 | --- | --- | --- |
 | vlm | 2 | 16 |
-| linear | 7 | 56 |
+| linear | 4 | 32 |
 | nonlinear | 11 | 88 |
 | panel3d | 4 | 32 |
 
@@ -498,13 +498,14 @@ peak, not from a fit:
 
 - `vlm`: the influence matrix and the LU copy of the dense solve.
 - `linear`: the velocity tensor `(n, n, 3)` (3 arrays) and the system matrix.
-  One solve needs 4 arrays (the dense solve reuses the memory of the
-  assembly temporaries); the batch of several cases needs 7 per case, because
-  it stacks the matrices and their LU copy. The estimate keeps one count for
-  both paths, the larger 7: the early check and the shared build do not know
-  which path follows, and a batch of one case needs 7. A single solve can
-  therefore warn when its real peak is about 4/7 of the limit. The warning is
-  conservative, and the solve continues (owner decision: warn and solve).
+  One single solve needs 4 arrays (the dense solve reuses the memory of the
+  assembly temporaries). The batch path needs 7 per case, because it stacks
+  the matrices and their LU copy; its count is in
+  `DENSE_WORK_MATRICES_BATCH` (`ventorum.utils.validation`). Each path uses
+  its own count: the single solve warns only when its real work space passes
+  the limit, and the batch warns with its own count of 7 per case. The
+  warning of either path is conservative when the work space is not larger
+  than the limit, and the solve continues (owner decision: warn and solve).
 - `nonlinear`: the velocity tensor (3), the two velocity contractions `vn`
   and `va` (2), the two Jacobian terms `dwxn` and `dalpha` (2), the two
   products of the Jacobian and the Jacobian itself (3). The code count is 10,
