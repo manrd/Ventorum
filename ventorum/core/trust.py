@@ -296,6 +296,16 @@ PANEL3D_FAR_FIELD_FREE_AIR_NOTE = (
     "far_ratio=inf for reference values."
 )
 
+#: Prefix and text of the far-field trust note for a non-default finite ratio [-].
+_PANEL3D_FAR_FIELD_OTHER_PREFIX = (
+    "The far-field kernel (second-moment expansion about the panel centroid) of this result uses "
+)
+_PANEL3D_FAR_FIELD_OTHER_NOTE = (
+    _PANEL3D_FAR_FIELD_OTHER_PREFIX
+    + "far_ratio={ratio:g}, not the solver default ratio {default:g}; the accuracy figures of the "
+    "default ratio do not apply to this value. Use far_ratio=inf for reference values."
+)
+
 #: Outer-strip section load trust note in ground effect [-].
 PANEL3D_OUTER_STRIP_GROUND_NOTE = (
     "In ground effect, the strip loads of the outermost strip of a closed tip are not "

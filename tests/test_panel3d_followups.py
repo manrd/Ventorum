@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import inspect
 
+import pytest
+
 
 def test_influence_matrices_backend_docstring_quotes_the_solver_default() -> None:
     """The kernel docstring names the far_ratio default of the 3D panel solver."""
@@ -64,3 +66,47 @@ def test_free_air_gradient_has_no_far_field_switch_warning(monkeypatch) -> None:
     ground = vt.gradients(ac, vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=1.0), st,
                           outputs=("CL", "Cm"), wrt=("alpha",))
     assert any("cross the switch" in note for note in ground.notes)
+
+
+def _solver_with_far_ratio(monkeypatch, ratio) -> None:
+    """Replace the panel solver of the solver module by a subclass with another far_ratio."""
+    import ventorum.solvers.panel3d as p3
+
+    class RatioPanelSolver(p3.PanelSolver):
+        def __init__(self, *args, **kwargs):
+            kwargs["far_ratio"] = ratio
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(p3, "PanelSolver", RatioPanelSolver)
+
+
+@pytest.mark.parametrize("ground", [True, False])
+def test_far_field_note_names_the_active_ratio_when_not_default(monkeypatch, ground) -> None:
+    """A non-default finite far_ratio gets a note that names the active ratio, not the default figures."""
+    import warnings
+
+    import numpy as np
+
+    import ventorum as vt
+    from ventorum.core.datatypes import FlightCondition, LiftingSurface, SolverSettings, WingSection
+    from ventorum.core.trust import PANEL3D_FAR_FIELD_FREE_AIR_NOTE, PANEL3D_FAR_FIELD_GROUND_NOTE
+
+    wing = LiftingSurface(
+        name="Wing", semi_span=4.0, is_symmetric=True,
+        sections=[WingSection(y_frac=g, chord=1.0, shape="0012") for g in (0.0, 1.0)])
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(3.0), h=0.20 if ground else None)
+    settings = SolverSettings(solver_type="panel3d", n_panels=8 if ground else 82,
+                              n_chord=6 if ground else 4)
+    _solver_with_far_ratio(monkeypatch, 5.0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = vt.analyze(wing, condition=cond, settings=settings)
+    notes = list(res.details["notes"])
+    assert PANEL3D_FAR_FIELD_GROUND_NOTE not in notes
+    assert PANEL3D_FAR_FIELD_FREE_AIR_NOTE not in notes
+    active = [n for n in notes if "far_ratio=5" in n and "default ratio 6" in n]
+    assert len(active) == 1, notes
+    assert "0.1 %" not in active[0] and "0.035 %" not in active[0]
+    assert any(active[0] == w for w in res.totals.trust.warnings)
+    assert not any(issubclass(w.category, RuntimeWarning) and "far-field" in str(w.message).lower()
+                   for w in caught)
