@@ -1,4 +1,4 @@
-"""F2 regression: the two-solution check compares solutions on one mesh."""
+"""The two-solution check compares solutions on one mesh."""
 
 import warnings
 

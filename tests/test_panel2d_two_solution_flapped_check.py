@@ -1,4 +1,4 @@
-"""F3 regression: solve_viscous_flapped checks the final row of the deflection continuation."""
+"""solve_viscous_flapped checks the final row of the deflection continuation on the target section."""
 
 import warnings
 

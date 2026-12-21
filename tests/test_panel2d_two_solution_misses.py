@@ -1,4 +1,4 @@
-"""Regression tests for the missed two-solution cases of the 2D audit."""
+"""Tests of missed second solutions at closed sharp trailing edges of the 2D viscous solve."""
 
 import warnings
 

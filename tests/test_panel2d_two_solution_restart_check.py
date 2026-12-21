@@ -1,4 +1,4 @@
-"""F10 regression: a row replaced by restart_false_branches is checked again."""
+"""A row replaced by restart_false_branches is checked again."""
 
 import numpy as np
 

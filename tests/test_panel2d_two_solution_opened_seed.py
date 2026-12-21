@@ -1,4 +1,4 @@
-"""F9 regression: the opened-edge solve cannot reuse a closed-section sweep seed."""
+"""The opened-edge solve cannot reuse a closed-section sweep seed."""
 
 from types import SimpleNamespace
 

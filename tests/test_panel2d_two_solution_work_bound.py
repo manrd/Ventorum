@@ -1,4 +1,4 @@
-"""F6 regression: the check work is bounded by the allowance the agent estimate reserves."""
+"""The check work is bounded by the allowance the agent work estimate reserves."""
 
 import math
 from types import SimpleNamespace

@@ -900,7 +900,7 @@ def test_two_solution_flag_of_the_polar_lowers_the_trust(model):
 
 
 def test_polar_table_carries_the_two_solution_rating_into_v1_trust():
-    """F4: a PolarTable input keeps its two-solution rating and lowers the V1 trust."""
+    """A PolarTable input keeps its two-solution rating and lowers the V1 trust."""
     from ventorum.aero.polar_table import PolarTable
 
     cond = FlightCondition(V_inf=30.0, alpha=np.radians(6.0))

@@ -1005,7 +1005,7 @@ def _rated_table():
 
 
 def test_polar_table_at_keeps_the_worst_rating_of_the_bracketing_knots():
-    """F4: at() carries the worst two-solution rating of the used table corners."""
+    """at() carries the worst two-solution rating of the used table corners."""
     table = _rated_table()
     assert table.two_solution_rating.shape == (2, 2, 4)
     low = table.at(5e5, 0.0)
@@ -1026,7 +1026,7 @@ def test_polar_table_at_keeps_the_worst_rating_of_the_bracketing_knots():
 
 
 def test_polar_table_rejects_a_bad_rating_field():
-    """F4: the rating array has the table shape and valid rating names."""
+    """The rating array has the table shape and valid rating names."""
     alpha = np.array([0.0, 2.0])
     shape = (2, 2, alpha.size)
     values = np.zeros(shape)
@@ -1042,7 +1042,7 @@ def test_polar_table_rejects_a_bad_rating_field():
 
 
 def test_build_polar_table_keeps_and_extends_the_two_solution_rating():
-    """F4: build_polar_table stores the source rating per knot and keeps it on extension."""
+    """build_polar_table stores the source rating per knot and keeps it on extension."""
     class _RatedSource(_AnalyticSource):
         def _make_polar(self, Re, flap_deg, alphas_deg):
             polar = super()._make_polar(Re, flap_deg, alphas_deg)
@@ -1068,7 +1068,7 @@ def test_build_polar_table_keeps_and_extends_the_two_solution_rating():
 
 
 def test_polar_table_npz_roundtrip_keeps_the_two_solution_rating(tmp_path):
-    """F4: to_npz/from_npz keep the rating; an old file without it reads None."""
+    """to_npz/from_npz keep the rating; an old file without it reads None."""
     table = _rated_table()
     path = table.to_npz(tmp_path / "rated.npz")
     loaded = PolarTable.from_npz(path)

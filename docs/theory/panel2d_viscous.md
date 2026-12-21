@@ -1079,7 +1079,7 @@ interpolation reads (a corner with zero weight does not count), and
 None).
 
 The check finds a second solution only when the tried route reaches it.
-It cannot prove that a solution is unique. On the audit matrix (three
+It cannot prove that a solution is unique. On a measurement matrix (three
 sections, 160 and 240 panels, Re 5e5, 1e6 and 3e6, 0 to 12 deg, 43
 converged rows with a known second solution per entry) the 1 to 2 deg
 seed window misses 4 sweep rows (9.3 %) and 8 single rows (18.6 %), the
