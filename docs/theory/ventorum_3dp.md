@@ -1372,7 +1372,9 @@ single sign. The wake length changes no harmonic moment and changes the
 plunge transient by less than 1 %; it changes the steady reference by
 3.5 % below 10 chords only. The spread between methods of the steady
 ground increment grows to 16 to 24 % at $h/c=0.3$ and 30 % at 0.12. The
-`ground_proximity` cap of the trust score is the rule for that case.
+`ground_proximity` cap of the trust score is the rule for that case. At low
+lift the spread is larger, and a thick wing also gets the `thick_wing_ground`
+cap (see [Trust score](trust_score.md#thick-wing-near-the-ground)).
 These measurements do not change a trust score.
 
 The public convergence test in `tests/test_panel3d_unsteady_convergence.py`

@@ -1,7 +1,9 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""The lift limit of the thick-wing ground rule against the two solvers."""
+"""The lift limit of the thick-wing ground rule against the two solvers, and the text of the manual."""
 
 import math
+import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,6 +13,7 @@ from validation import thick_wing_ground as study
 from ventorum.core import _thick_wing as rule
 from ventorum.solvers.factory import make_solver
 
+DOCS = Path(__file__).resolve().parents[1] / "docs"
 GAPS = (0.15, 0.28, 0.44)
 ALPHAS_DEG = (-5.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.5, 9.0)
 
@@ -157,3 +160,42 @@ def test_measurement_runs_on_the_cpu_and_restores_the_device(monkeypatch):
     # The skin of the thick wing is lower than the sheet.
     assert np.all(data["panel3d"]["h_over_c"] < 0.2)
     assert data["vlm"]["CL"][0, 0] == pytest.approx(0.0, abs=1e-12) and data["panel3d"]["CL"][0, 0] < -0.1
+
+
+# --- the manual -----------------------------------------------------------------------------------
+
+def _page(name):
+    """Return the text of one page with single spaces."""
+    return " ".join((DOCS / name).read_text(encoding="utf-8").split())
+
+
+def test_manual_takes_the_rule_from_the_constants():
+    """The include file has the current constants. The slow test of the document numbers checks the measured text."""
+    from validation import document_numbers as numbers
+
+    included = (DOCS / "_measured.inc").read_text(encoding="utf-8")
+    block = included.split("<!-- thick-wing-rule:start -->\n")[1].split("\n<!-- thick-wing-rule:end -->")[0]
+    assert block == numbers._thick_wing_rule()
+    for value in (*rule.HEIGHTS, rule.MIN_THICKNESS, rule.LIFT_FACTOR):
+        assert f"{value:g}" in block
+    assert "at most MODERATE (penalty 0.20)" in block and "at most LOW (penalty 0.40)" in block
+    limits = included.split("<!-- thick-wing-limits:start -->\n")[1].split("\n<!-- thick-wing-limits:end -->")[0]
+    # The limits of the rule in the table follow the constants too.
+    data = study.make_wing(ar=6.0, shape="0012")
+    limit = rule.main_wing(data)["lift"] * math.log(1.0 / 0.2)
+    row, = [line for line in limits.splitlines() if line.startswith("| 6 | 0.12 |")]
+    assert f"({limit:.2f})" in row.split("|")[4]
+    missed = float(re.search(r"the thickness effect is at most (\d+\.\d) % of the lift", limits).group(1))
+    assert missed < 150.0 * study.LEVEL
+
+
+def test_pages_name_the_note_and_the_advice():
+    """The user finds the note of the result on the page, with the steps to take."""
+    user, trust = _page("user/ground_effect.md"), _page("theory/trust_score.md")
+    assert f'"{rule.LABEL}"' in user
+    assert "Solve the case with the other solver too." in user and "Take the lift between the two results." in user
+    assert "The rule is a cap. It is not calibrated against measurements" in user
+    assert "`thick_wing_ground`" in trust and "### Thick wing near the ground" in trust
+    for page in ("user/results.md", "user/how_to_panel3d.md", "user/how_to_ground_effect.md",
+                 "user/how_to_height_derivatives.md"):
+        assert "ground_effect.md#rating-of-a-thick-wing-at-low-lift" in _page(page), page

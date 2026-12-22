@@ -237,6 +237,10 @@ a minor version can change a public interface.
   page also says that the measured lift of a thick wing lies between the two
   inviscid solvers. The lifting-line page has a table of the lift increment
   near the ground from `validation/lifting_line_ground.py`.
+- The ground-effect page gives the rating rule of a thick wing at low lift and
+  the measured lift coefficients at which the section thickness changes the
+  lift by 5 %. `validation/thick_wing_ground.py` measures them with the vortex
+  lattice and the 3D panel method.
 
 ### Added
 

@@ -36,6 +36,10 @@ level trim, keep speed and controls fixed. Use
 partials in the [static checks at trim](../theory/ground_effect.md#static-checks-at-trim).
 A positive margin alone cannot establish pitch stability or damping.
 
+## Check the rating
+
+Read `res.solver_result.totals.trust` of each case. A thick wing at low lift gets the note "Thick wing near the ground at low lift". The vortex lattice then gives too much lift. Solve the case with the 3D panel method too, and take the lift between the two results. [Rating of a thick wing at low lift](ground_effect.md#rating-of-a-thick-wing-at-low-lift) gives the rule.
+
 ## Background
 
 For the solver limits in ground effect, see [Solvers](solvers.md). For the equations, see the [theory manual](../theory/index). For the verification study, see the ground-effect report under [Verification and validation](../vv/index).

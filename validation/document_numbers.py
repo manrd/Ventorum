@@ -540,6 +540,29 @@ def _ground_spread() -> str:
     return ground_spread_text(spread, data, thin)
 
 
+def _thick_wing_rule() -> str:
+    """Return the conditions of the thick-wing ground rule from its constants (Markdown)."""
+    from ventorum.core import _thick_wing as rule
+    from ventorum.core.trust import _rating_from_score
+
+    (high, low), (first, second) = rule.HEIGHTS, (_rating_from_score(1.0 - value) for value in rule.PENALTIES)
+    return (
+        f"- Height: the clearance ratio h_min/c_max is below {high:g}. The rating is then at most {first} "
+        f"(penalty {rule.PENALTIES[0]:.2f}). Below {low:g} it is at most {second} (penalty {rule.PENALTIES[1]:.2f}).\n"
+        f"- Thickness: the mean streamwise t/c of the main wing is {rule.MIN_THICKNESS:g} or more. The chord is the "
+        "weight of the mean over the span.\n"
+        f"- Lift: the lift coefficient $C_L$ is below the limit ${rule.LIFT_FACTOR:g}\\,\\cos^2\\Lambda\\,"
+        "\\frac{AR}{AR + 2}\\,\\sqrt{t/c}\\,\\ln(\\bar c/\\bar h)$. A zero or a negative lift is also a low lift."
+    )
+
+
+def _thick_wing_limits() -> str:
+    """Return the measured lift limits of the thick-wing ground rule (Markdown)."""
+    from validation import thick_wing_ground as measurement
+
+    return measurement.text(measurement.measure())
+
+
 def _lifting_line_ground() -> str:
     """Return the ground lift difference of the lifting lines from the lattice (Markdown)."""
     from validation import lifting_line_ground as measurement
@@ -575,6 +598,8 @@ def measurements() -> dict[str, str]:
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
         "ground-spread": _ground_spread(),
+        "thick-wing-rule": _thick_wing_rule(),
+        "thick-wing-limits": _thick_wing_limits(),
         "lifting-line-ground": _lifting_line_ground(),
     }
 

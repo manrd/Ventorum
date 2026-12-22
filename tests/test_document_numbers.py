@@ -34,6 +34,9 @@ DOCS = ROOT / "docs"
     ("theory/panel3d", "body-trust-rules"),
     ("theory/trust_score", "body-trust-rules"),
     ("user/ground_effect", "ground-spread"),
+    ("user/ground_effect", "thick-wing-rule"),
+    ("user/ground_effect", "thick-wing-limits"),
+    ("theory/trust_score", "thick-wing-rule"),
     ("theory/numerical_lifting_line", "lifting-line-ground"),
 ])
 def test_page_includes_the_measured_section(page, section):
