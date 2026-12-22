@@ -230,6 +230,13 @@ a minor version can change a public interface.
   quiet-machine run, with explicit accuracy and timing limits.
 - The verification report prints a percentage that rounds to zero as
   "+0.000 %" on every platform.
+- The ground-effect page describes the effect of the section thickness near
+  the ground, with its sources. `validation/panel3d_ground_spread.py`
+  compares the ground lift gain of the vortex lattice and of the 3D panel
+  method at three lift coefficients and generates the table of the page. The
+  page also says that the measured lift of a thick wing lies between the two
+  inviscid solvers. The lifting-line page has a table of the lift increment
+  near the ground from `validation/lifting_line_ground.py`.
 
 ### Added
 
@@ -273,6 +280,24 @@ a minor version can change a public interface.
   sharp edge). A wing-body gap below the measured small-gap threshold gets a
   trust note that the result depends on the mesh at this gap and that the body
   component loads change most, without a penalty.
+- `SolverSettings.nonlinear_low_memory` (default False) is an explicit
+  opt-in for the nonlinear lifting line on the CPU: the single solve, the
+  sweep, the batch, the chunked sweep and the CPU fallback of the GPU
+  nonlinear solve evaluate the velocity-tensor influence in blocks of
+  target rows and keep only the Jacobian and its LU copy (about 16 bytes per
+  unknown squared, against the 88 bytes per unknown squared of the default
+  estimate). The results are bit-identical (with the numpy reference
+  kernels: equal to round-off); the path is slower, because it
+  evaluates the kernel again in each pass over the blocks.
+  `validation/bench_nonlinear_low_memory.py` measures the cost on a machine.
+  The option is validated as a boolean and never chosen automatically; the
+  default path and its results do not change. Its memory estimate adds a
+  block term and a state term from the code, so it is an upper bound of the
+  peak of one case with the compiled kernels. A slender body with a washed tail in ground effect keeps
+  the full tensor, and its memory check uses the default estimate. The
+  memory warning of the default nonlinear estimate names the option on the
+  host warning and on the GPU host-term warning, not on the GPU device
+  warning. The agent tool schema does not accept the option yet.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
@@ -544,6 +569,23 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Two-solution check of a closed sharp trailing edge in the 2D viscous
+  solver: the check tries start angles from 1 to 4 deg below the angle, and
+  it compares float32 solves with a larger limit. A check that stops before
+  its last route says so in the reason of the angle and in
+  `details["two_solution_check"]`. The work estimate counts the check. Flags
+  can appear at more angles. The loads of `solve_viscous` do not change.
+- The agent airfoil tool solves a closed sharp trailing edge at the
+  tolerance 1e-6, so that the check runs there. It gives the solution with
+  the higher lift of a flagged pair and names both in its warnings. With
+  `hysteresis=true` it keeps the first pass. The rule is provisional.
+- Below h/c 0.3 (before: only below h/c 0.1), the ground-proximity warning of
+  the vortex lattice says what a real thick section does there. At low lift
+  it gains less lift than the sheet of the lattice, or loses lift (Paulson
+  and Kjelgaard, NASA TP-2068, 1982). The viscous coupling with section polars at
+  the strip height gets its own text: the polars include 2D thickness and
+  viscous effects, and the three-dimensional viscous flow in the gap is not
+  modelled. Loads, trust scores and ratings do not change.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a
@@ -569,6 +611,18 @@ a minor version can change a public interface.
   h 1.6 m) was MODERATE 0.7319 and is MODERATE 0.6890. Where the
   calibrated error model sets the score (the same case in free air), the
   score does not change. The loads do not change.
+- V2 strip coupling: one rule for the profile drag with and without body
+  rates. The profile-drag force of each strip acts at its quarter chord along
+  the local onset, and its moment enters `Cl`, `Cm` and `Cn`. Without rates
+  this changes `Cm`, and in sideslip, with dihedral or with a fin also `Cl`,
+  `Cn` and `CDp`; with rates it adds the profile-drag force and moment. The
+  base drag uses the local stream of the strip. A note states that part of
+  the form drag can be counted twice in the moments. The reported section
+  wake follows the wake of the panel solver also with body rates.
+- Trust rule of polars with two converged solutions: an UNRELIABLE flag never
+  gives a higher score or narrower uncertainty bands than a lower flag on the
+  same strips, also with reverse flow at the trailing edge. A blend of two
+  polars keeps the flagged intervals of its inputs and does not widen them.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,
@@ -774,6 +828,35 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The adjoint gradients of the 3D panel solver on a half mesh give the
+  right lateral derivatives where the perturbed production solve needs
+  the full mesh: beta in ground effect, and the roll and yaw rates p and
+  r with a reference point off the symmetry plane, in free air and in
+  ground effect. Before, a beta step turned the two wake halves as a
+  mirror pair instead of to one side (on a wing and tail at h 0.7 m,
+  dCY/dbeta was 58 % too large and dCL/dbeta was 0.125 instead of zero),
+  and the rate onsets about an off-plane point lost their symmetric part
+  (on the same wing and tail in free air with the reference point at
+  y 0.2 m, dCL/dp was +1.1e-4 instead of -3.2e-2). The adjoint now takes
+  the residual derivative of these inputs from the full-mesh assembly and
+  keeps the half-mesh factors. The other derivatives do not change
+  (bit-identical).
+- With `panel_gust_froude_krylov=True` the 3D panel time march applies
+  the Froude-Krylov term to uniform gusts only: a spatially varying gust
+  field skips the term and gives the trust note. Before, a convected
+  sharp-edged gust got a spurious term when the backward difference of
+  the gust rate held the front (+103 N, 20 % of the lift, then -34 N on a
+  wing with the pivot at x = 3 m), and when the front crossed every body
+  sample inside one long time step (+5.7 N, then -2.9 N). The march now
+  checks the samples at every time level of the difference and inside
+  the steps between them. Uniform gusts keep their values (bit-identical).
+- The ground effect note of the lifting lines said that they under-predict
+  the lift increment compared with the vortex lattice. The measurement shows
+  that the linear solver agrees with the lattice and that the nonlinear
+  solver gives a larger increment. The note now gives the measured
+  difference of each solver. It also says that a lifting line keeps the
+  section lift at the quarter chord. Use the vortex lattice for the pitching
+  moment near the ground. Only the text changes.
 - The inviscid 2D solve checks the LU factors of its influence matrix
   for an invalid pivot before a factor is cached or used (free air and
   ground), and gives an error that names the matrix. A GPU

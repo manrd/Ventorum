@@ -133,3 +133,33 @@ The field of the wing and tail gives the fuselage Cm = -0.00472 and CL = 0.00003
 Change in local lift at the right tail tip strip = -0.6633 N/m.
 ```
 <!-- wing-body-example:end -->
+
+<!-- ground-spread:start -->
+| Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| chord line | 4 | 2 | 0.126 | 0.133 | -97 % | -142 % | -220 % |
+| chord line | 4 | 4 | 0.252 | 0.266 | -30 % | -47 % | -69 % |
+| chord line | 4 | 8 | 0.502 | 0.528 | +5 % | -1 % | -5 % |
+| chord line | 8 | 2 | 0.160 | 0.170 | -97 % | -143 % | -222 % |
+| chord line | 8 | 4 | 0.320 | 0.340 | -29 % | -46 % | -68 % |
+| chord line | 8 | 8 | 0.638 | 0.677 | +5 % | -1 % | -5 % |
+| minimum clearance | 4 | 2 | 0.126 | 0.133 | -87 % | -119 % | -159 % |
+| minimum clearance | 4 | 4 | 0.252 | 0.266 | -32 % | -47 % | -66 % |
+| minimum clearance | 4 | 8 | 0.502 | 0.528 | +5 % | -1 % | -5 % |
+| minimum clearance | 8 | 2 | 0.160 | 0.170 | -87 % | -119 % | -160 % |
+| minimum clearance | 8 | 4 | 0.320 | 0.340 | -31 % | -47 % | -65 % |
+| minimum clearance | 8 | 8 | 0.638 | 0.677 | +5 % | -1 % | -5 % |
+
+The wings are rectangular with a NACA 0012 section, on a 32 x 32 mesh (spanwise panels per semi-span x chordwise panels). At 2 deg the difference is between -222 % and -87 %. At 8 deg it is between -5 % and +5 %. With a NACA 0001 section the largest difference in the same cases is 8 %. Thus the section thickness causes the difference at low lift, under both height definitions.
+<!-- ground-spread:end -->
+
+<!-- lifting-line-ground:start -->
+| h_min/c | Linear solver [% of CL] | Nonlinear solver [% of CL] |
+| ---: | ---: | ---: |
+| 1 | -0.09 to +0.34 | +0.21 to +6.11 |
+| 1.25 | -0.12 to +0.18 | +0.11 to +4.54 |
+| 1.5 | -0.11 to +0.12 | +0.07 to +3.58 |
+| 2 | -0.08 to +0.07 | +0.04 to +2.45 |
+
+The table gives the range over unswept wings at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
+<!-- lifting-line-ground:end -->

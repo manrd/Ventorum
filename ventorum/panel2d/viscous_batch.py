@@ -144,7 +144,9 @@ class ViscousCase:
         of a closed sharp trailing edge. False skips it and the reason of
         each converged angle of such an edge ends with "not checked for a
         second converged solution". See
-        :func:`ventorum.panel2d.viscous.solve_viscous`.
+        :func:`ventorum.panel2d.viscous.solve_viscous`. In float32 the
+        comparison limit is larger than in float64 (see
+        :func:`ventorum.panel2d.viscous.two_solution_tolerance`).
     """
 
     coordinates: np.ndarray
@@ -477,7 +479,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
                 # Flagged angles: a warm start from the next angle closer to 0 deg without a sawtooth (sequential rule).
                 c = p["case"]
                 vs.restart_false_branches(p["rows"], p["states"], p["body"], c.Re, c.tol, c.max_iter, p["kw"], bk,
-                                          rules=p["rules"])
+                                          rules=p["rules"], cache=p["cache"])
     out = [None] * len(parsed)
     for p in ordered:
         c = p["case"]
@@ -491,6 +493,9 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         vs.warn_two_solutions(p["rows"].values(), "solve_viscous_batch")
         if not c.check_two_solutions:
             vs._unchecked_two_solution_note(p["rows"].values(), p["body"])
+        elif not vs.two_solution_check_allowed(c.tol):
+            vs._unchecked_two_solution_note(p["rows"].values(), p["body"],
+                                            vs.TWO_SOLUTION_TOLERANCE_NOTE)
         vs._warn_transition_resolution(p["rows"].values(), "solve_viscous_batch")
         for a in dict.fromkeys(float(parsed[i].alpha) for i in p["idx"]):
             r = p["rows"][a]
@@ -519,7 +524,8 @@ def _cpu_sequence(plan):
                 prev = states[a] = state
                 if first is None:
                     first = state
-    vs.restart_false_branches(rows, states, body, c.Re, c.tol, c.max_iter, kw, rules=rules)
+    vs.restart_false_branches(rows, states, body, c.Re, c.tol, c.max_iter, kw, rules=rules,
+                              cache=plan["cache"])
     return rows
 
 

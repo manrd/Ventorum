@@ -530,23 +530,42 @@ profile drag estimate inaccurate.
 
 Ground effect. The strip source response and its wake carry the ground
 images of the steady panel path, with the same signs and true clearances.
-The strip layer sees the edge velocity of the ground solution. A ground
-strike is refused as in the steady solve. The trust notes of the steady
-ground solver apply (a ground term in the error model, the far-field kernel
-note and the outer-strip note). The image plane models a slip wall, not a
-floor boundary layer.
+The strip layer sees the edge velocity of the ground solution. A section
+plane parallel to the ground (for example a vertical fin) has no ground
+line in its plane and is accepted. The ground line sets the direction of
+the section wake in ground effect and the clearance of the swept
+normal-section start; a strip without it keeps the free-air wake
+direction. The wake direction changes only the reported wake coordinates
+of the strip, not the loads. A ground strike is refused as in the steady solve. The
+trust notes of the steady ground solver apply (a ground term in the error
+model, the far-field kernel note and the outer-strip note). The image plane
+models a slip wall, not a floor boundary layer.
 
-Body rates. The strip incidence and Reynolds number use the local onset
-at the strip quarter chord, which includes the rotation about the moment
-reference point (quasi-steady). In free air the section wake follows that
-onset when it turns away from the chord. In ground effect the wake keeps
-the free-stream direction of the steady wake, which does not depend on
-the rates. With zero rates the results are bit for bit the unrated ones.
+Body rates. The strip incidence uses the local onset at the strip
+quarter chord, which includes the rotation about the moment reference
+point (quasi-steady). The strip Reynolds number is the chord Reynolds
+number of `V_inf`; the edge speeds carry the local onset. The strip
+profile drag is estimated in the in-plane stream of the strip, and its
+force and moment follow the local onset (see the theory page). Without
+rates the same rule uses the free stream: the profile-drag force acts at
+the strip quarter chords along the free stream, and its moment enters
+`Cl`, `Cm` and `Cn`. The loads are thus continuous at zero rate. The
+pressure moments already hold part of the profile drag as form drag
+(about 12 % of `CDp` on an AR 4 NACA 0012 test wing at 4 deg), so the
+moments can count that part twice: up to about 6 to 12 % of the yaw
+damping `Cn_r` on that wing, and a similar part of `Cn` in sideslip. A
+result with body rates, in sideslip or of an asymmetric aircraft carries a
+note that states this (see the theory page). The body rates do not turn
+the reported section wake: it follows the body x axis in free air and the
+free stream in ground effect. With zero rates the results are bit
+for bit the unrated ones.
 
 Base drag. The base pressure loss of a blunt trailing edge (Hoerner 1965,
 as applied by Grasso 2014) is an internal option of V2,
 `solve_strip_ibl(..., base_drag=True)`. It is off by default and changes
-only the reported drag, not the solution. A sharp cut has no base loss.
+only the reported drag and the moment of the profile-drag force, not the
+solution. Like the wake drag, it is referred to the in-plane stream of the
+strip. A sharp cut has no base loss.
 `solve_viscous` does not expose it: the public panel mesh always closes an
 open trailing edge, so the option would do nothing for its users. It comes
 back when the open edge is exposed.
@@ -560,7 +579,9 @@ refinement step (the residual is reported in
 CPU: rough single-run timings on a shared machine (one solve per point, so
 the ratios are not reproducible) showed no GPU gain in float64 at 100, 360
 and 1360 panels, because the host strip work dominates; only the smallest
-float32 case was faster on the GPU. Use "gpu" only when the panel solves
+float32 case was faster on the GPU. An explicit global `gpu` device setting
+(`ventorum.gpu.set_device("gpu")`) runs the panel responses on the GPU, as
+the steady panel solve does. Use "gpu" only when the panel solves
 dominate on your case.
 
 This example uses a coarse span mesh. The speed sets the chord Reynolds
@@ -645,9 +666,11 @@ before a trip. The trip model omits the drag of the roughness itself.
   [coupling equations and limits](../theory/viscous_coupling.md#strip-displacement-feedback).
 
 `panel_backend="auto"` keeps the CPU for V2, because the strip layers and
-the field updates run on the host in float64. `panel_backend="gpu"` runs
-the panel source solves on the device. `details["dispatch"]["reason"]`
-states the device and why. Allow extra memory for a dense response matrix.
+the field updates run on the host in float64. An explicit global `gpu`
+device setting (`ventorum.gpu.set_device("gpu")`) runs the panel responses
+on the device, and `panel_backend="gpu"` does too.
+`details["dispatch"]["reason"]` states the device and why. Allow extra
+memory for a dense response matrix.
 Its row count and column count each equal the sum of the body and viscous
 wake panel counts.
 

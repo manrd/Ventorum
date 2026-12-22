@@ -43,6 +43,14 @@
   `--compare TREE_A TREE_B` times two source trees side by side,
   alternating (see `docs/design/performance_architecture.md`).
 
+* **Low-memory nonlinear lifting line**:
+  `python validation/bench_nonlinear_low_memory.py` solves an attached case
+  and a post-stall case with the default option and with
+  `SolverSettings.nonlinear_low_memory=True`, and prints the Newton
+  iterations, the kernel passes of the blockwise solve and the wall time of
+  each path. `--no-timing` counts the passes only; `--memory` adds the
+  tracemalloc host peak of each path.
+
 * **GPU gate**: `python validation/gpu_gate.py <log.md>` runs all GPU
   tests and all examples on an NVIDIA GPU and writes a short Markdown
   log for the phase-gate record (see `docs/contributing/index.md`). The

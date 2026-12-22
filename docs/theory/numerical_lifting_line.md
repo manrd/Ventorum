@@ -203,10 +203,35 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 - **Sweep.** The default `section_point="weissinger"` uses Weissinger points on every surface. The [automatic rule](../user/solvers.md#choose-the-section-point) selects Weissinger points on an entire surface when any quarter-chord segment exceeds `LLT_MESH_SWEEP_DEG` (1 deg) in either direction. This keeps one rule across a crank. A swept tail does not move the points of a straight wing. The discrete change of method can cause a step in the result. Set `section_point="weissinger"` or `"quarter_chord"` to keep the same rule on all surfaces when taking gradients. The [trust rating](trust_score.md) remains LOW or worse above 45 deg of main-surface segment sweep with Weissinger points and above 1 deg with quarter-chord points.
 - **Kinks.** The lifting line is not verified at a winglet kink. A fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` inside a surface or at a joined edge (a winglet) gives a run-time warning without a penalty. In a winglet study the induced drag changed with the spanwise spacing and did not converge. Use the vortex lattice for winglets. Dihedral, a gull break and the folds of a tail do not limit the rating.
 - **Root dihedral.** As for the vortex lattice (see [Vortex lattice](vortex_lattice.md), Envelope), the near-field CL of a flat wing with root dihedral increases by about the same step at each doubling of the spanwise panel count. The result gets a trust note without a penalty.
-- **Ground effect.** One horseshoe per strip cannot follow the chordwise variation of the image flow. The lifting line is refused below `LLT_GE_MIN_H_OVER_C` (the smallest clearance divided by the largest physical chord) and gives a note below `LLT_GE_WARN_H_OVER_C` ([V7](../verification_report.md)).
+- **Ground effect.** One horseshoe per strip cannot follow the chordwise variation of the image flow. The lifting line is refused below `LLT_GE_MIN_H_OVER_C` (the smallest clearance divided by the largest physical chord) and gives a note below `LLT_GE_WARN_H_OVER_C` (see [Lift increment near the ground](#lift-increment-near-the-ground)).
 - **Stall.** Past the maximum lift the solution of equation {eq}`eq-llt-nonlinear` need not be unique. The nonlinear solver reports `converged=False` when Newton's method does not reach the tolerance. Results past the stall of a polar get a trust penalty. The options of `solve_sweep(..., hysteresis=True)`, `analyze_sweep(..., hysteresis=True)` and `SolverSettings.asymmetric_seed` (see [Multiple solutions](#multiple-solutions-hysteresis-and-asymmetric-seeds)) report both branches of a sweep and start from an asymmetric state; the default path is unchanged.
 - **Low aspect ratio.** Chordwise effects are not modelled; the trust score lowers the rating at low aspect ratio.
 - **Tips with a finite chord.** Near a tip with a finite chord the load falls to zero over a region of about one chord, where strip theory does not hold. For a rectangular wing at equal $C_L$, the Fourier and linear lifting-line solvers gave more induced drag than the vortex lattice. The excess was 0.94 % at $A = 2$, 5.10 % at $A = 20$ and 5.30 % at $A = 30$. We computed $e$ at an angle of attack of 0.5 deg. We used 60 Fourier terms, 80 strips per semi-span for the linear lifting line and 80 by 16 panels per semi-span for the vortex lattice. At equal lift the ratio of the induced drags is $e_{\mathrm{VLM}}/e_{\mathrm{LL}}$. The elliptic wing has no tip chord and shows no such difference. A main surface with a tip chord above `ventorum.core.trust.FINITE_TIP_CHORD_RATIO` (0.1) times its largest chord gets a trust note (no penalty). Use the vortex lattice for the induced drag of wings with blunt tips.
+
+### Lift increment near the ground
+
+The script `validation/lifting_line_ground.py` compares the lift increment
+$C_L(h) - C_L(\infty)$ of the lifting lines with the increment of the vortex
+lattice at the same smallest clearance. A positive value means that the lifting
+line gives the larger increment.
+
+:::{include} ../_measured.inc
+:start-after: <!-- lifting-line-ground:start -->
+:end-before: <!-- lifting-line-ground:end -->
+:::
+
+The linear solver agrees with the vortex lattice, also in the verification case
+[V7](../verification_report.md). The nonlinear solver gives a larger increment. The
+excess increases with the lift coefficient and decreases with the height. Its
+cause is the section lift in equation {eq}`eq-llt-nonlinear`, which uses the
+free-stream speed. The ground images decrease the streamwise speed at the bound
+vortex. The lattice and the linear solver include this decrease in the circulation
+and in the force. The section lift of the nonlinear solver does not include it.
+
+A lifting line keeps the section lift at the quarter chord. Near the ground the
+lattice moves the lift aft. A lifting line therefore puts the height centre $x_h$
+of the [Irodov criterion](ground_effect.md#irodov-criterion) at the quarter chord.
+Use the vortex lattice for the pitching moment and for $x_h$ near the ground.
 
 ## Implementation
 
@@ -223,7 +248,7 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 - [V4 and V5](../verification_report.md) check sweep and taper with automatic section points. V4 also measures the step at the switch.
 - `tests/test_analytical_verification.py` checks the infinite swept-wing lift slope with Weissinger points.
 - `tests/test_swept_llt.py` compares $C_L$ and $C_{D_i}/C_L^2$ under spanwise refinement with the vortex lattice. The cases include the nominal swept planform of [D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441), a tapered wing in free air and ground effect, and a cranked wing. A separate test checks the straight elliptic wing.
-- [V7](../verification_report.md): lift increment in ground effect against the vortex lattice.
+- [V7](../verification_report.md): lift increment in ground effect against the vortex lattice. `tests/test_lifting_line_ground.py` checks the values of the ground effect note.
 
 ## References
 

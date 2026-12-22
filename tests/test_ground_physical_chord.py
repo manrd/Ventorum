@@ -37,9 +37,9 @@ def test_extreme_proximity_note_fits_the_ground_model(model):
     trust = evaluate_aerodynamic_trust(AR=8., CL=0.5, CDi=0.012, solver_type=model, h_over_c=0.05)
     note, = [w for w in trust.warnings if w.startswith("Extreme ground proximity")]
     if model == "vlm":
-        assert note.endswith("Real thick sections can lose lift here.")
+        assert note.endswith("At low lift, a real thick section gains less lift here, or loses lift.")
     else:
-        assert "lose lift" not in note
+        assert "loses lift" not in note
         assert note.endswith("Viscous effects in the gap, which this method does not model, "
                              "can change the loads here.")
 

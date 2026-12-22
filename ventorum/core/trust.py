@@ -398,6 +398,42 @@ _PANEL3D_BODY_GROUND_NOTE = (
 #: End of the body ground note of a body alone in ground effect [-].
 _PANEL3D_BODY_GROUND_CAP_NOTE = " The rating of a body alone in ground effect is at most MODERATE."
 
+#: Ground proximity text of the thin-wing methods [-]. The sheet of the method
+#: has no section thickness. The effect of the thickness depends on the lift
+#: coefficient; docs/user/ground_effect.md gives its sources and its size.
+_THIN_WING_GROUND_LIMIT = (
+    "The ground model uses thin-wing theory without thickness or viscous effects in the gap. "
+    "At low lift, a real thick section gains less lift here, or loses lift."
+)
+
+#: Ground proximity text of the angle-of-attack coupling when every strip reads
+#: its section polar at its height above the ground [-].
+_GROUND_POLAR_LIMIT = (
+    "The section polars include 2D thickness and viscous effects at the strip height. "
+    "Three-dimensional viscous flow in the gap is not modelled."
+)
+
+#: The same text when only some of the strips read their polar at their height [-].
+_MIXED_GROUND_POLAR_LIMIT = (
+    "Some strips read their section polar at the strip height, with 2D thickness and viscous effects. "
+    "The other strips do not include these effects in the gap. At low lift, a real thick section "
+    "gains less lift there, or loses lift. Three-dimensional viscous flow in the gap is not modelled."
+)
+
+
+def _thin_wing_ground_limit(uses_height: Sequence[bool] | None) -> str:
+    """Return the ground proximity text of a thin-wing method.
+
+    *uses_height* has one flag [-] per strip of the angle-of-attack coupling:
+    True when the strip reads its section polar at its height above the
+    ground. None means a method without such polars.
+    """
+    flags = np.asarray(() if uses_height is None else uses_height, dtype=bool)
+    if not flags.any():
+        return _THIN_WING_GROUND_LIMIT
+    return _GROUND_POLAR_LIMIT if flags.all() else _MIXED_GROUND_POLAR_LIMIT
+
+
 #: Body incidence limits [deg] of a 3D panel result with bodies. The
 #: incidence of a body is the angle between its axis (nose to tail) and the
 #: free stream (alpha and beta with the body attitude). From the first limit
@@ -4869,9 +4905,17 @@ def _evaluate_aerodynamic_trust_case(
     local_speed_max: float | None = None,
     section_feedback_margin: float | None = None,
     strip_spike_strips: Sequence[int] | None = None,
+    uses_height: Sequence[bool] | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
-    """Evaluate one case with optional values from the batch preparation."""
+    """Evaluate one case with optional values from the batch preparation.
+
+    The angle-of-attack coupling gives two inputs that the public entry does
+    not take: *strip_spike_strips* (the strip indices of a strip spike) and
+    *uses_height* (one flag [-] per strip: the section polar is read at the
+    height of the strip). The second one selects only the text of the ground
+    proximity warning.
+    """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
         and solver_type is not None
@@ -5014,8 +5058,10 @@ def _evaluate_aerodynamic_trust_case(
     penalties["polar_range"] = range_pen
 
     # 3b2. Two converged solutions at a closed sharp edge of a section polar -----------------
-    # Same strength as a gap read of the rule above: the fraction of span or of absolute
-    # lift that reads a load which depends on the start route of its source. The polar
+    # Any strip that reads a flagged interval lowers the rating one band (see the
+    # composite score below). An UNRELIABLE-level read also adds the strength of a
+    # gap read of the rule above: the fraction of span or of absolute lift that
+    # reads a load which depends on the start route of its source. The polar
     # entry is set by the viscous coupling (see _StripPolars.two_solution_note).
     two = None if polar is None else polar.get("two_solution")
     if two is not None:
@@ -5087,11 +5133,10 @@ def _evaluate_aerodynamic_trust_case(
             if panel:
                 limit = ("The 3D panel method includes section thickness. It does not model viscous flow "
                          "in the gap. Check the loads with a finer mesh near the ground.")
+                if hc < 0.1:
+                    limit += " Viscous effects in the gap, which this method does not model, can change the loads here."
             else:
-                limit = "The ground model uses thin-wing theory without thickness or viscous effects in the gap."
-            if hc < 0.1:
-                limit += (" Viscous effects in the gap, which this method does not model, can change the loads here."
-                          if panel else " Real thick sections can lose lift here.")
+                limit = _thin_wing_ground_limit(uses_height)
             warnings.append(f"{proximity} {limit}")
         if (not body_only and hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
@@ -5276,6 +5321,10 @@ def _evaluate_aerodynamic_trust_case(
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))
     cap_score = max(0.0, 1.0 - cap_penalty)
+    # The same cap without the UNRELIABLE-level two-solution penalty: the cap of a
+    # lower-level flag on the same strips (see the composite score below).
+    cap_score_two_soft = max(0.0, 1.0 - min(1.0, sum(
+        value for key, value in penalties.items() if key != "polar_two_solution")))
     model = None if body_only else (_error_model_outcome(
         solver, AR, _model_sweep(solver, sweep_deg, notes), taper, n_chord,
         n_panels if n_span is None else n_span,
@@ -5300,11 +5349,27 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
-    if two is not None and int(two.get("soft_reads", 0)) > 0:
-        # A flag below the UNRELIABLE level lowers the rating one step.
-        score = _lower_rating_one_step(score, penalties, "two_solution_rating")
+    soft_score = score  # the score without the UNRELIABLE-level penalty
+    if two is not None and (int(two.get("flagged_reads", two.get("soft_reads", 0))) > 0
+                            or float(two.get("hard_span", 0.0)) > 0.0
+                            or float(two.get("hard_lift", 0.0)) > 0.0):
+        # Any strip that reads a flagged interval lowers the rating one band. The
+        # UNRELIABLE-level penalty can take a LOW score below the LOW limit, where
+        # the one-band drop keeps it, while a lower-level flag on the same strips
+        # drops to 0. Drop the score with and without that penalty and keep the
+        # smaller result, so that a worse flag never gives a higher score (and
+        # never narrower uncertainty bands). The reverse-flow drop below has the
+        # same effect, so it also runs on both scores. The field records the
+        # score change.
+        soft_score = _lower_rating_one_step(min(model_score, cap_score_two_soft), {}, "two_solution_rating")
+        lowered = min(_lower_rating_one_step(score, {}, "two_solution_rating"), soft_score)
+        if lowered < score:
+            penalties["two_solution_rating"] = score - lowered
+        score = lowered
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)
+        soft_score = _pressure_kutta_note_score(soft_score, {})
+    score = min(score, soft_score)
     # Body incidence (owner rule; no viscous cross-flow force, Allen and Perkins 1951).
     incidences = _body_incidences(mesh_stats, condition) if solver in ("panel3d", "3dp") else []
     inclined = []

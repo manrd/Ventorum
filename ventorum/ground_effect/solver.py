@@ -10,9 +10,11 @@ Model
   at the requested height (see :func:`ventorum.aero.system.make_ground_plane`).
 * The image method makes the velocity normal to the ground zero. The wake
   leaves the trailing edge parallel to the ground.
-* Lifting surfaces are thin (no thickness) and inviscid. At small gaps a real
-  thick section can lose lift (suction under the wing); this model cannot
-  show that. The trust score warns below h_min/c = 0.3.
+* Lifting surfaces are thin (no thickness) and inviscid. At small gaps and
+  low lift, a real thick section gains less lift than the sheet, or loses
+  lift (suction under the wing; J. W. Paulson, Jr. and S. O. Kjelgaard,
+  NASA TP-2068, 1982). This model cannot show that. The trust score warns
+  below h_min/c = 0.3.
 
 Solver limits
 -------------
@@ -21,10 +23,11 @@ Solver limits
   :class:`~ventorum.ground_effect.GroundEffectSweep` uses the count of
   the lowest height for all cases.
 * Lifting-line solvers (``"linear"``, ``"nonlinear"``): one horseshoe per
-  strip cannot follow the chordwise variation of the image flow. Against the
-  vortex lattice they under-predict the lift increment by 3 to 5 % of CL at
-  h_min/c = 1 (rectangular wings, AR 4 to 8, alpha 2 to 6 deg). They are
-  refused below h_min/c = 1.
+  strip cannot follow the chordwise variation of the image flow. They are
+  refused below h_min/c = 1. Up to h_min/c = 2 a note compares their lift
+  increment with the vortex lattice: the linear solver agrees, and the
+  nonlinear solver gives a larger increment
+  (``validation/lifting_line_ground.py``).
 * The Fourier solver has no ground effect.
 """
 

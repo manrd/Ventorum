@@ -554,6 +554,68 @@ def _body_trust_rules() -> str:
     )
 
 
+def _load_ground_spread():
+    """Load the ground-spread measurement script from validation."""
+    path = ROOT / "validation" / "panel3d_ground_spread.py"
+    spec = importlib.util.spec_from_file_location("_panel3d_ground_spread", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def ground_spread_text(spread, data: dict, thin: dict) -> str:
+    """Return the table of the ground lift gain and its summary (Markdown).
+
+    *data* and *thin* are the measurements of the main section and of the
+    control section with almost no thickness (``measure`` of the script).
+    A measurement without the stated trend raises ``RuntimeError``.
+    """
+    spread.check_trend(data)
+    alphas = sorted(data)
+    low = spread.differences({alphas[0]: data[alphas[0]]})
+    high = spread.differences({alphas[-1]: data[alphas[-1]]})
+    n_panels, n_chord = spread.SUMMARY_MESH
+    return (
+        f"{spread.summary_table(data)}\n\n"
+        f"The wings are rectangular with a NACA {spread.SHAPE} section, on a {n_panels} x {n_chord} mesh "
+        "(spanwise panels per semi-span x chordwise panels). "
+        f"At {alphas[0]:g} deg the difference is between {min(low):+.0f} % and {max(low):+.0f} %. "
+        f"At {alphas[-1]:g} deg it is between {min(high):+.0f} % and {max(high):+.0f} %. "
+        f"With a NACA {spread.THIN_SHAPE} section the largest difference in the same cases is "
+        f"{max(map(abs, spread.differences(thin))):.0f} %. Thus the section thickness causes the difference "
+        "at low lift, under both height definitions."
+    )
+
+
+def _ground_spread() -> str:
+    """Measure the main and the control section and return the text of the manual."""
+    spread = _load_ground_spread()
+    data, thin = (spread.measure(spread.SUMMARY_MESH, spread.SUMMARY_GAPS, shape=shape)
+                  for shape in (spread.SHAPE, spread.THIN_SHAPE))
+    return ground_spread_text(spread, data, thin)
+
+
+def _lifting_line_ground() -> str:
+    """Return the ground lift difference of the lifting lines from the lattice (Markdown)."""
+    from validation import lifting_line_ground as measurement
+
+    def listed(values) -> str:
+        *first, last = (f"{value:g}" for value in values)
+        return f"{', '.join(first)} and {last}"
+
+    strips, panels = measurement.MESH
+    rows = measurement.measure()
+    centres = measurement.height_centres(rows, "vlm")
+    return (
+        f"{measurement.summary_table(rows)}\n\n"
+        f"The table gives the range over unswept wings at {listed(measurement.ALPHA_VALUES_DEG)} deg. The aspect "
+        f"ratios are {listed(measurement.AR_VALUES)}. The taper ratios are {listed(measurement.TAPER_VALUES)}. The "
+        f"mesh has {strips} strips per semi-span, with {panels} chordwise panels in the lattice. Between two of "
+        f"these heights, the height centre of the lattice is {min(centres):.0f} % to {max(centres):.0f} % of the "
+        "reference chord aft of the quarter chord."
+    )
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     return {
@@ -570,6 +632,8 @@ def measurements() -> dict[str, str]:
         "body-length-factor": _body_length_factor(),
         **_body_field_sections(),
         **_wing_body_example(),
+        "ground-spread": _ground_spread(),
+        "lifting-line-ground": _lifting_line_ground(),
     }
 
 

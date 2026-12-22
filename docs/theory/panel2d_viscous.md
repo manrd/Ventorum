@@ -582,7 +582,7 @@ Rules of one Newton solve (`vii.newton_solve`):
 - stagnation window: the solve stops when its smallest residual has not fallen by the factor `stall_factor` (default 0.5) in the last `stall_window` iterations (default 12). The window starts again when $\omega$ changes. At $\omega = 1$ it also starts again when the structure changes (stagnation panel or transition interval), because the residuals of two structures belong to two different discrete problems. Below $\omega = 1$ a structure change does not restart the window: there the transition intervals can alternate without end;
 - stagnation (fixed point): at $\omega = 1$ the solve stops when the line search and the Levenberg-Marquardt fallback both fail twice in a row on the same state and structure. The next iterations would repeat the last one exactly, so this stop does not change the final iterate;
 - floor: both stagnation stops apply only while the smallest residual is above 1000 times `tol` (constant `STALL_FLOOR`). Near the tolerance the residual can stall at the round-off level of the arithmetic (float32 on a GPU) for some iterations and still reach the tolerance; the failed solves of the test sample stall far above this level;
-- float32 tolerance floor (owner's rule of 2026-10-10: a method must not force the CPU or float64 for precision): in float32 the tolerance of the stop tests is at least `FLOAT32_TOL_FLOOR` (`tol_eff = max(tol, floor)`, constant in `vii`). The residual of a float32 coupled state cannot fall below its round-off floor, so a smaller requested tolerance would make convergence depend on the host arithmetic. On the emulated CPU host the stalls of the 34-angle float32 test workload run from 5.9e-7 to 5.4e-6: 29 cases stop below 1e-3, and 23 of those 29 stalls are below the floor while 6 are above it (up to 5.4e-6). The floor therefore covers most, not all, of the measured stalls: it lets a solve stop at the accuracy of the arithmetic instead of iterating on round-off. The result reason names the floor when it applies. Float64 keeps the requested tolerance;
+- float32 tolerance floor (owner's rule of 2026-10-10: a method must not force the CPU or float64 for precision): in float32 the tolerance of the stop tests is at least `FLOAT32_TOL_FLOOR` (`tol_eff = max(tol, floor)`, constant in `vii`). The residual of a float32 coupled state cannot fall below its round-off floor, so a smaller requested tolerance would make convergence depend on the host arithmetic. On the emulated CPU host the stalls of the 34-angle float32 test workload run from 5.9e-7 to 5.4e-6: 29 cases stop below 1e-3, and 23 of those 29 stalls are below the floor while 6 are above it (up to 5.4e-6). The floor therefore covers most, not all, of the measured stalls: it lets a solve stop at the accuracy of the arithmetic instead of iterating on round-off. The result reason names the floor when it applies. Float64 keeps the requested tolerance. At a closed sharp trailing edge the floor does not remove the branch ambiguity of float32: a sweep can follow the other solution and lose its two-solution flag. The solver does not force float64; use float64 (the precision of the V1 polars) for such polars;
 - divergence: at $\omega = 1$ the solve stops when the residual is more than `divergence_factor` (default 1e4) times its smallest earlier value at $\omega = 1$; a non-finite residual stops the solve as before;
 - Levenberg-Marquardt trials: after a fallback step of a Newton solve found no decrease of the residual while the residual was above the floor of the stagnation stops, the later fallback steps of that solve try at most `lm_trials` values of the damping (default 2; one linear solve each) instead of 12. In the test sample no Newton solve that converged in float64 had a failed fallback step, so the rule changes only failed solves. Near the tolerance a float32 solve can have failed fallback steps at the round-off level and still converge; below the floor a failed step therefore does not set the cap;
 - singular: at $\omega = 1$, when the Newton matrix is singular and the Levenberg-Marquardt fallback fails, the solve stops at once with the status "singular" (the next iterations would repeat the last one exactly); below $\omega = 1$ this is a failed step. This stop does not depend on `stall_window`. A singular linear system at another place of the Newton solve (edge velocities, structure update) stops the unfinished cases of the solve with the status "singular", and one in the start values of an angle ends the chain of attempts of that angle; a first estimate of a cold start whose marches meet a singular system is skipped.
@@ -924,13 +924,21 @@ from the other start route that it has:
 - after a warm start (an angle of a sweep), a cold start at the angle: the
   angle probe from the quasi-simultaneous first estimate; when that does
   not converge, the cold path of the angle;
-- after a cold start (a single angle), a warm start from the angle 1 deg
-  below, then from 2 deg below (each seed is solved cold). The seed
+- both entries (warm and cold primary) also try warm seeds below the
+  angle: the solver solves a seed angle cold, then warm starts the angle.
+  The seed angles are those of `TWO_SOLUTION_SEED_STEPS` below the angle
+  (1, 2, 3 and 4 deg, with the 0 deg seed for small positive angles) and
+  the previous converged angle of a sweep, nearest first. The seeds of a
+  negative angle also lie below it, so farther from 0 deg. The seed
   distance changes the branch that the warm start reaches: on a closed
   NACA 4412 (160 panels, Re 1e6, 8 deg) the 1 deg seed keeps the cold
   solution and the 2 deg seed reaches the sweep solution; at 240 panels
-  and 6 deg it is the reverse. The check tries each step until one finds a
+  and 6 deg it is the reverse. The check tries each seed until one finds a
   second solution.
+- the other route solves the node coordinates of the primary row without
+  the sharp-edge retry, so the comparison always uses one mesh. If a route
+  returns another mesh, the check skips the comparison and records
+  `details["two_solution_check"]`.
 
 A section is a closed sharp edge when the layout marks it sharp (the gap
 is at most `SHARP_TE_GAP` of the chord, and the solver closes it). A blunt
@@ -941,9 +949,17 @@ on every entry point: `solve_viscous`, `solve_viscous_batch` (the field of
 `ViscousCase`), `solve_viscous_flapped`, the live 2D polar source and the
 agent airfoil polar tool. With False, a closed sharp edge gets no check,
 and the reason of each converged angle ends with "not checked for a second
-converged solution". An open or blunt edge is never checked, so it never
-gets that note. The check adds work but does not change the returned
-loads: the default results are the same.
+converged solution". A Newton tolerance above `TWO_SOLUTION_TOL / 100`
+also refuses the check and adds the tolerance note below. An open or
+blunt edge is never checked, so it never gets that note. The final row of
+`solve_viscous_flapped` from the deflection continuation is checked on
+the target section with the warm seeds, and its flag names the start
+route "flap deflection continuation from 0 to ... deg". The row at 0 deg
+deflection that only starts that continuation is not checked. The check
+adds work but does not change the loads that the solver returns. Only the
+agent airfoil polar tool uses the result of the check: it solves a closed
+sharp edge at a smaller tolerance, and it gives the solution with the
+higher lift of a pair.
 
 The comparison uses Cl, Cd and Cm. Two solves of one route agree to the
 round-off of the solver: the largest difference in the sample was 3e-11
@@ -951,8 +967,38 @@ round-off of the solver: the largest difference in the sample was 3e-11
 4 to 8 deg, both routes). Two discrete solutions differ much more: 2.7e-2
 to 9.2e-2 in Cl on the four cases reproduced in the tests (the recorded
 study reports paired differences up to 9.2e-2). `TWO_SOLUTION_TOL` = 1e-4
-is 100 times the Newton tolerance (1e-6). It is far above the same-route
-round-off and far below the branch differences.
+is 100 times the default Newton tolerance (1e-6). It is far above the
+same-route round-off and far below the branch differences. The limit does
+not scale with the Newton tolerance. The check runs only when the Newton
+tolerance is well below the limit (`100 * tol <= TWO_SOLUTION_TOL`, so
+`tol <= 1e-6` at the default limit; `two_solution_check_allowed`). A
+looser tolerance can make two solves of one route differ by more than the
+limit, so the solver refuses the check: each converged angle of a closed
+sharp edge gets the note "not checked for a second converged solution:
+the Newton tolerance is too large for the comparison limit" and no flag.
+
+In float32 the limit is larger. A float32 Newton solve stops at the
+tolerance floor `FLOAT32_TOL_FLOOR` (2e-6), and two solves of one solution
+can then differ by more than 1e-4. On closed NACA 0012 (160 panels, Re 5e5,
+8 deg; CUDA, float32, measured on 2026-12-22) the cold solve and the warm
+start from 7 deg differ by 1.2e-4 in Cl.
+The limit in float32 is 100 times the floor (2e-4, `two_solution_tolerance`).
+A smaller spread counts as the same solution, and the check goes on with
+the next route. With the float64 limit the check stopped at that round-off
+difference and did not reach the second solution of this case (Cl 0.9444
+against 0.9026).
+
+A float32 solve of the check can also stall. Its residual then stays near
+the floor and the solve ends at its iteration limit, although its state is
+a solution to the round-off of float32. The check uses a state with a
+largest residual of at most three times the floor (6e-6,
+`TWO_SOLUTION_STALL_FACTOR`) in two ways. A stalled seed is a start value:
+a start value need not meet the stop tests. From a stalled route the check
+starts one more Newton solve with 6e-6 as the tolerance, and it compares
+the result with three times the limit (6e-4), so the limit stays 100 times
+the tolerance. All acceptance tests of the solver apply to this solve. The
+solver does not use this tolerance for its own rows, and no solver forces
+float64.
 
 A pair above this limit is always flagged, with the note and both results.
 Its trust rating is graded. The rating is `UNRELIABLE` when Cl, Cd or Cm
@@ -995,7 +1041,11 @@ trailing-edge bisector until the gap is `OPENED_EDGE_GAP` = 1.01e-4 of the
 chord (1 % above `SHARP_TE_GAP`, so the edge is blunt and the inviscid
 system is regular). The solve repeats the start route of the primary row:
 a cold start at the angle, or a cold start at the warm-start angle and a
-warm start to the angle. The entry is information only: it does not
+warm start to the angle. For the final row of a flap deflection
+continuation it starts cold at the angle, because it does not repeat the
+deflection path. The `route` of the entry names the start that was used.
+The opened solve does not reuse a start value
+from the closed-section sweep cache. The entry is information only: it does not
 change the public loads, the trust rating, the spread or the V1 trust,
 and its work is in `check_work`, not in the public counters. A study of
 the opening found that a small gap gives one solution, but it is not a
@@ -1008,8 +1058,8 @@ with one solution does not change. The reason of the angle names both
 solutions and their routes. `details["two_solutions"]` holds:
 
 - `trust_rating`: `UNRELIABLE` or `MODERATE` (the graded rating above);
-- `tolerance`: the comparison limit of Cl, Cd and Cm
-  (`TWO_SOLUTION_TOL`, 1e-4);
+- `tolerance`: the comparison limit of Cl, Cd and Cm (1e-4; in float32
+  2e-4, and 6e-4 for a route that stalled);
 - `limits`: the graded limit of Cl, Cd and Cm [-];
 - `spread`: the absolute differences of Cl, Cd and Cm between the two
   solutions [-];
@@ -1035,21 +1085,114 @@ An other solution that fails an acceptance test is recorded as
 
 That work is not part of the public work
 counters. It can be a large part of the cost of a closed sharp-edge solve
-(the check solves the case at least once more). A polar sweep keeps the
-solution of the continuation from the neighbouring angle. The live 2D
-polar source keeps a flagged angle with that solution: the polar field
-`two_solution_rating` holds the rating of each flagged angle
-(`TabulatedAirfoil`), and no gap is made for it. The V1 coupling adds a
-trust note that names the surface, the section polar and the flagged
-angles. A strip that reads an interval with a flagged end gets the
-penalty of the polar range rule at the UNRELIABLE level (0.30 times the
-larger fraction of span or absolute lift), or a rating one step lower at
-a smaller level. A `PolarTable` keeps the loads of the flagged angles but
-not the rating. An array result has
-`details = {}` when no angle has details, and one dict per angle otherwise.
+(the check solves the case at least once more). The check and the
+opened-edge solve together have a total work limit `two_solution_work_limit`
+= `2 * (work_budget + min(warm, work_budget))`, with `warm` the longest
+warm path of `SUBSTEP_DEPTH` halvings; the check uses this limit and the
+opened-edge solve gets the rest. `restart_false_branches` checks a
+replaced row again with a new limit, so the work estimate of the agent
+airfoil tool reserves two such limits for each angle that it checks. The
+tool solves a closed sharp edge at `tol = 1e-6` while its check is on, so
+the check runs there. Its other solves keep `tol = 1e-4`.
 
-The check finds a second solution only when the tried route reaches it.
-It cannot prove that a solution is unique.
+The work limit, a singular linear system or a wake that reaches the ground
+can stop the check before its last route. No flag then does not mean that
+all routes gave one solution. The reason of the angle gets the note "not
+fully checked for a second converged solution" with the route and the
+reason of the stop, and `details["two_solution_check"]` holds them
+(`route`, `stopped`) with the work counters.
+
+A polar sweep keeps the solution of the continuation from the
+neighbouring angle. The live 2D polar source keeps a flagged angle with
+that solution: the polar field `two_solution_rating` holds the rating of
+each flagged angle (`TabulatedAirfoil`), and no gap is made for it. The
+V1 coupling adds a trust note that names the surface, the section polar
+and the flagged angles. The note lists the flagged angles of every
+section polar of the strips of a multi-section wing, also of a polar
+that no flagged strip reads; the strip count, the UNRELIABLE level and
+the trust penalty come from the flagged strips only. The moment-only 3D
+panel coupling records no two-solution strips, note or trust factor. A
+strip that reads an interval whose PCHIP interpolation uses a flagged
+angle gets a rating one step lower. An UNRELIABLE-level flag also adds
+the penalty of the polar range rule (0.30 times the larger fraction of
+span or absolute lift). Its rating and score are never better than those
+of a lower-level flag on the same strips (see the
+[trust score](trust_score.md)). A blend of two polars (`blend_tabulated`,
+for a strip between two sections with different polars) keeps the flag of
+an input angle at that angle. A blend angle inside an interval of an
+input takes the worst flag of the PCHIP stencil of that input there,
+because its value uses those angles. A read of the blend thus widens a
+flag once, as a direct read does.
+A `PolarTable` keeps the rating of every (Re, flap, height, alpha)
+knot; `at` gives the worst rating of the bracketing knots that the
+interpolation reads (a corner with zero weight does not count), and
+`to_npz` and `from_npz` keep the rating (an older file without it reads
+None).
+
+The check finds a second solution only when the tried route reaches it. It
+cannot prove that a solution is unique. The tables below give its miss rate
+on a measurement matrix (three sections, 160 and 240 panels, Re 5e5, 1e6
+and 3e6, 0 to 12 deg). The matrix has 43 converged rows with a known second
+solution per entry. Both tables are measurements of one platform.
+
+The first table holds the float64 results (measured on 2026-12-21). The
+measurement solved every route once, and the counts follow from the route
+order of the check. The 1 to 4 deg window is the implemented setting.
+
+| Stage | Window (deg) | Converged rows | Flagged | Genuine pairs | Missed pairs | Miss rate (pairs) | Miss rate (rows) | Check+opened iterations: mean / median / max | Newton solves: mean / median / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sweep | 2 | 122 | 42 | 43 | 4 | 9.3% | 3.3% | 226 / 152 / 687 | 10.78 / 8.0 / 33 |
+| Sweep | 3 | 122 | 45 | 43 | 2 | 4.7% | 1.6% | 269 / 207 / 774 | 12.48 / 11.0 / 33 |
+| Sweep | 4 | 122 | 46 | 43 | 1 | 2.3% | 0.8% | 309 / 277 / 844 | 14.08 / 13.0 / 33 |
+| Single | 2 | 119 | 35 | 43 | 8 | 18.6% | 6.7% | 146 / 137 / 491 | 7.38 / 7.0 / 23 |
+| Single | 3 | 119 | 41 | 43 | 3 | 7.0% | 2.5% | 193 / 187 / 491 | 9.30 / 9.0 / 23 |
+| Single | 4 | 119 | 43 | 43 | 1 | 2.3% | 0.8% | 235 / 244 / 491 | 10.95 / 12.0 / 23 |
+
+The branch that a solve takes near a fold can depend on the platform. The
+round-off of the linear algebra then decides which solution the Newton
+iteration reaches. On closed NACA 2412 (160 panels, Re 1e6, 12 deg, one
+angle) the platform of the tables gives Cl = 1.3557 with an `UNRELIABLE`
+flag against 1.2491. A second platform (another CPU family and another BLAS
+build) gives Cl = 1.2491 without a flag. The other 240 converged rows of
+the float64 matrix have the same solution and the same flag on both
+platforms. Their loads differ by at most 2.0e-12 (measured on 2026-12-22).
+
+The known pairs are not all pairs of the matrix. So the number of missed
+pairs and the miss rate per row are lower bounds.
+
+The same entries in float32 (the opt-in precision of the batched solver, on
+the CUDA GPU with the tolerance floor) give the second table
+(measured on 2026-12-22). 26 sweep and 30 single known-pair rows converge,
+and 17 and 13 do not converge. In each table "Genuine pairs" counts the
+converged known-pair rows, and the miss rates use that count and the
+converged rows. In float32 the primary solution can follow another branch:
+1 sweep and 2 single rows follow another branch and lose a flag that
+float64 gives. On the rows that keep the same branch, the largest change
+against float64 is 2.15e-5 in Cl (sweep) and 1.26e-4 in Cl (single).
+
+| Stage | Window (deg) | Converged rows | Flagged | Genuine pairs | Missed pairs | Miss rate (pairs) | Miss rate (rows) | Check+opened iterations: mean / median / max | Newton solves: mean / median / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sweep | 1 to 4 | 85 | 26 | 26 | 4 | 15.4% | 4.7% | 313 / 264 / 976 | 13.18 / 12.0 / 38 |
+| Single | 1 to 4 | 90 | 26 | 30 | 5 | 16.7% | 5.6% | 291 / 275 / 873 | 12.04 / 12.0 / 32 |
+
+The two float32 limits come from the routes of this matrix (CPU, float32,
+170 converged rows, measured on 2026-12-22). Two solves of one solution
+differed by at most 9.5e-5, and by at most 1.3e-5 after the second solve of
+a stalled route. Two solutions differed by at least 8.7e-4. The limits 2e-4
+and 6e-4 lie between these values. On the second platform (149 converged
+rows) the same values are 1.9e-5, 1.0e-5 and 2.8e-3, so the limits hold
+there too. At an angle with an ill-conditioned solve, two solves of one
+solution can still differ by more than 2e-4, so a false MODERATE pair is
+possible in float32. Each float32 flag of these rows (57 and 32 flags) is a pair of
+solutions of the float64 equations: a float64 Newton solve at a tolerance
+of 1e-11 converges from both states and changes their loads by at most
+2.1e-4.
+
+In float32 the platform has more effect than in float64. A solve ends just
+below the tolerance floor, or it stalls just above it. 25 rows converge on
+the first platform only and 4 on the second platform only. Of the 145 rows
+that converge on both, 17 have a flag on one platform only (CPU,
+measured on 2026-12-22).
 
 ### The hysteresis option
 
@@ -1072,7 +1215,7 @@ solvers:
 - `difference`: the signed other value minus this branch value, for Cl, Cd
   and Cm;
 - `differ`: True when both passes converged and one difference is above
-  `TWO_SOLUTION_TOL` (the same limit as the two-solution check);
+  `TWO_SOLUTION_TOL` (1e-4, the same limit as the two-solution check);
 - `tolerance`, `range_deg` and `differing_deg`: the limit, the lowest and
   highest differing angle (None when no angle differs) and the list of
   differing angles [deg];
@@ -1087,7 +1230,10 @@ record when it is the same root; the pair note is then also on the down
 row reason. A new root is added to that record and gets one note on the
 up and down row reasons. When a new MODERATE pair is worse than the
 existing one, the record keeps the worst spread and limits as the
-uncertainty; a new UNRELIABLE pair sets the record UNRELIABLE. The angle
+uncertainty; a new UNRELIABLE pair sets the record UNRELIABLE. The
+descending pass also runs when the two-solution check is off or refused
+for its Newton tolerance. A row with such a pair then has the record and
+the hysteresis note only, not the note that the angle was not checked. The angle
 lists and entries are rounded to 12 decimal places to remove radian
 conversion noise. The
 two-solution check runs on the first pass only. The option needs two
@@ -1193,7 +1339,10 @@ with the sequential solver.
 In float32 the residual can stop near the round-off level. The stop tests
 then use the tolerance floor of the arithmetic
 (`FLOAT32_TOL_FLOOR`), and the result reason says so. The result
-reports the residual if a case fails to reach the tolerance.
+reports the residual if a case fails to reach the tolerance. At a closed
+sharp trailing edge a float32 sweep can follow the other solution branch
+and lose its two-solution flag. The solver does not force float64; use
+float64 (the precision of the V1 polars) there.
 
 ## Comparison with XFOIL 6.99 (black box)
 
