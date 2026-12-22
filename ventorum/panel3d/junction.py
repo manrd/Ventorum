@@ -111,11 +111,11 @@ _CHECK_N_CHORD = 40
 
 
 class _JunctionScopeError(InputError, ValidityError):
-    """A wing and a body touch outside the released wing-body envelope.
+    """A wing and a body touch outside the envelope of the wing-body mesh.
 
-    It is an ``InputError``. It is also a ``ValidityError``, the class of the
-    refusal before the release, so a caller that catches that class still
-    works.
+    It is an ``InputError``. It is also a ``ValidityError``, the class that
+    ``check_body_support`` raises for a wing that touches a body, so a caller
+    that catches that class works for both.
     """
 
 
