@@ -86,7 +86,12 @@ def test_quick_tuner_writes_schema_3_keys(config_dir, monkeypatch):
     monkeypatch.setattr(tuner_mod, "_GPU_CASES", {True: {"vlm": [(6, 2)]}, False: {"vlm": [(6, 2)]}})
     p = tuner_mod.tune_machine(quick=True, verbose=False)
     assert p["schema"] == prof.SCHEMA_VERSION == 5
-    assert set(p["settings"]["gpu"].get("kernels", {})) >= {"float32", "float64"}
+    if p["settings"]["gpu"].get("available"):
+        # One GPU kernel choice per precision.
+        assert set(p["settings"]["gpu"]["kernels"]) == {"float32", "float64"}
+    else:
+        # A machine without a GPU has no GPU kernel choice.
+        assert "kernels" not in p["settings"]["gpu"]
     assert set(p["settings"]["batch_threads"]) <= {"vlm", "linear", "nonlinear"}
     for _family, cells in p["settings"]["batch_threads"].items():
         assert set(cells) <= {"small", "medium"}
