@@ -1046,7 +1046,12 @@ flagged angle gets a rating one step lower. An UNRELIABLE-level flag also
 adds the penalty of the polar range rule (0.30 times the larger fraction
 of span or absolute lift). Its rating and score are never better than
 those of a lower-level flag on the same strips (see the
-[trust score](trust_score.md)). A `PolarTable` keeps the loads of the flagged angles but
+[trust score](trust_score.md)). A blend of two polars
+(`blend_tabulated`, for a strip between two sections with different
+polars) keeps the flag of an input angle at that angle. A blend angle
+inside an interval of an input takes the worst flag of the PCHIP
+stencil of that input there, because its value uses those angles. A read
+of the blend thus widens a flag once, as a direct read does. A `PolarTable` keeps the loads of the flagged angles but
 not the rating. An array result has
 `details = {}` when no angle has details, and one dict per angle otherwise.
 
