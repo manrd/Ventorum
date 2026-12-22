@@ -7,8 +7,9 @@ of ``tests/test_xfoil_runner.py`` check every run path at run time. This
 test reads the source of the package and checks that no other code can
 start a process: the only process starts are the headless XFOIL start and
 the hardware queries of :mod:`ventorum.hardware.detector`, which do not
-start XFOIL. A new process start anywhere else fails this test, so a later
-change cannot start XFOIL in another way by mistake.
+start XFOIL. A new process start through these modules anywhere else fails
+this test, also with an import alias, so a later change cannot start XFOIL
+in another way by mistake.
 """
 
 from __future__ import annotations
@@ -37,9 +38,14 @@ _ALLOWED = {
 
 def _process_starts(tree: ast.AST) -> list[tuple[int, str, str | None]]:
     """Return (line, call text, enclosing function) of every process start in *tree*."""
+    modules = {"subprocess": "subprocess", "os": "os", "asyncio": "asyncio"}
     imported = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in ("subprocess", "os", "asyncio"):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in modules:
+                    modules[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module in ("subprocess", "os", "asyncio"):
             for alias in node.names:
                 name = alias.name
                 if (name in _SUBPROCESS_CALLS or name in _OS_CALLS or name in _ASYNCIO_CALLS
@@ -55,11 +61,12 @@ def _process_starts(tree: ast.AST) -> list[tuple[int, str, str | None]]:
                 text = None
                 if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
                     owner, attr = f.value.id, f.attr
-                    if owner == "subprocess" and attr in _SUBPROCESS_CALLS:
+                    module = modules.get(owner)
+                    if module == "subprocess" and attr in _SUBPROCESS_CALLS:
                         text = f"subprocess.{attr}"
-                    elif owner == "os" and (attr in _OS_CALLS or attr.startswith(_OS_PREFIXES)):
+                    elif module == "os" and (attr in _OS_CALLS or attr.startswith(_OS_PREFIXES)):
                         text = f"os.{attr}"
-                    elif owner == "asyncio" and attr in _ASYNCIO_CALLS:
+                    elif module == "asyncio" and attr in _ASYNCIO_CALLS:
                         text = f"asyncio.{attr}"
                 elif isinstance(f, ast.Name) and f.id in imported:
                     text = f.id
@@ -113,3 +120,20 @@ def test_the_guard_finds_a_process_start():
     texts = [(text, function) for _, text, function in _process_starts(sample)]
     assert texts == [("subprocess.run", "f"), ("P", "f"), ("os.system", "f"), ("os.spawnl", "f"),
                      ("asyncio.create_subprocess_exec", "g")]
+
+
+def test_the_guard_finds_calls_through_module_import_aliases():
+    """Module import aliases are resolved to the standard-library process modules."""
+    sample = ast.parse(
+        "import subprocess as sp, os as _os, asyncio as aio\n"
+        "def h():\n"
+        "    sp.run(['xfoil'])\n"
+        "    sp.Popen(['xfoil'])\n"
+        "    _os.system('xfoil')\n"
+        "    _os.spawnl(0, 'xfoil')\n"
+        "async def k():\n"
+        "    await aio.create_subprocess_shell('xfoil')\n"
+    )
+    texts = [(text, function) for _, text, function in _process_starts(sample)]
+    assert texts == [("subprocess.run", "h"), ("subprocess.Popen", "h"), ("os.system", "h"),
+                     ("os.spawnl", "h"), ("asyncio.create_subprocess_shell", "k")]
