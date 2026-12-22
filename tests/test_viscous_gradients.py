@@ -1247,6 +1247,32 @@ def test_fixed_control_points_match_central_differences(
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("h", [None, FIXED_POINT_HEIGHT], ids=["free_air", "ground"])
+@pytest.mark.parametrize("kind", FIXED_POINT_KINDS)
+def test_fixed_control_points_with_another_polar_slope_match_central_differences(
+        kind: str, h: float | None) -> None:
+    """The gradients are right when the slope of the polar is not the slope of the wing airfoils.
+
+    The wing airfoils have the section slope 4, and the polar has the slope
+    5.5. In the other cases of this file the two slopes are equal, so a
+    gradient that uses the wing slope in place of the polar slope would pass.
+    """
+    wing, _, settings = fixed_point_case(kind, 4.0)
+    polar = slope_polar(5.5, -4.0 if kind == "camber" else 0.0)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=h)
+    wrt = fixed_point_inputs(kind, h)
+    outputs = ("CL", "CD", "Cm")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gradient = vt.gradients(wing, condition, settings, outputs=outputs, wrt=wrt,
+                                coupling="v1", polars=polar, tol=1e-13)
+    differences = central_differences(wing, condition, settings, polar, wrt, outputs)
+    for key in wrt:
+        adjoint = {name: gradient.jacobian[name][key] for name in outputs}
+        assert_close_to_differences(f"{kind}:polar 5.5:{key}", differences[key], adjoint, outputs)
+
+
+@pytest.mark.slow
 def test_fixed_control_points_sideslip_matches_central_differences() -> None:
     """A sideslip case with fixed control points and slope 5.5 matches central differences.
 
@@ -1547,6 +1573,23 @@ def test_wing_and_fin_gradient_at_zero_sideslip_matches_central_differences() ->
     differences = central_differences(aircraft, condition, settings, polars, ("beta",), outputs)
     adjoint = {name: gradient.jacobian[name]["beta"] for name in outputs}
     assert_close_to_differences("fin", differences["beta"], adjoint, outputs)
+
+
+def test_backward_error_of_a_state_at_zero_lift_stays_at_the_round_off() -> None:
+    """The scale of the backward error has the terms that cancel at zero lift.
+
+    At the zero-lift angle of the polar the correction cancels the onset. The
+    sum rhs + B delta and the circulation are then both almost zero. The
+    measure divides by the magnitude of the terms before they cancel. With
+    the magnitude of the sum as the scale, this correct state gives a value
+    far above the round-off.
+    """
+    wing, _, settings = fixed_point_case("tapered", TWO_PI)
+    result = vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(-1.5)), settings,
+                          outputs=("CL",), wrt=("alpha",), coupling="v1",
+                          polars=slope_polar(5.1, -1.5), tol=1e-13)
+    assert abs(result.values["CL"]) <= 1e-4
+    assert backward_error_note(result)[0] <= 1e-14
 
 
 def test_backward_error_note_gives_the_state_and_the_response() -> None:
@@ -1886,7 +1929,8 @@ def test_section_slope_rows_and_the_v1_section_relation_use_two_strip_slopes(
     chord and normal (ventorum.aero.section_slope). The V1 section relation
     uses the strip section in its section plane, scaled to the strip chord.
     On a rectangular flat wing both are 2 pi, so the rows at a0 = 2 pi are
-    zero. On tapered, swept and flapped wings a_* differs from 2 pi, so the
+    zero to round-off (the kernel set of the linear algebra library sets the
+    last bit). On tapered, swept and flapped wings a_* differs from 2 pi, so the
     rows at a0 = 2 pi are not zero, while the V1 section relation of the flat
     strips gives a_sec = 2 pi.
     """
@@ -1901,7 +1945,7 @@ def test_section_slope_rows_and_the_v1_section_relation_use_two_strip_slopes(
     assert np.allclose(state["a_sec"], TWO_PI, rtol=1e-12, atol=0.0), kind
     rows = np.max(np.abs(steady_rows(state["lattice"])))
     if rows_zero:
-        assert rows == 0.0, (kind, rows)
+        assert rows <= 1e-15, (kind, rows)
     else:
         assert rows > 1e-5, (kind, rows)
 
