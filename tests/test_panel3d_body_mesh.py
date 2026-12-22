@@ -612,3 +612,35 @@ def test_blunt_base_force_falls_when_the_side_and_the_base_are_refined_together(
         assert values[0] > values[1] > values[2]
         order = math.log(values[0] / values[2]) / math.log(40.0 / 24.0)
         assert order > 0.2
+
+
+def test_sphere_above_a_wall_matches_the_exact_dipole_image_force():
+    """Ground force of a sphere above a wall against exact potential flow (verification of the body images).
+
+    A sphere of radius a in a stream parallel to a wall at centre height h is
+    a dipole of strength U a^3 / 2 with its wall image; the image raises the
+    dipole strength by the factor 1 / (1 - a^3 / (16 h^3)), and the Lagally
+    force of the image field on the dipole gives
+    CL = -(3/8) (a/h)^4 (1 - a^3 / (16 h^3))^-2 on S = pi a^2 (an attraction;
+    the next term is of order (a/h)^5). The Richardson value (order 2, the
+    order of the volume error) of the 32 and 48 meshes must be within 0.2 %
+    of this value at h/a 3 and 4.
+    """
+    a = 0.5
+    sphere = SlenderBody(x=[0.0, a, 2.0 * a], width=[0.0, 2.0 * a, 0.0], height=[0.0, 2.0 * a, 0.0],
+                         profile="spheroid")
+    heights = (3.0, 4.0)
+    values = {}
+    for n in (32, 48):
+        solver = PanelSolver(mesh_body(sphere, n_rings=n, n_circ=n, half=True), S_ref=math.pi * a * a,
+                             b_ref=1.0, c_ref=1.0, ref_point=np.array([a, 0.0, 0.0]), backend="numba")
+        for ratio in heights:
+            values[n, ratio] = solver.solve(FlightCondition(V_inf=_V_INF, alpha=0.0, rho=1.225, h=ratio * a)).CL
+    for ratio in heights:
+        exact = -(3.0 / 8.0) * ratio**-4 * (1.0 - 1.0 / (16.0 * ratio**3)) ** -2
+        coarse, fine = values[32, ratio], values[48, ratio]
+        richardson = fine + (fine - coarse) / ((48.0 / 32.0) ** 2 - 1.0)
+        print(f"sphere above a wall, h/a {ratio}: CL 32 {coarse:+.6f}, 48 {fine:+.6f}, Richardson "
+              f"{richardson:+.6f}, exact limit {exact:+.6f} (ratio {richardson / exact:.5f})")
+        assert coarse < 0.0 and fine < coarse
+        assert abs(richardson / exact - 1.0) < 0.002
