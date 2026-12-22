@@ -14,7 +14,8 @@ Tables of the TOML block:
   ``grade`` (``A``, ``B`` or ``C``; required for ``experiment`` and ``cfd``,
   absent for ``theory``), ``synthetic`` (boolean, default false).
 * ``[geometry]``: the aircraft, in the structure that
-  :func:`ventorum.agent.schemas.build_aircraft_from_spec` reads.
+  :func:`ventorum.agent.schemas.build_aircraft_from_spec` reads: one surface,
+  or ``surfaces``, ``bodies`` or both.
 * ``[conditions]``: ``mach``, ``reynolds``, ``beta_deg`` [deg], ``h_m``
   (optional height [m]), ``corrections``.
 * ``[[results]]`` (one or more): ``quantity`` (``CL``, ``CD``, ``CDi``,
@@ -558,9 +559,9 @@ def load_case(path: str | Path) -> ReferenceCase:
     if not isinstance(geometry, dict):
         raise _fail(name, "geometry", f"must be a table, got {geometry!r}")
     try:
-        # The case format keeps one geometry table: one surface, or several with "surfaces".
-        key = "aircraft" if "surfaces" in geometry else "wing"
-        aircraft = build_aircraft_from_spec(**{key: geometry}, where="geometry")
+        # The case format keeps one geometry table: one surface, or an aircraft with "surfaces" or "bodies".
+        key = "aircraft" if "surfaces" in geometry or "bodies" in geometry else "wing"
+        aircraft = build_aircraft_from_spec(**{key: geometry}, where="geometry", allow_bodies_only=True)
     except ValueError as exc:
         raise _fail(name, "geometry", str(exc)) from exc
 

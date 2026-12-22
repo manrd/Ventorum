@@ -31,6 +31,13 @@ loads of each part in the presence of the other parts, but no drag of a part
 that compares with the drag of the result. The report shows a component that
 the solver does not give as "refused", with the reason.
 
+A geometry with bodies and no surface has two methods. ``panel3d`` solves the
+surface pressure of the bodies. The lattice solvers need a surface, so the
+runner uses the isolated slender-body loads of each body
+(``ventorum.bodies.isolated_loads``). These are for free air and have no
+drag: a result with a height or a drag is "refused". The report names the
+method.
+
 Synthetic cases are marked and are never counted in the summary statistics.
 Theory cases are shown in their own section "Theory cases (verification,
 not counted)" and are never counted: they are verification, not validation.
@@ -57,6 +64,7 @@ import numpy as np
 
 import ventorum as vt
 from ventorum.aero.system import ground_normal
+from ventorum.bodies import isolated_loads
 from ventorum.reference.database import MACH_LIMIT, ReferenceError, load_case
 from ventorum.reference.derivatives import (
     CL_SWEEP_ALPHA_DEG,
@@ -101,22 +109,46 @@ def ventorum_value(totals, quantity):
 
 def refusal(case, result, solver):
     """Reason why *solver* does not give the loads of *result* (an empty string when it gives them)."""
-    if result.component == "total":
+    bodies_alone = not case.aircraft.surfaces
+    if result.component == "total" and not bodies_alone:
         return ""
+    if result.component == "surfaces" and bodies_alone:
+        return "the geometry has no lifting surface"
     if result.component == "bodies" and not case.aircraft.bodies:
         return "the geometry has no body"
     if not case.aircraft.bodies:
         return ""  # the surfaces are the complete configuration
     kind = resolve_solver_type(solver)
+    drag = result.quantity.split("_")[0] in ("CD", "CDi")
     if kind == "fourier":
         return "the solver `fourier` does not support bodies"
-    if result.quantity.split("_")[0] in ("CD", "CDi"):
-        if kind == "panel3d":
+    if kind == "panel3d":
+        if drag and result.component != "total":
             return ("the solver `panel3d` gives only the near-field pressure drag of a component, "
                     "and this does not compare with the drag of the result")
-        if result.component == "bodies":
-            return f"the slender-body loads of the solver `{solver}` have no drag"
+        return ""
+    if drag and result.component != "surfaces":
+        return f"the slender-body loads of the solver `{solver}` have no drag"
+    if bodies_alone and (case.h_m is not None or result.h_m is not None):
+        return ("the isolated slender-body loads are for free air, and the result has a height; "
+                "the solver `panel3d` solves a body above the ground")
     return ""
+
+
+def solve_case(aircraft, *, condition, settings):
+    """Solve one condition.
+
+    A lattice solver needs a surface. A geometry without one uses the sum of
+    the isolated free-air loads of the bodies, with the reference values and
+    the moment reference point of the aircraft.
+    """
+    if aircraft.surfaces or resolve_solver_type(settings.solver_type) == "panel3d":
+        return vt.analyze(aircraft, condition=condition, settings=settings)
+    loads = [isolated_loads(body, condition, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                            aircraft.moment_reference()) for body in aircraft.bodies]
+    totals = {name: float(sum(getattr(load, name) for load in loads)) for name in COMPONENT_LOADS}
+    return SimpleNamespace(totals=SimpleNamespace(**totals), b_ref=aircraft.b_ref, c_ref=aircraft.c_ref,
+                           details={"body_loads": loads})
 
 
 def component_result(aircraft, res, component):
@@ -198,7 +230,7 @@ def evaluate(case, result, aircraft, alpha_deg, h_ref, settings):
     make = condition_factory(case, h_ref)
 
     def solve(aircraft, *, condition, settings):
-        res = vt.analyze(aircraft, condition=condition, settings=settings)
+        res = solve_case(aircraft, condition=condition, settings=settings)
         return component_result(aircraft, res, result.component)
 
     if is_derivative(result.quantity):
@@ -236,7 +268,7 @@ def value_at_cl(case, result, aircraft, settings, cl_target, h_point):
             return condition_factory(case, h_ref)(alpha_deg, beta_deg)
 
     alpha_deg, (cl_lo, cl_hi), sweep_settings = alpha_for_cl(
-        aircraft, cl_target, case.beta_deg, make_sweep, settings, alpha_grid_deg=grid
+        aircraft, cl_target, case.beta_deg, make_sweep, settings, alpha_grid_deg=grid, solve=solve_case
     )
     if alpha_deg is None:
         raise NotReached(
@@ -408,6 +440,8 @@ def case_section(case, solver, counted, heading="##"):
     ]
     if case.synthetic:
         parts += ["This is a synthetic case: it is shown but never counted in summary statistics.", ""]
+    if not case.aircraft.surfaces and resolve_solver_type(solver) != "fourier":
+        parts += [method_text(solver), ""]
     for result in case.results:
         moment = (
             f", moment point [{', '.join(f'{v:g}' for v in result.moment_point)}] m"
@@ -422,7 +456,7 @@ def case_section(case, solver, counted, heading="##"):
         parts += [f"### {result_heading(result)} ({result.extraction}{moment}{anchor}{derivative_text(result)})", ""]
         rows = run_result(case, result, solver)
         reason = refusal(case, result, solver)
-        if not reason and result.component != "total":
+        if not reason and result.component != "total" and case.aircraft.surfaces:
             parts += [component_text(case, result, solver), ""]
         h_head = ["h [m]"] if result.h_m is not None else []
         fv = value_format(result)
@@ -507,6 +541,16 @@ def result_heading(result):
     if result.slope_of is not None:
         return f"d({result.quantity})/d{result.slope_of}{part}"
     return f"{result.quantity}{part}"
+
+
+def method_text(solver):
+    """Sentence of the report on the method of a geometry with bodies and no surface."""
+    if resolve_solver_type(solver) == "panel3d":
+        text = "The solver `panel3d` solves the surface pressure of the bodies."
+    else:
+        text = (f"The solver `{solver}` needs a surface, so the values are the isolated slender-body loads in free air "
+                "(`ventorum.bodies.isolated_loads`).")
+    return f"Method: the geometry has bodies and no lifting surface. {text}"
 
 
 def component_text(case, result, solver):

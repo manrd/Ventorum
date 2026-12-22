@@ -233,3 +233,102 @@ def test_report_says_what_a_component_holds(tmp_path, runner):
     assert "### CL (table)" in total and "Component" not in total
     assert "Component `surfaces`: the loads of all lifting surfaces" in surfaces
     assert "Component `bodies`: the slender-body loads of all bodies" in bodies
+
+
+# -- Bodies without a surface -----------------------------------------------------------------------
+
+REFERENCES = "S_ref_m2 = 2.0\nb_ref_m = 3.0\nc_ref_m = 0.8\n"
+
+
+def test_bodies_without_a_surface_load(tmp_path):
+    """The reference values come from the case, or else from the largest body."""
+    tables = [_body("pod", base=0.0), _body(base=0.0).replace("0.7", "0.8")]
+    case = _case(tmp_path, tables, [_result()], references=REFERENCES)
+    assert case.aircraft.surfaces == [] and [b.name for b in case.aircraft.bodies] == ["pod", "fuselage"]
+    assert (case.aircraft.S_ref, case.aircraft.b_ref, case.aircraft.c_ref) == (2.0, 3.0, 0.8)
+    case = _case(tmp_path, tables, [_result()])
+    assert case.aircraft.S_ref == pytest.approx(np.pi / 4 * 0.6 * 0.8)
+    assert (case.aircraft.b_ref, case.aircraft.c_ref) == (0.6, 4.5)
+
+
+@pytest.mark.parametrize("solver", ["auto", "vlm", "linear", "nonlinear"])
+def test_bodies_alone_use_the_isolated_loads_with_a_lattice_solver(tmp_path, runner, solver):
+    case = _case(tmp_path, [_body(), _body("pod", (-0.5, 1.5, -0.8))], [_result(q) for q in LOADS]
+                 + [_result("Cm", "bodies")], references=REFERENCES)
+    got = _values(runner, case, solver)
+    for q in LOADS:
+        assert got[q, "total"] == pytest.approx(_isolated(runner, case, q, 4.0), rel=1e-12, abs=1e-15)
+    assert got["Cm", "bodies"] == got["Cm", "total"]
+    assert abs(got["CL", "total"]) > 1e-4
+    text, _ = runner.build_report(tmp_path, [case], [], [], solver)
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("Method: ")]
+    assert "isolated slender-body loads in free air" in line and f"`{solver}`" in line
+    assert "Component `" not in text
+
+
+def test_moment_of_a_spheroid_alone_has_the_closed_form(tmp_path, runner):
+    """The moment is 2 q (k2 - k1) V alpha, with the volume V of the body (M. M. Munk, NACA Report 184, 1924).
+
+    H. Lamb (Hydrodynamics, 6th ed., 1932, article 114) gives the inertia factors k1 (axial) and k2 (lateral)
+    of a prolate spheroid.
+    """
+    length, diameter, alpha = 4.0, 0.8, 5.0
+    e = np.sqrt(1 - (diameter / length)**2)
+    log = np.log((1 + e) / (1 - e))
+    axial, lateral = 2 * (1 - e**2) / e**3 * (log / 2 - e), 1 / e**2 - (1 - e**2) / (2 * e**3) * log
+    munk = lateral / (2 - lateral) - axial / (2 - axial)
+    body = ('[[geometry.bodies]]\nname = "hull"\nprofile = "spheroid"\nx_m = [0.0, 2.0, 4.0]\n'
+            f"width_m = [0.0, {diameter}, 0.0]\nheight_m = [0.0, {diameter}, 0.0]\n")
+    case = _case(tmp_path, [body], [_result("Cm", alpha=(alpha,))], references=REFERENCES)
+    volume = np.pi / 6 * length * diameter**2
+    expected = 2 * munk * volume * np.radians(alpha) / (2.0 * 0.8)
+    assert _values(runner, case, "vlm")["Cm", "total"] == pytest.approx(expected, rel=1e-10)
+
+
+def test_derivative_and_abscissa_of_bodies_alone(tmp_path, runner):
+    """The search for a lift coefficient and the central differences use the isolated loads too."""
+    case = _case(tmp_path, [_body()], [_result("Cm_alpha", axes="body"), _result("Cm", alpha=None, CL=[0.005])],
+                 references=REFERENCES)
+    slope, cm = (runner.run_result(case, r, "vlm")[0] for r in case.results)
+    assert slope[7] is None and cm[7] is None
+    expected = (_isolated(runner, case, "Cm", 4.5) - _isolated(runner, case, "Cm", 3.5)) / np.radians(1.0)
+    assert slope[3] == pytest.approx(expected, rel=1e-10)
+    assert _isolated(runner, case, "CL", cm[8]) == pytest.approx(0.005, abs=1e-9)
+    assert cm[3] == pytest.approx(_isolated(runner, case, "Cm", cm[8]), rel=1e-12)
+
+
+@pytest.mark.parametrize("h_m", [None, 1.0])
+def test_bodies_alone_with_the_panel_solver(tmp_path, runner, h_m):
+    """The 3D panel solver solves the bodies as they are, also above the ground."""
+    case = _case(tmp_path, [_body(base=0.0)], [_result("CL"), _result("Cm"), _result("Cm", "bodies")], h_m=h_m,
+                 references=REFERENCES)
+    got = _values(runner, case, "panel3d")
+    height = None if h_m is None else runner.point_height(case, case.results[1], h_m, 4.0)
+    res = _solve(runner, case, "panel3d", 4.0, h=height)
+    assert got["Cm", "total"] == res.totals.Cm
+    assert got["Cm", "bodies"] == pytest.approx(res.totals.Cm, rel=1e-10)
+    text, _ = runner.build_report(tmp_path, [case], [], [], "panel3d")
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("Method: ")]
+    assert "`panel3d`" in line and "surface pressure" in line
+
+
+@pytest.mark.parametrize(("solver", "quantity", "component", "h_m", "listed", "reason"), [
+    ("vlm", "Cm", None, 1.0, False, "free air"),
+    ("linear", "Cm", "bodies", None, True, "free air"),
+    ("vlm", "CD", None, None, False, "have no drag"),
+    ("vlm", "CDi", "bodies", None, False, "have no drag"),
+    ("vlm", "CL", "surfaces", None, False, "the geometry has no lifting surface"),
+    ("panel3d", "CL", "surfaces", None, False, "the geometry has no lifting surface"),
+    ("fourier", "CL", None, None, False, "the solver `fourier` does not support bodies"),
+])
+def test_result_that_the_method_of_a_body_alone_does_not_give_is_refused(tmp_path, runner, monkeypatch, solver, quantity,
+                                                                         component, h_m, listed, reason):
+    """The isolated loads are for free air and have no drag. A height must not give the free-air value."""
+    fields = {"h_m": [1.0]} if listed else {}
+    case = _case(tmp_path, [_body()], [_result(quantity, component, **fields)], h_m=h_m)
+    monkeypatch.setattr(vt, "analyze", lambda *a, **k: pytest.fail("A refused result needs no solve."))
+    text, _ = runner.build_report(tmp_path, [case], [], [], solver)
+    assert text.count("| refused | - | n/a |") == 1
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("Not compared: ")]
+    assert reason in line
+    assert ("\nMethod: " in text) == (solver != "fourier")

@@ -19,8 +19,8 @@ Rules:
 - `geometry` is the aircraft, in the structure that
   `build_aircraft_from_spec` reads: one surface object (as below), or an
   object with `surfaces`. Lengths are in metres, angles in degrees. An
-  object with `surfaces` can also hold slender bodies (`bodies`): see
-  "Slender bodies" below.
+  object with `surfaces` can also hold slender bodies (`bodies`), and
+  `bodies` can stand alone: see "Slender bodies" below.
 - `conditions`: `mach`, `reynolds`, `beta_deg` (degrees), `h_m` (optional
   height in metres), `corrections` (write `none stated` when the source
   states none).
@@ -82,10 +82,11 @@ Rules:
 
 ## Slender bodies
 
-A geometry with `[[geometry.surfaces]]` can have slender bodies: a fuselage,
-a nacelle or a float. Write one `[[geometry.bodies]]` table for each body
-(at most 20). The body has elliptic sections. The local x axis runs from the
-nose to the tail, y points right and z points up.
+A geometry can have slender bodies: a fuselage, a nacelle or a float. They
+stand beside `[[geometry.surfaces]]`, or alone. Write one
+`[[geometry.bodies]]` table for each body (at most 20). The body has elliptic
+sections. The local x axis runs from the nose to the tail, y points right and
+z points up.
 
 | Field | Unit | Meaning | Default |
 | --- | --- | --- | --- |
@@ -106,12 +107,16 @@ nose to the tail, y points right and z points up.
 values. A width and a height of 0 at the first and the last station close
 the body. A `spheroid` has three stations: a tip, the circular section at
 half the length, and a tip. The body turns about the origin of its local
-axes: first yaw, then pitch, then roll, each about the geometry axes.
+axes: first yaw, then pitch, then roll, each about the direction of a
+geometry axis.
 
 The reference values of the coefficients are `S_ref_m2` [m^2], `b_ref_m` [m]
 and `c_ref_m` [m] in `[geometry]`. Without them they come from the main
-wing. `ref_point_m` [m] is the moment reference point of the results without
-a `moment_point`.
+wing. For bodies without a surface they come from the body with the largest
+volume: its largest section area (pi / 4 times the largest width times the
+largest height), its largest width and its length. Give the values of the
+source. `ref_point_m` [m] is the moment reference point of the results
+without a `moment_point`.
 
 Example of a wing with a fuselage (illustrative values, not real data). It
 replaces the `[geometry]` table of the block below. This part has no `toml`
@@ -144,12 +149,25 @@ pitch_deg = 1.0
 | `fourier` | Not with bodies. | Not with bodies. |
 
 Without bodies, `surfaces` is the total. The report shows a component that the
-solver does not give as "refused", with the reason.
+solver does not give as "refused", with the reason. The 3D panel solver has
+limits for the gap between a surface and a body, for blunt ends and for the
+number of panels (see `docs/user/how_to_panel3d.md`). The report shows the
+error of the solver for a point outside these limits.
 
 The measured load of a fuselage includes the lift that the wing induces on
 it. The lattice solvers count this lift in `surfaces`, because their wing is
 continuous through the body. Keep this in mind when you compare `bodies`
 with such a measurement.
+
+## Bodies without a surface
+
+With `panel3d` the runner solves the surface pressure of the bodies, in free
+air or above the ground. A body has no wake, so `CD` and `CDi` are zero. The
+lattice solvers need a surface. With them the runner uses the sum of the
+isolated slender-body loads of the bodies (`ventorum.bodies.isolated_loads`).
+These loads are for free air and have no drag, so a result with a height,
+`CD` or `CDi` is refused. The `fourier` solver does not support bodies. The
+report names the method.
 
 ## The case
 

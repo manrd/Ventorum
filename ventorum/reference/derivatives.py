@@ -284,6 +284,7 @@ def alpha_for_cl(
     make_condition: Callable[[float, float], Any],
     settings: Any,
     alpha_grid_deg: Sequence[float] = CL_SWEEP_ALPHA_DEG,
+    solve: Callable[..., Any] | None = None,
 ) -> tuple[float | None, tuple[float, float], Any]:
     """Find the angle of attack where Ventorum gives a lift coefficient.
 
@@ -308,6 +309,10 @@ def alpha_for_cl(
         Solver settings.
     alpha_grid_deg : sequence of float, optional
         Angles of attack of the sweep [deg], in increasing order.
+    solve : callable or None, optional
+        ``solve(aircraft, condition=..., settings=...)`` returns the result
+        of one case, with ``totals``. None (default) uses
+        :func:`ventorum.analyze`.
 
     Returns
     -------
@@ -326,12 +331,13 @@ def alpha_for_cl(
     """
     import ventorum as vt
 
+    solve = vt.analyze if solve is None else solve
     grid = [float(a) for a in alpha_grid_deg]
     sweep_settings = one_mesh_settings(aircraft, settings, [make_condition(a, beta_deg) for a in grid])
 
     def lift(alpha: float) -> float:
         cond = make_condition(alpha, beta_deg)
-        return float(vt.analyze(aircraft.clone(), condition=cond, settings=sweep_settings).totals.CL)
+        return float(solve(aircraft.clone(), condition=cond, settings=sweep_settings).totals.CL)
 
     points = []
     for alpha in grid:
