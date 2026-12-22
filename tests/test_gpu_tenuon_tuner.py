@@ -265,6 +265,7 @@ def test_tuner_stores_the_tenuon_record_in_the_profile(monkeypatch, tmp_path):
     assert saved["settings"]["gpu"]["kernels"] == {"float32": "warp", "float64": "tenuon"}
     prof.reset_profile_cache()
     assert prof.tuned_setting("gpu", "tenuon") == record
+    prof.reset_profile_cache()
 
 
 def test_tuner_grad_vjp_tie_keeps_the_gpu_incumbent(monkeypatch):
