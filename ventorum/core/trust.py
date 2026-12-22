@@ -3011,7 +3011,9 @@ def _lifting_line_height_note(solver: str, quantities: str = _HEIGHT_QUANTITIES)
     pp. 662-670). Near the ground, the lift of a wing moves aft. The change
     of the moment with the height does not include this shift, so each
     result that uses this change is unreliable. The rule applies at every
-    height. The trust of the loads does not use it.
+    height, and also to a wing with a tail: the tail moves the height
+    centre, but the shift of the lift on each surface is still missing. The
+    trust of the loads does not use the rule.
 
     Parameters
     ----------
@@ -3031,8 +3033,8 @@ def _lifting_line_height_note(solver: str, quantities: str = _HEIGHT_QUANTITIES)
     return (
         f"Trust rating UNRELIABLE for {quantities}: a lifting line keeps the lift of each section at its quarter "
         "chord. Near the ground, the lift of a wing moves aft. This shift is missing at every height, so the Irodov "
-        "margin is usually too large (not on the safe side). The ratings of CL and CDi do not change. Use the "
-        "vortex lattice ('vlm')."
+        "margin is usually too large (not on the safe side). A tail moves the height centre, but the shift on each "
+        "surface is still missing. The ratings of CL and CDi do not change. Use the vortex lattice ('vlm')."
     )
 
 

@@ -106,6 +106,19 @@ def test_derivative_matrix_has_the_rating_with_the_height_group(solver):
     assert _ratings(static.notes) == []
 
 
+@pytest.mark.parametrize("solver", LINES)
+def test_a_tail_does_not_remove_the_rating(solver):
+    """A tail moves the height centre, but the margin is still larger than that of the vortex lattice."""
+    condition = _condition()
+    line, lattice = (vt.height_derivatives(_aircraft(tail=True), condition, _settings(name)) for name in (solver, "vlm"))
+    assert line.irodov["x_h_m"] > 0.2
+    assert line.irodov["margin"] > lattice.irodov["margin"] + 0.02
+    note, = _ratings(line.notes)
+    assert "A tail moves the height centre, but the shift on each surface is still missing." in note
+    grid_note, = _ratings(_grid(solver, tail=True).compute_stability_derivatives()["warnings"])
+    assert "A tail moves the height centre" in grid_note
+
+
 def test_numbers_of_the_result_are_not_changed_by_the_rating():
     """The derivative is the central difference of the solver loads: the rating is only a text."""
     aircraft, settings, h = _aircraft(), _settings("linear"), HEIGHTS[0]
