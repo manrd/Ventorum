@@ -551,10 +551,10 @@ a minor version can change a public interface.
 
 ### Changed
 
-- The ground-proximity warning of the vortex lattice says from h/c 0.3
-  (before: from h/c 0.1) what a real thick section does there: at low lift it
-  gains less lift than the sheet of the lattice, or loses lift (Paulson and
-  Kjelgaard, NASA TP-2068, 1982). The viscous coupling with section polars at
+- Below h/c 0.3 (before: only below h/c 0.1), the ground-proximity warning of
+  the vortex lattice says what a real thick section does there. At low lift
+  it gains less lift than the sheet of the lattice, or loses lift (Paulson
+  and Kjelgaard, NASA TP-2068, 1982). The viscous coupling with section polars at
   the strip height gets its own text: the polars include 2D thickness and
   viscous effects, and the three-dimensional viscous flow in the gap is not
   modelled. Loads, trust scores and ratings do not change.
