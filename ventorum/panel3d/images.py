@@ -314,6 +314,23 @@ def check_ground_clearance(
     return min_h
 
 
+def _mirror_cut_edges(cut_edges: np.ndarray, index_map: np.ndarray) -> np.ndarray:
+    """Return the cut edges of a half mesh and their mirror images, shape (2 Nc, 2).
+
+    *index_map* gives the node index of the mirror image of each node. The
+    mirror rows keep the direction of each edge (node b downstream).
+    """
+    cut = np.asarray(cut_edges, dtype=int).reshape(-1, 2)
+    return np.concatenate([cut, index_map[cut]])
+
+
+def _lowest_component(node_comp: np.ndarray, panels: np.ndarray, component: np.ndarray) -> np.ndarray:
+    """Return the lowest component index of the panels at each node, shape (Nn,)."""
+    lowest = np.array(node_comp, copy=True)
+    np.minimum.at(lowest, panels.ravel(), np.repeat(component, panels.shape[1]))
+    return lowest
+
+
 def reconstruct_full_mesh(half_mesh: PanelMesh) -> PanelMesh:
     """Reconstruct full symmetric PanelMesh from a half mesh.
 
@@ -364,7 +381,7 @@ def reconstruct_full_mesh(half_mesh: PanelMesh) -> PanelMesh:
     # n_st - 1 - st (n_st station rows of the component). Other per-panel
     # or per-node arrays are copied to the mirror panels or nodes.
     field_names = {fld.name for fld in dataclasses.fields(half_mesh) if fld.init}
-    known = {"nodes", "panels", "component", "kind", "wake_edges", "half"}
+    known = {"nodes", "panels", "component", "kind", "wake_edges", "half", "cut_edges"}
     extra = {}
     n_half = len(half_mesh.panels)
     comp_half = np.asarray(half_mesh.component, dtype=int).reshape(-1)
@@ -375,6 +392,11 @@ def reconstruct_full_mesh(half_mesh: PanelMesh) -> PanelMesh:
         np.maximum.at(last_panel, panel_array.ravel(), np.repeat(np.arange(n_half), 4))
         used = last_panel >= 0
         node_comp[used] = comp_half[last_panel[used]]
+    if "cut_edges" in field_names and half_mesh.cut_edges is not None:
+        extra["cut_edges"] = _mirror_cut_edges(half_mesh.cut_edges, index_map)
+        # In a wing-body mesh the junction nodes belong to the lifting surface,
+        # the lowest component index: their station is a wing station.
+        node_comp = _lowest_component(node_comp, panel_array, comp_half)
     for name in sorted(field_names - known):
         value = getattr(half_mesh, name)
         if value is None:
@@ -495,13 +517,18 @@ def _reconstruct_full_mesh_reference(half_mesh: PanelMesh) -> PanelMesh:
     # n_st - 1 - st (n_st station rows of the component). Other per-panel
     # or per-node arrays are copied to the mirror panels or nodes.
     field_names = {fld.name for fld in dataclasses.fields(half_mesh) if fld.init}
-    known = {"nodes", "panels", "component", "kind", "wake_edges", "half"}
+    known = {"nodes", "panels", "component", "kind", "wake_edges", "half", "cut_edges"}
     extra = {}
     n_half = len(half_mesh.panels)
     comp_half = np.asarray(half_mesh.component, dtype=int).reshape(-1)
     node_comp = np.zeros(right_n, dtype=int)
     for pi, quad in enumerate(np.asarray(half_mesh.panels, dtype=int)):
         node_comp[quad] = comp_half[pi] if comp_half.size == n_half else 0
+    if "cut_edges" in field_names and half_mesh.cut_edges is not None:
+        extra["cut_edges"] = _mirror_cut_edges(half_mesh.cut_edges, index_map)
+        for pi, quad in enumerate(np.asarray(half_mesh.panels, dtype=int)):
+            for node in quad:
+                node_comp[node] = min(node_comp[node], comp_half[pi])
     for name in sorted(field_names - known):
         value = getattr(half_mesh, name)
         if value is None:

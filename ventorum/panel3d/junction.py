@@ -1,0 +1,738 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Closed wing-body mesh for the 3D panel method.
+
+A wing that passes through a body and the body itself become one closed
+surface. The nodes of the wing root section lie on the exact body surface and
+are nodes of the body mesh, the body has no panel inside the root section, and
+the wing has no root cap. So the internal Dirichlet condition holds in one
+volume, and no panel of one component is inside the other one. Maskew (1987,
+section 4.6) uses this form for the first wing-body case of the report ("the
+wing and body form one complete volume") and does not recommend two separate
+overlapping models.
+
+Envelope
+--------
+:func:`check_junction` accepts one body of revolution with pointed ends, its
+axis parallel to x in the plane y = 0, and one symmetric mid wing without root
+twist, root dihedral or deflected control. The chord line of the root lies on
+the body axis plane, so the trailing-edge node of the root is on the side
+meridian of the body (within about 1e-5 chord for a cambered section, whose
+closed trailing edge the wing mesher puts that near to the chord line). Every
+other contact of a lifting surface and a body is
+refused with its reasons.
+
+Junction curve
+--------------
+Each chord station of the wing gives one line along the span on the upper and
+one on the lower surface. The junction node is the point where this line meets
+the body surface, y^2 + z^2 = r(x)^2 (bisection to round-off). The exposed wing
+starts at the outermost junction node. Its spanwise stations are those of a
+wing with the span of the exposed part, so a strip has the same width as on
+the two exposed halves joined without the body.
+
+Body rings
+----------
+The body has one ring at each chord station of the root section. On such a
+ring the circle is split into an upper and a lower arc that end on the
+junction nodes. The rings of :func:`ventorum.panel3d.body_mesh.mesh_body`
+outside the root chord stay, except next to the wing. The cosine chord stations
+are very close at the leading and trailing edges, so the ring steps outside the
+root chord grow from the end step of the chord stations by a ratio of at most
+``JUNCTION_RING_GROWTH`` until they reach the steps of the body stations. The
+corners of a body table with straight lines between its stations stay in this
+zone. A corner inside the root chord is not kept: the body is cut there by less
+than one chord step.
+
+Jump line
+---------
+Behind the trailing edge the wake of the wing root lies against the body side
+along the meridian z = 0 (measured from the body axis). The doublet of the
+body jumps across this line by the strength of the root wake strip. The mesh
+has a node line there, and ``PanelMesh.cut_edges`` lists its edges from the
+trailing-edge node to the last ring and then on the tail disk to the axis.
+Maskew (1987, sections 3.1.3 and 3.4) ends the neighbour relations of the
+surface gradient "where a wake surface butts up to the fuselage side". The
+wing-body junction line needs no list: the two sides have different panel
+kinds, and the gradient does not use values across a kind boundary.
+
+Published sources
+-----------------
+* Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023, sections
+  3.1.3, 3.4, 3.5 and 4.6 (one closed volume, neighbour relations at a
+  potential jump, the rigid wake line on the fuselage side).
+* Hess, J. L. and Smith, A. M. O., 1967, Calculation of potential flow about
+  arbitrary bodies, Progress in Aeronautical Sciences, Vol. 8, pp. 1-138
+  (panel layout of closed bodies).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+
+import numpy as np
+
+from ventorum.bodies.geometry import SlenderBody, _touching_pairs, validate_body
+from ventorum.core.errors import InputError, ValidityError
+from ventorum.geometry.lattice import _surface_eta, resolve_spacing, surface_reference_line
+from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS, _pointed_ends, _ring_stations, _section_axes
+from ventorum.panel3d.images import reconstruct_full_mesh
+from ventorum.panel3d.mesh import (
+    PanelMesh,
+    _active_controls,
+    _as_coord_list,
+    _check_no_node_displacements,
+    _close_trailing_edge,
+    _resample_section,
+    _target_x,
+    mesh_lifting_surface,
+)
+
+__all__ = ["JUNCTION_RING_GROWTH", "check_junction", "mesh_wing_body"]
+
+#: Largest ratio [-] of two neighbour ring steps of the body next to the root
+#: chord. A smaller ratio gives more rings. validation/panel3d_wing_body.py
+#: measures the effect of the ratio on the loads.
+JUNCTION_RING_GROWTH = 2.0
+
+#: Largest height of the root section over the local body diameter [-]. At
+#: this limit the arc of the body above the section still spans 120 deg, so
+#: the panels around the body keep at least two thirds of their size. A mesh
+#: choice, not a calibrated value.
+_ROOT_HEIGHT_LIMIT = 0.5
+
+#: Tolerance of the mid-wing, root-twist and root-dihedral tests: distance of
+#: the root chord line from the body axis plane over the largest body
+#: diameter [-], and twist [rad].
+_ON_AXIS_TOL = 1e-6
+
+#: Chordwise count [-] of the junction curve in the envelope check.
+_CHECK_N_CHORD = 40
+
+
+class _JunctionScopeError(InputError, ValidityError):
+    """A wing and a body touch outside the released wing-body envelope.
+
+    It is an ``InputError``. It is also a ``ValidityError``, the class of the
+    refusal before the release, so a caller that catches that class still
+    works.
+    """
+
+
+@dataclasses.dataclass(frozen=True)
+class _JunctionCurve:
+    """Junction nodes of the right half wing on the body surface.
+
+    Attributes
+    ----------
+    upper, lower : numpy.ndarray
+        Nodes [m] from the leading to the trailing edge, shape (nc + 1, 3).
+        The first and the last node are common to the two sides.
+    eta_root : float
+        Largest span fraction of the junction nodes [-]: the exposed wing
+        starts there.
+    """
+
+    upper: np.ndarray
+    lower: np.ndarray
+    eta_root: float
+
+
+def _axis_height(body: SlenderBody) -> float:
+    """Return the height z [m] of the straight axis of a body in geometry axes."""
+    offset = 0.0 if body.centerline_z is None else float(body.centerline_z[0])
+    return float(body.position[2]) + offset
+
+
+def _radius_squared(body: SlenderBody, x: np.ndarray) -> np.ndarray:
+    """Return the squared section radius [m^2] at geometry stations x [m], -1 outside the body length."""
+    local = np.asarray(x, dtype=float) - float(body.position[0])
+    x0, x1 = float(body.x[0]), float(body.x[-1])
+    radius = _section_axes(body, np.clip(local, x0, x1))[0]
+    return np.where((local >= x0) & (local <= x1), radius**2, -1.0)
+
+
+def _section_rows(surface, section_coords, xt: np.ndarray):
+    """Return the section stations, chords [m] and closed section ordinates of a wing.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Span fractions of the sections [-] and chords [m], shape (n_sec,),
+        and the upper and lower ordinates in chord units, shape
+        (n_sec, nc + 1). The two sides have common first and last values, as
+        the nodes of the wing mesh.
+    """
+    order = sorted(range(len(surface.sections)), key=lambda i: float(surface.sections[i].y_frac))
+    coords = _as_coord_list(section_coords, len(surface.sections))
+    upper, lower = [], []
+    for i in order:
+        yu, yl = _close_trailing_edge(xt, *_resample_section(coords[i], xt))
+        for end in (0, -1):
+            yu[end] = yl[end] = 0.5 * (yu[end] + yl[end])
+        upper.append(yu)
+        lower.append(yl)
+    fractions = np.array([float(surface.sections[i].y_frac) for i in order])
+    chords = np.array([float(surface.sections[i].chord) for i in order])
+    return fractions, chords, np.vstack(upper), np.vstack(lower)
+
+
+def _junction_curve(surface, section_coords, body: SlenderBody, xt: np.ndarray) -> _JunctionCurve:
+    """Return the points where the chord-station lines of the right half wing meet the body surface.
+
+    The root chord line is on the axis plane of the body (no twist and no
+    dihedral inboard of the junction). The height z of a line is measured
+    from the axis. The junction is the first span fraction where the distance
+    from the axis is larger than the radius.
+
+    Raises
+    ------
+    _RootOutside
+        If a chord station of the centre section is outside the body, or if a
+        line does not leave the body before the tip.
+    """
+    fractions, chords, upper, lower = _section_rows(surface, section_coords, xt)
+    ordinates = np.concatenate([upper, lower], axis=1)
+    xi = np.concatenate([xt, xt])
+    column = np.arange(xi.size)
+    position = np.asarray(surface.position, dtype=float)
+
+    def line(eta):
+        """Return x [m], y [m] and the height over the axis [m] of each line at its span fraction."""
+        i = np.clip(np.searchsorted(fractions, eta, side="right") - 1, 0, fractions.size - 2)
+        t = (eta - fractions[i]) / (fractions[i + 1] - fractions[i])
+        chord = (1.0 - t) * chords[i] + t * chords[i + 1]
+        height = chord * ((1.0 - t) * ordinates[i, column] + t * ordinates[i + 1, column])
+        x_le, y, _ = surface_reference_line(surface, eta)
+        return position[0] + x_le + chord * xi, y, height
+
+    def outside(eta):
+        x, y, height = line(eta)
+        return y**2 + height**2 - _radius_squared(body, x)
+
+    if not np.all(outside(np.zeros(xi.size)) < 0.0):
+        raise _RootOutside("centre")
+    grid = np.unique(np.concatenate([np.linspace(0.0, 1.0, 257), fractions]))
+    values = np.stack([outside(np.full(xi.size, eta)) for eta in grid])
+    first = np.argmax(values > 0.0, axis=0)
+    if not np.all(np.any(values > 0.0, axis=0)):
+        raise _RootOutside("tip")
+    lo, hi = grid[first - 1], grid[first]
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        far = outside(mid) > 0.0
+        lo, hi = np.where(far, lo, mid), np.where(far, mid, hi)
+    eta = 0.5 * (lo + hi)
+    x, _, height = line(eta)
+    side = np.sqrt(np.maximum(_radius_squared(body, x) - height**2, 0.0))
+    points = np.column_stack([x, side, _axis_height(body) + height])
+    n = xt.size
+    return _JunctionCurve(upper=points[:n], lower=points[n:], eta_root=float(np.max(eta)))
+
+
+class _RootOutside(ValueError):
+    """The wing root section has no closed junction curve on the body (the argument names the place)."""
+
+
+def _body_reasons(body: SlenderBody) -> list[str]:
+    """Return the reasons [text] why a body is outside the envelope of the junction."""
+    reasons = []
+    size = max(float(np.max(body.width)), float(np.max(body.height)))
+    if not np.allclose(body.width, body.height, rtol=0.0, atol=_ON_AXIS_TOL * size):
+        reasons.append("the body sections must be circular (equal width and height at every station)")
+    pointed = _pointed_ends(body)
+    blunt = [end for end, is_pointed in zip(("nose", "tail"), pointed) if not is_pointed]
+    if blunt:
+        reasons.append(f"the body must have pointed ends (it has a blunt {' and a blunt '.join(blunt)})")
+    if body.centerline_z is not None and float(np.ptp(body.centerline_z)) > _ON_AXIS_TOL * size:
+        reasons.append("the body axis must be straight (a constant centerline_z)")
+    if any(float(getattr(body, name)) != 0.0 for name in ("roll", "pitch", "yaw")):
+        reasons.append("the body axis must be parallel to x (zero roll, pitch and yaw)")
+    if float(body.position[1]) != 0.0 or bool(body.mirror_y):
+        reasons.append("the body axis must be in the plane y = 0 (position y zero, no mirror)")
+    return reasons
+
+
+def _wing_reasons(surface, body: SlenderBody) -> list[str]:
+    """Return the reasons [text] why a wing is outside the envelope, without the junction curve."""
+    reasons = []
+    size = float(np.max(body.width))
+    if not bool(surface.is_symmetric) or bool(surface.mirror_y):
+        reasons.append("the wing must be one symmetric surface (is_symmetric=True) that passes through the body")
+    height = float(surface.position[2]) + float(surface_reference_line(surface, np.zeros(1))[2][0])
+    offset = height - _axis_height(body)
+    if abs(offset) > _ON_AXIS_TOL * size:
+        reasons.append(f"the wing must be a mid wing: its root chord line is {offset:g} m from the body axis")
+    if _active_controls(surface):
+        reasons.append("the wing must have no deflected control")
+    return reasons
+
+
+def _root_reasons(surface, body: SlenderBody, curve: _JunctionCurve) -> list[str]:
+    """Return the reasons [text] why the root section of a wing is outside the envelope."""
+    reasons = []
+    order = sorted(surface.sections, key=lambda s: float(s.y_frac))
+    fractions = np.array([float(s.y_frac) for s in order])
+    twists = np.array([float(s.twist) for s in order]) + float(surface.incidence)
+    root = curve.eta_root
+    inboard = np.append(fractions[fractions < root], root)
+    twist = np.interp(inboard, fractions, twists)
+    if np.any(np.abs(twist) > _ON_AXIS_TOL):
+        worst = float(twist[np.argmax(np.abs(twist))])
+        reasons.append(
+            f"the wing must have no root twist: the twist with the incidence is {math.degrees(worst):g} deg "
+            f"inboard of or at the body side (span fraction {root:.4g}). Add a section without twist at the "
+            "body side when the twist starts there"
+        )
+    # The first exposed row runs to the next section, so its dihedral counts too.
+    beyond = np.append(inboard, fractions[fractions >= root][:1])
+    height = surface_reference_line(surface, beyond)[2]
+    if np.ptp(np.append(height, surface_reference_line(surface, np.zeros(1))[2])) > _ON_AXIS_TOL * np.max(body.width):
+        reasons.append("the wing must have no root dihedral (from the plane y = 0 to the first section outboard "
+                       "of the body side)")
+    ratio = 0.0
+    for side in (curve.upper, curve.lower):
+        radius = np.sqrt(np.maximum(_radius_squared(body, side[:, 0]), 1e-300))
+        ratio = max(ratio, float(np.max(np.abs(side[:, 2] - _axis_height(body)) / radius)))
+    if ratio > _ROOT_HEIGHT_LIMIT:
+        reasons.append(
+            f"the height of the root section must be at most {_ROOT_HEIGHT_LIMIT:g} of the local body diameter "
+            f"(it is {ratio:.3g})"
+        )
+    return reasons
+
+
+_OUTSIDE_TEXT = {
+    "centre": "the root chord must lie inside the body, behind the nose and ahead of the tail",
+    "tip": "the wing tip must be outside the body",
+}
+
+
+def _geometry_reasons(surface, section_coords, body: SlenderBody) -> list[str]:
+    """Return the reasons [text] why a wing and a body are outside the envelope of the junction."""
+    reasons = _body_reasons(body) + _wing_reasons(surface, body)
+    if reasons:
+        return reasons
+    try:
+        curve = _junction_curve(surface, section_coords, body, _target_x(_CHECK_N_CHORD, "cosine"))
+    except _RootOutside as exc:
+        return [_OUTSIDE_TEXT[exc.args[0]]]
+    return _root_reasons(surface, body, curve)
+
+
+def _refusal(surface, body: SlenderBody, reasons: list[str]) -> _JunctionScopeError:
+    """Return the refusal of a junction with the names of the two components and its reasons."""
+    return _JunctionScopeError(
+        f"Body {body.name!r} and surface {surface.name!r} touch or intersect, and this wing-body junction is "
+        f"outside the envelope of the 3D panel method: {'; '.join(reasons)}. The envelope is one body of "
+        "revolution with pointed ends and one symmetric mid wing without root twist and root dihedral. Change "
+        "the geometry, or move the surface away from the body."
+    )
+
+
+def check_junction(aircraft) -> tuple[int, int] | None:
+    """Find the wing-body junction of an aircraft and check its envelope.
+
+    Parameters
+    ----------
+    aircraft : Aircraft
+        Geometry with lifting surfaces and bodies.
+
+    Returns
+    -------
+    tuple of int or None
+        Indices of the lifting surface and of the body that form the
+        junction, or None when no lifting surface touches a body.
+
+    Raises
+    ------
+    InputError
+        If a lifting surface touches or enters a body outside the envelope.
+        The message names the two components and gives each reason. The error
+        is also a ``ValidityError``.
+    """
+    pairs = _touching_pairs(aircraft)
+    if not pairs:
+        return None
+    from ventorum.airfoil import airfoil
+
+    i, j = pairs[0]
+    surface, body = aircraft.surfaces[i], aircraft.bodies[j]
+    reasons = []
+    if len(aircraft.surfaces) != 1:
+        reasons.append(f"a junction needs exactly one lifting surface (the aircraft has {len(aircraft.surfaces)})")
+    if len(aircraft.bodies) != 1:
+        reasons.append(f"a junction needs exactly one body (the aircraft has {len(aircraft.bodies)})")
+    coords = [np.asarray(airfoil("0012" if sec.shape is None else sec.shape).coords) for sec in surface.sections]
+    reasons.extend(_geometry_reasons(surface, coords, body))
+    if reasons:
+        raise _refusal(surface, body, reasons)
+    return i, j
+
+
+def _geometric_steps(gap: float, step: float, growth: float) -> np.ndarray:
+    """Return the steps [m] that fill *gap* [m] after a step of length *step* [m].
+
+    The steps form a geometric sequence: the smallest count for which a
+    ratio of at most *growth* [-] fills the gap.
+    """
+    count, total = 1, growth
+    while total * step < gap * (1.0 - 1e-12):
+        count += 1
+        total += growth**count
+    powers = np.arange(1, count + 1)
+    lo, hi = 0.0, growth
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if step * float(np.sum(mid**powers)) < gap:
+            lo = mid
+        else:
+            hi = mid
+    steps = hi**powers
+    return steps * (gap / float(np.sum(steps)))
+
+
+def _graded_distances(distance: np.ndarray, keep: np.ndarray, first: float, growth: float) -> np.ndarray:
+    """Return the ring distances [m] from one end of the root chord with a limited growth of the steps.
+
+    The steps grow outward from the end step *first* of the chord stations by
+    a ratio of at most *growth*. They end on the first given station from
+    which the next given station is at most *growth* times the last step
+    away. The given stations beyond it stay, and those before it are replaced
+    by the graded rings. A station with the flag *keep* is never replaced:
+    the graded steps go through it.
+
+    Parameters
+    ----------
+    distance : numpy.ndarray
+        Distances [m] of the given stations from the end of the root chord,
+        increasing, shape (n,).
+    keep : numpy.ndarray
+        True for each station that must stay, shape (n,).
+    first : float
+        End step of the chord stations [m].
+    growth : float
+        Largest ratio of two neighbour steps [-], above 1.
+
+    Returns
+    -------
+    numpy.ndarray
+        Distances [m] of all rings, increasing. A given station nearer than
+        *first* to the root chord is dropped.
+    """
+    far = np.asarray(distance, dtype=float) >= first * (1.0 - 1e-9)
+    given, fixed = np.asarray(distance, dtype=float)[far], np.asarray(keep, dtype=bool)[far]
+    out: list[float] = []
+    here, step = 0.0, float(first)
+    for i, target in enumerate(given):
+        steps = _geometric_steps(float(target) - here, step, growth)
+        last = i + 1 == len(given) or float(given[i + 1] - target) <= growth * steps[-1] * (1.0 + 1e-9)
+        if not (last or fixed[i]):
+            continue
+        out.extend((here + np.cumsum(steps)[:-1]).tolist())
+        out.append(float(target))
+        if last:
+            out.extend(float(v) for v in given[i + 1:])
+            break
+        here, step = float(target), float(steps[-1])
+    return np.asarray(out, dtype=float)
+
+
+def _exposed_stations(surface, eta_root: float, n_span: int, spacing: str | None) -> tuple[np.ndarray, np.ndarray]:
+    """Return the span fractions [-] of the strip edges and control points of the exposed half wing.
+
+    The spacing rule acts on the exposed part: the stations are those of a
+    wing with the sections of the exposed part. The rule keeps a planform
+    kink and a control limit on a strip edge, as on a wing alone.
+    """
+    scale = 1.0 - eta_root
+    order = sorted(surface.sections, key=lambda s: float(s.y_frac))
+    fractions = np.array([float(s.y_frac) for s in order])
+    inner = int(np.searchsorted(fractions, eta_root, side="right")) - 1
+    exposed = surface.clone()
+    root = order[inner].clone()
+    root.chord = float(np.interp(eta_root, fractions, [float(s.chord) for s in order]))
+    root.twist = float(np.interp(eta_root, fractions, [float(s.twist) for s in order]))
+    x_le, _, z_le = (float(v[0]) for v in surface_reference_line(surface, np.array([eta_root])))
+    root.x_le = None if root.x_le is None else x_le
+    root.z_le = None if root.z_le is None else z_le
+    root.y_frac = 0.0
+    sections = [root]
+    for section in order[inner + 1:]:
+        section = section.clone()
+        section.y_frac = (float(section.y_frac) - eta_root) / scale
+        sections.append(section)
+    exposed.sections = sections
+    exposed.semi_span = float(surface.semi_span) * scale
+    controls = []
+    for control in surface.controls:
+        control = control.clone()
+        control.eta_start = max((float(control.eta_start) - eta_root) / scale, 0.0)
+        control.eta_end = (float(control.eta_end) - eta_root) / scale
+        if control.eta_end > 0.0:
+            controls.append(control)
+    exposed.controls = controls
+    rule = surface.spacing if surface.spacing is not None else spacing
+    edges, mids = _surface_eta(exposed, n_span, resolve_spacing(rule, surface, "vlm"))
+    edges = eta_root + scale * np.asarray(edges, dtype=float)
+    edges[0], edges[-1] = eta_root, 1.0
+    return edges, eta_root + scale * np.asarray(mids, dtype=float)
+
+
+def _root_nodes(wing: PanelMesh) -> tuple[np.ndarray, np.ndarray]:
+    """Return the upper and lower root node indices of a half wing, from the leading to the trailing edge."""
+    out = []
+    for side, corner in ((1, 1), (-1, 3)):
+        row = np.flatnonzero((wing.strip == 0) & (wing.side == side))
+        row = row[np.argsort(wing.chord_index[row])]
+        out.append(np.append(wing.panels[row, 0], wing.panels[row[-1], corner]))
+    return out[0], out[1]
+
+
+def _build_wing_body(
+    surface,
+    section_coords,
+    body: SlenderBody,
+    n_chord: int,
+    n_span: int | None,
+    chord_spacing: str,
+    spacing: str | None,
+    n_rings: int,
+    n_circ: int,
+    body_spacing: str,
+    growth: float,
+) -> tuple[PanelMesh, dict]:
+    """Build the right half of the wing-body mesh and its construction data.
+
+    Parameters are those of :func:`mesh_wing_body`.
+
+    Returns
+    -------
+    tuple
+        Half mesh, and a dict with ``eta_e`` and ``eta_mid`` (span fractions
+        of the strip edges and control points of the exposed wing [-]),
+        ``n_wing`` (panels of the half wing [-]) and ``stations`` (local ring
+        stations of the body [m]).
+    """
+    n_chord, n_circ = int(n_chord), int(n_circ)
+    if n_chord < 2:
+        raise InputError(f"A wing-body mesh needs n_chord of at least 2, got {n_chord}.")
+    if n_circ < 4 or n_circ % 4:
+        raise InputError(
+            f"A wing-body mesh needs a body panel count around the body that is a multiple of 4, got {n_circ} "
+            "(panel_body_n_circ): the body needs a node line at the side of the body and at its top and bottom."
+        )
+    if not (math.isfinite(growth) and growth > 1.0):
+        raise ValueError(f"growth must be above 1, got {growth}.")
+    _check_no_node_displacements(surface)
+    validate_body(body)
+    reasons = _geometry_reasons(surface, section_coords, body)
+    if reasons:
+        raise _refusal(surface, body, reasons)
+
+    # The exposed half wing, with its root section moved onto the body surface.
+    curve = _junction_curve(surface, section_coords, body, _target_x(n_chord, chord_spacing))
+    count = (int(surface.n_panels) if surface.n_panels is not None else 20) if n_span is None else int(n_span)
+    eta_e, eta_mid = _exposed_stations(surface, curve.eta_root, count, spacing)
+    wing = mesh_lifting_surface(
+        surface, section_coords, n_chord=n_chord, chord_spacing=chord_spacing, tip="flat", half=True,
+        n_span=count, spacing=spacing, _stations=(eta_e, eta_mid),
+    )
+    nodes = np.array(wing.nodes, dtype=float, copy=True)
+    root_up, root_lo = _root_nodes(wing)
+    nodes[root_up] = curve.upper
+    nodes[root_lo] = curve.lower
+
+    # Ring stations: the body stations outside the root chord, graded from its ends.
+    origin = float(body.position[0])
+    stations, n_nose, n_tail = _ring_stations(body, int(n_rings), n_circ, body_spacing)
+    x_up, x_lo = curve.upper[:, 0] - origin, curve.lower[:, 0] - origin
+    x_le, x_te = float(x_up[0]), float(x_up[-1])
+    step_le = min(float(x_up[1]), float(x_lo[1])) - x_le
+    step_te = x_te - max(float(x_up[-2]), float(x_lo[-2]))
+    if not (stations[n_nose] <= x_le - step_le and stations[-1 - n_tail] >= x_te + step_te):
+        raise _refusal(surface, body, [
+            f"the root chord must lie between the first and the last body station of the ring spacing "
+            f"(local x from {stations[n_nose]:g} m to {stations[-1 - n_tail]:g} m with {int(n_rings)} body rings); "
+            f"it runs from {x_le:g} m to {x_te:g} m"
+        ])
+    # The closure rings stay, and so do the corners of a body with straight lines between its stations.
+    keep = np.isin(stations, body.x) if body.profile == "linear" else np.zeros(stations.size, dtype=bool)
+    keep[:n_nose] = True
+    keep[stations.size - n_tail:] = True
+    fore, aft = stations < x_le, stations > x_te
+    ahead = x_le - _graded_distances((x_le - stations[fore])[::-1], keep[fore][::-1], step_le, growth)[::-1]
+    behind = x_te + _graded_distances(stations[aft] - x_te, keep[aft], step_te, growth)
+
+    # Each ring is a lower and an upper arc from the side of the body (the
+    # junction node inside the root chord) to the bottom and to the top.
+    m = n_circ // 4
+    z_axis = _axis_height(body)
+    parts = [nodes]
+    n_nodes = len(nodes)
+    station_parts = [np.asarray(wing.node_station, dtype=np.int64)]
+    lower_arcs, upper_arcs = [], []
+    fraction = np.arange(1, m + 1) / m
+
+    def add(points, ring: int) -> np.ndarray:
+        """Append nodes [m] of one ring and return their indices."""
+        nonlocal n_nodes
+        points = np.asarray(points, dtype=float).reshape(-1, 3)
+        parts.append(points)
+        station_parts.append(np.full(len(points), ring, dtype=np.int64))
+        n_nodes += len(points)
+        return np.arange(n_nodes - len(points), n_nodes)
+
+    def arc(x: float, start: float, sign: float) -> np.ndarray:
+        """Return the nodes [m] of a quarter arc from the angle *start* [rad] to the plane y = 0."""
+        radius = float(_section_axes(body, np.array([x]))[0][0])
+        angle = start + (0.5 * math.pi - start) * fraction
+        y, z = radius * np.cos(angle), radius * np.sin(angle)
+        y[-1], z[-1] = 0.0, radius
+        return np.column_stack([np.full(m, origin + x), y, z_axis + sign * z])
+
+    def close_ring(ring: int, x_low: float, x_high: float, low: int, high: int) -> None:
+        """Add the two arcs of one ring that start at the nodes *low* and *high*."""
+        for arcs, x, start, sign in ((lower_arcs, x_low, low, -1.0), (upper_arcs, x_high, high, 1.0)):
+            point = nodes[start] if start < len(nodes) else None
+            angle = 0.0 if point is None else math.atan2(sign * (point[2] - z_axis), point[1])
+            arcs.append(np.concatenate([[start], add(arc(x, angle, sign), ring)]))
+
+    def full_ring(ring: int, x: float) -> None:
+        """Add one ring outside the root chord with a node at the side of the body."""
+        radius = float(_section_axes(body, np.array([x]))[0][0])
+        side = int(add([origin + x, radius, z_axis], ring)[0])
+        close_ring(ring, x, x, side, side)
+
+    rings = [*ahead, *(0.5 * (x_up + x_lo)), *behind]
+    for ring, x in enumerate(ahead):
+        full_ring(ring, float(x))
+    for k in range(n_chord + 1):
+        close_ring(len(ahead) + k, float(x_lo[k]), float(x_up[k]), int(root_lo[k]), int(root_up[k]))
+    first_behind = len(ahead) + n_chord + 1
+    for k, x in enumerate(behind):
+        full_ring(first_behind + k, float(x))
+
+    lower, upper = np.stack(lower_arcs), np.stack(upper_arcs)
+    # Corner order of mesh_body: outward normals, from the bottom to the top.
+    low = np.stack([lower[:-1, 1:], lower[:-1, :-1], lower[1:, :-1], lower[1:, 1:]], axis=-1)[:, ::-1]
+    top = np.stack([upper[:-1, :-1], upper[:-1, 1:], upper[1:, 1:], upper[1:, :-1]], axis=-1)
+    skin = np.concatenate([low, top], axis=1).reshape(-1, 4)
+    disks = []
+    centres = []
+    for ring, flip in ((0, True), (len(rings) - 1, False)):
+        centre = int(add([origin + rings[ring], 0.0, z_axis], ring)[0])
+        rim = np.concatenate([lower[ring, ::-1], upper[ring, 1:]])
+        p, q = (rim[1:], rim[:-1]) if flip else (rim[:-1], rim[1:])
+        disks.append(np.column_stack([np.full(len(p), centre), p, q, q]))
+        centres.append(centre)
+    body_panels = np.concatenate([skin, *disks])
+
+    # The jump line: the side nodes behind the trailing edge, then the centre of the tail disk.
+    line = np.concatenate([upper[first_behind - 1:, 0], centres[1:]])
+    n_wing, n_skin, n_body = len(wing.panels), len(skin), len(body_panels)
+    mesh = PanelMesh(
+        nodes=np.vstack(parts),
+        panels=np.concatenate([np.asarray(wing.panels, dtype=np.int64), body_panels]),
+        component=np.concatenate([np.zeros(n_wing, dtype=np.int64), np.ones(n_body, dtype=np.int64)]),
+        kind=np.concatenate([np.asarray(wing.kind), np.full(n_skin, "body"), np.full(n_body - n_skin, "base")]),
+        wake_edges=np.array(wing.wake_edges, dtype=np.int64, copy=True),
+        half=True,
+        tip="flat",
+        strip=np.concatenate([wing.strip, np.full(n_body, -1, dtype=np.int64)]),
+        chord_index=np.concatenate([wing.chord_index, np.full(n_body, -1, dtype=np.int64)]),
+        side=np.concatenate([wing.side, np.zeros(n_body, dtype=np.int64)]),
+        node_station=np.concatenate(station_parts),
+        wake_cp_frac=wing.wake_cp_frac,
+        cut_edges=np.column_stack([line[:-1], line[1:]]).astype(np.int64),
+    )
+    return mesh, {"eta_e": eta_e, "eta_mid": eta_mid, "n_wing": n_wing, "stations": np.asarray(rings, dtype=float)}
+
+
+def _mirror_wing_body(half: PanelMesh) -> PanelMesh:
+    """Return the full wing-body mesh of a half mesh, with the ring number of each body node on both sides."""
+    full = reconstruct_full_mesh(half)
+    wing_nodes = np.zeros(len(full.nodes), dtype=bool)
+    wing_nodes[np.unique(full.panels[full.component == 0])] = True
+    mirrored = np.asarray(half.nodes)[:, 1] != 0.0
+    ring = np.concatenate([half.node_station, half.node_station[mirrored]])
+    full.node_station = np.where(wing_nodes, full.node_station, ring)
+    return full
+
+
+def mesh_wing_body(
+    surface,
+    section_coords,
+    body: SlenderBody,
+    n_chord: int = 40,
+    n_span: int | None = None,
+    *,
+    chord_spacing: str = "cosine",
+    spacing: str | None = None,
+    n_rings: int = BODY_N_RINGS,
+    n_circ: int = BODY_N_CIRC,
+    body_spacing: str = "cosine",
+    half: bool = False,
+    growth: float = JUNCTION_RING_GROWTH,
+) -> PanelMesh:
+    """Build one closed mesh of a mid wing and a body of revolution.
+
+    The wing root section lies on the body surface and its nodes are body
+    nodes (see the module notes). The lifting surface has component 0 and the
+    body component 1. The wing panels come first. A full mesh is the half
+    mesh followed by its mirror image.
+
+    Parameters
+    ----------
+    surface : LiftingSurface
+        Symmetric wing that passes through the body, defined from the plane
+        y = 0 to the tip [m, rad]. Only its exposed part gets panels.
+    section_coords : numpy.ndarray or list of numpy.ndarray
+        Unit-chord Selig coordinates of all sections or of each section, as
+        for :func:`ventorum.panel3d.mesh.mesh_lifting_surface` [-].
+    body : SlenderBody
+        Body of revolution with pointed ends [m].
+    n_chord : int
+        Chordwise panels per surface (upper and lower) [-], at least 2.
+    n_span : int or None
+        Spanwise panels of each exposed half wing [-]. None uses the value of
+        the surface when set, else 20.
+    chord_spacing : str
+        "cosine" (default) or "uniform" in x.
+    spacing : str or None
+        Spanwise spacing rule of the exposed half wing. None uses the
+        spacing of the surface when set, else the solver default.
+    n_rings : int
+        Axial base intervals of the body [-], as in
+        :func:`ventorum.panel3d.body_mesh.mesh_body`. The rings at the root
+        chord stations and the graded rings come in addition.
+    n_circ : int
+        Panels around the body [-], a multiple of 4.
+    body_spacing : str
+        Axial distribution of the body stations, "cosine" (default) or
+        "uniform".
+    half : bool
+        True keeps the right half, open on the plane y = 0.
+    growth : float
+        Largest ratio of two neighbour ring steps next to the root chord
+        [-], above 1.
+
+    Returns
+    -------
+    PanelMesh
+        Closed mesh with outward panels, the wake edges of the wing and the
+        jump lines ``cut_edges`` of the body.
+
+    Raises
+    ------
+    InputError
+        If the geometry is outside the envelope of :func:`check_junction`, or
+        for a panel count that the junction cannot use.
+    ValueError
+        For another bad count, spacing or ratio.
+    """
+    mesh, _ = _build_wing_body(
+        surface, section_coords, body, n_chord, n_span, chord_spacing, spacing, n_rings, n_circ, body_spacing,
+        float(growth),
+    )
+    return mesh if half else _mirror_wing_body(mesh)
