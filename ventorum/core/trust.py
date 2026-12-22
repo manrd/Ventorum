@@ -327,6 +327,27 @@ _PANEL3D_BODY_GROUND_NOTE = (
     "at most MODERATE."
 )
 
+#: Body incidence limits [deg] of a 3D panel result with bodies. The
+#: incidence of a body is the angle between its axis (nose to tail) and the
+#: free stream (alpha and beta with the body attitude). From the first limit
+#: the result gets a warning, from the second the rating is one band lower,
+#: and from the third it is also at most LOW. The panel solve has no viscous
+#: cross-flow force: a real inclined body gets a normal force from its
+#: separated cross flow that the potential-flow solve does not give (Allen
+#: and Perkins 1951, NACA Report 1048). An owner rule, not calibrated.
+PANEL3D_BODY_INCIDENCE_DEG = (10.0, 15.0, 20.0)
+
+#: Trust warning of a body at incidence [-]. The placeholder takes the bodies
+#: and their incidences.
+_PANEL3D_BODY_INCIDENCE_WARNING = (
+    "Body at incidence: {parts} to the free stream (" + f"{PANEL3D_BODY_INCIDENCE_DEG[0]:g}"
+    + " deg or more). The panel solve has no viscous cross-flow force: a real inclined body gets a "
+    "normal force from its separated cross flow that the potential-flow solve does not give (Allen "
+    "and Perkins (1951), NACA Report 1048). From " + f"{PANEL3D_BODY_INCIDENCE_DEG[1]:g}"
+    + " deg the rating is one band lower; from " + f"{PANEL3D_BODY_INCIDENCE_DEG[2]:g}"
+    + " deg it is also at most LOW."
+)
+
 #: Trust note of a 3D panel solve with bodies when the mesh-error study is
 #: requested [-].
 PANEL3D_BODY_MESH_NOTE = (
@@ -1991,6 +2012,30 @@ def panel3d_body_checks(
             )
             recommendations.append("Reduce n_panels, n_chord or the number of body stations.")
     return penalties, warnings, recommendations
+
+
+def _body_incidences(mesh_stats: dict | None, condition: FlightCondition | None) -> list[tuple[str, float]]:
+    """Return the name and the incidence [deg] of each body of the mesh statistics.
+
+    The incidence is the angle between the body axis (``axis`` of each
+    ``body_meshes`` entry, nose to tail, geometry axes) and the free-stream
+    direction of *condition* (:func:`ventorum.aero.system.freestream_direction`).
+    Entries without an axis and a missing condition give no value.
+    """
+    if not mesh_stats or condition is None:
+        return []
+    entries = [info for info in mesh_stats.get("body_meshes") or [] if info.get("axis") is not None]
+    if not entries:
+        return []
+    from ventorum.aero.system import freestream_direction
+
+    stream = freestream_direction(float(condition.alpha), float(getattr(condition, "beta", 0.0) or 0.0))
+    out = []
+    for info in entries:
+        axis = np.asarray(info["axis"], dtype=float)
+        cosine = float(np.dot(axis, stream) / max(float(np.linalg.norm(axis)), 1e-300))
+        out.append((str(info.get("name", "Body")), math.degrees(math.acos(min(1.0, max(-1.0, cosine))))))
+    return out
 
 
 def panel3d_mesh_checks(
@@ -5002,6 +5047,20 @@ def _evaluate_aerodynamic_trust_case(
         score = _lower_rating_one_step(score, penalties, "two_solution_rating")
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)
+    # Body incidence (owner rule; no viscous cross-flow force, Allen and Perkins 1951).
+    incidences = _body_incidences(mesh_stats, condition) if solver in ("panel3d", "3dp") else []
+    inclined = [(name, angle) for name, angle in incidences if angle >= PANEL3D_BODY_INCIDENCE_DEG[0]]
+    if inclined:
+        parts = ", ".join(f"body {name!r} is at {angle:.1f} deg" for name, angle in inclined)
+        warnings.append(_PANEL3D_BODY_INCIDENCE_WARNING.format(parts=parts))
+        largest = max(angle for _, angle in inclined)
+        start = score
+        if largest >= PANEL3D_BODY_INCIDENCE_DEG[1]:
+            score = _lower_rating_one_step(score, {}, "body_incidence")
+        if largest >= PANEL3D_BODY_INCIDENCE_DEG[2]:
+            score = min(score, RATING_SCORE_LOW)
+        if score < start:
+            penalties["body_incidence"] = start - score
     if score >= RATING_SCORE_HIGH:
         rating = "HIGH"
     elif score >= RATING_SCORE_MODERATE:

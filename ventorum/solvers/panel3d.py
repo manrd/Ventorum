@@ -1489,6 +1489,7 @@ def _build_geometry(
         if base_rings is None:
             base_rings = int(np.unique(node_station).size)
         nose_pointed, tail_pointed = _pointed_ends(body)
+        _, body_axes = body._frame()
         info = {
             "name": body.name,
             "n_panels": int(full_panels),
@@ -1498,6 +1499,8 @@ def _build_geometry(
             # Ends that the mesh closes with a flat disk at the end section.
             "blunt_ends": [end for end, pointed in (("nose", nose_pointed), ("tail", tail_pointed))
                            if not pointed],
+            # Unit vector of the body axis (nose to tail) in geometry axes [-].
+            "axis": [float(value) for value in body_axes[:, 0]],
         }
         if info["n_rings"] < BODY_N_RINGS or info["n_circ"] < BODY_N_CIRC:
             try:

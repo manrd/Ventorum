@@ -974,6 +974,68 @@ def test_body_alone_ground_effect_uses_largest_diameter():
     assert far.totals.trust.rating == "MODERATE"
 
 
+def _incidence_warnings(trust) -> list[str]:
+    """Return the body incidence warnings of a trust score."""
+    return [msg for msg in trust.warnings if msg.startswith("Body at incidence")]
+
+
+def test_body_incidence_rule_warns_then_lowers_the_rating():
+    """A body alone: warning from 10 deg, one band lower from 15 deg, at most LOW from 20 deg."""
+    from ventorum.core.trust import PANEL3D_BODY_INCIDENCE_DEG
+
+    assert tuple(PANEL3D_BODY_INCIDENCE_DEG) == (10.0, 15.0, 20.0)
+    ac = _aircraft([], [_body()], **_body_references())
+    base = vt.analyze(ac, condition=_condition(), settings=_settings()).totals.trust
+    assert base.rating == "HIGH" and _incidence_warnings(base) == []
+    expected = {9.0: (None, "HIGH"), 12.0: (None, "HIGH"), 16.0: (0.65, "MODERATE"), 22.0: (0.40, "LOW")}
+    for alpha_deg, (score, rating) in expected.items():
+        trust = vt.analyze(ac, condition=_condition(alpha=math.radians(alpha_deg)), settings=_settings()).totals.trust
+        warned = _incidence_warnings(trust)
+        assert trust.rating == rating, (alpha_deg, trust.score)
+        if alpha_deg < 10.0:
+            assert warned == []
+            assert "body_incidence" not in trust.factors
+            continue
+        assert len(warned) == 1
+        assert f"{alpha_deg:.1f} deg" in warned[0] and "'Fuselage'" in warned[0]
+        assert "viscous cross-flow" in warned[0] and "Allen and Perkins (1951)" in warned[0]
+        if score is None:
+            assert "body_incidence" not in trust.factors
+            assert trust.score == pytest.approx(base.score, abs=1e-12)
+        else:
+            assert trust.score == pytest.approx(score, abs=1e-12)
+            assert trust.factors["body_incidence"] == pytest.approx(base.score - score, abs=1e-12)
+
+
+def test_body_incidence_uses_sideslip_and_body_pitch_and_lowers_a_moderate_or_low_rating():
+    """The incidence is the angle of the body axis to the free stream; the rule also lowers lower ratings."""
+    ac = _aircraft([], [_body()], **_body_references())
+    slip = vt.analyze(ac, condition=_condition(alpha=0.0, beta=math.radians(16.0)), settings=_settings())
+    assert len(_incidence_warnings(slip.totals.trust)) == 1
+    assert "16.0 deg" in _incidence_warnings(slip.totals.trust)[0]
+    assert "body_incidence" in slip.totals.trust.factors
+    pitched = _aircraft([], [_body(pitch=math.radians(12.0))], **_body_references())
+    nose_up = vt.analyze(pitched, condition=_condition(), settings=_settings())
+    assert "16.0 deg" in _incidence_warnings(nose_up.totals.trust)[0]
+    assert nose_up.totals.trust.rating == "MODERATE"
+    # A MODERATE result (body in ground effect) drops to LOW from 15 deg.
+    ground = vt.analyze(ac, condition=_condition(alpha=math.radians(16.0), h=2.0), settings=_settings())
+    assert ground.totals.trust.rating == "LOW"
+    assert ground.totals.trust.score == pytest.approx(0.40, abs=1e-12)
+    # A LOW result (blunt base) drops to UNRELIABLE from 15 deg.
+    blunt = Aircraft(name="A", surfaces=[], bodies=[_blunt_base_body()], S_ref=math.pi / 4.0, b_ref=1.0,
+                     c_ref=6.0, ref_point=np.array([3.0, 0.0, 0.0]))
+    low = vt.analyze(blunt, condition=_condition(alpha=math.radians(16.0)), settings=_settings())
+    assert low.totals.trust.rating == "UNRELIABLE"
+    # A wing with a body at incidence gets the warning too.
+    both = vt.analyze(_aircraft([_wing(z=1.5)], [_body()]), condition=_condition(alpha=math.radians(12.0)),
+                      settings=_settings(n_panels=8, n_chord=8))
+    assert len(_incidence_warnings(both.totals.trust)) == 1
+    wing = vt.analyze(_aircraft([_wing(z=1.5)], []), condition=_condition(alpha=math.radians(12.0)),
+                      settings=_settings(n_panels=8, n_chord=8))
+    assert _incidence_warnings(wing.totals.trust) == []
+
+
 def _body_ground_notes(trust) -> list[str]:
     """Return the body ground notes of a trust score."""
     return [msg for msg in trust.warnings if msg.startswith("Body in ground effect")]
