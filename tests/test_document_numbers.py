@@ -305,6 +305,8 @@ _TYPED_MEASUREMENT = (
     r"median of \d",
     r"\d+(\.\d+)? ms\b",
     r"\d+(\.\d+)? s (with|instead|against|and)\b",
+    r"about \d+(\.\d+)? s\b",
+    r"[Vv]alues are (about )?\d(\.\d+)?e-\d+",
     r"\d+(\.\d+)? (to \d+(\.\d+)? )?times (in wall time|slower|faster|longer|on a)",
     r"\d+ % (to \d+ % )?(longer|faster|slower)",
     r"\d+(\.\d+)? MiB (with|without|per process|peak)",
@@ -313,9 +315,10 @@ _TYPED_MEASUREMENT = (
 )
 
 
-@pytest.mark.parametrize("page", ["user/performance_limits", "user/solvers"])
+@pytest.mark.parametrize("page", ["user/performance_limits", "user/solvers", "user/how_to_gpu", "user/how_to_panel3d",
+                                  "user/how_to_backends", "user/how_to_tune", "user/installation"])
 def test_user_pages_type_no_measured_numbers(page):
-    """The performance limits and solver pages give no measured number typed by hand.
+    """These user pages give no measured number typed by hand.
 
     The owner decided that a measured time, speed ratio, memory peak or
     round-off value on these pages is produced by a script or removed. The
