@@ -1484,7 +1484,11 @@ def _build_geometry(
                 f"{PANEL3D_BODY_PANEL_CAP} panels. {suggestion}"
             )
         node_station = np.asarray(sub.node_station, dtype=np.int64)
-        base_count = int(np.sum(np.asarray(sub.kind) == "base"))
+        # Each end disk closes with one fan of triangles (one per circumferential panel);
+        # the base rings of a blunt end are quadrilaterals.
+        sub_panels_array = np.asarray(sub.panels)
+        base_count = int(np.sum((np.asarray(sub.kind) == "base")
+                                & (sub_panels_array[:, 2] == sub_panels_array[:, 3])))
         base_rings = _base_rings_from_mesh(body, sub)
         if base_rings is None:
             base_rings = int(np.unique(node_station).size)

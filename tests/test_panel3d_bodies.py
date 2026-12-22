@@ -1161,7 +1161,9 @@ def test_body_alone_with_a_blunt_end_is_rated_low_or_below(name, body, ends):
     """A body alone with a blunt end (flat nose or base disk) is LOW or below and gets the warning."""
     ac = Aircraft(name="A", surfaces=[], bodies=[body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0,
                   ref_point=np.array([3.0, 0.0, 0.0]))
-    result = vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    # 24 x 24: a body with two base disks of the default 32 x 32 mesh is above the 2000-panel cap.
+    settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=24, panel_body_n_circ=24)
+    result = vt.analyze(ac, condition=_condition(), settings=settings)
     trust = result.totals.trust
     assert result.details["mesh_stats"]["body_meshes"][0]["blunt_ends"] == ends
     assert trust.rating in ("LOW", "UNRELIABLE")
@@ -1449,7 +1451,9 @@ def test_body_alone_ground_effect_uses_the_largest_diameter_of_an_elliptic_body(
         [], [body], S_ref=math.pi / 4.0 * 1.5 * 0.6, b_ref=1.5, c_ref=6.0,
         ref_point=np.array([3.0, 0.0, 0.0]),
     )
-    result = vt.analyze(ac, condition=_condition(alpha=0.0, h=0.5), settings=_settings())
+    # 24 x 24: the two base disks of the default 32 x 32 mesh are above the 2000-panel cap.
+    result = vt.analyze(ac, condition=_condition(alpha=0.0, h=0.5),
+                        settings=_settings(panel_body_n_rings=24, panel_body_n_circ=24))
     assert result.details["h_min"] == pytest.approx(0.2, abs=1e-12)
     trust = result.totals.trust
     # h_min / D = 0.2 / 1.5 = 0.133; with the smaller height 0.6 the ratio

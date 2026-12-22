@@ -220,10 +220,11 @@ def test_body_mesh_blunt_base_kind_and_area():
     assert info["outward"]
     assert info["volume"] == pytest.approx(body.volume(), rel=2e-2)
     base = mesh.kind == "base"
-    assert np.sum(base) == 2 * 32
+    # Each blunt end has max(8, 10 // 2) = 8 base rings of 32 panels.
+    assert np.sum(base) == 2 * 8 * 32
     base_area = np.sum(_panel_geometry_batch(mesh.nodes[mesh.panels[base]])[0])
-    # The fan covers the inscribed polygon of the ring, so it is smaller than
-    # the exact ellipse by the equal-arc discretization (0.7 % here).
+    # The base disk covers the inscribed polygon of the ring, so it is smaller
+    # than the exact ellipse by the equal-arc discretization (0.7 % here).
     assert base_area == pytest.approx(2 * body.base_area(), rel=1e-2)
 
 
@@ -514,3 +515,100 @@ def test_mesh_aircraft_refuses_touching_bodies():
     assert "PodB" in str(exc.value)
     clear = mesh_aircraft(Aircraft(name="A", surfaces=[], bodies=[first, _fuselage(name="PodB", y=1.5)]), [])
     assert np.unique(clear.component).size == 2
+
+
+def _blunt_base_body() -> SlenderBody:
+    """Return the blunt-base body: conical nose to 1 m, cylinder to 6 m, diameter 1 m, flat base."""
+    return SlenderBody(x=[0.0, 1.0, 6.0], width=[0.0, 1.0, 1.0], height=[0.0, 1.0, 1.0])
+
+
+def _base_ring_radii(mesh, x_end: float) -> np.ndarray:
+    """Return the sorted distinct radii [m] of the nodes on the end plane x = x_end."""
+    nodes = np.asarray(mesh.nodes)
+    on_plane = np.abs(nodes[:, 0] - x_end) < 1e-12
+    radii = np.hypot(nodes[on_plane, 1], nodes[on_plane, 2])
+    return np.unique(np.round(radii, 12))
+
+
+@pytest.mark.parametrize(("n_rings", "n_base"), [(32, 16), (24, 12), (4, 8), (8, 8)])
+def test_blunt_end_base_disk_has_rings_clustered_at_the_rim(n_rings, n_base):
+    """A blunt end is closed by base rings at r/R = cos(pi i / (2 n_base)); a pointed end keeps its small fan."""
+    from ventorum.panel3d.body_mesh import BODY_MIN_BASE_RINGS
+
+    assert BODY_MIN_BASE_RINGS == 8
+    body = _blunt_base_body()
+    mesh = mesh_body(body, n_rings=n_rings, n_circ=32)
+    info = check_mesh(mesh)
+    assert info["watertight"] and info["outward"] and info["valid_panels"]
+    assert info["volume"] == pytest.approx(body.volume(), rel=2e-2)
+    radii = _base_ring_radii(mesh, 6.0)
+    expected = 0.5 * np.cos(0.5 * np.pi * np.arange(n_base) / n_base)
+    np.testing.assert_allclose(np.sort(radii[radii > 0.0]), np.sort(expected), rtol=0.0, atol=1e-12)
+    assert radii[0] == 0.0
+    base = mesh.kind == "base"
+    tail = base & (mesh.nodes[mesh.panels[:, 0], 0] > 5.0)
+    triangles = mesh.panels[:, 2] == mesh.panels[:, 3]
+    assert int(np.sum(tail)) == n_base * 32
+    assert int(np.sum(tail & triangles)) == 32
+    # The pointed nose keeps one small fan of 32 triangles.
+    assert int(np.sum(base & ~tail)) == 32
+    assert bool(np.all(triangles[base & ~tail]))
+    # The base disk is flat: the total base area is the area of the rim polygon.
+    area = _panel_geometry_batch(mesh.nodes[mesh.panels[tail]])[0]
+    rim = 0.5 * 32 * 0.25 * np.sin(2.0 * np.pi / 32)
+    assert float(np.sum(area)) == pytest.approx(rim, rel=1e-12)
+    half = mesh_body(body, n_rings=n_rings, n_circ=32, half=True)
+    assert int(np.sum((half.kind == "base") & (half.nodes[half.panels[:, 0], 0] > 5.0))) == n_base * 16
+
+
+def _ring_mean_cp(solver, result, x_end: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return the ring radii [m] and the mean Cp [-] of the base panels of the end plane, centre first."""
+    centroids = solver.centroids
+    kind = np.asarray(solver.mesh.kind)
+    on_base = (kind == "base") & (np.abs(centroids[:, 0] - x_end) < 1e-9)
+    radius = np.round(np.hypot(centroids[on_base, 1], centroids[on_base, 2]), 9)
+    cp = np.asarray(result.cp)[on_base]
+    rings = np.unique(radius)
+    return rings, np.array([np.mean(cp[radius == r]) for r in rings])
+
+
+def test_blunt_base_attached_flow_has_stagnation_at_the_centre_and_cp_falling_toward_the_rim():
+    """At alpha 0 the base-centre Cp is within 0.01 of +1 and the ring Cp falls monotonically to the ring next to the rim.
+
+    The thin rim ring (about 1 % of the base area at the default counts)
+    keeps a Cp near +1 in every measured mesh: the surface gradient cuts the
+    rim, and the flow at the convex rim corner is singular. The test checks
+    the rings inside it and the small area of the rim ring.
+    """
+    body = _blunt_base_body()
+    solver, result = _solve(mesh_body(body, half=True), body, alpha=0.0)
+    rings, cp = _ring_mean_cp(solver, result, 6.0)
+    print(f"blunt base ring Cp at alpha 0, centre to rim: {np.round(cp, 3)}")
+    assert len(rings) >= 8
+    assert abs(cp[0] - 1.0) <= 0.01
+    assert bool(np.all(np.diff(cp[:-1]) < 0.0)), cp
+    assert cp[-2] < -1.0
+    centroids = solver.centroids
+    kind = np.asarray(solver.mesh.kind)
+    on_base = (kind == "base") & (np.abs(centroids[:, 0] - 6.0) < 1e-9)
+    radius = np.round(np.hypot(centroids[:, 1], centroids[:, 2]), 9)
+    rim = on_base & (radius == rings[-1])
+    assert float(np.sum(solver.areas[rim]) / np.sum(solver.areas[on_base])) < 0.02
+
+
+@pytest.mark.slow
+def test_blunt_base_force_falls_when_the_side_and_the_base_are_refined_together():
+    """d'Alembert trend: |CD_pressure| (alpha 0) and |CN| (alpha 4 deg) fall over three meshes."""
+    body = _blunt_base_body()
+    drag, normal = [], []
+    for n in (24, 32, 40):
+        mesh = mesh_body(body, n_rings=n, n_circ=n, half=True)
+        solver, zero = _solve(mesh, body, alpha=0.0)
+        four = solver.solve(FlightCondition(V_inf=_V_INF, alpha=_ALPHA, rho=1.225))
+        drag.append(abs(zero.CD_pressure))
+        normal.append(abs(four.CL * math.cos(_ALPHA) + four.CD_pressure * math.sin(_ALPHA)))
+    print(f"blunt base |CD_pressure| (24, 32, 40): {drag}; |CN|: {normal}")
+    for values in (drag, normal):
+        assert values[0] > values[1] > values[2]
+        order = math.log(values[0] / values[2]) / math.log(40.0 / 24.0)
+        assert order > 0.2
