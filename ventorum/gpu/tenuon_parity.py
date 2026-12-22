@@ -7,8 +7,8 @@ and compares the Tenuon results with the Ventorum numpy reference kernels
 report with the largest error of every case, the tolerance table and the
 capability set of the installed Tenuon build. :func:`record_tenuon_parity`
 writes the report summary into the machine profile (keys ``gpu.tenuon`` of
-schema 4); the GPU kernel choice accepts Tenuon only with an ok record of the
-installed capability set and the current GPU.
+schema 4 and later); the GPU kernel choice accepts Tenuon only with an ok
+record of the installed capability set and the current GPU.
 """
 
 from __future__ import annotations
@@ -672,11 +672,11 @@ def parity_record(report: dict) -> dict:
 def record_tenuon_parity(report: dict) -> dict:
     """Write the parity summary of *report* into the machine profile and return the record.
 
-    The record goes to ``settings.gpu.tenuon`` (schema 4). It holds the
-    parity result, the version, the GPU name, the capability set, the
+    The record goes to ``settings.gpu.tenuon`` (schema 4 and later). It holds
+    the parity result, the version, the GPU name, the capability set, the
     tolerances, the worst errors, the family results, the errors and the run
     time. An existing profile of this machine keeps its other keys; without
-    one a minimal schema 4 profile of this machine is written.
+    one a minimal profile of the current schema of this machine is written.
     """
     from ventorum.hardware import profile as prof
     from ventorum.hardware.detector import get_machine_fingerprint

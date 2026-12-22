@@ -28,19 +28,22 @@ from pathlib import Path
 from typing import Any
 
 PROFILE_FILENAME = "machine_profile.json"
-SCHEMA_VERSION = 4
-ACCEPTED_SCHEMAS = (2, 3, SCHEMA_VERSION)
-# Schemas 2 and 3 still load. Schema 4 adds the GPU ``panel3d`` cost model,
-# per precision, and the optional ``gpu.tenuon`` parity record (the Tenuon
-# capability set, GPU name, tolerances, worst errors and family results of
-# the machine parity check; a missing, stale or failed record keeps Tenuon
-# unselected). Without that entry the panel method uses its fixed default
-# crossover. Schema 2 lacks the keys of schema 3 (the GPU
+SCHEMA_VERSION = 5
+ACCEPTED_SCHEMAS = (2, 3, 4, SCHEMA_VERSION)
+# Schemas 2, 3 and 4 still load. Schema 4 adds the GPU ``panel3d`` cost
+# model, per precision, and the optional ``gpu.tenuon`` parity record (the
+# Tenuon capability set, GPU name, tolerances, worst errors and family
+# results of the machine parity check; a missing, stale or failed record
+# keeps Tenuon unselected). Without that entry the panel method uses its
+# fixed default crossover. Schema 2 lacks the keys of schema 3 (the GPU
 # thresholds ``min_work`` and ``min_cases``, ``chunk_mib`` per path and
 # ``batch_threads`` per solver family and size class); readers use built-in
 # defaults for them. A schema-3 profile with the old flat ``batch_threads``
 # form (per size class, without the family) still loads; the reader ignores
-# that form and uses all cores.
+# that form and uses all cores. Schema 5 stores the GPU kernel backend
+# choice per precision (``settings.gpu.kernels.<precision>``); a schema-4
+# scalar choice still loads (warp and torch for both precisions, and tenuon
+# for float64 only).
 
 # Case classes by the number of panels of the lattice.
 SIZE_CLASSES = ("small", "medium", "large")
@@ -180,6 +183,44 @@ def active_profile() -> dict[str, Any] | None:
             RuntimeWarning, stacklevel=2,
         )
     return data
+
+
+def tuned_gpu_kernels(precision: str, tuned: Any) -> str | None:
+    """Return the tuned GPU kernel backend for *precision* from the profile entry *tuned*, or None.
+
+    Schema 5 stores ``settings.gpu.kernels`` as a mapping from the precision
+    (``"float32"`` or ``"float64"``) to a backend name. A schema-4 scalar
+    entry still loads: ``"warp"`` and ``"torch"`` apply to both precisions,
+    and ``"tenuon"`` applies to float64 only. A float32 run never selects
+    Tenuon from the tuned profile entry.
+
+    Parameters
+    ----------
+    precision : str
+        GPU precision (``"float32"`` or ``"float64"``).
+    tuned : Any
+        Value of ``settings.gpu.kernels`` of the machine profile.
+
+    Returns
+    -------
+    str or None
+        ``"warp"``, ``"torch"`` or ``"tenuon"``, or None when there is no
+        valid choice for *precision*.
+    """
+    if isinstance(tuned, dict):
+        value = tuned.get(precision)
+    elif isinstance(tuned, str):
+        value = tuned
+    else:
+        return None
+    if value not in ("warp", "torch", "tenuon"):
+        return None
+    if value == "tenuon" and precision != "float64":
+        return None
+    if value == "tenuon" and isinstance(tuned, str):
+        # The old scalar form came from one timing run; use it for float64 only.
+        return "tenuon"
+    return value
 
 
 def tuned_setting(*keys: str, default: Any = None) -> Any:

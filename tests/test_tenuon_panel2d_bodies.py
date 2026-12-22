@@ -106,7 +106,9 @@ def test_tuned_tenuon_choice_does_not_switch_panel2d_and_bodies(monkeypatch):
 
     def fake(*keys, default=None):
         if keys == ("gpu", "kernels"):
-            return "tenuon"
+            return {"float32": "warp", "float64": "tenuon"}
+        if keys == ("gpu", "precision"):
+            return "float64"
         if keys == ("gpu", "tenuon"):
             return record
         return real(*keys, default=default)

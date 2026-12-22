@@ -49,9 +49,11 @@ Warp, CUDA only) or ``"torch"`` (PyTorch tensor code, any PyTorch GPU).
 ``VENTORUM_GPU_KERNELS``) selects ``"auto"`` (default), ``"warp"``,
 ``"torch"`` or ``"tenuon"``. A manual ``"tenuon"`` selection through the
 environment variable runs the parity check on first use, as
-:func:`set_kernel_backend` does. With ``"auto"``, the backend is the one that the tuner stored
-in the machine profile (key ``"gpu"``, ``"kernels"``) when it can run, else
-Warp when Warp has a CUDA device, else PyTorch. A family that has no
+:func:`set_kernel_backend` does. With ``"auto"``, the backend is the one
+that the tuner stored in the machine profile for the current precision
+(key ``"gpu"``, ``"kernels"``, one entry per precision) when it can run,
+else Warp when Warp has a CUDA device, else PyTorch. A tuned float32 entry
+never selects Tenuon. A family that has no
 kernels in the selected backend uses the other backend, and a family that
 has no kernels in a backend that can run stays on the CPU (see
 :data:`TORCH_FAMILIES` and :func:`has_kernels`).
@@ -781,9 +783,9 @@ def _preferred_backend() -> str | None:
         if _kernels == "warp" and not warp_available():
             return "torch"
         return _kernels
-    from ventorum.hardware.profile import tuned_setting
+    from ventorum.hardware.profile import tuned_gpu_kernels, tuned_setting
 
-    tuned = tuned_setting("gpu", "kernels", default=None)
+    tuned = tuned_gpu_kernels(get_precision(), tuned_setting("gpu", "kernels", default=None))
     if tuned == "tenuon":
         ok, _, _ = _tenuon_record_status()
         if ok:

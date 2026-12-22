@@ -218,10 +218,10 @@ def _capable(tenuon_env, monkeypatch):
 
 
 def test_tuned_tenuon_needs_a_valid_parity_record(tenuon_env, monkeypatch):
-    """A tuned Tenuon choice is used only with an ok record of the same capability set and GPU."""
+    """A tuned Tenuon choice is used only at float64 and with an ok record of the same capability set and GPU."""
     meta = _capable(tenuon_env, monkeypatch)
     monkeypatch.setattr(gpu, "warp_available", lambda: True)
-    tenuon_env["gpu"] = {"kernels": "tenuon"}
+    tenuon_env["gpu"] = {"precision": "float64", "kernels": {"float64": "tenuon", "float32": "warp"}}
     # No record: Warp (the other backend that can run) stays chosen.
     assert gpu.kernel_backend("lattice") == "warp"
     # Failed parity record: never chosen.
@@ -244,11 +244,40 @@ def test_tuned_tenuon_needs_a_valid_parity_record(tenuon_env, monkeypatch):
     assert gpu.kernel_backend("ring") == "warp"
 
 
-def test_tuned_tenuon_choice_does_not_select_manual_only_families(tenuon_env, monkeypatch):
-    """A tuned Tenuon choice leaves the manual-only 2D panel and body families off."""
+def test_tuned_gpu_kernels_are_per_precision_and_float32_never_selects_tenuon(tenuon_env, monkeypatch):
+    """The choice is per precision; float32 never selects Tenuon from the tuned profile."""
     meta = _capable(tenuon_env, monkeypatch)
     monkeypatch.setattr(gpu, "warp_available", lambda: True)
-    tenuon_env["gpu"] = {"kernels": "tenuon", "tenuon": _valid_record(meta)}
+    tenuon_env["gpu"] = {"precision": "float32",
+                         "kernels": {"float32": "torch", "float64": "tenuon"},
+                         "tenuon": _valid_record(meta)}
+    assert gpu.kernel_backend("lattice") == "torch"
+    tenuon_env["gpu"]["precision"] = "float64"
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    # Even a profile entry that names tenuon for float32 does not select it there.
+    tenuon_env["gpu"] = {"precision": "float32",
+                         "kernels": {"float32": "tenuon", "float64": "tenuon"},
+                         "tenuon": _valid_record(meta)}
+    assert gpu.kernel_backend("lattice") == "warp"
+    assert gpu.kernel_backend("vjp") == "warp"
+    # An old schema-4 scalar choice: warp and torch apply to both precisions; tenuon only to float64.
+    tenuon_env["gpu"] = {"precision": "float32", "kernels": "tenuon", "tenuon": _valid_record(meta)}
+    assert gpu.kernel_backend("lattice") == "warp"
+    tenuon_env["gpu"]["precision"] = "float64"
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    tenuon_env["gpu"] = {"precision": "float32", "kernels": "torch"}
+    assert gpu.kernel_backend("lattice") == "torch"
+    tenuon_env["gpu"]["precision"] = "float64"
+    assert gpu.kernel_backend("lattice") == "torch"
+
+
+def test_tuned_tenuon_choice_does_not_select_manual_only_families(tenuon_env, monkeypatch):
+    """A tuned Tenuon choice at float64 leaves the manual-only 2D panel and body families off."""
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    tenuon_env["gpu"] = {"precision": "float64",
+                         "kernels": {"float32": "warp", "float64": "tenuon"},
+                         "tenuon": _valid_record(meta)}
     assert gpu.get_kernel_backend() == "auto"
     assert gpu.kernel_backend("lattice") == "tenuon"
     assert ts.tenuon_selected() is True
@@ -264,11 +293,13 @@ def test_tuned_tenuon_choice_does_not_select_manual_only_families(tenuon_env, mo
 
 
 def test_ring_family_falls_back_to_torch_without_warp(tenuon_env, monkeypatch):
-    """With Tenuon selected and no Warp, the ring family uses the PyTorch kernels."""
+    """With Tenuon selected at float64 and no Warp, the ring family uses the PyTorch kernels."""
     meta = _capable(tenuon_env, monkeypatch)
     monkeypatch.setattr(gpu, "warp_available", lambda: False)
     monkeypatch.setattr(gpu, "_check_warp", lambda: (False, "NVIDIA Warp cannot run (test)."))
-    tenuon_env["gpu"] = {"kernels": "tenuon", "tenuon": _valid_record(meta)}
+    tenuon_env["gpu"] = {"precision": "float64",
+                         "kernels": {"float32": "torch", "float64": "tenuon"},
+                         "tenuon": _valid_record(meta)}
     assert gpu.kernel_backend("ring") == "torch"
     assert gpu.kernel_backend("lattice") == "tenuon"
 
@@ -468,7 +499,7 @@ def test_record_tenuon_parity_writes_the_profile_record(tmp_path, monkeypatch):
                    "families": {name: {"ok": True} for name in tenuon_parity.FAMILIES if name != "vjp"}}
         saved = tenuon_parity.record_tenuon_parity(partial)
         assert saved["parity"] == "failed" and "did not cover every kernel family" in saved["errors"][-1]
-        # Without a profile, a minimal schema 4 profile of this machine is written.
+        # Without a profile, a minimal current-schema profile of this machine is written.
         prof.profile_path().unlink()
         prof.reset_profile_cache()
         report["ok"] = True
@@ -476,7 +507,7 @@ def test_record_tenuon_parity_writes_the_profile_record(tmp_path, monkeypatch):
         report["families"] = {name: {"ok": True} for name in tenuon_parity.FAMILIES}
         saved = tenuon_parity.record_tenuon_parity(report)
         data = prof.read_profile()
-        assert data["schema"] == prof.SCHEMA_VERSION == 4
+        assert data["schema"] == prof.SCHEMA_VERSION == 5
         assert data["fingerprint"] == "test-fingerprint"
         assert data["settings"]["gpu"]["tenuon"] == saved and saved["parity"] == "ok"
     finally:
