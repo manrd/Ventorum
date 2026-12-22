@@ -351,6 +351,21 @@ f_i   = max(|rhs + B delta|_i, sum_k |t_ik| + sum_j |B_ij| |delta_j|)
 
 with the magnitude of the onset terms `t_ik` of each row before they cancel (as in the
 backward-error check of the inviscid gradients below) and of the correction terms.
+An error of column `j` of `A` has the factor `g_j` in this value. So the state does not
+show a wrong column whose circulation is zero (a wing at zero lift, or a fin at zero
+sideslip), but the gradient uses that column. The check therefore takes the same
+measure for the response of the production solve to one equal correction of all strips.
+This correction loads all strips. With the production response `Y` (the change of `g`
+per unit correction of each strip, thus `A Y = B`) and a vector `e` of ones:
+
+```text
+omega_e = max_i |A Y e - B e|_i / (|A| |Y e| + |B e|)_i
+```
+
+The larger of the two values must be below the limit. The check does not use the
+columns of `A Y = B` one by one: very near the ground the float32 round-off of a single
+column is larger than a small defect.
+
 The check runs in float64, the precision of the V1 adjoint. The round-off floor of a
 correct state follows the precision of the production solve: 1e-6 for a float64 solve,
 as in the float64 check of the inviscid gradients, and 32 `u` = 1.9e-6 (`u = 2^-24`) for
@@ -359,8 +374,8 @@ float32 solve refines its solution with float64 residuals). A float64 production
 above 1e-6 is refused with `GradientScopeError`: the gradient would not be the
 derivative of the reported result. A float32 production state is refused above 1e-3,
 and above its floor of 32 `u` the result gets a note that names the value and
-recommends the strict check in float64. The result notes always give `omega` and the
-limit.
+recommends the strict check in float64. The result notes always give the two values and
+the limit.
 
 Measured on 2026-12-21 (vortex lattice and linear lifting line up to 960 panels;
 free air, ground effect, sideslip, Mach 0.3, body rates, two surfaces, camber and

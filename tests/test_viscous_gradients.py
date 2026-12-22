@@ -434,12 +434,13 @@ def make_slope_polar(slope: float = 5.5) -> TabulatedAirfoil:
 
 
 def output_scalars(result: object, axes: str = "body") -> dict[str, float]:
-    """Return the five scalar outputs of one solve."""
+    """Return the six scalar outputs of one solve."""
     totals = result.totals
     moments = result.moments(axes)
     return {
         "CL": float(totals.CL),
         "CD": float(totals.CD_total if totals.CD_total is not None else totals.CDi),
+        "CY": float(totals.CY),
         "Cm": float(moments["Cm"]),
         "Cl": float(moments["Cl"]),
         "Cn": float(moments["Cn"]),
@@ -1441,6 +1442,138 @@ def test_backward_error_check_refuses_a_defective_reference_copy(
         vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
                      outputs=("CL", "CD", "Cm"), wrt=("alpha",), coupling="v1", polars=polar,
                      tol=1e-13)
+
+
+@pytest.mark.parametrize("defect, a0", [("shifted_points", 4.0), ("section_rows", 5.5),
+                                        ("section_rows", TWO_PI)],
+                         ids=["shifted_points-4", "section_rows-5.5", "section_rows-2pi"])
+def test_backward_error_check_refuses_a_defective_copy_at_zero_lift(
+        defect: str, a0: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check refuses a defective reference copy also when the circulation is zero.
+
+    At zero lift the circulation multiplies every column of the matrix by
+    zero. The state alone then gives a backward error of 0 for each matrix,
+    but dCL/dalpha of the defective copy is wrong. The response of the
+    production solve to one equal correction of all strips shows the defect.
+    """
+    wing, _, settings = fixed_point_case("tapered", a0)
+    condition = FlightCondition(V_inf=40.0, alpha=0.0)
+    kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": slope_polar(5.1),
+              "tol": 1e-13}
+    correct = vt.gradients(wing, condition, settings, **kwargs)
+    assert abs(correct.values["CL"]) <= 1e-14
+    assert backward_error_note(correct)[0] <= 1e-14
+    defective_reference(monkeypatch, defect)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        vt.gradients(wing, condition, settings, **kwargs)
+
+
+def wing_and_fin(fin_slope: float) -> tuple[Aircraft, dict[str, TabulatedAirfoil], VLMSettings]:
+    """Return (aircraft, polars, settings): a rectangular wing and a swept vertical fin, fixed control points.
+
+    The wing airfoils have the section slope 2 pi, so the section slope rows
+    of the wing are zero. The fin airfoils have the slope *fin_slope*
+    [1/rad]. A defective reference copy is then wrong only on the fin.
+    """
+    wing = LiftingSurface(
+        name="Wing", semi_span=3.5, n_panels=7,
+        sections=[WingSection(y_frac=y, chord=1.0, airfoil=LinearAirfoil(a0=TWO_PI)) for y in (0.0, 1.0)])
+    fin = LiftingSurface(
+        name="Fin", semi_span=0.8, n_panels=4, is_symmetric=False, sweep_le=np.radians(30.0),
+        dihedral=np.radians(90.0), position=np.array([3.0, 0.0, 0.0]),
+        sections=[WingSection(y_frac=y, chord=c, airfoil=LinearAirfoil(a0=fin_slope))
+                  for y, c in ((0.0, 0.6), (1.0, 0.35))])
+    polars = {"Wing": slope_polar(5.1, -1.5), "Fin": slope_polar(5.7)}
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=3, fixed_control_points=True)
+    return Aircraft(name="WingFin", surfaces=[wing, fin]), polars, settings
+
+
+@pytest.mark.parametrize("defect, fin_slope", [("shifted_points", 4.4), ("section_rows", 4.4),
+                                               ("section_rows", TWO_PI)],
+                         ids=["shifted_points-4.4", "section_rows-4.4", "section_rows-2pi"])
+def test_backward_error_check_refuses_a_defective_fin_at_zero_sideslip(
+        defect: str, fin_slope: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check refuses a copy that is wrong only on a fin without load.
+
+    At zero sideslip the circulation of the fin is zero and the wing carries
+    lift, so the state gives a backward error at the round-off. The gradient
+    dCY/dbeta uses the matrix columns of the fin and is wrong. The response
+    to one equal correction of all strips loads the fin and shows the defect.
+    """
+    aircraft, polars, settings = wing_and_fin(fin_slope)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    kwargs = {"outputs": ("CY", "Cn"), "wrt": ("beta",), "coupling": "v1", "polars": polars,
+              "tol": 1e-13}
+    correct = vt.gradients(aircraft, condition, settings, **kwargs)
+    assert abs(correct.values["CY"]) <= 1e-14
+    assert backward_error_note(correct)[0] <= 1e-14
+    defective_reference(monkeypatch, defect)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        vt.gradients(aircraft, condition, settings, **kwargs)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("defect, fin_slope", [("shifted_points", 4.4), ("section_rows", 4.4)],
+                         ids=["shifted_points-4.4", "section_rows-4.4"])
+def test_gpu_backward_error_check_refuses_a_defective_fin_at_zero_sideslip(
+        defect: str, fin_slope: float, precision: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check refuses the defective fin at zero sideslip also for a GPU production solve.
+
+    The correct copy passes in both precisions, and in float32 its backward
+    error is below the float32 floor.
+    """
+    from ventorum.sensitivity.viscous import _residual_floor
+
+    aircraft, polars, settings = wing_and_fin(fin_slope)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    kwargs = {"outputs": ("CY", "Cn"), "wrt": ("beta",), "coupling": "v1", "polars": polars}
+    correct = gpu_gradient(precision, aircraft, condition, settings, **kwargs)
+    assert correct.precision_primal == precision
+    assert backward_error_note(correct)[0] < _residual_floor(precision)
+    defective_reference(monkeypatch, defect)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        gpu_gradient(precision, aircraft, condition, settings, **kwargs)
+
+
+def test_wing_and_fin_gradient_at_zero_sideslip_matches_central_differences() -> None:
+    """The fin case of the backward-error tests has the right dCY/dbeta and dCn/dbeta."""
+    aircraft, polars, settings = wing_and_fin(4.4)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    outputs = ("CY", "Cn")
+    gradient = vt.gradients(aircraft, condition, settings, outputs=outputs, wrt=("beta",),
+                            coupling="v1", polars=polars, tol=1e-13)
+    differences = central_differences(aircraft, condition, settings, polars, ("beta",), outputs)
+    adjoint = {name: gradient.jacobian[name]["beta"] for name in outputs}
+    assert_close_to_differences("fin", differences["beta"], adjoint, outputs)
+
+
+def test_backward_error_note_gives_the_state_and_the_response() -> None:
+    """The note gives the larger backward error, and the values of the state and of the response."""
+    import re
+
+    wing, polar, settings = fixed_point_case("tapered", 5.5)
+    result = vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                          outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar, tol=1e-13)
+    note = next(n for n in result.notes if n.startswith("Backward-error check"))
+    match = re.search(r"([0-9.eE+-]+) for the state and ([0-9.eE+-]+) for the response", note)
+    assert match is not None, note
+    state, response = float(match.group(1)), float(match.group(2))
+    assert 0.0 < state <= 1e-14
+    assert 0.0 < response <= 1e-14
+    assert backward_error_note(result)[0] == max(state, response)
+
+
+def test_backward_error_that_is_not_finite_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A backward error that is not a number is refused, also when only one of the two values has it."""
+    from ventorum.sensitivity import viscous
+
+    wing, polar, settings = fixed_point_case("tapered", 5.5)
+    for pair in ((1e-16, float("nan")), (float("nan"), 1e-16), (1e-16, float("inf"))):
+        monkeypatch.setattr(viscous, "_coupling_backward_errors", lambda *args, pair=pair: pair)
+        with pytest.raises(GradientScopeError, match="backward error"):
+            vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                         outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar)
 
 
 def backward_error_note(result: object) -> tuple[float, float]:

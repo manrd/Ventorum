@@ -436,7 +436,10 @@ gradients use their own checks: the V1 path checks the forward output
 difference (limit 1e-8 in float64 and 1e-4 in float32), the conditioning of
 the coupling Jacobian (a singular Jacobian is refused and an ill-conditioned
 one gives a note) and the backward error of its production state in the
-lattice system of the reference copy. Above 1e-6 (float64 production solve)
+lattice system of the reference copy. The check also uses the response of the
+production solve to one equal correction of all strips. So it also shows a wrong
+matrix where the circulation is zero (a wing at zero lift, or a fin at zero
+sideslip). Above 1e-6 (float64 production solve)
 or 1e-3 (float32 GPU production solve) that backward error raises
 `GradientScopeError`, and the notes give its value. A float32 state above the
 float32 round-off floor (1.9e-6) gets a note: repeat in float64

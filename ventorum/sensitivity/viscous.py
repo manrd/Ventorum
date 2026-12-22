@@ -33,10 +33,11 @@ through the correction. This is the modified alpha method (Proulx-Cabana
 et al. 2022, section 2.7; Gallay and Laurendeau 2015). The reference copy
 then has no section slope rows either. Each gradient call checks that the
 production state solves the lattice system ``R1 = 0`` of the reference
-copy: the componentwise backward error (Oettli and Prager 1964; Higham
-2002, theorem 7.3) must be below the limit of :func:`_residual_limit` (the
-round-off floor of a float64 production solve; a coarse limit and a note
-for a float32 one).
+copy, and that the production response to one equal correction of all
+strips solves the same system: the componentwise backward errors (Oettli
+and Prager 1964; Higham 2002, theorem 7.3) must be below the limit of
+:func:`_residual_limit` (the round-off floor of a float64 production solve;
+a coarse limit and a note for a float32 one).
 
 References
 ----------
@@ -129,7 +130,7 @@ _RESIDUAL_LIMIT_FLOAT32 = 1e-3
 def _residual_floor(precision_primal: str) -> float:
     """Return the round-off floor [-] of the backward error of a correct V1 state.
 
-    The check (:func:`_coupling_backward_error`) runs in float64, the
+    The check (:func:`_coupling_backward_errors`) runs in float64, the
     precision of the V1 adjoint. By the theorem of Oettli and Prager (1964;
     Higham 2002, theorem 7.3), the backward error of a correct production
     state is not larger than the componentwise relative difference between
@@ -176,15 +177,16 @@ def _residual_limit(precision_primal: str) -> float:
     return _RESIDUAL_LIMIT_FLOAT32
 
 
-def _coupling_backward_error(model: Any, A: Any, rhs: Any, g: Any, B: Any, delta: Any) -> float:
-    """Return the componentwise backward error [-] of the production state in ``R1 = 0``.
+def _coupling_backward_errors(model: Any, A: Any, rhs: Any, g: Any, B: Any, delta: Any,
+                              G: Any) -> tuple[float, float]:
+    """Return the componentwise backward errors [-] of the production state and of its response.
 
     The lattice part of the coupling is ``A g = rhs + B delta``: the matrix
     *A* and the right-hand side *rhs* [m/s] of the reference copy, the
     production circulation *g* per unknown [m^2/s], the correction column
     *B* [m/s] and the converged corrections *delta* [rad]. The backward error
     of Oettli and Prager (see :func:`ventorum.sensitivity.adjoint._backward_error`)
-    is
+    of the state is
 
         omega = max_i |A g - rhs - B delta|_i / (|A| |g| + f)_i
 
@@ -192,6 +194,23 @@ def _coupling_backward_error(model: Any, A: Any, rhs: Any, g: Any, B: Any, delta
     ``t_i`` is the magnitude of the onset terms of row ``i`` before they
     cancel (``model.b["_rhs_terms"]`` of the last forward pass) and
     ``|B| |delta|`` the magnitude of the correction terms.
+
+    An error of column ``j`` of *A* has the factor ``g_j`` in this value. So
+    the state does not show a wrong column whose circulation is zero (a wing
+    at zero lift, or a fin at zero sideslip), but the gradient uses that
+    column. The second value is the backward error of the response *G*
+    [m^2/s per rad] of the production solve to one equal correction of all
+    strips. It uses the system ``A (G 1) = B 1``, with 1 the vector of ones.
+    This correction loads all strips. The check does not use the columns of
+    ``A G = B`` one by one: very near the ground the float32 round-off of a
+    single column is larger than a small defect.
+
+    Returns
+    -------
+    state : float
+        Backward error of the production state [-].
+    response : float
+        Backward error of the response to one equal correction [-].
     """
     import torch
 
@@ -201,7 +220,9 @@ def _coupling_backward_error(model: Any, A: Any, rhs: Any, g: Any, B: Any, delta
         onset = model.b.get("_rhs_terms")
         if onset is not None and tuple(onset.shape) == tuple(terms.shape):
             terms = terms + torch.abs(onset).to(dtype=terms.dtype, device=terms.device)
-        return _backward_error(A, total, g, terms)
+        state = _backward_error(A, total, g, terms)
+        response = _backward_error(A, B.sum(dim=1), G.sum(dim=1))
+    return state, response
 
 
 def viscous_gradients(
@@ -256,8 +277,9 @@ def viscous_gradients(
     GradientScopeError
         For a refused input, decambering mode, solver or polar, a state that
         did not converge, a singular coupling Jacobian, or a production state
-        that does not solve the lattice system of the reference copy (the
-        componentwise backward error is above :func:`_residual_limit`).
+        (or its response to one equal correction of all strips) that does not
+        solve the lattice system of the reference copy (the componentwise
+        backward error is above :func:`_residual_limit`).
     RuntimeError
         When the loads of the reference copy differ from the production
         result above the forward limit.
@@ -669,16 +691,22 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     R1 = A @ g_var - rhs - B_t @ delta_var
     # The production state must solve R1 = 0 of the reference copy. The
     # forward check cannot see a wrong matrix of the copy, because the loads
-    # of the copy come from the production circulation.
-    omega = _coupling_backward_error(model, A_det, rhs.detach(), g_var.detach(), B_t.detach(),
-                                     delta_var.detach())
+    # of the copy come from the production circulation. The response to one
+    # equal correction shows a wrong column whose circulation is zero.
+    G = torch.as_tensor(np.ascontiguousarray(G_np), dtype=dtype, device=dev)
+    state_error, response_error = _coupling_backward_errors(
+        model, A_det, rhs.detach(), g_var.detach(), B_t.detach(), delta_var.detach(), G)
+    # The larger value. A value that is not a number stays not a number.
+    omega = float(np.max([state_error, response_error]))
     limit = _residual_limit(prep["precision_primal"])
     floor = _residual_floor(prep["precision_primal"])
+    parts = f"{state_error:.2e} for the state and {response_error:.2e} for the response"
     if not np.isfinite(omega) or omega > limit:
         raise GradientScopeError(
             "The production V1 state does not solve the lattice system of the reference copy "
-            f"of the gradient: the componentwise backward error of A g = rhs + B delta is "
-            f"{omega:.3g} (limit {limit:.3g} for a {prep['precision_primal']} production solve). "
+            "of the gradient, or its response to one equal correction of all strips does not: the "
+            f"componentwise backward error is {omega:.3g} (limit {limit:.3g} for a "
+            f"{prep['precision_primal']} production solve; {parts}). "
             "Either the reference copy does not have the matrix or the right-hand side of the "
             "coupling, or the production solve did not solve its lattice system to the round-off "
             "of its precision (see the refinement note of a float32 GPU solve). The adjoint would "
@@ -701,7 +729,6 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
 
     leaves = [v for v in t.values() if isinstance(v, torch.Tensor) and v.is_leaf and v.requires_grad]
     extra = [a_sec_t, alpha0_t, alpha0_ta_t, B_t]
-    G = torch.as_tensor(np.ascontiguousarray(G_np), dtype=dtype, device=dev)
     jacobian: dict = {}
     # One pass per output for the right-hand sides, then one transposed
     # lattice solve for all outputs (one right-hand side each).
@@ -745,8 +772,9 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
                             prep["device"])
     floor_text = "" if floor == limit else f"; float32 round-off floor {floor:.2g}"
     notes.append(
-        "Backward-error check: the production state solves the lattice system of the reference "
-        f"copy with the componentwise backward error {omega:.2e} (limit {limit:.2g}{floor_text}).")
+        "Backward-error check: the production state and its response to one equal correction of "
+        "all strips solve the lattice system of the reference copy with the componentwise "
+        f"backward error {omega:.2e} (limit {limit:.2g}{floor_text}; {parts}).")
     if omega > floor:
         notes.append(
             f"The backward error {omega:.2e} of the float32 production state is above the float32 "
