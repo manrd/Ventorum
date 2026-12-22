@@ -548,6 +548,51 @@ def test_gpu_parity_file_write_failure_keeps_memory(tenuon_env, monkeypatch, tmp
     assert not (tmp_path / "machine_profile.json").exists()
 
 
+@pytest.mark.parametrize("with_profile", [False, True])
+def test_gpu_parity_record_in_a_write_denied_folder_keeps_memory(tenuon_env, monkeypatch, tmp_path,
+                                                                 deny_file_creation, with_profile):
+    """A folder that refuses new files: one open per write, one warning, the record stays in memory."""
+    import tempfile
+
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    if with_profile:
+        # A profile without a Tenuon record, as one that an administrator tuned and made read-only.
+        profile_mod.save_profile({"schema": profile_mod.SCHEMA_VERSION, "fingerprint": "test-fingerprint",
+                                  "settings": {}, "measurements": {}})
+    profile_mod.reset_profile_cache()
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    deny_file_creation(tmp_path)
+    # On Windows tempfile retries a refused name up to TMP_MAX (2**31 - 1) times, because
+    # os.access does not read the folder ACL. The bound makes such a retry loop fail at once.
+    monkeypatch.setattr(tempfile, "TMP_MAX", 50)
+    opened = []
+    real_open = os.open
+
+    def counting_open(path, flags, *args, **kwargs):
+        if Path(path).parent == tmp_path:
+            opened.append(Path(path).name)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", counting_open)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        record = tenuon_parity.record_tenuon_parity(_ok_report(meta))
+        again = tenuon_parity.record_tenuon_parity(_ok_report(meta))
+    assert record["parity"] == "ok" and again == record
+    assert len(opened) == 2, opened
+    text = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(text) == 1, text
+    assert "PermissionError" in text[0]
+    assert ("machine_profile.json" if with_profile else "tenuon_parity.json") in text[0]
+    state, _, found = gpu._tenuon_record_state()
+    assert state == "ok" and found == record
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
 def test_gpu_failed_parity_record_file_saved_and_reused(tenuon_env, monkeypatch, tmp_path):
     """A failed GPU check without a profile is saved in tenuon_parity.json and refused with its reason."""
     from ventorum.gpu import tenuon_parity

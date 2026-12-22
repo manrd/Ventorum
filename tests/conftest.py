@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -108,6 +110,63 @@ def machine_profile(monkeypatch):
         yield profile.profile_path()
     finally:
         profile.reset_profile_cache()
+
+
+def _windows_user_sid() -> str | None:
+    """Return the security identifier of the current Windows user from ``whoami``, or None."""
+    try:
+        out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True,
+                             timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    fields = [field.strip().strip('"') for field in out.stdout.strip().split(",")]
+    sid = fields[-1] if fields else ""
+    return sid if sid.startswith("S-") else None
+
+
+@pytest.fixture
+def deny_file_creation():
+    """Return a function that makes a folder refuse new files for this user (a real ACL or mode).
+
+    Windows: an ``icacls`` deny entry of the rights to add a file and to add
+    a subfolder (``WD``, ``AD``) for the current user, as in a folder that an
+    administrator made read-only. ``os.access`` does not read the ACL, so the
+    folder still looks writable to it. POSIX: mode 0o500. The function skips
+    the test with the reason when the folder still accepts a new file (for
+    example for the root user). At the end of the test the fixture removes
+    the deny entry or restores the mode.
+    """
+    undo = []
+
+    def deny(folder):
+        folder = Path(folder)
+        if os.name == "nt":
+            sid = _windows_user_sid()
+            if sid is None:
+                pytest.skip("whoami gives no user SID: a write-denied folder cannot be made here")
+            who = f"*{sid}"
+            res = subprocess.run(["icacls", str(folder), "/deny", f"{who}:(WD,AD)"], capture_output=True,
+                                 text=True, timeout=60, check=False)
+            if res.returncode != 0:
+                pytest.skip(f"icacls cannot set a deny entry: {res.stdout.strip()} {res.stderr.strip()}")
+            undo.append(lambda: subprocess.run(["icacls", str(folder), "/remove:d", who], capture_output=True,
+                                               text=True, timeout=60, check=False))
+        else:
+            mode = folder.stat().st_mode & 0o777
+            folder.chmod(0o500)
+            undo.append(lambda: folder.chmod(mode))
+        probe = folder / "write_probe.tmp"
+        try:
+            fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        except PermissionError:
+            return folder
+        os.close(fd)
+        probe.unlink()
+        pytest.skip("this user can still create files in the folder (for example the root user)")
+
+    yield deny
+    for step in reversed(undo):
+        step()
 
 
 @pytest.fixture(autouse=True)

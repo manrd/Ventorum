@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 import threading
 import warnings
 from pathlib import Path
@@ -159,9 +157,11 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
     """Write *entry* under *backend* in ``tenuon_parity.json`` and return True on success.
 
     The write merges the other backend entry of the cached file and uses a
-    temporary file in the same folder followed by ``os.replace``. The entry is
-    kept in memory even when the write fails. A failed write warns once per
-    path and never raises.
+    temporary file in the same folder followed by ``os.replace``. The
+    temporary file is opened once with a unique name: a folder that refuses
+    new files (``PermissionError``) is a failed write at once, with no new
+    try under another name. The entry is kept in memory even when the write
+    fails. A failed write warns once per path and never raises.
 
     Parameters
     ----------
@@ -176,6 +176,8 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
     bool
         True when the file was written.
     """
+    from ventorum.hardware import profile
+
     path = parity_file_path()
     key = str(path)
     parent = path.parent
@@ -190,32 +192,15 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
             merged = dict(data)
             merged["schema"] = SCHEMA
             merged[backend] = entry
-            text = json.dumps(merged, indent=2, sort_keys=True)
-            tmp_name: str | None = None
             try:
+                text = json.dumps(merged, indent=2, sort_keys=True)
                 if not parent.is_dir():
                     raise FileNotFoundError(f"The configuration folder does not exist: {parent}")
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    dir=parent,
-                    prefix=f"{path.stem}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as fh:
-                    tmp_name = fh.name
-                    fh.write(text)
-                os.replace(tmp_name, path)
-                tmp_name = None
+                profile._write_text_atomic(path, text)
                 _file_cache[key] = merged
                 ok = True
             except (OSError, TypeError, ValueError) as exc:
                 failed = exc
-                if tmp_name is not None:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
                 ok = False
     if failed is not None:
         warn_write_failed(path, failed)
@@ -230,7 +215,7 @@ def warn_write_failed(path: Path | str, exc: BaseException) -> None:
             return
         _warned_paths.add(key)
     warnings.warn(
-        f"Ventorum cannot write the Tenuon parity record to {path} ({exc}). "
+        f"Ventorum cannot write the Tenuon parity record to {path} ({type(exc).__name__}: {exc}). "
         "The record stays in memory for this process.",
         RuntimeWarning,
         stacklevel=3,

@@ -766,6 +766,113 @@ def test_tenuon_parity_file_write_is_atomic(tmp_path, monkeypatch):
         tup.reset_cache()
 
 
+def _count_file_opens(monkeypatch, folder: Path) -> list[str]:
+    """Count the os.open calls on files of *folder*; bound the retries of the tempfile module.
+
+    On Windows, tempfile retries a refused file name up to ``TMP_MAX`` times
+    (2**31 - 1) when ``os.access`` says the folder is writable, and
+    ``os.access`` does not read the folder ACL. The bound makes a return to
+    that retry loop fail the test at once instead of hanging the session.
+    """
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "TMP_MAX", 50)
+    opened: list[str] = []
+    real_open = os.open
+
+    def counting_open(path, flags, *args, **kwargs):
+        if Path(path).parent == folder:
+            opened.append(Path(path).name)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", counting_open)
+    return opened
+
+
+def test_parity_file_in_a_write_denied_folder_warns_once_without_retries(tmp_path, monkeypatch,
+                                                                         deny_file_creation):
+    """A folder that refuses new files: one open per write, one warning, the entry stays in memory."""
+    from ventorum.hardware import profile
+    from ventorum.utils import tenuon_parity_store as store
+
+    folder = tmp_path / "cfg"
+    folder.mkdir()
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(folder))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    store.reset_cache()
+    deny_file_creation(folder)
+    opened = _count_file_opens(monkeypatch, folder)
+    entry = {"version": "0.7.0", "capability_key": "k", "fingerprint": store.machine_fingerprint(),
+             "record": {"parity_ok": True}}
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert store.save_entry("cpu", entry) is False
+            assert store.save_entry("cpu", entry) is False
+        assert len(opened) == 2, opened
+        text = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert len(text) == 1, text
+        assert "tenuon_parity.json" in text[0] and "PermissionError" in text[0]
+        assert store.load_entry("cpu", "0.7.0", "k") == {"parity_ok": True}
+        assert sorted(p.name for p in folder.iterdir()) == []
+    finally:
+        store.reset_cache()
+        profile.reset_profile_cache()
+
+
+@pytest.mark.parametrize("with_profile", [False, True])
+def test_tenuon_selection_in_a_write_denied_folder_keeps_the_record_in_memory(
+        tmp_path, monkeypatch, restore_kernel_backend, fresh_probe, deny_file_creation, with_profile):
+    """A manual CPU selection in a folder that refuses new files ends: one warning, the solve runs."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    folder = tmp_path / "cfg"
+    folder.mkdir()
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(folder))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    if with_profile:
+        # A profile without a Tenuon record, as one that an administrator tuned and made read-only.
+        profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": get_machine_fingerprint(),
+                              "settings": {}, "measurements": {}})
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    deny_file_creation(folder)
+    opened = _count_file_opens(monkeypatch, folder)
+    calls = []
+
+    def counting_run():
+        calls.append(1)
+        return _ok_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            V.set_kernel_backend("tenuon")
+            V.set_kernel_backend("tenuon")
+            res = vt.analyze(_wing_and_tail(), alpha_deg=4.0,
+                             settings=vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=2))
+        assert len(calls) == 1
+        assert len(opened) == 1, opened
+        assert V.get_kernel_backend() == "tenuon"
+        assert res.details["dispatch"]["backends"]["influence"] == "tenuon"
+        if not with_profile:
+            assert res.details["dispatch"]["profile"] is False
+        text = [str(w.message) for w in caught
+                if issubclass(w.category, RuntimeWarning) and "parity record" in str(w.message)]
+        assert len(text) == 1, text
+        assert "PermissionError" in text[0]
+        assert ("machine_profile.json" if with_profile else "tenuon_parity.json") in text[0]
+        assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
 def _failed_record_probe():
     """Return a small failed parity record for the installed Tenuon build."""
     result = tp.probe()
