@@ -42,6 +42,14 @@
   each path. `--no-timing` counts the passes only; `--memory` adds the
   tracemalloc host peak of each path.
 
+* **Backward error of the V1 state**:
+  `python validation/v1_backward_error.py` measures the two values of the
+  backward-error check of the V1 gradients, on correct reference copies
+  and on copies with a defect made on purpose (see `docs/theory/gradients.md`).
+  `--write` writes the table of that page to `docs/_v1_backward_error.inc`.
+  It needs an NVIDIA GPU, because the table has float32 values. `--groups`
+  and `--configs` select a part of the cases.
+
 * **GPU gate**: `python validation/gpu_gate.py <log.md>` runs all GPU
   tests and all examples on an NVIDIA GPU and writes a short Markdown
   log for the phase-gate record (see `docs/contributing/index.md`). The

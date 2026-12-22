@@ -377,23 +377,26 @@ and above its floor of 32 `u` the result gets a note that names the value and
 recommends the strict check in float64. The result notes always give the two values and
 the limit.
 
-Measured on 2026-12-21 (vortex lattice and linear lifting line up to 960 panels;
-free air, ground effect, sideslip, Mach 0.3, body rates, two surfaces, camber and
-flaps; fixed control points and the control-point shift):
+`validation/v1_backward_error.py` measures the two values on correct reference copies
+and on copies with a defect that the script makes on purpose. The two defects are the
+control-point shift `a0 / (2 pi)` on a lattice with fixed control points, and the section
+slope rows. The last column gives the largest relative difference of the gradient. For a
+correct copy it is the difference from the gradient of the CPU in float64. For a defect it
+is the difference from the gradient of the correct copy.
 
-| Defective reference copy | `omega` |
-| --- | --- |
-| Copy with the control-point shift `a0 / (2 pi)` on a lattice with fixed control points | 3.8e-2 to 0.14 |
-| Copy with the section slope rows, section slopes 5.5 and 4 | 1.1e-2 to 8.5e-2 |
-| Copy with the section slope rows, slope 2 pi (tapered, swept, cambered and flapped wings) | 5.3e-5 to 4.6e-4 |
+:::{include} ../_v1_backward_error.inc
+:start-after: <!-- v1-backward-error-table:start -->
+:end-before: <!-- v1-backward-error-table:end -->
+:::
 
-A correct state is at the round-off of its production solve, also past the stall.
-The tests of the V1 gradients limit it to 1e-13 in float64 and to the float32 floor
-for a float32 post-stall state (`tests/test_viscous_gradients.py`). The float32
-refusal limit of 1e-3 is below the large defects of the table. A smaller defect of a
-float32 state gives the note, and the float64 check refuses all of them. The check
-uses the componentwise form, because the bound of the float32 entries holds for each
-row. The norm-wise ratio `|R1| / |rhs + B delta|` has no such bound.
+A correct state is at the round-off of its production solve, also past the stall. Very
+near the ground the influence of the wing and the influence of its image almost cancel in
+the matrix. The float32 error of an entry is then large relative to the entry, and a
+correct float32 state is above the float32 floor. The float32 refusal limit of 1e-3 is
+below the large defects of the table. A smaller defect of a float32 state gives the note,
+and the float64 check refuses all of them. The check uses the componentwise form, because
+the bound of the float32 entries holds for each row. The norm-wise ratio
+`|R1| / |rhs + B delta|` has no such bound.
 
 ### Lifting-line node gradients
 
