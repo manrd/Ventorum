@@ -6456,8 +6456,8 @@ def _higher_lift_solution(details, index: int) -> dict[str, Any] | None:
     """Return the second solution of a flagged angle when it has the higher lift, else None.
 
     *details* is the ``details`` of the polar result and *index* the angle.
-    The magnitude of ``Cl`` decides, so that an angle and its mirror image
-    give the mirrored choice. The choice is an engineering rule, not a proof:
+    The magnitude of ``Cl`` decides, so the rule also works at negative lift.
+    The choice is an engineering rule, not a proof:
     neither the residual nor the wake checks select one of the two solutions
     at a closed sharp trailing edge.
     """
@@ -6739,10 +6739,10 @@ def airfoil_polar(
         warns = _polar_solver_notes(res, res_alpha, res_conv)
         if higher:
             warns.append(
-                f"airfoil_polar: at alpha = {', '.join(higher)} deg the values of this tool are those of the solution "
-                "with the higher lift, not those of the solution that solve_viscous keeps (see the note of the angle). "
-                "The check of a closed sharp trailing edge found two converged solutions there. This choice is a "
-                "provisional rule: do not use these loads without a second method.")
+                f"airfoil_polar: at alpha = {', '.join(higher)} deg the check found two converged solutions. The values "
+                "are those of the solution with the higher lift, which the note of the angle lists as the second "
+                "solution; solve_viscous keeps the first. The choice is a provisional rule. Where the rating in the "
+                "note is UNRELIABLE, confirm the loads with a second method.")
 
     n_unconv = sum(1 for c in conv if not c)
     if n_unconv:

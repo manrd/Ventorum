@@ -2679,11 +2679,13 @@ def _same_mesh(first, second) -> bool:
 def _stalled_in_float32(result, bk) -> bool:
     """Return True for a float32 solve of the check that stalled near the tolerance floor.
 
-    Such a solve ends at its iteration limit with a residual near
+    Such a solve normally ends at its iteration limit with a residual near
     :data:`ventorum.panel2d.vii.FLOAT32_TOL_FLOOR`: at most
     :data:`TWO_SOLUTION_STALL_FACTOR` times the floor (6e-6). The state is a
     solution to the round-off of float32, but it does not meet the stop
-    tests. The check uses it as a start value, because a start value need
+    tests. (A state with a small residual that fails only an acceptance test,
+    the wake source test or the stagnation station rule, also counts.) The
+    check uses it as a start value, because a start value need
     not meet them, and solves a stalled route on (see
     :func:`_solve_stalled_route`). In float64 the round-off is far below the
     tolerance, so a solve that stops above the tolerance is not such a stall.

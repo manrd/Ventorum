@@ -956,8 +956,10 @@ blunt edge is never checked, so it never gets that note. The final row of
 the target section with the warm seeds, and its flag names the start
 route "flap deflection continuation from 0 to ... deg". The row at 0 deg
 deflection that only starts that continuation is not checked. The check
-adds work but does not change the returned loads: the default results are
-the same.
+adds work but does not change the loads that the solver returns. Only the
+agent airfoil polar tool uses the result of the check: it solves a closed
+sharp edge at a smaller tolerance, and it gives the solution with the
+higher lift of a pair.
 
 The comparison uses Cl, Cd and Cm. Two solves of one route agree to the
 round-off of the solver: the largest difference in the sample was 3e-11
@@ -978,7 +980,8 @@ the Newton tolerance is too large for the comparison limit" and no flag.
 In float32 the limit is larger. A float32 Newton solve stops at the
 tolerance floor `FLOAT32_TOL_FLOOR` (2e-6), and two solves of one solution
 can then differ by more than 1e-4. On closed NACA 0012 (160 panels, Re 5e5,
-8 deg) the cold solve and the warm start from 7 deg differ by 1.2e-4 in Cl.
+8 deg; CUDA, float32, measured on 2026-12-22) the cold solve and the warm
+start from 7 deg differ by 1.2e-4 in Cl.
 The limit in float32 is 100 times the floor (2e-4, `two_solution_tolerance`).
 A smaller spread counts as the same solution, and the check goes on with
 the next route. With the float64 limit the check stopped at that round-off
@@ -1170,7 +1173,9 @@ differed by at most 9.5e-5, and by at most 1.3e-5 after the second solve of
 a stalled route. Two solutions differed by at least 8.7e-4. The limits 2e-4
 and 6e-4 lie between these values. On the second platform (149 converged
 rows) the same values are 1.9e-5, 1.0e-5 and 2.8e-3, so the limits hold
-there too. Each float32 flag of these rows (57 and 32 flags) is a pair of
+there too. At an angle with an ill-conditioned solve, two solves of one
+solution can still differ by more than 2e-4, so a false MODERATE pair is
+possible in float32. Each float32 flag of these rows (57 and 32 flags) is a pair of
 solutions of the float64 equations: a float64 Newton solve at a tolerance
 of 1e-11 converges from both states and changes their loads by at most
 2.1e-4.

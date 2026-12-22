@@ -100,6 +100,7 @@ def test_the_opened_solve_does_not_run_without_work_left(monkeypatch):
 @pytest.mark.parametrize("error,text", [
     (viscous._BudgetUsedUp(), "its work limit of 1000 Newton iterations was used up"),
     (np.linalg.LinAlgError("Singular matrix"), "a linear system of this route is singular (Singular matrix)"),
+    (viscous.cp.WakeGroundError("The wake touches the ground."), "The wake touches the ground."),
 ])
 def test_a_stopped_check_leaves_a_record_and_a_note(monkeypatch, error, text):
     """A check that stops at its second seed says so: the reason of the stop, the route and the work."""

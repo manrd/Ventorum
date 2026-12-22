@@ -184,8 +184,7 @@ solves keep `tol = 1e-4`. When the check finds two solutions, the agent tool
 gives the values of the solution with the higher lift and names both in its
 warnings. `solve_viscous` keeps the solution of its start route. Neither
 choice is a proof: the check cannot say which solution is right. Compare such
-an angle with a second method, or use the standard small gap at the trailing
-edge.
+an angle with a second method.
 
 The trust rating is graded. It is `UNRELIABLE` when Cl, Cd or Cm differs
 by more than `max(1 % of |value|, absolute limit)`, with the absolute
@@ -217,10 +216,10 @@ The reason of each converged angle of a closed sharp edge then ends with
 tolerance is too large. An open or blunt edge is never checked and gets
 no note. With `hysteresis=True` the descending pass still runs. An angle
 where it finds a second solution keeps that record, and it gets no such
-note. The option does not change the loads. Only in the agent airfoil tool
-it also sets the Newton tolerance (1e-6 with the check, 1e-4 without). The
-loads of the two settings can differ in the last printed digit, and near a
-fold the two sweeps can follow different solutions of a flagged pair.
+note. The option does not change the loads of `solve_viscous`. Only in the
+agent airfoil tool it also sets the Newton tolerance (1e-6 with the check,
+1e-4 without) and selects the solution with the higher lift of a flagged
+pair. The loads of the two settings can thus differ.
 
 A polar sweep keeps the solution of the continuation from the neighbouring
 converged angle. The live 2D polar source keeps a flagged angle with that
