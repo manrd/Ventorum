@@ -41,7 +41,8 @@ References and checks
   in CFD applications, Journal of Fluids Engineering 130, 078001.
 
 The script computes all numbers on each run; none are typed here. It returns
-exit code 1 when a check of the acceptance table fails.
+exit code 1 when a check of the acceptance table fails. A check without data
+in the chosen levels and ratios gives "not measured".
 """
 
 from __future__ import annotations
@@ -320,7 +321,8 @@ def acceptance(rows: list[dict]) -> list[dict]:
     """Return the checks of the acceptance table with the worst measured value, the limit and the result.
 
     *rows* are results of :func:`measure`. A row of level 3 or finer enters
-    each check of a load, level 4 or finer the checks of the doublet jump.
+    each check of a load, level 4 or finer the checks of the doublet jump. The
+    result of a check without data in *rows* is None.
     """
     fine = [r for r in rows if r["level"] >= 3]
     finer = [r for r in rows if r["level"] >= 4]
@@ -328,7 +330,8 @@ def acceptance(rows: list[dict]) -> list[dict]:
     checks = []
 
     def add(item, text, value, limit, ok, unit=""):
-        checks.append({"item": item, "check": text, "value": value, "limit": limit, "unit": unit, "ok": bool(ok)})
+        checks.append({"item": item, "check": text, "value": value, "limit": limit, "unit": unit,
+                       "ok": None if math.isnan(value) else bool(ok)})
 
     worst = max(r["entries_across"] for r in rows)
     add("1", "operator entries across the side line", worst, "0", worst == 0)
@@ -339,9 +342,9 @@ def acceptance(rows: list[dict]) -> list[dict]:
     add("2b", "the same beyond one chord, level 4 and finer", 100.0 * worst, "1.5", worst <= 0.015, "%")
     margin = min(r["cp_min_body"][-1] - r["cp_min_root"][-1] for r in rows)
     add("3", "body Cp minimum minus the Cp minimum of the wing root row at 8 deg", margin, ">= 0", margin >= 0.0)
-    worst = max(abs(r["linearity"] - r["linearity_joined"]) for r in fine)
+    worst = max((abs(r["linearity"] - r["linearity_joined"]) for r in fine), default=math.nan)
     add("4a", "CL(8)/(4 CL(2)) against the joined exposed wing", worst, "0.002", worst <= 0.002)
-    worst = max(r["deviation"] for r in fine)
+    worst = max((r["deviation"] for r in fine), default=math.nan)
     add("4b", "deviation of CL from a line, 0 to 8 deg", 100.0 * worst, "0.5", worst <= 0.005, "%")
     small = [r for r in fine if r["tau"] < 0.25]
     large = [r for r in fine if r["tau"] >= 0.25]
@@ -350,11 +353,11 @@ def acceptance(rows: list[dict]) -> list[dict]:
         name = "tau 0.1 to 0.2" if item == "5a" else "tau 0.3"
         add(item, f"lift ratio against PNK at 4 and 8 deg, {name}", 100.0 * worst, f"{100.0 * limit:g}",
             worst <= limit, "%")
-    worst = max(abs(r["pnk_error"][at8] - r["pnk_error"][at4]) for r in fine)
+    worst = max((abs(r["pnk_error"][at8] - r["pnk_error"][at4]) for r in fine), default=math.nan)
     add("5c", "PNK error at 8 deg minus the error at 4 deg", 100.0 * worst, "0.3", worst <= 0.003, "points")
-    worst = max(abs(r["near"][i] - r["near_joined"][i]) for r in fine for i in (at4, at8))
+    worst = max((abs(r["near"][i] - r["near_joined"][i]) for r in fine for i in (at4, at8)), default=math.nan)
     add("6a", "near-field over Trefftz drag minus the ratio of the joined exposed wing", worst, "0.2", worst <= 0.2)
-    worst = max(abs(r["body_axial"][i]) for r in fine for i in (at4, at8))
+    worst = max((abs(r["body_axial"][i]) for r in fine for i in (at4, at8)), default=math.nan)
     add("6b", "axial force of the body over CDi", worst, "0.4", worst <= 0.4)
     worst = max(abs(v) for r in rows for v in r["strip_sum"])
     add("6c", "Trefftz CDi against the independent strip sum, relative", worst, "1e-4", worst <= 1e-4)
@@ -365,7 +368,7 @@ def acceptance(rows: list[dict]) -> list[dict]:
             shifts.append(abs(by_level[6] - by_level[4]))
     worst = max(shifts, default=math.nan)
     add("7", "change of the neutral point from level 4 to level 6", worst, "0.01", worst <= 0.01, "m")
-    worst = max(r["body_moment"] for r in fine)
+    worst = max((r["body_moment"] for r in fine), default=math.nan)
     add("8a", "largest wing-induced body moment slope about the root quarter chord", worst, "< 0", worst < 0.0,
         "1/rad")
     sixth = [r["body_moment"] for r in fine if abs(r["tau"] - 1.0 / 6.0) < 1e-9]
@@ -417,11 +420,12 @@ def _name(tau: float) -> str:
 def acceptance_table(rows: list[dict]) -> str:
     """Return the acceptance table as Markdown."""
     lines = ["| # | Check | Worst value | Limit | Result |", "| --- | --- | ---: | ---: | --- |"]
+    result = {True: "pass", False: "FAIL", None: "not measured"}
     for c in acceptance(rows):
-        value = f"{c['value']:.3g}" if isinstance(c["value"], float) else str(c["value"])
         unit = f" {c['unit']}" if c["unit"] else ""
-        lines.append(f"| {c['item']} | {c['check']} | {value}{unit} | {c['limit']}{unit} | "
-                     f"{'pass' if c['ok'] else 'FAIL'} |")
+        value = f"{c['value']:.3g}{unit}" if isinstance(c["value"], float) else f"{c['value']}{unit}"
+        lines.append(f"| {c['item']} | {c['check']} | {'-' if c['ok'] is None else value} | {c['limit']}{unit} | "
+                     f"{result[c['ok']]} |")
     return "\n".join(lines)
 
 
@@ -508,7 +512,7 @@ def main(argv=None) -> int:
     chosen = [r for r in rows if r["level"] in args.levels and _name(r["tau"]) in args.taus]
     print(case_table(chosen), convergence_table(chosen), acceptance_table(chosen), additional_table(chosen),
           sep="\n\n")
-    return 0 if all(c["ok"] for c in acceptance(chosen)) else 1
+    return int(any(c["ok"] is False for c in acceptance(chosen)))
 
 
 if __name__ == "__main__":

@@ -523,15 +523,16 @@ def test_pressure_kutta_with_a_junction_acts_as_on_the_joined_exposed_wing():
 def test_loads_of_a_wing_on_a_body_pass_the_checks_of_the_validation_script():
     """Lift ratio, linearity, suction, drag, body moment and closure at a body radius of 1/6 of the semi-span.
 
-    The change of the neutral point needs a finer level, so the script gives
-    no value for it here.
+    Two checks have no data in these rows: the change of the neutral point
+    needs a finer level, and one check is for the ratio 0.3. The script says
+    so, and does not count them as passed or failed.
     """
     from validation import panel3d_wing_body as script
 
     rows = [script.measure(level, 1.0 / 6.0) for level in (3, 4)]
     checks = {c["item"]: c for c in script.acceptance(rows)}
-    assert not checks.pop("7")["ok"]
-    checks.pop("5b")  # the ratio 0.3 is not in the rows
+    assert checks.pop("7")["ok"] is None and checks.pop("5b")["ok"] is None
+    assert script.acceptance_table(rows).count("| not measured |") == 2
     assert len(checks) == 15
     failed = [f"{c['check']}: {c['value']} against {c['limit']}" for c in checks.values() if not c["ok"]]
     assert not failed, failed
@@ -553,6 +554,18 @@ def test_load_on_the_rigid_wake_closes_the_drag_balance_of_a_wing_on_a_body():
     plain = [abs(r["near"][at4] - r["near_joined"][at4]) for r in rows]
     assert gap[0] < 0.6 * plain[0] and gap[1] < 0.6 * plain[1]
     assert gap[1] < gap[0]
+
+
+def test_checks_of_a_coarse_level_are_not_measured():
+    """A coarse level enters only the checks that hold at each level; the other checks have no data."""
+    from validation import panel3d_wing_body as script
+
+    row = {"level": 2, "tau": 0.2, "entries_across": 0, "cp_min_body": [-1.0], "cp_min_root": [-2.0],
+           "strip_sum": [0.0], "x_np": 3.5, "edges": {"open": 0}, "alone_CL": 0.0}
+    checks = {c["item"]: c["ok"] for c in script.acceptance([row])}
+    measured = {"1", "3", "6c", "9", "10"}
+    assert {item for item, ok in checks.items() if ok} == measured
+    assert all(ok is None for item, ok in checks.items() if item not in measured)
 
 
 def test_extrapolation_of_the_validation_script_recovers_a_power_law():
