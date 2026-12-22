@@ -320,9 +320,10 @@ def measure_solver(ar: float, solver: str, level: tuple[int, int],
             f"Expected one of {', '.join(HEIGHT_DEFINITIONS)}."
         )
     alpha = math.radians(float(alpha_deg))
-    aircraft, c_max, cl_free, h_offset = _measure_base(ar, solver, level, alpha)
-    return _measure_from_base(aircraft, solver, level, alpha, c_max, cl_free,
-                              h_offset, gaps, height_definition)
+    with _cpu_device():
+        aircraft, c_max, cl_free, h_offset = _measure_base(ar, solver, level, alpha)
+        return _measure_from_base(aircraft, solver, level, alpha, c_max, cl_free,
+                                  h_offset, gaps, height_definition)
 
 
 def relative_difference(panel: dict, lattice: dict, gap: float) -> float:

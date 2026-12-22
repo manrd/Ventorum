@@ -4,6 +4,7 @@ import math
 
 import pytest
 
+import ventorum as vt
 from validation import panel3d_ground_spread as spread
 
 
@@ -35,6 +36,31 @@ def test_measure_level_reports_both_height_definitions():
         # The height definition of each result is recorded.
         assert panel["height_definition"] == definition
         assert lattice["height_definition"] == definition
+
+
+@pytest.mark.parametrize("solver", spread.SOLVERS)
+def test_measure_solver_runs_on_the_cpu(monkeypatch, solver):
+    """A direct call solves on the CPU in float64 and restores the device setting."""
+    seen = []
+    solve = spread._solve
+
+    def record(*args, **kwargs):
+        setting = vt.gpu.get_device()
+        result = solve(*args, **kwargs)
+        dispatch = result.details["dispatch"]
+        seen.append((setting, dispatch["device"], dispatch["precision"]))
+        return result
+
+    monkeypatch.setattr(spread, "_solve", record)
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("auto")
+    try:
+        spread.measure_solver(4.0, solver, (4, 4), gaps=(0.3,))
+        assert vt.gpu.get_device() == "auto"
+    finally:
+        vt.gpu.set_device(previous)
+    assert seen
+    assert set(seen) == {("cpu", "cpu", "float64")}
 
 
 def test_invalid_height_definition_is_refused():
