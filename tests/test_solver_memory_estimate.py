@@ -319,22 +319,38 @@ def test_warning_does_not_change_the_result(monkeypatch, solver):
 
 
 def test_docs_describe_the_nonlinear_low_memory_option():
-    """The performance page and the nonlinear user page give the option and its cost."""
+    """The performance page, the nonlinear user page and the field docstring give the option and its cost.
+
+    The memory numbers come from the code constants. The cost in time is
+    described from the code (the kernel passes over the blocks) and the
+    documents name the script that measures it; they type no measured
+    slowdown or peak by hand.
+    """
+    import re
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
     page = " ".join((root / "docs" / "user" / "performance_limits.md").read_text(encoding="utf-8").split())
     solvers = " ".join((root / "docs" / "user" / "solvers.md").read_text(encoding="utf-8").split())
+    docstring = " ".join(vt.SolverSettings.__doc__.split())
+    field = docstring.split("nonlinear_low_memory : bool", 1)[1]
     low = 8 * validation.NONLINEAR_LOW_MEMORY_MATRICES
     default = 8 * validation.DENSE_WORK_MATRICES["nonlinear"]
-    for text in (page, solvers):
-        assert "nonlinear_low_memory" in text
+    for text in (page, solvers, field):
         assert f"{low} bytes per unknown squared" in text
         assert f"{default} bytes per unknown squared" in text
-        assert "1.53 to 1.63" in text
-        assert "6.3 to 6.7" in text
+        assert "validation/bench_nonlinear_low_memory.py" in text
+        assert "pass over the blocks" in text
+        assert "Newton iterations" in text
+        # No measured slowdown or peak typed by hand.
+        assert not re.search(r"\d+(\.\d+)? (to \d+(\.\d+)? )?times (in wall time|slower|on a)", text)
+        assert not re.search(r"(measured|host) (host )?peak (is )?about \d", text)
+        assert not re.search(r"measured (slope|peak) (is )?\d", text)
+    for text in (page, solvers):
+        assert "nonlinear_low_memory" in text
     assert "default" in page and "fast" in page
     assert "bit-identical" in solvers
+    assert "three passes" in solvers and "three passes" in page
 
 
 def test_docs_name_the_full_tensor_exception_of_the_low_memory_option():
@@ -862,7 +878,7 @@ def test_docs_name_the_gpu_host_term_and_the_vlm_cache():
 
 
 def test_docs_gpu_host_term_notes_the_matplotlib_import():
-    """The GPU host constant notes that the largest phase-A peak included the matplotlib import.
+    """The GPU host constant notes that the largest measured peak included the matplotlib import.
 
     A sweep that does not plot no longer imports matplotlib, so the constant
     stays an upper bound for every process and covers a process that plots.
@@ -871,7 +887,8 @@ def test_docs_gpu_host_term_notes_the_matplotlib_import():
 
     page = Path(__file__).resolve().parents[1] / "docs" / "user" / "performance_limits.md"
     text = " ".join(page.read_text(encoding="utf-8").split())
-    assert "280.96 MiB" in text
+    assert f"{validation.GPU_HOST_FIXED_BYTES // 2**20} MiB" in text
+    assert "imported matplotlib" in text
     assert "A sweep that does not plot no longer imports matplotlib" in text
     assert "upper bound for every process" in text
 

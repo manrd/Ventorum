@@ -1870,17 +1870,18 @@ class SolverSettings:
         solve, the sweep, the batch, the chunked sweep and the CPU fallback of
         the GPU nonlinear solve. The default False path keeps the full
         velocity tensor and its Newton temporaries: its memory estimate is 11
-        dense float64 matrices (88 bytes per unknown squared; the measured
-        host peak is about 80 bytes per unknown squared). The option True path
-        keeps the Jacobian and its LU copy: its estimate is 2 matrices (16
-        bytes per unknown squared) plus a block term and a state term that
-        grow linearly with the unknown count (see
+        dense float64 matrices (88 bytes per unknown squared). The option True
+        path keeps the Jacobian and its LU copy: its estimate is 2 matrices
+        (16 bytes per unknown squared) plus a block term and a state term
+        that grow linearly with the unknown count (see
         :func:`ventorum.utils.validation.dense_work_bytes`); the sum is an
-        upper bound of the peak. The option True path
-        gives bit-identical results, but it is slower: 1.53 to 1.63 times in
-        wall time at 500 to 4000 unknowns and 6.3 to 6.7 times on a post-stall
-        case (measured on a shared 12-core machine). Use it only when the host
-        memory of the default solve is too large. The other solvers ignore it.
+        upper bound of the peak. The option True path gives bit-identical
+        results, but it is slower: it evaluates the kernel again in each pass
+        over the blocks (the linear start, the Jacobian of each Newton
+        iteration and each batch of line-search trials), so its time grows
+        with the Newton iterations. ``validation/bench_nonlinear_low_memory.py``
+        measures the cost on a machine. Use it only when the host memory of
+        the default solve is too large. The other solvers ignore it.
         A slender body with a washed tail in ground effect keeps the full
         velocity tensor whatever the option
         (:func:`ventorum.bodies.coupling.ground_circulation` assembles the

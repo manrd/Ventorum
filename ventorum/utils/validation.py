@@ -697,8 +697,8 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #: Dense float64 work arrays of the size (n_unknowns, n_unknowns) that one
 #: solve of each solver holds at its peak [count]. The counts come from the
 #: code (the arrays that are alive together at the peak), not from a fit. The
-#: measured slope of the peak between two sizes on a 12-core development
-#: machine gives the same whole numbers.
+#: slow test ``test_estimate_is_at_least_the_measured_slope`` checks each count
+#: against the measured slope of the peak between two sizes.
 #:
 #: * ``vlm``: the influence matrix of :func:`ventorum.solvers.core.assemble_vlm`
 #:   and the LU copy of the dense solve in :func:`ventorum.solvers.core.solve_vlm`.
@@ -706,7 +706,7 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   :func:`ventorum.solvers.core._assemble_llt_linear` (3 arrays) and the
 #:   system matrix of :func:`ventorum.solvers.core._linear_llt_matrix`. One
 #:   single solve peaks at 4 (the dense solve reuses the memory of the
-#:   assembly temporaries); the batch path peaks at 7 per case (the measured
+#:   assembly temporaries); the batch path peaks at 7 per case (the
 #:   56 bytes per unknown squared of
 #:   :func:`ventorum.solvers.core._llt_batch_case_bytes`, which stacks the
 #:   matrices of the cases and their LU copy). The single count is the entry
@@ -714,23 +714,22 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   count.
 #: * ``nonlinear``: the velocity tensor (3), ``vn`` and ``va`` (2), ``dwxn``
 #:   and ``dalpha`` (2), the two Jacobian products and the Jacobian (3) in
-#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The code count is 10,
-#:   but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
-#:   the estimate was exact, not an upper bound. One more matrix keeps it an
-#:   upper bound. With ``SolverSettings.nonlinear_low_memory=True`` the
+#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The code count is 10;
+#:   one more matrix is a margin that keeps the estimate an upper bound of the
+#:   measured slope. With ``SolverSettings.nonlinear_low_memory=True`` the
 #:   blockwise solve keeps only the Jacobian and its LU copy
 #:   (:data:`NONLINEAR_LOW_MEMORY_MATRICES` = 2, 16 bytes per unknown
 #:   squared) as n-by-n arrays; its estimate adds the block term and the
 #:   state term (see :func:`dense_work_bytes`).
-#: * ``panel3d``: at the measured peak, the Trefftz strip terms of
-#:   :func:`ventorum.panel3d.post._trefftz_strip_terms` hold about 3.5 n-by-n
-#:   arrays (the distance matrix, its denominator and the two returned
-#:   arrays), next to the retained body system, its work copy (the LU
-#:   factors), the wake strip matrix and the ground image of
+#: * ``panel3d``: at the peak, the Trefftz strip terms of
+#:   :func:`ventorum.panel3d.post._trefftz_strip_terms` hold the distance
+#:   matrix, its denominator and the two returned arrays, next to the
+#:   retained body system, its work copy (the LU factors), the wake strip
+#:   matrix and the ground image of
 #:   :meth:`ventorum.panel3d.solver.PanelSolver._ensure_direct` (the half mesh
 #:   keeps one parity of the condition, or two body systems when the flow has
-#:   asymmetric columns). The measured peak is 3.65 n^2 at 8002 panels and
-#:   3.59 at 12002, so 4 is an upper bound.
+#:   asymmetric columns). The slow slope test checks that 4 is an upper bound
+#:   of the measured slope.
 DENSE_WORK_MATRICES = {
     "vlm": 2,
     "linear": 4,
@@ -799,13 +798,12 @@ GPU_PRECISION_ITEMSIZE = {"float32": 4, "float64": 8}
 
 #: Constant host memory of one GPU solve process [B]: the one-time runtime
 #: buffers of PyTorch, CUDA, cuSOLVER and NVIDIA Warp (their first calls, the
-#: CUDA context and the loaded modules). The measurements over the GPU cases
-#: gave cold host peaks of 12.52 to 280.96 MiB per process; this term is the
-#: largest value rounded up to the next MiB (281 MiB). The largest peak
-#: (280.96 MiB) is a sweep case that imported matplotlib through
-#: analyze_sweep; a sweep that does not plot no longer imports matplotlib, so
-#: this term is an upper bound for a process that does not plot and covers a
-#: process that plots. The O(n) host arrays of a lattice and the transient
+#: CUDA context and the loaded modules). This term is the largest measured
+#: cold host peak of one process over the GPU cases, rounded up to the next
+#: MiB (281 MiB). The largest peak is a sweep case that imported matplotlib
+#: through analyze_sweep; a sweep that does not plot no longer imports
+#: matplotlib, so this term is an upper bound for a process that does not plot
+#: and covers a process that plots. The O(n) host arrays of a lattice and the transient
 #: leg join arrays are not in this term.
 GPU_HOST_FIXED_BYTES = 281 * 1024 ** 2
 

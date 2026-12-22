@@ -176,29 +176,39 @@ winglets or chordwise loads.
 
 The default nonlinear lifting line on the CPU is the fast path: it keeps the
 full velocity tensor and its Newton temporaries. Its memory estimate is 11
-dense matrices, 88 bytes per unknown squared (measured host peak about 80
-bytes per unknown squared). When that host memory is too large for the
-machine, set `SolverSettings.nonlinear_low_memory=True`. The single solve,
-the sweep, the batch, the chunked sweep and the CPU fallback of the GPU
-nonlinear solve then evaluate the influence in blocks of target rows
-(`_LLT_BLOCK_ROWS` in `ventorum.solvers.core`) and keep only the Jacobian and
-its LU copy. One case keeps the full velocity tensor whatever the option: a
-slender body with a washed tail in ground effect
-(`ventorum.bodies.coupling.ground_circulation` assembles the surface influence
-and the image system as one tensor). Its memory check uses the default
-estimate, and its warning does not name the option. The experimental relaxed
-wake (`ventorum.solvers.relaxed_wake`) also keeps full tensors; it has its own
-interface and memory check, and it does not read the option. The estimate is about 16 bytes per unknown squared (the Jacobian and its LU
-copy) plus terms that grow linearly with the unknown count (one block of the
-velocity tensor and the state arrays); the sum is an upper bound of the peak
-(see the memory section of the performance limits page). The results
-are bit-identical to the default results, but the path is slower: about 1.53
-to 1.63 times in wall time at 500 to 4000 unknowns and 6.3 to 6.7 times on a
-post-stall case (measured on a shared 12-core machine). Use it only when the
-default solve does not fit in host memory. The other solvers ignore the
-option. The warning of the default path above the host memory limit names
-it (the GPU device warning does not, because the option does not change the
-GPU pipeline).
+dense matrices, 88 bytes per unknown squared (the velocity tensor of shape
+(n, n, 3) and the Newton arrays, counted from the code). When that host
+memory is too large for the machine, set
+`SolverSettings.nonlinear_low_memory=True`. The single solve, the sweep, the
+batch, the chunked sweep and the CPU fallback of the GPU nonlinear solve then
+evaluate the influence in blocks of target rows (`_LLT_BLOCK_ROWS` in
+`ventorum.solvers.core`) and keep only the Jacobian and its LU copy. One case
+keeps the full velocity tensor whatever the option: a slender body with a
+washed tail in ground effect (`ventorum.bodies.coupling.ground_circulation`
+assembles the surface influence and the image system as one tensor). Its
+memory check uses the default estimate, and its warning does not name the
+option. The experimental relaxed wake (`ventorum.solvers.relaxed_wake`) also
+keeps full tensors; it has its own interface and memory check, and it does
+not read the option.
+
+The estimate of the option is about 16 bytes per unknown squared (the
+Jacobian and its LU copy, from their array shapes) plus terms that grow
+linearly with the unknown count (one block of the velocity tensor and the
+state arrays); the sum is an upper bound of the peak (see the memory section
+of the performance limits page). The results are bit-identical to the
+default results, but the path is slower. The default path evaluates the
+kernel once per case and keeps the tensor. The blockwise path evaluates the
+kernel again in each pass over the blocks: one pass for the linear start,
+one for the first state and Jacobian, and in each Newton iteration one for
+the Jacobian (after the first iteration) and one for each batch of up to
+four line-search trials. A solve that converges in one Newton step needs
+three passes. The time grows with the Newton iterations, the line searches
+and the restarts, so a post-stall solve needs many passes. To measure the
+cost on a machine, run `python validation/bench_nonlinear_low_memory.py`.
+Use the option only when the default solve does not fit in host memory. The
+other solvers ignore the option. The warning of the default path above the
+host memory limit names it (the GPU device warning does not, because the
+option does not change the GPU pipeline).
 
 ```python
 settings = vt.SolverSettings(solver_type="nonlinear", nonlinear_low_memory=True)

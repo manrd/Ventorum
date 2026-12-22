@@ -160,19 +160,15 @@ case size. On a 12-core machine it selects Numba or Cython for the
 influence matrix at all the measured sizes, so the default path does not
 use the slower kernels.
 
-**Cost.** Measured on a 12-core Xeon E5 v3 (influence matrix of a
-rectangular wing, no kernel cache, median of 5): the numpy kernel takes 21 %
-to 32 % longer and the PyTorch CPU kernel 26 % to 34 % longer than with the
-core on the infinite line. The Numba and Cython kernels are 14 % to 21 %
-faster than before (fewer operations after the restructuring). The fixed
-timing workloads of `validation/perf_history.py` did not become slower.
-After the array-cost reduction of the numpy kernel (fewer temporaries,
-the outside law only where it is needed), measured with the same method
-(influence matrix, before and after alternating, two runs each, median of
-5 per run, in ms): 12.5 to 10.9 at 20x4, 177.1 to 142.2 at 80x4, 750.2 to
-585.8 at 80x8, 6560 to 4987 at 160x12, so 13 % to 24 % faster. The same
-change made the PyTorch CPU kernel slower at small sizes, so it was not
-applied there. The limit remains. The kernel costs were measured on 2026-10-14.
+**Cost.** The numpy kernel and the PyTorch CPU kernel take longer than with
+the core on the infinite line, because they compute and store the
+projection arrays for every segment and target. The Numba and Cython
+kernels do fewer operations than before the restructuring. The fixed timing
+workloads of `validation/perf_history.py` did not become slower. The numpy
+kernel stores fewer temporaries and applies the outside law only where it
+is needed; the same change made the PyTorch CPU kernel slower at small
+sizes, so it was not applied there. The limit remains. To measure the kernel
+times of each backend on a machine, run `python validation/bench_kernels.py`.
 
 **How to remove the limit.** Fuse the projection and the core factor into
 one pass of the numpy and PyTorch kernels (fewer temporary arrays), and
@@ -245,13 +241,13 @@ GPU would be faster. To see the crossovers on a machine, run
 
 ## PL-8: Ventorum-2D ground cases used more Newton work since the relaxed start sweeps (removed)
 
-**What happens.** The viscous Ventorum-2D solver starts with relaxed quasi-simultaneous sweeps. With them the cold start at the zero-lift angle of the continuation path converges more often, and a continuation step can then stop before the cold start at the angle converges. In ground effect a solve then takes more Newton iterations: NACA 4412, 161 nodes, 4 deg, Re 1e6, h/c 0.5 takes 202 iterations against 85 before. Six heights of the h/c 0.3 to 3.0 grid use 273 to 360 iterations, above `WORK_BUDGET` (250). The continuation path has its own budgets, so these solves converge. The solutions do not change (Cl agrees to about 2e-9).
+**What happens.** The viscous Ventorum-2D solver starts with relaxed quasi-simultaneous sweeps. With them the cold start at the zero-lift angle of the continuation path converges more often, and a continuation step can then stop before the cold start at the angle converges. In ground effect a solve then took more Newton iterations: on the grid of NACA 4412 (161 nodes, 4 deg, Re 1e6, h/c 0.3 to 3.0) several heights used more iterations than `WORK_BUDGET` (250). The continuation path has its own budgets, so these solves converged, and their solutions did not change.
 
-**What Ventorum does now.** Before the continuation path, the solver makes one Newton solve at the angle from the quasi-simultaneous first estimate (the angle probe). When it converges, the path is skipped. On the grid of NACA 4412 (161 nodes, 4 deg, Re 1e6, h/c 0.3 to 3.0) every height now converges in 10 to 15 Newton iterations, inside `WORK_BUDGET`. The probe gives another converged solution of the same equations where the path converged before (Cl differs by up to 7e-6 on that grid). The test `test_ground_height_grid_work_budget` checks the budget again at h/c 1.9, 2.1 and 2.7.
+**What Ventorum does now.** Before the continuation path, the solver makes one Newton solve at the angle from the quasi-simultaneous first estimate (the angle probe). When it converges, the path is skipped. On the grid of NACA 4412 (161 nodes, 4 deg, Re 1e6, h/c 0.3 to 3.0) every height now converges inside `WORK_BUDGET`. The probe gives another converged solution of the same equations where the path converged before, so Cl can differ slightly on that grid. The test `test_ground_height_grid_work_budget` checks the budget again at h/c 1.9, 2.1 and 2.7.
 
-**Cost.** A failed probe adds about one stagnation window (12 to 50 Newton iterations) to an angle that then takes the continuation path, for example at 10 deg in ground effect. In the stop-rule sample of the theory manual the total work rises by 7 % (failed angles); the work of the converged angles falls by 17 %.
+**Cost.** A failed probe adds about one stagnation window of Newton iterations (`STALL_WINDOW` in `ventorum.panel2d.vii`) to an angle that then takes the continuation path, for example at 10 deg in ground effect. In the stop-rule sample of the theory manual the total work rises for the failed angles and falls for the converged angles.
 
-**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost. The iteration counts were measured on 2026-11-11. The solver now reuses the failed probe when the cold attempt has the same stopping test and enough iterations to reach it. A residual-window retry can still require a new solve.
+**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost. The solver now reuses the failed probe when the cold attempt has the same stopping test and enough iterations to reach it. A residual-window retry can still require a new solve.
 
 **Limits of the CPU speed-up.** At and below the low-Reynolds-number
 warning boundary, the solver retains the original full Newton LU and
@@ -460,7 +456,7 @@ of their own), so that the first sweep does not compile them.
 
 **What Ventorum does now.** It skips the PyTorch import only when it can load none of these libraries, and the reason says so: `No CUDA or ROCm driver library was found; PyTorch was not imported.` An explicit `VENTORUM_DEVICE=gpu` still imports PyTorch and reports what PyTorch finds. `VENTORUM_GPU_PROBE=0` turns the check off. On macOS the check does not run (MPS is not a GPU pipeline).
 
-**Cost.** With a driver that the check cannot load, the `"auto"` device keeps the solve on the CPU while the GPU could run it. The result is correct; only the time differs. The import that the check saves is about 4 s and 350 MiB on the development machine (measured first-solve time on the 12-core test machine: 5.5 to 5.8 s and 441 MiB with the import, 2.1 s and 104 MiB without). A CUDA toolkit stub library can load, so the check then imports PyTorch, which reports no GPU; the answer stays correct and only the saved import is lost.
+**Cost.** With a driver that the check cannot load, the `"auto"` device keeps the solve on the CPU while the GPU could run it. The result is correct; only the time differs. The check saves the PyTorch import, whose time and host memory are large next to a small solve; `python -X importtime -c "import torch"` shows the import time on a machine. A CUDA toolkit stub library can load, so the check then imports PyTorch, which reports no GPU; the answer stays correct and only the saved import is lost.
 
 **How to remove the limit.** Set `VENTORUM_GPU_PROBE=0` on such a machine. A fuller fix would ask the operating system for the device (the driver files of `/proc/driver/nvidia`, or `nvidia-smi`), which needs a platform-specific reader and a test on each system.
 
@@ -546,9 +542,10 @@ peak, not from a fit:
 - `nonlinear`: the default path uses the velocity tensor (3), the two
   velocity contractions `vn` and `va` (2), the two Jacobian terms `dwxn` and
   `dalpha` (2), the two products of the Jacobian and the Jacobian itself (3).
-  The code count is 10, but the measured slope between 2000 and 4000 unknowns
-  is 10.01 matrices: the estimate was exact, not an upper bound. One more
-  matrix keeps it an upper bound: 11 matrices, 88 bytes per unknown squared.
+  The code count is 10; one more matrix is a margin that keeps the estimate
+  an upper bound of the measured slope: 11 matrices, 88 bytes per unknown
+  squared. The slow test `test_estimate_is_at_least_the_measured_slope`
+  (`tests/test_solver_memory_estimate.py`) measures the slope of each count.
   With `SolverSettings.nonlinear_low_memory=True` the solve works in blocks
   of target rows (block size `_LLT_BLOCK_ROWS` in `ventorum.solvers.core`):
   it evaluates a block of the velocity tensor, builds the Jacobian rows and
@@ -571,21 +568,26 @@ peak, not from a fit:
   are not alive at the same time. The slow test
   `test_low_memory_estimate_is_an_upper_bound_of_the_measured_peak`
   (`tests/test_nonlinear_block_memory.py`) checks it against the measured
-  peak at several sizes. The default path is the fast one. The
-  low-memory path makes bit-identical results, but it is slower: about 1.53 to
-  1.63 times at 500 to 4000 unknowns and 6.3 to 6.7 times on a post-stall
-  case. Use it only when the host memory of the default solve is too large.
+  peak at several sizes. The default path is the fast one: it evaluates the
+  kernel once per case. The low-memory path makes bit-identical results, but
+  it is slower: it evaluates the kernel again in each pass over the blocks
+  (the linear start, the first state and Jacobian, the Jacobian of each
+  further Newton iteration and each batch of up to four line-search trials).
+  A one-step solve needs three passes, and the time grows with the Newton
+  iterations, the line searches and the restarts.
+  `python validation/bench_nonlinear_low_memory.py` measures the cost on a
+  machine. Use it only when the host memory of the default solve is too large.
   When the default nonlinear estimate is above the memory limit, the warning
   names the option and its cost where the option lowers the estimate: the
   host warning of a CPU solve and the host-term warning of a GPU solve (its
   CPU fallback case). The device warning of a GPU solve does not name the
   option, because the GPU nonlinear pipeline keeps its full tensors.
-- `panel3d`: the largest measured group is the Trefftz strip terms (about 3.5
-  n-by-n arrays: the distance matrix, its denominator and the two returned
-  arrays), next to the body system, its work copy (the LU factors), the wake
-  strip matrix and the ground image. A half mesh keeps one parity of the
-  condition, or two body systems when the flow has asymmetric columns. The
-  measured peak is 3.65 n^2 at 8002 panels and 3.59 at 12002.
+- `panel3d`: the largest group at the peak is the Trefftz strip terms (the
+  distance matrix, its denominator and the two returned arrays), next to the
+  body system, its work copy (the LU factors), the wake strip matrix and the
+  ground image. A half mesh keeps one parity of the condition, or two body
+  systems when the flow has asymmetric columns. The slow slope test checks
+  that 4 is an upper bound of the measured slope.
 
 The work space grows with the square of the unknown count, so a mesh with
 twice the unknowns needs about four times the memory. The early check before a
@@ -636,14 +638,13 @@ without hinge nodes and 5 with them).
 
 The GPU lattice paths (vlm, linear, nonlinear) and the 3D panel path also use
 host memory. The host term of a GPU solve is the constant
-`GPU_HOST_FIXED_BYTES` = 281 * 1024^2 bytes (281 MiB), the measured cold host
-peak of the one-time runtime buffers of PyTorch, CUDA, cuSOLVER and NVIDIA
-Warp (12.52 to 280.96 MiB per process over the GPU cases, rounded up). The
-largest peak (280.96 MiB) is a sweep case of the phase-A data that imported
-matplotlib through `analyze_sweep` (70.7 MiB peak in the phase-A probe). A
-sweep that does not plot no longer imports matplotlib, so a process that does
-not plot stays below that peak. The constant stays an upper bound for every
-process, including a process that plots. A GPU
+`GPU_HOST_FIXED_BYTES` = 281 * 1024^2 bytes (281 MiB): the largest measured
+cold host peak of the one-time runtime buffers of PyTorch, CUDA, cuSOLVER and
+NVIDIA Warp in one process over the GPU cases, rounded up to the next MiB.
+The largest peak is a sweep case that imported matplotlib through
+`analyze_sweep`. A sweep that does not plot no longer imports matplotlib, so
+a process that does not plot stays below that peak. The constant stays an
+upper bound for every process, including a process that plots. A GPU
 nonlinear solve can hand an unsettled case to the CPU (see PL-2). The CPU then
 solves one case with dense float64 arrays, so the host term of the nonlinear
 solver adds one CPU dense case of host memory: the `nonlinear` row of the
@@ -675,13 +676,12 @@ effect, where the fixed part and the wake part of the matrix are added in a
 different order. A ground chunk of one case does not use the shared
 fixed-part kernel cache, so it also agrees only to round-off. Thus the
 result of a ground sweep can change at round-off with the free memory of
-the machine. Measured on a 12-panel tapered wing ground sweep (3 heights
-by 3 angles, 3 chordwise panels), a one-case chunk differs from one larger
-chunk by at most 2.1e-15 relative in the grid coefficients (CL 1.7e-16,
-Cm 8.3e-17, e 2.1e-15) and by at most 1.2e-14 relative in the per-case
-circulation and strip loads. The difference comes from the chunk size and
-not from the chunk loop: a direct batch call with several ground cases is
-bit-identical for every chunk size.
+the machine. The test `test_cpu_batch_chunks_give_the_same_rows`
+(`tests/test_ground_sweep_speed.py`) checks that a ground sweep with one case
+per chunk gives the grid coefficients of one larger chunk to 1e-12 relative.
+The difference comes from the chunk size and not from the chunk loop: a
+direct batch call with several ground cases is bit-identical for every chunk
+size.
 
 Before a batch allocates, it estimates one case (matrix and factor). If one
 case needs more than half of the available memory, Ventorum gives a
@@ -702,19 +702,18 @@ parallel alpha sweep shares the same cache between its worker calls.
 
 A sweep of one angle has no reuse, so it does not keep `T`: the tensor is
 computed, read once and dropped (`ventorum.aero.vortex._tensor_cache_policy`).
-The `A` cache stays. Measured at 2000 panels: the peak working set falls from
-424 to 164 MiB and the peak tracked allocation from 285 to 33 MiB; the sweep
-takes 0.30 s instead of 0.40 s (medians of 10 alternating runs on a shared
-machine). A sweep of more than one angle keeps `T`: at 33 angles and 2000
-panels it takes 4.9 s with `T` against 8.2 s without it in free air, and 12.5 s
-against 18.8 s in ground effect (medians of alternating runs).
+The `A` cache stays. Without `T` a one-angle sweep does not hold the 36 bytes
+per panel squared of the tensor and does not spend the time to fill a tensor
+that it reads only once. A sweep of more than one angle keeps `T`: each
+further angle reads it instead of evaluating the fixed legs again.
+`python validation/benchmark_suite.py` measures the sweep times on a
+machine.
 
 The results of a one-angle sweep change only at round-off: without the tensor
 the velocities are summed in another order. The totals that sum the surface
 forces can change in their last digits: `CDi_nearfield` always, `CY` and `Cn`
 when they are not zero by symmetry, and in some cases `Cl`, `Cm`, `CL` or `e`
-(measured on a tapered wing at a sideslip of 3 deg). The largest measured
-change is 4.1e-14 relative (`CDi_nearfield` at 2000 panels). `CDi` (Trefftz),
+(for example on a tapered wing at a sideslip of 3 deg). `CDi` (Trefftz),
 `CDp`, `CD_total`, `CY_farfield`, `Cn_trefftz`, the circulation and the
 spanwise data stay bit-identical. A sweep of more than one angle keeps the
 tensor, so its results stay bit-identical.
