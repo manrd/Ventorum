@@ -1214,6 +1214,8 @@ def test_tenuon_refusal_from_a_saved_failed_record_says_so(tmp_path, monkeypatch
         assert "no new check ran" in text and "RuntimeError: boom" in text
         assert re.search("on " + iso, text), text
         assert "ventorum-tune" in text
+        # This process keeps the failed record: a deleted file or a new tuner run helps a new process only.
+        assert "start a new process" in text
         if where == "file":
             assert str(folder / "tenuon_parity.json") in text
         if where == "profile":

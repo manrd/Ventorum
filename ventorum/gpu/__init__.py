@@ -712,18 +712,14 @@ def _tenuon_failure_detail(record: dict | None) -> str:
     return ""
 
 
-def _tenuon_record_place() -> tuple[str, str]:
-    """Return (place of the GPU parity record, how to check again) for a refusal text."""
+def _tenuon_record_place(record: dict | None) -> tuple[str, str]:
+    """Return (place of the GPU parity record *record*, how to check again) for a refusal text."""
     from ventorum.hardware import profile as prof
     from ventorum.utils import tenuon_parity_store as store
 
-    if isinstance(prof.tuned_setting("gpu", "tenuon", default=None), dict):
-        return (f"in the machine profile {prof.profile_path()}",
-                "run ventorum-tune (it replaces the record in the machine profile)")
-    path = store.parity_file_path()
-    if path.is_file():
-        return f"in {path}", f"run ventorum-tune or delete {path}"
-    return "in the memory of this process", "start a new process or run ventorum-tune"
+    if isinstance(record, dict) and prof.tuned_setting("gpu", "tenuon", default=None) == record:
+        return store.place_text("profile")
+    return store.place_text(store.entry_place("gpu", record))
 
 
 def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict:
@@ -762,7 +758,8 @@ def _ensure_manual_tenuon_selection() -> None:
     ------
     ValueError
         If Tenuon cannot run or its parity check fails. The message gives
-        the reason or the measured errors.
+        the reason or the measured errors. For a failed check it also names
+        the place of the record and how to run the check again.
     """
     ok, reason = tenuon_available()
     if not ok:
@@ -777,7 +774,7 @@ def _ensure_manual_tenuon_selection() -> None:
         # Only a check that failed gets the failure text with the errors of its record.
         detail = _tenuon_failure_detail(record)
         if detail:
-            place, how = _tenuon_record_place()
+            place, how = _tenuon_record_place(record)
             if checked:
                 raise ValueError(f"The Tenuon parity check failed: {detail}. The result is saved {place}; "
                                  f"a later selection is refused without a new check. To check again, {how}.")

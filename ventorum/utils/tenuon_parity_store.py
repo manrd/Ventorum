@@ -182,6 +182,43 @@ def load_entry(backend: str, version: Any, cap_key: Any, *, check_suite: int,
         return entry["record"]
 
 
+def entry_place(backend: str, record: Any) -> str:
+    """Return where the parity record *record* of *backend* is: ``"file"`` or ``"memory"``.
+
+    ``"file"`` means that ``tenuon_parity.json`` holds this record. A record
+    whose write failed is only in the memory of this process, also when the
+    file exists (for example with the entry of the other backend).
+    """
+    path = parity_file_path()
+    with _lock:
+        entry = _read_file_locked(str(path), path).get(backend)
+    return "file" if isinstance(entry, dict) and entry.get("record") == record else "memory"
+
+
+def place_text(where: str) -> tuple[str, str]:
+    """Return (place of a failed record, how to check again) for a refusal text.
+
+    A process keeps its failed record in memory. A deleted file or a new
+    tuner run therefore helps a new process only.
+
+    Parameters
+    ----------
+    where : {"file", "profile", "memory"}
+        Place of the record: ``tenuon_parity.json``, the active machine
+        profile, or only the memory of this process.
+    """
+    from ventorum.hardware import profile
+
+    if where == "file":
+        path = parity_file_path()
+        return f"in {path}", f"run ventorum-tune or delete {path}, then start a new process"
+    if where == "profile":
+        return (f"in the machine profile {profile.profile_path()}",
+                "run ventorum-tune (it replaces the record in the machine profile), then start a new process")
+    return ("in the memory of this process",
+            "start a new process (ventorum-tune also runs the check again and saves the record in the machine profile)")
+
+
 def remember_entry(backend: str, entry: dict[str, Any]) -> None:
     """Keep *entry* in memory for this process under the current parity file path."""
     key = str(parity_file_path())

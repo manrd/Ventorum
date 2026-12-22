@@ -702,24 +702,11 @@ def _matching_failed(record: Any, result: Any) -> dict[str, Any] | None:
     return _record_for_storage(record)
 
 
-def _where_text(where: str) -> tuple[str, str]:
-    """Return (place of a failed record, how to check again) for *where* ("file", "profile" or "memory")."""
-    from ventorum.hardware import profile
-
-    if where == "file":
-        path = _store.parity_file_path()
-        return f"in {path}", f"run ventorum-tune or delete {path}"
-    if where == "profile":
-        return (f"in the machine profile {profile.profile_path()}",
-                "run ventorum-tune (it replaces the record in the machine profile)")
-    return "in the memory of this process", "start a new process or run ventorum-tune"
-
-
 def _fresh_failure_message(payload: dict[str, Any], where: str) -> str:
     """Return the refusal text of a parity check that ran now and failed; *where* is the place of its record."""
     text = "The tenuon parity check failed on this machine: " + _failed_reason(payload) + "."
     if where != "memory":
-        place, how = _where_text(where)
+        place, how = _store.place_text(where)
         text += f" The result is saved {place}; a later selection is refused without a new check. To check again, {how}."
     return text
 
@@ -727,7 +714,7 @@ def _fresh_failure_message(payload: dict[str, Any], where: str) -> str:
 def _saved_failure_message(payload: dict[str, Any], where: str) -> str:
     """Return the refusal text of a saved failed record (no check ran now); *where* is the place of the record."""
     date = payload.get("date") or "an unknown date"
-    place, how = _where_text(where)
+    place, how = _store.place_text(where)
     return (f"The tenuon parity check failed on this machine on {date} (a saved record {place}; "
             f"no new check ran): {_failed_reason(payload)}. To check again, {how}.")
 
@@ -847,8 +834,8 @@ def ensure_parity() -> dict[str, Any]:
             return cand
         failed = _matching_failed(cand, result)
         if failed is not None:
-            _last_failed, _last_failed_where = failed, "file"
-            raise ValueError(_saved_failure_message(failed, "file"))
+            _last_failed, _last_failed_where = failed, _store.entry_place("cpu", cand)
+            raise ValueError(_saved_failure_message(failed, _last_failed_where))
     if getattr(_parity_local, "running", False):
         raise RuntimeError("The Tenuon parity check is already in progress.")
     _parity_local.running = True

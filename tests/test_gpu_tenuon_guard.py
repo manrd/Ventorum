@@ -828,6 +828,85 @@ def test_gpu_refusal_from_a_saved_failed_record_says_so(tenuon_env, monkeypatch,
     assert "ventorum-tune" in text and str(parity_path) in text
 
 
+@pytest.mark.parametrize("where", ["file", "file_with_cpu_entry", "profile", "profile_not_writable"])
+def test_gpu_refusal_names_the_place_of_the_failed_record(tenuon_env, monkeypatch, tmp_path, where):
+    """The refusal names the place where the record is: a write that failed leaves it in memory only."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(profile_mod, "tuned_setting", _REAL_TUNED_SETTING)
+    parity_path, profile_path = tmp_path / "tenuon_parity.json", tmp_path / "machine_profile.json"
+    if where == "file_with_cpu_entry":
+        parity_path.write_text(json.dumps({"schema": 1, "cpu": {"version": "0.7.0", "record": {"parity_ok": True}}}),
+                               encoding="utf-8")
+    elif where == "profile":
+        profile_mod.save_profile({"schema": profile_mod.SCHEMA_VERSION, "fingerprint": "test-fingerprint",
+                                  "settings": {}, "measurements": {}})
+    elif where == "profile_not_writable":
+        _stale_profile(meta)
+    profile_mod.reset_profile_cache()
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append(record)
+        tenuon_parity.record_tenuon_parity(_ok_report(meta, ok=False))
+        return _ok_report(meta, ok=False)
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    if where in ("file_with_cpu_entry", "profile_not_writable"):
+        def no_replace(src, dst):
+            raise PermissionError("read-only configuration folder")
+
+        monkeypatch.setattr(os, "replace", no_replace)
+    texts = []
+    for _ in range(2):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            with pytest.raises(ValueError, match="parity check failed") as refusal:
+                gpu.set_kernel_backend("tenuon")
+        texts.append(str(refusal.value))
+    assert calls == [True]
+    assert "no new check ran" not in texts[0] and "no new check ran" in texts[1]
+    places = {"file": f"in {parity_path}", "file_with_cpu_entry": "in the memory of this process",
+              "profile": f"in the machine profile {profile_path}",
+              "profile_not_writable": "in the memory of this process"}
+    for text in texts:
+        assert places[where] in text, text
+        assert not any(other in text for other in set(places.values()) - {places[where]}), text
+        # This process keeps the failed record, so the advice needs a new process.
+        assert "start a new process" in text, text
+
+
+def test_gpu_failed_record_stays_in_this_process_after_the_file_is_deleted(tenuon_env, monkeypatch, tmp_path):
+    """After the deletion that the text names, a new process checks again; the same process still refuses."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    outcome = {"ok": False}
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append(record)
+        tenuon_parity.record_tenuon_parity(_ok_report(meta, ok=outcome["ok"]))
+        return _ok_report(meta, ok=outcome["ok"])
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    with pytest.raises(ValueError, match="parity check failed"):
+        gpu.set_kernel_backend("tenuon")
+    (tmp_path / "tenuon_parity.json").unlink()
+    outcome["ok"] = True
+    with pytest.raises(ValueError, match="no new check ran.*start a new process"):
+        gpu.set_kernel_backend("tenuon")
+    assert calls == [True]
+    profile_mod.reset_profile_cache()  # A new process.
+    gpu.set_kernel_backend("tenuon")
+    assert calls == [True, True] and gpu.get_kernel_backend() == "tenuon"
+
+
 def test_gpu_parity_records_follow_the_ventorum_version_and_check_suite(tenuon_env, monkeypatch, tmp_path):
     """A Ventorum update, a new check suite or a record without these keys makes a saved GPU record stale."""
     import ventorum
