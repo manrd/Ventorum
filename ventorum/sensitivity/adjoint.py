@@ -196,6 +196,10 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
     :class:`ventorum.geometry.controls.ControlJoinField`) follows the
     planform, and the gradient chain keeps it fixed. At zero deflection the
     join does not move a point, so the planform input stays available.
+    With slender bodies, only the flight-condition inputs and the nodes are
+    available. :func:`_refuse_body_nodes` also refuses the node gradients of
+    the outputs that contain the load of the bodies in the field of the
+    surfaces.
     """
     from ventorum.core.datatypes import TabulatedAirfoil
 
@@ -285,6 +289,35 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
                         "linear airfoils (the planform chain interpolates their linear section "
                         "properties). Use wrt='nodes' or 'sections' for tabulated airfoils.")
 
+
+
+def _refuse_body_nodes(lattice: Any, beta: float, wrt: tuple[str, ...], outputs: tuple[str, ...], axes: str) -> None:
+    """Raise GradientScopeError for a node derivative of the load that a surface induces on a body.
+
+    The nodes move the vortices and their skin points, so the coefficients
+    of this load change (:mod:`ventorum.bodies.induced`). The adjoint keeps
+    them fixed: it has no derivative of the coefficients with the nodes. The
+    load is a part of ``Cm``. It is also a part of ``CL`` if a surface
+    clears a body, and of the rolling moment in wind axes with sideslip
+    *beta* [rad]. All other outputs keep their node gradients.
+    """
+    model = lattice.geom_cache.get("body_model")
+    if model is None or "nodes" not in wrt:
+        return
+    parts = ["Cm"]
+    if any(outer.clears.any() for outer in model.field.outer):
+        parts.append("CL")
+    if axes == "wind" and beta != 0.0:
+        parts.append("Cl")
+    refused = [name for name in outputs if name in parts]
+    if refused:
+        available = [name for name in ALL_OUTPUTS if name not in parts]
+        raise GradientScopeError(
+            f"The gradients of {refused} with respect to the surface nodes are not available with slender bodies. "
+            "These outputs contain the load of each body in the field of the lifting surfaces, and the adjoint "
+            f"has no derivative of this load with the nodes. The input 'nodes' works for the outputs {available}. "
+            "The flight-condition inputs work for all outputs. Use separate calls for the two input groups, or "
+            "central differences of the production solve.")
 
 
 def _uses_mean_line(surf) -> bool:
@@ -1639,6 +1672,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
             "is not defined. Change the case (for example a smaller angle of attack) or the "
             "settings (max_iterations).")
     lattice = result.details["lattice"]
+    _refuse_body_nodes(lattice, float(condition.beta), wrt, outputs, axes)
     production_symmetric = bool(result.symmetry_used)
     surfaces_symmetric = all(bool(sl.is_symmetric) for sl in lattice.surfaces)
     controls_symmetric = all(bool(c.symmetric) for s in ac.surfaces for c in getattr(s, "controls", []))
@@ -2644,6 +2678,10 @@ def gradients(
         Inputs from ``"nodes", "alpha", "beta", "V_inf", "rho", "h", "phi",
         "sections", "reference", "planform", "controls", "p", "q", "r", "mach"``.
         Derivatives with node inputs are taken at a fixed shared-hinge topology.
+        With slender bodies, the flight-condition inputs work for all outputs,
+        and ``"nodes"`` for the outputs without the load of the bodies in the
+        field of the surfaces: not for ``"Cm"``, and not for ``"CL"`` if a
+        surface clears a body (``GradientScopeError``).
         Lengths in m, angles in rad, rates in rad/s, ``y_frac``
         dimensionless, Mach number in [-] per unit Mach. ``"planform"`` gives per surface the semi-span [m],
         sweep_le, dihedral and incidence [rad], position [m] and per-section

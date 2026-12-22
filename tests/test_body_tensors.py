@@ -355,6 +355,19 @@ def test_body_ground_loads_chunk_with_the_pair_budget(monkeypatch):
     assert torch.equal(actual[1], expected[1])
 
 
+#: Outputs without the load of the bodies in the field of the surfaces, for a
+#: case with a surface that clears a body. The other outputs refuse the nodes.
+_NODE_OUTPUTS = ("CY", "Cl", "Cn", "CDi")
+
+
+def _check_both_groups(ac, fc, st, flight):
+    """Check the flight inputs of all outputs and the nodes of the outputs that allow them."""
+    for outputs, wrt in ((_OUTPUTS, flight), (_NODE_OUTPUTS, ("nodes",))):
+        check = vt.check_gradients(ac, fc, st, outputs=outputs, wrt=wrt, rtol=1e-6, n_directions=2)
+        assert check["pass"], check["reasons"]
+        assert all(check["groups"][key]["compared"] > 0 for key in wrt), check["groups"]
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("h,beta", [(1.6, 0.0), (2.5, 0.035)])
 def test_body_ground_gradients(settings, h, beta):
@@ -362,10 +375,7 @@ def test_body_ground_gradients(settings, h, beta):
     pytest.importorskip("torch")
     ac, fc, st = _ground_case("vlm")
     fc = replace(fc, h=h, beta=beta)
-    wrt = ("alpha", "beta", "h", "V_inf", "rho", "p", "q", "r", "nodes")
-    check = vt.check_gradients(ac, fc, st, outputs=_OUTPUTS, wrt=wrt, rtol=1e-6, n_directions=2)
-    assert check["pass"], check["reasons"]
-    assert all(check["groups"][key]["compared"] > 0 for key in wrt), check["groups"]
+    _check_both_groups(ac, fc, st, ("alpha", "beta", "h", "V_inf", "rho", "p", "q", "r"))
 
 
 def test_body_flow_normal_without_offset_raises():
@@ -467,10 +477,53 @@ def test_body_total_checks_are_per_quantity():
 def test_body_gradients(settings, method):
     pytest.importorskip("torch")
     ac, fc, st = _case(method)
-    wrt = ("alpha", "beta", "V_inf", "rho", "p", "q", "r", "nodes")
-    check = vt.check_gradients(ac, fc, st, outputs=_OUTPUTS, wrt=wrt, rtol=1e-6, n_directions=2)
+    _check_both_groups(ac, fc, st, ("alpha", "beta", "V_inf", "rho", "p", "q", "r"))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("method", _METHODS)
+@pytest.mark.parametrize("height", [None, 3.0])
+def test_crossing_surfaces_keep_the_lift_node_gradients(settings, method, height):
+    """The couple of a surface that crosses a body is in Cm only, so CL keeps its node gradients."""
+    pytest.importorskip("torch")
+    ac, fc, st = _case(method)
+    ac.surfaces[1] = replace(ac.surfaces[1], position=np.array([4., 0., 0.05]), dihedral=0.)
+    ac.bodies = ac.bodies[:1]
+    if height is not None:
+        fc, st = replace(fc, h=height, phi=0.03), replace(st, wake_alignment="freestream")
+    check = vt.check_gradients(ac, fc, st, outputs=("CL", *_NODE_OUTPUTS), wrt=("nodes",), rtol=1e-6, n_directions=2)
     assert check["pass"], check["reasons"]
-    assert all(check["groups"][key]["compared"] > 0 for key in wrt), check["groups"]
+    assert all(check["details"][f"{key}:nodes.dir{i}"]["compared"] for key in ("CL", "CDi") for i in range(2))
+    flight = ("alpha", "beta", "q") if height is None else ("alpha", "beta", "q", "h", "phi")
+    check = vt.check_gradients(ac, fc, st, outputs=("CL", "Cm"), wrt=flight, rtol=1e-6)
+    assert check["pass"], check["reasons"]
+    assert all(check["groups"][key]["compared"] == 2 for key in flight), check["groups"]
+
+
+def test_node_gradients_of_the_new_load_are_refused(settings):
+    """The error names the outputs and the inputs that work. The vector-Jacobian product has the same limit."""
+    pytest.importorskip("torch")
+    clear, fc, st = _case("vlm")
+    crossing = clear.clone()
+    crossing.surfaces[1] = replace(clear.surfaces[1], position=np.array([4., 0., 0.05]), dihedral=0.)
+    crossing.bodies = crossing.bodies[:1]
+    for ac, outputs, refused, allowed in (
+            (clear, ("CL", "CDi", "Cm"), "['CL', 'Cm']", "['CY', 'CDi', 'CDp', 'CD', 'Cl', 'Cn', "),
+            (crossing, ("CL", "CDi", "Cm"), "['Cm']", "['CL', 'CY', 'CDi', 'CDp', 'CD', 'Cl', 'Cn', ")):
+        with pytest.raises(vt.GradientScopeError) as error:
+            vt.gradients(ac, fc, st, outputs=outputs, wrt=("alpha", "nodes"))
+        text = str(error.value)
+        assert f"The gradients of {refused} with respect to the surface nodes" in text
+        assert f"'nodes' works for the outputs {allowed}'strip_force', 'section_cl']" in text
+        assert "flight-condition inputs work for all outputs" in text
+        with pytest.raises(vt.GradientScopeError, match="not available with slender bodies"):
+            vt.gradient_vjp(ac, fc, st, seeds={"Cm": 1.}, wrt=("nodes",))
+    # In wind axes with sideslip, the rolling moment contains the pitching moment.
+    vt.gradients(crossing, fc, st, outputs=("Cl",), wrt=("nodes",))
+    vt.gradients(crossing, replace(fc, beta=0.), st, outputs=("Cl",), wrt=("nodes",), axes="wind")
+    with pytest.raises(vt.GradientScopeError, match="Cl"):
+        vt.gradients(crossing, fc, st, outputs=("Cl",), wrt=("nodes",), axes="wind")
+    vt.gradients(crossing, fc, st, outputs=("Cm", "Cl"), wrt=("alpha",), axes="wind")
 
 
 def test_body_reference_and_vjp(settings):
@@ -490,7 +543,8 @@ def test_body_free_gradients(settings):
     ac, fc, st = _case("linear")
     inputs = dict(outputs=("CL", "Cm"), wrt=("alpha", "nodes"))
     first = vt.gradients(vt.Aircraft(surfaces=ac.surfaces), fc, st, **inputs)
-    vt.gradients(ac, fc, st, **inputs)
+    # With bodies, the nodes are not an input of CL and Cm in this case.
+    vt.gradients(ac, fc, st, **{**inputs, "outputs": _NODE_OUTPUTS})
     second = vt.gradients(vt.Aircraft(surfaces=ac.surfaces, bodies=[]), fc, st, **inputs)
     assert first.to_dict() == second.to_dict()
 
@@ -515,7 +569,8 @@ def test_body_drag_node_gradients(settings, warm):
     if warm:
         vt.analyze(replace(ac, bodies=[]), fc, st)
     result = vt.analyze(ac, fc, st)
-    inputs = dict(outputs=("CDi", "Cm"), wrt=("alpha", "nodes"))
+    # Cm has no node gradient with bodies, so the second output is Cn.
+    inputs = dict(outputs=("CDi", "Cn"), wrt=("alpha", "nodes"))
     grad = vt.gradients(ac, fc, st, **inputs)
     assert grad.values["CDi"] == result.totals.CDi
     vjp = vt.gradient_vjp(ac, fc, st, seeds={"CD": 1., "CDp": -1.}, wrt=inputs["wrt"], method="reference")
@@ -625,22 +680,22 @@ def test_body_cuda_adjoint(settings, warm):
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     ac, fc, st = _case("vlm")
-    args = dict(outputs=_OUTPUTS, wrt=("alpha", "beta", "nodes"))
-    gpu.set_device("cpu")
-    lattice_cache.clear()
-    if warm:
-        vt.analyze(replace(ac, bodies=[]), fc, st)
-    cpu = vt.gradients(ac, fc, st, **args)
-    gpu.set_device("gpu")
-    lattice_cache.clear()
-    if warm:
-        vt.analyze(replace(ac, bodies=[]), fc, st)
-    actual = vt.gradients(ac, fc, st, **args)
-    assert actual.device == "cuda"
+
+    def solve(device):
+        gpu.set_device(device)
+        lattice_cache.clear()
+        if warm:
+            vt.analyze(replace(ac, bodies=[]), fc, st)
+        return [vt.gradients(ac, fc, st, outputs=outputs, wrt=wrt)
+                for outputs, wrt in ((_OUTPUTS, ("alpha", "beta")), (_NODE_OUTPUTS, ("nodes",)))]
+
+    cpu, actual = solve("cpu"), solve("gpu")
+    assert all(result.device == "cuda" for result in actual)
     for out in _OUTPUTS:
         for key in ("alpha", "beta"):
-            _close(actual.jacobian[out][key], cpu.jacobian[out][key], 1e-12)
+            _close(actual[0].jacobian[out][key], cpu[0].jacobian[out][key], 1e-12)
+    for out in _NODE_OUTPUTS:
         for surface in ac.surfaces:
             for edge in ("le", "te"):
-                _close(actual.jacobian[out]["nodes"][surface.name][edge],
-                       cpu.jacobian[out]["nodes"][surface.name][edge], 1e-12)
+                _close(actual[1].jacobian[out]["nodes"][surface.name][edge],
+                       cpu[1].jacobian[out]["nodes"][surface.name][edge], 1e-12)
