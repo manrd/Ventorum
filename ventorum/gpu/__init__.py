@@ -773,9 +773,15 @@ def _ensure_manual_tenuon_selection() -> None:
     state, reason, record = _tenuon_record_state()
     checked = False
     if state in ("missing", "stale"):
-        check_tenuon_parity(record=True)
-        checked = True
-        state, reason, record = _tenuon_record_state()
+        from ventorum.utils.tenuon_parity_store import check_lock
+
+        with check_lock:
+            # Another thread can have run the check while this thread waited.
+            state, reason, record = _tenuon_record_state()
+            if state in ("missing", "stale"):
+                check_tenuon_parity(record=True)
+                checked = True
+                state, reason, record = _tenuon_record_state()
     if state == "failed":
         # Only a check that failed gets the failure text with the errors of its record.
         detail = _tenuon_failure_detail(record)
@@ -1341,7 +1347,14 @@ def use_gpu(
 
 
 def info() -> dict:
-    """Return the GPU settings and the GPU of this machine (for reports and agent tools)."""
+    """Return the GPU settings and the GPU of this machine (for reports and agent tools).
+
+    A manual Tenuon selection that cannot run (for example
+    ``VENTORUM_GPU_KERNELS=tenuon`` without Tenuon, or a failed parity
+    check) refuses every GPU solve. The report does not raise: ``kernels``
+    then has the value None for each family, and the key ``kernels_reason``
+    gives the reason.
+    """
     ok, reason = _check()
     out = {"device": _device, "precision": get_precision(), "available": ok, "reason": reason,
            "min_work": {f: min_work(f) for f in FAMILIES}, "min_cases": {f: min_cases(f) for f in FAMILIES},
@@ -1367,8 +1380,12 @@ def info() -> dict:
 
         props = torch.cuda.get_device_properties(0)
         out.update(name=props.name, memory_gb=round(props.total_memory / 1024 ** 3, 2),
-                   compute_capability=f"{props.major}.{props.minor}",
-                   kernels={f: kernel_backend(f) for f in KERNEL_FAMILIES})
+                   compute_capability=f"{props.major}.{props.minor}")
+        try:
+            out["kernels"] = {f: kernel_backend(f) for f in KERNEL_FAMILIES}
+        except (ValueError, RuntimeError) as exc:
+            out["kernels"] = {f: None for f in KERNEL_FAMILIES}
+            out["kernels_reason"] = str(exc)
         warp_ok, warp_reason = _check_warp()
         out["warp"] = {"available": warp_ok, "reason": warp_reason}
         if torch.version.hip is not None:

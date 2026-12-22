@@ -629,11 +629,13 @@ def run_parity_check() -> dict[str, Any]:
     start = time.perf_counter()
     max_rel: dict[str, float] = {}
     failed: dict[str, str] = {}
-    for name in check_names():
-        try:
-            max_rel[name] = float(_CHECKS[name]())
-        except Exception as exc:  # noqa: BLE001 - report any failure in the record
-            failed[name] = f"{type(exc).__name__}: {exc}"
+    # One check at a time: the checks switch the kernel backend of the process.
+    with _store.check_lock:
+        for name in check_names():
+            try:
+                max_rel[name] = float(_CHECKS[name]())
+            except Exception as exc:  # noqa: BLE001 - report any failure in the record
+                failed[name] = f"{type(exc).__name__}: {exc}"
     parity_ok = not failed and all(max_rel[name] <= _TOL[name] for name in check_names())
     return {
         "version": result.version,
@@ -804,6 +806,47 @@ def ensure_parity() -> dict[str, Any]:
     result = tp.probe()
     if not result.ok:
         raise ValueError("The tenuon kernel backend needs the tenuon package.")
+    record = _saved_record(result)
+    if record is not None:
+        return record
+    if getattr(_parity_local, "running", False):
+        raise RuntimeError("The Tenuon parity check is already in progress.")
+    with _store.check_lock:
+        # Another thread can have run the check while this thread waited.
+        record = _saved_record(result)
+        if record is not None:
+            return record
+        prof = profile.active_profile()
+        _parity_local.running = True
+        try:
+            record = run_parity_check()
+        finally:
+            _parity_local.running = False
+        if not record["parity_ok"]:
+            payload = _record_for_storage(record)
+            _last_failed = payload
+            saved = _save_record(payload)
+            where = ("profile" if prof is not None else "file") if saved else "memory"
+            _last_failed_where = where
+            raise ValueError(_fresh_failure_message(payload, where))
+        _last_record = record
+        _last_failed = None
+        _save_record(record)
+        return record
+
+
+def _saved_record(result: Any) -> dict[str, Any] | None:
+    """Return the valid parity record of this process, the active profile or the parity file, or None.
+
+    Raises
+    ------
+    ValueError
+        When a saved failed record matches *result*, the capability probe of
+        the installed Tenuon (see :func:`ensure_parity`).
+    """
+    global _last_record, _last_failed, _last_failed_where
+    from ventorum.hardware import profile
+
     if _record_valid(_last_record):
         return _last_record  # type: ignore[return-value]
     prof = profile.active_profile()
@@ -836,24 +879,7 @@ def ensure_parity() -> dict[str, Any]:
         if failed is not None:
             _last_failed, _last_failed_where = failed, _store.entry_place("cpu", cand)
             raise ValueError(_saved_failure_message(failed, _last_failed_where))
-    if getattr(_parity_local, "running", False):
-        raise RuntimeError("The Tenuon parity check is already in progress.")
-    _parity_local.running = True
-    try:
-        record = run_parity_check()
-    finally:
-        _parity_local.running = False
-    if not record["parity_ok"]:
-        payload = _record_for_storage(record)
-        _last_failed = payload
-        saved = _save_record(payload)
-        where = ("profile" if prof is not None else "file") if saved else "memory"
-        _last_failed_where = where
-        raise ValueError(_fresh_failure_message(payload, where))
-    _last_record = record
-    _last_failed = None
-    _save_record(record)
-    return record
+    return None
 
 
 def remember(record: Any) -> bool:

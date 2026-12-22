@@ -1227,6 +1227,58 @@ def test_tenuon_refusal_from_a_saved_failed_record_says_so(tmp_path, monkeypatch
         tup.reset_cache()
 
 
+def test_parallel_first_tenuon_selections_run_one_parity_check(tmp_path, monkeypatch):
+    """Threads that need the first CPU parity check at the same time run it once and keep the kernel backend."""
+    _require_tenuon()
+    import threading
+    import time
+
+    from ventorum.hardware import profile
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    monkeypatch.setattr(V, "_kernel_backend", "auto")
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    runs = []
+
+    def slow_check():
+        # As the vortex checks: numpy for the reference, then the old value again.
+        old = V._kernel_backend
+        V._kernel_backend = "numpy"
+        time.sleep(0.05)
+        V._kernel_backend = old
+        return 0.0
+
+    monkeypatch.setattr(tup, "_CHECKS", {name: slow_check for name in tup._CHECKS})
+    real_run = tup.run_parity_check
+
+    def counting_run():
+        runs.append(1)
+        return real_run()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    start = threading.Barrier(3)
+    results = []
+
+    def select():
+        start.wait(timeout=30.0)
+        results.append(tup.ensure_parity()["parity_ok"])
+
+    threads = [threading.Thread(target=select) for _ in range(3)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60.0)
+        assert results == [True] * 3
+        assert runs == [1]
+        assert V._kernel_backend == "auto"
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
 def test_tenuon_parity_file_records_follow_the_ventorum_version_and_check_suite(tmp_path, monkeypatch):
     """A Ventorum update, a new check suite or an entry without these keys makes a saved record stale."""
     _require_tenuon()

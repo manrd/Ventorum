@@ -128,7 +128,7 @@ gpu.set_kernel_backend("warp")    # the Warp kernels (an error when Warp cannot 
 gpu.set_kernel_backend("tenuon")  # the Tenuon kernels (an error when unavailable or the parity check fails)
 ```
 
-The environment variable `VENTORUM_GPU_KERNELS` (`auto`, `warp`, `torch`, `tenuon`) sets the start value. With `"auto"`, the backend for the current precision is the value that the tuner stored in the machine profile (key `gpu`, `kernels`, one entry per precision): where Warp can run, `ventorum-tune` times sweeps per precision with the candidates and stores the winner for float32 and for float64. Tenuon is a candidate at float64 only, so a tuned float32 entry is never Tenuon. `gpu.info()["kernels"]` shows the active backend, and `gpu.kernel_backend(family)` the backend of one kernel family (`"lattice"`, `"ring"`, `"vjp"`, `"panel3d"`).
+The environment variable `VENTORUM_GPU_KERNELS` (`auto`, `warp`, `torch`, `tenuon`) sets the start value. With `"auto"`, the backend for the current precision is the value that the tuner stored in the machine profile (key `gpu`, `kernels`, one entry per precision): where Warp can run, `ventorum-tune` times sweeps per precision with the candidates and stores the winner for float32 and for float64. Tenuon is a candidate at float64 only, so a tuned float32 entry is never Tenuon. `gpu.info()["kernels"]` shows the active backend (None for each family when a manual Tenuon selection cannot run; `gpu.info()["kernels_reason"]` then gives the reason), and `gpu.kernel_backend(family)` the backend of one kernel family (`"lattice"`, `"ring"`, `"vjp"`, `"panel3d"`).
 
 ### The optional Tenuon kernel set
 

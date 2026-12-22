@@ -607,8 +607,8 @@ def check_tenuon_parity(families=None, device=None) -> dict:
 
     import ventorum as vt
     from ventorum.aero import vortex as V
+    from ventorum.utils import tenuon_parity_store as store
 
-    old_backend = getattr(V, "_kernel_backend", "auto")
     checks = {
         "lattice": lambda: _check_lattice(vt, V, ops, device),
         "trefftz": lambda: _check_trefftz(vt, V, ops, device),
@@ -621,24 +621,27 @@ def check_tenuon_parity(families=None, device=None) -> dict:
     families_report: dict = {}
     worst: dict = {}
     errors: list[str] = []
-    try:
-        V.set_kernel_backend("numpy")
-        for name in selected:
-            try:
-                family_report, family_errors = checks[name]()
-            except Exception as exc:  # noqa: BLE001 - a failed family is a failed parity check
-                message = f"{name}: {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
-                families_report[name] = {"ok": False, "worst": {}, "cases": {}, "error": message}
-                worst[name] = {"case": "error", "rel": math.inf, "tolerance": 1.0, "ratio": math.inf}
-                errors.append(message)
-                continue
-            families_report[name] = family_report
-            worst[name] = family_report["worst"]
-            errors.extend(family_errors)
-    finally:
-        V.set_kernel_backend(old_backend)
+    # One check at a time: the check sets the CPU kernel backend of the process
+    # to the numpy reference and restores the value that it reads here.
+    with store.check_lock:
+        old_backend = getattr(V, "_kernel_backend", "auto")
+        try:
+            V.set_kernel_backend("numpy")
+            for name in selected:
+                try:
+                    family_report, family_errors = checks[name]()
+                except Exception as exc:  # noqa: BLE001 - a failed family is a failed parity check
+                    message = f"{name}: {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
+                    families_report[name] = {"ok": False, "worst": {}, "cases": {}, "error": message}
+                    worst[name] = {"case": "error", "rel": math.inf, "tolerance": 1.0, "ratio": math.inf}
+                    errors.append(message)
+                    continue
+                families_report[name] = family_report
+                worst[name] = family_report["worst"]
+                errors.extend(family_errors)
+        finally:
+            V.set_kernel_backend(old_backend)
     ok = bool(errors == [] and all(rep["ok"] for rep in families_report.values()))
-    from ventorum.utils import tenuon_parity_store as store
 
     return {
         "ok": ok,

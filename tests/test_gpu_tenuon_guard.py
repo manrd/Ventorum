@@ -1161,6 +1161,116 @@ print("REFUSED", refused) if refused else print("ALL ACCEPTED")
     assert any(version != "0.0.1" for version in versions)
 
 
+@pytest.mark.parametrize("case", ["absent", "failed", "no_memory"])
+def test_info_reports_a_tenuon_selection_that_cannot_run(tenuon_env, monkeypatch, case):
+    """gpu.info() and the agent machine tool give the reason of the refusal and do not raise."""
+    from ventorum.agent import call_tool
+
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    if case == "absent":
+        monkeypatch.setattr(gpu, "tenuon_available",
+                            lambda: (False, "Tenuon is not installed (optional package 'tenuon')."))
+        expected = "Tenuon is not installed"
+    elif case == "failed":
+        _fake_check(tenuon_env, monkeypatch, ok=False)
+        expected = "relative error 4.200e-05"
+    else:
+        _capable(tenuon_env, monkeypatch)
+
+        def check(families=None, device=None, record=True):
+            raise RuntimeError("Not enough free GPU memory for the Tenuon parity check: 0.10 GiB free.")
+
+        monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+        expected = "Not enough free GPU memory"
+    monkeypatch.setattr(gpu, "_kernels", "tenuon")
+    info = gpu.info()
+    assert info["available"] is True
+    assert info["kernels"] == {family: None for family in gpu.KERNEL_FAMILIES}
+    assert expected in info["kernels_reason"]
+    out = call_tool("ventorum_machine_capabilities", {})
+    assert out["status"] == "success"
+    assert expected in out["gpu_pipeline"]["kernels_reason"]
+    assert expected in out["executive_summary"]
+    # A GPU solve still refuses the selection, and a usable selection has no such key.
+    with pytest.raises((ValueError, RuntimeError), match=expected):
+        gpu.kernel_backend("lattice")
+    monkeypatch.setattr(gpu, "_kernels", "auto")
+    info = gpu.info()
+    assert info["kernels"]["lattice"] == "warp" and "kernels_reason" not in info
+
+
+def test_first_parity_check_runs_once_for_parallel_threads(tenuon_env, monkeypatch):
+    """Threads that use a Tenuon start value at the same time wait for one parity check and share its record."""
+    import threading
+    import time
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    monkeypatch.setattr(gpu, "_kernels", "tenuon")
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append(record)
+        time.sleep(0.2)
+        tenuon_env.setdefault("gpu", {})["tenuon"] = _valid_record(meta)
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    start = threading.Barrier(4)
+    results = []
+
+    def use():
+        start.wait(timeout=30.0)
+        results.append(gpu.kernel_backend("lattice"))
+
+    threads = [threading.Thread(target=use) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60.0)
+    assert results == ["tenuon"] * 4
+    assert calls == [True]
+
+
+def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monkeypatch):
+    """Two GPU checks in parallel threads restore the CPU kernel backend: a check sets numpy for its references."""
+    import threading
+    import time
+
+    import torch
+
+    from ventorum.aero import vortex
+    from ventorum.gpu import tenuon_parity
+
+    _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(vortex, "_kernel_backend", "auto")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (4 * 1024 ** 3, 8 * 1024 ** 3))
+    inside = []
+
+    def family(*args):
+        inside.append(vortex._kernel_backend)
+        time.sleep(0.03)
+        return {"ok": True, "worst": {}, "cases": {}}, []
+
+    for name in tenuon_parity.FAMILIES:
+        monkeypatch.setattr(tenuon_parity, f"_check_{name}", family)
+    reports = []
+
+    def run(delay):
+        time.sleep(delay)
+        reports.append(tenuon_parity.check_tenuon_parity())
+
+    # The second check starts while the first one runs, and it ends later.
+    threads = [threading.Thread(target=run, args=(delay,)) for delay in (0.0, 0.1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60.0)
+    assert [report["ok"] for report in reports] == [True, True]
+    assert set(inside) == {"numpy"}
+    assert vortex._kernel_backend == "auto"
+
+
 def test_step_backend_routes_the_tenuon_lattice_steps(tenuon_env, monkeypatch):
     """Only the float64 lattice steps without leg chains use Tenuon; the others use the fallback backend."""
     from ventorum.gpu import engine
