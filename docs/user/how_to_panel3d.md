@@ -80,10 +80,13 @@ release rule. A body alone and a body clear of every lifting surface (for
 example a float under a wing, a pod or a nacelle with a gap) are solved.
 A lifting surface that touches or enters a body (a wing-body junction) is
 refused with `ValidityError` and a message that names the surface and the
-body. The junction and its body carry-over are not modelled yet. Two
-bodies that touch or overlap are refused with `InputError`. For the
+body. `vt.analyze` does not model the junction and its body carry-over
+yet. Two bodies that touch or overlap are refused with `InputError`. For the
 contact margin and the smallest accepted gap at the default mesh, see the
-joined-surfaces refusal above.
+joined-surfaces refusal above. A closed wing-body mesh exists for direct
+use of `PanelSolver`, for one mid wing on one body of revolution in free
+air; see [Wing-Body Junction](../theory/panel3d.md#wing-body-junction) for
+the method and its limits.
 
 ```python
 from ventorum.bodies import SlenderBody

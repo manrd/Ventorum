@@ -522,7 +522,7 @@ A pointed end (zero width and height at the end station) is closed by a sequence
 
 ### Half mesh and merge
 
-A body whose plane of symmetry is $y = 0$ (position $y$ zero, zero roll and yaw, no mirror) can be meshed as its right half, open at $y = 0$, and the solver mirrors it. A body off the centreline, rolled, yawed or mirrored uses the full mesh. The 3D panel solver uses the half mesh only when every surface is symmetric, no antisymmetric control is deflected, the flow is symmetric about $y = 0$ and every body has its plane of symmetry at $y = 0$; otherwise it builds the full mesh with the bodies. `mesh_aircraft` appends the body meshes after the wing meshes: the wing nodes, panels and strip indices do not change, and the body panels get their own component index and the strip index -1. `mesh_aircraft` with bodies and no lifting surfaces returns the body mesh. A lifting surface that touches or enters a body is refused with the names of both; the conformal wing-body junction is a separate research item.
+A body whose plane of symmetry is $y = 0$ (position $y$ zero, zero roll and yaw, no mirror) can be meshed as its right half, open at $y = 0$, and the solver mirrors it. A body off the centreline, rolled, yawed or mirrored uses the full mesh. The 3D panel solver uses the half mesh only when every surface is symmetric, no antisymmetric control is deflected, the flow is symmetric about $y = 0$ and every body has its plane of symmetry at $y = 0$; otherwise it builds the full mesh with the bodies. `mesh_aircraft` appends the body meshes after the wing meshes: the wing nodes, panels and strip indices do not change, and the body panels get their own component index and the strip index -1. `mesh_aircraft` with bodies and no lifting surfaces returns the body mesh. A lifting surface that touches or enters a body is refused with the names of both. A separate builder makes the closed mesh of a wing and a body (see [Wing-Body Junction](#wing-body-junction)).
 
 ### Bodies in the 3D panel solve
 
@@ -735,6 +735,62 @@ same influence kernels as the lifting-surface panels.
 The default counts (32 axial base intervals and 32 circumferential panels) are inside the body panel budget of the release. The tests in `tests/test_panel3d_body_mesh.py` check a spheroid of fineness 8, and `validation/panel3d_body_mesh.py` measures the spheroid fineness range. `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ` change the body mesh counts; `None` keeps these defaults.
 
 Sources: Hess and Smith (1967) for quadrilateral panels on closed bodies; Lamb (1932, articles 105 and 114) for the exact spheroid pressure and inertia coefficients (used through `ventorum.reference.analytic3d`).
+
+## Wing-Body Junction
+
+A wing that passes through a body needs a mesh in which the two components are one closed surface. `ventorum.panel3d.junction.mesh_wing_body` builds this mesh for one body of revolution with pointed ends and one symmetric mid wing without root twist and root dihedral (`check_junction` gives the full list), and `PanelSolver` solves it in free air. The 3D panel solver of `vt.analyze` does not use this mesh yet: it refuses a lifting surface that touches a body.
+
+### One closed surface
+
+The internal Dirichlet condition needs a closed volume. Two closed surfaces that pass through each other have panels of one component inside the other one, and the doublets of these panels have no physical meaning. Maskew (1987, section 4.6) models a wing and a body as "one complete volume" and does not recommend separate overlapping models.
+
+Each chord station of the wing gives one line along the span on the upper surface and one on the lower surface. The junction node is the point where this line meets the body surface,
+
+$$
+y^2 + z^2 = r(x)^2,
+$$
+
+with $r$ the body radius [m] and $y$, $z$ measured from the body axis [m]. The wing panels start at these nodes, and the wing has no root cap. The body has no panel inside the root section. It has a ring of nodes at each chord station of the root, and on such a ring an upper and a lower arc end on the two junction nodes. Outside the root chord the rings are those of the body mesh. The chord stations are very close at the leading and the trailing edge, so the ring steps next to the root chord grow by a ratio of at most `JUNCTION_RING_GROWTH` until they reach the steps of the body stations. The trailing-edge node of the root is on the side meridian of the body.
+
+### Jump line of the surface gradient
+
+The wake of the wing root lies against the body side from the trailing edge to the tail. The sheet separates the flow over the wing from the flow under it, so the doublet of the body surface jumps across this line by the strength of the root wake strip,
+
+$$
+\mu_{upper} - \mu_{lower} = \mu_{w,root}.
+$$
+
+The surface velocity needs the gradient of $\mu$ on each side of the line and not across it. A stencil that crosses the line divides the finite jump by the panel size, so the false velocity grows without limit when the mesh is refined, and the false pressure with its square. With the Morino condition the solved doublets do not depend on the gradient, so a check of the doublets or of the wake strengths does not find this error. Maskew (1987, sections 3.1.3 and 3.4) ends the neighbour relations of the gradient at a potential jump, for example where a wake meets the fuselage side.
+
+`PanelMesh.cut_edges` lists the edges of the line, from the trailing-edge node to the last ring and then across the tail disk to the axis. The gradient operator forms no node group and no neighbour stencil across these edges, so no entry of the operator couples two panels on the two sides. A panel next to the line gets the one-sided least-squares stencil of a mesh border. The line where the wing meets the body is a sharp concave edge between two panel kinds, and the operator cuts it like each other boundary of kinds.
+
+### Root wake
+
+The inboard edge of the wake strip next to the body lies on the body panel edges of the side line, and behind the tail on the body axis (Maskew 1987, section 3.5, the rigid wake line on the fuselage side). The left and the right strip meet on the axis, so a symmetric flow has no free vortex there. The strip keeps the one doublet strength that the Kutta condition gives at the root trailing edge, without another root condition. The jump of the body doublet across the side line is a result of the solution and not an input, so it is a check of the model.
+
+The other strips go straight aft from the trailing edge. In the Trefftz plane the root strip starts on the axis, at the station of the other trailing-edge nodes, so each pair of neighbour strips keeps one common trace node (see [Far-Field Trefftz Plane Induced Drag](#far-field-trefftz-plane-induced-drag)). The solver refuses a wake that enters the body, for example of a body that grows behind the wing, and a wake that ends before the tail.
+
+### Load on the rigid wake
+
+The vortex lines of the wake are parallel to $x$. The force on a vortex line is normal to it, so this wake has no force along $x$. But the flow closes in behind the widest part of the body and the straight wake does not follow it, so the cross flow loads the vortex lines along $z$. With the onset $(V \cos\alpha, 0, V \sin\alpha)$ and all strips along $x$ the momentum theorem gives the force along $x$ on the wing and the body [N],
+
+$$
+X = D_T - Z_{far} \tan\alpha, \qquad Z_{far} = \rho V \cos\alpha \sum_s \Gamma_s\, \Delta y_s,
+$$
+
+with $D_T$ the drag of the Trefftz plane [N] and $Z_{far}$ the normal force of the surfaces and the wake together [N]. The surfaces carry $Z_{near}$ and the wake carries $Z_{far} - Z_{near}$. The drag of the surface pressures is then
+
+$$
+D_{near} = X \cos\alpha + Z_{near} \sin\alpha = D_T \cos\alpha - (Z_{far} - Z_{near}) \sin\alpha .
+$$
+
+So the surface pressures of a wing on a closing body give less drag than the Trefftz plane, also on a fine mesh, when the wake carries a part of the lift. `validation/panel3d_wing_body.py` measures the two drags and this balance.
+
+### Reference and limits
+
+The slender-body factors of Pitts, Nielsen and Kaattari (1957) give the lift of the wing and the body, without the nose lift, over the lift of the two exposed halves joined without the body: $K_{W(B)} + K_{B(W)} = (1 + r/s)^2$, with $s$ the semi-span of the wing [m]. They assume that the lift does not change behind the largest span. A body that closes behind the wing beside a wake of constant strength has more lift there, so these factors are a lower reference for it. The part of the body in this lift is a diagnostic only, because the factors put it on the wing root chord. The neutral point and the body moment converge slower with the mesh than the lift.
+
+The relaxed wake, ground effect, the unsteady march, the viscous couplings and the adjoint are not checked for a wing on a body, and they refuse it. The checks of the validation script cover $r/s$ from 0.1 to 0.3 and symmetric flow at angles of attack from 0 to 8 deg. The model has no boundary layer: a real junction has a corner flow, and a real afterbody can separate.
 
 ## Six Unit-Onset Superposition
 
@@ -1330,3 +1386,4 @@ The solve returns a standard `SolverResult`:
 16. Hoerner, S. F., 1965, "Fluid-Dynamic Drag", published by the author (empirical base drag of bodies with a blunt base).
 17. Diebler, C. and Smith, M., 2002, [A Ground-Based Research Vehicle for Base Studies at Subsonic Speeds](https://ntrs.nasa.gov/citations/20030003914), NASA/TM-2002-210737 (Hoerner's base drag relations and their range).
 18. Sigurdson, L. W., 1986, [The Structure and Control of a Turbulent Reattaching Flow](https://doi.org/10.7907/prfm-x404), PhD thesis, California Institute of Technology (the separation bubble behind the sharp-edged blunt face of a circular cylinder in axial flow).
+19. Pitts, W. C., Nielsen, J. N. and Kaattari, G. E., 1957, [Lift and Center of Pressure of Wing-Body-Tail Combinations at Subsonic, Transonic, and Supersonic Speeds](https://ntrs.nasa.gov/citations/19930091008), NACA Report 1307 (slender-body lift factors of a wing on a body).

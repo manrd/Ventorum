@@ -541,6 +541,15 @@ a minor version can change a public interface.
   drag for a gap thinner than the boundary layer. The default is off,
   because the term made the drag agreement worse on the studied sets.
   Default results do not change, so the solver revision stays the same.
+- Add a closed wing-body mesh for `PanelSolver`
+  (`ventorum.panel3d.junction.mesh_wing_body`): one mid wing on one body of
+  revolution with pointed ends, in free air. The wing root nodes are body
+  nodes, the surface gradient ends at the line where the root wake lies
+  against the body side (`PanelMesh.cut_edges`), and the root wake follows
+  the body to its tail. The relaxed wake, ground effect, the unsteady march
+  and the viscous couplings refuse this mesh. `vt.analyze` still refuses a
+  lifting surface that touches a body. `validation/panel3d_wing_body.py`
+  measures the mesh. Other results do not change.
 
 ### Changed
 
