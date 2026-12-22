@@ -6529,7 +6529,9 @@ def airfoil_polar(
         the check off, keeps ``tol = 1e-4``. ``options.tol`` gives the
         value used. A second solution gives a note in ``warnings``. False
         saves the work of the check, and ``warnings`` then says that the
-        angle was not checked. Only with ``source="ventorum2d"``.
+        angle was not checked. The loads with and without the check can
+        differ in the last digit, or follow different solutions of a
+        flagged pair. Only with ``source="ventorum2d"``.
     hysteresis : bool, optional
         Run the descending hysteresis pass and report the down branch in each
         result. Default False. Only with ``source="ventorum2d"``.

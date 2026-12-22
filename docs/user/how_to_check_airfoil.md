@@ -212,7 +212,10 @@ The reason of each converged angle of a closed sharp edge then ends with
 tolerance is too large. An open or blunt edge is never checked and gets
 no note. With `hysteresis=True` the descending pass still runs. An angle
 where it finds a second solution keeps that record, and it gets no such
-note. The option does not change the loads.
+note. The option does not change the loads. Only in the agent airfoil tool
+it also sets the Newton tolerance (1e-6 with the check, 1e-4 without). The
+loads of the two settings can differ in the last printed digit, and near a
+fold the two sweeps can follow different solutions of a flagged pair.
 
 A polar sweep keeps the solution of the continuation from the neighbouring
 converged angle. The live 2D polar source keeps a flagged angle with that
