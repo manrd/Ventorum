@@ -715,12 +715,14 @@ def record_tenuon_parity(report: dict) -> dict:
     """Write the parity summary of *report* and return the record.
 
     With an active machine profile, the record goes to ``settings.gpu.tenuon``
-    (schema 4 and later) and the other keys of the profile stay. Without an active
-    profile, the record goes to ``tenuon_parity.json`` in the configuration
-    folder and no machine profile is created. The record holds the parity
-    result, the version, the GPU name, the capability set, the Ventorum
-    version, the check-suite version, the tolerances, the worst errors, the
-    family results, the errors and the run time.
+    (schema 4 and later) and the other keys of the profile stay. Without an
+    active profile, the record goes to ``tenuon_parity.json`` in the
+    configuration folder and no machine profile is created. In both cases the
+    record also stays in the memory of this process, so a write that fails
+    does not lose it. The record holds the parity result, the version, the
+    GPU name, the capability set, the Ventorum version, the check-suite
+    version, the tolerances, the worst errors, the family results, the errors
+    and the run time.
     """
     from ventorum.hardware import profile as prof
     from ventorum.utils import tenuon_parity_store as store
@@ -753,6 +755,9 @@ def record_tenuon_parity(report: dict) -> dict:
     try:
         prof.save_profile(data)
     except OSError as exc:
-        store.remember_entry("gpu", entry)
         store.warn_write_failed(prof.profile_path(), exc)
+    # Keep the record in memory also after a write that worked: this process
+    # loads the profile again, and it can miss the file or find an older
+    # record there while another process replaces the file.
+    store.remember_entry("gpu", entry)
     return record

@@ -617,6 +617,41 @@ def warp_available() -> bool:
     return _check_warp()[0]
 
 
+def _tenuon_record_current(record) -> bool:
+    """Return True when *record* has the capability set, GPU, Ventorum version and check suite of this process."""
+    from ventorum.gpu import tenuon_support
+    from ventorum.gpu.tenuon_parity import CHECK_SUITE_VERSION
+    from ventorum.utils.tenuon_parity_store import ventorum_version
+
+    return (isinstance(record, dict)
+            and record.get("capabilities") == tenuon_support.tenuon_capabilities()
+            and record.get("gpu") == tenuon_support.tenuon_metadata().get("gpu")
+            and record.get("ventorum_version") == ventorum_version()
+            and record.get("check_suite") == CHECK_SUITE_VERSION)
+
+
+def _tenuon_record() -> dict | None:
+    """Return the Tenuon GPU parity record that applies in this process, or None.
+
+    The record of the active machine profile applies when it has the keys of
+    this process (see :func:`_tenuon_record_current`). Without such a record,
+    a matching record in the memory of this process (kept after a profile
+    write that failed) or in ``tenuon_parity.json`` applies. If there is no
+    matching record, the stale record of the profile is returned.
+    """
+    from ventorum.hardware import profile as prof
+
+    record = prof.tuned_setting("gpu", "tenuon", default=None)
+    if _tenuon_record_current(record):
+        return record
+    from ventorum.gpu import tenuon_parity
+
+    other = tenuon_parity.record_from_parity_file()
+    if isinstance(other, dict):
+        return other
+    return record if isinstance(record, dict) else None
+
+
 def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
     """Return (state, reason, record) of the Tenuon parity record of this machine.
 
@@ -630,14 +665,8 @@ def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
     ok, reason = tenuon_available()
     if not ok:
         return "unavailable", f"Tenuon cannot run: {reason}", None
-    from ventorum.hardware import profile as prof
-
-    record = prof.tuned_setting("gpu", "tenuon", default=None)
-    if not isinstance(record, dict):
-        from ventorum.gpu import tenuon_parity
-
-        record = tenuon_parity.record_from_parity_file()
-    if not isinstance(record, dict):
+    record = _tenuon_record()
+    if record is None:
         return ("missing", "Tenuon is not chosen: there is no Tenuon parity record of this machine and GPU "
                 "(in the machine profile or in tenuon_parity.json).", None)
     meta = tenuon_support.tenuon_metadata()
@@ -660,7 +689,7 @@ def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
 
 
 def _tenuon_record_status() -> tuple[bool, str | None, dict | None]:
-    """Return whether the machine profile has a valid parity record for the installed Tenuon."""
+    """Return (valid, reason, record) of the GPU parity record for the installed Tenuon."""
     state, reason, record = _tenuon_record_state()
     return state == "ok", reason, record
 
@@ -744,7 +773,8 @@ def _ensure_manual_tenuon_selection() -> None:
         check_tenuon_parity(record=True)
         checked = True
         state, reason, record = _tenuon_record_state()
-    if state != "ok":
+    if state == "failed":
+        # Only a check that failed gets the failure text with the errors of its record.
         detail = _tenuon_failure_detail(record)
         if detail:
             place, how = _tenuon_record_place()
@@ -754,6 +784,7 @@ def _ensure_manual_tenuon_selection() -> None:
             date = record.get("date") or "an unknown date"
             raise ValueError(f"The Tenuon parity check failed on {date} (a saved record of this machine and GPU "
                              f"{place}; no new check ran): {detail}. To check again, {how}.")
+    if state != "ok":
         raise ValueError(reason or "The Tenuon kernels cannot be used.")
 
 
@@ -1316,11 +1347,8 @@ def info() -> dict:
     tenuon_meta = tenuon_support.tenuon_metadata()
     from ventorum.hardware.profile import tuned_setting
 
-    tenuon_record = tuned_setting("gpu", "tenuon", default=None)
-    if not isinstance(tenuon_record, dict) and tenuon_ok:
-        from ventorum.gpu.tenuon_parity import record_from_parity_file
-
-        tenuon_record = record_from_parity_file()
+    # The record that a selection uses; without a usable Tenuon, the record of the profile as it is.
+    tenuon_record = _tenuon_record() if tenuon_ok else tuned_setting("gpu", "tenuon", default=None)
     out["tenuon"] = {
         "available": tenuon_ok,
         "reason": tenuon_reason,

@@ -27,6 +27,9 @@ from ventorum import gpu
 from ventorum.gpu import tenuon_support as ts
 from ventorum.hardware import profile as profile_mod
 
+#: The real settings lookup of the profile module (the fixture ``tenuon_env`` replaces it with a test dict).
+_REAL_TUNED_SETTING = profile_mod.tuned_setting
+
 
 def _signature(keywords):
     params = [inspect.Parameter("targets", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
@@ -868,6 +871,159 @@ def test_gpu_parity_records_follow_the_ventorum_version_and_check_suite(tenuon_e
     assert state == "stale" and "Ventorum version" in reason
     tenuon_env["gpu"] = {"tenuon": _valid_record(meta)}
     assert gpu._tenuon_record_state()[0] == "ok"
+
+
+def _stale_profile(meta):
+    """Save a profile with a GPU Tenuon record of an older Ventorum version, as after a Ventorum update."""
+    stale = {**_valid_record(meta), "ventorum_version": "0.0.1",
+             "worst": {"lattice": {"case": "normal_free", "rel": 1.0e-16, "tolerance": 1.0e-11}}}
+    profile_mod.save_profile({"schema": profile_mod.SCHEMA_VERSION, "fingerprint": "test-fingerprint",
+                              "settings": {"gpu": {"tenuon": stale}}, "measurements": {}})
+    profile_mod.reset_profile_cache()
+
+
+@pytest.mark.parametrize("folder", ["open", "denied", "replaced"])
+def test_gpu_selection_with_a_stale_profile_record_uses_the_new_check(tenuon_env, monkeypatch, tmp_path,
+                                                                       deny_file_creation, folder):
+    """A check that passes is accepted, also when the profile on disk does not give its record.
+
+    ``"denied"``: the folder refuses new files, so the stale record stays on
+    disk. ``"replaced"``: another process replaces the file just after the
+    write of this process, so this process cannot read it for a moment (seen
+    on Windows with two processes).
+    """
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(profile_mod, "tuned_setting", _REAL_TUNED_SETTING)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    _stale_profile(meta)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append(record)
+        tenuon_parity.record_tenuon_parity(_ok_report(meta))
+        return _ok_report(meta)
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    if folder == "denied":
+        deny_file_creation(tmp_path)
+    if folder == "replaced":
+        real_save, real_read = profile_mod.save_profile, profile_mod.read_profile
+
+        def save_and_lose_sight(*args, **kwargs):
+            out = real_save(*args, **kwargs)
+            monkeypatch.setattr(profile_mod, "read_profile", lambda path=None: None)
+            return out
+
+        monkeypatch.setattr(profile_mod, "save_profile", save_and_lose_sight)
+    assert gpu._tenuon_record_state()[0] == "stale"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gpu.set_kernel_backend("tenuon")
+        assert gpu.kernel_backend("lattice") == "tenuon"
+        gpu.set_kernel_backend("tenuon")
+        # The start value VENTORUM_GPU_KERNELS=tenuon asks for the record in every kernel choice.
+        assert [gpu.kernel_backend("lattice") for _ in range(3)] == ["tenuon"] * 3
+    assert calls == [True]
+    state, reason, record = gpu._tenuon_record_state()
+    assert state == "ok" and reason is None and record["ventorum_version"] != "0.0.1"
+    assert gpu.info()["tenuon"]["parity"] == record
+    text = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+    if folder == "denied":
+        assert len(text) == 1 and "machine_profile.json" in text[0] and "PermissionError" in text[0], text
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    else:
+        assert text == []
+        read = real_read if folder == "replaced" else profile_mod.read_profile
+        assert read()["settings"]["gpu"]["tenuon"] == record
+
+
+def test_gpu_selections_of_two_processes_at_the_same_time_are_accepted(tmp_path):
+    """Two processes replace the stale record of one profile at the same moment: both select Tenuon.
+
+    On Windows the rename of the second process fails while the first one
+    replaces the file (``PermissionError``). The process then keeps its
+    record in memory, and its selection must not be refused.
+    """
+    root = Path(__import__("ventorum").__file__).resolve().parents[1]
+    meta = {"version": "0.7.0", "gpu": "Test GPU", "capabilities": {"version": "0.7.0", "backends": ["cpu", "cuda"]}}
+    code = f"""
+import json, os, sys, time, warnings
+from pathlib import Path
+import ventorum
+from ventorum import gpu
+from ventorum.gpu import tenuon_parity, tenuon_support
+from ventorum.hardware import detector, profile
+
+warnings.simplefilter("ignore")
+root, me, other, rounds, meta = Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), {meta!r}
+detector.get_machine_fingerprint = lambda: "test-fingerprint"
+gpu.tenuon_available = lambda: (True, None)
+tenuon_support.tenuon_metadata = lambda: dict(meta)
+tenuon_support.tenuon_capabilities = lambda: dict(meta["capabilities"])
+families = {{name: {{"ok": True}} for name in tenuon_parity.FAMILIES}}
+report = {{"ok": True, **meta, "tolerances": {{}}, "worst": {{}}, "families": families, "errors": [], "seconds": 0.0}}
+
+
+def meet(name):
+    (root / f"{{name}}.{{me}}").touch()
+    limit = time.monotonic() + 60.0
+    while not (root / f"{{name}}.{{other}}").exists():
+        assert time.monotonic() < limit, "the other process did not come"
+
+
+refused = []
+for k in range(rounds):
+    os.environ["VENTORUM_CONFIG_DIR"] = str(root / f"r{{k}}")
+    profile.reset_profile_cache()
+    assert gpu._tenuon_record_state()[0] == "stale"
+
+    def check(families=None, device=None, record=True, k=k):
+        meet(f"write{{k}}")
+        return tenuon_parity.record_tenuon_parity(report)
+
+    gpu.check_tenuon_parity = check
+    try:
+        gpu.set_kernel_backend("tenuon")
+    except ValueError as exc:
+        refused.append(f"round {{k}}: {{exc}}")
+    gpu.set_kernel_backend("auto")
+    meet(f"end{{k}}")
+print("REFUSED", refused) if refused else print("ALL ACCEPTED")
+"""
+    rounds = 12
+    stale = {"schema": profile_mod.SCHEMA_VERSION, "fingerprint": "test-fingerprint", "measurements": {},
+             "settings": {"gpu": {"tenuon": {**_valid_record(meta), "ventorum_version": "0.0.1"}}}}
+    for k in range(rounds):
+        (tmp_path / f"r{k}").mkdir()
+        (tmp_path / f"r{k}" / "machine_profile.json").write_text(json.dumps(stale), encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(root) + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    env.pop("VENTORUM_DISABLE_AUTOTUNE", None)
+    env.pop("VENTORUM_GPU_KERNELS", None)
+    procs = [subprocess.Popen([sys.executable, "-c", code, str(tmp_path), me, other, str(rounds)], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for me, other in (("a", "b"), ("b", "a"))]
+    try:
+        results = [proc.communicate(timeout=180) for proc in procs]
+    finally:
+        for proc in procs:
+            proc.kill()
+    for proc, (out, err) in zip(procs, results):
+        assert proc.returncode == 0, err[-3000:]
+        assert out.strip() == "ALL ACCEPTED", out[-3000:]
+    versions = []
+    for k in range(rounds):
+        # The file is always complete, and no temporary file stays. (Another
+        # program that reads the file, for example a virus scanner, can make
+        # both renames of a round fail: that round keeps the old file.)
+        assert [p.name for p in (tmp_path / f"r{k}").iterdir()] == ["machine_profile.json"]
+        saved = json.loads((tmp_path / f"r{k}" / "machine_profile.json").read_text(encoding="utf-8"))
+        versions.append(saved["settings"]["gpu"]["tenuon"]["ventorum_version"])
+    assert any(version != "0.0.1" for version in versions)
 
 
 def test_step_backend_routes_the_tenuon_lattice_steps(tenuon_env, monkeypatch):
