@@ -558,9 +558,10 @@ base intervals by 32 circumferential panels) gets the trust warning of the
 factor `body_resolution` (penalty 0.20): the default counts keep the Munk
 moment error below 1 % for fineness 4 to 16, checked by the Munk moment
 and enclosed-volume checks in `tests/test_panel3d_body_mesh.py`. The
-mesh-error study includes the bodies at every level and adds a note that
-the body mesh keeps its default counts; a body-only configuration gets a
-note and no mesh refinement study.
+mesh-error study includes the bodies at every level with the counts of
+`panel_body_n_rings` and `panel_body_n_circ` (the defaults when None) and
+adds a note that the body mesh counts do not change; a body-only
+configuration gets a note and no mesh refinement study.
 
 A body-only result (no lifting surface) has no wing trust rules. The
 spanwise panel count warning, the calibrated wing error model, the

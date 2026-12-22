@@ -262,8 +262,8 @@ PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 #: Trust note of a 3D panel solve with bodies when the mesh-error study is
 #: requested [-].
 PANEL3D_BODY_MESH_NOTE = (
-    "The mesh error estimate refines the lifting-surface counts only; the body mesh keeps its "
-    "default counts."
+    "The mesh error estimate refines the lifting-surface counts only; the body mesh counts do "
+    "not change (panel_body_n_rings, panel_body_n_circ)."
 )
 
 #: Trust note of a body-only 3D panel solve when the mesh-error study is

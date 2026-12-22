@@ -179,9 +179,11 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   note (no penalty) that it depends on the mesh at this gap. Refine the
   wing and body meshes and compare.
 * The mesh error option `panel_estimate_mesh_error=True` includes the
-  bodies in every level and adds a note that the body mesh keeps its
-  default counts. A body-only configuration has no lifting-surface counts
-  to refine; it gets a note and no mesh convergence study.
+  bodies in every level with the counts of `panel_body_n_rings` and
+  `panel_body_n_circ` (the defaults when None) and adds a note that the
+  body mesh counts do not change. A body-only configuration has no
+  lifting-surface counts to refine; it gets a note and no mesh
+  convergence study.
 * In ground effect the body panels get the same images as the lifting
   surfaces, and the ground clearance of a body uses its exact skin with
   the pitched ground plane (`ventorum.bodies.clearance.probe_gap`).

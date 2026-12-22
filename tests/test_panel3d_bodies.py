@@ -430,7 +430,28 @@ def test_mesh_error_estimate_with_bodies():
     assert "mesh_convergence" in aircraft.details
     assert "component_loads" in aircraft.details
     notes = list(aircraft.details["notes"]) + list(aircraft.totals.trust.warnings)
-    assert any("body mesh" in msg and "default" in msg for msg in notes)
+    assert any(
+        "body mesh" in msg and "panel_body_n_rings" in msg and "panel_body_n_circ" in msg
+        for msg in notes
+    )
+    assert not any("keeps its default counts" in msg for msg in notes)
+
+
+def test_mesh_error_study_note_with_explicit_body_counts():
+    """The body mesh note does not say default when the study uses explicit body counts."""
+    aircraft = vt.analyze(
+        _aircraft([_wing(z=1.5)], [_body()]),
+        condition=_condition(),
+        settings=_settings(panel_estimate_mesh_error=True,
+                           panel_body_n_rings=24, panel_body_n_circ=24),
+    )
+    notes = list(aircraft.details["notes"]) + list(aircraft.totals.trust.warnings)
+    assert aircraft.details["mesh_stats"]["body_meshes"][0]["n_rings"] == 24
+    assert aircraft.details["mesh_stats"]["body_meshes"][0]["n_circ"] == 24
+    body_notes = [msg for msg in notes if "body mesh" in msg and "mesh error" in msg]
+    assert body_notes
+    assert all("panel_body_n_rings" in msg and "panel_body_n_circ" in msg for msg in body_notes)
+    assert not any("default" in msg for msg in body_notes)
 
 
 def test_body_exact_pitched_clearance_in_ground_effect():
