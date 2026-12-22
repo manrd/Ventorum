@@ -147,11 +147,15 @@ STALL_ARRAY_FLOORS = {
 #: records). The relative changes are the largest absolute difference of the
 #: summary entries of a record divided by the sum of absolute values of the
 #: expected array, or by the expected scalar; the absolute changes are in the
-#: units of the record entries. ``test_stall_bounds_come_from_the_measured_spread``
-#: checks that each bound keeps a margin of 3 to 5 times these values.
+#: units of the record entries. ``_MEASURED_TOTAL_ATOL_SPREAD`` is the
+#: exception: it is the largest change of the lateral totals on the CI runners,
+#: which is larger than the change on the emulated host (7.905e-6, ``totals.CY``
+#: of ``llt_flapped_fin_stall`` at 14 deg).
+#: ``test_stall_bounds_come_from_the_measured_spread`` checks that each bound
+#: keeps a margin of 3 to 5 times these values.
 _MEASURED_TOTAL_SPREAD = 2.118e-3      # totals.CDp, vlm_polar_dict at 9 deg
 _MEASURED_ARRAY_SPREAD = 4.535e-3      # spanwise[0].Cd_profile, vlm_polar_dict at 9 deg
-_MEASURED_TOTAL_ATOL_SPREAD = 2.2e-5  # totals.CY, CI runners; emulated host 7.905e-6
+_MEASURED_TOTAL_ATOL_SPREAD = 2.2e-5  # lateral totals, CI runners; emulated host 7.905e-6
 _MEASURED_ARRAY_FLOOR_SPREAD = {
     "local_lift": 0.5556,       # spanwise[1], llt_flapped_fin_stall at 14 deg
     "gamma": 0.01512,           # spanwise[1], llt_flapped_fin_stall at 14 deg
@@ -797,9 +801,10 @@ def test_stall_limits_accept_the_measured_spread_and_refuse_a_real_change(monkey
 def test_stall_bounds_come_from_the_measured_spread():
     """Each near- or post-stall bound keeps a margin of 3 to 5 times the measured spread.
 
-    The measured values come from the emulated older host at 1, 2, 4 and 12
-    BLAS threads (see ``_MEASURED_TOTAL_SPREAD``, ``_MEASURED_ARRAY_SPREAD``,
-    ``_MEASURED_TOTAL_ATOL_SPREAD`` and ``_MEASURED_ARRAY_FLOOR_SPREAD``).
+    The measured values ``_MEASURED_TOTAL_SPREAD``, ``_MEASURED_ARRAY_SPREAD``
+    and ``_MEASURED_ARRAY_FLOOR_SPREAD`` come from the emulated older host at
+    1, 2, 4 and 12 BLAS threads. ``_MEASURED_TOTAL_ATOL_SPREAD`` is the CI
+    spread of the lateral totals.
     For the absolute floor of the totals the old bound recorded a larger CI
     spread of 2.2e-5 for the same lateral totals (Linux and Windows runners;
     the emulated host measured 7.905e-6). The larger spread sets the bound:
