@@ -4798,6 +4798,7 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
+    soft_score = score  # the score without the UNRELIABLE-level penalty
     if two is not None and (int(two.get("flagged_reads", two.get("soft_reads", 0))) > 0
                             or float(two.get("hard_span", 0.0)) > 0.0
                             or float(two.get("hard_lift", 0.0)) > 0.0):
@@ -4806,14 +4807,18 @@ def _evaluate_aerodynamic_trust_case(
         # the one-band drop keeps it, while a lower-level flag on the same strips
         # drops to 0. Drop the score with and without that penalty and keep the
         # smaller result, so that a worse flag never gives a higher score (and
-        # never narrower uncertainty bands). The field records the score change.
-        lowered = min(_lower_rating_one_step(score, {}, "two_solution_rating"),
-                      _lower_rating_one_step(min(model_score, cap_score_two_soft), {}, "two_solution_rating"))
+        # never narrower uncertainty bands). The reverse-flow drop below has the
+        # same effect, so it also runs on both scores. The field records the
+        # score change.
+        soft_score = _lower_rating_one_step(min(model_score, cap_score_two_soft), {}, "two_solution_rating")
+        lowered = min(_lower_rating_one_step(score, {}, "two_solution_rating"), soft_score)
         if lowered < score:
             penalties["two_solution_rating"] = score - lowered
         score = lowered
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)
+        soft_score = _pressure_kutta_note_score(soft_score, {})
+    score = min(score, soft_score)
     if score >= RATING_SCORE_HIGH:
         rating = "HIGH"
     elif score >= RATING_SCORE_MODERATE:

@@ -3995,7 +3995,9 @@ def solve_viscous(
     -------
     SolverResult or list of SolverResult
         One result per condition, in the input order. In V2 the pressure
-        sets lift and moment. The strip wake losses give ``totals.CDp``.
+        sets the lift, and the strip wake losses give ``totals.CDp``. The
+        moments hold the pressure part and the part of the strip
+        profile-drag force.
         See ``details["strip_ibl"]`` for the stations of each strip and
         ``details["CD_friction"]`` for the separate friction estimate [-].
         If V2 fails to converge, every wing load is NaN: CL, CDi, CY,

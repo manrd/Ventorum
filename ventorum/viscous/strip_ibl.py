@@ -62,7 +62,7 @@ _SWEEP_RANGE_DEG = (-5.0, 20.0)
 # +6.1e-6 (inviscid) to -5.9e-6 per rad/s, 5.9 % of the total -2.0e-4; the
 # form-drag fraction of the profile-force part is 11.3 % of the total.
 _RATE_FORM_DRAG_NOTE = (
-    "V2 with body rates adds the moments of the strip profile-drag force to the pressure moments. "
+    "V2 adds the moments of the strip profile-drag force to the pressure moments. "
     "The pressure field already holds part of the profile drag as form drag (about 12 % of CDp on an "
     "AR 4 NACA 0012 test wing at 4 deg). The rate derivatives can thus count that part twice: up to "
     "about 6 to 12 % of the yaw damping Cn_r on that wing."
@@ -1040,7 +1040,7 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
     *base_drag* adds the base pressure loss of a blunt trailing edge to the
     profile drag of each strip (Hoerner 1965, as applied by Grasso 2014; see
     :func:`ventorum.panel2d.vii._base_drag`). It changes the reported drag
-    only, not the solution. The public ``solve_viscous`` does not expose it
+    and the moments of the profile-drag force, not the layer solution. The public ``solve_viscous`` does not expose it
     while the public panel mesh always closes an open trailing edge.
     """
     if not isinstance(base_drag, (bool, np.bool_)):

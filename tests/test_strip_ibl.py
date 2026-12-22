@@ -52,7 +52,7 @@ PIN_RTOL_RECORDED = 2e-14
 #: 1e-12 has a margin of 3.9 over that change.
 PIN_RTOL_GROUND_RECORDED = 1e-12
 
-#: Relative tolerance of the pinned rate derivatives [1/rad] on the recording
+#: Relative tolerance of the pinned rate derivatives [s/rad] on the recording
 #: platform. Across 1, 2, 4 and 12 BLAS threads the largest measured change
 #: is 7.8e-14 relative (at 1 and 2 threads; exact at 4 threads). The bound
 #: 4e-13 is five times that measured change.
@@ -467,8 +467,11 @@ def test_rate_onset_reaches_the_strip(key):
     np.testing.assert_allclose([row["Re"] for row in rows], _ONSET_RE[key], rtol=tol)
 
 
-#: Rate derivatives [1/rad] of the viscous solve at step 0.01, from central
-#: differences of converged results: (rate, output) -> value.
+#: Rate derivatives [s/rad] (per rad/s) of the viscous solve at step 0.01 rad/s,
+#: from central differences of converged results: (rate, output) -> value. The
+#: values changed when the solve got the moments of the strip profile-drag force
+#: and the wake drag in the local stream of each strip (before: 0.16237,
+#: -0.055897 and -0.044378).
 _RATE_DERIVATIVES = {
     ("q", "CL"): 0.162447642108296,
     ("q", "Cm"): -0.055916970534281886,

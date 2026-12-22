@@ -498,8 +498,8 @@ vertical fin or an end plate) has no ground line; the strip keeps no line
 and the layer receives the ground through the 3D response. The ground line
 sets the direction of the section wake in ground effect (the projected free
 stream, see Body rates) and the clearance of the swept normal-section
-start. A strip without a line keeps the free-air wake rule: the chord, or
-the local onset with body rates. The wake direction sets only the reported
+start. A strip without a line keeps the free-air wake rule: the body x axis
+projected on the section plane, or the local onset with body rates. The wake direction sets only the reported
 wake coordinates of the layer; the wake lengths and the strip source
 response do not depend on it. The distance of a point to this
 line is its true distance to the ground plane divided by $\cos\gamma_g$,
