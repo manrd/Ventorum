@@ -901,11 +901,15 @@ def test_two_solution_flag_of_the_polar_lowers_the_trust(model):
 
 @pytest.mark.parametrize("model", ["vlm", "llt", "panel3d"])
 def test_two_solution_flag_rule_is_monotone(model):
-    """An UNRELIABLE flag never rates better than a MODERATE flag on the same strips.
+    """An UNRELIABLE flag never rates or scores better than a MODERATE flag on the same strips.
 
     Any strip that reads a flagged polar interval lowers the rating one
     band. An UNRELIABLE-level read also adds 0.30 times the larger fraction
-    of span or absolute lift on such reads. The loads do not change.
+    of span or absolute lift on such reads. The loads do not change. The
+    score sets the public uncertainty bands, so it must be monotone too: on
+    the panel3d case (8 x 20 panels, base LOW 0.5642) the penalty alone took
+    the whole-span UNRELIABLE read to 0.30, below the LOW limit where the
+    one-band drop keeps a score, while the MODERATE read dropped to 0.0.
     """
     from ventorum.core.datatypes import TRUST_RATING_ORDER
     from ventorum.core.trust import RATING_SCORE_LOW
@@ -944,6 +948,10 @@ def test_two_solution_flag_rule_is_monotone(model):
         assert "polar_two_solution" not in soft.totals.trust.factors
         # The worse flag gives the same or the lower rating, never a better one.
         assert rank(hard.totals.trust.rating) <= rank(soft.totals.trust.rating)
+        # The same holds for the score and for the uncertainty bands that it sets.
+        assert hard.totals.trust.score <= soft.totals.trust.score
+        for band in ("uncertainty_CL", "uncertainty_CDi", "uncertainty_LD"):
+            assert getattr(hard.totals.trust, band) >= getattr(soft.totals.trust, band), band
         hard_factors = hard.totals.trust.factors
         capped = sum(value for key, value in hard_factors.items()
                      if key not in ("error_model", "two_solution_rating"))

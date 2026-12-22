@@ -1044,7 +1044,9 @@ trust note that names the surface, the section polar and the flagged
 angles. A strip that reads an interval whose PCHIP interpolation uses a
 flagged angle gets a rating one step lower. An UNRELIABLE-level flag also
 adds the penalty of the polar range rule (0.30 times the larger fraction
-of span or absolute lift). A `PolarTable` keeps the loads of the flagged angles but
+of span or absolute lift). Its rating and score are never better than
+those of a lower-level flag on the same strips (see the
+[trust score](trust_score.md)). A `PolarTable` keeps the loads of the flagged angles but
 not the rating. An array result has
 `details = {}` when no angle has details, and one dict per angle otherwise.
 

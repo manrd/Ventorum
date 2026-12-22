@@ -4770,6 +4770,10 @@ def _evaluate_aerodynamic_trust_case(
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))
     cap_score = max(0.0, 1.0 - cap_penalty)
+    # The same cap without the UNRELIABLE-level two-solution penalty: the cap of a
+    # lower-level flag on the same strips (see the composite score below).
+    cap_score_two_soft = max(0.0, 1.0 - min(1.0, sum(
+        value for key, value in penalties.items() if key != "polar_two_solution")))
     model = (_error_model_outcome(
         solver, AR, _model_sweep(solver, sweep_deg, notes), taper, n_chord,
         n_panels if n_span is None else n_span,
@@ -4797,8 +4801,17 @@ def _evaluate_aerodynamic_trust_case(
     if two is not None and (int(two.get("flagged_reads", two.get("soft_reads", 0))) > 0
                             or float(two.get("hard_span", 0.0)) > 0.0
                             or float(two.get("hard_lift", 0.0)) > 0.0):
-        # Any strip that reads a flagged interval lowers the rating one band.
-        score = _lower_rating_one_step(score, penalties, "two_solution_rating")
+        # Any strip that reads a flagged interval lowers the rating one band. The
+        # UNRELIABLE-level penalty can take a LOW score below the LOW limit, where
+        # the one-band drop keeps it, while a lower-level flag on the same strips
+        # drops to 0. Drop the score with and without that penalty and keep the
+        # smaller result, so that a worse flag never gives a higher score (and
+        # never narrower uncertainty bands). The field records the score change.
+        lowered = min(_lower_rating_one_step(score, {}, "two_solution_rating"),
+                      _lower_rating_one_step(min(model_score, cap_score_two_soft), {}, "two_solution_rating"))
+        if lowered < score:
+            penalties["two_solution_rating"] = score - lowered
+        score = lowered
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)
     if score >= RATING_SCORE_HIGH:
