@@ -176,8 +176,8 @@ The following checks add a warning without a penalty.
 
 ### Ground proximity text
 
-The penalty of `ground_proximity` is the same for all methods. The text of the
-warning depends on the method:
+For a wing, the penalty of `ground_proximity` is the same for all methods. The
+text of the warning depends on the method:
 
 - Vortex lattice, also with the viscous coupling and free-air section polars:
   the model has no thickness and no viscous effects in the gap. At low lift, a
@@ -186,7 +186,8 @@ warning depends on the method:
   gives the reason, the sources and the measured size of this effect.
 - Viscous coupling of the vortex lattice with section polars at the strip
   height: the polars include 2D thickness and viscous effects. The model has no
-  three-dimensional viscous flow in the gap.
+  three-dimensional viscous flow in the gap. When only some strips read a polar
+  at their height, the text names both parts.
 - 3D panel method: the method includes the section thickness. It does not model
   viscous flow in the gap.
 
