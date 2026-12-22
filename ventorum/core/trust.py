@@ -3698,6 +3698,25 @@ def _lower_rating_one_step(score, penalties, name):
     return score
 
 
+def _lower_band_keep_order(score: float) -> float:
+    """Return a score [-] one rating band lower that keeps the order of the scores.
+
+    A HIGH score goes to the lower limit of MODERATE and a MODERATE score to
+    the lower limit of LOW, as in :func:`_lower_rating_one_step`. A lower
+    score is multiplied by the ratio of the LOW and MODERATE limits: a LOW
+    score becomes UNRELIABLE, and an UNRELIABLE score stays UNRELIABLE. The
+    step is monotone: a higher score never gives a lower result. (The lower
+    limit of the next band would give 0 to every LOW score, below the
+    UNRELIABLE scores that the step keeps or lowers.) The body incidence
+    rule uses it, so its score does not rise with the incidence.
+    """
+    if score >= RATING_SCORE_HIGH:
+        return RATING_SCORE_MODERATE
+    if score >= RATING_SCORE_MODERATE:
+        return RATING_SCORE_LOW
+    return score * (RATING_SCORE_LOW / RATING_SCORE_MODERATE)
+
+
 def _rating_from_score(score: float) -> str:
     """Return the trust rating name of a score [-]."""
     if score >= RATING_SCORE_HIGH:
@@ -5077,7 +5096,7 @@ def _evaluate_aerodynamic_trust_case(
         largest = max(angle for _, angle in inclined)
         start = score
         if largest >= _PANEL3D_BODY_INCIDENCE_DEG[1]:
-            score = _lower_rating_one_step(score, {}, "body_incidence")
+            score = _lower_band_keep_order(score)
         if largest >= _PANEL3D_BODY_INCIDENCE_DEG[2]:
             score = min(score, RATING_SCORE_LOW)
         if score < start:

@@ -1039,6 +1039,69 @@ def test_body_incidence_uses_sideslip_and_body_pitch_and_lowers_a_moderate_or_lo
     assert _incidence_warnings(wing.totals.trust) == []
 
 
+def test_body_incidence_band_step_is_monotone_and_one_band_lower():
+    """The band step of the body incidence rule keeps the order of the scores and lowers the band by one."""
+    from ventorum.core.trust import _lower_band_keep_order, _rating_from_score
+
+    order = ("UNRELIABLE", "LOW", "MODERATE", "HIGH")
+    scores = np.linspace(0.0, 1.0, 2001)
+    stepped = np.array([_lower_band_keep_order(float(score)) for score in scores])
+    assert np.all(np.diff(stepped) >= 0.0)
+    assert np.all(stepped <= scores)
+    for score, lower in zip(scores, stepped):
+        before = order.index(_rating_from_score(float(score)))
+        assert order.index(_rating_from_score(float(lower))) == max(0, before - 1)
+    # HIGH and MODERATE go to the lower limit of the next band; no LOW score goes to 0.
+    assert _lower_band_keep_order(1.0) == pytest.approx(0.65)
+    assert _lower_band_keep_order(0.70) == pytest.approx(0.40)
+    assert _lower_band_keep_order(0.40) > 0.0
+
+
+def _incidence_wing_body() -> Aircraft:
+    """Return a wing with a spheroid fuselage below it for the incidence score order test.
+
+    The rectangular NACA 0012 wing has a semi-span of 3 m and a chord of 1 m.
+    The fuselage has a length of 6 m and a diameter of 0.8 m, 0.9 m below the
+    wing. With 12 spanwise and 16 chordwise panels the calibrated error model
+    rates the result LOW at 12 and 16 deg; at 22 deg stall proximity makes it
+    UNRELIABLE before the body incidence rule acts.
+    """
+    wing = LiftingSurface(
+        name="Wing", semi_span=3.0, is_symmetric=True,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, shape="0012")],
+    )
+    fuselage = _body(x=[-1.0, 2.0, 5.0], width=[0.0, 0.8, 0.0], height=[0.0, 0.8, 0.0],
+                     position=np.array([0.0, 0.0, -0.9]))
+    return _aircraft([wing], [fuselage], ref_point=np.array([0.25, 0.0, 0.0]))
+
+
+def test_body_incidence_band_step_keeps_the_score_monotone_in_the_angle():
+    """From LOW the band step of the body incidence rule gives no jump to a score of 0.
+
+    A LOW wing + body result at 16 deg becomes UNRELIABLE, and it does not
+    score below the same case at 22 deg, which is UNRELIABLE before the step.
+    """
+    from ventorum.core.trust import RATING_SCORE_LOW, RATING_SCORE_MODERATE
+
+    ac = _incidence_wing_body()
+    settings = _settings(n_panels=12, n_chord=16)
+    trusts = {
+        alpha_deg: vt.analyze(ac, condition=_condition(alpha=math.radians(alpha_deg)),
+                              settings=settings).totals.trust
+        for alpha_deg in (12.0, 16.0, 22.0)
+    }
+    assert trusts[12.0].rating == "LOW" and "body_incidence" not in trusts[12.0].factors
+    step = trusts[16.0]
+    before = step.score + step.factors["body_incidence"]
+    assert RATING_SCORE_LOW <= before < RATING_SCORE_MODERATE
+    assert step.rating == "UNRELIABLE"
+    assert step.score == pytest.approx(before * RATING_SCORE_LOW / RATING_SCORE_MODERATE, abs=1e-12)
+    late = trusts[22.0]
+    assert late.rating == "UNRELIABLE"
+    assert trusts[12.0].score >= step.score >= late.score > 0.0
+
+
 def _body_ground_notes(trust) -> list[str]:
     """Return the body ground notes of a trust score."""
     return [msg for msg in trust.warnings if msg.startswith("Body in ground effect")]
