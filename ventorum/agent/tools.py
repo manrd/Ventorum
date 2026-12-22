@@ -6452,6 +6452,24 @@ def _polar_solver_notes(result, angles, converged) -> list[str]:
     return list(dict.fromkeys(notes))
 
 
+def _higher_lift_solution(details, index: int) -> dict[str, Any] | None:
+    """Return the second solution of a flagged angle when it has the higher lift, else None.
+
+    *details* is the ``details`` of the polar result and *index* the angle.
+    The magnitude of ``Cl`` decides, so that an angle and its mirror image
+    give the mirrored choice. The choice is an engineering rule, not a proof:
+    neither the residual nor the wake checks select one of the two solutions
+    at a closed sharp trailing edge.
+    """
+    row = details[index] if isinstance(details, (list, tuple)) and index < len(details) else details
+    pair = row.get("two_solutions") if isinstance(row, dict) else None
+    if not pair:
+        return None
+    others = [s for s in (pair.get("other"), *pair.get("others", ())) if s and np.isfinite(s["Cl"])]
+    best = max([pair["primary"], *others], key=lambda s: abs(float(s["Cl"])))
+    return None if best is pair["primary"] else best
+
+
 @_tool
 def airfoil_polar(
     section: Any = None,
@@ -6527,7 +6545,9 @@ def airfoil_polar(
         Newton tolerance: the tool then solves such a section at
         ``tol = 1e-6``. Every other section, and a closed sharp edge with
         the check off, keeps ``tol = 1e-4``. ``options.tol`` gives the
-        value used. A second solution gives a note in ``warnings``. False
+        value used. A second solution gives a note in ``warnings``, and the
+        tool then gives the values of the solution with the higher lift
+        (magnitude of ``Cl``); with ``hysteresis`` it keeps the first pass. False
         saves the work of the check, and ``warnings`` then says that the
         angle was not checked. The loads with and without the check can
         differ in the last digit, or follow different solutions of a
@@ -6677,6 +6697,17 @@ def airfoil_polar(
         for i, ok in zip(idx, conv):
             pair = res_xtr[i] if (ok and i < len(res_xtr)) else None
             xtr_out.append(None if pair is None else [rnd(pair[0], 5), rnd(pair[1], 5)])
+        higher: list[str] = []
+        if not hysteresis:
+            # With hysteresis the caller asks for the two branches as they are.
+            for j, (i, ok) in enumerate(zip(idx, conv)):
+                best = _higher_lift_solution(getattr(res, "details", None), i) if ok else None
+                if best is None:
+                    continue
+                cl_out[j], cd_out[j] = rnd(best["Cl"], 6), rnd(best["Cd"], 7)
+                cm_out[j] = rnd(best["Cm"], 6)
+                xtr_out[j] = [rnd(value, 5) for value in best["transition_positions"]]
+                higher.append(f"{alphas[j]:g}")
         opts_out = {
             "n_panels": n_pan,
             "ncrit": ncrit_val,
@@ -6706,6 +6737,12 @@ def airfoil_polar(
                     "start": str(entry["start"]),
                 }
         warns = _polar_solver_notes(res, res_alpha, res_conv)
+        if higher:
+            warns.append(
+                f"airfoil_polar: at alpha = {', '.join(higher)} deg the values of this tool are those of the solution "
+                "with the higher lift, not those of the solution that solve_viscous keeps (see the note of the angle). "
+                "The check of a closed sharp trailing edge found two converged solutions there. This choice is a "
+                "provisional rule: do not use these loads without a second method.")
 
     n_unconv = sum(1 for c in conv if not c)
     if n_unconv:

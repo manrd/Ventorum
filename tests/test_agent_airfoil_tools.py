@@ -332,6 +332,44 @@ def test_airfoil_polar_reports_the_two_solution_note(monkeypatch):
     assert any("two converged solutions" in w for w in result["warnings"]), result["warnings"]
 
 
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_airfoil_polar_gives_the_higher_lift_solution_of_a_pair(monkeypatch, sign):
+    """The tool gives all values of the solution with the higher lift and says so.
+
+    Angle 1 keeps the higher solution already, angle 2 has it as the second
+    solution, angle 3 has no pair. With hysteresis the values stay those of
+    the first pass.
+    """
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    def row(cl, xtr):
+        return {"Cl": sign * cl, "Cd": 0.01 + cl / 100, "Cm": -sign * cl / 10, "transition_positions": (xtr, 1.0)}
+
+    pairs = [(row(1.2, 0.1), row(1.1, 0.2)), (row(1.1, 0.2), row(1.2, 0.1)), (row(0.5, 0.4), None)]
+
+    def solve(shape, angles, re, **kwargs):
+        rows = [p for p, _ in pairs]
+        details = [{} if o is None else {"two_solutions": {"primary": p, "other": o}} for p, o in pairs]
+        return SimpleNamespace(alpha=angles, converged=[True] * 3, reason=["converged"] * 3, details=details,
+                               **{key: [r[key] for r in rows] for key in ("Cl", "Cd", "Cm", "transition_positions")})
+
+    monkeypatch.setattr(viscous, "solve_viscous", solve)
+    call = {"section": "0012", "Re": 1e6, "alphas_deg": [4.0, 6.0, 8.0]}
+    result = call_tool("ventorum_airfoil_polar", call)
+    assert result["status"] == "success", result
+    assert result["Cl"] == pytest.approx([sign * 1.2, sign * 1.2, sign * 0.5])
+    assert result["Cd"] == pytest.approx([0.022, 0.022, 0.015])
+    assert result["Cm"] == pytest.approx([-sign * 0.12, -sign * 0.12, -sign * 0.05])
+    assert result["transition_positions"] == [[0.1, 1.0], [0.1, 1.0], [0.4, 1.0]]
+    named = [w for w in result["warnings"] if "higher lift" in w]
+    assert len(named) == 1 and "alpha = 6 deg" in named[0]
+    both = call_tool("ventorum_airfoil_polar", {**call, "hysteresis": True})
+    assert both["Cl"] == pytest.approx([sign * 1.2, sign * 1.1, sign * 0.5])
+    assert not any("higher lift" in w for w in both["warnings"])
+
+
 def test_airfoil_polar_reports_a_stopped_two_solution_check(monkeypatch):
     """The agent airfoil tool reports an angle whose two-solution check stopped before its last route."""
     from types import SimpleNamespace

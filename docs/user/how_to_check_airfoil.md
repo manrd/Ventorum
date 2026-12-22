@@ -180,7 +180,12 @@ converged angle of a closed sharp edge gets the note "not checked for a
 second converged solution: the Newton tolerance is too large for the
 comparison limit". The agent airfoil tool solves a closed sharp edge at
 `tol = 1e-6` while its check is on, so the check runs there too. Its other
-solves keep `tol = 1e-4`.
+solves keep `tol = 1e-4`. When the check finds two solutions, the agent tool
+gives the values of the solution with the higher lift and names both in its
+warnings. `solve_viscous` keeps the solution of its start route. Neither
+choice is a proof: the check cannot say which solution is right. Compare such
+an angle with a second method, or use the standard small gap at the trailing
+edge.
 
 The trust rating is graded. It is `UNRELIABLE` when Cl, Cd or Cm differs
 by more than `max(1 % of |value|, absolute limit)`, with the absolute
