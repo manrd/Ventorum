@@ -1100,6 +1100,58 @@ def _gap_aircraft(gap: float) -> Aircraft:
     return Aircraft(name="GapCase", surfaces=[wing], bodies=[_body()])
 
 
+def test_body_alone_ground_effect_uses_the_largest_diameter_of_an_elliptic_body():
+    """The ground size of a body uses the larger of its width and height."""
+    body = SlenderBody(name="Elliptic", x=[0.0, 6.0], width=[1.5, 1.5], height=[0.6, 0.6])
+    ac = _aircraft(
+        [], [body], S_ref=math.pi / 4.0 * 1.5 * 0.6, b_ref=1.5, c_ref=6.0,
+        ref_point=np.array([3.0, 0.0, 0.0]),
+    )
+    result = vt.analyze(ac, condition=_condition(alpha=0.0, h=0.5), settings=_settings())
+    assert result.details["h_min"] == pytest.approx(0.2, abs=1e-12)
+    trust = result.totals.trust
+    # h_min / D = 0.2 / 1.5 = 0.133; with the smaller height 0.6 the ratio
+    # would be 0.333 and the rule would not act.
+    assert trust.factors["ground_proximity"] == pytest.approx(0.20)
+    assert trust.rating == "MODERATE"
+    assert any("Strong ground effect (h_min/D=0.133" in msg for msg in trust.warnings)
+
+
+def test_small_wing_body_gap_ratio_ignores_surface_surface_pairs():
+    """With a wing, a tail and a body, a closer wing-tail pair does not set the wing-body gap."""
+    body = _body()
+    wing = LiftingSurface(
+        name="Wing",
+        semi_span=2.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, shape="0012")],
+        is_symmetric=True,
+        position=np.array([2.5, 0.0, 1.16]),
+    )
+    tail = LiftingSurface(
+        name="Tail",
+        semi_span=0.8,
+        sections=[WingSection(y_frac=0.0, chord=0.5, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.5, shape="0012")],
+        is_symmetric=True,
+        position=np.array([2.5, 0.0, 1.31]),
+    )
+    ac = Aircraft(name="WingTailBody", surfaces=[wing, tail], bodies=[body])
+    result = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=8, n_chord=8))
+    from ventorum.panel3d.mesh import check_contact
+
+    stats = result.details["mesh_stats"]
+    report = check_contact(result.details["mesh"])
+    pairs = report["pair_min_gap_ratio"]
+    # The wing-tail pair is much closer than either surface-body pair.
+    assert min(pairs[(0, 1)], pairs[(1, 0)]) < 1.0
+    surface_body = [ratio for (a, b), ratio in pairs.items() if (a < 2 <= b) or (b < 2 <= a)]
+    assert surface_body
+    assert min(surface_body) > 1.0
+    assert stats["wing_body_gap_ratio"] == pytest.approx(min(surface_body), rel=1e-12)
+    assert not any(msg.startswith("Small wing-body gap") for msg in result.details["notes"])
+
+
 def test_body_gap_threshold_script_derives_the_threshold_from_the_measurement():
     """The gap script derives the threshold from a stated spread criterion."""
     from validation import panel3d_body_gap
