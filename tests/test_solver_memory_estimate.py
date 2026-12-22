@@ -201,7 +201,43 @@ def test_nonlinear_estimate_is_above_one_matrix():
     assert validation.dense_work_bytes(n, "nonlinear") > 8 * n**2
     assert validation.dense_work_bytes(n, "nonlinear") == 88 * n**2
     assert validation.NONLINEAR_LOW_MEMORY_MATRICES == 2
-    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == 16 * n**2
+    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == _low_memory_estimate(n)
+    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) > 16 * n**2
+
+
+def _low_memory_estimate(n: int, rows: int | None = None) -> int:
+    """Return the low-memory nonlinear estimate [B], stated from the code counts.
+
+    The Jacobian and its LU copy (2 arrays of n by n), the arrays of one
+    block (10 arrays of rows by n: the block of the velocity tensor counts
+    3, the contractions and the products of the Jacobian rows 7) and the
+    O(n) arrays (320 float64 values per unknown), all float64. *rows* is
+    the block size, at most n (None: the block size of the code).
+    """
+    rows = int(core._LLT_BLOCK_ROWS) if rows is None else int(rows)
+    rows = min(rows, n)
+    return 8 * (2 * n * n + 10 * rows * n + 320 * n)
+
+
+def test_low_memory_estimate_adds_the_block_and_state_terms(monkeypatch):
+    """The low-memory estimate is the n-squared term plus the block and state terms of the code.
+
+    The terms make the estimate an upper bound of the measured peak (the
+    slow test of tests/test_nonlinear_block_memory.py checks it at several
+    sizes). The block term follows the block size of the code and stops
+    growing with the rows when the block holds every unknown.
+    """
+    assert validation.NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS == 10
+    assert validation.NONLINEAR_LOW_MEMORY_STATE_VALUES == 320
+    for n in (1, 10, 64, 100, 2000):
+        assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == _low_memory_estimate(n), n
+    assert validation.dense_work_bytes(0, "nonlinear", low_memory=True) == 0
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 7)
+    assert validation.dense_work_bytes(100, "nonlinear", low_memory=True) == _low_memory_estimate(100, 7)
+    assert validation.dense_work_bytes(5, "nonlinear", low_memory=True) == _low_memory_estimate(5, 5)
+    # The default estimate and the other solvers do not change.
+    assert validation.dense_work_bytes(100, "nonlinear") == 88 * 100**2
+    assert validation.dense_work_bytes(100, "vlm", low_memory=True) == 16 * 100**2
 
 
 def test_default_nonlinear_memory_warning_names_the_low_memory_option(monkeypatch):
@@ -220,8 +256,7 @@ def test_default_nonlinear_memory_warning_names_the_low_memory_option(monkeypatc
 def test_low_memory_nonlinear_estimate_uses_two_matrices(monkeypatch, path):
     """With the option on, the check of the nonlinear solve uses 2 matrices and no suggestion."""
     solve, n_unknowns, lattice = _lattice_solve("nonlinear", True, nonlinear_low_memory=True)
-    matrix = 8 * n_unknowns * n_unknowns
-    work = 2 * matrix
+    work = _low_memory_estimate(n_unknowns)
     assert validation.dense_work_bytes(n_unknowns, "nonlinear", low_memory=True) == work
     if path == "batch":
         wing = _wing()
@@ -245,7 +280,7 @@ def test_low_memory_nonlinear_estimate_uses_two_matrices(monkeypatch, path):
     assert result.converged if path == "single" else result[0].converged
     assert warned and f"{work} bytes" in str(warned[0].message)
     assert "nonlinear_low_memory=True" not in str(warned[0].message)
-    assert "2 dense float64 arrays" in str(warned[0].message)
+    assert "2 dense float64 arrays plus the block and state arrays" in str(warned[0].message)
 
 
 @pytest.mark.parametrize("symmetry", [True, False])
@@ -386,9 +421,9 @@ def test_work_space_constants_match_the_code_counts():
     assert expected["nonlinear"] == 3 + 2 + 2 + 3 + 1
     # The opt-in low-memory path keeps the Jacobian and its LU copy only.
     assert validation.NONLINEAR_LOW_MEMORY_MATRICES == 2
+    assert validation.NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS == 3 + 7
     n = 10
-    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == (
-        8 * n**2 * validation.NONLINEAR_LOW_MEMORY_MATRICES)
+    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == _low_memory_estimate(n)
     assert int(core._LLT_BLOCK_ROWS) > 0
     # The VLM needs its influence matrix and the LU copy; the 3D panel peak
     # is 3.65 n^2 at 8002 panels, so 4 is an upper bound.
@@ -467,7 +502,7 @@ def test_gpu_host_term_constants_and_fallback_count():
     cpu_case = validation.dense_work_bytes(n, "nonlinear")
     assert validation.gpu_host_bytes(n, "nonlinear") == fixed + cpu_case
     low_case = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
-    assert low_case == 16 * n * n
+    assert low_case == _low_memory_estimate(n)
     assert validation.gpu_host_bytes(n, "nonlinear", low_memory=True) == fixed + low_case
     assert validation.gpu_host_bytes(0, "nonlinear") == fixed
     with pytest.raises(ValueError, match="Unknown solver"):

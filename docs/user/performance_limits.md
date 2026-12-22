@@ -560,11 +560,18 @@ peak, not from a fit:
   matrices and its warning does not name the option. The experimental
   relaxed wake (`ventorum.solvers.relaxed_wake`) also keeps full tensors,
   with its own memory check, and does not read the option.
-  The estimate is 2 matrices, 16 bytes per unknown squared
-  (`NONLINEAR_LOW_MEMORY_MATRICES`). That count is the coefficient of n
-  squared: the O(n) state vectors and one block add a linear term of about 3
-  bytes per unknown squared at n = 500 (measured peak 19.15 bytes per unknown
-  squared, 19.7 percent above 16). The default path is the fast one. The
+  The estimate is 8 (2 n^2 + 10 r n + 320 n) bytes for n unknowns and r
+  block rows (at most n), counted from the code: the Jacobian and its LU copy
+  (2 matrices, 16 bytes per unknown squared, `NONLINEAR_LOW_MEMORY_MATRICES`),
+  the arrays of one block (`NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS`: the block of
+  the velocity tensor and the work arrays of the Jacobian rows) and the arrays
+  of the size n (`NONLINEAR_LOW_MEMORY_STATE_VALUES`: the Newton and
+  line-search states, the strip data and the sources of the influence). The
+  sum is an upper bound of the peak, because the block arrays and the LU copy
+  are not alive at the same time. The slow test
+  `test_low_memory_estimate_is_an_upper_bound_of_the_measured_peak`
+  (`tests/test_nonlinear_block_memory.py`) checks it against the measured
+  peak at several sizes. The default path is the fast one. The
   low-memory path makes bit-identical results, but it is slower: about 1.53 to
   1.63 times at 500 to 4000 unknowns and 6.3 to 6.7 times on a post-stall
   case. Use it only when the host memory of the default solve is too large.
@@ -641,8 +648,9 @@ nonlinear solve can hand an unsettled case to the CPU (see PL-2). The CPU then
 solves one case with dense float64 arrays, so the host term of the nonlinear
 solver adds one CPU dense case of host memory: the `nonlinear` row of the
 float64 table above. With `SolverSettings.nonlinear_low_memory=True` the CPU
-fallback case uses the low-memory count of 2 matrices (16 bytes per unknown
-squared), while the GPU device term stays on the default nonlinear count
+fallback case uses the low-memory estimate (2 matrices plus the block and
+state terms, see the `nonlinear` note above), while the GPU device term stays
+on the default nonlinear count
 because the GPU pipeline is unchanged. A slender body with a washed tail in
 ground effect keeps the default count for its CPU fallback case, because that
 case builds the full velocity tensor whatever the option. The host term is compared with the physical memory (the

@@ -188,9 +188,10 @@ slender body with a washed tail in ground effect
 and the image system as one tensor). Its memory check uses the default
 estimate, and its warning does not name the option. The experimental relaxed
 wake (`ventorum.solvers.relaxed_wake`) also keeps full tensors; it has its own
-interface and memory check, and it does not read the option. The estimate is 2 dense matrices, 16 bytes per unknown squared
-(measured slope 16.2 to 16.5 bytes per unknown squared at large n; the O(n)
-state arrays add about 3 bytes per unknown squared at n = 500). The results
+interface and memory check, and it does not read the option. The estimate is about 16 bytes per unknown squared (the Jacobian and its LU
+copy) plus terms that grow linearly with the unknown count (one block of the
+velocity tensor and the state arrays); the sum is an upper bound of the peak
+(see the memory section of the performance limits page). The results
 are bit-identical to the default results, but the path is slower: about 1.53
 to 1.63 times in wall time at 500 to 4000 unknowns and 6.3 to 6.7 times on a
 post-stall case (measured on a shared 12-core machine). Use it only when the

@@ -720,9 +720,8 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   upper bound. With ``SolverSettings.nonlinear_low_memory=True`` the
 #:   blockwise solve keeps only the Jacobian and its LU copy
 #:   (:data:`NONLINEAR_LOW_MEMORY_MATRICES` = 2, 16 bytes per unknown
-#:   squared). That count is the coefficient of n squared: the O(n) state
-#:   vectors and one block add about 3 bytes per unknown squared at n = 500
-#:   (measured peak 19.15 bytes per unknown squared, 19.7 percent above 16).
+#:   squared) as n-by-n arrays; its estimate adds the block term and the
+#:   state term (see :func:`dense_work_bytes`).
 #: * ``panel3d``: at the measured peak, the Trefftz strip terms of
 #:   :func:`ventorum.panel3d.post._trefftz_strip_terms` hold about 3.5 n-by-n
 #:   arrays (the distance matrix, its denominator and the two returned
@@ -739,12 +738,49 @@ DENSE_WORK_MATRICES = {
     "panel3d": 4,
 }
 
-#: Dense float64 work arrays [count] of the nonlinear lifting-line low-memory
-#: path (``SolverSettings.nonlinear_low_memory=True``): the Jacobian and its
-#: LU copy, 2 arrays, 16 bytes per unknown squared. The count is the
-#: coefficient of n squared; the O(n) state vectors and one block of the
-#: velocity tensor add about 3 bytes per unknown squared at n = 500.
+#: Dense float64 work arrays of the size (n_unknowns, n_unknowns) [count] of
+#: the nonlinear lifting-line low-memory path
+#: (``SolverSettings.nonlinear_low_memory=True``): the Jacobian and the LU
+#: copy of the dense solve of a Newton step (or the matrix of the linear
+#: start and its LU copy), 2 arrays, 16 bytes per unknown squared. This
+#: count is the coefficient of n squared of the low-memory estimate.
 NONLINEAR_LOW_MEMORY_MATRICES = 2
+
+#: Float64 arrays of the size (rows, n_unknowns) [count] that are alive with
+#: one block of the low-memory path, with *rows* the block size
+#: (``ventorum.solvers.core._LLT_BLOCK_ROWS``, at most the unknown count).
+#: The code count is 10: the block of the velocity tensor (rows, n, 3) is 3
+#: arrays; the Jacobian rows (``jacobian_block`` in
+#: :func:`ventorum.solvers.core.solve_llt_nonlinear`) hold the contractions
+#: ``vn``, ``va`` and ``dwxn`` and the term ``dalpha`` (4), and at most 3
+#: temporaries of the products at one time (the two products of a
+#: difference and the difference). The linear start needs fewer (the block,
+#: the contraction, the diagonal rows and their difference: 6).
+NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS = 10
+
+#: Float64 values per unknown [count] of the arrays of the size n_unknowns
+#: (the state term) of the low-memory path, counted from the code as an
+#: upper bound. The Newton states: the current state and up to four trial
+#: states of a line-search batch (``_LLT_TRIAL_BATCH``), 12 values each (W 3,
+#: W x dl 3, its norm, W.n, W.a, alpha, the residual and dCl/dalpha): 60.
+#: The Newton and line-search vectors: the iterate, the step, the trial
+#: iterate, the fixed-point iterate and its difference, and up to 15 trial
+#: vectors (10 damping factors and 5 fixed-point factors): 20. The strip
+#: data of the unknowns (strip index, dl, area, normal, chord direction,
+#: a0, alpha_L0, section point and self correction: 19) and the onset
+#: terms (onset rows, scale, slopes, onset: 8): 27. The influence: the
+#: evaluation points (3) and the target cores (2), the sources of
+#: :func:`ventorum.aero.system.build_sources` (up to 4 horseshoes per
+#: unknown, both halves of a symmetric lattice and their ground images, 26
+#: values each: 104) and the arrays that each compiled-kernel call packs (up
+#: to 9 values per horseshoe: the squared core radius, the leg ends of
+#: chained legs, the group and the chain flags: 36): 145. The restart of
+#: :meth:`ventorum.solvers.nonlinear.NonlinearLLTSolver.solve_circulation`
+#: (the linear start, 4 scaled starts, the best circulation and angles and
+#: the panel circulation): 8. The sum is 260; the constant is 320, which
+#: keeps a margin for the small index arrays and temporaries that the list
+#: does not name.
+NONLINEAR_LOW_MEMORY_STATE_VALUES = 320
 
 #: Dense float64 work arrays of the batch path [count]. The count is the
 #: same as :data:`DENSE_WORK_MATRICES` except for the linear lifting line:
@@ -812,16 +848,23 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
         False (default) for one single solve, True for the batch path (see
         :data:`DENSE_WORK_MATRICES_BATCH`).
     low_memory : bool, optional
-        False (default). True selects the low-memory count of the nonlinear
-        lifting line (:data:`NONLINEAR_LOW_MEMORY_MATRICES` = 2, 16 bytes per
-        unknown squared). The other solvers ignore it.
+        False (default). True selects the low-memory estimate of the
+        nonlinear lifting line (see Returns). The other solvers ignore it.
 
     Returns
     -------
     int
         ``itemsize * n_unknowns**2 * count`` [bytes], with *count* the entry
         of :data:`DENSE_WORK_MATRICES` (or :data:`DENSE_WORK_MATRICES_BATCH`
-        with *batch* True) for *solver*.
+        with *batch* True) for *solver*. The low-memory estimate of the
+        nonlinear lifting line is ``itemsize * (2 n^2 + 10 r n + 320 n)``
+        with *n* the unknown count and *r* the block rows (the block size of
+        :mod:`ventorum.solvers.core`, at most *n*): the n-by-n arrays
+        (:data:`NONLINEAR_LOW_MEMORY_MATRICES`), the block term
+        (:data:`NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS`) and the state term
+        (:data:`NONLINEAR_LOW_MEMORY_STATE_VALUES`). The sum of the three
+        terms is an upper bound of the peak, because the block arrays and
+        the LU copy are not alive at the same time.
 
     Raises
     ------
@@ -837,8 +880,22 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
             f"use one of {tuple(DENSE_WORK_MATRICES)}."
         ) from None
     if low_memory and solver == "nonlinear":
-        n_matrices = NONLINEAR_LOW_MEMORY_MATRICES
+        return int(itemsize) * _low_memory_values(int(n_unknowns))
     return int(itemsize) * int(n_unknowns) ** 2 * int(n_matrices)
+
+
+def _low_memory_values(n: int) -> int:
+    """Return the values [count] of the low-memory nonlinear estimate for *n* unknowns.
+
+    The sum of the n-by-n arrays, the block term and the state term (see
+    :func:`dense_work_bytes`). The block size is read from
+    :mod:`ventorum.solvers.core` at each call.
+    """
+    from ventorum.solvers.core import _LLT_BLOCK_ROWS
+
+    rows = min(max(1, int(_LLT_BLOCK_ROWS)), n)
+    return (NONLINEAR_LOW_MEMORY_MATRICES * n * n + NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS * rows * n
+            + NONLINEAR_LOW_MEMORY_STATE_VALUES * n)
 
 
 #: Thread-local free device memory value of one solve or sweep (see :func:`_memory_query_scope`).
@@ -910,8 +967,9 @@ def gpu_host_bytes(n_unknowns: int, solver: str, *, batch: bool = False,
         False (default) for one single solve, True for the batch path (the
         nonlinear solver has the same count on both paths).
     low_memory : bool, optional
-        False (default). True uses the low-memory nonlinear count for the
-        CPU fallback case (2 dense matrices, 16 bytes per unknown squared).
+        False (default). True uses the low-memory nonlinear estimate for the
+        CPU fallback case (2 dense matrices plus the block and state terms,
+        see :func:`dense_work_bytes`).
 
     Returns
     -------
@@ -1086,16 +1144,19 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         from ventorum.utils.memory import warn_memory_short
 
         table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
-        count = (NONLINEAR_LOW_MEMORY_MATRICES
-                 if (dense_low_memory and solver == "nonlinear") else table[solver])
+        low_count = dense_low_memory and solver == "nonlinear"
+        count = NONLINEAR_LOW_MEMORY_MATRICES if low_count else table[solver]
         precision = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
         where = "device" if dev == "gpu" else "host"
+        arrays = f"{count} dense {precision} arrays"
+        if low_count:
+            # The low-memory estimate adds the block and state terms.
+            arrays += " plus the block and state arrays"
         # The option does not change the GPU device term, so the device
         # warning does not name it.
         hint = _low_memory_hint(solver, hint_low_memory) if dev != "gpu" else None
         warn_memory_short(
-            f"The {solver} solve with {int(n_unknowns)} unknowns "
-            f"({count} dense {precision} arrays in {where} memory)",
+            f"The {solver} solve with {int(n_unknowns)} unknowns ({arrays} in {where} memory)",
             memory, limit, source, hint=hint)
     if dev == "gpu":
         host = gpu_host_bytes(n_unknowns, solver, batch=batch, low_memory=host_low_memory)

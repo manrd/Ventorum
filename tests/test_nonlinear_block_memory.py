@@ -541,8 +541,8 @@ def test_body_tail_in_ground_effect_batch_counts_the_full_tensor(monkeypatch):
     import ventorum.solvers.lattice_base as lattice_base
     from ventorum.utils import validation
 
-    aircraft = _body_tail_aircraft(48)
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=48, max_iterations=40,
+    aircraft = _body_tail_aircraft(120)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=120, max_iterations=40,
                                  nonlinear_low_memory=True)
     conditions = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a), h=2.5) for a in (2.0, 4.0)]
     solver = make_solver("nonlinear")
@@ -551,6 +551,9 @@ def test_body_tail_in_ground_effect_batch_counts_the_full_tensor(monkeypatch):
     ground = ground_plane_from_condition(lattice, conditions[0], rp)
     n = lattice_base._unknown_count(lattice, conditions[0], ground, settings)
     default = validation.dense_work_bytes(n, "nonlinear", batch=True)
+    # At this size the low-memory estimate is below the default one, so a
+    # check that ignored the full tensor would stay silent at this limit.
+    assert validation.dense_work_bytes(n, "nonlinear", batch=True, low_memory=True) < default - 1
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: default - 1)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -664,8 +667,9 @@ def _measure_host_peak(target: int, mode: str) -> tuple[int, int]:
 def test_blockwise_solve_host_memory_is_bounded():
     """The old full-tensor path needs at least four times the new host memory.
 
-    The new bound is two dense matrices (16 bytes per unknown squared: J and
-    its LU copy); the old path keeps the velocity tensor and its temporaries.
+    The new path keeps two dense matrices (16 bytes per unknown squared: J
+    and its LU copy); the old path keeps the velocity tensor and its
+    temporaries. The low-memory estimate is an upper bound of the new peak.
     """
     target = 1000
     n_old, old_peak = _measure_host_peak(target, "old")
@@ -674,3 +678,99 @@ def test_blockwise_solve_host_memory_is_bounded():
     assert old_peak >= 4 * new_peak, (old_peak, new_peak, old_peak / new_peak)
     assert old_peak >= 4 * 16 * n_new**2, (old_peak, 64 * n_new**2)
     assert new_peak <= 24 * n_new**2, new_peak
+    # The low-memory estimate (the n-squared term plus the block and state
+    # terms of the code) is an upper bound of the measured peak.
+    from ventorum.utils import validation
+
+    assert new_peak <= validation.dense_work_bytes(n_new, "nonlinear", low_memory=True), new_peak
+
+
+#: Child of :func:`test_low_memory_estimate_is_an_upper_bound_of_the_measured_peak`:
+#: one end-to-end ``solver.solve`` with the option on in a fresh process, after
+#: a small warm-up case and the full-size lattice build; then the unknown count
+#: and the tracemalloc peak of the solve.
+_SOLVE_PEAK_CHILD = """
+import gc
+import os
+import tracemalloc
+import warnings
+
+os.environ["VENTORUM_DEVICE"] = "cpu"
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import ventorum as vt
+from ventorum.aero.system import ground_plane_from_condition
+from ventorum.solvers import core
+from ventorum.solvers.factory import make_solver
+
+case = {case!r}
+target = {target!r}
+if case == "stall":
+    a = np.radians(np.linspace(-12.0, 30.0, 85))
+    s = np.radians(12.0)
+    cl = np.where(a <= s, 2 * np.pi * a, 2 * np.pi * s - 1.5 * (a - s))
+    cd = np.where(a <= s, 0.01 + 0.005 * a**2, 0.01 + 0.005 * s**2 + 0.4 * (a - s))
+    af = vt.TabulatedAirfoil(name="Stall12", alpha=a, Cl_data=cl, Cd_data=cd, Re=1e6)
+else:
+    af = vt.LinearAirfoil(a0=2.0 * np.pi, alpha_L0=0.0)
+
+
+def wing(count):
+    return vt.LiftingSurface(semi_span=5.0, sections=[vt.WingSection(0.0, 2.0, airfoil=af),
+                                                      vt.WingSection(1.0, 1.0, twist=-0.03, airfoil=af)],
+                             n_panels=count)
+
+
+def settings(count):
+    return vt.SolverSettings(solver_type="nonlinear", n_panels=count, max_iterations=30,
+                             nonlinear_low_memory=True)
+
+
+extra = {{"h": 3.0}} if case == "ground" else ({{"beta": 0.08}} if case == "beta" else {{}})
+condition = vt.FlightCondition(V_inf=50.0, alpha=np.radians(17.0 if case == "stall" else 3.0), **extra)
+vt.analyze(wing(8), condition=condition, settings=settings(8))
+solver = make_solver("nonlinear")
+aircraft = vt.Aircraft(surfaces=[wing(target)])
+aircraft.compute_reference_values()
+st = settings(target)
+ref_point = aircraft.moment_reference()
+lattice = solver.build(aircraft, st, condition, None, ref_point)
+ground = ground_plane_from_condition(lattice, condition, ref_point) if case == "ground" else None
+n = core._unknown_map(lattice, condition, ground, case != "beta").n
+gc.collect()
+tracemalloc.start()
+solver.solve(aircraft, condition, st)
+peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+print("RESULT", n, peak)
+"""
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", ["plain", "stall", "ground", "beta"])
+def test_low_memory_estimate_is_an_upper_bound_of_the_measured_peak(case):
+    """The low-memory estimate is at least the measured host peak at several sizes.
+
+    Each solve runs end to end (``solver.solve`` with the option on) in a
+    fresh process, and tracemalloc gives the peak of the solve. The cases
+    are an attached flow, a post-stall case with line searches, a case in
+    ground effect (image sources) and a case with sideslip (no symmetry
+    fold). The sizes go from a single block to many blocks, so the block
+    term and the state term of the estimate are both checked. The estimate
+    must be at least the peak: a smaller block or state count fails.
+    """
+    from ventorum.utils import validation
+
+    for target in (64, 250, 1000):
+        code = _SOLVE_PEAK_CHILD.format(case=case, target=target)
+        env = dict(os.environ, VENTORUM_DEVICE="cpu")
+        tree = str(Path(vt.__file__).resolve().parents[1])
+        env["PYTHONPATH"] = tree + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=1200)
+        line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")), None)
+        assert line is not None, proc.stderr[-2000:]
+        _, n, peak = line.split()
+        n, peak = int(n), int(peak)
+        estimate = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+        assert peak <= estimate, (case, n, peak, estimate, peak / n**2)

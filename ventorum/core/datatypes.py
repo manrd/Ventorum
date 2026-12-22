@@ -1873,9 +1873,10 @@ class SolverSettings:
         dense float64 matrices (88 bytes per unknown squared; the measured
         host peak is about 80 bytes per unknown squared). The option True path
         keeps the Jacobian and its LU copy: its estimate is 2 matrices (16
-        bytes per unknown squared; the measured slope is 16.2 to 16.5 bytes
-        per unknown squared at large n, with the O(n) state arrays adding
-        about 3 bytes per unknown squared at n = 500). The option True path
+        bytes per unknown squared) plus a block term and a state term that
+        grow linearly with the unknown count (see
+        :func:`ventorum.utils.validation.dense_work_bytes`); the sum is an
+        upper bound of the peak. The option True path
         gives bit-identical results, but it is slower: 1.53 to 1.63 times in
         wall time at 500 to 4000 unknowns and 6.3 to 6.7 times on a post-stall
         case (measured on a shared 12-core machine). Use it only when the host
