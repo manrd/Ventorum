@@ -296,7 +296,7 @@ class _SurfaceField:
                 middle = side.station + 0.25 * side.chord
                 junctions.append(dict(
                     surface=self.names[k], main=bool(outer.carries[k] and group[k] == group[main]), radius=side.ratio,
-                    height=max(abs(junction.height) for junction in sides), chord=side.chord,
+                    height=max(abs(junction.height) for junction in sides), chord=side.chord, aspect=side.aspect,
                     nose=middle - body.x[0], tail=body.x[-1] - middle,
                     ahead=(side.station - body.x[0]) / body.length, partial=bool(outer.partial[k])))
             facts.append(dict(

@@ -427,6 +427,8 @@ def test_split_surfaces_give_the_rows_of_one_surface():
     assert not outer.clears.any() and not induced.direct_rows(outer).force.any()
     np.testing.assert_allclose(outer.gain, 1.1326, atol=5e-5)
     np.testing.assert_allclose(outer.station, 0.25, rtol=1e-12)
+    junction = [induced.Junction(*side) for side in outer.junction[0]]
+    assert [side.aspect for side in junction] == pytest.approx([6.0, 6.0])
     expected = _complete(_outer(body, whole[0], [True]), whole[1])
     assert _complete(outer, circulation) == pytest.approx(expected, rel=1e-9)
 
@@ -895,7 +897,8 @@ def _field_notes(aircraft, method="vlm", **condition):
     assert not any(prefix in str(item.message) for item in record)
     notes = [note for note in result.totals.trust.warnings if note.startswith(prefix)]
     assert notes == [note for note in result.details["notes"] if note.startswith(prefix)]
-    assert "fineness 6 to 13" in notes[0] and "0.05 per rad or 25 %" in notes[0]
+    assert "fineness 4.4 to 13" in notes[0] and "0.05 per rad or 25 %" in notes[0]
+    assert "a wing aspect ratio of 4 to 12" in notes[0]
     return notes[1:], result
 
 
@@ -918,8 +921,14 @@ def test_notes_name_each_value_outside_the_comparison():
         return notes[0].split("is outside the comparison: ")[1]
 
     slender = _spheroid(0.25, 0.25)
-    assert outside(bodies=[slender]) == "fineness 16 (checked 6 to 13)."
-    assert outside(bodies=[_spheroid(0.5, 0.25, 2.5)]) == "fineness 5 (checked 6 to 13)."
+    assert outside(bodies=[slender]) == "fineness 16 (checked 4.4 to 13)."
+    assert outside(bodies=[_spheroid(0.5, 0.25, 2.1)]) == "fineness 4.2 (checked 4.4 to 13)."
+    assert _field_notes(_aircraft(bodies=[_spheroid(0.5, 0.25, 2.2)]))[0] == []
+    # The limits of the aspect ratio also apply near the ground.
+    for condition in ({}, dict(h=1.0)):
+        for semi_span, ratio in ((1.5, 3), (6.5, 13)):
+            low = outside(surfaces=[_wing(semi_span)], bodies=[_spheroid(0.3, 0.25, 3.0)], condition=condition)
+            assert low == f"aspect ratio {ratio} at 'Wing' (checked 4 to 12)."
     flat = _ellipsoid(0.5, 0.25, 0.5)
     assert outside(bodies=[flat]) == "section height / width 0.5 (checked 0.6 to 1.5)."
     assert "height / body radius 0.8 at 'Wing' (checked up to 0.7)" in outside(surfaces=[_wing(height=0.4)])

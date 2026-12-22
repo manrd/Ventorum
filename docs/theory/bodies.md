@@ -602,8 +602,9 @@ between bodies. The field of the lifting surfaces acts on the vertical
 force and the pitching moment of the body only. The limits of this part are
 the range of the [comparison](#comparison-with-a-panel-model-of-the-junction): round bodies
 or sections near round, one body on the plane of symmetry, and a wing that
-passes through the body near its axis. The panel model cannot give a value
-for a wing that only touches the body. The line field is singular on the axis. Treat
+passes through the body near its axis. The comparison has no wing of low
+aspect ratio. The panel model cannot give a value for a wing that only
+touches the body. The line field is singular on the axis. Treat
 values near the body surface with caution. A warning flags fineness
 below the smallest spheroid in the load checks or a ratio above the
 largest one in the carry-over check. The ratio uses the maximum width

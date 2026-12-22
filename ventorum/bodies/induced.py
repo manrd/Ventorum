@@ -400,7 +400,7 @@ class OuterVortices:
         Moment of the covered lift about P per unit circulation [m^2], shape (n,).
     junction : numpy.ndarray
         The values of :class:`Junction` per surface and body side, shape
-        (n_surfaces, 2, 5). They are NaN for a surface that does not cross.
+        (n_surfaces, 2, 6). They are NaN for a surface that does not cross.
     partial : numpy.ndarray
         True for a surface that crosses with a part of its chordwise rows:
         an end of the body is inside its chord. Shape (n_surfaces,).
@@ -452,6 +452,9 @@ class Junction(NamedTuple):
         Height of P above the centre of the section over its half height [-].
     chord : float
         Chord of the surface at P [m].
+    aspect : float
+        Aspect ratio of the surface with its joined surfaces [-]: two
+        semi-spans over the mean chord.
     """
 
     gain: float
@@ -459,6 +462,7 @@ class Junction(NamedTuple):
     ratio: float
     height: float
     chord: float
+    aspect: float
 
 
 @dataclass(frozen=True)
@@ -495,7 +499,7 @@ def _spans(lateral: np.ndarray, upward: np.ndarray) -> np.ndarray:
     return np.array([part @ length + max(-lateral[-1], 0.0), (1.0 - part) @ length + max(lateral[0], 0.0)])
 
 
-def _junction(body, up, line, chord, cut, extent) -> tuple[Junction, Junction]:
+def _junction(body, up, line, chord, cut, extent, mean_chord) -> tuple[Junction, Junction]:
     """Return the left and the right junction of one surface with the body.
 
     *line* has the quarter-chord nodes of the surface in local axes [m],
@@ -507,27 +511,29 @@ def _junction(body, up, line, chord, cut, extent) -> tuple[Junction, Junction]:
     surfaces: a wing with a break has the semi-span of the complete wing. A
     side without a point P takes the values of the other side, and a side
     without a span takes the span of the other side: a fin beside the plane
-    of the body axis has one side only. If the line does not enter the body,
-    P is in the plane of the body axis, the section there has no width and K
-    is one.
+    of the body axis has one side only. *mean_chord* is the mean chord [m] of
+    these surfaces. If the line does not enter the body, P is in the plane of
+    the body axis, the section there has no width and K is one.
     """
     lateral, upward = _lateral(body, up, line)
+    span = np.maximum(_spans(lateral, upward), extent)
+    span = np.where(span > 0.0, span, span[::-1])
     inside = np.flatnonzero(cut[:, 0] < cut[:, 1])
     if not inside.size:
         order = np.argsort(lateral, kind="stable")
         station, height, width = (float(np.interp(0.0, lateral[order], values[order]))
                                   for values in (line[:, 0], upward, chord))
-        return (Junction(1.0, station, 0.0, height / (0.5 * float(np.max(body.height))), width),) * 2
+        return (Junction(1.0, station, 0.0, height / (0.5 * float(np.max(body.height))), width,
+                         2.0 * float(np.mean(span)) / mean_chord),) * 2
     k = inside[[0, -1]]
     t = cut[k, (_LEFT, _RIGHT)]
     station, height, width = (values[k] + t * (values[k + 1] - values[k]) for values in (line[:, 0], upward, chord))
     found = np.array([k[0] + t[0] > 0.0, k[1] + t[1] < len(line) - 1])
     a, b = _section(body, station)[:2]
-    span = np.maximum(_spans(lateral, upward), extent)
-    span = np.where(span > 0.0, span, span[::-1])
     ratio = np.hypot(up[2] * a, up[1] * b) / (np.mean(span[found]) if found.any() else np.inf)
     level = height / np.hypot(up[1] * a, up[2] * b)
-    sides = [Junction(interference_factors(min(float(tau), 0.999))[0], float(x), float(tau), float(z), float(c))
+    aspect = 2.0 * float(np.mean(span[found] if found.any() else span)) / mean_chord
+    sides = [Junction(interference_factors(min(float(tau), 0.999))[0], float(x), float(tau), float(z), float(c), aspect)
              for tau, x, z, c in zip(ratio, station, level, width)]
     left, right = found
     return (sides[0] if left or not right else sides[1]), (sides[1] if right or not left else sides[0])
@@ -603,10 +609,15 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
     extent = np.maximum([[-np.min(h), np.max(h)] for h in lateral], 0.0)
     central = np.max(extent, axis=1) <= _CENTRAL * body.length
     width, rise = (np.array([np.abs(np.diff(h)).sum() for h in side]) for side in (lateral, upward))
-    carries = crosses & (rise < math.tan(math.radians(_VERTICAL_DEG)) * (1.0 - 1e-9) * width)
+    vertical = rise >= math.tan(math.radians(_VERTICAL_DEG)) * (1.0 - 1e-9) * width
+    carries = crosses & ~vertical
+    # Length [m] and area [m^2] of each surface along its quarter-chord line. The small term keeps their ratio finite.
+    steps = [np.hypot(np.diff(h), np.diff(v)) + 1e-12 * body.length for h, v in zip(lateral, upward)]
+    size = np.array([[step.sum(), 0.5 * step @ (c[1:] + c[:-1])] for step, c in zip(steps, vortices.chord)])
     for k, part in zip(crossing, parts):
-        junction[k] = _junction(body, up, lines[k], vortices.chord[k], part,
-                                np.max(extent[group == group[k]], axis=0))
+        one = group == group[k]
+        length, area = size[one & (vertical == vertical[k])].sum(axis=0)
+        junction[k] = _junction(body, up, lines[k], vortices.chord[k], part, np.max(extent[one], axis=0), area / length)
         gains[k], stations[k] = junction[k, :, 0], junction[k, :, 1]
     joined = ~crosses & np.isin(group, group[carries])
     for k in np.flatnonzero(joined):

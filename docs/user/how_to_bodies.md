@@ -167,7 +167,8 @@ including when it checks the final surface mesh.
 - The load in the field of the surfaces was compared with a panel model for
   a limited range of layouts. `result.totals.trust.warnings` gives this
   range, the error to expect, and each value of your case that is outside
-  it (see the [trust page](../theory/trust_score.md#slender-bodies-in-the-lattice-solvers)).
+  it, such as a low aspect ratio of the wing
+  (see the [trust page](../theory/trust_score.md#slender-bodies-in-the-lattice-solvers)).
   Near the ground, the moment can be too small for a body that is mostly
   ahead of the wing.
 - The side force, the rolling moment and the yawing moment of a body do not

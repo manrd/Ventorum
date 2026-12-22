@@ -348,7 +348,7 @@ slope. More notes come only when they apply:
 
 | Note | Condition |
 | --- | --- |
-| Outside the comparison, with the value and the range | The fineness, the height over the width of the section, the half width over the semi-span of the surface, or the height of the surface over the half height of the section is outside the range of the layouts. |
+| Outside the comparison, with the value and the range | The fineness, the height over the width of the section, the aspect ratio of the surface with its joined surfaces, the half width over the semi-span of the surface, or the height of the surface over the half height of the section is outside the range of the layouts. |
 | Outside the comparison, with the reason | The body is beside the plane of symmetry, or it has roll or yaw. More than one body is on one surface. The body has an open end or a separation station. An end of the body is inside the chord of a surface. A wide body has a nose that is at least twice as long as its tail. |
 | Ground clearance | The clearance of the body is below the smallest value of the layouts in ground effect. |
 | Body mostly ahead of the wing near the ground | The moment can be too small. The comparison gives this error. |

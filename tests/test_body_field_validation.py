@@ -47,8 +47,9 @@ def test_layouts_cover_the_limits_of_the_trust_notes(layouts):
                 for row in free]
     section = [row["half_height_m"] / row["half_width_m"] for row in free]
     radius = [row["half_width_m"] / row["semi_span_m"] for row in free]
+    aspect = [4.0 * row["semi_span_m"] / (row["root_chord_m"] * (1.0 + row["taper"])) for row in free]
     for values, (low, high) in ((fineness, limits["fineness"]), (section, limits["section"]),
-                                (radius, (0.1, limits["radius"]))):
+                                (radius, (0.1, limits["radius"])), (aspect, limits["aspect"])):
         assert min(values) <= low * (1 + 1e-12) and max(values) >= high * (1 - 1e-12)
     assert max(row["wing_height_m"] / row["half_height_m"] for row in free) >= limits["height"] * (1 - 1e-12)
     clearance = [(row["ground_distance_m"] - row["half_height_m"]) / row["root_chord_m"]

@@ -2407,11 +2407,13 @@ _BODY_FIELD_PREFIX = "Body load in the field of the surfaces"
 
 #: Ranges [-] in which this load was compared with a panel model of the closed
 #: junction (validation/body_field.py): the fineness of the body, the height
-#: over the width of its section, the half width over the semi-span of the
-#: surface at the junction, the height of the surface over the half height of
-#: the section, and the ground clearance over the chord at the junction.
+#: over the width of its section, the aspect ratio of the surface, the half
+#: width over the semi-span of the surface at the junction, the height of the
+#: surface over the half height of the section, and the ground clearance over
+#: the chord at the junction.
 _BODY_FIELD_RANGES = _MappingProxyType({
-    "fineness": (6.0, 13.0), "section": (0.6, 1.5), "radius": 0.30, "height": 0.7, "clearance": 0.25})
+    "fineness": (4.4, 13.0), "section": (0.6, 1.5), "aspect": (4.0, 12.0), "radius": 0.30, "height": 0.7,
+    "clearance": 0.25})
 
 #: Limits [-] of two configurations at the edge of the acceptance. A wing with
 #: a nose at least twice as long as the tail, from the middle of the chord, at
@@ -2423,8 +2425,9 @@ _BODY_FIELD_AHEAD = (0.60, 0.60)
 #: Trust note of every lattice result with a slender body [-].
 _BODY_FIELD_NOTE = (
     f"{_BODY_FIELD_PREFIX}: two-term slender-body model without viscosity. It was compared with a panel model of "
-    "the closed junction for bodies of fineness 6 to 13, a body radius of 0.1 to 0.3 semi-spans and a wing height "
-    "up to 0.7 body radii. The error of the pitching moment slope can be 0.05 per rad or 25 %, whichever is larger. "
+    "the closed junction for bodies of fineness 4.4 to 13, a wing aspect ratio of 4 to 12, a body radius of 0.1 to "
+    "0.3 semi-spans and a wing height up to 0.7 body radii. The error of the pitching moment slope can be 0.05 per "
+    "rad or 25 %, whichever is larger. "
     "The lift of a body that a surface crosses stays the carry-over lift of the lattice."
 )
 
@@ -2457,10 +2460,10 @@ def _body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = Fal
         surface clears the body) as bool; ``clearance`` [m] above the ground
         or None; and ``junctions``, one mapping per surface that crosses the
         body: ``surface`` (name), ``main`` (True for the main wing),
-        ``radius`` and ``height`` [-], ``chord`` [m], ``nose`` and ``tail``
-        (lengths from the middle of the chord [m]), ``ahead`` (part of the
-        body length ahead of the quarter chord [-]) and ``partial`` (an end
-        of the body is inside the chord).
+        ``aspect`` (aspect ratio), ``radius`` and ``height`` [-], ``chord``
+        [m], ``nose`` and ``tail`` (lengths from the middle of the chord
+        [m]), ``ahead`` (part of the body length ahead of the quarter chord
+        [-]) and ``partial`` (an end of the body is inside the chord).
     lateral : bool, optional
         True with sideslip, a roll rate or a yaw rate.
 
@@ -2483,6 +2486,9 @@ def _body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = Fal
                 items.append(f"{label} {body[key]:.3g} (checked {low:g} to {high:g})")
         for junction in body["junctions"]:
             surface = f"'{junction['surface']}'"
+            low, high = limits["aspect"]
+            if not low * (1.0 - 1e-9) <= junction["aspect"] <= high * (1.0 + 1e-9):
+                items.append(f"aspect ratio {junction['aspect']:.3g} at {surface} (checked {low:g} to {high:g})")
             for key, label in (("radius", "body radius / semi-span"), ("height", "height / body radius")):
                 if junction[key] > limits[key] * (1.0 + 1e-9):
                     items.append(f"{label} {junction[key]:.3g} at {surface} (checked up to {limits[key]:g})")
