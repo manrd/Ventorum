@@ -1,0 +1,768 @@
+"""Load of a slender body in the velocity field of the lifting surfaces.
+
+The vortices outside a body give an upwash ``w`` [m/s] on the body axis. To
+first order in ``w / V`` the load per unit length [N/m], up positive, is::
+
+    dF/dx = rho V [(k2 - k1) d(A w)/dx + (1 + k1) A dw/dx]
+
+The first term is the momentum of the added mass, as in H. Multhopp (NACA
+TM 1036, equation 3.3). The second term is the buoyancy of the displaced
+volume in the pressure field of the vortices. ``A`` is the section area
+[m^2]. ``k1`` and ``k2`` are the axial and transverse inertia factors of the
+complete body (H. Lamb, Hydrodynamics, 1932, article 114). Integration by
+parts removes the derivatives of ``w``::
+
+    F = -rho V int w (1 + k1) A' dx
+    M(P) = rho V int w [(1 + k2) A + (1 + k1) (x - x_P) A'] dx
+
+A lattice surface that passes through the body has strips inside it. The
+flow outside the body does not depend on the path of a vortex line inside
+the body or on its skin. So each chordwise row is cut at the skin, and the
+covered part goes around the body on the skin (the ring closure). The
+wrapped vortex has a regular field on the axis and a Kutta-Joukowski force
+normal to the skin. The covered strips of the lattice already carry the
+force of the body. So the surface adds only the couple ``K M(P) - M_c(P)``:
+``M_c`` is the moment of the covered strips, ``P`` is the quarter-chord point
+at the body side, and ``K`` is the factor K_W(B) of J. R. Spreiter (NACA
+Report 962) and W. C. Pitts, J. N. Nielsen and G. E. Kaattari (NACA Report
+1307). A surface that clears the body has no covered strips. It adds the
+force and the moment of the two integrals with ``K = 1``.
+
+Every term is linear in the circulation. Thus one row of coefficients per
+body gives the load of each case. The functions here have no side effects,
+and all geometry is in their arguments. See the theory chapter on bodies for
+the derivation and the limits.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+from numba import njit
+
+from ventorum.aero.system import GroundPlane
+from ventorum.aero.vortex import chain_ends, chain_suffix
+from ventorum.bodies.aerodynamics import interference_factors
+from ventorum.bodies.geometry import SlenderBody
+from ventorum.reference.analytic3d import ellipsoid_coefficients
+
+#: Number of cosine-spaced cells [-] of the integration rule on the body axis.
+#: The joints of the body give more cell edges. 60 cells give the moment in a
+#: uniform upwash within 0.2 % (tests/test_body_induced.py).
+AXIS_CELLS = 60
+
+#: Gauss points [-] on the part of a section that a wrapped vortex follows.
+_ARC_NODES, _ARC_WEIGHTS = np.polynomial.legendre.leggauss(24)
+
+#: Uniform samples [-] of a bound segment in the search for its covered part.
+_SEARCH = np.linspace(0.0, 1.0, 33)
+
+#: Length [body lengths] of the segment that replaces a wake ray. Its end
+#: changes the field by the square of the inverse, which is below round-off.
+_RAY_LENGTH = 1.0e9
+
+_LEFT, _RIGHT = 0, 1
+
+
+@njit(cache=True, error_model="numpy")
+def _wash_sums(points, up, weights, start, end):
+    """Return the weighted sums of the wash of unit segments over the stations.
+
+    The wash [1/m] is the velocity along *up* of the Biot-Savart law without
+    a core (Katz and Plotkin 2001). A station on the line of a segment gets
+    no wash. The loop is serial: a thread team costs more than it saves.
+
+    Parameters
+    ----------
+    points : numpy.ndarray
+        Stations [m], shape (m, 3).
+    up : numpy.ndarray
+        Unit direction of the wash [-], shape (3,).
+    weights : numpy.ndarray
+        Weights of the stations, shape (m, 2).
+    start, end : numpy.ndarray
+        Ends of the segments [m], shape (n, 3). The circulation runs from
+        *start* to *end*.
+
+    Returns
+    -------
+    numpy.ndarray
+        Sum over the stations of weight times wash, shape (n, 2).
+    """
+    m = points.shape[0]
+    px, py, pz = points[:, 0].copy(), points[:, 1].copy(), points[:, 2].copy()
+    ux, uy, uz = up[0], up[1], up[2]
+    out, wash = np.empty((start.shape[0], 2)), np.empty(m)
+    for j in range(start.shape[0]):
+        ax, ay, az = start[j, 0], start[j, 1], start[j, 2]
+        dx, dy, dz = end[j, 0] - ax, end[j, 1] - ay, end[j, 2] - az
+        for i in range(m):
+            x1, y1, z1 = px[i] - ax, py[i] - ay, pz[i] - az
+            x2, y2, z2 = x1 - dx, y1 - dy, z1 - dz
+            # r1 x r2 = d x r1, with d from start to end.
+            cx, cy, cz = dy * z1 - dz * y1, dz * x1 - dx * z1, dx * y1 - dy * x1
+            cross2 = cx * cx + cy * cy + cz * cz
+            n1, n2 = math.sqrt(x1 * x1 + y1 * y1 + z1 * z1), math.sqrt(x2 * x2 + y2 * y2 + z2 * z2)
+            both, dot = n1 * n2, x1 * x2 + y1 * y2 + z1 * z2
+            # (|r1||r2| - r1.r2)(|r1||r2| + r1.r2) = |r1 x r2|^2. Use the sum without cancellation.
+            top = (n1 + n2) * (1.0 if dot > 0.0 else both - dot)
+            low = both * (both + dot if dot > 0.0 else cross2)
+            wash[i] = (cx * ux + cy * uy + cz * uz) * top / (low if low > 0.0 else 1.0)
+        force = moment = 0.0
+        for i in range(m):
+            force += weights[i, 0] * wash[i]
+            moment += weights[i, 1] * wash[i]
+        out[j, 0], out[j, 1] = force, moment
+    return out / (4.0 * math.pi)
+
+
+# --- geometry ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SurfaceVortices:
+    """Bent horseshoes and quarter-chord lines of the lifting surfaces in geometry axes [m].
+
+    Attributes
+    ----------
+    nodes : numpy.ndarray
+        Points of the n horseshoes [m], shape (6, n, 3): the left and the
+        right end of the bound vortex, the first node of the left and the
+        right leg, and the aft ends of the own leg segments.
+    wake : numpy.ndarray
+        Left, then right trailing-edge points of the strips [m], shape (2 n_strips, 3).
+    chain : numpy.ndarray or None
+        True where the legs continue on the legs of the next panel, shape (n,).
+    row, strip, surface : numpy.ndarray
+        Chordwise row, strip and surface of each panel [-], shape (n,).
+    quarter_chord : tuple of numpy.ndarray
+        Quarter-chord nodes of each surface [m], left to right, shape (m, 3).
+    group : numpy.ndarray
+        Join group of each surface [-], shape (n_surfaces,).
+    """
+
+    nodes: np.ndarray
+    wake: np.ndarray
+    chain: np.ndarray | None
+    row: np.ndarray
+    strip: np.ndarray
+    surface: np.ndarray
+    quarter_chord: tuple[np.ndarray, ...]
+    group: np.ndarray
+
+
+def surface_vortices(lattice) -> SurfaceVortices:
+    """Return the vortices of a lattice for :func:`outer_vortices`.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lattice of the lifting surfaces [m].
+
+    Returns
+    -------
+    SurfaceVortices
+        The bound vortices, the legs and the quarter-chord lines [m].
+    """
+    strip = np.asarray(lattice.panel_strip)
+    ends, chain = (lattice.a_te, lattice.b_te), None
+    if lattice.leg_next is not None and np.any(lattice.leg_next):
+        chain = np.asarray(lattice.leg_next, dtype=bool)
+        ends = chain_ends(lattice.a, lattice.b, *ends, chain)
+    nodes = ends if lattice.a_kink is None else (lattice.a_kink, lattice.b_kink)
+    groups = lattice.strip_surface if lattice.strip_core_group is None else lattice.strip_core_group
+    first = slice(None, None, lattice.n_chord)
+    return SurfaceVortices(
+        nodes=np.stack((lattice.a, lattice.b, *nodes, *ends)),
+        wake=np.concatenate((lattice.a_te[first], lattice.b_te[first])), chain=chain,
+        row=np.arange(lattice.n_panels) - strip * lattice.n_chord, strip=strip,
+        surface=np.asarray(lattice.strip_surface)[strip],
+        quarter_chord=tuple(s.edge_le + 0.25 * (s.edge_te - s.edge_le) for s in lattice.surfaces),
+        group=np.array([groups[s.strips.start] for s in lattice.surfaces]),
+    )
+
+
+def _upward(axes: np.ndarray) -> np.ndarray:
+    """Return the upward unit vector normal to the body axis in local axes [-].
+
+    It is in the plane of the body axis and the geometry z axis. Without
+    roll it is the local z axis. A vertical body keeps the local z axis.
+    """
+    s, c = float(axes[2, 1]), float(axes[2, 2])
+    norm = math.hypot(s, c)
+    return np.array([0.0, s / norm, c / norm] if norm > 0.0 else [0.0, 0.0, 1.0])
+
+
+def _section(body: SlenderBody, x: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Return half width and half height [m], their slopes [-] and the centre height [m] at x [m].
+
+    A station outside the ends has no section: the half sizes are zero. At a
+    joint the slopes are those of the interval aft of it.
+    """
+    stations = body.x
+    centre = np.zeros_like(x) if body.centerline_z is None else np.interp(x, stations, body.centerline_z)
+    if body.profile == "spheroid":
+        u = np.clip((2.0 * x - stations[0] - stations[-1]) / body.length, -1.0, 1.0)
+        root = np.sqrt((1.0 - u) * (1.0 + u))
+        slope = -u * body.width[1] / body.length / np.where(root > 0.0, root, np.inf)
+        return 0.5 * body.width[1] * root, 0.5 * body.width[1] * root, slope, slope, centre
+    k = np.clip(np.searchsorted(stations, x, side="right") - 1, 0, len(stations) - 2)
+    dx = np.diff(stations)
+    return (0.5 * np.interp(x, stations, body.width, 0.0, 0.0), 0.5 * np.interp(x, stations, body.height, 0.0, 0.0),
+            (0.5 * np.diff(body.width) / dx)[k], (0.5 * np.diff(body.height) / dx)[k], centre)
+
+
+def _lateral(body: SlenderBody, up: np.ndarray, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the lateral and the upward distance [m] of local points from the centre of their section."""
+    z = points[..., 2]
+    if body.centerline_z is not None:
+        z = z - np.interp(points[..., 0], body.x, body.centerline_z)
+    return up[2] * points[..., 1] - up[1] * z, up[1] * points[..., 1] + up[2] * z
+
+
+def _level(body: SlenderBody, points: np.ndarray) -> np.ndarray:
+    """Return a value [m^4] that is negative strictly inside a section of the body.
+
+    It is zero on the skin and infinite beyond the ends.
+    """
+    a, b, _, _, centre = _section(body, points[..., 0])
+    y, z = points[..., 1], points[..., 2] - centre
+    return np.where((a > 0.0) & (b > 0.0), (b * y) ** 2 + (a * z) ** 2 - (a * b) ** 2, np.inf)
+
+
+def _covered(body: SlenderBody, start: np.ndarray, end: np.ndarray) -> np.ndarray:
+    """Return the ends t0, t1 [-] of the part of each segment inside the body, shape (n, 2).
+
+    t0 > t1 marks a segment without such a part. The samples include the
+    body stations and the nearest point to the axis, so that a body between
+    two uniform samples is found. The method of false position gives the
+    ends to round-off, and bisection does so at an end of the body.
+    """
+    cut = np.tile([1.0, 0.0], (len(start), 1))
+    centre = np.zeros(1) if body.centerline_z is None else body.centerline_z
+    a, b = 0.5 * np.max(body.width), 0.5 * np.max(body.height)
+    low = np.array([body.x[0], -a, np.min(centre) - b])
+    high = np.array([body.x[-1], a, np.max(centre) + b])
+    near = np.flatnonzero(np.all((np.minimum(start, end) <= high) & (np.maximum(start, end) >= low), axis=1))
+    if not near.size:
+        return cut
+    p, d = start[near], end[near] - start[near]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        joints = np.nan_to_num(np.clip((body.x - p[:, :1]) / d[:, :1], 0.0, 1.0))
+    # The nearest point to the axis, then the nearest point in the metric of its section.
+    z0, z1 = (point[:, 2] - _section(body, point[:, 0])[4] for point in (p, p + d))
+    a = b = np.ones(len(p))
+    nearest = []
+    for _ in range(2):
+        length = (b * d[:, 1]) ** 2 + (a * (z1 - z0)) ** 2
+        along = b * b * p[:, 1] * d[:, 1] + a * a * z0 * (z1 - z0)
+        nearest.append(np.clip(-along / np.where(length > 0.0, length, 1.0), 0.0, 1.0))
+        a, b = _section(body, p[:, 0] + nearest[-1] * d[:, 0])[:2]
+    t = np.sort(np.column_stack((np.tile(_SEARCH, (len(p), 1)), joints, *nearest)), axis=1)
+    level = _level(body, p[:, None] + t[..., None] * d[:, None])
+    hit = np.flatnonzero(np.any(level < 0.0, axis=1))
+    t, level, wet = t[hit], level[hit], level[hit] < 0.0
+    stop = t.shape[1] - 1
+    ends = np.column_stack((np.argmax(wet, axis=1), stop - np.argmax(wet[:, ::-1], axis=1)))
+    cut[near[hit]] = np.take_along_axis(t, ends, axis=1)
+
+    # The skin is between the last sample inside and the next one outside.
+    row, side = np.nonzero(ends != [0, stop])
+    i, j = ends[row, side], ends[row, side] + np.array([-1, 1])[side]
+    inner, outer, below, above = t[row, i], t[row, j], level[row, i], level[row, j]
+    p, d, last = p[hit[row]], d[hit[row]], np.full(len(row), np.nan)
+    before = np.zeros(len(row))
+    for _ in range(100):
+        guess = np.where(np.isinf(above), 0.5 * (inner + outer), inner + (outer - inner) * below / (below - above))
+        if np.array_equal(guess, last):
+            break
+        last, value = guess, _level(body, p + guess[:, None] * d)
+        inside = value < 0.0
+        # Halve the value of an end that stays for a second time (Illinois rule).
+        above = np.where(inside, np.where(before < 0.0, 0.5 * above, above), value)
+        below = np.where(inside, value, np.where(before > 0.0, 0.5 * below, below))
+        inner, outer = np.where(inside, guess, inner), np.where(inside, outer, guess)
+        before = np.where(inside, -1.0, 1.0)
+    cut[near[hit[row]], side] = last
+    return cut
+
+
+def inertia_factors(body: SlenderBody) -> tuple[float, float, float]:
+    """Return the inertia factors k1, ky and kz [-] of the complete body.
+
+    H. Lamb (1932), article 114: the added mass divided by the displaced mass
+    of the ellipsoid with the body length and the largest width and height.
+    ``k1`` is for a stream along the axis, ``ky`` and ``kz`` for a stream
+    along the width and the height. A body of revolution has ``ky = kz``.
+    """
+    integrals = ellipsoid_coefficients(0.5 * body.length, 0.5 * np.max(body.width), 0.5 * np.max(body.height))
+    k1, ky, kz = (value / (2.0 - value) for value in integrals)
+    return k1, ky, kz
+
+
+def axis_rule(body: SlenderBody, cells: int = AXIS_CELLS) -> tuple[np.ndarray, np.ndarray]:
+    """Return the stations and the weights of the two body integrals for a given upwash.
+
+    With the upwash ``w`` [m/s] at the stations, the force and the moment
+    about the axial station ``x_P`` [m] are ``-rho V sum(W0 w)`` and
+    ``rho V sum((W1 - x_P W0) w)``. The rule is the midpoint rule on
+    cosine-spaced cells with an edge at each joint of the body. The slope of
+    the area comes from the areas at the cell edges. An open end or
+    ``separation_x`` adds the end terms of the integration by parts.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body geometry [m].
+    cells : int, optional
+        Number of cosine-spaced cells [-].
+
+    Returns
+    -------
+    points : numpy.ndarray
+        Stations on the centre line in local axes [m], shape (m, 3).
+    weights : numpy.ndarray
+        W0 [m^2] and W1 [m^3], shape (m, 2).
+    """
+    k1, ky, kz = inertia_factors(body)
+    _, s, c = _upward(body._frame()[1])
+    transverse = 1.0 + ky * s * s + kz * c * c
+    first, last = body.x[0], body.x[-1] if body.separation_x is None else body.separation_x
+    edges = first + 0.5 * (last - first) * (1.0 - np.cos(np.linspace(0.0, np.pi, cells + 1)))
+    edges[-1] = last
+    edges = np.union1d(edges, body.x[(body.x > first) & (body.x < last)])
+    # The two last stations carry the end terms. They are zero at a pointed end.
+    x = np.concatenate((0.5 * (edges[1:] + edges[:-1]), [first, last]))
+    area = body.area(x)
+    w0 = np.concatenate(((1.0 + k1) * np.diff(body.area(edges)), transverse * area[-2:] * [1.0, -1.0]))
+    w1 = transverse * area * np.concatenate((np.diff(edges), np.zeros(2))) + x * w0
+    return np.column_stack((x, np.zeros_like(x), _section(body, x)[4])), np.column_stack((w0, w1))
+
+
+@dataclass(frozen=True)
+class OuterVortices:
+    """The vortex system outside one body, cut at its skin, with the axis rule.
+
+    All points are in the local axes of the body [m]. The n panels have one
+    part each: the complete horseshoe, or the part on the left of the body.
+    The parts on the right of the body of the cut panels follow them.
+
+    Attributes
+    ----------
+    body : SlenderBody
+        The body.
+    points, weights : numpy.ndarray
+        Axis stations [m] and weights of :func:`axis_rule`.
+    up : numpy.ndarray
+        Upward unit vector normal to the body axis [-].
+    start, end : numpy.ndarray
+        Segments [m]: the bound vortices of the parts, the left legs, the
+        right legs and the aft segments of the bent legs.
+    wake : numpy.ndarray
+        Left, then right start points of the wake rays of the strips [m].
+    bent : numpy.ndarray
+        Legs that have an aft segment [-]. The right leg of panel j is n + j.
+    chain, strip : numpy.ndarray
+        Leg chains and strips of the panels, as in :class:`SurfaceVortices`.
+    skin : numpy.ndarray
+        Skin points of the cut panels [m], on the left, then on the right.
+    left, right : numpy.ndarray
+        Panels [-] of the left and the right skin points.
+    whole : numpy.ndarray
+        True for a panel without a covered part, shape (n,).
+    free_row : numpy.ndarray
+        True for a panel of a row that does not cross the skin, shape (n,).
+        The legs of such a row can run inside the body.
+    clears : numpy.ndarray
+        True for a panel of a surface that clears the body, shape (n,).
+    gain, station : numpy.ndarray
+        K [-] and x_P [m] of each part.
+    carried : numpy.ndarray
+        Moment of the covered lift about P per unit circulation [m^2], shape (n,).
+    """
+
+    body: SlenderBody
+    points: np.ndarray
+    weights: np.ndarray
+    up: np.ndarray
+    start: np.ndarray
+    end: np.ndarray
+    wake: np.ndarray
+    bent: np.ndarray
+    chain: np.ndarray | None
+    strip: np.ndarray
+    skin: np.ndarray
+    left: np.ndarray
+    right: np.ndarray
+    whole: np.ndarray
+    free_row: np.ndarray
+    clears: np.ndarray
+    gain: np.ndarray
+    station: np.ndarray
+    carried: np.ndarray
+
+
+@dataclass(frozen=True)
+class InducedRows:
+    """Load of one body per unit circulation of each panel.
+
+    With the circulation ``G`` [m^2/s] of the panels, the normal force is
+    ``rho V (force @ G)`` [N] and the moment about the local origin of the
+    body is ``rho V (moment @ G)`` [N m], nose up. ``force`` is zero for each
+    panel of a surface that crosses the body: its moment is a pure couple.
+
+    Attributes
+    ----------
+    force : numpy.ndarray
+        Coefficients of the force [m], shape (n,).
+    moment : numpy.ndarray
+        Coefficients of the moment [m^2], shape (n,).
+    """
+
+    force: np.ndarray
+    moment: np.ndarray
+
+
+def _spans(lateral: np.ndarray, upward: np.ndarray) -> np.ndarray:
+    """Return the span [m] of a line on the left and the right of the plane of the body axis.
+
+    *lateral* and *upward* are the distances [m] of its nodes from the axis,
+    left to right. A line that starts beside the plane counts from the plane.
+    """
+    length = np.hypot(np.diff(lateral), np.diff(upward))
+    h0, h1 = lateral[:-1], lateral[1:]
+    crosses = (h0 < 0.0) & (h1 > 0.0)
+    part = np.where(crosses, h0 / np.where(crosses, h0 - h1, 1.0), np.where(h0 < 0.0, 1.0, 0.0))
+    return np.array([part @ length + max(-lateral[-1], 0.0), (1.0 - part) @ length + max(lateral[0], 0.0)])
+
+
+def _junction(body, up, line, cut, extent) -> tuple[np.ndarray, np.ndarray]:
+    """Return the gain K [-] and the moment station x_P [m] of the left and the right side.
+
+    *line* has the quarter-chord nodes of one surface in local axes [m], and
+    *cut* the covered parts of its segments (see :func:`_covered`). P is the
+    point where this line leaves the skin. K is K_W(B) of NACA Reports 962
+    and 1307 at the ratio of the half width of the full section at P to the
+    semi-span of the surface. *extent* is the lateral extent [m] of the two
+    sides with the joined surfaces: a wing with a break has the semi-span of
+    the complete wing. A side without a point P takes the values of the other
+    side. If the line does not enter the body, P is in the plane of the body
+    axis, the section there has no width and K is one.
+    """
+    inside = np.flatnonzero(cut[:, 0] < cut[:, 1])
+    lateral, upward = _lateral(body, up, line)
+    if not inside.size:
+        order = np.argsort(lateral, kind="stable")
+        return np.ones(2), np.full(2, np.interp(0.0, lateral[order], line[order, 0]))
+    i, j = inside[0], inside[-1]
+    station = np.array([line[k, 0] + cut[k, side] * (line[k + 1, 0] - line[k, 0]) for side, k in enumerate((i, j))])
+    found = np.array([i + cut[i, 0] > 0.0, j + cut[j, 1] < len(line) - 1])
+    if not found.any():
+        return np.ones(2), station
+    a, b = _section(body, station)[:2]
+    ratio = np.hypot(up[2] * a, up[1] * b) / np.mean(np.maximum(_spans(lateral, upward), extent)[found])
+    gain = np.array([interference_factors(min(float(tau), 0.999))[0] for tau in ratio])
+    if not found.all():
+        gain[:], station[:] = gain[found], station[found]
+    return gain, station
+
+
+def _carried_moment(body, up, start, end, station) -> np.ndarray:
+    """Return the moment of the covered lift about P per unit circulation [m^2].
+
+    The lattice carries the lift ``rho V G dh`` of the lateral width ``dh``
+    of a covered part at its bound vortex. *start* and *end* are the ends of
+    the covered parts [m]. *station* has x_P [m] of the left and the right
+    side. A part that passes the plane of the body axis is split there.
+    """
+    h0, h1 = _lateral(body, up, start)[0], _lateral(body, up, end)[0]
+    opposite = h0 * h1 < 0.0
+    split = np.where(opposite, h0 / np.where(opposite, h0 - h1, 1.0), 1.0)
+    moment = np.zeros(len(start))
+    for t0, t1 in ((np.zeros_like(split), split), (split, np.ones_like(split))):
+        mean = 0.5 * (t0 + t1)
+        side = np.where(h0 + mean * (h1 - h0) < 0.0, _LEFT, _RIGHT)
+        arm = start[:, 0] + mean * (end[:, 0] - start[:, 0]) - station[np.arange(len(start)), side]
+        moment -= (t1 - t0) * (h1 - h0) * arm
+    return moment
+
+
+def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells: int = AXIS_CELLS) -> OuterVortices:
+    """Cut the vortices of the surfaces at the skin of one body.
+
+    The surfaces of one join group are one surface: the outer panels of a
+    wing with a break, or a winglet, use the gain and the moment station of
+    the part that crosses the body.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body geometry [m].
+    vortices : SurfaceVortices
+        Vortices of all lifting surfaces in geometry axes [m].
+    crosses : array_like of bool
+        True for each surface that passes through the body, shape (n_surfaces,).
+    cells : int, optional
+        Number of cosine-spaced cells [-] of the axis rule.
+
+    Returns
+    -------
+    OuterVortices
+        The cut system for :func:`direct_rows` and :func:`image_rows`.
+    """
+    origin, axes = body._frame()
+    up = _upward(axes)
+    crosses = np.asarray(crosses, dtype=bool)
+    surface, group = vortices.surface, vortices.group
+    a, b, a_node, b_node, a_end, b_end = (vortices.nodes - origin) @ axes
+    n, n_surfaces = len(a), len(group)
+
+    # The covered parts of the bound vortices and of the quarter-chord lines.
+    member = np.flatnonzero(crosses[surface])
+    lines = [(line - origin) @ axes for line in vortices.quarter_chord]
+    crossing = np.flatnonzero(crosses)
+    found = _covered(body, np.concatenate([a[member]] + [lines[k][:-1] for k in crossing]),
+                     np.concatenate([b[member]] + [lines[k][1:] for k in crossing]))
+    cut = np.tile([1.0, 0.0], (n, 1))
+    cut[member] = found[:len(member)]
+    parts = np.split(found[len(member):], np.cumsum([len(lines[k]) - 1 for k in crossing])[:-1])
+
+    # One gain and one moment station per surface and side.
+    gains, stations = np.ones((n_surfaces, 2)), np.zeros((n_surfaces, 2))
+    lateral = [_lateral(body, up, line)[0] for line in lines]
+    extent = np.maximum([[-np.min(h), np.max(h)] for h in lateral], 0.0)
+    for k, part in zip(crossing, parts):
+        gains[k], stations[k] = _junction(body, up, lines[k], part, np.max(extent[group == group[k]], axis=0))
+    clears = ~np.isin(group, group[crosses])
+    for k in np.flatnonzero(~crosses & ~clears):
+        members = np.flatnonzero(crosses & (group == group[k]))
+        main = members[np.argmax(extent[members].sum(axis=1))]
+        gains[k], stations[k] = gains[main], stations[main]
+
+    whole = cut[:, 0] > cut[:, 1]
+    covered = np.flatnonzero(~whole)
+    ends = a[covered, None] + cut[covered, :, None] * (b - a)[covered, None]
+    carried = np.zeros(n)
+    carried[covered] = _carried_moment(body, up, ends[:, 0], ends[:, 1], stations[surface[covered]])
+    # A surface with no part outside the body has no body side: no load.
+    outside = np.bincount(surface, whole | (cut[:, 0] > 0.0) | (cut[:, 1] < 1.0), n_surfaces) > 0
+    gains[~outside], carried[~outside[surface]] = 0.0, 0.0
+
+    to_left, to_right = cut[covered, 0] > 0.0, cut[covered, 1] < 1.0
+    left, right = covered[to_left], covered[to_right]
+    skin = np.concatenate((ends[to_left, 0], ends[to_right, 1]))
+    stop = np.where(whole[:, None], b, a)
+    stop[left] = skin[:len(left)]
+    aft = np.concatenate((a_end, b_node)), np.concatenate((a_node, b_end))
+    bent = np.flatnonzero(np.any(aft[0] != aft[1], axis=1))
+
+    # A complete panel takes the side of the middle of its bound vortex.
+    side = np.where(whole & (_lateral(body, up, 0.5 * (a + b))[0] >= 0.0), _RIGHT, _LEFT)
+    rows = int(vortices.row.max()) + 1
+    key = surface * rows + vortices.row
+    points, weights = axis_rule(body, cells)
+    return OuterVortices(
+        body=body, points=points, weights=weights, up=up,
+        start=np.concatenate((a, skin[len(left):], a_node, b, aft[0][bent])),
+        end=np.concatenate((stop, b[right], a, b_node, aft[1][bent])),
+        wake=(vortices.wake - origin) @ axes, bent=bent, chain=vortices.chain, strip=vortices.strip,
+        skin=skin, left=left, right=right, whole=whole, clears=clears[surface],
+        free_row=(np.bincount(key, ~whole, n_surfaces * rows) == 0.0)[key],
+        gain=np.concatenate((gains[surface, side], gains[surface[right], _RIGHT])),
+        station=np.concatenate((stations[surface, side], stations[surface[right], _RIGHT])), carried=carried,
+    )
+
+
+# --- rows --------------------------------------------------------------------
+
+
+def _legs(outer: OuterVortices, own: np.ndarray, wake: np.ndarray) -> np.ndarray:
+    """Return the sums of the complete left and right legs of each panel, shape (2, n, 2).
+
+    *own* has the sums of the two leg segments and of the aft segments, and
+    *wake* the sums of the rays.
+    """
+    n = len(outer.whole)
+    legs = own[:2 * n].copy()
+    legs[outer.bent] += own[2 * n:]
+    legs = legs.reshape(2, n, 2)
+    if outer.chain is not None:
+        legs = legs + chain_suffix(legs, outer.chain, axis=1)
+    wake = wake.reshape(2, -1, 2)
+    return legs + np.stack((-wake[0, outer.strip], wake[1, outer.strip]))
+
+
+def _part_sums(outer: OuterVortices, points, up, ahead, core: bool) -> np.ndarray:
+    """Return the weighted wash sums of the kept vortices of each part, shape (n + n_right, 2).
+
+    *points*, *up* and *ahead* are the stations [m], the direction of the
+    wash and the direction of the wake rays [-]. With *core*, a leg of a row
+    that does not cross the skin has the section as its core where it runs
+    inside the body: at the fraction s < 1 of the section radius its wash
+    has the factor s^2, as in a vortex with a constant vorticity.
+    """
+    n, parts = len(outer.whole), len(outer.gain)
+    start = np.concatenate((outer.start, outer.wake))
+    end = np.concatenate((outer.end, outer.wake + _RAY_LENGTH * outer.body.length * ahead))
+    sums = _wash_sums(points, up, outer.weights, start, end)
+    split = len(outer.start)
+    legs = _legs(outer, sums[parts:split], sums[split:])
+    if core and outer.free_row.any():
+        a, b, _, _, centre = _section(outer.body, points[:, 0])
+        near = np.flatnonzero(
+            (np.minimum(start[:, 1], end[:, 1]) < np.max(a)) & (np.maximum(start[:, 1], end[:, 1]) > -np.max(a))
+            & (np.minimum(start[:, 2], end[:, 2]) < np.max(centre + b))
+            & (np.maximum(start[:, 2], end[:, 2]) > np.min(centre - b)) & (end[:, 0] != start[:, 0]))
+        cored = sums.copy()
+        for j in near[near >= parts]:
+            t = (points[:, 0] - start[j, 0]) / (end[j, 0] - start[j, 0])
+            y, z = (start[j, k] + t * (end[j, k] - start[j, k]) for k in (1, 2))
+            within = (t >= 0.0) & (t <= 1.0) & (a > 0.0) & (b > 0.0)
+            level = (y / np.where(within, a, 1.0)) ** 2 + ((z - centre) / np.where(within, b, 1.0)) ** 2
+            factor = np.where(within, np.minimum(level, 1.0), 1.0)
+            cored[j] = _wash_sums(points, up, outer.weights * factor[:, None], start[j:j + 1], end[j:j + 1])[0]
+        legs = np.where(outer.free_row[:, None], _legs(outer, cored[parts:split], cored[split:]), legs)
+    total = sums[:parts]
+    kept = outer.whole.copy()
+    kept[outer.left] = True
+    total[:n] += np.where(kept[:, None], legs[0], 0.0) + np.where(outer.whole[:, None], legs[1], 0.0)
+    total[n:] += legs[1, outer.right]
+    return total
+
+
+def _wrapped(outer: OuterVortices) -> tuple[np.ndarray, np.ndarray]:
+    """Return the wash on the axis and the force of the wrapped unit vortices.
+
+    A vortex runs from left to right: from a left skin point to the plane of
+    the body axis, and from this plane to a right skin point. It goes over
+    the nearer side of the section, to the crown or to the keel. Its
+    Kutta-Joukowski force comes from the surface stream (1 + k1) V along the
+    skin. The force is normal to the skin, so its line of action is inclined.
+
+    Returns
+    -------
+    wash : numpy.ndarray
+        Upwash of each vortex at the axis stations [1/m], shape (k, m).
+    load : numpy.ndarray
+        Force [m] and moment about the local origin [m^2], shape (k, 2).
+    """
+    body, skin, (_, s, c) = outer.body, outer.skin, outer.up
+    a, b, da, db, centre = (value[:, None] for value in _section(body, skin[:, 0]))
+    rise = skin[:, 2:] - centre
+    # The polar angle of the ellipse is the parameter of the path.
+    first = np.arctan2(rise / b, skin[:, 1:2] / a)
+    above = s * skin[:, 1:2] + c * rise >= 0.0
+    last = np.arctan2(c * a, s * b) + np.where(above, 0.0, np.pi)
+    half = 0.5 * ((last - first + np.pi) % (2.0 * np.pi) - np.pi)
+    angle = first + half * (1.0 + _ARC_NODES)
+    step = half * _ARC_WEIGHTS
+    step[len(outer.left):] *= -1.0
+    cos, sin = np.cos(angle), np.sin(angle)
+    y, z = a * cos, b * sin
+    lateral = -(c * a * sin + s * b * cos) * step
+    # Biot-Savart law on the axis: w = -xi / (4 pi) times the integral of dh / d^3.
+    xi = outer.points[:, 0] - skin[:, :1]
+    d2 = (xi[..., None] ** 2 + (y * y)[:, None] + (outer.points[:, 2, None] - (centre + z)[:, None]) ** 2)
+    wash = -xi / (4.0 * np.pi) * np.sum(lateral[:, None] / (d2 * np.sqrt(d2)), axis=2)
+    stream = (1.0 + inertia_factors(body)[0]) / (1.0 + (da * cos) ** 2 + (db * sin) ** 2)
+    axial = (da * b * cos * cos + db * a * sin * sin) * step
+    force = np.sum(stream * lateral, axis=1)
+    moment = np.sum(stream * (s * y + c * z) * axial, axis=1) - skin[:, 0] * force
+    return wash, np.column_stack((force, moment))
+
+
+def _finish(outer: OuterVortices, force: np.ndarray, moment: np.ndarray) -> InducedRows:
+    """Apply the gain and the moment station of each part. Add the two parts of a cut panel."""
+    n = len(outer.whole)
+    couple = outer.gain * (moment + outer.station * force)
+    couple[outer.right] += couple[n:]
+    return InducedRows(np.where(outer.clears, force[:n], 0.0), np.where(outer.clears, moment[:n], couple[:n]))
+
+
+def direct_rows(outer: OuterVortices) -> InducedRows:
+    """Return the rows of one body in the direct field of the vortices.
+
+    The wake rays run along the body axis, so the rows do not depend on the
+    flight condition. A surface that crosses the body gives ``K M(P) -
+    M_c(P)``. A surface that clears it gives the force and the moment.
+    """
+    sums = _part_sums(outer, outer.points, outer.up, np.array([1.0, 0.0, 0.0]), core=True) * [-1.0, 1.0]
+    if len(outer.skin):
+        wash, load = _wrapped(outer)
+        part = np.concatenate((outer.left, len(outer.whole) + np.arange(len(outer.right))))
+        sums[part] += load + (wash @ outer.weights) * [-1.0, 1.0]
+    rows = _finish(outer, sums[:, 0], sums[:, 1])
+    return InducedRows(rows.force, rows.moment - outer.carried)
+
+
+def straight_closure(outer: OuterVortices) -> tuple[np.ndarray, np.ndarray]:
+    """Return the ends [m] of the straight vortices between the skin and the plane of the body axis.
+
+    They are at the height of the skin points and run from left to right.
+    """
+    lateral = _lateral(outer.body, outer.up, outer.skin)[0]
+    plane = outer.skin - lateral[:, None] * [0.0, outer.up[2], -outer.up[1]]
+    m = len(outer.left)
+    return np.concatenate((outer.skin[:m], plane[m:])), np.concatenate((plane[:m], outer.skin[m:]))
+
+
+def image_rows(outer: OuterVortices, ground: GroundPlane) -> InducedRows:
+    """Return the rows of one body in the field of the ground images of the vortices.
+
+    Mirror each axis station in the plane, evaluate the vortices there and
+    mirror the velocity (Katz and Plotkin 2001, section 6.8). The wrapped
+    vortices stay straight between the skin and the plane of the body axis.
+    The wake rays run parallel to the ground, as the wake of the lattice.
+
+    Parameters
+    ----------
+    outer : OuterVortices
+        The cut vortex system of the body.
+    ground : GroundPlane
+        Ground plane in geometry axes [m].
+
+    Returns
+    -------
+    InducedRows
+        The rows to add to :func:`direct_rows`.
+    """
+    origin, axes = outer.body._frame()
+    normal = ground.normal @ axes
+    height = outer.points @ normal - (ground.offset - ground.normal @ origin)
+    points = outer.points - 2.0 * height[:, None] * normal
+    up = outer.up - 2.0 * (outer.up @ normal) * normal
+    ahead = np.array([1.0, 0.0, 0.0]) - normal[0] * normal
+    sums = _part_sums(outer, points, up, ahead / np.linalg.norm(ahead), core=False)
+    closure = _wash_sums(points, up, outer.weights, *straight_closure(outer))
+    sums[outer.left] += closure[:len(outer.left)]
+    sums[len(outer.whole):] += closure[len(outer.left):]
+    return _finish(outer, -sums[:, 0], sums[:, 1])
+
+
+def pitch_plane(body: SlenderBody, ref_point: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Return the direction of the normal force and the terms of the pitching moment of a body.
+
+    The model has the vertical part only. The load is in the plane of the
+    body axis and the geometry z axis.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        The body.
+    ref_point : numpy.ndarray
+        Moment reference point in geometry axes [m], shape (3,).
+
+    Returns
+    -------
+    up : numpy.ndarray
+        Direction of the normal force in geometry axes [-], shape (3,).
+    turn : float
+        Part of the moment about the geometry y axis [-].
+    arm : float
+        Station of the reference point on the body axis [m].
+    """
+    origin, axes = body._frame()
+    up = axes @ _upward(axes)
+    return up, float(np.cross(up, axes[:, 0])[1]), float((ref_point - origin) @ axes[:, 0])
