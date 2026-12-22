@@ -6059,6 +6059,10 @@ _AIRFOIL_WAKE_PANELS = 30
 #: Convergence tolerance of the Ventorum-2D solves of the polar tool [-]
 #: (fixed: not a tool input).
 AIRFOIL_V2D_TOL = 1e-4
+#: Convergence tolerance [-] of these solves at a closed sharp trailing edge when the
+#: two-solution check is on. The check runs only when the tolerance is well below its
+#: comparison limit (see :func:`ventorum.panel2d.viscous.two_solution_check_allowed`).
+AIRFOIL_V2D_CHECK_TOL = 1e-6
 
 
 def _prop_number(value: Any, name: str, props: dict[str, dict[str, Any]]) -> float:
@@ -6511,11 +6515,13 @@ def airfoil_polar(
         Only with ``source="ventorum2d"``.
     check_two_solutions : bool, optional
         Check each converged angle of a closed sharp trailing edge for a
-        second converged solution. Default True. The tool solves with
-        ``tol = 1e-4``, which is not well below the comparison limit of
-        the check; the check is refused and the reason of the angle says
-        that it was not checked. False saves the work estimate of the
-        check. Only with ``source="ventorum2d"``.
+        second converged solution. Default True. The check needs a small
+        Newton tolerance: the tool then solves such a section at
+        ``tol = 1e-6``. Every other section, and a closed sharp edge with
+        the check off, keeps ``tol = 1e-4``. ``options.tol`` gives the
+        value used. A second solution gives a note in ``warnings``. False
+        saves the work of the check, and ``warnings`` then says that the
+        angle was not checked. Only with ``source="ventorum2d"``.
     hysteresis : bool, optional
         Run the descending hysteresis pass and report the down branch in each
         result. Default False. Only with ``source="ventorum2d"``.
@@ -6571,8 +6577,10 @@ def airfoil_polar(
         # The flapped shape holds the reference geometry of the section before the deflection.
         if flap_tup is not None:
             solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
-    # The two-solution check runs at each converged angle of a closed sharp edge.
+    # The two-solution check runs at each converged angle of a closed sharp edge. It needs the
+    # smaller tolerance, so the estimate reserves its work only when the solve uses that tolerance.
     sharp = solved is not None and check_two_solutions and bool(panel_layout([solved.coords]).sharp[0])
+    tol = AIRFOIL_V2D_CHECK_TOL if sharp else AIRFOIL_V2D_TOL
     work_solves = n_solves * (2 if hysteresis and len(alphas) > 1 else 1)
     _check_airfoil_work(work_solves, iters, n_pan, source=src_name, sharp=sharp)
 
@@ -6636,7 +6644,7 @@ def airfoil_polar(
                 xtr=_UnitChordTransition(xtr_top_val, xtr_bottom_val),
                 height=h_val,
                 max_iter=iters,
-                tol=AIRFOIL_V2D_TOL,
+                tol=tol,
                 base_drag=base_drag,
                 check_two_solutions=check_two_solutions,
                 hysteresis=hysteresis,
@@ -6665,7 +6673,7 @@ def airfoil_polar(
             "xtr_top": xtr_top_val,
             "xtr_bottom": xtr_bottom_val,
             "max_iter": iters,
-            "tol": AIRFOIL_V2D_TOL,
+            "tol": tol,
             "base_drag": base_drag,
             "check_two_solutions": check_two_solutions,
         }

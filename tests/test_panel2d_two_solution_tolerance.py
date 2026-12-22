@@ -85,16 +85,25 @@ def test_loose_newton_tolerance_does_not_flag_a_wide_pair():
 
 
 @pytest.mark.slow
-def test_agent_airfoil_tool_refuses_the_check_at_its_newton_tolerance():
-    """The agent tool solves at tol 1e-4 and reports the refusal instead of a scaled limit."""
+def test_agent_airfoil_tool_runs_the_check_at_a_closed_sharp_edge():
+    """The agent tool solves a closed sharp edge at tol 1e-6, so the check runs and reports its flag.
+
+    With the check off the tool keeps tol 1e-4 and says that the angle was not checked. The two calls
+    keep the same solution.
+    """
     from ventorum.agent import call_tool
 
     coords = "\n".join(f"{x:.10f} {y:.10f}" for x, y in _sharp("4412", 160).coords)
-    res = call_tool("ventorum_airfoil_polar",
-                    {"section": coords, "Re": 1e6, "alphas_deg": [8.0], "n_panels": 160})
+    args = {"section": coords, "Re": 1e6, "alphas_deg": [8.0], "n_panels": 160}
+    res = call_tool("ventorum_airfoil_polar", args)
     assert res["status"] == "success", res
-    assert res["converged"] == [True]
+    assert res["converged"] == [True] and res["options"]["tol"] == 1e-6
     text = " ".join(res["warnings"])
+    assert "two converged solutions" in text and "Trust rating UNRELIABLE" in text
+    assert "not checked for a second converged solution" not in text
+    off = call_tool("ventorum_airfoil_polar", {**args, "check_two_solutions": False})
+    assert off["converged"] == [True] and off["options"]["tol"] == 1e-4
+    text = " ".join(off["warnings"])
     assert "two converged solutions" not in text
     assert "not checked for a second converged solution" in text
-    assert "Newton tolerance is too large" in text
+    assert off["Cl"][0] == pytest.approx(res["Cl"][0], abs=2e-5)

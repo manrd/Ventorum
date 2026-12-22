@@ -1058,8 +1058,12 @@ opened-edge solve together have a total work limit `two_solution_work_limit`
 = `2 * (work_budget + min(warm, work_budget))`, with `warm` the longest
 warm path of `SUBSTEP_DEPTH` halvings; the check uses this limit and the
 opened-edge solve gets the rest. `restart_false_branches` checks a
-replaced row again with a new limit, so the agent airfoil tool reserves
-two such limits per angle. A polar sweep keeps the solution of the continuation from the
+replaced row again with a new limit, so the work estimate of the agent
+airfoil tool reserves two such limits for each angle that it checks. The
+tool solves a closed sharp edge at `tol = 1e-6` while its check is on, so
+the check runs there. Its other solves keep `tol = 1e-4`.
+
+A polar sweep keeps the solution of the continuation from the
 neighbouring angle. The live 2D polar source keeps a flagged angle with
 that solution: the polar field `two_solution_rating` holds the rating of
 each flagged angle (`TabulatedAirfoil`), and no gap is made for it. The

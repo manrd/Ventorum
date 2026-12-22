@@ -174,10 +174,12 @@ Cm differ by more than `TWO_SOLUTION_TOL` (1e-4), the result is flagged:
 
 The check runs only when the Newton tolerance `tol` is well below this
 limit (`100 * tol <= TWO_SOLUTION_TOL`, for example `tol <= 1e-6`). With
-a larger tolerance (the agent airfoil tool uses `tol = 1e-4`) the solver
-refuses the check and the reason of each converged angle of a closed
-sharp edge gets the note "not checked for a second converged solution:
-the Newton tolerance is too large for the comparison limit".
+a larger tolerance the solver refuses the check, and the reason of each
+converged angle of a closed sharp edge gets the note "not checked for a
+second converged solution: the Newton tolerance is too large for the
+comparison limit". The agent airfoil tool solves a closed sharp edge at
+`tol = 1e-6` while its check is on, so the check runs there too. Its other
+solves keep `tol = 1e-4`.
 
 The trust rating is graded. It is `UNRELIABLE` when Cl, Cd or Cm differs
 by more than `max(1 % of |value|, absolute limit)`, with the absolute
@@ -227,9 +229,11 @@ The check finds a second solution only when the tried route reaches it. It
 cannot prove that a solution is unique. Its work is in
 `details["two_solutions"]["check_work"]`, not in the public work counters,
 and it can be a large part of the cost of a closed sharp-edge solve. The
-check and the opened-edge solve together are bounded by the allowance that
-the agent airfoil tool reserves. The estimate reserves two such limits per
-angle, for the first check and for the re-check of a restarted row. The
+check and the opened-edge solve together have one work limit per angle.
+The work estimate of the agent airfoil tool reserves two such limits for
+each angle that it checks: one for the first check and one for the
+re-check of a restarted row. It reserves nothing where no check runs (an
+open or blunt edge, or the option off). The
 final row of `solve_viscous_flapped` from
 the deflection continuation is checked too. See
 {doc}`/theory/panel2d_viscous` for the tolerance and the evidence.

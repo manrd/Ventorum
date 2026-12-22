@@ -712,6 +712,50 @@ def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
     assert str(sharp) in refused["error"]["message"]
 
 
+def _closed_section(code="0012", n_points=161):
+    """Return the coordinate text of a section with a closed sharp trailing edge."""
+    return "\n".join(f"{x:.10f} {y:.10f}" for x, y in airfoil(code, n_points=n_points, closed_te=True).coords)
+
+
+def test_airfoil_polar_reserves_the_two_solution_check_only_where_it_runs(monkeypatch):
+    """The tool gives a checked closed sharp edge the tolerance of the check, and no other call.
+
+    The solver refuses the check at the usual tolerance of the tool. The work estimate reserves the
+    check exactly for the calls whose tolerance lets it run, and the result states the tolerance.
+    """
+    from ventorum.agent import tools
+    from ventorum.panel2d import viscous
+
+    calls = _recording_solver(monkeypatch)
+    reserved = []
+    estimate = tools._check_airfoil_work
+
+    def spy(*args, **kwargs):
+        reserved.append(kwargs["sharp"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "_check_airfoil_work", spy)
+    assert viscous.two_solution_check_allowed(tools.AIRFOIL_V2D_CHECK_TOL)
+    assert not viscous.two_solution_check_allowed(tools.AIRFOIL_V2D_TOL)
+    closed = _closed_section()
+    flap = {"x_hinge": 0.75, "deflection_deg": 5.0}
+    for args, checked in (({"section": closed}, True), ({"section": closed, "flap": flap}, True),
+                          ({"section": closed, "h_c": 1.0}, True),
+                          ({"section": closed, "check_two_solutions": False}, False),
+                          ({"section": "0012"}, False), ({"section": "0012", "flap": flap}, False)):
+        reserved.clear()
+        res = call_tool("ventorum_airfoil_polar", {"Re": 1e6, "alphas_deg": [0.0, 4.0], **args})
+        strict_json(res)
+        assert res["status"] == "success", res
+        tol = calls[-1]["tol"]
+        assert tol == (tools.AIRFOIL_V2D_CHECK_TOL if checked else tools.AIRFOIL_V2D_TOL), args
+        assert res["options"]["tol"] == tol
+        runs = calls[-1]["check_two_solutions"] and viscous.two_solution_check_allowed(tol)
+        assert runs is checked
+        # Both estimates (before and with the continuation path) reserve the same.
+        assert reserved == [checked, checked], args
+
+
 def test_airfoil_check_two_solutions_schema_and_validation(no_subprocess):
     """The option is a boolean with default True, only on the polar tool."""
     schemas = {s["name"]: s["inputSchema"]["properties"] for s in get_tool_schemas("mcp")}
