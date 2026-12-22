@@ -71,6 +71,7 @@ import numpy as np
 
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
+from ventorum.core.trust import _lifting_line_height_note
 from ventorum.utils import memory
 from ventorum.utils.jsonsafe import json_safe
 from ventorum.utils.parallel import estimate_panels, run_cases
@@ -427,6 +428,16 @@ class GroundEffectSweepResult:
             records[i] = result
         return records.reshape(shape)
 
+    def _height_rating(self, quantities: str = "x_h") -> str | None:
+        """Return the rating of the height derivatives of a lifting line, else None.
+
+        *quantities* names the quantities of the note. A data-only grid does
+        not know its solver, so it gets no rating.
+        """
+        solvers = sorted({result.solver_type for result in self.results if result is not None})
+        notes = (_lifting_line_height_note(solver, quantities) for solver in solvers)
+        return next((note for note in notes if note is not None), None)
+
     def _valid_stencils(self, p0: int) -> np.ndarray:
         """Select points with valid samples for both differences in the grid summary."""
         sample = np.isfinite(self.CL[:, :, p0]) & np.isfinite(self.Cm[:, :, p0])
@@ -488,7 +499,10 @@ class GroundEffectSweepResult:
             * ``warnings``: list of str. It has a warning when a step is
               larger than ``MAX_GRID_H_STEP_RATIO`` (0.1) of the clearance.
               For the derivatives of one flight state with a small step,
-              use :func:`ventorum.height_derivatives`.
+              use :func:`ventorum.height_derivatives`. When the grid comes
+              from a lifting line, a warning rates ``Cm_h`` and each quantity
+              that uses it UNRELIABLE (see
+              :func:`ventorum.core.trust._lifting_line_height_note`).
             * ``Cl_phi``, ``Cn_phi``, ``CY_phi`` [1/rad] vs height (bank fit
               over abs(phi) <= 5 deg at the alpha nearest 4 deg). ``Cl``
               and ``Cn`` are the stability-axis rolling and yawing moments
@@ -584,7 +598,10 @@ class GroundEffectSweepResult:
             with np.errstate(divide="ignore", invalid="ignore"):
                 x_h = np.where(np.abs(CL_h) > MIN_CENTRE_SLOPE, -Cm_h / CL_h * c, np.nan)
             out["x_h"] = x_h
+            rated = "Cm_h and x_h"
             if len(self.alphas_deg) >= 2:
+                moved = "" if self.height_ref == "ref" else "x_alpha (its height correction uses Cm_h), "
+                rated = f"Cm_h, x_h, irodov_margin, {moved}J and F of the note"
                 CL_al = np.gradient(self.CL[:, :, p0], a_rad, axis=1)
                 Cm_al = np.gradient(self.Cm[:, :, p0], a_rad, axis=1)
                 if self.height_ref != "ref":
@@ -606,6 +623,9 @@ class GroundEffectSweepResult:
                 out["note"] += _trim_stability_note(
                     CL_al, CL_h, Cm_al, Cm_h, self._valid_stencils(p0), self.phis_deg[p0],
                 )
+            height_note = self._height_rating(rated)
+            if height_note is not None:
+                out["warnings"].append(height_note)
         return out
 
     def to_dict(self) -> dict[str, Any]:

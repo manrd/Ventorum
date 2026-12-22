@@ -48,7 +48,7 @@ import numpy as np
 from ventorum.core.constants import MIN_CENTRE_SLOPE
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverResult, SolverSettings
 from ventorum.core.errors import GroundStrikeError
-from ventorum.core.trust import stepped_trust_minimum, stepped_trust_note
+from ventorum.core.trust import _lifting_line_height_note, stepped_trust_minimum, stepped_trust_note
 
 __all__ = ["HeightDerivativesResult", "height_derivatives"]
 
@@ -130,7 +130,11 @@ class HeightDerivativesResult:
     n_solves : int
         Number of solves done.
     notes : list[str]
-        Notes on the method and its limits.
+        Notes on the method and its limits. For the lifting lines
+        (``"linear"`` and ``"nonlinear"``) a note rates ``Cm_h``, ``x_h_m``
+        and the margin UNRELIABLE (see
+        :func:`ventorum.core.trust._lifting_line_height_note`). The trust of
+        the base case is that of its loads and does not include this rating.
     case_converged : list[bool]
         Converged flag of each solved case, in the order base, alpha +,
         alpha -, beta +, beta -, phi +, phi -, h +, h -. A note of the
@@ -460,6 +464,9 @@ def height_derivatives(
         "Quasi-steady, level flight: the ground stays parallel to the free stream. Heave-rate (flight-path) "
         "effects are not modelled.",
     ]
+    height_note = _lifting_line_height_note(canonical)
+    if height_note is not None:
+        notes.append(height_note)
     if abs(h_solve[0] - h_min) > 0.01 * h_min:
         notes.append(f"The smallest clearance of the solve lattice ({h_solve[0]:.4g} m, {lattice.n_chord} chordwise "
                      f"panels) differs from that of the clearance probe ({h_min:.4g} m, h_min_m), which sets the "

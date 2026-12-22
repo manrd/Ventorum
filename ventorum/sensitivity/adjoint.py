@@ -2433,6 +2433,17 @@ def _case_notes(prep: dict, ins: tuple[str, ...]) -> list[str]:
     return notes
 
 
+def _height_notes(prep: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> list[str]:
+    """Return the rating of the moment derivatives of a lifting line with respect to the height."""
+    from ventorum.core.trust import _height_moment_names, _lifting_line_height_note
+
+    names = [o for o in _height_moment_names(prep["axes"], float(prep["condition"].beta)) if o in outs]
+    if "h" not in ins or not names:
+        return []
+    note = _lifting_line_height_note(prep["canonical"], f"the derivative of {' and '.join(names)} with respect to h")
+    return [] if note is None else [note]
+
+
 def _rate_notes(prep: dict, jacobian: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> list[str]:
     """Return the nondimensional rate derivatives of the outputs as notes.
 
@@ -2784,6 +2795,7 @@ def gradients(
             notes.append("Planform inputs use the full system, also for symmetric cases.")
         notes.extend(prep["model"].b.get("_planform", {}).get("notes", []))
     notes.extend(_case_notes(prep, ins))
+    notes.extend(_height_notes(prep, outs, ins))
     notes.extend(_bc_check_notes(prep))
     notes.extend(_rate_notes(prep, jacobian, outs, ins))
     if bool(prep["model"].b.get("mach_active", False)):
@@ -2863,7 +2875,9 @@ def gradient_vjp(
     -------
     dict
         Gradient of the weighted sum, same input structure as the jacobian
-        of :func:`gradients`.
+        of :func:`gradients`. When a lifting line gives the derivative of
+        Cm with respect to the height, a RuntimeWarning gives its rating
+        UNRELIABLE (:func:`gradients` gives it as a note).
 
     Raises
     ------
@@ -2902,5 +2916,11 @@ def gradient_vjp(
     _, jacobian, _, _ = _adjoint_solve(prep, ins, _make, vectors=vectors)
     # The warning past the maximum lift of the nonlinear lifting line.
     _nonlinear_notes(model)
+    # The product has no notes: the rating of the height derivative is a warning.
+    import warnings
+
+    used = tuple(o for o, w in seeds.items() if np.any(np.asarray(w) != 0.0))
+    for note in _height_notes(prep, used, ins):
+        warnings.warn(note, RuntimeWarning, stacklevel=2)
     return jacobian["__vjp__"]
 
