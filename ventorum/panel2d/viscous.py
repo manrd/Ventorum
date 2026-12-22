@@ -537,8 +537,9 @@ class ViscousResult:
         failed an acceptance test of the solver (so it is not a second
         solution and no note is added): its ``route``, ``reason``, Cl, Cd and
         Cm [-] and its work counters. See :data:`TWO_SOLUTION_TOL` and
-        :func:`_two_solution_check`. When a 2D panel Tenuon kernel ran in
-        the solve, each details dict also holds
+        :func:`_two_solution_check`. When numbers of the result come from a
+        2D panel Tenuon kernel, also through a cached matrix that a Tenuon
+        kernel assembled earlier, each details dict also holds
         ``"dispatch": {"backend": "tenuon"}``.
     transition_H_drop : tuple of float or list of tuple
         Largest drop of the shape factor H between two successive stations

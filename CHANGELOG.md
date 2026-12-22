@@ -275,9 +275,10 @@ a minor version can change a public interface.
   component loads change most, without a penalty.
 - `Panel2DResult` has a new optional `details` dict field (empty by default).
   The 2D panel inviscid and viscous results record
-  `details["dispatch"] = {"backend": "tenuon"}` only when a 2D panel Tenuon
-  kernel ran in the solve; other results have no `dispatch` entry. The other
-  result fields do not change.
+  `details["dispatch"] = {"backend": "tenuon"}` only when numbers of the
+  result come from a 2D panel Tenuon kernel, also when the solve took a
+  matrix from the cache that a Tenuon kernel assembled earlier; other
+  results have no `dispatch` entry. The other result fields do not change.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
@@ -618,6 +619,17 @@ a minor version can change a public interface.
   that no new check ran, names the place of the record (the file, the
   machine profile or the memory of the process) and tells how to check
   again.
+- The matrix caches of the 2D panel solver and of the viscous coupling now
+  use the kernel backend that computed an entry as a key. Before, a solve
+  with the default kernels after a Tenuon solve of the same section in the
+  same process could take the Tenuon matrix. It now gives the default
+  numbers bit for bit, and a repeated Tenuon solve gives the numbers of a
+  new Tenuon computation. Default results without a Tenuon selection in the
+  process do not change.
+- With the CPU Tenuon kernels selected, a viscous 2D solve in ground effect
+  changes at round-off: the coupling now assembles its matrix with the
+  Tenuon kernels. Before, it took from the cache the matrix that the
+  zero-lift probe had assembled with the default kernels.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,

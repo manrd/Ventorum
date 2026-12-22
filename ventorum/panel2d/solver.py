@@ -120,9 +120,10 @@ class Panel2DResult:
     circulation : float, np.ndarray, or torch.Tensor
         Circulation per body over the free-stream speed [m].
     details : dict
-        Solver data. It holds ``{"dispatch": {"backend": "tenuon"}}`` when a
-        2D panel Tenuon kernel ran in this solve; otherwise it is an empty
-        dict.
+        Solver data. It holds ``{"dispatch": {"backend": "tenuon"}}`` when
+        numbers of this result come from a 2D panel Tenuon kernel, also
+        when the solve took a matrix from the cache that a Tenuon kernel
+        assembled earlier; otherwise it is an empty dict.
     """
 
     alpha: float | np.ndarray | torch.Tensor
