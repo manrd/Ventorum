@@ -240,15 +240,6 @@ a minor version can change a public interface.
 
 ### Added
 
-- A result note says when a solve ran on the CPU because the GPU had too
-  little memory. It gives the memory estimate, the free memory and the
-  device, or the out-of-memory error. It is in `details["notes"]` and in
-  the trust warnings of a solver result, and in the notes of a time march.
-  The derivatives and their matrix, the gradients of the lattice solvers,
-  the trim, the mesh studies and the numerical error bars have it once in
-  their notes. `RelaxedWakeResult`, the result of
-  `PanelSolver.solve_relaxed`, has the new field `notes` for it.
-  Coefficients, trust scores and ratings do not change.
 - 3D panel body trust rules, body mesh counts and a small wing-body gap note.
   `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
   set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
@@ -307,6 +298,16 @@ a minor version can change a public interface.
   memory warning of the default nonlinear estimate names the option on the
   host warning and on the GPU host-term warning, not on the GPU device
   warning. The agent tool schema does not accept the option yet.
+- A result note says when a solve ran on the CPU because the GPU had too
+  little memory. It gives the memory estimate, the free memory and the
+  device, or the out-of-memory error. It is in `details["notes"]` and in
+  the trust warnings of a solver result, and in the notes of a time march.
+  The derivatives (static, rate, height, control and dynamic) and the
+  derivative matrix, the gradients of the lattice solvers, the trim, the
+  mesh studies and the numerical error bars have it once in their notes.
+  `RelaxedWakeResult`, the result of `PanelSolver.solve_relaxed`, has the
+  new field `notes` for it. Coefficients, trust scores and ratings do not
+  change.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in

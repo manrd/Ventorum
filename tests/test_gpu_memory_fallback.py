@@ -630,6 +630,40 @@ def test_memory_note_says_when_only_a_part_of_the_solves_fell_back(monkeypatch):
     assert all(any(memory.is_memory_note(n) for n in res.details["notes"]) for res in result.results[1:])
 
 
+def test_dynamic_derivatives_carry_the_memory_note_of_their_mean_state(monkeypatch):
+    """The steady mean state of the dynamic derivatives fell back to the CPU: their notes say so once (CPU test).
+
+    The harmonic solves are on the CPU by the device rule, so the note is for
+    a part of the solves. Before the change only the trust warnings had it.
+    """
+    _short_groups(monkeypatch)
+
+    def use(work, family="vlm", n_cases=1, n_panels=None, return_reason=False, **kwargs):
+        # The lattice path gives its panel count; the harmonic path does not.
+        decision = n_panels is not None
+        return (decision, "the test sends the steady solves to the GPU") if return_reason else decision
+
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "use_gpu", use)
+    wing = vt.LiftingSurface(semi_span=4.0, n_panels=8, sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 0.7)])
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4)
+
+    def run():
+        return vt.dynamic_derivatives(wing, vt.FlightCondition(alpha=0.05), settings, k=(0.0, 0.1))
+
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = run()
+    own = _memory_note(result.base)
+    assert result.device == "cpu" and "0.5 MiB free" in own
+    assert [n for n in result.notes if memory.is_memory_note(n)] == [
+        f"{own} This is the case for a part of the solves of this result."]
+    assert [n for n in result.trust.warnings if memory.is_memory_note(n)] == [own]
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    cpu = run()
+    assert cpu.notes == [n for n in result.notes if not memory.is_memory_note(n)]
+    assert cpu.k0 == result.k0 and cpu.mean_state == result.mean_state
+
+
 def test_panel_device_memory_fallback_adds_the_note(monkeypatch):
     """A device-memory fallback of the 3D panel solve adds the result note with the device reason (CPU test).
 

@@ -909,9 +909,9 @@ text of one GPU out-of-memory error. The places of the note are:
 - a relaxed-wake result (`PanelSolver.solve_relaxed`): its `notes`;
 - a result that combines several solves: its `notes`, once, with the text of the
   first solve. When only a part of the solves fell back, the note says so. These
-  results are the derivatives (static, rate, height and control) and their
-  matrix, the gradients of the lattice solvers, the trim, the mesh studies, and
-  the numerical error bars.
+  results are the derivatives (static, rate, height, control and dynamic) and
+  the derivative matrix, the gradients of the lattice solvers, the trim, the
+  mesh studies, and the numerical error bars.
 
 The lattice fallback after two GPU out-of-memory errors has its own note
 (`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`), and so do the harmonic and
