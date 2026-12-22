@@ -240,6 +240,17 @@ a minor version can change a public interface.
 
 ### Added
 
+- The adjoint gradients of the V1 viscous coupling (`gradients` with
+  `coupling="v1"`) also cover a vortex lattice with fixed control points
+  (`VLMSettings(fixed_control_points=True)`), for each section lift slope.
+  Their reference copy has the matrix of the coupling on the CPU and on the
+  GPU: the fixed control points without the section slope rows of the
+  inviscid solve. Each V1 gradient call checks that the production state,
+  and its response to one equal correction of all strips, solve the lattice
+  system of this copy (componentwise backward error). Above 1e-6 for a
+  float64 production solve, or 2e-5 for a float32 one, the call raises
+  `GradientScopeError`. The notes of the result give the two values.
+  `validation/v1_backward_error.py` measures them.
 - 3D panel body trust rules, body mesh counts and a small wing-body gap note.
   `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
   set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
