@@ -451,6 +451,34 @@ def test_body_end_inside_the_chord(nose):
     assert values[3] == pytest.approx(values[0], rel=2e-3)
 
 
+def test_only_the_legs_inside_the_body_are_calculated_again(monkeypatch):
+    """One kernel call gives the field of all vortices. A leg of a free row inside the body needs one more call.
+
+    The legs of the rows that cross the skin have no core.
+    """
+    calls, original = [], induced._wash_sums
+    monkeypatch.setattr(induced, "_wash_sums", lambda *args: calls.append(len(args[3])) or original(*args))
+    tail = _wing(1.2, 0.6, 0.75, name="Tail")
+    tail.position[0] = 3.2
+    lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[_wing(), tail]), _settings(24, 8), vt.FlightCondition())
+    induced.direct_rows(_outer(_spheroid(0.5, 0.25), lattice, [True, False]))
+    assert len(calls) == 1
+
+    # The nose is inside the chord. The mean line has leg chains: a leg of a row ahead of the nose
+    # continues on the legs of the rows that cross the skin.
+    calls.clear()
+    wing = _wing(sections=[vt.WingSection(y_frac=y, chord=1.0, shape="2412") for y in (0.0, 1.0)])
+    lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[wing]), _settings(12, 8), vt.FlightCondition())
+    outer = _outer(SlenderBody([0.4, 1.4, 5.0], [0.0, 0.5, 0.0], [0.0, 0.5, 0.0]), lattice, [True])
+    assert outer.chain.any() and 0 < outer.free_row.sum() < lattice.n_panels
+    rows = induced.direct_rows(outer)
+    inside = np.abs(np.stack((lattice.a[:, 1], lattice.b[:, 1]))) < 0.25
+    assert 1 < len(calls) <= 1 + inside.sum() + 2 * lattice.n_strips
+    # With all legs calculated again, the rows have the same bits.
+    monkeypatch.setattr(induced, "chain_prefix", lambda flags, chain: np.ones_like(flags))
+    np.testing.assert_array_equal(induced.direct_rows(outer).moment, rows.moment)
+
+
 def test_small_body_inside_one_strip():
     """A body between two strip edges is found. Its load tends to zero with its volume."""
     lattice, gamma = _solve(_wing(), vt.SolverSettings(n_panels=4, n_chord=2, spacing="uniform", wake_alignment="body"))

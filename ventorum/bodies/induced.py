@@ -44,7 +44,7 @@ import numpy as np
 from numba import njit
 
 from ventorum.aero.system import GroundPlane
-from ventorum.aero.vortex import chain_ends, chain_suffix
+from ventorum.aero.vortex import chain_ends, chain_prefix, chain_suffix
 from ventorum.bodies.aerodynamics import interference_factors
 from ventorum.bodies.geometry import SlenderBody
 from ventorum.reference.analytic3d import ellipsoid_coefficients
@@ -698,13 +698,17 @@ def _part_sums(outer: OuterVortices, points, up, ahead, core: bool) -> np.ndarra
     split = len(outer.start)
     legs = _legs(outer, sums[parts:split], sums[split:])
     if core and outer.free_row.any():
+        # Only the legs of the free rows: their own segments, the segments that continue them, and the rays.
+        own = outer.free_row if outer.chain is None else chain_prefix(outer.free_row.astype(int), outer.chain) > 0
+        rays = np.bincount(outer.strip, own, len(outer.wake) // 2) > 0.0
+        used = np.concatenate((np.zeros(parts, dtype=bool), own, own, np.tile(own, 2)[outer.bent], rays, rays))
         a, b, _, _, centre = _section(outer.body, points[:, 0])
         near = np.flatnonzero(
-            (np.minimum(start[:, 1], end[:, 1]) < np.max(a)) & (np.maximum(start[:, 1], end[:, 1]) > -np.max(a))
+            used & (np.minimum(start[:, 1], end[:, 1]) < np.max(a)) & (np.maximum(start[:, 1], end[:, 1]) > -np.max(a))
             & (np.minimum(start[:, 2], end[:, 2]) < np.max(centre + b))
             & (np.maximum(start[:, 2], end[:, 2]) > np.min(centre - b)) & (end[:, 0] != start[:, 0]))
         cored = sums.copy()
-        for j in near[near >= parts]:
+        for j in near:
             t = (points[:, 0] - start[j, 0]) / (end[j, 0] - start[j, 0])
             y, z = (start[j, k] + t * (end[j, k] - start[j, k]) for k in (1, 2))
             within = (t >= 0.0) & (t <= 1.0) & (a > 0.0) & (b > 0.0)
