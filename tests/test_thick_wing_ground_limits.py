@@ -100,10 +100,26 @@ def test_a_viscous_coupling_moves_the_panel_lift_towards_zero(coupling):
 
 # --- the script -----------------------------------------------------------------------------------
 
-def _data(effect, lift, on, h_over_c=(0.2, 0.44)):
+@pytest.mark.slow
+@pytest.mark.parametrize("wing", [dict(ar=2.0, shape="0006"), dict(ar=6.0, shape="0018")], ids=["AR 2", "AR 6"])
+def test_the_mesh_of_the_script_is_fine_enough(wing, monkeypatch):
+    """On a fine mesh the measured limits change by less than 0.025, and the rule still describes the effect."""
+    gaps, alphas = (0.12, 0.3), (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0)
+    limits = []
+    for meshes in (study.MESHES, {"vlm": (24, 48), "panel3d": (24, 48)}):
+        monkeypatch.setattr(study, "MESHES", meshes)
+        data = study.measure_wing(gaps, alphas, **wing)
+        study.check({"wing": data})
+        limits.append([study.measured_limit(data, solver) for solver in study.SOLVERS])
+    change = np.abs(np.subtract(*limits))
+    assert np.all(change < 0.025), change
+
+
+def _data(effect, lift, on, h_over_c=(0.2, 0.44), band=0.03):
     """Return measured data of one wing with one row per height."""
     lift, effect = np.array(lift, dtype=float), np.array(effect, dtype=float)
-    entry = {"CL": lift, "h_over_c": np.repeat(np.array(h_over_c)[:, None], lift.shape[1], axis=1), "on": np.array(on)}
+    entry = {"CL": lift, "h_over_c": np.repeat(np.array(h_over_c)[:, None], lift.shape[1], axis=1), "on": np.array(on),
+             "band": np.full(lift.shape, band)}
     return {"wing": rule.main_wing(study.make_wing()), "effect": effect, "vlm": entry,
             "panel3d": {**entry, "CL": lift - 0.5 * effect}}
 
@@ -138,6 +154,13 @@ def test_cases_leave_out_the_heights_above_the_rule():
     assert study.summary(data)["n"] == 4 and study.cases(data)["on"].all()
 
 
+def test_summary_compares_the_effect_with_the_band_of_the_trust_score():
+    """The part of the cases with the rule whose effect is larger than the band."""
+    lift, effect = [[0.2, 0.4, 0.9]], [[0.10, 0.02, 0.05]]
+    data = {"wing": _data(effect, lift, [[True, True, False]], (0.2,), band=0.03)}
+    assert study.summary(data)["beyond"] == pytest.approx(50.0)
+
+
 def test_measurement_runs_on_the_cpu_and_restores_the_device(monkeypatch):
     """The script measures in float64 on the CPU."""
     seen, solve = set(), study._solve
@@ -159,6 +182,8 @@ def test_measurement_runs_on_the_cpu_and_restores_the_device(monkeypatch):
     assert data["vlm"]["h_over_c"] == pytest.approx(0.2, abs=1e-12)
     # The skin of the thick wing is lower than the sheet.
     assert np.all(data["panel3d"]["h_over_c"] < 0.2)
+    # The heuristic band does not hold the effect at these two angles.
+    assert np.all(data["effect"] > np.maximum(data["vlm"]["band"], data["panel3d"]["band"]))
     assert data["vlm"]["CL"][0, 0] == pytest.approx(0.0, abs=1e-12) and data["panel3d"]["CL"][0, 0] < -0.1
 
 

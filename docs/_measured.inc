@@ -116,7 +116,7 @@ The wings are rectangular with a NACA 0012 section, on a 32 x 32 mesh (spanwise 
 | 10 | 0.12 | 0.89, 0.88 (0.98) | 0.71, 0.71 (0.74) | 0.54, 0.53 (0.56) | 0.36, 0.36 (0.38) | 0.22, 0.22 (no rule) |
 | 10 | 0.18 | 1.02, 1.02 (1.20) | 0.84, 0.85 (0.91) | 0.65, 0.66 (0.68) | 0.46, 0.46 (0.46) | 0.30, 0.31 (no rule) |
 
-Each cell gives the measured limits of the vortex lattice and of the 3D panel method. The limit of the rule is in parentheses. The rule was checked on 22 wings: the wings of the table and wings with sweep, taper, dihedral, twist, camber and flaps. There are 1936 cases of both solvers below h/c = 0.45. Without the rule, the thickness effect is at most 6.4 % of the lift. At a negative lift it is at least 5.0 %. Of the cases with the rule and a positive lift, 9 % have an effect below 5 %. At h/c = 0.6 the effect is still 5 % of the lift at a lift coefficient of 0.05 to 0.31 on the wings of the table. No rule applies there.
+Each cell gives the measured limits of the vortex lattice and of the 3D panel method. The limit of the rule is in parentheses. The rule was checked on 22 wings: the wings of the table and wings with sweep, taper, dihedral, twist, camber and flaps. There are 1936 cases of both solvers below h/c = 0.45. Without the rule, the thickness effect is at most 6.4 % of the lift. At a negative lift it is at least 5.0 %. Of the cases with the rule and a positive lift, 9 % have an effect below 5 %. In 73 % of the cases with the rule, the effect is larger than the band `uncertainty_CL` of the result. At h/c = 0.6 the effect is still 5 % of the lift at a lift coefficient of 0.05 to 0.31 on the wings of the table. No rule applies there.
 <!-- thick-wing-limits:end -->
 
 <!-- lifting-line-ground:start -->

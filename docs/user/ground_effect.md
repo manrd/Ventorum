@@ -203,7 +203,9 @@ A viscous coupling moves the lift of the 3D panel method towards zero. Its error
 is smaller at a negative lift, but the coupling does not remove it.
 
 The rule is a cap. It is not calibrated against measurements, and the loads do
-not change.
+not change. The band `uncertainty_CL` of the trust score is a heuristic value. It
+is usually smaller than the effect of the thickness. The difference between the
+lifts of the two solvers is a better measure of the error.
 
 ## References
 

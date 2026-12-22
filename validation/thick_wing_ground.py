@@ -64,8 +64,8 @@ ALPHAS_DEG = (-6.0, -2.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
 LEVEL = 0.05
 #: Free-stream speed [m/s].
 V_INF = 30.0
-#: Meshes: spanwise panels per semi-span and chordwise panels [-]. The measured
-#: limit changes by less than 0.02 on a mesh of 24 x 48 panels.
+#: Meshes: spanwise panels per semi-span and chordwise panels [-]. A slow test
+#: compares the measured limit with that of a mesh of 24 x 48 panels.
 MESHES = {"vlm": (12, 16), "panel3d": (8, 16)}
 SOLVERS = tuple(MESHES)
 #: Wings of other shapes: the keyword arguments of :func:`make_wing`.
@@ -166,9 +166,10 @@ def measure_wing(gaps: tuple[float, ...] = GAPS, alphas_deg: tuple[float, ...] =
     dict
         ``wing`` (the data of the rule for this wing, or None for a thin
         wing), ``effect`` (the thickness effect [-]) and one dictionary per
-        solver: ``CL``, ``h_over_c`` and ``limit`` (the lift limit of the
-        rule) [-], and ``on`` (True where the result has the rule). Each array
-        has one row per height and one column per angle.
+        solver: ``CL``, ``h_over_c`` and ``band`` (the heuristic band
+        ``uncertainty_CL`` of the trust score) [-], and ``on`` (True where the
+        result has the rule). Each array has one row per height and one column
+        per angle.
     """
     aircraft = make_wing(**wing)
     alphas = np.radians(alphas_deg)
@@ -191,6 +192,7 @@ def measure_wing(gaps: tuple[float, ...] = GAPS, alphas_deg: tuple[float, ...] =
                 "CL": lift[1:],
                 "h_over_c": np.array([r.details["h_min"] / c_max for r in results[len(free):]]).reshape(lift[1:].shape),
                 "on": np.array(["thick_wing_ground" in t.factors for t in trusts]).reshape(lift[1:].shape),
+                "band": np.array([t.uncertainty_CL for t in trusts]).reshape(lift[1:].shape),
             }
     data["effect"] = gain["vlm"] - gain["panel3d"]
     return data
@@ -237,10 +239,11 @@ def cases(data: dict) -> dict[str, np.ndarray]:
     """Return all cases of both solvers below the height limit of the rule as flat arrays.
 
     ``share`` is the thickness effect divided by the absolute lift [-],
-    ``CL`` the lift coefficient [-] and ``on`` True where the result has the
-    rule.
+    ``CL`` the lift coefficient [-], ``on`` True where the result has the
+    rule and ``beyond`` True where the effect is larger than the band
+    ``uncertainty_CL`` of the trust score.
     """
-    out = {"share": [], "CL": [], "on": []}
+    out = {"share": [], "CL": [], "on": [], "beyond": []}
     for wing in data.values():
         for solver in SOLVERS:
             low = wing[solver]["h_over_c"] < rule.HEIGHTS[0]
@@ -248,6 +251,7 @@ def cases(data: dict) -> dict[str, np.ndarray]:
             out["share"].append(wing["effect"][low] / np.maximum(np.abs(lift), 1e-6))
             out["CL"].append(lift)
             out["on"].append(wing[solver]["on"][low])
+            out["beyond"].append(wing["effect"][low] > wing[solver]["band"][low])
     return {key: np.concatenate(values) for key, values in out.items()}
 
 
@@ -258,13 +262,16 @@ def summary(data: dict) -> dict[str, float]:
     height limit of the rule. ``missed`` is the largest effect [%] without
     the rule and ``negative`` the smallest effect [%] at a negative lift.
     ``early`` [%] is the part of the cases with the rule and a positive lift
-    whose effect is below :data:`LEVEL`.
+    whose effect is below :data:`LEVEL`. ``beyond`` [%] is the part of the
+    cases with the rule whose effect is larger than the band
+    ``uncertainty_CL`` of the trust score.
     """
     flat = cases(data)
     share, lift, on = 100.0 * flat["share"], flat["CL"], flat["on"]
     early = share[on & (lift > 0.0)] < 100.0 * LEVEL
     return {"wings": len(data), "n": int(share.size), "missed": float(share[~on].max(initial=0.0)),
-            "negative": float(share[lift < 0.0].min(initial=math.inf)), "early": 100.0 * float(np.mean(early))}
+            "negative": float(share[lift < 0.0].min(initial=math.inf)), "early": 100.0 * float(np.mean(early)),
+            "beyond": 100.0 * float(np.mean(flat["beyond"][on]))}
 
 
 def check(data: dict) -> None:
@@ -315,8 +322,10 @@ def text(data: dict) -> str:
         f"Without the rule, the thickness effect is at most {numbers['missed']:.1f} % of the lift. "
         f"At a negative lift it is at least {numbers['negative']:.1f} %. "
         f"Of the cases with the rule and a positive lift, {numbers['early']:.0f} % have an effect below "
-        f"{100 * LEVEL:g} %. At h/c = {GAPS[-1]:g} the effect is still {100 * LEVEL:g} % of the lift at a lift "
-        f"coefficient of {min(high):.2f} to {max(high):.2f} on the wings of the table. No rule applies there."
+        f"{100 * LEVEL:g} %. In {numbers['beyond']:.0f} % of the cases with the rule, the effect is larger than the "
+        f"band `uncertainty_CL` of the result. At h/c = {GAPS[-1]:g} the effect is still {100 * LEVEL:g} % of the "
+        f"lift at a lift coefficient of {min(high):.2f} to {max(high):.2f} on the wings of the table. No rule applies "
+        "there."
     )
 
 
