@@ -273,6 +273,13 @@ _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 #: source; no measurement in the code or its tests supports the value.
 STALL_START_MARGIN_DEG = 5.0
 
+#: Smallest absolute correction [rad] on a strip that a converged
+#: one-variable solution cannot have (90 deg). A strip needs a correction of
+#: about its own incidence to lose all its lift, so a state with a larger turn
+#: closes the strip equations without a physical meaning. A code limit, not
+#: from a source. The turn of the two-variable mode has the same limit value.
+_CORRECTION_LIMIT = 0.5 * np.pi
+
 #: Hinge height of a control surface for a polar source, as a fraction of
 #: the local thickness [-] (ControlSurface has no hinge height).
 SOURCE_Y_HINGE = 0.5
@@ -1923,11 +1930,24 @@ def _not_converged_note(sol: dict, max_iter: int, tol: float) -> str:
     """Return the warning text of a coupling that did not converge."""
     coefficient = "Cl or Cm" if "delta2" in sol else "Cl"
     history = sol.get("primary_residual_history", sol["hist"])
+    iterations = sol.get("total_iterations", sol.get("primary_iterations", len(sol["hist"]) - 1))
     diagnostic = (" The first in-table saw-tooth root is shown for diagnosis only."
                   if "primary_residual_history" in sol else "")
+    large = sol.get("large_correction")
+    if large is not None:
+        turn = (f"{large['strips']} of {large['of']} strips have a correction of 90 deg or more "
+                f"(largest {np.degrees(large['largest']):.1f} deg). "
+                "A strip needs a correction of about its own incidence to lose all its lift.")
+        if large["closed"]:
+            return (
+                f"The alpha-correction coupling did not converge to a usable state. {turn} "
+                f"The largest strip {coefficient} residual is below the tolerance after {iterations} iterations "
+                f"({history[-1]:.2e}, tolerance {tol:.1e}). "
+                "The result is not reliable; no branch search was run."
+            )
+        diagnostic += " " + turn
     return (
-        f"The alpha-correction coupling did not converge in "
-        f"{sol.get('total_iterations', sol.get('primary_iterations', len(sol['hist']) - 1))} iterations "
+        f"The alpha-correction coupling did not converge in {iterations} iterations "
         f"(largest strip {coefficient} residual {history[-1]:.2e}, tolerance {tol:.1e}). "
         "The result is not reliable; no branch search was run." + diagnostic
     )
@@ -2786,6 +2806,38 @@ def _chord_position(
     return np.sum((points - le[s]) * lattice.chord_dir[s], axis=1) / chord[s]
 
 
+def _refuse_large_correction(sol: dict, delta: np.ndarray) -> bool:
+    """Report a one-variable state with a correction of 90 deg or more as not converged.
+
+    The Newton solve can close the strip equations with a turn that has no
+    physical meaning. The rule reads the final state only: the iteration and
+    the loads do not change.
+
+    Parameters
+    ----------
+    sol : dict
+        The final state of a solve (changed in place). A refused state gets
+        ``converged`` False and ``large_correction``: the largest absolute
+        correction [rad], the number of refused strips, the number of all
+        strips and True when the strip equations were closed.
+    delta : np.ndarray
+        The corrections [rad] of all strips of the lattice.
+
+    Returns
+    -------
+    bool
+        True when the rule refuses the state.
+    """
+    size = np.abs(delta)
+    over = size >= _CORRECTION_LIMIT
+    if not np.any(over):
+        return False
+    sol["large_correction"] = {"largest": float(np.max(size[over])), "strips": int(np.count_nonzero(over)),
+                               "of": len(size), "closed": bool(sol["converged"])}
+    sol["converged"] = False
+    return True
+
+
 def _decambering_turn(delta: np.ndarray) -> np.ndarray:
     """Return the largest absolute turn [rad] on each strip.
 
@@ -3220,14 +3272,21 @@ def _solve_condition(
         _keep_loads_geometry(loads_lattice, shared_geometry)
         return out
 
+    def refused(sol: dict) -> bool:
+        # The limit of the one-variable mode applies to a final state only.
+        return not two_variable and _refuse_large_correction(sol, full(sol["delta"]))
+
     if model == "llt" and not primary["converged"]:
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
                                previous, neighbour, strips, lattice, loads_of, full, condition.alpha)
+    refused(primary)
     gap_note = resolver.gap_note(primary["alpha_v"])
     primary_loads = primary.pop("recovery_loads", None) or loads_of(primary)
     branches: list[tuple[dict, Any]] = []
     if "alternative" in primary:
-        branches.append(primary.pop("alternative"))
+        alternative = primary.pop("alternative")
+        if primary["converged"] and not refused(alternative[0]):
+            branches.append(alternative)
     post_stall, _ = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)
     post_stall = primary.get("restart_post", post_stall)
     if primary["converged"] and np.any(post_stall):
@@ -3253,7 +3312,7 @@ def _solve_condition(
             if np.allclose(seed, primary["delta"], atol=1e-9):
                 continue
             other = newton(seed)
-            if not other["converged"]:
+            if not other["converged"] or refused(other):
                 continue
             other_loads = loads_of(other)
             cls = [primary_loads[0].totals.CL] + [b_l[0].totals.CL for _, b_l in branches]
@@ -3922,7 +3981,11 @@ def solve_viscous(
         Forced upper and lower transition positions x/c [-] for V2.
         A value of 1 leaves transition free on that side.
     decambering : {"one_variable", "two_variable", "moment_only", "fixed_lift"}
-        By default, match strip lift only. With ``"two_variable"``, also
+        By default, match strip lift only. A solution with a correction
+        of 90 deg or more on a strip has ``converged`` False: such a turn
+        is not physical. The note of the result gives the largest
+        correction and the number of strips.
+        With ``"two_variable"``, also
         match the polar quarter-chord moment on the equivalent 2D
         section at the strip lift. The wing keeps its 3D moment.
         Supply section Cm data and use ``model="vlm"`` with at least
@@ -4057,6 +4120,8 @@ def solve_viscous(
     -----
     A sweep runs from the angle nearest to zero upward and from there
     downward. A primary solve uses the last converged primary corrections.
+    A state with a correction of 90 deg or more is not converged, so it is
+    not a start, a branch or the top of a hysteresis pass.
     After a post-stall failure the lifting line first tries Newton
     from the polar crossings nearest zero lift. If necessary, it then
     uses stall tags to select a target crossing at each step (Wu,
@@ -5095,6 +5160,7 @@ class _PanelCoupling:
             residual = float(np.max(np.abs(primary["jump"])))
             if not residual < 1e-8:
                 return solver._pressure_refusal(condition, used, residual)
+        _refuse_large_correction(primary, self.full(primary["x"][:ns]))
         primary["panel"] = panel_result(primary)
         branches = []
         branch_runs = 0
@@ -5107,7 +5173,7 @@ class _PanelCoupling:
                     seed = branch_seed(primary, sign)
                     branch_runs += 1
                     other = newton(seed)
-                    if other["converged"]:
+                    if other["converged"] and not _refuse_large_correction(other, self.full(other["x"][:ns])):
                         other["panel"] = panel_result(other)
                         if all(abs(other["panel"].CL - s["panel"].CL) > BRANCH_CL_DIFFERENCE
                                for s in [primary, *branches]):
