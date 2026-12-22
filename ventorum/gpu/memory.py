@@ -76,6 +76,9 @@ class DeviceMemoryShort(MemoryError):
         The device, for the message.
     hint : str or None, optional
         One more sentence, for example the largest size that would fit.
+    full_bytes : int or None, optional
+        Estimated device memory without the device data that the solve can
+        use again [B] (see *Attributes*). None (default) uses *need_bytes*.
 
     Attributes
     ----------
@@ -89,14 +92,21 @@ class DeviceMemoryShort(MemoryError):
         The device.
     hint : str or None
         One more sentence or None.
+    full_bytes : int
+        Estimated device memory of the solve after a release of the cached
+        GPU data [B]. It is larger than *need_bytes* when the check left out
+        device data that the lattice holds: a release drops them, and the
+        solve makes them again.
     """
 
-    def __init__(self, what: str, need_bytes: int, free_bytes: int, device: Any, hint: str | None = None):
+    def __init__(self, what: str, need_bytes: int, free_bytes: int, device: Any, hint: str | None = None,
+                 full_bytes: int | None = None):
         self.what = str(what)
         self.need_bytes = int(need_bytes)
         self.free_bytes = int(free_bytes)
         self.device = device
         self.hint = hint
+        self.full_bytes = self.need_bytes if full_bytes is None else int(full_bytes)
         super().__init__(self.message())
 
     def message(self) -> str:
@@ -687,6 +697,34 @@ def _allocated_bytes() -> int | None:
         return total
     except Exception:  # noqa: BLE001 - no counters: trim counts the cache entries
         return None
+
+
+def release_can_help(exc: DeviceMemoryShort) -> bool:
+    """Return True if a release of the cached GPU data can give the memory that *exc* asks for.
+
+    :func:`release` frees at most the live tensors of the PyTorch allocator,
+    and the free memory of the check counts the unused blocks of its pool
+    already. A solve that needs more than the free memory plus these tensors
+    can never fit: a release would only remove the GPU data of the other
+    cached lattices.
+
+    Parameters
+    ----------
+    exc : DeviceMemoryShort
+        The error of the device memory check.
+
+    Returns
+    -------
+    bool
+        True when the full need of the solve can fit after a release, and
+        when the memory that a release frees is not known (no allocator
+        counters, or panel geometry of the optional Tenuon kernels outside
+        the PyTorch allocator).
+    """
+    live = _allocated_bytes()
+    if live is None or tenuon_geometry_bytes() > 0:
+        return True
+    return exc.full_bytes <= exc.free_bytes + live
 
 
 def trim(limit: int | None = None) -> int:

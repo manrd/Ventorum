@@ -411,8 +411,9 @@ def _out_of_memory_note(results: list, reason: str | None) -> list:
     """Add the memory note to CPU results after a GPU memory fallback (*reason*).
 
     Two GPU out-of-memory errors give :data:`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`.
-    A short device memory at the device check of the GPU path gives the note
-    of :func:`ventorum.gpu.memory.device_memory_note` with the device reason.
+    A short device memory at the device check of the GPU path, and one GPU
+    out-of-memory error after it, give the note of
+    :func:`ventorum.gpu.memory.device_memory_note` with the device reason.
     Other reasons add no note.
     """
     if reason is None or ("out of memory" not in reason and "device memory short" not in reason):

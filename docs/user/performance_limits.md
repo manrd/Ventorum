@@ -795,10 +795,18 @@ decision: a case that needs more memory than is available is not refused).
 This holds for a GPU that the user forced too, and it is the only warning about
 the device memory that the solve gives. A sweep or a batch of an inviscid
 solver is one solve. A function that makes several solves, for example a
-viscous sweep, a trim or a mesh study, gives one warning for each of them. The
-lattice and lifting-line GPU path first releases the cached GPU data, reads
-the free device memory again and tries once more; only a second short device
-memory sends the case to the CPU. The warning gives the estimate, the free
+viscous sweep, a trim or a mesh study, gives one warning for each of them.
+
+The lattice and lifting-line GPU path first releases the cached GPU data,
+reads the free device memory again and tries once more; only a second short
+device memory sends the case to the CPU. A case that is too large also without
+the cached data (its full need is above the free memory plus all live GPU
+tensors of the process) goes to the CPU at once, and the other cached lattices
+keep their GPU data. The cases of a batch that differ in their unknowns or in
+the ground presence form groups. Each group has its own check, with the free
+memory after the groups before it.
+
+The warning gives the estimate, the free
 device memory and the device. The dispatch record of a lattice, lifting-line,
 viscous or 3D panel result gives the same reason
 (`details["dispatch"]["reason"]`); a time march has no dispatch record, so its
@@ -810,7 +818,8 @@ Each result of such a fallback also has a result note (owner decision). The
 note starts with `GPU device memory short` (`ventorum.gpu.memory.NOTE_DEVICE_MEMORY`)
 and gives the device reason of the fallback: the estimate, the free device
 memory and the device, or the GPU out-of-memory error of a 3D panel or
-relaxed-wake solve. The note is in `details["notes"]` and in the warnings of
+relaxed-wake solve, or of a lattice solve after a release of the cached data.
+The note is in `details["notes"]` and in the warnings of
 the trust score; the trust score, the rating and the coefficients do not
 change. A time march has the note in its notes, its trust notes and its trust
 warnings, and a relaxed-wake result (`PanelSolver.solve_relaxed`) in its

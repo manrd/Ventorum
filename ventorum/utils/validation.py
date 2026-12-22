@@ -1074,8 +1074,9 @@ def _forget_free_device_memory() -> None:
 
     :func:`ventorum.gpu.memory.release` calls it, because a release changes
     the free device memory: the second try of a GPU path after a short device
-    memory then sees the memory that the release freed. Outside a block it
-    does nothing.
+    memory then sees the memory that the release freed. The GPU pipeline
+    calls it after each group of cases, because the device data of the group
+    stay on the GPU. Outside a block it does nothing.
     """
     if getattr(_memory_query, "depth", 0):
         _memory_query.free_bytes = None
@@ -1326,6 +1327,7 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     host_low_memory = bool(low_memory) and not full_tensor
     hint_low_memory = bool(low_memory) or bool(full_tensor)
     tables = 0
+    full = None
     if dev == "gpu" and host_only:
         memory = 0
     elif dev == "gpu":
@@ -1336,6 +1338,7 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
             # Read the data that the lattice holds only when the full term does not fit.
             from ventorum.gpu.memory import fixed_tensor_bytes, held_polar_bytes, polar_table_bytes
 
+            full = memory
             name = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
             held = held_polar_bytes(lattice, name, solver, n_unknowns)
             tables = polar_table_bytes(lattice, solver, n_unknowns) - held
@@ -1370,6 +1373,7 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
                 f"The {solver} solve with {int(n_unknowns)} unknowns ({arrays})",
                 memory, limit, "cuda:0",
                 hint="Use a smaller case or a GPU with more memory.",
+                full_bytes=full,
             )
         from ventorum.utils.memory import warn_memory_short
 

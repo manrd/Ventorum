@@ -301,6 +301,8 @@ def test_lattice_device_memory_fallback_adds_the_note(monkeypatch, solver_name, 
     from ventorum.gpu import pipeline
     from ventorum.solvers.factory import make_solver
 
+    # No allocator counters: the path cannot know that a release does not help.
+    monkeypatch.setattr(memory, "_allocated_bytes", lambda: None)
     calls = []
 
     def short(*args, **kwargs):
@@ -339,6 +341,144 @@ def test_lattice_device_memory_fallback_adds_the_note(monkeypatch, solver_name, 
     assert result.totals.CL == cpu.totals.CL
     assert (result.totals.trust.score, result.totals.trust.rating) == (cpu.totals.trust.score, cpu.totals.trust.rating)
     np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+
+
+class _Tries:
+    """A group solve of the GPU path that raises the errors of *errors*, one per try, and the count of the releases.
+
+    The lattice has device data from an earlier solve at the first try. An
+    out-of-memory error leaves device data again: the solve failed after its
+    first allocations. The device check comes before them.
+    """
+
+    KEY = ("gpu_lattice", "cuda:0", "float32", "warp")
+
+    def __init__(self, monkeypatch, errors):
+        from ventorum.gpu import pipeline
+
+        self.errors, self.tries, self.releases, self.lattice = iter(errors), 0, 0, None
+        monkeypatch.setattr(pipeline, "_solve_group", self._group)
+        real = memory.release
+
+        def release():
+            self.releases += 1
+            return real()
+
+        monkeypatch.setattr(memory, "release", release)
+        _gpu_dispatch(monkeypatch)
+
+    def _group(self, solver, lattice, *args, **kwargs):
+        self.tries += 1
+        self.lattice = lattice
+        error = next(self.errors)
+        if self.tries == 1 or not isinstance(error, memory.DeviceMemoryShort):
+            lattice.geom_cache.setdefault(self.KEY, object())
+        raise error
+
+    def analyze(self):
+        """Solve a small linear lifting line; return the result and the texts of its memory warnings."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = vt.analyze(_wing(), vt.FlightCondition(alpha=0.02), vt.SolverSettings(solver_type="linear", n_panels=6))
+        assert result.details["dispatch"]["device"] == "cpu"
+        return result, [str(w.message) for w in _memory_warnings(caught)]
+
+
+@pytest.mark.parametrize("allocated, full_mib, tries", [
+    (None, 1.0, 2),         # no counters: a release can help
+    (2**19, 1.0, 2),        # the live tensors are just enough
+    (2**19 - 1, 1.0, 1),    # one byte too few: the case can never fit
+    (2**20, 2.0, 1),        # it fits only next to the device data that a release drops
+])
+def test_lattice_path_releases_the_cached_data_only_when_that_can_help(monkeypatch, allocated, full_mib, tries):
+    """A case that can never fit goes to the CPU at once and keeps the cached GPU data (CPU test).
+
+    The check needs 1 MiB and finds 0.5 MiB free. A release frees at most
+    the live tensors of the process. After the last try the path does not
+    release: the CPU solves the case. Before the change, each such solve
+    released the data of all cached lattices twice.
+    """
+    monkeypatch.setattr(memory, "_allocated_bytes", lambda: allocated)
+    error = memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0", full_bytes=int(full_mib * 2**20))
+    run = _Tries(monkeypatch, [error, error])
+    result, texts = run.analyze()
+    assert (run.tries, run.releases) == (tries, tries - 1)
+    assert len(texts) == 1 and "falls back to the CPU" in texts[0]
+    assert result.details["dispatch"]["reason"] == memory.device_memory_reason(error)
+    _memory_note(result)
+    # The data of the lattice stay when no release was made.
+    assert (_Tries.KEY in run.lattice.geom_cache) == (tries == 1)
+    run.lattice.geom_cache.pop(_Tries.KEY, None)
+
+
+@pytest.mark.parametrize("first, second", [("short", "oom"), ("oom", "short"), ("short", "short"), ("oom", "oom")])
+def test_lattice_path_names_the_memory_problem_of_its_last_try(monkeypatch, first, second):
+    """Two tries give one warning, one note and one release, with the right problem (CPU test).
+
+    One out-of-memory error after a short device memory is not an
+    out-of-memory error twice.
+    """
+    from ventorum.gpu import pipeline
+
+    monkeypatch.setattr(memory, "_allocated_bytes", lambda: None)
+    errors = {"short": memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0"),
+              "oom": MemoryError("CUDA out of memory. Tried to allocate 2.00 MiB.\nMore text.")}
+    run = _Tries(monkeypatch, [errors[first], errors[second]])
+    result, texts = run.analyze()
+    assert (run.tries, run.releases) == (2, 1)
+    assert len(texts) == 1, texts
+    reason = result.details["dispatch"]["reason"]
+    if (first, second) == ("oom", "oom"):
+        assert "ran out of memory twice" in texts[0] and reason == pipeline.REASON_OUT_OF_MEMORY
+        assert result.details["notes"].count(pipeline.NOTE_OUT_OF_MEMORY) == 1
+        assert result.totals.trust.warnings.count(pipeline.NOTE_OUT_OF_MEMORY) == 1
+    else:
+        assert "falls back to the CPU" in texts[0] and "twice" not in texts[0] + reason
+        note = _memory_note(result)
+        problem = errors["short"].what if second == "short" else "CUDA out of memory. Tried to allocate 2.00 MiB."
+        assert problem in texts[0] and problem in reason and problem in note
+        assert pipeline.NOTE_OUT_OF_MEMORY not in result.details["notes"]
+    # The release after the first try drops the device data of the lattice. A second out-of-memory
+    # error leaves data that the CPU solve does not use: they are dropped too.
+    assert _Tries.KEY not in run.lattice.geom_cache
+
+
+def test_each_group_of_a_batch_checks_the_present_free_memory(monkeypatch):
+    """The device check of a second group of cases reads the free memory after the first group (CPU test).
+
+    A symmetric case and a case with sideslip form two groups. The first
+    group keeps its device data, so less memory is free for the second one.
+    Before the change the second check used the value from before the first
+    group. A batch with one group makes one query.
+    """
+    import time
+
+    from ventorum.gpu import pipeline
+    from ventorum.solvers.factory import make_solver
+
+    _gpu_dispatch(monkeypatch)
+    free = iter([400, 349])
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: next(free))
+    seen = []
+
+    def group(solver, lattice, conditions, *args, **kwargs):
+        seen.append((len(conditions), validation._free_device_memory(), validation._free_device_memory()))
+        return (None, None, None, {}), None
+
+    monkeypatch.setattr(pipeline, "_solve_group", group)
+    monkeypatch.setattr(pipeline, "_results", lambda solver, lattice, conditions, *a, **k: [object()] * len(conditions))
+    aircraft = vt.Aircraft(surfaces=[_wing()])
+    aircraft.compute_reference_values()
+    settings = vt.SolverSettings(solver_type="linear", n_panels=6)
+    conditions = [vt.FlightCondition(alpha=a, beta=b) for a, b in ((0.02, 0.0), (0.04, 0.0), (0.04, 0.1))]
+    solver, ref_point = make_solver("linear"), aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, conditions[0], None, ref_point)
+    refs = (aircraft.S_ref, aircraft.b_ref, aircraft.c_ref)
+    with validation._memory_query_scope():
+        results, _ = pipeline.solve_batch(solver, lattice, conditions, settings, *refs, ref_point, 0, False,
+                                          time.perf_counter(), return_reason=True)
+    assert len(results) == 3
+    assert seen == [(2, 400, 400), (1, 349, 349)]
 
 
 @pytest.mark.parametrize("bodies", [False, True])
@@ -427,6 +567,7 @@ def test_lattice_pipeline_falls_back_on_short_device_memory(monkeypatch):
     from ventorum.gpu import pipeline
     from ventorum.solvers.factory import make_solver
 
+    monkeypatch.setattr(memory, "_allocated_bytes", lambda: None)
     calls = []
 
     def short(*args, **kwargs):
@@ -459,14 +600,16 @@ def test_lattice_pipeline_falls_back_on_short_device_memory(monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("tries", [1, 2])
 @pytest.mark.parametrize("solver_name", ["vlm", "linear", "nonlinear"])
-def test_gpu_lattice_falls_back_on_short_device_memory(monkeypatch, solver_name):
+def test_gpu_lattice_falls_back_on_short_device_memory(monkeypatch, solver_name, tries):
     """A short device memory (patched, real _solve_group) solves the lattice case on the CPU.
 
     The free device memory is patched to one byte. The GPU pipeline check
     of _solve_group raises DeviceMemoryShort before it allocates device
-    data; the pipeline releases, tries once more and falls back. The solve
-    warns once about the fallback and gives the device reason in the
+    data; the pipeline releases, tries once more and falls back. Without live
+    tensors a release cannot help, and the pipeline falls back at once. The
+    solve warns once about the fallback and gives the device reason in the
     dispatch record. The result equals the CPU solve bit for bit.
     """
     if not gpu.available():
@@ -477,6 +620,7 @@ def test_gpu_lattice_falls_back_on_short_device_memory(monkeypatch, solver_name)
     monkeypatch.setattr(gpu, "_device", "gpu")
     monkeypatch.setattr(gpu, "_precision", "float32")
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    monkeypatch.setattr(memory, "_allocated_bytes", lambda: 0 if tries == 1 else None)
     calls = []
     real_group = pipeline._solve_group
 
@@ -507,7 +651,7 @@ def test_gpu_lattice_falls_back_on_short_device_memory(monkeypatch, solver_name)
     assert "MiB of device memory" in fallbacks[0] and "MiB is free on cuda:0" in fallbacks[0]
     # The early checks of the build and of the solve do not warn about the device.
     assert [str(w.message) for w in _memory_warnings(caught)] == fallbacks
-    assert len(calls) == 2
+    assert len(calls) == tries
     _memory_note(result)
     monkeypatch.setattr(gpu, "_device", "cpu")
     cpu = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
@@ -1031,6 +1175,7 @@ def test_gpu_lattice_retry_after_the_release_runs_on_the_gpu(monkeypatch, solver
         return real_release()
 
     monkeypatch.setattr(memory, "release", release)
+    monkeypatch.setattr(memory, "_allocated_bytes", lambda: None)
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: real_free(device) if released else 1)
     monkeypatch.setattr(gpu, "_device", "gpu")
     wing = _wing()
@@ -1093,7 +1238,8 @@ def test_device_check_leaves_out_the_fixed_tensors_that_the_lattice_holds(monkey
         monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=term - held - 1: v)
         with pytest.raises(memory.DeviceMemoryShort) as info:
             validation.check_solve_memory(n, solver, lattice=lattice, **check)
-        assert info.value.need_bytes == term - held
+        # The full term is the need after a release of the device data.
+        assert info.value.need_bytes == term - held and info.value.full_bytes == term
     term = validation.gpu_dense_work_bytes(n, "vlm", itemsize=4)
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: term - 1)
     with pytest.raises(memory.DeviceMemoryShort):
