@@ -44,11 +44,12 @@ def _run_patched(monkeypatch, limit: int, call):
     return value, _memory_warnings(caught)
 
 
-def _lattice_solve(solver_name: str, symmetry: bool, condition=None):
+def _lattice_solve(solver_name: str, symmetry: bool, condition=None, *, nonlinear_low_memory: bool = False):
     """Solve one small lattice case; return (solve callable, unknown count, lattice)."""
     wing = _wing()
     condition = vt.FlightCondition(alpha=0.02) if condition is None else condition
-    settings = vt.SolverSettings(n_panels=6, use_symmetry=symmetry, max_iterations=10)
+    settings = vt.SolverSettings(n_panels=6, use_symmetry=symmetry, max_iterations=10,
+                                 nonlinear_low_memory=nonlinear_low_memory)
     aircraft = vt.Aircraft(surfaces=[wing])
     aircraft.compute_reference_values()
     solver = make_solver(solver_name)
@@ -198,6 +199,88 @@ def test_nonlinear_estimate_is_above_one_matrix():
     n = 100
     assert validation.DENSE_WORK_MATRICES["nonlinear"] > 1
     assert validation.dense_work_bytes(n, "nonlinear") > 8 * n**2
+    assert validation.dense_work_bytes(n, "nonlinear") == 88 * n**2
+    assert validation.NONLINEAR_LOW_MEMORY_MATRICES == 2
+    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == _low_memory_estimate(n)
+    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) > 16 * n**2
+
+
+def _low_memory_estimate(n: int, rows: int | None = None) -> int:
+    """Return the low-memory nonlinear estimate [B], stated from the code counts.
+
+    The Jacobian and its LU copy (2 arrays of n by n), the arrays of one
+    block (10 arrays of rows by n: the block of the velocity tensor counts
+    3, the contractions and the products of the Jacobian rows 7) and the
+    O(n) arrays (320 float64 values per unknown), all float64. *rows* is
+    the block size, at most n (None: the block size of the code).
+    """
+    rows = int(core._LLT_BLOCK_ROWS) if rows is None else int(rows)
+    rows = min(rows, n)
+    return 8 * (2 * n * n + 10 * rows * n + 320 * n)
+
+
+def test_low_memory_estimate_adds_the_block_and_state_terms(monkeypatch):
+    """The low-memory estimate is the n-squared term plus the block and state terms of the code.
+
+    The terms make the estimate an upper bound of the measured peak (the
+    slow test of tests/test_nonlinear_block_memory.py checks it at several
+    sizes). The block term follows the block size of the code and stops
+    growing with the rows when the block holds every unknown.
+    """
+    assert validation.NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS == 10
+    assert validation.NONLINEAR_LOW_MEMORY_STATE_VALUES == 320
+    for n in (1, 10, 64, 100, 2000):
+        assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == _low_memory_estimate(n), n
+    assert validation.dense_work_bytes(0, "nonlinear", low_memory=True) == 0
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 7)
+    assert validation.dense_work_bytes(100, "nonlinear", low_memory=True) == _low_memory_estimate(100, 7)
+    assert validation.dense_work_bytes(5, "nonlinear", low_memory=True) == _low_memory_estimate(5, 5)
+    # The default estimate and the other solvers do not change.
+    assert validation.dense_work_bytes(100, "nonlinear") == 88 * 100**2
+    assert validation.dense_work_bytes(100, "vlm", low_memory=True) == 16 * 100**2
+
+
+def test_default_nonlinear_memory_warning_names_the_low_memory_option(monkeypatch):
+    """The default warning of the nonlinear lifting line names the low-memory option and its cost."""
+    solve, n_unknowns, _ = _lattice_solve("nonlinear", True)
+    work = validation.dense_work_bytes(n_unknowns, "nonlinear")
+    result, warned = _run_patched(monkeypatch, work - 1, solve)
+    assert result.converged
+    assert warned and f"{work} bytes" in str(warned[0].message)
+    hint = ("The option nonlinear_low_memory=True needs about 16 bytes per unknown squared "
+            "and is slower.")
+    assert hint in str(warned[0].message)
+
+
+@pytest.mark.parametrize("path", ["single", "batch"])
+def test_low_memory_nonlinear_estimate_uses_two_matrices(monkeypatch, path):
+    """With the option on, the check of the nonlinear solve uses 2 matrices and no suggestion."""
+    solve, n_unknowns, lattice = _lattice_solve("nonlinear", True, nonlinear_low_memory=True)
+    work = _low_memory_estimate(n_unknowns)
+    assert validation.dense_work_bytes(n_unknowns, "nonlinear", low_memory=True) == work
+    if path == "batch":
+        wing = _wing()
+        condition = vt.FlightCondition(alpha=0.02)
+        aircraft = vt.Aircraft(surfaces=[wing])
+        aircraft.compute_reference_values()
+        settings = vt.SolverSettings(solver_type="nonlinear", n_panels=6, use_symmetry=True, max_iterations=10,
+                                     nonlinear_low_memory=True)
+        solver = make_solver("nonlinear")
+        rp = aircraft.moment_reference()
+
+        def call():
+            return solver.solve_batch(lattice, [condition], settings,
+                                      aircraft.S_ref, aircraft.b_ref, aircraft.c_ref, ref_point=rp)
+    else:
+        call = solve
+    result, warned = _run_patched(monkeypatch, work, call)
+    assert result.converged if path == "single" else result[0].converged
+    assert not warned
+    result, warned = _run_patched(monkeypatch, work - 1, call)
+    assert result.converged if path == "single" else result[0].converged
+    assert warned and f"{work} bytes" in str(warned[0].message)
+    assert "nonlinear_low_memory=True" not in str(warned[0].message)
+    assert "2 dense float64 arrays plus the block and state arrays" in str(warned[0].message)
 
 
 @pytest.mark.parametrize("symmetry", [True, False])
@@ -235,6 +318,70 @@ def test_warning_does_not_change_the_result(monkeypatch, solver):
     assert np.array_equal(patched.details["gamma"], plain.details["gamma"])
 
 
+def test_docs_describe_the_nonlinear_low_memory_option():
+    """The performance page, the nonlinear user page and the field docstring give the option and its cost.
+
+    The memory numbers come from the code constants. The cost in time is
+    described from the code (the kernel passes over the blocks) and the
+    documents name the script that measures it; they type no measured
+    slowdown or peak by hand.
+    """
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    page = " ".join((root / "docs" / "user" / "performance_limits.md").read_text(encoding="utf-8").split())
+    solvers = " ".join((root / "docs" / "user" / "solvers.md").read_text(encoding="utf-8").split())
+    docstring = " ".join(vt.SolverSettings.__doc__.split())
+    field = docstring.split("nonlinear_low_memory : bool", 1)[1]
+    low = 8 * validation.NONLINEAR_LOW_MEMORY_MATRICES
+    default = 8 * validation.DENSE_WORK_MATRICES["nonlinear"]
+    for text in (page, solvers, field):
+        assert f"{low} bytes per unknown squared" in text
+        assert f"{default} bytes per unknown squared" in text
+        assert "validation/bench_nonlinear_low_memory.py" in text
+        assert "pass over the blocks" in text
+        assert "Newton iterations" in text
+        # No measured slowdown or peak typed by hand.
+        assert not re.search(r"\d+(\.\d+)? (to \d+(\.\d+)? )?times (in wall time|slower|on a)", text)
+        assert not re.search(r"(measured|host) (host )?peak (is )?about \d", text)
+        assert not re.search(r"measured (slope|peak) (is )?\d", text)
+    for text in (page, solvers):
+        assert "nonlinear_low_memory" in text
+    assert "default" in page and "fast" in page
+    assert "bit-identical" in solvers
+    assert "three passes" in solvers and "three passes" in page
+    # The estimate is for one case and the compiled kernels; the page states
+    # the limits for the numpy kernels and for a batch.
+    assert "numpy reference kernels the loads need more memory than the solve" in page
+    assert "of one case" in page and "of one case" in solvers and "of one case" in field
+    assert "grows with the number of cases" in page
+
+
+
+def test_docs_name_the_full_tensor_exception_of_the_low_memory_option():
+    """The documents name the paths that keep the full tensor whatever the option.
+
+    A slender body with a washed tail in ground effect builds the full
+    velocity tensor with the option on, so its memory check uses the default
+    estimate; the experimental relaxed wake keeps full tensors too and does
+    not read the option. The user pages and the field docstring say so.
+    """
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    texts = {
+        "performance_limits.md": (root / "docs" / "user" / "performance_limits.md").read_text(encoding="utf-8"),
+        "solvers.md": (root / "docs" / "user" / "solvers.md").read_text(encoding="utf-8"),
+        "SolverSettings": vt.SolverSettings.__doc__,
+    }
+    for name, text in texts.items():
+        flat = " ".join(text.split())
+        assert "washed tail in ground effect" in flat, name
+        assert "ground_circulation" in flat, name
+        assert "relaxed wake" in flat and "relaxed_wake" in flat, name
+
+
 def test_docs_work_space_table_matches_the_constants():
     """The table of docs/user/performance_limits.md comes from the code constants.
 
@@ -260,9 +407,12 @@ def test_docs_work_space_table_matches_the_constants():
 def test_work_space_constants_match_the_code_counts():
     """The work-space constants equal the array counts of the solver code.
 
-    These expected counts are stated from the code (the arrays that are
-    alive together at the peak), not taken from the constants or the docs
-    table, so a silent change of a count fails this test.
+    The default counts are stated from the code (the arrays that are alive
+    together at the peak), not taken from the constants or the docs table, so
+    a silent change of a count fails this test. The low-memory nonlinear count
+    is the two dense n by n arrays that the blockwise solve keeps (the
+    Jacobian and its LU copy); the slow slope test and the host-memory test
+    check that count against measurement.
     """
     from ventorum.solvers import core
 
@@ -286,11 +436,17 @@ def test_work_space_constants_match_the_code_counts():
     Vt = core.llt_velocity_tensors(lattice, umap, np.array([[1.0, 0.0, 0.0]]), [None])[0]
     assert Vt.shape == (umap.n, umap.n, 3)
     assert expected["linear"] == Vt.shape[2] + 1
-    # The nonlinear code count: velocity tensor (3), vn and va (2), dwxn and
-    # dalpha (2), the two Jacobian products and the Jacobian (3) = 10, plus
-    # the one-matrix margin that keeps the estimate an upper bound (measured
-    # slope 10.01 matrices).
+    # The default nonlinear code count: the velocity tensor (3), vn and va
+    # (2), dwxn and dalpha (2), the two Jacobian products and the Jacobian
+    # (3) = 10, plus the one-matrix margin that keeps the estimate an upper
+    # bound (measured slope 10.01 matrices).
     assert expected["nonlinear"] == 3 + 2 + 2 + 3 + 1
+    # The opt-in low-memory path keeps the Jacobian and its LU copy only.
+    assert validation.NONLINEAR_LOW_MEMORY_MATRICES == 2
+    assert validation.NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS == 3 + 7
+    n = 10
+    assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == _low_memory_estimate(n)
+    assert int(core._LLT_BLOCK_ROWS) > 0
     # The VLM needs its influence matrix and the LU copy; the 3D panel peak
     # is 3.65 n^2 at 8002 panels, so 4 is an upper bound.
     assert expected["vlm"] == 2
@@ -367,6 +523,9 @@ def test_gpu_host_term_constants_and_fallback_count():
     assert validation.gpu_host_bytes(n, "panel3d") == fixed
     cpu_case = validation.dense_work_bytes(n, "nonlinear")
     assert validation.gpu_host_bytes(n, "nonlinear") == fixed + cpu_case
+    low_case = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    assert low_case == _low_memory_estimate(n)
+    assert validation.gpu_host_bytes(n, "nonlinear", low_memory=True) == fixed + low_case
     assert validation.gpu_host_bytes(0, "nonlinear") == fixed
     with pytest.raises(ValueError, match="Unknown solver"):
         validation.gpu_host_bytes(n, "no-such-solver")
@@ -408,13 +567,258 @@ def test_gpu_host_term_warning_text(monkeypatch):
         validation.check_solve_memory(n, "linear", device="gpu", dtype="float32")
         validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32")
     messages = [str(w.message) for w in _memory_warnings(caught)]
+    # The low-memory option lowers the CPU fallback case of the host term,
+    # so the default nonlinear host warning names it.
     expected = (
         f"The GPU nonlinear solve with {n} unknowns (host memory: {fixed} bytes of one-time GPU runtime buffers, "
         f"plus {cpu_case} bytes of one CPU dense case if the nonlinear solve hands a case to the CPU) "
         f"needs about {host} bytes of memory; the limit is {host - 1} bytes "
-        "(the physical memory of this machine). The solve continues and it may be slow because memory is short."
+        "(the physical memory of this machine). The solve continues and it may be slow because memory is short. "
+        "The option nonlinear_low_memory=True needs about 16 bytes per unknown squared and is slower."
     )
     assert messages == [expected]
+
+
+def test_gpu_check_low_memory_changes_only_the_host_fallback_term(monkeypatch):
+    """The GPU device term keeps the default nonlinear count; the host fallback uses 2 matrices."""
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n = 120
+    default_cpu = validation.dense_work_bytes(n, "nonlinear")
+    low_cpu = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    assert default_cpu > low_cpu
+    need = validation.dense_work_bytes(n, "nonlinear", itemsize=4)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**12)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+    with pytest.warns(RuntimeWarning) as caught:
+        validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32",
+                                      low_memory=True)
+    message = str(caught[0].message)
+    assert f"{need} bytes" in message and "device memory" in message
+    assert "nonlinear_low_memory=True" not in message
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**15)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + low_cpu - 1)
+    with pytest.warns(RuntimeWarning, match="host memory") as caught:
+        validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32",
+                                      low_memory=True)
+    assert f"{low_cpu} bytes of one CPU dense case" in str(caught[0].message)
+
+
+#: The sentence of the memory warning that names the low-memory option.
+_LOW_MEMORY_HINT = ("The option nonlinear_low_memory=True needs about 16 bytes per unknown squared "
+                    "and is slower.")
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_gpu_device_warning_does_not_name_the_low_memory_option(monkeypatch, precision, low_memory):
+    """The option does not change the GPU device term, so the device warning does not name it.
+
+    The GPU nonlinear pipeline keeps its full tensors in device memory with
+    or without the option. A hint there would point to an option that does
+    not help.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n = 120
+    need = validation.dense_work_bytes(n, "nonlinear", itemsize=validation.GPU_PRECISION_ITEMSIZE[precision])
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "nonlinear", device="gpu", dtype=precision, low_memory=low_memory)
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages) == 1, messages
+    assert "device memory" in messages[0] and f"{need} bytes" in messages[0]
+    assert "nonlinear_low_memory" not in messages[0]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_gpu_host_warning_names_the_low_memory_option_for_the_default_nonlinear_case(monkeypatch, batch):
+    """The GPU host term names the option for the default nonlinear case only.
+
+    The host term holds one CPU dense case for a case that the GPU hands to
+    the CPU. The option lowers that case from the default count to the
+    low-memory count, so the default warning names the option; with the
+    option on, the warning does not name it again.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n = 120
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    default_cpu = validation.dense_work_bytes(n, "nonlinear", batch=batch)
+    low_cpu = validation.dense_work_bytes(n, "nonlinear", batch=batch, low_memory=True)
+    assert default_cpu > low_cpu
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**15)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + low_cpu - 1)
+    messages = {}
+    for low_memory in (False, True):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32", batch=batch,
+                                          low_memory=low_memory)
+        messages[low_memory] = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages[False]) == 1 and len(messages[True]) == 1, messages
+    assert f"{default_cpu} bytes of one CPU dense case" in messages[False][0]
+    assert messages[False][0].endswith(_LOW_MEMORY_HINT)
+    assert f"{low_cpu} bytes of one CPU dense case" in messages[True][0]
+    assert "nonlinear_low_memory" not in messages[True][0]
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_full_tensor_path_counts_the_default_estimate_without_the_hint(monkeypatch, low_memory):
+    """A nonlinear path that builds the full velocity tensor counts the default estimate.
+
+    A body with a washed tail in ground effect builds the full tensor
+    whatever the option. With ``full_tensor=True`` the CPU check and the
+    GPU host term use the default count, also with the option on, and the
+    warnings do not name the option (it does not lower this solve).
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n = 120
+    default = validation.dense_work_bytes(n, "nonlinear")
+    assert default > validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: default)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "nonlinear", device="cpu", low_memory=low_memory, full_tensor=True)
+    assert _memory_warnings(caught) == []
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: default - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "nonlinear", device="cpu", low_memory=low_memory, full_tensor=True)
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages) == 1, messages
+    assert f"needs about {default} bytes" in messages[0]
+    assert "(11 dense float64 arrays in host memory)" in messages[0]
+    assert "nonlinear_low_memory" not in messages[0]
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**15)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + default - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32", low_memory=low_memory,
+                                      full_tensor=True)
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages) == 1, messages
+    assert f"plus {default} bytes of one CPU dense case" in messages[0]
+    assert "nonlinear_low_memory" not in messages[0]
+
+
+@pytest.mark.parametrize("solver", ["vlm", "linear", "panel3d"])
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_warning_of_the_other_solvers_does_not_name_the_low_memory_option(monkeypatch, solver, low_memory,
+                                                                          batch):
+    """Only the nonlinear lifting line reads the option, so only its warning can name it.
+
+    The CPU dense warning and the GPU host warning of the other solvers do
+    not name the option, also when a caller passes ``low_memory=True``.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n = 120
+    work = validation.dense_work_bytes(n, solver, batch=batch)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: work - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, solver, device="cpu", batch=batch, low_memory=low_memory)
+    cpu_messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(cpu_messages) == 1 and f"{work} bytes" in cpu_messages[0]
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**15)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: validation.GPU_HOST_FIXED_BYTES - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, solver, device="gpu", dtype="float32", batch=batch,
+                                      low_memory=low_memory)
+    host_messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(host_messages) == 1 and "GPU runtime buffers" in host_messages[0]
+    for message in cpu_messages + host_messages:
+        assert "nonlinear_low_memory" not in message, message
+
+
+@pytest.mark.parametrize("solver", ["vlm", "linear"])
+def test_lattice_solve_warning_of_the_other_solvers_does_not_name_the_option(monkeypatch, solver):
+    """A real vlm or linear solve above the limit warns without the low-memory sentence."""
+    solve, n_unknowns, _ = _lattice_solve(solver, True, nonlinear_low_memory=True)
+    work = validation.dense_work_bytes(n_unknowns, solver)
+    result, warned = _run_patched(monkeypatch, work - 1, solve)
+    assert result.converged
+    assert warned and f"{work} bytes" in str(warned[0].message)
+    assert all("nonlinear_low_memory" not in str(w.message) for w in warned)
+
+
+def _auto_device_nonlinear_warnings(monkeypatch, low_memory: bool, device_free: int, host_limit: int) -> list:
+    """Solve the 24-unknown nonlinear case of the review under the auto device; return the memory warnings."""
+    wing = vt.LiftingSurface(name="Wing", semi_span=4.0, n_panels=24,
+                             sections=[vt.WingSection(0.0, 1.5), vt.WingSection(1.0, 0.8)])
+    condition = vt.FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=24, nonlinear_low_memory=low_memory)
+    monkeypatch.setattr(validation, "_free_device_memory", lambda: device_free)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: host_limit)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = vt.analyze(wing, condition=condition, settings=settings)
+    assert result.converged
+    return [str(w.message) for w in _memory_warnings(caught)]
+
+
+def _check_auto_device_hints(monkeypatch) -> None:
+    """Check the memory warnings of the 24-unknown case for both options and both short memories."""
+    big = 10**15
+    for low_memory in (False, True):
+        device_short = _auto_device_nonlinear_warnings(monkeypatch, low_memory, 1, big)
+        assert device_short, low_memory
+        for message in device_short:
+            assert "device memory" in message, message
+            assert "nonlinear_low_memory" not in message, message
+        host_short = _auto_device_nonlinear_warnings(monkeypatch, low_memory, big, 1)
+        assert host_short, low_memory
+        for message in host_short:
+            assert "GPU runtime buffers" in message, message
+            if low_memory:
+                assert "nonlinear_low_memory" not in message, message
+            else:
+                assert message.endswith(_LOW_MEMORY_HINT), message
+
+
+def test_auto_device_nonlinear_case_names_the_option_only_on_the_host_warning(monkeypatch):
+    """Under the auto device with a GPU, the hint is on the host warning, never on the device warning.
+
+    This is the 24-unknown case of the review: the device setting is
+    ``auto``, a GPU is present and the dispatch solves the small case on the
+    CPU. The memory checks then use the GPU branch (device term and host
+    term). The option lowers only the host term (its CPU fallback case), so
+    only the host warning of the default option names it. The GPU is
+    replaced here by the CPU path (the GPU batch returns no result), so the
+    test runs without a GPU; the gpu-marked test below runs the same case on
+    a real device.
+    """
+    from ventorum import gpu
+    from ventorum.solvers.lattice_base import LatticeSolver
+
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(LatticeSolver, "_gpu_batch",
+                        lambda self, *args, **kwargs: (None, "the test solves the case on the cpu"))
+    _check_auto_device_hints(monkeypatch)
+
+
+@pytest.mark.gpu
+def test_auto_device_nonlinear_case_on_a_gpu_names_the_option_only_on_the_host_warning(monkeypatch):
+    """The 24-unknown case of the review on a real GPU under the auto device setting."""
+    from ventorum import gpu
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    old = gpu.get_device()
+    gpu.set_device("auto")
+    try:
+        _check_auto_device_hints(monkeypatch)
+    finally:
+        gpu.set_device(old)
 
 
 def test_gpu_host_term_is_not_in_the_cpu_check(monkeypatch):
@@ -480,7 +884,7 @@ def test_docs_name_the_gpu_host_term_and_the_vlm_cache():
 
 
 def test_docs_gpu_host_term_notes_the_matplotlib_import():
-    """The GPU host constant notes that the largest phase-A peak included the matplotlib import.
+    """The GPU host constant notes that the largest measured peak included the matplotlib import.
 
     A sweep that does not plot no longer imports matplotlib, so the constant
     stays an upper bound for every process and covers a process that plots.
@@ -489,13 +893,14 @@ def test_docs_gpu_host_term_notes_the_matplotlib_import():
 
     page = Path(__file__).resolve().parents[1] / "docs" / "user" / "performance_limits.md"
     text = " ".join(page.read_text(encoding="utf-8").split())
-    assert "280.96 MiB" in text
+    assert f"{validation.GPU_HOST_FIXED_BYTES // 2**20} MiB" in text
+    assert "imported matplotlib" in text
     assert "A sweep that does not plot no longer imports matplotlib" in text
     assert "upper bound for every process" in text
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear", "panel3d"])
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear", "nonlinear_low_memory", "panel3d"])
 def test_estimate_is_at_least_the_measured_slope(solver):
     """The estimate of each solver is at least the measured slope of its peak.
 
@@ -509,6 +914,13 @@ def test_estimate_is_at_least_the_measured_slope(solver):
     count; the tolerance covers that. The compiled kernels allocate their
     outputs inside compiled code, which tracemalloc does not see, so for the
     3D panel method (Numba backend) the measured slope is a lower bound.
+
+    The case ``nonlinear_low_memory`` is the nonlinear lifting line with
+    ``SolverSettings.nonlinear_low_memory=True``. Its slope is checked
+    against the n-squared count of its estimate
+    (:data:`ventorum.utils.validation.NONLINEAR_LOW_MEMORY_MATRICES`: the
+    Jacobian and its LU copy); the block and state terms of its estimate are
+    linear in n, and their part of the pair slope is inside the tolerance.
     """
     import os
     import subprocess
@@ -529,7 +941,10 @@ def test_estimate_is_at_least_the_measured_slope(solver):
     n_large, peak_large = measure(large)
     assert n_large > n_small
     slope = (peak_large - peak_small) / (n_large**2 - n_small**2)
-    estimate = 8 * validation.DENSE_WORK_MATRICES[solver]
+    if solver == "nonlinear_low_memory":
+        estimate = 8 * validation.NONLINEAR_LOW_MEMORY_MATRICES
+    else:
+        estimate = 8 * validation.DENSE_WORK_MATRICES[solver]
     assert slope <= 1.01 * estimate, f"{slope:.2f} B/n^2 above the estimate {estimate} B/n^2"
 
 
@@ -545,6 +960,9 @@ from ventorum.solvers.factory import make_solver
 solver_name = {solver!r}
 target = {target!r}
 condition = vt.FlightCondition(V_inf=30.0, alpha=0.02)
+low_memory = solver_name == "nonlinear_low_memory"
+if low_memory:
+    solver_name = "nonlinear"
 
 
 def wing(count):
@@ -567,7 +985,8 @@ if solver_name == "panel3d":
         return solver.solve(surface, condition, settings)
     n = None
 else:
-    settings = vt.SolverSettings(n_panels=target, n_chord=1, use_symmetry=True, max_iterations=5)
+    settings = vt.SolverSettings(n_panels=target, n_chord=1, use_symmetry=True, max_iterations=5,
+                                 nonlinear_low_memory=low_memory)
     aircraft = vt.Aircraft(surfaces=[wing(target)])
     aircraft.compute_reference_values()
     solver = make_solver(solver_name)
