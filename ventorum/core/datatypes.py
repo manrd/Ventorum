@@ -494,12 +494,17 @@ class TabulatedAirfoil:
         return out if np.ndim(alpha) else bool(out)
 
     def two_solution_rating_at(self, alpha: float | np.ndarray) -> str | None:
-        """Return the worst two-solution rating of the interval ends that hold *alpha* [rad].
+        """Return the worst two-solution rating of the PCHIP stencil that holds *alpha* [rad].
 
-        The table clamps a lookup outside its range to the end value, so the
-        nearest angle (the first or the last) counts there. A read exactly at
-        a knot counts that knot and the interval above it (not the interval
-        below). None when the polar has no two-solution flag near *alpha*.
+        The shape-preserving cubic (PCHIP) slope at knot k uses the values
+        at knots k-1, k and k+1. Its cubic on the interval [a_k, a_{k+1}]
+        thus uses the values at knots k-1, k, k+1 and k+2. A flagged point
+        flags every interval whose PCHIP interpolation uses it.
+
+        The table clamps a lookup outside its range to the end value, so
+        only the nearest end knot counts there. A read exactly at a knot
+        uses the interval above it (knots k-1 to k+2, not the interval
+        below). None when the polar has no two-solution flag in the stencil.
 
         Parameters
         ----------
@@ -509,23 +514,43 @@ class TabulatedAirfoil:
         Returns
         -------
         str or None
-            The worst rating (see :data:`TRUST_RATING_ORDER`) of the ends
-            of the interval that holds *alpha*, or None.
+            The worst rating (see :data:`TRUST_RATING_ORDER`) of the knots
+            of the PCHIP stencil of *alpha*, or None.
         """
         a = self._prepare_arrays()[0]
         ratings = self._prepared_two_solution
         if ratings is None or a.size == 0:
             return None
+        n = a.size
+        if np.ndim(alpha) == 0:
+            k = int(np.searchsorted(a, float(alpha), side="right")) - 1
+            if k < 0:
+                return ratings[0]
+            if k >= n - 1:
+                return ratings[n - 1]
+            best = None
+            for e in range(max(k - 1, 0), min(k + 3, n)):
+                value = ratings[e]
+                if value is not None and (best is None or _rating_rank(value) < _rating_rank(best)):
+                    best = value
+            return best
         x = np.asarray(alpha, dtype=float)
         j = np.searchsorted(a, x, side="right") - 1
         out = np.full(x.shape, None, dtype=object)
         for flat in range(x.size):
             k = int(j.flat[flat])
-            ends = [e for e in (k, k + 1) if 0 <= e < a.size]
-            values = [ratings[e] for e in ends if ratings[e] is not None]
-            if values:
-                out.flat[flat] = min(values, key=_rating_rank)
-        return out if np.ndim(alpha) else out.item()
+            if k < 0:
+                values = (ratings[0],)
+            elif k >= n - 1:
+                values = (ratings[n - 1],)
+            else:
+                values = (ratings[e] for e in range(max(k - 1, 0), min(k + 3, n)))
+            best = None
+            for value in values:
+                if value is not None and (best is None or _rating_rank(value) < _rating_rank(best)):
+                    best = value
+            out.flat[flat] = best
+        return out
 
     def two_solution_angles(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Return the flagged angles of the table and their ratings.
@@ -1844,9 +1869,10 @@ class SolverSettings:
         If True, the 3D panel time march adds the Froude-Krylov load of a
         uniform gust, ``rho V dw/dt`` [N] at the volume centroid of the body
         (with its moment). False (default) omits it, so the results do not
-        change. It applies only to a gust that is uniform in space: a
-        spatial gust adds a trust note. The volume integral uses the closed
-        mesh of the current pose (the mean mesh when no control moves).
+        change. It applies to uniform gusts only; a spatially varying gust
+        field skips the term and adds a trust note. The volume integral
+        uses the closed mesh of the current pose (the mean mesh when no
+        control moves).
         The other solvers ignore it.
     asymmetric_seed : float
         Left-right part of the start state of a seeded solve, in [0, 1)

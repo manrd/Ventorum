@@ -4903,8 +4903,10 @@ def _evaluate_aerodynamic_trust_case(
     penalties["polar_range"] = range_pen
 
     # 3b2. Two converged solutions at a closed sharp edge of a section polar -----------------
-    # Same strength as a gap read of the rule above: the fraction of span or of absolute
-    # lift that reads a load which depends on the start route of its source. The polar
+    # Any strip that reads a flagged interval lowers the rating one band (see the
+    # composite score below). An UNRELIABLE-level read also adds the strength of a
+    # gap read of the rule above: the fraction of span or of absolute lift that
+    # reads a load which depends on the start route of its source. The polar
     # entry is set by the viscous coupling (see _StripPolars.two_solution_note).
     two = None if polar is None else polar.get("two_solution")
     if two is not None:
@@ -5165,6 +5167,10 @@ def _evaluate_aerodynamic_trust_case(
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))
     cap_score = max(0.0, 1.0 - cap_penalty)
+    # The same cap without the UNRELIABLE-level two-solution penalty: the cap of a
+    # lower-level flag on the same strips (see the composite score below).
+    cap_score_two_soft = max(0.0, 1.0 - min(1.0, sum(
+        value for key, value in penalties.items() if key != "polar_two_solution")))
     model = None if body_only else (_error_model_outcome(
         solver, AR, _model_sweep(solver, sweep_deg, notes), taper, n_chord,
         n_panels if n_span is None else n_span,
@@ -5189,11 +5195,27 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
-    if two is not None and int(two.get("soft_reads", 0)) > 0:
-        # A flag below the UNRELIABLE level lowers the rating one step.
-        score = _lower_rating_one_step(score, penalties, "two_solution_rating")
+    soft_score = score  # the score without the UNRELIABLE-level penalty
+    if two is not None and (int(two.get("flagged_reads", two.get("soft_reads", 0))) > 0
+                            or float(two.get("hard_span", 0.0)) > 0.0
+                            or float(two.get("hard_lift", 0.0)) > 0.0):
+        # Any strip that reads a flagged interval lowers the rating one band. The
+        # UNRELIABLE-level penalty can take a LOW score below the LOW limit, where
+        # the one-band drop keeps it, while a lower-level flag on the same strips
+        # drops to 0. Drop the score with and without that penalty and keep the
+        # smaller result, so that a worse flag never gives a higher score (and
+        # never narrower uncertainty bands). The reverse-flow drop below has the
+        # same effect, so it also runs on both scores. The field records the
+        # score change.
+        soft_score = _lower_rating_one_step(min(model_score, cap_score_two_soft), {}, "two_solution_rating")
+        lowered = min(_lower_rating_one_step(score, {}, "two_solution_rating"), soft_score)
+        if lowered < score:
+            penalties["two_solution_rating"] = score - lowered
+        score = lowered
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)
+        soft_score = _pressure_kutta_note_score(soft_score, {})
+    score = min(score, soft_score)
     # Body incidence (owner rule; no viscous cross-flow force, Allen and Perkins 1951).
     incidences = _body_incidences(mesh_stats, condition) if solver in ("panel3d", "3dp") else []
     inclined = []

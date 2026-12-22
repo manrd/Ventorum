@@ -22,7 +22,13 @@ from ventorum.panel2d import coupling, vii, viscous
 from ventorum.panel2d.solver import panel_layout
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import as_aircraft
-from ventorum.solvers.panel3d import _BACKEND_OPTIONS, _auto_cpu_backend, _option, _panel_section_polygons
+from ventorum.solvers.panel3d import (
+    _BACKEND_OPTIONS,
+    _auto_cpu_backend,
+    _max_onset_speed,
+    _option,
+    _panel_section_polygons,
+)
 from ventorum.viscous.alpha_correction import (
     REFINEMENT_FLOOR_PANEL,
     _PanelCoupling,
@@ -46,6 +52,25 @@ _PRESSURE_AITKEN_UPPER = 5.0
 # screen on a swept rectangular wing at 2 deg only set these limits.
 # Convergence can fail inside them at other incidences and on finer grids.
 _SWEEP_RANGE_DEG = (-5.0, 20.0)
+# Note of a V2 result with body rates, or with a rolling or yawing moment of
+# the profile-drag force (sideslip or an asymmetric aircraft). The pressure moments come from a field
+# with the displacement sources, so they hold part of the profile drag as form
+# drag; the profile-drag force holds all of it (friction and form drag).
+# Measured on the AR 4 closed NACA 0012 wing (2 x 20 panels, 4 deg, Re 1e6):
+# the near-field pressure drag exceeds the Trefftz drag by 6.57e-4, against
+# -1.26e-4 for the inviscid solve on the same mesh, so 7.8e-4 (11.7 % of CDp)
+# is form drag in the pressure field. The pressure part of dCn/dr moves from
+# +6.1e-6 (inviscid) to -5.9e-6 per rad/s, 5.9 % of the total -2.0e-4; the
+# form-drag fraction of the profile-force part is 11.3 % of the total.
+_RATE_FORM_DRAG_NOTE = (
+    "V2 adds the moments of the strip profile-drag force to the pressure moments. "
+    "The pressure field already holds part of the profile drag as form drag (about 12 % of CDp on an "
+    "AR 4 NACA 0012 test wing at 4 deg). The moments can thus count that part twice: up to "
+    "about 6 to 12 % of the yaw damping Cn_r on that wing, and a similar part of Cn in sideslip."
+)
+# Smallest rolling or yawing moment coefficient [-] of the profile-drag force
+# that gives the note. A symmetric case has round-off only (below 1e-15).
+_LATERAL_PROFILE_MOMENT_FLOOR = 1e-10
 
 
 def _check_sweep(surface):
@@ -157,6 +182,15 @@ class _Strip:
             None in free air. The line is the intersection of the ground
             plane with the section plane: ``n . x = offset``, with the
             normal and the offset in chord units of the clean section.
+            A section plane parallel to the ground (a vertical fin, an
+            end plate or a 90 deg winglet) has no ground line; the strip
+            keeps ground_line None and the layer receives the ground
+            through the 3D response. The ground line sets the direction
+            of the section wake in ground effect (see :meth:`setup`) and
+            the clearance of the swept normal-section start. A strip
+            without a line keeps the free-air wake rule. The wake
+            direction sets only the reported wake coordinates; the wake
+            lengths and the source response do not depend on it.
         """
         if ground is None:
             self.ground_line = None
@@ -166,7 +200,8 @@ class _Strip:
         projected = np.array([normal @ self.axes[0], normal @ self.axes[1]])
         norm = np.hypot(*projected)
         if norm < 1e-12:
-            raise InputError("The ground plane has no normal in this 2D section plane.")
+            self.ground_line = None
+            return
         self.ground_line = (
             projected / norm,
             float((offset - normal @ self.origin) / (self.chord * norm)),
@@ -209,6 +244,33 @@ class _Strip:
         except InputError:
             return None
         return vii.CaseSetup(system, re, ncrit, xtr)
+
+    def in_plane_onset(self, condition):
+        """Return the onset in the section plane of the strip, divided by V_inf [-].
+
+        Without body rates the onset is the free stream. With body rates it
+        is the rotation onset of the steady panel solution at the strip
+        quarter chord (``onset_ratio``). The norm of the result is the
+        in-plane speed ratio of the strip: the layer sees this stream, and
+        its wake recovers to it.
+
+        Parameters
+        ----------
+        condition : FlightCondition
+            Flight condition; ``alpha`` and ``beta`` [rad] give the free
+            stream when the strip has no rotation onset.
+
+        Returns
+        -------
+        numpy.ndarray
+            Onset components along the chord direction and the section
+            normal [-], shape (2,).
+        """
+        if self.onset_ratio is None:
+            return self.axes @ freestream_direction(condition.alpha, condition.beta)
+        # The rotation onset of the steady panel solution at this strip
+        # (quasi-steady, about the moment reference point).
+        return self.axes @ self.onset_ratio
 
     def bind(self, response, subdivisions=1):
         """Map the local response [-] to the layer stations.
@@ -284,15 +346,11 @@ class _Strip:
         # adds its new sources. The other strips retain their influence.
         base = field[self.ids] - self.block @ source[self.ids]
         n = self.n_skin
-        if self.onset_ratio is None:
-            direction = self.axes @ freestream_direction(condition.alpha, condition.beta)
-        else:
-            # The rotation onset of the steady panel solution at this strip
-            # (quasi-steady, about the moment reference point).
-            direction = self.axes @ self.onset_ratio
+        direction = self.in_plane_onset(condition)
         alpha = np.degrees(np.arctan2(direction[1], direction[0]))
+        # In free air the panel wake sources lie along the body x axis, with
+        # and without body rates.
         axis = self.axes[:, 0]
-        speed = np.hypot(*direction)
         if self.ground_line is not None:
             # The steady panel wake follows the free stream in ground effect,
             # projected into this section plane. It does not depend on the
@@ -301,10 +359,6 @@ class _Strip:
             free_speed = np.hypot(*free)
             if free_speed > 0:
                 axis = free / free_speed
-        elif self.onset_ratio is not None and speed > 0:
-            # The section wake follows the local onset when the rotation
-            # turns it away from the chord.
-            axis = direction / speed
         wake = self.section[0] + self.wake_s[:, None] * axis
         system = coupling.CouplingSystem(
             alpha=alpha, nodes=self.section, nodes_ref=self.section, layout=self.layout,
@@ -314,10 +368,12 @@ class _Strip:
             chord_ref=self.chord, e_drag=direction, e_lift=np.array([-direction[1], direction[0]]),
             ground=False, x_ref=(0.25 * self.chord, 0.0),
         )
+        # The edge speeds and the boundary-condition field are normalised by
+        # V_inf. The chord Reynolds number of V_inf is thus the consistent
+        # one: Re_theta = (u_e / V_inf) theta Re_inf / c = u_e theta / nu.
+        # The local onset speed enters through the edge speeds; do not
+        # multiply the Reynolds number by the onset ratio again.
         re = strip_reynolds_number(condition, self.chord)
-        if self.onset_ratio is not None:
-            # The local onset speed of a rotating aircraft (as in V1).
-            re *= float(np.linalg.norm(self.onset_ratio))
         return vii.CaseSetup(system, re, ncrit, xtr, base_drag=self.base_drag)
 
 
@@ -588,9 +644,98 @@ def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation, fiel
     return source, field, layers, history, backtracks
 
 
-def _diagnostics(row, setup, result, field):
-    """Report layer data in SI units and retain the wake and resolution checks."""
+def _local_wake_drag(theta, H, ue, chord, speed_ratio):
+    """Return the Squire and Young wake drag of a strip on the free-stream dynamic pressure [-].
+
+    H. B. Squire and A. D. Young (1938, ARC R&M 1838, eq. 18) give the
+    profile drag of a section in a stream of speed U as
+    ``2 theta (u_e / U)^((H + 5) / 2) / c``. For a strip in a local stream
+    ``s V_inf`` the wake recovers to ``s V_inf``. The drag coefficient on
+    the free-stream dynamic pressure thus has the factor ``s^2`` and the
+    edge speed ratio ``u_e / (s V_inf)``. The V2 layer stores the edge
+    speed divided by V_inf. The operation order gives the 2D expression of
+    :func:`ventorum.panel2d.vii.case_outputs` bit for bit at ``s = 1``.
+
+    Parameters
+    ----------
+    theta : float
+        Momentum thickness at the wake end [m].
+    H : float
+        Shape factor at the wake end [-].
+    ue : float
+        Edge speed at the wake end divided by V_inf [-].
+    chord : float
+        Strip chord [m].
+    speed_ratio : float
+        Local onset speed divided by V_inf [-].
+
+    Returns
+    -------
+    float
+        Profile drag coefficient on the free-stream dynamic pressure [-].
+    """
+    return float(2.0 * theta * (ue / speed_ratio) ** (0.5 * (H + 5.0)) / chord
+                 * (speed_ratio * speed_ratio))
+
+
+def _strip_profile_drag(theta, H, ue, chord, speed_ratio, te_gap):
+    """Return the profile drag of a strip, with its base drag, on the free-stream dynamic pressure [-].
+
+    The wake part is the Squire and Young (1938) drag of
+    :func:`_local_wake_drag`. A blunt edge (``te_gap > 0``) adds the base
+    drag of S. F. Hoerner (1965, chapter III), as applied by F. Grasso
+    (2014, AIAA 2014-0168, eq. 1; see :func:`ventorum.panel2d.vii._base_drag`).
+    That relation is local: it takes the wake drag of the section in its own
+    stream ``s V_inf``. It therefore receives the wake drag on the local
+    dynamic pressure (the value on the free-stream dynamic pressure divided
+    by ``s^2``), and its result gets the factor ``s^2``. At ``s = 1`` this is
+    the 2D drag of :func:`ventorum.panel2d.vii.case_outputs` bit for bit.
+
+    Parameters
+    ----------
+    theta : float
+        Momentum thickness at the wake end [m].
+    H : float
+        Shape factor at the wake end [-].
+    ue : float
+        Edge speed at the wake end divided by V_inf [-].
+    chord : float
+        Strip chord [m].
+    speed_ratio : float
+        In-plane onset speed divided by V_inf [-].
+    te_gap : float
+        Trailing-edge gap normal to the edge bisector [m]. Zero for a sharp
+        edge or without the base-drag option.
+
+    Returns
+    -------
+    float
+        Profile drag coefficient on the free-stream dynamic pressure [-].
+    """
+    drag = _local_wake_drag(theta, H, ue, chord, speed_ratio)
+    if te_gap > 0.0:
+        dynamic = speed_ratio * speed_ratio
+        drag += dynamic * vii._base_drag(te_gap, chord, drag / dynamic)
+    return float(drag)
+
+
+def _diagnostics(row, setup, result, field, condition):
+    """Report layer data in SI units and retain the wake and resolution checks.
+
+    The strip profile drag is the Squire and Young (1938) wake drag in the
+    in-plane stream of the strip (:func:`_strip_profile_drag` with the speed
+    ratio of :meth:`_Strip.in_plane_onset`), with and without body rates.
+    One rule in both paths keeps the drag continuous at zero rate. The
+    optional base drag of a blunt edge is referred to the same stream.
+    """
     data = viscous.row_from_result(setup, result, setup.sys.alpha)
+    if result.converged:
+        # Squire and Young (1938) wake drag in the in-plane stream of the strip.
+        speed_ratio = float(np.hypot(*row.in_plane_onset(condition)))
+        wake = data["wake"]
+        data["Cd"] = _strip_profile_drag(float(wake["theta"][-1]), float(wake["H"][-1]),
+                                         float(wake["ue"][-1]), row.chord, speed_ratio,
+                                         setup.sys.te_gap if setup.base_drag else 0.0)
     # The section layer uses a projection of the 3D edge velocity. Its
     # square and its line integral cannot give the 3D pressure or loads.
     for key in ("Cp", "Cl_circulation", "Cd_pressure", "Cl_pressure"):
@@ -665,6 +810,7 @@ class _StripCoupling(_PanelCoupling):
         self.operator = None
         self.operator_key = None
         self.panel_solver = None
+        self.auto_backend = False
 
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Build the V1 cut sections without a polar target or angle response."""
@@ -719,7 +865,8 @@ class _StripCoupling(_PanelCoupling):
                 row.bind(self.operator.response, int(np.ceil(2 * _MIN_INTERVALS / len(clean))))
         # The rotation onset of the steady panel solution at the strip
         # quarter chords, as a ratio of the free-stream speed. It turns the
-        # section incidence and sets the local Reynolds number.
+        # section incidence and sets the in-plane speed of the strip (the
+        # wake recovery speed); the strip Reynolds number stays that of V_inf.
         if has_rates(condition):
             onset = solver._condition_velocity(condition, self.lattice.qc_mid[self.strips]) / condition.V_inf
         else:
@@ -752,7 +899,7 @@ class _StripCoupling(_PanelCoupling):
                 kutta_state.pop("last", None)
             if "last" not in kutta_state:
                 history.append(np.inf)
-        data = [_diagnostics(row, *layer, field) for row, layer in zip(self.rows, layers)]
+        data = [_diagnostics(row, *layer, field, condition) for row, layer in zip(self.rows, layers)]
         if len(data) != len(self.rows):
             reason = "The pressure Kutta condition did not close."
             data = [dict(wake_join=False, converged=False, reason=reason, Cd=np.nan, Cd_friction=np.nan,
@@ -766,7 +913,20 @@ class _StripCoupling(_PanelCoupling):
         return self.operator.result(condition, source * condition.V_inf, kutta_state.get("last"))
 
     def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance):
-        """Add the Squire-Young profile drag once and keep pressure moments."""
+        """Add the Squire-Young profile drag once, with its force and moment.
+
+        The strip profile drag follows H. B. Squire and A. D. Young (1938,
+        ARC R&M 1838, eq. 18) in the in-plane stream of each strip (see
+        :func:`_local_wake_drag`). The profile-drag force of each strip acts
+        at its quarter chord along the local onset (the free stream without
+        body rates). Its moment about the reference point is added to the
+        pressure moments, with the axes and the moment convention of the V1
+        panel coupling (Katz and Plotkin 2001, chapter 12, as in
+        :meth:`ventorum.viscous.alpha_correction._PanelCoupling.finish_result`).
+        The same rule applies with and without body rates, so the loads are
+        continuous at zero rate. Without rates the force is along the drag
+        axis, so it adds to ``CDp`` only, not to ``CL`` or ``CY``.
+        """
         data, history, backtracks, separation, kutta, refinement = self.states[id(result.condition)]
         d, totals = result.details, result.totals
         result.solver_type = "viscous_panel3d"
@@ -774,6 +934,7 @@ class _StripCoupling(_PanelCoupling):
         result.residual_history = history.copy()
         result.converged = bool(history[-1] < self.tol)
         notes = [*d["notes"], "V2 assumes attached strip flow. It omits spanwise layer transport and crossflow transition."]
+        form_drag_note_at = len(notes)
         for i, row in zip(self.strips, data):
             if not row["wake_join"]:
                 notes.append(f"Strip {i} has no valid sharp wake join. {row['reason']}")
@@ -801,7 +962,41 @@ class _StripCoupling(_PanelCoupling):
             sw.Cd_profile = cd[surf.strips]
             for row, cl, cm in zip(full[surf.strips], sw.Cl, sw.Cm_section):
                 row.update(Cl=cl, Cm=cm)
-        totals.CDp = float(self.area @ cd / aircraft.S_ref)
+        # One rule with and without body rates, as in the V1 panel coupling:
+        # the profile force acts at the strip quarter chord along the local
+        # onset (the free stream without rates). Its moment about the
+        # reference point uses the AVL convention (Cl > 0 right wing down,
+        # Cm > 0 nose up, Cn > 0 nose right).
+        condition = result.condition
+        rates = has_rates(condition)
+        drag_dir = freestream_direction(condition.alpha, condition.beta)
+        profile_direction = drag_dir[None, :]
+        if rates:
+            onset = solver._condition_velocity(condition, self.lattice.qc_mid)
+            speed = np.linalg.norm(onset, axis=1)
+            profile_direction = onset / speed[:, None]
+        # cd is already on the free-stream dynamic pressure (see
+        # _local_wake_drag), so no local dynamic pressure ratio enters.
+        profile_force = (self.area * cd)[:, None] * profile_direction
+        arm = self.lattice.qc_mid - np.asarray(solver.ref_point, dtype=float)[None, :]
+        moment = np.sum(np.cross(arm, profile_force), axis=0) / aircraft.S_ref
+        totals.Cl -= moment[0] / aircraft.b_ref
+        totals.Cm += moment[1] / aircraft.c_ref
+        totals.Cn -= moment[2] / aircraft.b_ref
+        if rates or max(abs(moment[0]), abs(moment[2])) / aircraft.b_ref > _LATERAL_PROFILE_MOMENT_FLOOR:
+            notes.insert(form_drag_note_at, _RATE_FORM_DRAG_NOTE)
+        if rates:
+            totals.CDp = float(np.sum(profile_force @ drag_dir) / aircraft.S_ref)
+            # A drag force along the local onset can also have lift and side
+            # components in the wind axes. Without rates both are zero.
+            lift_axis = np.array([-np.sin(condition.alpha), 0.0, np.cos(condition.alpha)])
+            side_axis = np.cross(lift_axis, drag_dir)
+            totals.CL += float(np.sum(profile_force @ lift_axis) / aircraft.S_ref)
+            totals.CY += float(np.sum(profile_force @ side_axis) / aircraft.S_ref)
+            if totals.CDi > 1e-12:
+                totals.e = totals.CL**2 / (np.pi * totals.AR * totals.CDi)
+        else:
+            totals.CDp = float(self.area @ cd / aircraft.S_ref)
         totals.CD_total = totals.CDi + totals.CDp
         d.update(notes=notes, coupling="v2_strip_ibl", strip_area=self.area.copy(), source_backtracks=backtracks,
                  strip_ibl=full, cd_profile=cd, CD_friction=float(self.area @ friction / aircraft.S_ref),
@@ -813,21 +1008,29 @@ class _StripCoupling(_PanelCoupling):
                 + d["dispatch"]["reason"]
             )
         else:
+            reason = d["dispatch"]["reason"]
+            if self.auto_backend:
+                # The user kept panel_backend="auto"; name it in the reason.
+                label = f"panel_backend setting is {_auto_cpu_backend()[0]}"
+                if reason.startswith(label):
+                    reason = "panel_backend setting is auto; V2 keeps the CPU for auto" + reason[len(label):]
             d["dispatch"]["reason"] = (
                 "V2 uses CPU float64 because the strip layers and the field updates run on the host. "
-                + d["dispatch"]["reason"]
+                + reason
             )
         totals.trust = trust.evaluate_aerodynamic_trust(
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
             CL=totals.CL, CDi=totals.CDi, CD_total=totals.CD_total, converged=result.converged,
             n_panels=main_n_span, solver_type=result.solver_type, n_chord=d["panel"]["n_chord"],
-            h_over_c=h_min_over_c,
+            h_over_c=h_min_over_c, te_clearance=te_clearance,
             mesh_stats=geometry.mesh_stats, notes=notes, CD_nearfield=totals.CDi_nearfield,
             n_span=min(len(right) for right, _ in geometry.strip_maps), CY=totals.CY,
             CY_farfield=totals.CY_farfield, Cn_trefftz=totals.Cn_trefftz, CDp=totals.CDp,
             Cl=totals.Cl, Cm=totals.Cm, Cn=totals.Cn,
             kutta="pressure" if kutta is not None else "morino",
             kutta_residual=d["panel_result"].kutta_residual,
+            reverse_flow_strips=d["panel_result"].reverse_flow_strips,
+            local_speed_max=_max_onset_speed(result.condition, solver),
         )
         _separation_trust(totals, open_tail)
         _record_refinement(result, refinement, REFINEMENT_FLOOR_PANEL)
@@ -842,7 +1045,7 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
     *base_drag* adds the base pressure loss of a blunt trailing edge to the
     profile drag of each strip (Hoerner 1965, as applied by Grasso 2014; see
     :func:`ventorum.panel2d.vii._base_drag`). It changes the reported drag
-    only, not the solution. The public ``solve_viscous`` does not expose it
+    and the moments of the profile-drag force, not the layer solution. The public ``solve_viscous`` does not expose it
     while the public panel mesh always closes an open trailing edge.
     """
     if not isinstance(base_drag, (bool, np.bool_)):
@@ -862,12 +1065,18 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
         for sec in surf.sections:
             if sec.shape is None:
                 raise InputError(f"V2 needs a section shape on surface {surf.name}.")
-    if _option(settings, "panel_backend", "auto", _BACKEND_OPTIONS) == "auto":
+    from ventorum import gpu
+
+    requested = _option(settings, "panel_backend", "auto", _BACKEND_OPTIONS)
+    if requested == "auto" and gpu.get_device() != "gpu":
         # The strip layers and the field updates run on the host. The automatic
-        # device choice keeps the CPU (see the dispatch reason).
+        # device choice keeps the CPU (see the dispatch reason). An explicit
+        # global gpu device setting is followed, as the steady panel solve does.
         settings = replace(settings, panel_backend=_auto_cpu_backend()[0])
     solver = make_solver("panel3d")
-    solver._viscous_coupling = _StripCoupling(ncrit, tuple(xtr), max_iter, tol, relaxation, base_drag)
+    coupling = _StripCoupling(ncrit, tuple(xtr), max_iter, tol, relaxation, base_drag)
+    coupling.auto_backend = requested == "auto"
+    solver._viscous_coupling = coupling
     try:
         return solver.solve(aircraft, cases[0] if single else cases, settings)
     finally:

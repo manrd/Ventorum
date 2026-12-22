@@ -423,20 +423,42 @@ or a crossflow transition prediction on a finite wing.
 
 Integrate the final pressure over the whole body, including tip caps,
 for lift and moments. Use the final doublet jumps for Trefftz drag.
-With $e$ the last viscous wake station and $S_j$ [m²] the planform
-area of strip $j$, the Squire and Young estimate gives
+With $e$ the last viscous wake station, $S_j$ [m²] the planform area
+of strip $j$ and $u_e$ the wake-end edge speed divided by $V_\infty$,
+the Squire and Young (1938, eq. 18) estimate in the local stream of the
+strip gives
 
 ```{math}
-c_{d,j}=\frac{2\theta_e}{c_j}u_e^{(H_e+5)/2},\qquad
+s_j=\frac{|\mathbf V_{\rm loc,plane}|}{V_\infty},\qquad
+c_{d,j}=\frac{2\theta_e}{c_j}\,s_j^2\left(\frac{u_{e}}{s_j}\right)^{(H_e+5)/2},\qquad
 C_{D_p}=\frac{\sum_j S_j c_{d,j}}{S_{\rm ref}},\qquad
-C_D=C_{D_i}^{\rm Trefftz}+C_{D_p}.
+C_D=C_{D_i}^{\rm Trefftz}+C_{D_p},
 ```
 
-This estimate assumes that each strip wake recovers independently
-to the free stream. It includes the loss from skin friction. Keep the
-friction and near-field pressure drag as separate diagnostics. V2 adds
-no polar force or moment. Use the pressure force to transfer the
-pressure moment to another reference point.
+with $|\mathbf V_{\rm loc,plane}|$ [m/s] the onset speed in the section
+plane of the strip: the projection of the free stream without body
+rates, and of the local onset with them. Without body rates $s_j=1$ on a
+planar strip at zero sideslip, $s_j=\cos\beta$ on a planar strip at
+sideslip $\beta$, and $s_j<1$ at incidence on a strip with dihedral or on
+a fin. The factor $s_j^2$ refers the drag to the free-stream dynamic
+pressure and the edge speed ratio is the local one. The estimate assumes
+that each strip wake recovers independently to its in-plane stream. It
+includes the loss from skin friction. Keep the friction and near-field
+pressure drag as separate diagnostics.
+
+The profile-drag force of each strip acts at its quarter chord along the
+local onset (the free stream without body rates), with coefficient
+$c_{d,j}$ on the free-stream dynamic pressure. Its moment about the
+reference point is added to the pressure moments $C_l$, $C_m$ and $C_n$
+with the AVL convention (Katz and Plotkin, 2001, chapter 12, as in the V1
+panel coupling). The same rule applies with and without body rates, so
+the loads are continuous at zero rate. Without body rates the force is
+along the drag axis and enters $C_{D_p}$ only. With body rates its
+projection on the free-stream drag
+axis gives $C_{D_p}$ (see {math}`C_{D_p}` above), and its lift and side
+components enter $C_L$ and $C_Y$. To transfer the moments to another
+reference point, use the pressure force and the profile-drag force at the
+strip quarter chords.
 
 ### Separation and reattachment on a strip
 
@@ -471,9 +493,18 @@ o_s=\frac{o-\mathbf k\cdot\mathbf x_0}{c\,|\cdot|},
 ```
 
 with $c$ [m] the strip chord and $\mathbf x_0$ [m] the origin of the clean
-section frame. The distance of a point to this line is its true distance to
-the ground plane divided by $\cos\gamma_g$, where $\gamma_g$ is the angle
-between the span axis and the ground plane. The body and the wake operators
+section frame. A section plane parallel to the ground (for example a
+vertical fin or an end plate) has no ground line; the strip keeps no line
+and the layer receives the ground through the 3D response. The ground line
+sets the direction of the section wake in ground effect (the projected free
+stream, see Body rates) and the clearance of the swept normal-section
+start. A strip without a line keeps the free-air wake rule: the body x axis
+projected on the section plane, with and without body rates. The wake direction sets only the reported
+wake coordinates of the layer; the wake lengths and the strip source
+response do not depend on it. The distance of a point to this
+line is its true distance to the ground plane divided by $\cos\gamma_g$,
+where $\gamma_g$ is the angle between the span axis and the ground plane.
+The body and the wake operators
 use the ground images of the steady path: equal source and doublet
 strengths on reflected panels, with the images of the mirror panels on a
 half mesh. The wake follows the free stream on the ground, and the axial
@@ -495,18 +526,47 @@ Hoerner (1965), as applied by Grasso (2014, eq. 1),
 c_{d,\text{base}}=0.135\left(\frac{g}{c}\right)^{4/3}c_{d,\text{wake}}^{-1/3},
 ```
 
-adds to the Squire-Young drag of each strip. It changes only the reported
-drag, not the solution. It is off by default.
+adds to the Squire-Young drag of each strip. The relation is local, as
+the Squire-Young drag is: it takes the wake drag of the strip in its
+in-plane stream, $c_{d,j}/s_j^2$, and its result gets the factor
+$s_j^2$ on the free-stream dynamic pressure. It changes only the reported
+drag and the moment of the profile-drag force, not the solution. It is
+off by default.
 
 Body rates. The onset at a point $\mathbf x$ [m] is
 $\mathbf V=\mathbf V_\infty-\boldsymbol\Omega\times(\mathbf x-\mathbf x_{\rm ref})$
 [m/s] (quasi-steady), with $\mathbf x_{\rm ref}$ [m] the moment reference
 point. The section incidence and the normal start use the projection of
-$\mathbf V$ on the section plane. The Reynolds number uses $|\mathbf V|$
-instead of $V_\infty$. In free air the wake direction follows the local
-onset when it turns away from the chord. In ground effect it keeps the
-free-stream direction of the steady wake, which does not depend on the
-rates. With zero rates the result is bit for bit the unrated result.
+$\mathbf V$ on the section plane. The layer uses the chord Reynolds
+number of $V_\infty$, $\rho V_\infty c/\mu$; the local onset speed enters
+through the strip edge speeds, which are divided by $V_\infty$ (see
+{math}`s_j` above). The profile-drag force and moment follow the local
+onset (see [Wing loads](#wing-loads)). The body rates do not turn the
+section wake: in free air it follows the body x axis, where the panel
+solver puts the wake sources, and in ground effect the free-stream
+direction of the steady wake. With zero rates the result is
+bit for bit the unrated result.
+
+Form drag in the moments. The pressure moments come from a field with the
+displacement sources. They thus already hold part of the profile drag as
+form drag, while the added profile-drag force holds the full Squire-Young
+drag (friction and form drag). The profile-drag moments can count that
+part twice. On the AR 4 closed NACA 0012 wing (2 x 20 panels, 4 deg,
+$Re=10^6$) the near-field pressure drag of V2 exceeds the Trefftz drag by
+$6.57\times10^{-4}$, against $-1.26\times10^{-4}$ for the inviscid solve
+on the same mesh: about $7.8\times10^{-4}$, or 11.7 % of $C_{D_p}$, is
+form drag in the pressure field. The pressure part of the yaw damping
+$\partial C_n/\partial r$ moves from $+6.1\times10^{-6}$ (inviscid) to
+$-5.9\times10^{-6}$ per rad/s, against the total $-2.0\times10^{-4}$. The
+double count is thus about 6 to 12 % of $C_{n_r}$ on that wing: 5.9 % from
+the change of the pressure part, and 11.3 % from the form-drag fraction of
+the profile-force part. The
+same rule adds the profile-drag moments without rates (for example the
+profile part of $C_n$ in sideslip), so these moments can count the same
+part twice. A V2 result carries a note that states this when it has body
+rates, or when the profile-drag force gives a rolling or yawing moment
+(sideslip or an asymmetric aircraft). A later refinement can add only the drag in excess of the
+strip near-field pressure drag.
 
 ## Parasite-drag build-up
 
@@ -645,7 +705,7 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
 - Alpha-correction coupling: `ventorum.viscous.alpha_correction.solve_viscous`, `strip_reynolds_number`.
 - Parasite-drag build-up: `ventorum.aero.parasite.parasite_drag`, `DragComponent`, `flat_plate_cf`, `form_factor_lifting`, `form_factor_body`, `wetted_area_lifting_surface`.
 - V1 can solve the influence systems on the CPU or GPU. The CPU reads the section polars and solves the strip equations. See [V1 precision and refinement](viscous_alpha_correction.md#hardware).
-- V2 runs the strip equations on the host in float64. The panel responses use the selected device: CPU float64, or the GPU (float64 LU factors, or float32 factors with one float64 refinement step). The automatic choice keeps the CPU, because the host strip work outweighs the device solve at the measured sizes (see the user guide).
+- V2 runs the strip equations on the host in float64. The panel responses use the selected device: CPU float64, or the GPU (float64 LU factors, or float32 factors with one float64 refinement step). The automatic choice keeps the CPU, because the host strip work outweighs the device solve at the measured sizes (see the user guide). An explicit global `gpu` device setting (`ventorum.gpu.set_device("gpu")`) runs the panel responses on the GPU, as the steady panel solve does.
 
 ## Verification
 

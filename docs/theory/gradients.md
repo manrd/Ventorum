@@ -555,7 +555,21 @@ so the two adjoint right-hand sides are the sum and the difference of the body a
 mirror parts of `df/dmu`. A lateral input or output needs the antisymmetric system,
 also when the base condition is symmetric (the production solve does not need it then,
 and the gradient call assembles it). When the production solve of a lateral condition
-uses the full-mesh sub-solver, the adjoint uses that sub-solver. The transposed solve
+uses the full-mesh sub-solver, the adjoint uses that sub-solver. At a symmetric base
+condition some lateral inputs need the full mesh only in their perturbed solves, so
+their residual derivative comes from the full-mesh assembly: `p` and `r` with a
+reference point off the symmetry plane, in free air and in ground effect (about such
+a point the roll and yaw unit onsets also hold a uniform heave `-p y_ref` and a surge
+`r y_ref` [m/s], so they mix the two parities), and `beta` in ground effect (a beta
+step turns both wake sheets to the same side, not as a mirror pair). The half-mesh
+factors and adjoint vectors give the two parity parts, and the full-mesh residual
+derivative `X` maps to them as `(X_right + X_left) / 2` and `(X_right - X_left) / 2`.
+This is exact: with `T = [[I, I], [I, -I]]` the full matrix of a symmetric
+configuration is `A_full = T diag(A_sym, A_asym) T / 2`, so no other factorization is
+necessary. In free air the matrix does not depend on the condition and
+`X = -R_full dc`, with the float64 host source sums `R_full` of the full body. In
+ground effect `X` also holds the differences of the full-mesh matrix and source sums.
+The other inputs keep the half-mesh path. The transposed solve
 `A^T x = b` reuses the factors: `lu_solve(trans=1)` for the SciPy factors; for the torch
 factors, two triangular solves with the LU data and the inverse row permutation
 (`A = P L U`, so `A^T = U^T L^T P^T`), on the CPU and on the device.
@@ -902,9 +916,21 @@ smaller finite-difference step.
 * `tests/test_panel3d_adjoint.py`: the transposed solve against a dense solve for the
   SciPy and torch factors (and the dot-product identity), the Trefftz wash transpose
   against an explicit matrix, `check_gradients` of the panel solver in free air (full and
-  half mesh), in ground effect at two heights, on a wing and tail, the refusals, the
-  unchanged plain solve (factors still dropped), the forced direct ground LU, and the
-  GPU float32 path against the CPU float64 gradients (1e-3 gate).
+  half mesh), in ground effect at two heights, on a wing and tail, lateral ground
+  gradients on a half mesh against full-mesh central differences (also with an
+  off-plane reference point) and their symmetry zeros, free-air `p` and `r` gradients
+  on a half mesh with an off-plane reference point against full-mesh central
+  differences (1e-8 relative), parity pins of the ground
+  longitudinal and free-air gradients (1e-12 relative; 3e-7 relative for the ground
+  alpha and h derivatives, which hold the round-off of the assembly difference, and
+  1e-11 for the free-air alpha and beta derivatives, which hold the round-off of a load
+  difference; the test gives the derivation of both bounds), the refusals, the unchanged plain solve (factors
+  still dropped), the forced direct ground LU, and the GPU float32 path against the CPU
+  float64 gradients (1e-5 per component). The bounds 1e-8 of the lateral ground test,
+  1e-10 of its symmetry zeros and 1e-5 of the GPU tests hold for the test wings, not in
+  general: the ground derivatives with respect to alpha, beta and h hold the error of
+  the assembly difference (relative step 1e-5, see the method above), and the
+  documented float32 gate is 1e-3.
 * `tests/test_vjp_kernels.py`: each VJP backend (numpy, Numba, Cython, Warp) against
   the PyTorch reference VJP for the products and all input gradients (1e-12 float64,
   1e-5 float32), the thread paths, the backend selection and the machine profile.
