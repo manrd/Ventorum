@@ -229,7 +229,12 @@ number of independent strips, or twice it with two variables). The matrix
 state gives it directly. The lattice part of the derivative is the differentiable reference copy
 of the lattice; the section relation and the correction column `B` are
 differentiated by central differences of the production functions on the
-perturbed lattice (a few lattice builds, no extra coupling solve).
+perturbed lattice (a few lattice builds, no extra coupling solve). With body
+rates the correction column uses the local onset of each strip,
+`U(x_qc) = V_inf d(alpha, beta) - Omega x (x_qc - x_ref)` at its quarter-chord
+point `x_qc` (`Omega = (-p, q, -r)` and `x_ref` as in "Body rates" above), so its
+central differences also cover the rotation centre `x_ref` (the `"reference"`
+input).
 
 The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
 `"reference"` of the vortex lattice and the lifting line. Decambering is
@@ -249,14 +254,21 @@ The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`, `"phi"
 the body rates are refused with a reason in this stage (the message names `"phi"`
 without a specific reason). A polar table that varies with a
 requested input is refused with `GradientScopeError`: a table with more than one
-Reynolds number refuses `"V_inf"` and `"rho"` (the strip Reynolds number is
-`rho V c / mu`), and a table with a height axis of more than one entry refuses
-`"h"`. A live polar source (a `SectionPolarSource` with a callable `polar`) runs
-at the strip Reynolds number, and at the strip height when it supports ground
-effect, so its polar also changes with those inputs: live polar sources are
-refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports ground
-effect. The read along those axes is not in the differentiated chain in this
-stage, so the gradient would miss it. In ground effect a height-reading polar
+Reynolds number refuses `"V_inf"` and `"rho"` (without body rates the strip
+Reynolds number is `rho V c / mu`), and a table with a height axis of more than
+one entry refuses `"h"`. A live polar source (a `SectionPolarSource` with a
+callable `polar`) runs at the strip Reynolds number, and at the strip height
+when it supports ground effect, so its polar also changes with those inputs:
+live polar sources are refused for `"V_inf"` and `"rho"`, and for `"h"` when the
+source supports ground effect. With body rates (`p`, `q` or `r` not zero) the
+strip Reynolds number uses the local onset speed
+`|U(x_qc)| = |V_inf d(alpha, beta) - Omega x (x_qc - x_ref)|`, which depends on
+`alpha`, `beta` and the moment reference point `x_ref`. A polar table or live polar source that varies
+with the Reynolds number therefore also refuses `"alpha"`, `"beta"` and
+`"reference"` with `GradientScopeError` in that case; without body rates those
+three inputs stay available in free air. The read along those axes is not in
+the differentiated chain in this stage, so the gradient would miss it. In ground
+effect a height-reading polar
 (a polar table with a height axis, or a ground-capable live polar source) also
 refuses `"alpha"` and `"reference"` with `GradientScopeError` for the vortex
 lattice and the lifting line: the ground-plane normal rotates with `alpha` and
@@ -286,6 +298,23 @@ is float32. A float32 production solve differs from the float64 reference copy
 by the float32 round-off, so the float64 limit would raise a false `RuntimeError`.
 The result note gives the precision and the device of the production solve. The
 float32 GPU gradient agrees with the CPU float64 gradient at the float32 level.
+
+The production coupling solve keeps its precision, and the gradient step runs in
+float64 for two reasons:
+
+* An optimizer needs derivatives that agree with the function that it computes. A
+  float32 step would add the float32 round-off of its solves, amplified by the
+  condition of the lattice and coupling matrices.
+* In float64 a check against central differences of the coupling solve reaches 1e-8
+  relative (the tests of the V1 gradients use this limit), so it finds small defects
+  of the adjoint.
+
+The central differences of the section relation and of the correction column `B`
+always run in NumPy float64 on the host, also when the production solve runs in
+float32 on the GPU.
+
+`validation/v1_gradient_cost.py` measures the time of the float64 gradient step
+against the time of the production solve.
 
 `check_gradients` solves its finite differences in the production precision. For
 the V1 coupling the default tolerance follows that precision: 1e-6 for a float64
