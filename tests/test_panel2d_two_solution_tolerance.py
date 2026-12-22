@@ -186,18 +186,25 @@ def test_a_stalled_float32_route_is_solved_on_with_a_larger_tolerance(monkeypatc
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-def test_float32_batch_finds_the_second_solution_behind_a_round_off_split(device):
-    """Closed NACA 0012, 160 panels, Re 5e5, 8 deg in float32: the pair of float64 is found.
+@pytest.mark.parametrize("device,code,re,alpha,pair", [
+    ("cpu", "4412", 1e6, 2.0, (0.6817673, 0.6926787)),
+    pytest.param("cuda", "0012", 5e5, 8.0, (0.9026965, 0.9443516), marks=pytest.mark.gpu),
+])
+def test_float32_batch_finds_the_pair_of_solutions_of_float64(device, code, re, alpha, pair):
+    """A float32 batch solve (closed section, 160 panels) finds the *pair* of Cl [-] that float64 gives.
 
-    On CUDA the 7 deg seed agrees with the primary solution to 1.2e-4 in Cl (the float32 round-off at
-    the tolerance floor). It counted as a second solution, the check stopped there and gave MODERATE
-    with a spread of 1.2e-4. The 5 deg seed reaches the second solution (Cl = 0.9444), as in float64.
-    Its solve stalls at a residual of about 2.7e-6, above the tolerance floor of 2e-6.
+    CPU, NACA 4412: on the recording platform the 1 deg seed fails, and the solve from the 0 deg seed
+    stalls at the second solution with a residual of 2.0e-6, just above the tolerance floor of 2e-6.
+    On a second platform the 1 deg seed reaches the second solution.
 
-    The solve at the angle ends just below this floor (1.7e-6 on the CPU of the recording platform).
-    On another platform the round-off can keep it above the floor. The row then has no result and no
-    pair, and the test is skipped. A pair must be the one of float64 on each platform.
+    CUDA, NACA 0012: the 7 deg seed agrees with the primary solution to 1.2e-4 in Cl (the float32
+    round-off at the tolerance floor). It counted as a second solution, the check stopped there and
+    gave MODERATE with a spread of 1.2e-4. The solve from the 5 deg seed stalls at the second solution
+    with a residual of about 2.7e-6.
+
+    A float32 solve ends just below the floor, or it stalls above it. So another platform can give no
+    result or no pair for a case, and the test is then skipped. A pair must be the one of float64 on
+    each platform.
     """
     import torch
 
@@ -207,7 +214,7 @@ def test_float32_batch_finds_the_second_solution_behind_a_round_off_split(device
         pytest.skip("CUDA is not available")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = solve_viscous_batch([ViscousCase(_sharp("0012", 160), 8.0, 5e5)], device=device, dtype="float32")[0]
+        r = solve_viscous_batch([ViscousCase(_sharp(code, 160), alpha, re)], device=device, dtype="float32")[0]
     if not (r.converged and "two_solutions" in r.details) and not on_recording_platform(_RECORDED_PLATFORM):
         pytest.skip("the float32 round-off of this platform gives no converged pair at this angle")
     assert r.converged and "Float32 tolerance floor" in r.reason
@@ -215,8 +222,8 @@ def test_float32_batch_finds_the_second_solution_behind_a_round_off_split(device
     # 100 times the tolerance of the route: the floor, or the larger tolerance of a stalled route.
     assert round(two["tolerance"], 6) in (2e-4, 6e-4)
     assert two["trust_rating"] == "UNRELIABLE"
-    # The two float64 solutions. The first one is ill-conditioned: float32 moves it by 1e-4 to 2e-4.
-    assert sorted((r.Cl, two["other"]["Cl"])) == pytest.approx([0.9026965, 0.9443516], abs=5e-4)
+    # The first solution of NACA 0012 is ill-conditioned: float32 moves it by 1e-4 to 2e-4.
+    assert sorted((r.Cl, two["other"]["Cl"])) == pytest.approx(pair, abs=5e-4)
 
 
 @pytest.mark.slow
