@@ -1098,6 +1098,27 @@ def _gap_aircraft(gap: float) -> Aircraft:
     return Aircraft(name="GapCase", surfaces=[wing], bodies=[_body()])
 
 
+def test_body_gap_threshold_script_derives_the_threshold_from_the_measurement():
+    """The gap script derives the threshold from a stated spread criterion."""
+    from validation import panel3d_body_gap
+
+    rows = []
+    for ratio, change in ((0.2, -0.02), (0.942, -0.004), (1.5, -0.002)):
+        rows.append({
+            "gap": ratio,
+            "results": {
+                8: {"ratio": ratio, "CL": 1.0},
+                16: {"ratio": 2.0 * ratio, "CL": 1.0 + change},
+            },
+        })
+    derived = panel3d_body_gap.derive_threshold(rows, (8, 16))
+    assert derived == pytest.approx(1.0, abs=1e-12)
+    assert panel3d_body_gap.derive_threshold(
+        [{"gap": 0.1, "results": {8: {"ratio": 0.2, "CL": 1.0}, 16: {"ratio": 0.4, "CL": 0.9}}}],
+        (8, 16),
+    ) is None
+
+
 def test_small_wing_body_gap_note_says_the_result_depends_on_the_mesh():
     """A clear wing-body gap below the threshold solves and gets a note without a penalty."""
     from ventorum.core import trust as trust_module

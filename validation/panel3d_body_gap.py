@@ -35,6 +35,11 @@ from ventorum.core.datatypes import (
 DEFAULT_GAPS_M = (0.02, 0.03, 0.06, 0.12, 0.25, 0.50, 1.00)
 #: Default mesh levels (spanwise and chordwise panels per semi-span).
 DEFAULT_LEVELS = (8, 16)
+#: Spread limit [-] of the threshold criterion: the small-gap note threshold
+#: is the smallest gap ratio of the coarser mesh level at which the measured
+#: total CL spread between the two levels is at most this value, rounded up
+#: to a whole local panel size. The default spread limit is 0.5 %.
+CRITERION_SPREAD = 0.005
 
 
 def _body() -> SlenderBody:
@@ -90,6 +95,30 @@ def measure(levels: tuple[int, ...], gaps: tuple[float, ...]) -> list[dict]:
     return rows
 
 
+def derive_threshold(rows: list[dict], levels: tuple[int, ...],
+                     spread_limit: float = CRITERION_SPREAD) -> float | None:
+    """Return the small-gap threshold [-] from the measurement rows.
+
+    The criterion uses the gap ratio of the coarser mesh level (the first
+    level): the threshold is the smallest ratio at which the measured total
+    CL spread between the two levels is at most *spread_limit*, rounded up
+    to a whole local panel size. Returns None when no accepted row meets
+    the criterion.
+    """
+    a, b = levels[0], levels[-1]
+    candidates = []
+    for row in rows:
+        ra, rb = row["results"][a], row["results"][b]
+        if "error" in ra or "error" in rb:
+            continue
+        change = abs(rb["CL"] / ra["CL"] - 1.0)
+        if change <= spread_limit:
+            candidates.append(float(ra["ratio"]))
+    if not candidates:
+        return None
+    return float(math.ceil(min(candidates) - 1e-12))
+
+
 def print_table(rows: list[dict], levels: tuple[int, ...]) -> None:
     """Print the measurement as a Markdown table and the threshold summary."""
     a, b = levels[0], levels[-1]
@@ -114,9 +143,13 @@ def print_table(rows: list[dict], levels: tuple[int, ...]) -> None:
     threshold = float(trust_module._PANEL3D_BODY_GAP_RATIO)
     worst = max(spreads) if spreads else float("nan")
     worst_band = trust_module.error_band(worst) if spreads else "none"
+    derived = derive_threshold(rows, levels)
     print()
     print(f"Small-gap note threshold: {threshold:g} local panel size(s) "
           "(ventorum.core.trust._PANEL3D_BODY_GAP_RATIO).")
+    print(f"Criterion: smallest gap ratio of the {a} mesh with a total CL spread at most "
+          f"{100.0 * CRITERION_SPREAD:.1f} %, rounded up to a whole local panel size: "
+          + ("not available (no row meets the criterion)." if derived is None else f"{derived:g}."))
     print(f"Largest measured CL spread: {100.0 * worst:.2f} % (band {worst_band}).")
     lower = worst_band == "LOW"
     print("Rating lowering one band below the threshold: " + ("yes" if lower else "no")
@@ -137,7 +170,17 @@ def main(argv: list[str] | None = None) -> int:
     warnings.simplefilter("ignore")
     rows = measure(levels, tuple(float(g) for g in args.gaps))
     print_table(rows, levels)
-    return 0
+    threshold = float(trust_module._PANEL3D_BODY_GAP_RATIO)
+    derived = derive_threshold(rows, levels)
+    if derived is None:
+        print("Threshold check: no row meets the spread criterion; not checked.")
+        return 0
+    if math.isclose(threshold, derived, rel_tol=0.0, abs_tol=1e-12):
+        print("Threshold check: the trust threshold matches the derived value.")
+        return 0
+    print(f"Threshold check: the trust threshold {threshold:g} differs from the derived value "
+          f"{derived:g}.")
+    return 1
 
 
 if __name__ == "__main__":

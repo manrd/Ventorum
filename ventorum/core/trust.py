@@ -364,8 +364,10 @@ _PANEL3D_BODY_POTENTIAL_FLOW_NOTE = (
 
 #: Threshold [-] of the small wing-body gap note in local panel sizes. Set from
 #: the mesh-pair spread measured by validation/panel3d_body_gap.py (the total
-#: lift coefficient change between two mesh levels against the gap): one local
-#: panel size.
+#: lift coefficient change between two mesh levels against the gap). The
+#: criterion in the script is the smallest gap ratio of the coarser mesh level
+#: at which the measured spread is at most 0.5 %, rounded up to a whole local
+#: panel size; the script derives and checks this value.
 _PANEL3D_BODY_GAP_RATIO = 1.0
 
 #: Trust note of a 3D panel result with bodies when the wing-body gap is small [-].
