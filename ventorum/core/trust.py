@@ -4980,7 +4980,7 @@ def _evaluate_aerodynamic_trust_case(
                     limit += " Viscous effects in the gap, which this method does not model, can change the loads here."
             else:
                 limit = ("The ground model uses thin-wing theory without thickness or viscous effects in the gap."
-                         " Real thick sections can lose lift here.")
+                         " At low lift, a real thick section gains less lift here, or loses lift.")
             warnings.append(f"{proximity} {limit}")
         if (not body_only and hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):

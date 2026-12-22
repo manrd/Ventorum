@@ -16,7 +16,7 @@ THIN_SOLVERS = (
 )
 PANEL_SOLVERS = ("panel3d", "3dp", "viscous_panel3d")
 GAPS = (0.05, 0.2, 0.29, 0.31, 0.5)
-THICK_SENTENCE = "Real thick sections can lose lift here."
+THICK_SENTENCE = "At low lift, a real thick section gains less lift here, or loses lift."
 THIN_LIMIT = "The ground model uses thin-wing theory without thickness or viscous effects in the gap."
 
 
@@ -57,7 +57,7 @@ def _panel_note(gap):
 @pytest.mark.parametrize("solver", THIN_SOLVERS)
 @pytest.mark.parametrize("gap", GAPS)
 def test_thin_solver_thickness_note_per_gap(solver, gap):
-    """Thin solvers say that thick sections can lose lift below h/c 0.3."""
+    """Below h/c 0.3 the thin solvers say what a thick section does at low lift."""
     trust = _trust(solver, gap)
     notes = _proximity_notes(trust)
     if gap < 0.3:
@@ -75,7 +75,7 @@ def test_panel_solver_text_is_unchanged(solver, gap):
     notes = _proximity_notes(trust)
     if gap < 0.3:
         assert notes == [_panel_note(gap)]
-        assert "lose lift" not in notes[0]
+        assert "loses lift" not in notes[0]
         assert THICK_SENTENCE not in notes[0]
     else:
         assert notes == []

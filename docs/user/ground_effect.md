@@ -102,9 +102,10 @@ higher.
 :end-before: <!-- ground-spread:end -->
 :::
 
-The ground-proximity warning of the thin solvers adds the sentence "Real
-thick sections can lose lift here." below h_min/c_max = 0.3. The 3D panel
-method includes section thickness; its ground warnings are separate.
+Below h_min/c_max = 0.3 the ground-proximity warning of the thin solvers
+adds the sentence "At low lift, a real thick section gains less lift here,
+or loses lift." The 3D panel method includes section thickness; its ground
+warnings are separate.
 
 For a thin lattice, thickness-induced suction and three-dimensional viscous
 flow are not resolved. Small gaps reduce trust. Use the

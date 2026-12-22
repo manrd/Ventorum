@@ -190,9 +190,9 @@ higher.
 
 The ground-proximity cap applies below $h_\text{min}/c_\text{max} = 0.3$
 (penalty 0.20) and below 0.1 (penalty 0.45). The warning of the thin solvers
-adds "Real thick sections can lose lift here." below
-$h_\text{min}/c_\text{max} = 0.3$. The 3D panel method includes section
-thickness; its warning text does not change.
+adds "At low lift, a real thick section gains less lift here, or loses
+lift." below $h_\text{min}/c_\text{max} = 0.3$. The 3D panel method includes
+section thickness; its warning text does not change.
 
 The following checks add a warning without a penalty.
 

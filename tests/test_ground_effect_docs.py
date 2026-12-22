@@ -26,4 +26,4 @@ def test_panel3d_ground_pages_have_no_thin_solver_caveat():
              ROOT / "docs" / "theory" / "ventorum_3dp.md")
     for page in pages:
         text = page.read_text(encoding="utf-8")
-        assert "Real thick sections can lose lift here." not in text
+        assert "a real thick section gains less lift here" not in text
