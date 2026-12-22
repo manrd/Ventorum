@@ -878,10 +878,10 @@ def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
     assert trust.score == pytest.approx(0.60, abs=1e-12)
     assert trust.rating == "LOW"
     body_checks = [
-        msg for msg in trust.warnings
-        if "closed body without a wake has no pressure force in steady potential flow" in msg
+        msg for msg in trust.warnings if msg.startswith("Body pressure force check")
     ]
     assert len(body_checks) == 1
+    assert "closed body without a wake has no pressure force in steady potential flow" in body_checks[0]
     assert "d'Alembert" in body_checks[0]
     assert "blunt base or a sharp edge gives a spurious force" in body_checks[0]
     assert "mesh error is probably" not in body_checks[0]
