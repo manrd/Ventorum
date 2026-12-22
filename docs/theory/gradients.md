@@ -888,15 +888,19 @@ smaller finite-difference step.
   SciPy and torch factors (and the dot-product identity), the Trefftz wash transpose
   against an explicit matrix, `check_gradients` of the panel solver in free air (full and
   half mesh), in ground effect at two heights, on a wing and tail, lateral ground
-  gradients on a half mesh against full-mesh central differences (1e-8, also with an
+  gradients on a half mesh against full-mesh central differences (also with an
   off-plane reference point) and their symmetry zeros, free-air `p` and `r` gradients
   on a half mesh with an off-plane reference point against full-mesh central
   differences (1e-8 relative), parity pins of the ground
   longitudinal and free-air gradients (1e-12 relative; 3e-7 relative for the ground
-  alpha and h derivatives, which hold the round-off of the assembly difference: a move
-  of alpha or h by one ulp changes them by up to 5.2e-8), the refusals, the unchanged plain solve (factors
+  alpha and h derivatives, which hold the round-off of the assembly difference; the test
+  gives the derivation of that bound), the refusals, the unchanged plain solve (factors
   still dropped), the forced direct ground LU, and the GPU float32 path against the CPU
-  float64 gradients (1e-5 per-component gate).
+  float64 gradients (1e-5 per component). The bounds 1e-8 of the lateral ground test,
+  1e-10 of its symmetry zeros and 1e-5 of the GPU tests hold for the test wings, not in
+  general: the ground derivatives with respect to alpha, beta and h hold the error of
+  the assembly difference (relative step 1e-5, see the method above), and the
+  documented float32 gate is 1e-3.
 * `tests/test_vjp_kernels.py`: each VJP backend (numpy, Numba, Cython, Warp) against
   the PyTorch reference VJP for the products and all input gradients (1e-12 float64,
   1e-5 float32), the thread paths, the backend selection and the machine profile.

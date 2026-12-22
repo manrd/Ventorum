@@ -456,6 +456,12 @@ def test_panel_gradients_ground_lateral_match_full_mesh_differences(ref_y) -> No
     At beta = 0 in ground effect the perturbed wake turns both halves to the
     same side, so the half-mesh mirror wake is not the production geometry.
     The adjoint uses the full-mesh assembly for the lateral input.
+
+    The bound 1e-8 holds for this wing, not in general: the beta derivatives
+    hold the round-off of the assembly difference (step 1e-5), which limits
+    their accuracy to about 1e-7 (a swept wing and tail gives 3.2e-8 for
+    dCY/dbeta, the same as the full-mesh adjoint). Here the largest measured
+    difference is 1.1e-9.
     """
     ac = vt.Aircraft(surfaces=[_wing(shape="0012")],
                      ref_point=np.array([0.5, ref_y, 0.0]))
@@ -485,7 +491,14 @@ def test_panel_gradients_ground_lateral_match_full_mesh_differences(ref_y) -> No
 
 
 def test_panel_gradients_ground_lateral_symmetry_zeros() -> None:
-    """The lateral ground derivative keeps the symmetry zeros of a symmetric wing."""
+    """The lateral ground derivative keeps the symmetry zeros of a symmetric wing.
+
+    The zeros are not exact: they hold the round-off of the full-mesh
+    assembly difference (step 1e-5), as the full-mesh adjoint does. This
+    rectangle gives about 2e-11, so the bound 1e-10 is specific to this
+    case. A swept wing and tail gives dCL/dbeta -2.0e-9, which is 4e-10 of
+    dCL/dalpha.
+    """
     ac = vt.Aircraft(surfaces=[_wing(shape="0012")])
     cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=0.8)
     st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend="numpy")
@@ -558,7 +571,10 @@ def test_panel_gradients_gpu_ground_lateral() -> None:
             # Nonzero components differ by at most 3.3e-6 relative (gate
             # 1e-5). A symmetry zero has no relative scale of its own: its
             # measured absolute difference is 1.2e-12, against the 1e-11
-            # floor of the 1e-6 scale used here.
+            # floor of the 1e-6 scale used here. The gate 1e-5 is specific
+            # to this wing: a swept wing and tail with the reference point
+            # at y = 0.2 m gives 1.25e-5 for dCDi/dr (a small value,
+            # 2.8e-5), inside the documented float32 gate of 1e-3.
             assert diff <= 1e-5 * max(abs(cpu), 1e-6), (o, w, diff, cpu)
 
 
