@@ -1842,10 +1842,24 @@ def panel3d_body_checks(
                 f"{BODY_N_RINGS} rings x {BODY_N_CIRC} circumferential panels. The default "
                 "counts keep the Munk moment error below 1 % for fineness 4 to 16."
             )
-            recommendations.append(
-                "Use the default body mesh counts (n_rings and n_circ of mesh_body) and check "
-                "the moment with a finer body mesh."
+            default_refused = any(
+                bool(info.get("default_mesh_refused", False))
+                for info in body_meshes
+                if (int(info.get("n_rings", BODY_N_RINGS)) < BODY_N_RINGS
+                    or int(info.get("n_circ", BODY_N_CIRC)) < BODY_N_CIRC)
             )
+            if default_refused:
+                recommendations.append(
+                    "Raise panel_body_n_rings and panel_body_n_circ as far as the 2000-panel "
+                    "body cap allows (the default 32 x 32 mesh is refused for this body), and "
+                    "check the moment with a finer body mesh."
+                )
+            else:
+                recommendations.append(
+                    "Use the default body mesh counts (panel_body_n_rings=32 and "
+                    "panel_body_n_circ=32, or n_rings and n_circ of mesh_body for a direct "
+                    "call) and check the moment with a finer body mesh."
+                )
             penalties["body_resolution"] = PANEL3D_PENALTY_BODY_RESOLUTION
         total = mesh_stats.get("n_panels_total")
         if total is not None and int(total) > PANEL3D_TOTAL_PANEL_WARN:

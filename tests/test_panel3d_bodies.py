@@ -378,6 +378,24 @@ def test_body_alone_coarse_body_mesh_lowers_the_rating_by_the_body_rule(monkeypa
     assert default.totals.trust.rating == small.totals.trust.rating
 
 
+def test_body_resolution_recommendation_names_the_settings_and_respects_the_cap():
+    """The coarse body mesh advice names the settings and does not advise a refused default."""
+    coarse = {"body_meshes": [{"name": "Fus", "n_rings": 16, "n_circ": 16}]}
+    _, _, recommendations = panel3d_mesh_checks(coarse)
+    advice = " ".join(recommendations)
+    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+    assert "Use the default body mesh counts" in advice
+
+    refused = {"body_meshes": [
+        {"name": "F20", "n_rings": 24, "n_circ": 24, "default_mesh_refused": True},
+    ]}
+    _, _, recommendations = panel3d_mesh_checks(refused)
+    advice = " ".join(recommendations)
+    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+    assert "Use the default body mesh counts" not in advice
+    assert "2000" in advice
+
+
 def test_panel_budget_warning_at_8000_and_no_warning_below():
     """panel3d_mesh_checks warns above 8000 solved panels with bodies and does not warn below."""
     ok = {"body_meshes": [{"name": "Fus", "n_rings": 32, "n_circ": 32}], "n_panels_total": 7900}
@@ -973,13 +991,18 @@ def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
     if abs(result.totals.CDi_nearfield) > PANEL3D_DRAG_ABSOLUTE_FLOOR:
         assert trust.factors["mesh_resolution"] == pytest.approx(0.40)
         assert any(
-            "closed body has no pressure force in potential flow" in msg for msg in trust.warnings
+            "closed body without a wake has no pressure force in steady potential flow" in msg
+            for msg in trust.warnings
         )
         if case == "lattice_hull":
             assert trust.rating == "UNRELIABLE"
     else:
         assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
         assert trust.rating == "MODERATE"
+    advice = " ".join(trust.recommendations)
+    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+    assert "Use the default body mesh counts" not in advice
+    assert "2000" in advice
 
 
 def test_body_cap_refusal_message_gives_the_panel_count_it_would_need():

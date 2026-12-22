@@ -1483,13 +1483,24 @@ def _build_geometry(
         base_rings = _base_rings_from_mesh(body, sub)
         if base_rings is None:
             base_rings = int(np.unique(node_station).size)
-        body_entries.append({
+        info = {
             "name": body.name,
             "n_panels": int(full_panels),
             "n_panels_solved": sub_panels,
             "n_rings": int(base_rings),
             "n_circ": int(base_count if use_half else base_count // 2),
-        })
+        }
+        if info["n_rings"] < BODY_N_RINGS or info["n_circ"] < BODY_N_CIRC:
+            try:
+                default_sub = mesh_body(body, half=use_half)
+            except (InputError, ValueError):
+                info["default_mesh_refused"] = True
+            else:
+                default_panels = int(np.asarray(default_sub.panels).shape[0])
+                default_full = 2 * default_panels if use_half else default_panels
+                if default_full > PANEL3D_BODY_PANEL_CAP:
+                    info["default_mesh_refused"] = True
+        body_entries.append(info)
         node_parts.append(np.asarray(sub.nodes, dtype=float))
         panel_parts.append(np.asarray(sub.panels, dtype=int) + n_nodes_total)
         kind_parts.append(np.asarray(sub.kind))
