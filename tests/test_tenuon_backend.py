@@ -1039,6 +1039,51 @@ def test_tenuon_failed_parity_record_profile_saved_and_reused(tmp_path, monkeypa
         tup.reset_cache()
 
 
+def test_tenuon_parity_file_entry_of_another_machine_is_not_used(tmp_path, monkeypatch):
+    """An ok or failed entry of another machine fingerprint (a copied folder) is no record: the check runs."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    path = tmp_path / "tenuon_parity.json"
+    calls = []
+
+    def counting_run():
+        calls.append(1)
+        return _ok_record_probe()
+
+    def new_process():
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+    def move_to_another_machine(record=None):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["cpu"]["fingerprint"] = "another-machine"
+        if record is not None:
+            data["cpu"]["record"] = record
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    new_process()
+    try:
+        tup.ensure_parity()
+        assert len(calls) == 1
+        move_to_another_machine()
+        new_process()
+        tup.ensure_parity()
+        assert len(calls) == 2
+        assert json.loads(path.read_text(encoding="utf-8"))["cpu"]["fingerprint"] == get_machine_fingerprint()
+        # A failed entry of another machine does not refuse the selection.
+        move_to_another_machine({**_failed_record_probe(), "reason": "vortex.tensor: RuntimeError: boom"})
+        new_process()
+        assert tup.ensure_parity()["parity_ok"] is True
+        assert len(calls) == 3
+    finally:
+        new_process()
+
+
 @pytest.mark.parametrize("where", ["file", "profile", "memory"])
 def test_tenuon_refusal_from_a_saved_failed_record_says_so(tmp_path, monkeypatch, where):
     """The refusal from a saved failed record gives its date, says that no check ran and how to check again."""

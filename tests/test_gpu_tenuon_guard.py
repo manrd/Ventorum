@@ -661,6 +661,36 @@ def test_gpu_failed_parity_record_file_saved_and_reused(tenuon_env, monkeypatch,
     assert gpu.get_kernel_backend() == "auto"
 
 
+def test_gpu_parity_file_entry_of_another_machine_is_not_used(tenuon_env, monkeypatch, tmp_path):
+    """A failed GPU entry of another machine fingerprint (a copied folder) is no record: the check runs."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    tenuon_parity.record_tenuon_parity(_ok_report(meta, ok=False))
+    parity_path = tmp_path / "tenuon_parity.json"
+    data = json.loads(parity_path.read_text(encoding="utf-8"))
+    data["gpu"]["fingerprint"] = "another-machine"
+    parity_path.write_text(json.dumps(data), encoding="utf-8")
+    profile_mod.reset_profile_cache()
+    assert gpu._tenuon_record_state()[0] == "missing"
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append(record)
+        if record:
+            tenuon_parity.record_tenuon_parity(_ok_report(meta))
+        return _ok_report(meta)
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    gpu.set_kernel_backend("tenuon")
+    assert calls == [True]
+    assert gpu.get_kernel_backend() == "tenuon"
+    entry = json.loads(parity_path.read_text(encoding="utf-8"))["gpu"]
+    assert entry["fingerprint"] == "test-fingerprint" and entry["record"]["parity"] == "ok"
+
+
 def test_gpu_refusal_from_a_saved_failed_record_says_so(tenuon_env, monkeypatch, tmp_path):
     """The refusal from a saved failed GPU record gives its date, says that no check ran and how to check again."""
     import re
