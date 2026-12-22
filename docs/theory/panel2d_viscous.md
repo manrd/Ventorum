@@ -1122,7 +1122,7 @@ The check finds a second solution only when the tried route reaches it. It
 cannot prove that a solution is unique. The tables below give its miss rate
 on a measurement matrix (three sections, 160 and 240 panels, Re 5e5, 1e6
 and 3e6, 0 to 12 deg). The matrix has 43 converged rows with a known second
-solution per entry.
+solution per entry. Both tables are measurements of one platform.
 
 The first table holds the float64 results (measured on 2026-12-21). The
 measurement solved every route once, and the counts follow from the route
@@ -1136,6 +1136,15 @@ order of the check. The 1 to 4 deg window is the implemented setting.
 | Single | 2 | 119 | 35 | 43 | 8 | 18.6% | 6.7% | 146 / 137 / 491 | 7.38 / 7.0 / 23 |
 | Single | 3 | 119 | 41 | 43 | 3 | 7.0% | 2.5% | 193 / 187 / 491 | 9.30 / 9.0 / 23 |
 | Single | 4 | 119 | 43 | 43 | 1 | 2.3% | 0.8% | 235 / 244 / 491 | 10.95 / 12.0 / 23 |
+
+The branch that a solve takes near a fold can depend on the platform. The
+round-off of the linear algebra then decides which solution the Newton
+iteration reaches. On closed NACA 2412 (160 panels, Re 1e6, 12 deg, one
+angle) the platform of the tables gives Cl = 1.3557 with an `UNRELIABLE`
+flag against 1.2491. A second platform (another CPU family and another BLAS
+build) gives Cl = 1.2491 without a flag. The other 240 converged rows of
+the float64 matrix have the same solution and the same flag on both
+platforms. Their loads differ by at most 2.0e-12 (measured on 2026-12-22).
 
 The known pairs are not all pairs of the matrix, so the miss rates are
 lower bounds.

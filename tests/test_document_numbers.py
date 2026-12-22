@@ -240,8 +240,10 @@ def test_check_detects_stale_results_without_writing(tmp_path, monkeypatch):
     ("theory/panel2d_viscous", "12 strongly flapped sections"),
     ("theory/panel2d_viscous", "152 ground-effect angles"),
     ("theory/panel2d_viscous", "The first table holds the float64 results"),
+    ("theory/panel2d_viscous", "The branch that a solve takes near a fold can depend on the platform"),
     ("theory/panel2d_viscous", "The same entries in float32"),
     ("theory/panel2d_viscous", "The two float32 limits come from the routes of this matrix"),
+    ("user/how_to_check_airfoil", "can also depend on the platform"),
     ("theory/ventorum_2d", "study of 72 angles"),
 ])
 def test_private_measurements_have_a_date(page, phrase):
