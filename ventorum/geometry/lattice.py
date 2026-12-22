@@ -4159,6 +4159,10 @@ def _build_lattice(
     # Trust uses the projected wing before deformation or control motion.
     refs = aircraft._auto_reference_values()
     lattice.geom_cache["main_aspect_ratio"] = refs["b_ref"] ** 2 / refs["S_ref"]
+    if collocation == "vlm":
+        from ventorum.core import _thick_wing
+
+        lattice.geom_cache["thick_main_wing"] = _thick_wing.main_wing(aircraft, refs=refs)
     return lattice
 
 

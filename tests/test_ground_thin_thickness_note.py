@@ -75,23 +75,27 @@ def _condition(gap, alpha_deg=4.0):
     return vt.FlightCondition(V_inf=30.0, alpha=alpha, h=gap + math.sin(alpha))
 
 
-def _wing():
-    """Return a rectangular NACA 0012 wing of aspect ratio 8 with a chord of 1 m."""
+def _wing(shape="0012"):
+    """Return a rectangular wing of aspect ratio 8 with a chord of 1 m and a NACA section."""
     aircraft = vt.Aircraft(surfaces=[vt.LiftingSurface(
-        semi_span=4.0, sections=[vt.WingSection(y, 1.0, shape="0012") for y in (0.0, 1.0)])])
+        semi_span=4.0, sections=[vt.WingSection(y, 1.0, shape=shape) for y in (0.0, 1.0)])])
     aircraft.compute_reference_values()
     return aircraft
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
 def test_solved_lattice_carries_the_sentence(device):
-    """A single solve and a batch of heights give the sentence below h/c 0.3 only."""
+    """A single solve and a batch of heights give the sentence below h/c 0.3 only.
+
+    The wing is thin. A thick wing at this lift gets the note of
+    tests/test_thick_wing_ground_trust.py instead of the sentence.
+    """
     if device == "gpu" and not vt.gpu.available():
         pytest.skip(vt.gpu.unavailable_reason())
     settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=16)
     gaps = (0.08, 0.2, 0.29, 0.31)
     conditions = [_condition(gap) for gap in gaps]
-    aircraft, solver = _wing(), make_solver("vlm")
+    aircraft, solver = _wing("0004"), make_solver("vlm")
     previous = vt.gpu.get_device()
     vt.gpu.set_device(device)
     try:

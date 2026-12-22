@@ -1,0 +1,159 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""The lift limit of the thick-wing ground rule against the two solvers."""
+
+import math
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from validation import thick_wing_ground as study
+from ventorum.core import _thick_wing as rule
+from ventorum.solvers.factory import make_solver
+
+GAPS = (0.15, 0.28, 0.44)
+ALPHAS_DEG = (-5.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.5, 9.0)
+
+
+@pytest.mark.parametrize("name", ["AR 2", "AR 6, NACA 0006", "AR 6, NACA 0018", "sweep 30 deg, AR 4",
+                                  "sweep 45 deg, AR 2, NACA 0015", "taper 0.5", "dihedral 5 deg", "NACA 4412",
+                                  "flap 10 deg"])
+def test_the_rule_describes_the_measured_effect(name):
+    """A result without the rule has a small thickness effect, and one with the rule has not a negligible one."""
+    wing = {"AR 2": dict(ar=2.0), "AR 6, NACA 0006": dict(shape="0006"), "AR 6, NACA 0018": dict(shape="0018"),
+            **study.OTHER_WINGS}[name]
+    data = {name: study.measure_wing(GAPS, ALPHAS_DEG, **wing)}
+    study.check(data)
+    flat = study.cases(data)
+    # The effect is the largest possible error of a solver: a measured lift is between the two results.
+    assert flat["share"][~flat["on"]].max() < 0.07
+    positive = flat["on"] & (flat["CL"] > 0.0)
+    assert flat["share"][positive].min() > 0.015
+    assert flat["share"][flat["CL"] < 0.0].min() > 0.045
+    for solver in study.SOLVERS:
+        # The effect of the thickness falls when the lift rises, so one limit describes a height.
+        limits = study.measured_limit(data[name], solver)
+        assert np.all(np.diff(limits) < 0.0) and np.all(limits > 0.05)
+
+
+def _heights(solver, alpha_deg, gaps, **wing):
+    """Return the trust scores of one attitude [deg] at the clearances *gaps* [m], from low to high."""
+    aircraft = study.make_wing(**wing)
+    alpha = math.radians(alpha_deg)
+    n_panels, n_chord = study.MESHES[solver]
+    settings = vt.SolverSettings(solver_type=solver, n_panels=n_panels, n_chord=n_chord, panel_backend="numba")
+    high = vt.analyze(aircraft, vt.FlightCondition(V_inf=30.0, alpha=alpha, h=9.0), settings)
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=alpha, h=gap + 9.0 - high.details["h_min"]) for gap in gaps]
+    if solver == "panel3d":
+        results = make_solver(solver).solve(aircraft, conditions, settings)
+    else:
+        results = [vt.analyze(aircraft, condition, settings) for condition in conditions]
+    return results
+
+
+@pytest.mark.parametrize("solver", study.SOLVERS)
+@pytest.mark.parametrize("wing", [dict(), dict(shape="0006", ar=10.0), dict(shape="0018", sweep_deg=30.0, ar=4.0),
+                                  dict(shape="4415", flap_deg=8.0)], ids=["0012", "AR 10", "swept", "flap"])
+def test_the_rule_does_not_stop_when_the_wing_goes_down(solver, wing):
+    """At one attitude the lift changes with the height. The ground penalties must not fall on the way down."""
+    gaps = np.array([0.06, 0.099, 0.101, 0.15, 0.2, 0.25, 0.299, 0.301, 0.36, 0.42, 0.449, 0.451, 0.6])
+    started = 0
+    for alpha in (-2.0, 1.0, 3.0, 4.5, 6.0):
+        trusts = [result.totals.trust for result in _heights(solver, alpha, gaps, **wing)]
+        penalty = [t.factors["ground_proximity"] + t.factors.get("thick_wing_ground", 0.0) for t in trusts]
+        assert np.all(np.diff(penalty) <= 1e-12), (alpha, penalty)
+        # The rule is on from the lowest height up to one height.
+        on = np.array(["thick_wing_ground" in t.factors for t in trusts])
+        assert np.all(np.diff(on.astype(int)) <= 0), (alpha, on)
+        if solver == "vlm":
+            # The other rules of the panel mesh (drag difference) also change with the height.
+            assert np.all(np.diff([t.score for t in trusts]) >= -1e-12), alpha
+        started += int(on.any())
+    assert started >= 3
+
+
+@pytest.mark.parametrize("coupling", ["v1", "v2_strip_ibl"])
+def test_a_viscous_coupling_moves_the_panel_lift_towards_zero(coupling):
+    """The note says that the coupling lowers the panel error at a negative lift only."""
+    from ventorum.viscous.alpha_correction import solve_viscous
+
+    section = vt.airfoil.airfoil("0012", closed_te=True)
+    aircraft = study.make_wing(ar=4.0, shape=section)
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=16, panel_backend="numba")
+    # The slope [1/rad] is that of a viscous section, below the slope of the inviscid thick section.
+    polar = vt.LinearAirfoil(a0=6.0, Cd0=0.008) if coupling == "v1" else None
+    for alpha_deg, sign in ((-1.0, -1), (4.0, 1)):
+        alpha = math.radians(alpha_deg)
+        condition = vt.FlightCondition(V_inf=30.0, alpha=alpha, h=0.35 + max(0.0, math.sin(alpha)))
+        panel = vt.analyze(aircraft, condition, settings).totals.CL
+        with pytest.warns(RuntimeWarning) if coupling == "v2_strip_ibl" else study._cpu_device():
+            result = solve_viscous(aircraft, condition, settings, polar, model="panel3d", coupling=coupling)
+        assert result.converged
+        lattice = vt.analyze(aircraft, condition, vt.SolverSettings(n_panels=8, n_chord=8)).totals.CL
+        assert np.sign(panel) == sign and abs(result.totals.CL) < abs(panel)
+        if sign < 0:
+            assert panel < result.totals.CL < lattice
+
+
+# --- the script -----------------------------------------------------------------------------------
+
+def _data(effect, lift, on, h_over_c=(0.2, 0.44)):
+    """Return measured data of one wing with one row per height."""
+    lift, effect = np.array(lift, dtype=float), np.array(effect, dtype=float)
+    entry = {"CL": lift, "h_over_c": np.repeat(np.array(h_over_c)[:, None], lift.shape[1], axis=1), "on": np.array(on)}
+    return {"wing": rule.main_wing(study.make_wing()), "effect": effect, "vlm": entry,
+            "panel3d": {**entry, "CL": lift - 0.5 * effect}}
+
+
+def test_measured_limit_interpolates_between_two_angles():
+    """The limit is the largest lift with an effect of 5 % of the lift, or NaN without such a lift."""
+    lift = [[0.1, 0.3, 0.5], [0.1, 0.3, 0.5], [0.1, 0.3, 0.5]]
+    # The excess over 5 % of the lift is +0.010 and -0.010 at the second and the third angle.
+    effect = [[0.05, 0.025, 0.015], [0.0, 0.0, 0.0], [0.05, 0.05, 0.05]]
+    data = _data(effect, lift, np.ones((3, 3), dtype=bool), (0.2, 0.3, 0.4))
+    first, second, third = study.measured_limit(data, "vlm")
+    assert first == pytest.approx(0.4, abs=1e-12)
+    assert math.isnan(second) and math.isnan(third)
+
+
+def test_check_finds_a_rule_that_misses_the_effect():
+    """The script stops when a result without the rule has a large effect, or a negative lift has no rule."""
+    lift = [[-0.2, 0.3, 0.8], [-0.2, 0.3, 0.8]]
+    effect = [[0.10, 0.06, 0.02], [0.04, 0.02, 0.01]]
+    on = [[True, True, False], [True, True, False]]
+    study.check({"wing": _data(effect, lift, on)})
+    with pytest.raises(RuntimeError, match="without the rule"):
+        study.check({"wing": _data(effect, lift, [[True, False, False], [True, True, False]])})
+    with pytest.raises(RuntimeError, match="negative lift"):
+        study.check({"wing": _data([[0.10, 0.06, 0.02], [0.01, 0.02, 0.01]], lift, [[True, True, False]] + [[False, True, False]])})
+
+
+def test_cases_leave_out_the_heights_above_the_rule():
+    """The numbers of the manual describe the cases below the height limit."""
+    lift, effect = [[0.2, 0.4], [0.2, 0.4]], [[0.1, 0.1], [0.1, 0.1]]
+    data = {"wing": _data(effect, lift, [[True, True], [False, False]], (0.2, 0.6))}
+    assert study.summary(data)["n"] == 4 and study.cases(data)["on"].all()
+
+
+def test_measurement_runs_on_the_cpu_and_restores_the_device(monkeypatch):
+    """The script measures in float64 on the CPU."""
+    seen, solve = set(), study._solve
+
+    def record(*args):
+        results = solve(*args)
+        seen.update((r.details["dispatch"]["device"], r.details["dispatch"]["precision"]) for r in results)
+        return results
+
+    monkeypatch.setattr(study, "_solve", record)
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("auto")
+    try:
+        data = study.measure_wing((0.2,), (0.0, 2.0))
+        assert vt.gpu.get_device() == "auto"
+    finally:
+        vt.gpu.set_device(previous)
+    assert seen == {("cpu", "float64")}
+    assert data["vlm"]["h_over_c"] == pytest.approx(0.2, abs=1e-12)
+    # The skin of the thick wing is lower than the sheet.
+    assert np.all(data["panel3d"]["h_over_c"] < 0.2)
+    assert data["vlm"]["CL"][0, 0] == pytest.approx(0.0, abs=1e-12) and data["panel3d"]["CL"][0, 0] < -0.1

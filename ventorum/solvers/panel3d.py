@@ -89,6 +89,7 @@ from ventorum.aero.system import (
 )
 from ventorum.airfoil import airfoil
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
+from ventorum.core import _thick_wing
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -114,6 +115,7 @@ from ventorum.core.trust import (
     _PANEL3D_BODY_POTENTIAL_FLOW_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_PREFIX,
+    _evaluate_aerodynamic_trust_case,
     evaluate_aerodynamic_trust,
     panel3d_convergence_notes,
     panel3d_swept_nose_notes,
@@ -524,6 +526,29 @@ def _shedding_chords(mesh: PanelMesh, metadata: list[dict]) -> np.ndarray:
             rows = np.abs(rows - (len(chord) - 1))
         chords[local] = chord[rows]
     return chords
+
+
+def _mean_wing_clearance(mesh: PanelMesh, surfaces: tuple[int, ...], ground: GroundPlane) -> float:
+    """Return the mean over the span of the smallest skin height [m] of the lifting surfaces *surfaces*.
+
+    Each spanwise strip has the mean of the smallest node heights of its two
+    station rows. The weight is the strip width in the y-z plane [m]. *mesh*
+    is the full mesh. The thick-wing ground rule of the trust score uses the
+    value (:mod:`ventorum.core._thick_wing`).
+    """
+    height = ground.height(mesh.nodes)
+    owner = mesh.component[mesh.wake_edges[:, 0]]
+    total = weight = 0.0
+    for surface in surfaces:
+        nodes = np.unique(mesh.panels[mesh.component == surface])
+        station = mesh.node_station[nodes]
+        lowest = np.full(int(station.max()) + 1, np.inf)
+        np.minimum.at(lowest, station, height[nodes])
+        ends = mesh.wake_edges[owner == surface, 2:]
+        width = np.linalg.norm(np.diff(mesh.nodes[ends][:, :, 1:], axis=1)[:, 0], axis=1)
+        total += float(np.sum(width * lowest[mesh.node_station[ends]].mean(axis=1)))
+        weight += float(np.sum(width))
+    return total / weight
 
 
 def _strip_metadata(mesh: PanelMesh) -> np.ndarray | None:
@@ -2883,6 +2908,8 @@ class PanelMethodSolver(BaseSolver):
                 solver, panel_results, cond_list, surface_strip_maps, surface_geom_meta,
             )
             clearance = {}
+            thick_wing = (None if body_only or all(gnd is None for gnd in grounds)
+                          else _thick_wing.main_wing(ac, "0012", auto))
             full_mesh = solver._full_mesh
             for gnd in grounds:
                 if gnd is not None:
@@ -2898,7 +2925,10 @@ class PanelMethodSolver(BaseSolver):
                             h_min = min(
                                 [h_min] + [gap for _, gap in body_ground_gaps[key]]
                             )
-                        clearance[key] = h_min, te_clearance_value
+                        mean_clearance = None
+                        if thick_wing is not None and h_min / max_chord < _thick_wing.HEIGHTS[0]:
+                            mean_clearance = _mean_wing_clearance(full_mesh, thick_wing["surfaces"], gnd)
+                        clearance[key] = h_min, te_clearance_value, mean_clearance
             results: list[SolverResult] = []
             component_names = [surf.name for surf in ac.surfaces] + [body.name for body in ac.bodies]
             component_kinds = ["surface"] * len(ac.surfaces) + ["body"] * len(ac.bodies)
@@ -2931,9 +2961,10 @@ class PanelMethodSolver(BaseSolver):
             for case_index, (cond, gnd, p_res) in enumerate(zip(cond_list, grounds, panel_results)):
 
                 # Ground clearance (a ground strike raises in the solve)
-                h_min = te_clearance = None
+                h_min = te_clearance = mean_clearance = None
                 if gnd is not None:
-                    h_min, te_clearance = clearance[(tuple(gnd.normal), gnd.offset)]
+                    h_min, te_clearance, mean_clearance = clearance[(tuple(gnd.normal), gnd.offset)]
+                near_wing = None if mean_clearance is None else (thick_wing, mean_clearance)
 
                 spanwise_list = spanwise_batches[case_index]
 
@@ -3006,7 +3037,13 @@ class PanelMethodSolver(BaseSolver):
                     config_solver = solver._full_solver
                 cfg = config_solver._configs[config_key]
 
-                totals.trust = evaluate_aerodynamic_trust(
+                evaluate = evaluate_aerodynamic_trust
+                private_inputs = {}
+                if near_wing is not None:
+                    # The public trust entry does not take this input.
+                    evaluate = _evaluate_aerodynamic_trust_case
+                    private_inputs["thick_wing"] = _thick_wing.case(*near_wing, totals.CL, s_ref)
+                totals.trust = evaluate(
                     AR=main_ar,
                     condition=cond,
                     spanwise_list=spanwise_list,
@@ -3041,6 +3078,7 @@ class PanelMethodSolver(BaseSolver):
                     kutta_residual=float(p_res.kutta_residual),
                     reverse_flow_strips=p_res.reverse_flow_strips,
                     local_speed_max=_max_onset_speed(cond, solver),
+                    **private_inputs,
                 )
 
                 result = SolverResult(
@@ -3110,7 +3148,8 @@ class PanelMethodSolver(BaseSolver):
                     snapshot = result.condition
                     result.condition = cond
                     try:
-                        coupling.finish_result(result, solver, geometry, ac, main_surf_n_span, h_over_c, te_clearance)
+                        coupling.finish_result(result, solver, geometry, ac, main_surf_n_span, h_over_c, te_clearance,
+                                               near_wing)
                     finally:
                         result.condition = snapshot
                 for msg in all_notes:

@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from ventorum.aero.system import freestream_direction, has_rates
-from ventorum.core import trust
+from ventorum.core import _thick_wing, trust
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
 from ventorum.geometry.lattice import surface_reference_line
@@ -909,7 +909,8 @@ class _StripCoupling(_PanelCoupling):
                                       getattr(cfg, "refinement_residual", None))
         return self.operator.result(condition, source * condition.V_inf, kutta_state.get("last"))
 
-    def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance):
+    def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance,
+                      thick_wing=None):
         """Add the Squire-Young profile drag once, with its force and moment.
 
         The strip profile drag follows H. B. Squire and A. D. Young (1938,
@@ -923,6 +924,8 @@ class _StripCoupling(_PanelCoupling):
         The same rule applies with and without body rates, so the loads are
         continuous at zero rate. Without rates the force is along the drag
         axis, so it adds to ``CDp`` only, not to ``CL`` or ``CY``.
+        *thick_wing* is the input of the V1 panel coupling for the thick-wing
+        ground rule (:mod:`ventorum.core._thick_wing`), or None.
         """
         data, history, backtracks, separation, kutta, refinement = self.states[id(result.condition)]
         d, totals = result.details, result.totals
@@ -1018,10 +1021,12 @@ class _StripCoupling(_PanelCoupling):
         evaluate = trust.evaluate_aerodynamic_trust
         private_inputs = {}
         if h_min_over_c is not None:
-            # The public trust entry does not take the height flags. The strip
+            # The public trust entry does not take these two inputs. The strip
             # layers see the edge velocity of the ground solution.
             evaluate = trust._evaluate_aerodynamic_trust_case
             private_inputs["uses_height"] = np.ones(len(self.strips), dtype=bool)
+            if thick_wing is not None:
+                private_inputs["thick_wing"] = _thick_wing.case(*thick_wing, totals.CL, aircraft.S_ref)
         totals.trust = evaluate(
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
             CL=totals.CL, CDi=totals.CDi, CD_total=totals.CD_total, converged=result.converged,

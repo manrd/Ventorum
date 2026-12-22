@@ -175,6 +175,7 @@ from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
 from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction, has_rates, rotation_velocity
+from ventorum.core import _thick_wing
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -229,6 +230,7 @@ from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import (
     _cpu_dispatch,
     _ground_chord,
+    _thick_wing_input,
     as_aircraft,
     main_surface_strip_count,
     quarter_chord_sweep_deg,
@@ -3384,13 +3386,18 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
-        # The public trust entry does not take these two inputs. The height flags
+        # The public trust entry does not take these three inputs. The height flags
         # change only the text of the ground proximity warning.
         private_inputs = {}
         if spike_strips:
             private_inputs["strip_spike_strips"] = spike_strips
         if np.any(uses_height):
             private_inputs["uses_height"] = uses_height
+        if model == "vlm":
+            thick = _thick_wing_input(lattice, ground, trust_inputs["h_over_c"], totals, b_ref,
+                                      full(uses_height, dtype=bool))
+            if thick is not None:
+                private_inputs["thick_wing"] = thick
         if private_inputs:
             totals.trust = _evaluate_aerodynamic_trust_case(**trust_inputs, **private_inputs)
         else:
@@ -5227,8 +5234,13 @@ class _PanelCoupling:
                 result.details["notes"].append(note)
                 result.totals.trust.warnings.append(note)
 
-    def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance):
-        """Add polar drag, the lumped moment correction, and branch reports."""
+    def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance,
+                      thick_wing=None):
+        """Add polar drag, the lumped moment correction, and branch reports.
+
+        *thick_wing* holds the data of a thick main wing and its mean
+        clearance [m] near the ground (:mod:`ventorum.core._thick_wing`), or None.
+        """
         from ventorum.solvers.panel3d import _max_onset_speed, _spanwise_results_batch
 
         if result.details["panel_result"].kutta_error:
@@ -5379,8 +5391,17 @@ class _PanelCoupling:
                                              "hard_lift": coverage.get("two_lift", 0.0),
                                              "flagged_reads": int(two_flags.sum()),
                                              "note": state["two_note"]}
-            # The public trust entry does not take the height flags.
-            private_inputs = {"uses_height": uses_height} if np.any(uses_height) else {}
+            # The public trust entry does not take these two inputs.
+            private_inputs = {}
+            if np.any(uses_height):
+                private_inputs["uses_height"] = uses_height
+            if thick_wing is not None:
+                wing, clearance = thick_wing
+                on = _thick_wing.on_main_wing(wing, self.lattice.strip_surface)
+                share = float(np.average(~self.full(uses_height)[on], weights=area[on]))
+                thick = _thick_wing.case(wing, clearance, res.totals.CL, aircraft.S_ref, share)
+                if thick is not None:
+                    private_inputs["thick_wing"] = thick
             evaluate = _evaluate_aerodynamic_trust_case if private_inputs else evaluate_aerodynamic_trust
             res.totals.trust = evaluate(
                 AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,
