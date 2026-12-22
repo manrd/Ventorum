@@ -592,7 +592,10 @@ its dispatch decision, when the solve really runs on the GPU.
 
 When the free device memory is below the device term, the GPU path does not
 refuse the case: it warns once and solves the case on the CPU (owner decision:
-a case that needs more memory than is available is not refused). This holds
+a case that needs more memory than is available is not refused). The lattice
+and lifting-line GPU path first releases the cached GPU data, reads the free
+device memory again and tries once more; only a second short device memory
+sends the case to the CPU. This holds
 for a GPU that the user forced too. The warning gives the estimate, the free
 device memory and the device. The dispatch record of a lattice, lifting-line,
 viscous or 3D panel result gives the same reason

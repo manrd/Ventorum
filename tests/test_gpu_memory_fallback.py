@@ -827,6 +827,74 @@ def test_free_device_bytes_uses_one_driver_query_and_one_stats_read(monkeypatch)
     assert counts["stats"] + counts["nested"] == 1
 
 
+def test_release_reads_the_free_device_memory_again_in_a_scope(monkeypatch):
+    """A release inside a memory query scope makes the next device check read the free memory again.
+
+    The GPU path tries once more after it releases the cached GPU data. The
+    second check must see the memory that the release freed: a stale value
+    would send a case that now fits to the CPU.
+    """
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    values = iter([1, 10**12])
+    called = []
+
+    def free(device=None):
+        called.append(True)
+        return next(values)
+
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", free)
+    with validation._memory_query_scope():
+        with pytest.raises(memory.DeviceMemoryShort):
+            validation.check_solve_memory(100, "vlm", device="gpu", dtype="float32", raise_short=True)
+        validation.check_solve_memory(100, "vlm", device="gpu", dtype="float32")
+        assert len(called) == 1
+        memory.release()
+        validation.check_solve_memory(100, "vlm", device="gpu", dtype="float32", raise_short=True)
+    assert len(called) == 2
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+def test_gpu_lattice_retry_after_the_release_runs_on_the_gpu(monkeypatch, solver_name):
+    """A device check that fails next to cached GPU data passes after the release and solves on the GPU.
+
+    The free device memory is 1 byte until the GPU path releases the cached
+    GPU data, then the real value. The second try of the GPU path reads the
+    memory again and solves the case on the GPU, with no fallback note.
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.solvers.factory import make_solver
+
+    real_free = panel_gpu.free_device_bytes
+    real_release = memory.release
+    released = []
+
+    def release():
+        released.append(True)
+        return real_release()
+
+    monkeypatch.setattr(memory, "release", release)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: real_free(device) if released else 1)
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver(solver_name)
+    ref_point = aircraft.moment_reference()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        lattice = solver.build(aircraft, settings, condition, None, ref_point)
+        result = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
+                                      aircraft.c_ref, ref_point=ref_point)
+    assert released
+    assert result.details["dispatch"]["device"] == "gpu"
+    assert not any("falls back to the CPU" in str(w.message) for w in caught)
+    assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in result.details["notes"])
+
+
 def test_memory_query_scope_reuses_one_query_and_requeries_after(monkeypatch):
     """One query serves the checks of a scope, and the next scope reads the memory again."""
     monkeypatch.setattr(gpu, "_device", "gpu")

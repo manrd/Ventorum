@@ -627,6 +627,11 @@ def release() -> int:
     lattices and leave with them. A later GPU solve builds its GPU data again;
     its results do not change. Without a GPU, the function does nothing.
 
+    The release changes the free device memory, so the next device memory
+    check of the solve that calls it (the second try of a GPU path after a
+    short device memory) reads the free memory again
+    (:func:`ventorum.utils.validation._forget_free_device_memory`).
+
     Returns
     -------
     int
@@ -642,4 +647,7 @@ def release() -> int:
     freed += _release_ring_kernels()
     freed += _release_tenuon_geometry()
     _empty_pool()
+    validation = sys.modules.get("ventorum.utils.validation")
+    if validation is not None:
+        validation._forget_free_device_memory()
     return freed

@@ -835,7 +835,10 @@ def _memory_query_scope() -> Iterator[None]:
     runs for each surface and once more after the dispatch. The first check
     in the block queries the free device memory and the other checks reuse
     that value. A nested block shares the value of the outer block. Outside
-    the block every check reads the current memory state.
+    the block every check reads the current memory state. A release of the
+    cached GPU data (:func:`ventorum.gpu.memory.release`) inside the block
+    makes the next check read the memory again
+    (:func:`_forget_free_device_memory`).
 
     Yields
     ------
@@ -855,6 +858,18 @@ def _memory_query_scope() -> Iterator[None]:
         yield
     finally:
         _memory_query.depth = 0
+        _memory_query.free_bytes = None
+
+
+def _forget_free_device_memory() -> None:
+    """Make the next device check of the current memory query block read the free memory again.
+
+    :func:`ventorum.gpu.memory.release` calls it, because a release changes
+    the free device memory: the second try of a GPU path after a short device
+    memory then sees the memory that the release freed. Outside a block it
+    does nothing.
+    """
+    if getattr(_memory_query, "depth", 0):
         _memory_query.free_bytes = None
 
 
