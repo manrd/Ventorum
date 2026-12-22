@@ -1081,12 +1081,35 @@ None).
 The check finds a second solution only when the tried route reaches it.
 It cannot prove that a solution is unique. On a measurement matrix (three
 sections, 160 and 240 panels, Re 5e5, 1e6 and 3e6, 0 to 12 deg, 43
-converged rows with a known second solution per entry) the 1 to 2 deg
-seed window misses 4 sweep rows (9.3 %) and 8 single rows (18.6 %), the
-1 to 3 deg window misses 2 (4.7 %) and 3 (7.0 %), and the 1 to 4 deg
-window misses 1 (2.3 %) and 1 (2.3 %). The mean check and opened-edge
-work per converged row rises from 226 to 309 Newton iterations for a
-sweep and from 146 to 235 for a single solve across the three windows.
+converged rows with a known second solution per entry) the float64 results
+are in the first table (measured on 2026-12-21). The 1 to 4 deg window is
+the implemented setting.
+
+| Stage | Window (deg) | Converged rows | Flagged | Genuine pairs | Missed pairs | Miss rate (pairs) | Miss rate (rows) | Check+opened iterations: mean / median / max | Newton solves: mean / median / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sweep | 2 | 122 | 42 | 43 | 4 | 9.3% | 3.3% | 226 / 152 / 687 | 10.78 / 8.0 / 33 |
+| Sweep | 3 | 122 | 45 | 43 | 2 | 4.7% | 1.6% | 269 / 207 / 774 | 12.48 / 11.0 / 33 |
+| Sweep | 4 | 122 | 46 | 43 | 1 | 2.3% | 0.8% | 309 / 277 / 844 | 14.08 / 13.0 / 33 |
+| Single | 2 | 119 | 35 | 43 | 8 | 18.6% | 6.7% | 146 / 137 / 491 | 7.38 / 7.0 / 23 |
+| Single | 3 | 119 | 41 | 43 | 3 | 7.0% | 2.5% | 193 / 187 / 491 | 9.30 / 9.0 / 23 |
+| Single | 4 | 119 | 43 | 43 | 1 | 2.3% | 0.8% | 235 / 244 / 491 | 10.95 / 12.0 / 23 |
+
+The same sweep and single-angle entries in float32 (the opt-in precision
+of the batched solver, on the CUDA GPU in float32 with the tolerance floor)
+with the 1 to 4 deg window give the second table (measured on 2026-12-21).
+In float32 26 sweep and 30 single known-pair rows converge
+and 17 and 13 do not converge. In each table "Genuine pairs"
+counts the converged known-pair rows and the miss rates use that count and
+the converged rows. In float32 the primary solution can follow another
+branch: 2 sweep rows and 5 single rows follow another branch and lose
+a flag that float64 gives. On the rows that keep the same branch, the largest
+change against float64 is 2.15e-5 in Cl (sweep) and 1.26e-4 in Cl (single).
+No solver forces float64.
+
+| Stage | Window (deg) | Converged rows | Flagged | Genuine pairs | Missed pairs | Miss rate (pairs) | Miss rate (rows) | Check+opened iterations: mean / median / max | Newton solves: mean / median / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sweep | 1 to 4 | 85 | 20 | 26 | 8 | 30.8% | 9.4% | 318 / 264 / 1000 | 13.06 / 12.0 / 35 |
+| Single | 1 to 4 | 90 | 17 | 30 | 13 | 43.3% | 14.4% | 279 / 292 / 705 | 11.13 / 12.0 / 27 |
 
 ### The hysteresis option
 
