@@ -1299,6 +1299,71 @@ def test_body_tenuon_marks_of_parallel_solves_do_not_mix(module, note, reset, co
     assert consume() is False
 
 
+#: Content of each GPU parity check suite by its version number: tolerances and the case names of each family.
+#: A change of a family, a case or a tolerance needs a new version number here and in ventorum.gpu.tenuon_parity:
+#: the records of the older suite are then stale.
+_GPU_SUITES = {
+    2: {
+        "tolerances": {"float64": 1.0e-12, "float32": 2.0e-5, "float32_output": 2.0e-7},
+        "cases": {
+            "lattice": ("normal_free", "tensor_free", "eval_free", "tensor_projected_free", "normal_ground",
+                        "tensor_ground", "eval_ground", "tensor_projected_ground", "kinked_6vertex"),
+            "trefftz": ("wash_free", "wash_ground"),
+            "vjp": ("g_targets", "g_target_vec", "g_target_rc2", "g_seg_a", "g_seg_b", "g_end_a", "g_end_b",
+                    "g_ray_dir", "g_src_rc2", "g_weight", "gq", "gqn", "g_tg_rc2", "gp", "ggamma", "g_rc2", "gd",
+                    "masked_forward_matrix", "masked_forward_vector"),
+            "panel3d": ("B", "C", "source_rhs", "pair_C", "pair_R", "double_sets", "B_float32_output",
+                        "C_float32_output"),
+            "panel2d": ("stream1_float64", "stream2_float64", "velocity1_float64", "velocity2_float64",
+                        "stream1_float32", "stream2_float32", "velocity1_float32", "velocity2_float32"),
+            "bodies": ("line_velocity_float64", "line_velocity_float32"),
+            "dense": ("float64", "float64_backward", "float32", "mixed_float64_precision"),
+        },
+    },
+}
+#: The same for the CPU parity check suite (ventorum.utils.tenuon_parity): the tolerance of each check.
+_CPU_SUITES = {
+    1: dict.fromkeys(("bodies.line_velocity", "panel2d.kernels", "panel3d.kernels", "ring.kernels", "vjp.kernels",
+                      "vortex.induced", "vortex.influence", "vortex.tensor", "vortex.trefftz",
+                      "wake.polyline_diff"), 64 * 64 * 2.0 ** -52),
+}
+
+
+def test_parity_check_suites_are_pinned_to_their_version_numbers():
+    """A changed parity check keeps no old record: its content belongs to one version number of the suite."""
+    from ventorum.gpu import tenuon_parity as gpu_parity
+    from ventorum.utils import tenuon_parity as cpu_parity
+
+    suite = {"tolerances": gpu_parity.TOLERANCES, "cases": gpu_parity.CASES}
+    assert tuple(gpu_parity.CASES) == gpu_parity.FAMILIES
+    assert gpu_parity.CHECK_SUITE_VERSION == max(_GPU_SUITES)
+    assert suite == _GPU_SUITES[gpu_parity.CHECK_SUITE_VERSION], (
+        "The GPU parity check changed: raise CHECK_SUITE_VERSION and add the new content under the new number.")
+    assert cpu_parity.CHECK_SUITE_VERSION == max(_CPU_SUITES)
+    assert {name: cpu_parity._TOL[name] for name in cpu_parity.check_names()} == _CPU_SUITES[
+        cpu_parity.CHECK_SUITE_VERSION], "The CPU parity check changed: raise its CHECK_SUITE_VERSION as well."
+
+
+def test_gpu_records_of_the_first_check_suite_are_stale(tenuon_env, monkeypatch):
+    """The suite of version 1 had fewer cases and the float64 tolerance 1e-11: its ok record is not accepted."""
+    meta = _capable(tenuon_env, monkeypatch)
+    tenuon_env["gpu"] = {"tenuon": {**_valid_record(meta), "check_suite": 1}}
+    state, reason, _ = gpu._tenuon_record_state()
+    assert state == "stale" and "check suite" in reason
+
+
+def test_a_parity_case_that_does_not_run_fails_the_check():
+    """An operator that returns fewer outputs cannot hide a case: a missing case is an error of its family."""
+    from ventorum.gpu import tenuon_parity
+
+    good = {"max_abs": 0.0, "rel": 0.0, "tolerance": 1.0e-12, "pass": True}
+    report, errors = tenuon_parity._finish_family("trefftz", {"wash_free": good, "wash_ground": good})
+    assert report["ok"] is True and errors == []
+    report, errors = tenuon_parity._finish_family("trefftz", {"wash_free": good})
+    assert report["ok"] is False
+    assert len(errors) == 1 and "wash_ground" in errors[0] and "did not run" in errors[0]
+
+
 def test_step_backend_routes_the_tenuon_lattice_steps(tenuon_env, monkeypatch):
     """Only the float64 lattice steps without leg chains use Tenuon; the others use the fallback backend."""
     from ventorum.gpu import engine

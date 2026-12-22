@@ -22,18 +22,39 @@ import time
 import numpy as np
 
 #: Relative tolerances of the parity cases (max abs error over max abs reference, float64 arithmetic).
+#: ``"float64"`` is the round-off tolerance of the kernel parity tests of Ventorum. It applies to every
+#: float64 case, also to the solutions and the backward error of the dense solves. ``"float32"`` applies
+#: to kernels and factors in float32, and ``"float32_output"`` to a float64 kernel with float32 output.
 TOLERANCES = {
-    "float64": 1.0e-11,
+    "float64": 1.0e-12,
     "float32": 2.0e-5,
     "float32_output": 2.0e-7,
 }
 
+#: Cases of each kernel family. A case of this table that does not run fails the check.
+CASES = {
+    "lattice": ("normal_free", "tensor_free", "eval_free", "tensor_projected_free", "normal_ground", "tensor_ground",
+                "eval_ground", "tensor_projected_ground", "kinked_6vertex"),
+    "trefftz": ("wash_free", "wash_ground"),
+    "vjp": ("g_targets", "g_target_vec", "g_target_rc2", "g_seg_a", "g_seg_b", "g_end_a", "g_end_b", "g_ray_dir",
+            "g_src_rc2", "g_weight", "gq", "gqn", "g_tg_rc2", "gp", "ggamma", "g_rc2", "gd", "masked_forward_matrix",
+            "masked_forward_vector"),
+    "panel3d": ("B", "C", "source_rhs", "pair_C", "pair_R", "double_sets", "B_float32_output", "C_float32_output"),
+    "panel2d": ("stream1_float64", "stream2_float64", "velocity1_float64", "velocity2_float64", "stream1_float32",
+                "stream2_float32", "velocity1_float32", "velocity2_float32"),
+    "bodies": ("line_velocity_float64", "line_velocity_float32"),
+    "dense": ("float64", "float64_backward", "float32", "mixed_float64_precision"),
+}
+
 #: Kernel families of the parity check.
-FAMILIES = ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")
+FAMILIES = tuple(CASES)
 
 #: Version number of this GPU parity check suite. Raise it when a case, a
 #: tolerance or the list of families changes: saved ok and failed records of
 #: an older suite are then stale, and the next selection runs the check again.
+#: A test pins the families, the case names and the tolerances to the number.
+#: Version 2: the eval, masked-forward and double-sets cases, and the
+#: tolerance 1e-12 of every float64 case.
 CHECK_SUITE_VERSION = 2
 
 
@@ -53,7 +74,11 @@ def _case(got, ref, tolerance: float) -> dict:
 
 
 def _finish_family(name: str, cases: dict) -> tuple[dict, list[str]]:
-    """Return the family report and its failure messages from the case records."""
+    """Return the family report and its failure messages from the case records.
+
+    A case of :data:`CASES` that is not in *cases* did not run (for example
+    because an operator returned fewer outputs): it fails the family.
+    """
     worst_case, worst = None, None
     errors = []
     for case_name, rec in cases.items():
@@ -63,7 +88,9 @@ def _finish_family(name: str, cases: dict) -> tuple[dict, list[str]]:
             worst_case = case_name
         if not rec["pass"]:
             errors.append(f"{name}.{case_name}: relative error {rec['rel']:.3e} > tolerance {rec['tolerance']:.1e}")
-    report = {"ok": all(rec["pass"] for rec in cases.values()),
+    missing = [case_name for case_name in CASES[name] if case_name not in cases]
+    errors.extend(f"{name}.{case_name}: the case did not run" for case_name in missing)
+    report = {"ok": not missing and all(rec["pass"] for rec in cases.values()),
               "worst": worst if worst is not None else {"case": worst_case, "rel": 0.0, "tolerance": 1.0, "ratio": 0.0},
               "cases": cases}
     return report, errors

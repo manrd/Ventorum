@@ -63,6 +63,7 @@ def test_tenuon_parity_check_passes_and_records(tmp_path, monkeypatch):
 def test_tenuon_parity_check_covers_eval_masked_forward_and_double_sets(tmp_path, monkeypatch):
     """The GPU parity gate checks the eval, masked-forward and double-sets operators that the wrappers call."""
     _requires_tenuon()
+    from ventorum.gpu import tenuon_parity
     from ventorum.hardware import profile as prof
 
     monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
@@ -70,6 +71,14 @@ def test_tenuon_parity_check_covers_eval_masked_forward_and_double_sets(tmp_path
     try:
         report = gpu.check_tenuon_parity(record=False)
         fam = report["families"]
+        # The table of the case names is the content of the suite: the check runs these cases and no other ones.
+        assert {name: tuple(sorted(rec["cases"])) for name, rec in fam.items()} == {
+            name: tuple(sorted(cases)) for name, cases in tenuon_parity.CASES.items()}
+        # Every float64 case has the round-off tolerance.
+        for family, rec in fam.items():
+            for name, case in rec["cases"].items():
+                expected = 2.0e-7 if name.endswith("float32_output") else 2.0e-5 if name.endswith("float32") else 1.0e-12
+                assert case["tolerance"] == expected and case["rel"] <= expected, (family, name, case)
         for family, name in (("lattice", "eval_free"), ("lattice", "eval_ground"),
                              ("vjp", "masked_forward_matrix"), ("vjp", "masked_forward_vector"),
                              ("panel3d", "double_sets")):

@@ -125,6 +125,15 @@ def test_backend_guide_states_the_path_limit_of_the_record_files(tmp_path, monke
     assert "a path of at most about 200 characters" in _page("user/how_to_backends")
 
 
+def test_gpu_guide_states_the_tolerances_of_the_tenuon_parity_check():
+    from ventorum.gpu.tenuon_parity import TOLERANCES
+
+    text = " ".join(_page("user/how_to_gpu").split())
+    names = {key: f"{value:.0e}".replace("e-0", "e-") for key, value in TOLERANCES.items()}
+    assert (f"relative tolerance {names['float64']} in float64, {names['float32']} in float32 and "
+            f"{names['float32_output']} for float32 output of a float64 kernel") in text
+
+
 def test_environment_lists_gpu_kernel_backends():
     row = next(line for line in _page("user/environment").splitlines() if "`VENTORUM_GPU_KERNELS`" in line)
     assert all(f"`{value}`" in row for value in gpu.KERNEL_BACKENDS)
