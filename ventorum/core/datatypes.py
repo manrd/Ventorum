@@ -1875,8 +1875,9 @@ class SolverSettings:
         (16 bytes per unknown squared) plus a block term and a state term
         that grow linearly with the unknown count (see
         :func:`ventorum.utils.validation.dense_work_bytes`); the sum is an
-        upper bound of the peak. The option True path gives bit-identical
-        results, but it is slower: it evaluates the kernel again in each pass
+        upper bound of the peak of one case with the compiled kernels. The
+        option True path gives bit-identical results (with the numpy
+        reference kernels: equal to round-off), but it is slower: it evaluates the kernel again in each pass
         over the blocks (the linear start, the Jacobian of each Newton
         iteration and each batch of line-search trials), so its time grows
         with the Newton iterations. ``validation/bench_nonlinear_low_memory.py``
@@ -1887,8 +1888,9 @@ class SolverSettings:
         (:func:`ventorum.bodies.coupling.ground_circulation` assembles the
         surface influence and the image system as one tensor): its memory
         check uses the default estimate. The experimental relaxed wake
-        (:mod:`ventorum.solvers.relaxed_wake`) also keeps full tensors, with
-        its own memory check; it does not read the option.
+        (:mod:`ventorum.solvers.relaxed_wake`) also keeps full tensors;
+        its memory check counts the wake arrays only, and it does not read
+        the option.
         Default False: the fast path and its results do not change.
     """
 

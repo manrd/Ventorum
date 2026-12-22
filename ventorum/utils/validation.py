@@ -756,10 +756,11 @@ NONLINEAR_LOW_MEMORY_MATRICES = 2
 #: difference and the difference). The linear start needs fewer (the block,
 #: the contraction, the diagonal rows and their difference: 6). The count is
 #: that of the compiled tensor kernels (Numba, Cython), which write the block
-#: directly. The numpy reference kernel first builds the tensor per source of
-#: a block (up to 4 sources per unknown) and keeps its temporaries under
-#: ``_CHUNK_BUDGET`` of :mod:`ventorum.aero.vortex`; this count does not
-#: include them.
+#: directly. With the numpy reference kernels the loads set the peak: the
+#: Trefftz-plane kernel keeps full arrays of points by vortices, so the option
+#: does not lower it. The PyTorch and Tenuon kernels build the tensor per source
+#: of a block (up to 4 sources per unknown). This count does not include these
+#: arrays.
 NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS = 10
 
 #: Float64 values per unknown [count] of the arrays of the size n_unknowns
@@ -866,8 +867,10 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
         (:data:`NONLINEAR_LOW_MEMORY_MATRICES`), the block term
         (:data:`NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS`) and the state term
         (:data:`NONLINEAR_LOW_MEMORY_STATE_VALUES`). The sum of the three
-        terms is an upper bound of the peak, because the block arrays and
-        the LU copy are not alive at the same time.
+        terms is an upper bound of the peak of one case with the compiled
+        kernels, because the block arrays and the LU copy are not alive at
+        the same time. It does not include the loads of the other cases of a
+        batch.
 
     Raises
     ------

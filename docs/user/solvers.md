@@ -188,15 +188,16 @@ washed tail in ground effect (`ventorum.bodies.coupling.ground_circulation`
 assembles the surface influence and the image system as one tensor). Its
 memory check uses the default estimate, and its warning does not name the
 option. The experimental relaxed wake (`ventorum.solvers.relaxed_wake`) also
-keeps full tensors; it has its own interface and memory check, and it does
-not read the option.
+keeps full tensors; it has its own interface, its memory check counts the
+wake arrays only, and it does not read the option.
 
 The estimate of the option is about 16 bytes per unknown squared (the
 Jacobian and its LU copy, from their array shapes) plus terms that grow
 linearly with the unknown count (one block of the velocity tensor and the
-state arrays); the sum is an upper bound of the peak (see the memory section
-of the performance limits page). The results are bit-identical to the
-default results, but the path is slower. The default path evaluates the
+state arrays); the sum is an upper bound of the peak of one case with the
+compiled kernels (see the memory section of the performance limits page).
+The results are bit-identical to the default results (with the numpy
+reference kernels: equal to round-off), but the path is slower. The default path evaluates the
 kernel once per case and keeps the tensor. The blockwise path evaluates the
 kernel again in each pass over the blocks: one pass for the linear start,
 one for the first state and Jacobian, and in each Newton iteration one for

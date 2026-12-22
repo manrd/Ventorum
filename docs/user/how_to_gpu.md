@@ -23,7 +23,7 @@ Without a GPU that PyTorch can use, automatic device selection uses the CPU.
 
 ### The driver check before the PyTorch import
 
-The import of PyTorch is the largest part of a first solve (about 4 s and 350 MiB on the development machine). On Windows and Linux, Ventorum therefore looks for the driver library of the GPU vendor before it imports PyTorch:
+The import of PyTorch is the largest part of a first solve. On Windows and Linux, Ventorum therefore looks for the driver library of the GPU vendor before it imports PyTorch:
 
 * CUDA: `nvcuda.dll` (Windows), `libcuda.so.1` or `libcuda.so` (Linux, also `/usr/lib/wsl/lib` for WSL and the driver mount of containers);
 * ROCm: `amdhip64*.dll` (Windows), `libamdhip64.so*` (Linux, also `/opt/rocm/lib`).

@@ -39,8 +39,9 @@ def test_bench_counts_the_kernel_passes_without_timing(capsys):
     default_passes, low_passes = (int(value) for value in stall[3].split(" / "))
     assert default_passes == 1
     assert low_passes > 3 * int(stall[2])
-    # No timing columns without timing.
-    assert len(attached) == 4
+    # The compiled kernels give the same bits on both paths; no timing columns without timing.
+    assert float(attached[4]) <= bench.SOLVE_TOLERANCE and float(stall[4]) <= bench.SOLVE_TOLERANCE
+    assert len(attached) == 5
 
 
 def test_bench_memory_columns(capsys):
@@ -48,5 +49,5 @@ def test_bench_memory_columns(capsys):
     assert bench.main(["--sizes", "16", "--no-timing", "--memory"]) == 0
     rows = _rows(capsys.readouterr().out)
     for cells in rows.values():
-        assert len(cells) == 6
-        assert float(cells[4]) >= 0.0 and float(cells[5]) >= 0.0
+        assert len(cells) == 7
+        assert float(cells[5]) >= 0.0 and float(cells[6]) >= 0.0

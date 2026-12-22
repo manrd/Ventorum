@@ -245,7 +245,7 @@ GPU would be faster. To see the crossovers on a machine, run
 
 **What Ventorum does now.** Before the continuation path, the solver makes one Newton solve at the angle from the quasi-simultaneous first estimate (the angle probe). When it converges, the path is skipped. On the grid of NACA 4412 (161 nodes, 4 deg, Re 1e6, h/c 0.3 to 3.0) every height now converges inside `WORK_BUDGET`. The probe gives another converged solution of the same equations where the path converged before, so Cl can differ slightly on that grid. The test `test_ground_height_grid_work_budget` checks the budget again at h/c 1.9, 2.1 and 2.7.
 
-**Cost.** A failed probe adds about one stagnation window of Newton iterations (`STALL_WINDOW` in `ventorum.panel2d.vii`) to an angle that then takes the continuation path, for example at 10 deg in ground effect. In the stop-rule sample of the theory manual the total work rises for the failed angles and falls for the converged angles.
+**Cost.** A failed probe adds at least one stagnation window of Newton iterations (`STALL_WINDOW` in `ventorum.panel2d.vii`), and more while the residual still falls, to an angle that then takes the continuation path, for example at 10 deg in ground effect. In the stop-rule sample of the theory manual the total work rises, because a failed probe adds to a failed angle; the work of the converged angles falls.
 
 **How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost. The solver now reuses the failed probe when the cold attempt has the same stopping test and enough iterations to reach it. A residual-window retry can still require a new solve.
 
@@ -555,8 +555,9 @@ peak, not from a fit:
   surface influence and the image system as one full velocity tensor
   whatever the option, so its memory check uses the default count of 11
   matrices and its warning does not name the option. The experimental
-  relaxed wake (`ventorum.solvers.relaxed_wake`) also keeps full tensors,
-  with its own memory check, and does not read the option.
+  relaxed wake (`ventorum.solvers.relaxed_wake`) also keeps full tensors;
+  its memory check counts the wake arrays only, and it does not read the
+  option.
   The estimate is 8 (2 n^2 + 10 r n + 320 n) bytes for n unknowns and r
   block rows (at most n), counted from the code: the Jacobian and its LU copy
   (2 matrices, 16 bytes per unknown squared, `NONLINEAR_LOW_MEMORY_MATRICES`),
@@ -564,19 +565,20 @@ peak, not from a fit:
   the velocity tensor and the work arrays of the Jacobian rows) and the arrays
   of the size n (`NONLINEAR_LOW_MEMORY_STATE_VALUES`: the Newton and
   line-search states, the strip data and the sources of the influence). The
-  sum is an upper bound of the peak, because the block arrays and the LU copy
-  are not alive at the same time. The block term counts the arrays of the
-  compiled tensor kernels (Numba, Cython), which write the block directly. The
-  numpy reference kernel first builds the tensor per source of a block (up to
-  4 sources per unknown) and keeps its temporaries under `_CHUNK_BUDGET`
-  (`ventorum.aero.vortex`): with that kernel the peak can be above the
-  estimate. The tuner selects the numpy kernel only where it is the fastest
-  backend. The slow test
+  sum is an upper bound of the peak of one case, because the block arrays and
+  the LU copy are not alive at the same time. Both estimates are for the
+  compiled kernels (Numba, Cython), which write the block directly. With the
+  numpy reference kernels the loads need more memory than the solve (the
+  Trefftz-plane kernel keeps full arrays of points by vortices), so the option
+  does not lower the peak. The PyTorch and Tenuon kernels build the tensor per
+  source of a block, so their peak can also be above the estimate. The tuner
+  selects the numpy kernels only where they are the fastest backend. The slow
+  test
   `test_low_memory_estimate_is_an_upper_bound_of_the_measured_peak`
   (`tests/test_nonlinear_block_memory.py`) checks it against the measured
   peak at several sizes. The default path is the fast one: it evaluates the
-  kernel once per case. The low-memory path makes bit-identical results, but
-  it is slower: it evaluates the kernel again in each pass over the blocks
+  kernel once per case. The low-memory path makes bit-identical results (with
+  the numpy reference kernels: equal to round-off), but it is slower: it evaluates the kernel again in each pass over the blocks
   (the linear start, the first state and Jacobian, the Jacobian of each
   further Newton iteration and each batch of up to four line-search trials).
   A one-step solve needs three passes, and the time grows with the Newton
@@ -607,7 +609,9 @@ case (the VLM batch stacks the matrices of its chunk), but the batch is bounded
 by the batch cap below, not by this estimate: the cap is the smallest of the
 tuned default and one eighth of the available memory (256 MiB for the lattice
 and lifting-line batches), so the stack of a batch does not grow with the
-number of cases.
+number of cases. A batch and a sweep also hold the loads and the results of all
+their cases. This part grows with the number of cases and is not in the
+estimate.
 
 On a GPU solve the dense arrays live in the device memory, and their element
 size is the one of the selected precision (4 bytes in float32, 8 in float64,

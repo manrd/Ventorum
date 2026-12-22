@@ -239,13 +239,14 @@ a minor version can change a public interface.
   nonlinear solve evaluate the velocity-tensor influence in blocks of
   target rows and keep only the Jacobian and its LU copy (about 16 bytes per
   unknown squared, against the 88 bytes per unknown squared of the default
-  estimate). The results are bit-identical; the path is slower, because it
+  estimate). The results are bit-identical (with the numpy reference
+  kernels: equal to round-off); the path is slower, because it
   evaluates the kernel again in each pass over the blocks.
   `validation/bench_nonlinear_low_memory.py` measures the cost on a machine.
   The option is validated as a boolean and never chosen automatically; the
   default path and its results do not change. Its memory estimate adds a
   block term and a state term from the code, so it is an upper bound of the
-  measured peak. A slender body with a washed tail in ground effect keeps
+  peak of one case with the compiled kernels. A slender body with a washed tail in ground effect keeps
   the full tensor, and its memory check uses the default estimate. The
   memory warning of the default nonlinear estimate names the option on the
   host warning and on the GPU host-term warning, not on the GPU device

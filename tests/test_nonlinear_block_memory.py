@@ -291,6 +291,36 @@ def test_default_seeded_and_hysteresis_paths_use_the_full_velocity_tensor(monkey
     assert len(sweep) == alphas.size
 
 
+def test_low_memory_seeded_and_hysteresis_paths_do_not_build_the_full_velocity_tensor(monkeypatch):
+    """With the option on, the seeded start and the hysteresis passes stay blockwise.
+
+    The bits are equal on both paths, so only a forbidden full tensor shows a
+    seeded path that ignores the option and its memory promise.
+    """
+    import ventorum.solvers.nonlinear as nonlinear
+
+    fold = vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=4.0, sections=[
+        vt.WingSection(0.0, 1.0, airfoil=_fold_airfoil()),
+        vt.WingSection(1.0, 1.0, airfoil=_fold_airfoil())])])
+    fold.compute_reference_values()
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=12, max_iterations=80, tolerance=1e-8,
+                                 nonlinear_low_memory=True, asymmetric_seed=0.1)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("llt_velocity_tensors must not be called")
+
+    for module in (core, nonlinear):
+        monkeypatch.setattr(module, "llt_velocity_tensors", forbidden)
+    solver = make_solver("nonlinear")
+    alphas = np.radians(np.array([6.0, 10.0, 14.0, 18.0]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        seeded = solver.solve(fold, vt.FlightCondition(V_inf=30.0, alpha=np.radians(14.0)), settings)
+        sweep = solver.solve_sweep(fold, vt.FlightCondition(V_inf=30.0), settings, alphas, hysteresis=True)
+    assert np.all(np.isfinite(seeded.details["gamma"]))
+    assert len(sweep) == alphas.size
+
+
 def test_default_restart_uses_the_full_velocity_tensor(monkeypatch):
     """The default restart from the linear solution uses the full tensor.
 
@@ -536,20 +566,25 @@ def test_body_tail_in_ground_effect_counts_the_full_tensor_whatever_the_option(m
             assert "nonlinear_low_memory" not in message, message
 
 
-def test_body_tail_in_ground_effect_batch_counts_the_full_tensor(monkeypatch):
-    """The batch check of a body with a washed tail in ground effect uses the default estimate."""
+@pytest.mark.parametrize("heights", [(2.5, 2.5), (None, 2.5)])
+def test_body_tail_in_ground_effect_batch_counts_the_full_tensor(monkeypatch, heights):
+    """The batch check of a body with a washed tail in ground effect uses the default estimate.
+
+    One case in ground effect is sufficient: the batch then builds the full
+    tensor for it.
+    """
     import ventorum.solvers.lattice_base as lattice_base
     from ventorum.utils import validation
 
     aircraft = _body_tail_aircraft(120)
     settings = vt.SolverSettings(solver_type="nonlinear", n_panels=120, max_iterations=40,
                                  nonlinear_low_memory=True)
-    conditions = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a), h=2.5) for a in (2.0, 4.0)]
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a), h=h) for a, h in zip((2.0, 4.0), heights)]
     solver = make_solver("nonlinear")
     rp = aircraft.moment_reference()
-    lattice = solver.build(aircraft, settings, conditions[0], None, rp)
-    ground = ground_plane_from_condition(lattice, conditions[0], rp)
-    n = lattice_base._unknown_count(lattice, conditions[0], ground, settings)
+    lattice = solver.build(aircraft, settings, conditions[1], None, rp)
+    ground = ground_plane_from_condition(lattice, conditions[1], rp)
+    n = lattice_base._unknown_count(lattice, conditions[1], ground, settings)
     default = validation.dense_work_bytes(n, "nonlinear", batch=True)
     # At this size the low-memory estimate is below the default one, so a
     # check that ignored the full tensor would stay silent at this limit.
@@ -565,21 +600,22 @@ def test_body_tail_in_ground_effect_batch_counts_the_full_tensor(monkeypatch):
     assert all("nonlinear_low_memory" not in m for m in messages), messages
 
 
-def test_body_without_a_washed_tail_in_ground_effect_keeps_the_low_memory_path(monkeypatch):
-    """A body without a washed tail in ground effect solves blockwise, so the low estimate stays."""
+@pytest.mark.parametrize("tail, h", [(False, 2.5), (True, None)])
+def test_body_without_a_washed_tail_in_ground_effect_keeps_the_low_memory_path(monkeypatch, tail, h):
+    """A body solves blockwise with the low estimate, except a washed tail in ground effect."""
     import ventorum.solvers.lattice_base as lattice_base
     import ventorum.solvers.nonlinear as nonlinear
     from ventorum.utils import validation
 
-    aircraft = _body_tail_aircraft(48, tail=False)
-    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.5)
+    aircraft = _body_tail_aircraft(48, tail=tail)
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=h)
     settings = vt.SolverSettings(solver_type="nonlinear", n_panels=48, max_iterations=40,
                                  nonlinear_low_memory=True)
     solver = make_solver("nonlinear")
     rp = aircraft.moment_reference()
     lattice = solver.build(aircraft, settings, condition, None, rp)
-    assert not lattice.geom_cache["body_model"].tail.any()
-    ground = ground_plane_from_condition(lattice, condition, rp)
+    assert lattice.geom_cache["body_model"].tail.any() == tail
+    ground = None if h is None else ground_plane_from_condition(lattice, condition, rp)
     n = lattice_base._unknown_count(lattice, condition, ground, settings)
     low = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
 
