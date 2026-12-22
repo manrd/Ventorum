@@ -619,7 +619,8 @@ a minor version can change a public interface.
   (`docs/theory/bodies.md`). A surface that crosses a body changes only
   `Cm`: the lift, the side force, the drag, the span loads, the circulation
   and the lateral moments keep every bit. A surface that clears a body, such
-  as a T-tail, also gives the body a small force along the lift direction.
+  as a T-tail, also gives the body a force along the lift direction, so `CL`
+  changes too.
   The neutral point, the trim, the ground sweeps and all derivatives of `Cm`
   of an aircraft with bodies change. The load is always on and has no
   setting. `details["body_induced_loads"]` has one record per body, and the

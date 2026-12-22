@@ -83,8 +83,10 @@ input order:
   the incidence of the nose and of the tail, and the pressure field of the
   wing acts on the volume of the body. A surface that crosses the body
   changes only `Cm`: its strips in the body already carry the lift of the
-  body. A surface that clears the body, such as a T-tail, also gives a small
-  force along the lift direction.
+  body. A surface that clears the body, such as a T-tail or a wing above the
+  body, also gives a force along the lift direction. This force is a part of
+  `CL`, and it is negative for a surface with positive lift above or below
+  the body.
 
 Each entry is a `BodyLoads` record. Its `force` [N] and `moment` [N m] use
 geometry axes. The moment is about the solver reference point. The
