@@ -2425,8 +2425,7 @@ def _append_reason(row: dict, note: str) -> None:
     row["reason"] = f"{reason}; {note}" if reason else note
 
 
-def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top",
-                       tolerance: float = TWO_SOLUTION_TOL) -> None:
+def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top") -> None:
     """Add the down branch of a hysteresis sweep to the rows (in place).
 
     Each row, up and down, gets ``details["hysteresis"]`` with the common
@@ -2449,9 +2448,6 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top",
     start : str, optional
         ``"top"`` when the down branch started from the converged top row,
         else ``"cold"``.
-    tolerance : float, optional
-        Comparison limit of Cl, Cd and Cm [-] (see
-        :func:`two_solution_tolerance`). Default :data:`TWO_SOLUTION_TOL`.
     """
     angles = sorted(up_rows)
     pair_data = {}
@@ -2459,7 +2455,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top",
         up, down = up_rows[angle], down_rows[angle]
         diff = {key: float(down[key]) - float(up[key]) for key in ("Cl", "Cd", "Cm")}
         differ = bool(up["converged"] and down["converged"]
-                      and any(abs(v) > float(tolerance) for v in diff.values()))
+                      and any(abs(v) > TWO_SOLUTION_TOL for v in diff.values()))
         pair_data[angle] = (diff, differ)
     differing_angles = sorted({_hysteresis_clean_deg(a) for a in angles if pair_data[a][1]})
     range_deg = [differing_angles[0], differing_angles[-1]] if differing_angles else None
@@ -2476,7 +2472,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top",
             },
             "difference": {key: float(value) for key, value in difference.items()},
             "differ": differs,
-            "tolerance": float(tolerance),
+            "tolerance": TWO_SOLUTION_TOL,
             "range_deg": None if range_deg is None else list(range_deg),
             "differing_deg": list(differing_angles),
             "start": start,
@@ -2501,7 +2497,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top",
             if existing is not None:
                 known = [existing.get("primary"), existing.get("other"), *existing.get("others", [])]
                 same = any(row is not None and max(abs(float(down[key]) - float(row[key]))
-                                                   for key in ("Cl", "Cd", "Cm")) <= float(tolerance)
+                                                   for key in ("Cl", "Cd", "Cm")) <= TWO_SOLUTION_TOL
                            for row in known)
                 if same:
                     # The descending root is already in the existing record:
@@ -2532,14 +2528,14 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top",
                     down["details"]["two_solutions"] = existing
                     note = (f"hysteresis: another descending root is a new converged solution "
                             f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
-                            f"tolerance {float(tolerance):g}). The steady solution is not unique at this "
+                            f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this "
                             f"angle. {level}")
                     _append_reason(up, note)
                     _append_reason(down, note)
             else:
                 note = (f"hysteresis: the descending pass found a different solution "
                         f"(dCl = {diff['Cl']:+.3g}, dCd = {diff['Cd']:+.3g}, dCm = {diff['Cm']:+.3g}; "
-                        f"tolerance {float(tolerance):g}). The steady solution is not unique at this angle. "
+                        f"tolerance {TWO_SOLUTION_TOL:g}). The steady solution is not unique at this angle. "
                         f"{level}")
                 up["reason"] = f"{up['reason']}; {note}" if up["reason"] else note
                 for row, primary, other, route in (
@@ -2551,7 +2547,7 @@ def _attach_hysteresis(up_rows: dict, down_rows: dict, start: str = "top",
                                  + level)
                     pair_entry = {
                         "trust_rating": rating,
-                        "tolerance": float(tolerance),
+                        "tolerance": TWO_SOLUTION_TOL,
                         "limits": limits,
                         "spread": spread,
                         "selected_route": route,
