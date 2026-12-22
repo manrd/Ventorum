@@ -134,6 +134,13 @@ To add the 2D thickness and viscous effects of the gap to the lattice, use the
 [viscous coupling](../theory/viscous_alpha_correction.md) with section polars at
 the strip height. Its warning near the ground gives the limit of that method.
 
+The coupling with the lifting line (`solve_viscous(..., model="llt")`) also reads
+such polars, from h_min/c = 1. Each coupling counts the 2D ground effect once:
+the polar replaces the 2D ground effect that the wing model already has. With a
+free-air polar, the wing model gives the ground effect alone. For the equations
+and the measured lift increments, see
+[Section of the lifting line in ground effect](../theory/viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect).
+
 ## References
 
 - J. W. Paulson, Jr. and S. O. Kjelgaard, [An experimental and theoretical investigation of thick wings at various sweep angles in and out of ground effect](https://ntrs.nasa.gov/citations/19830001746), NASA TP-2068, 1982.

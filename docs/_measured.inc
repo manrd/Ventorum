@@ -78,6 +78,17 @@ The graded body mesh rule gives these default spheroid meshes the penalty 0.096 
 The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 3.30, spheroid 1.25) times the error of the enclosed volume of the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a body alone measures the pressure drag on q times the largest body section area: it gives the warning penalty above 0.07 and the strong penalty above 0.21 (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body alone in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing with bodies in ground effect gets the note only. A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
 <!-- body-trust-rules:end -->
 
+<!-- v1-line-ground-polar:start -->
+| h_min/c | Lattice | Lattice, coupled | Line, 3/4 chord | Line, 3/4 chord, coupled | Line, 1/4 chord | Line, 1/4 chord, coupled |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.15 | 10.30 | 10.46 | 10.28 | 5.50 | 10.42 |
+| 1.25 | 7.83 | 7.96 | 7.97 | 7.96 | 4.89 | 8.14 |
+| 1.5 | 6.30 | 6.41 | 6.38 | 6.43 | 4.32 | 6.62 |
+| 2 | 4.40 | 4.48 | 4.44 | 4.50 | 3.39 | 4.70 |
+
+The table is for a rectangular wing of aspect ratio 8 at 4 deg. All models have 12 strips per semi-span, and the lattice has 8 chordwise panels. The lifting line has its section point at the three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios 4, 8 and 16 at 2, 4 and 8 deg. The coupled minus the inviscid increment is -0.12 % to +0.56 % for the lattice and -0.40 % to +0.39 % for the lifting line with the section point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within 1.06 % of the coupled lattice.
+<!-- v1-line-ground-polar:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -576,6 +576,18 @@ a minor version can change a public interface.
   the strip height gets its own text: the polars include 2D thickness and
   viscous effects, and the three-dimensional viscous flow in the gap is not
   modelled. Loads, trust scores and ratings do not change.
+- The viscous coupling of the lifting line (`solve_viscous(..., model="llt")`)
+  with section polars at the ground height counts the 2D ground effect once.
+  Before, the image of the bound vortex gave this effect in the wing model,
+  and the polar gave it again. The section relation of a strip with such a
+  polar now holds the bound vortex and its image, as in the vortex-lattice
+  coupling. The results change near the ground for polar tables with a height
+  axis and for sources with ground support. Example with an ideal flat-plate
+  polar (AR 8, 4 deg, h_min/c 1): the lift increment is 10.28 % of the
+  free-air CL (before: 13.97 %), and the inviscid lifting line gives 10.46 %.
+  The gradient with respect to the height (`coupling="v1"`) uses the same
+  relation. Free-air polars, free-air conditions and the vortex-lattice
+  coupling give the same results, to the last bit.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a

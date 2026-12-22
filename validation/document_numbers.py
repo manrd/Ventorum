@@ -561,6 +561,34 @@ def _lifting_line_ground() -> str:
     )
 
 
+def _v1_line_ground_polar() -> str:
+    """Return the lift increments of the coupled models with an ideal ground polar (Markdown)."""
+    from validation import v1_line_ground_polar as measurement
+
+    def listed(values) -> str:
+        *first, last = (f"{value:g}" for value in values)
+        return f"{', '.join(first)} and {last}"
+
+    def limits(model: str) -> str:
+        errors = measurement.identity_errors(rows, model)
+        return f"{min(errors):+.2f} % to {max(errors):+.2f} %"
+
+    rows = measurement.measure()
+    ar, alpha_deg = measurement.TABLE_CASE
+    strips, panels = measurement.MESH
+    apart = max(abs(row["quarter_chord_line"][1] - row["lattice"][1]) for row in rows)
+    return (
+        f"{measurement.summary_table(measurement.table_rows(rows))}\n\n"
+        f"The table is for a rectangular wing of aspect ratio {ar:g} at {alpha_deg:g} deg. All models have {strips} strips "
+        f"per semi-span, and the lattice has {panels} chordwise panels. The lifting line has its section point at the "
+        "three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios "
+        f"{listed(measurement.AR_VALUES)} at {listed(measurement.ALPHA_VALUES_DEG)} deg. The coupled minus the inviscid "
+        f"increment is {limits('lattice')} for the lattice and {limits('line')} for the lifting line with the section "
+        "point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within "
+        f"{apart:.2f} % of the coupled lattice."
+    )
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     return {
@@ -574,6 +602,7 @@ def measurements() -> dict[str, str]:
         "body-gap-threshold": _body_gap_threshold(),
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
+        "v1-line-ground-polar": _v1_line_ground_polar(),
         "ground-spread": _ground_spread(),
         "lifting-line-ground": _lifting_line_ground(),
     }

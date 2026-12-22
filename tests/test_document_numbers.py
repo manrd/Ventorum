@@ -33,6 +33,7 @@ DOCS = ROOT / "docs"
     ("user/how_to_panel3d", "body-trust-rules"),
     ("theory/panel3d", "body-trust-rules"),
     ("theory/trust_score", "body-trust-rules"),
+    ("theory/viscous_alpha_correction", "v1-line-ground-polar"),
     ("user/ground_effect", "ground-spread"),
     ("theory/numerical_lifting_line", "lifting-line-ground"),
 ])
