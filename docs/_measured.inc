@@ -87,3 +87,49 @@ The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_r
 | 3.33, 0.00, 1.67 | 5.00 | 0.823 | 0.835 | +1.5 % |
 | 6.00, 0.00, 2.50 | 8.50 | 0.913 | 0.923 | +1.1 % |
 <!-- body-length-factor:end -->
+
+<!-- body-field:start -->
+| Layouts | Number | Inside the limit | Rms error [1/rad] | Mean error [1/rad] | Largest error / limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| body position | 18 | 18 | 0.021 | -0.010 | 0.57 |
+| nose and tail length | 8 | 8 | 0.045 | +0.003 | 0.99 |
+| fineness | 6 | 6 | 0.018 | +0.001 | 0.51 |
+| wing aspect ratio | 6 | 6 | 0.031 | -0.016 | 0.82 |
+| wing sweep | 4 | 4 | 0.021 | -0.012 | 0.66 |
+| wing taper | 1 | 1 | 0.008 | +0.008 | 0.08 |
+| wing height | 6 | 6 | 0.018 | +0.009 | 0.50 |
+| random | 12 | 12 | 0.103 | +0.084 | 0.97 |
+| elliptic section | 9 | 9 | 0.020 | -0.004 | 0.36 |
+| surface near the tail | 3 | 3 | 0.059 | -0.059 | 0.50 |
+| ground effect | 14 | 11 | 0.053 | -0.028 | 1.28 |
+
+The limit is 0.05 per rad or 25 % of the panel value, whichever is larger. In free air 73 of 73 layouts are inside it. The lift of the covered strips of the lattice is 0.86 to 1.13 times the lift of the body in the panel model (mean 0.96).
+<!-- body-field:end -->
+
+<!-- body-field-ground:start -->
+For a body with more than 60 % of its length ahead of the quarter chord and a clearance of at most 0.6 chords, the moment is 0.59 to 0.74 times the panel value (4 layouts). Of the 10 other layouts in ground effect, 10 are inside the limit.
+<!-- body-field-ground:end -->
+
+<!-- body-field-clear:start -->
+| Surface | Body radius / semi-span | Height / body radius | Lift, panel | Lift, lattice | Moment, panel | Moment, lattice |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| wing | 0.167 | 1.4 | -0.123 | -0.113 | -0.187 | -0.193 |
+| wing | 0.167 | 2 | -0.100 | -0.098 | -0.173 | -0.175 |
+| wing | 0.167 | 3 | -0.077 | -0.076 | -0.151 | -0.146 |
+| wing | 0.300 | 1.3 | -0.281 | -0.303 | -0.419 | -0.472 |
+| wing | 0.300 | 2 | -0.208 | -0.219 | -0.358 | -0.372 |
+| tail | 0.333 | 1.4 | -0.151 | -0.130 | +0.065 | +0.073 |
+| tail | 0.333 | 2 | -0.110 | -0.100 | +0.005 | +0.016 |
+| tail | 0.333 | 3 | -0.071 | -0.066 | -0.040 | -0.030 |
+<!-- body-field-clear:end -->
+
+<!-- wing-body-example:start -->
+```text
+Configuration       CL         CY         Cm         Cn        CDi
+Wing and tail    0.29939    0.00016   -0.03584    0.00002    0.00576
+With fuselage    0.28695    0.00015   -0.01258   -0.00120    0.00530
+Fuselage alone gives Cm = 0.00780 and Cn = -0.00122.
+The field of the wing and tail gives the fuselage Cm = -0.00472 and CL = 0.00003.
+Change in local lift at the right tail tip strip = -0.6633 N/m.
+```
+<!-- wing-body-example:end -->

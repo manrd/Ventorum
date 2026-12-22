@@ -9,7 +9,9 @@ comparison or external solver.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import math
 import os
 import warnings
@@ -489,6 +491,27 @@ def _body_length_factor() -> str:
     return "\n".join(rows)
 
 
+def _body_field_sections() -> dict[str, str]:
+    """Return the comparison of the body load in the field of a wing with the panel model."""
+    from validation.body_field import compare, compare_clear, load_layouts, sections
+
+    return sections(compare(load_layouts()), compare_clear())
+
+
+def _wing_body_example() -> dict[str, str]:
+    """Return the printed loads of the wing-body example, without the notes of the result."""
+    path = ROOT / "examples" / "16_wing_body.py"
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    printed = io.StringIO()
+    with warnings.catch_warnings(), contextlib.redirect_stdout(printed):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        module.main()
+    loads = printed.getvalue().split("Notes:")[0].rstrip()
+    return {"wing-body-example": f"```text\n{loads}\n```"}
+
+
 def _body_gap_threshold() -> str:
     """Return the small wing-body gap threshold sentence [-]."""
     from ventorum.core import trust
@@ -545,6 +568,8 @@ def measurements() -> dict[str, str]:
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
         "body-length-factor": _body_length_factor(),
+        **_body_field_sections(),
+        **_wing_body_example(),
     }
 
 
