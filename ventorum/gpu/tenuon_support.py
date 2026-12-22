@@ -240,19 +240,26 @@ def tenuon_capabilities() -> dict | None:
     return dict(_tenuon_meta.get("capabilities") or {})
 
 
-def tenuon_selected() -> bool:
-    """Return True when the resolved GPU kernel backend of this machine is Tenuon.
+def tenuon_selected(family: str = "lattice") -> bool:
+    """Return True when the resolved GPU kernel backend of *family* is Tenuon.
 
     The result follows the GPU kernel backend switch: a manual ``"tenuon"``
-    selection or a tuned Tenuon choice with a valid parity record gives True;
-    the default ``"auto"`` resolution gives False. Without a GPU the result is
-    False and Tenuon is not imported.
+    selection gives True; a tuned Tenuon choice with a valid parity record
+    gives True for the families that it may switch (the lattice and VJP
+    kernels, not the 3D panel kernels); the default ``"auto"`` resolution
+    gives False. Without a GPU the result is False and Tenuon is not
+    imported.
+
+    Parameters
+    ----------
+    family : str, optional
+        Kernel family of :data:`ventorum.gpu.TENUON_FAMILIES`.
     """
     from ventorum import gpu
 
     if not gpu.available():
         return False
-    return gpu.kernel_backend("lattice") == "tenuon"
+    return gpu.kernel_backend(family) == "tenuon"
 
 
 def tenuon_manual_selected() -> bool:

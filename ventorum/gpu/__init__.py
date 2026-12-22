@@ -53,7 +53,9 @@ environment variable runs the parity check on first use, as
 that the tuner stored in the machine profile for the current precision
 (key ``"gpu"``, ``"kernels"``, one entry per precision) when it can run,
 else Warp when Warp has a CUDA device, else PyTorch. A tuned float32 entry
-never selects Tenuon. A family that has no
+never selects Tenuon, and a tuned Tenuon entry applies to the families of
+:data:`TUNED_TENUON_FAMILIES` only: the 3D panel method uses Tenuon only
+after a manual selection. A family that has no
 kernels in the selected backend uses the other backend, and a family that
 has no kernels in a backend that can run stays on the CPU (see
 :data:`TORCH_FAMILIES` and :func:`has_kernels`).
@@ -117,6 +119,10 @@ KERNEL_FAMILIES = ("lattice", "ring", "vjp", "panel3d")
 TORCH_FAMILIES = frozenset({"lattice", "ring", "vjp", "panel3d"})
 # The kernel families that have Tenuon kernels (the ring family has none).
 TENUON_FAMILIES = frozenset({"lattice", "vjp", "panel3d"})
+# The families that a tuned Tenuon choice of the machine profile may switch.
+# The tuner times Tenuon for these families only. The panel3d family (and the
+# 2D panel and body paths) use Tenuon only after a manual selection.
+TUNED_TENUON_FAMILIES = frozenset({"lattice", "vjp"})
 # Kernel family of each solver family of use_gpu.
 _KERNEL_FAMILY = {"vlm": "lattice", "linear": "lattice", "nonlinear": "lattice", "panel3d": "panel3d"}
 
@@ -853,7 +859,9 @@ def kernel_backend(family: str = "lattice") -> str | None:
     it; else the other backend when it can run and *family* has kernels in
     it; else None (the family runs on the CPU). Tenuon has kernels in the
     families of :data:`TENUON_FAMILIES`; the ring family uses Warp or
-    PyTorch when Tenuon is selected.
+    PyTorch when Tenuon is selected. A Tenuon choice of the tuner applies to
+    the families of :data:`TUNED_TENUON_FAMILIES`; the panel3d family uses
+    Tenuon only after a manual selection.
     """
     if family not in KERNEL_FAMILIES:
         raise ValueError(f"Unknown kernel family {family!r}; use one of {KERNEL_FAMILIES}.")
@@ -861,7 +869,7 @@ def kernel_backend(family: str = "lattice") -> str | None:
     if first is None:
         return None
     if first == "tenuon":
-        if family in TENUON_FAMILIES:
+        if family in (TENUON_FAMILIES if _kernels == "tenuon" else TUNED_TENUON_FAMILIES):
             return "tenuon"
         first = "warp" if warp_available() else "torch"
     for name in (first, "warp" if first == "torch" else "torch"):

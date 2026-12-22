@@ -528,3 +528,72 @@ def test_dense_solve_record_keeps_one_summary_of_many_solves():
     # A call that uses cached solutions names the last solve that served the solver.
     solver.reset_dense_solve_record()
     assert solver.dense_solve_record() == {"solve": "tenuon", "refinement_steps": 0, "refinement_fallback": False}
+
+
+@pytest.mark.gpu
+def test_tuned_tenuon_choice_does_not_switch_the_gpu_panel_path(tenuon_backend, monkeypatch):
+    """A tuned float64 Tenuon choice switches the lattice, not the 3D panel solve and its time march."""
+    pytest.importorskip("torch")
+    import warnings
+    from collections import Counter
+
+    from tenuon import ops as tops
+
+    import ventorum as vt
+    from ventorum.panel3d import cache as panel_cache
+
+    if not gpu.warp_available():
+        pytest.skip("The panel march needs Warp for the wake.")
+    record_lookup = profile_mod.tuned_setting
+    tuned = {"on": False}
+
+    def fake(*keys, default=None):
+        if keys == ("gpu", "kernels") and tuned["on"]:
+            return {"float32": "warp", "float64": "tenuon"}
+        return record_lookup(*keys, default=default)
+
+    monkeypatch.setattr(profile_mod, "tuned_setting", fake)
+    counts = Counter()
+    for name in ("laplace_polygon_matrices", "laplace_polygon_double_sets", "laplace_polygon_single_matvec",
+                 "laplace_polygon_pair_system", "precompute_polygons_3d"):
+        real_op = getattr(tops, name)
+
+        def counted(*args, _real=real_op, **kwargs):
+            counts["panel"] += 1
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(tops, name, counted)
+
+    class CountingLU(tops.DenseLU):
+        def factorize(self, *args, **kwargs):
+            counts["dense"] += 1
+            return super().factorize(*args, **kwargs)
+
+    monkeypatch.setattr(tops, "DenseLU", CountingLU)
+    gpu.set_precision("float64")
+    ac, cond, st = _march_case(False)
+    st.panel_cache = True
+
+    def run():
+        panel_cache.clear_cache()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return (vt.analyze(ac, cond, st),
+                    vt.time_response(ac, cond, st, n_steps=2, motion={"pitch": lambda t: 0.5 * t}))
+
+    gpu.set_kernel_backend("auto")
+    ref, ref_march = run()
+    tuned["on"] = True
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    new, new_march = run()
+    assert counts == {}
+    assert new.details["dispatch"]["backends"] == ref.details["dispatch"]["backends"] == {"kernel": "gpu", "solve": "torch"}
+    assert new_march.notes == ref_march.notes
+    assert new.totals.CL == pytest.approx(ref.totals.CL, rel=1.0e-13)
+    np.testing.assert_allclose(new_march.CL, ref_march.CL, rtol=1.0e-12)
+    # A manual selection switches the same path to Tenuon.
+    gpu.set_kernel_backend("tenuon")
+    manual, manual_march = run()
+    assert counts["panel"] > 0 and counts["dense"] > 0
+    assert manual.details["dispatch"]["backends"]["kernel_backend"] == "tenuon"
+    assert "Tenuon DenseLU" in manual_march.notes[0]

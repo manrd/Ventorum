@@ -277,11 +277,12 @@ def test_tuned_tenuon_needs_a_valid_parity_record(tenuon_env, monkeypatch):
     # Another GPU: never chosen.
     tenuon_env["gpu"]["tenuon"] = {**_valid_record(meta), "gpu": "Another GPU"}
     assert gpu.kernel_backend("lattice") == "warp"
-    # The valid record of this capability set and GPU selects Tenuon for its families.
+    # The valid record of this capability set and GPU selects Tenuon for the families that a tuned choice may switch.
     tenuon_env["gpu"]["tenuon"] = _valid_record(meta)
     assert gpu.kernel_backend("lattice") == "tenuon"
     assert gpu.kernel_backend("vjp") == "tenuon"
-    assert gpu.kernel_backend("panel3d") == "tenuon"
+    # The GPU 3D panel kernels use Tenuon only after a manual selection.
+    assert gpu.kernel_backend("panel3d") == "warp"
     # Tenuon has no ring kernels: the ring family uses Warp when it can run.
     assert gpu.kernel_backend("ring") == "warp"
 
@@ -314,7 +315,7 @@ def test_tuned_gpu_kernels_are_per_precision_and_float32_never_selects_tenuon(te
 
 
 def test_tuned_tenuon_choice_does_not_select_manual_only_families(tenuon_env, monkeypatch):
-    """A tuned Tenuon choice at float64 leaves the manual-only 2D panel and body families off."""
+    """A tuned Tenuon choice at float64 leaves the manual-only 3D panel, 2D panel and body families off."""
     meta = _capable(tenuon_env, monkeypatch)
     monkeypatch.setattr(gpu, "warp_available", lambda: True)
     tenuon_env["gpu"] = {"precision": "float64",
@@ -322,16 +323,24 @@ def test_tuned_tenuon_choice_does_not_select_manual_only_families(tenuon_env, mo
                          "tenuon": _valid_record(meta)}
     assert gpu.get_kernel_backend() == "auto"
     assert gpu.kernel_backend("lattice") == "tenuon"
-    assert ts.tenuon_selected() is True
+    assert gpu.kernel_backend("panel3d") == "warp"
+    assert ts.tenuon_selected() is True and ts.tenuon_selected("panel3d") is False
     assert ts.tenuon_manual_selected() is False
     # A manual selection switches the manual-only families on.
     gpu.set_kernel_backend("tenuon")
     assert gpu.get_kernel_backend() == "tenuon"
+    assert gpu.kernel_backend("panel3d") == "tenuon"
+    assert ts.tenuon_selected("panel3d") is True
     assert ts.tenuon_manual_selected() is True
     # The automatic switch keeps the tuned choice and the manual-only families off.
     gpu.set_kernel_backend("auto")
     assert gpu.kernel_backend("lattice") == "tenuon"
+    assert gpu.kernel_backend("panel3d") == "warp"
     assert ts.tenuon_manual_selected() is False
+    # Without Warp, the 3D panel family uses the PyTorch kernels.
+    monkeypatch.setattr(gpu, "warp_available", lambda: False)
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    assert gpu.kernel_backend("panel3d") == "torch"
 
 
 def test_ring_family_falls_back_to_torch_without_warp(tenuon_env, monkeypatch):

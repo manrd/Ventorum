@@ -112,11 +112,13 @@ def is_factor(value) -> bool:
     return isinstance(value, TenuonFactor)
 
 
-def ready(tensor) -> bool:
-    """Return True when the Tenuon DenseLU wrapper serves *tensor*.
+def ready(tensor, family: str = "lattice") -> bool:
+    """Return True when the Tenuon DenseLU wrapper serves *tensor* for the kernel *family*.
 
     The tensor must be a CUDA tensor of float32 or float64, and the resolved
-    GPU kernel backend must be Tenuon. The check does not import Tenuon.
+    GPU kernel backend of *family* must be Tenuon (the 3D panel solves use
+    the family ``"panel3d"``, which a tuned Tenuon choice does not switch).
+    The check does not import Tenuon.
     """
     if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
         return False
@@ -124,7 +126,7 @@ def ready(tensor) -> bool:
         return False
     from ventorum.gpu import tenuon_support
 
-    return tenuon_support.tenuon_selected()
+    return tenuon_support.tenuon_selected(family)
 
 
 def _tenuon_stream(stream):
