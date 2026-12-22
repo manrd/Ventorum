@@ -5,8 +5,11 @@ The machine profile holds the Tenuon parity records when one is active for
 this machine. Without an active profile the records live in their own small
 file in the Ventorum configuration folder (the folder of the machine profile).
 The file has one entry per backend (``"cpu"`` and ``"gpu"``). Each entry is
-keyed by the Tenuon version, the capability key and the machine fingerprint;
-the GPU entry also stores the GPU name.
+keyed by the Tenuon version, the capability key, the machine fingerprint, the
+Ventorum version and the version number of the parity check suite of the
+backend; the GPU entry also stores the GPU name. Thus a Ventorum update or a
+changed check suite makes a saved ok or failed record stale, and an entry
+without these keys (from an older Ventorum) is stale too.
 
 The file is read once at the first Tenuon selection of a process. A missing,
 stale or unreadable file gives no record. The file is written atomically with
@@ -64,6 +67,13 @@ def capability_key(capabilities: Any) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
+def ventorum_version() -> str:
+    """Return the version of the running Ventorum package, a key of every parity record."""
+    import ventorum
+
+    return str(getattr(ventorum, "__version__", "unknown"))
+
+
 def machine_fingerprint() -> str:
     """Return the machine fingerprint, cached for the current parity file path."""
     path = str(parity_file_path())
@@ -95,7 +105,7 @@ def _read_file_locked(key: str, path: Path) -> dict[str, Any]:
     return data
 
 
-def _entry_matches(entry: Any, version: Any, cap_key: Any, fingerprint: str, gpu: Any) -> bool:
+def _entry_matches(entry: Any, version: Any, cap_key: Any, fingerprint: str, gpu: Any, check_suite: Any) -> bool:
     """Return True when *entry* is a record entry with the current keys."""
     if not isinstance(entry, dict) or not isinstance(entry.get("record"), dict):
         return False
@@ -105,17 +115,24 @@ def _entry_matches(entry: Any, version: Any, cap_key: Any, fingerprint: str, gpu
         return False
     if entry.get("fingerprint") != fingerprint:
         return False
+    if entry.get("ventorum_version") != ventorum_version():
+        return False
+    if entry.get("check_suite") != check_suite:
+        return False
     if gpu is not None or "gpu" in entry:
         return entry.get("gpu") == gpu
     return True
 
 
-def load_entry(backend: str, version: Any, cap_key: Any, *, gpu: Any = None) -> dict[str, Any] | None:
+def load_entry(backend: str, version: Any, cap_key: Any, *, check_suite: int,
+               gpu: Any = None) -> dict[str, Any] | None:
     """Return the matching parity record of *backend*, or None.
 
     The in-memory entry of this process is checked first (a record of a failed
     write). Then the parsed ``tenuon_parity.json`` is checked; the file is read
-    once per process. A missing, stale or unreadable file gives None.
+    once per process. A missing, stale or unreadable file gives None. An entry
+    of another Ventorum version or check suite, or an entry without these
+    keys, is stale.
 
     Parameters
     ----------
@@ -125,6 +142,8 @@ def load_entry(backend: str, version: Any, cap_key: Any, *, gpu: Any = None) -> 
         Tenuon version string of the installed build.
     cap_key : str or None
         Capability key of the backend probe (CPU) or of the capability set (GPU).
+    check_suite : int
+        Version number of the parity check suite of the backend.
     gpu : str or None, optional
         GPU name of the GPU entry. None for the CPU entry.
 
@@ -144,7 +163,7 @@ def load_entry(backend: str, version: Any, cap_key: Any, *, gpu: Any = None) -> 
         return None
     fingerprint = machine_fingerprint()
     with _lock:
-        if not _entry_matches(entry, version, cap_key, fingerprint, gpu if backend == "gpu" else None):
+        if not _entry_matches(entry, version, cap_key, fingerprint, gpu if backend == "gpu" else None, check_suite):
             return None
         return entry["record"]
 
@@ -174,7 +193,8 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
         Backend of the record.
     entry : dict
         Entry with the keys ``version``, ``capability_key``, ``fingerprint``,
-        ``record`` and, for the GPU, ``gpu``.
+        ``ventorum_version``, ``check_suite``, ``record`` and, for the GPU,
+        ``gpu``.
 
     Returns
     -------

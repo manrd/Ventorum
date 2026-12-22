@@ -13,8 +13,10 @@ import numpy as np
 import pytest
 
 from ventorum import gpu
+from ventorum.gpu import tenuon_parity as gtp
 from ventorum.gpu import tenuon_support as ts
 from ventorum.hardware import profile as profile_mod
+from ventorum.utils.tenuon_parity_store import ventorum_version
 
 
 def _need_tenuon():
@@ -33,7 +35,8 @@ def tenuon_backend(monkeypatch):
     families = {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
     record = {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
               "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
-              "worst": {}, "families": families, "errors": []}
+              "worst": {}, "families": families, "errors": [],
+              "ventorum_version": ventorum_version(), "check_suite": gtp.CHECK_SUITE_VERSION}
     real = profile_mod.tuned_setting
 
     def fake(*keys, default=None):

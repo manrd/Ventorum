@@ -164,12 +164,15 @@ def _tenuon_gate(refresh: bool = False) -> dict[str, Any]:
     dict
         Keys ``available``, ``version``, ``capabilities``, ``capability_key``,
         ``parity_ok``, ``checks``, ``max_rel``, ``tolerance``, ``failed``,
-        ``seconds`` and ``reason``.
+        ``ventorum_version``, ``check_suite``, ``seconds`` and ``reason``.
     """
     global _tenuon_gate_cache
     if _tenuon_gate_cache is not None and not refresh:
         return _tenuon_gate_cache
     from ventorum.utils import tenuon as tp
+
+    from ventorum.utils import tenuon_parity as tup
+    from ventorum.utils import tenuon_parity_store as store
 
     result = tp.probe(refresh=refresh)
     if not result.ok:
@@ -184,11 +187,12 @@ def _tenuon_gate(refresh: bool = False) -> dict[str, Any]:
             "max_rel": {},
             "tolerance": {},
             "failed": {},
+            "ventorum_version": store.ventorum_version(),
+            "check_suite": tup.CHECK_SUITE_VERSION,
             "seconds": 0.0,
             "reason": f"Tenuon is not available: {detail}",
         }
         return _tenuon_gate_cache
-    from ventorum.utils import tenuon_parity as tup
 
     try:
         record = tup.run_parity_check()
@@ -201,6 +205,8 @@ def _tenuon_gate(refresh: bool = False) -> dict[str, Any]:
             "max_rel": {},
             "tolerance": {},
             "failed": {"probe": f"{type(exc).__name__}: {exc}"},
+            "ventorum_version": store.ventorum_version(),
+            "check_suite": tup.CHECK_SUITE_VERSION,
             "seconds": 0.0,
         }
     ok = bool(record.get("parity_ok"))
@@ -215,6 +221,8 @@ def _tenuon_gate(refresh: bool = False) -> dict[str, Any]:
         "max_rel": dict(record.get("max_rel", {})),
         "tolerance": dict(record.get("tolerance", {})),
         "failed": dict(record.get("failed", {})),
+        "ventorum_version": record.get("ventorum_version"),
+        "check_suite": record.get("check_suite"),
         "seconds": float(record.get("seconds", 0.0)),
         "reason": None if ok else "Tenuon parity check failed: " + tup.failure_text(record),
     }
@@ -233,6 +241,8 @@ def _tenuon_profile_keys(gate: dict[str, Any]) -> tuple[dict[str, Any], dict[str
         "capability_key": gate.get("capability_key"),
         "version": gate.get("version"),
         "checks": list(gate.get("checks", [])),
+        "ventorum_version": gate.get("ventorum_version"),
+        "check_suite": gate.get("check_suite"),
     }
     if not settings["parity_ok"]:
         settings["failed"] = dict(gate.get("failed", {}))

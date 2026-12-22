@@ -9,7 +9,9 @@ capability set of the installed Tenuon build. :func:`record_tenuon_parity`
 writes the report summary into the machine profile (keys ``gpu.tenuon`` of
 schema 4) when one is active, or into ``tenuon_parity.json`` in the
 configuration folder otherwise. The GPU kernel choice accepts Tenuon only
-with an ok record of the installed capability set and the current GPU.
+with an ok record of the installed capability set, the current GPU, this
+Ventorum version and this version of the check suite
+(:data:`CHECK_SUITE_VERSION`); a record without the last two keys is stale.
 """
 
 from __future__ import annotations
@@ -28,6 +30,11 @@ TOLERANCES = {
 
 #: Kernel families of the parity check.
 FAMILIES = ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")
+
+#: Version number of this GPU parity check suite. Raise it when a case, a
+#: tolerance or the list of families changes: saved ok and failed records of
+#: an older suite are then stale, and the next selection runs the check again.
+CHECK_SUITE_VERSION = 1
 
 
 def _rel(got, ref) -> tuple[float, float]:
@@ -532,7 +539,8 @@ def check_tenuon_parity(families=None, device=None) -> dict:
         Report with ``ok`` (all cases pass), ``worst`` (largest error per
         family), ``families`` (per-case errors and tolerances), ``errors``
         (failed cases with their measured errors), ``tolerances``,
-        ``version``, ``gpu``, ``capabilities`` and ``seconds``.
+        ``version``, ``gpu``, ``capabilities``, ``ventorum_version``,
+        ``check_suite`` and ``seconds``.
 
     Raises
     ------
@@ -594,12 +602,16 @@ def check_tenuon_parity(families=None, device=None) -> dict:
     finally:
         V.set_kernel_backend(old_backend)
     ok = bool(errors == [] and all(rep["ok"] for rep in families_report.values()))
+    from ventorum.utils import tenuon_parity_store as store
+
     return {
         "ok": ok,
         "parity": "ok" if ok else "failed",
         "version": meta.get("version"),
         "gpu": meta.get("gpu"),
         "capabilities": meta.get("capabilities"),
+        "ventorum_version": store.ventorum_version(),
+        "check_suite": CHECK_SUITE_VERSION,
         "tolerances": dict(TOLERANCES),
         "worst": worst,
         "families": families_report,
@@ -613,9 +625,13 @@ def parity_record(report: dict) -> dict:
 
     The record holds the parity result (``"ok"`` only when the report is ok
     and covers every family), the version, the GPU name, the capability set,
-    the tolerances, the worst errors, the family results, the errors and the
-    run time.
+    the Ventorum version and the check-suite version of the report (the
+    running Ventorum and :data:`CHECK_SUITE_VERSION` when the report has no
+    such key), the tolerances, the worst errors, the family results, the
+    errors and the run time.
     """
+    from ventorum.utils import tenuon_parity_store as store
+
     families = {name: bool(rep.get("ok")) for name, rep in report.get("families", {}).items()}
     errors = list(report.get("errors", []))
     complete = all(families.get(name) is True for name in FAMILIES)
@@ -626,6 +642,8 @@ def parity_record(report: dict) -> dict:
         "version": report.get("version"),
         "gpu": report.get("gpu"),
         "capabilities": report.get("capabilities"),
+        "ventorum_version": report.get("ventorum_version", store.ventorum_version()),
+        "check_suite": report.get("check_suite", CHECK_SUITE_VERSION),
         "tolerances": report.get("tolerances"),
         "worst": {name: report["worst"][name] for name in report.get("worst", {})},
         "families": families,
@@ -638,8 +656,9 @@ def record_from_parity_file() -> dict | None:
     """Return the stored GPU parity record from memory or ``tenuon_parity.json``, or None.
 
     The entry must match the Tenuon version, the capability key, the machine
-    fingerprint and the GPU name of this process. A missing, stale or
-    unreadable file gives None.
+    fingerprint, the GPU name, the Ventorum version and the check-suite
+    version (:data:`CHECK_SUITE_VERSION`) of this process. A missing, stale
+    or unreadable file gives None.
     """
     from ventorum.gpu import tenuon_support
     from ventorum.utils import tenuon_parity_store as store
@@ -649,7 +668,8 @@ def record_from_parity_file() -> dict | None:
         return None
     meta = tenuon_support.tenuon_metadata()
     cap_key = store.capability_key(capabilities)
-    return store.load_entry("gpu", meta.get("version"), cap_key, gpu=meta.get("gpu"))
+    return store.load_entry("gpu", meta.get("version"), cap_key, check_suite=CHECK_SUITE_VERSION,
+                            gpu=meta.get("gpu"))
 
 
 def record_tenuon_parity(report: dict) -> dict:
@@ -659,8 +679,9 @@ def record_tenuon_parity(report: dict) -> dict:
     (schema 4) and the other keys of the profile stay. Without an active
     profile, the record goes to ``tenuon_parity.json`` in the configuration
     folder and no machine profile is created. The record holds the parity
-    result, the version, the GPU name, the capability set, the tolerances, the
-    worst errors, the family results, the errors and the run time.
+    result, the version, the GPU name, the capability set, the Ventorum
+    version, the check-suite version, the tolerances, the worst errors, the
+    family results, the errors and the run time.
     """
     from ventorum.hardware import profile as prof
     from ventorum.utils import tenuon_parity_store as store
@@ -671,6 +692,8 @@ def record_tenuon_parity(report: dict) -> dict:
         "capability_key": store.capability_key(record.get("capabilities")),
         "fingerprint": store.machine_fingerprint(),
         "gpu": record.get("gpu"),
+        "ventorum_version": record.get("ventorum_version"),
+        "check_suite": record.get("check_suite"),
         "record": record,
     }
     if prof.active_profile() is None:

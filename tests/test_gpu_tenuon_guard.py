@@ -122,10 +122,18 @@ def _all_families_ok():
     return {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
 
 
+def _suite_keys():
+    """Return the Ventorum version and the check-suite version that key a GPU parity record."""
+    import ventorum
+    from ventorum.gpu import tenuon_parity
+
+    return {"ventorum_version": ventorum.__version__, "check_suite": tenuon_parity.CHECK_SUITE_VERSION}
+
+
 def _valid_record(meta):
     return {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
             "capabilities": meta["capabilities"], "tolerances": {}, "worst": {},
-            "families": _all_families_ok(), "errors": []}
+            "families": _all_families_ok(), "errors": [], **_suite_keys()}
 
 
 def test_import_ventorum_does_not_import_tenuon():
@@ -312,7 +320,8 @@ def _fake_check(tenuon_env, monkeypatch, ok=True):
             tenuon_env.setdefault("gpu", {})["tenuon"] = {
                 "parity": "ok" if ok else "failed", "version": meta["version"], "gpu": meta["gpu"],
                 "capabilities": meta["capabilities"], "tolerances": report["tolerances"],
-                "worst": report["worst"], "families": report["families"], "errors": report["errors"]}
+                "worst": report["worst"], "families": report["families"], "errors": report["errors"],
+                **_suite_keys()}
         return report
 
     monkeypatch.setattr(gpu, "check_tenuon_parity", check)
@@ -650,6 +659,51 @@ def test_gpu_failed_parity_record_file_saved_and_reused(tenuon_env, monkeypatch,
         gpu.set_kernel_backend("tenuon")
     assert calls == []
     assert gpu.get_kernel_backend() == "auto"
+
+
+def test_gpu_parity_records_follow_the_ventorum_version_and_check_suite(tenuon_env, monkeypatch, tmp_path):
+    """A Ventorum update, a new check suite or a record without these keys makes a saved GPU record stale."""
+    import ventorum
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    parity_path = tmp_path / "tenuon_parity.json"
+    record = tenuon_parity.record_tenuon_parity(_ok_report(meta, ok=False))
+    entry = json.loads(parity_path.read_text(encoding="utf-8"))["gpu"]
+    for node in (entry, record):
+        assert node["ventorum_version"] == ventorum.__version__
+        assert node["check_suite"] == tenuon_parity.CHECK_SUITE_VERSION
+    profile_mod.reset_profile_cache()
+    assert gpu._tenuon_record_state()[0] == "failed"
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append(record)
+        if record:
+            tenuon_parity.record_tenuon_parity(_ok_report(meta))
+        return _ok_report(meta)
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    # A new check suite: the saved failed record does not refuse; the selection checks again.
+    monkeypatch.setattr(tenuon_parity, "CHECK_SUITE_VERSION", tenuon_parity.CHECK_SUITE_VERSION + 1)
+    profile_mod.reset_profile_cache()
+    assert gpu._tenuon_record_state()[0] in ("missing", "stale")
+    gpu.set_kernel_backend("tenuon")
+    assert calls == [True]
+    assert gpu._tenuon_record_state()[0] == "ok"
+    # A Ventorum update: the saved ok record is stale.
+    monkeypatch.setattr(ventorum, "__version__", ventorum.__version__ + ".post1")
+    profile_mod.reset_profile_cache()
+    assert gpu._tenuon_record_state()[0] in ("missing", "stale")
+    # A profile record without the two keys (from an older Ventorum) is stale.
+    old = {key: value for key, value in _valid_record(meta).items() if key not in ("ventorum_version", "check_suite")}
+    tenuon_env["gpu"] = {"tenuon": old}
+    state, reason, _ = gpu._tenuon_record_state()
+    assert state == "stale" and "Ventorum version" in reason
+    tenuon_env["gpu"] = {"tenuon": _valid_record(meta)}
+    assert gpu._tenuon_record_state()[0] == "ok"
 
 
 def test_step_backend_routes_the_tenuon_lattice_steps(tenuon_env, monkeypatch):

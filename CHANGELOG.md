@@ -518,6 +518,15 @@ a minor version can change a public interface.
   saved and reused until `ventorum-tune` runs again or the file is deleted;
   the tuner always measures again and replaces the record. Results do not
   change.
+- Every CPU and GPU Tenuon parity record (in the machine profile and in
+  `tenuon_parity.json`) now holds the Ventorum version and the version
+  number of its parity check suite (`CHECK_SUITE_VERSION` in
+  `ventorum.utils.tenuon_parity` and in `ventorum.gpu.tenuon_parity`; it is
+  raised when a check changes). A Ventorum update or a changed check suite
+  makes saved ok and failed records stale, and records without these keys
+  (from an older Ventorum) are stale too: the next Tenuon selection runs
+  the parity check again, and a tuned `tenuon` entry needs a new
+  `ventorum-tune` run. Results do not change.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,

@@ -7,7 +7,9 @@ the record in the active machine profile (schema 4, ``settings["tenuon"]`` and
 ``measurements["tenuon"]``) or in ``tenuon_parity.json`` without an active
 profile, and refuses the selection with the measured errors if a kernel
 fails. A failed record is stored and reused. A record is valid only for the
-same capability set and the same list of checks.
+same Tenuon version and capability set, the same list of checks, the same
+Ventorum version and the same version number of the check suite
+(:data:`CHECK_SUITE_VERSION`); a record without the last two keys is stale.
 """
 
 from __future__ import annotations
@@ -542,6 +544,10 @@ _CHECKS: dict[str, Callable[[], float]] = {
 }
 #: Check name -> tolerance.
 _TOL: dict[str, float] = {name: _tolerance(64) for name in _CHECKS}
+#: Version number of this parity check suite. Raise it when a check case, a
+#: tolerance or the list of checks changes: saved ok and failed records of an
+#: older suite are then stale, and the next selection runs the check again.
+CHECK_SUITE_VERSION = 1
 
 _last_record: dict[str, Any] | None = None
 _last_failed: dict[str, Any] | None = None
@@ -554,7 +560,12 @@ def check_names() -> list[str]:
 
 
 def _record_matches(record: Any, result: Any) -> bool:
-    """Return True when *record* has the version, capability key and checks of *result*."""
+    """Return True when *record* has the keys of *result* and of this Ventorum and check suite.
+
+    The keys are the Tenuon version and capability key of *result*, the
+    check names, the Ventorum version and :data:`CHECK_SUITE_VERSION`. A
+    record without the last two keys (from an older Ventorum) does not match.
+    """
     if not isinstance(record, dict):
         return False
     return (
@@ -562,6 +573,8 @@ def _record_matches(record: Any, result: Any) -> bool:
         and record.get("capability_key") == result.capability_key
         and record.get("version") == result.version
         and record.get("checks") == check_names()
+        and record.get("ventorum_version") == _store.ventorum_version()
+        and record.get("check_suite") == CHECK_SUITE_VERSION
     )
 
 
@@ -602,7 +615,8 @@ def run_parity_check() -> dict[str, Any]:
 
     The record has the keys ``version``, ``capability_key``, ``parity_ok``,
     ``max_rel`` (largest relative error per check), ``tolerance``, ``failed``
-    (error text per failed check), ``checks`` and ``seconds``.
+    (error text per failed check), ``checks``, ``ventorum_version``,
+    ``check_suite`` and ``seconds``.
     """
     from ventorum.utils import tenuon as tp
 
@@ -627,6 +641,8 @@ def run_parity_check() -> dict[str, Any]:
         "max_rel": max_rel,
         "tolerance": {name: _TOL[name] for name in check_names()},
         "failed": failed,
+        "ventorum_version": _store.ventorum_version(),
+        "check_suite": CHECK_SUITE_VERSION,
         "seconds": float(time.perf_counter() - start),
     }
 
@@ -691,6 +707,8 @@ def _save_active_profile(record: dict[str, Any]) -> bool:
         "capability_key": payload["capability_key"],
         "version": payload["version"],
         "checks": list(payload["checks"]),
+        "ventorum_version": payload.get("ventorum_version"),
+        "check_suite": payload.get("check_suite"),
     }
     if not payload["parity_ok"]:
         summary["failed"] = dict(payload.get("failed", {}))
@@ -712,6 +730,8 @@ def _save_parity_file(record: dict[str, Any]) -> bool:
         "version": payload.get("version"),
         "capability_key": payload.get("capability_key"),
         "fingerprint": _store.machine_fingerprint(),
+        "ventorum_version": payload.get("ventorum_version"),
+        "check_suite": payload.get("check_suite"),
         "record": payload,
     }
     try:
@@ -780,7 +800,7 @@ def ensure_parity() -> dict[str, Any]:
             raise ValueError(
                 "The tenuon parity check failed on this machine: " + _failed_reason(_last_failed)
             )
-        cand = _store.load_entry("cpu", result.version, result.capability_key)
+        cand = _store.load_entry("cpu", result.version, result.capability_key, check_suite=CHECK_SUITE_VERSION)
         if _record_valid(cand):
             _last_record = cand
             return cand
