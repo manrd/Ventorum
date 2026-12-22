@@ -434,7 +434,8 @@ def test_zero_rates_keep_the_result():
 
 #: Section incidence [deg] and Reynolds number [-] of each strip at a rate of
 #: 0.01 rad/s. The rotation onset adds a small incidence and a small speed
-#: ratio. Without it every strip has the free-stream 2 deg and Re 1e6.
+#: ratio. Without it every strip has the free-stream 2 deg. The Reynolds
+#: number is the chord Reynolds number of V_inf (1e6) with and without rates.
 _ONSET_ALPHA = {
     "q": [2.007999971625292] * 4,
     "p": [1.9519985428337407, 1.9839998230183484, 2.015999864925851, 2.0479986486658035],
@@ -449,8 +450,10 @@ _ONSET_RE = {
 def test_rate_onset_reaches_the_strip(key):
     """Pin the section incidence and Reynolds number of a rate solve.
 
-    The rotation onset sets them. Disabling the onset gives 2 deg and
-    Re 1e6 on every strip, 0.4 % and 5e-6 away from the pinned values.
+    The rotation onset sets the incidence. Disabling the onset gives 2 deg
+    on every strip, 0.4 % away from the pinned values. The strip Reynolds
+    number stays the chord Reynolds number of V_inf (1e6): the local onset
+    speed enters through the edge speeds, not through the Reynolds number.
     The pinned values are bit-identical at 1, 2, 4 and 12 BLAS threads, so
     the recording platform uses the round-off bound PIN_RTOL_RECORDED and
     another platform uses 1e-9.
@@ -698,9 +701,10 @@ def test_ground_effect_accepts_a_vertical_fin_at_zero_pitch():
     """A section plane parallel to the ground has no ground line and is not refused.
 
     A wing with a vertical fin in ground effect at 0 deg incidence (a sweep
-    through zero) must converge: only the swept-start helper needs the
-    ground line; the strip layer receives the ground through the 3D
-    response.
+    through zero) must converge. The strip layer receives the ground
+    through the 3D response. The ground line sets only the section wake
+    direction (reported wake coordinates) and the swept-start clearance; a
+    fin strip at 0 deg keeps the free-air wake direction.
     """
     sharp = airfoil("0012", closed_te=True)
     wing = LiftingSurface(name="Wing", semi_span=2.0,

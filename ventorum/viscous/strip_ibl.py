@@ -181,8 +181,12 @@ class _Strip:
             A section plane parallel to the ground (a vertical fin, an
             end plate or a 90 deg winglet) has no ground line; the strip
             keeps ground_line None and the layer receives the ground
-            through the 3D response. Only the swept-start helper uses the
-            ground line.
+            through the 3D response. The ground line sets the direction
+            of the section wake in ground effect (see :meth:`setup`) and
+            the clearance of the swept normal-section start. A strip
+            without a line keeps the free-air wake rule. The wake
+            direction sets only the reported wake coordinates; the wake
+            lengths and the source response do not depend on it.
         """
         if ground is None:
             self.ground_line = None
@@ -857,7 +861,8 @@ class _StripCoupling(_PanelCoupling):
                 row.bind(self.operator.response, int(np.ceil(2 * _MIN_INTERVALS / len(clean))))
         # The rotation onset of the steady panel solution at the strip
         # quarter chords, as a ratio of the free-stream speed. It turns the
-        # section incidence and sets the local Reynolds number.
+        # section incidence and sets the in-plane speed of the strip (the
+        # wake recovery speed); the strip Reynolds number stays that of V_inf.
         if has_rates(condition):
             onset = solver._condition_velocity(condition, self.lattice.qc_mid[self.strips]) / condition.V_inf
         else:

@@ -739,11 +739,13 @@ class _StripPolars:
                                   if getattr(p, "has_gaps", False)))
 
     def two_solution_flags(self, alpha_v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Flag reads [rad] in an interval with a two-solution flagged end of a strip polar.
+        """Flag reads [rad] whose PCHIP interpolation uses a two-solution flagged angle of a strip polar.
 
         A strip reads the interval between the two nearest table angles of
-        each polar that it uses. A flag at either end makes the read depend on
-        the start route of the 2D solve.
+        each polar that it uses. The PCHIP value there uses the angles of the
+        stencil of that interval, from one angle below it to one angle above
+        it (see :meth:`TabulatedAirfoil.two_solution_rating_at`). A flag at
+        any of them makes the read depend on the start route of the 2D solve.
 
         Parameters
         ----------
@@ -771,7 +773,7 @@ class _StripPolars:
         return flagged, unreliable
 
     def two_solution_note(self, alpha_v: np.ndarray, full=None) -> str | None:
-        """Return the trust note of the strips that read a two-solution flagged interval, or None.
+        """Return the trust note of the strips whose read uses a two-solution flagged angle, or None.
 
         The note names each section polar that a strip reads and its flagged
         angles [deg], with their ratings.
@@ -791,8 +793,8 @@ class _StripPolars:
         Returns
         -------
         str or None
-            The note, or None when no strip reads an interval with a
-            flagged end.
+            The note, or None when no strip reads an interval whose PCHIP
+            interpolation uses a flagged angle.
         """
         flagged, unreliable = self.two_solution_flags(alpha_v)
         if not np.any(flagged):
@@ -815,9 +817,9 @@ class _StripPolars:
         names = sorted({self.last_surface_names[i] for i in np.flatnonzero(flagged)
                         if i < len(self.last_surface_names)})
         where = f" (surfaces {', '.join(names)})" if names else ""
-        return (f"{int(flagged_all.sum())} of {len(flagged_all)} strips read a section polar interval with a "
-                f"two-solution flagged end at {level}{where}: {'; '.join(lines)}. The loads at a flagged "
-                "angle depend on the start route of the 2D solve.")
+        return (f"{int(flagged_all.sum())} of {len(flagged_all)} strips read a section polar interval whose PCHIP "
+                f"interpolation uses a two-solution flagged angle at {level}{where}: {'; '.join(lines)}. "
+                "The loads at a flagged angle depend on the start route of the 2D solve.")
 
     def extend(self, polars, alpha_v, *, circulation=False):
         """Extend live inputs at uncovered strip angles [rad]. Rebuild affected blends."""
@@ -3557,8 +3559,9 @@ def _fill_state(
     right-hand-side change per unit correction [m/s], with the LU factors of
     the system matrix (``lu``, ``lu_matrix``) when the CPU path made them.
     ``two_solution`` and ``two_unreliable`` are the per-strip flags of the
-    section polar intervals with a two-solution flagged end (any level, and
-    the UNRELIABLE level), and ``two_rating`` is the worst rating there.
+    section polar reads whose PCHIP interpolation uses a two-solution
+    flagged angle (any level, and the UNRELIABLE level), and ``two_rating``
+    is the worst rating there.
     """
     delta = np.asarray(sol["delta"], dtype=float)
     n_strips = int(lattice.n_strips)

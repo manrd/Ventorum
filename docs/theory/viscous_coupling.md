@@ -455,7 +455,7 @@ panel coupling). The same rule applies with and without body rates, so
 the loads are continuous at zero rate. Without body rates the force is
 along the drag axis and enters $C_{D_p}$ only. With body rates its
 projection on the free-stream drag
-axis gives $C_{D_p}$ (see :math:`C_{D_p}` above), and its lift and side
+axis gives $C_{D_p}$ (see {math}`C_{D_p}` above), and its lift and side
 components enter $C_L$ and $C_Y$. To transfer the moments to another
 reference point, use the pressure force and the profile-drag force at the
 strip quarter chords.
@@ -495,8 +495,13 @@ o_s=\frac{o-\mathbf k\cdot\mathbf x_0}{c\,|\cdot|},
 with $c$ [m] the strip chord and $\mathbf x_0$ [m] the origin of the clean
 section frame. A section plane parallel to the ground (for example a
 vertical fin or an end plate) has no ground line; the strip keeps no line
-and the layer receives the ground through the 3D response. Only the swept
-normal-section start uses the ground line. The distance of a point to this
+and the layer receives the ground through the 3D response. The ground line
+sets the direction of the section wake in ground effect (the projected free
+stream, see Body rates) and the clearance of the swept normal-section
+start. A strip without a line keeps the free-air wake rule: the chord, or
+the local onset with body rates. The wake direction sets only the reported
+wake coordinates of the layer; the wake lengths and the strip source
+response do not depend on it. The distance of a point to this
 line is its true distance to the ground plane divided by $\cos\gamma_g$,
 where $\gamma_g$ is the angle between the span axis and the ground plane.
 The body and the wake operators
@@ -535,7 +540,7 @@ point. The section incidence and the normal start use the projection of
 $\mathbf V$ on the section plane. The layer uses the chord Reynolds
 number of $V_\infty$, $\rho V_\infty c/\mu$; the local onset speed enters
 through the strip edge speeds, which are divided by $V_\infty$ (see
-:math:`s_j` above). The profile-drag force and moment follow the local
+{math}`s_j` above). The profile-drag force and moment follow the local
 onset (see [Wing loads](#wing-loads)). In free air the
 wake direction follows the local onset when it turns away from the
 chord. In ground effect it keeps the free-stream direction of the steady

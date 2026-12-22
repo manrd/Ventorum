@@ -425,8 +425,11 @@ Ground effect. The strip source response and its wake carry the ground
 images of the steady panel path, with the same signs and true clearances.
 The strip layer sees the edge velocity of the ground solution. A section
 plane parallel to the ground (for example a vertical fin) has no ground
-line in its plane and is accepted; only the swept normal-section start uses
-the ground line. A ground strike is refused as in the steady solve. The
+line in its plane and is accepted. The ground line sets the direction of
+the section wake in ground effect and the clearance of the swept
+normal-section start; a strip without it keeps the free-air wake
+direction. The wake direction changes only the reported wake coordinates
+of the strip, not the loads. A ground strike is refused as in the steady solve. The
 trust notes of the steady ground solver apply (a ground term in the error
 model, the far-field kernel note and the outer-strip note). The image plane
 models a slip wall, not a floor boundary layer.
