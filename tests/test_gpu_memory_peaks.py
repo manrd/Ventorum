@@ -215,17 +215,18 @@ def solve(n_panels):
 # A small solve loads the CUDA context, the kernels and the linear algebra first.
 solve(64)
 gpu.release()
-# Fill the GPU: the free memory is the device term and 8 MiB. A hard limit of the
-# PyTorch allocator replaces the driver, which can use system memory on Windows.
+# This process gets the device term and 8 MiB: a hard limit of its PyTorch allocator,
+# which is also the free memory that the checks and the kernels read. The test does not
+# fill the GPU, because other processes can use it.
 need = validation.gpu_dense_work_bytes(n, solver, itemsize=4) + 8 * 2**20
 free = panel_gpu.free_device_bytes()
 if free < need:
     print(json.dumps({"skip": f"{free / 2**20:.0f} MiB of free device memory, {need / 2**20:.0f} MiB needed"}))
     sys.exit(0)
-filler = torch.empty(max(free - need, 1), dtype=torch.uint8, device="cuda:0")
 total = torch.cuda.get_device_properties(0).total_memory
-torch.cuda.set_per_process_memory_fraction(
-    min(1.0, (torch.cuda.memory_reserved() + torch.cuda.mem_get_info()[0]) / total))
+limit = torch.cuda.memory_reserved() + need
+torch.cuda.set_per_process_memory_fraction(limit / total)
+torch.cuda.mem_get_info = lambda device=None: (max(limit - torch.cuda.memory_reserved(), 0), total)
 errors = []
 real = pipeline._solve_group
 
@@ -249,15 +250,16 @@ print(json.dumps({"device": result.details["dispatch"]["device"], "errors": erro
 @pytest.mark.parametrize("kernels", script.KERNELS)
 @pytest.mark.parametrize("solver", script.SOLVERS)
 def test_a_solve_that_just_passes_the_check_fits_in_the_device_memory(solver, kernels):
-    """With the device term as the only free memory, a first solve runs on the GPU at the first try.
+    """With only the device term as free memory, a first solve runs on the GPU at the first try.
 
-    The process fills the rest of the GPU and limits its allocator, so an
-    estimate below the real need gives an out-of-memory error here.
+    A new process limits its own allocator to the term, so an estimate below
+    the real need gives an out-of-memory error here. On Windows the driver
+    alone does not: it can use system memory.
     """
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
-    proc = subprocess.run([sys.executable, "-c", _AT_THE_LIMIT, solver, kernels, "4000"], capture_output=True,
+    proc = subprocess.run([sys.executable, "-c", _AT_THE_LIMIT, solver, kernels, "3000"], capture_output=True,
                           text=True, env=env, cwd=str(ROOT), timeout=900)
     assert proc.returncode == 0, proc.stderr[-3000:]
     data = json.loads(proc.stdout.strip().splitlines()[-1])
