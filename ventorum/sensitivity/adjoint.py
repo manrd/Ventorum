@@ -2681,7 +2681,11 @@ def gradients(
     ------
     ValueError
         For an unknown output or input name, a refused configuration, or a
-        non-finite input.
+        non-finite input. With ``coupling="v1"`` also
+        :class:`~ventorum.sensitivity.errors.GradientScopeError` (a
+        ``ValueError``) when the production state does not solve the
+        lattice system of the reference copy (the backward-error check of
+        the V1 state).
     RuntimeError
         When the reference copy differs from the production result above
         the tolerance: the gradient would not match the reported result.

@@ -247,7 +247,8 @@ inviscid fixed-point solve (the modified alpha method, see
 [Viscous alpha correction](viscous_alpha_correction.md)). The reference copy then
 has no section slope rows either, on the CPU and on the GPU, and the gradient is
 available for every section lift slope. A copy with the control-point shift
-`a0 / (2 pi)` or with the section slope rows would differentiate another matrix.
+`a0 / (2 pi)` or with the section slope rows would differentiate another matrix;
+the backward-error check of the V1 state (below) refuses such a copy.
 `tests/test_viscous_gradients.py`
 checks the gradients against central differences of `solve_viscous` at 1e-8 for
 the section slopes 2 pi, 5.5 and 4 (rectangular, tapered, swept, cambered and
@@ -302,6 +303,56 @@ vortex lattice (about 5e-4 relative), above the 0.1 * rtol = 1e-4 relative
 comparison threshold of the 1e-3 float32 gradient tolerance, so 1e-3 would skip
 every component. The 1e-2 tolerance
 compares the gradients at the float32 level.
+
+### Backward-error check of the V1 state
+
+The forward check of the V1 path compares the loads of the reference copy with the
+production result. These loads come from the production circulation, so the
+comparison cannot see a wrong matrix of the reference copy. The V1 path therefore
+also checks that the production state solves the lattice part `R1 = 0` of the
+coupled system of the reference copy. With the production circulation `g`, the
+converged corrections `delta` and the correction column `B`, it computes the
+componentwise backward error (Oettli and Prager 1964; Higham 2002, theorem 7.3)
+
+```text
+omega = max_i |A g - rhs - B delta|_i / (|A| |g| + f)_i
+f_i   = max(|rhs + B delta|_i, sum_k |t_ik| + sum_j |B_ij| |delta_j|)
+```
+
+with the magnitude of the onset terms `t_ik` of each row before they cancel (as in the
+backward-error check of the inviscid gradients below) and of the correction terms.
+The check runs in float64, the precision of the V1 adjoint. The round-off floor of a
+correct state follows the precision of the production solve: 1e-6 for a float64 solve,
+as in the float64 check of the inviscid gradients, and 32 `u` = 1.9e-6 (`u = 2^-24`) for
+a float32 GPU solve, whose floor is the relative error of one float32 matrix entry (the
+float32 solve refines its solution with float64 residuals). A float64 production state
+above 1e-6 is refused with `GradientScopeError`: the gradient would not be the
+derivative of the reported result. A float32 production state is refused above 1e-3,
+and above its floor of 32 `u` the result gets a note that names the value and
+recommends the strict check in float64. The result notes always give `omega` and the
+limit.
+
+Measured on 2026-12-21 (vortex lattice and linear lifting line up to 960 panels;
+free air, ground effect, sideslip, Mach 0.3, body rates, two surfaces, camber and
+flaps; fixed control points and the control-point shift):
+
+| Production state or reference copy | `omega` |
+| --- | --- |
+| Correct state, float64 production solve (CPU and GPU) | 1.5e-16 to 3.2e-15 |
+| Correct state, float32 GPU production solve (158 cases) | 8.5e-8 to 6.3e-7 |
+| Correct state, float32 GPU, post-stall branches of a twisted flapped wing (five cases; the three inspected had corrections of 2.8e4 to 8.8e4 deg) | 3.1e-6 to 4.2e-5 |
+| Copy with the control-point shift `a0 / (2 pi)` on a lattice with fixed control points | 3.8e-2 to 0.14 |
+| Copy with the section slope rows, section slopes 5.5 and 4 | 1.1e-2 to 8.5e-2 |
+| Copy with the section slope rows, slope 2 pi (tapered, swept, cambered and flapped wings) | 5.3e-5 to 4.6e-4 |
+
+The inspected post-stall states give 3.2e-15 or less in float64, so their float32
+values are round-off, not a defect. In float32 the correct states and the smallest defects
+overlap: a refusal at the float32 floor would refuse valid cases, and a refusal limit
+low enough for the smallest defects would too. So the float32 refusal limit is 1e-3,
+far above the largest correct float32 state and below the large defects, and the
+smaller defects of a float32 state give the note; the float64 check refuses all of
+them. The norm-wise ratio `|R1| / |rhs + B delta|` of the correct float32 states
+reached 2.2e-6, so the check uses the componentwise form.
 
 ### Lifting-line node gradients
 
@@ -644,11 +695,12 @@ ground effect `h` is the height of the moment reference point, and the ground pl
 its images follow the inputs; a ground strike raises as in `analyze`.
 
 The forward check and the backward-error check below describe the inviscid gradients.
-The V1 viscous coupling path checks only the forward output difference (limits 1e-8 in
-float64 and 1e-4 in float32; see "GPU and precision behaviour of the V1 adjoint"
-above) and the conditioning of the coupling Jacobian (a reciprocal condition number
-below 1e-12 is refused and below 1e-8 gives a note); it does not compute the
-componentwise backward error of the production circulation.
+The V1 viscous coupling path has its own checks: the forward output difference (limits
+1e-8 in float64 and 1e-4 in float32; see "GPU and precision behaviour of the V1
+adjoint" above), the conditioning of the coupling Jacobian (a reciprocal condition
+number below 1e-12 is refused and below 1e-8 gives a note) and the componentwise
+backward error of its production state in the lattice system of the reference copy
+(see "Backward-error check of the V1 state" above).
 
 The forward check runs at every call: the differentiated reference copy also gives the
 output values. Above 1e-10 relative difference (when the gradients and the production

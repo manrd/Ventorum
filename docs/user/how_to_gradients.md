@@ -410,11 +410,16 @@ in use in `check["rtol"]`.
 ## Trust
 
 This section describes the inviscid gradients. The V1 viscous coupling
-gradients use their own checks described in the V1 section above: the V1 path
-checks only the forward output difference (limit 1e-8 in float64 and 1e-4 in
-float32) and the conditioning of the coupling Jacobian (a singular Jacobian is
-refused and an ill-conditioned one gives a note). It does not run the
-circulation backward-error check below.
+gradients use their own checks: the V1 path checks the forward output
+difference (limit 1e-8 in float64 and 1e-4 in float32), the conditioning of
+the coupling Jacobian (a singular Jacobian is refused and an ill-conditioned
+one gives a note) and the backward error of its production state in the
+lattice system of the reference copy. Above 1e-6 (float64 production solve)
+or 1e-3 (float32 GPU production solve) that backward error raises
+`GradientScopeError`, and the notes give its value. A float32 state above the
+float32 round-off floor (1.9e-6) gets a note: repeat in float64
+(`ventorum.gpu.set_precision("float64")` or the CPU) for the strict check.
+The V1 path does not run the circulation checks below.
 
 The reference copy also gives the output values. `forward_mismatch` reports the largest
 relative difference to the production result. Above 1e-10 (when the gradients and the

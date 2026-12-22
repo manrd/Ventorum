@@ -228,13 +228,15 @@ def test_docs_trust_sections_distinguish_v1() -> None:
     user = " ".join((root / "docs" / "user" / "how_to_gradients.md").read_text(
         encoding="utf-8").split())
     assert "This section describes the inviscid gradients." in user
-    assert "the V1 path checks only the forward output difference" in user
+    assert "the V1 path checks the forward output difference" in user
     assert "conditioning of the coupling Jacobian" in user
+    assert "backward error of its production state in the lattice system of the reference copy" in user
     theory = " ".join((root / "docs" / "theory" / "gradients.md").read_text(
         encoding="utf-8").split())
     assert "The forward check and the backward-error check below describe the inviscid gradients." in theory
-    assert "The V1 viscous coupling path checks only the forward output difference" in theory
+    assert "The V1 viscous coupling path has its own checks: the forward output difference" in theory
     assert "conditioning of the coupling Jacobian" in theory
+    assert "Backward-error check of the V1 state" in theory
 
 
 def test_docs_state_the_float32_comparison_threshold() -> None:
@@ -913,6 +915,195 @@ def test_gpu_float32_fixed_control_points_pass_the_float32_gate(
             a32 = float(gradient32.jacobian[name][key])
             a64 = float(gradient64.jacobian[name][key])
             assert abs(a32 - a64) <= 1e-3 * scale, (kind, a0, name, key, a32, a64)
+
+
+def defective_reference(monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
+    """Make the V1 gradient build a reference copy that is not the coupling matrix (mutation).
+
+    ``"shifted_points"`` is the copy of the former CPU path: the control
+    points moved by a0 / (2 pi), no section slope rows. ``"section_rows"`` is
+    the copy of the former GPU path: the fixed control points with the section
+    slope rows.
+    """
+    from ventorum.sensitivity import adjoint
+
+    real = adjoint.build_reference
+
+    def build(aircraft: object, condition: object, settings: object, lattice: object, *args: object,
+              layout: object = None, section_rows: object = None, **kwargs: object) -> object:
+        del layout, section_rows
+        if defect == "shifted_points":
+            lattice = dataclasses.replace(lattice, fixed_control_points=False)
+            rows = False
+        else:
+            rows = True
+        return real(aircraft, condition, settings, lattice, *args, section_rows=rows, **kwargs)
+
+    monkeypatch.setattr(adjoint, "build_reference", build)
+
+
+@pytest.mark.parametrize("defect, kind, a0", [("shifted_points", "tapered", 5.5),
+                                              ("shifted_points", "camber", 4.0),
+                                              ("section_rows", "tapered", TWO_PI),
+                                              ("section_rows", "camber", TWO_PI)],
+                         ids=["shifted_points-tapered", "shifted_points-camber",
+                              "section_rows-tapered", "section_rows-camber"])
+def test_backward_error_check_refuses_a_defective_reference_copy(
+        defect: str, kind: str, a0: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The backward-error check refuses a reference copy that is not the coupling matrix.
+
+    The forward check cannot see such a copy: the loads of the copy come from
+    the production circulation. The backward error of the production state in
+    the system of the copy is 3.8e-2 or more for the shifted points and 5.3e-5
+    or more for the section slope rows (at a0 = 2 pi on a cambered wing), far
+    above the limit of 1e-6.
+    """
+    defective_reference(monkeypatch, defect)
+    wing, polar, settings = fixed_point_case(kind, a0)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                     outputs=("CL", "CD", "Cm"), wrt=("alpha",), coupling="v1", polars=polar,
+                     tol=1e-13)
+
+
+def backward_error_note(result: object) -> tuple[float, float]:
+    """Return (backward error, limit) from the note of the backward-error check."""
+    import re
+
+    note = next(n for n in result.notes if n.startswith("Backward-error check"))
+    match = re.search(r"backward error ([0-9.eE+-]+) \(limit ([0-9.eE+-]+)", note)
+    assert match is not None, note
+    return float(match.group(1)), float(match.group(2))
+
+
+def gpu_gradient(precision: str, *args: object, **kwargs: object) -> object:
+    """Return vt.gradients on the GPU in *precision*, or skip without a GPU."""
+    from ventorum import gpu
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision(precision)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.gradients(*args, **kwargs)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+
+
+@pytest.mark.gpu
+def test_gpu_float64_backward_error_check_refuses_the_section_rows(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """On the GPU in float64 the backward-error check refuses a copy with the section slope rows.
+
+    This was the copy of the former GPU path: its gradient was wrong by 2e-4
+    to 1e-3 at a0 = 2 pi, without a refusal. The backward error of the
+    tapered wing is 1.6e-4, far above the float64 limit of 1e-6.
+    """
+    defective_reference(monkeypatch, "section_rows")
+    wing, polar, settings = fixed_point_case("tapered", TWO_PI)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        gpu_gradient("float64", wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                     outputs=("CL", "CD", "Cm"), wrt=("alpha",), coupling="v1", polars=polar,
+                     tol=1e-13)
+
+
+@pytest.mark.gpu
+def test_gpu_float32_backward_error_check_refuses_shifted_points_and_notes_rows(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A float32 GPU state refuses a large defect and notes a small one.
+
+    In float32 the refusal limit is 1e-3: the control-point shift gives a
+    backward error of 3.8e-2 or more and is refused. The section slope rows
+    at a0 = 2 pi give 1.6e-4 on the tapered wing, below the limit but far
+    above the float32 floor of 32 u = 1.9e-6, so the result has a note.
+    """
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    wing, polar, settings = fixed_point_case("tapered", 5.5)
+    with monkeypatch.context() as patch:
+        defective_reference(patch, "shifted_points")
+        with pytest.raises(GradientScopeError, match="backward error"):
+            gpu_gradient("float32", wing, condition, settings, outputs=("CL",), wrt=("alpha",),
+                         coupling="v1", polars=polar, tol=1e-13)
+    wing, polar, settings = fixed_point_case("tapered", TWO_PI)
+    with monkeypatch.context() as patch:
+        defective_reference(patch, "section_rows")
+        result = gpu_gradient("float32", wing, condition, settings, outputs=("CL",),
+                              wrt=("alpha",), coupling="v1", polars=polar, tol=1e-13)
+    omega, limit = backward_error_note(result)
+    assert result.precision_primal == "float32"
+    assert 1e-5 < omega < limit == pytest.approx(1e-3)
+    assert any("above the float32 round-off floor" in note for note in result.notes)
+
+
+@pytest.mark.gpu
+def test_gpu_float32_post_stall_state_with_large_corrections_is_not_refused() -> None:
+    """A valid float32 post-stall state with very large corrections gets a note, not a refusal.
+
+    The twisted flapped wing converges on a post-stall branch with corrections
+    of about 9e4 deg. Its backward error is 3.9e-6 in float32 (66 u) and
+    1.4e-15 in float64 on the GPU: the float32 round-off of such a state, not
+    a defect. A refusal at the float32 floor of 32 u refused this case.
+    """
+    from ventorum.core.datatypes import ControlSurface
+
+    alpha = np.radians(np.linspace(-14.0, 25.0, 157))
+    a = alpha + np.radians(2.0)
+    stall = np.radians(10.0)
+    polar = TabulatedAirfoil(name="P", alpha=alpha,
+                             Cl_data=np.where(a <= stall, 5.5 * a, 5.5 * stall - 1.5 * (a - stall)),
+                             Cd_data=0.01 + 0.005 * a**2, Cm_data=-0.1 - 0.05 * a, Re=1e6)
+    sections = [WingSection(y_frac=y, chord=c, twist=t,
+                            airfoil=LinearAirfoil(a0=5.5, alpha_L0=np.radians(-2.0)))
+                for y, c, t in ((0.0, 1.0, 2.0), (1.0, 0.6, -2.0))]
+    wing = LiftingSurface(name="Wing", semi_span=4.0, sweep_le=np.radians(15.0),
+                          dihedral=np.radians(4.0), sections=sections)
+    wing.controls = [ControlSurface(name="flap", eta_start=0.1, eta_end=0.5, hinge_x_c=0.7,
+                                    deflection=np.radians(8.0), symmetric=True)]
+    settings = VLMSettings(solver_type="vlm", n_panels=60, n_chord=6, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    result = gpu_gradient("float32", wing, condition, settings, outputs=("CL",), wrt=("alpha",),
+                          coupling="v1", polars=polar)
+    omega, limit = backward_error_note(result)
+    assert result.precision_primal == "float32"
+    assert omega < limit
+    assert np.isfinite(result.jacobian["CL"]["alpha"])
+    result64 = gpu_gradient("float64", wing, condition, settings, outputs=("CL",), wrt=("alpha",),
+                            coupling="v1", polars=polar)
+    assert backward_error_note(result64)[0] <= 1e-13
+
+
+@pytest.mark.parametrize("case", ["fixed_points", "control_point_shift", "lifting_line"])
+def test_backward_error_check_passes_correct_states_with_a_note(case: str) -> None:
+    """Correct float64 states pass the backward-error check at the round-off and give a note."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=2.0)
+    if case == "fixed_points":
+        wing, polar, settings = fixed_point_case("swept", 5.5)
+    elif case == "control_point_shift":
+        wing, polar, settings = make_wing(), make_slope_polar(), vlm_settings()
+    else:
+        wing, polar = make_wing(), make_slope_polar()
+        settings = SolverSettings(solver_type="linear", n_panels=12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = vt.gradients(wing, condition, settings, outputs=("CL",), wrt=("alpha",),
+                              coupling="v1", polars=polar, tol=1e-13)
+    omega, limit = backward_error_note(result)
+    assert omega <= 1e-14, (case, omega)
+    assert limit == pytest.approx(1e-6)
+
+
+def test_backward_error_limit_follows_the_primal_precision() -> None:
+    """The refusal limit is 1e-6 in float64 and 1e-3 in float32; the float32 floor is 32 u."""
+    from ventorum.sensitivity.viscous import _residual_floor, _residual_limit
+
+    assert _residual_limit("float64") == 1e-6
+    assert _residual_floor("float64") == 1e-6
+    assert _residual_limit("float32") == 1e-3
+    assert _residual_floor("float32") == pytest.approx(32.0 * 2.0 ** -24, rel=1e-15)
 
 
 def test_forward_check_limit_follows_the_primal_precision() -> None:
