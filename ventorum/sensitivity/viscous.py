@@ -126,46 +126,37 @@ _FORWARD_TOL_FLOAT32 = 1e-4
 # (see _residual_limit).
 _RESIDUAL_LIMIT_FLOAT32 = 2e-5
 
+# Round-off floor [-] of the backward error of a correct float32 state. A
+# float32 production solve (GPU pipelines) refines its solution with float64
+# residuals against its matrix of float32 entries
+# (ventorum.gpu.viscous_lattice). By the theorem of Oettli and Prager (1964;
+# Higham 2002, theorem 7.3), the backward error of a correct state is then not
+# larger than the relative error of one float32 entry. When the terms of the
+# entry do not cancel, this error is 32 u = 1.9e-6 (u = 2^-24), as in the
+# float64 check of the inviscid gradients
+# (ventorum.sensitivity.adjoint._float64_check_limit). Very near the ground the
+# terms of the wing and of its image almost cancel, and a correct state can be
+# above this level. The result then has a note.
+_RESIDUAL_FLOOR_FLOAT32 = _FLOAT64_CHECK_ULPS * _U_FLOAT32
 
-def _residual_floor(precision_primal: str) -> float:
-    """Return the round-off floor [-] of the backward error of a correct V1 state.
+
+def _residual_limit(precision_primal: str) -> float:
+    """Return the refusal limit [-] of the backward-error check of the V1 state.
 
     The check (:func:`_coupling_backward_errors`) runs in float64, the
     precision of the V1 adjoint. By the theorem of Oettli and Prager (1964;
     Higham 2002, theorem 7.3), the backward error of a correct production
     state is not larger than the componentwise relative difference between
     the production data and the float64 data of the reference copy, plus the
-    residual of the production solve:
+    residual of the production solve.
 
-    * A float64 production solve (CPU, or GPU in float64): the floor is
-      1e-6, the limit of the float64 check of the inviscid gradients
-      (``_RESIDUAL_TOL_FLOAT64``).
-    * A float32 production solve (GPU pipelines): the solve refines its
-      solution with float64 residuals against its matrix of float32 entries
-      (:mod:`ventorum.gpu.viscous_lattice`), so the floor is the relative
-      error of one float32 entry: 32 u = 1.9e-6, u = 2^-24, as in the
-      float64 check of the inviscid gradients for a float32 production
-      state (see :func:`ventorum.sensitivity.adjoint._float64_check_limit`).
-
-    References
-    ----------
-    W. Oettli and W. Prager, "Compatibility of approximate solution of linear
-    equations with given error bounds for coefficients and right-hand
-    sides", Numerische Mathematik 6, 1964, pp. 405-409. N. J. Higham,
-    Accuracy and Stability of Numerical Algorithms, 2nd ed., SIAM, 2002,
-    theorem 7.3.
-    """
-    if precision_primal == "float64":
-        return _RESIDUAL_TOL_FLOAT64
-    return _FLOAT64_CHECK_ULPS * _U_FLOAT32
-
-
-def _residual_limit(precision_primal: str) -> float:
-    """Return the refusal limit [-] of the backward-error check of the V1 state.
-
-    A float64 production solve is refused above its floor
-    (:func:`_residual_floor`, 1e-6). A float32 production solve is refused
-    above 2e-5, and it gets a note above its floor of 32 u.
+    * A float64 production solve (CPU or GPU): the limit is 1e-6, the limit
+      of the float64 check of the inviscid gradients
+      (``_RESIDUAL_TOL_FLOAT64``). It is not a round-off level: a correct
+      state is at the float64 round-off, far below the limit.
+    * A float32 production solve (GPU pipelines): the limit is 2e-5. Above
+      its round-off floor (``_RESIDUAL_FLOOR_FLOAT32``, 32 u = 1.9e-6) the
+      result has a note.
 
     The float32 limit is between two measured values. The largest backward
     error of a correct state is that of a lattice with 8 chordwise rows at
@@ -176,6 +167,14 @@ def _residual_limit(precision_primal: str) -> float:
     separate them. A correct state of a lattice with only 2 or 4 chordwise
     rows at h/c 0.02 can be above the limit. The error message of a float32
     state therefore recommends to repeat the call in float64.
+
+    References
+    ----------
+    W. Oettli and W. Prager, "Compatibility of approximate solution of linear
+    equations with given error bounds for coefficients and right-hand
+    sides", Numerische Mathematik 6, 1964, pp. 405-409. N. J. Higham,
+    Accuracy and Stability of Numerical Algorithms, 2nd ed., SIAM, 2002,
+    theorem 7.3.
     """
     if precision_primal == "float64":
         return _RESIDUAL_TOL_FLOAT64
@@ -209,6 +208,12 @@ def _coupling_backward_errors(model: Any, A: Any, rhs: Any, g: Any, B: Any, delt
     This correction loads all strips. The check does not use the columns of
     ``A G = B`` one by one: very near the ground the float32 round-off of a
     single column is larger than a small defect.
+
+    The two values test the matrix *A*, the right-hand side *rhs* and the
+    correction column *B* at the solution. They do not test the section part
+    of the adjoint: the lattice part holds for each correction *delta*, so a
+    wrong polar slope or a wrong derivative of *B* leaves both values at the
+    round-off.
 
     Returns
     -------
@@ -704,7 +709,6 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     # The larger value. A value that is not a number stays not a number.
     omega = float(np.max([state_error, response_error]))
     limit = _residual_limit(prep["precision_primal"])
-    floor = _residual_floor(prep["precision_primal"])
     parts = f"{state_error:.2e} for the state and {response_error:.2e} for the response"
     if prep["precision_primal"] == "float64":
         advice = "Use central differences of solve_viscous."
@@ -780,15 +784,16 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     prep["forward_mismatch"] = _forward_difference(prep, outputs_t, outputs)
     notes = _validity_notes(state, rcond, two_variable, prep["precision_primal"],
                             prep["device"])
-    floor_text = "" if floor == limit else f"; float32 round-off floor {floor:.2g}"
+    single = prep["precision_primal"] != "float64"
+    floor_text = f"; float32 round-off floor {_RESIDUAL_FLOOR_FLOAT32:.2g}" if single else ""
     notes.append(
         "Backward-error check: the production state and its response to one equal correction of "
         "all strips solve the lattice system of the reference copy with the componentwise "
         f"backward error {omega:.2e} (limit {limit:.2g}{floor_text}; {parts}).")
-    if omega > floor:
+    if single and omega > _RESIDUAL_FLOOR_FLOAT32:
         notes.append(
             f"The backward error {omega:.2e} of the float32 production state is above the float32 "
-            f"round-off floor {floor:.2g}. The float32 round-off of a lattice very near the ground "
+            f"round-off floor {_RESIDUAL_FLOOR_FLOAT32:.2g}. The float32 round-off of a lattice very near the ground "
             "or with a very high sweep can reach this level, and so does a reference copy that "
             "differs from the coupling matrix by this relative amount. For the strict check "
             "(limit 1e-6), repeat in float64 (ventorum.gpu.set_precision('float64') or the CPU).")

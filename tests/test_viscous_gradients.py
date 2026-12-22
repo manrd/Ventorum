@@ -1524,14 +1524,14 @@ def test_gpu_backward_error_check_refuses_a_defective_fin_at_zero_sideslip(
     The correct copy passes in both precisions, and in float32 its backward
     error is below the float32 floor.
     """
-    from ventorum.sensitivity.viscous import _residual_floor
+    from ventorum.sensitivity.viscous import _RESIDUAL_FLOOR_FLOAT32
 
     aircraft, polars, settings = wing_and_fin(fin_slope)
     condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
     kwargs = {"outputs": ("CY", "Cn"), "wrt": ("beta",), "coupling": "v1", "polars": polars}
     correct = gpu_gradient(precision, aircraft, condition, settings, **kwargs)
     assert correct.precision_primal == precision
-    assert backward_error_note(correct)[0] < _residual_floor(precision)
+    assert backward_error_note(correct)[0] < (1e-14 if precision == "float64" else _RESIDUAL_FLOOR_FLOAT32)
     defective_reference(monkeypatch, defect)
     with pytest.raises(GradientScopeError, match="backward error"):
         gpu_gradient(precision, aircraft, condition, settings, **kwargs)
@@ -1653,7 +1653,7 @@ def test_gpu_float32_state_very_near_the_ground_gets_a_note_and_no_refusal() -> 
     wing is rectangular with 10 x 8 panels, at 1 deg. Its gradient passes the
     float32 gate against the CPU gradient in float64.
     """
-    from ventorum.sensitivity.viscous import _residual_floor
+    from ventorum.sensitivity.viscous import _RESIDUAL_FLOOR_FLOAT32
 
     wing = LiftingSurface(name="Wing", semi_span=3.5, sections=[
         WingSection(y_frac=y, chord=1.0, airfoil=LinearAirfoil(a0=5.5)) for y in (0.0, 1.0)])
@@ -1664,7 +1664,7 @@ def test_gpu_float32_state_very_near_the_ground_gets_a_note_and_no_refusal() -> 
     result = gpu_gradient("float32", wing, condition, settings, **kwargs)
     omega, limit = backward_error_note(result)
     assert result.precision_primal == "float32"
-    assert _residual_floor("float32") < omega < limit
+    assert _RESIDUAL_FLOOR_FLOAT32 < omega < limit
     assert any("above the float32 round-off floor" in note for note in result.notes)
     reference = gpu_gradient("float64", wing, condition, settings, **kwargs)
     assert backward_error_note(reference)[0] <= 1e-12
@@ -1752,7 +1752,7 @@ def test_gpu_float32_post_stall_state_stays_below_the_float32_floor() -> None:
     size of the corrections does not raise the backward error: the value stays
     below the float32 floor of 32 u, as for attached flow.
     """
-    from ventorum.sensitivity.viscous import _residual_floor
+    from ventorum.sensitivity.viscous import _RESIDUAL_FLOOR_FLOAT32
 
     wing, polar, settings, condition = post_stall_case(60, 6)
     kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": polar}
@@ -1760,7 +1760,7 @@ def test_gpu_float32_post_stall_state_stays_below_the_float32_floor() -> None:
     assert result.precision_primal == "float32"
     assert any(note.startswith("Post-stall strips") for note in result.notes)
     assert not any(note.startswith("Table end") for note in result.notes)
-    assert backward_error_note(result)[0] < _residual_floor("float32")
+    assert backward_error_note(result)[0] < _RESIDUAL_FLOOR_FLOAT32
     assert not any("above the float32 round-off floor" in note for note in result.notes)
     assert np.isfinite(result.jacobian["CL"]["alpha"])
     result64 = gpu_gradient("float64", wing, condition, settings, **kwargs)
@@ -1811,12 +1811,69 @@ def test_backward_error_check_passes_correct_states_with_a_note(case: str) -> No
 
 def test_backward_error_limit_follows_the_primal_precision() -> None:
     """The refusal limit is 1e-6 in float64 and 2e-5 in float32; the float32 floor is 32 u."""
-    from ventorum.sensitivity.viscous import _residual_floor, _residual_limit
+    from ventorum.sensitivity.viscous import _RESIDUAL_FLOOR_FLOAT32, _residual_limit
 
     assert _residual_limit("float64") == 1e-6
-    assert _residual_floor("float64") == 1e-6
     assert _residual_limit("float32") == 2e-5
-    assert _residual_floor("float32") == pytest.approx(32.0 * 2.0 ** -24, rel=1e-15)
+    assert _RESIDUAL_FLOOR_FLOAT32 == pytest.approx(32.0 * 2.0 ** -24, rel=1e-15)
+
+
+def test_float64_note_gives_a_limit_and_no_floor() -> None:
+    """A float64 result gives the limit of the check only. The round-off floor is a float32 level."""
+    wing, polar, settings = fixed_point_case("tapered", 5.5)
+    result = vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                          outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar)
+    note = next(n for n in result.notes if n.startswith("Backward-error check"))
+    assert "(limit 1e-06; " in note
+    assert "floor" not in note
+
+
+def test_pages_say_what_the_backward_error_check_does_not_show() -> None:
+    """Both pages say that the check does not see the section part, and that 1e-6 is a limit."""
+    from pathlib import Path
+
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    theory = (docs / "theory" / "gradients.md").read_text(encoding="utf-8")
+    theory = " ".join(theory.split("### Backward-error check of the V1 state")[1].split("\n### ")[0].split())
+    assert "do not show an error in the section part of the adjoint" in theory
+    assert "holds for each correction `delta`" in theory
+    assert "1e-6 for a float64 solve" not in theory
+    assert "round-off floor of a correct state follows the precision" not in theory
+    user = " ".join((docs / "user" / "how_to_gradients.md").read_text(encoding="utf-8").split())
+    trust = user.split("## Trust")[1].split(" ## ")[0]
+    assert "it does not show a wrong polar slope" in trust
+    assert "`check_gradients` tests the whole gradient" in trust
+
+
+@pytest.mark.parametrize("change", ["polar slope", "lift response"])
+def test_backward_error_does_not_show_a_wrong_section_part(
+        change: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wrong polar slope or lift response changes the gradient, but not the backward error.
+
+    The gradient pages state this limit of the check. The lattice equation
+    holds for each correction, so it cannot show an error of the section part.
+    """
+    from ventorum.sensitivity import viscous
+
+    wing, _, settings = fixed_point_case("tapered", 4.0)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": slope_polar(5.5),
+              "tol": 1e-13}
+    correct = vt.gradients(wing, condition, settings, **kwargs)
+    prepare = viscous._prepare_viscous
+    key, factor = {"polar slope": ("m", 1.1), "lift response": ("D", 1.05)}[change]
+
+    def changed(*args: object, **options: object) -> tuple:
+        prep, state = prepare(*args, **options)
+        state[key] = factor * np.asarray(state[key], dtype=float)
+        return prep, state
+
+    monkeypatch.setattr(viscous, "_prepare_viscous", changed)
+    wrong = vt.gradients(wing, condition, settings, **kwargs)
+    a, b = (float(r.jacobian["CL"]["alpha"]) for r in (correct, wrong))
+    # The limit of the comparisons with central differences is 1e-8.
+    assert abs(b - a) > 1e-4 * abs(a)
+    assert backward_error_note(wrong)[0] <= 1e-14
 
 
 @pytest.mark.parametrize("kind, rows_zero", [("rect", True), ("tapered", False),

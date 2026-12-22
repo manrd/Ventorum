@@ -441,7 +441,10 @@ production solve to one equal correction of all strips. So it also shows a wrong
 matrix where the circulation is zero (a wing at zero lift, or a fin at zero
 sideslip). Above 1e-6 (float64 production solve)
 or 2e-5 (float32 GPU production solve) that backward error raises
-`GradientScopeError`, and the notes give its value. A float32 state above the
+`GradientScopeError`, and the notes give its value. The check tests the lattice
+system only: it does not show a wrong polar slope or another error in the
+section part of the adjoint, because each correction gives a solution of the
+lattice system. `check_gradients` tests the whole gradient. A float32 state above the
 float32 round-off floor (1.9e-6) gets a note: repeat in float64
 (`ventorum.gpu.set_precision("float64")` or the CPU) for the strict check.
 The V1 path does not run the circulation checks below.

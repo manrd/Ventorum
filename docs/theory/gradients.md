@@ -366,16 +366,26 @@ The larger of the two values must be below the limit. The check does not use the
 columns of `A Y = B` one by one: very near the ground the float32 round-off of a single
 column is larger than a small defect.
 
-The check runs in float64, the precision of the V1 adjoint. The round-off floor of a
-correct state follows the precision of the production solve: 1e-6 for a float64 solve,
-as in the float64 check of the inviscid gradients, and 32 `u` = 1.9e-6 (`u = 2^-24`) for
-a float32 GPU solve, whose floor is the relative error of one float32 matrix entry (the
-float32 solve refines its solution with float64 residuals). A float64 production state
-above 1e-6 is refused with `GradientScopeError`: the gradient would not be the
-derivative of the reported result. A float32 production state is refused above 2e-5,
-and above its floor of 32 `u` the result gets a note that names the value and
-recommends the strict check in float64. The result notes always give the two values and
-the limit.
+The check runs in float64, the precision of the V1 adjoint. Above its limit the call
+raises `GradientScopeError`: the gradient would not be the derivative of the reported
+result. The limit follows the precision of the production solve:
+
+* A float64 solve (CPU or GPU) has the limit 1e-6 of the float64 check of the inviscid
+  gradients. A correct state is at the float64 round-off, far below this limit.
+* A float32 solve (GPU) has the limit 2e-5. This solve refines its solution with float64
+  residuals. So the round-off floor of a correct state is the relative error of one
+  float32 matrix entry whose terms do not cancel, 32 `u` = 1.9e-6 (`u = 2^-24`). Above
+  this floor the result has a note that gives the value and recommends the strict check
+  in float64.
+
+The result notes always give the two values and the limit.
+
+The two values do not show an error in the section part of the adjoint. The equation
+`A g = rhs + B delta` holds for each correction `delta`, because the lattice solve
+contains the correction. So a wrong polar slope, a wrong lift response in the coupling
+Jacobian or a wrong derivative of `B` leaves both values at the round-off. The tests
+against central differences of `solve_viscous` cover these parts. A coupling that did not
+converge is refused before the check, and the forward check compares the loads.
 
 `validation/v1_backward_error.py` measures the two values on correct reference copies
 and on copies with a defect that the script makes on purpose. The two defects are the
