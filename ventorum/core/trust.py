@@ -261,6 +261,28 @@ PANEL3D_TOTAL_PANEL_CAP = 10000
 #: not calibrated.
 PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 
+#: Penalty [-] of the factor ``body_blunt_end`` of a 3D panel result with a
+#: body that has a blunt end (an end with a positive section, which the body
+#: mesh closes with a flat nose or base disk). Real flow separates at a blunt
+#: end, and the potential-flow pressure force on the disk and at its edge is
+#: not physical: exact potential flow has a suction peak at the sharp edge
+#: that the panel solve does not resolve. An owner rule until a
+#: base-separation model exists (a cap rule, not calibrated): alone it gives
+#: the rating LOW. The near-field pressure drag check of the same result
+#: (factor ``mesh_resolution``) reads the same spurious base force, so the
+#: two penalties do not add: ``body_blunt_end`` is this value minus the
+#: ``mesh_resolution`` penalty, and at least 0.
+PANEL3D_PENALTY_BODY_BLUNT_END = 0.40
+
+#: Trust warning of a body with a blunt end [-]. The placeholders take the
+#: body names and their blunt ends.
+_PANEL3D_BODY_BLUNT_END_WARNING = (
+    "Blunt body end: {parts}. Real flow separates at a blunt end (a flat nose or base disk), and the "
+    "potential-flow pressure force on the disk and at its edge is not physical, so CD_pressure, CL and "
+    "the moments include a spurious end force. The rating is at most LOW until a base-separation model "
+    "exists."
+)
+
 #: Trust note of a 3D panel solve with bodies when the mesh-error study is
 #: requested [-].
 PANEL3D_BODY_MESH_NOTE = (
@@ -1819,6 +1841,11 @@ def panel3d_body_checks(
       (:data:`PANEL3D_PENALTY_BODY_RESOLUTION`): the default counts keep the
       spheroid Munk moment error below 1 % (validation/panel3d_body_mesh.py);
       tests/test_panel3d_body_mesh.py checks a spheroid of fineness 8.
+    * ``blunt_ends`` of each entry: the ends ("nose", "tail") that the body
+      mesh closes with a flat disk. A body with a blunt end gets a warning
+      and the penalty factor ``body_blunt_end``
+      (:data:`PANEL3D_PENALTY_BODY_BLUNT_END`, an interim owner rule until a
+      base-separation model exists).
     * ``n_panels_total``: solved panels of the configuration [-]. Above
       :data:`PANEL3D_TOTAL_PANEL_WARN` (8000) the result gets a warning
       without a penalty. The hard cap of :data:`PANEL3D_TOTAL_PANEL_CAP`
@@ -1876,6 +1903,16 @@ def panel3d_body_checks(
                     "call) and check the moment with a finer body mesh."
                 )
             penalties["body_resolution"] = PANEL3D_PENALTY_BODY_RESOLUTION
+        blunt = [(str(info.get("name", "Body")), list(info.get("blunt_ends") or ())) for info in body_meshes]
+        blunt = [(name, ends) for name, ends in blunt if ends]
+        if blunt:
+            parts = "; ".join(f"body {name!r} has a blunt {' and a blunt '.join(ends)}" for name, ends in blunt)
+            warnings.append(_PANEL3D_BODY_BLUNT_END_WARNING.format(parts=parts))
+            recommendations.append(
+                "To check the loads, solve the body with a pointed or rounded end in place of each "
+                "blunt end and compare."
+            )
+            penalties["body_blunt_end"] = PANEL3D_PENALTY_BODY_BLUNT_END
         total = mesh_stats.get("n_panels_total")
         if total is not None and int(total) > PANEL3D_TOTAL_PANEL_WARN:
             warnings.append(
@@ -2079,6 +2116,10 @@ def panel3d_mesh_checks(
                 "Set panel_estimate_mesh_error=True for an error estimate of this mesh."
             )
     body_penalties, body_warnings, body_recommendations = panel3d_body_checks(mesh_stats)
+    if "body_blunt_end" in body_penalties:
+        # The drag check above reads the same spurious end force: count it once.
+        body_penalties["body_blunt_end"] = max(
+            0.0, body_penalties["body_blunt_end"] - penalties.get("mesh_resolution", 0.0))
     penalties.update(body_penalties)
     warnings.extend(body_warnings)
     recommendations.extend(body_recommendations)

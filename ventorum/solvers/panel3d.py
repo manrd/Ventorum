@@ -133,7 +133,7 @@ from ventorum.panel3d.images import (
     check_ground_clearance,
     ground_plane_parameters,
 )
-from ventorum.panel3d.body_mesh import _base_rings_from_mesh, mesh_body
+from ventorum.panel3d.body_mesh import _base_rings_from_mesh, _pointed_ends, mesh_body
 from ventorum.panel3d.mesh import (
     CONTACT_GAP_FRACTION,
     CONTROL_TRANSITION,
@@ -207,7 +207,8 @@ _NODE_METADATA = ("node_station",)
 #: replaces one (for example a test that counts calls) never gets mesh data
 #: built with the original. Add each new helper of :func:`_build_geometry`.
 _GEOMETRY_HELPERS = (
-    "_build_geometry", "mesh_lifting_surface", "mesh_body", "_base_rings_from_mesh", "_check_mesh", "_surface_strip_maps", "_assign_strips",
+    "_build_geometry", "mesh_lifting_surface", "mesh_body", "_base_rings_from_mesh", "_pointed_ends", "_check_mesh",
+    "_surface_strip_maps", "_assign_strips",
     "_strip_metadata", "_combined_metadata", "_sorted_sections", "_surface_eta", "resolve_spacing",
     "surface_reference_line", "_AirfoilBlender", "airfoil_linear_properties", "_check_self_intersection",
     "_steep_root", "_active_controls", "_transition_edge_lists",
@@ -1487,12 +1488,16 @@ def _build_geometry(
         base_rings = _base_rings_from_mesh(body, sub)
         if base_rings is None:
             base_rings = int(np.unique(node_station).size)
+        nose_pointed, tail_pointed = _pointed_ends(body)
         info = {
             "name": body.name,
             "n_panels": int(full_panels),
             "n_panels_solved": sub_panels,
             "n_rings": int(base_rings),
             "n_circ": int(base_count if use_half else base_count // 2),
+            # Ends that the mesh closes with a flat disk at the end section.
+            "blunt_ends": [end for end, pointed in (("nose", nose_pointed), ("tail", tail_pointed))
+                           if not pointed],
         }
         if info["n_rings"] < BODY_N_RINGS or info["n_circ"] < BODY_N_CIRC:
             try:

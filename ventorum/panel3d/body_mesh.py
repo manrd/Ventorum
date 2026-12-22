@@ -249,6 +249,46 @@ def _merge_near_stations(stations: np.ndarray, tolerance: float) -> np.ndarray:
     return np.asarray(keep, dtype=float)
 
 
+def _pointed_ends(body: SlenderBody) -> tuple[bool, bool]:
+    """Return True for each end (nose, tail) whose end section is a point.
+
+    An end with zero width and height is pointed: the mesh closes it with
+    closure rings and a tiny disk. An end with a positive width and height
+    is blunt: the mesh closes it with a flat base disk at the end station.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+
+    Returns
+    -------
+    tuple of (bool, bool)
+        Pointed flags of the nose (first station) and of the tail (last
+        station).
+
+    Raises
+    ------
+    InputError
+        If an end section has one zero semi-axis (it collapses to a line).
+    """
+    x0, x1 = float(body.x[0]), float(body.x[-1])
+    a_end, b_end, _ = _section_axes(body, np.array([x0, x1]))
+    pointed = []
+    for a, b in ((a_end[0], b_end[0]), (a_end[1], b_end[1])):
+        if a == 0.0 and b == 0.0:
+            pointed.append(True)
+        elif a == 0.0 or b == 0.0:
+            raise InputError(
+                f"Body {body.name!r}: the section at the end has one zero semi-axis "
+                "(it collapses to a line), so the ring is degenerate. Use a positive "
+                "width and height there, or a pointed end with both zero."
+            )
+        else:
+            pointed.append(False)
+    return pointed[0], pointed[1]
+
+
 def _axial_stations(body: SlenderBody, n_rings: int, spacing: str) -> tuple[np.ndarray, bool, bool]:
     """Return the ring stations [m] and the pointed flags of the two ends.
 
@@ -286,19 +326,7 @@ def _axial_stations(body: SlenderBody, n_rings: int, spacing: str) -> tuple[np.n
         np.concatenate([stations, stations_at[1:-1]]),
         _STATION_MERGE_REL * (x1 - x0),
     )
-    a_end, b_end, _ = _section_axes(body, np.array([x0, x1]))
-    pointed = []
-    for a, b in ((a_end[0], b_end[0]), (a_end[1], b_end[1])):
-        if a == 0.0 and b == 0.0:
-            pointed.append(True)
-        elif a == 0.0 or b == 0.0:
-            raise InputError(
-                f"Body {body.name!r}: the section at the end has one zero semi-axis "
-                "(it collapses to a line), so the ring is degenerate. Use a positive "
-                "width and height there, or a pointed end with both zero."
-            )
-        else:
-            pointed.append(False)
+    pointed = _pointed_ends(body)
     if pointed[0]:
         stations = stations[stations > x0]
     if pointed[1]:

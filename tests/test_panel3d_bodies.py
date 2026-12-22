@@ -901,6 +901,79 @@ def test_body_alone_pressure_force_check_gives_body_advice_not_wing_advice():
     assert any("Increase n_chord" in msg for msg in wing_advice)
 
 
+def _blunt_base_body() -> SlenderBody:
+    """Return the conical-nose body with a flat base disk (length 6 m, diameter 1 m)."""
+    return SlenderBody(name="BluntBase", x=[0.0, 1.0, 6.0], width=[0.0, 1.0, 1.0], height=[0.0, 1.0, 1.0])
+
+
+def _blunt_warnings(trust) -> list[str]:
+    """Return the blunt body end warnings of a trust score."""
+    return [msg for msg in trust.warnings if msg.startswith("Blunt body end")]
+
+
+def test_blunt_end_rule_warns_and_keeps_the_rating_at_low_or_below():
+    """A body mesh entry with a blunt end gets the warning and the penalty that alone gives LOW."""
+    from ventorum.core.trust import PANEL3D_PENALTY_BODY_BLUNT_END
+
+    stats = {"body_meshes": [{"name": "Hull", "n_rings": 32, "n_circ": 32, "blunt_ends": ["tail"]}]}
+    penalties, warnings_list, recommendations = panel3d_mesh_checks(stats)
+    assert PANEL3D_PENALTY_BODY_BLUNT_END > 1.0 - 0.65
+    assert penalties["body_blunt_end"] == pytest.approx(PANEL3D_PENALTY_BODY_BLUNT_END)
+    blunt = [msg for msg in warnings_list if msg.startswith("Blunt body end")]
+    assert len(blunt) == 1
+    assert "'Hull'" in blunt[0] and "tail" in blunt[0]
+    assert "separates" in blunt[0] and "not physical" in blunt[0]
+    assert "at most LOW" in blunt[0] and "base-separation model" in blunt[0]
+    assert any("pointed or rounded end" in msg for msg in recommendations)
+    # The pressure force check reads the same base force: the two penalties do not add.
+    stats_force = dict(stats, body_only=True)
+    penalties, _, _ = panel3d_mesh_checks(stats_force, 0.0, -0.9, None, error_model=True)
+    assert penalties["mesh_resolution"] == pytest.approx(0.40)
+    assert penalties["body_blunt_end"] == pytest.approx(max(0.0, PANEL3D_PENALTY_BODY_BLUNT_END - 0.40))
+    # A pointed body has no blunt end rule.
+    pointed = {"body_meshes": [{"name": "Spheroid", "n_rings": 32, "n_circ": 32, "blunt_ends": []}]}
+    penalties, warnings_list, _ = panel3d_mesh_checks(pointed)
+    assert "body_blunt_end" not in penalties
+    assert not any(msg.startswith("Blunt body end") for msg in warnings_list)
+
+
+@pytest.mark.parametrize(("name", "body", "ends"), [
+    ("blunt_base", _blunt_base_body(), ["tail"]),
+    ("blunt_nose", SlenderBody(name="BluntNose", x=[0.0, 5.0, 6.0], width=[1.0, 1.0, 0.0],
+                               height=[1.0, 1.0, 0.0]), ["nose"]),
+    ("cylinder", SlenderBody(name="Cylinder", x=[0.0, 6.0], width=[1.0, 1.0], height=[1.0, 1.0]),
+     ["nose", "tail"]),
+])
+def test_body_alone_with_a_blunt_end_is_rated_low_or_below(name, body, ends):
+    """A body alone with a blunt end (flat nose or base disk) is LOW or below and gets the warning."""
+    ac = Aircraft(name="A", surfaces=[], bodies=[body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0,
+                  ref_point=np.array([3.0, 0.0, 0.0]))
+    result = vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    trust = result.totals.trust
+    assert result.details["mesh_stats"]["body_meshes"][0]["blunt_ends"] == ends
+    assert trust.rating in ("LOW", "UNRELIABLE")
+    assert trust.score <= 0.60 + 1e-12
+    assert len(_blunt_warnings(trust)) == 1
+    for end in ends:
+        assert end in _blunt_warnings(trust)[0]
+    combined = trust.factors.get("mesh_resolution", 0.0) + trust.factors["body_blunt_end"]
+    assert combined == pytest.approx(0.40)
+
+
+def test_wing_with_a_blunt_body_is_rated_low_or_below_and_pointed_body_has_no_blunt_rule():
+    """A wing with a blunt-base body is LOW or below; a pointed body gets no blunt end rule."""
+    blunt = vt.analyze(_aircraft([_wing(z=1.5)], [_blunt_base_body()]), condition=_condition(),
+                       settings=_settings(n_panels=8, n_chord=8))
+    assert blunt.totals.trust.rating in ("LOW", "UNRELIABLE")
+    assert len(_blunt_warnings(blunt.totals.trust)) == 1
+    assert "body_blunt_end" in blunt.totals.trust.factors
+    pointed = vt.analyze(_aircraft([_wing(z=1.5)], [_body()]), condition=_condition(),
+                         settings=_settings(n_panels=8, n_chord=8))
+    assert pointed.details["mesh_stats"]["body_meshes"][0]["blunt_ends"] == []
+    assert "body_blunt_end" not in pointed.totals.trust.factors
+    assert _blunt_warnings(pointed.totals.trust) == []
+
+
 def test_pointed_body_default_mesh_keeps_high_rating_with_pressure_force_check():
     """A pointed body with the default mesh stays HIGH with the restored drag check."""
     result = vt.analyze(
@@ -1163,8 +1236,13 @@ def test_body_alone_ground_effect_uses_the_largest_diameter_of_an_elliptic_body(
     # h_min / D = 0.2 / 1.5 = 0.133; with the smaller height 0.6 the ratio
     # would be 0.333 and the rule would not act.
     assert trust.factors["ground_proximity"] == pytest.approx(0.20)
-    assert trust.rating == "MODERATE"
     assert any("Strong ground effect (h_min/D=0.133" in msg for msg in trust.warnings)
+    # The body is an elliptic cylinder with two flat end disks: the blunt end
+    # rule keeps the rating at LOW or below.
+    assert result.details["mesh_stats"]["body_meshes"][0]["blunt_ends"] == ["nose", "tail"]
+    assert trust.factors["body_blunt_end"] == pytest.approx(0.40)
+    assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
+    assert trust.rating in ("LOW", "UNRELIABLE")
 
 
 def test_small_wing_body_gap_ratio_ignores_surface_surface_pairs():
