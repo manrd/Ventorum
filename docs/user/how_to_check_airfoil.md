@@ -236,7 +236,10 @@ check and the opened-edge solve together have one work limit per angle.
 The work estimate of the agent airfoil tool reserves two such limits for
 each angle that it checks: one for the first check and one for the
 re-check of a restarted row. It reserves nothing where no check runs (an
-open or blunt edge, or the option off). The
+open or blunt edge, or the option off). When the limit or a singular
+linear system stops the check before its last route, the reason of the
+angle gets the note "not fully checked for a second converged solution"
+with the cause, and `details["two_solution_check"]` records the route. The
 final row of `solve_viscous_flapped` from
 the deflection continuation is checked too. See
 {doc}`/theory/panel2d_viscous` for the tolerance and the evidence.

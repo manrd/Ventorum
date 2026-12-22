@@ -1091,6 +1091,13 @@ airfoil tool reserves two such limits for each angle that it checks. The
 tool solves a closed sharp edge at `tol = 1e-6` while its check is on, so
 the check runs there. Its other solves keep `tol = 1e-4`.
 
+The work limit, a singular linear system or a wake that reaches the ground
+can stop the check before its last route. No flag then does not mean that
+all routes gave one solution. The reason of the angle gets the note "not
+fully checked for a second converged solution" with the route and the
+reason of the stop, and `details["two_solution_check"]` holds them
+(`route`, `stopped`) with the work counters.
+
 A polar sweep keeps the solution of the continuation from the
 neighbouring angle. The live 2D polar source keeps a flagged angle with
 that solution: the polar field `two_solution_rating` holds the rating of

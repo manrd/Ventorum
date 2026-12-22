@@ -375,7 +375,7 @@ def test_two_solution_check_does_not_write_the_sweep_cache(monkeypatch):
 
 
 def test_restart_drops_the_two_solution_details(monkeypatch):
-    """A replaced row keeps its other details but not the two-solution pair of the old row."""
+    """A replaced row keeps its other details but no entry of the two-solution check of the old row."""
     from ventorum.panel2d import viscous
 
     saw = 5e-3 * (1.0 + 0.25 * (-1.0) ** np.arange(30))
@@ -390,6 +390,8 @@ def test_restart_drops_the_two_solution_details(monkeypatch):
 
     rows = {0.0: row(0.0, smooth),
             2.0: row(2.0, saw, details={"two_solutions": {"trust_rating": "UNRELIABLE"},
+                                       "rejected_other": {"route": "cold start at the angle"},
+                                       "two_solution_check": {"stopped": "its work limit"},
                                        "reached_deflection": 2.0})}
     states = {0.0: (object(), object())}
 
@@ -402,8 +404,7 @@ def test_restart_drops_the_two_solution_details(monkeypatch):
     # The replacement row is checked again; this test isolates the details merge.
     monkeypatch.setattr(viscous, "_two_solution_check", lambda *a, **k: None)
     viscous.restart_false_branches(rows, states, np.zeros((3, 2)), 1e6, 1e-6, 50, {})
-    assert "two_solutions" not in rows[2.0]["details"]
-    assert rows[2.0]["details"]["reached_deflection"] == 2.0
+    assert rows[2.0]["details"] == {"reached_deflection": 2.0}
     assert "two converged solutions" not in rows[2.0]["reason"]
 
 

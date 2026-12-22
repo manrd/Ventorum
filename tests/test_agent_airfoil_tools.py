@@ -332,6 +332,25 @@ def test_airfoil_polar_reports_the_two_solution_note(monkeypatch):
     assert any("two converged solutions" in w for w in result["warnings"]), result["warnings"]
 
 
+def test_airfoil_polar_reports_a_stopped_two_solution_check(monkeypatch):
+    """The agent airfoil tool reports an angle whose two-solution check stopped before its last route."""
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    note = (f"{viscous.TWO_SOLUTION_STOPPED_NOTE}: the check stopped at the warm start from 4 deg: its work limit of "
+            "1000 Newton iterations was used up")
+
+    def solve(shape, angles, re, **kwargs):
+        return SimpleNamespace(alpha=angles, Cl=[0.2], Cd=[0.01], Cm=[0.0], converged=[True],
+                               transition_positions=[(0.5, 0.5)], reason=[f"converged; {note}"])
+
+    monkeypatch.setattr(viscous, "solve_viscous", solve)
+    result = call_tool("ventorum_airfoil_polar", {"section": "0012", "Re": 1e6, "alphas_deg": [8.0]})
+    assert result["status"] == "success", result
+    assert result["warnings"] == [f"solve_viscous: alpha = 8 deg: {note}."]
+
+
 def test_airfoil_polar_keeps_low_reynolds_warning_for_converged_angles():
     """The payload gives the low chord Reynolds number warning at each angle."""
     with pytest.warns(UserWarning, match="chord Re = 30000"):

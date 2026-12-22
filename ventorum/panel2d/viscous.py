@@ -207,6 +207,9 @@ TWO_SOLUTION_UNCHECKED_NOTE = "not checked for a second converged solution"
 #: below the comparison limit (see :func:`two_solution_check_allowed`).
 TWO_SOLUTION_TOLERANCE_NOTE = (f"{TWO_SOLUTION_UNCHECKED_NOTE}: "
                                "the Newton tolerance is too large for the comparison limit")
+#: Start of the note of a converged angle whose two-solution check stopped before its last route
+#: (for example at its work limit or at a singular linear system).
+TWO_SOLUTION_STOPPED_NOTE = "not fully checked for a second converged solution"
 #: Gap of the minimally opened section of the two-solution check, as a fraction of the section
 #: chord [-]. It is 1 % above :data:`ventorum.panel2d.solver.SHARP_TE_GAP`, so the layout takes the
 #: blunt-edge path (one gap panel, a regular inviscid system).
@@ -323,6 +326,9 @@ class _AngleWork:
     solve uses the separate allowance of one angle work budget, and its
     iterations do not use the budget of the angle. The work counters of
     the result include them.
+
+    ``cut`` is True when the budget of the angle stopped a solve before its
+    own iteration limit.
     """
 
     def __init__(self, alpha, rules: StopRules):
@@ -344,6 +350,7 @@ class _AngleWork:
         self.best = None
         self.stage = None
         self.rejected = False
+        self.cut = False
 
     def _stage_of(self, alpha):
         """Return the stage that a solve at ``alpha`` [deg] is charged to, or None (the angle budget).
@@ -399,6 +406,7 @@ class _AngleWork:
         if res.status == "max_iter" and cap < max_iter:
             res.status = "budget"
             angle_limit = stage is None or (self.long_path and cap == self.remaining())
+            self.cut = self.cut or angle_limit
             if angle_limit:
                 label = f"work budget of {self.rules.work_budget} Newton iterations per angle"
             else:
@@ -550,7 +558,12 @@ class ViscousResult:
         ``"rejected_other"`` records an other start whose converged solution
         failed an acceptance test of the solver (so it is not a second
         solution and no note is added): its ``route``, ``reason``, Cl, Cd and
-        Cm [-] and its work counters. See :data:`TWO_SOLUTION_TOL` and
+        Cm [-] and its work counters. ``"two_solution_check"`` records a
+        check that did not try all its routes: ``stopped`` gives the reason
+        (for example its work limit or a singular linear system), with the
+        ``route`` of the stop and the work counters, and the reason of the
+        angle has a note. ``skipped`` gives the reason of a comparison that
+        was not possible. See :data:`TWO_SOLUTION_TOL` and
         :func:`_two_solution_check`.
     transition_H_drop : tuple of float or list of tuple
         Largest drop of the shape factor H between two successive stations
@@ -2139,16 +2152,19 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
                               f"{idx:.2f}, Cl {row['Cl']:.4g}); the warm start from {b:g} deg replaced it")
         if "details" in row:
             # The details of the replaced row describe its solution. Keep the
-            # other entries, but not the two-solution pair of the old row; the
-            # entries of the new row win over the old ones.
-            old = {k: v for k, v in row["details"].items() if k != "two_solutions"}
+            # other entries, but not those of the two-solution check of the
+            # old row; the entries of the new row win over the old ones.
+            old = {k: v for k, v in row["details"].items() if k not in _TWO_SOLUTION_DETAILS}
             new_row["details"] = {**old, **new_row.get("details", {})}
         # The old row was checked before the restart. Check the replacement row
-        # again (the old two-solution entries were dropped above).
+        # again (the old entries of the check were dropped above).
         _two_solution_check(setup, new_row, b, body, re, tol, max_iter, kw, bk, rules, check_cache)
         rows[a] = new_row
         states[a] = (setup, res.state)
 
+
+#: Entries of the row details that the two-solution check writes.
+_TWO_SOLUTION_DETAILS = ("two_solutions", "rejected_other", "two_solution_check")
 
 #: Angles of the two inviscid solves of :func:`zero_lift_angle` [deg].
 ZERO_LIFT_PROBE_ANGLES = (0.0, 4.0)
@@ -2768,7 +2784,11 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     and the opened-edge solve together run with a total work limit of
     :func:`two_solution_work_limit` (the allowance that the agent work
     estimate reserves); the opened-edge solve gets the part that the check
-    left. The check finds a second solution when the tried
+    left. This limit, a singular linear system or a wake that reaches the
+    ground can stop the check before its last route. The row then gets a
+    note (:data:`TWO_SOLUTION_STOPPED_NOTE`) and
+    ``details["two_solution_check"]`` with the reason of the stop, the route
+    and the work. The check finds a second solution when the tried
     route reaches it. It cannot prove that a solution is unique. It works on
     a copy of the sweep cache, so it cannot store a start value that the
     next primary angle reuses.
@@ -2801,6 +2821,7 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     other_route = None
     tolerance = limit
     found = False
+    stopped = None
     try:
         if warm_from is not None:
             other_route = "cold start at the angle"
@@ -2819,12 +2840,12 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
             for seed_angle in _two_solution_seed_angles(alpha, warm_from):
                 if ground_contact(check_body, seed_angle, kw) is not None:
                     continue
+                other_route = f"warm start from {seed_angle:g} deg"
                 seed_setup = prepare_case(check_body, seed_angle, re, **kw)
                 seed = _cold_solve(seed_setup, tol, max_iter, bk, ctl)
                 if not seed.converged and not _stalled_in_float32(seed, bk):
                     continue
                 other_setup = setup
-                other_route = f"warm start from {seed_angle:g} deg"
                 other = _solve_one(setup, warm_state(setup, seed_setup, seed.state), tol, max_iter, 1.0,
                                    bk, ctl)
                 other, factor = _solve_stalled_route(setup, other, max_iter, bk, ctl)
@@ -2835,9 +2856,19 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
                 found = _solutions_differ(row, other_row, tolerance)
                 if found:
                     break
-    except (_BudgetUsedUp, _StageBudgetUsedUp, cp.WakeGroundError, *vii.linalg_errors((bk or _NUMPY)["xp"])):
-        return
+    except (_BudgetUsedUp, _StageBudgetUsedUp):
+        ctl.cut = True
+    except cp.WakeGroundError as exc:
+        stopped = str(exc)
+    except vii.linalg_errors((bk or _NUMPY)["xp"]) as exc:
+        stopped = f"a linear system of this route is singular ({exc})"
     if not found:
+        if ctl.cut:
+            # Also when the limit cut the last solve and no further attempt asked for work.
+            stopped = f"its work limit of {check_rules.work_budget} Newton iterations was used up"
+        if stopped is not None:
+            _set_details(row, {"two_solution_check": dict(ctl.counters(), stopped=stopped, route=other_route)})
+            _append_reason(row, f"{TWO_SOLUTION_STOPPED_NOTE}: the check stopped at the {other_route}: {stopped}")
         return
     if not _same_mesh(setup, other_setup):
         _set_details(row, {"two_solution_check": {"skipped": "the other solution is on another mesh",
