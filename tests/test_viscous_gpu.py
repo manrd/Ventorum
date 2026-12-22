@@ -468,6 +468,38 @@ def test_missed_lattice_refinement_caps_the_rating(cuda, monkeypatch, scale, rat
 
 
 @pytest.mark.gpu
+def test_v2_follows_the_global_gpu_device(cuda):
+    """An explicit global gpu device setting runs V2 on the GPU; auto keeps the CPU.
+
+    The default panel_backend is auto. With gpu.set_device("gpu") the V2
+    panel responses must run on the device, as the steady panel solve does.
+    With the global auto setting V2 keeps the CPU and its reason says auto.
+    """
+    wing = LiftingSurface(
+        name="Wing", semi_span=2.0,
+        sections=[WingSection(y, 1.0, shape="0012") for y in (0, 1)],
+    )
+    condition = FlightCondition(V_inf=1e6 * 1.789e-5, rho=1.0, alpha=np.radians(2.0))
+    settings = SolverSettings(n_panels=2, n_chord=10, spacing="uniform")
+    assert settings.panel_backend == "auto"
+    args = dict(model="panel3d", coupling="v2_strip_ibl")
+    device = solve_viscous(wing, condition, settings, None, **args)
+    assert device.converged, device.details["notes"]
+    dispatch = device.details["dispatch"]
+    assert dispatch["device"] == "gpu"
+    assert dispatch["precision"] == gpu.get_precision()
+    assert "device setting is gpu" in dispatch["reason"]
+    assert "host float64 strip layers" in dispatch["reason"]
+    gpu.set_device("auto")
+    cpu = solve_viscous(wing, condition, settings, None, **args)
+    assert cpu.converged, cpu.details["notes"]
+    dispatch = cpu.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "panel_backend setting is auto" in dispatch["reason"]
+    assert "host" in dispatch["reason"]
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("kutta", ["morino", "pressure"])
 def test_v2_panel_responses_on_device(cuda, kutta, precision):

@@ -230,9 +230,74 @@ a minor version can change a public interface.
   quiet-machine run, with explicit accuracy and timing limits.
 - The verification report prints a percentage that rounds to zero as
   "+0.000 %" on every platform.
+- The ground-effect page describes the effect of the section thickness near
+  the ground, with its sources. `validation/panel3d_ground_spread.py`
+  compares the ground lift gain of the vortex lattice and of the 3D panel
+  method at three lift coefficients and generates the table of the page. The
+  page also says that the measured lift of a thick wing lies between the two
+  inviscid solvers. The lifting-line page has a table of the lift increment
+  near the ground from `validation/lifting_line_ground.py`.
 
 ### Added
 
+- 3D panel body trust rules, body mesh counts and a small wing-body gap note.
+  `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
+  set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
+  whose loads stay bit-identical. Counts below 4 rings or 16 circumferential
+  panels are refused with `InputError`. The 2000-panel body cap stays, and its
+  refusal message names both settings and gives an example count that fits,
+  never below the minimum. A body-only 3D panel result gets the body mesh
+  resolution rule, the panel validity rule and the closed-body pressure force
+  check (a closed body without a wake has no pressure force in steady
+  potential flow; a blunt base or a sharp edge gives a spurious force; the
+  check measures the force on q times the largest body section area, so it
+  does not depend on `S_ref`, with levels above the corner force of
+  pointed bodies that `validation/panel3d_body_mesh.py --force-table`
+  measures; the check advises the body mesh settings) instead of the wing
+  rules, so its rating does not depend on wing settings that do not change its
+  body mesh. The body mesh rule (`body_resolution`) is graded from the error
+  of the enclosed volume of each body mesh, with a volume factor per body
+  profile that `validation/panel3d_body_mesh.py --volume-table` measures
+  against the Munk moment error; the default spheroid mesh is rated HIGH with
+  a score below 1. A body alone with a blunt end gets a warning (attached
+  potential flow; at a base: no base drag and no base lift, and a real base
+  separates; at a flat nose: a real flow separates at the sharp rim and
+  reattaches on the body side) and the factor `body_blunt_end`, so it is rated
+  LOW or below (an interim rule until a base-separation model exists; a blunt
+  body with a lifting surface is refused, see "Changed"). A body alone in
+  ground effect is at most MODERATE, with a note of the measured ground
+  suction error of the default body mesh. A body at an incidence of 10 deg or
+  more gets a warning (no viscous cross-flow force, Allen and Perkins 1951);
+  from 15 deg the rating is one band lower and from 20 deg also at most LOW
+  (factor `body_incidence`; the band step does not make the score rise with
+  the incidence). A
+  body alone gets no wing sideslip penalty: the incidence rule counts beta, so
+  an axisymmetric body gets the same rating in sideslip as at the same angle
+  of attack. In ground effect the ground proximity rule of a body uses its
+  largest diameter. Every result with bodies adds a potential-flow limits note
+  (no viscous cross-flow lift, Munk moment usually larger than the moment of a
+  real body, blunt base separation, and the spurious force of a blunt base or
+  sharp edge). A wing-body gap below the measured small-gap threshold gets a
+  trust note that the result depends on the mesh at this gap and that the body
+  component loads change most, without a penalty.
+- `SolverSettings.nonlinear_low_memory` (default False) is an explicit
+  opt-in for the nonlinear lifting line on the CPU: the single solve, the
+  sweep, the batch, the chunked sweep and the CPU fallback of the GPU
+  nonlinear solve evaluate the velocity-tensor influence in blocks of
+  target rows and keep only the Jacobian and its LU copy (about 16 bytes per
+  unknown squared, against the 88 bytes per unknown squared of the default
+  estimate). The results are bit-identical (with the numpy reference
+  kernels: equal to round-off); the path is slower, because it
+  evaluates the kernel again in each pass over the blocks.
+  `validation/bench_nonlinear_low_memory.py` measures the cost on a machine.
+  The option is validated as a boolean and never chosen automatically; the
+  default path and its results do not change. Its memory estimate adds a
+  block term and a state term from the code, so it is an upper bound of the
+  peak of one case with the compiled kernels. A slender body with a washed tail in ground effect keeps
+  the full tensor, and its memory check uses the default estimate. The
+  memory warning of the default nonlinear estimate names the option on the
+  host warning and on the GPU host-term warning, not on the GPU device
+  warning. The agent tool schema does not accept the option yet.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
@@ -504,6 +569,50 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Below h/c 0.3 (before: only below h/c 0.1), the ground-proximity warning of
+  the vortex lattice says what a real thick section does there. At low lift
+  it gains less lift than the sheet of the lattice, or loses lift (Paulson
+  and Kjelgaard, NASA TP-2068, 1982). The viscous coupling with section polars at
+  the strip height gets its own text: the polars include 2D thickness and
+  viscous effects, and the three-dimensional viscous flow in the gap is not
+  modelled. Loads, trust scores and ratings do not change.
+- The 3D panel solver closes a blunt body end with a radially resolved base
+  disk: rings clustered at the rim, at least 8, half the axial count by
+  default. The former fan of triangles kept the stagnation pressure and gave a
+  false thrust of about q times the base area. The loads of a body with a
+  blunt end change; the loads of a body with pointed ends do not change.
+- A 3D panel configuration of a lifting surface with a blunt body (a body
+  with a flat nose or a base disk) is now refused with `InputError`. Before,
+  the solver accepted it, and a wing over a blunt-base body was rated LOW.
+  Attached potential flow gives no base drag and no base lift at a base and
+  does not separate at the sharp rim of a flat nose, while a real flow
+  separates there, and the blunt end changes the moment of the
+  configuration. The refusal is an interim rule until a separation model of
+  the blunt end exists. Use a pointed or rounded end, or solve the body
+  alone (a blunt body alone is rated LOW or below).
+- The graded body mesh penalty (`body_resolution`, see "Added") also acts
+  on a 3D panel result of a wing with bodies: it enters the sum of the cap
+  penalties, as the former count rule did. With the default body mesh the
+  former rule gave no penalty; the graded rule gives about 0.1 (0.096 to
+  0.111 for a spheroid of fineness 2 to 40). Where the cap sets the score,
+  a wing + body score is therefore lower by up to this value, and a rating
+  near a band limit drops one band. Example: a rectangular wing with a
+  spheroid fuselage in ground effect (12 spanwise and 64 chordwise panels,
+  h 1.6 m) was MODERATE 0.7319 and is MODERATE 0.6890. Where the
+  calibrated error model sets the score (the same case in free air), the
+  score does not change. The loads do not change.
+- V2 strip coupling: one rule for the profile drag with and without body
+  rates. The profile-drag force of each strip acts at its quarter chord along
+  the local onset, and its moment enters `Cl`, `Cm` and `Cn`. Without rates
+  this changes `Cm`, and in sideslip, with dihedral or with a fin also `Cl`,
+  `Cn` and `CDp`; with rates it adds the profile-drag force and moment. The
+  base drag uses the local stream of the strip. A note states that part of
+  the form drag can be counted twice in the moments. The reported section
+  wake follows the wake of the panel solver also with body rates.
+- Trust rule of polars with two converged solutions: an UNRELIABLE flag never
+  gives a higher score or narrower uncertainty bands than a lower flag on the
+  same strips, also with reverse flow at the trailing edge. A blend of two
+  polars keeps the flagged intervals of its inputs and does not widen them.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,
@@ -676,6 +785,35 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The adjoint gradients of the 3D panel solver on a half mesh give the
+  right lateral derivatives where the perturbed production solve needs
+  the full mesh: beta in ground effect, and the roll and yaw rates p and
+  r with a reference point off the symmetry plane, in free air and in
+  ground effect. Before, a beta step turned the two wake halves as a
+  mirror pair instead of to one side (on a wing and tail at h 0.7 m,
+  dCY/dbeta was 58 % too large and dCL/dbeta was 0.125 instead of zero),
+  and the rate onsets about an off-plane point lost their symmetric part
+  (on the same wing and tail in free air with the reference point at
+  y 0.2 m, dCL/dp was +1.1e-4 instead of -3.2e-2). The adjoint now takes
+  the residual derivative of these inputs from the full-mesh assembly and
+  keeps the half-mesh factors. The other derivatives do not change
+  (bit-identical).
+- With `panel_gust_froude_krylov=True` the 3D panel time march applies
+  the Froude-Krylov term to uniform gusts only: a spatially varying gust
+  field skips the term and gives the trust note. Before, a convected
+  sharp-edged gust got a spurious term when the backward difference of
+  the gust rate held the front (+103 N, 20 % of the lift, then -34 N on a
+  wing with the pivot at x = 3 m), and when the front crossed every body
+  sample inside one long time step (+5.7 N, then -2.9 N). The march now
+  checks the samples at every time level of the difference and inside
+  the steps between them. Uniform gusts keep their values (bit-identical).
+- The ground effect note of the lifting lines said that they under-predict
+  the lift increment compared with the vortex lattice. The measurement shows
+  that the linear solver agrees with the lattice and that the nonlinear
+  solver gives a larger increment. The note now gives the measured
+  difference of each solver. It also says that a lifting line keeps the
+  section lift at the quarter chord. Use the vortex lattice for the pitching
+  moment near the ground. Only the text changes.
 - The inviscid 2D solve checks the LU factors of its influence matrix
   for an invalid pivot before a factor is cached or used (free air and
   ground), and gives an error that names the matrix. A GPU

@@ -23,7 +23,7 @@ Without a GPU that PyTorch can use, automatic device selection uses the CPU.
 
 ### The driver check before the PyTorch import
 
-The import of PyTorch is the largest part of a first solve (about 4 s and 350 MiB on the development machine). On Windows and Linux, Ventorum therefore looks for the driver library of the GPU vendor before it imports PyTorch:
+The import of PyTorch is the largest part of a first solve. On Windows and Linux, Ventorum therefore looks for the driver library of the GPU vendor before it imports PyTorch:
 
 * CUDA: `nvcuda.dll` (Windows), `libcuda.so.1` or `libcuda.so` (Linux, also `/usr/lib/wsl/lib` for WSL and the driver mount of containers);
 * ROCm: `amdhip64*.dll` (Windows), `libamdhip64.so*` (Linux, also `/opt/rocm/lib`).
@@ -172,6 +172,8 @@ The environment variable `VENTORUM_GPU_PRECISION` (`auto`, `float32`, `float64`)
 The float64 throughput differs much between GPU generations. A consumer GPU (for example a GeForce) calculates float64 at a small fraction of its float32 rate, so a float64 solve there can be many times slower than the same solve in float32. A data-centre GPU runs float64 at half its float32 rate. Use `float32` for speed and `float64` when you need the CPU results to round-off.
 
 An individual coefficient can have a larger relative difference than the test tolerance. Use `float64` when you need to compare a sweep with the CPU results to round-off.
+
+For Ventorum-2D, float32 has a further limit at a closed sharp trailing edge. A float32 sweep there can follow the other of the two solution branches and lose its two-solution flag. The 2D polar source and the V1 coupling request float64. Ventorum does not force float64; select it for polars at closed sharp trailing edges.
 
 For a lattice solve on the GPU, `result.details["device"]` is `"gpu"` and `result.details["precision"]` is `"float32"` or `"float64"`. These keys are absent for a CPU solve. On both devices, `result.details["dispatch"]["profile"]` is a boolean that indicates whether a tuning profile was active.
 

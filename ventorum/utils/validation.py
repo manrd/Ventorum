@@ -697,8 +697,8 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #: Dense float64 work arrays of the size (n_unknowns, n_unknowns) that one
 #: solve of each solver holds at its peak [count]. The counts come from the
 #: code (the arrays that are alive together at the peak), not from a fit. The
-#: measured slope of the peak between two sizes on a 12-core development
-#: machine gives the same whole numbers.
+#: slow test ``test_estimate_is_at_least_the_measured_slope`` checks each count
+#: against the measured slope of the peak between two sizes.
 #:
 #: * ``vlm``: the influence matrix of :func:`ventorum.solvers.core.assemble_vlm`
 #:   and the LU copy of the dense solve in :func:`ventorum.solvers.core.solve_vlm`.
@@ -706,33 +706,86 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   :func:`ventorum.solvers.core._assemble_llt_linear` (3 arrays) and the
 #:   system matrix of :func:`ventorum.solvers.core._linear_llt_matrix`. One
 #:   single solve peaks at 4 (the dense solve reuses the memory of the
-#:   assembly temporaries); the batch path peaks at 7 per case (the measured
+#:   assembly temporaries); the batch path peaks at 7 per case (the
 #:   56 bytes per unknown squared of
 #:   :func:`ventorum.solvers.core._llt_batch_case_bytes`, which stacks the
 #:   matrices of the cases and their LU copy). The single count is the entry
 #:   of ``DENSE_WORK_MATRICES``; ``DENSE_WORK_MATRICES_BATCH`` adds the batch
 #:   count.
 #: * ``nonlinear``: the velocity tensor (3), ``vn`` and ``va`` (2), ``dwxn``
-#:   and ``dalpha`` (2), the two products and the Jacobian (3) in
-#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The code count is 10,
-#:   but the measured slope between 2000 and 4000 unknowns is 10.01 matrices:
-#:   the estimate was exact, not an upper bound. One more matrix keeps it an
-#:   upper bound.
-#: * ``panel3d``: at the measured peak, the Trefftz strip terms of
-#:   :func:`ventorum.panel3d.post._trefftz_strip_terms` hold about 3.5 n-by-n
-#:   arrays (the distance matrix, its denominator and the two returned
-#:   arrays), next to the retained body system, its work copy (the LU
-#:   factors), the wake strip matrix and the ground image of
+#:   and ``dalpha`` (2), the two Jacobian products and the Jacobian (3) in
+#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The code count is 10;
+#:   one more matrix is a margin that keeps the estimate an upper bound of the
+#:   measured slope. With ``SolverSettings.nonlinear_low_memory=True`` the
+#:   blockwise solve keeps only the Jacobian and its LU copy
+#:   (:data:`NONLINEAR_LOW_MEMORY_MATRICES` = 2, 16 bytes per unknown
+#:   squared) as n-by-n arrays; its estimate adds the block term and the
+#:   state term (see :func:`dense_work_bytes`).
+#: * ``panel3d``: at the peak, the Trefftz strip terms of
+#:   :func:`ventorum.panel3d.post._trefftz_strip_terms` hold the distance
+#:   matrix, its denominator and the two returned arrays, next to the
+#:   retained body system, its work copy (the LU factors), the wake strip
+#:   matrix and the ground image of
 #:   :meth:`ventorum.panel3d.solver.PanelSolver._ensure_direct` (the half mesh
 #:   keeps one parity of the condition, or two body systems when the flow has
-#:   asymmetric columns). The measured peak is 3.65 n^2 at 8002 panels and
-#:   3.59 at 12002, so 4 is an upper bound.
+#:   asymmetric columns). The slow slope test checks that 4 is an upper bound
+#:   of the measured slope.
 DENSE_WORK_MATRICES = {
     "vlm": 2,
     "linear": 4,
     "nonlinear": 11,
     "panel3d": 4,
 }
+
+#: Dense float64 work arrays of the size (n_unknowns, n_unknowns) [count] of
+#: the nonlinear lifting-line low-memory path
+#: (``SolverSettings.nonlinear_low_memory=True``): the Jacobian and the LU
+#: copy of the dense solve of a Newton step (or the matrix of the linear
+#: start and its LU copy), 2 arrays, 16 bytes per unknown squared. This
+#: count is the coefficient of n squared of the low-memory estimate.
+NONLINEAR_LOW_MEMORY_MATRICES = 2
+
+#: Float64 arrays of the size (rows, n_unknowns) [count] that are alive with
+#: one block of the low-memory path, with *rows* the block size
+#: (``ventorum.solvers.core._LLT_BLOCK_ROWS``, at most the unknown count).
+#: The code count is 10: the block of the velocity tensor (rows, n, 3) is 3
+#: arrays; the Jacobian rows (``jacobian_block`` in
+#: :func:`ventorum.solvers.core.solve_llt_nonlinear`) hold the contractions
+#: ``vn``, ``va`` and ``dwxn`` and the term ``dalpha`` (4), and at most 3
+#: temporaries of the products at one time (the two products of a
+#: difference and the difference). The linear start needs fewer (the block,
+#: the contraction, the diagonal rows and their difference: 6). The count is
+#: that of the compiled tensor kernels (Numba, Cython), which write the block
+#: directly. With the numpy reference kernels the loads set the peak: the
+#: Trefftz-plane kernel keeps full arrays of points by vortices, so the option
+#: does not lower it. The PyTorch and Tenuon kernels build the tensor per source
+#: of a block (up to 4 sources per unknown). This count does not include these
+#: arrays.
+NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS = 10
+
+#: Float64 values per unknown [count] of the arrays of the size n_unknowns
+#: (the state term) of the low-memory path, counted from the code as an
+#: upper bound. The Newton states: the current state and up to four trial
+#: states of a line-search batch (``_LLT_TRIAL_BATCH``), 12 values each (W 3,
+#: W x dl 3, its norm, W.n, W.a, alpha, the residual and dCl/dalpha): 60.
+#: The Newton and line-search vectors: the iterate, the step, the trial
+#: iterate, the fixed-point iterate and its difference, and up to 15 trial
+#: vectors (10 damping factors and 5 fixed-point factors): 20. The strip
+#: data of the unknowns (strip index, dl, area, normal, chord direction,
+#: a0, alpha_L0, section point and self correction: 19) and the onset
+#: terms (onset rows, scale, slopes, onset: 8): 27. The influence: the
+#: evaluation points (3) and the target cores (2), the sources of
+#: :func:`ventorum.aero.system.build_sources` (up to 4 horseshoes per
+#: unknown, both halves of a symmetric lattice and their ground images, 26
+#: values each: 104) and the arrays that each compiled-kernel call packs (up
+#: to 9 values per horseshoe: the squared core radius, the leg ends of
+#: chained legs, the group and the chain flags: 36): 145. The restart of
+#: :meth:`ventorum.solvers.nonlinear.NonlinearLLTSolver.solve_circulation`
+#: (the linear start, 4 scaled starts, the best circulation and angles and
+#: the panel circulation): 8. The sum is 260; the constant is 320, which
+#: keeps a margin for the small index arrays and temporaries that the list
+#: does not name.
+NONLINEAR_LOW_MEMORY_STATE_VALUES = 320
 
 #: Dense float64 work arrays of the batch path [count]. The count is the
 #: same as :data:`DENSE_WORK_MATRICES` except for the linear lifting line:
@@ -765,13 +818,12 @@ GPU_LLT_PEAK_MARGIN = 0.05
 
 #: Constant host memory of one GPU solve process [B]: the one-time runtime
 #: buffers of PyTorch, CUDA, cuSOLVER and NVIDIA Warp (their first calls, the
-#: CUDA context and the loaded modules). The measurements over the GPU cases
-#: gave cold host peaks of 12.52 to 280.96 MiB per process; this term is the
-#: largest value rounded up to the next MiB (281 MiB). The largest peak
-#: (280.96 MiB) is a sweep case that imported matplotlib through
-#: analyze_sweep; a sweep that does not plot no longer imports matplotlib, so
-#: this term is an upper bound for a process that does not plot and covers a
-#: process that plots. The O(n) host arrays of a lattice and the transient
+#: CUDA context and the loaded modules). This term is the largest measured
+#: cold host peak of one process over the GPU cases, rounded up to the next
+#: MiB (281 MiB). The largest peak is a sweep case that imported matplotlib
+#: through analyze_sweep; a sweep that does not plot no longer imports
+#: matplotlib, so this term is an upper bound for a process that does not plot
+#: and covers a process that plots. The O(n) host arrays of a lattice and the transient
 #: leg join arrays are not in this term.
 GPU_HOST_FIXED_BYTES = 281 * 1024 ** 2
 
@@ -794,7 +846,8 @@ VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2 = 3 * VLM_FIXED_POINTS_BYTES_PER_POINT_SET
 VLM_FIXED_POINTS_CACHE_LIMIT_BYTES = 768 * 1024 ** 2
 
 
-def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: bool = False) -> int:
+def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: bool = False,
+                     low_memory: bool = False) -> int:
     """Return the estimated peak dense work space of one solve [bytes].
 
     Parameters
@@ -812,13 +865,26 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
     batch : bool, optional
         False (default) for one single solve, True for the batch path (see
         :data:`DENSE_WORK_MATRICES_BATCH`).
+    low_memory : bool, optional
+        False (default). True selects the low-memory estimate of the
+        nonlinear lifting line (see Returns). The other solvers ignore it.
 
     Returns
     -------
     int
         ``itemsize * n_unknowns**2 * count`` [bytes], with *count* the entry
         of :data:`DENSE_WORK_MATRICES` (or :data:`DENSE_WORK_MATRICES_BATCH`
-        with *batch* True) for *solver*.
+        with *batch* True) for *solver*. The low-memory estimate of the
+        nonlinear lifting line is ``itemsize * (2 n^2 + 10 r n + 320 n)``
+        with *n* the unknown count and *r* the block rows (the block size of
+        :mod:`ventorum.solvers.core`, at most *n*): the n-by-n arrays
+        (:data:`NONLINEAR_LOW_MEMORY_MATRICES`), the block term
+        (:data:`NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS`) and the state term
+        (:data:`NONLINEAR_LOW_MEMORY_STATE_VALUES`). The sum of the three
+        terms is an upper bound of the peak of one case with the compiled
+        kernels, because the block arrays and the LU copy are not alive at
+        the same time. It does not include the loads of the other cases of a
+        batch.
 
     Raises
     ------
@@ -833,7 +899,23 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
             f"Unknown solver {solver!r} for a memory estimate; "
             f"use one of {tuple(DENSE_WORK_MATRICES)}."
         ) from None
+    if low_memory and solver == "nonlinear":
+        return int(itemsize) * _low_memory_values(int(n_unknowns))
     return int(itemsize) * int(n_unknowns) ** 2 * int(n_matrices)
+
+
+def _low_memory_values(n: int) -> int:
+    """Return the values [count] of the low-memory nonlinear estimate for *n* unknowns.
+
+    The sum of the n-by-n arrays, the block term and the state term (see
+    :func:`dense_work_bytes`). The block size is read from
+    :mod:`ventorum.solvers.core` at each call.
+    """
+    from ventorum.solvers.core import _LLT_BLOCK_ROWS
+
+    rows = min(max(1, int(_LLT_BLOCK_ROWS)), n)
+    return (NONLINEAR_LOW_MEMORY_MATRICES * n * n + NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS * rows * n
+            + NONLINEAR_LOW_MEMORY_STATE_VALUES * n)
 
 
 def gpu_bytes_per_unknown2(solver: str, itemsize: int, kernels: str | None = None) -> int:
@@ -998,7 +1080,8 @@ def _free_device_memory() -> int:
     return int(value)
 
 
-def gpu_host_bytes(n_unknowns: int, solver: str, *, batch: bool = False) -> int:
+def gpu_host_bytes(n_unknowns: int, solver: str, *, batch: bool = False,
+                   low_memory: bool = False) -> int:
     """Return the estimated host memory of one GPU solve [bytes].
 
     The estimate is :data:`GPU_HOST_FIXED_BYTES`, the measured one-time
@@ -1016,6 +1099,10 @@ def gpu_host_bytes(n_unknowns: int, solver: str, *, batch: bool = False) -> int:
     batch : bool, optional
         False (default) for one single solve, True for the batch path (the
         nonlinear solver has the same count on both paths).
+    low_memory : bool, optional
+        False (default). True uses the low-memory nonlinear estimate for the
+        CPU fallback case (2 dense matrices plus the block and state terms,
+        see :func:`dense_work_bytes`).
 
     Returns
     -------
@@ -1034,7 +1121,7 @@ def gpu_host_bytes(n_unknowns: int, solver: str, *, batch: bool = False) -> int:
         )
     host = GPU_HOST_FIXED_BYTES
     if solver == "nonlinear":
-        host += dense_work_bytes(n_unknowns, solver, itemsize=8, batch=batch)
+        host += dense_work_bytes(n_unknowns, solver, itemsize=8, batch=batch, low_memory=low_memory)
     return int(host)
 
 
@@ -1121,7 +1208,8 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
 
 
 def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None,
-                       batch: bool = False, raise_short: bool = False, lattice=None) -> None:
+                       batch: bool = False, low_memory: bool = False, full_tensor: bool = False,
+                       raise_short: bool = False, lattice=None) -> None:
     """Warn when the dense work space of one solve is larger than the memory.
 
     The dense estimate is :func:`dense_work_bytes`: the dense arrays that the
@@ -1139,7 +1227,17 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     against the physical memory of the machine. The warning gives the
     estimate, the limit and the memory; the owner decided (decision of
     2026-12-19: warn and solve when memory is short) that the solve is not
-    refused.
+    refused. With *low_memory* True the CPU dense estimate and the GPU host
+    fallback term use the low-memory nonlinear count; the GPU device term
+    (the measured device peak) does not change with the option, because the
+    GPU nonlinear pipeline keeps its full tensors. For the default nonlinear lifting-line estimate, the warning
+    adds one sentence that names the low-memory option only where the option
+    lowers the estimate: the dense warning of a host solve and the host-term
+    warning of a GPU solve (its CPU fallback case). The device warning of a
+    GPU solve does not name the option. A nonlinear solve that builds the
+    full velocity tensor whatever the option (*full_tensor* True: a body
+    with a washed tail in ground effect) uses the default count, and its
+    warnings do not name the option.
 
     Parameters
     ----------
@@ -1161,6 +1259,15 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     batch : bool, optional
         False (default) for one single solve, True for the batch path (see
         :func:`dense_work_bytes`).
+    low_memory : bool, optional
+        False (default). True uses the low-memory nonlinear lifting-line
+        estimate (see :func:`dense_work_bytes`).
+    full_tensor : bool, optional
+        False (default). True when the nonlinear solve builds the full
+        velocity tensor whatever *low_memory*: a body with a washed tail in
+        ground effect (see :func:`ventorum.bodies.coupling.ground_circulation`),
+        or a case whose path is not known yet. The estimate then uses the
+        default count, and the warnings do not name the low-memory option.
     raise_short : bool, optional
         False (default): a device term larger than the free device memory
         gives the warning and the solve continues (warn and solve). True:
@@ -1186,7 +1293,13 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         is larger than the free device memory.
     """
     dev, limit, source, itemsize = _solve_memory_device(device, dtype)
+    # A path that builds the full velocity tensor gets no help from the
+    # option: count the default estimate and do not name the option.
+    host_low_memory = bool(low_memory) and not full_tensor
+    hint_low_memory = bool(low_memory) or bool(full_tensor)
     if dev == "gpu":
+        # The GPU nonlinear pipeline keeps its full tensors: the low-memory
+        # option changes only the CPU solve and the CPU fallback host term.
         memory = gpu_dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
         if memory > limit and lattice is not None and solver in GPU_MEASURED_SOLVERS:
             # Read the tensors only when the full term does not fit.
@@ -1195,16 +1308,25 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
             name = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
             memory -= fixed_tensor_bytes(lattice, name, n_unknowns)
     else:
-        memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
+        memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch, low_memory=host_low_memory)
     if memory > limit:
         precision = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
+        hint = None
         if dev == "gpu" and solver in GPU_MEASURED_SOLVERS:
             count = memory / (int(itemsize) * max(int(n_unknowns), 1) ** 2)
             arrays = f"{count:.3g} dense {precision} arrays in device memory, from the measured GPU peak"
         else:
             table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
             where = "device" if dev == "gpu" else "host"
-            arrays = f"{table[solver]} dense {precision} arrays in {where} memory"
+            low_count = host_low_memory and dev != "gpu" and solver == "nonlinear"
+            count = NONLINEAR_LOW_MEMORY_MATRICES if low_count else table[solver]
+            arrays = f"{count} dense {precision} arrays"
+            if low_count:
+                # The low-memory estimate adds the block and state terms.
+                arrays += " plus the block and state arrays"
+            arrays += f" in {where} memory"
+            # The option does not change the GPU device term.
+            hint = _low_memory_hint(solver, hint_low_memory) if dev != "gpu" else None
         if dev == "gpu" and raise_short:
             from ventorum.gpu.memory import DeviceMemoryShort
 
@@ -1215,24 +1337,44 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
             )
         from ventorum.utils.memory import warn_memory_short
 
-        warn_memory_short(f"The {solver} solve with {int(n_unknowns)} unknowns ({arrays})", memory, limit, source)
+        warn_memory_short(f"The {solver} solve with {int(n_unknowns)} unknowns ({arrays})", memory, limit, source,
+                          hint=hint)
     if dev == "gpu":
-        host = gpu_host_bytes(n_unknowns, solver, batch=batch)
+        host = gpu_host_bytes(n_unknowns, solver, batch=batch, low_memory=host_low_memory)
         host_limit = _dense_matrix_limit()
         if host > host_limit:
             from ventorum.utils.memory import warn_memory_short
 
             fallback = ""
             if solver == "nonlinear":
+                cpu_case = dense_work_bytes(n_unknowns, solver, itemsize=8, batch=batch,
+                                            low_memory=host_low_memory)
                 fallback = (
-                    f", plus {dense_work_bytes(n_unknowns, solver, itemsize=8, batch=batch)} bytes "
+                    f", plus {cpu_case} bytes "
                     "of one CPU dense case if the nonlinear solve hands a case to the CPU"
                 )
             what = (
                 f"The GPU {solver} solve with {int(n_unknowns)} unknowns (host memory: "
                 f"{GPU_HOST_FIXED_BYTES} bytes of one-time GPU runtime buffers{fallback})"
             )
-            warn_memory_short(what, host, host_limit, "the physical memory of this machine")
+            # The option lowers the CPU fallback case of the host term.
+            warn_memory_short(what, host, host_limit, "the physical memory of this machine",
+                              hint=_low_memory_hint(solver, hint_low_memory))
+
+
+def _low_memory_hint(solver: str, low_memory: bool) -> str | None:
+    """Return the warning sentence that names the low-memory option, or None.
+
+    The sentence is for the default nonlinear lifting-line estimate only:
+    the option changes only the nonlinear lifting line, and with the option
+    on there is nothing to suggest.
+    """
+    if solver != "nonlinear" or low_memory:
+        return None
+    return (
+        "The option nonlinear_low_memory=True needs about "
+        f"{8 * NONLINEAR_LOW_MEMORY_MATRICES} bytes per unknown squared and is slower."
+    )
 
 
 def _check_fourier_size(n_terms: int) -> None:
@@ -1268,7 +1410,8 @@ def _validate_solver_settings(ss: SolverSettings, *, panel_surfaces: Sequence[Li
     """Apply the shared checks to settings or to a direct panel or Fourier call."""
     _check_type("settings", ss, SolverSettings)
     for name in ("use_symmetry", "proportional_panels", "panel_estimate_mesh_error",
-                 "panel_scale_root_thickness", "panel_cache", "report_condition"):
+                 "panel_scale_root_thickness", "panel_cache", "report_condition",
+                 "nonlinear_low_memory"):
         _check_boolean(name, getattr(ss, name))
     from ventorum.solvers.factory import VALID_SOLVER_NAMES as valid_solvers, resolve_solver_type
     if str(ss.solver_type).lower() not in valid_solvers:
@@ -1316,6 +1459,20 @@ def _validate_solver_settings(ss: SolverSettings, *, panel_surfaces: Sequence[Li
         ss.min_panels = _check_int("min_panels", min_panels)
         if ss.min_panels < 1:
             raise InputError(f"min_panels={ss.min_panels} must be a positive integer.")
+    for name in ("panel_body_n_rings", "panel_body_n_circ"):
+        value = getattr(ss, name, None)
+        if value is not None:
+            # Import only for a set count: the other solvers do not need the body mesh module.
+            from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS
+
+            minimum = BODY_MIN_N_RINGS if name == "panel_body_n_rings" else BODY_MIN_N_CIRC
+            count = _check_int(name, value)
+            if count < minimum:
+                raise InputError(
+                    f"{name}={count} must be an integer >= {minimum}: a coarser body mesh is not "
+                    "accepted (its Munk moment error can be above 5 %)."
+                )
+            setattr(ss, name, count)
     if getattr(ss, "chord_spacing", "uniform") not in ("uniform", "cosine"):
         raise InputError(f"chord_spacing={ss.chord_spacing!r} must be 'uniform' or 'cosine'.")
     if getattr(ss, "wake_alignment", "freestream") not in ("freestream", "body"):

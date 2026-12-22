@@ -241,6 +241,73 @@ def test_froude_krylov_trial_restore(cuda):
         stepper.release_gpu(force=True)
 
 
+def _convected_case(ref_x):
+    """Return the wing, condition and sharp-edged gust of the convected Froude-Krylov tests."""
+    ac = _wing(section="0012", n_span=4)
+    ac.ref_point = np.array([ref_x, 0.0, 0.0])
+    ac.compute_reference_values()
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(2.0))
+    return ac, cond, vt.sharp_edged(amplitude=1.0, direction="vertical", x_front=-0.5)
+
+
+@pytest.mark.parametrize("ref_x, dt, n_steps", [(3.0, None, 24), (0.25, 0.1, 4)])
+def test_froude_krylov_convected_gust_parity(cuda, ref_x, dt, n_steps):
+    """The CUDA march shifts the uniformity flags of a convected gust as the CPU march does.
+
+    A sharp-edged front passes the samples (with dt = 0.1 s inside one
+    step). The term is skipped at the same samples on both devices, so the
+    loads equal the march without the term. If the flags do not shift, the
+    term is applied after the front (+103 N at the pivot x = 3 m).
+    """
+    gpu.set_precision("float64")
+    ac, cond, gust = _convected_case(ref_x)
+    kw = {} if dt is None else {"dt": dt}
+
+    def run(backend, fk):
+        settings = _settings(backend)
+        settings.panel_gust_froude_krylov = fk
+        return vt.time_response(ac, cond, settings, n_steps=n_steps, gust=gust, **kw)
+
+    cpu = run("numpy", True)
+    result = run("auto", True)
+    off = run("auto", False)
+    assert (result.device, result.precision) == ("gpu", "float64")
+    assert any("Froude-Krylov" in note and "non-uniform" in note for note in result.trust_notes)
+    for key in (*_COEFFS, "strip_cl"):
+        _roundoff(getattr(result, key), getattr(cpu, key), scale_floor=1.0)
+        _roundoff(getattr(result, key), getattr(off, key), scale_floor=1.0)
+
+
+@pytest.mark.parametrize("ref_x, dt", [(3.0, None), (0.25, 0.1)])
+def test_froude_krylov_convected_trial_restore(cuda, ref_x, dt):
+    """A rejected trial must not shift the uniformity flags of a convected gust on the GPU."""
+    from ventorum.gpu.panel_march import GPUPanelStepper
+
+    ac, cond, gust = _convected_case(ref_x)
+    n = 26 if dt is None else 5
+    kw = dict(backend="gpu", precision="float64", n_steps=n + 1, gust=gust)
+    if dt is not None:
+        kw["dt"] = dt
+
+    def make():
+        settings = _settings("auto")
+        settings.panel_gust_froude_krylov = True
+        return GPUPanelStepper.from_aircraft(ac, cond, settings, **kw)
+
+    march, reference = make(), make()
+    for _ in range(n):
+        target = reference.advance()
+        saved = march.save_state()
+        march.advance(z=0.02, pitch=0.01)
+        march.restore_state(saved)
+        actual = march.advance()
+        for key in _COEFFS:
+            _roundoff(getattr(actual, key), getattr(target, key), scale_floor=1.0)
+    assert march.fk_skipped and reference.fk_skipped
+    for stepper in (march, reference):
+        stepper.release_gpu(force=True)
+
+
 @pytest.mark.parametrize("kutta", ["morino", "pressure"])
 def test_device_trials_and_release(cuda, kutta):
     """A rejected trial and a device release must leave the accepted wake intact."""
