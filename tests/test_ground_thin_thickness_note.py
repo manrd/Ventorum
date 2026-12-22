@@ -8,19 +8,14 @@ import pytest
 
 import ventorum as vt
 from ventorum.aero.polar_table import PolarTable
+from ventorum.core.errors import ValidityError
 from ventorum.core.trust import evaluate_aerodynamic_trust
+from ventorum.solvers.factory import make_solver
 from ventorum.viscous import alpha_correction
 
-THIN_SOLVERS = (
-    "vlm",
-    "viscous_vlm",
-    "linear",
-    "linear_llt",
-    "llt",
-    "nonlinear",
-    "fourier",
-    "viscous_llt",
-)
+# The solvers that can give a result below h/c 0.3. The lifting lines refuse
+# these heights (see test_lifting_lines_refuse_these_heights).
+LATTICE_SOLVERS = ("vlm", "viscous_vlm")
 PANEL_SOLVERS = ("panel3d", "3dp", "viscous_panel3d")
 GAPS = (0.05, 0.2, 0.29, 0.31, 0.5)
 THICK_SENTENCE = "At low lift, a real thick section gains less lift here, or loses lift."
@@ -45,8 +40,8 @@ def _proximity_notes(trust):
             if w.startswith("Extreme ground proximity") or w.startswith("Strong ground effect")]
 
 
-def _thin_note(gap):
-    """Return the expected thin-solver proximity warning at one gap ratio."""
+def _lattice_note(gap):
+    """Return the expected proximity warning of the vortex lattice at one gap ratio."""
     if gap < 0.1:
         head = f"Extreme ground proximity (h_min/c_max={gap:.3f} < 0.1)."
     else:
@@ -67,23 +62,65 @@ def _panel_note(gap):
             f"in the gap. Check the loads with a finer mesh near the ground.{tail}")
 
 
-@pytest.mark.parametrize("solver", THIN_SOLVERS)
+@pytest.mark.parametrize("solver", LATTICE_SOLVERS)
 @pytest.mark.parametrize("gap", GAPS)
-def test_thin_solver_thickness_note_per_gap(solver, gap):
-    """Below h/c 0.3 the thin solvers say what a thick section does at low lift."""
-    trust = _trust(solver, gap)
-    notes = _proximity_notes(trust)
-    if gap < 0.3:
-        assert notes == [_thin_note(gap)]
-        assert notes[0].endswith(THICK_SENTENCE)
-    else:
-        assert notes == []
+def test_lattice_thickness_note_per_gap(solver, gap):
+    """Below h/c 0.3 the vortex lattice says what a thick section does at low lift."""
+    assert _proximity_notes(_trust(solver, gap)) == ([_lattice_note(gap)] if gap < 0.3 else [])
+
+
+def _condition(gap, alpha_deg=4.0):
+    """Return the condition [m, m/s, rad] with the trailing edge of a 1 m chord at the height *gap*."""
+    alpha = math.radians(alpha_deg)
+    return vt.FlightCondition(V_inf=30.0, alpha=alpha, h=gap + math.sin(alpha))
+
+
+def _wing():
+    """Return a rectangular NACA 0012 wing of aspect ratio 8 with a chord of 1 m."""
+    aircraft = vt.Aircraft(surfaces=[vt.LiftingSurface(
+        semi_span=4.0, sections=[vt.WingSection(y, 1.0, shape="0012") for y in (0.0, 1.0)])])
+    aircraft.compute_reference_values()
+    return aircraft
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_solved_lattice_carries_the_sentence(device):
+    """A single solve and a batch of heights give the sentence below h/c 0.3 only."""
+    if device == "gpu" and not vt.gpu.available():
+        pytest.skip(vt.gpu.unavailable_reason())
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=16)
+    gaps = (0.08, 0.2, 0.29, 0.31)
+    conditions = [_condition(gap) for gap in gaps]
+    aircraft, solver = _wing(), make_solver("vlm")
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device(device)
+    try:
+        single = vt.analyze(aircraft, _condition(0.2), settings)
+        lattice = solver.build(aircraft, settings, conditions[0])
+        batch = solver.solve_batch(lattice, conditions, settings, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref)
+    finally:
+        vt.gpu.set_device(previous)
+    for gap, result in zip((0.2, *gaps), (single, *batch), strict=True):
+        assert result.details["dispatch"]["device"] == device
+        assert result.details["h_min"] == pytest.approx(gap, abs=1e-6)
+        assert _proximity_notes(result.totals.trust) == ([_lattice_note(gap)] if gap < 0.3 else [])
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear", "fourier", "viscous_llt"])
+def test_lifting_lines_refuse_these_heights(solver):
+    """No lifting line gives a result below h/c 0.3, so the manual names the vortex lattice only."""
+    with pytest.raises(ValidityError, match="ground effect"):
+        if solver == "viscous_llt":
+            alpha_correction.solve_viscous(_wing(), _condition(0.29), vt.SolverSettings(n_panels=8),
+                                           vt.LinearAirfoil(), model="llt")
+        else:
+            vt.analyze(_wing(), _condition(0.29), vt.SolverSettings(solver_type=solver, n_panels=8))
 
 
 @pytest.mark.parametrize("solver", PANEL_SOLVERS)
 @pytest.mark.parametrize("gap", GAPS)
 def test_panel_solver_text_is_unchanged(solver, gap):
-    """The 3D panel solvers do not get the thin-solver thickness note."""
+    """The 3D panel solvers do not get the thickness sentence of the vortex lattice."""
     trust = _trust(solver, gap)
     notes = _proximity_notes(trust)
     if gap < 0.3:
@@ -94,7 +131,7 @@ def test_panel_solver_text_is_unchanged(solver, gap):
         assert notes == []
 
 
-@pytest.mark.parametrize("solver", (*THIN_SOLVERS, *PANEL_SOLVERS))
+@pytest.mark.parametrize("solver", (*LATTICE_SOLVERS, *PANEL_SOLVERS))
 @pytest.mark.parametrize("gap, penalty", [(0.05, 0.45), (0.2, 0.20), (0.29, 0.20),
                                           (0.3, 0.0), (0.31, 0.0), (0.5, 0.0)])
 def test_ground_proximity_penalty_does_not_change(solver, gap, penalty):

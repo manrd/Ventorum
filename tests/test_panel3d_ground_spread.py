@@ -48,6 +48,29 @@ def test_measure_level_reports_both_height_definitions():
         assert lattice["height_definition"] == definition
 
 
+@pytest.mark.parametrize("increment, expected", [
+    (0.05, -50.0), (0.10, 0.0), (0.15, 50.0), (0.0, -100.0), (-0.02, -120.0)])
+def test_relative_difference_has_the_sign_and_the_size_of_the_gain(increment, expected):
+    """The difference is relative to the lattice gain; a loss of lift is below -100 %."""
+    panel, lattice = ({"gaps": {0.3: {"increment": value}}} for value in (increment, 0.10))
+    assert spread.relative_difference(panel, lattice, 0.3) == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
+def test_thickness_effect_decreases_with_the_lift():
+    """Sign and size on a small mesh: a large effect at low lift, a small one at higher lift or without thickness."""
+    level, gaps = (8, 8), (0.3, 0.12)
+    thick = spread.measure(level, gaps, ar_values=(8.0,))
+    spread.check_trend(thick)
+    for name in spread.HEIGHT_DEFINITIONS:
+        low, middle, high = (level_data[name]["relative"][8.0] for level_data in thick.values())
+        # At 2 deg the thick wing gains almost no lift at h/c 0.3 and loses lift at 0.12.
+        assert -100.0 < low[0.3] < -75.0 and -210.0 < low[0.12] < -130.0
+        assert -40.0 < middle[0.3] < -25.0 and -75.0 < middle[0.12] < -55.0
+        assert max(map(abs, high.values())) < 15.0
+    thin = spread.measure(level, gaps, ar_values=(8.0,), shape=spread.THIN_SHAPE)
+    assert max(map(abs, spread.differences(thin))) < 10.0
+
+
 @pytest.mark.parametrize("solver", spread.SOLVERS)
 def test_measure_solver_runs_on_the_cpu(monkeypatch, solver):
     """A direct call solves on the CPU in float64 and restores the device setting."""
