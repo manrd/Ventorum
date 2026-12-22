@@ -968,6 +968,61 @@ def test_gpu_nonlinear_fallback_stall_18_deg_is_blockwise_and_equals_cpu(gpu_dev
         np.testing.assert_allclose(getattr(new.totals, name), getattr(ref.totals, name), rtol=1e-7, atol=1e-9)
 
 
+def _study_fallback_case():
+    """Return the wing and the condition of the study fallback case (stall polar at 18 deg)."""
+    a_rad = np.radians(np.linspace(-12.0, 30.0, 85))
+    a_s = np.radians(12.0)
+    cl = np.where(a_rad <= a_s, 2.0 * np.pi * a_rad, 2.0 * np.pi * a_s - 1.5 * (a_rad - a_s))
+    cd = np.where(a_rad <= a_s, 0.01 + 0.005 * a_rad**2, 0.01 + 0.005 * a_s**2 + 0.4 * (a_rad - a_s))
+    polar = vt.TabulatedAirfoil(name="StallPolar12", alpha=a_rad, Cl_data=cl, Cd_data=cd, Re=1e6)
+    wing = vt.LiftingSurface(
+        name="BenchWing",
+        semi_span=5.0,
+        sections=[vt.WingSection(y_frac=0.0, chord=2.0, x_le=0.0, airfoil=polar),
+                  vt.WingSection(y_frac=1.0, chord=1.0, x_le=0.25, twist=-0.05, airfoil=polar)],
+    )
+    return wing, vt.FlightCondition(V_inf=50.0, alpha=np.radians(18.0))
+
+
+@pytest.mark.gpu
+def test_gpu_nonlinear_fallback_default_option_uses_the_full_velocity_tensor(gpu_device, monkeypatch):
+    """The CPU fallback of the GPU nonlinear solve keeps the full-tensor path by default.
+
+    The blockwise path is an explicit opt-in, so the default option must not
+    build the blockwise influence. The case is the study fallback case,
+    which the GPU hands to the CPU.
+    """
+    from ventorum.solvers import core
+    import ventorum.solvers.nonlinear as nonlinear
+
+    wing, condition = _study_fallback_case()
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=32, use_symmetry=True)
+    assert settings.nonlinear_low_memory is False
+    calls = []
+    real = nonlinear.llt_velocity_tensors
+
+    def recording(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the default path must not build the blockwise influence")
+
+    monkeypatch.setattr(nonlinear, "llt_velocity_tensors", recording)
+    for module in (core, nonlinear):
+        monkeypatch.setattr(module, "_llt_velocity_blocks", forbidden)
+        monkeypatch.setattr(module, "_linear_llt_from_blocks", forbidden)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = vt.analyze(wing, condition=condition, settings=settings)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "solved again on the cpu" in dispatch["reason"]
+    assert calls, "the default CPU fallback must build the full velocity tensor"
+
+
 def _gpu_host_term_messages(caught) -> list[str]:
     return [str(w.message) for w in caught if "GPU runtime buffers" in str(w.message)]
 

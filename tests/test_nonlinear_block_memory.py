@@ -228,6 +228,104 @@ def test_default_nonlinear_solve_uses_the_full_velocity_tensor(monkeypatch):
     assert g.shape == (lattice.n_panels,) and alpha.shape == (lattice.n_strips,) and info.converged
 
 
+def _forbid_blocks_and_record_tensors(monkeypatch) -> list:
+    """Forbid the blockwise influence; record the full-tensor calls of the nonlinear solver."""
+    import ventorum.solvers.nonlinear as nonlinear
+
+    calls = []
+    real = nonlinear.llt_velocity_tensors
+
+    def recording(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the default path must not build the blockwise influence")
+
+    monkeypatch.setattr(nonlinear, "llt_velocity_tensors", recording)
+    for module in (core, nonlinear):
+        monkeypatch.setattr(module, "_llt_velocity_blocks", forbidden)
+        monkeypatch.setattr(module, "_linear_llt_from_blocks", forbidden)
+    return calls
+
+
+def test_default_seeded_and_hysteresis_paths_use_the_full_velocity_tensor(monkeypatch):
+    """The default seeded start and the seeded hysteresis passes keep the full-tensor path.
+
+    The blockwise path is an explicit opt-in: with the default option the
+    linear start (``_linear_start_full``) of the seeded solve and of the
+    seeded hysteresis passes must not build the blockwise influence.
+    """
+    import ventorum.solvers.nonlinear as nonlinear
+
+    fold = vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=4.0, sections=[
+        vt.WingSection(0.0, 1.0, airfoil=_fold_airfoil()),
+        vt.WingSection(1.0, 1.0, airfoil=_fold_airfoil())])])
+    fold.compute_reference_values()
+    solver = make_solver("nonlinear")
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=12, max_iterations=80, tolerance=1e-8)
+    assert settings.nonlinear_low_memory is False
+    seeded = settings.clone()
+    seeded.asymmetric_seed = 0.1
+    starts = []
+    real_start = nonlinear.NonlinearLLTSolver._linear_start_full
+
+    def recording_start(self, *args, **kwargs):
+        starts.append(1)
+        return real_start(self, *args, **kwargs)
+
+    monkeypatch.setattr(nonlinear.NonlinearLLTSolver, "_linear_start_full", recording_start)
+    calls = _forbid_blocks_and_record_tensors(monkeypatch)
+    alphas = np.radians(np.array([6.0, 10.0, 14.0, 18.0]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        seeded_result = solver.solve(fold, vt.FlightCondition(V_inf=30.0, alpha=np.radians(14.0)), seeded)
+        assert starts, "the seeded solve must use the linear start"
+        n_seeded = len(calls)
+        assert n_seeded > 0
+        starts.clear()
+        sweep = solver.solve_sweep(fold, vt.FlightCondition(V_inf=30.0), seeded, alphas, hysteresis=True)
+    assert starts, "the hysteresis passes must use the linear start"
+    assert len(calls) > n_seeded
+    assert np.all(np.isfinite(seeded_result.details["gamma"]))
+    assert len(sweep) == alphas.size
+
+
+def test_default_restart_uses_the_full_velocity_tensor(monkeypatch):
+    """The default restart from the linear solution uses the full tensor.
+
+    A post-stall case that Newton's method does not settle in a few
+    iterations starts again from scaled linear solutions. With the default
+    option the restart takes the linear solution from the full tensor
+    (:func:`ventorum.solvers.core.linear_llt_from_tensor`), not from blocks.
+    """
+    import ventorum.solvers.nonlinear as nonlinear
+
+    wing = _wing(20, airfoil=_stall_polar(), twist=-0.03)
+    condition = vt.FlightCondition(V_inf=35.0, alpha=np.radians(22.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=20, max_iterations=3)
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    solver = make_solver("nonlinear")
+    rp = ac.moment_reference()
+    lattice = solver.build(ac, settings, condition, None, rp)
+    restarts = []
+    real_linear = nonlinear.linear_llt_from_tensor
+
+    def recording_linear(*args, **kwargs):
+        restarts.append(1)
+        return real_linear(*args, **kwargs)
+
+    monkeypatch.setattr(nonlinear, "linear_llt_from_tensor", recording_linear)
+    calls = _forbid_blocks_and_record_tensors(monkeypatch)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        g, alpha, info = solver.solve_circulation(lattice, condition, settings, None, None)
+    assert restarts, "the case must restart from the linear solution"
+    assert calls == [1]
+    assert g.shape == (lattice.n_panels,) and alpha.shape == (lattice.n_strips,)
+
+
 def test_single_ground_sideslip_and_rates_paths_match_between_block_sizes(monkeypatch):
     """The single solve paths give the same bits with two block sizes."""
     p = 16
