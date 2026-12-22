@@ -183,31 +183,32 @@ def test_a_stalled_float32_route_is_solved_on_with_a_larger_tolerance(monkeypatc
     assert "details" not in row
 
 
-@pytest.mark.gpu
 @pytest.mark.slow
-def test_float32_batch_finds_the_second_solution_behind_a_round_off_split():
-    """Closed NACA 0012, 160 panels, Re 5e5, 8 deg on CUDA in float32: the pair of float64 is found.
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_float32_batch_finds_the_second_solution_behind_a_round_off_split(device):
+    """Closed NACA 0012, 160 panels, Re 5e5, 8 deg in float32: the pair of float64 is found.
 
-    The 7 deg seed agrees with the primary solution to 1.2e-4 in Cl (the float32 round-off at the
-    tolerance floor). It counted as a second solution, the check stopped there and gave MODERATE with
-    a spread of 1.2e-4. The 5 deg seed reaches the second solution (Cl = 0.9444), as in float64. Its
-    solve stalls at a residual of about 2.7e-6, above the tolerance floor of 2e-6.
+    On CUDA the 7 deg seed agrees with the primary solution to 1.2e-4 in Cl (the float32 round-off at
+    the tolerance floor). It counted as a second solution, the check stopped there and gave MODERATE
+    with a spread of 1.2e-4. The 5 deg seed reaches the second solution (Cl = 0.9444), as in float64.
+    Its solve stalls at a residual of about 2.7e-6, above the tolerance floor of 2e-6.
     """
     import torch
 
     from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
 
-    if not torch.cuda.is_available():
+    if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = solve_viscous_batch([ViscousCase(_sharp("0012", 160), 8.0, 5e5)], device="cuda", dtype="float32")[0]
+        r = solve_viscous_batch([ViscousCase(_sharp("0012", 160), 8.0, 5e5)], device=device, dtype="float32")[0]
     assert r.converged and "Float32 tolerance floor" in r.reason
     two = r.details["two_solutions"]
     # 100 times the tolerance of the route: the floor, or the larger tolerance of a stalled route.
     assert round(two["tolerance"], 6) in (2e-4, 6e-4)
     assert two["trust_rating"] == "UNRELIABLE"
-    assert {round(r.Cl, 3), round(two["other"]["Cl"], 3)} == {0.903, 0.944}
+    # The two float64 solutions. The first one is ill-conditioned: float32 moves it by 1e-4 to 2e-4.
+    assert sorted((r.Cl, two["other"]["Cl"])) == pytest.approx([0.9026965, 0.9443516], abs=5e-4)
 
 
 @pytest.mark.slow
