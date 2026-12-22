@@ -305,10 +305,12 @@ def test_dense_work_bytes_refuses_an_unknown_solver():
 def test_gpu_device_term_per_precision(monkeypatch):
     """The device term is 4 bytes per value in float32 and 8 bytes in float64.
 
-    For every solver the device check uses the count of dense work arrays of
-    the table and the element size of the precision. A free device memory of
-    exactly the estimate fits; one byte less gives the device warning with
-    the estimate, the precision name and the device memory.
+    The device check of the vortex lattice and the 3D panel method uses the
+    count of dense work arrays of the table and the element size of the
+    precision; the lifting line uses its measured device term in that
+    precision (see the next test). A free device memory of exactly the
+    estimate fits; one byte less gives the device warning with the estimate,
+    the precision name and the device memory.
     """
     from ventorum.panel3d import gpu as panel_gpu
 
@@ -317,8 +319,12 @@ def test_gpu_device_term_per_precision(monkeypatch):
     n = 120
     for precision, itemsize in validation.GPU_PRECISION_ITEMSIZE.items():
         for solver, count in validation.DENSE_WORK_MATRICES.items():
-            need = itemsize * n * n * count
-            assert validation.dense_work_bytes(n, solver, itemsize=itemsize) == need
+            if solver in validation.GPU_MEASURED_SOLVERS:
+                need = validation.gpu_bytes_per_unknown2(solver, itemsize) * n * n
+            else:
+                need = itemsize * n * n * count
+            assert validation.dense_work_bytes(n, solver, itemsize=itemsize) == itemsize * n * n * count
+            assert validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize) == need
             monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need: v)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -331,6 +337,75 @@ def test_gpu_device_term_per_precision(monkeypatch):
             messages = [str(w.message) for w in _memory_warnings(caught)]
             assert any(f"{need} bytes" in message and precision in message and "device memory" in message
                        for message in messages), (precision, solver, messages)
+
+
+def test_gpu_lifting_line_device_term_is_the_measured_peak_with_the_margin():
+    """The GPU lifting-line device term is the largest measured solve peak plus 5 %, per unknown squared.
+
+    The records come from validation/gpu_memory_peaks.py (generated module).
+    The term is rounded up to a whole byte, the same for one solve and per
+    case of a batch. The CPU estimates do not change, and the vortex lattice
+    and the 3D panel method keep the CPU counts with the GPU element size.
+    """
+    import math
+
+    from ventorum.utils import gpu_peak_records as records
+
+    assert validation.GPU_MEASURED_SOLVERS == ("linear", "nonlinear")
+    assert validation.GPU_LLT_PEAK_MARGIN == 0.05
+    n = 1000
+    for solver in validation.GPU_MEASURED_SOLVERS:
+        for precision, itemsize in validation.GPU_PRECISION_ITEMSIZE.items():
+            peak = records.PEAK_BYTES_PER_UNKNOWN2[(solver, precision)]
+            per = validation.gpu_bytes_per_unknown2(solver, itemsize)
+            assert per == math.ceil(peak * 1.05)
+            assert peak * 1.05 <= per < peak * 1.05 + 1.0
+            for batch in (False, True):
+                assert validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize, batch=batch) == per * n * n
+    for solver in ("vlm", "panel3d"):
+        for itemsize in (4, 8):
+            assert (validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize)
+                    == validation.dense_work_bytes(n, solver, itemsize=itemsize))
+    # The CPU estimates (float64 host arrays) keep the code counts.
+    assert validation.DENSE_WORK_MATRICES == {"vlm": 2, "linear": 4, "nonlinear": 11, "panel3d": 4}
+    assert validation.DENSE_WORK_MATRICES_BATCH["linear"] == 7
+    with pytest.raises(ValueError, match="No measured GPU device term"):
+        validation.gpu_bytes_per_unknown2("vlm", 4)
+    with pytest.raises(ValueError, match="Unknown solver"):
+        validation.gpu_dense_work_bytes(n, "no-such-solver", itemsize=4)
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_gpu_lifting_line_device_check_uses_the_measured_term(monkeypatch, solver, precision):
+    """The GPU device check of the lifting line falls back at its measured term.
+
+    A free device memory of exactly the term passes; one byte less raises the
+    error of the CPU fallback, with the term and the number of dense arrays
+    that it is equal to. The host check of a CPU solve keeps the CPU count.
+    """
+    from ventorum.gpu.memory import DeviceMemoryShort
+    from ventorum.panel3d import gpu as panel_gpu
+
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
+    n = 300
+    itemsize = validation.GPU_PRECISION_ITEMSIZE[precision]
+    need = validation.gpu_bytes_per_unknown2(solver, itemsize) * n * n
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need: v)
+    validation.check_solve_memory(n, solver, device="gpu", dtype=precision, raise_short=True)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+    with pytest.raises(DeviceMemoryShort) as info:
+        validation.check_solve_memory(n, solver, device="gpu", dtype=precision, raise_short=True)
+    assert info.value.need_bytes == need and info.value.free_bytes == need - 1
+    count = validation.gpu_bytes_per_unknown2(solver, itemsize) / itemsize
+    assert f"({count:.3g} dense {precision} arrays in device memory, from the measured GPU peak)" in str(info.value)
+    work = validation.dense_work_bytes(n, solver)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: work - 1)
+    with pytest.warns(RuntimeWarning) as caught:
+        validation.check_solve_memory(n, solver, device="cpu")
+    count_cpu = validation.DENSE_WORK_MATRICES[solver]
+    assert any(f"({count_cpu} dense float64 arrays in host memory)" in str(w.message)
+               and f"{work} bytes" in str(w.message) for w in caught)
 
 
 def test_gpu_precision_itemsize_table_drives_the_device_term(monkeypatch):
@@ -449,7 +524,12 @@ def test_vlm_fixed_points_cache_terms():
 
 
 def test_docs_gpu_device_table_matches_the_constants():
-    """The GPU device table of docs/user/performance_limits.md comes from the code constants."""
+    """The GPU device table of docs/user/performance_limits.md comes from the code constants.
+
+    The table gives the solvers with the CPU counts on the GPU. The lifting
+    line has its measured device term in the generated block of the page
+    (checked in tests/test_gpu_memory_peaks.py).
+    """
     from pathlib import Path
 
     page = Path(__file__).resolve().parents[1] / "docs" / "user" / "performance_limits.md"
@@ -463,7 +543,9 @@ def test_docs_gpu_device_table_matches_the_constants():
         rows[cells[0]] = (int(cells[1]), int(cells[2]))
     itemsize = validation.GPU_PRECISION_ITEMSIZE
     assert rows == {name: (itemsize["float32"] * count, itemsize["float64"] * count)
-                    for name, count in validation.DENSE_WORK_MATRICES.items()}
+                    for name, count in validation.DENSE_WORK_MATRICES.items()
+                    if name not in validation.GPU_MEASURED_SOLVERS}
+    assert set(rows) | set(validation.GPU_MEASURED_SOLVERS) == set(validation.DENSE_WORK_MATRICES)
 
 
 def test_docs_name_the_gpu_host_term_and_the_vlm_cache():

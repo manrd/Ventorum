@@ -749,6 +749,20 @@ DENSE_WORK_MATRICES_BATCH = {
 #: precision name [-]. float32 stores 4 bytes and float64 stores 8 bytes.
 GPU_PRECISION_ITEMSIZE = {"float32": 4, "float64": 8}
 
+#: Solvers whose GPU device term comes from measured device peaks
+#: (:mod:`ventorum.utils.gpu_peak_records`, see :func:`gpu_dense_work_bytes`).
+#: The GPU lifting-line paths hold more device arrays than the CPU counts of
+#: :data:`DENSE_WORK_MATRICES` (the device lattice caches among them). The
+#: other solvers use the CPU counts with the element size of the GPU
+#: precision.
+GPU_MEASURED_SOLVERS = ("linear", "nonlinear")
+
+#: Margin of the GPU device term of the lifting line over its largest
+#: measured device solve peak [-]: 5 %. The owner decided that this term is
+#: set from the measured device peaks over the size range plus a small
+#: margin. The term is rounded up to a whole byte per unknown squared.
+GPU_LLT_PEAK_MARGIN = 0.05
+
 #: Constant host memory of one GPU solve process [B]: the one-time runtime
 #: buffers of PyTorch, CUDA, cuSOLVER and NVIDIA Warp (their first calls, the
 #: CUDA context and the loaded modules). The measurements over the GPU cases
@@ -820,6 +834,85 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
             f"use one of {tuple(DENSE_WORK_MATRICES)}."
         ) from None
     return int(itemsize) * int(n_unknowns) ** 2 * int(n_matrices)
+
+
+def gpu_bytes_per_unknown2(solver: str, itemsize: int) -> int:
+    """Return the GPU device term per unknown squared [B] of a lifting-line solver.
+
+    The term is the largest measured device solve peak per unknown squared
+    of :data:`ventorum.utils.gpu_peak_records.PEAK_BYTES_PER_UNKNOWN2` for
+    the solver and the precision, times ``1 + GPU_LLT_PEAK_MARGIN``, rounded
+    up to a whole byte. ``validation/gpu_memory_peaks.py`` measures the
+    peaks (``torch.cuda.max_memory_allocated``, one solve per process, over
+    the size range and the cases of the script, with the Warp kernels) and
+    writes that module. The solve peak is the device memory of a solve of a
+    lattice without device data, so it includes the device lattice caches
+    (the fixed velocity tensor and its normal part in the solve precision).
+
+    Parameters
+    ----------
+    solver : str
+        ``"linear"`` or ``"nonlinear"`` (:data:`GPU_MEASURED_SOLVERS`).
+    itemsize : int
+        Bytes of one element of the dense device arrays [B]: 4 or less
+        selects the float32 record, a larger value the float64 record.
+
+    Returns
+    -------
+    int
+        Device bytes per unknown squared [B].
+
+    Raises
+    ------
+    ValueError
+        If *solver* is not in :data:`GPU_MEASURED_SOLVERS`.
+    """
+    if solver not in GPU_MEASURED_SOLVERS:
+        raise ValueError(f"No measured GPU device term for the solver {solver!r}; "
+                         f"use one of {GPU_MEASURED_SOLVERS}.")
+    from ventorum.utils import gpu_peak_records
+
+    precision = "float32" if int(itemsize) <= GPU_PRECISION_ITEMSIZE["float32"] else "float64"
+    peak = float(gpu_peak_records.PEAK_BYTES_PER_UNKNOWN2[(solver, precision)])
+    return int(math.ceil(peak * (1.0 + GPU_LLT_PEAK_MARGIN)))
+
+
+def gpu_dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int, batch: bool = False) -> int:
+    """Return the device term of one GPU solve [bytes]: the dense device work space of one case.
+
+    For the lifting line (:data:`GPU_MEASURED_SOLVERS`) the term is
+    :func:`gpu_bytes_per_unknown2` times ``n_unknowns**2``: the measured
+    device solve peak with its margin, which includes the device lattice
+    caches of a first solve (see the user guide). The batch path uses the
+    same term per case; the batch chunk adds to it. The other solvers use
+    :func:`dense_work_bytes` with *itemsize* (the CPU counts with the element
+    size of the GPU precision).
+
+    Parameters
+    ----------
+    n_unknowns : int
+        Number of unknowns of the solve after symmetry [-].
+    solver : str
+        Solver name (see :func:`dense_work_bytes`).
+    itemsize : int
+        Bytes of one element of the dense device arrays [B]: 4 for float32,
+        8 for float64.
+    batch : bool, optional
+        False (default) for one single solve, True for the batch path.
+
+    Returns
+    -------
+    int
+        Device term [bytes].
+
+    Raises
+    ------
+    ValueError
+        If *solver* is not a key of :data:`DENSE_WORK_MATRICES`.
+    """
+    if solver not in GPU_MEASURED_SOLVERS:
+        return dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
+    return gpu_bytes_per_unknown2(solver, itemsize) * int(n_unknowns) ** 2
 
 
 #: Thread-local free device memory value of one solve or sweep (see :func:`_memory_query_scope`).
@@ -1017,7 +1110,9 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     and *dtype* select the memory and the element size: a solve that runs on
     the GPU is checked against the free device memory with the element size
     of the selected precision (float32 or float64), because its dense
-    matrices live in device memory. The other dense solves are checked
+    matrices live in device memory (:func:`gpu_dense_work_bytes`: the GPU
+    lifting line uses its measured device solve peak with a margin). The
+    other dense solves are checked
     against the physical memory with float64 arrays. A GPU solve also has a
     host term (:func:`gpu_host_bytes`): the constant one-time runtime
     buffers and, for the nonlinear lifting line, one CPU dense case for a
@@ -1065,26 +1160,30 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         is larger than the free device memory.
     """
     dev, limit, source, itemsize = _solve_memory_device(device, dtype)
-    memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
+    if dev == "gpu":
+        memory = gpu_dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
+    else:
+        memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
     if memory > limit:
-        table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
         precision = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
+        if dev == "gpu" and solver in GPU_MEASURED_SOLVERS:
+            count = gpu_bytes_per_unknown2(solver, itemsize) / int(itemsize)
+            arrays = f"{count:.3g} dense {precision} arrays in device memory, from the measured GPU peak"
+        else:
+            table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES
+            where = "device" if dev == "gpu" else "host"
+            arrays = f"{table[solver]} dense {precision} arrays in {where} memory"
         if dev == "gpu" and raise_short:
             from ventorum.gpu.memory import DeviceMemoryShort
 
             raise DeviceMemoryShort(
-                f"The {solver} solve with {int(n_unknowns)} unknowns "
-                f"({table[solver]} dense {precision} arrays in device memory)",
+                f"The {solver} solve with {int(n_unknowns)} unknowns ({arrays})",
                 memory, limit, "cuda:0",
                 hint="Use a smaller case or a GPU with more memory.",
             )
         from ventorum.utils.memory import warn_memory_short
 
-        where = "device" if dev == "gpu" else "host"
-        warn_memory_short(
-            f"The {solver} solve with {int(n_unknowns)} unknowns "
-            f"({table[solver]} dense {precision} arrays in {where} memory)",
-            memory, limit, source)
+        warn_memory_short(f"The {solver} solve with {int(n_unknowns)} unknowns ({arrays})", memory, limit, source)
     if dev == "gpu":
         host = gpu_host_bytes(n_unknowns, solver, batch=batch)
         host_limit = _dense_matrix_limit()
