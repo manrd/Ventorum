@@ -306,6 +306,10 @@ class _BodyModel:
         """Use the plane of one case. Keep the shared model unchanged."""
         return self if ground is self.ground else replace(self, ground=ground)
 
+    def for_lattice(self, lattice: VortexLattice) -> _BodyModel:
+        """Use the vortices of a lattice that was changed after the bodies were attached to it."""
+        return self if self.field.valid_for(lattice) else replace(self, field=_SurfaceField(self.bodies, lattice))
+
     def wash(self, points, strips, condition, ref_point):
         """Return the wash [m/s] at points [m] with their lattice strip indices."""
         mask = self.tail[strips]

@@ -648,6 +648,26 @@ def test_rows_are_calculated_once_per_geometry_and_plane(monkeypatch):
     assert moments[0] == moments[3] and len(set(moments)) == 3
 
 
+def test_changed_lattice_uses_its_own_vortices():
+    """A copy of the lattice with moved nodes does not use the coefficients of the first geometry."""
+    settings, case = _settings(8, 3), vt.FlightCondition(alpha=0.03)
+    aircraft = _aircraft()
+    details = vt.analyze(aircraft, case, settings).details
+    shift = np.array([0.4, 0.0, 0.0])
+    aircraft.surfaces[0].position = aircraft.surfaces[0].position + shift
+    expected = vt.analyze(aircraft, case, settings)
+    lattice = details["lattice"]
+    moved = replace(lattice, surfaces=[replace(s, edge_le=s.edge_le + shift, edge_te=s.edge_te + shift)
+                                       for s in lattice.surfaces],
+                    **{name: getattr(lattice, name) + shift for name in (
+                        "a", "b", "a_te", "b_te", "cp", "qc_mid", "le_left", "le_right", "te_left", "te_right")})
+    loads = vt.compute_loads(moved, details["gamma"], case, 6.0, 6.0, 1.0, ref_point=details["ref_point"],
+                             wake_dir=details["wake_dir"])
+    actual, = loads.extras["body_induced_loads"]
+    assert actual.Cm == pytest.approx(expected.details["body_induced_loads"][0].Cm, rel=1e-9)
+    assert abs(actual.Cm - details["body_induced_loads"][0].Cm) > 0.02 * abs(actual.Cm)
+
+
 def test_ground_limit_and_height():
     """Far above the ground the load is that of free air. Near the ground the image reduces the couple."""
     settings, case = _settings(12, 4), vt.FlightCondition(alpha=0.03)
