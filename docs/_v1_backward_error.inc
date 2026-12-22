@@ -7,25 +7,30 @@ Measured on 2026-12-22:
 | --- | --- | ---: | --- | --- | --- |
 | Correct copy, usual lattices and lifting lines | float64, CPU | 61 | 1.3e-16 to 7.5e-16 | 1.3e-16 to 9.2e-16 | reference |
 | Correct copy, usual lattices and lifting lines | float64, GPU | 61 | 2.4e-16 to 1.4e-15 | 2.2e-16 to 1.5e-15 | 1.5e-14 |
-| Correct copy, usual lattices and lifting lines | float32, GPU | 61 | 6.9e-08 to 4.3e-07 | 7.1e-08 to 4.3e-07 | 4.5e-06 |
+| Correct copy, usual lattices and lifting lines | float32, GPU | 61 | 6.9e-8 to 4.3e-7 | 7.1e-8 to 4.3e-7 | 4.5e-6 |
 | Correct copy, post-stall states of a wing with 2 and 5 deg of twist | float64, CPU | 28 | 2.2e-16 to 6.4e-16 | 1.2e-16 to 5.1e-16 | reference |
-| Correct copy, post-stall states of a wing with 2 and 5 deg of twist | float32, GPU | 27 | 9.9e-08 to 1.9e-07 | 1.1e-07 to 1.9e-07 | 4.6e-05 |
+| Correct copy, post-stall states of a wing with 2 and 5 deg of twist | float32, GPU | 27 | 9.9e-8 to 1.9e-7 | 1.1e-7 to 1.9e-7 | 4.6e-5 |
 | Correct copy, sweep of 75 and 80 deg, 8 chordwise rows | float64, CPU | 24 | 2.5e-16 to 7.0e-16 | 1.7e-16 to 4.9e-16 | reference |
-| Correct copy, sweep of 75 and 80 deg, 8 chordwise rows | float32, GPU | 24 | 9.1e-08 to 2.0e-06 | 9.1e-08 to 2.0e-06 | 1.2e-07 |
+| Correct copy, sweep of 75 and 80 deg, 8 chordwise rows | float32, GPU | 24 | 9.1e-8 to 2.0e-6 | 9.1e-8 to 2.0e-6 | 1.2e-7 |
 | Correct copy, h/c from 0.02 to 0.05, 8 chordwise rows | float64, CPU | 72 | 2.8e-16 to 5.5e-15 | 2.6e-16 to 8.5e-15 | reference |
-| Correct copy, h/c from 0.02 to 0.05, 8 chordwise rows | float32, GPU | 72 | 1.4e-07 to 4.3e-06 | 1.4e-07 to 1.3e-05 | 8.1e-05 |
+| Correct copy, h/c from 0.02 to 0.05, 8 chordwise rows | float32, GPU | 72 | 1.4e-7 to 4.3e-6 | 1.4e-7 to 1.3e-5 | 8.1e-5 |
 | Correct copy, h/c 0.02, only 2 or 4 chordwise rows | float64, CPU | 48 | 7.5e-16 to 7.2e-15 | 7.4e-16 to 3.5e-14 | reference |
-| Correct copy, h/c 0.02, only 2 or 4 chordwise rows | float32, GPU | 48 | 6.5e-07 to 5.1e-06 | 6.4e-07 to 2.5e-05 | 6.5e-05 |
-| Defect: control-point shift, section slopes 5.5 and 4 per rad | float64, CPU | 20 | 3.7e-02 to 2.1e-01 | 4.0e-02 to 2.2e-01 | 3.4e-01 |
-| Defect: control-point shift, section slopes 5.5 and 4 per rad | float64, GPU | 20 | 3.7e-02 to 2.1e-01 | 4.0e-02 to 2.2e-01 | 3.4e-01 |
-| Defect: control-point shift, section slopes 5.5 and 4 per rad | float32, GPU | 20 | 3.7e-02 to 2.1e-01 | 4.0e-02 to 2.2e-01 | 3.4e-01 |
-| Defect: section slope rows, section slopes 5.5 and 4 per rad | float64, CPU | 20 | 1.9e-02 to 1.1e-01 | 2.0e-02 to 9.6e-02 | 3.4e-01 |
-| Defect: section slope rows, section slopes 5.5 and 4 per rad | float64, GPU | 20 | 1.9e-02 to 1.1e-01 | 2.0e-02 to 9.6e-02 | 3.4e-01 |
-| Defect: section slope rows, section slopes 5.5 and 4 per rad | float32, GPU | 20 | 1.9e-02 to 1.1e-01 | 2.0e-02 to 9.6e-02 | 3.4e-01 |
-| Defect: section slope rows, section slope 2 pi per rad | float64, CPU | 10 | 5.1e-05 to 5.3e-04 | 4.6e-05 to 4.4e-04 | 1.5e-03 |
-| Defect: section slope rows, section slope 2 pi per rad | float64, GPU | 10 | 5.1e-05 to 5.3e-04 | 4.6e-05 to 4.4e-04 | 1.5e-03 |
-| Defect: section slope rows, section slope 2 pi per rad | float32, GPU | 10 | 5.1e-05 to 5.3e-04 | 4.6e-05 to 4.4e-04 | 1.5e-03 |
-| The same defects on a wing at zero lift and on a fin at zero sideslip | float64, CPU | 6 | 0 to 1.6e-15 | 1.6e-04 to 1.4e-01 | 3.0e-01 |
-| The same defects on a wing at zero lift and on a fin at zero sideslip | float64, GPU | 6 | 0 to 1.1e-15 | 1.6e-04 to 1.4e-01 | 3.0e-01 |
-| The same defects on a wing at zero lift and on a fin at zero sideslip | float32, GPU | 6 | 0 to 1.0e-07 | 1.6e-04 to 1.4e-01 | 3.0e-01 |
+| Correct copy, h/c 0.02, only 2 or 4 chordwise rows | float32, GPU | 48 | 6.5e-7 to 5.1e-6 | 6.4e-7 to 2.5e-5 | 6.5e-5 |
+| Defect: control-point shift, section slopes 5.5 and 4 per rad | float64, CPU | 20 | 3.7e-2 to 2.1e-1 | 4.0e-2 to 2.2e-1 | 3.4e-1 |
+| Defect: control-point shift, section slopes 5.5 and 4 per rad | float64, GPU | 20 | 3.7e-2 to 2.1e-1 | 4.0e-2 to 2.2e-1 | 3.4e-1 |
+| Defect: control-point shift, section slopes 5.5 and 4 per rad | float32, GPU | 20 | 3.7e-2 to 2.1e-1 | 4.0e-2 to 2.2e-1 | 3.4e-1 |
+| Defect: section slope rows, section slopes 5.5 and 4 per rad | float64, CPU | 20 | 1.9e-2 to 1.1e-1 | 2.0e-2 to 9.6e-2 | 3.4e-1 |
+| Defect: section slope rows, section slopes 5.5 and 4 per rad | float64, GPU | 20 | 1.9e-2 to 1.1e-1 | 2.0e-2 to 9.6e-2 | 3.4e-1 |
+| Defect: section slope rows, section slopes 5.5 and 4 per rad | float32, GPU | 20 | 1.9e-2 to 1.1e-1 | 2.0e-2 to 9.6e-2 | 3.4e-1 |
+| Defect: section slope rows, section slope 2 pi per rad | float64, CPU | 10 | 5.1e-5 to 5.3e-4 | 4.6e-5 to 4.4e-4 | 1.5e-3 |
+| Defect: section slope rows, section slope 2 pi per rad | float64, GPU | 10 | 5.1e-5 to 5.3e-4 | 4.6e-5 to 4.4e-4 | 1.5e-3 |
+| Defect: section slope rows, section slope 2 pi per rad | float32, GPU | 10 | 5.1e-5 to 5.3e-4 | 4.6e-5 to 4.4e-4 | 1.5e-3 |
+| The same defects on a wing at zero lift and on a fin at zero sideslip | float64, CPU | 6 | 0 to 1.6e-15 | 1.6e-4 to 1.4e-1 | 3.0e-1 |
+| The same defects on a wing at zero lift and on a fin at zero sideslip | float64, GPU | 6 | 0 to 1.1e-15 | 1.6e-4 to 1.4e-1 | 3.0e-1 |
+| The same defects on a wing at zero lift and on a fin at zero sideslip | float32, GPU | 6 | 0 to 1.0e-7 | 1.6e-4 to 1.4e-1 | 3.0e-1 |
 <!-- v1-backward-error-table:end -->
+
+<!-- v1-backward-error-limits:start -->
+* float32: the largest value of a correct state is 1.3e-5 (h/c 0.02, taper ratio 1, 1 deg, 10 x 8 panels, fixed control points), without the meshes of 2 or 4 chordwise rows at h/c 0.02. The smallest value of a defect is 5.1e-5 (cambered wing, section slope 2 pi, free air). The limit of 2e-5 is between them. With only 2 or 4 chordwise rows at h/c 0.02, the largest value of a correct state is 2.5e-5, and 4 of 48 states are above the limit. The call refuses these states. Use more chordwise rows at such a height, or repeat the call in float64.
+* float64: the largest value of a correct state is 3.5e-14 (h/c 0.02, taper ratio 1, 1 deg, 10 x 2 panels, shifted control points), and the smallest value of a defect is 5.1e-5 (cambered wing, section slope 2 pi, free air). The limit of 1e-6 is between them.
+<!-- v1-backward-error-limits:end -->

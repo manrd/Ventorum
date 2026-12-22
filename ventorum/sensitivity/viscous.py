@@ -36,8 +36,8 @@ production state solves the lattice system ``R1 = 0`` of the reference
 copy, and that the production response to one equal correction of all
 strips solves the same system: the componentwise backward errors (Oettli
 and Prager 1964; Higham 2002, theorem 7.3) must be below the limit of
-:func:`_residual_limit` (the round-off floor of a float64 production solve;
-a coarse limit and a note for a float32 one).
+:func:`_residual_limit` (1e-6 for a float64 production solve and 2e-5 for a
+float32 one).
 
 References
 ----------
@@ -124,7 +124,7 @@ _FORWARD_TOL_FLOAT32 = 1e-4
 
 # Refusal limit [-] of the backward-error check for a float32 production solve
 # (see _residual_limit).
-_RESIDUAL_LIMIT_FLOAT32 = 1e-3
+_RESIDUAL_LIMIT_FLOAT32 = 2e-5
 
 
 def _residual_floor(precision_primal: str) -> float:
@@ -165,12 +165,17 @@ def _residual_limit(precision_primal: str) -> float:
 
     A float64 production solve is refused above its floor
     (:func:`_residual_floor`, 1e-6). A float32 production solve is refused
-    above 1e-3 only; above its floor of 32 u it gets a note. The theory
-    manual gives the measured backward errors of defective reference copies
-    (docs/theory/gradients.md, "Backward-error check of the V1 state"). The
-    control-point shift, and the section slope rows for a section slope
-    other than 2 pi, are far above 1e-3. The section slope rows at a0 = 2 pi
-    are below it, so in float32 they give the note.
+    above 2e-5, and it gets a note above its floor of 32 u.
+
+    The float32 limit is between two measured values. The largest backward
+    error of a correct state is that of a lattice with 8 chordwise rows at
+    h/c 0.02. The smallest backward error of a defect is that of the section
+    slope rows at a0 = 2 pi. ``validation/v1_backward_error.py`` measures
+    both values, writes them into the theory manual ("Backward-error check
+    of the V1 state") and stops with an error when the limit does not
+    separate them. A correct state of a lattice with only 2 or 4 chordwise
+    rows at h/c 0.02 can be above the limit. The error message of a float32
+    state therefore recommends to repeat the call in float64.
     """
     if precision_primal == "float64":
         return _RESIDUAL_TOL_FLOAT64
@@ -701,6 +706,12 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     limit = _residual_limit(prep["precision_primal"])
     floor = _residual_floor(prep["precision_primal"])
     parts = f"{state_error:.2e} for the state and {response_error:.2e} for the response"
+    if prep["precision_primal"] == "float64":
+        advice = "Use central differences of solve_viscous."
+    else:
+        advice = ("A correct float32 state of a coarse lattice very near the ground can also be above "
+                  "the limit. Repeat the call in float64 (ventorum.gpu.set_precision('float64') or the "
+                  "CPU): its limit of 1e-6 shows if the reference copy is wrong.")
     if not np.isfinite(omega) or omega > limit:
         raise GradientScopeError(
             "The production V1 state does not solve the lattice system of the reference copy "
@@ -710,8 +721,7 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
             "Either the reference copy does not have the matrix or the right-hand side of the "
             "coupling, or the production solve did not solve its lattice system to the round-off "
             "of its precision (see the refinement note of a float32 GPU solve). The adjoint would "
-            "not be the derivative of the reported result. Use central differences of "
-            "solve_viscous.")
+            f"not be the derivative of the reported result. {advice}")
     # R2: the strip residual, linearized at the converged state (the same
     # derivatives as the residual of the coupling).
     R2 = cl_inv - m0 * alpha_v + cl_offset

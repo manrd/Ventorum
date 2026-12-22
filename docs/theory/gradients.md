@@ -253,8 +253,8 @@ inviscid fixed-point solve (the modified alpha method, see
 has no section slope rows either, on the CPU and on the GPU, and the gradient is
 available for every section lift slope. A copy with the control-point shift
 `a0 / (2 pi)` or with the section slope rows would differentiate another matrix;
-the backward-error check of the V1 state (below) refuses such a copy (for a float32
-production solve, a small difference gives a note instead).
+the backward-error check of the V1 state (below) refuses such a copy for a float64 and
+for a float32 production solve.
 `tests/test_viscous_gradients.py`
 checks the gradients against central differences of `solve_viscous` at 1e-8 for
 the section slopes 2 pi, 5.5 and 4 (rectangular, tapered, swept, cambered and
@@ -372,7 +372,7 @@ as in the float64 check of the inviscid gradients, and 32 `u` = 1.9e-6 (`u = 2^-
 a float32 GPU solve, whose floor is the relative error of one float32 matrix entry (the
 float32 solve refines its solution with float64 residuals). A float64 production state
 above 1e-6 is refused with `GradientScopeError`: the gradient would not be the
-derivative of the reported result. A float32 production state is refused above 1e-3,
+derivative of the reported result. A float32 production state is refused above 2e-5,
 and above its floor of 32 `u` the result gets a note that names the value and
 recommends the strict check in float64. The result notes always give the two values and
 the limit.
@@ -392,11 +392,15 @@ is the difference from the gradient of the correct copy.
 A correct state is at the round-off of its production solve, also past the stall. Very
 near the ground the influence of the wing and the influence of its image almost cancel in
 the matrix. The float32 error of an entry is then large relative to the entry, and a
-correct float32 state is above the float32 floor. The float32 refusal limit of 1e-3 is
-below the large defects of the table. A smaller defect of a float32 state gives the note,
-and the float64 check refuses all of them. The check uses the componentwise form, because
-the bound of the float32 entries holds for each row. The norm-wise ratio
-`|R1| / |rhs + B delta|` has no such bound.
+correct float32 state is above the float32 floor. The two limits come from the table:
+
+:::{include} ../_v1_backward_error.inc
+:start-after: <!-- v1-backward-error-limits:start -->
+:end-before: <!-- v1-backward-error-limits:end -->
+:::
+
+The check uses the componentwise form, because the bound of the float32 entries holds
+for each row. The norm-wise ratio `|R1| / |rhs + B delta|` has no such bound.
 
 ### Lifting-line node gradients
 

@@ -1514,8 +1514,9 @@ def test_backward_error_check_refuses_a_defective_fin_at_zero_sideslip(
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
-@pytest.mark.parametrize("defect, fin_slope", [("shifted_points", 4.4), ("section_rows", 4.4)],
-                         ids=["shifted_points-4.4", "section_rows-4.4"])
+@pytest.mark.parametrize("defect, fin_slope", [("shifted_points", 4.4), ("section_rows", 4.4),
+                                               ("section_rows", TWO_PI)],
+                         ids=["shifted_points-4.4", "section_rows-4.4", "section_rows-2pi"])
 def test_gpu_backward_error_check_refuses_a_defective_fin_at_zero_sideslip(
         defect: str, fin_slope: float, precision: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The check refuses the defective fin at zero sideslip also for a GPU production solve.
@@ -1622,31 +1623,75 @@ def test_gpu_float64_backward_error_check_refuses_the_section_rows(
 
 
 @pytest.mark.gpu
-def test_gpu_float32_backward_error_check_refuses_shifted_points_and_notes_rows(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """A float32 GPU state refuses a large defect and notes a small one.
+@pytest.mark.parametrize("defect, kind, a0", [("shifted_points", "tapered", 5.5),
+                                              ("section_rows", "tapered", TWO_PI),
+                                              ("section_rows", "camber", TWO_PI)],
+                         ids=["shifted_points-tapered", "section_rows-tapered",
+                              "section_rows-camber"])
+def test_gpu_float32_backward_error_check_refuses_a_defective_reference_copy(
+        defect: str, kind: str, a0: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A float32 GPU production state refuses both defects of the reference copy.
 
-    In float32 the refusal limit is 1e-3: the control-point shift gives a
-    backward error of 3.8e-2 or more and is refused. The section slope rows
-    at a0 = 2 pi give 1.6e-4 on the tapered wing, below the limit but far
-    above the float32 floor of 32 u = 1.9e-6, so the result has a note.
+    The section slope rows at a0 = 2 pi were the copy of the former GPU path.
+    Their gradient was wrong without a refusal in float32, which is the
+    default precision on the GPU. The cambered wing has the smallest backward
+    error of these defects (see validation/v1_backward_error.py).
     """
-    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
-    wing, polar, settings = fixed_point_case("tapered", 5.5)
-    with monkeypatch.context() as patch:
-        defective_reference(patch, "shifted_points")
-        with pytest.raises(GradientScopeError, match="backward error"):
-            gpu_gradient("float32", wing, condition, settings, outputs=("CL",), wrt=("alpha",),
-                         coupling="v1", polars=polar, tol=1e-13)
-    wing, polar, settings = fixed_point_case("tapered", TWO_PI)
-    with monkeypatch.context() as patch:
-        defective_reference(patch, "section_rows")
-        result = gpu_gradient("float32", wing, condition, settings, outputs=("CL",),
-                              wrt=("alpha",), coupling="v1", polars=polar, tol=1e-13)
+    defective_reference(monkeypatch, defect)
+    wing, polar, settings = fixed_point_case(kind, a0)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        gpu_gradient("float32", wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                     outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar, tol=1e-13)
+
+
+@pytest.mark.gpu
+def test_gpu_float32_state_very_near_the_ground_gets_a_note_and_no_refusal() -> None:
+    """A correct float32 state at h/c 0.02 is above the float32 floor, so it gets the note.
+
+    The influences of the wing and of its image almost cancel in the matrix.
+    The float32 error of an entry is then large relative to the entry. The
+    wing is rectangular with 10 x 8 panels, at 1 deg. Its gradient passes the
+    float32 gate against the CPU gradient in float64.
+    """
+    from ventorum.sensitivity.viscous import _residual_floor
+
+    wing = LiftingSurface(name="Wing", semi_span=3.5, sections=[
+        WingSection(y_frac=y, chord=1.0, airfoil=LinearAirfoil(a0=5.5)) for y in (0.0, 1.0)])
+    settings = VLMSettings(solver_type="vlm", n_panels=10, n_chord=8, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(1.0), h=0.02)
+    kwargs = {"outputs": ("CL", "CD", "Cm"), "wrt": ("alpha", "h"), "coupling": "v1",
+              "polars": slope_polar(5.1, -1.5), "tol": 1e-10}
+    result = gpu_gradient("float32", wing, condition, settings, **kwargs)
     omega, limit = backward_error_note(result)
     assert result.precision_primal == "float32"
-    assert 1e-5 < omega < limit == pytest.approx(1e-3)
+    assert _residual_floor("float32") < omega < limit
     assert any("above the float32 round-off floor" in note for note in result.notes)
+    reference = gpu_gradient("float64", wing, condition, settings, **kwargs)
+    assert backward_error_note(reference)[0] <= 1e-12
+    for name in kwargs["outputs"]:
+        scale = max(abs(float(reference.jacobian[name][key])) for key in kwargs["wrt"])
+        for key in kwargs["wrt"]:
+            difference = float(result.jacobian[name][key]) - float(reference.jacobian[name][key])
+            assert abs(difference) <= 1e-3 * scale, (name, key)
+
+
+@pytest.mark.gpu
+def test_gpu_float32_refusal_recommends_float64(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The refusal of a float32 state says that the float64 call decides.
+
+    A correct float32 state of a coarse lattice very near the ground can be
+    above the float32 limit. The test lowers the limit to get the message.
+    """
+    from ventorum.sensitivity import viscous
+
+    monkeypatch.setattr(viscous, "_RESIDUAL_LIMIT_FLOAT32", 1e-12)
+    wing, polar, settings = fixed_point_case("tapered", 5.5)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": polar}
+    with pytest.raises(GradientScopeError, match="Repeat the call in float64") as info:
+        gpu_gradient("float32", wing, condition, settings, **kwargs)
+    assert "near the ground" in str(info.value)
+    assert np.isfinite(gpu_gradient("float64", wing, condition, settings, **kwargs).jacobian["CL"]["alpha"])
 
 
 def post_stall_case(n_panels: int, n_chord: int) -> tuple[LiftingSurface, TabulatedAirfoil,
@@ -1765,12 +1810,12 @@ def test_backward_error_check_passes_correct_states_with_a_note(case: str) -> No
 
 
 def test_backward_error_limit_follows_the_primal_precision() -> None:
-    """The refusal limit is 1e-6 in float64 and 1e-3 in float32; the float32 floor is 32 u."""
+    """The refusal limit is 1e-6 in float64 and 2e-5 in float32; the float32 floor is 32 u."""
     from ventorum.sensitivity.viscous import _residual_floor, _residual_limit
 
     assert _residual_limit("float64") == 1e-6
     assert _residual_floor("float64") == 1e-6
-    assert _residual_limit("float32") == 1e-3
+    assert _residual_limit("float32") == 2e-5
     assert _residual_floor("float32") == pytest.approx(32.0 * 2.0 ** -24, rel=1e-15)
 
 

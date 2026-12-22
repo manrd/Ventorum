@@ -440,7 +440,7 @@ lattice system of the reference copy. The check also uses the response of the
 production solve to one equal correction of all strips. So it also shows a wrong
 matrix where the circulation is zero (a wing at zero lift, or a fin at zero
 sideslip). Above 1e-6 (float64 production solve)
-or 1e-3 (float32 GPU production solve) that backward error raises
+or 2e-5 (float32 GPU production solve) that backward error raises
 `GradientScopeError`, and the notes give its value. A float32 state above the
 float32 round-off floor (1.9e-6) gets a note: repeat in float64
 (`ventorum.gpu.set_precision("float64")` or the CPU) for the strict check.

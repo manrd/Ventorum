@@ -33,6 +33,11 @@ gradient of the correct copy. A post-stall solve in float32 can return
 another branch than the solve in float64. Such a pair of states has no
 difference in this column.
 
+With all groups and configurations the script also checks the two limits of the
+code. It stops with an error when a limit does not separate the correct states
+from the defects. The ``coarse`` group is not a part of this test: the text of
+the manual gives the number of its states above the float32 limit.
+
 The script prints its numbers and ``--write`` puts them into
 ``docs/_v1_backward_error.inc``. Do not type them into a document by hand. The
 float32 values depend on the GPU: they change in the leading digits with
@@ -52,6 +57,7 @@ import argparse
 import contextlib
 import dataclasses
 import json
+import re
 import sys
 import time
 import warnings
@@ -96,6 +102,12 @@ TWO_PI = 2.0 * np.pi
 
 #: Free-stream speed of all cases [m/s].
 V_INF = 40.0
+
+#: Groups with a correct reference copy that the float32 limit must accept.
+ACCEPTED = ("usual", "stall", "sweep", "ground")
+
+#: Groups with a defective reference copy that both limits must refuse.
+REFUSED = ("shift", "rows", "rows_2pi", "zero")
 
 
 @dataclasses.dataclass
@@ -193,6 +205,16 @@ def flight(alpha_deg: float, h: float | None = None, beta_deg: float = 0.0, **op
                            **options)
 
 
+def _air(h: float | None) -> str:
+    """Return the text of a height [m] (None: free air)."""
+    return "free air" if h is None else f"h {h:g} m"
+
+
+def _slope(a0: float) -> str:
+    """Return the text of a section slope [1/rad]."""
+    return "2 pi" if np.isclose(a0, TWO_PI) else f"{a0:g}"
+
+
 def lattice(n_panels: int, n_chord: int, fixed: bool = True) -> VLMSettings:
     """Return the settings of a vortex lattice (panels per semi-span, chordwise rows)."""
     return VLMSettings(solver_type="vlm", n_panels=n_panels, n_chord=n_chord, fixed_control_points=fixed)
@@ -223,7 +245,7 @@ def usual_cases() -> list[Case]:
                 for h in (None, 0.8):
                     if h is not None and n_panels == 60:
                         continue
-                    cases.append(Case(f"{name} {n_panels}x{n_chord} {'fixed' if fixed else 'shifted'} points, h {h}",
+                    cases.append(Case(f"{name} {n_panels} x {n_chord}, {'fixed' if fixed else 'shifted'} points, {_air(h)}",
                                       surface(**options), flight(4.0, h), lattice(n_panels, n_chord, fixed),
                                       polar(5.1, zero_lift)))
     dihedral = {"semi_span": 4.0, "tip": 0.6, "sweep_deg": 10.0, "dihedral_deg": 6.0}
@@ -242,7 +264,7 @@ def usual_cases() -> list[Case]:
     ]
     for n_panels, options in ((16, {}), (80, {"sweep_deg": 25.0}), (200, {})):
         for h in (None, 2.0):
-            cases.append(Case(f"lifting line, {n_panels} strips, h {h}", surface(**options), flight(4.0, h),
+            cases.append(Case(f"lifting line, {n_panels} strips, {_air(h)}", surface(**options), flight(4.0, h),
                               SolverSettings(solver_type="linear", n_panels=n_panels), polar(5.1)))
     return cases
 
@@ -259,7 +281,7 @@ def stall_cases() -> list[Case]:
                 for alpha in (10.0, 12.0, 14.0, 16.0, 19.0, 22.0):
                     if n_panels == 40 and (h is not None or alpha not in (10.0, 14.0)):
                         continue
-                    cases.append(Case(f"twist {twist:g} deg, {n_panels}x{n_chord}, h {h}, alpha {alpha:g} deg", wing,
+                    cases.append(Case(f"twist {twist:g} deg, {n_panels} x {n_chord}, {_air(h)}, {alpha:g} deg", wing,
                                       flight(alpha, h), lattice(n_panels, n_chord), section, outputs=("CL",)))
     return cases
 
@@ -267,7 +289,7 @@ def stall_cases() -> list[Case]:
 def sweep_cases() -> list[Case]:
     """Return lattices with 75 and 80 deg of sweep and 8 chordwise rows."""
     return [
-        Case(f"sweep {sweep:g} deg, taper ratio {tip:g}, {n}x8 {'fixed' if fixed else 'shifted'} points",
+        Case(f"sweep {sweep:g} deg, taper ratio {tip:g}, {n} x 8, {'fixed' if fixed else 'shifted'} points",
              surface(semi_span=3.5, tip=tip, sweep_deg=sweep), flight(6.0), lattice(n, 8, fixed), polar(5.1, -1.5))
         for sweep in (75.0, 80.0) for tip in (0.7, 0.2) for n in (10, 20, 40) for fixed in (True, False)
     ]
@@ -283,8 +305,8 @@ def ground_cases(rows: Sequence[int], heights: Sequence[float]) -> list[Case]:
                     for alpha in (0.2, 1.0):
                         fixed = (n + n_chord) % 4 != 0
                         cases.append(Case(
-                            f"h/c {h:g}, taper ratio {tip:g}, alpha {alpha:g} deg, {n}x{n_chord} "
-                            f"{'fixed' if fixed else 'shifted'} points",
+                            f"h/c {h:g}, taper ratio {tip:g}, {alpha:g} deg, {n} x {n_chord} panels, "
+                            f"{'fixed' if fixed else 'shifted'} control points",
                             surface(semi_span=3.5, tip=tip), flight(alpha, h), lattice(n, n_chord, fixed),
                             polar(5.1, -1.5)))
     return cases
@@ -300,8 +322,8 @@ def defect_cases(defect: str, slopes: Sequence[float]) -> list[Case]:
         "dihedral": ({"semi_span": 4.0, "tip": 0.6, "sweep_deg": 10.0, "dihedral_deg": 6.0}, 3, 0.0),
     }
     return [
-        Case(f"{name}, a0 {a0:.4g} per rad, h {h}", surface(a0=a0, **options), flight(5.0, h), lattice(12, n_chord),
-             polar(5.1, zero_lift), defect=defect)
+        Case(f"{name} wing, section slope {_slope(a0)}, {_air(h)}", surface(a0=a0, **options), flight(5.0, h),
+             lattice(12, n_chord), polar(5.1, zero_lift), defect=defect)
         for name, (options, n_chord, zero_lift) in kinds.items() for a0 in slopes for h in (None, 0.8)
     ]
 
@@ -310,10 +332,10 @@ def zero_cases() -> list[Case]:
     """Return defective copies where the circulation of the defective part is zero."""
     cases = []
     for defect, a0, fin_slope in (("shift", 4.0, 4.4), ("rows", 5.5, 4.4), ("rows", TWO_PI, TWO_PI)):
-        cases.append(Case(f"wing at zero lift, {defect}, a0 {a0:.4g} per rad", surface(a0=a0), flight(0.0),
+        cases.append(Case(f"wing at zero lift, {defect}, section slope {_slope(a0)}", surface(a0=a0), flight(0.0),
                           lattice(12, 2), polar(5.1), outputs=("CL",), defect=defect))
         aircraft, polars = wing_and_fin(fin_slope)
-        cases.append(Case(f"fin at zero sideslip, {defect}, a0 {fin_slope:.4g} per rad", aircraft, flight(4.0),
+        cases.append(Case(f"fin at zero sideslip, {defect}, section slope {_slope(fin_slope)}", aircraft, flight(4.0),
                           lattice(7, 3), polars, wrt=("beta",), outputs=("CY", "Cn"), defect=defect))
     return cases
 
@@ -510,8 +532,13 @@ def accepted(records: Sequence[Record]) -> list[Record]:
 
 # --------------------------------------------------------------------------- text
 def _number(value: float) -> str:
-    """Return a value with two digits, or 0."""
-    return "0" if value == 0.0 else f"{value:.1e}"
+    """Return a value with two digits, for example "1.3e-5", or 0."""
+    return "0" if value == 0.0 else re.sub(r"e([+-])0(\d)$", r"e\1\2", f"{value:.1e}")
+
+
+def _limit(value: float) -> str:
+    """Return a limit of the code as text, for example "2e-5"."""
+    return re.sub(r"e([+-])0(\d)$", r"e\1\2", f"{value:g}")
 
 
 def _span(values: Sequence[float]) -> str:
@@ -538,9 +565,56 @@ def table(records: Sequence[Record]) -> str:
     return "\n".join(lines)
 
 
+def _separated(correct: Sequence[Record], defects: Sequence[Record], limit: float) -> tuple[Record, Record]:
+    """Return the largest correct record and the smallest defect; stop when *limit* is not between them."""
+    largest, smallest = max(correct, key=lambda r: r.omega), min(defects, key=lambda r: r.omega)
+    if not largest.omega < limit < smallest.omega:
+        raise RuntimeError(
+            f"The limit {limit:g} does not separate the correct states (largest {largest.omega:.3g}: {largest.label}, "
+            f"{largest.config}) from the defects (smallest {smallest.omega:.3g}: {smallest.label}, {smallest.config}).")
+    return largest, smallest
+
+
+def limit_text(records: Sequence[Record]) -> str:
+    """Return the text on the two limits of the code, with the measured values (Markdown).
+
+    Raises
+    ------
+    RuntimeError
+        When a limit does not separate the measured correct states from the
+        measured defects. The text would not be true.
+    """
+    single = [r for r in accepted(records) if r.config == "gpu-float32"]
+    double = [r for r in accepted(records) if r.config != "gpu-float32"]
+    limit = viscous._residual_limit("float32")
+    largest, smallest = _separated([r for r in single if r.group in ACCEPTED],
+                                   [r for r in single if r.group in REFUSED], limit)
+    coarse = [r for r in single if r.group == "coarse"]
+    above = sum(r.omega > limit for r in coarse)
+    text = (
+        f"* float32: the largest value of a correct state is {_number(largest.omega)} ({largest.label}), without the "
+        f"meshes of 2 or 4 chordwise rows at h/c 0.02. The smallest value of a defect is {_number(smallest.omega)} "
+        f"({smallest.label}). The limit of {_limit(limit)} is between them. With only 2 or 4 chordwise rows at h/c 0.02, "
+        f"the largest value of a correct state is {_number(max(r.omega for r in coarse))}, and {above} of "
+        f"{len(coarse)} states are above the limit.")
+    if above:
+        text += (" The call refuses these states. Use more chordwise rows at such a height, or repeat the call in "
+                 "float64.")
+    limit = viscous._residual_limit("float64")
+    largest, smallest = _separated([r for r in double if r.group not in REFUSED],
+                                   [r for r in double if r.group in REFUSED], limit)
+    return text + (
+        f"\n* float64: the largest value of a correct state is {_number(largest.omega)} ({largest.label}), and the "
+        f"smallest value of a defect is {_number(smallest.omega)} ({smallest.label}). The limit of {_limit(limit)} is "
+        "between them.")
+
+
 def include_text(records: Sequence[Record], day: str) -> str:
     """Return the text of the include file of the theory manual."""
-    parts = {"v1-backward-error-table": f"Measured on {day}:\n\n{table(records)}"}
+    parts = {
+        "v1-backward-error-table": f"Measured on {day}:\n\n{table(records)}",
+        "v1-backward-error-limits": limit_text(records),
+    }
     blocks = ["<!-- Generated by validation/v1_backward_error.py. -->"]
     blocks += [f"<!-- {key}:start -->\n{body}\n<!-- {key}:end -->" for key, body in parts.items()]
     return "\n\n".join(blocks) + "\n"
@@ -578,6 +652,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     records = measure(args.groups, configs)
     print()
     print(table(records))
+    if complete:
+        print()
+        print(limit_text(records))
     if args.json is not None:
         Path(args.json).write_text(json.dumps([dataclasses.asdict(r) for r in records], indent=1), encoding="utf-8")
     if args.write:
