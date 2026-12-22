@@ -1211,7 +1211,8 @@ def test_device_check_leaves_out_the_fixed_tensors_that_the_lattice_holds(monkey
         return torch.empty((m, m, 3), dtype=torch.float32), torch.empty((m, m), dtype=torch.float32)
 
     n = 40
-    lattice = SimpleNamespace(airfoils=[vt.LinearAirfoil()] * n, n_panels=n, panel_strip=np.arange(n), geom_cache={
+    lattice = SimpleNamespace(airfoils=[vt.LinearAirfoil()] * n, n_panels=n, n_strips=n, panel_strip=np.arange(n),
+                              geom_cache={
         "panels": object(),
         ("gpu_lattice", "cuda:0", "float32", "warp"): SimpleNamespace(_cache={}, _fixed={
             (True, True, False): pair(n), (True, True, True): pair(n), (False, True, False): pair(2 * n)}),
@@ -1327,6 +1328,44 @@ def test_device_term_counts_the_section_polar_tables(monkeypatch, solver_name, p
         assert validation.gpu_dense_work_bytes(n, solver_name, itemsize=itemsize, lattice=lattice) == need
         monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need: v)
         check = dict(device="gpu", dtype=precision, raise_short=True, lattice=lattice)
+        validation.check_solve_memory(n, solver_name, **check)
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+        with pytest.raises(memory.DeviceMemoryShort) as info:
+            validation.check_solve_memory(n, solver_name, **check)
+        assert info.value.need_bytes == need
+
+
+@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+def test_device_term_follows_the_section_points_of_the_lattice(monkeypatch, solver_name):
+    """A lattice without section points gets its own, smaller device term (CPU test).
+
+    The rules are those of ``LLTSettings.section_point``: Weissinger points
+    on all strips (the default), quarter-chord points on all strips, or
+    ``"auto"``, which selects by the sweep of the quarter-chord line. Before
+    the change, the term with section points refused cases that fit.
+    """
+    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.linear import LLTSettings
+
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
+    n = 8
+    terms = {points: validation.gpu_bytes_per_unknown2(solver_name, 4, section_points=points) * n * n
+             for points in (True, False)}
+    assert terms[False] < terms[True]
+    for rule, sweep_deg, points in (("weissinger", 0.0, True), ("quarter_chord", 0.0, False),
+                                    ("quarter_chord", 30.0, False), ("auto", 0.0, False), ("auto", 30.0, True)):
+        wing = vt.LiftingSurface(semi_span=3.0, n_panels=n, sweep_le=np.radians(sweep_deg),
+                                 sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+        aircraft = vt.Aircraft(surfaces=[wing])
+        aircraft.compute_reference_values()
+        settings = LLTSettings(solver_type=solver_name, n_panels=n, section_point=rule)
+        lattice = make_solver(solver_name).build(aircraft, settings, vt.FlightCondition(alpha=0.02), None,
+                                                 aircraft.moment_reference())
+        assert memory.uses_section_points(lattice) is points, (rule, sweep_deg)
+        need = terms[points] + memory.polar_table_bytes(lattice, solver_name, n)
+        assert validation.gpu_dense_work_bytes(n, solver_name, itemsize=4, lattice=lattice) == need
+        check = dict(device="gpu", dtype="float32", raise_short=True, lattice=lattice)
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need: v)
         validation.check_solve_memory(n, solver_name, **check)
         monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
         with pytest.raises(memory.DeviceMemoryShort) as info:

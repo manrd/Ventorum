@@ -502,9 +502,12 @@ def test_gpu_lifting_line_device_term_is_the_measured_peak_with_the_margin(monke
     The term is rounded up to a whole byte, the same for one solve and per
     case of a batch. Each GPU kernel backend has its own record; without a
     name the term uses the backend that is selected now, and a backend
-    without a record (Tenuon, or no GPU) uses the largest record. The CPU
-    estimates do not change, and the vortex lattice and the 3D panel method
-    keep the CPU counts with the GPU element size.
+    without a record (Tenuon, or no GPU) uses the largest record. A lattice
+    without section points has its own records; with the PyTorch kernels its
+    term is not below the term with section points less one fixed set (four
+    values per unknown squared). The CPU estimates do not change, and the
+    vortex lattice and the 3D panel method keep the CPU counts with the GPU
+    element size.
     """
     import math
 
@@ -516,18 +519,26 @@ def test_gpu_lifting_line_device_term_is_the_measured_peak_with_the_margin(monke
     n = 1000
     for solver in validation.GPU_MEASURED_SOLVERS:
         for precision, itemsize in validation.GPU_PRECISION_ITEMSIZE.items():
-            terms = {}
-            for kernels in ("warp", "torch"):
-                peak = records.PEAK_BYTES_PER_UNKNOWN2[(solver, precision, kernels)]
-                per = terms[kernels] = validation.gpu_bytes_per_unknown2(solver, itemsize, kernels)
-                assert per == math.ceil(peak * 1.05)
-                assert peak * 1.05 <= per < peak * 1.05 + 1.0
-                for batch in (False, True):
-                    assert validation.gpu_dense_work_bytes(
-                        n, solver, itemsize=itemsize, batch=batch, kernels=kernels) == per * n * n
-            for selected in ("warp", "torch", "tenuon", None):
-                monkeypatch.setattr(gpu, "kernel_backend", lambda family, name=selected: name)
-                assert validation.gpu_bytes_per_unknown2(solver, itemsize) == terms.get(selected, max(terms.values()))
+            for points in ("weissinger", "quarter_chord"):
+                section = points == "weissinger"
+                terms = {}
+                for kernels in ("warp", "torch"):
+                    need = records.PEAK_BYTES_PER_UNKNOWN2[(solver, precision, kernels, points)] * 1.05
+                    if kernels == "torch" and not section:
+                        full = records.PEAK_BYTES_PER_UNKNOWN2[(solver, precision, kernels, "weissinger")] * 1.05
+                        need = max(need, full - 4 * itemsize)
+                    per = terms[kernels] = validation.gpu_bytes_per_unknown2(
+                        solver, itemsize, kernels, section_points=section)
+                    assert per == math.ceil(need)
+                    assert need <= per < need + 1.0
+                    for batch in (False, True):
+                        # Without a lattice the term is the one with section points (the default rule).
+                        assert not section or validation.gpu_dense_work_bytes(
+                            n, solver, itemsize=itemsize, batch=batch, kernels=kernels) == per * n * n
+                for selected in ("warp", "torch", "tenuon", None):
+                    monkeypatch.setattr(gpu, "kernel_backend", lambda family, name=selected: name)
+                    assert (validation.gpu_bytes_per_unknown2(solver, itemsize, section_points=section)
+                            == terms.get(selected, max(terms.values())))
     for solver in ("vlm", "panel3d"):
         for itemsize in (4, 8):
             assert (validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize)

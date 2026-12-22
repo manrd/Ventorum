@@ -541,18 +541,26 @@ when the strips use section points) and the section polar tables. The device
 term therefore comes from measured device peaks (owner decision). The script
 `validation/gpu_memory_peaks.py` runs each solve in a new process and reads
 the peak with `torch.cuda.max_memory_allocated`. It solves a tapered wing in
-free air, a swept tapered wing in ground effect, and this swept wing with two
-section polars, from 2000 to 4000 unknowns, with the Warp and with the
-PyTorch kernels. It also states the device lattice caches that stay after the
-solve (column "caches", with the fixed tensors and the polar tables in their
-own columns). The solve peak of a row is the device memory of a solve of a
-lattice without device data: the larger of the first-solve peak and the peak
-of a second solve plus the caches.
+free air, a swept tapered wing in ground effect, this swept wing with two
+section polars, and the tapered wing in ground effect with quarter-chord
+points. The cases have 2000 to 4000 unknowns, and each runs with the Warp and
+with the PyTorch kernels. The script also states the device lattice caches
+that stay after the solve (column "caches", with the fixed tensors and the
+polar tables in their own columns). The solve peak of a row is the device
+memory of a solve of a lattice without device data: the larger of the
+first-solve peak and the peak of a second solve plus the caches.
 
 The device term is the largest solve peak per unknown squared of the kernel
 backend that runs the solve, over the measured sizes and cases, plus a
 margin of 5 % (`GPU_LLT_PEAK_MARGIN`), rounded up to a whole byte
-(`ventorum.utils.validation.gpu_dense_work_bytes`). This part leaves out the
+(`ventorum.utils.validation.gpu_dense_work_bytes`). A lattice whose strips all
+use the quarter-chord points in the section equation needs less memory, so it
+has its own term. These are the lattices with `section_point="quarter_chord"`,
+and with `"auto"` when no surface has a swept quarter-chord line (see
+`ventorum.solvers.linear.LLTSettings`). With the PyTorch kernels this term is
+not below the term with section points less one set of fixed tensors, because
+these kernels need more memory from the driver than the peak of their tensors
+shows. This part of the term leaves out the
 section polar tables, because they do not grow with the square of the unknown
 count. The code adds the tables of the lattice of each solve
 (`ventorum.gpu.memory.polar_table_bytes`). They have one row per distinct
@@ -611,6 +619,9 @@ Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, 
 | linear | float32 | warp | swept tapered wing in ground effect, two polars | 2000 | 74.11 | 49.41 | 32.00 | 13.54 | 24.91 | 74.32 |
 | linear | float32 | warp | swept tapered wing in ground effect, two polars | 3000 | 66.83 | 42.79 | 32.00 | 9.02 | 24.18 | 66.97 |
 | linear | float32 | warp | swept tapered wing in ground effect, two polars | 4000 | 64.44 | 40.16 | 32.00 | 6.76 | 24.38 | 64.54 |
+| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 44.25 | 19.58 | 16.00 | 0.00 | 24.88 | 44.46 |
+| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 41.76 | 17.74 | 16.00 | 0.00 | 24.16 | 41.90 |
+| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 41.51 | 17.25 | 16.00 | 0.00 | 24.37 | 41.62 |
 | linear | float32 | torch | tapered wing in free air | 2000 | 76.08 | 35.86 | 32.00 | 0.00 | 40.41 | 76.27 |
 | linear | float32 | torch | tapered wing in free air | 3000 | 73.66 | 33.76 | 32.00 | 0.00 | 40.03 | 73.79 |
 | linear | float32 | torch | tapered wing in free air | 4000 | 73.43 | 33.39 | 32.00 | 0.00 | 40.14 | 73.53 |
@@ -620,6 +631,9 @@ Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, 
 | linear | float32 | torch | swept tapered wing in ground effect, two polars | 2000 | 89.61 | 49.41 | 32.00 | 13.54 | 40.41 | 89.82 |
 | linear | float32 | torch | swept tapered wing in ground effect, two polars | 3000 | 82.68 | 42.79 | 32.00 | 9.02 | 40.03 | 82.82 |
 | linear | float32 | torch | swept tapered wing in ground effect, two polars | 4000 | 80.20 | 40.16 | 32.00 | 6.76 | 40.14 | 80.30 |
+| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 59.78 | 19.58 | 16.00 | 0.00 | 40.41 | 59.99 |
+| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 57.63 | 17.74 | 16.00 | 0.00 | 40.03 | 57.77 |
+| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 57.29 | 17.25 | 16.00 | 0.00 | 40.14 | 57.39 |
 | linear | float64 | warp | tapered wing in free air | 2000 | 115.55 | 67.59 | 64.00 | 0.00 | 48.17 | 115.76 |
 | linear | float64 | warp | tapered wing in free air | 3000 | 113.66 | 65.76 | 64.00 | 0.00 | 48.03 | 113.80 |
 | linear | float64 | warp | tapered wing in free air | 4000 | 113.06 | 65.14 | 64.00 | 0.00 | 48.02 | 113.17 |
@@ -629,6 +643,9 @@ Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, 
 | linear | float64 | warp | swept tapered wing in ground effect, two polars | 2000 | 129.09 | 81.15 | 64.00 | 13.54 | 48.17 | 129.32 |
 | linear | float64 | warp | swept tapered wing in ground effect, two polars | 3000 | 122.68 | 74.80 | 64.00 | 9.02 | 48.03 | 122.83 |
 | linear | float64 | warp | swept tapered wing in ground effect, two polars | 4000 | 119.83 | 71.92 | 64.00 | 6.76 | 48.02 | 119.94 |
+| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 83.38 | 35.44 | 32.00 | 0.00 | 48.17 | 83.61 |
+| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 81.62 | 33.74 | 32.00 | 0.00 | 48.03 | 81.78 |
+| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 81.04 | 33.13 | 32.00 | 0.00 | 48.02 | 81.15 |
 | linear | float64 | torch | tapered wing in free air | 2000 | 115.55 | 67.59 | 64.00 | 0.00 | 48.17 | 115.76 |
 | linear | float64 | torch | tapered wing in free air | 3000 | 113.66 | 65.76 | 64.00 | 0.00 | 48.03 | 113.80 |
 | linear | float64 | torch | tapered wing in free air | 4000 | 113.06 | 65.14 | 64.00 | 0.00 | 48.02 | 113.17 |
@@ -638,6 +655,9 @@ Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, 
 | linear | float64 | torch | swept tapered wing in ground effect, two polars | 2000 | 129.09 | 81.15 | 64.00 | 13.54 | 48.17 | 129.32 |
 | linear | float64 | torch | swept tapered wing in ground effect, two polars | 3000 | 122.68 | 74.80 | 64.00 | 9.02 | 48.03 | 122.83 |
 | linear | float64 | torch | swept tapered wing in ground effect, two polars | 4000 | 119.83 | 71.92 | 64.00 | 6.76 | 48.02 | 119.94 |
+| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 83.38 | 35.44 | 32.00 | 0.00 | 48.17 | 83.61 |
+| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 81.62 | 33.74 | 32.00 | 0.00 | 48.03 | 81.78 |
+| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 81.04 | 33.13 | 32.00 | 0.00 | 48.02 | 81.15 |
 | nonlinear | float32 | warp | tapered wing in free air | 2000 | 72.53 | 35.88 | 32.00 | 0.01 | 36.84 | 72.72 |
 | nonlinear | float32 | warp | tapered wing in free air | 3000 | 69.74 | 33.78 | 32.00 | 0.00 | 36.09 | 69.87 |
 | nonlinear | float32 | warp | tapered wing in free air | 4000 | 69.68 | 33.40 | 32.00 | 0.00 | 36.38 | 69.77 |
@@ -647,6 +667,9 @@ Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, 
 | nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 2000 | 99.72 | 62.97 | 32.00 | 27.07 | 36.96 | 99.93 |
 | nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 3000 | 87.86 | 51.83 | 32.00 | 18.04 | 36.17 | 88.00 |
 | nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 4000 | 83.26 | 46.93 | 32.00 | 13.53 | 36.44 | 83.37 |
+| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 48.60 | 19.61 | 16.00 | 0.01 | 29.20 | 48.81 |
+| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 45.86 | 17.76 | 16.00 | 0.00 | 28.24 | 46.00 |
+| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 45.65 | 17.26 | 16.00 | 0.00 | 28.49 | 45.76 |
 | nonlinear | float32 | torch | tapered wing in free air | 2000 | 96.56 | 35.82 | 32.00 | 0.01 | 60.93 | 96.75 |
 | nonlinear | float32 | torch | tapered wing in free air | 3000 | 93.68 | 33.78 | 32.00 | 0.00 | 60.04 | 93.81 |
 | nonlinear | float32 | torch | tapered wing in free air | 4000 | 93.52 | 33.34 | 32.00 | 0.00 | 60.27 | 93.61 |
@@ -656,6 +679,9 @@ Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, 
 | nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 2000 | 123.52 | 62.91 | 32.00 | 27.07 | 60.81 | 123.73 |
 | nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 3000 | 111.73 | 51.83 | 32.00 | 18.04 | 60.04 | 111.87 |
 | nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 4000 | 107.04 | 46.87 | 32.00 | 13.53 | 60.27 | 107.15 |
+| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 72.52 | 19.61 | 16.00 | 0.01 | 53.12 | 72.73 |
+| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 69.73 | 17.76 | 16.00 | 0.00 | 52.11 | 69.87 |
+| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 69.55 | 17.26 | 16.00 | 0.00 | 52.39 | 69.66 |
 | nonlinear | float64 | warp | tapered wing in free air | 2000 | 139.68 | 67.62 | 64.00 | 0.01 | 72.28 | 139.89 |
 | nonlinear | float64 | warp | tapered wing in free air | 3000 | 137.67 | 65.78 | 64.00 | 0.00 | 72.03 | 137.81 |
 | nonlinear | float64 | warp | tapered wing in free air | 4000 | 137.07 | 65.15 | 64.00 | 0.00 | 72.02 | 137.17 |
@@ -665,6 +691,9 @@ Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, 
 | nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 2000 | 166.76 | 94.71 | 64.00 | 27.07 | 72.28 | 166.99 |
 | nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 3000 | 155.71 | 83.84 | 64.00 | 18.04 | 72.03 | 155.87 |
 | nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 4000 | 150.60 | 78.69 | 64.00 | 13.53 | 72.02 | 150.71 |
+| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 91.53 | 35.47 | 32.00 | 0.01 | 56.30 | 91.76 |
+| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 89.72 | 33.76 | 32.00 | 0.00 | 56.12 | 89.88 |
+| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 89.11 | 33.14 | 32.00 | 0.00 | 56.09 | 89.23 |
 | nonlinear | float64 | torch | tapered wing in free air | 2000 | 140.48 | 67.62 | 64.00 | 0.01 | 104.52 | 172.14 |
 | nonlinear | float64 | torch | tapered wing in free air | 3000 | 137.97 | 65.78 | 64.00 | 0.00 | 104.12 | 169.89 |
 | nonlinear | float64 | torch | tapered wing in free air | 4000 | 137.30 | 65.15 | 64.00 | 0.00 | 104.08 | 169.24 |
@@ -674,19 +703,30 @@ Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, 
 | nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 2000 | 168.03 | 94.71 | 64.00 | 27.07 | 104.53 | 199.24 |
 | nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 3000 | 156.18 | 83.84 | 64.00 | 18.04 | 104.12 | 187.96 |
 | nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 4000 | 150.95 | 78.69 | 64.00 | 13.53 | 104.09 | 182.78 |
+| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 139.76 | 35.47 | 32.00 | 0.01 | 104.53 | 140.00 |
+| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 137.72 | 33.76 | 32.00 | 0.00 | 104.12 | 137.88 |
+| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 137.11 | 33.14 | 32.00 | 0.00 | 104.09 | 137.23 |
 
-The largest values over the cases and sizes, without the polar tables, and the device term of the code. The code adds the polar tables of the lattice of each solve.
+The largest values over the cases and sizes, without the polar tables, and the device term of the code. The section points are those of the section equations of the lattice. The code adds the polar tables of the lattice of each solve.
 
-| solver | precision | kernels | largest solve peak | largest caches | device term of the code |
-| --- | --- | --- | --- | --- | --- |
-| linear | float32 | torch | 76.29 | 35.88 | 81 |
-| linear | float32 | warp | 60.79 | 35.88 | 64 |
-| linear | float64 | torch | 115.79 | 67.62 | 122 |
-| linear | float64 | warp | 115.79 | 67.62 | 122 |
-| nonlinear | float32 | torch | 96.76 | 35.84 | 102 |
-| nonlinear | float32 | warp | 72.86 | 35.90 | 77 |
-| nonlinear | float64 | torch | 172.17 | 67.64 | 181 |
-| nonlinear | float64 | warp | 139.92 | 67.64 | 147 |
+| solver | precision | kernels | section points | largest solve peak | largest caches | device term of the code |
+| --- | --- | --- | --- | --- | --- | --- |
+| linear | float32 | torch | quarter chord | 59.99 | 19.58 | 65 |
+| linear | float32 | torch | three-quarter chord | 76.29 | 35.88 | 81 |
+| linear | float32 | warp | quarter chord | 44.46 | 19.58 | 47 |
+| linear | float32 | warp | three-quarter chord | 60.79 | 35.88 | 64 |
+| linear | float64 | torch | quarter chord | 83.61 | 35.44 | 90 |
+| linear | float64 | torch | three-quarter chord | 115.79 | 67.62 | 122 |
+| linear | float64 | warp | quarter chord | 83.61 | 35.44 | 88 |
+| linear | float64 | warp | three-quarter chord | 115.79 | 67.62 | 122 |
+| nonlinear | float32 | torch | quarter chord | 72.72 | 19.60 | 86 |
+| nonlinear | float32 | torch | three-quarter chord | 96.76 | 35.84 | 102 |
+| nonlinear | float32 | warp | quarter chord | 48.81 | 19.60 | 52 |
+| nonlinear | float32 | warp | three-quarter chord | 72.86 | 35.90 | 77 |
+| nonlinear | float64 | torch | quarter chord | 139.99 | 35.46 | 149 |
+| nonlinear | float64 | torch | three-quarter chord | 172.17 | 67.64 | 181 |
+| nonlinear | float64 | warp | quarter chord | 91.76 | 35.46 | 97 |
+| nonlinear | float64 | warp | three-quarter chord | 139.92 | 67.64 | 147 |
 <!-- gpu-memory-peaks:end -->
 
 On the CPU, a single linear solve counts 4 arrays and the linear batch path

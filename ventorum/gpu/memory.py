@@ -493,6 +493,31 @@ def fixed_tensor_bytes(lattice: Any, precision: str, n_unknowns: int) -> int:
     return total
 
 
+def uses_section_points(lattice: Any) -> bool:
+    """Return True if a strip of a lifting-line lattice uses the section points of Weissinger.
+
+    With these three-quarter-chord points (see
+    :mod:`ventorum.solvers.linear`) the GPU solve keeps a second set of
+    fixed velocity tensors, and the nonlinear solve evaluates one more
+    velocity tensor for the forces. Without them it needs less device memory.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        A lifting-line lattice with the section-point rule of its settings.
+
+    Returns
+    -------
+    bool
+        True for the default rule. False when all strips use the
+        quarter-chord points: the rule ``"quarter_chord"``, or ``"auto"``
+        when no surface has a swept quarter-chord line.
+    """
+    from ventorum.core.trust import _llt_weissinger_mask
+
+    return bool(_llt_weissinger_mask(lattice).any())
+
+
 #: Device bytes of the section polar tables (:func:`ventorum.gpu.engine.polar_struct`) [B]: one float64
 #: angle per table point, and per interval the four float64 coefficients of the cubic pieces of four
 #: curves (lift, lift slope, drag and pitching moment).

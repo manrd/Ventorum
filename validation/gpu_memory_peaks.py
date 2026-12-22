@@ -12,9 +12,10 @@ case and unknown count of the size range, it runs one solve in a fresh Python
 process, with the device setting forced to ``"gpu"`` and the precision and
 the kernel backend set. The optional Tenuon kernels are not measured. The
 cases are a tapered wing in free air, the same wing with 30 deg of
-leading-edge sweep in ground effect, and this swept wing with other section
-polars at the root and at the tip. The section polars have a curved lift
-line, so the nonlinear solve takes Newton steps. The child process:
+leading-edge sweep in ground effect, this swept wing with other section
+polars at the root and at the tip, and the tapered wing in ground effect with
+quarter-chord points. The section polars have a curved lift line, so the
+nonlinear solve takes Newton steps. The child process:
 
 1. builds the lattice on the CPU and reads the PyTorch allocator:
    ``torch.cuda.memory_allocated`` before the solve is the base;
@@ -22,21 +23,28 @@ line, so the nonlinear solve takes Newton steps. The child process:
    the base is the first-solve peak. The device data that stay after the
    solve (``memory_allocated`` minus the base) are the device lattice
    caches: the fixed velocity tensor ``(n, n, 3)`` and its normal part
-   ``(n, n)`` in the solve precision (a second set when strips use section
-   points, as in all cases here), the section polar tables, the small
-   unknown maps and the one-time workspace of the GPU linear algebra. The
-   script states them (columns "caches", "fixed tensors" and "polar tables");
+   ``(n, n)`` in the solve precision (a second set when strips use the
+   three-quarter-chord points of Weissinger, the default), the section polar
+   tables, the small unknown maps and the one-time workspace of the GPU
+   linear algebra. The script states them (columns "caches", "fixed tensors"
+   and "polar tables");
 3. solves the same lattice again (the caches stay) after
    ``torch.cuda.reset_peak_memory_stats``: its peak above its own base is
    the warm peak.
 
 The solve peak of a row is the larger of the first-solve peak and the warm
 peak plus the caches: the device memory of a solve of a lattice without
-device data. For each solver, precision and kernel backend, the record is
-the largest solve peak per unknown squared over the cases and sizes [B],
-without the polar tables of the row;
+device data. For each solver, precision, kernel backend and kind of section
+points, the record is the largest solve peak per unknown squared over the
+cases and sizes [B], without the polar tables of the row;
 :func:`ventorum.utils.validation.gpu_dense_work_bytes` adds its margin to
 the record of the backend that runs the solve.
+
+A lattice whose strips all use the quarter-chord points
+(``LLTSettings.section_point`` ``"quarter_chord"``, or ``"auto"`` on a
+straight quarter-chord line) has one fixed set, and its nonlinear solve
+evaluates no second velocity tensor for the forces. It needs much less device
+memory, so it has its own records.
 
 The polar tables have their own column, because they do not grow with the
 square of the unknown count: they have one row per distinct section polar.
@@ -92,7 +100,10 @@ END = "<!-- gpu-memory-peaks:end -->"
 
 SOLVERS = ("linear", "nonlinear")
 PRECISIONS = ("float32", "float64")
-CASES = ("free_air", "swept_ground", "two_polars")
+CASES = ("free_air", "swept_ground", "two_polars", "quarter_chord")
+# Points of the section equations in each case: the kind of the record (see the module docstring).
+POINTS = {"free_air": "weissinger", "swept_ground": "weissinger", "two_polars": "weissinger",
+          "quarter_chord": "quarter_chord"}
 KERNELS = ("warp", "torch")
 SIZES = (2000, 3000, 4000)
 ITEMSIZE = {"float32": 4, "float64": 8}
@@ -104,7 +115,9 @@ _CASE_TEXT = {
     "free_air": "tapered wing in free air",
     "swept_ground": "swept tapered wing in ground effect",
     "two_polars": "swept tapered wing in ground effect, two polars",
+    "quarter_chord": "tapered wing in ground effect, quarter-chord points",
 }
+_POINTS_TEXT = {"weissinger": "three-quarter chord", "quarter_chord": "quarter chord"}
 
 # Device arrays of the section polar tables (see ventorum.gpu.engine.polar_struct).
 _TABLES = ("x", "ccl", "cdcl", "ccd", "ccm")
@@ -150,12 +163,24 @@ def case_model(case: str):
     root = tip = _polar()
     if case == "two_polars":
         root, tip = _polar(200), _polar(200, slope=0.92)
-    ground = case != "free_air"
-    wing = vt.LiftingSurface(name="Wing", semi_span=8.0, sweep_le=np.radians(30.0) if ground else 0.0,
+    swept = case in ("swept_ground", "two_polars")
+    wing = vt.LiftingSurface(name="Wing", semi_span=8.0, sweep_le=np.radians(30.0) if swept else 0.0,
                              sections=[vt.WingSection(0.0, 1.2, airfoil=root), vt.WingSection(1.0, 0.6, airfoil=tip)])
     aircraft = vt.Aircraft(surfaces=[wing])
     aircraft.compute_reference_values()
-    return aircraft, vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.0 if ground else None)
+    return aircraft, vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=None if case == "free_air" else 2.0)
+
+
+def case_settings(case: str, solver: str, n: int):
+    """Return the solver settings of a case with *n* strips on the half wing.
+
+    The lifting-line settings select the points of the section equations
+    (:data:`POINTS`).
+    """
+    from ventorum.solvers.linear import LLTSettings
+
+    return LLTSettings(solver_type=solver, n_panels=int(n), n_chord=1, use_symmetry=True, max_iterations=50,
+                       section_point=POINTS[case])
 
 
 def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "warp") -> dict:
@@ -167,7 +192,6 @@ def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "
     import warp
 
     import ventorum
-    import ventorum as vt
     from ventorum import gpu
     from ventorum.gpu import engine, memory
     from ventorum.solvers.factory import make_solver
@@ -192,8 +216,7 @@ def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "
             raise RuntimeError("The PyTorch kernels did not take their smallest chunk.")
     aircraft, condition = case_model(case)
     ref_point = aircraft.moment_reference()
-    settings = vt.SolverSettings(solver_type=solver, n_panels=int(n), n_chord=1, use_symmetry=True,
-                                 max_iterations=50)
+    settings = case_settings(case, solver, n)
     slv = make_solver(solver)
     lattice = slv.build(aircraft, settings, condition, None, ref_point)
     unknowns = _unknown_count(lattice, condition, _memory_ground(lattice, condition, None, ref_point), settings)
@@ -231,6 +254,11 @@ def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "
     counted = memory.polar_table_bytes(lattice, solver, unknowns)
     if tables != counted:
         raise RuntimeError(f"The polar tables of the device hold {tables} bytes, but the code counts {counted} bytes.")
+    # One fixed set is (n, n, 3) and (n, n) values: the solve must have the sets of its kind of section points.
+    sets = 2 if POINTS[case] == "weissinger" else 1
+    if fixed != sets * 4 * ITEMSIZE[precision] * unknowns ** 2:
+        raise RuntimeError(f"The fixed tensors hold {fixed} bytes, not {sets} sets of {unknowns} unknowns: the case "
+                           f"{case} did not use its section points.")
     for res in (first, second):
         dispatch = res.details["dispatch"]
         if dispatch["device"] != "gpu" or dispatch["precision"] != precision or not res.converged:
@@ -265,14 +293,14 @@ def summarize(rows: list[dict]) -> dict:
     -------
     dict
         ``peak`` and ``caches``: the largest solve peak and the largest
-        caches per unknown squared [B] by (solver, precision, kernels),
-        both without the polar tables of the row; ``rows``: all rows in a
-        fixed order.
+        caches per unknown squared [B] by (solver, precision, kernels,
+        points), with the points of :data:`POINTS`, both without the polar
+        tables of the row; ``rows``: all rows in a fixed order.
     """
     peak: dict = {}
     caches: dict = {}
     for row in rows:
-        key = (row["solver"], row["precision"], row["kernels"])
+        key = (row["solver"], row["precision"], row["kernels"], POINTS[row["case"]])
         n2 = float(row["n"]) ** 2
         peak[key] = max(peak.get(key, 0.0), (row["peak"] - row["polar_tables"]) / n2)
         caches[key] = max(caches.get(key, 0.0), (row["caches"] - row["polar_tables"]) / n2)
@@ -308,11 +336,12 @@ def module_text(records: dict, environment: dict, date: str) -> str:
         "solve, and the polar tables of the lattice of the solve.\n"
         '"""\n'
         "\n"
-        "#: Largest measured device solve peak per unknown squared [B], by (solver, precision, kernels),\n"
-        "#: without the section polar tables.\n"
+        "#: Largest measured device solve peak per unknown squared [B], by (solver, precision, kernels, points),\n"
+        "#: without the section polar tables. The points are ``\"weissinger\"`` when a strip uses the\n"
+        "#: three-quarter-chord points in its section equation, or ``\"quarter_chord\"`` when no strip uses them.\n"
         f"PEAK_BYTES_PER_UNKNOWN2 = {pprint.pformat(records['peak'], width=100)}\n"
         "\n"
-        "#: Largest measured device lattice caches per unknown squared [B], by (solver, precision, kernels),\n"
+        "#: Largest measured device lattice caches per unknown squared [B], by (solver, precision, kernels, points),\n"
         "#: without the section polar tables. They are part of the solve peak.\n"
         f"CACHE_BYTES_PER_UNKNOWN2 = {pprint.pformat(records['caches'], width=100)}\n"
         "\n"
@@ -331,8 +360,8 @@ def doc_block(measurement: dict, peak: dict, caches: dict, term) -> str:
     peak, caches : dict
         ``PEAK_BYTES_PER_UNKNOWN2`` and ``CACHE_BYTES_PER_UNKNOWN2`` of the module [B].
     term : callable
-        ``term(solver, itemsize, kernels)``: the device term per unknown
-        squared [B] of the code.
+        ``term(solver, itemsize, kernels, points)``: the device term per
+        unknown squared [B] of the code.
     """
     lines = [
         START,
@@ -359,24 +388,26 @@ def doc_block(measurement: dict, peak: dict, caches: dict, term) -> str:
     lines += [
         "",
         "The largest values over the cases and sizes, without the polar tables, and the device term of the code. The "
-        "code adds the polar tables of the lattice of each solve.",
+        "section points are those of the section equations of the lattice. The code adds the polar tables of the "
+        "lattice of each solve.",
         "",
-        "| solver | precision | kernels | largest solve peak | largest caches | device term of the code |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| solver | precision | kernels | section points | largest solve peak | largest caches "
+        "| device term of the code |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for key, value in peak.items():
-        solver, precision, kernels = key
-        lines.append(f"| {solver} | {precision} | {kernels} | {value:.2f} | {caches[key]:.2f} | "
-                     f"{term(solver, ITEMSIZE[precision], kernels)} |")
+        solver, precision, kernels, points = key
+        lines.append(f"| {solver} | {precision} | {kernels} | {_POINTS_TEXT[points]} | {value:.2f} | "
+                     f"{caches[key]:.2f} | {term(solver, ITEMSIZE[precision], kernels, points)} |")
     lines.append(END)
     return "\n".join(lines)
 
 
-def _code_term(solver: str, itemsize: int, kernels: str) -> int:
-    """Return the device term per unknown squared [B] of :func:`ventorum.utils.validation.gpu_dense_work_bytes`."""
-    from ventorum.utils.validation import gpu_dense_work_bytes
+def _code_term(solver: str, itemsize: int, kernels: str, points: str) -> int:
+    """Return the device term per unknown squared [B] of :func:`ventorum.utils.validation.gpu_bytes_per_unknown2`."""
+    from ventorum.utils.validation import gpu_bytes_per_unknown2
 
-    return int(gpu_dense_work_bytes(1, solver, itemsize=itemsize, kernels=kernels))
+    return int(gpu_bytes_per_unknown2(solver, itemsize, kernels, section_points=points == "weissinger"))
 
 
 def replace_block(text: str, block: str) -> str:
@@ -498,9 +529,9 @@ def main(argv=None) -> int:
     importlib.reload(peaks)
     DOC.write_text(replace_block(DOC.read_text(encoding="utf-8"), module_doc_block()), encoding="utf-8")
     print(f"Wrote {MODULE.relative_to(ROOT)} and the block of {DOC.relative_to(ROOT)}.", flush=True)
-    for (solver, precision, kernels), value in records["peak"].items():
-        print(f"{solver:9s} {precision} {kernels:5s}: largest solve peak {value:.2f} B/n^2, device term "
-              f"{_code_term(solver, ITEMSIZE[precision], kernels)} B/n^2", flush=True)
+    for (solver, precision, kernels, points), value in records["peak"].items():
+        print(f"{solver:9s} {precision} {kernels:5s} {points:13s}: largest solve peak {value:.2f} B/n^2, device term "
+              f"{_code_term(solver, ITEMSIZE[precision], kernels, points)} B/n^2", flush=True)
     return 0
 
 
