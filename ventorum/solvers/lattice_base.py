@@ -125,17 +125,45 @@ _CAMBER_GROUND_NOTE = (
 # note for the rule in use.
 LLT_SWEEP_WARNING_DEG = 2.5
 
-# Lifting line in ground effect: against the vortex lattice it under-predicts
-# the lift increment by 3 to 5 % of CL at h_min/c = 1 (rectangular wings,
-# AR 4 to 8, alpha 2 to 6 deg). Below h_min/c = 1 the solver is refused, and
-# below h_min/c = 2 a note warns that the lift increment is under-predicted.
+# Lifting line in ground effect: one horseshoe per strip keeps the section
+# lift at the quarter chord and does not follow the chordwise variation of the
+# image flow. Below h_min/c = 1 the solver is refused. Below h_min/c = 2 a
+# note says this and gives the measured difference of the lift increment from
+# the vortex lattice.
 LLT_GE_MIN_H_OVER_C = 1.0
 LLT_GE_WARN_H_OVER_C = 2.0
+
+#: Difference of the ground lift increment of the lifting lines from the
+#: vortex lattice [% of the free-air CL]: the largest magnitude of the linear
+#: solver and the largest excess of the nonlinear solver. The section lift of
+#: the nonlinear solver uses the free-stream speed, so it leaves out the lower
+#: streamwise speed that the ground images cause.
+#: validation/lifting_line_ground.py measures and checks the values.
+_LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 6.0}
 
 # Body rates: above this rotation speed on the geometry, as a fraction of
 # V_inf (a local helix angle of about 6 deg), the straight wake of the
 # quasi-steady model is a poor approximation and the result gets a note.
 LARGE_ROTATION_FRACTION = 0.1
+
+
+def _lifting_line_ground_note(solver: str, clearance: float) -> str:
+    """Return the ground effect note of a numerical lifting line.
+
+    *solver* is ``"linear"`` or ``"nonlinear"``. *clearance* is the smallest
+    clearance over the largest physical chord [-].
+    """
+    cases = "on unswept wings (AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2)"
+    claims = {
+        "linear": (" The inviscid lift increment of the linear solver agreed with the VLM within "
+                   f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT['linear']:g} % of CL {cases}."),
+        "nonlinear": (" The nonlinear solver over-predicts the lift increment compared with the VLM, by up to "
+                      f"about {_LLT_GE_LIFT_DIFFERENCE_PERCENT['nonlinear']:g} % of CL {cases}. The excess "
+                      "increases with CL and decreases with the height."),
+    }
+    return (f"Lifting line in ground effect at h_min/c = {clearance:.2f}: one horseshoe per strip keeps the section "
+            "lift at the quarter chord and does not follow the chordwise variation of the image flow. Use the VLM "
+            f"for the pitching moment near the ground.{claims.get(solver, '')}")
 
 
 def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
@@ -928,11 +956,7 @@ class LatticeSolver(BaseSolver):
                         for info in lattice.control_info)):
             notes.append(control_chord_note(lattice.n_chord))
         if hc is not None and hc < LLT_GE_WARN_H_OVER_C:
-            notes.append(
-                f"Lifting line in ground effect at h_min/c = {hc:.2f}: it under-predicts the "
-                "ground-effect lift increment compared with the VLM (about 1 to 5 % of CL at "
-                "h_min/c 1 to 2)."
-            )
+            notes.append(_lifting_line_ground_note(self.name, hc))
         # Without body rates there is no rotation velocity: do not stack the points.
         w_rot = rotation_velocity(condition, lattice.all_points(), ref_point) if has_rates(condition) else None
         if w_rot is not None:

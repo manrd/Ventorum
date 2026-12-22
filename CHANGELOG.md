@@ -230,6 +230,13 @@ a minor version can change a public interface.
   quiet-machine run, with explicit accuracy and timing limits.
 - The verification report prints a percentage that rounds to zero as
   "+0.000 %" on every platform.
+- The ground-effect page describes the effect of the section thickness near
+  the ground, with its sources. `validation/panel3d_ground_spread.py`
+  compares the ground lift gain of the vortex lattice and of the 3D panel
+  method at three lift coefficients and generates the table of the page. The
+  page also says that the measured lift of a thick wing lies between the two
+  inviscid solvers. The lifting-line page has a table of the lift increment
+  near the ground from `validation/lifting_line_ground.py`.
 
 ### Added
 
@@ -562,6 +569,13 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Below h/c 0.3 (before: only below h/c 0.1), the ground-proximity warning of
+  the vortex lattice says what a real thick section does there. At low lift
+  it gains less lift than the sheet of the lattice, or loses lift (Paulson
+  and Kjelgaard, NASA TP-2068, 1982). The viscous coupling with section polars at
+  the strip height gets its own text: the polars include 2D thickness and
+  viscous effects, and the three-dimensional viscous flow in the gap is not
+  modelled. Loads, trust scores and ratings do not change.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a
@@ -792,6 +806,13 @@ a minor version can change a public interface.
   sample inside one long time step (+5.7 N, then -2.9 N). The march now
   checks the samples at every time level of the difference and inside
   the steps between them. Uniform gusts keep their values (bit-identical).
+- The ground effect note of the lifting lines said that they under-predict
+  the lift increment compared with the vortex lattice. The measurement shows
+  that the linear solver agrees with the lattice and that the nonlinear
+  solver gives a larger increment. The note now gives the measured
+  difference of each solver. It also says that a lifting line keeps the
+  section lift at the quarter chord. Use the vortex lattice for the pitching
+  moment near the ground. Only the text changes.
 - The inviscid 2D solve checks the LU factors of its influence matrix
   for an invalid pivot before a factor is cached or used (free air and
   ground), and gives an error that names the matrix. A GPU

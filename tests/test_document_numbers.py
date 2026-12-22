@@ -33,6 +33,8 @@ DOCS = ROOT / "docs"
     ("user/how_to_panel3d", "body-trust-rules"),
     ("theory/panel3d", "body-trust-rules"),
     ("theory/trust_score", "body-trust-rules"),
+    ("user/ground_effect", "ground-spread"),
+    ("theory/numerical_lifting_line", "lifting-line-ground"),
 ])
 def test_page_includes_the_measured_section(page, section):
     text = (DOCS / f"{page}.md").read_text(encoding="utf-8")
