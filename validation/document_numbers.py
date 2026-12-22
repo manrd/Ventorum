@@ -553,9 +553,9 @@ def _lifting_line_ground() -> str:
     centres = measurement.height_centres(rows, "vlm")
     return (
         f"{measurement.summary_table(rows)}\n\n"
-        f"The table gives the range over unswept wings of aspect ratio {listed(measurement.AR_VALUES)} and taper "
-        f"ratio {listed(measurement.TAPER_VALUES)}, at {listed(measurement.ALPHA_VALUES_DEG)} deg. The mesh has "
-        f"{strips} strips per semi-span, with {panels} chordwise panels in the vortex lattice. Between two of "
+        f"The table gives the range over unswept wings at {listed(measurement.ALPHA_VALUES_DEG)} deg. The aspect "
+        f"ratios are {listed(measurement.AR_VALUES)}. The taper ratios are {listed(measurement.TAPER_VALUES)}. The "
+        f"mesh has {strips} strips per semi-span, with {panels} chordwise panels in the lattice. Between two of "
         f"these heights, the height centre of the lattice is {min(centres):.0f} % to {max(centres):.0f} % of the "
         "reference chord aft of the quarter chord."
     )

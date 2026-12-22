@@ -105,5 +105,5 @@ The wings are rectangular with a NACA 0012 section, on a 32 x 32 mesh (spanwise 
 | 1.5 | -0.11 to +0.12 | +0.07 to +3.58 |
 | 2 | -0.08 to +0.07 | +0.04 to +2.45 |
 
-The table gives the range over unswept wings of aspect ratio 4, 8 and 16 and taper ratio 1 and 0.5, at 2, 4 and 8 deg. The mesh has 32 strips per semi-span, with 8 chordwise panels in the vortex lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
+The table gives the range over unswept wings at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
 <!-- lifting-line-ground:end -->
