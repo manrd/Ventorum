@@ -1111,7 +1111,7 @@ class TorchReference:
                 A = self._normal_matrix(cp_u, n_bc_u, s_a, s_b, s_ate, s_bte, s_wd,
                                         rc2_src, s_group, s_sign, s_col, n_u,
                                         tg_group, tg_rc)
-            if b["fixed_control_points"]:
+            if b["section_rows"]:
                 from ventorum.aero.section_slope import correction_rows
 
                 # Differentiate the section solve even at zero feedback.

@@ -1144,6 +1144,7 @@ def build_reference(
     accum: str = "sequential",
     local_origin: bool = False,
     layout: dict | None = None,
+    section_rows: bool | None = None,
 ) -> tuple[TorchReference, dict]:
     """Build the torch reference model and the base input values.
 
@@ -1158,6 +1159,16 @@ def build_reference(
     layout, or None, makes a new one. A layout is a snapshot of these
     objects: do not use it after an edit of one of them (the gradient
     functions make it and use it in one call).
+
+    The control points of the reference copy follow the rule of the
+    lattice: the fixed control points (three quarters of each panel) when
+    ``lattice.fixed_control_points`` is True, else the control-point shift
+    ``CLAF = a0 / (2 pi)``. *section_rows* sets whether the vortex-lattice
+    system also has the section slope rows of the fixed control points
+    (:mod:`ventorum.aero.section_slope`). None (the default) adds them when
+    the lattice has fixed control points, as the inviscid solve does. The
+    V1 coupling assembles the raw influence matrix at the fixed control
+    points, without these rows, so its gradient passes False.
     """
     import torch
 
@@ -1199,7 +1210,10 @@ def build_reference(
         "device": torch.device(device),
         "dtype": dtype,
         "collocation": collocation,
+        # The control-point rule of the lattice and, separately, the section
+        # slope rows of the system (see the docstring).
         "fixed_control_points": lattice.fixed_control_points,
+        "section_rows": bool(lattice.fixed_control_points if section_rows is None else section_rows),
         "axes": axes,
         "n_strips": n_s,
         "n_panels": n_p,

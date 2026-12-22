@@ -377,7 +377,6 @@ def _prepare_viscous(
             "attack) or the settings (max_iter, tol).")
     lattice = state["lattice"]
     _refuse_fixed_control_points(lattice)
-    assembly = state["assembly_lattice"]
     loads_lattice = state["loads_lattice"]
     production_symmetric = bool(result.symmetry_used)
     surfaces_symmetric = all(bool(sl.is_symmetric) for sl in lattice.surfaces)
@@ -405,7 +404,6 @@ def _prepare_viscous(
                 "that does not solve the coupling equations is not defined.")
         lattice = state["lattice"]
         loads_lattice = state["loads_lattice"]
-        assembly = state["assembly_lattice"]
         n_solves += 1
     _refuse_ground_height_inputs(state, condition, wrt)
     device = _gradient_device(result)
@@ -416,9 +414,15 @@ def _prepare_viscous(
     dispatch = result.details.get("dispatch") or {}
     precision_primal = str(dispatch.get("precision") or result.details.get("precision")
                            or "float64")
-    layout = _reference_layout(ac, st_ref, assembly, symmetric)
-    ref_model, base = build_reference(ac, condition, st_ref, assembly, axes, device, precision,
-                                      symmetric, layout=layout)
+    # The reference copy is built from the production lattice, so it keeps the
+    # control points of the coupling: the fixed points (three quarters of each
+    # panel) when the lattice has them, else the control-point shift. The
+    # coupling assembles the raw influence matrix at these points on the CPU
+    # and the GPU, without the section slope rows of the inviscid fixed-point
+    # solve: the section polar supplies the lift law.
+    layout = _reference_layout(ac, st_ref, lattice, symmetric)
+    ref_model, base = build_reference(ac, condition, st_ref, lattice, axes, device, precision,
+                                      symmetric, layout=layout, section_rows=False)
     # The polar reads of the coupling: the airfoils of the load lattice.
     dtype = _torch_dtype(precision)
     tables, lin = _airfoil_tables(loads_lattice, state["umap"].unknown_panels, device, dtype)
