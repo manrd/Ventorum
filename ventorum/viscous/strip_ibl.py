@@ -222,6 +222,33 @@ class _Strip:
             return None
         return vii.CaseSetup(system, re, ncrit, xtr)
 
+    def in_plane_onset(self, condition):
+        """Return the onset in the section plane of the strip, divided by V_inf [-].
+
+        Without body rates the onset is the free stream. With body rates it
+        is the rotation onset of the steady panel solution at the strip
+        quarter chord (``onset_ratio``). The norm of the result is the
+        in-plane speed ratio of the strip: the layer sees this stream, and
+        its wake recovers to it.
+
+        Parameters
+        ----------
+        condition : FlightCondition
+            Flight condition; ``alpha`` and ``beta`` [rad] give the free
+            stream when the strip has no rotation onset.
+
+        Returns
+        -------
+        numpy.ndarray
+            Onset components along the chord direction and the section
+            normal [-], shape (2,).
+        """
+        if self.onset_ratio is None:
+            return self.axes @ freestream_direction(condition.alpha, condition.beta)
+        # The rotation onset of the steady panel solution at this strip
+        # (quasi-steady, about the moment reference point).
+        return self.axes @ self.onset_ratio
+
     def bind(self, response, subdivisions=1):
         """Map the local response [-] to the layer stations.
 
@@ -296,12 +323,7 @@ class _Strip:
         # adds its new sources. The other strips retain their influence.
         base = field[self.ids] - self.block @ source[self.ids]
         n = self.n_skin
-        if self.onset_ratio is None:
-            direction = self.axes @ freestream_direction(condition.alpha, condition.beta)
-        else:
-            # The rotation onset of the steady panel solution at this strip
-            # (quasi-steady, about the moment reference point).
-            direction = self.axes @ self.onset_ratio
+        direction = self.in_plane_onset(condition)
         alpha = np.degrees(np.arctan2(direction[1], direction[0]))
         axis = self.axes[:, 0]
         speed = np.hypot(*direction)
@@ -611,7 +633,8 @@ def _local_wake_drag(theta, H, ue, chord, speed_ratio):
     ``s V_inf`` the wake recovers to ``s V_inf``. The drag coefficient on
     the free-stream dynamic pressure thus has the factor ``s^2`` and the
     edge speed ratio ``u_e / (s V_inf)``. The V2 layer stores the edge
-    speed divided by V_inf.
+    speed divided by V_inf. The operation order gives the 2D expression of
+    :func:`ventorum.panel2d.vii.case_outputs` bit for bit at ``s = 1``.
 
     Parameters
     ----------
@@ -631,17 +654,22 @@ def _local_wake_drag(theta, H, ue, chord, speed_ratio):
     float
         Profile drag coefficient on the free-stream dynamic pressure [-].
     """
-    return float(2.0 * theta / chord * speed_ratio * speed_ratio
-                 * (ue / speed_ratio) ** (0.5 * (H + 5.0)))
+    return float(2.0 * theta * (ue / speed_ratio) ** (0.5 * (H + 5.0)) / chord
+                 * (speed_ratio * speed_ratio))
 
 
-def _diagnostics(row, setup, result, field):
-    """Report layer data in SI units and retain the wake and resolution checks."""
+def _diagnostics(row, setup, result, field, condition):
+    """Report layer data in SI units and retain the wake and resolution checks.
+
+    The strip profile drag is the Squire and Young (1938) wake drag in the
+    in-plane stream of the strip (:func:`_local_wake_drag` with the speed
+    ratio of :meth:`_Strip.in_plane_onset`), with and without body rates.
+    One rule in both paths keeps the drag continuous at zero rate.
+    """
     data = viscous.row_from_result(setup, result, setup.sys.alpha)
-    if result.converged and row.onset_ratio is not None:
-        # Squire and Young (1938) wake drag in the local stream of the strip.
-        direction = row.axes @ row.onset_ratio
-        speed_ratio = float(np.hypot(*direction))
+    if result.converged:
+        # Squire and Young (1938) wake drag in the in-plane stream of the strip.
+        speed_ratio = float(np.hypot(*row.in_plane_onset(condition)))
         wake = data["wake"]
         drag = _local_wake_drag(float(wake["theta"][-1]), float(wake["H"][-1]),
                                 float(wake["ue"][-1]), row.chord, speed_ratio)
@@ -807,7 +835,7 @@ class _StripCoupling(_PanelCoupling):
                 kutta_state.pop("last", None)
             if "last" not in kutta_state:
                 history.append(np.inf)
-        data = [_diagnostics(row, *layer, field) for row, layer in zip(self.rows, layers)]
+        data = [_diagnostics(row, *layer, field, condition) for row, layer in zip(self.rows, layers)]
         if len(data) != len(self.rows):
             reason = "The pressure Kutta condition did not close."
             data = [dict(wake_join=False, converged=False, reason=reason, Cd=np.nan, Cd_friction=np.nan,
@@ -821,17 +849,19 @@ class _StripCoupling(_PanelCoupling):
         return self.operator.result(condition, source * condition.V_inf, kutta_state.get("last"))
 
     def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance):
-        """Add the Squire-Young profile drag once and keep pressure moments.
+        """Add the Squire-Young profile drag once, with its force and moment.
 
         The strip profile drag follows H. B. Squire and A. D. Young (1938,
-        ARC R&M 1838, eq. 18) in the local stream of each strip (see
-        :func:`_local_wake_drag`). With body rates the profile-drag force
-        along the local onset at the strip quarter chord and its moment
-        about the reference point are added to the totals, with the axes
-        and the moment convention of the V1 panel coupling (Katz and
-        Plotkin 2001, chapter 12, as in
+        ARC R&M 1838, eq. 18) in the in-plane stream of each strip (see
+        :func:`_local_wake_drag`). The profile-drag force of each strip acts
+        at its quarter chord along the local onset (the free stream without
+        body rates). Its moment about the reference point is added to the
+        pressure moments, with the axes and the moment convention of the V1
+        panel coupling (Katz and Plotkin 2001, chapter 12, as in
         :meth:`ventorum.viscous.alpha_correction._PanelCoupling.finish_result`).
-        Without rates the loads are unchanged.
+        The same rule applies with and without body rates, so the loads are
+        continuous at zero rate. Without rates the force is along the drag
+        axis, so it adds to ``CDp`` only, not to ``CL`` or ``CY``.
         """
         data, history, backtracks, separation, kutta, refinement = self.states[id(result.condition)]
         d, totals = result.details, result.totals
@@ -867,26 +897,31 @@ class _StripCoupling(_PanelCoupling):
             sw.Cd_profile = cd[surf.strips]
             for row, cl, cm in zip(full[surf.strips], sw.Cl, sw.Cm_section):
                 row.update(Cl=cl, Cm=cm)
-        if has_rates(result.condition):
-            # Same rule as the V1 panel coupling: the profile force follows
-            # the local onset at the strip quarter chord, with its local
-            # dynamic pressure. Its moment about the reference point uses
-            # the AVL convention (Cl > 0 right wing down, Cm > 0 nose up,
-            # Cn > 0 nose right).
-            condition = result.condition
+        # One rule with and without body rates, as in the V1 panel coupling:
+        # the profile force acts at the strip quarter chord along the local
+        # onset (the free stream without rates). Its moment about the
+        # reference point uses the AVL convention (Cl > 0 right wing down,
+        # Cm > 0 nose up, Cn > 0 nose right).
+        condition = result.condition
+        rates = has_rates(condition)
+        drag_dir = freestream_direction(condition.alpha, condition.beta)
+        profile_direction = drag_dir[None, :]
+        if rates:
             onset = solver._condition_velocity(condition, self.lattice.qc_mid)
             speed = np.linalg.norm(onset, axis=1)
             profile_direction = onset / speed[:, None]
-            # cd is already on the free-stream dynamic pressure (see
-            # _local_wake_drag); the profile force follows the local onset.
-            profile_force = (self.area * cd)[:, None] * profile_direction
-            arm = self.lattice.qc_mid - np.asarray(solver.ref_point, dtype=float)[None, :]
-            moment = np.sum(np.cross(arm, profile_force), axis=0) / aircraft.S_ref
-            totals.Cl -= moment[0] / aircraft.b_ref
-            totals.Cm += moment[1] / aircraft.c_ref
-            totals.Cn -= moment[2] / aircraft.b_ref
-            drag_dir = freestream_direction(condition.alpha, condition.beta)
+        # cd is already on the free-stream dynamic pressure (see
+        # _local_wake_drag), so no local dynamic pressure ratio enters.
+        profile_force = (self.area * cd)[:, None] * profile_direction
+        arm = self.lattice.qc_mid - np.asarray(solver.ref_point, dtype=float)[None, :]
+        moment = np.sum(np.cross(arm, profile_force), axis=0) / aircraft.S_ref
+        totals.Cl -= moment[0] / aircraft.b_ref
+        totals.Cm += moment[1] / aircraft.c_ref
+        totals.Cn -= moment[2] / aircraft.b_ref
+        if rates:
             totals.CDp = float(np.sum(profile_force @ drag_dir) / aircraft.S_ref)
+            # A drag force along the local onset can also have lift and side
+            # components in the wind axes. Without rates both are zero.
             lift_axis = np.array([-np.sin(condition.alpha), 0.0, np.cos(condition.alpha)])
             side_axis = np.cross(lift_axis, drag_dir)
             totals.CL += float(np.sum(profile_force @ lift_axis) / aircraft.S_ref)

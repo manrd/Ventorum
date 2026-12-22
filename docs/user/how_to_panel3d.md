@@ -435,8 +435,11 @@ Body rates. The strip incidence uses the local onset at the strip
 quarter chord, which includes the rotation about the moment reference
 point (quasi-steady). The strip Reynolds number is the chord Reynolds
 number of `V_inf`; the edge speeds carry the local onset. The strip
-profile drag is estimated in the local stream, and its force and moment
-follow the local onset (see the theory page). In free air the section
+profile drag is estimated in the in-plane stream of the strip, and its
+force and moment follow the local onset (see the theory page). Without
+rates the same rule uses the free stream: the profile-drag force acts at
+the strip quarter chords along the free stream, and its moment enters
+`Cl`, `Cm` and `Cn`. The loads are thus continuous at zero rate. In free air the section
 wake follows that onset when it turns away from the chord. In ground
 effect the wake keeps the free-stream direction of the steady wake,
 which does not depend on the rates. With zero rates the results are bit

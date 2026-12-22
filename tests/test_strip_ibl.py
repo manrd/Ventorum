@@ -64,13 +64,17 @@ PIN_RTOL_RATE_RECORDED = 4e-13
 # closed trailing edge, alpha 2 deg, Re 1e6. The free-air path must keep the
 # same operation order. Recorded in the test environment (no machine profile),
 # as tests/conftest.py runs it; a run with the tuner profile of the machine
-# differs in the last bits.
+# differs in the last bits. Cm was recorded again when the unrated path took
+# the moment of the strip profile-drag force (the rule of the rate path and of
+# V1). The change is -5.338e-5: the hand value -0.25 m sin(2 deg) CDp / c_ref
+# of a drag force along the free stream at the strip quarter chords, 0.25 m aft
+# of the moment reference point. All other values stay bit for bit.
 _V2_PIN = {
     "CL": 0.132806758895451,
     "CDi": 0.0012241410672767193,
     "CDp": 0.00611818748819923,
     "CD_total": 0.0073423285554759495,
-    "Cm": -0.02878788940814208,
+    "Cm": -0.028841269824159504,
     "CD_friction": 0.004978230270452027,
     "cp_sum": -8.155700459951214,
     "Cl": [0.12216343737583879, 0.14345008041506324, 0.14345008041506324, 0.12216343737583879],
@@ -334,10 +338,13 @@ def test_blunt_base_drag_is_opt_in(monkeypatch):
     on = solve_strip_ibl(*args, base_drag=True)
     assert off.converged and on.converged
     assert all(row["wake_join"] for row in on.details["strip_ibl"])
-    # The base loss changes the reported drag only.
+    # The base loss changes the reported drag and the moment of the
+    # profile-drag force only: that force acts along the free stream at the
+    # strip quarter chords, 0.25 m aft of the moment reference point.
     assert on.totals.CL == off.totals.CL
     assert on.totals.CDi == off.totals.CDi
-    assert on.totals.Cm == off.totals.Cm
+    assert on.totals.Cm - off.totals.Cm == pytest.approx(
+        -0.25 * np.sin(FLOW.alpha) * (on.totals.CDp - off.totals.CDp), rel=1e-9)
     np.testing.assert_array_equal(on.details["cp"], off.details["cp"])
     assert on.details["CD_friction"] == off.details["CD_friction"]
     assert on.totals.CDp > off.totals.CDp
@@ -517,6 +524,41 @@ def test_squire_young_drag_uses_the_local_stream_speed():
         np.testing.assert_allclose(out["xtr"], out0["xtr"], rtol=0.0, atol=1e-12)
         drag = strip_ibl._local_wake_drag(theta, H, ue, chord, s)
         assert drag == pytest.approx(s * s * out0["Cd"], rel=1e-12, abs=1e-15)
+
+
+#: Bound of the second difference C(+e) - 2 C(0) + C(-e) [-] of the V2 totals
+#: at the body rate e = 1e-6 rad/s. A jump J of a coefficient at zero rate adds
+#: 2 J to it. Measured on the AR 4 wing at 4 deg: at most 6e-14 with one rule;
+#: with the old unrated rule 2.3e-4 (Cm), 5.2e-5 (CDp), 7.1e-5 (Cn) and 1.3e-7
+#: (Cl) at 5 deg of sideslip.
+_CONTINUITY_BOUND = 1e-10
+
+
+@pytest.mark.parametrize("key,beta_deg", [("q", 0.0), ("r", 5.0)])
+def test_profile_drag_rule_is_continuous_at_zero_rate(key, beta_deg):
+    """V2 uses one profile-drag rule with and without body rates.
+
+    The profile-drag force of each strip acts at its quarter chord along the
+    local onset (the free stream without rates), and its moment about the
+    reference point enters Cl, Cm and Cn. The Squire-Young wake of each strip
+    recovers to its in-plane onset speed in both paths. A tiny rate thus
+    moves each total by its smooth rate effect only: the second difference
+    about zero rate is round-off. The old unrated path had no profile moment
+    (a Cm jump of -1.17e-4 at 4 deg) and recovered the wake to V_inf (a CDp
+    jump of +0.39 % and a Cn jump of +3.5e-5 at 5 deg of sideslip). The
+    pitch rate keeps the half mesh and the yaw rate in sideslip keeps the
+    full mesh on all three solves.
+    """
+    grid = replace(GRID, n_panels=2, n_chord=20)
+    flow = replace(FLOW, alpha=np.radians(4.0), beta=np.radians(beta_deg))
+    tiny = 1e-6
+    zero, plus, minus = (_solve(_wing(ar=4), flow=replace(flow, **{key: rate}), settings=grid)
+                         for rate in (0.0, tiny, -tiny))
+    assert zero.converged and plus.converged and minus.converged
+    for name in ("CL", "CDp", "Cl", "Cm", "Cn", "CY"):
+        values = [getattr(r.totals, name) for r in (plus, zero, minus)]
+        second = values[0] - 2.0 * values[1] + values[2]
+        assert abs(second) < _CONTINUITY_BOUND, (name, values)
 
 
 def test_rate_profile_drag_gives_v1_yaw_damping():
@@ -819,7 +861,11 @@ def test_feedback_and_loads():
     panel = d["panel_result"]
     assert np.max(abs(d["cp"] - inv.details["cp"])) > 1e-4
     assert np.max(abs(panel.sigma - inv.details["panel_result"].sigma)) > 1e-5
-    assert (t.CL, t.Cm, t.CDi) == (panel.CL, panel.Cm, panel.CDi_trefftz)
+    assert (t.CL, t.CDi) == (panel.CL, panel.CDi_trefftz)
+    # The strip profile-drag force acts along the free stream at the strip
+    # quarter chords, 0.25 m aft of the moment reference point (the origin),
+    # and adds its moment to the pressure moment: -0.25 sin(alpha) CDp / c_ref.
+    assert t.Cm - panel.Cm == pytest.approx(-0.25 * np.sin(FLOW.alpha) * t.CDp, rel=1e-12)
     assert abs(t.CDi - inv.totals.CDi) > 1e-7
     assert t.CD_total == t.CDi + t.CDp
     assert 0 < d["CD_friction"] < t.CDp
