@@ -267,8 +267,68 @@ def test_covered_parts_end_on_the_skin(profile, sweep):
                     if 0.0 < end < 1.0:
                         point = p + end * (q - p)
                         a, b, _, _, centre = induced._section(body, point[:1])
+                        assert a[0] > 0.0 and b[0] > 0.0
                         skin = np.hypot(point[1] / a[0], (point[2] - centre[0]) / b[0])
                         assert skin == pytest.approx(1.0, abs=1e-9) or point[0] == pytest.approx(1.0, abs=1e-12)
+
+
+# --- ends of the body --------------------------------------------------------
+
+#: Width and height [m] of the end section of a fuselage.
+_ENDS = {"blunt end": (0.3, 0.3), "flat tail": (0.3, 0.0), "rudder post": (0.0, 0.3), "point": (0.0, 0.0)}
+
+
+def _fuselage(end, nose=False):
+    """Return a fuselage with this end section at x = 5 m, or its mirror image with the section at x = -5 m."""
+    x, (width, height) = np.array([-2.0, -1.0, 1.0, 5.0]), _ENDS[end]
+    width, height = np.array([0.0, 1.0, 1.0, width]), np.array([0.0, 1.0, 1.0, height])
+    return SlenderBody(-x[::-1], width[::-1], height[::-1]) if nose else SlenderBody(x, width, height)
+
+
+def _swept_tail(fin, station, chord, sweep, height=0.0):
+    """Return a swept tail plane or fin with the leading edge of its root at (station, 0, height) [m]."""
+    return _wing(1.2, chord, name="Fin" if fin else "Tail", sweep_le=sweep, is_symmetric=not fin,
+                 dihedral=np.pi / 2 if fin else 0.0, position=np.array([station, 0.0, height]))
+
+
+@pytest.mark.parametrize("nose", [False, True])
+@pytest.mark.parametrize("end", _ENDS)
+def test_vortices_through_the_end_of_a_body(end, nose):
+    """A part inside the body stops on a section of the body, not behind its end, and all rows are finite.
+
+    The bound vortices of random swept tail planes and fins leave the body
+    through its end face, a horizontal edge or a vertical edge.
+    """
+    generator, body, through = np.random.default_rng(6), _fuselage(end, nose), 0
+    plane = GroundPlane([0.0, 0.0, 1.0], -2.0)
+    for _ in range(40):
+        fin, height = bool(generator.integers(2)), generator.choice([0.0, 0.05])
+        station, chord, sweep = generator.uniform([4.2, 0.5, 0.1], [4.9, 1.1, 0.8])
+        if nose:
+            station, sweep = -station - chord, sweep * generator.choice([-1.0, 1.0])
+        lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[_swept_tail(fin, station, chord, sweep, height)]),
+                                           _settings(12, 6), vt.FlightCondition())
+        outer = _outer(body, lattice, [True])
+        half_width, half_height = induced._section(body, outer.skin[:, 0])[:2]
+        assert np.all((half_width > 0.0) & (half_height > 0.0))
+        through += np.count_nonzero(np.abs(outer.skin[:, 0]) > 5.0 - 1e-9)
+        assert np.all(np.isfinite(outer.gain)) and np.all(np.isfinite(outer.station))
+        for rows in (induced.direct_rows(outer), induced.image_rows(outer, plane)):
+            assert np.all(np.isfinite(rows.force)) and np.all(np.isfinite(rows.moment))
+    assert through >= 4 or end == "point"
+
+
+@pytest.mark.parametrize("end, fin", [("blunt end", False), ("flat tail", False), ("rudder post", True)])
+def test_tail_through_the_end_of_the_fuselage(end, fin):
+    """The pitching moment of the aircraft is a number for each place, chord and sweep of the tail."""
+    settings, case, wing = _settings(12, 6), vt.FlightCondition(alpha=0.05), _wing(4.0)
+    for station in (4.4, 4.5, 4.7, 4.8):
+        for chord in (0.6, 0.8):
+            for sweep in (25.0, 30.0, 35.0):
+                surfaces = [wing, _swept_tail(fin, station, chord, np.radians(sweep))]
+                result = vt.analyze(vt.Aircraft(surfaces=surfaces, bodies=[_fuselage(end)]), case, settings)
+                assert np.isfinite(result.totals.Cm), (station, chord, sweep)
+                assert result.totals.trust.rating != "UNRELIABLE"
 
 
 # --- complete rows -----------------------------------------------------------

@@ -243,7 +243,8 @@ def _covered(body: SlenderBody, start: np.ndarray, end: np.ndarray) -> np.ndarra
     t0 > t1 marks a segment without such a part. The samples include the
     body stations and the nearest point to the axis, so that a body between
     two uniform samples is found. The method of false position gives the
-    ends to round-off, and bisection does so at an end of the body.
+    ends to round-off. Bisection does so at an end of the body, and the part
+    then stops inside the body: each end is at a station with a section.
     """
     cut = np.tile([1.0, 0.0], (len(start), 1))
     centre = np.zeros(1) if body.centerline_z is None else body.centerline_z
@@ -290,7 +291,8 @@ def _covered(body: SlenderBody, start: np.ndarray, end: np.ndarray) -> np.ndarra
         below = np.where(inside, value, np.where(before > 0.0, 0.5 * below, below))
         inner, outer = np.where(inside, guess, inner), np.where(inside, outer, guess)
         before = np.where(inside, -1.0, 1.0)
-    cut[near[hit[row]], side] = last
+    # At an end of the body, keep the last point inside: behind the end there is no section to go around.
+    cut[near[hit[row]], side] = np.where(np.isinf(above), inner, last)
     return cut
 
 
