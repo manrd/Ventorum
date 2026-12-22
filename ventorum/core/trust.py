@@ -468,11 +468,22 @@ _PANEL3D_BODY_POTENTIAL_FLOW_NOTE = (
 #: panel size; the script derives and checks this value.
 _PANEL3D_BODY_GAP_RATIO = 1.0
 
+#: Range [%] of the change of the body component Cm between the two mesh
+#: levels of validation/panel3d_body_gap.py at its smallest measured gaps:
+#: the floor of the smallest and the ceiling of the largest magnitude. The
+#: script derives and checks it. The rule of the note stays on the total
+#: lift (owner rule); the note states this range because the body component
+#: loads change most at small gaps.
+_PANEL3D_BODY_GAP_CM_PERCENT = (6, 10)
+
 #: Trust note of a 3D panel result with bodies when the wing-body gap is small [-].
 _PANEL3D_BODY_GAP_NOTE = (
     "Small wing-body gap: the smallest wing-body gap is {ratio:.3g} local panel sizes "
     "(below {threshold:g}). The result depends on the mesh at this gap: refine the wing "
-    "and body meshes and compare."
+    "and body meshes and compare. The body component loads change most: at the smallest "
+    "measured gaps the body Cm changed by "
+    f"{_PANEL3D_BODY_GAP_CM_PERCENT[0]} to {_PANEL3D_BODY_GAP_CM_PERCENT[1]} % between two wing "
+    "meshes (validation/panel3d_body_gap.py)."
 )
 
 #: Dihedral root thickness scaling trust warning [-].

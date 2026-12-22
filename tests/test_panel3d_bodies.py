@@ -1520,6 +1520,36 @@ def test_body_gap_threshold_script_derives_the_threshold_from_the_measurement():
     ) is None
 
 
+def test_body_gap_script_derives_the_body_cm_range_at_the_smallest_gaps():
+    """The gap script states the body Cm change of the smallest measured gaps as a whole-percent range."""
+    from validation import panel3d_body_gap
+
+    rows = []
+    for gap, change in ((0.02, -0.0986), (0.03, -0.0645), (0.06, -0.020), (0.5, 0.004)):
+        rows.append({
+            "gap": gap,
+            "results": {
+                8: {"ratio": 5.0 * gap, "CL": 1.0, "body_Cm": 0.08},
+                16: {"ratio": 8.0 * gap, "CL": 1.0, "body_Cm": 0.08 * (1.0 + change)},
+            },
+        })
+    assert panel3d_body_gap.SMALLEST_GAPS == 2
+    assert panel3d_body_gap.derive_body_cm_range(rows, (8, 16)) == (6, 10)
+    assert panel3d_body_gap.derive_body_cm_range(list(reversed(rows)), (8, 16)) == (6, 10)
+
+
+@pytest.mark.slow
+def test_body_gap_note_range_matches_the_measurement():
+    """The body Cm range of the small-gap note matches the measurement of the gap script."""
+    from validation import panel3d_body_gap
+
+    from ventorum.core import trust as trust_module
+
+    rows = panel3d_body_gap.measure(panel3d_body_gap.DEFAULT_LEVELS, panel3d_body_gap.DEFAULT_GAPS_M)
+    derived = panel3d_body_gap.derive_body_cm_range(rows, panel3d_body_gap.DEFAULT_LEVELS)
+    assert derived == tuple(trust_module._PANEL3D_BODY_GAP_CM_PERCENT)
+
+
 def test_small_wing_body_gap_note_says_the_result_depends_on_the_mesh():
     """A clear wing-body gap below the threshold solves and gets a note without a penalty."""
     from ventorum.core import trust as trust_module
@@ -1537,6 +1567,11 @@ def test_small_wing_body_gap_note_says_the_result_depends_on_the_mesh():
     note = close_notes[0]
     assert "result depends on the mesh at this gap" in note
     assert "body mesh" in note
+    # The note says that the body component loads change most, with the measured range.
+    lo, hi = trust_module._PANEL3D_BODY_GAP_CM_PERCENT
+    assert "body component loads change most" in note
+    assert f"body Cm changed by {lo} to {hi} %" in note
+    assert "validation/panel3d_body_gap.py" in note
     assert note in close.totals.trust.warnings
     ratio = float(close.details["mesh_stats"]["wing_body_gap_ratio"])
     assert ratio < threshold
