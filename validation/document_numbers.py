@@ -420,6 +420,85 @@ def relaxed_wake_sections() -> dict[str, str]:
     return {"relaxed-wake-flap": flap, "relaxed-wake-length": free_length, "relaxed-wake-clearance": clearance}
 
 
+def _body_mesh_sections() -> dict[str, str]:
+    """Return the measured default body mesh sentences [-]: the Munk error and the mesh penalty."""
+    from validation.panel3d_body_mesh import measure_spheroids
+
+    from ventorum.core.trust import panel3d_body_checks
+
+    rows = measure_spheroids()
+    f_lo = min(row["fineness"] for row in rows)
+    f_hi = max(row["fineness"] for row in rows)
+    errors = [row["error"] for row in rows]
+    # The body_resolution penalty of each default spheroid mesh, from the trust rule itself.
+    penalties = [
+        panel3d_body_checks({"body_meshes": [{
+            "name": "Spheroid", "n_rings": 32, "n_circ": 32, "profile": "spheroid",
+            "volume_error": row["volume_error"],
+        }]})[0]["body_resolution"]
+        for row in rows
+    ]
+    return {
+        "body-mesh-default": (
+            f"At the default 32 x 32 body mesh counts, the Munk moment error of spheroid bodies "
+            f"from fineness {f_lo:g} to {f_hi:g} ranges from {100.0 * min(errors):+.2f} % to "
+            f"{100.0 * max(errors):+.2f} % against the exact Lamb value "
+            "(validation/panel3d_body_mesh.py)."
+        ),
+        "body-mesh-penalty": (
+            f"The graded body mesh rule gives these default spheroid meshes the penalty "
+            f"{min(penalties):.3f} to {max(penalties):.3f} (factor `body_resolution`). The factor also "
+            "acts on a wing with bodies: it enters the sum of the cap penalties, so where the cap sets "
+            "the score (for example in ground effect, where the ground proximity penalty lowers the cap), "
+            "the penalty of a default spheroid fuselage lowers the score of a wing with bodies by up to "
+            "this value, and a rating near a band limit can drop one band. Where the calibrated error "
+            "model sets the score (usually in free air), the penalty does not change the score."
+        ),
+    }
+
+
+def _body_gap_threshold() -> str:
+    """Return the small wing-body gap threshold sentence [-]."""
+    from ventorum.core import trust
+
+    threshold = float(trust._PANEL3D_BODY_GAP_RATIO)
+    return (
+        f"The small wing-body gap trust note applies below {threshold:.1f} local panel size(s) "
+        "(derived by validation/panel3d_body_gap.py from the measured mesh-pair spread)."
+    )
+
+
+def _body_trust_rules() -> str:
+    """Return the sentence of the body trust rule numbers [-] from the code constants."""
+    from ventorum.core import trust
+    from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS
+
+    factors = ", ".join(f"{profile} {value:.2f}" for profile, value in sorted(trust._PANEL3D_BODY_VOLUME_FACTOR.items()))
+    ground_lo, ground_hi = trust._PANEL3D_BODY_GROUND_BIAS_PERCENT
+    cm_lo, cm_hi = trust._PANEL3D_BODY_GAP_CM_PERCENT
+    warn, lower, low = trust._PANEL3D_BODY_INCIDENCE_DEG
+    force_warn, force_strong = trust._PANEL3D_BODY_FORCE_LEVELS
+    return (
+        f"The body mesh settings refuse fewer than {BODY_MIN_N_RINGS} axial base intervals "
+        f"(`panel_body_n_rings`) and fewer than {BODY_MIN_N_CIRC} circumferential panels "
+        "(`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the "
+        f"volume factor of the body profile ({factors}) times the error of the enclosed volume of "
+        "the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a "
+        "body alone measures the pressure drag on q times the largest body section area: it gives the "
+        f"warning penalty above {force_warn:g} and the strong penalty above {force_strong:g} "
+        "(validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
+        f"gets the penalty {trust._PANEL3D_PENALTY_BODY_BLUNT_END:.2f} (factor `body_blunt_end`). A body "
+        f"alone in ground effect gets at least the ground penalty {trust._PANEL3D_PENALTY_BODY_GROUND:.2f} "
+        f"and the note that the ground suction force of the default body mesh was {ground_lo} to "
+        f"{ground_hi} % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing "
+        "with bodies in ground effect gets the note only. A body "
+        f"at an incidence of {warn:.1f} deg or more gets a warning; from {lower:.1f} deg the rating "
+        f"is one band lower, and from {low:.1f} deg it is also at most LOW. At the smallest measured "
+        f"wing-body gaps the body Cm changed by {cm_lo} to {cm_hi} % between two wing meshes "
+        "(validation/panel3d_body_gap.py)."
+    )
+
+
 def _load_ground_spread():
     """Load the ground-spread measurement script from validation."""
     path = ROOT / "validation" / "panel3d_ground_spread.py"
@@ -471,6 +550,9 @@ def measurements() -> dict[str, str]:
         "span-convergence": _span_convergence(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
+        "body-gap-threshold": _body_gap_threshold(),
+        **_body_mesh_sections(),
+        "body-trust-rules": _body_trust_rules(),
         "ground-spread": _ground_spread(),
     }
 

@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import platform
 import types
 import warnings
 
 import numpy as np
 import pytest
+
+from parity_platform import on_recording_platform
 
 import ventorum as vt
 from ventorum.aero.polar_table import PolarTable
@@ -111,7 +115,7 @@ def test_check_gradients_alpha_vlm() -> None:
     """The V1 gradient of the vortex lattice matches finite differences."""
     out = vt.check_gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                              vlm_settings(), outputs=("CL", "CD", "Cm"), wrt=("alpha",),
-                             coupling="v1", polars=make_stalling_polar(), tol=1e-12)
+                             coupling="v1", polars=make_slope_polar(), tol=1e-12)
     assert out["pass"], out["reasons"]
 
 
@@ -120,7 +124,7 @@ def test_check_gradients_beta_vlm() -> None:
     """The V1 gradient of a sideslip matches finite differences."""
     out = vt.check_gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                              vlm_settings(), outputs=("CL", "CY", "Cm"), wrt=("beta",),
-                             coupling="v1", polars=make_stalling_polar(), tol=1e-12)
+                             coupling="v1", polars=make_slope_polar(), tol=1e-12)
     assert out["pass"], out["reasons"]
 
 
@@ -130,7 +134,7 @@ def test_check_gradients_ground_effect() -> None:
     condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=2.0)
     out = vt.check_gradients(make_wing(), condition, vlm_settings(),
                              outputs=("CL", "CD"), wrt=("h",),
-                             coupling="v1", polars=make_stalling_polar(), tol=1e-12)
+                             coupling="v1", polars=make_slope_polar(), tol=1e-12)
     assert out["pass"], out["reasons"]
 
 
@@ -140,8 +144,35 @@ def test_check_gradients_lifting_line() -> None:
     settings = SolverSettings(solver_type="linear", n_panels=12, n_chord=2)
     out = vt.check_gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                              settings, outputs=("CL", "CD", "Cm"), wrt=("alpha",),
-                             coupling="v1", polars=make_stalling_polar(), tol=1e-12)
+                             coupling="v1", polars=make_slope_polar(), tol=1e-12)
     assert out["pass"], out["reasons"]
+
+
+def test_coupling_gradient_slope_5_5_matches_central_differences() -> None:
+    """The default run checks the coupling terms of the V1 adjoint with a slope-5.5 polar.
+
+    The attached slope 2 pi of the slow check tests equals the section slope,
+    so the coupling terms nearly vanish and a broken coupling adjoint can pass
+    them. This fast test uses the slope 5.5 polar, where the coupling terms are
+    measurable, and is not marked slow, so the default test run sees a broken
+    coupling adjoint.
+    """
+    wing = make_wing()
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    settings = vlm_settings()
+    polar = make_slope_polar()
+    outputs = ("CL", "CD", "Cm")
+    gradient = vt.gradients(wing, condition, settings, outputs=outputs, wrt=("alpha",),
+                            coupling="v1", polars=polar, tol=1e-13)
+    step = 1e-5
+    plus = solve_viscous(wing, dataclasses.replace(condition, alpha=condition.alpha + step),
+                         settings, polar, model="vlm", tol=1e-13)
+    minus = solve_viscous(wing, dataclasses.replace(condition, alpha=condition.alpha - step),
+                          settings, polar, model="vlm", tol=1e-13)
+    up, down = output_scalars(plus), output_scalars(minus)
+    difference = {name: (up[name] - down[name]) / (2.0 * step) for name in outputs}
+    adjoint = {name: gradient.jacobian[name]["alpha"] for name in outputs}
+    assert_close_to_differences("slope 5.5", difference, adjoint, outputs)
 
 
 def test_table_end_gives_a_one_sided_note() -> None:
@@ -161,6 +192,16 @@ def test_post_stall_gives_a_branch_note() -> None:
     result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
                           wrt=("alpha",), coupling="v1", polars=make_stalling_polar())
     assert any("Post-stall" in note or "branch" in note for note in result.notes)
+
+
+def test_post_stall_note_names_another_close_root_from_a_nearby_cold_solve() -> None:
+    """The post-stall note says a nearby cold solve can return another close root."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(12.0))
+    result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                          wrt=("alpha",), coupling="v1", polars=make_stalling_polar())
+    note = next(n for n in result.notes if n.startswith("Post-stall"))
+    assert "nearby cold solve can return another close root" in note
+    assert "need not be differentiable there" in note
 
 
 @pytest.mark.parametrize("kwargs, text", [
@@ -254,11 +295,120 @@ def test_docs_state_the_float32_comparison_threshold() -> None:
     assert "above the threshold of" not in doc
 
 
+def test_docs_write_the_rate_onset_with_the_sign_of_the_code() -> None:
+    """The V1 text writes the local strip onset with body rates as the code computes it.
+
+    The theory page defines Omega = (-p, q, -r) [rad/s] in the geometry axes and
+    the onset U(x) = V_inf d - Omega x (x - x_ref). The V1 sections of both
+    pages must write the strip onset with the same sign, and
+    ``rotation_velocity`` must give -Omega x (x - x_ref) [m/s].
+    """
+    from pathlib import Path
+
+    from ventorum.aero.system import rotation_vector, rotation_velocity
+
+    root = Path(__file__).resolve().parents[1]
+    formula = "V_inf d(alpha, beta) - Omega x (x_qc - x_ref)"
+    for name in ("theory/gradients.md", "user/how_to_gradients.md"):
+        text = " ".join((root / "docs" / name).read_text(
+            encoding="utf-8").split()).replace("`", "")
+        assert formula in text, name
+        assert "Omega = (-p, q, -r)" in text, name
+        assert "omega x (r_s - r_ref)" not in text, name
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), p=0.8, q=0.4, r=0.3)
+    points = np.array([[0.25, 3.0, 0.1], [0.5, -2.0, -0.2]])
+    x_ref = np.array([0.3, 0.0, 0.1])
+    omega = rotation_vector(condition)
+    assert np.array_equal(omega, [-0.8, 0.4, -0.3])
+    expected = -np.cross(omega, points - x_ref)
+    assert np.allclose(rotation_velocity(condition, points, x_ref), expected, rtol=0.0, atol=1e-15)
+
+
 def test_polars_are_required() -> None:
     """The V1 dispatch needs the section polars."""
     with pytest.raises(ValueError, match="polars"):
         vt.gradients(make_wing(), FlightCondition(V_inf=40.0, alpha=np.radians(5.0)),
                      vlm_settings(), outputs=("CL",), wrt=("alpha",), coupling="v1")
+
+
+def test_polars_without_coupling_raise_value_error() -> None:
+    """A polar given without a coupling raises a clear ValueError instead of being ignored."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    polar = make_stalling_polar()
+    with pytest.raises(ValueError, match="polars") as info:
+        vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",),
+                     polars=polar)
+    message = str(info.value)
+    assert "coupling" in message
+    assert "ignored" in message
+    with pytest.raises(ValueError, match="polars"):
+        vt.check_gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                           wrt=("alpha",), polars=polar)
+
+
+@pytest.mark.parametrize("keyword, value", [
+    ("decambering", "moment_only"),
+    ("max_iter", 10),
+    ("tol", 1e-12),
+    ("relaxation", 0.5),
+])
+def test_coupling_settings_without_coupling_raise_value_error(keyword: str, value: object) -> None:
+    """A V1 coupling setting other than its default without a coupling raises ValueError.
+
+    The inviscid path does not use decambering, max_iter, tol and
+    relaxation, so such a value would be ignored without a message (for
+    example tol=1e-12 given to check_gradients as a comparison tolerance).
+    """
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    with pytest.raises(ValueError, match=f"'{keyword}'") as info:
+        vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",),
+                     **{keyword: value})
+    message = str(info.value)
+    assert "coupling='v1'" in message
+    assert "ignored" in message
+    with pytest.raises(ValueError, match=f"'{keyword}'"):
+        vt.check_gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                           wrt=("alpha",), **{keyword: value})
+
+
+def test_coupling_settings_without_coupling_are_named_together() -> None:
+    """One message names every V1 keyword that a call without a coupling would ignore."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    with pytest.raises(ValueError) as info:
+        vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",),
+                     polars=make_stalling_polar(), tol=1e-12, relaxation=0.5)
+    message = str(info.value)
+    for keyword in ("'polars'", "'tol'", "'relaxation'"):
+        assert keyword in message
+    assert "'max_iter'" not in message and "'decambering'" not in message
+    assert "ignored" in message
+
+
+def test_coupling_settings_at_their_defaults_are_accepted_without_coupling() -> None:
+    """The default values of the V1 coupling settings, given explicitly, keep the inviscid call valid."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    plain = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",))
+    explicit = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",),
+                            decambering="one_variable", max_iter=50, tol=1e-6, relaxation=1.0)
+    assert explicit.jacobian["CL"]["alpha"] == plain.jacobian["CL"]["alpha"]
+
+
+def test_coupling_setting_defaults_agree_with_the_refusal() -> None:
+    """gradients and check_gradients have the defaults that the refusal compares with.
+
+    check_gradients passes its V1 settings to gradients, so a default of
+    check_gradients that differs from the refused default would make every
+    inviscid check raise ValueError.
+    """
+    import inspect
+
+    from ventorum.sensitivity.adjoint import _V1_SETTING_DEFAULTS
+
+    for function in (vt.gradients, vt.check_gradients):
+        parameters = inspect.signature(function).parameters
+        for name, default in _V1_SETTING_DEFAULTS.items():
+            assert parameters[name].default == default, (function.__name__, name)
+        assert parameters["polars"].default is None
 
 
 def tapered_swept_wing() -> LiftingSurface:
@@ -307,6 +457,334 @@ def assert_close_to_differences(label: str, difference: dict[str, float],
         adj = float(adjoint[name])
         scale = max(abs(fd), abs(adj), 1.0)
         assert abs(adj - fd) <= rtol * scale, (label, name, adj, fd)
+
+
+#: Platform key of the pinned no-rate V1 gradients (see ``tests/parity_platform.py``).
+_GRADIENT_PIN_PLATFORM = {
+    "platform": "win32", "machine": "amd64", "python": "3.12",
+    "numpy": "2.5", "scipy": "1.18", "numba": "0.68",
+    "blas": "scipy-openblas 0.3.34.0.0", "isa": "avx2",
+}
+
+#: Library and CPU facts of the pinned no-rate V1 gradients that the platform
+#: key does not hold:
+#:
+#: * ``openblas_core``: the kernel set that OpenBLAS selects for the CPU
+#:   (``OPENBLAS_CORETYPE`` can force another one). The core type Sandybridge
+#:   instead of Haswell changes 10 of the 28 values on this platform.
+#: * ``torch``: the PyTorch minor version. The adjoint solves run in PyTorch,
+#:   with the MKL build of PyTorch. MKL with SSE4.2 instructions instead of
+#:   AVX2 changes 5 of the 28 values on this platform.
+#: * ``cpu_vendor``: MKL selects its code path for the CPU, and the pinned
+#:   bits come from an Intel CPU. OpenBLAS also selects the core type Haswell
+#:   for an AMD Zen 2 CPU, so the core type does not show the vendor.
+_GRADIENT_PIN_FACTS = {"openblas_core": "Haswell", "torch": "2.6", "cpu_vendor": "GenuineIntel"}
+
+#: Environment variables that force another MKL code path than the one MKL
+#: selects for the CPU. The pinned bits need the selected path.
+_MKL_PATH_VARIABLES = ("MKL_ENABLE_INSTRUCTIONS", "MKL_CBWR", "MKL_DEBUG_CPU_TYPE")
+
+#: PyTorch thread counts that give the pinned bits under these conditions.
+#: Measured with 1, 2, 3 and 4 threads (the same count for Numba, OpenMP, MKL
+#: and OpenBLAS): 2, 3 and 4 threads give the pinned bits, and 1 thread
+#: changes four values (see ``GRADIENT_PIN_RTOL``). One Numba thread or one
+#: OpenBLAS thread does not change the bits; one PyTorch thread does, also
+#: when it is set with ``torch.set_num_threads``.
+_GRADIENT_PIN_THREADS = (2, 3, 4)
+
+#: Relative tolerance of the pinned no-rate V1 gradients [-] away from the
+#: recording conditions (another platform, other library or CPU facts, or
+#: another PyTorch thread count). The measured largest changes against the
+#: pinned values are:
+#:
+#: * 1 PyTorch thread: 3.9e-15 (21 ulp of dCn/dalpha = 1.2e-3, a small
+#:   derivative; three other values change by 1 or 2 ulp);
+#: * the OpenBLAS core type Sandybridge: 1.8e-15; MKL with SSE4.2
+#:   instructions: 7.8e-16;
+#: * emulated older CPUs (OpenBLAS core type Sandybridge or Prescott, MKL
+#:   with SSE4.2 instructions, Numba for a generic CPU, PyTorch without AVX,
+#:   also with the FMA3 paths of the C math library and of NumPy off) with 1,
+#:   2 and 4 threads: 2.8e-15 (15 ulp of dCn/dalpha);
+#: * a second Windows machine (AMD Zen 2 CPU, another OpenBLAS build,
+#:   PyTorch 2.15) with 1, 2 and 4 threads: 5.7e-15 (31 ulp of dCn/dalpha;
+#:   8 or 9 values change).
+#:
+#: Five times the largest measured change is 2.9e-14. All these runs keep
+#: the compiler and the C math library of Windows, and the Linux CI runners
+#: change them too. Thus the bound has a larger margin: 1e-13, 17 times the
+#: largest measured change and the bound of the free-air V2 pins on another
+#: platform (``tests/test_strip_ibl.py``). A changed method stays above the
+#: bound: a ten times larger step of the section differences (1e-5 instead
+#: of 1e-6) changes 10 of the 28 values by 3.0e-14 to 5.5e-11, and 9 of them
+#: by more than 1e-13. The four values that are zero by construction (the
+#: moment about an axis does not change with the reference coordinate along
+#: that axis) are exact zeros in all these runs, so the bound keeps them
+#: exact.
+GRADIENT_PIN_RTOL = 1e-13
+
+
+def _gradient_pin_facts() -> dict[str, str]:
+    """Return the OpenBLAS core types, the PyTorch minor version and the CPU vendor of this process."""
+    import torch
+    from threadpoolctl import threadpool_info
+
+    cores = sorted({str(info.get("architecture")) for info in threadpool_info()
+                    if info.get("internal_api") == "openblas"})
+    processor = platform.processor()
+    vendor = next((name for name in ("GenuineIntel", "AuthenticAMD") if name in processor), "other")
+    return {"openblas_core": ",".join(cores), "torch": ".".join(torch.__version__.split(".")[:2]),
+            "cpu_vendor": vendor}
+
+
+def _gradient_pin_is_exact() -> bool:
+    """Return True under the recording conditions of the pinned no-rate V1 gradients."""
+    import torch
+
+    return (on_recording_platform(_GRADIENT_PIN_PLATFORM)
+            and _gradient_pin_facts() == _GRADIENT_PIN_FACTS
+            and not any(os.environ.get(name) for name in _MKL_PATH_VARIABLES)
+            and torch.get_num_threads() in _GRADIENT_PIN_THREADS)
+
+
+def test_v1_gradients_without_rates_stay_bit_identical() -> None:
+    """Pin the V1 gradients without body rates to the base commit.
+
+    The reference-point term of the correction column is added only with body
+    rates, and the Reynolds refusal for alpha, beta and the reference point
+    applies only with body rates. The no-rate gradients, in free air and in
+    ground effect, and a Reynolds-varying table without rates must stay the
+    same.
+
+    The values are the same bits under the recording conditions: the platform
+    key ``_GRADIENT_PIN_PLATFORM``, the library and CPU facts
+    ``_GRADIENT_PIN_FACTS`` and a PyTorch thread count in
+    ``_GRADIENT_PIN_THREADS``. Elsewhere the last bits change with the CPU,
+    the libraries and the thread count, and the values must agree to the
+    measured bound ``GRADIENT_PIN_RTOL``.
+    """
+    from ventorum import gpu
+
+    exact = _gradient_pin_is_exact()
+
+    def check(got: object, want: float) -> None:
+        value = float(got)
+        if exact:
+            assert value == want, (value, want)
+        else:
+            assert value == pytest.approx(want, rel=GRADIENT_PIN_RTOL, abs=0.0), (value, want)
+
+    old_dev, old_prec = gpu.get_device(), gpu.get_precision()
+    gpu.set_device("cpu")
+    gpu.set_precision("float64")
+    try:
+        wing = make_wing()
+        aircraft = Aircraft(name="AC", surfaces=[wing], ref_point=np.array([0.3, 0.0, 0.1]))
+        aircraft.compute_reference_values()
+        condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(2.0))
+        polar = make_slope_polar()
+        outputs = ("CL", "CD", "Cm", "Cl", "Cn")
+        g = vt.gradients(aircraft, condition, vlm_settings(), outputs=outputs,
+                         wrt=("alpha", "beta", "V_inf", "rho", "reference"), coupling="v1",
+                         polars=polar, tol=1e-13)
+        check(g.jacobian["CL"]["alpha"], 4.1147749806121094)
+        check(g.jacobian["CL"]["beta"], -0.025670791154930254)
+        check(g.jacobian["Cm"]["alpha"], 0.24955637445589682)
+        check(g.jacobian["Cl"]["beta"], -0.009745238491251251)
+        check(g.jacobian["Cn"]["alpha"], 0.0011692672088692883)
+        ref = g.jacobian["Cm"]["reference"]
+        check(ref["S_ref"], 0.010191085882896252)
+        check(ref["c_ref"], 0.08152868706317001)
+        for got, want in zip(ref["ref_point"], [0.3597340917407833, 0.0, 0.016058234299912495],
+                             strict=True):
+            check(got, want)
+
+        llt = SolverSettings(solver_type="linear", n_panels=12)
+        l = vt.gradients(aircraft, condition, llt, outputs=outputs,
+                         wrt=("alpha", "beta", "reference"), coupling="v1",
+                         polars=polar, tol=1e-13)
+        check(l.jacobian["CL"]["alpha"], 4.09679250633546)
+        check(l.jacobian["CL"]["beta"], -0.016786985489929476)
+        lref = l.jacobian["Cm"]["reference"]
+        check(lref["S_ref"], 0.010460334444225904)
+        check(lref["c_ref"], 0.08368267555380723)
+        for got, want in zip(lref["ref_point"], [0.3583458371758043, 0.0, 0.015993123410028433],
+                             strict=True):
+            check(got, want)
+
+        ground = dataclasses.replace(condition, h=2.0)
+        gl = vt.gradients(aircraft, ground, llt, outputs=outputs,
+                          wrt=("alpha", "beta", "V_inf", "rho", "h", "reference"), coupling="v1",
+                          polars=polar, tol=1e-13)
+        check(gl.jacobian["CL"]["alpha"], 4.22618062257364)
+        check(gl.jacobian["CL"]["h"], -0.010207251185235437)
+        glref = gl.jacobian["Cm"]["reference"]
+        check(glref["S_ref"], 0.010359956014402164)
+        for got, want in zip(glref["ref_point"], [0.37315273759489104, 0.0, 0.018672550113371784],
+                             strict=True):
+            check(got, want)
+
+        table = make_polar_table(re_axis=True)
+        t = vt.gradients(aircraft, condition, vlm_settings(), outputs=outputs,
+                         wrt=("alpha", "beta", "reference"), coupling="v1",
+                         polars=table, tol=1e-13)
+        check(t.jacobian["CL"]["alpha"], 4.691043746124897)
+        check(t.jacobian["Cl"]["beta"], -0.011483846274124496)
+        tref = t.jacobian["Cl"]["reference"]
+        for got, want in zip(tref["ref_point"], [0.0, 0.05130698599547497, 4.935585214495958e-05],
+                             strict=True):
+            check(got, want)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+
+
+@pytest.mark.parametrize(
+    "label, settings, condition, slope, model",
+    [
+        ("vlm_free", vlm_settings(),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), q=0.5), 5.5, "vlm"),
+        ("vlm_ground", vlm_settings(),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=0.8, r=0.4, h=2.0), 5.5, "vlm"),
+        ("llt_free", SolverSettings(solver_type="linear", n_panels=12),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=0.8, q=0.4, r=0.3), 5.5, "llt"),
+        ("llt_ground", SolverSettings(solver_type="linear", n_panels=12),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, r=0.5, h=2.0), 4.0, "llt"),
+        # p, q and r together, for both models in free air and in ground effect.
+        ("vlm_free_pqr", SolverSettings(solver_type="vlm", n_panels=12, n_chord=2),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, q=0.5, r=0.5), 5.5, "vlm"),
+        ("vlm_ground_pqr", SolverSettings(solver_type="vlm", n_panels=12, n_chord=2),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, q=0.5, r=0.5, h=2.0), 5.5, "vlm"),
+        ("llt_free_pqr", SolverSettings(solver_type="linear", n_panels=12, n_chord=2),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, q=0.5, r=0.5), 5.5, "llt"),
+        ("llt_ground_pqr", SolverSettings(solver_type="linear", n_panels=12, n_chord=2),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, q=0.5, r=0.5, h=2.0), 5.5, "llt"),
+    ],
+    ids=["vlm_free", "vlm_ground", "llt_free", "llt_ground",
+         "vlm_free_pqr", "vlm_ground_pqr", "llt_free_pqr", "llt_ground_pqr"],
+)
+def test_reference_point_gradients_with_body_rates_match_central_differences(
+        label: str, settings: SolverSettings, condition: FlightCondition, slope: float,
+        model: str) -> None:
+    """With body rates the reference-point gradient includes the rotation centre of B.
+
+    The local onset of each strip is V_inf d(alpha, beta) - Omega x (x_qc - x_ref)
+    at its quarter-chord point x_qc, with Omega = (-p, q, -r) [rad/s] in the
+    geometry axes, so it changes with the moment reference point x_ref. The
+    correction column B is linear in that onset, so its dependence on the
+    reference point enters the coupling adjoint as a new central-difference
+    term. Without it dCL/dref_point_z is 9 percent wrong for the vortex
+    lattice and 1.7 to 2.4 percent for the lifting line in ground effect
+    (slope other than 2 pi). The cases cover the vortex lattice and the
+    lifting line, in free air and in ground effect, with q alone, p and r
+    together, and p, q and r together. Central differences of solve_viscous
+    (step 1e-5 c_ref) check the five outputs at 1e-8 in float64.
+    """
+    from ventorum import gpu
+
+    old_dev, old_prec = gpu.get_device(), gpu.get_precision()
+    gpu.set_device("cpu")
+    gpu.set_precision("float64")
+    try:
+        wing = make_wing()
+        aircraft = Aircraft(name="SingleWing", surfaces=[wing])
+        aircraft.compute_reference_values()
+        polar = make_slope_polar(slope)
+        outputs = ("CL", "CD", "Cm", "Cl", "Cn")
+        gradient = vt.gradients(aircraft, condition, settings, outputs=outputs,
+                                wrt=("reference",), coupling="v1", polars=polar, tol=1e-13)
+        ref_point = np.asarray(aircraft.moment_reference(), dtype=float)
+        step = 1e-5 * float(aircraft.c_ref)
+        for k in range(3):
+            def solve_at(value: float, kk: int = k) -> dict[str, float]:
+                ac = aircraft.clone()
+                point = ref_point.copy()
+                point[kk] = value
+                ac.ref_point = point
+                return output_scalars(solve_viscous(ac, condition, settings, polar,
+                                                    model=model, tol=1e-13))
+
+            plus = solve_at(ref_point[k] + step)
+            minus = solve_at(ref_point[k] - step)
+            for name in outputs:
+                fd = (plus[name] - minus[name]) / (2.0 * step)
+                adj = float(np.asarray(
+                    gradient.jacobian[name]["reference"]["ref_point"]).reshape(3)[k])
+                scale = max(abs(fd), abs(adj), 1e-3)
+                assert abs(adj - fd) <= 1e-8 * scale, (label, k, name, adj, fd)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+
+
+@pytest.mark.parametrize("solver_type", ["vlm", "linear"])
+@pytest.mark.parametrize("polars_kind", ["table", "source"])
+@pytest.mark.parametrize("input_name", ["alpha", "beta", "reference"])
+def test_reynolds_varying_polar_with_body_rates_refuses_alpha_beta_reference(
+        solver_type: str, polars_kind: str, input_name: str) -> None:
+    """With body rates a Reynolds-varying polar refuses alpha, beta and reference.
+
+    The strip Reynolds number uses the local onset speed
+    |V_inf d(alpha, beta) - Omega x (x_qc - x_ref)| at the quarter-chord point
+    x_qc of the strip, with Omega = (-p, q, -r) [rad/s] in the geometry axes.
+    It depends on alpha, beta and the moment reference point x_ref. The V1
+    adjoint freezes the polar selection at the converged state, so the
+    gradient would miss that dependence.
+    """
+    if polars_kind == "table":
+        polars = make_polar_table(re_axis=True)
+        wing = make_wing()
+    else:
+        polars = _StubPolarSource()
+        wing = make_source_wing()
+    settings = vlm_settings() if solver_type == "vlm" else SolverSettings(
+        solver_type="linear", n_panels=12)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                                p=1.0)
+    with pytest.raises(GradientScopeError, match="Reynolds") as info:
+        vt.gradients(wing, condition, settings, outputs=("CL",), wrt=(input_name,),
+                     coupling="v1", polars=polars)
+    message = str(info.value)
+    assert input_name in message
+    assert "body rates" in message
+    assert "local onset speed" in message
+
+
+@pytest.mark.parametrize("solver_type", ["vlm", "linear"])
+@pytest.mark.parametrize("rates", [
+    {"p": 1.0}, {"q": 0.5}, {"r": 0.5}, {"p": 1.0, "q": 0.5, "r": 0.5}],
+    ids=["p", "q", "r", "p_q_r"])
+def test_reynolds_varying_polar_with_body_rates_refuses_all_three_inputs_together(
+        solver_type: str, rates: dict) -> None:
+    """Each body rate triggers the refusal for alpha, beta and reference together."""
+    settings = vlm_settings() if solver_type == "vlm" else SolverSettings(
+        solver_type="linear", n_panels=12)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                                **rates)
+    with pytest.raises(GradientScopeError, match="Reynolds") as info:
+        vt.gradients(make_wing(), condition, settings, outputs=("CL",),
+                     wrt=("alpha", "beta", "reference"), coupling="v1",
+                     polars=make_polar_table(re_axis=True))
+    message = str(info.value)
+    for name in ("alpha", "beta", "reference"):
+        assert repr(name) in message
+
+
+def test_reynolds_varying_polar_without_rates_keeps_alpha_beta_reference() -> None:
+    """Without body rates the three inputs stay available; only V_inf and rho are refused."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0))
+    result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                          wrt=("alpha", "beta", "reference"), coupling="v1",
+                          polars=make_polar_table(re_axis=True), tol=1e-13)
+    assert np.isfinite(result.jacobian["CL"]["alpha"])
+    assert np.isfinite(result.jacobian["CL"]["beta"])
+    assert np.all(np.isfinite(result.jacobian["CL"]["reference"]["ref_point"]))
 
 
 @pytest.mark.parametrize("solver_type", ["linear", "nonlinear", "fourier"])
@@ -690,6 +1168,57 @@ def test_gpu_float32_primal_keeps_the_v1_gradient_and_names_its_precision() -> N
     note = next(n for n in result.notes if "The gradient runs" in n)
     assert "float32" in note and "GPU" in note
     assert np.isfinite(result.jacobian["CL"]["alpha"])
+
+
+@pytest.mark.gpu
+def test_gpu_float32_primal_keeps_the_section_differences_in_float64_on_the_host(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The section differences of the V1 gradient stay NumPy float64 arrays on the host.
+
+    The gradient pages say that the central differences of the section
+    relation and of the correction column B run in NumPy float64 on the host,
+    also when the production solve runs in float32 on the GPU. Every
+    evaluation of a float32 GPU case (all inputs, with a pitch rate for the
+    reference-point term of B) must give NumPy float64 arrays.
+    """
+    from ventorum import gpu
+    from ventorum.sensitivity import viscous
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    seen: list[tuple] = []
+    evaluate = viscous._SectionDifference.evaluate
+
+    def recording(self: object, key: tuple, value: float,
+                  need: tuple[str, ...] = ("section", "B")) -> tuple:
+        out = evaluate(self, key, value, need)
+        seen.append((key, need, out))
+        return out
+
+    monkeypatch.setattr(viscous._SectionDifference, "evaluate", recording)
+    aircraft = Aircraft(name="AC", surfaces=[make_wing()], ref_point=np.array([0.3, 0.0, 0.1]))
+    aircraft.compute_reference_values()
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(2.0),
+                                q=0.4, h=3.0)
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float32")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = vt.gradients(
+                aircraft, condition, vlm_settings(), outputs=("CL", "Cm"),
+                wrt=("alpha", "beta", "V_inf", "h", "reference"), coupling="v1",
+                polars=make_slope_polar(), tol=1e-7)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+    assert result.device == "cuda"
+    assert result.precision_primal == "float32"
+    assert {key[0] for key, _, _ in seen} == {"alpha", "beta", "V_inf", "h", "reference"}
+    for key, need, out in seen:
+        for array in out:
+            assert type(array) is np.ndarray and array.dtype == np.float64, (key, need, type(array))
 
 
 def test_gpu_check_gradients_v1_passes_by_default_is_marked_slow() -> None:

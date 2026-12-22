@@ -233,6 +233,46 @@ a minor version can change a public interface.
 
 ### Added
 
+- 3D panel body trust rules, body mesh counts and a small wing-body gap note.
+  `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
+  set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
+  whose loads stay bit-identical. Counts below 4 rings or 16 circumferential
+  panels are refused with `InputError`. The 2000-panel body cap stays, and its
+  refusal message names both settings and gives an example count that fits,
+  never below the minimum. A body-only 3D panel result gets the body mesh
+  resolution rule, the panel validity rule and the closed-body pressure force
+  check (a closed body without a wake has no pressure force in steady
+  potential flow; a blunt base or a sharp edge gives a spurious force; the
+  check measures the force on q times the largest body section area, so it
+  does not depend on `S_ref`, with levels above the corner force of
+  pointed bodies that `validation/panel3d_body_mesh.py --force-table`
+  measures; the check advises the body mesh settings) instead of the wing
+  rules, so its rating does not depend on wing settings that do not change its
+  body mesh. The body mesh rule (`body_resolution`) is graded from the error
+  of the enclosed volume of each body mesh, with a volume factor per body
+  profile that `validation/panel3d_body_mesh.py --volume-table` measures
+  against the Munk moment error; the default spheroid mesh is rated HIGH with
+  a score below 1. A body alone with a blunt end gets a warning (attached
+  potential flow; at a base: no base drag and no base lift, and a real base
+  separates; at a flat nose: a real flow separates at the sharp rim and
+  reattaches on the body side) and the factor `body_blunt_end`, so it is rated
+  LOW or below (an interim rule until a base-separation model exists; a blunt
+  body with a lifting surface is refused, see "Changed"). A body alone in
+  ground effect is at most MODERATE, with a note of the measured ground
+  suction error of the default body mesh. A body at an incidence of 10 deg or
+  more gets a warning (no viscous cross-flow force, Allen and Perkins 1951);
+  from 15 deg the rating is one band lower and from 20 deg also at most LOW
+  (factor `body_incidence`; the band step does not make the score rise with
+  the incidence). A
+  body alone gets no wing sideslip penalty: the incidence rule counts beta, so
+  an axisymmetric body gets the same rating in sideslip as at the same angle
+  of attack. In ground effect the ground proximity rule of a body uses its
+  largest diameter. Every result with bodies adds a potential-flow limits note
+  (no viscous cross-flow lift, Munk moment usually larger than the moment of a
+  real body, blunt base separation, and the spurious force of a blunt base or
+  sharp edge). A wing-body gap below the measured small-gap threshold gets a
+  trust note that the result depends on the mesh at this gap and that the body
+  component loads change most, without a penalty.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
@@ -504,6 +544,31 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The 3D panel solver closes a blunt body end with a radially resolved base
+  disk: rings clustered at the rim, at least 8, half the axial count by
+  default. The former fan of triangles kept the stagnation pressure and gave a
+  false thrust of about q times the base area. The loads of a body with a
+  blunt end change; the loads of a body with pointed ends do not change.
+- A 3D panel configuration of a lifting surface with a blunt body (a body
+  with a flat nose or a base disk) is now refused with `InputError`. Before,
+  the solver accepted it, and a wing over a blunt-base body was rated LOW.
+  Attached potential flow gives no base drag and no base lift at a base and
+  does not separate at the sharp rim of a flat nose, while a real flow
+  separates there, and the blunt end changes the moment of the
+  configuration. The refusal is an interim rule until a separation model of
+  the blunt end exists. Use a pointed or rounded end, or solve the body
+  alone (a blunt body alone is rated LOW or below).
+- The graded body mesh penalty (`body_resolution`, see "Added") also acts
+  on a 3D panel result of a wing with bodies: it enters the sum of the cap
+  penalties, as the former count rule did. With the default body mesh the
+  former rule gave no penalty; the graded rule gives about 0.1 (0.096 to
+  0.111 for a spheroid of fineness 2 to 40). Where the cap sets the score,
+  a wing + body score is therefore lower by up to this value, and a rating
+  near a band limit drops one band. Example: a rectangular wing with a
+  spheroid fuselage in ground effect (12 spanwise and 64 chordwise panels,
+  h 1.6 m) was MODERATE 0.7319 and is MODERATE 0.6890. Where the
+  calibrated error model sets the score (the same case in free air), the
+  score does not change. The loads do not change.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,

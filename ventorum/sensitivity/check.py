@@ -357,6 +357,10 @@ def check_gradients(
     max_iter, tol, relaxation : int, float, float, optional
         Settings of the V1 coupling solve. Use a tight *tol* (for example
         1e-12): the finite differences of a loosely converged solve are noisy.
+        *tol* is not the tolerance of the comparison (that is *rtol*). Without
+        a coupling, *polars* and a value other than the default of
+        *decambering*, *max_iter*, *tol* or *relaxation* raise ``ValueError``
+        (see :func:`ventorum.sensitivity.gradients`).
 
     Returns
     -------

@@ -62,6 +62,22 @@ The change in `Cm` from the rigid value was -0.0010562 at 2 chords and +0.000416
 For example, take a plain rectangular wing with 1 m chord and aspect ratio 6 at alpha = 8 deg and h/c = 0.25. Use 8 strips per half-span on the default spacing and 4 chordwise panels. The wake stopped after 13 updates with the message "Nonpositive or invalid downstream velocity."
 <!-- relaxed-wake-clearance:end -->
 
+<!-- body-gap-threshold:start -->
+The small wing-body gap trust note applies below 1.0 local panel size(s) (derived by validation/panel3d_body_gap.py from the measured mesh-pair spread).
+<!-- body-gap-threshold:end -->
+
+<!-- body-mesh-default:start -->
+At the default 32 x 32 body mesh counts, the Munk moment error of spheroid bodies from fineness 2 to 40 ranges from -0.93 % to -0.75 % against the exact Lamb value (validation/panel3d_body_mesh.py).
+<!-- body-mesh-default:end -->
+
+<!-- body-mesh-penalty:start -->
+The graded body mesh rule gives these default spheroid meshes the penalty 0.096 to 0.111 (factor `body_resolution`). The factor also acts on a wing with bodies: it enters the sum of the cap penalties, so where the cap sets the score (for example in ground effect, where the ground proximity penalty lowers the cap), the penalty of a default spheroid fuselage lowers the score of a wing with bodies by up to this value, and a rating near a band limit can drop one band. Where the calibrated error model sets the score (usually in free air), the penalty does not change the score.
+<!-- body-mesh-penalty:end -->
+
+<!-- body-trust-rules:start -->
+The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 3.30, spheroid 1.25) times the error of the enclosed volume of the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a body alone measures the pressure drag on q times the largest body section area: it gives the warning penalty above 0.07 and the strong penalty above 0.21 (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body alone in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing with bodies in ground effect gets the note only. A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
+<!-- body-trust-rules:end -->
+
 <!-- ground-spread:start -->
 The script `validation/panel3d_ground_spread.py` measures rectangular NACA 0012 wings of aspect ratio 4 and 8 at 4 deg on the 32 x 32 mesh for gaps h/c = 0.3, 0.2, 0.12. The 3D panel ground increment is 31.2 % to 66.0 % below the vortex-lattice ground increment under definition (a) (the same minimum clearance) and 29.5 % to 68.6 % below it under definition (b) (the same chord-line height). Under definition (a) the chord line (mid-surface) of the thick panel wing sits 0.0179 c_max higher than the lattice sheet, so part of the difference under (a) comes from the height definition.
 <!-- ground-spread:end -->
