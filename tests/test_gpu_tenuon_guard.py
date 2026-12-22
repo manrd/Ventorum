@@ -631,7 +631,7 @@ def test_gpu_parity_record_file_without_profile_reads_once(tenuon_env, monkeypat
 
 
 def test_gpu_parity_file_write_failure_keeps_memory(tenuon_env, monkeypatch, tmp_path):
-    """A failed parity file write warns once and keeps the record in memory."""
+    """A failed parity file write warns once, keeps the record in memory and leaves no temporary file."""
     from ventorum.gpu import tenuon_parity
     from ventorum.hardware import detector
 
@@ -652,6 +652,7 @@ def test_gpu_parity_file_write_failure_keeps_memory(tenuon_env, monkeypatch, tmp
     assert len(text) == 1
     assert "tenuon_parity.json" in text[0]
     assert not target.exists()
+    assert not list(tmp_path.glob("*.tmp"))
     state, _, found = gpu._tenuon_record_state()
     assert state == "ok" and found == record
     assert not (tmp_path / "machine_profile.json").exists()
