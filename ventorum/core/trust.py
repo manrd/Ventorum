@@ -283,6 +283,27 @@ PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 #: panel count, while its Munk moment error does: its factor is larger.
 _PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25})
 
+#: Warning and strong levels [-] of the pressure force check of a 3D panel
+#: result with a body alone. A closed body without a wake has no pressure
+#: force in steady potential flow (d'Alembert), so the check measures the
+#: near-field pressure drag (minus the far-field Trefftz induced drag, zero
+#: without a wake) on q times the largest section area of the bodies, not on
+#: the user's reference area. Above the first level the factor
+#: ``mesh_resolution`` gets the warning penalty, above the second the strong
+#: penalty. validation/panel3d_body_mesh.py --force-table measures the force
+#: of pointed bodies alone (three spheroids, and a double cone, a
+#: cone-cylinder-cone hull and a pointed body with elliptic sections, each at
+#: three section sizes) at counts from the refusal limits to 40 x 40 and at
+#: alpha 0, 4 and 8 deg. The corner force of a linear body (slope
+#: discontinuities at its inner stations) changes sign with the mesh. The
+#: warning level is the largest measured force, rounded up to 0.01, so a
+#: pointed body like the measured ones gets no penalty at any count that
+#: the solver accepts; the strong level is that value times the ratio of the
+#: two levels of the lifting-surface drag rule (``PANEL3D_DRAG_STRONG_REL`` /
+#: ``PANEL3D_DRAG_WARN_REL``). The script checks both values. A body with a
+#: blunt end keeps its own rule (``body_blunt_end``).
+_PANEL3D_BODY_FORCE_LEVELS = (0.07, 0.21)
+
 #: Penalty [-] of the factor ``body_blunt_end`` of a 3D panel result with a
 #: body alone that has a blunt end (an end with a positive section, which the
 #: body mesh closes with a flat nose or base disk; with a lifting surface the
@@ -2106,6 +2127,23 @@ def _body_incidences(mesh_stats: dict | None, condition: FlightCondition | None)
     return out
 
 
+def _body_force_scale(mesh_stats: dict) -> float:
+    """Return the ratio [-] of the reference area to the largest body section area.
+
+    A force coefficient on the reference area ``S_ref`` [m^2] of
+    *mesh_stats* times this ratio is the force on q times the largest
+    section area of the bodies (``largest_section_area`` [m^2] of the
+    ``body_meshes`` entries). Without these values the ratio is 1: the
+    coefficients are taken as on the largest section area.
+    """
+    areas = [float(info["largest_section_area"]) for info in mesh_stats.get("body_meshes") or []
+             if info.get("largest_section_area") is not None]
+    s_ref = mesh_stats.get("S_ref")
+    if not areas or s_ref is None or not (_is_finite(s_ref) and float(s_ref) > 0.0 and max(areas) > 0.0):
+        return 1.0
+    return float(s_ref) / max(areas)
+
+
 def panel3d_mesh_checks(
     mesh_stats: dict | None,
     CDi: float | None = None,
@@ -2140,7 +2178,13 @@ def panel3d_mesh_checks(
       body-only case (``"body_only": True``), the drag comparison is the
       pressure force check of a closed body: a closed body without a wake
       has no pressure force in potential flow, and a blunt base or a
-      sharp edge gives a spurious force.
+      sharp edge gives a spurious force. The check measures the force on q
+      times the largest body section area (``largest_section_area`` [m^2]
+      of the ``body_meshes`` entries; the coefficients are on ``S_ref``
+      [m^2] of *mesh_stats*, and without these keys they are taken as on
+      the largest section area) and compares it with the levels
+      ``_PANEL3D_BODY_FORCE_LEVELS``, so the rating does not depend on the
+      reference area.
 
     Parameters
     ----------
@@ -2243,7 +2287,24 @@ def panel3d_mesh_checks(
         penalties["mesh_adequacy"] = mesh_pen
 
     levels: list[int] = []
-    if CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
+    body_only = bool(mesh_stats and mesh_stats.get("body_only"))
+    if (body_only and CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield)
+            and _is_finite(CDi)):
+        # A closed body alone: the pressure force on q times the largest body section area.
+        force = abs(float(CD_nearfield) - float(CDi)) * _body_force_scale(mesh_stats)
+        warn_level, strong_level = _PANEL3D_BODY_FORCE_LEVELS
+        level = 2 if force > strong_level else (1 if force > warn_level else 0)
+        if level:
+            warnings.append(
+                f"Body pressure force check: the near-field pressure drag of the body is {force:.4f} times "
+                f"q times the largest body section area, above the {('warning', 'strong')[level - 1]} "
+                f"level {(warn_level, strong_level)[level - 1]:g} (the levels are above the largest corner "
+                "force of the measured pointed bodies: validation/panel3d_body_mesh.py --force-table). A "
+                "closed body without a wake has no pressure force in steady potential flow (d'Alembert's "
+                "paradox); a blunt base or a sharp edge gives a spurious force."
+            )
+        levels.append(level)
+    elif CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
         drag_diff = abs(float(CD_nearfield) - float(CDi))
         drag_ref = max(abs(float(CDi)), 1e-4)
         rel = drag_diff / drag_ref
@@ -2255,20 +2316,11 @@ def panel3d_mesh_checks(
                 level = 1
         if level:
             limit = PANEL3D_DRAG_STRONG_REL if level == 2 else PANEL3D_DRAG_WARN_REL
-            if bool(mesh_stats and mesh_stats.get("body_only")):
-                warnings.append(
-                    f"Body pressure force check: near-field pressure drag ({float(CD_nearfield):.4f}) and "
-                    f"far-field Trefftz induced drag ({float(CDi):.4f}) differ by {drag_diff:.4f} "
-                    f"(relative difference {rel:.1%}, above {limit:.0%}). A closed body without a wake "
-                    "has no pressure force in steady potential flow (d'Alembert's paradox); a blunt base "
-                    "or a sharp edge gives a spurious force."
-                )
-            else:
-                warnings.append(
-                    f"Near-field pressure drag ({float(CD_nearfield):.4f}) and far-field Trefftz induced drag "
-                    f"({float(CDi):.4f}) differ by {drag_diff:.4f} (relative difference {rel:.1%}, above "
-                    f"{limit:.0%}): {_RESOLUTION_TEXT[level]}"
-                )
+            warnings.append(
+                f"Near-field pressure drag ({float(CD_nearfield):.4f}) and far-field Trefftz induced drag "
+                f"({float(CDi):.4f}) differ by {drag_diff:.4f} (relative difference {rel:.1%}, above "
+                f"{limit:.0%}): {_RESOLUTION_TEXT[level]}"
+            )
         levels.append(level)
     if n_chord is not None and int(n_chord) > 0 and not error_model:
         n_c = int(n_chord)
@@ -2286,7 +2338,7 @@ def panel3d_mesh_checks(
     if levels:
         worst = max(levels)
         penalties["mesh_resolution"] = (0.0, PANEL3D_PENALTY_RESOLUTION_WARN, PANEL3D_PENALTY_RESOLUTION_STRONG)[worst]
-        if worst and bool(mesh_stats and mesh_stats.get("body_only")):
+        if worst and body_only:
             # A body has no chordwise panels: n_chord does not change its mesh.
             recommendations.append(
                 "Refine the body mesh (panel_body_n_rings, panel_body_n_circ) and compare. A force that "

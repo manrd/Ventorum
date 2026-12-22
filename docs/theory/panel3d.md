@@ -605,12 +605,28 @@ A body-only result (no lifting surface) has no wing trust rules. The
 spanwise panel count warning, the calibrated wing error model, the
 chordwise lift bias, the chordwise panels-longer-than-gap rule, the
 Morino Kutta note, the near-field/far-field Trefftz lateral comparison and
-the sideslip penalty do not apply (the body incidence rule counts beta). The near-field pressure drag and far-field Trefftz induced
-drag comparison stays as the body pressure force check: a closed body
-without a wake has no pressure force in steady potential flow
-(d'Alembert's result), so a difference above the absolute floor comes
-from a blunt base or a sharp edge and gives the factor `mesh_resolution`
-with a body-specific warning and the advice to refine the body mesh. The
+the sideslip penalty do not apply (the body incidence rule counts beta).
+The near-field pressure drag and far-field Trefftz induced drag comparison
+stays as the body pressure force check: a closed body without a wake has
+no pressure force in steady potential flow (d'Alembert's result). The
+check measures the force on q times the largest body section area, not on
+the reference area of the coefficients, so the rating does not depend on
+`S_ref`. Above a warning level and a strong level it gives the factor
+`mesh_resolution` with a body-specific warning and the advice to refine
+the body mesh. `validation/panel3d_body_mesh.py --force-table` measures
+the force of pointed bodies alone (three spheroids, and a double cone, a
+cone-cylinder-cone hull and a pointed body with elliptic sections, each
+at three section sizes) from the minimum counts to 40 x 40 at alpha 0, 4
+and 8 deg. The spheroids and the fore-aft symmetric double cone have no
+force; the corner force of the other linear bodies (slope discontinuities
+at their inner stations) changes sign with the mesh and is largest on
+the thickest body. The warning level is above the largest measured force,
+so a pointed body like the measured ones gets no penalty at any count
+that the solver accepts, and the graded body mesh rule rates its mesh.
+The strong level is the warning level times the ratio of the two levels of
+the lifting-surface drag rule. The script derives and checks both levels
+(see the numbers of the body rules below). A body with a blunt end keeps
+its blunt end rule. The
 rating comes from the body rules: the body mesh resolution factor
 `body_resolution`, the pressure force check, the blunt end factor
 `body_blunt_end`, the body incidence rule and the panel validity rules

@@ -20,11 +20,16 @@ Options:
 * ``--ground`` measures the lift (ground suction) error of the default body
   mesh of a spheroid alone in ground effect against a Richardson value and
   checks the range in the body ground trust note.
+* ``--force-table`` measures the pressure force of pointed bodies alone on
+  q times their largest section area (spheroids, and linear bodies with
+  corners at three section sizes, at the volume table counts), derives the
+  levels of the body pressure force check and checks them against the trust
+  rule (``ventorum.core.trust._PANEL3D_BODY_FORCE_LEVELS``).
 * ``--refused-cases`` measures the bodies that the default mesh refuses
   against a Richardson value.
 
-The two check options return 1 when a trust constant differs from the value
-that the measurement gives.
+The three check options return 1 when a trust constant differs from the
+value that the measurement gives.
 
 Sources: M. M. Munk (1924), The Aerodynamic Forces on Airship Hulls, NACA
 Report 184, and H. Lamb (1932), Hydrodynamics, 6th edition, article 114.
@@ -363,6 +368,104 @@ def derive_ground_range(rows: list[dict]) -> tuple[int, int]:
     return int(math.floor(min(magnitudes))), int(math.ceil(max(magnitudes)))
 
 
+#: Body mesh counts (n_rings, n_circ) [-] of the pressure force table: the
+#: volume table counts and the n x n counts 20 and 28, so that the counts
+#: 16 to 28 of a cone-cylinder-cone hull are all in the table.
+FORCE_TABLE_COUNTS = VOLUME_TABLE_COUNTS + ((20, 20), (28, 28))
+#: Incidences [deg] of the pressure force table.
+FORCE_TABLE_ALPHAS_DEG = (0.0, 4.0, 8.0)
+#: Section scale factors [-] of the linear bodies of the pressure force
+#: table: each linear body of the volume table also has half and twice its
+#: section size (twice and half its fineness).
+FORCE_TABLE_SECTION_SCALES = (0.5, 1.0, 2.0)
+#: Step [-] to which the warning level of the pressure force check is rounded up.
+FORCE_LEVEL_STEP = 0.01
+
+
+def _force_table_bodies() -> dict[str, SlenderBody]:
+    """Return the pointed closed bodies of the pressure force table [m].
+
+    The three spheroids of the volume table, and each linear body of the
+    volume table (a double cone, a cone-cylinder-cone hull and a pointed
+    body with elliptic sections) with the section scales
+    :data:`FORCE_TABLE_SECTION_SCALES`. A linear body has slope
+    discontinuities (corners) at its inner stations. All ends are pointed:
+    a body with a blunt end has its own trust rule.
+    """
+    bodies = {}
+    for name, body in _volume_table_bodies().items():
+        if body.profile == "spheroid":
+            bodies[name] = body
+            continue
+        for scale in FORCE_TABLE_SECTION_SCALES:
+            bodies[f"{name}_x{scale:g}"] = SlenderBody(
+                name=f"{body.name}{scale:g}", x=body.x, width=scale * body.width,
+                height=scale * body.height, profile=body.profile,
+            )
+    return bodies
+
+
+def measure_force_table(counts: tuple[tuple[int, int], ...] = FORCE_TABLE_COUNTS,
+                        alphas: tuple[float, ...] = FORCE_TABLE_ALPHAS_DEG) -> list[dict]:
+    """Return the pressure force of pointed bodies alone on q times their largest section area.
+
+    A closed body without a wake has no pressure force in steady potential
+    flow (d'Alembert). The half body mesh of each body of
+    :func:`_force_table_bodies` is solved with the direct panel solver (no
+    body panel cap) at each count and incidence. The reference area is the
+    largest section area, so the force coefficient is the difference of the
+    near-field pressure drag and the far-field Trefftz induced drag (zero
+    without a wake). Each row has the body name, its profile and fineness
+    [-], the counts, the incidence [deg], the full panel count and the force
+    coefficient [-].
+    """
+    rows = []
+    for name, body in _force_table_bodies().items():
+        length = float(body.x[-1] - body.x[0])
+        width = float(np.max(body.width))
+        area = math.pi / 4.0 * width * float(np.max(body.height))
+        for n_rings, n_circ in counts:
+            mesh = mesh_body(body, n_rings=n_rings, n_circ=n_circ, half=True)
+            solver = PanelSolver(
+                mesh, S_ref=area, b_ref=width, c_ref=length,
+                ref_point=np.array([body.x[0] + 0.5 * length, 0.0, 0.0]), backend="numba",
+            )
+            for alpha_deg in alphas:
+                result = solver.solve(FlightCondition(
+                    V_inf=V_INF_M_S, alpha=math.radians(alpha_deg), rho=RHO_KG_M3,
+                ))
+                rows.append({
+                    "body": name,
+                    "profile": body.profile,
+                    "fineness": float(body.fineness()),
+                    "n_rings": int(n_rings),
+                    "n_circ": int(n_circ),
+                    "alpha_deg": float(alpha_deg),
+                    "panels": 2 * int(mesh.panels.shape[0]),
+                    "force": float(result.CD_pressure) - float(result.CDi_trefftz),
+                })
+    return rows
+
+
+def derive_force_levels(rows: list[dict], step: float = FORCE_LEVEL_STEP) -> tuple[float, float]:
+    """Return the warning and strong levels [-] of the pressure force check of a body alone.
+
+    The warning level is the largest measured force coefficient of the
+    pointed bodies (the corner force of the linear bodies), rounded up to a
+    multiple of *step*: a pointed body like the measured ones, at any count
+    that the solver accepts, gets no penalty from the check. The strong
+    level is the warning level times the ratio of the strong and the
+    warning levels of the near-field and far-field drag rule of a lifting
+    surface (``PANEL3D_DRAG_STRONG_REL / PANEL3D_DRAG_WARN_REL``).
+    """
+    from ventorum.core import trust
+
+    largest = max(abs(row["force"]) for row in rows)
+    warning = round(math.ceil(largest / step - 1e-9) * step, 10)
+    ratio = trust.PANEL3D_DRAG_STRONG_REL / trust.PANEL3D_DRAG_WARN_REL
+    return warning, round(ratio * warning, 10)
+
+
 def _check(label: str, stated, derived) -> bool:
     """Print the comparison of a trust constant with its derived value; return True when they agree."""
     if stated == derived:
@@ -420,6 +523,36 @@ def _run_ground() -> int:
     return 0 if _check("Ground note range", stated, derived) else 1
 
 
+def _run_force_table() -> int:
+    """Measure and print the pressure force of pointed bodies alone, and check the force levels."""
+    from ventorum.core import trust
+
+    rows = measure_force_table()
+    print("Pressure force of pointed bodies alone on q times the largest section area, half body "
+          f"meshes, alpha {', '.join(f'{a:g}' for a in FORCE_TABLE_ALPHAS_DEG)} deg (largest magnitude "
+          "over the incidences):")
+    print()
+    print("| body | profile | fineness | counts | panels | force coefficient [-] |")
+    print("| --- | --- | ---: | ---: | ---: | ---: |")
+    groups: dict[tuple, list[dict]] = {}
+    for row in rows:
+        groups.setdefault((row["body"], row["n_rings"], row["n_circ"]), []).append(row)
+    for (body, n_rings, n_circ), group in groups.items():
+        worst = max(group, key=lambda row: abs(row["force"]))
+        print(f"| {body} | {worst['profile']} | {worst['fineness']:.2f} | {n_rings} x {n_circ} | "
+              f"{worst['panels']} | {worst['force']:+.5f} |")
+    print()
+    for body in dict.fromkeys(row["body"] for row in rows):
+        forces = [abs(row["force"]) for row in rows if row["body"] == body]
+        print(f"Body {body}: largest force coefficient {max(forces):.5f}.")
+    derived = derive_force_levels(rows)
+    print(f"Force levels (warning: largest measured value rounded up to {FORCE_LEVEL_STEP:g}; strong: "
+          f"{trust.PANEL3D_DRAG_STRONG_REL / trust.PANEL3D_DRAG_WARN_REL:g} times the warning level): "
+          f"{derived}.")
+    stated = tuple(trust._PANEL3D_BODY_FORCE_LEVELS)
+    return 0 if _check("Force levels", stated, derived) else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the measurement and print the table."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -437,6 +570,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ground", action="store_true",
                         help="Measure the ground force error of the default body mesh and check the "
                              "range of the body ground trust note (slow).")
+    parser.add_argument("--force-table", action="store_true",
+                        help="Measure the pressure force of pointed bodies alone and check the levels "
+                             "of the body pressure force check (slow).")
     args = parser.parse_args(argv)
     warnings.simplefilter("ignore")
     print("ventorum:", vt.__file__)
@@ -444,6 +580,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_volume_table()
     if args.ground:
         return _run_ground()
+    if args.force_table:
+        return _run_force_table()
     if args.refused_cases:
         rows = measure_refused_cases()
         print("Default-refused bodies against Richardson (32, 40, 56):")

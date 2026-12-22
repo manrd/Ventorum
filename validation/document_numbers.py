@@ -456,12 +456,16 @@ def _body_trust_rules() -> str:
     ground_lo, ground_hi = trust._PANEL3D_BODY_GROUND_BIAS_PERCENT
     cm_lo, cm_hi = trust._PANEL3D_BODY_GAP_CM_PERCENT
     warn, lower, low = trust._PANEL3D_BODY_INCIDENCE_DEG
+    force_warn, force_strong = trust._PANEL3D_BODY_FORCE_LEVELS
     return (
         f"The body mesh settings refuse fewer than {BODY_MIN_N_RINGS} axial base intervals "
         f"(`panel_body_n_rings`) and fewer than {BODY_MIN_N_CIRC} circumferential panels "
         "(`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the "
         f"volume factor of the body profile ({factors}) times the error of the enclosed volume of "
-        "the body mesh (validation/panel3d_body_mesh.py --volume-table). A body alone with a blunt end "
+        "the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a "
+        "body alone measures the pressure drag on q times the largest body section area: it gives the "
+        f"warning penalty above {force_warn:g} and the strong penalty above {force_strong:g} "
+        "(validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
         f"gets the penalty {trust._PANEL3D_PENALTY_BODY_BLUNT_END:.2f} (factor `body_blunt_end`). A body "
         f"alone in ground effect gets at least the ground penalty {trust._PANEL3D_PENALTY_BODY_GROUND:.2f} "
         f"and the note that the ground suction force of the default body mesh was {ground_lo} to "

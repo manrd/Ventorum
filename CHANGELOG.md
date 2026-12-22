@@ -243,7 +243,11 @@ a minor version can change a public interface.
   3D panel result gets the body mesh resolution rule, the panel validity rule
   and the closed-body pressure force check (a closed body without a wake has
   no pressure force in steady potential flow; a blunt base or a sharp edge
-  gives a spurious force; the check advises the body mesh settings) instead
+  gives a spurious force; the check measures the force on q times the
+  largest body section area, so the rating does not depend on `S_ref`, with
+  levels above the corner force of pointed bodies that
+  `validation/panel3d_body_mesh.py --force-table` measures; the check
+  advises the body mesh settings) instead
   of the wing rules, so its rating does not depend on wing settings that do
   not change its body mesh. The body mesh rule (`body_resolution`) is graded
   from the error of the enclosed volume of each body mesh, with a volume

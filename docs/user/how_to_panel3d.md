@@ -224,7 +224,11 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   The near-field pressure drag and far-field induced drag comparison stays
   as the body pressure force check: a closed body without a wake has no
   pressure force in potential flow, and a blunt base or a sharp edge gives
-  a spurious force. Its rating comes from the body rules: the body mesh
+  a spurious force. The check measures the force on q times the largest
+  body section area, so the rating does not depend on `S_ref`; its levels
+  are above the largest corner force of the pointed bodies that
+  `validation/panel3d_body_mesh.py --force-table` measures. Its rating
+  comes from the body rules: the body mesh
   resolution (`body_resolution`), the pressure force check
   (`mesh_resolution`), the blunt end rule (`body_blunt_end`), the ground and
   incidence rules and the panel validity rules (`mesh_adequacy`). A body

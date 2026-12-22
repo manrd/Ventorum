@@ -1505,6 +1505,8 @@ def _build_geometry(
                            if not pointed],
             # Unit vector of the body axis (nose to tail) in geometry axes [-].
             "axis": [float(value) for value in body_axes[:, 0]],
+            # Largest section area [m^2]: the force scale of the pressure force check.
+            "largest_section_area": float(np.pi / 4.0 * (body.length / body.fineness()) ** 2),
         }
         if info["n_rings"] < BODY_N_RINGS or info["n_circ"] < BODY_N_CIRC:
             try:
@@ -2746,6 +2748,10 @@ class PanelMethodSolver(BaseSolver):
                 for meta in geometry.geom_meta
             ]
             mesh_stats = copy.deepcopy(geometry.mesh_stats) if use_cache else geometry.mesh_stats
+            if body_only:
+                # The pressure force check of a body alone scales the coefficients
+                # from this reference area [m^2] to the largest body section area.
+                mesh_stats["S_ref"] = float(s_ref)
 
             # 4. Solve potential flow with PanelSolver
             ground_keys = {

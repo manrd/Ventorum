@@ -508,6 +508,20 @@ def test_body_trust_constants_match_the_measurements():
     assert panel3d_body_mesh.derive_ground_range(ground) == tuple(trust._PANEL3D_BODY_GROUND_BIAS_PERCENT)
 
 
+@pytest.mark.slow
+def test_body_force_levels_match_the_measurement():
+    """The levels of the body pressure force check match the measured corner force of pointed bodies."""
+    from validation import panel3d_body_mesh
+
+    from ventorum.core import trust
+
+    rows = panel3d_body_mesh.measure_force_table()
+    assert {row["profile"] for row in rows} == {"linear", "spheroid"}
+    assert panel3d_body_mesh.derive_force_levels(rows) == tuple(trust._PANEL3D_BODY_FORCE_LEVELS)
+    # Every measured pointed body, at every count and incidence, is below the warning level.
+    assert max(abs(row["force"]) for row in rows) < trust._PANEL3D_BODY_FORCE_LEVELS[0]
+
+
 def test_panel_budget_warning_at_8000_and_no_warning_below():
     """panel3d_mesh_checks warns above 8000 solved panels with bodies and does not warn below."""
     ok = {"body_meshes": [{"name": "Fus", "n_rings": 32, "n_circ": 32}], "n_panels_total": 7900}
@@ -1245,6 +1259,79 @@ def test_body_alone_pressure_force_check_gives_body_advice_not_wing_advice():
     assert any("Increase n_chord" in msg for msg in wing_advice)
 
 
+def test_body_pressure_force_check_uses_q_times_the_largest_section_area():
+    """The pressure force check of a body alone measures the force on q times the largest body section area.
+
+    The same force gives the same level at any reference area of the
+    coefficients: a coefficient on the user's S_ref is scaled to the
+    largest section area before the comparison with the levels.
+    """
+    from ventorum.core.trust import _PANEL3D_BODY_FORCE_LEVELS
+
+    warn, strong = _PANEL3D_BODY_FORCE_LEVELS
+    assert 0.0 < warn < strong
+    area = 0.5
+
+    def check(force, s_ref):
+        stats = {"body_only": True, "S_ref": s_ref,
+                 "body_meshes": [{"name": "Hull", "n_rings": 24, "n_circ": 24, "largest_section_area": area}]}
+        penalties, warnings_list, _ = panel3d_mesh_checks(stats, 0.0, force * area / s_ref, None, error_model=True)
+        return penalties["mesh_resolution"], [msg for msg in warnings_list if msg.startswith("Body pressure force")]
+
+    for s_ref in (0.5, 2.0, 8.0, 20.0):
+        assert check(0.9 * warn, s_ref) == (0.0, [])
+        penalty, warned = check(0.5 * (warn + strong), s_ref)
+        assert penalty == pytest.approx(0.20) and len(warned) == 1
+        assert "q times the largest body section area" in warned[0] and "--force-table" in warned[0]
+        penalty, warned = check(1.1 * strong, s_ref)
+        assert penalty == pytest.approx(0.40) and len(warned) == 1
+
+
+def _cone_cylinder_hull() -> SlenderBody:
+    """Return the pointed cone-cylinder-cone hull of the lattice tests (length 8.3 m, diameter 0.8 m)."""
+    return SlenderBody(name="Hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 0.8, 0.8, 0.0])
+
+
+def _hull_rating(s_ref: float, count: int):
+    """Return the trust score of the hull alone at alpha 4 deg with a body mesh of count x count."""
+    ac = Aircraft(name="H", surfaces=[], bodies=[_cone_cylinder_hull()], S_ref=s_ref, b_ref=0.8, c_ref=8.3,
+                  ref_point=np.array([1.0, 0.0, 0.0]))
+    settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=count, panel_body_n_circ=count)
+    return vt.analyze(ac, condition=_condition(), settings=settings)
+
+
+def test_body_pressure_force_rating_does_not_depend_on_the_reference_area():
+    """The pointed hull alone gets the same rating at S_ref 0.5, 2, 8 and 20 m^2 (same body, mesh and flow)."""
+    results = [_hull_rating(s_ref, 24) for s_ref in (math.pi / 4.0 * 0.64, 2.0, 8.0, 20.0)]
+    first = results[0].totals.trust
+    for result in results:
+        trust = result.totals.trust
+        assert trust.rating == first.rating
+        assert trust.score == pytest.approx(first.score, abs=1e-12)
+        assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
+        assert not any(msg.startswith("Body pressure force check") for msg in trust.warnings)
+
+
+def test_body_pressure_force_check_does_not_flip_the_hull_rating_with_the_mesh():
+    """The corner force of the pointed hull changes sign from 16 to 28 rings; the rating follows the body mesh rule.
+
+    The force on q times the largest section area stays below the warning
+    level at each count, so the rating comes from the graded body mesh
+    rule alone and does not fall with a finer mesh.
+    """
+    scores = []
+    for count in (16, 20, 24, 28):
+        result = _hull_rating(math.pi / 4.0 * 0.64, count)
+        trust = result.totals.trust
+        info = result.details["mesh_stats"]["body_meshes"][0]
+        assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0), count
+        assert trust.score == pytest.approx(1.0 - _graded_body_penalty(info["volume_error"], "linear"), abs=1e-12)
+        assert trust.rating in ("LOW", "MODERATE"), (count, trust.score)
+        scores.append(trust.score)
+    assert scores == sorted(scores)
+
+
 def _blunt_base_body() -> SlenderBody:
     """Return the conical-nose body with a flat base disk (length 6 m, diameter 1 m)."""
     return SlenderBody(name="BluntBase", x=[0.0, 1.0, 6.0], width=[0.0, 1.0, 1.0], height=[0.0, 1.0, 1.0])
@@ -1479,14 +1566,18 @@ def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
     predicted = _PANEL3D_BODY_VOLUME_FACTOR[body.profile] * abs(info["volume_error"])
     warned = any(msg.startswith("Body mesh error") for msg in trust.warnings)
     assert warned == (predicted >= 0.02)
-    if abs(result.totals.CDi_nearfield) > PANEL3D_DRAG_ABSOLUTE_FLOOR:
-        assert trust.factors["mesh_resolution"] == pytest.approx(0.40)
-        assert any(
-            "closed body without a wake has no pressure force in steady potential flow" in msg
-            for msg in trust.warnings
-        )
-    else:
-        assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
+    # The reference area is the largest section area, so the pressure drag coefficient is the
+    # force of the pressure force check (on q times the largest body section area).
+    from ventorum.core.trust import _PANEL3D_BODY_FORCE_LEVELS
+
+    warn_level, strong_level = _PANEL3D_BODY_FORCE_LEVELS
+    force = abs(result.totals.CDi_nearfield - result.totals.CDi)
+    expected = 0.40 if force > strong_level else (0.20 if force > warn_level else 0.0)
+    assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(expected)
+    force_warnings = [msg for msg in trust.warnings if msg.startswith("Body pressure force check")]
+    assert len(force_warnings) == (1 if expected > 0.0 else 0)
+    assert all("closed body without a wake has no pressure force in steady potential flow" in msg
+               for msg in force_warnings)
     assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
     advice = " ".join(trust.recommendations)
     assert "Use the default body mesh counts" not in advice
