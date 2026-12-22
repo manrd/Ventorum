@@ -121,11 +121,13 @@ def test_panel_entry_does_not_cross_precision(config_dir):
 def test_panel_tuner_measures_cpu_lu_without_cuda(monkeypatch):
     """A CPU-only machine gets the CPU LU entry, and no GPU cost model.
 
-    Without a GPU the PyTorch import cost goes into the LU choice (the import
-    measurement is patched here: one call, recorded in the measurements).
+    Without a GPU driver the PyTorch import cost goes into the LU choice (the
+    import measurement is patched here: one call, recorded in the
+    measurements).
     """
     pytest.importorskip("numba")
     monkeypatch.setattr(gpu, "available", lambda: False)
+    monkeypatch.setattr(gpu, "_auto_decision_imports_torch", lambda: False)
     monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2)])
     imports = []
     monkeypatch.setattr(tuner, "_torch_import_seconds", lambda: imports.append(True) or 2.5)
@@ -354,7 +356,7 @@ def _patched_lu_steps(monkeypatch, scipy_s: float = 1.0, torch_s: float = 0.5):
 
 @pytest.mark.parametrize("import_s, expected", [(0.6, "scipy"), (0.3, "torch")])
 def test_cpu_lu_without_a_gpu_adds_the_torch_import(monkeypatch, import_s, expected):
-    """Without a GPU, PyTorch wins the LU step only after its one-time import cost is added.
+    """Without a GPU driver, PyTorch wins the LU step only after its one-time import cost is added.
 
     The patched LU steps take 1.0 s with SciPy and 0.5 s with PyTorch. An
     import of 0.6 s makes PyTorch 1.1 s: SciPy stays (the solver needs no
@@ -363,6 +365,7 @@ def test_cpu_lu_without_a_gpu_adds_the_torch_import(monkeypatch, import_s, expec
     """
     _patched_lu_steps(monkeypatch)
     monkeypatch.setattr(gpu, "available", lambda: False)
+    monkeypatch.setattr(gpu, "_auto_decision_imports_torch", lambda: False)
     imports = []
     monkeypatch.setattr(tuner, "_torch_import_seconds", lambda: imports.append(True) or import_s)
     lines = []
@@ -371,8 +374,78 @@ def test_cpu_lu_without_a_gpu_adds_the_torch_import(monkeypatch, import_s, expec
     assert imports == [True]
     assert meas["torch_import_seconds"] == import_s
     assert meas["torch_import_added"] is True
-    assert "no usable GPU" in meas["torch_import_reason"]
+    assert "no GPU driver" in meas["torch_import_reason"]
     assert any("import" in line for line in lines)
+
+
+def test_cpu_lu_with_a_driver_but_no_usable_gpu_does_not_add_the_import(monkeypatch):
+    """A machine with a GPU driver and no usable GPU does not add the import cost to the PyTorch LU.
+
+    Examples are a CPU-only PyTorch wheel and a GPU that the PyTorch build
+    does not support. The automatic device decision of a panel solve
+    imports PyTorch there to ask for the GPU, so a SciPy LU does not save the
+    import. Before the change the tuner added it, with a false reason.
+    """
+    _patched_lu_steps(monkeypatch)
+    monkeypatch.setattr(gpu, "available", lambda: False)
+    monkeypatch.setattr(gpu, "_auto_decision_imports_torch", lambda: True)
+    monkeypatch.setattr(tuner, "_torch_import_seconds", lambda: pytest.fail("import measured with a GPU driver"))
+    choice, meas = tuner._measure_cpu_lu(lambda *args: None)
+    assert choice == "torch" == meas["choice"]
+    assert meas["torch_import_seconds"] is None and meas["torch_import_added"] is False
+    assert "no usable GPU" in meas["torch_import_reason"] and "driver" in meas["torch_import_reason"]
+    assert "only for this LU" not in meas["torch_import_reason"]
+
+
+@pytest.mark.parametrize("platform, probe, library, expected", [
+    ("win32", "", None, False),               # the driver check finds no library: no PyTorch import
+    ("linux", "", None, False),
+    ("win32", "", "nvcuda.dll", True),        # a driver: the decision asks PyTorch
+    ("linux", "0", None, True),               # the driver check is off
+    ("darwin", "", None, True),               # no driver check on this platform
+])
+def test_auto_decision_imports_torch_only_without_a_driver_answer(monkeypatch, platform, probe, library, expected):
+    """The automatic device decision of a new process imports PyTorch, except when the driver check finds no driver.
+
+    The answer is for a new process: it does not depend on the PyTorch
+    import or on the device setting of this process.
+    """
+    monkeypatch.setattr(gpu.sys, "platform", platform)
+    monkeypatch.setenv(gpu.PROBE_ENV, probe)
+    monkeypatch.setattr(gpu, "_driver_library", lambda: library)
+    for device in ("auto", "gpu", "cpu"):
+        monkeypatch.setattr(gpu, "_device", device)
+        assert gpu._auto_decision_imports_torch() is expected
+
+
+@pytest.mark.slow
+def test_panel_solve_imports_torch_as_the_tuner_expects():
+    """A new process with an automatic panel solve and the SciPy LU imports PyTorch as the tuner rule says.
+
+    CUDA is hidden, so the machine has no usable GPU. With a driver library
+    the device decision imports PyTorch; without one it does not.
+    """
+    import os
+    import subprocess
+    import sys
+
+    pytest.importorskip("torch")
+    code = (
+        "import sys, warnings\n"
+        "import ventorum as vt\n"
+        "from ventorum import gpu\n"
+        "gpu.cpu_lu = lambda: 'scipy'\n"
+        "warnings.simplefilter('ignore')\n"
+        "wing = vt.LiftingSurface(semi_span=3.0, n_panels=4, sections=[vt.WingSection(0, 1), vt.WingSection(1, 1)])\n"
+        "settings = vt.SolverSettings(solver_type='panel3d', n_panels=4, n_chord=4)\n"
+        "result = vt.analyze(wing, vt.FlightCondition(alpha=0.05), settings)\n"
+        "print(result.details['dispatch']['device'], 'torch' in sys.modules, gpu._auto_decision_imports_torch())\n"
+    )
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "-1", "VENTORUM_DEVICE": "auto", "VENTORUM_DISABLE_AUTOTUNE": "1"}
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    device, imported, expected = proc.stdout.split()
+    assert device == "cpu" and imported == expected
 
 
 def test_cpu_lu_with_a_gpu_does_not_add_the_import(monkeypatch):
@@ -401,6 +474,7 @@ def test_cpu_lu_keeps_scipy_when_the_import_cost_is_unknown(monkeypatch):
     """Without a GPU and without an import measurement, the tuner keeps SciPy (no PyTorch win is shown)."""
     _patched_lu_steps(monkeypatch, torch_s=0.1)
     monkeypatch.setattr(gpu, "available", lambda: False)
+    monkeypatch.setattr(gpu, "_auto_decision_imports_torch", lambda: False)
     monkeypatch.setattr(tuner, "_torch_import_seconds", lambda: None)
     choice, meas = tuner._measure_cpu_lu(lambda *args: None)
     assert choice == "scipy" == meas["choice"]
@@ -411,7 +485,8 @@ def test_torch_import_seconds_reads_one_fresh_process(monkeypatch):
     """The import cost is the time of ``import torch`` that a fresh Python process prints [s].
 
     A failed process, a process without a number, a negative or infinite
-    number, and a timeout give None.
+    number, and a timeout give None. An embedded interpreter does not know
+    its program (``sys.executable`` is None or empty): the result is None too.
     """
     import subprocess
     import sys
@@ -437,6 +512,10 @@ def test_torch_import_seconds_reads_one_fresh_process(monkeypatch):
 
     monkeypatch.setattr(tuner.subprocess, "run", timeout)
     assert tuner._torch_import_seconds() is None
+    monkeypatch.setattr(tuner.subprocess, "run", lambda *args, **kwargs: pytest.fail("a process without a program"))
+    for program in (None, ""):
+        monkeypatch.setattr(sys, "executable", program)
+        assert tuner._torch_import_seconds() is None
 
 
 @pytest.mark.slow

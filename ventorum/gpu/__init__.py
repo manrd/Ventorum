@@ -322,6 +322,18 @@ def _driver_check_needed() -> bool:
     )
 
 
+def _auto_decision_imports_torch() -> bool:
+    """Return True if the automatic device decision of a new process imports PyTorch.
+
+    The decision asks PyTorch for the GPU (:func:`_check`), also on a
+    machine whose GPU PyTorch cannot use. It does not import PyTorch only
+    when the driver check runs (Windows and Linux, not turned off) and finds
+    no CUDA or ROCm driver library. The answer does not depend on the state
+    of this process. The tuner uses it for the cost of a PyTorch LU.
+    """
+    return not (sys.platform in _DRIVER_NAMES and _driver_probe_enabled() and _driver_library() is None)
+
+
 def _arch_entry(name: str) -> tuple[str, int, int, bool] | None:
     """Return (kind, major, minor, exact) of a PyTorch architecture entry, or None.
 

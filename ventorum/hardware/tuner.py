@@ -544,7 +544,7 @@ def _pick_cpu_lu(scipy_times: dict[str, float], torch_times: dict[str, float],
     The keys of both dicts are the thread settings of the largest mesh.
     A tie, or a loss at one thread count, keeps SciPy (the default).
     *import_seconds* [s] is the one-time PyTorch import cost that a machine
-    without a GPU adds to each PyTorch time (None or 0 adds nothing).
+    without a GPU driver adds to each PyTorch time (None or 0 adds nothing).
     """
     extra = 0.0 if import_seconds is None else float(import_seconds)
     wins = [(torch_times[key] + extra) * (1.0 + _TIE) < scipy_times[key] for key in scipy_times]
@@ -570,13 +570,17 @@ def _torch_import_seconds() -> float | None:
     of the tuner, so the time is the one-time import cost that a new process
     pays on its first PyTorch use. The time does not include the start of
     the interpreter. A failed process, a timeout (:data:`_TORCH_IMPORT_TIMEOUT`)
-    or an output without a finite, non-negative number gives None.
+    or an output without a finite, non-negative number gives None. An
+    embedded interpreter that does not know its program (``sys.executable``
+    None or empty) gives None too.
 
     Returns
     -------
     float or None
         The import time [s], or None.
     """
+    if not sys.executable:
+        return None
     try:
         proc = subprocess.run([sys.executable, "-c", _TORCH_IMPORT_PROGRAM], capture_output=True, text=True,
                               timeout=_TORCH_IMPORT_TIMEOUT)
@@ -605,16 +609,17 @@ def _measure_cpu_lu(say, no_gpu: bool = False) -> tuple[str, dict[str, Any]]:
     wins only if it is faster at the largest panel size with both thread
     counts; ties and missing PyTorch fall back to SciPy.
 
-    On a machine without a usable GPU (and in a *no_gpu* run, which does not
+    On a machine without a GPU driver (and in a *no_gpu* run, which does not
     ask the GPU) a 3D panel solve needs PyTorch only for this LU, so the
     PyTorch LU brings the PyTorch import into a process that does not use
     PyTorch for another reason (for example a gradient). The owner decided
     that the tuner then adds the one-time import cost to each PyTorch time:
     the tuner measures it once per run in a fresh process
     (:func:`_torch_import_seconds`) and records it. When that measurement
-    fails, the tuner keeps SciPy. With a usable GPU the automatic device
-    decision of a panel solve imports PyTorch anyway, and the cost is not
-    added.
+    fails, the tuner keeps SciPy. With a driver library the automatic device
+    decision of a panel solve imports PyTorch anyway, also when PyTorch then
+    finds no usable GPU (for example a CPU-only PyTorch build), and the cost
+    is not added (:func:`ventorum.gpu._auto_decision_imports_torch`).
 
     Parameters
     ----------
@@ -641,10 +646,13 @@ def _measure_cpu_lu(say, no_gpu: bool = False) -> tuple[str, dict[str, Any]]:
 
     if no_gpu:
         add_import, import_reason = True, "--no-gpu run: a panel solve needs PyTorch only for this LU"
-    elif not gpu.available():
-        add_import, import_reason = True, "no usable GPU: a panel solve needs PyTorch only for this LU"
-    else:
+    elif gpu.available():
         add_import, import_reason = False, "a usable GPU: the device decision of a panel solve imports PyTorch"
+    elif gpu._auto_decision_imports_torch():
+        add_import, import_reason = False, ("no usable GPU, but the driver check does not exclude one: the device "
+                                            "decision of a panel solve imports PyTorch")
+    else:
+        add_import, import_reason = True, "no GPU driver: a panel solve needs PyTorch only for this LU"
     import_seconds = _torch_import_seconds() if add_import else None
     if add_import:
         shown = "failed" if import_seconds is None else f"{import_seconds:.3f} s"

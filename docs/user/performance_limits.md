@@ -214,16 +214,19 @@ panel solves above. The tuner writes PyTorch to
 `settings.gpu.panel3d.cpu_lu` (or `settings.panel3d.cpu_lu`) only if it is
 faster at the largest size with both thread counts; otherwise it writes
 SciPy. Without a profile entry, SciPy is the default.
-On a machine without a usable GPU, and in a `--no-gpu` run, a panel solve
+On a machine without a GPU driver, and in a `--no-gpu` run, a panel solve
 needs PyTorch only for this LU, so a PyTorch LU brings the one-time PyTorch
 import into a process that does not use PyTorch for another reason. There
 the tuner measures that import once per run in a fresh Python process and
-adds it to each PyTorch time before the comparison (owner decision). The measurements record it
+adds it to each PyTorch time before the comparison (owner decision). The
+measurements record it
 (`measurements.panel3d.cpu_lu.torch_import_seconds`, with
 `torch_import_added` and `torch_import_reason`). When the import cannot be
-measured, the tuner writes SciPy. With a usable GPU the automatic device
-decision of a panel solve imports PyTorch anyway, so the tuner does not add
-the import.
+measured, the tuner writes SciPy. With a driver library the automatic device
+decision of a panel solve imports PyTorch anyway, also when PyTorch then finds
+no usable GPU (for example a CPU-only PyTorch build), so the tuner does not
+add the import. The same is true when the driver check does not run (on macOS,
+or with `VENTORUM_GPU_PROBE=0`).
 The PyTorch path uses `torch.linalg.lu_factor` and `torch.linalg.lu_solve`
 on CPU float64 tensors that share memory with the numpy work matrix where
 possible. The Krylov ground preconditioner and pressure Kutta support both
