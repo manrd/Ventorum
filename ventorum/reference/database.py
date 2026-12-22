@@ -617,6 +617,9 @@ def load_case(path: str | Path) -> ReferenceCase:
 def load_database(folder: str | Path) -> list[ReferenceCase]:
     """Load all reference cases (``*.md``) of a folder, in file order.
 
+    A ``README.md`` (upper or lower case) is ignored. Each other Markdown
+    file must hold a case.
+
     Parameters
     ----------
     folder : str or Path
@@ -632,4 +635,4 @@ def load_database(folder: str | Path) -> list[ReferenceCase]:
     ReferenceError
         If any file cannot be used. The message names the file and the field.
     """
-    return [load_case(p) for p in sorted(Path(folder).glob("*.md"))]
+    return [load_case(p) for p in sorted(Path(folder).glob("*.md")) if p.name.lower() != "readme.md"]

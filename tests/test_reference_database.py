@@ -15,6 +15,7 @@ from ventorum.reference.database import (
     ReferenceCase,
     ReferenceError,
     load_case,
+    load_database,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -298,6 +299,23 @@ def _runner_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("name", ["README.md", "readme.md", "ReadMe.md", "README.MD"])
+def test_load_database_ignores_the_readme(tmp_path, name):
+    """Regression: a README in the folder stopped the load of all cases."""
+    write_elliptic_synthetic(tmp_path / "elliptic_synthetic.md")
+    (tmp_path / name).write_text("# Cases of this folder\n\nText without a case.\n", encoding="utf-8")
+    assert [case.id for case in load_database(tmp_path)] == ["elliptic_synthetic"]
+
+
+@pytest.mark.parametrize("name", ["notes.md", "README_old.md", "my_readme.md"])
+def test_load_database_refuses_another_file_without_a_case(tmp_path, name):
+    """Only the README is ignored. Another Markdown file without a case still gives its error."""
+    write_elliptic_synthetic(tmp_path / "elliptic_synthetic.md")
+    (tmp_path / name).write_text("# Notes\n\nText without a case.\n", encoding="utf-8")
+    with pytest.raises(ReferenceError, match=f"{name}: the file must hold exactly one fenced code block"):
+        load_database(tmp_path)
 
 
 def test_height_list_is_read(tmp_path):
