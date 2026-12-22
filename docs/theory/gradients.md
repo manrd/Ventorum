@@ -892,7 +892,9 @@ smaller finite-difference step.
   off-plane reference point) and their symmetry zeros, free-air `p` and `r` gradients
   on a half mesh with an off-plane reference point against full-mesh central
   differences (1e-8 relative), parity pins of the ground
-  longitudinal and free-air gradients, the refusals, the unchanged plain solve (factors
+  longitudinal and free-air gradients (1e-12 relative; 3e-7 relative for the ground
+  alpha and h derivatives, which hold the round-off of the assembly difference: a move
+  of alpha or h by one ulp changes them by up to 5.2e-8), the refusals, the unchanged plain solve (factors
   still dropped), the forced direct ground LU, and the GPU float32 path against the CPU
   float64 gradients (1e-5 per-component gate).
 * `tests/test_vjp_kernels.py`: each VJP backend (numpy, Numba, Cython, Warp) against

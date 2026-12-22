@@ -614,23 +614,74 @@ _FREE_AIR_BASELINE = {
 }
 
 
-def test_panel_gradient_parity_for_untouched_paths() -> None:
-    """Pin the ground longitudinal and free-air gradients of the half-mesh adjoint."""
+_PIN_OUTPUTS = ("CL", "CY", "CDi", "Cl", "Cm", "Cn")
+_PIN_GROUND_WRT = ("alpha", "h", "V_inf", "rho", "p", "q", "r")
+_PIN_FREE_WRT = ("alpha", "beta", "V_inf", "rho", "p", "q", "r")
+
+#: Relative bound [-] of the pinned ground alpha and h derivatives on every
+#: platform. These derivatives hold the round-off of the central difference
+#: of the float64 assembly (relative step 1e-5, ``_ASSEMBLY_STEP``): an entry
+#: that rounds one unit differently changes the difference by about
+#: eps / step, and the adjoint solve amplifies that. Derivation of the bound:
+#: a move of alpha or h by 1, 2, 3 or 4 ulps up or down (16 cases) changes
+#: these derivatives by up to 5.2e-8 relative (dCDi/dh at h - 1 ulp; dCm/dh
+#: 3.9e-8, dCL/dh 2.5e-8, the alpha derivatives at most 1.1e-9). Such a move
+#: changes only the rounding of the assembled entries, as another math
+#: library, BLAS or vector instruction set does. With 1, 2 and 4 BLAS threads
+#: the change is at most 7.1e-15. The bound 3e-7 is 5.8 times the largest
+#: measured change. The other pinned components do not use the assembly
+#: difference and keep their check (1e-12 relative with a 1e-12 absolute
+#: floor). A move of alpha, h or V_inf by 1 to 4 ulps uses at most 0.96 of
+#: that check (free-air dCL/dalpha: 4.2e-12 against 4.3e-12) and at most
+#: 0.12 in ground effect.
+_GROUND_ASSEMBLY_PIN_RTOL = 3e-7
+
+
+def _pin_case(cond, wrt):
+    """Return the gradients of the pinned wing for one condition."""
     ac = vt.Aircraft(surfaces=[_wing(shape="0012")])
     st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend="numpy")
+    return vt.gradients(ac, cond, st, outputs=_PIN_OUTPUTS, wrt=wrt)
+
+
+def _assert_pins(grad, cond, wrt, baseline) -> None:
+    """Compare the gradients of one pinned condition with their pins.
+
+    The ground alpha and h derivatives use ``_GROUND_ASSEMBLY_PIN_RTOL``.
+    The other components keep 1e-12 relative with an explicit 1e-12
+    absolute floor (the default floor of ``pytest.approx``).
+    """
+    for o in _PIN_OUTPUTS:
+        for w in wrt:
+            want = baseline[o][w]
+            got = grad.jacobian[o][w]
+            if abs(want) < 1e-10:
+                assert abs(got) <= 1e-9, (o, w, got, want)
+            elif cond.h is not None and w in ("alpha", "h"):
+                assert abs(got - want) <= _GROUND_ASSEMBLY_PIN_RTOL * abs(want), (o, w, got, want)
+            else:
+                assert got == pytest.approx(want, rel=1e-12, abs=1e-12), (o, w, got, want)
+
+
+def test_panel_gradient_parity_for_untouched_paths() -> None:
+    """Pin the ground longitudinal and free-air gradients of the half-mesh adjoint."""
     ground = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=0.8)
     free = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
-    outs = ("CL", "CY", "CDi", "Cl", "Cm", "Cn")
     for cond, wrt, baseline in (
-        (ground, ("alpha", "h", "V_inf", "rho", "p", "q", "r"), _GROUND_LONGITUDINAL_BASELINE),
-        (free, ("alpha", "beta", "V_inf", "rho", "p", "q", "r"), _FREE_AIR_BASELINE),
+        (ground, _PIN_GROUND_WRT, _GROUND_LONGITUDINAL_BASELINE),
+        (free, _PIN_FREE_WRT, _FREE_AIR_BASELINE),
     ):
-        grad = vt.gradients(ac, cond, st, outputs=outs, wrt=wrt)
-        for o in outs:
-            for w in wrt:
-                want = baseline[o][w]
-                got = grad.jacobian[o][w]
-                if abs(want) < 1e-10:
-                    assert abs(got) <= 1e-9, (o, w, got, want)
-                else:
-                    assert got == pytest.approx(want, rel=1e-12), (o, w, got, want)
+        _assert_pins(_pin_case(cond, wrt), cond, wrt, baseline)
+
+
+def test_panel_gradient_pins_accept_assembly_round_off() -> None:
+    """The ground pins accept the round-off of a one-ulp move of the height.
+
+    A move of h by one ulp changes only the rounding of the assembled ground
+    entries, as another math library or BLAS does: the pin check must accept
+    it. The move h - 1 ulp gives the largest measured change of the ground
+    alpha and h derivatives (5.2e-8 relative, dCDi/dh).
+    """
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=float(np.nextafter(0.8, 0.0)))
+    _assert_pins(_pin_case(cond, _PIN_GROUND_WRT), cond, _PIN_GROUND_WRT,
+                 _GROUND_LONGITUDINAL_BASELINE)
