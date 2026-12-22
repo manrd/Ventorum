@@ -554,6 +554,8 @@ Ventorum-3DP supports multiple execution backends via `panel_backend`:
 * `"numpy"`: pure NumPy reference CPU kernels.
 * `"gpu"`: GPU execution with the influence kernels of the selected GPU kernel backend (NVIDIA Warp, PyTorch or Tenuon, see [Run solves on the GPU](how_to_gpu)) and PyTorch or Tenuon DenseLU linear algebra.
 
+With the Tenuon GPU kernel backend selected, the dense solve uses Tenuon `DenseLU`: a float64 GPU system with 256 rows or more uses the mixed-precision mode (a float32 factor with iterative refinement in float64), while smaller float64 systems and float32 systems use the plain Tenuon LU. `details["dispatch"]["backends"]["solve"]` names the dense solver that ran: `"tenuon_mixed"` with the keys `refinement_steps` (the largest refinement iteration count of the call) and `refinement_fallback` (true when Tenuon fell back to the float64 LU) in the same `backends` dict, `"tenuon"` for the plain Tenuon LU, or `"torch"` when Tenuon did not solve the system. On a wing mesh with 396 unknowns (alpha 4 deg, V_inf = 30 m/s), the float64 mixed solve agrees with the CPU numpy reference to CL 2.897e-14 and Cm 1.034e-13 relative in free air, and CL 1.641e-12 and Cm 4.144e-12 relative in ground effect at h = 0.5 m (2 refinement steps).
+
 ```python
 from ventorum import gpu
 

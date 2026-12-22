@@ -8,7 +8,10 @@ the ``"panel3d"`` family: the NVIDIA Warp kernels of
 :mod:`ventorum.panel3d.kernels_warp` (one thread per target-panel pair) or
 the PyTorch kernels of :mod:`ventorum.panel3d.kernels_torch` (blocks of
 target rows).
-The factorization uses ``torch.linalg.lu_factor`` on the device. Each
+The factorization uses ``torch.linalg.lu_factor`` on the device, or Tenuon
+``DenseLU`` when the Tenuon kernel backend is selected (float64 matrices of
+256 rows or more use the mixed-precision mode: a float32 factor refined in
+float64). Each
 ``lu_solve`` call solves all unit onset columns together. In float32,
 the solver reuses the factors for one correction with a float64 residual.
 The influence matrices are assembled in float64 (the on-plane self terms
@@ -907,7 +910,11 @@ def lu_factor_device(mat_a):
     With the Tenuon kernel backend selected, a CUDA float32 or float64 matrix
     is factorized with the Tenuon ``DenseLU`` operator (a
     :class:`ventorum.gpu.linalg_tenuon.TenuonFactor`; the caller's matrix is
-    not changed). Otherwise the torch factors are returned.
+    not changed). For float64 matrices of
+    :data:`ventorum.gpu.linalg_tenuon.MIXED_MIN_SIZE` (256) rows or more the
+    operator uses the mixed-precision mode: a float32 factor and refinement in
+    float64. Float32 matrices and smaller float64 matrices use the plain
+    float64 or float32 LU. Otherwise the torch factors are returned.
 
     Parameters
     ----------

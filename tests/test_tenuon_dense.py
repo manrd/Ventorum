@@ -46,6 +46,11 @@ def tenuon_backend(monkeypatch):
     monkeypatch.setattr(gpu, "_kernels", old_k)
     gpu.set_kernel_backend("tenuon")
     yield
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.panel3d import kernels_tenuon
+
+    panel_cache.clear_cache()
+    kernels_tenuon.release_geometry()
 
 
 def _rel(a, b) -> float:
@@ -124,13 +129,19 @@ def test_tenuon_dense_mixed_precision_matches_the_refined_path(tenuon_backend):
     Bt = torch.as_tensor(B, dtype=torch.float64, device="cuda:0")
     factor = LT.factorize(At)
     assert factor.mixed is True and factor.nbytes == 12 * n * n
+    assert factor.last_refinement_iterations == 0 and factor.refinement_fallback is False
     x = LT.solve(factor, Bt).cpu().numpy()
     x_ref = np.linalg.solve(A, B)
     assert _rel(x, x_ref) <= 1.0e-14
     assert _backward(A, x, B) <= 1.0e-15
+    assert factor.last_refinement_iterations == factor.lu.last_refinement_iterations
+    assert 1 <= factor.last_refinement_iterations <= 10
+    assert factor.refinement_fallback is False
     # Below 256 rows the operator uses the float64 LU.
     small = LT.factorize(At[:32, :32])
     assert small.mixed is False and small.nbytes == 8 * 32 * 32
+    LT.solve(small, Bt[:32, :])
+    assert small.last_refinement_iterations == 0 and small.refinement_fallback is False
 
 
 @pytest.mark.gpu

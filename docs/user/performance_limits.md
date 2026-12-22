@@ -349,6 +349,10 @@ and the Newton residual and trial kernels stay on Warp when it can run,
 else PyTorch. With Tenuon selected, the Newton step solves and the large
 float32 direct solves use Tenuon DenseLU; the batched preconditioner and
 the float64 and small direct solves stay on PyTorch (`torch.linalg`).
+For the 3D panel method, a float64 GPU system of 256 rows or more uses the
+mixed-precision Tenuon DenseLU (a float32 factor with float64 refinement);
+the dispatch record names the dense solver that ran (`"tenuon_mixed"` with
+its refinement steps, `"tenuon"`, or `"torch"` without Tenuon).
 Tenuon has no ring kernels and its ROCm backend does not work yet; a batch
 is one Tenuon call per case and ground images are mirrored sources.
 `VENTORUM_GPU_KERNELS` sets the backend of all families for a process.

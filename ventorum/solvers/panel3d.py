@@ -2668,6 +2668,7 @@ class PanelMethodSolver(BaseSolver):
         try:
             lease = panel_cache.acquire(key, geom_key, geometry, build_solver, gpu=backend == "gpu")
             solver = lease.solver
+            solver.reset_dense_solve_record()
             # Fallback stencils of the surface gradient (counts, no units).
             mesh_stats["gradient_stencil"] = dict(solver.gradient_stencil_stats)
             factorizations_before = int(solver.factorization_count)
@@ -2687,8 +2688,14 @@ class PanelMethodSolver(BaseSolver):
 
             backends = {"kernel": backend, "solve": "torch" if device == "gpu" else "scipy"}
             if device == "gpu" and kernel_tag == "tenuon":
-                # The dispatch key appears only when Tenuon runs the panel kernels.
+                # The dispatch keys appear only when Tenuon runs the panel kernels.
                 backends["kernel_backend"] = "tenuon"
+                solve_record = solver.dense_solve_record()
+                if solve_record is not None:
+                    backends["solve"] = solve_record["solve"]
+                    if solve_record["solve"] == "tenuon_mixed":
+                        backends["refinement_steps"] = int(solve_record["refinement_steps"])
+                        backends["refinement_fallback"] = bool(solve_record["refinement_fallback"])
             dispatch = {
                 "backend": backend,
                 "device": device,

@@ -805,11 +805,11 @@ def test_panel3d_gpu_dispatch_names_the_kernel_backend():
         disp = res.details["dispatch"]
         assert disp["device"] == "gpu"
         assert disp["backends"]["kernel"] == "gpu"
-        assert disp["backends"]["solve"] == "torch"
         if gpu.kernel_backend("panel3d") == "tenuon":
             assert disp["backends"]["kernel_backend"] == "tenuon"
+            assert disp["backends"]["solve"] == "tenuon"
         else:
-            assert "kernel_backend" not in disp["backends"]
+            assert disp["backends"] == {"kernel": "gpu", "solve": "torch"}
     finally:
         gpu.set_device(old_dev)
         gpu.set_precision(old_prec)

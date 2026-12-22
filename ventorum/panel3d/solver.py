@@ -82,12 +82,15 @@ Backends
 * "numpy" (default): reference kernels and SciPy dense solves on the CPU.
 * "numba": compiled CPU kernels with the same formulas; SciPy solves.
 * "gpu": Warp kernel assembly on the CUDA device, ``torch.linalg``
-  factorization on the device, all unit onset right-hand sides together
-  in each ``lu_solve`` call, array post-processing on the device, results
-  returned as numpy. ``dtype=None`` follows the Ventorum precision
-  selection (float32 on consumer GPUs is accepted). Assembly runs in
-  float64; the matrices are kept, factorized and solved in the requested
-  dtype. A float32 solve uses the same factors for one correction.
+  factorization on the device (Tenuon ``DenseLU`` when that GPU kernel
+  backend is selected; float64 matrices of 256 rows or more use the
+  Tenuon mixed-precision mode, a float32 factor refined in float64), all
+  unit onset right-hand sides together in each ``lu_solve`` call, array
+  post-processing on the device, results returned as numpy. ``dtype=None``
+  follows the Ventorum precision selection (float32 on consumer GPUs is
+  accepted). Assembly runs in float64; the matrices are kept, factorized
+  and solved in the requested dtype. A float32 solve uses the same factors
+  for one correction.
   The residual and the update use float64. If the dense matrices do
   not fit in free device memory, the solver reports the size and stops.
   The gpu backend does no factorization on the CPU and keeps no
@@ -862,6 +865,9 @@ class PanelSolver:
         self._viscous_solve_count = 0
         self._viscous_rhs_count = 0
         self._pressure_solve_count = 0
+        # Tenuon dense solves of the current call and the last one that served a solve.
+        self._tenuon_solve_events: list[dict[str, object]] = []
+        self._tenuon_solve_last: dict[str, object] | None = None
         if self.backend == "gpu":
             import torch
 
@@ -895,6 +901,55 @@ class PanelSolver:
         """
         sub = self._full_solver.factorization_count if self._full_solver is not None else 0
         return int(self._own_factorizations + sub)
+
+    def reset_dense_solve_record(self) -> None:
+        """Forget the Tenuon dense-solve events of the current solve call.
+
+        The last Tenuon dense solve that served the solver is kept for a call
+        that uses cached unit solutions without a new dense solve.
+        """
+        self._tenuon_solve_events = []
+        if self._full_solver is not None:
+            self._full_solver.reset_dense_solve_record()
+
+    def _record_tenuon_solve(self, factor) -> None:
+        """Remember one Tenuon dense solve of the current call."""
+        info = {
+            "mixed": bool(getattr(factor, "mixed", False)),
+            "refinement_steps": int(getattr(factor, "last_refinement_iterations", 0)),
+            "refinement_fallback": bool(getattr(factor, "refinement_fallback", False)),
+        }
+        self._tenuon_solve_events.append(info)
+        self._tenuon_solve_last = info
+
+    def dense_solve_record(self) -> dict[str, object] | None:
+        """Return the Tenuon dense solve that ran, or None when no Tenuon dense solve served the solver.
+
+        Returns
+        -------
+        dict or None
+            ``solve`` is ``"tenuon_mixed"`` when a mixed-precision factorization
+            (float64, 256 rows or more) ran, else ``"tenuon"``. ``refinement_steps``
+            is the largest refinement iteration count [-] of the mixed solves
+            of the call and ``refinement_fallback`` is True when the float64
+            LU fallback ran. Includes the full-mesh solver of a half mesh.
+        """
+        events = list(self._tenuon_solve_events)
+        if self._full_solver is not None:
+            events.extend(self._full_solver._tenuon_solve_events)
+        if not events:
+            if self._tenuon_solve_last is not None:
+                events.append(self._tenuon_solve_last)
+            if self._full_solver is not None and self._full_solver._tenuon_solve_last is not None:
+                events.append(self._full_solver._tenuon_solve_last)
+        if not events:
+            return None
+        mixed = any(bool(event["mixed"]) for event in events)
+        return {
+            "solve": "tenuon_mixed" if mixed else "tenuon",
+            "refinement_steps": max(int(event["refinement_steps"]) for event in events),
+            "refinement_fallback": any(bool(event["refinement_fallback"]) for event in events),
+        }
 
     @property
     def _moment_points(self) -> np.ndarray:
@@ -1149,7 +1204,9 @@ class PanelSolver:
         if getattr(lu_info, "is_tenuon_factor", False):
             from ventorum.gpu import linalg_tenuon
 
-            return linalg_tenuon.solve_like(lu_info, rhs)
+            solution = linalg_tenuon.solve_like(lu_info, rhs)
+            self._record_tenuon_solve(lu_info)
+            return solution
         if isinstance(lu_info[0], np.ndarray):
             # SciPy factors: the CPU path does not need torch.
             return scipy.linalg.lu_solve(lu_info, rhs)

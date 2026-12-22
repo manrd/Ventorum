@@ -92,6 +92,17 @@ def test_tenuon_dense_solve_documentation_matches_the_code():
     assert "Tenuon `DenseLU`" in arch
 
 
+def test_tenuon_mixed_dense_solve_documentation():
+    """The GPU documents state the mixed-precision panel solve, its record keys and its agreement."""
+    guide = " ".join(_page("user/how_to_gpu").split())
+    panel = " ".join(_page("user/how_to_panel3d").split())
+    for text in (guide, panel):
+        assert "tenuon_mixed" in text and "refinement_steps" in text
+        assert "256" in text and "mixed" in text
+        assert "CL" in text and "Cm" in text
+        assert "free air" in text and "ground effect" in text
+
+
 def test_environment_lists_gpu_kernel_backends():
     row = next(line for line in _page("user/environment").splitlines() if "`VENTORUM_GPU_KERNELS`" in line)
     assert all(f"`{value}`" in row for value in gpu.KERNEL_BACKENDS)

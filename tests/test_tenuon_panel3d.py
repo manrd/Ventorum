@@ -46,6 +46,11 @@ def tenuon_backend(monkeypatch):
     monkeypatch.setattr(gpu, "_precision", gpu._precision)
     gpu.set_kernel_backend("tenuon")
     yield
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.panel3d import kernels_tenuon
+
+    panel_cache.clear_cache()
+    kernels_tenuon.release_geometry()
 
 
 def _sphere_arrays():
@@ -217,8 +222,98 @@ def test_tenuon_panel3d_dispatch_names_the_kernel_backend(tenuon_backend):
     disp = res.details["dispatch"]
     assert disp["device"] == "gpu" and disp["backends"]["kernel"] == "gpu"
     assert disp["backends"]["kernel_backend"] == "tenuon"
+    assert disp["backends"]["solve"] == "tenuon"
+    assert "refinement_steps" not in disp["backends"] and "refinement_fallback" not in disp["backends"]
     assert res.totals.CL == pytest.approx(cpu.totals.CL, rel=1.0e-9, abs=1.0e-12)
     assert res.totals.Cm == pytest.approx(cpu.totals.Cm, rel=1.0e-9, abs=1.0e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("ground", [False, True], ids=["free_air", "ground_effect"])
+def test_tenuon_panel3d_mixed_dense_solve_record_and_agreement(tenuon_backend, ground):
+    """A float64 GPU solve with 256 rows or more uses Tenuon mixed DenseLU and records the refinement."""
+    pytest.importorskip("torch")
+    from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.panel3d import kernels_tenuon as KT
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    wing = LiftingSurface(
+        name="wing", semi_span=1.5,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.7, shape="0012")],
+    )
+    ac = Aircraft(name="w", surfaces=[wing])
+    cond = FlightCondition(V_inf=30.0, alpha=float(np.radians(4.0)), h=0.5 if ground else None)
+    st_cpu = SolverSettings(solver_type="panel3d", n_panels=16, n_chord=12, panel_backend="numpy",
+                            panel_cache=False)
+    st_gpu = SolverSettings(solver_type="panel3d", n_panels=16, n_chord=12, panel_backend="gpu")
+    old_prec = gpu._precision
+    panel_cache.clear_cache()
+    try:
+        cpu = PanelMethodSolver().solve(ac, cond, st_cpu)
+        panel_cache.clear_cache()
+        gpu.set_precision("float64")
+        res = PanelMethodSolver().solve(ac, cond, st_gpu)
+        cond2 = FlightCondition(V_inf=30.0, alpha=float(np.radians(5.0)), h=0.5 if ground else None)
+        res_cached = PanelMethodSolver().solve(ac, cond2, st_gpu)
+    finally:
+        panel_cache.clear_cache()
+        KT.release_geometry()
+        gpu.set_precision(old_prec)
+    disp = res.details["dispatch"]
+    assert disp["device"] == "gpu" and disp["precision"] == "float64"
+    assert disp["backends"]["kernel_backend"] == "tenuon"
+    assert disp["backends"]["solve"] == "tenuon_mixed"
+    assert isinstance(disp["backends"]["refinement_steps"], int)
+    assert 1 <= disp["backends"]["refinement_steps"] <= 10
+    assert disp["backends"]["refinement_fallback"] is False
+    assert res.totals.CL == pytest.approx(cpu.totals.CL, rel=1.0e-9, abs=1.0e-12)
+    assert res.totals.Cm == pytest.approx(cpu.totals.Cm, rel=1.0e-9, abs=1.0e-12)
+    disp_cached = res_cached.details["dispatch"]
+    assert disp_cached["cached_solver"] is True
+    if not ground:
+        assert disp_cached["factorization_count"] == 0
+    assert disp_cached["backends"]["solve"] == "tenuon_mixed"
+    assert 1 <= disp_cached["backends"]["refinement_steps"] <= 10
+
+
+@pytest.mark.gpu
+def test_tenuon_panel3d_plain_dense_solve_record_for_float32_and_cached_solve(tenuon_backend):
+    """A Tenuon float32 or small float64 solve records plain Tenuon, also on a cached solver call."""
+    pytest.importorskip("torch")
+    from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.panel3d import kernels_tenuon as KT
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    wing = LiftingSurface(
+        name="wing", semi_span=1.5,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.7, shape="0012")],
+    )
+    ac = Aircraft(name="w", surfaces=[wing])
+    cond = FlightCondition(V_inf=30.0, alpha=float(np.radians(4.0)))
+    st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8, panel_backend="gpu")
+    old_prec = gpu._precision
+    panel_cache.clear_cache()
+    try:
+        gpu.set_precision("float32")
+        res32 = PanelMethodSolver().solve(ac, cond, st)
+        gpu.set_precision("float64")
+        res64 = PanelMethodSolver().solve(ac, cond, st)
+        res_cached = PanelMethodSolver().solve(
+            ac, FlightCondition(V_inf=30.0, alpha=float(np.radians(5.0))), st)
+    finally:
+        panel_cache.clear_cache()
+        KT.release_geometry()
+        gpu.set_precision(old_prec)
+    for res in (res32, res64, res_cached):
+        backends = res.details["dispatch"]["backends"]
+        assert backends["kernel_backend"] == "tenuon"
+        assert backends["solve"] == "tenuon"
+        assert "refinement_steps" not in backends and "refinement_fallback" not in backends
+    assert res_cached.details["dispatch"]["cached_solver"] is True
 
 
 @pytest.mark.gpu
