@@ -29,14 +29,14 @@ vortex-lattice coupling keeps the control points at three quarters of each
 panel and assembles the raw influence matrix, without the section slope rows
 of the inviscid fixed-point solve: a clean strip of the lattice has the
 section lift slope 2 pi, and the section polar supplies the lift law
-through the correction. This is
-the modified alpha method (Proulx-Cabana et al. 2022, section 2.7; Gallay
-and Laurendeau 2015). The reference copy then has no section slope rows
-either. Each gradient call checks that the production state solves the
-lattice system ``R1 = 0`` of the reference copy: the componentwise backward
-error (Oettli and Prager 1964; Higham 2002, theorem 7.3) must be below the
-limit of :func:`_residual_limit` (the round-off floor of a float64
-production solve; a coarse limit and a note for a float32 one).
+through the correction. This is the modified alpha method (Proulx-Cabana
+et al. 2022, section 2.7; Gallay and Laurendeau 2015). The reference copy
+then has no section slope rows either. Each gradient call checks that the
+production state solves the lattice system ``R1 = 0`` of the reference
+copy: the componentwise backward error (Oettli and Prager 1964; Higham
+2002, theorem 7.3) must be below the limit of :func:`_residual_limit` (the
+round-off floor of a float64 production solve; a coarse limit and a note
+for a float32 one).
 
 References
 ----------

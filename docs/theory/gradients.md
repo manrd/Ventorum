@@ -248,7 +248,8 @@ inviscid fixed-point solve (the modified alpha method, see
 has no section slope rows either, on the CPU and on the GPU, and the gradient is
 available for every section lift slope. A copy with the control-point shift
 `a0 / (2 pi)` or with the section slope rows would differentiate another matrix;
-the backward-error check of the V1 state (below) refuses such a copy.
+the backward-error check of the V1 state (below) refuses such a copy (for a float32
+production solve, a small difference gives a note instead).
 `tests/test_viscous_gradients.py`
 checks the gradients against central differences of `solve_viscous` at 1e-8 for
 the section slopes 2 pi, 5.5 and 4 (rectangular, tapered, swept, cambered and
