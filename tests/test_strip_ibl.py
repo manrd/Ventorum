@@ -315,8 +315,17 @@ def test_base_drag_option_is_internal():
         solve_strip_ibl(*args, base_drag=1)
 
 
-def test_blunt_base_drag_is_opt_in(monkeypatch):
-    """A base mesh accepts a blunt edge; base_drag adds the base loss only."""
+@pytest.mark.parametrize("beta_deg", [0.0, 10.0])
+def test_blunt_base_drag_is_opt_in(monkeypatch, beta_deg):
+    """A base mesh accepts a blunt edge; base_drag adds the base loss only.
+
+    The base relation of Hoerner (1965) is a relation of the local stream. A
+    planar strip in sideslip beta sees the in-plane speed ratio s = cos(beta),
+    so its base drag on the free-stream dynamic pressure is s^2 times the
+    relation of its local wake drag (the wake drag on q_inf divided by s^2).
+    The old rule fed the drag on q_inf to the relation: a base part 4 % too
+    large at 10 deg.
+    """
     import ventorum.solvers.panel3d as panel_solver
     from ventorum.panel2d import vii
 
@@ -330,10 +339,11 @@ def test_blunt_base_drag_is_opt_in(monkeypatch):
     section = airfoil("0012", closed_te=False)
     wing = _wing(ar=4, shape=section)
     grid = replace(GRID, n_panels=2, n_chord=40)
+    flow = replace(FLOW, beta=np.radians(beta_deg))
     # The option is internal: call the V2 entry point directly.
     from ventorum.viscous.strip_ibl import solve_strip_ibl
 
-    args = (wing, FLOW, grid, 9.0, (1.0, 1.0), 50, 1e-6, 1.0)
+    args = (wing, flow, grid, 9.0, (1.0, 1.0), 50, 1e-6, 1.0)
     off = solve_strip_ibl(*args)
     on = solve_strip_ibl(*args, base_drag=True)
     assert off.converged and on.converged
@@ -344,13 +354,14 @@ def test_blunt_base_drag_is_opt_in(monkeypatch):
     assert on.totals.CL == off.totals.CL
     assert on.totals.CDi == off.totals.CDi
     assert on.totals.Cm - off.totals.Cm == pytest.approx(
-        -0.25 * np.sin(FLOW.alpha) * (on.totals.CDp - off.totals.CDp), rel=1e-9)
+        -0.25 * np.sin(flow.alpha) * np.cos(flow.beta) * (on.totals.CDp - off.totals.CDp), rel=1e-9)
     np.testing.assert_array_equal(on.details["cp"], off.details["cp"])
     assert on.details["CD_friction"] == off.details["CD_friction"]
     assert on.totals.CDp > off.totals.CDp
     gap = float(np.hypot(*(section.coords[0] - section.coords[-1])))
+    q = np.cos(flow.beta) ** 2
     for cd_off, cd_on in zip(off.spanwise[0].Cd_profile, on.spanwise[0].Cd_profile):
-        assert cd_on - cd_off == pytest.approx(vii._base_drag(gap, 1.0, cd_off), rel=1e-10)
+        assert cd_on - cd_off == pytest.approx(q * vii._base_drag(gap, 1.0, cd_off / q), rel=1e-10)
 
 
 def test_ground_height_increment():
@@ -506,8 +517,8 @@ def test_squire_young_drag_uses_the_local_stream_speed():
     re_loc = 1e6
     base_sys = coupling.build_coupling_system(coords, 2.0)
 
-    def run(sys_s, re):
-        setup = vii.CaseSetup(sys_s, re, 9.0, (1.0, 1.0))
+    def run(sys_s, re, base_drag=False):
+        setup = vii.CaseSetup(sys_s, re, 9.0, (1.0, 1.0), base_drag=base_drag)
         res = vii.newton_solve([setup], [vii.initial_state(setup)], tol=1e-10, max_iter=80)[0]
         assert res.converged
         out = vii.case_outputs(setup, res.state, res.ue)
@@ -524,6 +535,25 @@ def test_squire_young_drag_uses_the_local_stream_speed():
         np.testing.assert_allclose(out["xtr"], out0["xtr"], rtol=0.0, atol=1e-12)
         drag = strip_ibl._local_wake_drag(theta, H, ue, chord, s)
         assert drag == pytest.approx(s * s * out0["Cd"], rel=1e-12, abs=1e-15)
+
+    # A blunt edge with the base drag of Hoerner (1965). The base relation is
+    # local too, so the strip drag with its base part is s^2 times the 2D drag
+    # of the unscaled layer (wake and base). The old rule fed the wake drag on
+    # q_inf to the relation and was 0.86 % low at s = 1.1 and 1.24 % high at
+    # s = 0.9.
+    blunt_sys = coupling.build_coupling_system(airfoil("0012", n_points=121).repanel(n_panels=120).coords, 2.0)
+    assert blunt_sys.te_gap > 0.0
+    blunt0, theta0, H0, ue0, chord0 = run(blunt_sys, re_loc, base_drag=True)
+    # The base part (2.5e-4 here) is not small against the wake drag.
+    assert blunt0["Cd"] - strip_ibl._local_wake_drag(theta0, H0, ue0, chord0, 1.0) > 1e-4
+    for s in (1.1, 0.9):
+        sys_s = replace(blunt_sys, gamma_inv=blunt_sys.gamma_inv * s, q_inv=blunt_sys.q_inv * s)
+        out, theta, H, ue, chord = run(sys_s, re_loc / s, base_drag=True)
+        np.testing.assert_allclose(out["xtr"], blunt0["xtr"], rtol=0.0, atol=1e-12)
+        drag = strip_ibl._strip_profile_drag(theta, H, ue, chord, s, sys_s.te_gap)
+        assert drag == pytest.approx(s * s * blunt0["Cd"], rel=1e-12, abs=1e-15)
+        assert strip_ibl._strip_profile_drag(theta, H, ue, chord, s, 0.0) == strip_ibl._local_wake_drag(
+            theta, H, ue, chord, s)
 
 
 #: Bound of the second difference C(+e) - 2 C(0) + C(-e) [-] of the V2 totals

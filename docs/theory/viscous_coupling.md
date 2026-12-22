@@ -521,8 +521,12 @@ Hoerner (1965), as applied by Grasso (2014, eq. 1),
 c_{d,\text{base}}=0.135\left(\frac{g}{c}\right)^{4/3}c_{d,\text{wake}}^{-1/3},
 ```
 
-adds to the Squire-Young drag of each strip. It changes only the reported
-drag, not the solution. It is off by default.
+adds to the Squire-Young drag of each strip. The relation is local, as
+the Squire-Young drag is: it takes the wake drag of the strip in its
+in-plane stream, $c_{d,j}/s_j^2$, and its result gets the factor
+$s_j^2$ on the free-stream dynamic pressure. It changes only the reported
+drag and the moment of the profile-drag force, not the solution. It is
+off by default.
 
 Body rates. The onset at a point $\mathbf x$ [m] is
 $\mathbf V=\mathbf V_\infty-\boldsymbol\Omega\times(\mathbf x-\mathbf x_{\rm ref})$

@@ -453,7 +453,9 @@ for bit the unrated ones.
 Base drag. The base pressure loss of a blunt trailing edge (Hoerner 1965,
 as applied by Grasso 2014) is an internal option of V2,
 `solve_strip_ibl(..., base_drag=True)`. It is off by default and changes
-only the reported drag, not the solution. A sharp cut has no base loss.
+only the reported drag and the moment of the profile-drag force, not the
+solution. Like the wake drag, it is referred to the in-plane stream of the
+strip. A sharp cut has no base loss.
 `solve_viscous` does not expose it: the public panel mesh always closes an
 open trailing edge, so the option would do nothing for its users. It comes
 back when the open edge is exposed.

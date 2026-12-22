@@ -673,24 +673,64 @@ def _local_wake_drag(theta, H, ue, chord, speed_ratio):
                  * (speed_ratio * speed_ratio))
 
 
+def _strip_profile_drag(theta, H, ue, chord, speed_ratio, te_gap):
+    """Return the profile drag of a strip, with its base drag, on the free-stream dynamic pressure [-].
+
+    The wake part is the Squire and Young (1938) drag of
+    :func:`_local_wake_drag`. A blunt edge (``te_gap > 0``) adds the base
+    drag of S. F. Hoerner (1965, chapter III), as applied by F. Grasso
+    (2014, AIAA 2014-0168, eq. 1; see :func:`ventorum.panel2d.vii._base_drag`).
+    That relation is local: it takes the wake drag of the section in its own
+    stream ``s V_inf``. It therefore receives the wake drag on the local
+    dynamic pressure (the value on the free-stream dynamic pressure divided
+    by ``s^2``), and its result gets the factor ``s^2``. At ``s = 1`` this is
+    the 2D drag of :func:`ventorum.panel2d.vii.case_outputs` bit for bit.
+
+    Parameters
+    ----------
+    theta : float
+        Momentum thickness at the wake end [m].
+    H : float
+        Shape factor at the wake end [-].
+    ue : float
+        Edge speed at the wake end divided by V_inf [-].
+    chord : float
+        Strip chord [m].
+    speed_ratio : float
+        In-plane onset speed divided by V_inf [-].
+    te_gap : float
+        Trailing-edge gap normal to the edge bisector [m]. Zero for a sharp
+        edge or without the base-drag option.
+
+    Returns
+    -------
+    float
+        Profile drag coefficient on the free-stream dynamic pressure [-].
+    """
+    drag = _local_wake_drag(theta, H, ue, chord, speed_ratio)
+    if te_gap > 0.0:
+        dynamic = speed_ratio * speed_ratio
+        drag += dynamic * vii._base_drag(te_gap, chord, drag / dynamic)
+    return float(drag)
+
+
 def _diagnostics(row, setup, result, field, condition):
     """Report layer data in SI units and retain the wake and resolution checks.
 
     The strip profile drag is the Squire and Young (1938) wake drag in the
-    in-plane stream of the strip (:func:`_local_wake_drag` with the speed
+    in-plane stream of the strip (:func:`_strip_profile_drag` with the speed
     ratio of :meth:`_Strip.in_plane_onset`), with and without body rates.
-    One rule in both paths keeps the drag continuous at zero rate.
+    One rule in both paths keeps the drag continuous at zero rate. The
+    optional base drag of a blunt edge is referred to the same stream.
     """
     data = viscous.row_from_result(setup, result, setup.sys.alpha)
     if result.converged:
         # Squire and Young (1938) wake drag in the in-plane stream of the strip.
         speed_ratio = float(np.hypot(*row.in_plane_onset(condition)))
         wake = data["wake"]
-        drag = _local_wake_drag(float(wake["theta"][-1]), float(wake["H"][-1]),
-                                float(wake["ue"][-1]), row.chord, speed_ratio)
-        if setup.base_drag and setup.sys.te_gap > 0.0:
-            drag += vii._base_drag(setup.sys.te_gap, row.chord, drag)
-        data["Cd"] = drag
+        data["Cd"] = _strip_profile_drag(float(wake["theta"][-1]), float(wake["H"][-1]),
+                                         float(wake["ue"][-1]), row.chord, speed_ratio,
+                                         setup.sys.te_gap if setup.base_drag else 0.0)
     # The section layer uses a projection of the 3D edge velocity. Its
     # square and its line integral cannot give the 3D pressure or loads.
     for key in ("Cp", "Cl_circulation", "Cd_pressure", "Cl_pressure"):
