@@ -56,6 +56,49 @@ def test_auto_cpu_reason(monkeypatch, model):
     assert "CUDA unavailable" in dispatch["reason"]
 
 
+def test_memory_fallback_note_without_a_gpu(monkeypatch):
+    """A device-memory fallback of the viscous lattice adds the result note with the device reason (CPU test).
+
+    The GPU preparation finds the device memory short (it raises, as its
+    device check does), so the test runs without a GPU. The note goes to the
+    notes and to the trust warnings. The coefficients, the trust score and
+    the rating are those of the CPU solve, which has no such note.
+    """
+    import sys
+    import types
+
+    from ventorum.gpu import memory
+
+    def prepare(*args, **kwargs):
+        raise DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+
+    fake = types.ModuleType("ventorum.gpu.viscous_lattice")
+    fake.prepare = prepare
+    monkeypatch.setitem(sys.modules, "ventorum.gpu.viscous_lattice", fake)
+    monkeypatch.setattr(gpu, "_device", "auto")
+
+    def use(*args, return_reason=False, **kwargs):
+        return (True, "the test sends the case to the GPU") if return_reason else True
+
+    real_use = gpu.use_gpu
+    monkeypatch.setattr(gpu, "use_gpu", use)
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = solve_viscous(*_case("vlm"), model="vlm")
+    reason = result.details["dispatch"]["reason"]
+    assert result.details["dispatch"]["device"] == "cpu" and reason.startswith("gpu: device memory short (")
+    note = memory.device_memory_note(reason)
+    assert result.details["notes"].count(note) == 1
+    assert result.totals.trust.warnings.count(note) == 1
+    monkeypatch.setattr(gpu, "use_gpu", real_use)
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    cpu = solve_viscous(*_case("vlm"), model="vlm")
+    assert cpu.details["dispatch"]["reason"] == gpu._REASON_DEVICE_CPU
+    assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in cpu.details["notes"])
+    assert result.totals.CL == cpu.totals.CL
+    np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+    assert (result.totals.trust.score, result.totals.trust.rating) == (cpu.totals.trust.score, cpu.totals.trust.rating)
+
+
 def test_auto_inside_cpu_worker(monkeypatch):
     from ventorum.utils.parallel import _local
 
@@ -329,6 +372,13 @@ def test_memory_fallback_and_release(cuda, monkeypatch, model):
     dispatch = result.details["dispatch"]
     assert dispatch["device"] == "cpu"
     assert "device memory short" in dispatch["reason"]
+    from ventorum.gpu import memory
+
+    # One note with the device reason, in the notes and the trust warnings.
+    reason = dispatch["reason"][dispatch["reason"].rfind("gpu: device memory short ("):]
+    note = memory.device_memory_note(reason)
+    assert [n for n in result.details["notes"] if n.startswith(memory.NOTE_DEVICE_MEMORY)] == [note]
+    assert [w for w in result.totals.trust.warnings if w.startswith(memory.NOTE_DEVICE_MEMORY)] == [note]
     gpu.set_device("cpu")
     cpu = solve_viscous(*args, model=model)
     gpu.set_device("gpu")

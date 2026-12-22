@@ -106,6 +106,12 @@ class DeviceMemoryShort(MemoryError):
         return text if not self.hint else f"{text} {self.hint}"
 
 
+#: Start of the dispatch-record reason of :func:`device_memory_reason`.
+_REASON_DEVICE_MEMORY_START = "gpu: device memory short ("
+#: Start of the dispatch-record reason of :func:`warn_out_of_memory_fallback`.
+_REASON_OUT_OF_MEMORY_START = "gpu: out of memory ("
+
+
 def device_memory_reason(exc: DeviceMemoryShort) -> str:
     """Return the dispatch-record reason of a CPU fallback after short device memory.
 
@@ -119,7 +125,7 @@ def device_memory_reason(exc: DeviceMemoryShort) -> str:
     str
         One sentence with the estimate, the free memory and the device.
     """
-    return (f"gpu: device memory short ({exc.what}: about {exc.need_bytes / 2**20:.1f} MiB needed, "
+    return (f"{_REASON_DEVICE_MEMORY_START}{exc.what}: about {exc.need_bytes / 2**20:.1f} MiB needed, "
             f"{exc.free_bytes / 2**20:.1f} MiB free on {exc.device}); solved on the cpu")
 
 
@@ -164,7 +170,88 @@ def warn_out_of_memory_fallback(exc: BaseException, where: str = "the solve") ->
     text = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
     warnings.warn(f"The GPU ran out of memory ({text}). {where} falls back to the CPU.",
                   RuntimeWarning, stacklevel=3)
-    return f"gpu: out of memory ({text}); solved on the cpu"
+    return f"{_REASON_OUT_OF_MEMORY_START}{text}); solved on the cpu"
+
+
+#: Start of the result note of a CPU fallback after a device memory problem
+#: of the GPU: a short device memory at the device check, or one GPU
+#: out-of-memory error (:func:`device_memory_note`).
+NOTE_DEVICE_MEMORY = "GPU device memory short"
+
+
+def is_memory_fallback_reason(reason: str | None) -> bool:
+    """Return True if *reason* is the reason of a CPU fallback after a device memory problem.
+
+    The reasons of :func:`device_memory_reason` (a short device memory at the
+    device check) and of :func:`warn_out_of_memory_fallback` (one GPU
+    out-of-memory error) are such reasons. The lattice reason of two GPU
+    out-of-memory errors (:data:`ventorum.gpu.pipeline.REASON_OUT_OF_MEMORY`)
+    is not: that fallback has its own note
+    (:data:`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`).
+
+    Parameters
+    ----------
+    reason : str or None
+        A dispatch-record reason.
+
+    Returns
+    -------
+    bool
+        True for the reason of a device-memory fallback.
+    """
+    return isinstance(reason, str) and reason.startswith((_REASON_DEVICE_MEMORY_START, _REASON_OUT_OF_MEMORY_START))
+
+
+def device_memory_note(reason: str) -> str:
+    """Return the result note of a CPU fallback after a device memory problem of the GPU.
+
+    The owner decided that each such fallback gives a result note with the
+    device reason, as the lattice fallback after two GPU out-of-memory errors
+    does (:data:`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`).
+
+    Parameters
+    ----------
+    reason : str
+        The dispatch-record reason of the fallback (:func:`device_memory_reason`:
+        the estimate, the free memory and the device; or the reason of
+        :func:`warn_out_of_memory_fallback`).
+
+    Returns
+    -------
+    str
+        The note: :data:`NOTE_DEVICE_MEMORY`, the CPU solve and *reason*.
+    """
+    return f"{NOTE_DEVICE_MEMORY}: this case was solved on the CPU ({reason})."
+
+
+def add_device_memory_note(results: list, reason: str) -> list:
+    """Add :func:`device_memory_note` of *reason* to each result, once.
+
+    The note goes to ``details["notes"]`` and to the warnings of the trust
+    score, as :func:`ventorum.gpu.pipeline.add_out_of_memory_note` does. The
+    trust rating, the trust score and the coefficients do not change.
+
+    Parameters
+    ----------
+    results : list of SolverResult
+        The results of the CPU solve after the fallback.
+    reason : str
+        The dispatch-record reason of the fallback.
+
+    Returns
+    -------
+    list of SolverResult
+        *results*.
+    """
+    note = device_memory_note(reason)
+    for res in results:
+        notes = res.details.setdefault("notes", [])
+        if note not in notes:
+            notes.append(note)
+        trust = getattr(getattr(res, "totals", None), "trust", None)
+        if trust is not None and note not in trust.warnings:
+            trust.warnings.append(note)
+    return results
 
 
 def parse_bytes(text: str) -> int:

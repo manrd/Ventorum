@@ -137,6 +137,170 @@ def test_is_out_of_memory_sees_a_device_memory_short():
     assert not is_out_of_memory(ValueError("not a memory error"))
 
 
+# ------------------------------------------------------------------ result notes of the fallbacks
+def _short_reason() -> str:
+    """Return the dispatch reason of a device memory check of 1 MiB against 0.5 MiB free."""
+    return memory.device_memory_reason(memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0"))
+
+
+def test_device_memory_note_gives_the_device_reason():
+    """The note of a device-memory fallback names the CPU fallback and contains the device reason."""
+    reason = _short_reason()
+    note = memory.device_memory_note(reason)
+    assert note.startswith(memory.NOTE_DEVICE_MEMORY)
+    assert "solved on the CPU" in note and reason in note
+    assert "1.0 MiB" in note and "0.5 MiB" in note and "cuda:0" in note
+    assert memory.is_memory_fallback_reason(reason)
+    # The reason of one GPU out-of-memory error (3D panel and relaxed wake) is a memory fallback too.
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        oom = memory.warn_out_of_memory_fallback(MemoryError("CUDA out of memory. Tried to allocate 2.00 MiB."))
+    assert memory.is_memory_fallback_reason(oom)
+    assert oom in memory.device_memory_note(oom)
+    # Two out-of-memory errors of the lattice path have their own note.
+    from ventorum.gpu.pipeline import REASON_OUT_OF_MEMORY
+
+    assert not memory.is_memory_fallback_reason(REASON_OUT_OF_MEMORY)
+    for other in (None, "", "device setting is gpu", "auto: GPU cost model 1.0 ms >= CPU 0.5 ms"):
+        assert not memory.is_memory_fallback_reason(other)
+
+
+def test_add_device_memory_note_keeps_the_trust_score_and_the_coefficients():
+    """The note goes to the notes and the trust warnings once; the score, rating and totals do not change."""
+    wing = _wing()
+    result = vt.analyze(wing, vt.FlightCondition(alpha=0.02), vt.SolverSettings(n_panels=6, n_chord=1))
+    trust = result.totals.trust
+    score, level, cl = trust.score, trust.rating, result.totals.CL
+    warnings_before = list(trust.warnings)
+    notes_before = list(result.details.get("notes", []))
+    reason = _short_reason()
+    note = memory.device_memory_note(reason)
+    assert memory.add_device_memory_note([result], reason) == [result]
+    memory.add_device_memory_note([result], reason)
+    assert result.details["notes"] == [*notes_before, note]
+    assert trust.warnings == [*warnings_before, note]
+    assert (trust.score, trust.rating, result.totals.CL) == (score, level, cl)
+
+
+def _memory_note(result) -> str:
+    """Return the one note of a device-memory fallback; check that it gives the device reason.
+
+    The note is in ``details["notes"]`` and in the trust warnings, and it ends
+    with the fallback reason of the dispatch record (the estimate, the free
+    memory and the device, or the GPU out-of-memory error).
+    """
+    notes = [n for n in result.details["notes"] if n.startswith(memory.NOTE_DEVICE_MEMORY)]
+    assert len(notes) == 1, result.details["notes"]
+    assert [w for w in result.totals.trust.warnings if w.startswith(memory.NOTE_DEVICE_MEMORY)] == notes
+    reason = result.details["dispatch"]["reason"]
+    start = max(reason.rfind("gpu: device memory short ("), reason.rfind("gpu: out of memory ("))
+    assert start >= 0, reason
+    assert notes[0] == memory.device_memory_note(reason[start:])
+    return notes[0]
+
+
+def _gpu_dispatch(monkeypatch):
+    """Send every lattice solve to the GPU path without a GPU (the device setting stays "auto")."""
+    monkeypatch.setattr(gpu, "_device", "auto")
+
+    def use(*args, return_reason=False, **kwargs):
+        return (True, "the test sends the case to the GPU") if return_reason else True
+
+    monkeypatch.setattr(gpu, "use_gpu", use)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("solver_name", ["vlm", "linear", "nonlinear"])
+def test_lattice_device_memory_fallback_adds_the_note(monkeypatch, solver_name, batch):
+    """A device-memory fallback of the lattice and lifting-line paths adds the result note (CPU test).
+
+    The GPU group solve finds the device memory short (it raises, as the
+    device check of ``_solve_group`` does), so the test runs without a GPU.
+    The note with the device reason goes to ``details["notes"]`` and to the
+    trust warnings. The coefficients, the trust score and the rating are
+    those of the CPU solve, which has no such note.
+    """
+    from ventorum.gpu import pipeline
+    from ventorum.solvers.factory import make_solver
+
+    calls = []
+
+    def short(*args, **kwargs):
+        calls.append(True)
+        raise memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+
+    monkeypatch.setattr(pipeline, "_solve_group", short)
+    _gpu_dispatch(monkeypatch)
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, use_symmetry=True, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    solver = make_solver(solver_name)
+    ref_point = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, condition, None, ref_point)
+
+    def solve():
+        if batch:
+            return solver.solve_batch(lattice, [condition], settings, aircraft.S_ref, aircraft.b_ref,
+                                      aircraft.c_ref, ref_point=ref_point)[0]
+        return solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
+                                    aircraft.c_ref, ref_point=ref_point)
+
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = solve()
+    assert len(calls) == 2
+    reason = result.details["dispatch"]["reason"]
+    assert result.details["dispatch"]["device"] == "cpu" and reason == _short_reason()
+    note = memory.device_memory_note(reason)
+    assert result.details["notes"].count(note) == 1
+    assert result.totals.trust.warnings.count(note) == 1
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    cpu = solve()
+    assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in cpu.details["notes"])
+    assert result.totals.CL == cpu.totals.CL
+    assert (result.totals.trust.score, result.totals.trust.rating) == (cpu.totals.trust.score, cpu.totals.trust.rating)
+    np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+
+
+def test_panel_device_memory_fallback_adds_the_note(monkeypatch):
+    """A device-memory fallback of the 3D panel solve adds the result note with the device reason (CPU test).
+
+    The first panel solve finds the device memory short (it raises, as the
+    GPU device checks do), so the solve runs the CPU pass. That pass gives the
+    note; the coefficients, the trust score and the rating are those of a CPU
+    run, which has no such note.
+    """
+    from ventorum.panel3d.solver import PanelSolver
+
+    real = PanelSolver.solve_conditions
+    calls = []
+
+    def short_once(self, *args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(PanelSolver, "solve_conditions", short_once)
+    wing = _wing()
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_cache=False)
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = PanelMethodSolver().solve(wing, condition, settings)
+    assert len(calls) == 2
+    reason = _short_reason()
+    assert result.details["dispatch"]["device"] == "cpu" and reason in result.details["dispatch"]["reason"]
+    note = memory.device_memory_note(reason)
+    assert result.details["notes"].count(note) == 1
+    assert result.totals.trust.warnings.count(note) == 1
+    monkeypatch.setattr(PanelSolver, "solve_conditions", real)
+    cpu = PanelMethodSolver().solve(wing, condition, settings)
+    assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in cpu.details["notes"])
+    np.testing.assert_array_equal(result.details["cp"], cpu.details["cp"])
+    assert result.totals.CL == cpu.totals.CL
+    assert (result.totals.trust.score, result.totals.trust.rating) == (cpu.totals.trust.score, cpu.totals.trust.rating)
+
+
 # ------------------------------------------------------------------ GPU tests
 @pytest.mark.gpu
 def test_lattice_pipeline_falls_back_on_short_device_memory(monkeypatch):
@@ -169,6 +333,7 @@ def test_lattice_pipeline_falls_back_on_short_device_memory(monkeypatch):
     assert dispatch["device"] == "cpu"
     assert "device memory short" in dispatch["reason"] and "solved on the cpu" in dispatch["reason"]
     assert len(calls) == 2
+    _memory_note(result)
     monkeypatch.setattr(gpu, "_device", "cpu")
     cpu = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
                                aircraft.c_ref, ref_point=ref_point)
@@ -224,6 +389,7 @@ def test_gpu_lattice_falls_back_on_short_device_memory(monkeypatch, solver_name)
     assert "dense float32 arrays in device memory" in fallbacks[0]
     assert "MiB of device memory" in fallbacks[0] and "MiB is free on cuda:0" in fallbacks[0]
     assert len(calls) == 2
+    _memory_note(result)
     monkeypatch.setattr(gpu, "_device", "cpu")
     cpu = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
                                aircraft.c_ref, ref_point=ref_point)
@@ -277,6 +443,7 @@ def test_auto_lattice_solve_falls_back_on_short_device_memory(monkeypatch, solve
     assert len(device_texts) == 1
     assert "falls back to the CPU" in device_texts[0]
     assert "dense float32 arrays in device memory" in device_texts[0]
+    _memory_note(result)
     monkeypatch.setattr(gpu, "_device", "cpu")
     cpu = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
                                aircraft.c_ref, ref_point=ref_point)
@@ -313,6 +480,7 @@ def test_auto_lattice_batch_falls_back_on_short_device_memory(monkeypatch):
     device_texts = [str(w.message) for w in caught if "device memory" in str(w.message)]
     assert len(device_texts) == 1
     assert "falls back to the CPU" in device_texts[0]
+    _memory_note(result)
     monkeypatch.setattr(gpu, "_device", "cpu")
     cpu = solver.solve_batch(lattice, [condition], settings, aircraft.S_ref, aircraft.b_ref,
                              aircraft.c_ref, ref_point=ref_point)[0]
@@ -343,6 +511,7 @@ def test_panel_solve_falls_back_to_the_cpu(monkeypatch):
     assert "device memory short" in dispatch["reason"] and "solved on the cpu" in dispatch["reason"]
     warnings_text = [str(w.message) for w in caught if "falls back to the CPU" in str(w.message)]
     assert warnings_text and "device memory" in warnings_text[0].lower()
+    _memory_note(result)
     cpu_settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend=dispatch["backend"])
     cpu = PanelMethodSolver().solve(wing, condition, cpu_settings)
     np.testing.assert_array_equal(result.details["cp"], cpu.details["cp"])
@@ -382,6 +551,7 @@ def test_auto_panel_solve_checks_the_device_after_dispatch(monkeypatch):
         warnings.simplefilter("always")
         short = PanelMethodSolver().solve(wing, condition, settings)
     assert short.details["dispatch"]["device"] == "cpu"
+    _memory_note(short)
     texts = [str(w.message) for w in caught]
     assert any("device memory" in t and "falls back" not in t for t in texts)
     assert any("falls back to the CPU" in t for t in texts)
@@ -408,6 +578,7 @@ def test_forced_gpu_retry_warns_once_per_cause(monkeypatch):
     assert len(device_checks) == 2
     fallbacks = [t for t in texts if "falls back to the CPU" in t]
     assert len(fallbacks) == 1
+    _memory_note(result)
 
 
 @pytest.mark.gpu
@@ -445,6 +616,7 @@ def test_coupling_prepare_memory_short_falls_back_to_the_cpu(monkeypatch, kind):
     dispatch = result.details["dispatch"]
     assert dispatch["device"] == "cpu"
     assert "solved on the cpu" in dispatch["reason"]
+    _memory_note(result)
     cpu_settings = vt.SolverSettings(n_panels=4, n_chord=6, spacing="uniform",
                                      panel_backend=dispatch["backend"])
     cpu = solve_viscous(wing, condition, cpu_settings, None, model="panel3d", coupling="v2_strip_ibl")
@@ -516,6 +688,7 @@ def test_v2_strip_source_response_falls_back_to_the_cpu(monkeypatch):
     dispatch = result.details["dispatch"]
     assert dispatch["device"] == "cpu"
     assert "device memory short" in dispatch["reason"] and "solved on the cpu" in dispatch["reason"]
+    _memory_note(result)
     cpu_settings = vt.SolverSettings(n_panels=4, n_chord=6, spacing="uniform",
                                      panel_backend=dispatch["backend"])
     cpu = solve_viscous(wing, condition, cpu_settings, None, model="panel3d", coupling="v2_strip_ibl")
@@ -565,6 +738,7 @@ def test_v2_device_check_falls_back_to_the_cpu(monkeypatch):
         dispatch = result.details["dispatch"]
         assert dispatch["device"] == "cpu"
         assert "device memory short" in dispatch["reason"] and "V2 panel solve" in dispatch["reason"]
+        _memory_note(result)
         cpu_settings = vt.SolverSettings(n_panels=4, n_chord=6, spacing="uniform",
                                          panel_backend=dispatch["backend"])
         cpu = solve_viscous(wing, condition, cpu_settings, None, model="panel3d", coupling="v2_strip_ibl")

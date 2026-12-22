@@ -367,8 +367,19 @@ class _PanelMarch:
 
     def trust(self, base, n_steps, mean=None):
         """Check the actual accepted history, including a possible early stop."""
+        from ventorum.gpu import memory as gpu_memory
+
         trust = copy.deepcopy(base.totals.trust)
         notes = []
+        for march in (self, mean):
+            # A march on the CPU after a GPU memory fallback (its own, or the
+            # one of the other history of an indicial pair) gives the note
+            # with the device reason (owner decision).
+            reason = None if march is None else march.dispatch[3]
+            if gpu_memory.is_memory_fallback_reason(reason):
+                note = gpu_memory.device_memory_note(reason)
+                if note not in notes:
+                    notes.append(note)
         if self.n_chord < _CM_ALPHA_DOT_NOTE_LIMIT:
             error = _cm_alpha_dot_error(self.n_chord)
             # Below the first measured count the error is larger than the held value.

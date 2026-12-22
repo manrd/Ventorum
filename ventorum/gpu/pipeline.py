@@ -238,8 +238,15 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     returns None with the reason :data:`REASON_OUT_OF_MEMORY`: the caller
     solves the cases on the CPU, gives that reason in the dispatch record
     of each result (``details["dispatch"]["reason"]``) and adds
-    :data:`NOTE_OUT_OF_MEMORY` (:func:`add_out_of_memory_note`). Other
-    errors are not caught. The CPU results have the bits of a CPU solve.
+    :data:`NOTE_OUT_OF_MEMORY` (:func:`add_out_of_memory_note`). A short
+    device memory at the device check of a group
+    (:class:`ventorum.gpu.memory.DeviceMemoryShort`) gets the same release
+    and second try; a second short memory gives one RuntimeWarning, and
+    the function returns None with the device reason
+    (:func:`ventorum.gpu.memory.device_memory_reason`): the caller gives it
+    in the dispatch record and adds the note of
+    :func:`ventorum.gpu.memory.device_memory_note`. Other errors are not
+    caught. The CPU results have the bits of a CPU solve.
     """
     if gpu.get_device() == "cpu":
         return (None, gpu._REASON_DEVICE_CPU) if return_reason else None

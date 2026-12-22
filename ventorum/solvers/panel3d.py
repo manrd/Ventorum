@@ -3013,6 +3013,13 @@ class PanelMethodSolver(BaseSolver):
                         if PANEL3D_BODY_MESH_NOTE not in trust.warnings:
                             trust.warnings.append(PANEL3D_BODY_MESH_NOTE)
 
+        if _fallback_reason:
+            # The CPU pass after a GPU memory fallback: the result note gives
+            # the device reason (owner decision), in the notes and the trust
+            # warnings. The coefficients and the rating do not change.
+            from ventorum.gpu import memory as gpu_memory
+
+            gpu_memory.add_device_memory_note(results, _fallback_reason)
         return results[0] if is_single else results
 
     def solve_sweep(

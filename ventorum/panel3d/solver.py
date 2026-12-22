@@ -3007,7 +3007,9 @@ class PanelSolver:
         On the GPU backend, a short device memory or a GPU out-of-memory
         error warns once and solves the same case on the CPU: the owner
         decided that a case that needs more memory than is available is not
-        refused.
+        refused. The result of that CPU solve has the note of
+        :func:`ventorum.gpu.memory.device_memory_note` with the device
+        reason in ``notes``.
 
         Parameters
         ----------
@@ -3023,7 +3025,8 @@ class PanelSolver:
         Returns
         -------
         ventorum.panel3d.relaxation.RelaxedWakeResult
-            Last solved loads, full wake geometry [m] and convergence data.
+            Last solved loads, full wake geometry [m], convergence data and
+            notes.
         """
         from ventorum.panel3d.relaxation import solve_relaxed
 
@@ -3036,12 +3039,15 @@ class PanelSolver:
             from ventorum.gpu.pipeline import is_out_of_memory
 
             if isinstance(exc, memory.DeviceMemoryShort):
-                memory.warn_device_memory_fallback(exc, "The relaxed-wake 3D panel solve")
+                reason = memory.warn_device_memory_fallback(exc, "The relaxed-wake 3D panel solve")
             elif is_out_of_memory(exc):
-                memory.warn_out_of_memory_fallback(exc, "The relaxed-wake 3D panel solve")
+                reason = memory.warn_out_of_memory_fallback(exc, "The relaxed-wake 3D panel solve")
             else:
                 raise
-            return solve_relaxed(self._cpu_solver(), condition, ground, tol, max_iter)
+        state = solve_relaxed(self._cpu_solver(), condition, ground, tol, max_iter)
+        # The result note gives the device reason of the fallback (owner decision).
+        state.notes.append(memory.device_memory_note(reason))
+        return state
 
     def _cpu_solver(self) -> PanelSolver:
         """Return a solver of the same mesh and options on the automatic CPU backend."""

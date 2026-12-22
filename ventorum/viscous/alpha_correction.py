@@ -1885,6 +1885,18 @@ def _device_response(lattice, solver, model, condition, ground, wd, ref_point, u
     return None, _cpu_dispatch(n, 1, reason, solver.name)
 
 
+def _memory_fallback_note(result, reason) -> None:
+    """Add the note of a GPU memory fallback (see :func:`_device_response`) to a CPU *result*.
+
+    The note gives the device reason (owner decision), in the notes and the
+    trust warnings. Other CPU reasons add no note.
+    """
+    from ventorum.gpu import memory as gpu_memory
+
+    if gpu_memory.is_memory_fallback_reason(reason):
+        gpu_memory.add_device_memory_note([result], reason)
+
+
 #: Floors of the relative residual [-] after the float32 LU refinement with
 #: float64 residuals. They are design constants and regression bounds with a
 #: wide margin over the refined residuals that the GPU tests measure (see
@@ -3464,6 +3476,8 @@ def _solve_condition(
             )
         if fixed_lift:
             _lattice_fixed_lift(res, model, aircraft, lattice, full(uses_height, bool), polars, strips, resolver, full)
+        if response is None:
+            _memory_fallback_note(res, dispatch.get("reason"))
         return res
 
     result = make_result(primary, primary_loads, True)

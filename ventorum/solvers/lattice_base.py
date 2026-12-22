@@ -348,13 +348,22 @@ def ground_probe_lattice(
 
 
 def _out_of_memory_note(results: list, reason: str | None) -> list:
-    """Add the out-of-memory note to CPU results when the GPU ran out of memory twice (*reason*)."""
-    if reason is None or "out of memory" not in reason:
+    """Add the memory note to CPU results after a GPU memory fallback (*reason*).
+
+    Two GPU out-of-memory errors give :data:`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`.
+    A short device memory at the device check of the GPU path gives the note
+    of :func:`ventorum.gpu.memory.device_memory_note` with the device reason.
+    Other reasons add no note.
+    """
+    if reason is None or ("out of memory" not in reason and "device memory short" not in reason):
         return results
+    from ventorum.gpu import memory as gpu_memory
     from ventorum.gpu import pipeline
 
     if reason == pipeline.REASON_OUT_OF_MEMORY:
         pipeline.add_out_of_memory_note(results)
+    elif gpu_memory.is_memory_fallback_reason(reason):
+        gpu_memory.add_device_memory_note(results, reason)
     return results
 
 

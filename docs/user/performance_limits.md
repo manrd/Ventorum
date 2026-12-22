@@ -592,6 +592,18 @@ notes give the reason. The CPU result is the result of a CPU run of the same
 case. This covers the lattice, lifting-line, viscous and 3D panel solves and
 the time marches.
 
+Each result of such a fallback also has a result note (owner decision). The
+note starts with `GPU device memory short` (`ventorum.gpu.memory.NOTE_DEVICE_MEMORY`)
+and gives the device reason of the fallback: the estimate, the free device
+memory and the device, or the GPU out-of-memory error of a 3D panel or
+relaxed-wake solve. The note is in `details["notes"]` and in the warnings of
+the trust score; the trust score, the rating and the coefficients do not
+change. A time march has the note in its notes, its trust notes and its trust
+warnings, and a relaxed-wake result (`PanelSolver.solve_relaxed`) in its
+`notes`. The lattice fallback after two GPU out-of-memory errors keeps its own
+note (`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`), and so do the harmonic and
+time-domain marches after two out-of-memory errors.
+
 The device term does not count the additional device caches of the lattice
 paths: the cached device lattice keeps its fixed velocity tensor in the solve
 precision, and the VLM path keeps a float64 fixed-points cache of

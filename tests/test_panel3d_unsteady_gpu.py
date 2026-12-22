@@ -333,6 +333,14 @@ def test_device_memory_fallback(cuda, monkeypatch):
         result = vt.time_response(_wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03),
                                   _settings(), n_steps=3)
     assert (result.device, result.precision) == ("cpu", "float64")
+    from ventorum.gpu import memory
+
+    # One note with the device reason, in the notes, the trust notes and the trust warnings.
+    notes = [n for n in result.notes if n.startswith(memory.NOTE_DEVICE_MEMORY)]
+    assert len(notes) == 1 and "gpu: device memory short (" in notes[0]
+    assert "The CUDA panel march for the system and wake" in notes[0]
+    assert [n for n in result.trust_notes if n.startswith(memory.NOTE_DEVICE_MEMORY)] == notes
+    assert [w for w in result.trust.warnings if w.startswith(memory.NOTE_DEVICE_MEMORY)] == notes
 
 
 def test_body_without_wake(cuda):
