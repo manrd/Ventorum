@@ -391,7 +391,8 @@ solution branch, so its derivative is not defined by the unseeded adjoint. Set
 `gradient_vjp` or `check_gradients`; the private state hook of `solve_viscous`
 refuses hysteresis and a nonzero seed with `ValueError`.
 
-The call refuses a coupling that did not converge, a converged state at a fold of
+The call refuses a coupling that did not converge (also a state with a correction of
+90 deg or more on a strip), a converged state at a fold of
 the decambering loop (a singular Jacobian), and a strip that reads a polar interval
 with an UNRELIABLE two-solution flag (the derivative is not defined there). Read the
 notes: they record the post-stall strips (the branch may not be unique), the strips
