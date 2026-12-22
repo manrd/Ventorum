@@ -564,11 +564,16 @@ note and no mesh refinement study.
 
 A body-only result (no lifting surface) has no wing trust rules. The
 spanwise panel count warning, the calibrated wing error model, the
-chordwise lift bias, the near-field pressure drag rule (`mesh_resolution`),
-the chordwise panels-longer-than-gap rule, the Morino Kutta note and the
-near-field/far-field Trefftz lateral comparison do not apply. The rating
-comes from the body rules: the body mesh resolution factor
-`body_resolution` and the panel validity rules `mesh_adequacy`. A body
+chordwise lift bias, the chordwise panels-longer-than-gap rule, the
+Morino Kutta note and the near-field/far-field Trefftz lateral comparison
+do not apply. The near-field pressure drag and far-field Trefftz induced
+drag comparison stays as the body pressure force check: a closed body
+without a wake has no pressure force in steady potential flow
+(d'Alembert's result), so a difference above the absolute floor comes
+from a blunt base or a sharp edge and gives the factor `mesh_resolution`
+with a body-specific warning. The rating comes from the body rules: the
+body mesh resolution factor `body_resolution`, the pressure force check
+and the panel validity rules `mesh_adequacy`. A body
 alone at any wing setting that does not change its body mesh keeps the
 same rating and notes. Every result with bodies adds the potential-flow
 limits note: the panel solve has no viscous cross-flow lift, its Munk

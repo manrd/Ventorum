@@ -1888,7 +1888,11 @@ def panel3d_mesh_checks(
       induced drag, and the chordwise panel count when it is given. Each
       indicator gives a level: none, warning (probable error above 2 % in CL
       or 4 % in CDi) or strong warning (above 5 % in CL or 10 % in CDi). The
-      penalty is that of the worse level.
+      penalty is that of the worse level. When *mesh_stats* marks a
+      body-only case (``"body_only": True``), the drag comparison is the
+      pressure force check of a closed body: a closed body without a wake
+      has no pressure force in potential flow, and a blunt base or a
+      sharp edge gives a spurious force.
 
     Parameters
     ----------
@@ -2003,11 +2007,20 @@ def panel3d_mesh_checks(
                 level = 1
         if level:
             limit = PANEL3D_DRAG_STRONG_REL if level == 2 else PANEL3D_DRAG_WARN_REL
-            warnings.append(
-                f"Near-field pressure drag ({float(CD_nearfield):.4f}) and far-field Trefftz induced drag "
-                f"({float(CDi):.4f}) differ by {drag_diff:.4f} (relative difference {rel:.1%}, above "
-                f"{limit:.0%}): {_RESOLUTION_TEXT[level]}"
-            )
+            if bool(mesh_stats and mesh_stats.get("body_only")):
+                warnings.append(
+                    f"Body pressure force check: near-field pressure drag ({float(CD_nearfield):.4f}) and "
+                    f"far-field Trefftz induced drag ({float(CDi):.4f}) differ by {drag_diff:.4f} "
+                    f"(relative difference {rel:.1%}, above {limit:.0%}). A closed body without a wake "
+                    "has no pressure force in steady potential flow (d'Alembert's paradox); a blunt base "
+                    "or a sharp edge gives a spurious force."
+                )
+            else:
+                warnings.append(
+                    f"Near-field pressure drag ({float(CD_nearfield):.4f}) and far-field Trefftz induced drag "
+                    f"({float(CDi):.4f}) differ by {drag_diff:.4f} (relative difference {rel:.1%}, above "
+                    f"{limit:.0%}): {_RESOLUTION_TEXT[level]}"
+                )
         levels.append(level)
     if n_chord is not None and int(n_chord) > 0 and not error_model:
         n_c = int(n_chord)
@@ -4769,7 +4782,9 @@ def _evaluate_aerodynamic_trust_case(
     # 8. 3D panel method: mesh adequacy and discretization-error indicators -------------------
     if solver in ("panel3d", "3dp"):
         if body_only:
-            p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(mesh_stats, None, None, None, error_model=True)
+            p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(
+                mesh_stats, CDi, CD_nearfield, None, error_model=True,
+            )
         else:
             p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(mesh_stats, CDi, CD_nearfield, n_chord, error_model=True)
         penalties.update(p3_pen)

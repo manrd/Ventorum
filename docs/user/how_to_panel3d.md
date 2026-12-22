@@ -163,11 +163,15 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   moment and volume tests in `tests/test_panel3d_body_mesh.py`).
 * A body alone (no lifting surface) has no wing trust rules: the spanwise
   count warning, the calibrated wing error model, the chordwise lift bias,
-  the near-field pressure drag rule, the Morino Kutta note and the Trefftz
-  lateral comparison do not apply. Its rating comes from the body rules:
-  the body mesh resolution (`body_resolution`) and the panel validity
-  rules (`mesh_adequacy`). A body alone at any wing setting that does not
-  change its body mesh keeps the same rating and notes.
+  the Morino Kutta note and the Trefftz lateral comparison do not apply.
+  The near-field pressure drag and far-field induced drag comparison stays
+  as the body pressure force check: a closed body without a wake has no
+  pressure force in potential flow, and a blunt base or a sharp edge gives
+  a spurious force. Its rating comes from the body rules: the body mesh
+  resolution (`body_resolution`), the pressure force check
+  (`mesh_resolution`) and the panel validity rules (`mesh_adequacy`). A
+  body alone at any wing setting that does not change its body mesh keeps
+  the same rating and notes.
 * A wing and a body clear of it stay released. When the smallest wing-body
   gap is below the threshold `_PANEL3D_BODY_GAP_RATIO` of
   `ventorum.core.trust` in local panel sizes (set from the mesh-pair spread
@@ -349,7 +353,7 @@ Ventorum-3DP adds notes or warnings to `totals.trust` for specific aerodynamic a
 * **Steep root without the scaling**: with `panel_scale_root_thickness=False` and the same steep root, the pressure coefficient at the root is singular. The mesh builder raises a `RuntimeWarning`, and the trust score gets a warning and a penalty of 0.40 (`ventorum.core.trust.PANEL3D_PENALTY_STEEP_ROOT_UNSCALED`): the rating is LOW or lower. Use the default scaling.
 * **Adjacent deflected controls**: when two deflected controls of one surface share a side edge (for example a flap next to an aileron), the mesh closes that edge with side panels (gap closure) and the flap increment of CL does not converge with spanwise refinement. The trust score gets a note (no penalty). Compare two values of `n_panels`, and compare the increment with the vortex lattice.
 * **Chordwise bias**: every wing result gets a note with the probable low lift bias of the chordwise discretization, about $-(55 \text{ to } 85)/n_\text{chord}$ percent (see the next section). A body alone has no wing lift and gets no such note.
-* **Bodies**: every result with bodies gets the potential-flow limits note (no viscous cross-flow lift, Munk moment larger than that of a real body, blunt base separation). A body alone also gets the body mesh rules instead of the wing rules. A wing-body gap below `_PANEL3D_BODY_GAP_RATIO` local panel sizes gets a note that the result depends on the mesh at this gap.
+* **Bodies**: every result with bodies gets the potential-flow limits note (no viscous cross-flow lift, Munk moment larger than that of a real body, blunt base separation). A body alone also gets the body mesh rules and the pressure force check instead of the wing rules. A wing-body gap below `_PANEL3D_BODY_GAP_RATIO` local panel sizes gets a note that the result depends on the mesh at this gap.
 * **Dihedral break**: a dihedral break of more than 5 deg inside a surface (a gull wing) gets a note: the strip lift peak at the break grows with refinement, so use the integrated loads.
 * **Self-intersection**: with `panel_scale_root_thickness=False` the solver also counts the self-intersections of the mesh and refuses a surface that passes through itself or its mirror image. With the default scaling the solver skips this count to save time; call `ventorum.panel3d.mesh.check_mesh` on the mesh to run it.
 

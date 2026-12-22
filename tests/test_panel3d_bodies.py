@@ -29,7 +29,11 @@ from ventorum.core.datatypes import (
     WingSection,
 )
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
-from ventorum.core.trust import PANEL3D_BODY_PANEL_CAP, panel3d_mesh_checks
+from ventorum.core.trust import (
+    PANEL3D_BODY_PANEL_CAP,
+    PANEL3D_DRAG_ABSOLUTE_FLOOR,
+    panel3d_mesh_checks,
+)
 from ventorum.panel3d.images import ground_plane_parameters
 
 _ALPHA = math.radians(4.0)
@@ -815,6 +819,48 @@ def test_body_alone_ground_effect_uses_largest_diameter():
     assert "far-field kernel" not in far_text
 
 
+def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
+    """A blunt-base body alone fails the closed-body pressure force check and is not HIGH."""
+    blunt = SlenderBody(
+        name="BluntBase", x=[0.0, 1.0, 6.0], width=[0.0, 1.0, 1.0], height=[0.0, 1.0, 1.0],
+    )
+    ac = Aircraft(
+        name="A", surfaces=[], bodies=[blunt], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0,
+        ref_point=np.array([3.0, 0.0, 0.0]),
+    )
+    result = vt.analyze(
+        ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"),
+    )
+    trust = result.totals.trust
+    assert abs(result.totals.CDi_nearfield) > PANEL3D_DRAG_ABSOLUTE_FLOOR
+    assert trust.factors["mesh_resolution"] == pytest.approx(0.40)
+    assert trust.score == pytest.approx(0.60, abs=1e-12)
+    assert trust.rating == "LOW"
+    body_checks = [
+        msg for msg in trust.warnings
+        if "closed body without a wake has no pressure force in steady potential flow" in msg
+    ]
+    assert len(body_checks) == 1
+    assert "d'Alembert" in body_checks[0]
+    assert "blunt base or a sharp edge gives a spurious force" in body_checks[0]
+    assert "mesh error is probably" not in body_checks[0]
+
+
+def test_pointed_body_default_mesh_keeps_high_rating_with_pressure_force_check():
+    """A pointed body with the default mesh stays HIGH with the restored drag check."""
+    result = vt.analyze(
+        _aircraft([], [_body()], **_body_references()),
+        condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d"),
+    )
+    trust = result.totals.trust
+    assert abs(result.totals.CDi_nearfield) < PANEL3D_DRAG_ABSOLUTE_FLOOR
+    assert trust.rating == "HIGH"
+    assert trust.score == pytest.approx(1.0, abs=1e-15)
+    assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
+    assert not any("closed body has no pressure force" in msg for msg in trust.warnings)
+
+
 def test_every_body_result_has_the_potential_flow_limits_note():
     """A body alone and a body with a wing carry the potential-flow limits note."""
     alone = vt.analyze(_aircraft([], [_body()], **_body_references()), condition=_condition(),
@@ -902,8 +948,17 @@ def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
     assert info["n_panels"] <= PANEL3D_BODY_PANEL_CAP
     trust = result.totals.trust
     assert trust.factors["body_resolution"] == pytest.approx(0.20)
-    assert trust.rating == "MODERATE"
     assert any("Coarse body mesh" in msg for msg in trust.warnings)
+    if abs(result.totals.CDi_nearfield) > PANEL3D_DRAG_ABSOLUTE_FLOOR:
+        assert trust.factors["mesh_resolution"] == pytest.approx(0.40)
+        assert any(
+            "closed body has no pressure force in potential flow" in msg for msg in trust.warnings
+        )
+        if case == "lattice_hull":
+            assert trust.rating == "UNRELIABLE"
+    else:
+        assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
+        assert trust.rating == "MODERATE"
 
 
 def test_body_cap_refusal_message_gives_the_panel_count_it_would_need():
