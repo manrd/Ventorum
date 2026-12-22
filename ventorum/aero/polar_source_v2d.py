@@ -41,7 +41,10 @@ lift in ``Cl_data`` [-] and the circulation lift ``2 Gamma / c`` [-] in
 The cache key holds the package version, the solver revision
 (``ventorum.panel2d.SOLVER_REVISION``) and a sha256 fingerprint of the source
 files of the 2D packages (:func:`solver_fingerprint`), so a polar of an
-older solver is never read back.
+older solver is never read back. When the 2D solver uses the optional
+Tenuon kernels, the key also holds the name of this backend: the two
+kernel sets agree to round-off only, and a polar comes back only for the
+kernels that made it.
 
 Sources: Drela, M. and Giles, M. B., 1987, Viscous-inviscid analysis of
 transonic and low Reynolds number airfoils, AIAA Journal; Drela, M., 1989,
@@ -79,6 +82,7 @@ from ventorum.aero.xfoil_runner import check_flap
 from ventorum.airfoil import AirfoilShape, airfoil
 from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.panel2d import kernels_tenuon
 from ventorum.panel2d.solver import check_point
 from ventorum.panel2d.viscous import (
     TWO_SOLUTION_NOTE,
@@ -944,6 +948,9 @@ class Ventorum2DPolarSource:
                 # The solver fingerprint does not cover the polar source.
                 # An old empty polar must not prevent the retry.
                 payload["flap_continuation"] = True
+            if kernels_tenuon.is_enabled():
+                # The default kernels have no entry, so their old cache files stay valid.
+                payload["kernel_backend"] = "tenuon"
             hit = self._cache.get(payload)
             # An old free-air entry can hold circulation lift in Cl_data.
             if hit is not None and hit.Cl_circulation_data is not None:
