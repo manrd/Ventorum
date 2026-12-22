@@ -22,6 +22,15 @@ evaluates the quantity at 5 equally spaced lift coefficients of
 ``CL_range``, fits a straight line by least squares, and reports the
 fitted slope and the largest residual.
 
+A result with ``component = "surfaces"`` or ``"bodies"`` compares with the
+loads of all lifting surfaces or of all slender bodies. With a lattice
+solver (``vlm``, ``linear``, ``nonlinear``) the bodies have slender-body
+loads without the upwash of the wing and without drag, and the surfaces have
+the rest of the total. The solver ``panel3d`` gives the surface pressure
+loads of each part in the presence of the other parts, but no drag of a part
+that compares with the drag of the result. The report shows a component that
+the solver does not give as "refused", with the reason.
+
 Synthetic cases are marked and are never counted in the summary statistics.
 Theory cases are shown in their own section "Theory cases (verification,
 not counted)" and are never counted: they are verification, not validation.
@@ -42,6 +51,7 @@ import datetime
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -59,13 +69,14 @@ from ventorum.reference.derivatives import (
     slope_fit,
     split_derivative,
 )
+from ventorum.solvers.factory import resolve_solver_type
 
 ROOT = Path(__file__).resolve().parents[1]
 
 SPEED_OF_SOUND_M_S = 340.3
 RHO_KG_M3 = 1.225
 N_PANELS = 40
-SOLVERS = ("auto", "vlm", "linear", "nonlinear", "fourier")
+SOLVERS = ("auto", "vlm", "linear", "nonlinear", "fourier", "panel3d")
 
 
 def table(header, rows):
@@ -77,11 +88,57 @@ def table(header, rows):
 
 #: Start of the error text of a lift coefficient that the alpha sweep does not reach.
 NOT_REACHED = "not reached"
+#: Start of the error text of a result that the solver does not give.
+REFUSED = "refused"
+#: Coefficients of the loads of a component (each solver with bodies gives them).
+COMPONENT_LOADS = ("CL", "CY", "Cl", "Cm", "Cn")
 
 
 def ventorum_value(totals, quantity):
     """Read one coefficient from integrated totals (CD falls back to CDi)."""
     return coefficient(totals, quantity)
+
+
+def refusal(case, result, solver):
+    """Reason why *solver* does not give the loads of *result* (an empty string when it gives them)."""
+    if result.component == "total":
+        return ""
+    if result.component == "bodies" and not case.aircraft.bodies:
+        return "the geometry has no body"
+    if not case.aircraft.bodies:
+        return ""  # the surfaces are the complete configuration
+    kind = resolve_solver_type(solver)
+    if kind == "fourier":
+        return "the solver `fourier` does not support bodies"
+    if result.quantity.split("_")[0] in ("CD", "CDi"):
+        if kind == "panel3d":
+            return ("the solver `panel3d` gives only the near-field pressure drag of a component, "
+                    "and this does not compare with the drag of the result")
+        if result.component == "bodies":
+            return f"the slender-body loads of the solver `{solver}` have no drag"
+    return ""
+
+
+def component_result(aircraft, res, component):
+    """Loads of one component of a solver result, with the reference values of the configuration.
+
+    The 3D panel solver gives the pressure loads of each part. The totals of
+    a lattice solver are the loads of the surfaces plus the slender-body
+    loads of each body. These have no drag, so the drag belongs to the
+    surfaces.
+    """
+    if component == "total" or not aircraft.bodies:
+        return res
+    if "component_loads" in res.details:
+        kind = "surface" if component == "surfaces" else "body"
+        parts = [part for part in res.details["component_loads"] if part.kind == kind]
+    else:
+        parts = res.details["body_loads"]
+    totals = {name: float(sum(getattr(part, name) for part in parts)) for name in COMPONENT_LOADS}
+    if component == "surfaces" and "component_loads" not in res.details:
+        totals = {name: getattr(res.totals, name) - body for name, body in totals.items()}
+        totals.update(CDi=res.totals.CDi, CD_total=res.totals.CD_total)
+    return SimpleNamespace(totals=SimpleNamespace(**totals), b_ref=res.b_ref, c_ref=res.c_ref)
 
 
 def point_height(case, result, h_point, alpha_deg):
@@ -135,15 +192,21 @@ def evaluate(case, result, aircraft, alpha_deg, h_ref, settings):
     A plain quantity comes from one solve. A derivative quantity comes from
     central differences (``ventorum.reference.derivatives.central_difference``)
     at the constant height ``h_ref`` [m] of the solve reference point, and
-    is converted to ``result.derivative_unit``. Returns ``(value, note)``.
+    is converted to ``result.derivative_unit``. The loads are those of
+    ``result.component``. Returns ``(value, note)``.
     """
     make = condition_factory(case, h_ref)
+
+    def solve(aircraft, *, condition, settings):
+        res = vt.analyze(aircraft, condition=condition, settings=settings)
+        return component_result(aircraft, res, result.component)
+
     if is_derivative(result.quantity):
         value = central_difference(
-            aircraft, result.quantity, alpha_deg, case.beta_deg, make, settings, axes=result.axes
+            aircraft, result.quantity, alpha_deg, case.beta_deg, make, settings, axes=result.axes, solve=solve
         )
         return per_rad_to_unit(value, result.derivative_unit), ""
-    totals = vt.analyze(aircraft, condition=make(alpha_deg, case.beta_deg), settings=settings).totals
+    totals = solve(aircraft, condition=make(alpha_deg, case.beta_deg), settings=settings).totals
     return ventorum_value(totals, result.quantity)
 
 
@@ -248,6 +311,17 @@ def run_slope_result(case, result, solver):
     return [((lo, hi), ref, unc, slope, diff, inside, "; ".join(sorted(notes)), None, residual)]
 
 
+def refused_rows(result, reason):
+    """Rows of a result that the solver does not give: one row for each reference value."""
+    if result.slope_of is not None:
+        points = [tuple(result.CL_range)]
+    else:
+        points = result.alpha_deg if result.CL is None else result.CL
+    uncs = result.abs_uncertainty if result.abs_uncertainty is not None else [None] * len(result.values)
+    return [(point, ref, unc, None, None, "n/a", "", f"{REFUSED}: {reason}", None)
+            for point, ref, unc in zip(points, result.values, uncs)]
+
+
 def run_result(case, result, solver):
     """Solve Ventorum at each alpha of one result. Returns rows for the report.
 
@@ -261,7 +335,13 @@ def run_result(case, result, solver):
     result has no ``height_point``); it is converted to the height of the
     solve reference point with the ground normal. A point whose converted
     height is not > 0 is reported as an error; the other points still run.
+
+    A result that the solver does not give (``refusal``) is not solved: each
+    row has the error text ``refused`` with the reason.
     """
+    reason = refusal(case, result, solver)
+    if reason:
+        return refused_rows(result, reason)
     if result.slope_of is not None:
         return run_slope_result(case, result, solver)
     if result.CL is not None:
@@ -341,6 +421,9 @@ def case_section(case, solver, counted, heading="##"):
         )
         parts += [f"### {result_heading(result)} ({result.extraction}{moment}{anchor}{derivative_text(result)})", ""]
         rows = run_result(case, result, solver)
+        reason = refusal(case, result, solver)
+        if not reason and result.component != "total":
+            parts += [component_text(case, result, solver), ""]
         h_head = ["h [m]"] if result.h_m is not None else []
         fv = value_format(result)
         if result.slope_of is not None:
@@ -364,7 +447,7 @@ def case_section(case, solver, counted, heading="##"):
             plain = result.derivative_unit is None and result.slope_of is None
             unc_cell = _fmt_unc(unc) if plain or unc is None else fv(unc)
             if error is not None:
-                status = NOT_REACHED if error.startswith(NOT_REACHED) else "error"
+                status = next((s for s in (NOT_REACHED, REFUSED) if error.startswith(s)), "error")
                 cells = first + h_cell + [fv(ref), unc_cell, status, "-", "n/a"]
                 if result.slope_of is not None:
                     cells.append("-")
@@ -395,6 +478,9 @@ def case_section(case, solver, counted, heading="##"):
                 "of the range; the largest residual is in the unit of the quantity.",
                 "",
             ]
+        if reason:
+            parts += [f"Not compared: {reason}.", ""]
+            continue
         errors = [(r[0], r[7]) for r in rows if r[7] is not None]
         for abscissa, message in errors:
             if message.startswith(NOT_REACHED):
@@ -416,10 +502,25 @@ def _fmt_unc(unc):
 
 
 def result_heading(result):
-    """Heading text of one result: the quantity, or d(quantity)/dCL for a slope entry."""
+    """Heading text of one result: the quantity, or d(quantity)/dCL for a slope entry, and the component."""
+    part = "" if result.component == "total" else f" of the {result.component}"
     if result.slope_of is not None:
-        return f"d({result.quantity})/d{result.slope_of}"
-    return result.quantity
+        return f"d({result.quantity})/d{result.slope_of}{part}"
+    return f"{result.quantity}{part}"
+
+
+def component_text(case, result, solver):
+    """Sentence of the report that says what the loads of a component hold."""
+    if not case.aircraft.bodies:
+        text = "the total loads, because the geometry has no body"
+    elif resolve_solver_type(solver) == "panel3d":
+        text = {"surfaces": "the surface pressure loads of all lifting surfaces in the presence of the bodies",
+                "bodies": "the surface pressure loads of all bodies in the presence of the other parts"}[result.component]
+    else:
+        text = {"surfaces": "the loads of all lifting surfaces, with the lift that the wing carries over a body and "
+                            "the wash of the bodies on an exposed tail",
+                "bodies": "the slender-body loads of all bodies, without the upwash of the wing on a body"}[result.component]
+    return f"Component `{result.component}`: {text}."
 
 
 def derivative_text(result):

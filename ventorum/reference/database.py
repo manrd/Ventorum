@@ -28,7 +28,11 @@ Tables of the TOML block:
   when missing, the height is the height of the moment reference point of
   the solve; refused without a ``h_m`` list), ``extraction``
   (``table`` or ``digitised``), ``digitising_error`` (required
-  when digitised).
+  when digitised), ``component`` (optional: ``total``, the default,
+  ``surfaces`` or ``bodies``: the loads of all lifting surfaces or of all
+  slender bodies in the presence of the other parts, with the reference
+  values of the complete configuration; the abscissa ``CL`` stays the
+  total lift coefficient).
 * ``[quality]`` (optional): ``notes``.
 
 Derivative quantities, abscissas and slope entries:
@@ -68,8 +72,8 @@ a ``h_m`` value that is not > 0, a ``height_point`` without 3 values, or a
 ``height_point`` without a ``h_m`` list, and names the file and the field.
 It also refuses a derivative quantity without ``derivative_unit``, an
 unknown derivative variable, a result with both ``alpha_deg`` and ``CL``, a
-slope entry with more than one value or without ``CL_range``, and a
-``CL_range`` with lo >= hi.
+slope entry with more than one value or without ``CL_range``, a
+``CL_range`` with lo >= hi, and an unknown ``component``.
 """
 
 from __future__ import annotations
@@ -95,6 +99,8 @@ from ventorum.reference.derivatives import (
 QUANTITIES = ("CL", "CD", "CDi", "Cm", "CY", "Cl", "Cn")
 #: Quantities that need a moment reference point.
 MOMENT_QUANTITIES = ("Cm", "Cl", "Cn")
+#: Parts of the configuration whose loads a result can hold.
+COMPONENTS = ("total", "surfaces", "bodies")
 #: Allowed source types.
 SOURCE_TYPES = ("experiment", "cfd", "theory")
 #: Allowed source grades (experiments and CFD; a theory case has none).
@@ -158,6 +164,11 @@ class ResultEntry:
         d(quantity)/dCL over ``CL_range``. None otherwise.
     CL_range : list[float] or None
         Lift range [lo, hi] of a slope entry (lo < hi).
+    component : str
+        Part of the configuration whose loads the values are: ``"total"``
+        (default), ``"surfaces"`` (all lifting surfaces) or ``"bodies"``
+        (all slender bodies). The abscissa ``CL`` is always the total lift
+        coefficient.
     """
 
     quantity: str = "CL"
@@ -174,6 +185,7 @@ class ResultEntry:
     CL: list[float] | None = None
     slope_of: str | None = None
     CL_range: list[float] | None = None
+    component: str = "total"
 
 
 @dataclass(slots=True)
@@ -308,6 +320,9 @@ def _parse_result(data: Any, index: int, name: str) -> ResultEntry:
                 f"(allowed: {', '.join(DERIVATIVE_VARIABLES)})",
             )
         raise _fail(name, f"{where}.quantity", f"unknown quantity {quantity!r}")
+    component = data.get("component", "total")
+    if component not in COMPONENTS:
+        raise _fail(name, f"{where}.component", f"must be one of {list(COMPONENTS)}, got {component!r}")
     derivative_unit = None
     axes = None
     if derivative:
@@ -456,6 +471,7 @@ def _parse_result(data: Any, index: int, name: str) -> ResultEntry:
         CL=cl_list,
         slope_of=slope_of,
         CL_range=cl_range,
+        component=component,
     )
 
 
@@ -483,8 +499,9 @@ def load_case(path: str | Path) -> ReferenceCase:
         ``height_point`` is present without a ``h_m`` list. Also if a
         derivative quantity has no ``derivative_unit``, a derivative
         variable is unknown, a result has both ``alpha_deg`` and ``CL``, a
-        slope entry has more than one value or no ``CL_range``, or
-        ``CL_range`` has lo >= hi. The message names the file and the field.
+        slope entry has more than one value or no ``CL_range``,
+        ``CL_range`` has lo >= hi, or ``component`` is unknown. The message
+        names the file and the field.
     """
     from ventorum.agent.schemas import build_aircraft_from_spec
 

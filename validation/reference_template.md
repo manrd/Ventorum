@@ -58,6 +58,12 @@ Rules:
   (least squares), and reports the fitted slope and the largest residual.
   For a derivative quantity, `derivative_unit` is the unit of the quantity:
   for example a slope in 1/deg means d(Cl_beta [1/deg])/dCL.
+- `component` (optional) is `total` (default), `surfaces` or `bodies`: the
+  values are the loads of the complete configuration, of all lifting
+  surfaces or of all slender bodies, in the presence of the other parts. The
+  coefficients use the reference values of the complete configuration. The
+  abscissa `CL` is always the total lift coefficient. See "Loads of a
+  component" below for what each solver gives.
 - Signs follow Ventorum: Cl > 0 right wing down, beta > 0 for the wind from
   the right. For a source in yaw angle psi = -beta, store the converted
   value (for example Cl_beta = -Cl_psi) and say so in the case text and in
@@ -69,7 +75,7 @@ Rules:
   without a `h_m` list. It also refuses a derivative quantity without
   `derivative_unit`, an unknown derivative variable, both `alpha_deg` and
   `CL` in one result, a slope entry with more than one value or without
-  `CL_range`, and a `CL_range` with lo >= hi.
+  `CL_range`, a `CL_range` with lo >= hi, and an unknown `component`.
 - Take the values from a table when one exists. For a figure, record the
   digitizing tool and the estimated reading error.
 - The example values below are illustrative only (`synthetic = true`).
@@ -128,6 +134,22 @@ height_m = [0.0, 0.7, 0.7, 0.0]
 position_m = [-1.5, 0.0, 0.0]
 pitch_deg = 1.0
 ```
+
+## Loads of a component
+
+| Solver | `surfaces` | `bodies` |
+| --- | --- | --- |
+| `vlm`, `linear`, `nonlinear` | The total loads without the loads of the bodies. They include the lift that the wing carries over a body, and the wash of the bodies on an exposed tail. `CD` and `CDi` are the drag of the result, because a body adds no drag. | The slender-body loads of all bodies in the free stream (Munk moment with Multhopp's section weighting), without the upwash of the wing. In ground effect they include the first image. They have no `CD` and no `CDi`. |
+| `panel3d` | The surface pressure loads of all lifting surfaces in the presence of the bodies. No `CD` and no `CDi`: the near-field pressure drag of a part does not compare with the drag of the result. | The surface pressure loads of all bodies in the presence of the other parts. No `CD` and no `CDi`. A surface that touches a body is not supported. |
+| `fourier` | Not with bodies. | Not with bodies. |
+
+Without bodies, `surfaces` is the total. The report shows a component that the
+solver does not give as "refused", with the reason.
+
+The measured load of a fuselage includes the lift that the wing induces on
+it. The lattice solvers count this lift in `surfaces`, because their wing is
+continuous through the body. Keep this in mind when you compare `bodies`
+with such a measurement.
 
 ## The case
 
