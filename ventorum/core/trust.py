@@ -21,7 +21,8 @@ calibrated):
   outside the table (where the end values are used) lowers the score.
 * Sideslip above 5 deg in magnitude limits the score. The calibration
   excludes side force, roll, yaw and their derivatives, even at zero
-  sideslip. See :func:`_sideslip_outcome`.
+  sideslip. See :func:`_sideslip_outcome`. A 3D panel body alone has no
+  sideslip rule: the body incidence rule counts beta.
 * A wing of low aspect ratio at a high angle of attack can get vortex lift
   from its side edges or leading edges. Potential flow omits this lift.
   E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings
@@ -5050,7 +5051,10 @@ def _evaluate_aerodynamic_trust_case(
             warnings.append(feedback_warning(float(section_feedback_margin)))
 
     # The sideslip limit also applies when both lateral loads are below the comparison floors.
-    if beta is not None and beta != 0.0 and _is_finite(beta) and solver != "fourier":
+    # A body alone has no wing sideslip rule: the body incidence rule below rates the angle
+    # between its axis and the free stream, with alpha, beta and the body attitude, so an
+    # axisymmetric body gets the same rating in sideslip as at the same angle of attack.
+    if beta is not None and beta != 0.0 and _is_finite(beta) and solver != "fourier" and not body_only:
         ground = h_over_c is not None or getattr(condition, "h", None) is not None
         penalties["sideslip"], message = _sideslip_outcome(float(beta), solver, ground)
         warnings.append(message)

@@ -1039,6 +1039,36 @@ def test_body_incidence_uses_sideslip_and_body_pitch_and_lowers_a_moderate_or_lo
     assert _incidence_warnings(wing.totals.trust) == []
 
 
+@pytest.mark.parametrize("angle_deg", [6.0, 12.0, 16.0, 22.0])
+def test_body_alone_in_sideslip_rates_as_at_the_same_angle_of_attack(angle_deg):
+    """A body alone gets the body incidence rule for its sideslip, not the wing sideslip penalty.
+
+    An axisymmetric body at a sideslip angle gets the rating, the score and
+    the factors of the same angle of attack.
+    """
+    ac = _aircraft([], [_body()], **_body_references())
+    pitch = vt.analyze(ac, condition=_condition(alpha=math.radians(angle_deg)), settings=_settings()).totals.trust
+    slip = vt.analyze(ac, condition=_condition(alpha=0.0, beta=math.radians(angle_deg)),
+                      settings=_settings()).totals.trust
+    assert "sideslip" not in slip.factors
+    assert not any(msg.startswith("Sideslip") for msg in slip.warnings)
+    assert slip.rating == pitch.rating
+    assert slip.score == pytest.approx(pitch.score, abs=1e-12)
+    assert set(slip.factors) == set(pitch.factors)
+    for key, value in pitch.factors.items():
+        assert slip.factors[key] == pytest.approx(value, abs=1e-12), key
+    assert len(_incidence_warnings(slip)) == len(_incidence_warnings(pitch)) == (1 if angle_deg >= 10.0 else 0)
+
+
+def test_wing_and_wing_with_body_keep_the_sideslip_penalty():
+    """A wing alone and a wing with a body keep the wing sideslip penalty and its warning."""
+    for bodies in ([], [_body()]):
+        trust = vt.analyze(_aircraft([_wing(z=1.5)], bodies), condition=_condition(beta=math.radians(12.0)),
+                           settings=_settings(n_panels=8, n_chord=8)).totals.trust
+        assert trust.factors["sideslip"] == pytest.approx(0.40)
+        assert any(msg.startswith("Sideslip") for msg in trust.warnings)
+
+
 def test_body_incidence_band_step_is_monotone_and_one_band_lower():
     """The band step of the body incidence rule keeps the order of the scores and lowers the band by one."""
     from ventorum.core.trust import _lower_band_keep_order, _rating_from_score

@@ -263,7 +263,9 @@ a minor version can change a public interface.
   at an incidence of 10 deg or more gets a warning (no viscous cross-flow
   force, Allen and Perkins 1951); from 15 deg the rating is one band lower and
   from 20 deg also at most LOW (factor `body_incidence`; the score does not
-  rise with the incidence). In ground effect the
+  rise with the incidence). A body alone gets no wing sideslip penalty: the
+  incidence rule counts beta, so an axisymmetric body gets the same rating
+  in sideslip as at the same angle of attack. In ground effect the
   ground proximity rule of a body uses its largest diameter. Every result
   with bodies adds a potential-flow limits note (no viscous cross-flow lift,
   Munk moment usually larger than the moment of a real body, blunt base

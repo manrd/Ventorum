@@ -604,8 +604,8 @@ configuration gets a note and no mesh refinement study.
 A body-only result (no lifting surface) has no wing trust rules. The
 spanwise panel count warning, the calibrated wing error model, the
 chordwise lift bias, the chordwise panels-longer-than-gap rule, the
-Morino Kutta note and the near-field/far-field Trefftz lateral comparison
-do not apply. The near-field pressure drag and far-field Trefftz induced
+Morino Kutta note, the near-field/far-field Trefftz lateral comparison and
+the sideslip penalty do not apply (the body incidence rule counts beta). The near-field pressure drag and far-field Trefftz induced
 drag comparison stays as the body pressure force check: a closed body
 without a wake has no pressure force in steady potential flow
 (d'Alembert's result), so a difference above the absolute floor comes
