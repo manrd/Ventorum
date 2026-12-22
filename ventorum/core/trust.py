@@ -56,12 +56,15 @@ from ventorum.core.constants import (
     RHO_SL,
 )
 
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from typing import Any
+
     from ventorum.aero.system import GroundPlane
     from ventorum.geometry.lattice import VortexLattice
     from ventorum.panel3d.mesh import PanelMesh
@@ -2438,7 +2441,7 @@ _BODY_FIELD_LATERAL_NOTE = (
 )
 
 
-def body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = False) -> list[str]:
+def _body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = False) -> list[str]:
     """Return the trust notes on the load of slender bodies in the field of the lifting surfaces.
 
     The notes give the range of the comparison with a panel model and name

@@ -339,7 +339,7 @@ Bodies. A body-only 3D panel case (no lifting surface) skips the wing rules and 
 
 Each result of a lattice solver with slender bodies has trust notes on the
 [load of a body in the field of the lifting surfaces](bodies.md#load-of-the-body-in-the-field-of-the-surfaces)
-(`ventorum.core.trust.body_field_notes`). The notes do not change the score.
+(`ventorum.core.trust._body_field_notes`). The notes do not change the score.
 The solver does not issue them as run-time warnings.
 
 The first note gives the model (two terms, without viscosity), the range of

@@ -23,7 +23,7 @@ from ventorum.bodies.induced import (
     surface_vortices,
 )
 from ventorum.core.datatypes import Aircraft, FlightCondition
-from ventorum.core.trust import body_field_notes
+from ventorum.core.trust import _body_field_notes
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.utils.validation import _check_type
 
@@ -277,7 +277,7 @@ class _SurfaceField:
         return rows
 
     def facts(self, main: int) -> list[dict]:
-        """Return the geometry of each body for :func:`ventorum.core.trust.body_field_notes`.
+        """Return the geometry of each body for ``ventorum.core.trust._body_field_notes``.
 
         *main* is the index of the main wing. A fin in the plane of the body
         axis gives no load, so its junction is not a part of the facts.
@@ -352,7 +352,7 @@ class _BodyModel:
         facts = [{**fact, "name": body.name, "clearance": None if ground is None else _body_gap(body, ground)}
                  for body, fact in zip(self.bodies, self.field.facts(self.main), strict=True)]
         lateral = bool(condition.beta or condition.p or condition.r)
-        return body_field_notes(facts, lateral=lateral)
+        return _body_field_notes(facts, lateral=lateral)
 
     def wash(self, points, strips, condition, ref_point):
         """Return the wash [m/s] at points [m] with their lattice strip indices."""
