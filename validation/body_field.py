@@ -23,6 +23,11 @@ in free air has a larger error. The table shows the layouts in ground effect
 with the same limit, but they do not change the exit code: the trust note of
 the solvers tells where the moment is too small.
 
+The 3D panel solver of the repository accepts a body that is clear of all
+surfaces. So for a surface above the body the script solves the panel model
+itself: the load of the body with the surface minus the load of the body
+alone.
+
 ``--db`` (or the environment variable VENTORUM_REFERENCE_DB) names a folder
 of reference cases in the format of ``reference_template.md``. For each case
 with a body and a slope d(Cm)/d(CL), the script looks for the case with the
@@ -61,6 +66,14 @@ MESH = {"n_panels": 48, "n_chord": 8, "spacing": "half-cosine", "chord_spacing":
 ALPHA = 1e-3
 #: Straight intervals of each half of a body that is not a round spheroid [-].
 INTERVALS = 60
+#: Surfaces above a round spheroid of length 8 m: name, semi-span [m], chord
+#: [m], body radius [m], middle of the body aft of the leading edge [m], and
+#: heights of the surface over the body radius [-].
+CLEAR = (("wing", 3.0, 1.0, 0.5, 0.25, (1.4, 2.0, 3.0)), ("wing", 3.0, 1.0, 0.9, 0.25, (1.3, 2.0)),
+         ("tail", 1.5, 0.7, 0.5, -2.56, (1.4, 2.0, 3.0)))
+#: Mesh of the 3D panel solver and angle of attack [rad] of its central differences.
+CLEAR_MESH = {"n_panels": 18, "n_chord": 24, "panel_body_n_rings": 32, "panel_body_n_circ": 32}
+CLEAR_ALPHA = math.radians(3.0)
 
 
 def load_layouts(path: Path = DATA) -> list[dict]:
@@ -176,6 +189,57 @@ def compare(layouts: list[dict]) -> list[dict]:
     return rows
 
 
+def _body_slopes(aircraft: vt.Aircraft, settings: vt.SolverSettings, read) -> np.ndarray:
+    """Return the slopes [1/rad] of the lift and the pitching moment of the body load that *read* finds in a result."""
+    low, high = (read(vt.analyze(aircraft, vt.FlightCondition(alpha=angle), settings))
+                 for angle in (-CLEAR_ALPHA, CLEAR_ALPHA))
+    return np.array([high.CL - low.CL, high.Cm - low.Cm]) / (2.0 * CLEAR_ALPHA)
+
+
+def compare_clear(cases=CLEAR) -> list[dict]:
+    """Return one row per surface above a body: the body load in its field from both solvers [1/rad]."""
+    device, rows = gpu.get_device(), []
+    lattice = vt.SolverSettings(solver_type="vlm", **MESH)
+    panel = vt.SolverSettings(solver_type="panel3d", **CLEAR_MESH)
+    try:
+        gpu.set_device("cpu")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for name, semi, chord, radius, middle, heights in cases:
+                size = [0.0, 2.0 * radius, 0.0]
+                body = SlenderBody([middle - 4.0, middle, middle + 4.0], size, size, profile="spheroid")
+                units = {"S_ref": 2.0 * semi * chord, "b_ref": 2.0 * semi, "c_ref": chord,
+                         "ref_point": np.array([0.25 * chord, 0.0, 0.0])}
+                for height in heights:
+                    surface = vt.LiftingSurface(
+                        name="Surface", semi_span=semi, position=np.array([0.0, 0.0, height * radius]),
+                        sections=[vt.WingSection(y, chord, shape="0012") for y in (0.0, 1.0)])
+                    both = vt.Aircraft(surfaces=[surface], bodies=[body], **units)
+                    alone = vt.Aircraft(surfaces=[], bodies=[body], **units)
+
+                    def pressure(result):
+                        return next(load for load in result.details["component_loads"] if load.kind == "body")
+
+                    reference = _body_slopes(both, panel, pressure) - _body_slopes(alone, panel, pressure)
+                    value = _body_slopes(both, lattice, lambda result: result.details["body_induced_loads"][0])
+                    rows.append({"set": name, "ratio": radius / semi, "height": height, "CL_panel": reference[0],
+                                 "CL": value[0], "reference": reference[1], "Cm": value[1],
+                                 "error": value[1] - reference[1],
+                                 "allowed": max(ACCEPTED[0], ACCEPTED[1] * abs(reference[1]))})
+    finally:
+        gpu.set_device(device)
+    return rows
+
+
+def clear_table(rows: list[dict]) -> str:
+    """Return a Markdown table with one row per surface above a body."""
+    lines = ["| Surface | Body radius / semi-span | Height / body radius | Lift, panel | Lift, lattice | Moment, panel "
+             "| Moment, lattice |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    lines += [f"| {row['set']} | {row['ratio']:.3f} | {row['height']:g} | {row['CL_panel']:+.3f} | {row['CL']:+.3f} "
+              f"| {row['reference']:+.3f} | {row['Cm']:+.3f} |" for row in rows]
+    return "\n".join(lines)
+
+
 def inside(row: dict) -> bool:
     """Return True if the error of one row is accepted."""
     return abs(row["error"]) <= row["allowed"]
@@ -216,8 +280,8 @@ def case_table(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def sections(rows: list[dict]) -> dict[str, str]:
-    """Return the measured parts of the manuals."""
+def sections(rows: list[dict], clear: list[dict]) -> dict[str, str]:
+    """Return the measured parts of the manuals from :func:`compare` and :func:`compare_clear`."""
     free = [row for row in rows if row["ground_distance_m"] is None]
     near = [row for row in rows if row["ground_distance_m"] is not None]
     ratio = [row["lift_ratio"] for row in free]
@@ -236,6 +300,7 @@ def sections(rows: list[dict]) -> dict[str, str]:
             f"{max(ahead):.2f} times the panel value ({len(ahead)} layouts). Of the {len(other)} other layouts in "
             f"ground effect, {sum(map(inside, other))} are inside the limit."
         ),
+        "body-field-clear": clear_table(clear),
     }
 
 
@@ -319,16 +384,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.db and not Path(args.db).is_dir():
         parser.error(f"the folder {args.db} does not exist.")
-    rows = compare(load_layouts())
+    rows, clear = compare(load_layouts()), compare_clear()
     if args.cases:
         print(case_table(rows), end="\n\n")
-    print("\n\n".join(sections(rows).values()))
+    print("\n\n".join(sections(rows, clear).values()))
     if args.db:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             cases = measured_cases(Path(args.db))
         print("\n" + (measured_table(cases) if cases else "The folder has no case with a body and a slope d(Cm)/d(CL)."))
-    return int(not all(inside(row) for row in rows if row["ground_distance_m"] is None))
+    return int(not all(inside(row) for row in rows if row["ground_distance_m"] is None) or not all(map(inside, clear)))
 
 
 if __name__ == "__main__":

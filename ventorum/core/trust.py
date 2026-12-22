@@ -2391,7 +2391,8 @@ _BODY_FIELD_NOTE = (
 
 #: Trust note of a lattice result with a surface that clears a slender body [-].
 _BODY_FIELD_CLEAR_NOTE = (
-    f"{_BODY_FIELD_PREFIX}: the load of a body from a surface that clears it was not compared with a panel model."
+    f"{_BODY_FIELD_PREFIX}: the load of a body from a surface that clears it was compared with the 3D panel method "
+    "only for plain wings and a plain tail at 1.3 to 3 body radii above the axis of a round body."
 )
 
 #: Trust note of a lattice result with slender bodies in an asymmetric flow [-].

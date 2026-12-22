@@ -75,6 +75,16 @@ def test_all_layouts_are_inside_the_limit_or_have_a_warning(layouts):
     assert 0.55 < min(row["Cm"] / row["reference"] for row in outside) < 0.65
 
 
+def test_clear_surfaces_match_the_panel_solver():
+    """The 3D panel solver gives the lift and the moment of a body below a wing and below a tail."""
+    cases = [(*case[:-1], (height,)) for case, height in zip(body_field.CLEAR, (2.0, 1.3, 1.4), strict=True)]
+    rows = body_field.compare_clear(cases)
+    assert [row["set"] for row in rows] == ["wing", "wing", "tail"]
+    for row in rows:
+        assert body_field.inside(row) and row["CL"] < 0.0, body_field.clear_table(rows)
+        assert row["CL"] == pytest.approx(row["CL_panel"], rel=0.16), body_field.clear_table(rows)
+
+
 def test_covered_loads_match_the_cut_of_the_solver(layouts):
     """The covered part from points inside the body gives the moment that the solver subtracts."""
     layout = next(row for row in _in_free_air(layouts) if row["set"] == "fineness")
