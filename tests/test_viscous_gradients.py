@@ -1444,6 +1444,95 @@ def test_fixed_control_points_sideslip_matches_central_differences() -> None:
         assert_close_to_differences(f"dihedral:{key}", differences[key], adjoint, outputs)
 
 
+# Outputs and flight inputs of the case with body rates.
+RATE_OUTPUTS = ("CL", "CD", "Cm", "Cl", "Cn")
+RATE_INPUTS = ("alpha", "beta")
+
+
+def body_rate_case() -> tuple[Aircraft, TabulatedAirfoil, VLMSettings, FlightCondition]:
+    """Return (aircraft, polar, settings, condition) of a case with fixed control points and body rates.
+
+    The wing has dihedral and sweep, and the moment reference point is not on
+    the origin. The polar slope 5.5 differs from the section slope 4 of the
+    wing airfoils and from 2 pi, so the coupling terms are measurable.
+    """
+    wing, _, settings = fixed_point_case("dihedral", 4.0)
+    aircraft = Aircraft(surfaces=[wing], ref_point=np.array([0.3, 0.0, 0.1]))
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(3.0),
+                                p=0.8, q=0.4, r=0.3)
+    return aircraft, slope_polar(5.5), settings, condition
+
+
+def assert_body_rate_gradient_matches_differences(gradient: object) -> None:
+    """Assert that the gradient of :func:`body_rate_case` matches central differences on the selected device."""
+    aircraft, polar, settings, condition = body_rate_case()
+    step = 1e-4
+    differences = central_differences(aircraft, condition, settings, polar, RATE_INPUTS, RATE_OUTPUTS)
+    for key in RATE_INPUTS:
+        adjoint = {name: gradient.jacobian[name][key] for name in RATE_OUTPUTS}
+        assert_close_to_differences(f"rates:{key}", differences[key], adjoint, RATE_OUTPUTS)
+    for axis in range(3):
+        shifted = []
+        for sign in (1.0, -1.0):
+            moved = aircraft.clone()
+            moved.ref_point = aircraft.ref_point + sign * step * np.eye(3)[axis]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                shifted.append(output_scalars(solve_viscous(moved, condition, settings, polar,
+                                                            model="vlm", tol=1e-13)))
+        difference = {name: (shifted[0][name] - shifted[1][name]) / (2.0 * step) for name in RATE_OUTPUTS}
+        adjoint = {name: gradient.jacobian[name]["reference"]["ref_point"][axis] for name in RATE_OUTPUTS}
+        assert_close_to_differences(f"rates:ref_point[{axis}]", difference, adjoint, RATE_OUTPUTS)
+
+
+def test_fixed_control_points_with_body_rates_match_central_differences() -> None:
+    """With fixed control points and body rates the V1 gradients match central differences.
+
+    The correction column follows the local onset of each strip, and the
+    coupling assembles the raw influence matrix at the fixed control points.
+    A reference copy with the shifted control points or with the section slope
+    rows fails. A correction column without the reference-point term of the
+    body rates also fails (components y and z: the term of x is zero on a
+    wing without camber).
+    """
+    aircraft, polar, settings, condition = body_rate_case()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gradient = vt.gradients(aircraft, condition, settings, outputs=RATE_OUTPUTS,
+                                wrt=(*RATE_INPUTS, "reference"), coupling="v1", polars=polar, tol=1e-13)
+    assert gradient.device == "cpu"
+    assert_body_rate_gradient_matches_differences(gradient)
+
+
+@pytest.mark.gpu
+def test_gpu_fixed_control_points_with_body_rates_match_central_differences() -> None:
+    """The case with body rates is right on the GPU: float64 against differences, float32 at its gate.
+
+    The float32 gate is 1e-3 of the largest derivative of each output, as in
+    test_gpu_float32_fixed_control_points_pass_the_float32_gate.
+    """
+    from ventorum import gpu
+
+    aircraft, polar, settings, condition = body_rate_case()
+    kwargs = {"outputs": RATE_OUTPUTS, "wrt": (*RATE_INPUTS, "reference"), "coupling": "v1", "polars": polar}
+    double = gpu_gradient("float64", aircraft, condition, settings, tol=1e-13, **kwargs)
+    single = gpu_gradient("float32", aircraft, condition, settings, **kwargs)
+    assert (double.device, double.precision_primal) == ("cuda", "float64")
+    assert (single.device, single.precision_primal) == ("cuda", "float32")
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        assert_body_rate_gradient_matches_differences(double)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+    for name in RATE_OUTPUTS:
+        a, b = (np.array([*(r.jacobian[name][key] for key in RATE_INPUTS),
+                          *r.jacobian[name]["reference"]["ref_point"]], dtype=float) for r in (single, double))
+        assert np.max(np.abs(a - b)) <= 1e-3 * np.max(np.abs(b)), name
+
+
 @pytest.mark.parametrize("h", [None, FIXED_POINT_HEIGHT], ids=["free_air", "ground"])
 @pytest.mark.parametrize("a0", [TWO_PI, 5.5], ids=["slope_2pi", "slope_5.5"])
 @pytest.mark.parametrize("kind", ["swept", "camber", "flap"])
