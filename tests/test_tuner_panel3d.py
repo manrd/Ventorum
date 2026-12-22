@@ -298,8 +298,9 @@ def test_cpu_lu_measure_uses_both_thread_counts(monkeypatch, slow_threads, expec
     """The choice follows the timed LU steps of the largest mesh at both thread counts."""
     pytest.importorskip("torch")
     pytest.importorskip("numba")
-    # A machine with a usable GPU: its GPU paths import PyTorch anyway, so
-    # the LU choice does not add the import cost (see the tests below).
+    # A machine with a usable GPU: the device decision of a panel solve imports
+    # PyTorch anyway, so the LU choice does not add the import cost (see the
+    # tests below).
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(tuner, "_torch_import_seconds", lambda: pytest.fail("import measured with a GPU"))
     monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2), (3, 2)])
@@ -375,7 +376,7 @@ def test_cpu_lu_without_a_gpu_adds_the_torch_import(monkeypatch, import_s, expec
 
 
 def test_cpu_lu_with_a_gpu_does_not_add_the_import(monkeypatch):
-    """With a usable GPU the import cost is not measured or added: the GPU paths import PyTorch anyway."""
+    """With a usable GPU the import cost is not measured or added: the device decision imports PyTorch anyway."""
     _patched_lu_steps(monkeypatch)
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(tuner, "_torch_import_seconds", lambda: pytest.fail("import measured with a GPU"))

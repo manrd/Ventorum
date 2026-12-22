@@ -606,13 +606,15 @@ def _measure_cpu_lu(say, no_gpu: bool = False) -> tuple[str, dict[str, Any]]:
     counts; ties and missing PyTorch fall back to SciPy.
 
     On a machine without a usable GPU (and in a *no_gpu* run, which does not
-    ask the GPU) no other solver path needs PyTorch, so the PyTorch LU would
-    bring the PyTorch import into each new process. The owner decided that
-    the tuner then adds the one-time import cost to each PyTorch time: the
-    tuner measures it once per run in a fresh process
+    ask the GPU) a 3D panel solve needs PyTorch only for this LU, so the
+    PyTorch LU brings the PyTorch import into a process that does not use
+    PyTorch for another reason (for example a gradient). The owner decided
+    that the tuner then adds the one-time import cost to each PyTorch time:
+    the tuner measures it once per run in a fresh process
     (:func:`_torch_import_seconds`) and records it. When that measurement
-    fails, the tuner keeps SciPy. With a usable GPU the GPU paths import
-    PyTorch anyway, and the cost is not added.
+    fails, the tuner keeps SciPy. With a usable GPU the automatic device
+    decision of a panel solve imports PyTorch anyway, and the cost is not
+    added.
 
     Parameters
     ----------
@@ -638,11 +640,11 @@ def _measure_cpu_lu(say, no_gpu: bool = False) -> tuple[str, dict[str, Any]]:
     from ventorum.utils.parallel import cpu_cores
 
     if no_gpu:
-        add_import, import_reason = True, "--no-gpu run: no other path imports PyTorch"
+        add_import, import_reason = True, "--no-gpu run: a panel solve needs PyTorch only for this LU"
     elif not gpu.available():
-        add_import, import_reason = True, "no usable GPU: no other path imports PyTorch"
+        add_import, import_reason = True, "no usable GPU: a panel solve needs PyTorch only for this LU"
     else:
-        add_import, import_reason = False, "a usable GPU: the GPU paths import PyTorch"
+        add_import, import_reason = False, "a usable GPU: the device decision of a panel solve imports PyTorch"
     import_seconds = _torch_import_seconds() if add_import else None
     if add_import:
         shown = "failed" if import_seconds is None else f"{import_seconds:.3f} s"
