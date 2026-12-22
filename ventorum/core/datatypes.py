@@ -522,21 +522,35 @@ class TabulatedAirfoil:
         if ratings is None or a.size == 0:
             return None
         n = a.size
+        if np.ndim(alpha) == 0:
+            k = int(np.searchsorted(a, float(alpha), side="right")) - 1
+            if k < 0:
+                return ratings[0]
+            if k >= n - 1:
+                return ratings[n - 1]
+            best = None
+            for e in range(max(k - 1, 0), min(k + 3, n)):
+                value = ratings[e]
+                if value is not None and (best is None or _rating_rank(value) < _rating_rank(best)):
+                    best = value
+            return best
         x = np.asarray(alpha, dtype=float)
         j = np.searchsorted(a, x, side="right") - 1
         out = np.full(x.shape, None, dtype=object)
         for flat in range(x.size):
             k = int(j.flat[flat])
             if k < 0:
-                stencil = (0,)
+                values = (ratings[0],)
             elif k >= n - 1:
-                stencil = (n - 1,)
+                values = (ratings[n - 1],)
             else:
-                stencil = [e for e in range(k - 1, k + 3) if 0 <= e < n]
-            values = [ratings[e] for e in stencil if ratings[e] is not None]
-            if values:
-                out.flat[flat] = min(values, key=_rating_rank)
-        return out if np.ndim(alpha) else out.item()
+                values = (ratings[e] for e in range(max(k - 1, 0), min(k + 3, n)))
+            best = None
+            for value in values:
+                if value is not None and (best is None or _rating_rank(value) < _rating_rank(best)):
+                    best = value
+            out.flat[flat] = best
+        return out
 
     def two_solution_angles(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Return the flagged angles of the table and their ratings.
