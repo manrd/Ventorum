@@ -1149,6 +1149,28 @@ def _chunks(K: int, per_case_bytes: int):
         yield k0, min(K, k0 + step)
 
 
+def linear_chunks(K: int, n: int, elem: int):
+    """Yield the case ranges of the chunks of a linear lifting-line batch (:func:`llt_linear`).
+
+    Parameters
+    ----------
+    K : int
+        Number of cases of the batch [-].
+    n : int
+        Number of unknowns of each case [-].
+    elem : int
+        Bytes of one element of the matrices [B].
+
+    Yields
+    ------
+    tuple of int
+        First case and the case after the last one of each chunk. The
+        memory check of the batch (:mod:`ventorum.utils.validation`) uses
+        the same ranges.
+    """
+    yield from _chunks(K, n * n * elem * 12)
+
+
 def batch_data(conditions: list, wds, grounds: list) -> dict:
     """Return the per-case inputs of a batch on the GPU, in one transfer.
 
@@ -1337,7 +1359,8 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
     v_all = torch.empty((K, n, 3), dtype=_F64, device=_dev())
     elem = 8 if dl.T == torch.float64 else 4
     diag, rhs, _, _ = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
-    for k0, k1 in _chunks(K, n * n * elem * 12):
+    for k0, k1 in linear_chunks(K, n, elem):
+        # The arrays of the chunk before live until the new ones exist.
         Vt, An = llt_tensors(dl, md, cs, k0, k1)
         g = batched_solve(An, rhs[k0:k1], diag64=diag[k0:k1], kern=dl.k)
         g_all[k0:k1] = g

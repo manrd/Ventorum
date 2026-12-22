@@ -1503,6 +1503,72 @@ def test_repeated_gpu_solve_does_not_count_the_tensors_it_holds(monkeypatch, sol
     _memory_note(short)
 
 
+@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+def test_sweep_that_does_not_fit_as_one_batch_solves_on_the_cpu_and_says_so(monkeypatch, solver_name):
+    """A sweep whose batch does not fit goes to the CPU with one warning and a note on each result (CPU test).
+
+    The free device memory is enough for one case and not for the five cases
+    that the GPU holds together. Before the change the check counted one
+    case. The device check comes before the first use of the GPU, so the test
+    needs no GPU.
+    """
+    pytest.importorskip("torch")
+    _gpu_dispatch(monkeypatch)
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    n = 6
+    one = validation.gpu_dense_work_bytes(n, solver_name, itemsize=4)
+    batch = validation.gpu_dense_work_bytes(n, solver_name, itemsize=4, cases=5)
+    assert batch > 2 * one
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: batch - 1)
+    monkeypatch.setattr(memory, "_allocated_bytes", lambda: 0)
+    wing = vt.LiftingSurface(semi_span=3.0, n_panels=n, sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=n, max_iterations=30)
+
+    def sweep():
+        return vt.analyze_sweep(wing, np.linspace(0.0, 4.0, 5), V_inf=30.0, settings=settings, backend="serial")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        results = sweep()
+    texts = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(texts) == 1 and "falls back to the CPU" in texts[0]
+    assert f"The {solver_name} solve of 5 cases together with {n} unknowns" in texts[0]
+    for result in results:
+        assert result.details["dispatch"]["device"] == "cpu"
+        assert "solve of 5 cases together" in _memory_note(result)
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    for result, cpu in zip(results, sweep(), strict=True):
+        assert result.totals.CL == cpu.totals.CL
+        np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+def test_gpu_batch_that_fits_has_the_bits_of_an_unlimited_batch(monkeypatch, solver_name):
+    """A batch with exactly its device term as free memory runs on the GPU, with the same bits as without a limit."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.geometry import lattice_cache
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    wing = vt.LiftingSurface(semi_span=3.0, n_panels=6, sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, max_iterations=30)
+
+    def sweep():
+        lattice_cache.clear()
+        return vt.analyze_sweep(wing, np.linspace(0.0, 4.0, 5), V_inf=30.0, settings=settings, backend="serial")
+
+    free = sweep()
+    lattice = free[0].details["lattice"]
+    need = validation.gpu_dense_work_bytes(6, solver_name, itemsize=4, lattice=lattice, cases=5)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: need)
+    for result, reference in zip(sweep(), free, strict=True):
+        assert result.details["dispatch"]["device"] == "gpu"
+        assert result.totals.CL == reference.totals.CL
+        np.testing.assert_array_equal(result.details["gamma"], reference.details["gamma"])
+
+
 def test_memory_query_scope_reuses_one_query_and_requeries_after(monkeypatch):
     """One query serves the checks of a scope, and the next scope reads the memory again."""
     monkeypatch.setattr(gpu, "_device", "gpu")

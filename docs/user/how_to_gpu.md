@@ -207,7 +207,7 @@ The nonlinear lifting line on the GPU solves all cases together with the Newton 
 
 ## Memory
 
-Large batches are split into chunks of cases, so the GPU memory stays bounded. The results do not depend on the chunks.
+The vortex lattice and the linear lifting line split large batches into chunks of cases, so their GPU memory stays bounded. The results do not depend on the chunks. The nonlinear lifting line holds all cases of a batch in the GPU memory together, so its memory grows with the number of cases. A lifting-line batch that does not fit in the free memory is solved on the CPU, and its results say so (see [Performance limits](performance_limits.md)). To keep a large nonlinear sweep on the GPU, divide it into sweeps with fewer cases.
 
 The Tenuon lattice tables (vertex tables and column maps) are kept in the GPU data of the cached lattice and leave with it; the Tenuon panel geometry handles count in `gpu.cache_bytes()` and leave with `gpu.release()`. A change of the Tenuon capability set drops the cached geometry handles.
 

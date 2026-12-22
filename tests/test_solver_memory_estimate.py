@@ -552,6 +552,97 @@ def test_gpu_lifting_line_device_term_is_the_measured_peak_with_the_margin(monke
         validation.gpu_dense_work_bytes(n, "no-such-solver", itemsize=4)
 
 
+@pytest.mark.parametrize("points", ["weissinger", "quarter_chord"])
+@pytest.mark.parametrize("kernels", ["warp", "torch"])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_gpu_batch_device_term_counts_the_cases_from_the_records(monkeypatch, precision, kernels, points):
+    """Each further case that the GPU computes together adds the measured warm peak; the margin is on the sum.
+
+    The nonlinear batch holds all its cases. The linear batch works in
+    chunks (the chunk rule of the engine), and the tensors of a second chunk
+    are made while those of the first one are alive: four values per unknown
+    squared and case, and a second matrix with section points in the new
+    chunk. One case keeps its term, and so do the solvers without measured
+    peaks.
+    """
+    import math
+    from types import SimpleNamespace
+
+    from ventorum.gpu import engine
+    from ventorum.gpu import memory as gpu_memory
+    from ventorum.utils import gpu_peak_records as records
+
+    monkeypatch.setattr(gpu_memory, "uses_section_points", lambda lattice: points == "weissinger")
+    monkeypatch.setattr(gpu_memory, "polar_table_bytes", lambda lattice, solver, n: 1000)
+    lattice = SimpleNamespace()
+    n, itemsize = 100, validation.GPU_PRECISION_ITEMSIZE[precision]
+
+    def term(solver, cases):
+        value = validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize, kernels=kernels, lattice=lattice,
+                                                cases=cases)
+        return (value - 1000) / n**2
+
+    def record(solver):
+        key = (solver, precision, kernels, points)
+        peak = records.PEAK_BYTES_PER_UNKNOWN2[key]
+        if kernels == "torch" and points == "quarter_chord":
+            # The PyTorch kernels: not below the term with section points less one fixed set.
+            peak = max(peak, records.PEAK_BYTES_PER_UNKNOWN2[(*key[:3], "weissinger")] - 4 * itemsize / 1.05)
+        return peak, records.WARM_BYTES_PER_UNKNOWN2[key]
+
+    for solver in ("linear", "nonlinear"):
+        peak, warm = record(solver)
+        assert term(solver, 1) == validation.gpu_bytes_per_unknown2(
+            solver, itemsize, kernels, section_points=points == "weissinger")
+        for cases in (1, 2, 5, 33):
+            # All cases fit in one chunk at this size.
+            assert term(solver, cases) == math.ceil(1.05 * (peak + (cases - 1) * warm)), (solver, cases)
+    # Chunks of three linear cases. The chunk rule counts 12 values per unknown squared and case.
+    monkeypatch.setattr(engine, "CHUNK_BYTES", 3 * 12 * n**2 * itemsize)
+    peak, warm = record("linear")
+    new = 5 if points == "weissinger" else 4
+    for cases, sizes in ((3, (3, 0)), (4, (3, 1)), (5, (3, 2)), (6, (3, 3)), (9, (3, 3))):
+        assert validation.gpu_batch_chunks(cases, n, "linear", itemsize) == sizes
+        tensors = (4 * 3 + new * sizes[1]) * itemsize if sizes[1] else 0
+        assert term("linear", cases) == math.ceil(1.05 * (peak - warm + max(3 * warm, tensors))), cases
+    assert validation.gpu_batch_chunks(9, n, "nonlinear", itemsize) == (9, 0)
+    for solver in ("vlm", "panel3d"):
+        assert (validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize, cases=33)
+                == validation.dense_work_bytes(n, solver, itemsize=itemsize))
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+def test_gpu_batch_device_check_names_its_cases(monkeypatch, solver):
+    """A batch that does not fit raises the error of the CPU fallback with its number of cases.
+
+    A free device memory of exactly the batch term passes; one byte less is
+    short. The host term stays the one of one CPU fallback case.
+    """
+    from ventorum import gpu
+    from ventorum.gpu import engine
+    from ventorum.gpu.memory import DeviceMemoryShort
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n, cases = 100, 7
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    monkeypatch.setattr(engine, "CHUNK_BYTES", 3 * 12 * n**2 * 4)
+    need = validation.gpu_dense_work_bytes(n, solver, itemsize=4, cases=cases)
+    assert need > 2 * validation.gpu_dense_work_bytes(n, solver, itemsize=4)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: validation.gpu_host_bytes(n, solver, batch=True))
+    check = dict(device="gpu", dtype="float32", batch=True, raise_short=True, cases=cases)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: need)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validation.check_solve_memory(n, solver, **check)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: need - 1)
+    with pytest.raises(DeviceMemoryShort) as info:
+        validation.check_solve_memory(n, solver, **check)
+    together = "in chunks of 3" if solver == "linear" else "together"
+    assert str(info.value).startswith(f"The {solver} solve of 7 cases {together} with 100 unknowns (")
+    assert "Use fewer cases in one batch, a smaller case or a GPU with more memory." in str(info.value)
+    assert info.value.need_bytes == need == info.value.full_bytes
+
+
 @pytest.mark.parametrize("kernels", ["warp", "torch"])
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
 @pytest.mark.parametrize("precision", ["float32", "float64"])

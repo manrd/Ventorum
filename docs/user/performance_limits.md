@@ -573,15 +573,11 @@ polar has one row, which is small. A wing with other polars at two sections
 has a blended polar on each strip between them, so its tables have one row
 per strip, and they can be larger than the margin.
 
-The optional Tenuon
-kernels are not measured; they use the larger of the two terms. The term is
-for one case, also in the check of a batch. A batch needs more: the linear
-GPU batch works in chunks of cases, and the nonlinear GPU batch holds the
-arrays of all its cases together, so its device memory grows with the number
-of cases. The check does not count this. The PyTorch kernels compute their pair
-sums in chunks that shrink when less device memory is free, so their rows
-are measured with the smallest chunk: this is the memory that they need when
-little memory is free. With more free memory they use more. In float32, and
+The optional Tenuon kernels are not measured; they use the larger of the two
+terms. The PyTorch kernels compute their pair sums in chunks that shrink when
+less device memory is free, so their rows are measured with the smallest
+chunk: this is the memory that they need when little memory is free. With more
+free memory they use more. In float32, and
 in the nonlinear solve, they need more than the Warp kernels, because they
 copy arrays of the size of the velocity tensor. Without the polar tables, the
 peak per unknown squared falls with the size (the arrays of size n and the
@@ -594,6 +590,19 @@ The term counts the fixed velocity tensors and the polar tables of the device
 lattice. A lattice that the GPU solved before still holds them, and the next
 solve does not allocate them again, so the check then counts only the rest of
 the term.
+
+A sweep or another batch of the lifting line needs more device memory than one
+case. The check counts the cases that the GPU holds together: each further
+case adds the largest warm peak of the table below, with the same margin. The
+nonlinear GPU batch holds all its cases together, so its device memory grows
+with the number of cases. The linear GPU batch works in chunks of cases
+(`ventorum.gpu.engine.linear_chunks`), and the velocity tensors of a chunk
+live until those of the next chunk exist. The count is on the safe side for a
+linear chunk of four or more cases, because these cases share one
+factorisation. A batch that does not fit goes to the CPU as a whole, with the
+warning and the result note of the CPU fallback (see below). The text gives
+the number of cases. To keep a large sweep on the GPU, divide it into sweeps
+with fewer cases.
 
 The term counts the bytes of the tensors. The PyTorch allocator takes its
 memory from the driver in segments, and it cannot use all parts of them, so a
@@ -712,24 +721,24 @@ Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, 
 
 The largest values over the cases and sizes, without the polar tables, and the device term of the code. The section points are those of the section equations of the lattice. The code adds the polar tables of the lattice of each solve.
 
-| solver | precision | kernels | section points | largest solve peak | largest caches | device term of the code |
-| --- | --- | --- | --- | --- | --- | --- |
-| linear | float32 | torch | quarter chord | 59.99 | 19.58 | 65 |
-| linear | float32 | torch | three-quarter chord | 76.29 | 35.88 | 81 |
-| linear | float32 | warp | quarter chord | 44.46 | 19.58 | 47 |
-| linear | float32 | warp | three-quarter chord | 60.79 | 35.88 | 64 |
-| linear | float64 | torch | quarter chord | 83.61 | 35.44 | 90 |
-| linear | float64 | torch | three-quarter chord | 115.79 | 67.62 | 122 |
-| linear | float64 | warp | quarter chord | 83.61 | 35.44 | 88 |
-| linear | float64 | warp | three-quarter chord | 115.79 | 67.62 | 122 |
-| nonlinear | float32 | torch | quarter chord | 72.72 | 19.60 | 86 |
-| nonlinear | float32 | torch | three-quarter chord | 96.76 | 35.84 | 102 |
-| nonlinear | float32 | warp | quarter chord | 48.81 | 19.60 | 52 |
-| nonlinear | float32 | warp | three-quarter chord | 72.86 | 35.90 | 77 |
-| nonlinear | float64 | torch | quarter chord | 139.99 | 35.46 | 149 |
-| nonlinear | float64 | torch | three-quarter chord | 172.17 | 67.64 | 181 |
-| nonlinear | float64 | warp | quarter chord | 91.76 | 35.46 | 97 |
-| nonlinear | float64 | warp | three-quarter chord | 139.92 | 67.64 | 147 |
+| solver | precision | kernels | section points | largest solve peak | largest caches | largest warm peak | device term of the code |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| linear | float32 | torch | quarter chord | 59.99 | 19.58 | 40.41 | 65 |
+| linear | float32 | torch | three-quarter chord | 76.29 | 35.88 | 40.41 | 81 |
+| linear | float32 | warp | quarter chord | 44.46 | 19.58 | 24.88 | 47 |
+| linear | float32 | warp | three-quarter chord | 60.79 | 35.88 | 24.91 | 64 |
+| linear | float64 | torch | quarter chord | 83.61 | 35.44 | 48.17 | 90 |
+| linear | float64 | torch | three-quarter chord | 115.79 | 67.62 | 48.17 | 122 |
+| linear | float64 | warp | quarter chord | 83.61 | 35.44 | 48.17 | 88 |
+| linear | float64 | warp | three-quarter chord | 115.79 | 67.62 | 48.17 | 122 |
+| nonlinear | float32 | torch | quarter chord | 72.72 | 19.60 | 53.12 | 86 |
+| nonlinear | float32 | torch | three-quarter chord | 96.76 | 35.84 | 60.93 | 102 |
+| nonlinear | float32 | warp | quarter chord | 48.81 | 19.60 | 29.20 | 52 |
+| nonlinear | float32 | warp | three-quarter chord | 72.86 | 35.90 | 36.96 | 77 |
+| nonlinear | float64 | torch | quarter chord | 139.99 | 35.46 | 104.53 | 149 |
+| nonlinear | float64 | torch | three-quarter chord | 172.17 | 67.64 | 104.53 | 181 |
+| nonlinear | float64 | warp | quarter chord | 91.76 | 35.46 | 56.30 | 97 |
+| nonlinear | float64 | warp | three-quarter chord | 139.92 | 67.64 | 72.28 | 147 |
 <!-- gpu-memory-peaks:end -->
 
 On the CPU, a single linear solve counts 4 arrays and the linear batch path

@@ -46,6 +46,11 @@ straight quarter-chord line) has one fixed set, and its nonlinear solve
 evaluates no second velocity tensor for the forces. It needs much less device
 memory, so it has its own records.
 
+The warm peak is the memory that one case needs above the caches. A GPU batch
+holds these arrays for each case that it computes together, so the code adds
+the largest warm peak for each further case (see
+:func:`ventorum.utils.validation.gpu_dense_work_bytes`).
+
 The polar tables have their own column, because they do not grow with the
 square of the unknown count: they have one row per distinct section polar.
 A wing with one polar has one row. A wing with other polars at the root and
@@ -292,24 +297,29 @@ def summarize(rows: list[dict]) -> dict:
     Returns
     -------
     dict
-        ``peak`` and ``caches``: the largest solve peak and the largest
-        caches per unknown squared [B] by (solver, precision, kernels,
-        points), with the points of :data:`POINTS`, both without the polar
-        tables of the row; ``rows``: all rows in a fixed order.
+        ``peak``, ``caches`` and ``warm``: the largest solve peak, the
+        largest caches and the largest warm peak per unknown squared [B] by
+        (solver, precision, kernels, points), with the points of
+        :data:`POINTS`, all without the polar tables of the row; ``rows``:
+        all rows in a fixed order.
     """
     peak: dict = {}
     caches: dict = {}
+    warm: dict = {}
     for row in rows:
         key = (row["solver"], row["precision"], row["kernels"], POINTS[row["case"]])
         n2 = float(row["n"]) ** 2
         peak[key] = max(peak.get(key, 0.0), (row["peak"] - row["polar_tables"]) / n2)
         caches[key] = max(caches.get(key, 0.0), (row["caches"] - row["polar_tables"]) / n2)
+        # The warm solve uses the tables that the lattice keeps.
+        warm[key] = max(warm.get(key, 0.0), row["peak_warm"] / n2)
     order = {name: i for i, name in enumerate(CASES)}
     kernels = {name: i for i, name in enumerate(KERNELS)}
     ordered = sorted(rows, key=lambda r: (SOLVERS.index(r["solver"]), PRECISIONS.index(r["precision"]),
                                           kernels.get(r["kernels"], len(kernels)),
                                           order.get(r["case"], len(order)), r["n"]))
-    return {"peak": dict(sorted(peak.items())), "caches": dict(sorted(caches.items())), "rows": ordered}
+    return {"peak": dict(sorted(peak.items())), "caches": dict(sorted(caches.items())),
+            "warm": dict(sorted(warm.items())), "rows": ordered}
 
 
 def module_text(records: dict, environment: dict, date: str) -> str:
@@ -345,20 +355,25 @@ def module_text(records: dict, environment: dict, date: str) -> str:
         "#: without the section polar tables. They are part of the solve peak.\n"
         f"CACHE_BYTES_PER_UNKNOWN2 = {pprint.pformat(records['caches'], width=100)}\n"
         "\n"
+        "#: Largest measured device peak of a second solve above the caches, per unknown squared [B], by (solver,\n"
+        "#: precision, kernels, points): the memory of each further case that a GPU batch computes together.\n"
+        f"WARM_BYTES_PER_UNKNOWN2 = {pprint.pformat(records['warm'], width=100)}\n"
+        "\n"
         "#: The measurement: date, GPU, software, unknown counts [-], cases and rows (bytes [B]).\n"
         f"MEASUREMENT = {pprint.pformat(measurement, width=100, sort_dicts=False)}\n"
     )
 
 
-def doc_block(measurement: dict, peak: dict, caches: dict, term) -> str:
+def doc_block(measurement: dict, peak: dict, caches: dict, warm: dict, term) -> str:
     """Return the documentation block (tables) of the records.
 
     Parameters
     ----------
     measurement : dict
         ``MEASUREMENT`` of the generated module.
-    peak, caches : dict
-        ``PEAK_BYTES_PER_UNKNOWN2`` and ``CACHE_BYTES_PER_UNKNOWN2`` of the module [B].
+    peak, caches, warm : dict
+        ``PEAK_BYTES_PER_UNKNOWN2``, ``CACHE_BYTES_PER_UNKNOWN2`` and
+        ``WARM_BYTES_PER_UNKNOWN2`` of the module [B].
     term : callable
         ``term(solver, itemsize, kernels, points)``: the device term per
         unknown squared [B] of the code.
@@ -391,14 +406,14 @@ def doc_block(measurement: dict, peak: dict, caches: dict, term) -> str:
         "section points are those of the section equations of the lattice. The code adds the polar tables of the "
         "lattice of each solve.",
         "",
-        "| solver | precision | kernels | section points | largest solve peak | largest caches "
+        "| solver | precision | kernels | section points | largest solve peak | largest caches | largest warm peak "
         "| device term of the code |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for key, value in peak.items():
         solver, precision, kernels, points = key
         lines.append(f"| {solver} | {precision} | {kernels} | {_POINTS_TEXT[points]} | {value:.2f} | "
-                     f"{caches[key]:.2f} | {term(solver, ITEMSIZE[precision], kernels, points)} |")
+                     f"{caches[key]:.2f} | {warm[key]:.2f} | {term(solver, ITEMSIZE[precision], kernels, points)} |")
     lines.append(END)
     return "\n".join(lines)
 
@@ -421,7 +436,8 @@ def module_doc_block() -> str:
     """Return the documentation block of the present generated module and the present code."""
     from ventorum.utils import gpu_peak_records as peaks
 
-    return doc_block(peaks.MEASUREMENT, peaks.PEAK_BYTES_PER_UNKNOWN2, peaks.CACHE_BYTES_PER_UNKNOWN2, _code_term)
+    return doc_block(peaks.MEASUREMENT, peaks.PEAK_BYTES_PER_UNKNOWN2, peaks.CACHE_BYTES_PER_UNKNOWN2,
+                     peaks.WARM_BYTES_PER_UNKNOWN2, _code_term)
 
 
 # --------------------------------------------------------------------------- parent process
@@ -516,6 +532,7 @@ def main(argv=None) -> int:
 
         same = (peaks.PEAK_BYTES_PER_UNKNOWN2 == records["peak"]
                 and peaks.CACHE_BYTES_PER_UNKNOWN2 == records["caches"]
+                and peaks.WARM_BYTES_PER_UNKNOWN2 == records["warm"]
                 and peaks.MEASUREMENT["rows"] == records["rows"])
         block_ok = replace_block(DOC.read_text(encoding="utf-8"), module_doc_block()) == DOC.read_text(encoding="utf-8")
         print("Records: " + ("the same" if same else "DIFFERENT") + "; documentation block: "

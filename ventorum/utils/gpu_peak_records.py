@@ -55,6 +55,25 @@ CACHE_BYTES_PER_UNKNOWN2 = {('linear', 'float32', 'torch', 'quarter_chord'): 19.
  ('nonlinear', 'float64', 'warp', 'quarter_chord'): 35.462716,
  ('nonlinear', 'float64', 'warp', 'weissinger'): 67.641728}
 
+#: Largest measured device peak of a second solve above the caches, per unknown squared [B], by (solver,
+#: precision, kernels, points): the memory of each further case that a GPU batch computes together.
+WARM_BYTES_PER_UNKNOWN2 = {('linear', 'float32', 'torch', 'quarter_chord'): 40.411008,
+ ('linear', 'float32', 'torch', 'weissinger'): 40.411008,
+ ('linear', 'float32', 'warp', 'quarter_chord'): 24.879872,
+ ('linear', 'float32', 'warp', 'weissinger'): 24.912128,
+ ('linear', 'float64', 'torch', 'quarter_chord'): 48.1696,
+ ('linear', 'float64', 'torch', 'weissinger'): 48.1696,
+ ('linear', 'float64', 'warp', 'quarter_chord'): 48.1696,
+ ('linear', 'float64', 'warp', 'weissinger'): 48.1696,
+ ('nonlinear', 'float32', 'torch', 'quarter_chord'): 53.120896,
+ ('nonlinear', 'float32', 'torch', 'weissinger'): 60.929536,
+ ('nonlinear', 'float32', 'warp', 'quarter_chord'): 29.204864,
+ ('nonlinear', 'float32', 'warp', 'weissinger'): 36.95872,
+ ('nonlinear', 'float64', 'torch', 'quarter_chord'): 104.527488,
+ ('nonlinear', 'float64', 'torch', 'weissinger'): 104.527488,
+ ('nonlinear', 'float64', 'warp', 'quarter_chord'): 56.295936,
+ ('nonlinear', 'float64', 'warp', 'weissinger'): 72.27584}
+
 #: The measurement: date, GPU, software, unknown counts [-], cases and rows (bytes [B]).
 MEASUREMENT = {'date': '2026-12-22',
  'gpu': 'NVIDIA GeForce GTX 1660 SUPER',
