@@ -31,6 +31,20 @@ beta 1 deg, one mesh for the cases of one point), reports a lift
 coefficient beyond the Ventorum sweep range as "not reached", and gives the
 fitted slope with its largest residual. The template describes every field.
 
+A geometry can hold slender bodies (`[[geometry.bodies]]`) beside the lifting
+surfaces, or bodies alone. A result with `component = "surfaces"` or
+`component = "bodies"` is the load of this part in the presence of the other
+parts. The runner compares it with the component loads of the solver, and it
+says in the report what they contain. A component that the solver does not
+give is shown as "refused", with the reason. For bodies without a surface the
+runner uses the 3D panel solver (`--solver panel3d`), or the isolated
+slender-body loads in free air with a lattice solver, and the report names the
+method. For `--solver panel3d` give the section shape of each surface
+(`shape`): without it this solver uses a NACA 0012 section.
+
+`load_database` ignores a `README.md` in the folder. Any other Markdown file
+must be a case.
+
 Reference cases are private until their licence is clear: they never enter
 this repository.
 
