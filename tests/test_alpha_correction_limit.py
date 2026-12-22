@@ -292,7 +292,7 @@ def test_gpu_reports_the_refused_state(model, precision):
     """The GPU paths refuse the same states and keep the state below the limit."""
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
-    device, previous = gpu.get_device(), gpu.get_precision()
+    device, previous = gpu.get_device(), gpu._precision  # the setting, which can be "auto"
     results = {}
     try:
         for name in ("cpu", "gpu"):
