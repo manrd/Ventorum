@@ -158,7 +158,7 @@ def test_user_guide_shows_the_records_of_the_module():
 
 def test_generated_module_is_the_text_of_the_script():
     """The generated module is the text that the script writes for its records."""
-    environment = {k: records.MEASUREMENT[k] for k in ("gpu", "torch", "cuda", "warp", "python")}
+    environment = {k: records.MEASUREMENT[k] for k in ("gpu", "torch", "cuda", "warp", "python", "outside_allocator")}
     summary = script.summarize(records.MEASUREMENT["rows"])
     text = script.module_text(summary, environment, records.MEASUREMENT["date"])
     assert text == (ROOT / "ventorum" / "utils" / "gpu_peak_records.py").read_text(encoding="utf-8")
@@ -212,6 +212,33 @@ def test_module_text_is_valid_python_with_the_records():
     assert namespace["MEASUREMENT"]["rows"] == summary["rows"]
     assert namespace["MEASUREMENT"]["sizes"] == [1000] and namespace["MEASUREMENT"]["gpu"] == "A GPU"
     assert namespace["MEASUREMENT"]["kernels"] == ["warp"]
+
+
+def test_memory_outside_the_allocator_is_in_the_records_and_the_guide(monkeypatch):
+    """The records have the memory of a first solve that the PyTorch allocator does not count; the guide gives it.
+
+    The script takes the median of new processes: another process that takes
+    device memory at the same time changes one value.
+    """
+    outside = records.MEASUREMENT["outside_allocator"]
+    assert list(outside) == list(script.KERNELS) and all(0 < value < 2**29 for value in outside.values())
+    text = script.DOC.read_text(encoding="utf-8")
+    block = text[text.index(script.START):text.index(script.END)]
+    table = block[block.index("| kernels | device memory outside the PyTorch allocator [MiB] |"):]
+    for kernels, value in outside.items():
+        assert f"| {kernels} | {value / 2**20:.1f} |" in table
+    calls = []
+    values = iter([50, 900, 52])
+
+    def child(arguments, what):
+        calls.append(arguments)
+        return {"outside": next(values) * 2**20}
+
+    monkeypatch.setattr(script, "_child", child)
+    lines = []
+    assert script._outside_allocator("torch", lines.append) == 52 * 2**20
+    assert calls == [["--child-outside", "torch"]] * 3
+    assert lines == ["outside the PyTorch allocator, torch: 50.0, 900.0, 52.0 MiB"]
 
 
 def test_replace_block_needs_one_ordered_pair_of_markers():

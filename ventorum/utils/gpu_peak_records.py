@@ -74,13 +74,15 @@ WARM_BYTES_PER_UNKNOWN2 = {('linear', 'float32', 'torch', 'quarter_chord'): 40.4
  ('nonlinear', 'float64', 'warp', 'quarter_chord'): 56.295936,
  ('nonlinear', 'float64', 'warp', 'weissinger'): 72.27584}
 
-#: The measurement: date, GPU, software, unknown counts [-], cases and rows (bytes [B]).
+#: The measurement: date, GPU, software, device memory of a first solve outside the PyTorch allocator
+#: by kernel backend [B], unknown counts [-], cases and rows (bytes [B]).
 MEASUREMENT = {'date': '2026-12-22',
  'gpu': 'NVIDIA GeForce GTX 1660 SUPER',
  'torch': '2.6.0',
  'cuda': '12.4',
  'warp': '1.17.0',
  'python': '3.12.10',
+ 'outside_allocator': {'warp': 52428800, 'torch': 54525952},
  'sizes': [2000, 3000, 4000],
  'kernels': ['warp', 'torch'],
  'cases': ['free_air', 'swept_ground', 'two_polars', 'quarter_chord'],

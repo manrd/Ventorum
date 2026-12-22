@@ -73,13 +73,21 @@ The size range starts at 2000 unknowns: the peak per unknown squared falls
 with the size (the arrays of size n and the constant workspace), so the
 record is an upper bound for the larger systems, where the check matters.
 
+The PyTorch allocator does not count all device memory of a process: the CUDA
+linear-algebra libraries put their code and their buffers on the device at
+their first use. For each kernel backend the script also measures this memory
+of a first solve in a new process (:func:`measure_outside`). The device term
+of the code does not count it, and the user guide gives the value.
+
 The script writes the records to ``ventorum/utils/gpu_peak_records.py`` (a
 generated module that :mod:`ventorum.utils.validation` reads) and the tables
 to the marked block of ``docs/user/performance_limits.md``. Never type these
 numbers by hand: run the script again. ``--check`` measures again and
-compares with both files without a change (exit code 1 if they differ).
-``--doc-only`` writes only the documentation block from the module, without
-a GPU (for example after a change of the margin).
+compares with both files without a change (exit code 1 if they differ). It
+does not compare the memory outside the allocator, because other processes on
+the GPU can change that value. ``--doc-only`` writes only the documentation
+block from the module, without a GPU (for example after a change of the
+margin).
 
 Exit codes: 0 on success, 1 when ``--check`` finds different records or a
 child process fails, 2 without a usable CUDA GPU.
@@ -93,6 +101,7 @@ import json
 import os
 import platform
 import pprint
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -115,6 +124,11 @@ ITEMSIZE = {"float32": 4, "float64": 8}
 
 # Child process: time limit [s] of one solve process.
 CHILD_TIMEOUT = 1800.0
+
+# Memory outside the PyTorch allocator: unknowns [-] of the solve, and the number of new processes per kernel
+# backend [-]. The script takes the median, because another process can change the free device memory meanwhile.
+OUTSIDE_SIZE = 500
+OUTSIDE_PROCESSES = 3
 
 _CASE_TEXT = {
     "free_air": "tapered wing in free air",
@@ -285,6 +299,39 @@ def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "
     }
 
 
+def measure_outside(kernels: str) -> dict:
+    """Measure the device memory of a first solve that the PyTorch allocator does not count, in this process [B].
+
+    The value is the decrease of the free device memory over one nonlinear
+    ``float32`` solve with :data:`OUTSIDE_SIZE` unknowns, less the increase of
+    the memory that the allocator reserved. The process must be new. The CUDA
+    context exists before the first reading, as it does for the memory check
+    of a solve.
+    """
+    import torch
+
+    import ventorum
+    from ventorum import gpu
+    from ventorum.solvers.factory import make_solver
+
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    gpu.set_kernel_backend(kernels)
+    aircraft, condition = case_model("free_air")
+    ref_point = aircraft.moment_reference()
+    settings = case_settings("free_air", "nonlinear", OUTSIDE_SIZE)
+    solver = make_solver("nonlinear")
+    lattice = solver.build(aircraft, settings, condition, None, ref_point)
+    free, reserved = torch.cuda.mem_get_info()[0], torch.cuda.memory_reserved()
+    result = solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                                  ref_point=ref_point)
+    torch.cuda.synchronize()
+    if result.details["dispatch"]["device"] != "gpu":
+        raise RuntimeError(f"The solve did not run on the GPU: {result.details['dispatch']['reason']!r}.")
+    outside = free - torch.cuda.mem_get_info()[0] - (torch.cuda.memory_reserved() - reserved)
+    return {"kernels": kernels, "outside": int(outside), "ventorum": str(Path(ventorum.__file__).resolve())}
+
+
 # --------------------------------------------------------------------------- records
 def summarize(rows: list[dict]) -> dict:
     """Return the records of the measured rows (see :mod:`ventorum.utils.gpu_peak_records`).
@@ -359,7 +406,8 @@ def module_text(records: dict, environment: dict, date: str) -> str:
         "#: precision, kernels, points): the memory of each further case that a GPU batch computes together.\n"
         f"WARM_BYTES_PER_UNKNOWN2 = {pprint.pformat(records['warm'], width=100)}\n"
         "\n"
-        "#: The measurement: date, GPU, software, unknown counts [-], cases and rows (bytes [B]).\n"
+        "#: The measurement: date, GPU, software, device memory of a first solve outside the PyTorch allocator\n"
+        "#: by kernel backend [B], unknown counts [-], cases and rows (bytes [B]).\n"
         f"MEASUREMENT = {pprint.pformat(measurement, width=100, sort_dicts=False)}\n"
     )
 
@@ -414,7 +462,17 @@ def doc_block(measurement: dict, peak: dict, caches: dict, warm: dict, term) -> 
         solver, precision, kernels, points = key
         lines.append(f"| {solver} | {precision} | {kernels} | {_POINTS_TEXT[points]} | {value:.2f} | "
                      f"{caches[key]:.2f} | {warm[key]:.2f} | {term(solver, ITEMSIZE[precision], kernels, points)} |")
-    lines.append(END)
+    lines += [
+        "",
+        "These values leave out the device memory that the PyTorch allocator does not count. The next table gives this "
+        f"memory for the first solve of a new process (nonlinear, float32, {OUTSIDE_SIZE} unknowns; the script takes "
+        "the median over several processes).",
+        "",
+        "| kernels | device memory outside the PyTorch allocator [MiB] |",
+        "| --- | --- |",
+        *(f"| {name} | {value / 2 ** 20:.1f} |" for name, value in measurement["outside_allocator"].items()),
+        END,
+    ]
     return "\n".join(lines)
 
 
@@ -441,21 +499,32 @@ def module_doc_block() -> str:
 
 
 # --------------------------------------------------------------------------- parent process
-def _run_child(solver: str, precision: str, n: int, case: str, kernels: str = "warp") -> dict:
-    """Run :func:`measure_one` in a fresh Python process and return its row."""
+def _child(arguments: list[str], what: str) -> dict:
+    """Run this script with *arguments* in a fresh Python process and return the data that it prints."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--child", solver, precision, str(n), case,
-                           kernels],
+    proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), *arguments],
                           capture_output=True, text=True, env=env, timeout=CHILD_TIMEOUT, cwd=str(ROOT))
     lines = [line for line in proc.stdout.splitlines() if line.startswith("{")]
     if proc.returncode != 0 or not lines:
-        raise RuntimeError(f"The child process of {solver} {precision} {kernels} n={n} {case} failed "
-                           f"(exit {proc.returncode}):\n{proc.stderr[-3000:]}")
-    row = json.loads(lines[-1])
-    if not Path(row["ventorum"]).is_relative_to(ROOT):
-        raise RuntimeError(f"The child process imported {row['ventorum']}, not the tree {ROOT}.")
-    return row
+        raise RuntimeError(f"The child process of {what} failed (exit {proc.returncode}):\n{proc.stderr[-3000:]}")
+    data = json.loads(lines[-1])
+    if not Path(data["ventorum"]).is_relative_to(ROOT):
+        raise RuntimeError(f"The child process imported {data['ventorum']}, not the tree {ROOT}.")
+    return data
+
+
+def _run_child(solver: str, precision: str, n: int, case: str, kernels: str = "warp") -> dict:
+    """Run :func:`measure_one` in a fresh Python process and return its row."""
+    return _child(["--child", solver, precision, str(n), case, kernels], f"{solver} {precision} {kernels} n={n} {case}")
+
+
+def _outside_allocator(kernels: str, say) -> int:
+    """Return the median of :func:`measure_outside` over :data:`OUTSIDE_PROCESSES` new processes [B]."""
+    values = [_child(["--child-outside", kernels], f"the memory outside the allocator, {kernels}")["outside"]
+              for _ in range(OUTSIDE_PROCESSES)]
+    say(f"outside the PyTorch allocator, {kernels:5s}: " + ", ".join(f"{v / 2 ** 20:.1f}" for v in values) + " MiB")
+    return int(statistics.median(values))
 
 
 def _say(text: str) -> None:
@@ -464,7 +533,11 @@ def _say(text: str) -> None:
 
 
 def measure(sizes, kernels=KERNELS, say=_say) -> tuple[dict, dict]:
-    """Measure all rows in fresh processes; return the records and the environment."""
+    """Measure all rows in fresh processes; return the records and the environment.
+
+    The environment has the software and the GPU of the child processes, and
+    the memory outside the PyTorch allocator by kernel backend [B].
+    """
     rows, environment = [], None
     for solver in SOLVERS:
         for precision in PRECISIONS:
@@ -477,7 +550,8 @@ def measure(sizes, kernels=KERNELS, say=_say) -> tuple[dict, dict]:
                             environment = env
                         elif env != environment:
                             raise RuntimeError(f"The environment changed between the child processes: {env}.")
-    return summarize(rows), environment
+    outside = {backend: _outside_allocator(backend, say) for backend in kernels}
+    return summarize(rows), {**environment, "outside_allocator": outside}
 
 
 def _measured_row(solver: str, precision: str, n: int, case: str, kernels: str, say) -> dict:
@@ -500,7 +574,11 @@ def main(argv=None) -> int:
     parser.add_argument("--kernels", nargs="+", choices=KERNELS, default=list(KERNELS), help="GPU kernel backends")
     parser.add_argument("--child", nargs=5, metavar=("SOLVER", "PRECISION", "N", "CASE", "KERNELS"),
                         help=argparse.SUPPRESS)
+    parser.add_argument("--child-outside", metavar="KERNELS", choices=KERNELS, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.child_outside:
+        print(json.dumps(measure_outside(args.child_outside)), flush=True)
+        return 0
     if args.child:
         solver, precision, n, case, kernels = args.child
         print(json.dumps(measure_one(solver, precision, int(n), case, kernels)), flush=True)

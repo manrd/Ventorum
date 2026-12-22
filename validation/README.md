@@ -54,7 +54,9 @@
   `ventorum/utils/gpu_peak_records.py`, which the device memory check reads,
   and the tables of `docs/user/performance_limits.md`. Run it again after a
   change of the device arrays of these solves. The run stops when the section
-  polar tables on the GPU do not have the size that the code counts.
+  polar tables on the GPU do not have the size that the code counts. The run
+  also measures the device memory of a first solve that the PyTorch allocator
+  does not count. The guide gives this value, and the check does not use it.
   `--check` measures and compares, and changes no file. The PyTorch rows use
   the smallest chunk of their pair sums, so they take most of the time.
 

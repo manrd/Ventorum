@@ -739,6 +739,13 @@ The largest values over the cases and sizes, without the polar tables, and the d
 | nonlinear | float64 | torch | three-quarter chord | 172.17 | 67.64 | 104.53 | 181 |
 | nonlinear | float64 | warp | quarter chord | 91.76 | 35.46 | 56.30 | 97 |
 | nonlinear | float64 | warp | three-quarter chord | 139.92 | 67.64 | 72.28 | 147 |
+
+These values leave out the device memory that the PyTorch allocator does not count. The next table gives this memory for the first solve of a new process (nonlinear, float32, 500 unknowns; the script takes the median over several processes).
+
+| kernels | device memory outside the PyTorch allocator [MiB] |
+| --- | --- |
+| warp | 50.0 |
+| torch | 52.0 |
 <!-- gpu-memory-peaks:end -->
 
 On the CPU, a single linear solve counts 4 arrays and the linear batch path
