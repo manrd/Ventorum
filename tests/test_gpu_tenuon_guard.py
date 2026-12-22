@@ -548,6 +548,29 @@ def test_gpu_parity_file_write_failure_keeps_memory(tenuon_env, monkeypatch, tmp
     assert not (tmp_path / "machine_profile.json").exists()
 
 
+def test_gpu_parity_record_creates_a_missing_config_folder(tenuon_env, monkeypatch, tmp_path):
+    """Without a configuration folder the GPU record creates it for tenuon_parity.json only."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    missing = tmp_path / "user_config" / "Ventorum"
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(missing))
+    profile_mod.reset_profile_cache()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        record = tenuon_parity.record_tenuon_parity(_ok_report(meta))
+    assert record["parity"] == "ok"
+    assert not [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert sorted(p.name for p in missing.iterdir()) == ["tenuon_parity.json"]
+    assert profile_mod.active_profile() is None
+    # A new process reads the record from the file.
+    profile_mod.reset_profile_cache()
+    state, _, found = gpu._tenuon_record_state()
+    assert state == "ok" and found == record
+
+
 @pytest.mark.parametrize("with_profile", [False, True])
 def test_gpu_parity_record_in_a_write_denied_folder_keeps_memory(tenuon_env, monkeypatch, tmp_path,
                                                                  deny_file_creation, with_profile):

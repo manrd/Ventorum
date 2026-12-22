@@ -695,12 +695,55 @@ def test_tenuon_parity_file_keeps_dispatch_profile_false(tmp_path, monkeypatch, 
         tup.reset_cache()
 
 
-def test_tenuon_parity_file_write_failure_warns_once_and_keeps_memory(tmp_path, monkeypatch):
-    """A missing configuration folder warns once and keeps the record in memory."""
+def test_tenuon_parity_file_creates_a_missing_config_folder(tmp_path, monkeypatch, restore_kernel_backend,
+                                                            fresh_probe):
+    """A missing configuration folder is created for tenuon_parity.json only; no machine profile is written."""
     _require_tenuon()
     from ventorum.hardware import profile
 
-    missing = tmp_path / "missing_config_dir"
+    missing = tmp_path / "user_config" / "Ventorum"
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(missing))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    calls = []
+
+    def counting_run():
+        calls.append(1)
+        return _ok_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            V.set_kernel_backend("tenuon")
+            res = vt.analyze(_wing_and_tail(), alpha_deg=4.0,
+                             settings=vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=2))
+        assert len(calls) == 1
+        assert sorted(p.name for p in missing.iterdir()) == ["tenuon_parity.json"]
+        assert profile.active_profile() is None
+        assert res.details["dispatch"]["profile"] is False
+        assert not [str(w.message) for w in caught
+                    if issubclass(w.category, RuntimeWarning) and "parity record" in str(w.message)]
+        # A new process reads the saved record and does not run the check again.
+        profile.reset_profile_cache()
+        tup.reset_cache()
+        assert tup.ensure_parity()["parity_ok"] is True
+        assert len(calls) == 1
+        assert sorted(p.name for p in missing.iterdir()) == ["tenuon_parity.json"]
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_tenuon_parity_file_write_failure_warns_once_and_keeps_memory(tmp_path, monkeypatch):
+    """A configuration folder that cannot be created warns once and keeps the record in memory."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+
+    blocker = tmp_path / "not_a_folder"
+    blocker.write_text("A file in the place of the configuration folder.", encoding="utf-8")
+    missing = blocker / "Ventorum"
     monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(missing))
     profile.reset_profile_cache()
     tup.reset_cache()
@@ -731,6 +774,7 @@ def test_tenuon_parity_file_write_failure_warns_once_and_keeps_memory(tmp_path, 
         assert len(text) == 1, [str(w.message) for w in caught]
         assert "tenuon_parity.json" in text[0]
         assert not missing.exists()
+        assert blocker.read_text(encoding="utf-8") == "A file in the place of the configuration folder."
     finally:
         profile.reset_profile_cache()
         tup.reset_cache()

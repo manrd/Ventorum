@@ -511,7 +511,10 @@ a minor version can change a public interface.
 
 - Without an active machine profile, the CPU and GPU Tenuon parity records
   are stored in `tenuon_parity.json` in the Ventorum configuration folder
-  instead of memory only or a new minimal machine profile. A failed check is
+  instead of memory only or a new minimal machine profile. A missing
+  configuration folder is created for this file only (never a machine
+  profile); a folder that cannot be created or refuses new files gives one
+  warning and keeps the record in memory. A failed check is
   saved and reused until `ventorum-tune` runs again or the file is deleted;
   the tuner always measures again and replaces the record. Results do not
   change.

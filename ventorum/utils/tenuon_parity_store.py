@@ -10,8 +10,11 @@ the GPU entry also stores the GPU name.
 
 The file is read once at the first Tenuon selection of a process. A missing,
 stale or unreadable file gives no record. The file is written atomically with
-a temporary file and a rename. If the file cannot be written, Ventorum warns
-once and keeps the record in memory for the process.
+a temporary file and a rename. If the configuration folder does not exist,
+the write creates it for this file only: it never writes a machine profile,
+so ``details["dispatch"]["profile"]`` stays False for users without a
+profile. If the folder cannot be created or the file cannot be written,
+Ventorum warns once and keeps the record in memory for the process.
 """
 
 from __future__ import annotations
@@ -157,11 +160,13 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
     """Write *entry* under *backend* in ``tenuon_parity.json`` and return True on success.
 
     The write merges the other backend entry of the cached file and uses a
-    temporary file in the same folder followed by ``os.replace``. The
-    temporary file is opened once with a unique name: a folder that refuses
-    new files (``PermissionError``) is a failed write at once, with no new
-    try under another name. The entry is kept in memory even when the write
-    fails. A failed write warns once per path and never raises.
+    temporary file in the same folder followed by ``os.replace``. A missing
+    configuration folder is created first (for this file only; no machine
+    profile is written). The temporary file is opened once with a unique
+    name: a folder that refuses new files (``PermissionError``) is a failed
+    write at once, with no new try under another name. The entry is kept in
+    memory even when the folder cannot be created or the write fails. A
+    failed write warns once per path and never raises.
 
     Parameters
     ----------
@@ -194,8 +199,7 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
             merged[backend] = entry
             try:
                 text = json.dumps(merged, indent=2, sort_keys=True)
-                if not parent.is_dir():
-                    raise FileNotFoundError(f"The configuration folder does not exist: {parent}")
+                parent.mkdir(parents=True, exist_ok=True)
                 profile._write_text_atomic(path, text)
                 _file_cache[key] = merged
                 ok = True
