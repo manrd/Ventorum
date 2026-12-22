@@ -12,6 +12,8 @@ Measured on 2026-12-22:
 | Correct copy, post-stall states of a wing with 2 and 5 deg of twist | float32, GPU | 27 | 9.9e-8 to 1.9e-7 | 1.1e-7 to 1.9e-7 | 4.6e-5 |
 | Correct copy, sweep of 75 and 80 deg, 8 chordwise rows | float64, CPU | 24 | 2.5e-16 to 7.0e-16 | 1.7e-16 to 4.9e-16 | reference |
 | Correct copy, sweep of 75 and 80 deg, 8 chordwise rows | float32, GPU | 24 | 9.1e-8 to 2.0e-6 | 9.1e-8 to 2.0e-6 | 1.2e-7 |
+| Correct copy, two wings 10 mm and 1 mm apart | float64, CPU | 8 | 1.0e-15 to 2.9e-13 | 4.1e-15 to 1.8e-12 | reference |
+| Correct copy, two wings 10 mm and 1 mm apart | float32, GPU | 8 | 1.0e-7 to 2.0e-7 | 1.0e-7 to 2.0e-7 | 2.6e-6 |
 | Correct copy, h/c from 0.02 to 0.05, 8 chordwise rows | float64, CPU | 72 | 2.8e-16 to 5.5e-15 | 2.6e-16 to 8.5e-15 | reference |
 | Correct copy, h/c from 0.02 to 0.05, 8 chordwise rows | float32, GPU | 72 | 1.4e-7 to 4.3e-6 | 1.4e-7 to 1.3e-5 | 8.1e-5 |
 | Correct copy, h/c 0.02, only 2 or 4 chordwise rows | float64, CPU | 48 | 7.5e-16 to 7.2e-15 | 7.4e-16 to 3.5e-14 | reference |
@@ -32,5 +34,5 @@ Measured on 2026-12-22:
 
 <!-- v1-backward-error-limits:start -->
 * float32: the largest value of a correct state is 1.3e-5 (h/c 0.02, taper ratio 1, 1 deg, 10 x 8 panels, fixed control points), without the meshes of 2 or 4 chordwise rows at h/c 0.02. The smallest value of a defect is 5.1e-5 (cambered wing, section slope 2 pi, free air). The limit of 2e-5 is between them. With only 2 or 4 chordwise rows at h/c 0.02, the largest value of a correct state is 2.5e-5, and 4 of 48 states are above the limit. The call refuses these states. Use more chordwise rows at such a height, or repeat the call in float64.
-* float64: the largest value of a correct state is 3.5e-14 (h/c 0.02, taper ratio 1, 1 deg, 10 x 2 panels, shifted control points), and the smallest value of a defect is 5.1e-5 (cambered wing, section slope 2 pi, free air). The limit of 1e-6 is between them.
+* float64: the largest value of a correct state is 1.8e-12 (two wings 1 mm apart, 7 x 4 panels, fixed control points), and the smallest value of a defect is 5.1e-5 (cambered wing, section slope 2 pi, free air). The limit of 1e-6 is between them.
 <!-- v1-backward-error-limits:end -->

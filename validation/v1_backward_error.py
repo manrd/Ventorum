@@ -18,6 +18,7 @@ The case groups are:
 * ``stall``: post-stall states of a wing with twist and a flap. The table counts
   only the converged states with each strip inside its polar table;
 * ``sweep``: leading-edge sweep of 75 and 80 deg, 8 chordwise rows;
+* ``close``: two wings with a vertical gap of 10 mm and of 1 mm;
 * ``ground``: h/c from 0.02 to 0.05, 8 chordwise rows;
 * ``coarse``: h/c 0.02 with only 2 or 4 chordwise rows;
 * ``shift``, ``rows``, ``rows_2pi``: the defective copies at 5 deg;
@@ -104,7 +105,7 @@ TWO_PI = 2.0 * np.pi
 V_INF = 40.0
 
 #: Groups with a correct reference copy that the float32 limit must accept.
-ACCEPTED = ("usual", "stall", "sweep", "ground")
+ACCEPTED = ("usual", "stall", "sweep", "close", "ground")
 
 #: Groups with a defective reference copy that both limits must refuse.
 REFUSED = ("shift", "rows", "rows_2pi", "zero")
@@ -295,6 +296,22 @@ def sweep_cases() -> list[Case]:
     ]
 
 
+def close_cases() -> list[Case]:
+    """Return two equal swept wings, one above the other, with a gap of 10 mm and of 1 mm."""
+    cases = []
+    for gap in (0.01, 0.001):
+        lower, upper = (surface(name, semi_span=3.5, tip=0.4, sweep_deg=25.0, position=(0.0, 0.0, z))
+                        for name, z in (("Lower", 0.0), ("Upper", gap)))
+        for fixed in (True, False):
+            for n_panels, n_chord in ((7, 4), (16, 8)):
+                cases.append(Case(
+                    f"two wings {1e3 * gap:g} mm apart, {n_panels} x {n_chord} panels, "
+                    f"{'fixed' if fixed else 'shifted'} control points",
+                    Aircraft(name="Pair", surfaces=[lower, upper]), flight(4.0), lattice(n_panels, n_chord, fixed),
+                    polar(5.1, -1.5)))
+    return cases
+
+
 def ground_cases(rows: Sequence[int], heights: Sequence[float]) -> list[Case]:
     """Return lattices with *rows* chordwise rows near the ground. The heights are h/c of the root chord."""
     cases = []
@@ -346,6 +363,7 @@ GROUPS = {
     "stall": (stall_cases, "Correct copy, post-stall states of a wing with 2 and 5 deg of twist",
               ("cpu-float64", "gpu-float32")),
     "sweep": (sweep_cases, "Correct copy, sweep of 75 and 80 deg, 8 chordwise rows", ("cpu-float64", "gpu-float32")),
+    "close": (close_cases, "Correct copy, two wings 10 mm and 1 mm apart", ("cpu-float64", "gpu-float32")),
     "ground": (lambda: ground_cases((8,), (0.02, 0.03, 0.05)), "Correct copy, h/c from 0.02 to 0.05, 8 chordwise rows",
                ("cpu-float64", "gpu-float32")),
     "coarse": (lambda: ground_cases((2, 4), (0.02,)), "Correct copy, h/c 0.02, only 2 or 4 chordwise rows",
@@ -568,7 +586,8 @@ def table(records: Sequence[Record]) -> str:
 def _separated(correct: Sequence[Record], defects: Sequence[Record], limit: float) -> tuple[Record, Record]:
     """Return the largest correct record and the smallest defect; stop when *limit* is not between them."""
     largest, smallest = max(correct, key=lambda r: r.omega), min(defects, key=lambda r: r.omega)
-    if not largest.omega < limit < smallest.omega:
+    finite = all(np.isfinite(r.omega) for r in (*correct, *defects))
+    if not finite or not largest.omega < limit < smallest.omega:
         raise RuntimeError(
             f"The limit {limit:g} does not separate the correct states (largest {largest.omega:.3g}: {largest.label}, "
             f"{largest.config}) from the defects (smallest {smallest.omega:.3g}: {smallest.label}, {smallest.config}).")

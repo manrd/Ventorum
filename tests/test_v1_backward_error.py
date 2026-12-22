@@ -64,6 +64,10 @@ def test_limit_text_stops_when_a_limit_does_not_separate_the_measured_values() -
     for correct, defect in ((2.1e-5, 5.1e-5), (1.3e-5, 1.9e-5)):
         with pytest.raises(RuntimeError, match="does not separate"):
             study.limit_text(_records(study, correct, defect, 1e-5))
+    # max() and min() can pass over a value that is not a number.
+    broken = study.Record(group="usual", label="broken", config="gpu-float32", state=float("nan"), response=1e-7)
+    with pytest.raises(RuntimeError, match="does not separate"):
+        study.limit_text([*_records(study, 1.3e-5, 5.1e-5, 1e-5), broken])
 
 
 def test_theory_page_has_no_measured_value_typed_by_hand() -> None:
@@ -121,6 +125,18 @@ def test_committed_row_of_the_smallest_defect_matches_a_new_measurement() -> Non
     records = study.measure(("rows_2pi",), ("cpu-float64",), progress=False)
     row = study.table(records).splitlines()[2]
     assert row in INCLUDE.read_text(encoding="utf-8").splitlines()
+
+
+def test_two_close_wings_are_correct_states_far_below_the_float64_limit() -> None:
+    """Two wings 10 mm and 1 mm apart give larger values than other lattices, but far below the limit."""
+    from validation import v1_backward_error as study
+
+    records = [study.measure_case("close", case, "cpu-float64") for case in study.close_cases()
+               if case.settings.n_chord == 4]
+    assert len(records) == 4
+    for record in records:
+        assert record.error is None, record
+        assert record.omega < 1e-3 * viscous._residual_limit("float64"), record
 
 
 def test_table_counts_only_valid_post_stall_states() -> None:
