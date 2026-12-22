@@ -444,13 +444,13 @@ rates the same rule uses the free stream: the profile-drag force acts at
 the strip quarter chords along the free stream, and its moment enters
 `Cl`, `Cm` and `Cn`. The loads are thus continuous at zero rate. The
 pressure moments already hold part of the profile drag as form drag
-(about 12 % of `CDp` on an AR 4 NACA 0012 test wing at 4 deg), so the rate
-derivatives can count that part twice: up to about 6 to 12 % of the yaw
-damping `Cn_r` on that wing. A result with body rates carries a note that
-states this (see the theory page). In free air the section
-wake follows that onset when it turns away from the chord. In ground
-effect the wake keeps the free-stream direction of the steady wake,
-which does not depend on the rates. With zero rates the results are bit
+(about 12 % of `CDp` on an AR 4 NACA 0012 test wing at 4 deg), so the
+moments can count that part twice: up to about 6 to 12 % of the yaw
+damping `Cn_r` on that wing, and a similar part of `Cn` in sideslip. A
+result with body rates, in sideslip or of an asymmetric aircraft carries a
+note that states this (see the theory page). The body rates do not turn
+the reported section wake: it follows the body x axis in free air and the
+free stream in ground effect. With zero rates the results are bit
 for bit the unrated ones.
 
 Base drag. The base pressure loss of a blunt trailing edge (Hoerner 1965,

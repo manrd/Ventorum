@@ -499,7 +499,7 @@ and the layer receives the ground through the 3D response. The ground line
 sets the direction of the section wake in ground effect (the projected free
 stream, see Body rates) and the clearance of the swept normal-section
 start. A strip without a line keeps the free-air wake rule: the body x axis
-projected on the section plane, or the local onset with body rates. The wake direction sets only the reported
+projected on the section plane, with and without body rates. The wake direction sets only the reported
 wake coordinates of the layer; the wake lengths and the strip source
 response do not depend on it. The distance of a point to this
 line is its true distance to the ground plane divided by $\cos\gamma_g$,
@@ -541,10 +541,10 @@ $\mathbf V$ on the section plane. The layer uses the chord Reynolds
 number of $V_\infty$, $\rho V_\infty c/\mu$; the local onset speed enters
 through the strip edge speeds, which are divided by $V_\infty$ (see
 {math}`s_j` above). The profile-drag force and moment follow the local
-onset (see [Wing loads](#wing-loads)). In free air the
-wake direction follows the local onset when it turns away from the
-chord. In ground effect it keeps the free-stream direction of the steady
-wake, which does not depend on the rates. With zero rates the result is
+onset (see [Wing loads](#wing-loads)). The body rates do not turn the
+section wake: in free air it follows the body x axis, where the panel
+solver puts the wake sources, and in ground effect the free-stream
+direction of the steady wake. With zero rates the result is
 bit for bit the unrated result.
 
 Form drag in the moments. The pressure moments come from a field with the
@@ -560,11 +560,12 @@ $\partial C_n/\partial r$ moves from $+6.1\times10^{-6}$ (inviscid) to
 $-5.9\times10^{-6}$ per rad/s, against the total $-2.0\times10^{-4}$. The
 double count is thus about 6 to 12 % of $C_{n_r}$ on that wing: 5.9 % from
 the change of the pressure part, and 11.3 % from the form-drag fraction of
-the profile-force part. A V2 result with body rates carries a note that
-states this. The
+the profile-force part. The
 same rule adds the profile-drag moments without rates (for example the
 profile part of $C_n$ in sideslip), so these moments can count the same
-part twice. A later refinement can add only the drag in excess of the
+part twice. A V2 result carries a note that states this when it has body
+rates, or when the profile-drag force gives a rolling or yawing moment
+(sideslip or an asymmetric aircraft). A later refinement can add only the drag in excess of the
 strip near-field pressure drag.
 
 ## Parasite-drag build-up

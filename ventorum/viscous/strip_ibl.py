@@ -52,7 +52,8 @@ _PRESSURE_AITKEN_UPPER = 5.0
 # screen on a swept rectangular wing at 2 deg only set these limits.
 # Convergence can fail inside them at other incidences and on finer grids.
 _SWEEP_RANGE_DEG = (-5.0, 20.0)
-# Note of a V2 result with body rates. The pressure moments come from a field
+# Note of a V2 result with body rates, or with a rolling or yawing moment of
+# the profile-drag force (sideslip or an asymmetric aircraft). The pressure moments come from a field
 # with the displacement sources, so they hold part of the profile drag as form
 # drag; the profile-drag force holds all of it (friction and form drag).
 # Measured on the AR 4 closed NACA 0012 wing (2 x 20 panels, 4 deg, Re 1e6):
@@ -64,9 +65,12 @@ _SWEEP_RANGE_DEG = (-5.0, 20.0)
 _RATE_FORM_DRAG_NOTE = (
     "V2 adds the moments of the strip profile-drag force to the pressure moments. "
     "The pressure field already holds part of the profile drag as form drag (about 12 % of CDp on an "
-    "AR 4 NACA 0012 test wing at 4 deg). The rate derivatives can thus count that part twice: up to "
-    "about 6 to 12 % of the yaw damping Cn_r on that wing."
+    "AR 4 NACA 0012 test wing at 4 deg). The moments can thus count that part twice: up to "
+    "about 6 to 12 % of the yaw damping Cn_r on that wing, and a similar part of Cn in sideslip."
 )
+# Smallest rolling or yawing moment coefficient [-] of the profile-drag force
+# that gives the note. A symmetric case has round-off only (below 1e-15).
+_LATERAL_PROFILE_MOMENT_FLOOR = 1e-10
 
 
 def _check_sweep(surface):
@@ -344,8 +348,9 @@ class _Strip:
         n = self.n_skin
         direction = self.in_plane_onset(condition)
         alpha = np.degrees(np.arctan2(direction[1], direction[0]))
+        # In free air the panel wake sources lie along the body x axis, with
+        # and without body rates.
         axis = self.axes[:, 0]
-        speed = np.hypot(*direction)
         if self.ground_line is not None:
             # The steady panel wake follows the free stream in ground effect,
             # projected into this section plane. It does not depend on the
@@ -354,10 +359,6 @@ class _Strip:
             free_speed = np.hypot(*free)
             if free_speed > 0:
                 axis = free / free_speed
-        elif self.onset_ratio is not None and speed > 0:
-            # The section wake follows the local onset when the rotation
-            # turns it away from the chord.
-            axis = direction / speed
         wake = self.section[0] + self.wake_s[:, None] * axis
         system = coupling.CouplingSystem(
             alpha=alpha, nodes=self.section, nodes_ref=self.section, layout=self.layout,
@@ -930,8 +931,7 @@ class _StripCoupling(_PanelCoupling):
         result.residual_history = history.copy()
         result.converged = bool(history[-1] < self.tol)
         notes = [*d["notes"], "V2 assumes attached strip flow. It omits spanwise layer transport and crossflow transition."]
-        if has_rates(result.condition):
-            notes.append(_RATE_FORM_DRAG_NOTE)
+        form_drag_note_at = len(notes)
         for i, row in zip(self.strips, data):
             if not row["wake_join"]:
                 notes.append(f"Strip {i} has no valid sharp wake join. {row['reason']}")
@@ -980,6 +980,8 @@ class _StripCoupling(_PanelCoupling):
         totals.Cl -= moment[0] / aircraft.b_ref
         totals.Cm += moment[1] / aircraft.c_ref
         totals.Cn -= moment[2] / aircraft.b_ref
+        if rates or max(abs(moment[0]), abs(moment[2])) / aircraft.b_ref > _LATERAL_PROFILE_MOMENT_FLOOR:
+            notes.insert(form_drag_note_at, _RATE_FORM_DRAG_NOTE)
         if rates:
             totals.CDp = float(np.sum(profile_force @ drag_dir) / aircraft.S_ref)
             # A drag force along the local onset can also have lift and side

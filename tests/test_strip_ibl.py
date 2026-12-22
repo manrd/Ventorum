@@ -597,25 +597,31 @@ def test_profile_drag_rule_is_continuous_at_zero_rate(key, beta_deg):
         assert abs(second) < _CONTINUITY_BOUND, (name, values)
 
 
-def test_rate_result_notes_the_form_drag_double_count():
-    """A V2 result with body rates states the possible double count of the form drag.
+def test_lateral_profile_moment_notes_the_form_drag_double_count():
+    """A V2 result with rates or a lateral profile moment states the possible double count.
 
     The pressure moments hold part of the profile drag as form drag, and the
     added profile-drag force holds all of it. The note goes to the notes and
-    to the trust warnings of a result with body rates only.
+    to the trust warnings of a result with body rates or in sideslip. A
+    symmetric case has no note, also on a full mesh.
     """
     grid = replace(GRID, n_panels=2, n_chord=10)
     rated = _solve(_wing(ar=4), flow=replace(FLOW, r=0.01), settings=grid)
+    slip = _solve(_wing(ar=4), flow=replace(FLOW, beta=np.radians(3.0)), settings=grid)
     plain = _solve(_wing(ar=4), settings=grid)
-    assert rated.converged and plain.converged
+    full = _solve(_wing(ar=4), settings=replace(grid, use_symmetry=False))
+    assert rated.converged and slip.converged and plain.converged and full.converged
 
     def double_count(texts):
         return [t for t in texts if "form drag" in t and "twice" in t and "Cn_r" in t]
 
     assert len(double_count(rated.details["notes"])) == 1
     assert double_count(rated.totals.trust.warnings) == double_count(rated.details["notes"])
-    assert not double_count(plain.details["notes"])
-    assert not double_count(plain.totals.trust.warnings)
+    assert len(double_count(slip.details["notes"])) == 1
+    assert double_count(slip.totals.trust.warnings) == double_count(slip.details["notes"])
+    for result in (plain, full):
+        assert not double_count(result.details["notes"])
+        assert not double_count(result.totals.trust.warnings)
 
 
 def test_rate_profile_drag_gives_v1_yaw_damping():
@@ -1012,8 +1018,14 @@ def test_sharp_layout_has_no_te_gap():
     assert strip_ibl._te_gap(row.section) > 0.0
 
 
-def test_ground_wake_ignores_the_rates():
-    """In ground effect the section wake follows the free stream, not the onset."""
+@pytest.mark.parametrize("ground", [False, True])
+def test_section_wake_ignores_the_rates(ground):
+    """The section wake follows the body x axis in free air and the free stream in ground effect.
+
+    The panel solver puts the wake sources there with and without body rates.
+    Regression: in free air the smallest rate turned the reported wake to the
+    local onset.
+    """
     from ventorum.aero.system import freestream_direction
     from ventorum.viscous import strip_ibl
 
@@ -1023,15 +1035,16 @@ def test_ground_wake_ignores_the_rates():
     row = strip_ibl._Strip(ids, section, np.eye(3)[[0, 2]], 1., lengths,
                           np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)), origin=np.zeros(3))
     row.bind(np.zeros((len(ids), len(ids))))
-    row.set_ground((np.array([0., 0., 1.]), -0.5))
+    if ground:
+        row.set_ground((np.array([0., 0., 1.]), -0.5))
     # A rotated onset, as a rate gives it: it must not turn the steady wake.
     row.onset_ratio = np.array([1.0, 0.0, 0.3])
     flow = replace(FLOW, p=0.5)
     setup = row.setup(np.zeros(len(ids)), np.zeros(len(ids)), flow, 9., (1., 1.))
     step = setup.sys.wake_nodes[1] - setup.sys.wake_nodes[0]
     step /= np.linalg.norm(step)
-    free = row.axes @ freestream_direction(flow.alpha, flow.beta)
-    np.testing.assert_allclose(step, free / np.linalg.norm(free), atol=1e-14)
+    want = row.axes @ freestream_direction(flow.alpha, flow.beta) if ground else row.axes[:, 0]
+    np.testing.assert_allclose(step, want / np.linalg.norm(want), atol=1e-14)
 
 
 def test_twisted_wake_flux(monkeypatch):
