@@ -269,13 +269,15 @@ def test_docs_trust_sections_distinguish_v1() -> None:
     user = " ".join((root / "docs" / "user" / "how_to_gradients.md").read_text(
         encoding="utf-8").split())
     assert "This section describes the inviscid gradients." in user
-    assert "the V1 path checks only the forward output difference" in user
+    assert "the V1 path checks the forward output difference" in user
     assert "conditioning of the coupling Jacobian" in user
+    assert "backward error of its production state in the lattice system of the reference copy" in user
     theory = " ".join((root / "docs" / "theory" / "gradients.md").read_text(
         encoding="utf-8").split())
     assert "The forward check and the backward-error check below describe the inviscid gradients." in theory
-    assert "The V1 viscous coupling path checks only the forward output difference" in theory
+    assert "The V1 viscous coupling path has its own checks: the forward output difference" in theory
     assert "conditioning of the coupling Jacobian" in theory
+    assert "Backward-error check of the V1 state" in theory
 
 
 def test_docs_state_the_float32_comparison_threshold() -> None:
@@ -432,12 +434,13 @@ def make_slope_polar(slope: float = 5.5) -> TabulatedAirfoil:
 
 
 def output_scalars(result: object, axes: str = "body") -> dict[str, float]:
-    """Return the five scalar outputs of one solve."""
+    """Return the six scalar outputs of one solve."""
     totals = result.totals
     moments = result.moments(axes)
     return {
         "CL": float(totals.CL),
         "CD": float(totals.CD_total if totals.CD_total is not None else totals.CDi),
+        "CY": float(totals.CY),
         "Cm": float(moments["Cm"]),
         "Cl": float(moments["Cl"]),
         "Cn": float(moments["Cn"]),
@@ -1044,57 +1047,205 @@ def test_height_varying_table_is_refused() -> None:
     assert np.isfinite(result.jacobian["CL"]["beta"])
 
 
-def test_fixed_control_points_with_other_slope_is_refused() -> None:
-    """A fixed-control-point VLM gradient with a section slope other than 2 pi is refused.
+@pytest.mark.parametrize("a0", [2.0 * np.pi * (1.0 + 1.0e-9), 5.5, 4.0],
+                         ids=["slope_2pi_plus_1e-9", "slope_5.5", "slope_4"])
+def test_fixed_control_points_give_a_gradient_for_every_section_slope(a0: float) -> None:
+    """A fixed-control-point VLM gradient is not refused for a section slope other than 2 pi.
 
-    The coupling assembles the raw influence matrix (control points at three
-    quarters of the panel), while the fixed-point reference model recomputes
-    the control points from the section slope (CLAF = a0 / (2 pi)). The two
-    matrices differ and the adjoint is wrong by about 10 percent. The call
-    refuses the case until the coupling formulation is decided.
+    The coupling keeps the fixed control points (three quarters of each
+    panel) and assembles no section slope rows, and the reference copy of
+    the gradient does the same. The gradient is then the derivative of the
+    production result for every section slope (see
+    test_fixed_control_points_match_central_differences).
     """
     settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
                            fixed_control_points=True)
     wing = make_wing()
     for section in wing.sections:
-        section.airfoil = LinearAirfoil(a0=5.5)
-    with pytest.raises(GradientScopeError, match="fixed_control_points"):
-        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
-                     outputs=("CL", "Cm", "CD"), wrt=("alpha",), coupling="v1",
-                     polars=make_slope_polar(), tol=1e-13)
+        section.airfoil = LinearAirfoil(a0=a0)
+    result = vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                          outputs=("CL", "Cm", "CD"), wrt=("alpha",), coupling="v1",
+                          polars=make_slope_polar(), tol=1e-13)
+    for name in ("CL", "Cm", "CD"):
+        assert np.isfinite(result.jacobian[name]["alpha"]), name
 
 
-def test_fixed_control_points_refusal_shows_small_deviation() -> None:
-    """The fixed-control-point refusal prints the small deviation from 2 pi."""
+def test_wing_section_slope_does_not_enter_the_fixed_point_coupling() -> None:
+    """With fixed control points the VLM coupling does not use the section slope a0 of the wing.
+
+    The coupling assembles the raw influence matrix at the fixed control
+    points, and the section relation of each strip comes from the same
+    points: a_sec is 2 pi on a clean strip. The section polar supplies the
+    lift law. So with the same polar, wing airfoils with a0 = 2 pi, 5.5 and 4
+    give the same result.
+    """
+    polar = make_slope_polar()
     settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
                            fixed_control_points=True)
-    wing = make_wing()
-    for section in wing.sections:
-        section.airfoil = LinearAirfoil(a0=2.0 * np.pi * (1.0 + 1.0e-9))
-    with pytest.raises(GradientScopeError, match="fixed_control_points") as info:
-        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
-                     outputs=("CL",), wrt=("alpha",), coupling="v1",
-                     polars=make_slope_polar(), tol=1e-13)
-    message = str(info.value)
-    assert "from 1 to 1" not in message
-    assert "a0/(2 pi) minus 1" in message
-    assert "1e-09" in message
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    values = []
+    for a0 in (2.0 * np.pi, 5.5, 4.0):
+        wing = make_wing()
+        for section in wing.sections:
+            section.airfoil = LinearAirfoil(a0=a0)
+        state: dict = {}
+        result = solve_viscous(wing, condition, settings, polar, model="vlm", tol=1e-13,
+                               _state=state)
+        values.append(output_scalars(result))
+        assert np.allclose(state["a_sec"], 2.0 * np.pi, rtol=1e-12, atol=0.0), a0
+    assert values[1] == values[0]
+    assert values[2] == values[0]
 
 
-def test_fixed_control_points_refusal_states_single_deviation_as_a_value() -> None:
-    """One shared slope deviation is printed as one value, not as a range."""
-    settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
-                           fixed_control_points=True)
-    wing = make_wing()
-    for section in wing.sections:
-        section.airfoil = LinearAirfoil(a0=2.0 * np.pi * (1.0 + 1.0e-9))
-    with pytest.raises(GradientScopeError, match="fixed_control_points") as info:
-        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
-                     outputs=("CL",), wrt=("alpha",), coupling="v1",
-                     polars=make_slope_polar(), tol=1e-13)
-    message = str(info.value)
-    assert "a0/(2 pi) minus 1 is 1e-09" in message
-    assert "from 1e-09 to 1e-09" not in message
+def falling_lift_wing(a0: float | None) -> LiftingSurface:
+    """Return a swept tapered wing for the tests of the unused section slope rows.
+
+    With *a0* None each section airfoil is a table with a falling lift curve
+    (slope -1 per rad). Else it is a linear airfoil with the slope *a0* [1/rad].
+    The zero-lift angle is 0 in all cases.
+    """
+    alpha = np.radians(np.linspace(-20.0, 20.0, 81))
+    airfoil = LinearAirfoil(a0=a0) if a0 is not None else TabulatedAirfoil(
+        name="Falling", alpha=alpha, Cl_data=-alpha, Cd_data=0.01 + 0.0 * alpha, Re=1e6)
+    return LiftingSurface(name="Wing", semi_span=3.5, sweep_le=np.radians(20.0), sections=[
+        WingSection(y_frac=y, chord=c, airfoil=airfoil) for y, c in ((0.0, 1.0), (1.0, 0.5))])
+
+
+@pytest.mark.parametrize("h", [None, 1.0], ids=["free_air", "ground"])
+def test_wing_airfoil_without_a_positive_slope_is_not_refused_with_fixed_points(h: float | None) -> None:
+    """The V1 coupling with fixed points and its gradient accept a wing airfoil with a falling lift curve.
+
+    The coupling does not use the section slope of the wing airfoils, so it
+    does not need the section slope rows. These rows need a positive slope.
+    The result equals the result with a linear airfoil of the slope 5.5.
+    """
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=4, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0), h=h)
+    polar = slope_polar(5.1, -1.5)
+    values, slopes = [], []
+    for a0 in (5.5, None):
+        wing = falling_lift_wing(a0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            values.append(output_scalars(solve_viscous(wing, condition, settings, polar, model="vlm", tol=1e-13)))
+            slopes.append(vt.gradients(wing, condition, settings, outputs=("CL", "CD", "Cm"), wrt=("alpha",),
+                                       coupling="v1", polars=polar, tol=1e-13).jacobian)
+    for name in ("CL", "CD", "Cm"):
+        assert values[1][name] == pytest.approx(values[0][name], rel=1e-12), name
+        assert slopes[1][name]["alpha"] == pytest.approx(slopes[0][name]["alpha"], rel=1e-11), name
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("h", [None, 1.0], ids=["free_air", "ground"])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_gpu_wing_airfoil_without_a_positive_slope_is_not_refused_with_fixed_points(
+        precision: str, h: float | None) -> None:
+    """The GPU path of the V1 coupling accepts the same wing airfoil as the CPU path.
+
+    The result equals the GPU result with a linear airfoil of the slope 5.5.
+    """
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=4, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0), h=h)
+    polar = slope_polar(5.1, -1.5)
+    kwargs = {"outputs": ("CL", "CD", "Cm"), "wrt": ("alpha",), "coupling": "v1", "polars": polar}
+    linear, falling = (gpu_gradient(precision, falling_lift_wing(a0), condition, settings, **kwargs)
+                       for a0 in (5.5, None))
+    assert falling.device == "cuda" and falling.precision_primal == precision
+    rtol = 1e-11 if precision == "float64" else 1e-5
+    for name in kwargs["outputs"]:
+        assert falling.values[name] == pytest.approx(linear.values[name], rel=rtol), name
+        assert falling.jacobian[name]["alpha"] == pytest.approx(linear.jacobian[name]["alpha"], rel=rtol), name
+
+
+def test_hinge_moment_of_a_v1_result_needs_no_positive_wing_slope() -> None:
+    """The hinge moment of a V1 result with fixed points does not need the section slope rows."""
+    from ventorum.aero.hinge import hinge_moments
+    from ventorum.core.datatypes import ControlSurface
+
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=4, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    found = []
+    for a0 in (5.5, None):
+        wing = falling_lift_wing(a0)
+        wing.controls = [ControlSurface(name="flap", eta_start=0.2, eta_end=0.6, hinge_x_c=0.75,
+                                        deflection=np.radians(5.0), symmetric=True)]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = solve_viscous(wing, condition, settings, slope_polar(5.1, -1.5), model="vlm", tol=1e-13)
+            found.append(hinge_moments(result))
+    assert len(found[0]) == len(found[1]) == 2
+    for linear, falling in zip(*found, strict=True):
+        assert linear.mode == falling.mode == "chordwise"
+        assert falling.H == pytest.approx(linear.H, rel=1e-11)
+        assert falling.Ch == pytest.approx(linear.Ch, rel=1e-11)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_inviscid_fixed_points_still_refuse_an_airfoil_without_a_positive_slope(device: str) -> None:
+    """The inviscid solve uses the section slope rows, so it still needs a positive section slope."""
+    from ventorum import gpu
+    from ventorum.core.errors import ValidityError
+
+    if device == "gpu" and not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=4, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    old = gpu.get_device()
+    try:
+        gpu.set_device(device)
+        with pytest.raises(ValidityError, match="finite positive section lift slope"):
+            vt.analyze(Aircraft(surfaces=[falling_lift_wing(None)]), condition=condition, settings=settings)
+    finally:
+        gpu.set_device(old)
+
+
+@pytest.mark.parametrize("h", [None, 1.0], ids=["free_air", "ground"])
+def test_v1_coupling_and_its_gradient_compute_no_section_slope_rows(
+        h: float | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The V1 solve with fixed points and its gradient do not compute the rows of the inviscid solve."""
+    from ventorum.aero import section_slope
+
+    def refuse(lattice: object) -> None:
+        raise AssertionError("The section slope rows are not used here.")
+
+    monkeypatch.setattr(section_slope, "steady_rows", refuse)
+    wing, polar, settings = fixed_point_case("flap", 5.5)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0), h=h)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        solve_viscous(wing, condition, settings, polar, model="vlm")
+        vt.gradients(wing, condition, settings, outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar)
+
+
+def test_reference_layout_has_the_core_groups_of_the_targets() -> None:
+    """The layout of the reference copy gives each target the core group of the production targets.
+
+    The aircraft has an inner wing and two outer wings that join it at
+    y = 2 m and y = -2 m. They share one core group. The tail has its own group.
+    """
+    from ventorum.aero.system import make_unknown_map, panel_targets
+    from ventorum.sensitivity.adjoint import _reference_layout
+    from ventorum.solvers.factory import make_solver
+
+    def surface(name: str, x: float, y: float, span: float, **options: bool) -> LiftingSurface:
+        return LiftingSurface(name=name, semi_span=span, position=np.array([x, y, 0.0]), n_panels=4,
+                              sections=[WingSection(y_frac=eta, chord=1.0) for eta in (0.0, 1.0)], **options)
+
+    aircraft = Aircraft(surfaces=[
+        surface("Inner", 0.0, 0.0, 2.0), surface("Right", 0.0, 2.0, 1.0, is_symmetric=False),
+        surface("Left", 0.0, 2.0, 1.0, is_symmetric=False, mirror_y=True), surface("Tail", 4.0, 0.0, 1.0)])
+    aircraft.compute_reference_values()
+    settings = VLMSettings(solver_type="vlm", n_panels=4, n_chord=2, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    lattice = make_solver("vlm").build(aircraft, settings, condition, None, aircraft.moment_reference())
+    for symmetric in (True, False):
+        layout = _reference_layout(aircraft, settings, lattice, symmetric)
+        unknown = make_unknown_map(lattice, symmetric).unknown_panels
+        panels = np.arange(lattice.n_panels)
+        for key, targets in (("tg_u_group", panel_targets(lattice, unknown)), ("tg_p_group", panel_targets(lattice, panels))):
+            assert layout[key].dtype == np.int64
+            assert np.array_equal(layout[key], targets.group)
+        assert np.unique(layout["tg_p_group"]).size == 2
 
 
 @pytest.mark.slow
@@ -1117,6 +1268,928 @@ def test_fixed_control_points_default_slope_matches_central_differences() -> Non
     difference = {name: (up[name] - down[name]) / (2.0 * step) for name in outputs}
     adjoint = {name: gradient.jacobian[name]["alpha"] for name in outputs}
     assert_close_to_differences("fixed_control_points", difference, adjoint, outputs)
+
+
+TWO_PI = 2.0 * np.pi
+
+# Kinds of the fixed-control-point cases (see fixed_point_case).
+FIXED_POINT_KINDS = ("rect", "tapered", "swept", "camber", "flap")
+
+# Central-difference steps of the fixed-control-point cases: alpha [rad],
+# beta [rad], V_inf [m/s] and h [m].
+FIXED_POINT_STEPS = {"alpha": 1e-5, "beta": 1e-5, "V_inf": 1e-3, "h": 2e-5}
+
+# Height of the moment reference point of the ground cases [m]. The chord is
+# 1 m or less, so the wing is in strong ground effect.
+FIXED_POINT_HEIGHT = 0.8
+
+
+def slope_polar(slope: float, alpha_l0: float = 0.0) -> TabulatedAirfoil:
+    """Return a stalling polar with the lift slope *slope* [1/rad] and the zero-lift angle *alpha_l0* [deg].
+
+    The polar is the polar of :func:`make_slope_polar`, shifted by the
+    zero-lift angle, on a grid from -12 deg to 25 deg.
+    """
+    alpha = np.radians(np.linspace(-12.0, 25.0, 149))
+    a = alpha - np.radians(alpha_l0)
+    stall = np.radians(10.0)
+    cl = np.where(a <= stall, slope * a, slope * stall - 1.5 * (a - stall))
+    cd = np.where(a <= stall, 0.01 + 0.005 * a**2, 0.01 + 0.005 * stall**2 + 0.4 * (a - stall))
+    cm = np.where(a <= stall, -0.1 - 0.05 * a, -0.1 - 0.05 * stall + 0.2 * (a - stall))
+    return TabulatedAirfoil(name="SlopePolar", alpha=alpha, Cl_data=cl, Cd_data=cd, Cm_data=cm,
+                            Re=1e6)
+
+
+def fixed_point_case(kind: str, a0: float) -> tuple[LiftingSurface, TabulatedAirfoil, VLMSettings]:
+    """Return (wing, polar, settings) of one case with fixed control points.
+
+    Every section airfoil has the lift slope *a0* [1/rad], and the stalling
+    polar has the same slope. The kinds are ``"rect"`` (AR 8), ``"tapered"``
+    (semi-span 3 m, taper ratio 0.5), ``"swept"`` (the tapered wing with a
+    leading-edge sweep of 20 deg), ``"camber"`` (AR 8 with the NACA 4412 mean
+    line, four chordwise panels, and a polar with a zero-lift angle of
+    -4 deg), ``"flap"`` (AR 8 with a 6 deg flap from 20 to 60 percent of the
+    semi-span, hinge at 75 percent of the chord, four chordwise panels) and
+    ``"dihedral"`` (semi-span 4 m, taper ratio 0.6, sweep 10 deg, dihedral
+    6 deg, three chordwise panels).
+    """
+    from ventorum.core.datatypes import ControlSurface
+
+    geometry = {
+        "rect": (4.0, 1.0, 1.0, 0.0, 0.0, 2),
+        "tapered": (3.0, 1.0, 0.5, 0.0, 0.0, 2),
+        "swept": (3.0, 1.0, 0.5, 20.0, 0.0, 2),
+        "camber": (4.0, 1.0, 1.0, 0.0, 0.0, 4),
+        "flap": (4.0, 1.0, 1.0, 0.0, 0.0, 4),
+        "dihedral": (4.0, 1.0, 0.6, 10.0, 6.0, 3),
+    }
+    semi_span, c_root, c_tip, sweep, dihedral, n_chord = geometry[kind]
+    extra = {"shape": "4412"} if kind == "camber" else {}
+    sections = [WingSection(y_frac=y, chord=c, airfoil=LinearAirfoil(a0=a0), **extra)
+                for y, c in ((0.0, c_root), (1.0, c_tip))]
+    wing = LiftingSurface(name="Wing", semi_span=semi_span, sweep_le=np.radians(sweep),
+                          dihedral=np.radians(dihedral), sections=sections)
+    if kind == "flap":
+        wing.controls = [ControlSurface(name="flap", eta_start=0.2, eta_end=0.6, hinge_x_c=0.75,
+                                        deflection=np.radians(6.0), symmetric=True)]
+    polar = slope_polar(a0, -4.0 if kind == "camber" else 0.0)
+    settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=n_chord,
+                           fixed_control_points=True)
+    return wing, polar, settings
+
+
+def fixed_point_inputs(kind: str, h: float | None) -> tuple[str, ...]:
+    """Return the inputs of a fixed-control-point case.
+
+    All cases take alpha, the ground cases also h. The cambered case also
+    takes V_inf: its lift coefficient does not depend on the speed, so a
+    wrong camber offset of the reference copy shows as a nonzero dCL/dV_inf.
+    """
+    wrt = ("alpha",) if h is None else ("alpha", "h")
+    return wrt + (("V_inf",) if kind == "camber" else ())
+
+
+def central_differences(wing: LiftingSurface, condition: FlightCondition, settings: object,
+                        polar: object, wrt: tuple[str, ...],
+                        outputs: tuple[str, ...]) -> dict[str, dict[str, float]]:
+    """Return the central differences of the outputs of solve_viscous for each input."""
+    out: dict[str, dict[str, float]] = {}
+    for key in wrt:
+        step = FIXED_POINT_STEPS[key]
+        x0 = float(getattr(condition, key))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            up = output_scalars(solve_viscous(wing, dataclasses.replace(condition, **{key: x0 + step}),
+                                              settings, polar, model="vlm", tol=1e-13))
+            down = output_scalars(solve_viscous(wing, dataclasses.replace(condition, **{key: x0 - step}),
+                                                settings, polar, model="vlm", tol=1e-13))
+        out[key] = {name: (up[name] - down[name]) / (2.0 * step) for name in outputs}
+    return out
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("h", [None, FIXED_POINT_HEIGHT], ids=["free_air", "ground"])
+@pytest.mark.parametrize("a0", [TWO_PI, 5.5, 4.0], ids=["slope_2pi", "slope_5.5", "slope_4"])
+@pytest.mark.parametrize("kind", FIXED_POINT_KINDS)
+def test_fixed_control_points_match_central_differences(
+        kind: str, a0: float, h: float | None) -> None:
+    """The V1 gradients with fixed control points match central differences of solve_viscous.
+
+    The coupling assembles the influence matrix of the fixed control points
+    (three quarters of each panel) without the section slope rows. The
+    reference copy must use the same points and no rows for every section
+    slope: the control-point shift a0 / (2 pi) gave errors of 9 to 59
+    percent for the slopes 5.5 and 4, and a shifted camber line gave a
+    nonzero dCL/dV_inf.
+    """
+    wing, polar, settings = fixed_point_case(kind, a0)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=h)
+    wrt = fixed_point_inputs(kind, h)
+    outputs = ("CL", "CD", "Cm")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gradient = vt.gradients(wing, condition, settings, outputs=outputs, wrt=wrt,
+                                coupling="v1", polars=polar, tol=1e-13)
+    assert gradient.device == "cpu"
+    differences = central_differences(wing, condition, settings, polar, wrt, outputs)
+    for key in wrt:
+        adjoint = {name: gradient.jacobian[name][key] for name in outputs}
+        assert_close_to_differences(f"{kind}:{a0:.4g}:{key}", differences[key], adjoint, outputs)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("h", [None, FIXED_POINT_HEIGHT], ids=["free_air", "ground"])
+@pytest.mark.parametrize("kind", FIXED_POINT_KINDS)
+def test_fixed_control_points_with_another_polar_slope_match_central_differences(
+        kind: str, h: float | None) -> None:
+    """The gradients are right when the slope of the polar is not the slope of the wing airfoils.
+
+    The wing airfoils have the section slope 4, and the polar has the slope
+    5.5. In the other cases of this file the two slopes are equal, so a
+    gradient that uses the wing slope in place of the polar slope would pass.
+    """
+    wing, _, settings = fixed_point_case(kind, 4.0)
+    polar = slope_polar(5.5, -4.0 if kind == "camber" else 0.0)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=h)
+    wrt = fixed_point_inputs(kind, h)
+    outputs = ("CL", "CD", "Cm")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gradient = vt.gradients(wing, condition, settings, outputs=outputs, wrt=wrt,
+                                coupling="v1", polars=polar, tol=1e-13)
+    differences = central_differences(wing, condition, settings, polar, wrt, outputs)
+    for key in wrt:
+        adjoint = {name: gradient.jacobian[name][key] for name in outputs}
+        assert_close_to_differences(f"{kind}:polar 5.5:{key}", differences[key], adjoint, outputs)
+
+
+@pytest.mark.slow
+def test_fixed_control_points_sideslip_matches_central_differences() -> None:
+    """A sideslip case with fixed control points and slope 5.5 matches central differences.
+
+    The production solve is symmetric, and the sideslip input needs the full
+    system, so the gradient call solves again without the fold.
+    """
+    wing, polar, settings = fixed_point_case("dihedral", 5.5)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(3.0))
+    wrt = ("alpha", "beta", "V_inf")
+    outputs = ("CL", "CD", "Cm", "Cl", "Cn")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gradient = vt.gradients(wing, condition, settings, outputs=outputs, wrt=wrt,
+                                coupling="v1", polars=polar, tol=1e-13)
+    differences = central_differences(wing, condition, settings, polar, wrt, outputs)
+    for key in wrt:
+        adjoint = {name: gradient.jacobian[name][key] for name in outputs}
+        assert_close_to_differences(f"dihedral:{key}", differences[key], adjoint, outputs)
+
+
+# Outputs and flight inputs of the case with body rates.
+RATE_OUTPUTS = ("CL", "CD", "Cm", "Cl", "Cn")
+RATE_INPUTS = ("alpha", "beta")
+
+
+def body_rate_case() -> tuple[Aircraft, TabulatedAirfoil, VLMSettings, FlightCondition]:
+    """Return (aircraft, polar, settings, condition) of a case with fixed control points and body rates.
+
+    The wing has dihedral and sweep, and the moment reference point is not on
+    the origin. The polar slope 5.5 differs from the section slope 4 of the
+    wing airfoils and from 2 pi, so the coupling terms are measurable.
+    """
+    wing, _, settings = fixed_point_case("dihedral", 4.0)
+    aircraft = Aircraft(surfaces=[wing], ref_point=np.array([0.3, 0.0, 0.1]))
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(3.0),
+                                p=0.8, q=0.4, r=0.3)
+    return aircraft, slope_polar(5.5), settings, condition
+
+
+def assert_body_rate_gradient_matches_differences(gradient: object) -> None:
+    """Assert that the gradient of :func:`body_rate_case` matches central differences on the selected device."""
+    aircraft, polar, settings, condition = body_rate_case()
+    step = 1e-4
+    differences = central_differences(aircraft, condition, settings, polar, RATE_INPUTS, RATE_OUTPUTS)
+    for key in RATE_INPUTS:
+        adjoint = {name: gradient.jacobian[name][key] for name in RATE_OUTPUTS}
+        assert_close_to_differences(f"rates:{key}", differences[key], adjoint, RATE_OUTPUTS)
+    for axis in range(3):
+        shifted = []
+        for sign in (1.0, -1.0):
+            moved = aircraft.clone()
+            moved.ref_point = aircraft.ref_point + sign * step * np.eye(3)[axis]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                shifted.append(output_scalars(solve_viscous(moved, condition, settings, polar,
+                                                            model="vlm", tol=1e-13)))
+        difference = {name: (shifted[0][name] - shifted[1][name]) / (2.0 * step) for name in RATE_OUTPUTS}
+        adjoint = {name: gradient.jacobian[name]["reference"]["ref_point"][axis] for name in RATE_OUTPUTS}
+        assert_close_to_differences(f"rates:ref_point[{axis}]", difference, adjoint, RATE_OUTPUTS)
+
+
+def test_fixed_control_points_with_body_rates_match_central_differences() -> None:
+    """With fixed control points and body rates the V1 gradients match central differences.
+
+    The correction column follows the local onset of each strip, and the
+    coupling assembles the raw influence matrix at the fixed control points.
+    A reference copy with the shifted control points or with the section slope
+    rows fails. A correction column without the reference-point term of the
+    body rates also fails (components y and z: the term of x is zero on a
+    wing without camber).
+    """
+    aircraft, polar, settings, condition = body_rate_case()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gradient = vt.gradients(aircraft, condition, settings, outputs=RATE_OUTPUTS,
+                                wrt=(*RATE_INPUTS, "reference"), coupling="v1", polars=polar, tol=1e-13)
+    assert gradient.device == "cpu"
+    assert_body_rate_gradient_matches_differences(gradient)
+
+
+@pytest.mark.gpu
+def test_gpu_fixed_control_points_with_body_rates_match_central_differences() -> None:
+    """The case with body rates is right on the GPU: float64 against differences, float32 at its gate.
+
+    The float32 gate is 1e-3 of the largest derivative of each output, as in
+    test_gpu_float32_fixed_control_points_pass_the_float32_gate.
+    """
+    from ventorum import gpu
+
+    aircraft, polar, settings, condition = body_rate_case()
+    kwargs = {"outputs": RATE_OUTPUTS, "wrt": (*RATE_INPUTS, "reference"), "coupling": "v1", "polars": polar}
+    double = gpu_gradient("float64", aircraft, condition, settings, tol=1e-13, **kwargs)
+    single = gpu_gradient("float32", aircraft, condition, settings, **kwargs)
+    assert (double.device, double.precision_primal) == ("cuda", "float64")
+    assert (single.device, single.precision_primal) == ("cuda", "float32")
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        assert_body_rate_gradient_matches_differences(double)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+    for name in RATE_OUTPUTS:
+        a, b = (np.array([*(r.jacobian[name][key] for key in RATE_INPUTS),
+                          *r.jacobian[name]["reference"]["ref_point"]], dtype=float) for r in (single, double))
+        assert np.max(np.abs(a - b)) <= 1e-3 * np.max(np.abs(b)), name
+
+
+@pytest.mark.parametrize("h", [None, FIXED_POINT_HEIGHT], ids=["free_air", "ground"])
+@pytest.mark.parametrize("a0", [TWO_PI, 5.5], ids=["slope_2pi", "slope_5.5"])
+@pytest.mark.parametrize("kind", ["swept", "camber", "flap"])
+def test_reference_matrix_equals_the_coupling_matrix(
+        kind: str, a0: float, h: float | None) -> None:
+    """The reference copy of the V1 gradient assembles the production coupling matrix.
+
+    The CPU coupling keeps the fixed control points and assembles no section
+    slope rows. The matrix of the reference copy must equal it to round-off.
+    """
+    torch = pytest.importorskip("torch")
+    from ventorum.sensitivity.viscous import _prepare_viscous
+
+    wing, polar, settings = fixed_point_case(kind, a0)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=h)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        prep, state = _prepare_viscous(wing, condition, settings, polar, "body", ("alpha",),
+                                       ("CL",), "reference", "one_variable", 50, 1e-13, 1.0)
+    production = np.asarray(state["lu_matrix"], dtype=float)
+    model = prep["model"]
+    n_model = int(model.b["n_unknowns"])
+    assert production.shape == (n_model, n_model)
+    with torch.no_grad():
+        _, matrix, _ = model.forward(prep["t"], torch.zeros(n_model, dtype=torch.float64),
+                                     system_only=True)
+    difference = np.max(np.abs(matrix.cpu().numpy() - production))
+    assert difference <= 1e-13 * np.max(np.abs(production)), difference
+
+
+def fixed_point_gpu_cases() -> list[tuple[str, float, float | None]]:
+    """Return (kind, a0, h) of the GPU cases with fixed control points: the CPU case matrix.
+
+    At a0 = 2 pi the section slope rows are not zero on tapered, swept,
+    cambered and flapped strips; the GPU coupling never assembles them.
+    """
+    return [(kind, a0, h) for kind in FIXED_POINT_KINDS for a0 in (TWO_PI, 5.5, 4.0)
+            for h in (None, FIXED_POINT_HEIGHT)]
+
+
+def _gpu_ids() -> list[str]:
+    return [f"{kind}-{a0:.4g}-{'ground' if h else 'free_air'}" for kind, a0, h in fixed_point_gpu_cases()]
+
+
+@pytest.mark.slow
+@pytest.mark.gpu
+@pytest.mark.parametrize("kind, a0, h", fixed_point_gpu_cases(), ids=_gpu_ids())
+def test_gpu_float64_fixed_control_points_match_central_differences(
+        kind: str, a0: float, h: float | None) -> None:
+    """On the GPU in float64 the V1 fixed-point gradients match central differences.
+
+    The GPU coupling uses the raw influence kernels at the fixed control
+    points. A reference copy with the section slope rows gave errors of
+    2e-4 to 1e-3 at a0 = 2 pi without a refusal.
+    """
+    from ventorum import gpu
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    wing, polar, settings = fixed_point_case(kind, a0)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=h)
+    wrt = fixed_point_inputs(kind, h)
+    outputs = ("CL", "CD", "Cm")
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            gradient = vt.gradients(wing, condition, settings, outputs=outputs, wrt=wrt,
+                                    coupling="v1", polars=polar, tol=1e-13)
+        differences = central_differences(wing, condition, settings, polar, wrt, outputs)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+    assert gradient.device == "cuda"
+    assert gradient.precision_primal == "float64"
+    for key in wrt:
+        adjoint = {name: gradient.jacobian[name][key] for name in outputs}
+        assert_close_to_differences(f"{kind}:{a0:.4g}:{key}", differences[key], adjoint, outputs)
+
+
+@pytest.mark.slow
+@pytest.mark.gpu
+@pytest.mark.parametrize("kind, a0, h", fixed_point_gpu_cases(), ids=_gpu_ids())
+def test_gpu_float32_fixed_control_points_pass_the_float32_gate(
+        kind: str, a0: float, h: float | None) -> None:
+    """A float32 GPU production solve gives the CPU float64 V1 gradient at the float32 gate.
+
+    The gate is 1e-3 of the largest component of each output over the
+    inputs. The CPU float64 gradient of the same case matches central
+    differences to 1e-8 (test_fixed_control_points_match_central_differences).
+    """
+    from ventorum import gpu
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    wing, polar, settings = fixed_point_case(kind, a0)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=h)
+    wrt = fixed_point_inputs(kind, h)
+    outputs = ("CL", "CD", "Cm")
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float32")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            gradient32 = vt.gradients(wing, condition, settings, outputs=outputs, wrt=wrt,
+                                      coupling="v1", polars=polar, tol=1e-13)
+        gpu.set_device("cpu")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            gradient64 = vt.gradients(wing, condition, settings, outputs=outputs, wrt=wrt,
+                                      coupling="v1", polars=polar, tol=1e-13)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+    assert gradient32.device == "cuda"
+    assert gradient32.precision_primal == "float32"
+    assert gradient64.device == "cpu"
+    for name in outputs:
+        scale = max(abs(float(gradient64.jacobian[name][key])) for key in wrt)
+        for key in wrt:
+            a32 = float(gradient32.jacobian[name][key])
+            a64 = float(gradient64.jacobian[name][key])
+            assert abs(a32 - a64) <= 1e-3 * scale, (kind, a0, name, key, a32, a64)
+
+
+def defective_reference(monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
+    """Make the V1 gradient build a reference copy that is not the coupling matrix (mutation).
+
+    ``"shifted_points"`` is the copy of the former CPU path: the control
+    points moved by a0 / (2 pi), no section slope rows. ``"section_rows"`` is
+    the copy of the former GPU path: the fixed control points with the section
+    slope rows.
+    """
+    from ventorum.sensitivity import adjoint
+
+    real = adjoint.build_reference
+
+    def build(aircraft: object, condition: object, settings: object, lattice: object, *args: object,
+              layout: object = None, section_rows: object = None, **kwargs: object) -> object:
+        del layout, section_rows
+        if defect == "shifted_points":
+            lattice = dataclasses.replace(lattice, fixed_control_points=False)
+            rows = False
+        else:
+            rows = True
+        return real(aircraft, condition, settings, lattice, *args, section_rows=rows, **kwargs)
+
+    monkeypatch.setattr(adjoint, "build_reference", build)
+
+
+@pytest.mark.parametrize("defect, kind, a0", [("shifted_points", "tapered", 5.5),
+                                              ("shifted_points", "camber", 4.0),
+                                              ("section_rows", "tapered", TWO_PI),
+                                              ("section_rows", "camber", TWO_PI)],
+                         ids=["shifted_points-tapered", "shifted_points-camber",
+                              "section_rows-tapered", "section_rows-camber"])
+def test_backward_error_check_refuses_a_defective_reference_copy(
+        defect: str, kind: str, a0: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The backward-error check refuses a reference copy that is not the coupling matrix.
+
+    The forward check cannot see such a copy: the loads of the copy come from
+    the production circulation. The backward error of the production state in
+    the system of the copy is 3.8e-2 or more for the shifted points and 5.3e-5
+    or more for the section slope rows (at a0 = 2 pi on a cambered wing), far
+    above the limit of 1e-6.
+    """
+    defective_reference(monkeypatch, defect)
+    wing, polar, settings = fixed_point_case(kind, a0)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                     outputs=("CL", "CD", "Cm"), wrt=("alpha",), coupling="v1", polars=polar,
+                     tol=1e-13)
+
+
+@pytest.mark.parametrize("defect, a0", [("shifted_points", 4.0), ("section_rows", 5.5),
+                                        ("section_rows", TWO_PI)],
+                         ids=["shifted_points-4", "section_rows-5.5", "section_rows-2pi"])
+def test_backward_error_check_refuses_a_defective_copy_at_zero_lift(
+        defect: str, a0: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check refuses a defective reference copy also when the circulation is zero.
+
+    At zero lift the circulation multiplies every column of the matrix by
+    zero. The state alone then gives a backward error of 0 for each matrix,
+    but dCL/dalpha of the defective copy is wrong. The response of the
+    production solve to one equal correction of all strips shows the defect.
+    """
+    wing, _, settings = fixed_point_case("tapered", a0)
+    condition = FlightCondition(V_inf=40.0, alpha=0.0)
+    kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": slope_polar(5.1),
+              "tol": 1e-13}
+    correct = vt.gradients(wing, condition, settings, **kwargs)
+    assert abs(correct.values["CL"]) <= 1e-14
+    assert backward_error_note(correct)[0] <= 1e-14
+    defective_reference(monkeypatch, defect)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        vt.gradients(wing, condition, settings, **kwargs)
+
+
+def wing_and_fin(fin_slope: float) -> tuple[Aircraft, dict[str, TabulatedAirfoil], VLMSettings]:
+    """Return (aircraft, polars, settings): a rectangular wing and a swept vertical fin, fixed control points.
+
+    The wing airfoils have the section slope 2 pi, so the section slope rows
+    of the wing are zero. The fin airfoils have the slope *fin_slope*
+    [1/rad]. A defective reference copy is then wrong only on the fin.
+    """
+    wing = LiftingSurface(
+        name="Wing", semi_span=3.5, n_panels=7,
+        sections=[WingSection(y_frac=y, chord=1.0, airfoil=LinearAirfoil(a0=TWO_PI)) for y in (0.0, 1.0)])
+    fin = LiftingSurface(
+        name="Fin", semi_span=0.8, n_panels=4, is_symmetric=False, sweep_le=np.radians(30.0),
+        dihedral=np.radians(90.0), position=np.array([3.0, 0.0, 0.0]),
+        sections=[WingSection(y_frac=y, chord=c, airfoil=LinearAirfoil(a0=fin_slope))
+                  for y, c in ((0.0, 0.6), (1.0, 0.35))])
+    polars = {"Wing": slope_polar(5.1, -1.5), "Fin": slope_polar(5.7)}
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=3, fixed_control_points=True)
+    return Aircraft(name="WingFin", surfaces=[wing, fin]), polars, settings
+
+
+@pytest.mark.parametrize("defect, fin_slope", [("shifted_points", 4.4), ("section_rows", 4.4),
+                                               ("section_rows", TWO_PI)],
+                         ids=["shifted_points-4.4", "section_rows-4.4", "section_rows-2pi"])
+def test_backward_error_check_refuses_a_defective_fin_at_zero_sideslip(
+        defect: str, fin_slope: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check refuses a copy that is wrong only on a fin without load.
+
+    At zero sideslip the circulation of the fin is zero and the wing carries
+    lift, so the state gives a backward error at the round-off. The gradient
+    dCY/dbeta uses the matrix columns of the fin and is wrong. The response
+    to one equal correction of all strips loads the fin and shows the defect.
+    """
+    aircraft, polars, settings = wing_and_fin(fin_slope)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    kwargs = {"outputs": ("CY", "Cn"), "wrt": ("beta",), "coupling": "v1", "polars": polars,
+              "tol": 1e-13}
+    correct = vt.gradients(aircraft, condition, settings, **kwargs)
+    assert abs(correct.values["CY"]) <= 1e-14
+    assert backward_error_note(correct)[0] <= 1e-14
+    defective_reference(monkeypatch, defect)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        vt.gradients(aircraft, condition, settings, **kwargs)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("defect, fin_slope", [("shifted_points", 4.4), ("section_rows", 4.4),
+                                               ("section_rows", TWO_PI)],
+                         ids=["shifted_points-4.4", "section_rows-4.4", "section_rows-2pi"])
+def test_gpu_backward_error_check_refuses_a_defective_fin_at_zero_sideslip(
+        defect: str, fin_slope: float, precision: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check refuses the defective fin at zero sideslip also for a GPU production solve.
+
+    The correct copy passes in both precisions, and in float32 its backward
+    error is below the float32 floor.
+    """
+    from ventorum.sensitivity.viscous import _RESIDUAL_FLOOR_FLOAT32
+
+    aircraft, polars, settings = wing_and_fin(fin_slope)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    kwargs = {"outputs": ("CY", "Cn"), "wrt": ("beta",), "coupling": "v1", "polars": polars}
+    correct = gpu_gradient(precision, aircraft, condition, settings, **kwargs)
+    assert correct.precision_primal == precision
+    assert backward_error_note(correct)[0] < (1e-14 if precision == "float64" else _RESIDUAL_FLOOR_FLOAT32)
+    defective_reference(monkeypatch, defect)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        gpu_gradient(precision, aircraft, condition, settings, **kwargs)
+
+
+def test_wing_and_fin_gradient_at_zero_sideslip_matches_central_differences() -> None:
+    """The fin case of the backward-error tests has the right dCY/dbeta and dCn/dbeta."""
+    aircraft, polars, settings = wing_and_fin(4.4)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    outputs = ("CY", "Cn")
+    gradient = vt.gradients(aircraft, condition, settings, outputs=outputs, wrt=("beta",),
+                            coupling="v1", polars=polars, tol=1e-13)
+    differences = central_differences(aircraft, condition, settings, polars, ("beta",), outputs)
+    adjoint = {name: gradient.jacobian[name]["beta"] for name in outputs}
+    assert_close_to_differences("fin", differences["beta"], adjoint, outputs)
+
+
+def test_backward_error_of_a_state_at_zero_lift_stays_at_the_round_off() -> None:
+    """The scale of the backward error has the terms that cancel at zero lift.
+
+    At the zero-lift angle of the polar the correction cancels the onset. The
+    sum rhs + B delta and the circulation are then both almost zero. The
+    measure divides by the magnitude of the terms before they cancel. With
+    the magnitude of the sum as the scale, this correct state gives a value
+    far above the round-off.
+    """
+    wing, _, settings = fixed_point_case("tapered", TWO_PI)
+    result = vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(-1.5)), settings,
+                          outputs=("CL",), wrt=("alpha",), coupling="v1",
+                          polars=slope_polar(5.1, -1.5), tol=1e-13)
+    assert abs(result.values["CL"]) <= 1e-4
+    assert backward_error_note(result)[0] <= 1e-14
+
+
+def test_backward_error_note_gives_the_state_and_the_response() -> None:
+    """The note gives the larger backward error, and the values of the state and of the response."""
+    import re
+
+    wing, polar, settings = fixed_point_case("tapered", 5.5)
+    result = vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                          outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar, tol=1e-13)
+    note = next(n for n in result.notes if n.startswith("Backward-error check"))
+    match = re.search(r"([0-9.eE+-]+) for the state and ([0-9.eE+-]+) for the response", note)
+    assert match is not None, note
+    state, response = float(match.group(1)), float(match.group(2))
+    assert 0.0 < state <= 1e-14
+    assert 0.0 < response <= 1e-14
+    assert backward_error_note(result)[0] == max(state, response)
+
+
+def test_backward_error_that_is_not_finite_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A backward error that is not a number is refused, also when only one of the two values has it."""
+    from ventorum.sensitivity import viscous
+
+    wing, polar, settings = fixed_point_case("tapered", 5.5)
+    for pair in ((1e-16, float("nan")), (float("nan"), 1e-16), (1e-16, float("inf"))):
+        monkeypatch.setattr(viscous, "_coupling_backward_errors", lambda *args, pair=pair: pair)
+        with pytest.raises(GradientScopeError, match="backward error"):
+            vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                         outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar)
+
+
+def backward_error_note(result: object) -> tuple[float, float]:
+    """Return (backward error, limit) from the note of the backward-error check."""
+    import re
+
+    note = next(n for n in result.notes if n.startswith("Backward-error check"))
+    match = re.search(r"backward error ([0-9.eE+-]+) \(limit ([0-9.eE+-]+)", note)
+    assert match is not None, note
+    return float(match.group(1)), float(match.group(2))
+
+
+def gpu_gradient(precision: str, *args: object, **kwargs: object) -> object:
+    """Return vt.gradients on the GPU in *precision*, or skip without a GPU."""
+    from ventorum import gpu
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision(precision)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.gradients(*args, **kwargs)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+
+
+@pytest.mark.gpu
+def test_gpu_float64_backward_error_check_refuses_the_section_rows(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """On the GPU in float64 the backward-error check refuses a copy with the section slope rows.
+
+    This was the copy of the former GPU path: its gradient was wrong by 2e-4
+    to 1e-3 at a0 = 2 pi, without a refusal. The backward error of the
+    tapered wing is 1.6e-4, far above the float64 limit of 1e-6.
+    """
+    defective_reference(monkeypatch, "section_rows")
+    wing, polar, settings = fixed_point_case("tapered", TWO_PI)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        gpu_gradient("float64", wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                     outputs=("CL", "CD", "Cm"), wrt=("alpha",), coupling="v1", polars=polar,
+                     tol=1e-13)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("defect, kind, a0", [("shifted_points", "tapered", 5.5),
+                                              ("section_rows", "tapered", TWO_PI),
+                                              ("section_rows", "camber", TWO_PI)],
+                         ids=["shifted_points-tapered", "section_rows-tapered",
+                              "section_rows-camber"])
+def test_gpu_float32_backward_error_check_refuses_a_defective_reference_copy(
+        defect: str, kind: str, a0: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A float32 GPU production state refuses both defects of the reference copy.
+
+    The section slope rows at a0 = 2 pi were the copy of the former GPU path.
+    Their gradient was wrong without a refusal in float32, which is the
+    default precision on the GPU. The cambered wing has the smallest backward
+    error of these defects (see validation/v1_backward_error.py).
+    """
+    defective_reference(monkeypatch, defect)
+    wing, polar, settings = fixed_point_case(kind, a0)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        gpu_gradient("float32", wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                     outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar, tol=1e-13)
+
+
+@pytest.mark.gpu
+def test_gpu_float32_state_very_near_the_ground_gets_a_note_and_no_refusal() -> None:
+    """A correct float32 state at h/c 0.02 is above the float32 floor, so it gets the note.
+
+    The influences of the wing and of its image almost cancel in the matrix.
+    The float32 error of an entry is then large relative to the entry. The
+    wing is rectangular with 10 x 8 panels, at 1 deg. Its gradient passes the
+    float32 gate against the CPU gradient in float64.
+    """
+    from ventorum.sensitivity.viscous import _RESIDUAL_FLOOR_FLOAT32
+
+    wing = LiftingSurface(name="Wing", semi_span=3.5, sections=[
+        WingSection(y_frac=y, chord=1.0, airfoil=LinearAirfoil(a0=5.5)) for y in (0.0, 1.0)])
+    settings = VLMSettings(solver_type="vlm", n_panels=10, n_chord=8, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(1.0), h=0.02)
+    kwargs = {"outputs": ("CL", "CD", "Cm"), "wrt": ("alpha", "h"), "coupling": "v1",
+              "polars": slope_polar(5.1, -1.5), "tol": 1e-10}
+    result = gpu_gradient("float32", wing, condition, settings, **kwargs)
+    omega, limit = backward_error_note(result)
+    assert result.precision_primal == "float32"
+    assert _RESIDUAL_FLOOR_FLOAT32 < omega < limit
+    assert any("above the float32 round-off floor" in note for note in result.notes)
+    reference = gpu_gradient("float64", wing, condition, settings, **kwargs)
+    assert backward_error_note(reference)[0] <= 1e-12
+    for name in kwargs["outputs"]:
+        scale = max(abs(float(reference.jacobian[name][key])) for key in kwargs["wrt"])
+        for key in kwargs["wrt"]:
+            difference = float(result.jacobian[name][key]) - float(reference.jacobian[name][key])
+            assert abs(difference) <= 1e-3 * scale, (name, key)
+
+
+@pytest.mark.gpu
+def test_gpu_float32_refusal_recommends_float64(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The refusal of a float32 state says that the float64 call decides.
+
+    A correct float32 state of a coarse lattice very near the ground can be
+    above the float32 limit. The test lowers the limit to get the message.
+    """
+    from ventorum.sensitivity import viscous
+
+    monkeypatch.setattr(viscous, "_RESIDUAL_LIMIT_FLOAT32", 1e-12)
+    wing, polar, settings = fixed_point_case("tapered", 5.5)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": polar}
+    with pytest.raises(GradientScopeError, match="Repeat the call in float64") as info:
+        gpu_gradient("float32", wing, condition, settings, **kwargs)
+    assert "near the ground" in str(info.value)
+    assert np.isfinite(gpu_gradient("float64", wing, condition, settings, **kwargs).jacobian["CL"]["alpha"])
+
+
+def post_stall_case(n_panels: int, n_chord: int) -> tuple[LiftingSurface, TabulatedAirfoil,
+                                                          VLMSettings, FlightCondition]:
+    """Return (wing, polar, settings, condition) of a post-stall state with fixed control points.
+
+    The swept wing has a twist of 2 deg at the root and of -2 deg at the tip,
+    a dihedral of 4 deg and a flap at 8 deg. The angle of attack is 10 deg.
+    The polar has its lift peak 10 deg above the zero-lift angle of -2 deg,
+    and its table ends at 25 deg. All angles here are in deg. The geometry
+    needs them in rad (also ``WingSection.twist``).
+    """
+    from ventorum.core.datatypes import ControlSurface
+
+    alpha = np.radians(np.linspace(-14.0, 25.0, 157))
+    a = alpha + np.radians(2.0)
+    stall = np.radians(10.0)
+    polar = TabulatedAirfoil(name="P", alpha=alpha,
+                             Cl_data=np.where(a <= stall, 5.5 * a, 5.5 * stall - 1.5 * (a - stall)),
+                             Cd_data=0.01 + 0.005 * a**2, Cm_data=-0.1 - 0.05 * a, Re=1e6)
+    sections = [WingSection(y_frac=y, chord=c, twist=np.radians(twist),
+                            airfoil=LinearAirfoil(a0=5.5, alpha_L0=np.radians(-2.0)))
+                for y, c, twist in ((0.0, 1.0, 2.0), (1.0, 0.6, -2.0))]
+    wing = LiftingSurface(name="Wing", semi_span=4.0, sweep_le=np.radians(15.0),
+                          dihedral=np.radians(4.0), sections=sections)
+    wing.controls = [ControlSurface(name="flap", eta_start=0.1, eta_end=0.5, hinge_x_c=0.7,
+                                    deflection=np.radians(8.0), symmetric=True)]
+    settings = VLMSettings(solver_type="vlm", n_panels=n_panels, n_chord=n_chord,
+                           fixed_control_points=True)
+    return wing, polar, settings, FlightCondition(V_inf=40.0, alpha=np.radians(10.0))
+
+
+def test_post_stall_case_is_inside_its_polar_table() -> None:
+    """The post-stall case of the backward-error tests is a state of a real wing.
+
+    An earlier version of the case gave the twist as 2 rad. The coupling then
+    converged with corrections above 1000 deg and with most strips outside the
+    polar table. The backward error of such a state says nothing about a
+    valid wing.
+    """
+    wing, polar, settings, condition = post_stall_case(12, 4)
+    state: dict = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = solve_viscous(wing, condition, settings, polar, model="vlm", _state=state)
+    assert state["converged"]
+    assert np.any(state["post_stall"])
+    assert not np.any(state["outside"])
+    assert 10.0 < np.degrees(np.max(np.abs(state["delta"]))) < 30.0
+    assert result.totals.CL > 0.6
+
+
+@pytest.mark.gpu
+def test_gpu_float32_post_stall_state_stays_below_the_float32_floor() -> None:
+    """The backward error of a float32 post-stall state is at the round-off, so it gets no note.
+
+    The corrections of the state are above 10 deg on the stalled strips. The
+    size of the corrections does not raise the backward error: the value stays
+    below the float32 floor of 32 u, as for attached flow.
+    """
+    from ventorum.sensitivity.viscous import _RESIDUAL_FLOOR_FLOAT32
+
+    wing, polar, settings, condition = post_stall_case(60, 6)
+    kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": polar}
+    result = gpu_gradient("float32", wing, condition, settings, **kwargs)
+    assert result.precision_primal == "float32"
+    assert any(note.startswith("Post-stall strips") for note in result.notes)
+    assert not any(note.startswith("Table end") for note in result.notes)
+    assert backward_error_note(result)[0] < _RESIDUAL_FLOOR_FLOAT32
+    assert not any("above the float32 round-off floor" in note for note in result.notes)
+    assert np.isfinite(result.jacobian["CL"]["alpha"])
+    result64 = gpu_gradient("float64", wing, condition, settings, **kwargs)
+    assert backward_error_note(result64)[0] <= 1e-13
+
+
+def test_texts_do_not_give_large_corrections_as_a_source_of_round_off() -> None:
+    """No text says that large post-stall corrections raise the float32 backward error.
+
+    The values behind that statement came from a wing with a twist of 2 rad
+    (see test_post_stall_case_is_inside_its_polar_table).
+    """
+    import inspect
+    from pathlib import Path
+
+    from ventorum.sensitivity import viscous
+
+    page = Path(__file__).resolve().parents[1] / "docs" / "theory" / "gradients.md"
+    section = page.read_text(encoding="utf-8").split("### Backward-error check of the V1 state")[1]
+    section = " ".join(section.split("\n### ")[0].split())
+    source = " ".join(inspect.getsource(viscous).replace('"', " ").split())
+    for text in (section, source):
+        assert "very large corrections" not in text
+        assert "8.8e4 deg" not in text
+        assert "4.2e-5" not in text
+        assert "smallest defects overlap" not in text
+
+
+@pytest.mark.parametrize("case", ["fixed_points", "control_point_shift", "lifting_line"])
+def test_backward_error_check_passes_correct_states_with_a_note(case: str) -> None:
+    """Correct float64 states pass the backward-error check at the round-off and give a note."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), h=2.0)
+    if case == "fixed_points":
+        wing, polar, settings = fixed_point_case("swept", 5.5)
+    elif case == "control_point_shift":
+        wing, polar, settings = make_wing(), make_slope_polar(), vlm_settings()
+    else:
+        wing, polar = make_wing(), make_slope_polar()
+        settings = SolverSettings(solver_type="linear", n_panels=12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = vt.gradients(wing, condition, settings, outputs=("CL",), wrt=("alpha",),
+                              coupling="v1", polars=polar, tol=1e-13)
+    omega, limit = backward_error_note(result)
+    assert omega <= 1e-14, (case, omega)
+    assert limit == pytest.approx(1e-6)
+
+
+def test_backward_error_limit_follows_the_primal_precision() -> None:
+    """The refusal limit is 1e-6 in float64 and 2e-5 in float32; the float32 floor is 32 u."""
+    from ventorum.sensitivity.viscous import _RESIDUAL_FLOOR_FLOAT32, _residual_limit
+
+    assert _residual_limit("float64") == 1e-6
+    assert _residual_limit("float32") == 2e-5
+    assert _RESIDUAL_FLOOR_FLOAT32 == pytest.approx(32.0 * 2.0 ** -24, rel=1e-15)
+
+
+def test_float64_note_gives_a_limit_and_no_floor() -> None:
+    """A float64 result gives the limit of the check only. The round-off floor is a float32 level."""
+    wing, polar, settings = fixed_point_case("tapered", 5.5)
+    result = vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                          outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar)
+    note = next(n for n in result.notes if n.startswith("Backward-error check"))
+    assert "(limit 1e-06; " in note
+    assert "floor" not in note
+
+
+def test_pages_say_what_the_backward_error_check_does_not_show() -> None:
+    """Both pages say that the check does not see the section part, and that 1e-6 is a limit."""
+    from pathlib import Path
+
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    theory = (docs / "theory" / "gradients.md").read_text(encoding="utf-8")
+    theory = " ".join(theory.split("### Backward-error check of the V1 state")[1].split("\n### ")[0].split())
+    assert "They do not show an error in the section part of the adjoint" in theory
+    assert "holds for each correction `delta`" in theory
+    assert "a state that does not satisfy the strip relation" in theory
+    assert "1e-6 for a float64 solve" not in theory
+    assert "round-off floor of a correct state follows the precision" not in theory
+    user = " ".join((docs / "user" / "how_to_gradients.md").read_text(encoding="utf-8").split())
+    assert "So the section lift slope of the wing airfoils does not enter the coupling or its gradient." in user
+    trust = user.split("## Trust")[1].split(" ## ")[0]
+    assert "it does not show a wrong polar slope" in trust
+    assert "`check_gradients` tests the whole gradient" in trust
+
+
+@pytest.mark.parametrize("change", ["polar slope", "lift response"])
+def test_backward_error_does_not_show_a_wrong_section_part(
+        change: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wrong polar slope or lift response changes the gradient, but not the backward error.
+
+    The gradient pages state this limit of the check. The lattice equation
+    holds for each correction, so it cannot show an error of the section part.
+    """
+    from ventorum.sensitivity import viscous
+
+    wing, _, settings = fixed_point_case("tapered", 4.0)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": slope_polar(5.5),
+              "tol": 1e-13}
+    correct = vt.gradients(wing, condition, settings, **kwargs)
+    prepare = viscous._prepare_viscous
+    key, factor = {"polar slope": ("m", 1.1), "lift response": ("D", 1.05)}[change]
+
+    def changed(*args: object, **options: object) -> tuple:
+        prep, state = prepare(*args, **options)
+        state[key] = factor * np.asarray(state[key], dtype=float)
+        return prep, state
+
+    monkeypatch.setattr(viscous, "_prepare_viscous", changed)
+    wrong = vt.gradients(wing, condition, settings, **kwargs)
+    a, b = (float(r.jacobian["CL"]["alpha"]) for r in (correct, wrong))
+    # The limit of the comparisons with central differences is 1e-8.
+    assert abs(b - a) > 1e-4 * abs(a)
+    assert backward_error_note(wrong)[0] <= 1e-14
+
+
+@pytest.mark.parametrize("kind, rows_zero", [("rect", True), ("tapered", False),
+                                             ("swept", False), ("flap", False)])
+def test_section_slope_rows_and_the_v1_section_relation_use_two_strip_slopes(
+        kind: str, rows_zero: bool) -> None:
+    """The section slope rows calibrate another strip section than the V1 section relation.
+
+    The rows match the slope a_* of the strip points projected on the strip
+    chord and normal (ventorum.aero.section_slope). The V1 section relation
+    uses the strip section in its section plane, scaled to the strip chord.
+    On a rectangular flat wing both are 2 pi, so the rows at a0 = 2 pi are
+    zero to round-off (the kernel set of the linear algebra library sets the
+    last bit). On tapered, swept and flapped wings a_* differs from 2 pi, so the
+    rows at a0 = 2 pi are not zero, while the V1 section relation of the flat
+    strips gives a_sec = 2 pi.
+    """
+    from ventorum.aero.section_slope import steady_rows
+
+    wing, polar, settings = fixed_point_case(kind, TWO_PI)
+    state: dict = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings, polar,
+                      model="vlm", tol=1e-13, _state=state)
+    assert np.allclose(state["a_sec"], TWO_PI, rtol=1e-12, atol=0.0), kind
+    rows = np.max(np.abs(steady_rows(state["lattice"])))
+    if rows_zero:
+        assert rows <= 1e-15, (kind, rows)
+    else:
+        assert rows > 1e-5, (kind, rows)
 
 
 def test_forward_check_limit_follows_the_primal_precision() -> None:

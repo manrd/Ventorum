@@ -1038,10 +1038,9 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
         The layout. Treat its arrays as read-only.
     """
     from ventorum.aero.loads import LEG_FREE, leg_force_rules
-    from ventorum.aero.system import make_unknown_map, panel_targets
+    from ventorum.aero.system import make_unknown_map
     from ventorum.geometry.lattice import _wake_nodes
 
-    n_p = int(lattice.n_panels)
     panel_strip = np.asarray(lattice.panel_strip, dtype=np.int64)
     collocation = str(lattice.collocation)
     use_sym = bool(symmetric)
@@ -1063,8 +1062,10 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
         "strip_of_unknown": strip_of_unknown,
         "strip_groups": strip_groups,
         "src_group": strip_groups[panel_strip],
-        "tg_u_group": np.asarray(panel_targets(lattice, unknown_panels).group, dtype=np.int64),
-        "tg_p_group": np.asarray(panel_targets(lattice, np.arange(n_p)).group, dtype=np.int64),
+        # The core group of a target is the group of its strip, as in
+        # ventorum.aero.system.panel_targets.
+        "tg_u_group": strip_groups[strip_of_unknown],
+        "tg_p_group": strip_groups[panel_strip],
         "xi": _recover_xi(lattice, aircraft),
     }
     # Per-surface defining edges and global strip edge indices.
@@ -1144,6 +1145,7 @@ def build_reference(
     accum: str = "sequential",
     local_origin: bool = False,
     layout: dict | None = None,
+    section_rows: bool | None = None,
 ) -> tuple[TorchReference, dict]:
     """Build the torch reference model and the base input values.
 
@@ -1158,6 +1160,16 @@ def build_reference(
     layout, or None, makes a new one. A layout is a snapshot of these
     objects: do not use it after an edit of one of them (the gradient
     functions make it and use it in one call).
+
+    The control points of the reference copy follow the rule of the
+    lattice: the fixed control points (three quarters of each panel) when
+    ``lattice.fixed_control_points`` is True, else the control-point shift
+    ``CLAF = a0 / (2 pi)``. *section_rows* sets whether the vortex-lattice
+    system also has the section slope rows of the fixed control points
+    (:mod:`ventorum.aero.section_slope`). None (the default) adds them when
+    the lattice has fixed control points, as the inviscid solve does. The
+    V1 coupling assembles the raw influence matrix at the fixed control
+    points, without these rows, so its gradient passes False.
     """
     import torch
 
@@ -1199,7 +1211,10 @@ def build_reference(
         "device": torch.device(device),
         "dtype": dtype,
         "collocation": collocation,
+        # The control-point rule of the lattice and, separately, the section
+        # slope rows of the system (see the docstring).
         "fixed_control_points": lattice.fixed_control_points,
+        "section_rows": bool(lattice.fixed_control_points if section_rows is None else section_rows),
         "axes": axes,
         "n_strips": n_s,
         "n_panels": n_p,
@@ -2689,8 +2704,11 @@ def gradients(
         depend on beta. With body rates the correction column uses the local
         strip onset, so the ``"reference"`` gradient includes the rotation centre
         (the moment reference point). The 3D panel solver is refused too. A
-        vortex lattice with ``fixed_control_points=True`` and a section lift
-        slope other than 2 pi is refused.
+        vortex lattice with ``fixed_control_points=True`` gives the gradient
+        for every section lift slope: the coupling and the reference copy keep
+        the fixed control points (three quarters of each panel) without the
+        section slope rows (the modified alpha method, see the theory page of
+        the V1 coupling).
     polars : object, optional
         Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
         Used only with ``coupling='v1'``; a non-None value without a coupling raises
@@ -2717,6 +2735,11 @@ def gradients(
     ValueError
         For an unknown output or input name, a refused configuration, a
         non-finite input, or a V1 coupling keyword given without a coupling.
+        With ``coupling="v1"`` also
+        :class:`~ventorum.sensitivity.errors.GradientScopeError` (a
+        ``ValueError``) when the production state does not solve the
+        lattice system of the reference copy (the backward-error check of
+        the V1 state).
     RuntimeError
         When the reference copy differs from the production result above
         the tolerance: the gradient would not match the reported result.

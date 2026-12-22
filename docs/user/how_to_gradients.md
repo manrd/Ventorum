@@ -346,11 +346,13 @@ reference point). The solver types map as in `solve_viscous`: `"vlm"` uses the v
 lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
 coupling does not use the nonlinear section law). The 3D panel solver
 (`"panel3d"`) raises `GradientScopeError`: its coupling has no adjoint in this
-stage. A vortex lattice with `fixed_control_points=True` and a section lift
-slope other than 2 pi raises `GradientScopeError`: the coupling assembles the
-raw influence matrix, while the fixed-point reference model recomputes the
-control points from the section slope. With the default slope of 2 pi the
-gradient is available. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`,
+stage. A vortex lattice with `fixed_control_points=True` gives the gradient for
+every section lift slope: the coupling keeps the control points at three
+quarters of each panel without the section slope rows of the inviscid solve
+(the modified alpha method: the section polar supplies the lift law, see
+[Viscous alpha correction](../theory/viscous_alpha_correction.md)), and the
+gradient differentiates the same matrix. So the section lift slope of the wing
+airfoils does not enter the coupling or its gradient. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`,
 `"phi"` and the body rates raise `GradientScopeError` with the reason in this
 stage.
 `decambering="two_variable"`, `"moment_only"` and `"fixed_lift"` are refused too.
@@ -431,11 +433,23 @@ in use in `check["rtol"]`.
 ## Trust
 
 This section describes the inviscid gradients. The V1 viscous coupling
-gradients use their own checks described in the V1 section above: the V1 path
-checks only the forward output difference (limit 1e-8 in float64 and 1e-4 in
-float32) and the conditioning of the coupling Jacobian (a singular Jacobian is
-refused and an ill-conditioned one gives a note). It does not run the
-circulation backward-error check below.
+gradients use their own checks: the V1 path checks the forward output
+difference (limit 1e-8 in float64 and 1e-4 in float32), the conditioning of
+the coupling Jacobian (a singular Jacobian is refused and an ill-conditioned
+one gives a note) and the backward error of its production state in the
+lattice system of the reference copy. The check also uses the response of the
+production solve to one equal correction of all strips. So it also shows a wrong
+matrix where the circulation is zero (a wing at zero lift, or a fin at zero
+sideslip). Above 1e-6 (float64 production solve)
+or 2e-5 (float32 GPU production solve) that backward error raises
+`GradientScopeError`, and the notes give its value. The check tests the lattice
+system only: it does not show a wrong polar slope or another error in the
+section part of the adjoint, because each correction gives a solution of the
+lattice system. It also does not show a coupling with a large tolerance `tol`.
+`check_gradients` tests the whole gradient. A float32 state above the
+float32 round-off floor (1.9e-6) gets a note: repeat in float64
+(`ventorum.gpu.set_precision("float64")` or the CPU) for the strict check.
+The V1 path does not run the circulation checks below.
 
 The reference copy also gives the output values. `forward_mismatch` reports the largest
 relative difference to the production result. Above 1e-10 (when the gradients and the

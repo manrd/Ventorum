@@ -23,6 +23,22 @@ relation and the right-hand-side column of the correction have a long
 analytic chain, so their derivatives are central differences of the
 production functions on the perturbed lattice with the same solver.
 
+The reference copy is built from the production lattice, so it has the
+control points of the coupling. With ``fixed_control_points=True`` the
+vortex-lattice coupling keeps the control points at three quarters of each
+panel and assembles the raw influence matrix, without the section slope rows
+of the inviscid fixed-point solve: a clean strip of the lattice has the
+section lift slope 2 pi, and the section polar supplies the lift law
+through the correction. This is the modified alpha method (Proulx-Cabana
+et al. 2022, section 2.7; Gallay and Laurendeau 2015). The reference copy
+then has no section slope rows either. Each gradient call checks that the
+production state solves the lattice system ``R1 = 0`` of the reference
+copy, and that the production response to one equal correction of all
+strips solves the same system: the componentwise backward errors (Oettli
+and Prager 1964; Higham 2002, theorem 7.3) must be below the limit of
+:func:`_residual_limit` (1e-6 for a float64 production solve and 2e-5 for a
+float32 one).
+
 References
 ----------
 * J. R. R. A. Martins and J. T. Hwang, "Review and unification of methods
@@ -30,6 +46,18 @@ References
   AIAA Journal 51(11), 2013, pp. 2582-2599.
 * J. R. R. A. Martins and A. Ning, "Engineering Design Optimization",
   Cambridge University Press, 2021, ch. 6.
+* V. Proulx-Cabana, M. T. Nguyen, S. Prothin, G. Michon and E. Laurendeau,
+  "A Hybrid Non-Linear Unsteady Vortex Lattice-Vortex Particle Method for
+  Rotor Blades Aerodynamic Simulations", Fluids 7(2), 81, 2022,
+  sections 2.1 and 2.7.
+* S. Gallay and E. Laurendeau, "Nonlinear Generalized Lifting-Line Coupling
+  Algorithms for Pre/Poststall Flows", AIAA Journal 53(7), 2015,
+  pp. 1784-1792.
+* W. Oettli and W. Prager, "Compatibility of approximate solution of linear
+  equations with given error bounds for coefficients and right-hand sides",
+  Numerische Mathematik 6, 1964, pp. 405-409.
+* N. J. Higham, "Accuracy and Stability of Numerical Algorithms", 2nd ed.,
+  SIAM, 2002, theorem 7.3.
 """
 
 from __future__ import annotations
@@ -41,9 +69,13 @@ import numpy as np
 
 from ventorum.core.datatypes import TabulatedAirfoil
 from ventorum.sensitivity.adjoint import (
+    _FLOAT64_CHECK_ULPS,
+    _RESIDUAL_TOL_FLOAT64,
+    _U_FLOAT32,
     GradientResult,
     _adjoint_use_symmetry,
     _airfoil_tables,
+    _backward_error,
     _gradient_device,
     _pack_jacobian,
     _production_values,
@@ -88,6 +120,119 @@ _FORWARD_TOL = 1e-8
 # (GPU pipelines): the reference copy runs in float64, so its outputs differ
 # from the float32 production values by the float32 round-off.
 _FORWARD_TOL_FLOAT32 = 1e-4
+
+
+# Refusal limit [-] of the backward-error check for a float32 production solve
+# (see _residual_limit).
+_RESIDUAL_LIMIT_FLOAT32 = 2e-5
+
+# Round-off floor [-] of the backward error of a correct float32 state. A
+# float32 production solve (GPU pipelines) refines its solution with float64
+# residuals against its matrix of float32 entries
+# (ventorum.gpu.viscous_lattice). By the theorem of Oettli and Prager (1964;
+# Higham 2002, theorem 7.3), the backward error of a correct state is then not
+# larger than the relative error of one float32 entry. When the terms of the
+# entry do not cancel, this error is 32 u = 1.9e-6 (u = 2^-24), as in the
+# float64 check of the inviscid gradients
+# (ventorum.sensitivity.adjoint._float64_check_limit). Very near the ground the
+# terms of the wing and of its image almost cancel, and a correct state can be
+# above this level. The result then has a note.
+_RESIDUAL_FLOOR_FLOAT32 = _FLOAT64_CHECK_ULPS * _U_FLOAT32
+
+
+def _residual_limit(precision_primal: str) -> float:
+    """Return the refusal limit [-] of the backward-error check of the V1 state.
+
+    The check (:func:`_coupling_backward_errors`) runs in float64, the
+    precision of the V1 adjoint. By the theorem of Oettli and Prager (1964;
+    Higham 2002, theorem 7.3), the backward error of a correct production
+    state is not larger than the componentwise relative difference between
+    the production data and the float64 data of the reference copy, plus the
+    residual of the production solve.
+
+    * A float64 production solve (CPU or GPU): the limit is 1e-6, the limit
+      of the float64 check of the inviscid gradients
+      (``_RESIDUAL_TOL_FLOAT64``). It is not a round-off level: a correct
+      state is at the float64 round-off, far below the limit.
+    * A float32 production solve (GPU pipelines): the limit is 2e-5. Above
+      its round-off floor (``_RESIDUAL_FLOOR_FLOAT32``, 32 u = 1.9e-6) the
+      result has a note.
+
+    The float32 limit is between two measured values. The largest backward
+    error of a correct state is that of a lattice with 8 chordwise rows at
+    h/c 0.02. The smallest backward error of a defect is that of the section
+    slope rows at a0 = 2 pi. ``validation/v1_backward_error.py`` measures
+    both values, writes them into the theory manual ("Backward-error check
+    of the V1 state") and stops with an error when the limit does not
+    separate them. A correct state of a lattice with only 2 or 4 chordwise
+    rows at h/c 0.02 can be above the limit. The error message of a float32
+    state therefore recommends to repeat the call in float64.
+
+    References
+    ----------
+    W. Oettli and W. Prager, "Compatibility of approximate solution of linear
+    equations with given error bounds for coefficients and right-hand
+    sides", Numerische Mathematik 6, 1964, pp. 405-409. N. J. Higham,
+    Accuracy and Stability of Numerical Algorithms, 2nd ed., SIAM, 2002,
+    theorem 7.3.
+    """
+    if precision_primal == "float64":
+        return _RESIDUAL_TOL_FLOAT64
+    return _RESIDUAL_LIMIT_FLOAT32
+
+
+def _coupling_backward_errors(model: Any, A: Any, rhs: Any, g: Any, B: Any, delta: Any,
+                              G: Any) -> tuple[float, float]:
+    """Return the componentwise backward errors [-] of the production state and of its response.
+
+    The lattice part of the coupling is ``A g = rhs + B delta``: the matrix
+    *A* and the right-hand side *rhs* [m/s] of the reference copy, the
+    production circulation *g* per unknown [m^2/s], the correction column
+    *B* [m/s] and the converged corrections *delta* [rad]. The backward error
+    of Oettli and Prager (see :func:`ventorum.sensitivity.adjoint._backward_error`)
+    of the state is
+
+        omega = max_i |A g - rhs - B delta|_i / (|A| |g| + f)_i
+
+    with ``f_i = max(|rhs + B delta|_i, t_i + (|B| |delta|)_i)``, where
+    ``t_i`` is the magnitude of the onset terms of row ``i`` before they
+    cancel (``model.b["_rhs_terms"]`` of the last forward pass) and
+    ``|B| |delta|`` the magnitude of the correction terms.
+
+    An error of column ``j`` of *A* has the factor ``g_j`` in this value. So
+    the state does not show a wrong column whose circulation is zero (a wing
+    at zero lift, or a fin at zero sideslip), but the gradient uses that
+    column. The second value is the backward error of the response *G*
+    [m^2/s per rad] of the production solve to one equal correction of all
+    strips. It uses the system ``A (G 1) = B 1``, with 1 the vector of ones.
+    This correction loads all strips. The check does not use the columns of
+    ``A G = B`` one by one: very near the ground the float32 round-off of a
+    single column is larger than a small defect.
+
+    The two values test the matrix *A*, the right-hand side *rhs* and the
+    correction column *B* at the solution. They do not test the section part
+    of the adjoint: the lattice part holds for each correction *delta*, so a
+    wrong polar slope or a wrong derivative of *B* leaves both values at the
+    round-off.
+
+    Returns
+    -------
+    state : float
+        Backward error of the production state [-].
+    response : float
+        Backward error of the response to one equal correction [-].
+    """
+    import torch
+
+    with torch.no_grad():
+        total = rhs + B @ delta
+        terms = torch.abs(B) @ torch.abs(delta)
+        onset = model.b.get("_rhs_terms")
+        if onset is not None and tuple(onset.shape) == tuple(terms.shape):
+            terms = terms + torch.abs(onset).to(dtype=terms.dtype, device=terms.device)
+        state = _backward_error(A, total, g, terms)
+        response = _backward_error(A, B.sum(dim=1), G.sum(dim=1))
+    return state, response
 
 
 def viscous_gradients(
@@ -136,6 +281,18 @@ def viscous_gradients(
     GradientResult
         Values, jacobian, precisions, path of the partials, solve counts,
         symmetry flag and the validity notes.
+
+    Raises
+    ------
+    GradientScopeError
+        For a refused input, decambering mode, solver or polar, a state that
+        did not converge, a singular coupling Jacobian, or a production state
+        (or its response to one equal correction of all strips) that does not
+        solve the lattice system of the reference copy (the componentwise
+        backward error is above :func:`_residual_limit`).
+    RuntimeError
+        When the loads of the reference copy differ from the production
+        result above the forward limit.
     """
     prep, state = _prepare_viscous(
         geometry, condition, settings, polars, axes, wrt, outputs, method,
@@ -188,41 +345,6 @@ def _varying_polar_axes(polars: Any) -> tuple[bool, bool]:
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
     return re_varies, height_varies
-
-
-def _refuse_fixed_control_points(lattice: Any) -> None:
-    """Refuse fixed control points with a section lift slope other than 2 pi.
-
-    The coupling assembles the raw influence matrix (``fixed_control_points``
-    False) even when the production lattice keeps the fixed points. For the
-    default section slope of 2 pi the fixed control points are the raw control
-    points and the reference model matches the production matrix. For another
-    slope the fixed-point reference model recomputes the control points from
-    the section slope (``CLAF = a0 / (2 pi)``), while the production matrix
-    keeps the fixed points: the two matrices differ and the adjoint would be
-    wrong. The call refuses this case until the coupling formulation is
-    decided.
-    """
-    if not getattr(lattice, "fixed_control_points", False):
-        return
-    a0 = np.asarray(lattice.a0, dtype=float)
-    ratio = a0 / (2.0 * np.pi)
-    if np.all(np.abs(ratio - 1.0) <= 1e-12):
-        return
-    low, high = float(np.min(ratio)), float(np.max(ratio))
-    low_dev, high_dev = low - 1.0, high - 1.0
-    if low_dev == high_dev:
-        deviation = f"the deviation a0/(2 pi) minus 1 is {low_dev:.6g}"
-    else:
-        deviation = (f"the deviation a0/(2 pi) minus 1 is from {low_dev:.6g} to "
-                     f"{high_dev:.6g}")
-    raise GradientScopeError(
-        "The V1 adjoint does not support fixed_control_points=True with a section lift slope "
-        f"other than 2 pi ({deviation}): the "
-        "coupling assembles the raw influence matrix "
-        "while the fixed-point reference model recomputes the control points from the section "
-        "slope, so the adjoint would not be the derivative of the production matrix. Use "
-        "fixed_control_points=False or a section slope of 2 pi.")
 
 
 def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ...]) -> None:
@@ -389,8 +511,6 @@ def _prepare_viscous(
             "the coupling equations is not defined. Change the case (for example the angle of "
             "attack) or the settings (max_iter, tol).")
     lattice = state["lattice"]
-    _refuse_fixed_control_points(lattice)
-    assembly = state["assembly_lattice"]
     loads_lattice = state["loads_lattice"]
     production_symmetric = bool(result.symmetry_used)
     surfaces_symmetric = all(bool(sl.is_symmetric) for sl in lattice.surfaces)
@@ -418,7 +538,6 @@ def _prepare_viscous(
                 "that does not solve the coupling equations is not defined.")
         lattice = state["lattice"]
         loads_lattice = state["loads_lattice"]
-        assembly = state["assembly_lattice"]
         n_solves += 1
     _refuse_ground_height_inputs(state, condition, wrt)
     device = _gradient_device(result)
@@ -429,9 +548,15 @@ def _prepare_viscous(
     dispatch = result.details.get("dispatch") or {}
     precision_primal = str(dispatch.get("precision") or result.details.get("precision")
                            or "float64")
-    layout = _reference_layout(ac, st_ref, assembly, symmetric)
-    ref_model, base = build_reference(ac, condition, st_ref, assembly, axes, device, precision,
-                                      symmetric, layout=layout)
+    # The reference copy is built from the production lattice, so it keeps the
+    # control points of the coupling: the fixed points (three quarters of each
+    # panel) when the lattice has them, else the control-point shift. The
+    # coupling assembles the raw influence matrix at these points on the CPU
+    # and the GPU, without the section slope rows of the inviscid fixed-point
+    # solve: the section polar supplies the lift law.
+    layout = _reference_layout(ac, st_ref, lattice, symmetric)
+    ref_model, base = build_reference(ac, condition, st_ref, lattice, axes, device, precision,
+                                      symmetric, layout=layout, section_rows=False)
     # The polar reads of the coupling: the airfoils of the load lattice.
     dtype = _torch_dtype(precision)
     tables, lin = _airfoil_tables(loads_lattice, state["umap"].unknown_panels, device, dtype)
@@ -574,6 +699,33 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     # R1: the lattice residual with the correction column (two columns in
     # the two-variable mode: the lift and the camber mode).
     R1 = A @ g_var - rhs - B_t @ delta_var
+    # The production state must solve R1 = 0 of the reference copy. The
+    # forward check cannot see a wrong matrix of the copy, because the loads
+    # of the copy come from the production circulation. The response to one
+    # equal correction shows a wrong column whose circulation is zero.
+    G = torch.as_tensor(np.ascontiguousarray(G_np), dtype=dtype, device=dev)
+    state_error, response_error = _coupling_backward_errors(
+        model, A_det, rhs.detach(), g_var.detach(), B_t.detach(), delta_var.detach(), G)
+    # The larger value. A value that is not a number stays not a number.
+    omega = float(np.max([state_error, response_error]))
+    limit = _residual_limit(prep["precision_primal"])
+    parts = f"{state_error:.2e} for the state and {response_error:.2e} for the response"
+    if prep["precision_primal"] == "float64":
+        advice = "Use central differences of solve_viscous."
+    else:
+        advice = ("A correct float32 state of a coarse lattice very near the ground can also be above "
+                  "the limit. Repeat the call in float64 (ventorum.gpu.set_precision('float64') or the "
+                  "CPU): its limit of 1e-6 shows if the reference copy is wrong.")
+    if not np.isfinite(omega) or omega > limit:
+        raise GradientScopeError(
+            "The production V1 state does not solve the lattice system of the reference copy "
+            "of the gradient, or its response to one equal correction of all strips does not: the "
+            f"componentwise backward error is {omega:.3g} (limit {limit:.3g} for a "
+            f"{prep['precision_primal']} production solve; {parts}). "
+            "Either the reference copy does not have the matrix or the right-hand side of the "
+            "coupling, or the production solve did not solve its lattice system to the round-off "
+            "of its precision (see the refinement note of a float32 GPU solve). The adjoint would "
+            f"not be the derivative of the reported result. {advice}")
     # R2: the strip residual, linearized at the converged state (the same
     # derivatives as the residual of the coupling).
     R2 = cl_inv - m0 * alpha_v + cl_offset
@@ -591,7 +743,6 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
 
     leaves = [v for v in t.values() if isinstance(v, torch.Tensor) and v.is_leaf and v.requires_grad]
     extra = [a_sec_t, alpha0_t, alpha0_ta_t, B_t]
-    G = torch.as_tensor(np.ascontiguousarray(G_np), dtype=dtype, device=dev)
     jacobian: dict = {}
     # One pass per output for the right-hand sides, then one transposed
     # lattice solve for all outputs (one right-hand side each).
@@ -633,6 +784,19 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     prep["forward_mismatch"] = _forward_difference(prep, outputs_t, outputs)
     notes = _validity_notes(state, rcond, two_variable, prep["precision_primal"],
                             prep["device"])
+    single = prep["precision_primal"] != "float64"
+    floor_text = f"; float32 round-off floor {_RESIDUAL_FLOOR_FLOAT32:.2g}" if single else ""
+    notes.append(
+        "Backward-error check: the production state and its response to one equal correction of "
+        "all strips solve the lattice system of the reference copy with the componentwise "
+        f"backward error {omega:.2e} (limit {limit:.2g}{floor_text}; {parts}).")
+    if single and omega > _RESIDUAL_FLOOR_FLOAT32:
+        notes.append(
+            f"The backward error {omega:.2e} of the float32 production state is above the float32 "
+            f"round-off floor {_RESIDUAL_FLOOR_FLOAT32:.2g}. The float32 round-off of a lattice very near the ground "
+            "or with a very high sweep can reach this level, and so does a reference copy that "
+            "differs from the coupling matrix by this relative amount. For the strict check "
+            "(limit 1e-6), repeat in float64 (ventorum.gpu.set_precision('float64') or the CPU).")
     notes.append(
         f"One gradient call: {int(prep['n_solves'])} V1 solve(s), {section_diff.builds} lattice "
         f"build(s) for the leaf differences, 1 transposed lattice solve with {len(outputs)} "

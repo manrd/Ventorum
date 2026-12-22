@@ -184,7 +184,7 @@ def _bound_forces(result: SolverResult, panels: np.ndarray) -> tuple[np.ndarray,
     else:
         umap = UnknownMap(unknown_panels=np.arange(n), panel_column=np.arange(n), symmetric=False)
         src = build_sources(lattice, wake_dir, umap, d.get("ground"))
-        v = induced_velocity(P, src, gamma, panel_targets(lattice, panels))
+        v = induced_velocity(P, src, gamma, panel_targets(lattice, panels, section_rows=False))
     U = float(cond.V_inf) * freestream_direction(cond.alpha, cond.beta)[None, :]
     w_rot = rotation_velocity(cond, P, d.get("ref_point"))
     if w_rot is not None:
