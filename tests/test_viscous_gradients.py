@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import platform
 import types
 import warnings
 
@@ -465,14 +466,19 @@ _GRADIENT_PIN_PLATFORM = {
     "blas": "scipy-openblas 0.3.34.0.0", "isa": "avx2",
 }
 
-#: Library facts of the pinned no-rate V1 gradients that the platform key does
-#: not hold. ``openblas_core`` is the kernel set that OpenBLAS selects for the
-#: CPU (another CPU family, for example an AMD CPU, gets another core type),
-#: and ``torch`` is the PyTorch minor version: the adjoint solves run in
-#: PyTorch, with the MKL build of PyTorch. On this platform the OpenBLAS core
-#: type Sandybridge instead of Haswell changes 10 of the 28 values, and MKL
-#: with SSE4.2 instructions instead of AVX2 changes 5 of them.
-_GRADIENT_PIN_LIBRARIES = {"openblas_core": "Haswell", "torch": "2.6"}
+#: Library and CPU facts of the pinned no-rate V1 gradients that the platform
+#: key does not hold:
+#:
+#: * ``openblas_core``: the kernel set that OpenBLAS selects for the CPU
+#:   (``OPENBLAS_CORETYPE`` can force another one). The core type Sandybridge
+#:   instead of Haswell changes 10 of the 28 values on this platform.
+#: * ``torch``: the PyTorch minor version. The adjoint solves run in PyTorch,
+#:   with the MKL build of PyTorch. MKL with SSE4.2 instructions instead of
+#:   AVX2 changes 5 of the 28 values on this platform.
+#: * ``cpu_vendor``: MKL selects its code path for the CPU, and the pinned
+#:   bits come from an Intel CPU. OpenBLAS also selects the core type Haswell
+#:   for an AMD Zen 2 CPU, so the core type does not show the vendor.
+_GRADIENT_PIN_FACTS = {"openblas_core": "Haswell", "torch": "2.6", "cpu_vendor": "GenuineIntel"}
 
 #: Environment variables that force another MKL code path than the one MKL
 #: selects for the CPU. The pinned bits need the selected path.
@@ -487,9 +493,9 @@ _MKL_PATH_VARIABLES = ("MKL_ENABLE_INSTRUCTIONS", "MKL_CBWR", "MKL_DEBUG_CPU_TYP
 _GRADIENT_PIN_THREADS = (2, 3, 4)
 
 #: Relative tolerance of the pinned no-rate V1 gradients [-] away from the
-#: recording conditions (another platform, other library facts or another
-#: PyTorch thread count). The measured largest changes against the pinned
-#: values are:
+#: recording conditions (another platform, other library or CPU facts, or
+#: another PyTorch thread count). The measured largest changes against the
+#: pinned values are:
 #:
 #: * 1 PyTorch thread: 3.9e-15 (21 ulp of dCn/dalpha = 1.2e-3, a small
 #:   derivative; three other values change by 1 or 2 ulp);
@@ -499,31 +505,35 @@ _GRADIENT_PIN_THREADS = (2, 3, 4)
 #:   with SSE4.2 instructions, Numba for a generic CPU, PyTorch without AVX,
 #:   also with the FMA3 paths of the C math library and of NumPy off) with 1,
 #:   2 and 4 threads: 2.8e-15 (15 ulp of dCn/dalpha);
-#: * a second Windows machine with an AMD CPU: 1 ulp of dCL/dbeta (only the
-#:   first value that changed is known).
+#: * a second Windows machine (AMD Zen 2 CPU, another OpenBLAS build,
+#:   PyTorch 2.15) with 1, 2 and 4 threads: 5.7e-15 (31 ulp of dCn/dalpha;
+#:   8 or 9 values change).
 #:
-#: Five times the largest measured change is 2e-14. The emulation keeps the
-#: compiler, the C math library and the PyTorch build of this platform, and
-#: the CI runners (Linux and Windows, another PyTorch build) change them too.
-#: Thus the bound has a larger margin: 1e-13, 25 times the largest measured
-#: change and the bound of the free-air V2 pins on another platform
-#: (``tests/test_strip_ibl.py``). A changed method stays above the bound: a
-#: ten times larger step of the section differences (1e-5 instead of 1e-6)
-#: changes 10 of the 28 values by 3.0e-14 to 5.5e-11, and 9 of them by more
-#: than 1e-13. The four values that are zero by construction (the moment
-#: about an axis does not change with the reference coordinate along that
-#: axis) are exact zeros in all these runs, so the bound keeps them exact.
+#: Five times the largest measured change is 2.9e-14. All these runs keep
+#: the compiler and the C math library of Windows, and the Linux CI runners
+#: change them too. Thus the bound has a larger margin: 1e-13, 17 times the
+#: largest measured change and the bound of the free-air V2 pins on another
+#: platform (``tests/test_strip_ibl.py``). A changed method stays above the
+#: bound: a ten times larger step of the section differences (1e-5 instead
+#: of 1e-6) changes 10 of the 28 values by 3.0e-14 to 5.5e-11, and 9 of them
+#: by more than 1e-13. The four values that are zero by construction (the
+#: moment about an axis does not change with the reference coordinate along
+#: that axis) are exact zeros in all these runs, so the bound keeps them
+#: exact.
 GRADIENT_PIN_RTOL = 1e-13
 
 
-def _gradient_pin_libraries() -> dict[str, str]:
-    """Return the OpenBLAS core types and the PyTorch minor version of this process."""
+def _gradient_pin_facts() -> dict[str, str]:
+    """Return the OpenBLAS core types, the PyTorch minor version and the CPU vendor of this process."""
     import torch
     from threadpoolctl import threadpool_info
 
     cores = sorted({str(info.get("architecture")) for info in threadpool_info()
                     if info.get("internal_api") == "openblas"})
-    return {"openblas_core": ",".join(cores), "torch": ".".join(torch.__version__.split(".")[:2])}
+    processor = platform.processor()
+    vendor = next((name for name in ("GenuineIntel", "AuthenticAMD") if name in processor), "other")
+    return {"openblas_core": ",".join(cores), "torch": ".".join(torch.__version__.split(".")[:2]),
+            "cpu_vendor": vendor}
 
 
 def _gradient_pin_is_exact() -> bool:
@@ -531,7 +541,7 @@ def _gradient_pin_is_exact() -> bool:
     import torch
 
     return (on_recording_platform(_GRADIENT_PIN_PLATFORM)
-            and _gradient_pin_libraries() == _GRADIENT_PIN_LIBRARIES
+            and _gradient_pin_facts() == _GRADIENT_PIN_FACTS
             and not any(os.environ.get(name) for name in _MKL_PATH_VARIABLES)
             and torch.get_num_threads() in _GRADIENT_PIN_THREADS)
 
@@ -546,8 +556,8 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
     same.
 
     The values are the same bits under the recording conditions: the platform
-    key ``_GRADIENT_PIN_PLATFORM``, the library facts
-    ``_GRADIENT_PIN_LIBRARIES`` and a PyTorch thread count in
+    key ``_GRADIENT_PIN_PLATFORM``, the library and CPU facts
+    ``_GRADIENT_PIN_FACTS`` and a PyTorch thread count in
     ``_GRADIENT_PIN_THREADS``. Elsewhere the last bits change with the CPU,
     the libraries and the thread count, and the values must agree to the
     measured bound ``GRADIENT_PIN_RTOL``.
