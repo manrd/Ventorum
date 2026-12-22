@@ -332,6 +332,63 @@ def test_airfoil_polar_reports_the_two_solution_note(monkeypatch):
     assert any("two converged solutions" in w for w in result["warnings"]), result["warnings"]
 
 
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_airfoil_polar_gives_the_higher_lift_solution_of_a_pair(monkeypatch, sign):
+    """The tool gives all values of the solution with the higher lift and says so.
+
+    Angle 1 keeps the higher solution already, angle 2 has it as the second
+    solution, angle 3 has no pair. With hysteresis the values stay those of
+    the first pass.
+    """
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    def row(cl, xtr):
+        return {"Cl": sign * cl, "Cd": 0.01 + cl / 100, "Cm": -sign * cl / 10, "transition_positions": (xtr, 1.0)}
+
+    pairs = [(row(1.2, 0.1), row(1.1, 0.2)), (row(1.1, 0.2), row(1.2, 0.1)), (row(0.5, 0.4), None)]
+
+    def solve(shape, angles, re, **kwargs):
+        rows = [p for p, _ in pairs]
+        details = [{} if o is None else {"two_solutions": {"primary": p, "other": o}} for p, o in pairs]
+        return SimpleNamespace(alpha=angles, converged=[True] * 3, reason=["converged"] * 3, details=details,
+                               **{key: [r[key] for r in rows] for key in ("Cl", "Cd", "Cm", "transition_positions")})
+
+    monkeypatch.setattr(viscous, "solve_viscous", solve)
+    call = {"section": "0012", "Re": 1e6, "alphas_deg": [4.0, 6.0, 8.0]}
+    result = call_tool("ventorum_airfoil_polar", call)
+    assert result["status"] == "success", result
+    assert result["Cl"] == pytest.approx([sign * 1.2, sign * 1.2, sign * 0.5])
+    assert result["Cd"] == pytest.approx([0.022, 0.022, 0.015])
+    assert result["Cm"] == pytest.approx([-sign * 0.12, -sign * 0.12, -sign * 0.05])
+    assert result["transition_positions"] == [[0.1, 1.0], [0.1, 1.0], [0.4, 1.0]]
+    named = [w for w in result["warnings"] if "higher lift" in w]
+    assert len(named) == 1 and "alpha = 6 deg" in named[0]
+    both = call_tool("ventorum_airfoil_polar", {**call, "hysteresis": True})
+    assert both["Cl"] == pytest.approx([sign * 1.2, sign * 1.1, sign * 0.5])
+    assert not any("higher lift" in w for w in both["warnings"])
+
+
+def test_airfoil_polar_reports_a_stopped_two_solution_check(monkeypatch):
+    """The agent airfoil tool reports an angle whose two-solution check stopped before its last route."""
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    note = (f"{viscous.TWO_SOLUTION_STOPPED_NOTE}: the check stopped at the warm start from 4 deg: its work limit of "
+            "1000 Newton iterations was used up")
+
+    def solve(shape, angles, re, **kwargs):
+        return SimpleNamespace(alpha=angles, Cl=[0.2], Cd=[0.01], Cm=[0.0], converged=[True],
+                               transition_positions=[(0.5, 0.5)], reason=[f"converged; {note}"])
+
+    monkeypatch.setattr(viscous, "solve_viscous", solve)
+    result = call_tool("ventorum_airfoil_polar", {"section": "0012", "Re": 1e6, "alphas_deg": [8.0]})
+    assert result["status"] == "success", result
+    assert result["warnings"] == [f"solve_viscous: alpha = 8 deg: {note}."]
+
+
 def test_airfoil_polar_keeps_low_reynolds_warning_for_converged_angles():
     """The payload gives the low chord Reynolds number warning at each angle."""
     with pytest.warns(UserWarning, match="chord Re = 30000"):
@@ -697,7 +754,7 @@ def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
     # repeats the order of _check_airfoil_work.
     before = math.ceil((3 * viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
                        * tools._lu_work(size))
-    sharp = math.ceil((3 * viscous.WORK_BUDGET + 3 * min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
+    sharp = math.ceil((5 * viscous.WORK_BUDGET + 5 * min(warm, viscous.WORK_BUDGET)) * (1 + vii.LM_TRIALS)
                       * tools._lu_work(size))
     assert sharp > before
     monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", before)
@@ -710,6 +767,89 @@ def test_airfoil_work_counts_the_two_solution_check(monkeypatch):
     refused = call_tool("ventorum_airfoil_polar", {"section": closed, "Re": 1e6, "alphas_deg": [0.0]})
     assert refused["error"]["type"] == "invalid_input"
     assert str(sharp) in refused["error"]["message"]
+
+
+def _closed_section(code="0012", n_points=161):
+    """Return the coordinate text of a section with a closed sharp trailing edge."""
+    return "\n".join(f"{x:.10f} {y:.10f}" for x, y in airfoil(code, n_points=n_points, closed_te=True).coords)
+
+
+def test_airfoil_polar_reserves_the_two_solution_check_only_where_it_runs(monkeypatch):
+    """The tool gives a checked closed sharp edge the tolerance of the check, and no other call.
+
+    The solver refuses the check at the usual tolerance of the tool. The work estimate reserves the
+    check exactly for the calls whose tolerance lets it run, and the result states the tolerance.
+    """
+    from ventorum.agent import tools
+    from ventorum.panel2d import viscous
+
+    calls = _recording_solver(monkeypatch)
+    reserved = []
+    estimate = tools._check_airfoil_work
+
+    def spy(*args, **kwargs):
+        reserved.append(kwargs["sharp"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "_check_airfoil_work", spy)
+    assert viscous.two_solution_check_allowed(tools.AIRFOIL_V2D_CHECK_TOL)
+    assert not viscous.two_solution_check_allowed(tools.AIRFOIL_V2D_TOL)
+    closed = _closed_section()
+    flap = {"x_hinge": 0.75, "deflection_deg": 5.0}
+    for args, checked in (({"section": closed}, True), ({"section": closed, "flap": flap}, True),
+                          ({"section": closed, "h_c": 1.0}, True),
+                          ({"section": closed, "check_two_solutions": False}, False),
+                          ({"section": "0012"}, False), ({"section": "0012", "flap": flap}, False)):
+        reserved.clear()
+        res = call_tool("ventorum_airfoil_polar", {"Re": 1e6, "alphas_deg": [0.0, 4.0], **args})
+        strict_json(res)
+        assert res["status"] == "success", res
+        tol = calls[-1]["tol"]
+        assert tol == (tools.AIRFOIL_V2D_CHECK_TOL if checked else tools.AIRFOIL_V2D_TOL), args
+        assert res["options"]["tol"] == tol
+        runs = calls[-1]["check_two_solutions"] and viscous.two_solution_check_allowed(tol)
+        assert runs is checked
+        # Both estimates (before and with the continuation path) reserve the same.
+        assert reserved == [checked, checked], args
+
+
+def test_airfoil_work_counts_the_descending_pass_without_a_second_check(monkeypatch):
+    """The hysteresis option solves each angle once more, without a restart or a two-solution check.
+
+    Both estimates count the descending pass: at the requested angles, and with the continuation
+    path. They reserve the check and the restart of each angle once.
+    """
+    import math
+
+    from ventorum.agent import tools
+    from ventorum.panel2d import vii, viscous
+
+    calls = _recording_solver(monkeypatch)
+    lu = tools._lu_work(3 * (160 + 1 + tools._AIRFOIL_WAKE_PANELS + 1))
+    warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * 50
+    restart = min(warm, viscous.WORK_BUDGET)
+    check = 2 * viscous.two_solution_work_limit(50, viscous.StopRules())
+    # At 4 deg the symmetric section can need two continuation steps, at 1 deg none.
+    path = 2 * (min(3 * 50, viscous.COLD_START_BUDGET) + 2 * min(warm, viscous.STEP_BUDGET))
+    for section, reserved in (("0012", 0), (_closed_section(), check)):
+        for top, extra in ((1.0, 0), (4.0, path)):
+            args = {"section": section, "Re": 1e6, "alphas_deg": [0.0, top], "hysteresis": True}
+            iterations = 2 * (viscous.WORK_BUDGET + extra) + restart + reserved
+            work = math.ceil(2 * (iterations * (1 + vii.LM_TRIALS) * lu))
+            monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", work)
+            accepted = call_tool("ventorum_airfoil_polar", args)
+            assert accepted["status"] == "success", accepted
+            assert calls[-1]["hysteresis"] is True
+            monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", work - 1)
+            refused = call_tool("ventorum_airfoil_polar", args)
+            assert refused["error"]["type"] == "invalid_input", refused
+            assert str(work) in refused["error"]["message"]
+    # One angle has no descending pass.
+    single = 2 * viscous.WORK_BUDGET + check
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", math.ceil(single * (1 + vii.LM_TRIALS) * lu))
+    one = call_tool("ventorum_airfoil_polar", {"section": _closed_section(), "Re": 1e6, "alphas_deg": [0.0],
+                                               "hysteresis": True})
+    assert one["status"] == "success", one
 
 
 def test_airfoil_check_two_solutions_schema_and_validation(no_subprocess):
@@ -836,7 +976,8 @@ def _recording_solver(monkeypatch) -> list[dict[str, Any]]:
         calls.append({"bodies": bodies, **kwargs})
         a = np.atleast_1d(alpha_deg)
         return SimpleNamespace(alpha=a, Cl=0.1 * a, Cd=0.01 + 0.0 * a, Cm=-0.02 + 0.0 * a,
-                               converged=np.ones(a.shape, dtype=bool), transition_positions=[(0.5, 0.6)] * a.size)
+                               converged=np.ones(a.shape, dtype=bool), transition_positions=[(0.5, 0.6)] * a.size,
+                               details=[{} for _ in a])
 
     monkeypatch.setattr(viscous, "solve_viscous", fake_solve)
     return calls

@@ -1704,7 +1704,10 @@ condition. A measured zero moment remains valid. Thus a polar with
 of a cambered section. Use the correction
 only for attached flow. It cannot predict changes in separation or in
 the span load. The inviscid trust score does not quantify the error in
-the polar moment.
+the polar moment. The moment-only coupling records no two-solution
+strips, note or trust factor: its result keeps the inviscid trust
+assessment, so a section polar with a two-solution flag does not lower
+the trust of a moment-only result.
 
 An alternative by [J. C. Sivells and R. H. Neely (1947), NACA Report 865,
 Eqs. 18 and 19](https://ntrs.nasa.gov/api/citations/19930091938/downloads/19930091938.pdf#page=11)

@@ -569,6 +569,16 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Two-solution check of a closed sharp trailing edge in the 2D viscous
+  solver: the check tries start angles from 1 to 4 deg below the angle, and
+  it compares float32 solves with a larger limit. A check that stops before
+  its last route says so in the reason of the angle and in
+  `details["two_solution_check"]`. The work estimate counts the check. Flags
+  can appear at more angles. The loads of `solve_viscous` do not change.
+- The agent airfoil tool solves a closed sharp trailing edge at the
+  tolerance 1e-6, so that the check runs there. It gives the solution with
+  the higher lift of a flagged pair and names both in its warnings. With
+  `hysteresis=true` it keeps the first pass. The rule is provisional.
 - Below h/c 0.3 (before: only below h/c 0.1), the ground-proximity warning of
   the vortex lattice says what a real thick section does there. At low lift
   it gains less lift than the sheet of the lattice, or loses lift (Paulson

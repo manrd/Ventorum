@@ -995,6 +995,35 @@ def test_two_solution_flag_rule_is_monotone(model):
             assert rank(hard.totals.trust.rating) < rank(soft.totals.trust.rating)
 
 
+def test_polar_table_carries_the_two_solution_rating_into_v1_trust():
+    """A PolarTable input keeps its two-solution rating and lowers the V1 trust."""
+    from ventorum.aero.polar_table import PolarTable
+
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(6.0))
+    settings = _key_settings("vlm")
+
+    def table_of(rating):
+        af = _rated_polar(rating)
+        ratings = (None if af.two_solution_rating is None
+                   else np.stack([np.asarray(af.two_solution_rating, dtype=object)] * 2)[:, None, :])
+        return PolarTable(
+            Re=np.array([1e5, 1e8]), flap_deg=np.array([0.0]), alpha_deg=np.degrees(af.alpha),
+            Cl=np.stack([af.Cl_data, af.Cl_data])[:, None, :],
+            Cd=np.stack([af.Cd_data, af.Cd_data])[:, None, :],
+            Cm=np.stack([af.Cm_data, af.Cm_data])[:, None, :],
+            two_solution_rating=ratings, source_info={"section": "coordinates"},
+        )
+
+    base = solve_viscous(_named_thick_wing(), cond, settings, table_of(None), model="vlm", tol=1e-10)
+    hard = solve_viscous(_named_thick_wing(), cond, settings, table_of("UNRELIABLE"), model="vlm", tol=1e-10)
+    soft = solve_viscous(_named_thick_wing(), cond, settings, table_of("MODERATE"), model="vlm", tol=1e-10)
+    assert hard.totals.CL == base.totals.CL and soft.totals.CL == base.totals.CL
+    assert hard.totals.trust.factors["polar_two_solution"] > 0.0
+    assert hard.details["two_solution_strips"].any()
+    assert soft.details["two_solution_strips"].any()
+    assert any("uses a two-solution flagged angle" in w for w in hard.totals.trust.warnings)
+
+
 @pytest.mark.parametrize("model", ["vlm", "llt", "panel3d"])
 def test_polar_dict_fallback_has_a_trust_note(model):
     """Strips without a dict entry use their section airfoil and the result says so."""
