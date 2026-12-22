@@ -6,6 +6,7 @@ import pytest
 
 from ventorum.airfoil import airfoil
 from ventorum.panel2d import coupling as cp
+from ventorum.panel2d import viscous
 from ventorum.panel2d.viscous import TransitionResolutionWarning, solve_viscous
 
 
@@ -33,6 +34,22 @@ def _solve(*args, **kwargs):
             category=TransitionResolutionWarning,
         )
         return solve_viscous(*args, **kwargs)
+
+
+@pytest.mark.parametrize("alpha,warm_from,seeds", [
+    (8.0, None, [7.0, 6.0, 5.0, 4.0]),
+    # The previous angle of a sweep is a seed too, once.
+    (8.0, 2.0, [7.0, 6.0, 5.0, 4.0, 2.0]),
+    (8.0, 6.0, [7.0, 6.0, 5.0, 4.0]),
+    # A step to 0 deg or below gives the 0 deg seed, once.
+    (4.0, None, [3.0, 2.0, 1.0, 0.0]),
+    (2.0, None, [1.0, 0.0]),
+    (2.5, 0.0, [1.5, 0.5, 0.0]),
+    (0.5, None, [0.0]),
+])
+def test_seed_window_ends_at_0_deg(alpha, warm_from, seeds):
+    """The seeds lie 1 to 4 deg below a positive angle, nearest first, and not below 0 deg."""
+    assert viscous._two_solution_seed_angles(alpha, warm_from) == seeds
 
 
 @pytest.mark.slow
