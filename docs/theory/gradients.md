@@ -230,9 +230,11 @@ state gives it directly. The lattice part of the derivative is the differentiabl
 of the lattice; the section relation and the correction column `B` are
 differentiated by central differences of the production functions on the
 perturbed lattice (a few lattice builds, no extra coupling solve). With body
-rates the correction column uses the local strip onset
-`V d(alpha, beta) + omega x (r_s - r_ref)`, so its central differences also
-cover the rotation centre `r_ref` (the `"reference"` input).
+rates the correction column uses the local onset of each strip,
+`U(x_qc) = V_inf d(alpha, beta) - Omega x (x_qc - x_ref)` at its quarter-chord
+point `x_qc` (`Omega = (-p, q, -r)` and `x_ref` as in "Body rates" above), so its
+central differences also cover the rotation centre `x_ref` (the `"reference"`
+input).
 
 The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
 `"reference"` of the vortex lattice and the lifting line. Decambering is
@@ -260,8 +262,8 @@ when it supports ground effect, so its polar also changes with those inputs:
 live polar sources are refused for `"V_inf"` and `"rho"`, and for `"h"` when the
 source supports ground effect. With body rates (`p`, `q` or `r` not zero) the
 strip Reynolds number uses the local onset speed
-`|V d(alpha, beta) + omega x (r_s - r_ref)|`, which depends on `alpha`, `beta`
-and the moment reference point. A polar table or live polar source that varies
+`|U(x_qc)| = |V_inf d(alpha, beta) - Omega x (x_qc - x_ref)|`, which depends on
+`alpha`, `beta` and the moment reference point `x_ref`. A polar table or live polar source that varies
 with the Reynolds number therefore also refuses `"alpha"`, `"beta"` and
 `"reference"` with `GradientScopeError` in that case; without body rates those
 three inputs stay available in free air. The read along those axes is not in

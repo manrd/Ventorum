@@ -294,6 +294,35 @@ def test_docs_state_the_float32_comparison_threshold() -> None:
     assert "above the threshold of" not in doc
 
 
+def test_docs_write_the_rate_onset_with_the_sign_of_the_code() -> None:
+    """The V1 text writes the local strip onset with body rates as the code computes it.
+
+    The theory page defines Omega = (-p, q, -r) [rad/s] in the geometry axes and
+    the onset U(x) = V_inf d - Omega x (x - x_ref). The V1 sections of both
+    pages must write the strip onset with the same sign, and
+    ``rotation_velocity`` must give -Omega x (x - x_ref) [m/s].
+    """
+    from pathlib import Path
+
+    from ventorum.aero.system import rotation_vector, rotation_velocity
+
+    root = Path(__file__).resolve().parents[1]
+    formula = "V_inf d(alpha, beta) - Omega x (x_qc - x_ref)"
+    for name in ("theory/gradients.md", "user/how_to_gradients.md"):
+        text = " ".join((root / "docs" / name).read_text(
+            encoding="utf-8").split()).replace("`", "")
+        assert formula in text, name
+        assert "Omega = (-p, q, -r)" in text, name
+        assert "omega x (r_s - r_ref)" not in text, name
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), p=0.8, q=0.4, r=0.3)
+    points = np.array([[0.25, 3.0, 0.1], [0.5, -2.0, -0.2]])
+    x_ref = np.array([0.3, 0.0, 0.1])
+    omega = rotation_vector(condition)
+    assert np.array_equal(omega, [-0.8, 0.4, -0.3])
+    expected = -np.cross(omega, points - x_ref)
+    assert np.allclose(rotation_velocity(condition, points, x_ref), expected, rtol=0.0, atol=1e-15)
+
+
 def test_polars_are_required() -> None:
     """The V1 dispatch needs the section polars."""
     with pytest.raises(ValueError, match="polars"):
@@ -607,10 +636,11 @@ def test_reynolds_varying_polar_with_body_rates_refuses_alpha_beta_reference(
     """With body rates a Reynolds-varying polar refuses alpha, beta and reference.
 
     The strip Reynolds number uses the local onset speed
-    |V d(alpha, beta) + omega x (r_s - r_ref)|, which depends on alpha, beta
-    and the moment reference point r_ref. The V1 adjoint freezes the polar
-    selection at the converged state, so the gradient would miss that
-    dependence.
+    |V_inf d(alpha, beta) - Omega x (x_qc - x_ref)| at the quarter-chord point
+    x_qc of the strip, with Omega = (-p, q, -r) [rad/s] in the geometry axes.
+    It depends on alpha, beta and the moment reference point x_ref. The V1
+    adjoint freezes the polar selection at the converged state, so the
+    gradient would miss that dependence.
     """
     if polars_kind == "table":
         polars = make_polar_table(re_axis=True)
@@ -1231,8 +1261,10 @@ def test_reference_point_gradient_with_body_rates_matches_central_differences(
         solver_type: str, ground: bool) -> None:
     """With body rates the reference-point gradient includes the rotation centre.
 
-    The local onset of each strip is V d(alpha, beta) + omega x (r_s - r_ref),
-    so the correction column B changes with the moment reference point r_ref.
+    The local onset of each strip is V_inf d(alpha, beta) - Omega x (x_qc - x_ref)
+    at its quarter-chord point x_qc, with Omega = (-p, q, -r) [rad/s] in the
+    geometry axes, so the correction column B changes with the moment
+    reference point x_ref.
     The V1 adjoint adds the central-difference term of B for the three
     coordinates of ref_point. Central differences of solve_viscous with a
     polar slope of 5.5 (not 2 pi) check the result at 1e-8 in float64, for

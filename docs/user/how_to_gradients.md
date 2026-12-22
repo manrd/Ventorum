@@ -365,8 +365,10 @@ with a height axis of more than one entry refuses `"h"`. A live polar source (a
 and at the strip height when it supports ground effect, so live polar sources
 are refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports
 ground effect. With body rates (`p`, `q` or `r` not zero) the strip Reynolds
-number uses the local onset speed `|V d(alpha, beta) + omega x (r_s - r_ref)|`,
-which depends on `alpha`, `beta` and the moment reference point. A polar table
+number uses the local onset speed `|V_inf d(alpha, beta) - Omega x (x_qc - x_ref)|`
+at the quarter-chord point `x_qc` of the strip, with the free-stream direction
+`d`, the angular velocity `Omega = (-p, q, -r)` in the geometry axes and the
+moment reference point `x_ref`. This speed depends on `alpha`, `beta` and `x_ref`. A polar table
 or live polar source that varies with the Reynolds number therefore also refuses
 `"alpha"`, `"beta"` and `"reference"` with `GradientScopeError` in that case.
 The read along those axes is not in the differentiated chain in this stage, so
