@@ -526,14 +526,21 @@ so the two adjoint right-hand sides are the sum and the difference of the body a
 mirror parts of `df/dmu`. A lateral input or output needs the antisymmetric system,
 also when the base condition is symmetric (the production solve does not need it then,
 and the gradient call assembles it). When the production solve of a lateral condition
-uses the full-mesh sub-solver, the adjoint uses that sub-solver. In ground effect a
-lateral input (`beta`, and `p` or `r` with a reference point off the symmetry plane)
-needs the full-mesh assembly for its matrix and source-sum derivative: a beta step
-turns both wake sheets to the same side, not as a mirror pair, and an off-plane rate
-onset mixes the parities. The half-mesh factors and adjoint vectors give the two parity
-parts; the full-mesh residual maps to them as `(X_right + X_left) / 2` and
-`(X_right - X_left) / 2`. Longitudinal inputs keep the half-mesh path, and the free-air
-path is unchanged. The transposed solve
+uses the full-mesh sub-solver, the adjoint uses that sub-solver. At a symmetric base
+condition some lateral inputs need the full mesh only in their perturbed solves, so
+their residual derivative comes from the full-mesh assembly: `p` and `r` with a
+reference point off the symmetry plane, in free air and in ground effect (about such
+a point the roll and yaw unit onsets also hold a uniform heave `-p y_ref` and a surge
+`r y_ref` [m/s], so they mix the two parities), and `beta` in ground effect (a beta
+step turns both wake sheets to the same side, not as a mirror pair). The half-mesh
+factors and adjoint vectors give the two parity parts, and the full-mesh residual
+derivative `X` maps to them as `(X_right + X_left) / 2` and `(X_right - X_left) / 2`.
+This is exact: with `T = [[I, I], [I, -I]]` the full matrix of a symmetric
+configuration is `A_full = T diag(A_sym, A_asym) T / 2`, so no other factorization is
+necessary. In free air the matrix does not depend on the condition and
+`X = -R_full dc`, with the float64 host source sums `R_full` of the full body. In
+ground effect `X` also holds the differences of the full-mesh matrix and source sums.
+The other inputs keep the half-mesh path. The transposed solve
 `A^T x = b` reuses the factors: `lu_solve(trans=1)` for the SciPy factors; for the torch
 factors, two triangular solves with the LU data and the inverse row permutation
 (`A = P L U`, so `A^T = U^T L^T P^T`), on the CPU and on the device.
@@ -882,7 +889,9 @@ smaller finite-difference step.
   against an explicit matrix, `check_gradients` of the panel solver in free air (full and
   half mesh), in ground effect at two heights, on a wing and tail, lateral ground
   gradients on a half mesh against full-mesh central differences (1e-8, also with an
-  off-plane reference point) and their symmetry zeros, parity pins of the ground
+  off-plane reference point) and their symmetry zeros, free-air `p` and `r` gradients
+  on a half mesh with an off-plane reference point against full-mesh central
+  differences (1e-8 relative), parity pins of the ground
   longitudinal and free-air gradients, the refusals, the unchanged plain solve (factors
   still dropped), the forced direct ground LU, and the GPU float32 path against the CPU
   float64 gradients (1e-5 per-component gate).

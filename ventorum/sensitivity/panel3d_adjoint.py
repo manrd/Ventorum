@@ -41,7 +41,13 @@ parity parts of the doublets. The full-mesh doublet vector is
 ``[sym + asym, sym - asym]``, so the two adjoint right-hand sides are the
 sum and the difference of the body and mirror parts of ``df/dmu``. When the
 production solve uses the full-mesh sub-solver for a lateral condition, the
-adjoint uses that sub-solver.
+adjoint uses that sub-solver. At a symmetric base condition, some lateral
+inputs need the full mesh only in their perturbed solves: p and r with a
+reference point off the symmetry plane (their onsets mix the two parities)
+and, in ground effect, beta (both wake sheets turn to the same side). For
+these inputs the adjoint keeps the half-mesh factors and adjoint vectors and
+takes the residual derivative ``X`` from the full-mesh assembly. It maps to
+the parity parts as ``(X_right + X_left) / 2`` and ``(X_right - X_left) / 2``.
 
 References
 ----------
@@ -847,23 +853,26 @@ def _panel_values(result: Any) -> dict[str, float]:
     }
 
 
-def _needs_full_ground_geometry(unit: PanelSolver, cfg: Any, name: str) -> bool:
-    """Return True if a lateral input needs the full-mesh ground assembly.
+def _needs_full_mesh_residual(unit: PanelSolver, cfg: Any, name: str) -> bool:
+    """Return True if a lateral input needs the full-mesh residual derivative.
 
-    A beta perturbation turns both wake sheets of a half mesh to the same
-    side, not as a mirror pair, and an off-plane reference point makes the
-    roll and yaw onsets mix the two parities. The production solve uses the
-    full-mesh sub-solver for these conditions, so the adjoint differentiates
-    that full-mesh system. Longitudinal inputs keep the half-mesh path.
+    About a reference point off the symmetry plane, the roll and yaw unit
+    onsets are not antisymmetric: they also hold a uniform heave ``-p y_ref``
+    and a surge ``r y_ref`` [m/s], so they mix the two parities, in free air
+    and in ground effect. In ground effect a beta perturbation also turns
+    both wake sheets of a half mesh to the same side, not as a mirror pair.
+    The production solve uses the full-mesh sub-solver for these
+    conditions, so the adjoint differentiates that full-mesh system. The
+    other inputs keep the half-mesh path.
     """
-    if cfg.ground is None or not unit.mesh.half:
+    if not unit.mesh.half:
         return False
-    if name == "beta":
+    if name in ("p", "r") and float(unit.ref_point[1]) != 0.0:
         return True
-    return name in ("p", "r") and float(unit.ref_point[1]) != 0.0
+    return cfg.ground is not None and name == "beta"
 
 
-def _full_ground_residual(
+def _full_mesh_residual(
     case: dict,
     outs: tuple[str, ...],
     ins: tuple[str, ...],
@@ -872,26 +881,35 @@ def _full_ground_residual(
     """Return the full-mesh adjoint residual terms for those inputs.
 
     The half-mesh factors give the adjoint vectors of the symmetric and
-    antisymmetric parity states. The matrix and source-sum derivatives of
-    the lateral ground inputs are assembled on the full mesh, where the wake
-    and the onset columns have their production geometry. The full residual
-    maps to the parity states as ``(X_right + X_left) / 2`` and
-    ``(X_right - X_left) / 2``.
+    antisymmetric parity states. The source sums of the lateral inputs (and
+    in ground effect the matrix and source-sum derivatives) are assembled on
+    the full mesh, where the wake and the onset columns have their
+    production geometry. The full residual maps to the parity states as
+    ``(X_right + X_left) / 2`` and ``(X_right - X_left) / 2``. In free air
+    the matrix does not depend on the condition, so the residual is
+    ``-R_full dc`` with the float64 host source sums ``R_full`` of the full
+    body (no difference and no stored source matrix).
     """
+    from ventorum.panel3d.kernels import source_rhs
+
     unit = case["unit"]
     condition = case["condition"]
     coeffs = case["coeffs"]
     mu_full = case["mu_full"]
     n_half = len(unit.centroids)
     full_unit = unit._full_mesh_solver()
-    full_cfg = _config_of(full_unit, condition)
-    _, full_rhs = _ground_system(full_unit, full_cfg, "full")
     ground_deriv = {}
-    for name in ins:
-        if name in _GROUND_INPUTS:
-            ground_deriv[name] = _ground_system_derivative(
-                full_unit, condition, name, "full", full_cfg
-            )
+    if case["cfg"].ground is None:
+        full_rhs = source_rhs(full_unit.centroids, full_unit.body_verts,
+                              full_unit._unit_sigma, far_ratio=full_unit.far_ratio)
+    else:
+        full_cfg = _config_of(full_unit, condition)
+        _, full_rhs = _ground_system(full_unit, full_cfg, "full")
+        for name in ins:
+            if name in _GROUND_INPUTS:
+                ground_deriv[name] = _ground_system_derivative(
+                    full_unit, condition, name, "full", full_cfg
+                )
     residual = {}
     for name in ins:
         dc = _coeff_derivative(condition, name)
@@ -943,10 +961,10 @@ def _adjoint(case: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> tuple[d
         rhs = np.column_stack([state_partials[parity][:, k] for k in range(len(outs))])
         lambdas[parity] = transposed_lu_solve(cfg.systems[parity], rhs)
 
-    full_names = tuple(n for n in ins if _needs_full_ground_geometry(unit, cfg, n))
+    full_names = tuple(n for n in ins if _needs_full_mesh_residual(unit, cfg, n))
     half_names = tuple(n for n in ins if n not in full_names)
     full_values = (
-        _full_ground_residual(case, outs, full_names, lambdas)
+        _full_mesh_residual(case, outs, full_names, lambdas)
         if full_names else {}
     )
 

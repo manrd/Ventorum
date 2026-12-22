@@ -494,6 +494,48 @@ def test_panel_gradients_ground_lateral_symmetry_zeros() -> None:
         assert abs(grad.jacobian[o]["beta"]) <= 1e-10, (o, grad.jacobian[o]["beta"])
 
 
+@pytest.mark.parametrize("ref_y", [0.3, -0.2])
+def test_panel_gradients_free_air_off_plane_rates_match_full_mesh_differences(ref_y) -> None:
+    """Free-air p and r gradients with an off-plane reference point match the full mesh.
+
+    Regression: on a half mesh the antisymmetric system took the roll and
+    yaw unit onsets about a reference point off the symmetry plane as
+    antisymmetric. About such a point they also hold a symmetric part (a
+    heave -p y_ref and a surge r y_ref), so dCL/dp, dCDi/dp and dCm/dp were
+    almost zero. The production solve of a nonzero p or r uses the
+    full-mesh sub-solver, so the reference is the full mesh.
+
+    In free air the loads are quadratic in p and r (linear onset, quadratic
+    pressure and Trefftz drag), so the central difference has no truncation
+    error. Only the round-off of the solve remains: the measured relative
+    differences are 2e-13 to 1.2e-10. Two components are zero by the shape
+    of this wing (no panel faces sideways, so dCY/dp is zero; the section
+    is symmetric, so a surge along the chord sheds no circulation and
+    dCDi/dr is zero); the adjoint gives them below 1e-17.
+    """
+    ac = vt.Aircraft(surfaces=[_wing(shape="0012")],
+                     ref_point=np.array([0.5, ref_y, 0.0]))
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend="numpy")
+    outs = ("CL", "CY", "CDi", "Cl", "Cm", "Cn")
+    wrt = ("p", "r")
+    grad = vt.gradients(ac, cond, st, outputs=outs, wrt=wrt)
+    assert grad.symmetric and grad.n_adjoint == 2
+    ref_st = st.clone()
+    ref_st.use_symmetry = False
+    step = 1e-3
+    for name in wrt:
+        plus = _panel_all_values(ac, dataclasses.replace(cond, **{name: step}), ref_st)
+        minus = _panel_all_values(ac, dataclasses.replace(cond, **{name: -step}), ref_st)
+        for o in outs:
+            fd = (plus[o] - minus[o]) / (2.0 * step)
+            adj = grad.jacobian[o][name]
+            if abs(fd) > 1e-9:
+                assert abs(adj - fd) <= 1e-8 * abs(fd), (ref_y, name, o, adj, fd)
+            else:
+                assert abs(adj - fd) <= 1e-12, (ref_y, name, o, adj, fd)
+
+
 @pytest.mark.gpu
 def test_panel_gradients_gpu_ground_lateral() -> None:
     """The GPU float32 lateral ground adjoint meets the 1e-5 gate of the CPU one."""
