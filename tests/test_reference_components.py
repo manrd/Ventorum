@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum import gpu
 from ventorum.bodies import isolated_loads
 from ventorum.reference.database import ReferenceError, load_case
 
@@ -162,6 +163,30 @@ def test_components_of_the_panel_solver(tmp_path, runner):
         assert got[q, "surfaces"] + got[q, "bodies"] == pytest.approx(got[q, "total"], abs=1e-12)
     # The wing acts on the body: its load is not the load of the body alone.
     assert abs(got["Cm", "bodies"] - _isolated(runner, case, "Cm", 4.0)) > 1e-3
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear", "panel3d"])
+def test_components_of_a_gpu_result(tmp_path, runner, solver):
+    """A solve on the GPU gives the same component loads as a solve on the CPU."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    case = _case(tmp_path, [WING, _body(position=(-1.5, 0.0, -1.6), base=0.0)],
+                 [_result(q, c) for q in LOADS for c in ("total", "surfaces", "bodies")])
+    device, precision = gpu.get_device(), gpu._precision
+    values = {}
+    try:
+        gpu.set_precision("float64")
+        for name in ("cpu", "gpu"):
+            gpu.set_device(name)
+            values[name] = _values(runner, case, solver)
+            assert _solve(runner, case, solver, 4.0).details["dispatch"]["device"] == name
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(precision)
+        gpu.release()
+    for key, value in values["cpu"].items():
+        assert values["gpu"][key] == pytest.approx(value, abs=1e-9), key
 
 
 def test_surfaces_of_a_geometry_without_a_body_are_the_total(tmp_path, runner):
