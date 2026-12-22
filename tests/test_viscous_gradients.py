@@ -1075,6 +1075,57 @@ def test_gpu_float32_primal_keeps_the_v1_gradient_and_names_its_precision() -> N
     assert np.isfinite(result.jacobian["CL"]["alpha"])
 
 
+@pytest.mark.gpu
+def test_gpu_float32_primal_keeps_the_section_differences_in_float64_on_the_host(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The section differences of the V1 gradient stay NumPy float64 arrays on the host.
+
+    The gradient pages say that the central differences of the section
+    relation and of the correction column B run in NumPy float64 on the host,
+    also when the production solve runs in float32 on the GPU. Every
+    evaluation of a float32 GPU case (all inputs, with a pitch rate for the
+    reference-point term of B) must give NumPy float64 arrays.
+    """
+    from ventorum import gpu
+    from ventorum.sensitivity import viscous
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    seen: list[tuple] = []
+    evaluate = viscous._SectionDifference.evaluate
+
+    def recording(self: object, key: tuple, value: float,
+                  need: tuple[str, ...] = ("section", "B")) -> tuple:
+        out = evaluate(self, key, value, need)
+        seen.append((key, need, out))
+        return out
+
+    monkeypatch.setattr(viscous._SectionDifference, "evaluate", recording)
+    aircraft = Aircraft(name="AC", surfaces=[make_wing()], ref_point=np.array([0.3, 0.0, 0.1]))
+    aircraft.compute_reference_values()
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0), beta=np.radians(2.0),
+                                q=0.4, h=3.0)
+    old_dev, old_prec = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float32")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = vt.gradients(
+                aircraft, condition, vlm_settings(), outputs=("CL", "Cm"),
+                wrt=("alpha", "beta", "V_inf", "h", "reference"), coupling="v1",
+                polars=make_slope_polar(), tol=1e-7)
+    finally:
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+    assert result.device == "cuda"
+    assert result.precision_primal == "float32"
+    assert {key[0] for key, _, _ in seen} == {"alpha", "beta", "V_inf", "h", "reference"}
+    for key, need, out in seen:
+        for array in out:
+            assert type(array) is np.ndarray and array.dtype == np.float64, (key, need, type(array))
+
+
 def test_gpu_check_gradients_v1_passes_by_default_is_marked_slow() -> None:
     """The GPU default check takes about 9 s with the GPU visible, so it is marked slow."""
     test = globals()["test_gpu_float32_check_gradients_v1_passes_by_default"]

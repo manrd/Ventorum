@@ -300,16 +300,18 @@ The result note gives the precision and the device of the production solve. The
 float32 GPU gradient agrees with the CPU float64 gradient at the float32 level.
 
 The production coupling solve keeps its precision, and the gradient step runs in
-float64 for three reasons:
+float64 for two reasons:
 
-* The derivatives of the section relation and of the correction column `B` are
-  central differences of the production functions. Their round-off error is about
-  the round-off of the function values divided by the step (Martins and Ning 2021,
-  ch. 6). In float32 it is about 1e-4 to 1e-3 relative.
-* An optimizer needs derivatives that agree with the function that it computes.
+* An optimizer needs derivatives that agree with the function that it computes. A
+  float32 step would add the float32 round-off of its solves, amplified by the
+  condition of the lattice and coupling matrices.
 * In float64 a check against central differences of the coupling solve reaches 1e-8
   relative (the tests of the V1 gradients use this limit), so it finds small defects
   of the adjoint.
+
+The central differences of the section relation and of the correction column `B`
+always run in NumPy float64 on the host, also when the production solve runs in
+float32 on the GPU.
 
 `validation/v1_gradient_cost.py` measures the time of the float64 gradient step
 against the time of the production solve.
