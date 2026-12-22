@@ -190,6 +190,16 @@ def test_post_stall_gives_a_branch_note() -> None:
     assert any("Post-stall" in note or "branch" in note for note in result.notes)
 
 
+def test_post_stall_note_names_another_close_root_from_a_nearby_cold_solve() -> None:
+    """The post-stall note says a nearby cold solve can return another close root."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(12.0))
+    result = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                          wrt=("alpha",), coupling="v1", polars=make_stalling_polar())
+    note = next(n for n in result.notes if n.startswith("Post-stall"))
+    assert "nearby cold solve can return another close root" in note
+    assert "need not be differentiable there" in note
+
+
 @pytest.mark.parametrize("kwargs, text", [
     ({"decambering": "moment_only"}, "decambering"),
     ({"decambering": "fixed_lift"}, "decambering"),

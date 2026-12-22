@@ -946,7 +946,9 @@ def _validity_notes(state: dict, rcond: float, two_variable: bool,
     if post.size:
         notes.append(
             f"Post-stall strips {post.tolist()}: the polar is past its lift extremum and the branch "
-            "may not be unique. The gradient is valid on the reported branch only.")
+            "may not be unique. The gradient is valid on the reported branch only. A nearby cold "
+            "solve can return another close root, so the production output need not be "
+            "differentiable there.")
     outside = np.flatnonzero(np.asarray(state["outside"], dtype=bool))
     if outside.size:
         notes.append(
