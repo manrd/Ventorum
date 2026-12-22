@@ -578,8 +578,12 @@ and the panel validity rules `mesh_adequacy`. A body
 alone at any wing setting that does not change its body mesh keeps the
 same rating and notes. Every result with bodies adds the potential-flow
 limits note: the panel solve has no viscous cross-flow lift, its Munk
-moment is larger than the moment of a real body, and a blunt base
-separates in real flow.
+moment is usually larger than the moment of a real body (afterbody
+separation), and a blunt base separates in real flow. The note also states
+that a closed body without a wake has no pressure force in steady potential
+flow (d'Alembert's paradox) and that a blunt base or a sharp edge gives a
+spurious force. The limits follow Munk (1924), Multhopp (1942), Allen and
+Perkins (1951) and Jorgensen (1977); see [Slender bodies](bodies.md).
 
 A wing and a body clear of it stay released. When the smallest surface-body
 gap is below the small-gap threshold of `ventorum.core.trust` in local

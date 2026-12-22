@@ -357,9 +357,18 @@ PANEL3D_BODY_CARRYOVER_NOTE = (
 )
 
 #: Trust note of every 3D panel result with bodies: limits of the potential-flow body model [-].
+#: Sources of the limits: Munk (1924), NACA Report 184 (Munk moment); Multhopp
+#: (1942), NACA TM 1036 (afterbody separation and the moment of a real body);
+#: Allen and Perkins (1951), NACA Report 1048 (viscous cross-flow lift);
+#: Jorgensen (1977), NASA TR R-474 (cross-flow and blunt-base limits). A
+#: closed body without a wake has no pressure force in steady potential flow
+#: (d'Alembert's paradox); a blunt base or a sharp edge gives a spurious
+#: force. See docs/theory/bodies.md.
 _PANEL3D_BODY_POTENTIAL_FLOW_NOTE = (
     "The body loads use potential flow: the panel solve has no viscous cross-flow lift, the Munk "
-    "moment is larger than the moment of a real body, and a blunt base separates in real flow."
+    "moment is usually larger than the moment of a real body (afterbody separation), and a blunt "
+    "base separates in real flow. A closed body without a wake has no pressure force in steady "
+    "potential flow (d'Alembert's paradox); a blunt base or a sharp edge gives a spurious force."
 )
 
 #: Threshold [-] of the small wing-body gap note in local panel sizes. Set from

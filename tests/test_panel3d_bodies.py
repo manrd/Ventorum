@@ -910,8 +910,10 @@ def test_every_body_result_has_the_potential_flow_limits_note():
         notes = list(result.details["notes"]) + list(result.totals.trust.warnings)
         text = " ".join(notes)
         assert "no viscous cross-flow lift" in text
-        assert "Munk moment is larger than the moment of a real body" in text
+        assert "Munk moment is usually larger than the moment of a real body" in text
+        assert "afterbody separation" in text
         assert "blunt base separates in real flow" in text
+        assert "blunt base or a sharp edge gives a spurious force" in text
         assert any("in this version" in msg for msg in notes)
 
 

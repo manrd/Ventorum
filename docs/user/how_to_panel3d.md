@@ -155,8 +155,12 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   body alone has `CDi = 0`. The result carries trust notes that state this
   and that body carry-over at a junction is not modelled.
 * Every result with bodies adds the potential-flow limits note: the panel
-  solve has no viscous cross-flow lift, its Munk moment is larger than the
-  moment of a real body, and a blunt base separates in real flow.
+  solve has no viscous cross-flow lift, its Munk moment is usually larger
+  than the moment of a real body (afterbody separation), and a blunt base
+  separates in real flow. A closed body without a wake has no pressure
+  force in steady potential flow, so a blunt base or sharp edge gives a
+  spurious force (Munk 1924; Multhopp 1942; Allen and Perkins 1951;
+  Jorgensen 1977; see [Slender bodies](../theory/bodies.md)).
 * One body mesh may have at most 2000 panels (the full body mesh). A
   configuration with bodies gets a trust warning above 8000 solved panels
   and is refused above the hard cap of 10000 solved panels with `InputError`.
@@ -362,7 +366,7 @@ Ventorum-3DP adds notes or warnings to `totals.trust` for specific aerodynamic a
 * **Steep root without the scaling**: with `panel_scale_root_thickness=False` and the same steep root, the pressure coefficient at the root is singular. The mesh builder raises a `RuntimeWarning`, and the trust score gets a warning and a penalty of 0.40 (`ventorum.core.trust.PANEL3D_PENALTY_STEEP_ROOT_UNSCALED`): the rating is LOW or lower. Use the default scaling.
 * **Adjacent deflected controls**: when two deflected controls of one surface share a side edge (for example a flap next to an aileron), the mesh closes that edge with side panels (gap closure) and the flap increment of CL does not converge with spanwise refinement. The trust score gets a note (no penalty). Compare two values of `n_panels`, and compare the increment with the vortex lattice.
 * **Chordwise bias**: every wing result gets a note with the probable low lift bias of the chordwise discretization, about $-(55 \text{ to } 85)/n_\text{chord}$ percent (see the next section). A body alone has no wing lift and gets no such note.
-* **Bodies**: every result with bodies gets the potential-flow limits note (no viscous cross-flow lift, Munk moment larger than that of a real body, blunt base separation). A body alone also gets the body mesh rules and the pressure force check instead of the wing rules. A wing-body gap below the small-gap threshold (see the body section above) gets a note that the result depends on the mesh at this gap.
+* **Bodies**: every result with bodies gets the potential-flow limits note (no viscous cross-flow lift, Munk moment usually larger than that of a real body, blunt base separation, and the spurious force of a blunt base or sharp edge in potential flow). A body alone also gets the body mesh rules and the pressure force check instead of the wing rules. A wing-body gap below the small-gap threshold (see the body section above) gets a note that the result depends on the mesh at this gap.
 * **Dihedral break**: a dihedral break of more than 5 deg inside a surface (a gull wing) gets a note: the strip lift peak at the break grows with refinement, so use the integrated loads.
 * **Self-intersection**: with `panel_scale_root_thickness=False` the solver also counts the self-intersections of the mesh and refuses a surface that passes through itself or its mirror image. With the default scaling the solver skips this count to save time; call `ventorum.panel3d.mesh.check_mesh` on the mesh to run it.
 
