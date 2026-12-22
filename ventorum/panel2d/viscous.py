@@ -2732,7 +2732,8 @@ def _solve_stalled_route(setup, result, max_iter, bk, ctl):
     return result, TWO_SOLUTION_STALL_FACTOR
 
 
-def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, rules, cache) -> None:
+def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, rules, cache,
+                        start_route: str | None = None) -> None:
     """Look for a second converged solution at a closed sharp trailing edge (in place).
 
     The check runs only for a converged angle of a closed sharp edge (the
@@ -2771,6 +2772,13 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     route reaches it. It cannot prove that a solution is unique. It works on
     a copy of the sweep cache, so it cannot store a start value that the
     next primary angle reuses.
+
+    ``start_route`` names the start route of the primary row in the note and
+    in ``selected_route``. None names it from ``warm_from`` (a cold start at
+    the angle, or a warm start from that angle). The final row of a flap
+    deflection continuation gives its own name: it comes from neither. The
+    opened-edge solve does not repeat the deflection path. It starts cold at
+    the angle there, and its record names that route.
     """
     cache = dict(cache)
     if not row.get("converged") or not cache.get("detect_two_solutions", True):
@@ -2843,7 +2851,8 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
                                                  Cl=float(other_row["Cl"]), Cd=float(other_row["Cd"]),
                                                  Cm=float(other_row["Cm"]))})
         return
-    _flag_two_solutions(row, other_row, _start_route(warm_from), other_route, ctl.counters(), tolerance)
+    _flag_two_solutions(row, other_row, start_route or _start_route(warm_from), other_route, ctl.counters(),
+                        tolerance)
     spent = int(ctl.counters()["newton_iterations"])
     opened_limit = None if total_limit <= 0 else max(0, total_limit - spent)
     _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, bk, rules, cache,
@@ -2860,7 +2869,9 @@ def _opened_edge_solve(setup, row, other_row, warm_from, re, tol, max_iter, kw, 
     is regular. The entry is information only: it does not change the public
     loads, the trust rating, the spread or the V1 trust. The solve repeats
     the start route of the primary row: a cold start at the angle, or a cold
-    start at the warm-start angle and a warm start to the angle. Its work is
+    start at the warm-start angle and a warm start to the angle. The final
+    row of a flap deflection continuation is the exception: its opened
+    section starts cold at the angle. Its work is
     added to ``details["two_solutions"]["check_work"]``, not to the public
     counters. A failure of the opened solve (no convergence, ground contact,
     a work budget) is recorded with ``converged=False`` and its reason, and
@@ -3767,9 +3778,12 @@ def solve_viscous_flapped(
             work_budget=step0_budget,
             lm_trials=rules.lm_trials,
         )
+        # The row at 0 deg deflection only starts the path of another deflection. Check it only when
+        # it is the result.
+        start_cache = dict(detect_cache) if zero_shape is target_shape else {"detect_two_solutions": False}
         try:
             row0, state0 = finish_angle(zero_shape, alpha, Re, None, tol, max_iter, kw, rules=step0_rules,
-                                       cache=dict(detect_cache))
+                                       cache=start_cache)
         except (_BudgetUsedUp, *vii.linalg_errors(np), cp.WakeGroundError, ValueError) as exc:
             if isinstance(exc, _BudgetUsedUp):
                 reason = "work budget used up at 0 deg (reached 0 deg)"
@@ -3935,7 +3949,8 @@ def solve_viscous_flapped(
         # the target shape; it needs the same two-solution check as a row of
         # finish_angle.
         _two_solution_check(last_setup, row, None, target_shape.coords, Re, tol, max_iter, kw, _NUMPY,
-                            rules, dict(detect_cache))
+                            rules, dict(detect_cache),
+                            start_route=f"flap deflection continuation from 0 to {float(deflection_deg):g} deg")
         return row, (last_setup, last_res.state)
 
     is_scalar = np.ndim(alpha_deg) == 0

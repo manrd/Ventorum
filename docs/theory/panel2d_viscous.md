@@ -952,8 +952,11 @@ converged solution". A Newton tolerance above `TWO_SOLUTION_TOL / 100`
 also refuses the check and adds the tolerance note above. An open or
 blunt edge is never checked, so it never gets that note. The final row of
 `solve_viscous_flapped` from the deflection continuation is checked on
-the target section. The check adds work but does not change the returned
-loads: the default results are the same.
+the target section with the warm seeds, and its flag names the start
+route "flap deflection continuation from 0 to ... deg". The row at 0 deg
+deflection that only starts that continuation is not checked. The check
+adds work but does not change the returned loads: the default results are
+the same.
 
 The comparison uses Cl, Cd and Cm. Two solves of one route agree to the
 round-off of the solver: the largest difference in the sample was 3e-11
@@ -1034,7 +1037,10 @@ trailing-edge bisector until the gap is `OPENED_EDGE_GAP` = 1.01e-4 of the
 chord (1 % above `SHARP_TE_GAP`, so the edge is blunt and the inviscid
 system is regular). The solve repeats the start route of the primary row:
 a cold start at the angle, or a cold start at the warm-start angle and a
-warm start to the angle. The opened solve does not reuse a start value
+warm start to the angle. For the final row of a flap deflection
+continuation it starts cold at the angle, because it does not repeat the
+deflection path. The `route` of the entry names the start that was used.
+The opened solve does not reuse a start value
 from the closed-section sweep cache. The entry is information only: it does not
 change the public loads, the trust rating, the spread or the V1 trust,
 and its work is in `check_work`, not in the public counters. A study of
