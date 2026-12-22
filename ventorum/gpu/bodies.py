@@ -23,31 +23,27 @@ from ventorum.bodies.aerodynamics import lamb_factor
 from ventorum.bodies.lattice import _quadrature
 from ventorum.gpu.kernels_torch import BLOCK_BYTES, PAIR_BYTES, pair_budget
 
-_line_tenuon_lock = threading.Lock()
-_line_tenuon_runs = 0
+# Tenuon line-singularity calls since the last reset, per thread: a solve runs
+# its body kernels in its own thread, so the marks of GPU solves in parallel
+# threads do not mix.
+_run_state = threading.local()
 
 
 def _note_tenuon_line_run() -> None:
-    """Record that one CUDA line-singularity call ran on the Tenuon operator."""
-    global _line_tenuon_runs
-    with _line_tenuon_lock:
-        _line_tenuon_runs += 1
+    """Record that one CUDA line-singularity call of this thread ran on the Tenuon operator."""
+    _run_state.count = int(getattr(_run_state, "count", 0)) + 1
 
 
 def consume_tenuon_line_run() -> bool:
-    """Return True when a Tenuon line-singularity call ran since the last call, and reset the mark."""
-    global _line_tenuon_runs
-    with _line_tenuon_lock:
-        used = _line_tenuon_runs > 0
-        _line_tenuon_runs = 0
-        return used
+    """Return True when a Tenuon line-singularity call ran in this thread since the reset, and reset the mark."""
+    used = int(getattr(_run_state, "count", 0)) > 0
+    _run_state.count = 0
+    return used
 
 
 def reset_tenuon_line_run() -> None:
-    """Forget the Tenuon line-singularity marks of earlier GPU solves."""
-    global _line_tenuon_runs
-    with _line_tenuon_lock:
-        _line_tenuon_runs = 0
+    """Forget the Tenuon line-singularity marks of earlier GPU solves in this thread."""
+    _run_state.count = 0
 
 
 def _added_area(body, x):

@@ -1271,6 +1271,34 @@ def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monke
     assert vortex._kernel_backend == "auto"
 
 
+@pytest.mark.parametrize("module,note,reset,consume", [
+    ("ventorum.gpu.bodies", "_note_tenuon_line_run", "reset_tenuon_line_run", "consume_tenuon_line_run"),
+    ("ventorum.bodies.aerodynamics", "_note_tenuon_run", "reset_tenuon_run", "consume_tenuon_run"),
+])
+def test_body_tenuon_marks_of_parallel_solves_do_not_mix(module, note, reset, consume):
+    """A Tenuon body kernel run marks the solve of its own thread only, and a reset clears only that mark."""
+    import threading
+
+    mod = importlib.import_module(module)
+    note, reset, consume = getattr(mod, note), getattr(mod, reset), getattr(mod, consume)
+
+    def in_thread(fn):
+        out = []
+        thread = threading.Thread(target=lambda: out.append(fn()))
+        thread.start()
+        thread.join(timeout=30.0)
+        return out[0]
+
+    reset()
+    in_thread(note)
+    assert consume() is False
+    note()
+    in_thread(reset)
+    assert in_thread(consume) is False
+    assert consume() is True
+    assert consume() is False
+
+
 def test_step_backend_routes_the_tenuon_lattice_steps(tenuon_env, monkeypatch):
     """Only the float64 lattice steps without leg chains use Tenuon; the others use the fallback backend."""
     from ventorum.gpu import engine
