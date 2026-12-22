@@ -107,3 +107,19 @@ The wings are rectangular with a NACA 0012 section, on a 32 x 32 mesh (spanwise 
 
 The table gives the range over unswept wings at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
 <!-- lifting-line-ground:end -->
+
+<!-- lifting-line-irodov:start -->
+| Wing | h_min/c | Vortex lattice | Linear solver | Nonlinear solver |
+| --- | ---: | ---: | ---: | ---: |
+| Straight wing | 1.2 | -0.093 | 0.000 | 0.000 |
+| Straight wing | 1.6 | -0.076 | 0.000 | 0.000 |
+| Straight wing | 2.5 | -0.050 | 0.000 | 0.000 |
+| Swept wing | 1.2 | -0.040 | 0.031 | 0.033 |
+| Swept wing | 1.6 | -0.010 | 0.038 | 0.040 |
+| Swept wing | 2.5 | 0.013 | 0.034 | 0.035 |
+| Straight wing with a tail | 1.2 | -0.726 | -0.636 | -0.487 |
+| Straight wing with a tail | 1.6 | -0.800 | -0.737 | -0.583 |
+| Straight wing with a tail | 2.5 | -0.806 | -0.768 | -0.632 |
+
+The table gives the margin at 4 deg about the root quarter chord. The wings have a chord of 1 m, no taper and an aspect ratio of 8. The swept wing has 30 deg of sweep. The tail has a chord of 0.6 m and an aspect ratio of 4, 4 m aft of the wing and in its plane. The mesh has 16 strips per semi-span, with 8 chordwise panels in the lattice. In these cases, the margin of a lifting line is 0.02 to 0.24 larger than the margin of the lattice.
+<!-- lifting-line-irodov:end -->

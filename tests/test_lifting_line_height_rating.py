@@ -366,3 +366,14 @@ def test_tools_have_no_rating_for_the_lattice():
              ("ventorum_error_bars", {"flight_condition": condition, "input_uncertainties": {"h_m": 0.05}}))
     for tool, arguments in calls:
         assert "UNRELIABLE" not in json.dumps(_call(tool, "vlm", **arguments)), tool
+
+
+@pytest.mark.parametrize("name", ("ventorum_ground_effect", "ventorum_stability_derivatives"))
+def test_tool_description_states_the_rating(name):
+    """An agent reads in the description that a lifting line does not give a usable margin."""
+    from ventorum.agent.schemas import AGENT_TOOL_DEFINITIONS
+
+    description, = (tool["description"] for tool in AGENT_TOOL_DEFINITIONS if tool["name"] == name)
+    assert "UNRELIABLE" in description
+    assert "'linear' and 'nonlinear'" in description
+    assert "'vlm'" in description

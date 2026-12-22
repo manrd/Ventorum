@@ -231,7 +231,11 @@ and in the force. The section lift of the nonlinear solver does not include it.
 A lifting line keeps the section lift at the quarter chord. Near the ground the
 lattice moves the lift aft. A lifting line therefore puts the height centre $x_h$
 of the [Irodov criterion](ground_effect.md#irodov-criterion) at the quarter chord.
-Use the vortex lattice for the pitching moment and for $x_h$ near the ground.
+This error is not on the safe side, and it is present at every height (see
+[Lifting lines: the missing shift of the lift](ground_effect.md#lifting-lines-the-missing-shift-of-the-lift)).
+The height derivative of $C_m$, $x_h$ and the Irodov margin of a lifting line
+therefore have the rating UNRELIABLE. Use the vortex lattice for the pitching
+moment and for $x_h$ near the ground.
 
 ## Implementation
 

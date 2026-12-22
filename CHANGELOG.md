@@ -569,6 +569,19 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The linear and nonlinear lifting lines rate their height derivative of `Cm`,
+  their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
+  with and without a tail and under the viscous coupling. These solvers keep the
+  lift of each section at its quarter chord, so the aft shift of the lift near
+  the ground is missing. The margin of an unswept wing alone is always zero,
+  where the vortex lattice gives a negative margin, so the result was on the
+  unsafe side without a note above h_min/c 2. The note is in the results of
+  `height_derivatives`, `derivative_matrix`, `compute_stability_derivatives`,
+  `input_error_bars` and `gradients`, in the plot of the pitch stability and in
+  the agent tools; `gradient_vjp` gives a `RuntimeWarning`. In
+  `ventorum_ground_effect`, each Irodov row of a lifting line has
+  `trust_rating` `"UNRELIABLE"` and `trust_score` 0. No coefficient, margin or
+  rating of CL and CDi changes, and the vortex-lattice results do not change.
 - Below h/c 0.3 (before: only below h/c 0.1), the ground-proximity warning of
   the vortex lattice says what a real thick section does there. At low lift
   it gains less lift than the sheet of the lattice, or loses lift (Paulson
