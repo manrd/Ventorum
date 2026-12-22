@@ -45,7 +45,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-import types
+from types import MappingProxyType as _MappingProxyType
 
 from ventorum.core.constants import (
     A_SL,
@@ -259,7 +259,7 @@ PANEL3D_TOTAL_PANEL_CAP = 10000
 #: :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC`. The same value as the
 #: warning level of the wing mesh resolution, a cap rule not calibrated. The
 #: 3D panel solver gives the volume error of each body mesh, so its results
-#: use the graded rule of :data:`PANEL3D_BODY_VOLUME_FACTOR`.
+#: use the graded rule of ``_PANEL3D_BODY_VOLUME_FACTOR``.
 PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 
 #: Volume factor [-] of the graded body mesh rule, by body profile
@@ -280,7 +280,7 @@ PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 #: checks these values. A linear body (straight lines between stations) has
 #: an exact axial shape, so its volume error does not change with the axial
 #: panel count, while its Munk moment error does: its factor is larger.
-PANEL3D_BODY_VOLUME_FACTOR = types.MappingProxyType({"linear": 3.3, "spheroid": 1.25})
+_PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25})
 
 #: Penalty [-] of the factor ``body_blunt_end`` of a 3D panel result with a
 #: body alone that has a blunt end (an end with a positive section, which the
@@ -294,7 +294,7 @@ PANEL3D_BODY_VOLUME_FACTOR = types.MappingProxyType({"linear": 3.3, "spheroid": 
 #: (factor ``mesh_resolution``) reads the same spurious base force, so the
 #: two penalties do not add: ``body_blunt_end`` is this value minus the
 #: ``mesh_resolution`` penalty, and at least 0.
-PANEL3D_PENALTY_BODY_BLUNT_END = 0.40
+_PANEL3D_PENALTY_BODY_BLUNT_END = 0.40
 
 #: Trust warning of a body with a blunt end [-]. The placeholders take the
 #: body names and their blunt ends. The base pressure coefficient of a real
@@ -312,7 +312,7 @@ _PANEL3D_BODY_BLUNT_END_WARNING = (
 #: MODERATE). The value of the strong ground effect rule: alone it gives
 #: MODERATE. The rule takes the larger of this value and the ground
 #: proximity penalty of the clearance, so the two do not add.
-PANEL3D_PENALTY_BODY_GROUND = 0.20
+_PANEL3D_PENALTY_BODY_GROUND = 0.20
 
 #: Range [%] of the ground force error of the default body mesh: the lift
 #: (ground suction) of a spheroid alone in ground effect was this much low
@@ -338,16 +338,16 @@ _PANEL3D_BODY_GROUND_NOTE = (
 #: cross-flow force: a real inclined body gets a normal force from its
 #: separated cross flow that the potential-flow solve does not give (Allen
 #: and Perkins 1951, NACA Report 1048). An owner rule, not calibrated.
-PANEL3D_BODY_INCIDENCE_DEG = (10.0, 15.0, 20.0)
+_PANEL3D_BODY_INCIDENCE_DEG = (10.0, 15.0, 20.0)
 
 #: Trust warning of a body at incidence [-]. The placeholder takes the bodies
 #: and their incidences.
 _PANEL3D_BODY_INCIDENCE_WARNING = (
-    "Body at incidence: {parts} to the free stream (" + f"{PANEL3D_BODY_INCIDENCE_DEG[0]:g}"
+    "Body at incidence: {parts} to the free stream (" + f"{_PANEL3D_BODY_INCIDENCE_DEG[0]:g}"
     + " deg or more). The panel solve has no viscous cross-flow force: a real inclined body gets a "
     "normal force from its separated cross flow that the potential-flow solve does not give (Allen "
-    "and Perkins (1951), NACA Report 1048). From " + f"{PANEL3D_BODY_INCIDENCE_DEG[1]:g}"
-    + " deg the rating is one band lower; from " + f"{PANEL3D_BODY_INCIDENCE_DEG[2]:g}"
+    "and Perkins (1951), NACA Report 1048). From " + f"{_PANEL3D_BODY_INCIDENCE_DEG[1]:g}"
+    + " deg the rating is one band lower; from " + f"{_PANEL3D_BODY_INCIDENCE_DEG[2]:g}"
     + " deg it is also at most LOW."
 )
 
@@ -1917,7 +1917,7 @@ def panel3d_body_checks(
       ``volume_error`` (enclosed volume of the mesh over the exact body
       volume, minus one) [-]. The graded rule: the predicted Munk moment
       error of a body mesh is the factor of its profile in
-      :data:`PANEL3D_BODY_VOLUME_FACTOR` times the absolute volume error,
+      ``_PANEL3D_BODY_VOLUME_FACTOR`` times the absolute volume error,
       and the penalty factor ``body_resolution`` is one minus
       :func:`error_score` of the largest predicted error. A predicted error
       in the MODERATE band or above (2 % or more) also gives a warning and a
@@ -1929,7 +1929,7 @@ def panel3d_body_checks(
     * ``blunt_ends`` of each entry: the ends ("nose", "tail") that the body
       mesh closes with a flat disk. A body with a blunt end gets a warning
       and the penalty factor ``body_blunt_end``
-      (:data:`PANEL3D_PENALTY_BODY_BLUNT_END`, an interim owner rule until a
+      (``_PANEL3D_PENALTY_BODY_BLUNT_END``, an interim owner rule until a
       base-separation model exists).
     * ``n_panels_total``: solved panels of the configuration [-]. Above
       :data:`PANEL3D_TOTAL_PANEL_WARN` (8000) the result gets a warning
@@ -1968,10 +1968,10 @@ def panel3d_body_checks(
         graded = [info for info in body_meshes if info.get("volume_error") is not None]
         counted = [info for info in body_meshes if info.get("volume_error") is None]
         if graded:
-            largest = max(PANEL3D_BODY_VOLUME_FACTOR.values())
+            largest = max(_PANEL3D_BODY_VOLUME_FACTOR.values())
             predicted = []
             for info in graded:
-                factor = PANEL3D_BODY_VOLUME_FACTOR.get(str(info.get("profile", "linear")), largest)
+                factor = _PANEL3D_BODY_VOLUME_FACTOR.get(str(info.get("profile", "linear")), largest)
                 volume_error = float(info["volume_error"])
                 predicted.append((factor * abs(volume_error), factor, volume_error, info))
             worst = max(item[0] for item in predicted)
@@ -2016,7 +2016,7 @@ def panel3d_body_checks(
                 "To check the loads, solve the body with a pointed or rounded end in place of each "
                 "blunt end and compare."
             )
-            penalties["body_blunt_end"] = PANEL3D_PENALTY_BODY_BLUNT_END
+            penalties["body_blunt_end"] = _PANEL3D_PENALTY_BODY_BLUNT_END
         total = mesh_stats.get("n_panels_total")
         if total is not None and int(total) > PANEL3D_TOTAL_PANEL_WARN:
             warnings.append(
@@ -4869,7 +4869,7 @@ def _evaluate_aerodynamic_trust_case(
             )
             recommendations.append("Increase n_chord so that c/n_chord < h_min.")
     if body_in_ground:
-        ground_pen = max(ground_pen, PANEL3D_PENALTY_BODY_GROUND)
+        ground_pen = max(ground_pen, _PANEL3D_PENALTY_BODY_GROUND)
         warnings.append(_PANEL3D_BODY_GROUND_NOTE)
     penalties["ground_proximity"] = ground_pen
 
@@ -5063,15 +5063,15 @@ def _evaluate_aerodynamic_trust_case(
         score = _pressure_kutta_note_score(score, penalties)
     # Body incidence (owner rule; no viscous cross-flow force, Allen and Perkins 1951).
     incidences = _body_incidences(mesh_stats, condition) if solver in ("panel3d", "3dp") else []
-    inclined = [(name, angle) for name, angle in incidences if angle >= PANEL3D_BODY_INCIDENCE_DEG[0]]
+    inclined = [(name, angle) for name, angle in incidences if angle >= _PANEL3D_BODY_INCIDENCE_DEG[0]]
     if inclined:
         parts = ", ".join(f"body {name!r} is at {angle:.1f} deg" for name, angle in inclined)
         warnings.append(_PANEL3D_BODY_INCIDENCE_WARNING.format(parts=parts))
         largest = max(angle for _, angle in inclined)
         start = score
-        if largest >= PANEL3D_BODY_INCIDENCE_DEG[1]:
+        if largest >= _PANEL3D_BODY_INCIDENCE_DEG[1]:
             score = _lower_rating_one_step(score, {}, "body_incidence")
-        if largest >= PANEL3D_BODY_INCIDENCE_DEG[2]:
+        if largest >= _PANEL3D_BODY_INCIDENCE_DEG[2]:
             score = min(score, RATING_SCORE_LOW)
         if score < start:
             penalties["body_incidence"] = start - score

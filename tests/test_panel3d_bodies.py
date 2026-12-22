@@ -417,17 +417,17 @@ def test_body_resolution_recommendation_names_the_settings_and_respects_the_cap(
 
 def _graded_body_penalty(volume_error: float, profile: str) -> float:
     """Return the graded body mesh penalty [-] of a volume error [-] and a body profile."""
-    from ventorum.core.trust import PANEL3D_BODY_VOLUME_FACTOR, error_score
+    from ventorum.core.trust import _PANEL3D_BODY_VOLUME_FACTOR, error_score
 
-    return 1.0 - error_score(PANEL3D_BODY_VOLUME_FACTOR[profile] * abs(volume_error))
+    return 1.0 - error_score(_PANEL3D_BODY_VOLUME_FACTOR[profile] * abs(volume_error))
 
 
 def test_body_mesh_penalty_is_graded_from_the_volume_error():
     """The body mesh penalty is graded from the enclosed-volume error and the factor of the profile."""
-    from ventorum.core.trust import PANEL3D_BODY_VOLUME_FACTOR, error_band, error_score
+    from ventorum.core.trust import _PANEL3D_BODY_VOLUME_FACTOR, error_band, error_score
 
-    assert set(PANEL3D_BODY_VOLUME_FACTOR) == {"linear", "spheroid"}
-    assert PANEL3D_BODY_VOLUME_FACTOR["linear"] > PANEL3D_BODY_VOLUME_FACTOR["spheroid"] >= 1.0
+    assert set(_PANEL3D_BODY_VOLUME_FACTOR) == {"linear", "spheroid"}
+    assert _PANEL3D_BODY_VOLUME_FACTOR["linear"] > _PANEL3D_BODY_VOLUME_FACTOR["spheroid"] >= 1.0
     fine = {"body_meshes": [{"name": "S", "n_rings": 32, "n_circ": 32, "profile": "spheroid",
                              "volume_error": -0.0088}]}
     penalties, warnings_list, recommendations = panel3d_mesh_checks(fine)
@@ -439,7 +439,7 @@ def test_body_mesh_penalty_is_graded_from_the_volume_error():
     coarse = {"body_meshes": [{"name": "S", "n_rings": 16, "n_circ": 16, "profile": "spheroid",
                                "volume_error": -0.035}]}
     penalties, warnings_list, recommendations = panel3d_mesh_checks(coarse)
-    predicted = PANEL3D_BODY_VOLUME_FACTOR["spheroid"] * 0.035
+    predicted = _PANEL3D_BODY_VOLUME_FACTOR["spheroid"] * 0.035
     assert penalties["body_resolution"] == pytest.approx(1.0 - error_score(predicted), abs=1e-15)
     body_warnings = [msg for msg in warnings_list if msg.startswith("Body mesh error")]
     assert len(body_warnings) == 1
@@ -451,7 +451,7 @@ def test_body_mesh_penalty_is_graded_from_the_volume_error():
     # The linear profile has its own, larger factor, and the worst body sets the penalty.
     linear = {"name": "L", "n_rings": 24, "n_circ": 24, "profile": "linear", "volume_error": -0.0114}
     penalties, _, _ = panel3d_mesh_checks({"body_meshes": [coarse["body_meshes"][0], linear]})
-    worst = max(PANEL3D_BODY_VOLUME_FACTOR["spheroid"] * 0.035, PANEL3D_BODY_VOLUME_FACTOR["linear"] * 0.0114)
+    worst = max(_PANEL3D_BODY_VOLUME_FACTOR["spheroid"] * 0.035, _PANEL3D_BODY_VOLUME_FACTOR["linear"] * 0.0114)
     assert penalties["body_resolution"] == pytest.approx(1.0 - error_score(worst), abs=1e-15)
 
 
@@ -502,7 +502,7 @@ def test_body_trust_constants_match_the_measurements():
     from ventorum.core import trust
 
     rows = panel3d_body_mesh.measure_volume_table()
-    assert panel3d_body_mesh.derive_volume_factors(rows) == dict(trust.PANEL3D_BODY_VOLUME_FACTOR)
+    assert panel3d_body_mesh.derive_volume_factors(rows) == dict(trust._PANEL3D_BODY_VOLUME_FACTOR)
     ground = panel3d_body_mesh.measure_ground_bias()
     assert all(row["error"] < 0.0 for row in ground)
     assert panel3d_body_mesh.derive_ground_range(ground) == tuple(trust._PANEL3D_BODY_GROUND_BIAS_PERCENT)
@@ -984,9 +984,9 @@ def _incidence_warnings(trust) -> list[str]:
 
 def test_body_incidence_rule_warns_then_lowers_the_rating():
     """A body alone: warning from 10 deg, one band lower from 15 deg, at most LOW from 20 deg."""
-    from ventorum.core.trust import PANEL3D_BODY_INCIDENCE_DEG
+    from ventorum.core.trust import _PANEL3D_BODY_INCIDENCE_DEG
 
-    assert tuple(PANEL3D_BODY_INCIDENCE_DEG) == (10.0, 15.0, 20.0)
+    assert tuple(_PANEL3D_BODY_INCIDENCE_DEG) == (10.0, 15.0, 20.0)
     ac = _aircraft([], [_body()], **_body_references())
     base = vt.analyze(ac, condition=_condition(), settings=_settings()).totals.trust
     assert base.rating == "HIGH" and _incidence_warnings(base) == []
@@ -1046,12 +1046,12 @@ def _body_ground_notes(trust) -> list[str]:
 
 def test_body_in_ground_effect_is_at_most_moderate_with_the_measured_ground_note():
     """A body in ground effect gets the measured ground note and at least the MODERATE ground penalty."""
-    from ventorum.core.trust import _PANEL3D_BODY_GROUND_BIAS_PERCENT, PANEL3D_PENALTY_BODY_GROUND
+    from ventorum.core.trust import _PANEL3D_BODY_GROUND_BIAS_PERCENT, _PANEL3D_PENALTY_BODY_GROUND
 
-    assert 1.0 - PANEL3D_PENALTY_BODY_GROUND < 0.85
+    assert 1.0 - _PANEL3D_PENALTY_BODY_GROUND < 0.85
     lo, hi = _PANEL3D_BODY_GROUND_BIAS_PERCENT
     ac = _aircraft([], [_body()], **_body_references())
-    expected_ground = {1.0: PANEL3D_PENALTY_BODY_GROUND, 0.65: 0.20, 0.58: 0.45}
+    expected_ground = {1.0: _PANEL3D_PENALTY_BODY_GROUND, 0.65: 0.20, 0.58: 0.45}
     for h, ground in expected_ground.items():
         result = vt.analyze(ac, condition=_condition(h=h), settings=_settings())
         trust = result.totals.trust
@@ -1068,7 +1068,7 @@ def test_body_in_ground_effect_is_at_most_moderate_with_the_measured_ground_note
     both = vt.analyze(_aircraft([_wing(z=2.0)], [_body()]), condition=_condition(h=1.5),
                       settings=_settings(n_panels=8, n_chord=8))
     assert len(_body_ground_notes(both.totals.trust)) == 1
-    assert both.totals.trust.factors["ground_proximity"] >= PANEL3D_PENALTY_BODY_GROUND
+    assert both.totals.trust.factors["ground_proximity"] >= _PANEL3D_PENALTY_BODY_GROUND
     assert both.totals.trust.rating != "HIGH"
     wing = vt.analyze(_aircraft([_wing(z=2.0)], []), condition=_condition(h=1.5),
                       settings=_settings(n_panels=8, n_chord=8))
@@ -1129,12 +1129,12 @@ def _blunt_warnings(trust) -> list[str]:
 
 def test_blunt_end_rule_warns_and_keeps_the_rating_at_low_or_below():
     """A body mesh entry with a blunt end gets the warning and the penalty that alone gives LOW."""
-    from ventorum.core.trust import PANEL3D_PENALTY_BODY_BLUNT_END
+    from ventorum.core.trust import _PANEL3D_PENALTY_BODY_BLUNT_END
 
     stats = {"body_meshes": [{"name": "Hull", "n_rings": 32, "n_circ": 32, "blunt_ends": ["tail"]}]}
     penalties, warnings_list, recommendations = panel3d_mesh_checks(stats)
-    assert PANEL3D_PENALTY_BODY_BLUNT_END > 1.0 - 0.65
-    assert penalties["body_blunt_end"] == pytest.approx(PANEL3D_PENALTY_BODY_BLUNT_END)
+    assert _PANEL3D_PENALTY_BODY_BLUNT_END > 1.0 - 0.65
+    assert penalties["body_blunt_end"] == pytest.approx(_PANEL3D_PENALTY_BODY_BLUNT_END)
     blunt = [msg for msg in warnings_list if msg.startswith("Blunt body end")]
     assert len(blunt) == 1
     assert "'Hull'" in blunt[0] and "tail" in blunt[0]
@@ -1147,7 +1147,7 @@ def test_blunt_end_rule_warns_and_keeps_the_rating_at_low_or_below():
     stats_force = dict(stats, body_only=True)
     penalties, _, _ = panel3d_mesh_checks(stats_force, 0.0, -0.9, None, error_model=True)
     assert penalties["mesh_resolution"] == pytest.approx(0.40)
-    assert penalties["body_blunt_end"] == pytest.approx(max(0.0, PANEL3D_PENALTY_BODY_BLUNT_END - 0.40))
+    assert penalties["body_blunt_end"] == pytest.approx(max(0.0, _PANEL3D_PENALTY_BODY_BLUNT_END - 0.40))
     # A pointed body has no blunt end rule.
     pointed = {"body_meshes": [{"name": "Spheroid", "n_rings": 32, "n_circ": 32, "blunt_ends": []}]}
     penalties, warnings_list, _ = panel3d_mesh_checks(pointed)
@@ -1302,12 +1302,12 @@ def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
     assert info["n_rings"] == 24 and info["n_circ"] == 24
     assert info["n_panels"] <= PANEL3D_BODY_PANEL_CAP
     trust = result.totals.trust
-    from ventorum.core.trust import PANEL3D_BODY_VOLUME_FACTOR
+    from ventorum.core.trust import _PANEL3D_BODY_VOLUME_FACTOR
 
     assert info["profile"] == body.profile
     assert trust.factors["body_resolution"] == pytest.approx(
         _graded_body_penalty(info["volume_error"], body.profile), abs=1e-12)
-    predicted = PANEL3D_BODY_VOLUME_FACTOR[body.profile] * abs(info["volume_error"])
+    predicted = _PANEL3D_BODY_VOLUME_FACTOR[body.profile] * abs(info["volume_error"])
     warned = any(msg.startswith("Body mesh error") for msg in trust.warnings)
     assert warned == (predicted >= 0.02)
     if abs(result.totals.CDi_nearfield) > PANEL3D_DRAG_ABSOLUTE_FLOOR:

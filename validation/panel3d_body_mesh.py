@@ -16,7 +16,7 @@ Options:
   against their Munk moment error (spheroids against Lamb, linear bodies
   against a Richardson value), derives the volume factor of each body
   profile and checks it against the body mesh trust rule
-  (``ventorum.core.trust.PANEL3D_BODY_VOLUME_FACTOR``).
+  (``ventorum.core.trust._PANEL3D_BODY_VOLUME_FACTOR``).
 * ``--ground`` measures the lift (ground suction) error of the default body
   mesh of a spheroid alone in ground effect against a Richardson value and
   checks the range in the body ground trust note.
@@ -394,7 +394,7 @@ def _run_volume_table() -> int:
     derived = derive_volume_factors(rows)
     print(f"Volume factors ({VOLUME_FACTOR_PERCENTILE:g}th percentile, rounded up to "
           f"{VOLUME_FACTOR_STEP:g}): {derived}.")
-    stated = dict(trust.PANEL3D_BODY_VOLUME_FACTOR)
+    stated = dict(trust._PANEL3D_BODY_VOLUME_FACTOR)
     return 0 if _check("Volume factor", stated, derived) else 1
 
 
