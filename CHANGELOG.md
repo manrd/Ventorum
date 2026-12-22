@@ -529,6 +529,13 @@ a minor version can change a public interface.
   (from an older Ventorum) are stale too: the next Tenuon selection runs
   the parity check again, and a tuned `tenuon` entry needs a new
   `ventorum-tune` run. Results do not change.
+- With `VENTORUM_DISABLE_AUTOTUNE=1`, a manual GPU Tenuon selection no
+  longer reads the GPU parity record of an existing machine profile file.
+  As for the CPU record and as the environment variable page says, the
+  profile is ignored: the GPU record comes from and goes to
+  `tenuon_parity.json`. The first GPU selection with autotuning disabled
+  thus runs the GPU parity check once (about 10 s) when the file has no
+  matching record.
 - The Tenuon parity records also hold the date of the check (UTC, key
   `date`). A refusal from a saved failed record now gives this date, says
   that no new check ran, names the place of the record (the file, the
