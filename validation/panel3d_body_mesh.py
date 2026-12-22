@@ -452,9 +452,9 @@ def derive_force_levels(rows: list[dict], step: float = FORCE_LEVEL_STEP) -> tup
 
     The warning level is the largest measured force coefficient of the
     pointed bodies (the corner force of the linear bodies), rounded up to a
-    multiple of *step*: a pointed body like the measured ones, at any count
-    that the solver accepts, gets no penalty from the check. The strong
-    level is the warning level times the ratio of the strong and the
+    multiple of *step*: the measured bodies get no penalty from the check at
+    the measured counts. Another count or a steeper cone can give a larger
+    corner force. The strong level is the warning level times the ratio of the strong and the
     warning levels of the near-field and far-field drag rule of a lifting
     surface (``PANEL3D_DRAG_STRONG_REL / PANEL3D_DRAG_WARN_REL``).
     """

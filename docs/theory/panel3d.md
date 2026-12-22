@@ -617,7 +617,7 @@ The near-field pressure drag and far-field Trefftz induced drag comparison
 stays as the body pressure force check: a closed body without a wake has
 no pressure force in steady potential flow (d'Alembert's result). The
 check measures the force on q times the largest body section area, not on
-the reference area of the coefficients, so the rating does not depend on
+the reference area of the coefficients, so the check does not depend on
 `S_ref`. Above a warning level and a strong level it gives the factor
 `mesh_resolution` with a body-specific warning and the advice to refine
 the body mesh. `validation/panel3d_body_mesh.py --force-table` measures
@@ -628,8 +628,11 @@ and 8 deg. The spheroids and the fore-aft symmetric double cone have no
 force; the corner force of the other linear bodies (slope discontinuities
 at their inner stations) changes sign with the mesh and is largest on
 the thickest body. The warning level is above the largest measured force,
-so a pointed body like the measured ones gets no penalty at any count
-that the solver accepts, and the graded body mesh rule rates its mesh.
+so the measured bodies get no penalty at the measured counts, and the
+graded body mesh rule rates their mesh. Another count, or a body with a
+steeper nose or tail cone, can give a corner force above a level. The
+check then lowers the rating of a correct solution, and the rating can
+change between two similar meshes.
 The strong level is the warning level times the ratio of the two levels of
 the lifting-surface drag rule. The script derives and checks both levels
 (see the numbers of the body rules below). A body with a blunt end keeps
@@ -683,7 +686,8 @@ bodies; a body with a blunt end is solved alone only):
   and from the third it is also at most LOW. For the band step a HIGH or
   MODERATE score goes to the lower limit of the next band; a lower score is
   multiplied by 0.40/0.65 (the LOW limit over the MODERATE limit), so a LOW
-  score becomes UNRELIABLE and the score does not rise with the incidence.
+  score becomes UNRELIABLE and the band step does not make the score rise
+  with the incidence.
   The factor `body_incidence` records the change.
 
 Every result with bodies adds the potential-flow

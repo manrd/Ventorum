@@ -243,8 +243,8 @@ a minor version can change a public interface.
   resolution rule, the panel validity rule and the closed-body pressure force
   check (a closed body without a wake has no pressure force in steady
   potential flow; a blunt base or a sharp edge gives a spurious force; the
-  check measures the force on q times the largest body section area, so the
-  rating does not depend on `S_ref`, with levels above the corner force of
+  check measures the force on q times the largest body section area, so it
+  does not depend on `S_ref`, with levels above the corner force of
   pointed bodies that `validation/panel3d_body_mesh.py --force-table`
   measures; the check advises the body mesh settings) instead of the wing
   rules, so its rating does not depend on wing settings that do not change its
@@ -252,11 +252,7 @@ a minor version can change a public interface.
   of the enclosed volume of each body mesh, with a volume factor per body
   profile that `validation/panel3d_body_mesh.py --volume-table` measures
   against the Munk moment error; the default spheroid mesh is rated HIGH with
-  a score below 1. A blunt body end is now closed by a radially resolved base
-  disk (rings clustered at the rim, at least 8, half the axial count by
-  default) in place of one fan of triangles, which kept the stagnation
-  pressure and gave a false thrust of about q times the base area; pointed
-  ends do not change. A body alone with a blunt end gets a warning (attached
+  a score below 1. A body alone with a blunt end gets a warning (attached
   potential flow; at a base: no base drag and no base lift, and a real base
   separates; at a flat nose: a real flow separates at the sharp rim and
   reattaches on the body side) and the factor `body_blunt_end`, so it is rated
@@ -266,7 +262,8 @@ a minor version can change a public interface.
   suction error of the default body mesh. A body at an incidence of 10 deg or
   more gets a warning (no viscous cross-flow force, Allen and Perkins 1951);
   from 15 deg the rating is one band lower and from 20 deg also at most LOW
-  (factor `body_incidence`; the score does not rise with the incidence). A
+  (factor `body_incidence`; the band step does not make the score rise with
+  the incidence). A
   body alone gets no wing sideslip penalty: the incidence rule counts beta, so
   an axisymmetric body gets the same rating in sideslip as at the same angle
   of attack. In ground effect the ground proximity rule of a body uses its
@@ -547,6 +544,11 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The 3D panel solver closes a blunt body end with a radially resolved base
+  disk: rings clustered at the rim, at least 8, half the axial count by
+  default. The former fan of triangles kept the stagnation pressure and gave a
+  false thrust of about q times the base area. The loads of a body with a
+  blunt end change; the loads of a body with pointed ends do not change.
 - A 3D panel configuration of a lifting surface with a blunt body (a body
   with a flat nose or a base disk) is now refused with `InputError`. Before,
   the solver accepted it, and a wing over a blunt-base body was rated LOW.

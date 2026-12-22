@@ -232,7 +232,7 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   as the body pressure force check: a closed body without a wake has no
   pressure force in potential flow, and a blunt base or a sharp edge gives
   a spurious force. The check measures the force on q times the largest
-  body section area, so the rating does not depend on `S_ref`; its levels
+  body section area, so the check does not depend on `S_ref`; its levels
   are above the largest corner force of the pointed bodies that
   `validation/panel3d_body_mesh.py --force-table` measures. Its rating
   comes from the body rules: the body mesh

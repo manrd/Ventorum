@@ -296,9 +296,10 @@ _PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25
 #: three section sizes) at counts from the refusal limits to 40 x 40 and at
 #: alpha 0, 4 and 8 deg. The corner force of a linear body (slope
 #: discontinuities at its inner stations) changes sign with the mesh. The
-#: warning level is the largest measured force, rounded up to 0.01, so a
-#: pointed body like the measured ones gets no penalty at any count that
-#: the solver accepts; the strong level is that value times the ratio of the
+#: warning level is the largest measured force, rounded up to 0.01, so the
+#: measured bodies get no penalty at the measured counts. Another count, or a
+#: body with a steeper nose or tail cone, can give a corner force above the
+#: level: the check then lowers the rating of a correct solution. The strong level is that value times the ratio of the
 #: two levels of the lifting-surface drag rule (``PANEL3D_DRAG_STRONG_REL`` /
 #: ``PANEL3D_DRAG_WARN_REL``). The script checks both values. A body with a
 #: blunt end keeps its own rule (``body_blunt_end``).
@@ -2296,7 +2297,7 @@ def panel3d_mesh_checks(
         level = 2 if force > strong_level else (1 if force > warn_level else 0)
         if level:
             warnings.append(
-                f"Body pressure force check: the near-field pressure drag of the body is {force:.4f} times "
+                f"Body pressure force check: the magnitude of the near-field pressure drag of the body is {force:.4f} times "
                 f"q times the largest body section area, above the {('warning', 'strong')[level - 1]} "
                 f"level {(warn_level, strong_level)[level - 1]:g} (the levels are above the largest corner "
                 "force of the measured pointed bodies: validation/panel3d_body_mesh.py --force-table). A "
@@ -3810,7 +3811,8 @@ def _lower_band_keep_order(score: float) -> float:
     step is monotone: a higher score never gives a lower result. (The lower
     limit of the next band would give 0 to every LOW score, below the
     UNRELIABLE scores that the step keeps or lowers.) The body incidence
-    rule uses it, so its score does not rise with the incidence.
+    rule uses it, so its band step does not make the score rise with the
+    incidence.
     """
     if score >= RATING_SCORE_HIGH:
         return RATING_SCORE_MODERATE

@@ -30,6 +30,7 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.core.trust import (
+    _PANEL3D_BODY_FORCE_LEVELS,
     PANEL3D_BODY_PANEL_CAP,
     PANEL3D_DRAG_ABSOLUTE_FLOOR,
     panel3d_mesh_checks,
@@ -1299,6 +1300,24 @@ def _hull_rating(s_ref: float, count: int):
                   ref_point=np.array([1.0, 0.0, 0.0]))
     settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=count, panel_body_n_circ=count)
     return vt.analyze(ac, condition=_condition(), settings=settings)
+
+
+def test_solver_gives_the_body_section_scale_of_the_pressure_force_check():
+    """A blunt elliptic body alone gets the same force check at any reference area, also from the cached geometry."""
+    body = SlenderBody(name="Blunt", x=[0.0, 1.0, 6.0], width=[0.0, 1.6, 1.6], height=[0.0, 0.8, 0.8])
+    area = math.pi / 4.0 * 1.6 * 0.8   # largest section area [m^2]
+    texts = []
+    for s_ref in (area, 600.0, 0.5 * area):
+        ac = Aircraft(name="B", surfaces=[], bodies=[body], S_ref=s_ref, b_ref=1.6, c_ref=6.0,
+                      ref_point=np.array([3.0, 0.0, 0.0]))
+        res = vt.analyze(ac, condition=FlightCondition(V_inf=30.0, alpha=math.radians(4.0)),
+                         settings=SolverSettings(solver_type="panel3d"))
+        force = abs(res.totals.CDi_nearfield) * s_ref / area
+        assert force > _PANEL3D_BODY_FORCE_LEVELS[1]
+        texts += [m for m in res.totals.trust.warnings if m.startswith("Body pressure force check")]
+        assert f"{force:.4f}" in texts[-1]
+    assert len(texts) == 3 and len(set(texts)) == 1
+
 
 
 def test_body_pressure_force_rating_does_not_depend_on_the_reference_area():
