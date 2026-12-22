@@ -777,6 +777,63 @@ def test_froude_krylov_skips_a_convected_sharp_edged_gust():
             assert np.max(np.abs(march._fk_load[0])) <= 1e-9
 
 
+def test_froude_krylov_skips_a_front_that_crosses_the_body_inside_one_step():
+    """A gust front that crosses every sample inside one step gives no Froude-Krylov load.
+
+    With dt = 0.1 s the stream moves 2 m in one step, more than the 1 m chord
+    and the pivot at the quarter chord. Every time level then sees a gust that
+    is uniform over the samples (zero before the front, the amplitude after
+    it), but the gust is not uniform inside the step. Regression: the term
+    was applied (+5.73 N, then -2.87 N) without the trust note.
+    """
+    ac = _wing(section="0012", n_span=4)
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(2.0))
+    gust = vt.sharp_edged(amplitude=1.0, direction="vertical", x_front=-0.5)
+    on = vt.SolverSettings(solver_type="panel3d", n_chord=6, panel_gust_froude_krylov=True)
+    off = on.clone()
+    off.panel_gust_froude_krylov = False
+    a = vt.time_response(ac, cond, on, n_steps=4, dt=0.1, gust=gust)
+    b = vt.time_response(ac, cond, off, n_steps=4, dt=0.1, gust=gust)
+    assert any("Froude-Krylov" in note and "non-uniform" in note for note in a.trust_notes)
+    for key in ("CL", "Cm", "strip_cl"):
+        _roundoff(getattr(a, key), getattr(b, key))
+    march = _PanelStepper.from_aircraft(ac, cond, on, backend="numba", gust=gust, dt=0.1)
+    for _ in range(5):
+        march.advance()
+        if march._fk_load is not None:
+            assert np.max(np.abs(march._fk_load[0])) <= 1e-9
+    assert march.fk_skipped
+
+
+def test_froude_krylov_uniform_field_keeps_the_term_with_a_long_step():
+    """A uniform field keeps the term when the step is longer than the body.
+
+    The field is also sampled inside each step, and those samples agree, so
+    the term equals the one of ``uniform_gust`` at the same long step.
+    """
+    ac = _wing(section="0012", n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.03)
+
+    def velocity(t):
+        return np.array([0.0, 0.0, 0.4 + 2.0 * t])
+
+    def field(points, t):
+        return np.broadcast_to(velocity(t), points.shape)
+
+    def run(gust_input, fk):
+        march = _march(ac, cond, 8, froude_krylov=fk, dt=0.1, **gust_input)
+        for _ in range(4):
+            loads = march.advance()
+        return march, loads
+
+    march, on_f = run({"gust": field}, True)
+    off_f = run({"gust": field}, False)[1]
+    on_u = run({"uniform_gust": velocity}, True)[1]
+    off_u = run({"uniform_gust": velocity}, False)[1]
+    assert not march.fk_skipped
+    _roundoff(on_f.F_tot - off_f.F_tot, on_u.F_tot - off_u.F_tot)
+
+
 def test_froude_krylov_uniform_gust_values_are_unchanged():
     """A uniform gust keeps the recorded Froude-Krylov load values."""
     ac = _wing(section="0012", n_span=4)

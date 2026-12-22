@@ -1827,9 +1827,10 @@ class SolverSettings:
         If True, the 3D panel time march adds the Froude-Krylov load of a
         uniform gust, ``rho V dw/dt`` [N] at the volume centroid of the body
         (with its moment). False (default) omits it, so the results do not
-        change. It applies only to a gust that is uniform in space: a
-        spatial gust adds a trust note. The volume integral uses the closed
-        mesh of the current pose (the mean mesh when no control moves).
+        change. It applies to uniform gusts only; a spatially varying gust
+        field skips the term and adds a trust note. The volume integral
+        uses the closed mesh of the current pose (the mean mesh when no
+        control moves).
         The other solvers ignore it.
     asymmetric_seed : float
         Left-right part of the start state of a seeded solve, in [0, 1)

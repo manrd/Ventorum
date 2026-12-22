@@ -913,10 +913,17 @@ It takes $\mathbf a_g$ with the same second-order backward difference as
 the doublet rate: zero at the first sample, a backward difference at the
 second and the three-point formula later. The term is first order only
 for a gust that is uniform in space, because a frozen non-uniform gust
-has a second-order background acceleration. Thus for a spatial field the
-march checks whether its samples agree (relative limit $10^{-12}$ of the
-speed) at every time level used by the backward difference. If they do
-not, it gives a trust note and no term; this also excludes a convected
+has a second-order background acceleration. Thus the term applies to
+uniform gusts only; a spatially varying gust field skips the term. For a
+gust field the march checks whether its samples (the panel centroids and
+the pivot) agree (relative limit $10^{-12}$ of the speed) at every time
+level used by the backward difference and inside every step between
+those levels. Inside a step it evaluates the field at the samples of the
+current level at intermediate times, spaced so that the stream moves
+less than the extent of the samples along the free stream between two
+evaluations. A front that convects with the stream thus cannot cross
+every sample inside one step unseen. If the samples do not agree, the
+march gives a trust note and no term; this also excludes a convected
 gust front from the difference. In ground
 effect the integral stays over the real body, since the ground does not
 change the volume. A normal uniform gust still violates the ground

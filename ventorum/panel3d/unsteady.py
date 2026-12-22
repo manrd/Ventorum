@@ -162,6 +162,7 @@ class _PanelState:
     prev_gust2: np.ndarray
     prev_gust_uniform: bool
     prev_gust2_uniform: bool
+    prev_step_uniform: bool
     prev_mu: np.ndarray | None
     prev2_mu: np.ndarray | None
     prev_jump: np.ndarray | None
@@ -255,10 +256,12 @@ class _PanelStepper:
     rig : _ControlRig, optional
         Sealed controls on the mesh owned by the aircraft builder.
     froude_krylov : bool
-        Include the Froude-Krylov load of a gust that is uniform in space
-        at every time level of its time derivative, ``rho V dw/dt`` at the
-        volume centroid [N]. False (default) omits it, so the results do not
-        change. A spatial gust adds a trust note when its samples disagree.
+        Include the Froude-Krylov load of a uniform gust, ``rho V dw/dt``
+        at the volume centroid [N]. False (default) omits it, so the results
+        do not change. The term applies to uniform gusts only; a spatially
+        varying gust field skips the term and adds a trust note. A gust
+        field counts as uniform when its samples agree at every time level
+        of the time derivative and inside every step between those levels.
         The volume integral uses the closed mesh of the current pose (the
         mean mesh when no control moves).
     """
@@ -340,6 +343,8 @@ class _PanelStepper:
         self._prev_gust_uniform = True
         self._prev_gust2_uniform = True
         self._gust_uniform_now = True
+        self._prev_step_uniform = True
+        self._step_uniform_now = True
         self._prev_mu = self._prev2_mu = self._prev_jump = None
         self._froude_krylov = bool(froude_krylov)
         self._fk_load = None
@@ -460,7 +465,7 @@ class _PanelStepper:
         return _PanelState(
             self.step, self.n_initial_wake, self._steady, self._fixed,
             self._shift, self._prev_gust, self._prev_gust2,
-            self._prev_gust_uniform, self._prev_gust2_uniform,
+            self._prev_gust_uniform, self._prev_gust2_uniform, self._prev_step_uniform,
             self._prev_mu, self._prev2_mu, self._prev_jump,
             self._previous_edge, self._previous_shed, self._rows.copy(),
             self._strengths.copy(), self._age_blocks.copy(), self.solver.mesh,
@@ -474,6 +479,7 @@ class _PanelStepper:
         self._shift, self._prev_gust, self._prev_gust2 = saved.shift, saved.prev_gust, saved.prev_gust2
         self._prev_gust_uniform = saved.prev_gust_uniform
         self._prev_gust2_uniform = saved.prev_gust2_uniform
+        self._prev_step_uniform = saved.prev_step_uniform
         self._prev_mu, self._prev2_mu = saved.prev_mu, saved.prev2_mu
         self._prev_jump = saved.prev_jump
         self._previous_edge, self._previous_shed = saved.previous_edge, saved.previous_shed
@@ -800,25 +806,76 @@ class _PanelStepper:
             raise InputError("Use a full mesh for a lateral gust.")
         return gust
 
-    def _gust_acceleration(self, gust, field):
+    def _shift_gust_history(self, gust):
+        """Move the gust [m/s] of this sample and its uniformity flags one time level back.
+
+        The CPU and the CUDA march call this at the end of an accepted sample.
+        """
+        self._prev_gust2, self._prev_gust = self._prev_gust, gust.copy()
+        self._prev_gust2_uniform, self._prev_gust_uniform = (
+            self._prev_gust_uniform, self._gust_uniform_now
+        )
+        self._prev_step_uniform = self._step_uniform_now
+
+    def _samples_agree(self, values):
+        """Return True if the field values [m/s] at the body samples equal the pivot value.
+
+        The last row is the pivot sample. The limit is 1e-12 of the speed.
+        """
+        return bool(np.max(np.abs(values[:-1] - values[-1])) <= 1e-12 * self.speed)
+
+    def _uniform_inside_step(self, samples, time):
+        """Return False if the field disagrees over the samples inside the last step.
+
+        A frozen field that convects with the stream moves ``U dt`` [m] in
+        one step. If that is longer than the extent of the samples along the
+        free stream, a gust front can cross every sample between two time
+        levels, and both levels then see a field that is uniform over the
+        samples. Evaluate the field at the current samples [m] at
+        intermediate times [s] inside the step, so that the stream moves
+        less than that extent between two evaluations. A step that is
+        shorter than the transit time needs no intermediate evaluation.
+        """
+        along = samples @ self.wind[0]
+        extent = float(np.max(along) - np.min(along))
+        if extent <= 0.0:
+            return True
+        n_sub = int(np.floor(self.speed * self.dt / extent)) + 1
+        for k in range(1, n_sub):
+            if not self._samples_agree(self._sample_field(samples, time - k * self.dt / n_sub)):
+                return False
+        return True
+
+    def _gust_acceleration(self, gust, field, samples=None, time=0.0):
         """Return the uniform-gust acceleration [m/s^2] of this sample, or None.
 
         Use the same second-order backward difference as the doublet rate:
         zero at the first sample, a backward difference at the second and
-        the three-point formula later. A spatial field applies the term only
-        if all its samples agree at every time level used by the backward
-        difference, because a non-uniform gust has no first-order background
-        acceleration and a convected front must not enter the difference.
+        the three-point formula later. The term applies to uniform gusts
+        only, and a spatially varying gust field skips it: the field must
+        agree over its samples (the panel centroids and the pivot [m]) at
+        every time level that the backward difference uses, and inside
+        every step between those levels (see :meth:`_uniform_inside_step`).
+        A non-uniform gust has no first-order background acceleration, and
+        a convected front must not enter the difference. A skipped term sets
+        ``fk_skipped``, which gives the trust note.
         """
         uniform = True
         if field is not None and len(field) > 1:
-            uniform = bool(np.max(np.abs(field[:-1] - gust)) <= 1e-12 * self.speed)
+            uniform = self._samples_agree(field)
+        # The step from the previous level matters only when both of its
+        # levels agree; else the difference that uses it is skipped anyway.
+        inside = True
+        if (samples is not None and len(samples) > 1 and uniform
+                and self.step >= 1 and self._prev_gust_uniform):
+            inside = self._uniform_inside_step(samples, time)
         self._gust_uniform_now = uniform
+        self._step_uniform_now = inside
         used_uniform = uniform
         if self.step >= 1:
-            used_uniform = used_uniform and self._prev_gust_uniform
+            used_uniform = used_uniform and self._prev_gust_uniform and inside
         if self.step >= 2:
-            used_uniform = used_uniform and self._prev_gust2_uniform
+            used_uniform = used_uniform and self._prev_gust2_uniform and self._prev_step_uniform
         if not used_uniform:
             self.fk_skipped = True
             return None
@@ -992,7 +1049,7 @@ class _PanelStepper:
         at_rest = (not np.any(gust) and not np.any(mid)
                    and not any((x, y, z, roll, pitch, yaw, x_dot, y_dot, z_dot, roll_dot, pitch_dot, yaw_dot)))
         centres = solver.centroids
-        material = grid = field = None
+        material = grid = field = samples = None
         if rig is not None:
             material, grid = rig.velocities(mesh, angles, controls_dot or {})
             at_rest = at_rest and angles == rig.trim and not np.any(material)
@@ -1002,7 +1059,8 @@ class _PanelStepper:
         if self._field is not None:
             pivot = solver.ref_point + offset
             points = pivot + (centres - solver.ref_point) @ rot.T
-            field = self._sample_field(np.vstack((points, pivot)), time)
+            samples = np.vstack((points, pivot))
+            field = self._sample_field(samples, time)
             gust = field[-1]
             at_rest = at_rest and not np.any(field)
             shift = np.zeros(3)
@@ -1018,7 +1076,7 @@ class _PanelStepper:
             self._te = mesh.nodes[mesh.wake_edges[:, 2:]]
             rig.current = angles
         if self._froude_krylov:
-            accel = self._gust_acceleration(gust, field)
+            accel = self._gust_acceleration(gust, field, samples, time)
             self._fk_load = self._froude_krylov_load(rot, accel)
             at_rest = at_rest and not np.any(accel)
         else:
@@ -1104,10 +1162,7 @@ class _PanelStepper:
             self.n_initial_wake = len(self._rows) + int(self._previous_shed is not None)
         self._steady = steady
         self._prev2_mu, self._prev_mu = self._prev_mu, mu.copy()
-        self._prev_gust2, self._prev_gust = self._prev_gust, gust.copy()
-        self._prev_gust2_uniform, self._prev_gust_uniform = (
-            self._prev_gust_uniform, self._gust_uniform_now
-        )
+        self._shift_gust_history(gust)
         self._shift = shift
         self.step += 1
         return loads
