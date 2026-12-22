@@ -700,3 +700,82 @@ def test_derivatives_and_trim_have_the_new_moment(method):
     trimmed = vt.trim(aircraft, case, settings, CL_target=0.3, pitch_control="elevator")
     assert trimmed.converged and abs(trimmed.result.totals.Cm) < 1e-7
     assert abs(trimmed.result.details["body_induced_loads"][0].Cm) > 1e-3
+
+
+# --- trust notes -------------------------------------------------------------
+
+
+def _field_notes(aircraft, method="vlm", **condition):
+    """Return the notes on the load in the field of the surfaces, without the common note."""
+    import warnings
+
+    settings = _settings(8, 3 if method == "vlm" else 1, method)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        result = vt.analyze(aircraft, vt.FlightCondition(**({"alpha": 0.03} | condition)), settings)
+    prefix = "Body load in the field of the surfaces"
+    assert not any(prefix in str(item.message) for item in record)
+    notes = [note for note in result.totals.trust.warnings if note.startswith(prefix)]
+    assert notes == [note for note in result.details["notes"] if note.startswith(prefix)]
+    assert "fineness 6 to 13" in notes[0] and "0.05 per rad or 25 %" in notes[0]
+    return notes[1:], result
+
+
+@pytest.mark.parametrize("method", _METHODS)
+def test_common_note_does_not_change_the_score(method):
+    notes, result = _field_notes(_aircraft(0.0), method)
+    assert notes == []
+    clean = vt.analyze(_aircraft(0.0, bodies=[]), vt.FlightCondition(alpha=0.03),
+                       _settings(8, 3 if method == "vlm" else 1, method)).totals.trust
+    trust = result.totals.trust
+    assert (trust.score, trust.rating, trust.factors) == (clean.score, clean.rating, clean.factors)
+    assert not any("Body load" in note for note in clean.warnings)
+
+
+def test_notes_name_each_value_outside_the_comparison():
+    def outside(**changes):
+        condition = changes.pop("condition", {})
+        notes, _ = _field_notes(_aircraft(**changes), **condition)
+        assert len(notes) == 1 and "is outside the comparison: " in notes[0], notes
+        return notes[0].split("is outside the comparison: ")[1]
+
+    slender = _spheroid(0.25, 0.25)
+    assert outside(bodies=[slender]) == "fineness 16 (checked 6 to 13)."
+    assert outside(bodies=[_spheroid(0.5, 0.25, 2.5)]) == "fineness 5 (checked 6 to 13)."
+    flat = _ellipsoid(0.5, 0.25, 0.5)
+    assert outside(bodies=[flat]) == "section height / width 0.5 (checked 0.6 to 1.5)."
+    assert "height / body radius 0.8 at 'Wing' (checked up to 0.7)" in outside(surfaces=[_wing(height=0.4)])
+    wide = outside(bodies=[_spheroid(0.95, 0.25, 6.0)])
+    assert wide.startswith("body radius / semi-span 0.317 at 'Wing' (checked up to 0.3)")
+    assert outside(bodies=[_spheroid(0.5, 0.25, position=[0.0, 0.4, 0.0])]).startswith("a body beside the plane")
+    assert outside(bodies=[_spheroid(0.5, 0.25, yaw=0.02)]).startswith("a body beside the plane")
+    assert outside(bodies=[_spheroid(0.5, 0.25, separation_x=3.0)]) == "an open end or a separation station."
+    long_nose = SlenderBody([-7.0, 0.0, 1.0, 4.0], [0.0, 1.6, 1.6, 0.0], [0.0, 1.6, 1.6, 0.0])
+    assert outside(bodies=[long_nose]) == "a long nose and a short tail at 'Wing' with a large body radius."
+    pod = SlenderBody([0.5, 2.5, 7.0], [0.0, 0.9, 0.0], [0.0, 0.9, 0.0])
+    assert outside(bodies=[pod]) == "an end of the body inside the chord of 'Wing'."
+    near = outside(condition=dict(h=0.7))
+    assert near == "ground clearance 0.19 chords (checked down to 0.25)."
+    twins = [_spheroid(0.4, 0.25, name=name, position=[0.0, y, 0.0]) for name, y in (("Left", -1.2), ("Right", 1.2))]
+    notes, _ = _field_notes(_aircraft(bodies=twins))
+    assert [note.split("] ")[0][-5:] for note in notes] == ["[Left", "Right"]
+    assert all("more than one body on one surface" in note for note in notes)
+    # Bodies with the same name give one note.
+    notes, _ = _field_notes(_aircraft(bodies=[replace(body, name="Pod") for body in twins]))
+    assert len(notes) == 1
+
+
+def test_notes_of_clear_surfaces_sideslip_and_ground():
+    notes, _ = _field_notes(_aircraft(0.75))
+    assert len(notes) == 1 and "a surface that clears it" in notes[0]
+    for condition in (dict(beta=0.02), dict(p=0.1), dict(r=0.1)):
+        notes, _ = _field_notes(_aircraft(0.0), **condition)
+        assert len(notes) == 1 and "The side force, the rolling moment and the yawing moment" in notes[0]
+    assert _field_notes(_aircraft(0.0), q=0.1)[0] == []
+    # The body is 66 % ahead of the quarter chord of the wing.
+    ahead = _aircraft(bodies=[_spheroid(0.5, -1.0)])
+    assert _field_notes(ahead)[0] == [] and _field_notes(ahead, h=1.3)[0] == []
+    notes, _ = _field_notes(ahead, h=1.0)
+    assert len(notes) == 1 and "[Body] is mostly ahead of 'Wing' at a ground clearance of 0.52 chords" in notes[0]
+    assert "40 % too small" in notes[0]
+    assert _field_notes(_aircraft(), h=1.0)[0] == []

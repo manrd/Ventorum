@@ -12,9 +12,10 @@ from scipy.spatial import cKDTree
 
 from ventorum.aero.system import GroundPlane, freestream_direction, lift_direction, rotation_velocity
 from ventorum.bodies.aerodynamics import BodyLoads, _body_loads, _pitch_loads, isolated_loads, line_velocity
-from ventorum.bodies.geometry import SlenderBody, validate_body
+from ventorum.bodies.geometry import SlenderBody, _body_gap, validate_body
 from ventorum.bodies.induced import (
     InducedRows,
+    Junction,
     direct_rows,
     image_rows,
     outer_vortices,
@@ -22,6 +23,7 @@ from ventorum.bodies.induced import (
     surface_vortices,
 )
 from ventorum.core.datatypes import Aircraft, FlightCondition
+from ventorum.core.trust import body_field_notes
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.utils.validation import _check_type
 
@@ -232,12 +234,14 @@ class _SurfaceField:
 
     def __init__(self, bodies: tuple[SlenderBody, ...], lattice: VortexLattice):
         self.bodies = bodies
+        self.names = tuple(surface.name for surface in lattice.surfaces)
         self.arrays = self._arrays(lattice)
         self.crosses = np.array([[_crosses_body(surface, body) for surface in lattice.surfaces]
                                  for body in bodies]).reshape(len(bodies), len(lattice.surfaces))
         self.vortices = surface_vortices(lattice)
         self._outer = self._direct = None
         self._images: OrderedDict = OrderedDict()
+        self._facts: dict[int, list[dict]] = {}
 
     @staticmethod
     def _arrays(lattice) -> tuple:
@@ -272,6 +276,36 @@ class _SurfaceField:
                 self._images.popitem(last=False)
         return rows
 
+    def facts(self, main: int) -> list[dict]:
+        """Return the geometry of each body for :func:`ventorum.core.trust.body_field_notes`.
+
+        *main* is the index of the main wing.
+        """
+        if main in self._facts:
+            return self._facts[main]
+        group = self.vortices.group
+        shared = [np.count_nonzero(self.crosses[:, group == g].any(axis=1)) > 1 for g in group]
+        facts = []
+        for body, outer, crosses in zip(self.bodies, self.outer, self.crosses, strict=True):
+            junctions = []
+            for k in np.flatnonzero(crosses):
+                sides = [Junction(*side) for side in outer.junction[k]]
+                side = max(sides, key=lambda junction: junction.ratio)
+                middle = side.station + 0.25 * side.chord
+                junctions.append(dict(
+                    surface=self.names[k], main=bool(group[k] == group[main]), radius=side.ratio,
+                    height=max(abs(junction.height) for junction in sides), chord=side.chord,
+                    nose=middle - body.x[0], tail=body.x[-1] - middle,
+                    ahead=(side.station - body.x[0]) / body.length, partial=bool(outer.partial[k])))
+            facts.append(dict(
+                fineness=body.fineness(), section=float(np.max(body.height) / np.max(body.width)),
+                junctions=junctions, clears=bool(outer.clears.any()),
+                shared=any(shared[k] for k in np.flatnonzero(crosses)),
+                beside=bool(body.position[1] or body.roll or body.yaw),
+                open_end=body.separation_x is not None or bool(np.any(body.area(body.x[[0, -1]]) > 0.0))))
+        self._facts[main] = facts
+        return facts
+
 
 def _surface_field(lattice: VortexLattice, bodies: tuple[SlenderBody, ...]) -> _SurfaceField:
     """Return the field of the lattice at the bodies from the geometry cache."""
@@ -300,6 +334,7 @@ class _BodyModel:
     warnings: tuple[str, ...]
     wash_note: str
     field: _SurfaceField
+    main: int
     ground: GroundPlane | None = None
 
     def for_ground(self, ground: GroundPlane | None) -> _BodyModel:
@@ -309,6 +344,13 @@ class _BodyModel:
     def for_lattice(self, lattice: VortexLattice) -> _BodyModel:
         """Use the vortices of a lattice that was changed after the bodies were attached to it."""
         return self if self.field.valid_for(lattice) else replace(self, field=_SurfaceField(self.bodies, lattice))
+
+    def field_notes(self, condition: FlightCondition, ground: GroundPlane | None) -> list[str]:
+        """Return the trust notes on the load of the bodies in the field of the surfaces."""
+        facts = [{**fact, "name": body.name, "clearance": None if ground is None else _body_gap(body, ground)}
+                 for body, fact in zip(self.bodies, self.field.facts(self.main), strict=True)]
+        lateral = bool(condition.beta or condition.p or condition.r)
+        return body_field_notes(facts, lateral=lateral)
 
     def wash(self, points, strips, condition, ref_point):
         """Return the wash [m/s] at points [m] with their lattice strip indices."""
@@ -409,7 +451,7 @@ def bind_bodies(lattice: VortexLattice, aircraft: Aircraft) -> None:
         names.append(surface.name)
     symmetric = not tail.any() or all(b.position[1] == b.roll == b.yaw == 0 for b in bodies)
     note = "Body wash on " + (", ".join(names) or "no surfaces") + "."
-    model = _BodyModel(bodies, tail, symmetric, tuple(warnings), note, field)
+    model = _BodyModel(bodies, tail, symmetric, tuple(warnings), note, field, main)
     # Give the body lattice its own shallow copy of the geometry cache.
     # The copy keeps the cache type, so the side-car attributes (for
     # example the wake rows of the trust check) stay available. It also

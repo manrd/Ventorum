@@ -56,8 +56,8 @@ from ventorum.core.constants import (
     RHO_SL,
 )
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -2359,6 +2359,116 @@ def panel3d_mesh_checks(
     warnings.extend(body_warnings)
     recommendations.extend(body_recommendations)
     return penalties, warnings, recommendations
+
+
+#: Start of each trust note on the load of a slender body in the field of the
+#: lifting surfaces of a lattice solver (:mod:`ventorum.bodies.induced`) [-].
+#: The notes do not change the score.
+_BODY_FIELD_PREFIX = "Body load in the field of the surfaces"
+
+#: Ranges [-] in which this load was compared with a panel model of the closed
+#: junction (validation/body_field.py): the fineness of the body, the height
+#: over the width of its section, the half width over the semi-span of the
+#: surface at the junction, the height of the surface over the half height of
+#: the section, and the ground clearance over the chord at the junction.
+_BODY_FIELD_RANGES = _MappingProxyType({
+    "fineness": (6.0, 13.0), "section": (0.6, 1.5), "radius": 0.30, "height": 0.7, "clearance": 0.25})
+
+#: Limits [-] of two configurations at the edge of the acceptance. A wing with
+#: a nose at least twice as long as the tail, from the middle of the chord, at
+#: a radius ratio of at least 0.25. A body with more than 60 % of its length
+#: ahead of the wing at a ground clearance of at most 0.6 chords.
+_BODY_FIELD_LONG_NOSE = (2.0, 0.25)
+_BODY_FIELD_AHEAD = (0.60, 0.60)
+
+#: Trust note of every lattice result with a slender body [-].
+_BODY_FIELD_NOTE = (
+    f"{_BODY_FIELD_PREFIX}: two-term slender-body model without viscosity. It was compared with a panel model of "
+    "the closed junction for bodies of fineness 6 to 13, a body radius of 0.1 to 0.3 semi-spans and a wing height "
+    "up to 0.7 body radii. The error of the pitching moment slope can be 0.05 per rad or 25 %, whichever is larger. "
+    "The lift of a body that a surface crosses stays the carry-over lift of the lattice."
+)
+
+#: Trust note of a lattice result with a surface that clears a slender body [-].
+_BODY_FIELD_CLEAR_NOTE = (
+    f"{_BODY_FIELD_PREFIX}: the load of a body from a surface that clears it was not compared with a panel model."
+)
+
+#: Trust note of a lattice result with slender bodies in an asymmetric flow [-].
+_BODY_FIELD_LATERAL_NOTE = (
+    f"{_BODY_FIELD_PREFIX}: the model has the vertical part only. The side force, the rolling moment and the yawing "
+    "moment of the bodies do not contain the field of the surfaces."
+)
+
+
+def body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = False) -> list[str]:
+    """Return the trust notes on the load of slender bodies in the field of the lifting surfaces.
+
+    The notes give the range of the comparison with a panel model and name
+    each value outside it. They do not change the score.
+
+    Parameters
+    ----------
+    facts : sequence of mapping
+        One mapping per body: ``name``; ``fineness`` and ``section`` (height
+        over width) [-]; ``beside`` (not on the plane of symmetry, or with
+        roll or yaw), ``shared`` (another body on the same surface),
+        ``open_end`` (an open end or a separation station) and ``clears`` (a
+        surface clears the body) as bool; ``clearance`` [m] above the ground
+        or None; and ``junctions``, one mapping per surface that crosses the
+        body: ``surface`` (name), ``main`` (True for the main wing),
+        ``radius`` and ``height`` [-], ``chord`` [m], ``nose`` and ``tail``
+        (lengths from the middle of the chord [m]), ``ahead`` (part of the
+        body length ahead of the quarter chord [-]) and ``partial`` (an end
+        of the body is inside the chord).
+    lateral : bool, optional
+        True with sideslip, a roll rate or a yaw rate.
+
+    Returns
+    -------
+    list of str
+        The notes. Each note starts with ``_BODY_FIELD_PREFIX``.
+    """
+    limits = _BODY_FIELD_RANGES
+    notes = [_BODY_FIELD_NOTE]
+    if any(body["clears"] for body in facts):
+        notes.append(_BODY_FIELD_CLEAR_NOTE)
+    if lateral:
+        notes.append(_BODY_FIELD_LATERAL_NOTE)
+    for body in facts:
+        name, clearance, items = body["name"], body["clearance"], []
+        for key, label in (("fineness", "fineness"), ("section", "section height / width")):
+            low, high = limits[key]
+            if not low * (1.0 - 1e-9) <= body[key] <= high * (1.0 + 1e-9):
+                items.append(f"{label} {body[key]:.3g} (checked {low:g} to {high:g})")
+        for junction in body["junctions"]:
+            surface = f"'{junction['surface']}'"
+            for key, label in (("radius", "body radius / semi-span"), ("height", "height / body radius")):
+                if junction[key] > limits[key] * (1.0 + 1e-9):
+                    items.append(f"{label} {junction[key]:.3g} at {surface} (checked up to {limits[key]:g})")
+            if junction["partial"]:
+                items.append(f"an end of the body inside the chord of {surface}")
+            elif junction["main"] and junction["radius"] >= _BODY_FIELD_LONG_NOSE[1] and (
+                    junction["nose"] >= _BODY_FIELD_LONG_NOSE[0] * junction["tail"]):
+                items.append(f"a long nose and a short tail at {surface} with a large body radius")
+            if clearance is None or not junction["main"]:
+                continue
+            gap = clearance / junction["chord"]
+            if gap < limits["clearance"]:
+                items.append(f"ground clearance {gap:.2g} chords (checked down to {limits['clearance']:g})")
+            if junction["ahead"] > _BODY_FIELD_AHEAD[0] and gap <= _BODY_FIELD_AHEAD[1]:
+                notes.append(
+                    f"{_BODY_FIELD_PREFIX}: [{name}] is mostly ahead of {surface} at a ground clearance of {gap:.2g} "
+                    "chords. There the pitching moment of this load can be about 40 % too small.")
+        for key, label in (("beside", "a body beside the plane of symmetry, with roll or with yaw"),
+                           ("shared", "more than one body on one surface"),
+                           ("open_end", "an open end or a separation station")):
+            if body[key]:
+                items.append(label)
+        if items:
+            notes.append(f"{_BODY_FIELD_PREFIX}: [{name}] is outside the comparison: {'; '.join(items)}.")
+    # Bodies with the same name can give the same note.
+    return list(dict.fromkeys(notes))
 
 
 #: Mesh-convergence notes and warnings.
