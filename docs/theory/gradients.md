@@ -366,23 +366,19 @@ Measured on 2026-12-21 (vortex lattice and linear lifting line up to 960 panels;
 free air, ground effect, sideslip, Mach 0.3, body rates, two surfaces, camber and
 flaps; fixed control points and the control-point shift):
 
-| Production state or reference copy | `omega` |
+| Defective reference copy | `omega` |
 | --- | --- |
-| Correct state, float64 production solve (CPU and GPU) | 1.5e-16 to 3.2e-15 |
-| Correct state, float32 GPU production solve (158 cases) | 8.5e-8 to 6.3e-7 |
-| Correct state, float32 GPU, post-stall branches of a twisted flapped wing (five cases; the three inspected had corrections of 2.8e4 to 8.8e4 deg) | 3.1e-6 to 4.2e-5 |
 | Copy with the control-point shift `a0 / (2 pi)` on a lattice with fixed control points | 3.8e-2 to 0.14 |
 | Copy with the section slope rows, section slopes 5.5 and 4 | 1.1e-2 to 8.5e-2 |
 | Copy with the section slope rows, slope 2 pi (tapered, swept, cambered and flapped wings) | 5.3e-5 to 4.6e-4 |
 
-The inspected post-stall states give 3.2e-15 or less in float64, so their float32
-values are round-off, not a defect. In float32 the correct states and the smallest defects
-overlap: a refusal at the float32 floor would refuse valid cases, and a refusal limit
-low enough for the smallest defects would too. So the float32 refusal limit is 1e-3,
-far above the largest correct float32 state and below the large defects, and the
-smaller defects of a float32 state give the note; the float64 check refuses all of
-them. The norm-wise ratio `|R1| / |rhs + B delta|` of the correct float32 states
-reached 2.2e-6, so the check uses the componentwise form.
+A correct state is at the round-off of its production solve, also past the stall.
+The tests of the V1 gradients limit it to 1e-13 in float64 and to the float32 floor
+for a float32 post-stall state (`tests/test_viscous_gradients.py`). The float32
+refusal limit of 1e-3 is below the large defects of the table. A smaller defect of a
+float32 state gives the note, and the float64 check refuses all of them. The check
+uses the componentwise form, because the bound of the float32 entries holds for each
+row. The norm-wise ratio `|R1| / |rhs + B delta|` has no such bound.
 
 ### Lifting-line node gradients
 

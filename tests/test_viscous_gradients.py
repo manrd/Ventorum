@@ -1516,14 +1516,15 @@ def test_gpu_float32_backward_error_check_refuses_shifted_points_and_notes_rows(
     assert any("above the float32 round-off floor" in note for note in result.notes)
 
 
-@pytest.mark.gpu
-def test_gpu_float32_post_stall_state_with_large_corrections_is_not_refused() -> None:
-    """A valid float32 post-stall state with very large corrections gets a note, not a refusal.
+def post_stall_case(n_panels: int, n_chord: int) -> tuple[LiftingSurface, TabulatedAirfoil,
+                                                          VLMSettings, FlightCondition]:
+    """Return (wing, polar, settings, condition) of a post-stall state with fixed control points.
 
-    The twisted flapped wing converges on a post-stall branch with corrections
-    of about 9e4 deg. Its backward error is 3.9e-6 in float32 (66 u) and
-    1.4e-15 in float64 on the GPU: the float32 round-off of such a state, not
-    a defect. A refusal at the float32 floor of 32 u refused this case.
+    The swept wing has a twist of 2 deg at the root and of -2 deg at the tip,
+    a dihedral of 4 deg and a flap at 8 deg. The angle of attack is 10 deg.
+    The polar has its lift peak 10 deg above the zero-lift angle of -2 deg,
+    and its table ends at 25 deg. All angles here are in deg. The geometry
+    needs them in rad (also ``WingSection.twist``).
     """
     from ventorum.core.datatypes import ControlSurface
 
@@ -1533,24 +1534,81 @@ def test_gpu_float32_post_stall_state_with_large_corrections_is_not_refused() ->
     polar = TabulatedAirfoil(name="P", alpha=alpha,
                              Cl_data=np.where(a <= stall, 5.5 * a, 5.5 * stall - 1.5 * (a - stall)),
                              Cd_data=0.01 + 0.005 * a**2, Cm_data=-0.1 - 0.05 * a, Re=1e6)
-    sections = [WingSection(y_frac=y, chord=c, twist=t,
+    sections = [WingSection(y_frac=y, chord=c, twist=np.radians(twist),
                             airfoil=LinearAirfoil(a0=5.5, alpha_L0=np.radians(-2.0)))
-                for y, c, t in ((0.0, 1.0, 2.0), (1.0, 0.6, -2.0))]
+                for y, c, twist in ((0.0, 1.0, 2.0), (1.0, 0.6, -2.0))]
     wing = LiftingSurface(name="Wing", semi_span=4.0, sweep_le=np.radians(15.0),
                           dihedral=np.radians(4.0), sections=sections)
     wing.controls = [ControlSurface(name="flap", eta_start=0.1, eta_end=0.5, hinge_x_c=0.7,
                                     deflection=np.radians(8.0), symmetric=True)]
-    settings = VLMSettings(solver_type="vlm", n_panels=60, n_chord=6, fixed_control_points=True)
-    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
-    result = gpu_gradient("float32", wing, condition, settings, outputs=("CL",), wrt=("alpha",),
-                          coupling="v1", polars=polar)
-    omega, limit = backward_error_note(result)
+    settings = VLMSettings(solver_type="vlm", n_panels=n_panels, n_chord=n_chord,
+                           fixed_control_points=True)
+    return wing, polar, settings, FlightCondition(V_inf=40.0, alpha=np.radians(10.0))
+
+
+def test_post_stall_case_is_inside_its_polar_table() -> None:
+    """The post-stall case of the backward-error tests is a state of a real wing.
+
+    An earlier version of the case gave the twist as 2 rad. The coupling then
+    converged with corrections above 1000 deg and with most strips outside the
+    polar table. The backward error of such a state says nothing about a
+    valid wing.
+    """
+    wing, polar, settings, condition = post_stall_case(12, 4)
+    state: dict = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = solve_viscous(wing, condition, settings, polar, model="vlm", _state=state)
+    assert state["converged"]
+    assert np.any(state["post_stall"])
+    assert not np.any(state["outside"])
+    assert 10.0 < np.degrees(np.max(np.abs(state["delta"]))) < 30.0
+    assert result.totals.CL > 0.6
+
+
+@pytest.mark.gpu
+def test_gpu_float32_post_stall_state_stays_below_the_float32_floor() -> None:
+    """The backward error of a float32 post-stall state is at the round-off, so it gets no note.
+
+    The corrections of the state are above 10 deg on the stalled strips. The
+    size of the corrections does not raise the backward error: the value stays
+    below the float32 floor of 32 u, as for attached flow.
+    """
+    from ventorum.sensitivity.viscous import _residual_floor
+
+    wing, polar, settings, condition = post_stall_case(60, 6)
+    kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": polar}
+    result = gpu_gradient("float32", wing, condition, settings, **kwargs)
     assert result.precision_primal == "float32"
-    assert omega < limit
+    assert any(note.startswith("Post-stall strips") for note in result.notes)
+    assert not any(note.startswith("Table end") for note in result.notes)
+    assert backward_error_note(result)[0] < _residual_floor("float32")
+    assert not any("above the float32 round-off floor" in note for note in result.notes)
     assert np.isfinite(result.jacobian["CL"]["alpha"])
-    result64 = gpu_gradient("float64", wing, condition, settings, outputs=("CL",), wrt=("alpha",),
-                            coupling="v1", polars=polar)
+    result64 = gpu_gradient("float64", wing, condition, settings, **kwargs)
     assert backward_error_note(result64)[0] <= 1e-13
+
+
+def test_texts_do_not_give_large_corrections_as_a_source_of_round_off() -> None:
+    """No text says that large post-stall corrections raise the float32 backward error.
+
+    The values behind that statement came from a wing with a twist of 2 rad
+    (see test_post_stall_case_is_inside_its_polar_table).
+    """
+    import inspect
+    from pathlib import Path
+
+    from ventorum.sensitivity import viscous
+
+    page = Path(__file__).resolve().parents[1] / "docs" / "theory" / "gradients.md"
+    section = page.read_text(encoding="utf-8").split("### Backward-error check of the V1 state")[1]
+    section = " ".join(section.split("\n### ")[0].split())
+    source = " ".join(inspect.getsource(viscous).replace('"', " ").split())
+    for text in (section, source):
+        assert "very large corrections" not in text
+        assert "8.8e4 deg" not in text
+        assert "4.2e-5" not in text
+        assert "smallest defects overlap" not in text
 
 
 @pytest.mark.parametrize("case", ["fixed_points", "control_point_shift", "lifting_line"])

@@ -164,26 +164,12 @@ def _residual_limit(precision_primal: str) -> float:
 
     A float64 production solve is refused above its floor
     (:func:`_residual_floor`, 1e-6). A float32 production solve is refused
-    above 1e-3 only; above its floor of 32 u it gets a note. The limits come
-    from the backward errors measured on 2026-12-21 (vortex lattice and
-    linear lifting line up to 960 panels; free air, ground effect, sideslip,
-    Mach 0.3, body rates, two surfaces, camber, flaps; fixed control points
-    and the control-point shift):
-
-    * Correct float64 states (CPU and GPU): 1.5e-16 to 3.2e-15.
-    * Correct float32 GPU states: 8.5e-8 to 6.3e-7 (158 cases), and
-      3.1e-6 to 4.2e-5 on five post-stall branches of a twisted flapped
-      wing. The three of them that were inspected had corrections of
-      2.8e4 to 8.8e4 deg and gave 3.2e-15 or less in float64, so these
-      values are the float32 round-off of such states, not a defect.
-    * Defective reference copies: the control-point shift instead of the
-      fixed control points gave 3.8e-2 to 0.14; the section slope rows gave
-      1.1e-2 to 8.5e-2 for the section slopes 5.5 and 4, and 5.3e-5 to
-      4.6e-4 at a0 = 2 pi (tapered, swept, cambered and flapped wings).
-
-    In float32 the correct states and the smallest defects overlap, so a
-    refusal at the floor would block valid cases. The limit 1e-3 is far
-    above the largest correct float32 state and below the large defects.
+    above 1e-3 only; above its floor of 32 u it gets a note. The theory
+    manual gives the measured backward errors of defective reference copies
+    (docs/theory/gradients.md, "Backward-error check of the V1 state"). The
+    control-point shift, and the section slope rows for a section slope
+    other than 2 pi, are far above 1e-3. The section slope rows at a0 = 2 pi
+    are below it, so in float32 they give the note.
     """
     if precision_primal == "float64":
         return _RESIDUAL_TOL_FLOAT64
@@ -764,8 +750,8 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     if omega > floor:
         notes.append(
             f"The backward error {omega:.2e} of the float32 production state is above the float32 "
-            f"round-off floor {floor:.2g}. The float32 round-off of a state with very large "
-            "corrections (post-stall strips) reaches this level, and so does a reference copy that "
+            f"round-off floor {floor:.2g}. The float32 round-off of a lattice very near the ground "
+            "or with a very high sweep can reach this level, and so does a reference copy that "
             "differs from the coupling matrix by this relative amount. For the strict check "
             "(limit 1e-6), repeat in float64 (ventorum.gpu.set_precision('float64') or the CPU).")
     notes.append(
