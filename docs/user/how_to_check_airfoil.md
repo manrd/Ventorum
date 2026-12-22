@@ -237,10 +237,12 @@ a fold can also depend on the platform (the CPU and the math libraries),
 and the flag with it. On closed NACA 2412 (160 panels, Re 1e6, 12 deg, one
 angle) one platform gives Cl = 1.3557 with an `UNRELIABLE` flag against
 1.2491, and another platform gives Cl = 1.2491 without a flag
-(measured on 2026-12-22). Its work is in
-`details["two_solutions"]["check_work"]`, not in the public work counters,
-and it can be a large part of the cost of a closed sharp-edge solve. The
-check and the opened-edge solve together have one work limit per angle.
+(measured on 2026-12-22).
+
+The work of the check is in `details["two_solutions"]["check_work"]`, not
+in the public work counters, and it can be a large part of the cost of a
+closed sharp-edge solve. The check and the opened-edge solve together have
+one work limit per angle.
 The work estimate of the agent airfoil tool reserves two such limits for
 each angle that it checks: one for the first check and one for the
 re-check of a restarted row. It reserves nothing where no check runs (an
