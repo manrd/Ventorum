@@ -11,8 +11,9 @@ For each lifting-line solver (``linear`` and ``nonlinear``), precision
 case and unknown count of the size range, it runs one solve in a fresh Python
 process, with the device setting forced to ``"gpu"`` and the precision and
 the kernel backend set. The optional Tenuon kernels are not measured. The
-cases are a tapered wing in free air and the same wing with 30 deg of
-leading-edge sweep in ground effect. The section polar has a curved lift
+cases are a tapered wing in free air, the same wing with 30 deg of
+leading-edge sweep in ground effect, and this swept wing with other section
+polars at the root and at the tip. The section polars have a curved lift
 line, so the nonlinear solve takes Newton steps. The child process:
 
 1. builds the lattice on the CPU and reads the PyTorch allocator:
@@ -22,9 +23,9 @@ line, so the nonlinear solve takes Newton steps. The child process:
    solve (``memory_allocated`` minus the base) are the device lattice
    caches: the fixed velocity tensor ``(n, n, 3)`` and its normal part
    ``(n, n)`` in the solve precision (a second set when strips use section
-   points, as in both cases here), the small unknown maps and polar tables,
-   and the one-time workspace of the GPU linear algebra. The script states
-   them (columns "caches" and "fixed tensors");
+   points, as in all cases here), the section polar tables, the small
+   unknown maps and the one-time workspace of the GPU linear algebra. The
+   script states them (columns "caches", "fixed tensors" and "polar tables");
 3. solves the same lattice again (the caches stay) after
    ``torch.cuda.reset_peak_memory_stats``: its peak above its own base is
    the warm peak.
@@ -32,9 +33,18 @@ line, so the nonlinear solve takes Newton steps. The child process:
 The solve peak of a row is the larger of the first-solve peak and the warm
 peak plus the caches: the device memory of a solve of a lattice without
 device data. For each solver, precision and kernel backend, the record is
-the largest solve peak per unknown squared over the cases and sizes [B];
+the largest solve peak per unknown squared over the cases and sizes [B],
+without the polar tables of the row;
 :func:`ventorum.utils.validation.gpu_dense_work_bytes` adds its margin to
 the record of the backend that runs the solve.
+
+The polar tables have their own column, because they do not grow with the
+square of the unknown count: they have one row per distinct section polar.
+A wing with one polar has one row. A wing with other polars at the root and
+at the tip has a blended polar on each strip, so its tables have one row per
+strip. The code counts the tables of the lattice of each solve
+(:func:`ventorum.gpu.memory.polar_table_bytes`) and adds them to the record.
+The child process stops when that count is not the size of the real tables.
 
 The PyTorch kernels compute their pair sums in chunks, and the size of a
 chunk follows the free device memory
@@ -82,7 +92,7 @@ END = "<!-- gpu-memory-peaks:end -->"
 
 SOLVERS = ("linear", "nonlinear")
 PRECISIONS = ("float32", "float64")
-CASES = ("free_air", "swept_ground")
+CASES = ("free_air", "swept_ground", "two_polars")
 KERNELS = ("warp", "torch")
 SIZES = (2000, 3000, 4000)
 ITEMSIZE = {"float32": 4, "float64": 8}
@@ -93,20 +103,59 @@ CHILD_TIMEOUT = 1800.0
 _CASE_TEXT = {
     "free_air": "tapered wing in free air",
     "swept_ground": "swept tapered wing in ground effect",
+    "two_polars": "swept tapered wing in ground effect, two polars",
 }
+
+# Device arrays of the section polar tables (see ventorum.gpu.engine.polar_struct).
+_TABLES = ("x", "ccl", "cdcl", "ccd", "ccm")
 
 
 # --------------------------------------------------------------------------- child process
-def _polar():
-    """Return a tabulated polar with a curved lift line (no stall) [rad, -]."""
+def _polar(points: int = 81, slope: float = 1.0):
+    """Return a tabulated polar with a curved lift line (no stall) [rad, -].
+
+    *points* is the number of table points [-] and *slope* the lift slope
+    at zero angle of attack over 2 pi [-].
+    """
     import numpy as np
 
     from ventorum.core.datatypes import TabulatedAirfoil
 
-    alpha = np.radians(np.linspace(-20.0, 20.0, 81))
-    cl = 2.0 * np.pi * alpha - 4.0 * alpha ** 3
+    alpha = np.radians(np.linspace(-20.0, 20.0, points))
+    cl = 2.0 * np.pi * slope * alpha - 4.0 * alpha ** 3
     return TabulatedAirfoil(name="curved", alpha=alpha, Cl_data=cl, Cd_data=0.01 + 0.02 * alpha ** 2,
                             Cm_data=-0.05 + 0.0 * alpha, Re=1.0e6)
+
+
+def case_model(case: str):
+    """Return the aircraft and the flight condition of a case.
+
+    Parameters
+    ----------
+    case : str
+        A name of :data:`CASES`.
+
+    Returns
+    -------
+    tuple
+        The aircraft (one wing, 8 m semi-span, root chord 1.2 m, tip chord
+        0.6 m) and the flight condition (30 m/s, 6 deg; 2 m above the
+        ground in the ground cases). The two polars of ``"two_polars"`` have
+        200 table points each.
+    """
+    import numpy as np
+
+    import ventorum as vt
+
+    root = tip = _polar()
+    if case == "two_polars":
+        root, tip = _polar(200), _polar(200, slope=0.92)
+    ground = case != "free_air"
+    wing = vt.LiftingSurface(name="Wing", semi_span=8.0, sweep_le=np.radians(30.0) if ground else 0.0,
+                             sections=[vt.WingSection(0.0, 1.2, airfoil=root), vt.WingSection(1.0, 0.6, airfoil=tip)])
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    return aircraft, vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.0 if ground else None)
 
 
 def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "warp") -> dict:
@@ -114,14 +163,13 @@ def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "
 
     The process must be new: no other GPU data may exist before the first solve.
     """
-    import numpy as np
     import torch
     import warp
 
     import ventorum
     import ventorum as vt
     from ventorum import gpu
-    from ventorum.gpu import engine
+    from ventorum.gpu import engine, memory
     from ventorum.solvers.factory import make_solver
     from ventorum.solvers.lattice_base import _memory_ground, _unknown_count
     from ventorum.utils import validation
@@ -142,16 +190,10 @@ def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "
         kernels_torch.MEMORY_FRACTION = 0.0
         if kernels_torch.pair_budget() != kernels_torch.MIN_PAIRS:
             raise RuntimeError("The PyTorch kernels did not take their smallest chunk.")
-    polar = _polar()
-    sweep = np.radians(30.0) if case == "swept_ground" else 0.0
-    wing = vt.LiftingSurface(name="Wing", semi_span=8.0, sweep_le=sweep,
-                             sections=[vt.WingSection(0.0, 1.2, airfoil=polar), vt.WingSection(1.0, 0.6, airfoil=polar)])
-    aircraft = vt.Aircraft(surfaces=[wing])
-    aircraft.compute_reference_values()
+    aircraft, condition = case_model(case)
     ref_point = aircraft.moment_reference()
     settings = vt.SolverSettings(solver_type=solver, n_panels=int(n), n_chord=1, use_symmetry=True,
                                  max_iterations=50)
-    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.0 if case == "swept_ground" else None)
     slv = make_solver(solver)
     lattice = slv.build(aircraft, settings, condition, None, ref_point)
     unknowns = _unknown_count(lattice, condition, _memory_ground(lattice, condition, None, ref_point), settings)
@@ -172,9 +214,9 @@ def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "
     second = solve()
     torch.cuda.synchronize()
     peak_warm = torch.cuda.max_memory_allocated() - base_warm
-    # The fixed velocity tensors of the device lattice (part of the caches).
+    # The fixed velocity tensors and the polar tables of the device lattice (parts of the caches).
     seen: set = set()
-    fixed = 0
+    fixed = tables = 0
     for key, value in list(lattice.geom_cache.items()):
         if isinstance(key, tuple) and key and key[0] == "gpu_lattice":
             for pair in value._fixed.values():
@@ -183,6 +225,12 @@ def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "
                     if storage.data_ptr() not in seen:
                         seen.add(storage.data_ptr())
                         fixed += int(storage.nbytes())
+            for name, entry in value._cache.items():
+                if isinstance(name, tuple) and name[0] == "polars":
+                    tables += sum(int(entry[3][array].untyped_storage().nbytes()) for array in _TABLES)
+    counted = memory.polar_table_bytes(lattice, solver, unknowns)
+    if tables != counted:
+        raise RuntimeError(f"The polar tables of the device hold {tables} bytes, but the code counts {counted} bytes.")
     for res in (first, second):
         dispatch = res.details["dispatch"]
         if dispatch["device"] != "gpu" or dispatch["precision"] != precision or not res.converged:
@@ -194,8 +242,8 @@ def measure_one(solver: str, precision: str, n: int, case: str, kernels: str = "
     peak = max(peak_first, peak_warm + caches)
     return {
         "solver": solver, "precision": precision, "kernels": kernels, "case": case, "n": int(unknowns),
-        "peak_first": int(peak_first), "caches": int(caches), "fixed": int(fixed), "peak_warm": int(peak_warm),
-        "peak": int(peak), "iterations": int(first.iterations),
+        "peak_first": int(peak_first), "caches": int(caches), "fixed": int(fixed), "polar_tables": int(tables),
+        "peak_warm": int(peak_warm), "peak": int(peak), "iterations": int(first.iterations),
         "environment": {
             "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__.split("+")[0],
             "cuda": torch.version.cuda, "warp": warp.config.version, "python": platform.python_version(),
@@ -217,16 +265,17 @@ def summarize(rows: list[dict]) -> dict:
     -------
     dict
         ``peak`` and ``caches``: the largest solve peak and the largest
-        caches per unknown squared [B] by (solver, precision, kernels);
-        ``rows``: all rows in a fixed order.
+        caches per unknown squared [B] by (solver, precision, kernels),
+        both without the polar tables of the row; ``rows``: all rows in a
+        fixed order.
     """
     peak: dict = {}
     caches: dict = {}
     for row in rows:
         key = (row["solver"], row["precision"], row["kernels"])
         n2 = float(row["n"]) ** 2
-        peak[key] = max(peak.get(key, 0.0), row["peak"] / n2)
-        caches[key] = max(caches.get(key, 0.0), row["caches"] / n2)
+        peak[key] = max(peak.get(key, 0.0), (row["peak"] - row["polar_tables"]) / n2)
+        caches[key] = max(caches.get(key, 0.0), (row["caches"] - row["polar_tables"]) / n2)
     order = {name: i for i, name in enumerate(CASES)}
     kernels = {name: i for i, name in enumerate(KERNELS)}
     ordered = sorted(rows, key=lambda r: (SOLVERS.index(r["solver"]), PRECISIONS.index(r["precision"]),
@@ -251,16 +300,20 @@ def module_text(records: dict, environment: dict, date: str) -> str:
         "memory of a solve of a lattice without device data, with the device\n"
         "lattice caches (:data:`CACHE_BYTES_PER_UNKNOWN2`: the fixed velocity\n"
         "tensor and its normal part in the solve precision, and the small\n"
-        "lattice data). The PyTorch rows use the smallest chunk of their pair\n"
-        "sums. :func:`ventorum.utils.validation.gpu_dense_work_bytes` adds its\n"
-        "margin to the record of the kernel backend that runs the solve.\n"
+        "lattice data). Both values leave out the section polar tables, which do\n"
+        "not grow with the square of the unknown count (the value\n"
+        "``polar_tables`` of each row). The PyTorch rows use the smallest chunk\n"
+        "of their pair sums. :func:`ventorum.utils.validation.gpu_dense_work_bytes`\n"
+        "adds its margin to the record of the kernel backend that runs the\n"
+        "solve, and the polar tables of the lattice of the solve.\n"
         '"""\n'
         "\n"
-        "#: Largest measured device solve peak per unknown squared [B], by (solver, precision, kernels).\n"
+        "#: Largest measured device solve peak per unknown squared [B], by (solver, precision, kernels),\n"
+        "#: without the section polar tables.\n"
         f"PEAK_BYTES_PER_UNKNOWN2 = {pprint.pformat(records['peak'], width=100)}\n"
         "\n"
-        "#: Largest measured device lattice caches per unknown squared [B], by (solver, precision, kernels).\n"
-        "#: They are part of the solve peak.\n"
+        "#: Largest measured device lattice caches per unknown squared [B], by (solver, precision, kernels),\n"
+        "#: without the section polar tables. They are part of the solve peak.\n"
         f"CACHE_BYTES_PER_UNKNOWN2 = {pprint.pformat(records['caches'], width=100)}\n"
         "\n"
         "#: The measurement: date, GPU, software, unknown counts [-], cases and rows (bytes [B]).\n"
@@ -289,20 +342,24 @@ def doc_block(measurement: dict, peak: dict, caches: dict, term) -> str:
         f"Measured on {measurement['date']} on the GPU {measurement['gpu']} (PyTorch {measurement['torch']}, "
         f"CUDA {measurement['cuda']}, NVIDIA Warp {measurement['warp']}, Python {measurement['python']}). "
         "Bytes per unknown squared [B]; n is the number of unknowns after the symmetry fold. The solve peak "
-        "is the larger of the first-solve peak and the warm peak plus the caches. The PyTorch rows use the "
+        "is the larger of the first-solve peak and the warm peak plus the caches. The fixed tensors and the "
+        "polar tables are parts of the caches. The two polars have 200 points each. The PyTorch rows use the "
         "smallest chunk of their pair sums.",
         "",
-        "| solver | precision | kernels | case | n | first-solve peak | caches | fixed tensors | warm peak "
-        "| solve peak |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| solver | precision | kernels | case | n | first-solve peak | caches | fixed tensors | polar tables "
+        "| warm peak | solve peak |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in measurement["rows"]:
         n2 = float(row["n"]) ** 2
         lines.append(
             f"| {row['solver']} | {row['precision']} | {row['kernels']} | {_CASE_TEXT.get(row['case'], row['case'])} | "
             f"{row['n']} | {row['peak_first'] / n2:.2f} | {row['caches'] / n2:.2f} | {row['fixed'] / n2:.2f} | "
-            f"{row['peak_warm'] / n2:.2f} | {row['peak'] / n2:.2f} |")
+            f"{row['polar_tables'] / n2:.2f} | {row['peak_warm'] / n2:.2f} | {row['peak'] / n2:.2f} |")
     lines += [
+        "",
+        "The largest values over the cases and sizes, without the polar tables, and the device term of the code. The "
+        "code adds the polar tables of the lattice of each solve.",
         "",
         "| solver | precision | kernels | largest solve peak | largest caches | device term of the code |",
         "| --- | --- | --- | --- | --- | --- |",

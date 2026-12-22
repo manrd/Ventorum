@@ -53,9 +53,10 @@
   device memory of the GPU lifting-line solves on an NVIDIA GPU. It writes
   `ventorum/utils/gpu_peak_records.py`, which the device memory check reads,
   and the tables of `docs/user/performance_limits.md`. Run it again after a
-  change of the device arrays of these solves. `--check` measures and
-  compares, and changes no file. The PyTorch rows use the smallest chunk of
-  their pair sums, so they take most of the time.
+  change of the device arrays of these solves. The run stops when the section
+  polar tables on the GPU do not have the size that the code counts.
+  `--check` measures and compares, and changes no file. The PyTorch rows use
+  the smallest chunk of their pair sums, so they take most of the time.
 
 The references are in `ventorum/reference/analytic.py` (with citations) and
 the loader with the provenance check is in

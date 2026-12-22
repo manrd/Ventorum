@@ -444,6 +444,15 @@ def lattice_bytes(lattice: Any) -> int:
     return sum(_tensor_bytes(v, seen) for k, v in list(cache.items()) if _is_gpu_key(k))
 
 
+def _device_data(lattice: Any, precision: str) -> list:
+    """Return the device data of *lattice* that a solve with *precision* and the present kernel backend uses again."""
+    from ventorum import gpu
+
+    backend = gpu.kernel_backend("lattice") or "torch"
+    return [value for key, value in list((getattr(lattice, "geom_cache", None) or {}).items())
+            if _is_gpu_key(key) and key[0] == "gpu_lattice" and key[2:4] == (precision, backend)]
+
+
 def fixed_tensor_bytes(lattice: Any, precision: str, n_unknowns: int) -> int:
     """Return the bytes of the fixed velocity tensors on the GPU that a solve of *lattice* can use again [B].
 
@@ -466,17 +475,114 @@ def fixed_tensor_bytes(lattice: Any, precision: str, n_unknowns: int) -> int:
     int
         Bytes of the tensors [B]; 0 for a lattice without such device data.
     """
-    from ventorum import gpu
-
     total = 0
-    for key, value in list((getattr(lattice, "geom_cache", None) or {}).items()):
-        if not _is_gpu_key(key) or key[0] != "gpu_lattice" or key[2] != precision:
-            continue
-        if key[3] != (gpu.kernel_backend("lattice") or "torch"):
-            continue
-        for tensors in list(value._fixed.values()):
+    for data in _device_data(lattice, precision):
+        for tensors in list(data._fixed.values()):
             if tensors[1].shape[0] == int(n_unknowns):
                 total += sum(int(t.numel()) * int(t.element_size()) for t in tensors)
+    return total
+
+
+#: Device bytes of the section polar tables (:func:`ventorum.gpu.engine.polar_struct`) [B]: one float64
+#: angle per table point, and per interval the four float64 coefficients of the cubic pieces of four
+#: curves (lift, lift slope, drag and pitching moment).
+_POLAR_POINT_BYTES = 8
+_POLAR_INTERVAL_BYTES = 4 * 4 * 8
+
+
+def _table_bytes(airfoils) -> int:
+    """Return the device bytes of the polar tables of a list of airfoils [B].
+
+    The tables have one row per distinct tabulated airfoil of the list, and
+    each row has the size of the largest table. A list without a tabulated
+    airfoil gets one row of two points.
+    """
+    from ventorum.core.datatypes import TabulatedAirfoil
+
+    distinct = {id(af): af for af in airfoils}
+    points = [int(af.tables()[0].size) for af in distinct.values() if isinstance(af, TabulatedAirfoil)]
+    size = max(points, default=2)
+    return max(len(points), 1) * (_POLAR_POINT_BYTES * size + _POLAR_INTERVAL_BYTES * (size - 1))
+
+
+def _polar_lists(lattice: Any, solver: str, n_unknowns: int) -> dict:
+    """Return the airfoil lists of the polar tables that a lifting-line solve keeps on the GPU.
+
+    The loads read the polars of all strips. The nonlinear solve reads the
+    polars of the strips of its unknowns (the right half of a folded solve),
+    with the circulation lift curve, from a second set of tables. The keys
+    are those of :func:`ventorum.gpu.engine.polar_struct` in the device data.
+    """
+    lists = {("polars", "all", False): lattice.airfoils}
+    if solver == "nonlinear":
+        strips = lattice.panel_strip
+        folded = int(n_unknowns) < int(lattice.n_panels)
+        if folded:
+            strips = strips[lattice.strip_is_right[strips]]
+        lists[("polars", ("unknowns", folded), True)] = [lattice.airfoils[s] for s in strips]
+    return lists
+
+
+def polar_table_bytes(lattice: Any, solver: str, n_unknowns: int) -> int:
+    """Return the device bytes of the section polar tables of a lifting-line solve [B].
+
+    The tables have one row per distinct section polar. A wing with one
+    polar has one row. A wing with other polars at two sections has a
+    blended polar on each strip between them, so the tables have about one
+    row per strip, and their size is not small next to the dense arrays:
+    8 bytes per table point and 128 bytes per interval for each strip, once
+    for the linear and twice for the nonlinear lifting line.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the solve.
+    solver : str
+        ``"linear"`` or ``"nonlinear"``.
+    n_unknowns : int
+        Number of unknowns of the solve after symmetry [-].
+
+    Returns
+    -------
+    int
+        Bytes of the tables [B].
+    """
+    return sum(_table_bytes(airfoils) for airfoils in _polar_lists(lattice, solver, n_unknowns).values())
+
+
+def held_polar_bytes(lattice: Any, precision: str, solver: str, n_unknowns: int) -> int:
+    """Return the bytes of the section polar tables on the GPU that a solve of *lattice* can use again [B].
+
+    The device data of a lattice that the GPU solved before keep the tables
+    with a token of their airfoils
+    (:func:`ventorum.gpu.engine.polar_struct`). The next solve makes new
+    tables only when an airfoil or its values changed.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the solve.
+    precision : str
+        Precision of the solve, ``"float32"`` or ``"float64"``.
+    solver : str
+        ``"linear"`` or ``"nonlinear"``.
+    n_unknowns : int
+        Number of unknowns of the solve after symmetry [-].
+
+    Returns
+    -------
+    int
+        Bytes of the tables [B]; 0 for a lattice without such device data.
+    """
+    held = _device_data(lattice, precision)
+    if not held:
+        return 0
+    from ventorum.gpu.engine import _airfoil_token
+
+    total = 0
+    for key, airfoils in _polar_lists(lattice, solver, n_unknowns).items():
+        token = _airfoil_token(airfoils)[0]
+        total += sum(_table_bytes(airfoils) for data in held if data._cache.get(key, (None,))[0] == token)
     return total
 
 

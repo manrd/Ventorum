@@ -44,18 +44,20 @@ def test_records_cover_every_solver_precision_backend_case_and_size():
 
 
 def test_records_follow_their_rows():
-    """The records are the largest solve peak and caches per unknown squared of their rows.
+    """The records are the largest solve peak and caches per unknown squared of their rows, without the polar tables.
 
     Each row has its solve peak as the larger of the first-solve peak and
-    the warm peak plus the caches; the fixed velocity tensors are part of the
-    caches; the nonlinear rows took Newton steps.
+    the warm peak plus the caches; the fixed velocity tensors and the polar
+    tables are parts of the caches; the nonlinear rows took Newton steps.
     """
     for key in KEYS:
-        assert records.PEAK_BYTES_PER_UNKNOWN2[key] == max(r["peak"] / float(r["n"]) ** 2 for r in _rows(key))
-        assert records.CACHE_BYTES_PER_UNKNOWN2[key] == max(r["caches"] / float(r["n"]) ** 2 for r in _rows(key))
+        assert records.PEAK_BYTES_PER_UNKNOWN2[key] == max(
+            (r["peak"] - r["polar_tables"]) / float(r["n"]) ** 2 for r in _rows(key))
+        assert records.CACHE_BYTES_PER_UNKNOWN2[key] == max(
+            (r["caches"] - r["polar_tables"]) / float(r["n"]) ** 2 for r in _rows(key))
         for r in _rows(key):
             assert r["peak"] == max(r["peak_first"], r["peak_warm"] + r["caches"])
-            assert 0 < r["fixed"] <= r["caches"] < r["peak_first"]
+            assert 0 < r["fixed"] + r["polar_tables"] <= r["caches"] < r["peak_first"]
             # Two fixed sets (n, n, 3) and (n, n) in the solve precision (section points).
             assert r["fixed"] == 8 * script.ITEMSIZE[r["precision"]] * r["n"] ** 2
             assert r["solver"] == "linear" or r["iterations"] >= 1
@@ -64,19 +66,42 @@ def test_records_follow_their_rows():
                                       "caches": records.CACHE_BYTES_PER_UNKNOWN2, "rows": rows}
 
 
+def test_polar_tables_of_the_rows():
+    """The polar tables of a row have one row per distinct polar, once for the linear and twice for the nonlinear line.
+
+    One polar gives one row of 81 points. Two polars (200 points each) give
+    a blended polar on each strip: about one row per strip of the half wing.
+    """
+    def size(count, points):
+        return count * (8 * points + 128 * (points - 1))
+
+    for r in records.MEASUREMENT["rows"]:
+        sets = 2 if r["solver"] == "nonlinear" else 1
+        if r["case"] == "two_polars":
+            assert sets * size(0.95 * r["n"], 200) < r["polar_tables"] <= sets * size(r["n"], 200)
+        else:
+            assert r["polar_tables"] == sets * size(1, 81)
+
+
 def test_device_term_covers_every_measured_solve_peak():
-    """The device term of a kernel backend is above the solve peak of each of its rows."""
+    """The device term of a kernel backend, with the polar tables of the row, is above the solve peak of each of its rows."""
     for r in records.MEASUREMENT["rows"]:
         term = validation.gpu_dense_work_bytes(r["n"], r["solver"], itemsize=script.ITEMSIZE[r["precision"]],
                                                kernels=r["kernels"])
-        assert r["peak"] < term
+        assert r["peak"] < term + r["polar_tables"]
+        # The tables of two polars are above the margin: the term without them is too small on some rows.
+        assert r["case"] == "two_polars" or r["peak"] < term
+    assert any(r["peak"] > validation.gpu_dense_work_bytes(r["n"], r["solver"], itemsize=script.ITEMSIZE[r["precision"]],
+                                                           kernels=r["kernels"])
+               for r in records.MEASUREMENT["rows"] if r["case"] == "two_polars")
 
 
 def test_peak_per_unknown_squared_falls_with_the_size():
-    """The largest value is at the smallest size, so the record bounds the larger systems."""
+    """The largest value without the polar tables is at the smallest size, so the record bounds the larger systems."""
     for key in KEYS:
         for case in script.CASES:
-            values = [r["peak"] / r["n"] ** 2 for r in sorted(_rows(key), key=lambda r: r["n"]) if r["case"] == case]
+            values = [(r["peak"] - r["polar_tables"]) / r["n"] ** 2
+                      for r in sorted(_rows(key), key=lambda r: r["n"]) if r["case"] == case]
             assert values == sorted(values, reverse=True)
 
 
@@ -100,19 +125,23 @@ def test_generated_module_is_the_text_of_the_script():
     assert text == (ROOT / "ventorum" / "utils" / "gpu_peak_records.py").read_text(encoding="utf-8")
 
 
-def _row(solver, precision, case, n, first, caches, fixed, warm, iterations=2, kernels="warp"):
+def _row(solver, precision, case, n, first, caches, fixed, warm, iterations=2, kernels="warp", tables=0):
     return {"solver": solver, "precision": precision, "kernels": kernels, "case": case, "n": n, "peak_first": first,
-            "caches": caches, "fixed": fixed, "peak_warm": warm, "peak": max(first, warm + caches),
-            "iterations": iterations}
+            "caches": caches, "fixed": fixed, "polar_tables": tables, "peak_warm": warm,
+            "peak": max(first, warm + caches), "iterations": iterations}
 
 
 def test_summarize_takes_the_largest_value_per_unknown_squared():
-    """The record is the largest solve peak per unknown squared over sizes and cases, per kernel backend."""
+    """The record is the largest solve peak per unknown squared over sizes and cases, per kernel backend.
+
+    The polar tables of a row are not in the record.
+    """
     rows = [
         _row("nonlinear", "float32", "swept_ground", 2000, 300 * 10**6, 70 * 10**6, 64 * 10**6, 220 * 10**6),
         _row("linear", "float32", "swept_ground", 1000, 80 * 10**6, 33 * 10**6, 32 * 10**6, 50 * 10**6, kernels="torch"),
         _row("linear", "float32", "swept_ground", 1000, 70 * 10**6, 33 * 10**6, 32 * 10**6, 36 * 10**6),
         _row("linear", "float32", "free_air", 1000, 60 * 10**6, 16 * 10**6, 16 * 10**6, 45 * 10**6),
+        _row("linear", "float32", "two_polars", 1000, 95 * 10**6, 60 * 10**6, 32 * 10**6, 36 * 10**6, tables=27 * 10**6),
     ]
     summary = script.summarize(rows)
     assert summary["peak"] == {("linear", "float32", "torch"): 83.0, ("linear", "float32", "warp"): 70.0,
@@ -120,8 +149,8 @@ def test_summarize_takes_the_largest_value_per_unknown_squared():
     assert summary["caches"] == {("linear", "float32", "torch"): 33.0, ("linear", "float32", "warp"): 33.0,
                                  ("nonlinear", "float32", "warp"): 17.5}
     assert [(r["solver"], r["kernels"], r["case"]) for r in summary["rows"]] == [
-        ("linear", "warp", "free_air"), ("linear", "warp", "swept_ground"), ("linear", "torch", "swept_ground"),
-        ("nonlinear", "warp", "swept_ground")]
+        ("linear", "warp", "free_air"), ("linear", "warp", "swept_ground"), ("linear", "warp", "two_polars"),
+        ("linear", "torch", "swept_ground"), ("nonlinear", "warp", "swept_ground")]
 
 
 def test_module_text_is_valid_python_with_the_records():
@@ -159,28 +188,30 @@ def test_main_without_a_gpu_stops(monkeypatch, capsys):
 @pytest.mark.gpu
 @pytest.mark.slow
 @pytest.mark.parametrize("kernels", script.KERNELS)
-def test_one_row_measured_again_stays_below_the_device_term(kernels):
+@pytest.mark.parametrize("case", ["swept_ground", "two_polars"])
+def test_one_row_measured_again_stays_below_the_device_term(case, kernels):
     """A new measurement of one row (new process) stays below the device term of the code.
 
     With the software and the GPU of the records, the row is the same as the
-    recorded row (the allocator counts are deterministic).
+    recorded row (the allocator counts are deterministic). The process of the
+    script stops when the polar tables on the GPU do not have the size that
+    the code counts.
     """
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
-    row = script._run_child("nonlinear", "float32", 2000, "swept_ground", kernels)
+    row = script._run_child("nonlinear", "float32", 2000, case, kernels)
     environment = row.pop("environment")
     row.pop("ventorum")
-    assert row["peak"] < validation.gpu_dense_work_bytes(row["n"], "nonlinear", itemsize=4, kernels=kernels)
+    term = validation.gpu_dense_work_bytes(row["n"], "nonlinear", itemsize=4, kernels=kernels)
+    assert row["peak"] < term + row["polar_tables"]
     if all(environment[k] == records.MEASUREMENT[k] for k in environment):
-        assert [r for r in _rows(("nonlinear", "float32", kernels))
-                if (r["case"], r["n"]) == ("swept_ground", 2000)] == [row]
+        assert [r for r in _rows(("nonlinear", "float32", kernels)) if (r["case"], r["n"]) == (case, 2000)] == [row]
 
 
 _AT_THE_LIMIT = r"""
 import json
 import sys
 
-import numpy as np
 import torch
 
 import ventorum as vt
@@ -189,36 +220,35 @@ from ventorum.gpu import pipeline
 from ventorum.panel3d import gpu as panel_gpu
 from ventorum.solvers.factory import make_solver
 from ventorum.utils import validation
-from validation.gpu_memory_peaks import _polar
+from validation.gpu_memory_peaks import case_model
 
-solver, kernels, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+solver, kernels, case, n = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 gpu.set_device("gpu")
 gpu.set_precision("float32")
 gpu.set_kernel_backend(kernels)
-polar = _polar()
-wing = vt.LiftingSurface(semi_span=8.0, sweep_le=np.radians(30.0), sections=[
-    vt.WingSection(0.0, 1.2, airfoil=polar), vt.WingSection(1.0, 0.6, airfoil=polar)])
-aircraft = vt.Aircraft(surfaces=[wing])
-aircraft.compute_reference_values()
+aircraft, condition = case_model(case)
 ref_point = aircraft.moment_reference()
-condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.0)
 slv = make_solver(solver)
 
 
-def solve(n_panels):
+def build(n_panels):
     settings = vt.SolverSettings(solver_type=solver, n_panels=n_panels, max_iterations=50)
-    lattice = slv.build(aircraft, settings, condition, None, ref_point)
+    return settings, slv.build(aircraft, settings, condition, None, ref_point)
+
+
+def solve(settings, lattice):
     return slv.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
                              ref_point=ref_point)
 
 
 # A small solve loads the CUDA context, the kernels and the linear algebra first.
-solve(64)
+solve(*build(64))
 gpu.release()
 # This process gets the device term and 8 MiB: a hard limit of its PyTorch allocator,
 # which is also the free memory that the checks and the kernels read. The test does not
 # fill the GPU, because other processes can use it.
-need = validation.gpu_dense_work_bytes(n, solver, itemsize=4) + 8 * 2**20
+model = build(n)
+need = validation.gpu_dense_work_bytes(n, solver, itemsize=4, lattice=model[1]) + 8 * 2**20
 free = panel_gpu.free_device_bytes()
 if free < need:
     print(json.dumps({"skip": f"{free / 2**20:.0f} MiB of free device memory, {need / 2**20:.0f} MiB needed"}))
@@ -240,7 +270,7 @@ def recorded(*args, **kwargs):
 
 
 pipeline._solve_group = recorded
-result = solve(n)
+result = solve(*model)
 print(json.dumps({"device": result.details["dispatch"]["device"], "errors": errors}))
 """
 
@@ -249,17 +279,21 @@ print(json.dumps({"device": result.details["dispatch"]["device"], "errors": erro
 @pytest.mark.slow
 @pytest.mark.parametrize("kernels", script.KERNELS)
 @pytest.mark.parametrize("solver", script.SOLVERS)
-def test_a_solve_that_just_passes_the_check_fits_in_the_device_memory(solver, kernels):
+@pytest.mark.parametrize("case", ["swept_ground", "two_polars"])
+def test_a_solve_that_just_passes_the_check_fits_in_the_device_memory(case, solver, kernels):
     """With only the device term as free memory, a first solve runs on the GPU at the first try.
 
     A new process limits its own allocator to the term, so an estimate below
     the real need gives an out-of-memory error here. On Windows the driver
-    alone does not: it can use system memory.
+    alone does not: it can use system memory. A wing with two section polars
+    has polar tables on each strip, which the term counts besides the record.
     """
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
-    proc = subprocess.run([sys.executable, "-c", _AT_THE_LIMIT, solver, kernels, "3000"], capture_output=True,
+    # With 3000 unknowns the margin of the term is larger than the unused parts of the allocator segments. On a
+    # smaller mesh these parts can be larger than the margin (see the user guide).
+    proc = subprocess.run([sys.executable, "-c", _AT_THE_LIMIT, solver, kernels, case, "3000"], capture_output=True,
                           text=True, env=env, cwd=str(ROOT), timeout=900)
     assert proc.returncode == 0, proc.stderr[-3000:]
     data = json.loads(proc.stdout.strip().splitlines()[-1])

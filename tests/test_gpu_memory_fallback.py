@@ -948,11 +948,12 @@ def test_device_check_leaves_out_the_fixed_tensors_that_the_lattice_holds(monkey
         return torch.empty((m, m, 3), dtype=torch.float32), torch.empty((m, m), dtype=torch.float32)
 
     n = 40
-    lattice = SimpleNamespace(geom_cache={
+    lattice = SimpleNamespace(airfoils=[vt.LinearAirfoil()] * n, n_panels=n, panel_strip=np.arange(n), geom_cache={
         "panels": object(),
-        ("gpu_lattice", "cuda:0", "float32", "warp"): SimpleNamespace(
-            _fixed={(True, True, False): pair(n), (True, True, True): pair(n), (False, True, False): pair(2 * n)}),
-        ("gpu_lattice", "cuda:0", "float32", "torch"): SimpleNamespace(_fixed={(True, True, False): pair(n)}),
+        ("gpu_lattice", "cuda:0", "float32", "warp"): SimpleNamespace(_cache={}, _fixed={
+            (True, True, False): pair(n), (True, True, True): pair(n), (False, True, False): pair(2 * n)}),
+        ("gpu_lattice", "cuda:0", "float32", "torch"): SimpleNamespace(
+            _cache={}, _fixed={(True, True, False): pair(n)}),
     })
     monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
     held = 2 * 16 * n * n
@@ -964,13 +965,13 @@ def test_device_check_leaves_out_the_fixed_tensors_that_the_lattice_holds(monkey
 
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
     for solver in ("linear", "nonlinear"):
-        term = validation.gpu_dense_work_bytes(n, solver, itemsize=4)
+        term = validation.gpu_dense_work_bytes(n, solver, itemsize=4, lattice=lattice)
         check = dict(device="gpu", dtype="float32", raise_short=True)
         monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=term - held: v)
         validation.check_solve_memory(n, solver, lattice=lattice, **check)
         with pytest.raises(memory.DeviceMemoryShort) as info:
             validation.check_solve_memory(n, solver, **check)
-        assert info.value.need_bytes == term
+        assert info.value.need_bytes == validation.gpu_dense_work_bytes(n, solver, itemsize=4)
         monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=term - held - 1: v)
         with pytest.raises(memory.DeviceMemoryShort) as info:
             validation.check_solve_memory(n, solver, lattice=lattice, **check)
@@ -979,6 +980,169 @@ def test_device_check_leaves_out_the_fixed_tensors_that_the_lattice_holds(monkey
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: term - 1)
     with pytest.raises(memory.DeviceMemoryShort):
         validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32", raise_short=True, lattice=lattice)
+
+
+def _tabulated(points: int, slope: float = 1.0, circulation: bool = False):
+    """Return a tabulated section polar with *points* table points."""
+    alpha = np.radians(np.linspace(-20.0, 20.0, points))
+    cl = 2.0 * np.pi * slope * alpha
+    return vt.TabulatedAirfoil(name=f"p{points}", alpha=alpha, Cl_data=cl, Cd_data=0.01 + 0.02 * alpha**2,
+                               Cm_data=0.0 * alpha, Re=1e6, Cl_circulation_data=1.1 * cl if circulation else None)
+
+
+def _polar_lattice(solver_name: str, root, tip, n_panels: int = 8, beta: float = 0.0):
+    """Return a lifting-line lattice of a wing with the polars *root* and *tip*, and its unknown count."""
+    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.lattice_base import _unknown_count
+
+    wing = vt.LiftingSurface(semi_span=3.0, n_panels=n_panels, sections=[
+        vt.WingSection(0.0, 1.0, airfoil=root), vt.WingSection(1.0, 0.7, airfoil=tip)])
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    condition = vt.FlightCondition(alpha=0.02, beta=beta)
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=n_panels)
+    lattice = make_solver(solver_name).build(aircraft, settings, condition, None, aircraft.moment_reference())
+    return lattice, _unknown_count(lattice, condition, None, settings)
+
+
+def _rows(count: int, points: int) -> int:
+    """Return the bytes of *count* rows of polar tables with *points* points, from the array shapes.
+
+    One float64 angle per point, and per interval four curves (lift, lift
+    slope, drag, moment) with four float64 coefficients each.
+    """
+    return count * (8 * points + 4 * 4 * 8 * (points - 1))
+
+
+def test_polar_table_bytes_are_the_size_of_the_device_tables(monkeypatch):
+    """The count of the polar tables is the size of the arrays that the GPU path makes (CPU test).
+
+    ``engine.polar_struct`` makes one row per distinct tabulated airfoil,
+    and each row has the size of the largest table. The test makes the
+    tables with the PyTorch kernels on the CPU.
+    """
+    from types import SimpleNamespace
+
+    from ventorum.gpu import engine, kernels_torch
+
+    monkeypatch.setattr(engine, "DEVICE", "cpu")
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "torch")
+    data = SimpleNamespace(k=kernels_torch.kernels("float32"), _cache={})
+    line, small, large = vt.LinearAirfoil(), _tabulated(5), _tabulated(9, circulation=True)
+    for airfoils, rows in (([line] * 4, _rows(1, 2)), ([small] * 4, _rows(1, 5)), ([large, small] * 3, _rows(2, 9)),
+                           ([line, small, _tabulated(5), small], _rows(2, 5))):
+        for circulation in (False, True):
+            _, tensors = engine.polar_struct(data, airfoils, circulation=circulation)
+            size = sum(tensors[name].untyped_storage().nbytes() for name in ("x", "ccl", "cdcl", "ccd", "ccm"))
+            assert memory._table_bytes(airfoils) == size == rows
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+def test_device_term_counts_the_section_polar_tables(monkeypatch, solver_name, precision):
+    """The lifting-line device term counts the polar tables of the lattice (CPU test).
+
+    A wing with other polars at the root and at the tip has a blended polar
+    on each strip, so its tables have one row per strip: as large as the
+    dense arrays on a small mesh. The loads keep one set of tables and the
+    nonlinear solve a second set for the strips of the unknowns. A free
+    device memory of exactly the term passes; one byte less is short.
+    """
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
+    itemsize = validation.GPU_PRECISION_ITEMSIZE[precision]
+    sets = 2 if solver_name == "nonlinear" else 1
+    one = _tabulated(31)
+    for tip, beta, polars in ((one, 0.0, 1), (_tabulated(31, slope=0.9), 0.0, 8), (_tabulated(31, slope=0.9), 0.1, 8)):
+        lattice, n = _polar_lattice(solver_name, one, tip, beta=beta)
+        assert n == (8 if beta == 0.0 else 16)
+        # The mirror strips share their blended polar: one row per strip of one half.
+        assert len({id(af) for af in lattice.airfoils}) == polars
+        tables = sets * _rows(polars, 31)
+        assert memory.polar_table_bytes(lattice, solver_name, n) == tables
+        need = validation.gpu_bytes_per_unknown2(solver_name, itemsize) * n * n + tables
+        assert validation.gpu_dense_work_bytes(n, solver_name, itemsize=itemsize, lattice=lattice) == need
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need: v)
+        check = dict(device="gpu", dtype=precision, raise_short=True, lattice=lattice)
+        validation.check_solve_memory(n, solver_name, **check)
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+        with pytest.raises(memory.DeviceMemoryShort) as info:
+            validation.check_solve_memory(n, solver_name, **check)
+        assert info.value.need_bytes == need
+
+
+def test_device_term_of_the_unknown_strips_uses_the_solved_half(monkeypatch):
+    """The nonlinear tables of the unknowns have one row per distinct polar of the solved strips only (CPU test).
+
+    Here each strip of the lattice has its own polar object, also the
+    mirror strips. The loads read all of them; a folded solve reads the
+    right half for its unknowns.
+    """
+    lattice, n = _polar_lattice("nonlinear", _tabulated(5), _tabulated(5, slope=0.9))
+    lattice.airfoils[:] = [_tabulated(5) for _ in lattice.airfoils]
+    assert (lattice.n_strips, n) == (16, 8)
+    assert memory.polar_table_bytes(lattice, "linear", n) == _rows(16, 5)
+    assert memory.polar_table_bytes(lattice, "nonlinear", n) == _rows(16 + 8, 5)
+    assert memory.polar_table_bytes(lattice, "nonlinear", 16) == _rows(16 + 16, 5)
+
+
+def test_device_check_leaves_out_the_polar_tables_that_the_lattice_holds(monkeypatch):
+    """The check does not count the polar tables that the next solve uses again (CPU test).
+
+    The device data of a lattice keep the tables with the token of their
+    airfoils. The next solve uses them again when the airfoils did not
+    change; after a change it makes new tables. The message of the error
+    names the tables when they are large.
+    """
+    from types import SimpleNamespace
+
+    from ventorum.gpu import engine
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
+    root = _tabulated(4000)
+    lattice, n = _polar_lattice("nonlinear", root, _tabulated(4000, slope=0.9))
+    rows = _rows(8, 4000)
+    data = SimpleNamespace(_fixed={}, _cache={"loads_geo": {}})
+    lattice.geom_cache[("gpu_lattice", "cuda:0", "float32", "warp")] = data
+
+    def solved():
+        # The entries of engine.polar_struct: the token, the objects that it names, the struct and its tensors.
+        right = [af for af, side in zip(lattice.airfoils, lattice.strip_is_right) if side]
+        data._cache[("polars", "all", False)] = (*engine._airfoil_token(lattice.airfoils), None, None)
+        data._cache[("polars", ("unknowns", True), True)] = (*engine._airfoil_token(right), None, None)
+
+    assert memory.held_polar_bytes(lattice, "float32", "nonlinear", n) == 0
+    solved()
+    assert memory.held_polar_bytes(lattice, "float32", "linear", n) == rows
+    assert memory.held_polar_bytes(lattice, "float32", "nonlinear", n) == 2 * rows
+    # Another precision, or an unfolded solve, has its own tables.
+    assert memory.held_polar_bytes(lattice, "float64", "nonlinear", n) == 0
+    assert memory.held_polar_bytes(lattice, "float32", "nonlinear", 2 * n) == rows
+    term = validation.gpu_dense_work_bytes(n, "nonlinear", itemsize=4, lattice=lattice)
+    dense = validation.gpu_bytes_per_unknown2("nonlinear", 4) * n * n
+    assert term == dense + 2 * rows
+    check = dict(device="gpu", dtype="float32", raise_short=True, lattice=lattice)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: dense)
+    validation.check_solve_memory(n, "nonlinear", **check)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: dense - 1)
+    with pytest.raises(memory.DeviceMemoryShort) as info:
+        validation.check_solve_memory(n, "nonlinear", **check)
+    assert info.value.need_bytes == dense and "polar tables" not in str(info.value)
+    # A strip with another polar, or a polar with new values: the solve makes new tables.
+    lattice.airfoils[7] = lattice.airfoils[8] = root
+    assert lattice.strip_is_right[8] and lattice.strip_mirror[8] == 7
+    assert memory.held_polar_bytes(lattice, "float32", "nonlinear", n) == 0
+    solved()
+    assert memory.held_polar_bytes(lattice, "float32", "nonlinear", n) == 2 * rows
+    root.Cd_data = root.Cd_data + 0.001
+    assert memory.held_polar_bytes(lattice, "float32", "nonlinear", n) == 0
+    with pytest.raises(memory.DeviceMemoryShort) as info:
+        validation.check_solve_memory(n, "nonlinear", **check)
+    tables = memory.polar_table_bytes(lattice, "nonlinear", n)
+    assert info.value.need_bytes == dense + tables
+    count = validation.gpu_bytes_per_unknown2("nonlinear", 4) / 4
+    assert (f"({count:.3g} dense float32 arrays in device memory, from the measured GPU peak, and "
+            f"{tables / 2**20:.1f} MiB of section polar tables)") in str(info.value)
 
 
 @pytest.mark.gpu
@@ -1012,7 +1176,11 @@ def test_repeated_gpu_solve_does_not_count_the_tensors_it_holds(monkeypatch, sol
     n = 6
     held = memory.fixed_tensor_bytes(lattice, "float32", n)
     assert held in (16 * n * n, 32 * n * n)
-    free = validation.gpu_dense_work_bytes(n, solver_name, itemsize=4) - held
+    # The polar tables stay on the GPU too, with one small row for the linear airfoil of this wing.
+    tables = memory.polar_table_bytes(lattice, solver_name, n)
+    assert memory.held_polar_bytes(lattice, "float32", solver_name, n) == tables
+    held += tables
+    free = validation.gpu_dense_work_bytes(n, solver_name, itemsize=4, lattice=lattice) - held
     limit = [free]
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: limit[0])
     released = []
