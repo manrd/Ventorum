@@ -420,20 +420,41 @@ def relaxed_wake_sections() -> dict[str, str]:
     return {"relaxed-wake-flap": flap, "relaxed-wake-length": free_length, "relaxed-wake-clearance": clearance}
 
 
-def _body_mesh_default() -> str:
-    """Return the measured default body mesh Munk error sentence [-]."""
+def _body_mesh_sections() -> dict[str, str]:
+    """Return the measured default body mesh sentences [-]: the Munk error and the mesh penalty."""
     from validation.panel3d_body_mesh import measure_spheroids
+
+    from ventorum.core.trust import panel3d_body_checks
 
     rows = measure_spheroids()
     f_lo = min(row["fineness"] for row in rows)
     f_hi = max(row["fineness"] for row in rows)
     errors = [row["error"] for row in rows]
-    return (
-        f"At the default 32 x 32 body mesh counts, the Munk moment error of spheroid bodies "
-        f"from fineness {f_lo:g} to {f_hi:g} ranges from {100.0 * min(errors):+.2f} % to "
-        f"{100.0 * max(errors):+.2f} % against the exact Lamb value "
-        "(validation/panel3d_body_mesh.py)."
-    )
+    # The body_resolution penalty of each default spheroid mesh, from the trust rule itself.
+    penalties = [
+        panel3d_body_checks({"body_meshes": [{
+            "name": "Spheroid", "n_rings": 32, "n_circ": 32, "profile": "spheroid",
+            "volume_error": row["volume_error"],
+        }]})[0]["body_resolution"]
+        for row in rows
+    ]
+    return {
+        "body-mesh-default": (
+            f"At the default 32 x 32 body mesh counts, the Munk moment error of spheroid bodies "
+            f"from fineness {f_lo:g} to {f_hi:g} ranges from {100.0 * min(errors):+.2f} % to "
+            f"{100.0 * max(errors):+.2f} % against the exact Lamb value "
+            "(validation/panel3d_body_mesh.py)."
+        ),
+        "body-mesh-penalty": (
+            f"The graded body mesh rule gives these default spheroid meshes the penalty "
+            f"{min(penalties):.3f} to {max(penalties):.3f} (factor `body_resolution`). The factor also "
+            "acts on a wing with bodies: it enters the sum of the cap penalties, so where the cap sets "
+            "the score (for example in ground effect, where the ground proximity penalty lowers the cap), "
+            "the penalty of a default spheroid fuselage lowers the score of a wing with bodies by up to "
+            "this value, and a rating near a band limit can drop one band. Where the calibrated error "
+            "model sets the score (usually in free air), the penalty does not change the score."
+        ),
+    }
 
 
 def _body_gap_threshold() -> str:
@@ -489,7 +510,7 @@ def measurements() -> dict[str, str]:
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),
-        "body-mesh-default": _body_mesh_default(),
+        **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
     }
 

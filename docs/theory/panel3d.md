@@ -589,6 +589,13 @@ the spheroid range of the default mesh:
 :end-before: <!-- body-mesh-default:end -->
 :::
 
+The penalty of the default body mesh, and its effect on a wing with bodies:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-mesh-penalty:start -->
+:end-before: <!-- body-mesh-penalty:end -->
+:::
+
 The numbers of the body trust rules come from the code:
 
 :::{include} ../_measured.inc

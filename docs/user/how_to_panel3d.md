@@ -135,6 +135,13 @@ range:
 :end-before: <!-- body-mesh-default:end -->
 :::
 
+The body mesh penalty of the default mesh also acts on a wing with bodies:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-mesh-penalty:start -->
+:end-before: <!-- body-mesh-penalty:end -->
+:::
+
 The numbers of the body trust rules (minimum counts, volume factors, blunt
 end penalty, ground note, incidence limits and the body Cm change of the
 small-gap note) come from the code:

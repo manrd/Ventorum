@@ -549,6 +549,17 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The graded body mesh penalty (`body_resolution`, see "Added") also acts
+  on a 3D panel result of a wing with bodies: it enters the sum of the cap
+  penalties, as the former count rule did. With the default body mesh the
+  former rule gave no penalty; the graded rule gives about 0.1 (0.096 to
+  0.111 for a spheroid of fineness 2 to 40). Where the cap sets the score,
+  a wing + body score is therefore lower by up to this value, and a rating
+  near a band limit drops one band. Example: a rectangular wing with a
+  spheroid fuselage in ground effect (12 spanwise and 64 chordwise panels,
+  h 1.6 m) was MODERATE 0.7319 and is MODERATE 0.6890. Where the
+  calibrated error model sets the score (the same case in free air), the
+  score does not change. The loads do not change.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,
