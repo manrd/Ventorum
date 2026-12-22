@@ -127,13 +127,16 @@ def test_components_of_a_lattice_solver(tmp_path, runner, solver):
     assert abs(got["CL", "bodies"]) > 1e-4 and abs(got["Cm", "bodies"]) > 1e-3
 
 
-def test_lattice_drag_belongs_to_the_surfaces(tmp_path, runner):
+@pytest.mark.parametrize("cd0", [None, 0.01])
+def test_lattice_drag_belongs_to_the_surfaces(tmp_path, runner, cd0):
     """The slender-body loads have no drag, so the drag of the surfaces is the drag of the result."""
-    case = _case(tmp_path, [WING, _body()], [_result(q, c) for q in ("CDi", "CD") for c in ("total", "surfaces")])
+    wing = WING if cd0 is None else f"{WING}airfoil = {{ cd0 = {cd0} }}\n"
+    case = _case(tmp_path, [wing, _body()], [_result(q, c) for q in ("CDi", "CD") for c in ("total", "surfaces")])
     rows = {(r.quantity, r.component): runner.run_result(case, r, "vlm")[0] for r in case.results}
     for q in ("CDi", "CD"):
         assert rows[q, "surfaces"][3] == rows[q, "total"][3] > 0.0
         assert rows[q, "surfaces"][6] == rows[q, "total"][6]
+    assert rows["CD", "surfaces"][3] == pytest.approx(rows["CDi", "surfaces"][3] + (cd0 or 0.0), abs=1e-12)
 
 
 def test_component_near_the_ground_includes_the_image(tmp_path, runner):
