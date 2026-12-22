@@ -228,6 +228,11 @@ free-stream speed. The ground images decrease the streamwise speed at the bound
 vortex. The lattice and the linear solver include this decrease in the circulation
 and in the force. The section lift of the nonlinear solver does not include it.
 
+A lifting line keeps the section lift at the quarter chord. Near the ground the
+lattice moves the lift aft. A lifting line therefore puts the height centre $x_h$
+of the [Irodov criterion](ground_effect.md#irodov-criterion) at the quarter chord.
+Use the vortex lattice for the pitching moment and for $x_h$ near the ground.
+
 ## Implementation
 
 - `ventorum.solvers.linear.LinearLLTSolver` and `ventorum.solvers.nonlinear.NonlinearLLTSolver` (both on `ventorum.solvers.lattice_base.LatticeSolver`).

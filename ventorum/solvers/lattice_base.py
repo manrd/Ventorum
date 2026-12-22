@@ -125,10 +125,11 @@ _CAMBER_GROUND_NOTE = (
 # note for the rule in use.
 LLT_SWEEP_WARNING_DEG = 2.5
 
-# Lifting line in ground effect: one horseshoe per strip does not follow the
-# chordwise variation of the image flow. Below h_min/c = 1 the solver is
-# refused. Below h_min/c = 2 a note gives the measured difference of the lift
-# increment from the vortex lattice.
+# Lifting line in ground effect: one horseshoe per strip keeps the section
+# lift at the quarter chord and does not follow the chordwise variation of the
+# image flow. Below h_min/c = 1 the solver is refused. Below h_min/c = 2 a
+# note says this and gives the measured difference of the lift increment from
+# the vortex lattice.
 LLT_GE_MIN_H_OVER_C = 1.0
 LLT_GE_WARN_H_OVER_C = 2.0
 
@@ -160,8 +161,9 @@ def _lifting_line_ground_note(solver: str, clearance: float) -> str:
                       f"about {_LLT_GE_LIFT_DIFFERENCE_PERCENT['nonlinear']:g} % of CL {cases}. The excess "
                       "increases with CL and decreases with the height."),
     }
-    return (f"Lifting line in ground effect at h_min/c = {clearance:.2f}: one horseshoe per strip does not follow "
-            f"the chordwise variation of the image flow.{claims.get(solver, '')}")
+    return (f"Lifting line in ground effect at h_min/c = {clearance:.2f}: one horseshoe per strip keeps the section "
+            "lift at the quarter chord and does not follow the chordwise variation of the image flow. Use the VLM "
+            f"for the pitching moment near the ground.{claims.get(solver, '')}")
 
 
 def _unknown_count(lattice: VortexLattice, condition: FlightCondition,

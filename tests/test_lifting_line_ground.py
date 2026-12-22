@@ -29,6 +29,8 @@ def test_note_states_the_measured_difference(solver):
     assert note in [str(w.message) for w in recorded]
     assert f"h_min/c = {condition.h - 0.75 * math.sin(condition.alpha):.2f}" in note
     assert "under-predict" not in note
+    assert "keeps the section lift at the quarter chord" in note
+    assert "Use the VLM for the pitching moment near the ground." in note
     value = lattice_base._LLT_GE_LIFT_DIFFERENCE_PERCENT[solver]
     if solver == "linear":
         assert f"agreed with the VLM within {value:g} % of CL" in note
@@ -66,6 +68,22 @@ def test_measured_difference_on_two_wings():
     for ar in (4.0, 8.0):
         assert by_case[ar, 8.0, 1.0] > 1.5 * by_case[ar, 4.0, 1.0]
         assert by_case[ar, 8.0, 1.0] > 1.5 * by_case[ar, 8.0, 2.0]
+
+
+def test_lifting_lines_keep_the_section_lift_at_the_quarter_chord():
+    """The moment about the quarter chord does not change near the ground; the lattice moves the lift aft."""
+    rows = measurement.measure(ar_values=(8.0,), taper_values=(1.0, 0.5), alphas_deg=(4.0,), gaps=(1.0, 1.5),
+                               mesh=(16, 4))
+    for solver in measurement.SOLVERS:
+        assert max(abs(row["cm"][solver]) for row in rows) < 1e-12
+        assert max(map(abs, measurement.height_centres(rows, solver))) < 1e-9
+    lattice = measurement.height_centres(rows, "vlm")
+    assert len(lattice) == 2
+    # The definition of the theory page: x_h = -dCm/dCL at constant angle of attack, in reference chords.
+    first, second = rows[:2]
+    expected = -100.0 * ((first["cm"]["vlm"] - second["cm"]["vlm"]) / (first["cl"]["vlm"] - second["cl"]["vlm"]))
+    assert lattice[0] == pytest.approx(expected, rel=1e-12)
+    assert min(lattice) > 3.0
 
 
 def test_measurement_keeps_the_device_setting():

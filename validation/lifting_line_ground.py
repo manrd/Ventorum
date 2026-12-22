@@ -28,6 +28,10 @@ Cases
 
   with ``dCL = CL(h) - CL(free air)`` of each solver. A positive value means
   that the lifting line gives the larger ground increment.
+* Height centre: ``x_h = -dCm/dCL`` between two neighbouring heights at
+  constant angle of attack, in reference chords aft of the quarter chord. A
+  lifting line keeps the section lift at the quarter chord, so its ``x_h`` is
+  zero. The lattice moves the lift aft near the ground.
 * Mesh: the same strips per semi-span for all solvers, and chordwise panels
   for the lattice only. The lifting lines use the default section points.
 * Device: the CPU. The script restores the device setting.
@@ -123,8 +127,9 @@ def measure(ar_values: tuple[float, ...] = AR_VALUES, taper_values: tuple[float,
         ``lattice_cl`` [-] is the free-air CL of the lattice, and
         ``lattice_increment`` [%] is its ground increment. ``linear`` and
         ``nonlinear`` [%] are the differences of the two lifting lines. All
-        percentages are relative to ``lattice_cl``. ``device`` is the device
-        of the solves.
+        percentages are relative to ``lattice_cl``. ``cl`` and ``cm`` [-]
+        hold the CL and the Cm about the quarter chord near the ground, per
+        solver. ``device`` is the device of the solves.
     """
     rows = []
     previous = vt.gpu.get_device()
@@ -140,19 +145,21 @@ def measure(ar_values: tuple[float, ...] = AR_VALUES, taper_values: tuple[float,
                     clearance = gap * (1.0 + _MARGIN)
                     # The root trailing edge is 0.75 m aft of the reference point.
                     h = clearance + 0.75 * math.sin(alpha)
-                    increment, devices = {}, set()
+                    increment, devices, cl, cm = {}, set(), {}, {}
                     for name in free:
                         result = _solve(aircraft, name, alpha, h, mesh)
                         if not math.isclose(result.details["h_min"], clearance, rel_tol=0.0, abs_tol=1.0e-9):
                             raise RuntimeError(f"Height mismatch for {name}: expected {clearance!r} m, "
                                                f"got {result.details['h_min']!r} m.")
-                        increment[name] = 100.0 * (result.totals.CL - free[name]) / free["vlm"]
+                        cl[name], cm[name] = float(result.totals.CL), float(result.totals.Cm)
+                        increment[name] = 100.0 * (cl[name] - free[name]) / free["vlm"]
                         devices.add(result.details["dispatch"]["device"])
                     device, = devices
                     rows.append({
                         "ar": float(ar), "taper": float(taper), "alpha_deg": float(alpha_deg), "gap": float(gap),
                         "lattice_cl": float(free["vlm"]), "lattice_increment": increment["vlm"],
-                        **{name: increment[name] - increment["vlm"] for name in SOLVERS}, "device": device,
+                        **{name: increment[name] - increment["vlm"] for name in SOLVERS},
+                        "cl": cl, "cm": cm, "device": device,
                     })
     finally:
         vt.gpu.set_device(previous)
@@ -163,6 +170,17 @@ def difference_range(rows: list[dict], solver: str) -> tuple[float, float]:
     """Return the smallest and the largest difference [%] of one lifting line in *rows*."""
     values = [row[solver] for row in rows]
     return min(values), max(values)
+
+
+def height_centres(rows: list[dict], solver: str) -> list[float]:
+    """Return ``x_h`` [% of the reference chord] of one solver, between neighbouring heights of each case.
+
+    *solver* is ``"vlm"`` or a lifting line. A positive value is aft of the
+    quarter chord.
+    """
+    pairs = zip(rows, rows[1:])
+    return [-100.0 * (low["cm"][solver] - high["cm"][solver]) / (low["cl"][solver] - high["cl"][solver])
+            for low, high in pairs if all(low[key] == high[key] for key in ("ar", "taper", "alpha_deg"))]
 
 
 def stated_values(rows: list[dict]) -> dict[str, float]:
@@ -200,6 +218,9 @@ def main() -> int:
     print()
     print(summary_table(rows))
     print()
+    print("Height centre aft of the quarter chord [% of the reference chord]: " + ", ".join(
+        f"{name} {min(values) + 0.0:.1f} to {max(values) + 0.0:.1f}"
+        for name, values in ((name, height_centres(rows, name)) for name in ("vlm", *SOLVERS))) + ".")
     stated, measured = lattice_base._LLT_GE_LIFT_DIFFERENCE_PERCENT, stated_values(rows)
     print(f"Values of the notes [% of CL]: {stated}. Measured: {measured}.")
     return int(stated != measured)
