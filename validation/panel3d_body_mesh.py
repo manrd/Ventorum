@@ -10,6 +10,19 @@ solves the 3D panel method in steady flow. It compares the Munk moment with
 the exact Lamb value from the ellipsoid inertia coefficients. The fineness
 range and the errors are computed on each run; none are typed here.
 
+Options:
+
+* ``--volume-table`` measures the enclosed-volume error of body meshes
+  against their Munk moment error (spheroids against Lamb, linear bodies
+  against a Richardson value), derives the volume factor of each body
+  profile and checks it against the body mesh trust rule
+  (``ventorum.core.trust.PANEL3D_BODY_VOLUME_FACTOR``).
+* ``--refused-cases`` measures the bodies that the default mesh refuses
+  against a Richardson value.
+
+The check option returns 1 when a trust constant differs from the value
+that the measurement gives.
+
 Sources: M. M. Munk (1924), The Aerodynamic Forces on Airship Hulls, NACA
 Report 184, and H. Lamb (1932), Hydrodynamics, 6th edition, article 114.
 """
@@ -160,6 +173,171 @@ def measure_refused_cases() -> list[dict]:
     return rows
 
 
+#: Body mesh counts (n_rings, n_circ) [-] of the volume table. The smallest
+#: counts are the refusal limits of the 3D panel solver (4 rings and 16
+#: circumferential panels); the largest are above the default 32 x 32.
+VOLUME_TABLE_COUNTS = (
+    (4, 16), (8, 16), (16, 16), (32, 16), (4, 24), (8, 24), (16, 24), (24, 24),
+    (4, 32), (8, 32), (16, 32), (32, 32), (40, 40),
+)
+#: Counts n x n [-] of the Richardson value of a body without an exact Munk moment.
+RICHARDSON_COUNTS = (40, 56, 80)
+#: Percentile [%] of the ratio of the Munk moment error to the volume error
+#: that sets the volume factor of a profile. The calibrated error model of the
+#: trust score uses the same percentile for its factors k (see
+#: ventorum.core.trust and docs/theory/trust_score.md).
+VOLUME_FACTOR_PERCENTILE = 90.0
+#: Step [-] to which the volume factor is rounded up.
+VOLUME_FACTOR_STEP = 0.05
+
+
+def _volume_table_bodies() -> dict[str, SlenderBody]:
+    """Return the closed bodies of the volume table: three spheroids and three linear bodies [m].
+
+    The spheroids have the exact Lamb Munk moment. The linear bodies (a
+    double cone, a cone-cylinder-cone hull and a pointed body with elliptic
+    sections) have the Richardson value of three fine meshes. All ends are
+    pointed: a body with a blunt end has its own trust rule.
+    """
+    def spheroid(length: float, diameter: float) -> SlenderBody:
+        return SlenderBody(
+            name=f"Spheroid{length / diameter:g}", x=[0.0, 0.5 * length, length],
+            width=[0.0, diameter, 0.0], height=[0.0, diameter, 0.0], profile="spheroid",
+        )
+
+    return {
+        "spheroid_3": spheroid(6.0, 2.0),
+        "spheroid_6": spheroid(6.0, 1.0),
+        "spheroid_12": spheroid(6.0, 0.5),
+        "double_cone": SlenderBody(
+            name="DC", x=[0.0, 3.0, 6.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0],
+        ),
+        "cone_cylinder_hull": SlenderBody(
+            name="Hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+            height=[0.0, 0.8, 0.8, 0.0],
+        ),
+        "elliptic_pointed": SlenderBody(
+            name="Elliptic", x=[0.0, 2.0, 5.0], width=[0.0, 1.0, 0.0], height=[0.0, 0.6, 0.0],
+        ),
+    }
+
+
+def _solve_counts(body: SlenderBody, n_rings: int, n_circ: int) -> tuple[float, int, float]:
+    """Return the pitching moment coefficient [-], the full panel count [-] and the volume error [-].
+
+    The half body mesh is solved with the direct panel solver (no body panel
+    cap). The reference area is the largest section area, the reference
+    chord the body length, and the moment centre the middle of the body axis.
+    The volume error is the enclosed volume of the mesh over the exact body
+    volume, minus one.
+    """
+    length = float(body.x[-1] - body.x[0])
+    width = float(np.max(body.width))
+    height = float(np.max(body.height))
+    s_ref = math.pi / 4.0 * width * height
+    mesh = mesh_body(body, n_rings=n_rings, n_circ=n_circ, half=True)
+    solver = PanelSolver(
+        mesh, S_ref=s_ref, b_ref=width, c_ref=length,
+        ref_point=np.array([body.x[0] + 0.5 * length, 0.0, 0.0]), backend="numba",
+    )
+    result = solver.solve(FlightCondition(
+        V_inf=V_INF_M_S, alpha=math.radians(ALPHA_DEG), rho=RHO_KG_M3,
+    ))
+    volume_error = 2.0 * float(check_mesh(mesh)["volume"]) / body.volume() - 1.0
+    return float(result.Cm), 2 * int(mesh.panels.shape[0]), volume_error
+
+
+def measure_volume_table(counts: tuple[tuple[int, int], ...] = VOLUME_TABLE_COUNTS) -> list[dict]:
+    """Return the Munk moment error and the enclosed-volume error of each body and mesh count.
+
+    Each row has the body name, its profile, the counts, the full panel
+    count, the volume error [-], the Munk moment error [-] against the exact
+    Lamb value (spheroids) or the Richardson value of the counts
+    :data:`RICHARDSON_COUNTS` (linear bodies), and the ratio of the two
+    errors [-].
+    """
+    alpha = math.radians(ALPHA_DEG)
+    rows = []
+    for name, body in _volume_table_bodies().items():
+        length = float(body.x[-1] - body.x[0])
+        diameter = float(np.max(body.width))
+        if body.profile == "spheroid":
+            reference = _munk_exact(body, math.pi / 4.0 * diameter * diameter, length, alpha)
+            source = "Lamb"
+        else:
+            values = [_solve_counts(body, n, n)[0] for n in RICHARDSON_COUNTS]
+            hs = tuple(1.0 / n for n in RICHARDSON_COUNTS)
+            reference, order = richardson(hs, tuple(values))
+            source = f"Richardson {'/'.join(str(n) for n in RICHARDSON_COUNTS)} (order {order:.2f})"
+        for n_rings, n_circ in counts:
+            cm, panels, volume_error = _solve_counts(body, n_rings, n_circ)
+            error = cm / reference - 1.0
+            rows.append({
+                "body": name,
+                "profile": body.profile,
+                "n_rings": int(n_rings),
+                "n_circ": int(n_circ),
+                "panels": panels,
+                "volume_error": volume_error,
+                "error": error,
+                "ratio": abs(error) / abs(volume_error) if volume_error else math.inf,
+                "reference": source,
+            })
+    return rows
+
+
+def derive_volume_factors(rows: list[dict], percentile: float = VOLUME_FACTOR_PERCENTILE,
+                          step: float = VOLUME_FACTOR_STEP) -> dict[str, float]:
+    """Return the volume factor [-] of each body profile from the measured rows.
+
+    The factor of a profile is the *percentile* of the ratio of the Munk
+    moment error to the enclosed-volume error over the rows of that profile,
+    rounded up to a multiple of *step*. The predicted Munk moment error of a
+    body mesh is the factor times the absolute volume error.
+    """
+    factors = {}
+    for profile in sorted({row["profile"] for row in rows}):
+        ratios = [row["ratio"] for row in rows if row["profile"] == profile]
+        value = float(np.percentile(ratios, percentile))
+        factors[profile] = round(math.ceil(value / step - 1e-9) * step, 10)
+    return factors
+
+
+def _check(label: str, stated, derived) -> bool:
+    """Print the comparison of a trust constant with its derived value; return True when they agree."""
+    if stated == derived:
+        print(f"{label} check: the trust constant {stated} matches the derived value.")
+        return True
+    print(f"{label} check: the trust constant {stated} differs from the derived value {derived}.")
+    return False
+
+
+def _run_volume_table() -> int:
+    """Measure and print the volume table, and check the volume factors of the trust rule."""
+    from ventorum.core import trust
+
+    rows = measure_volume_table()
+    print("Enclosed-volume error against Munk moment error, half body meshes at alpha "
+          f"{ALPHA_DEG:g} deg:")
+    print()
+    print("| body | profile | counts | panels | volume error [%] | Munk error [%] | ratio | reference |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |")
+    for row in rows:
+        print(f"| {row['body']} | {row['profile']} | {row['n_rings']} x {row['n_circ']} | "
+              f"{row['panels']} | {100.0 * row['volume_error']:+.3f} | {100.0 * row['error']:+.3f} | "
+              f"{row['ratio']:.3f} | {row['reference']} |")
+    print()
+    for profile in sorted({row["profile"] for row in rows}):
+        ratios = [row["ratio"] for row in rows if row["profile"] == profile]
+        print(f"Profile {profile}: {len(ratios)} rows, ratio {min(ratios):.3f} to {max(ratios):.3f}, "
+              f"{VOLUME_FACTOR_PERCENTILE:g}th percentile {np.percentile(ratios, VOLUME_FACTOR_PERCENTILE):.3f}.")
+    derived = derive_volume_factors(rows)
+    print(f"Volume factors ({VOLUME_FACTOR_PERCENTILE:g}th percentile, rounded up to "
+          f"{VOLUME_FACTOR_STEP:g}): {derived}.")
+    stated = dict(trust.PANEL3D_BODY_VOLUME_FACTOR)
+    return 0 if _check("Volume factor", stated, derived) else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the measurement and print the table."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -171,9 +349,14 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"Circumferential panels (default {BODY_N_CIRC}).")
     parser.add_argument("--refused-cases", action="store_true",
                         help="Measure the default-refused bodies against Richardson (slow).")
+    parser.add_argument("--volume-table", action="store_true",
+                        help="Measure the volume error against the Munk error and check the volume "
+                             "factors of the body mesh trust rule (slow).")
     args = parser.parse_args(argv)
     warnings.simplefilter("ignore")
     print("ventorum:", vt.__file__)
+    if args.volume_table:
+        return _run_volume_table()
     if args.refused_cases:
         rows = measure_refused_cases()
         print("Default-refused bodies against Richardson (32, 40, 56):")

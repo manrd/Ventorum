@@ -289,7 +289,7 @@ def _sphere(name: str = "Sphere", radius: float = 0.5, **changes) -> SlenderBody
 
 
 def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
-    """A body mesh below the default counts gets the body resolution penalty and warning."""
+    """A coarse body mesh gets the graded body resolution penalty and the body mesh warning."""
     import ventorum.panel3d.body_mesh as body_mesh_module
     import ventorum.solvers.panel3d as solver_module
 
@@ -299,13 +299,20 @@ def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
     default = vt.analyze(
         _aircraft([], [_body()], **_body_references()), condition=_condition(), settings=_settings()
     )
-    assert "body_resolution" not in default.totals.trust.factors
+    info = default.details["mesh_stats"]["body_meshes"][0]
+    assert default.totals.trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+    assert default.totals.trust.factors["body_resolution"] < 1.0 - 0.85
+    assert not any(msg.startswith("Body mesh error") for msg in default.totals.trust.warnings)
     monkeypatch.setattr(solver_module, "mesh_body", coarse)
     result = vt.analyze(
         _aircraft([], [_body()], **_body_references()), condition=_condition(), settings=_settings()
     )
-    assert result.totals.trust.factors["body_resolution"] == pytest.approx(0.20)
-    coarse_warning = [msg for msg in result.totals.trust.warnings if "Coarse body mesh" in msg]
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert result.totals.trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+    assert result.totals.trust.factors["body_resolution"] > 1.0 - 0.65
+    coarse_warning = [msg for msg in result.totals.trust.warnings if msg.startswith("Body mesh error")]
     assert any("Fuselage" in msg for msg in coarse_warning)
     assert all("fineness 4 to 16" not in msg for msg in coarse_warning)
 
@@ -317,7 +324,7 @@ def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
     (32, 32, False, False),
 ])
 def test_body_resolution_trust_rule_boundary(monkeypatch, n_rings, n_circ, use_symmetry, penalised):
-    """The trust rule compares the base mesh counts (31 penalised, 32 not)."""
+    """The solver records the base mesh counts; the count rule without a volume error compares them."""
     import ventorum.panel3d.body_mesh as body_mesh_module
     import ventorum.solvers.panel3d as solver_module
 
@@ -333,12 +340,19 @@ def test_body_resolution_trust_rule_boundary(monkeypatch, n_rings, n_circ, use_s
     info = result.details["mesh_stats"]["body_meshes"][0]
     assert info["n_rings"] == n_rings
     assert info["n_circ"] == n_circ
-    warned = any("Coarse body mesh" in msg for msg in result.totals.trust.warnings)
+    # The solver result uses the graded rule (small error at these counts: no warning).
+    assert result.totals.trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+    assert not any(msg.startswith(("Body mesh error", "Coarse body mesh")) for msg in result.totals.trust.warnings)
+    # A direct call without the volume error uses the count rule (31 penalised, 32 not).
+    entry = {key: info[key] for key in ("name", "n_rings", "n_circ")}
+    penalties, warnings_list, _ = panel3d_mesh_checks({"body_meshes": [entry]})
+    warned = any("Coarse body mesh" in msg for msg in warnings_list)
     if penalised:
-        assert result.totals.trust.factors["body_resolution"] == pytest.approx(0.20)
+        assert penalties["body_resolution"] == pytest.approx(0.20)
         assert warned
     else:
-        assert "body_resolution" not in result.totals.trust.factors
+        assert "body_resolution" not in penalties
         assert not warned
 
 
@@ -371,13 +385,16 @@ def test_body_alone_coarse_body_mesh_lowers_the_rating_by_the_body_rule(monkeypa
     small = vt.analyze(ac, condition=_condition(), settings=_settings())
     for result in (default, small):
         trust = result.totals.trust
-        assert trust.factors["body_resolution"] == pytest.approx(0.20)
-        assert trust.score == pytest.approx(0.80, abs=1e-12)
+        info = result.details["mesh_stats"]["body_meshes"][0]
+        penalty = _graded_body_penalty(info["volume_error"], "spheroid")
+        assert trust.factors["body_resolution"] == pytest.approx(penalty, abs=1e-12)
+        assert trust.score == pytest.approx(1.0 - penalty, abs=1e-12)
         assert trust.rating == "MODERATE"
         assert "error_model" not in trust.factors
-        assert any("Coarse body mesh" in msg and "Fuselage" in msg for msg in trust.warnings)
+        assert any(msg.startswith("Body mesh error") and "Fuselage" in msg for msg in trust.warnings)
         assert _wing_rule_texts(trust) == []
     assert default.totals.trust.rating == small.totals.trust.rating
+    assert default.totals.trust.score == small.totals.trust.score
 
 
 def test_body_resolution_recommendation_names_the_settings_and_respects_the_cap():
@@ -396,6 +413,96 @@ def test_body_resolution_recommendation_names_the_settings_and_respects_the_cap(
     assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
     assert "Use the default body mesh counts" not in advice
     assert "2000" in advice
+
+
+def _graded_body_penalty(volume_error: float, profile: str) -> float:
+    """Return the graded body mesh penalty [-] of a volume error [-] and a body profile."""
+    from ventorum.core.trust import PANEL3D_BODY_VOLUME_FACTOR, error_score
+
+    return 1.0 - error_score(PANEL3D_BODY_VOLUME_FACTOR[profile] * abs(volume_error))
+
+
+def test_body_mesh_penalty_is_graded_from_the_volume_error():
+    """The body mesh penalty is graded from the enclosed-volume error and the factor of the profile."""
+    from ventorum.core.trust import PANEL3D_BODY_VOLUME_FACTOR, error_band, error_score
+
+    assert set(PANEL3D_BODY_VOLUME_FACTOR) == {"linear", "spheroid"}
+    assert PANEL3D_BODY_VOLUME_FACTOR["linear"] > PANEL3D_BODY_VOLUME_FACTOR["spheroid"] >= 1.0
+    fine = {"body_meshes": [{"name": "S", "n_rings": 32, "n_circ": 32, "profile": "spheroid",
+                             "volume_error": -0.0088}]}
+    penalties, warnings_list, recommendations = panel3d_mesh_checks(fine)
+    assert penalties["body_resolution"] == pytest.approx(_graded_body_penalty(-0.0088, "spheroid"), abs=1e-15)
+    assert 0.0 < penalties["body_resolution"] < 1.0 - 0.85
+    assert not any(msg.startswith(("Body mesh error", "Coarse body mesh")) for msg in warnings_list)
+    assert recommendations == []
+
+    coarse = {"body_meshes": [{"name": "S", "n_rings": 16, "n_circ": 16, "profile": "spheroid",
+                               "volume_error": -0.035}]}
+    penalties, warnings_list, recommendations = panel3d_mesh_checks(coarse)
+    predicted = PANEL3D_BODY_VOLUME_FACTOR["spheroid"] * 0.035
+    assert penalties["body_resolution"] == pytest.approx(1.0 - error_score(predicted), abs=1e-15)
+    body_warnings = [msg for msg in warnings_list if msg.startswith("Body mesh error")]
+    assert len(body_warnings) == 1
+    assert "'S'" in body_warnings[0] and f"band {error_band(predicted)}" in body_warnings[0]
+    assert "validation/panel3d_body_mesh.py" in body_warnings[0]
+    advice = " ".join(recommendations)
+    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+
+    # The linear profile has its own, larger factor, and the worst body sets the penalty.
+    linear = {"name": "L", "n_rings": 24, "n_circ": 24, "profile": "linear", "volume_error": -0.0114}
+    penalties, _, _ = panel3d_mesh_checks({"body_meshes": [coarse["body_meshes"][0], linear]})
+    worst = max(PANEL3D_BODY_VOLUME_FACTOR["spheroid"] * 0.035, PANEL3D_BODY_VOLUME_FACTOR["linear"] * 0.0114)
+    assert penalties["body_resolution"] == pytest.approx(1.0 - error_score(worst), abs=1e-15)
+
+
+@pytest.mark.parametrize(("rings", "circ", "rating"), [(32, 32, "HIGH"), (16, 16, "MODERATE"), (4, 16, "LOW")])
+def test_body_alone_rating_follows_the_volume_error_of_its_mesh(rings, circ, rating):
+    """The solver records the volume error of each body mesh, and the rating follows it."""
+    from ventorum.panel3d.body_mesh import mesh_body
+    from ventorum.panel3d.mesh import check_mesh
+
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(), settings=SolverSettings(
+        solver_type="panel3d", panel_body_n_rings=rings, panel_body_n_circ=circ))
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    expected = 2.0 * check_mesh(mesh_body(_body(), n_rings=rings, n_circ=circ, half=True))["volume"]
+    expected = expected / _body().volume() - 1.0
+    assert info["profile"] == "spheroid"
+    assert info["volume_error"] == pytest.approx(expected, rel=1e-10, abs=1e-15)
+    assert info["volume_error"] < 0.0
+    trust = result.totals.trust
+    assert trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+    assert trust.score == pytest.approx(1.0 - trust.factors["body_resolution"], abs=1e-12)
+    assert trust.rating == rating
+
+
+def test_volume_factor_script_derives_the_factors_from_the_measurement():
+    """The volume table script derives each factor as the 90th percentile of the ratio, rounded up."""
+    from validation import panel3d_body_mesh
+
+    spheroid = [0.5, 1.0, 1.1, 1.2, 1.31]
+    linear = [1.5, 2.0, 3.0, 6.0]
+    rows = ([{"profile": "spheroid", "ratio": r} for r in spheroid]
+            + [{"profile": "linear", "ratio": r} for r in linear])
+    factors = panel3d_body_mesh.derive_volume_factors(rows)
+    for profile, ratios in (("spheroid", spheroid), ("linear", linear)):
+        value = float(np.percentile(ratios, 90.0))
+        # Rounded up to 0.05 (a round-off of 1e-9 of the percentile does not round up).
+        assert factors[profile] >= value - 1e-9
+        assert factors[profile] - value < 0.05
+        assert factors[profile] == pytest.approx(round(factors[profile] / 0.05) * 0.05, abs=1e-12)
+
+
+@pytest.mark.slow
+def test_body_trust_constants_match_the_measurements():
+    """The volume factors of the body mesh trust rule match their measurement."""
+    from validation import panel3d_body_mesh
+
+    from ventorum.core import trust
+
+    rows = panel3d_body_mesh.measure_volume_table()
+    assert panel3d_body_mesh.derive_volume_factors(rows) == dict(trust.PANEL3D_BODY_VOLUME_FACTOR)
 
 
 def test_panel_budget_warning_at_8000_and_no_warning_below():
@@ -809,9 +916,12 @@ def test_body_alone_trust_does_not_depend_on_wing_settings():
     coarse = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=4, n_chord=4))
     fine = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=20, n_chord=20))
     default = vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    info = default.details["mesh_stats"]["body_meshes"][0]
     for res in (coarse, fine, default):
         assert res.totals.trust.rating == "HIGH"
-        assert res.totals.trust.score == pytest.approx(1.0, abs=1e-15)
+        assert res.totals.trust.score == pytest.approx(
+            1.0 - _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+        assert res.totals.trust.score == default.totals.trust.score
         assert res.totals.trust.factors == default.totals.trust.factors
         assert res.totals.trust.warnings == default.totals.trust.warnings
         assert res.totals.Cm == fine.totals.Cm
@@ -875,8 +985,9 @@ def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
     trust = result.totals.trust
     assert abs(result.totals.CDi_nearfield) > PANEL3D_DRAG_ABSOLUTE_FLOOR
     assert trust.factors["mesh_resolution"] == pytest.approx(0.40)
-    assert trust.score == pytest.approx(0.60, abs=1e-12)
-    assert trust.rating == "LOW"
+    assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
+    assert trust.score <= 0.60 + 1e-12
+    assert trust.rating in ("LOW", "UNRELIABLE")
     body_checks = [
         msg for msg in trust.warnings if msg.startswith("Body pressure force check")
     ]
@@ -984,7 +1095,8 @@ def test_pointed_body_default_mesh_keeps_high_rating_with_pressure_force_check()
     trust = result.totals.trust
     assert abs(result.totals.CDi_nearfield) < PANEL3D_DRAG_ABSOLUTE_FLOOR
     assert trust.rating == "HIGH"
-    assert trust.score == pytest.approx(1.0, abs=1e-15)
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert trust.score == pytest.approx(1.0 - _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
     assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
     assert not any("closed body has no pressure force" in msg for msg in trust.warnings)
 
@@ -1077,23 +1189,28 @@ def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
     assert info["n_rings"] == 24 and info["n_circ"] == 24
     assert info["n_panels"] <= PANEL3D_BODY_PANEL_CAP
     trust = result.totals.trust
-    assert trust.factors["body_resolution"] == pytest.approx(0.20)
-    assert any("Coarse body mesh" in msg for msg in trust.warnings)
+    from ventorum.core.trust import PANEL3D_BODY_VOLUME_FACTOR
+
+    assert info["profile"] == body.profile
+    assert trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], body.profile), abs=1e-12)
+    predicted = PANEL3D_BODY_VOLUME_FACTOR[body.profile] * abs(info["volume_error"])
+    warned = any(msg.startswith("Body mesh error") for msg in trust.warnings)
+    assert warned == (predicted >= 0.02)
     if abs(result.totals.CDi_nearfield) > PANEL3D_DRAG_ABSOLUTE_FLOOR:
         assert trust.factors["mesh_resolution"] == pytest.approx(0.40)
         assert any(
             "closed body without a wake has no pressure force in steady potential flow" in msg
             for msg in trust.warnings
         )
-        if case == "lattice_hull":
-            assert trust.rating == "UNRELIABLE"
     else:
         assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
-        assert trust.rating == "MODERATE"
+    assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
     advice = " ".join(trust.recommendations)
-    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
     assert "Use the default body mesh counts" not in advice
-    assert "2000" in advice
+    if warned:
+        assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+        assert "2000" in advice
 
 
 def test_body_cap_refusal_message_gives_the_panel_count_it_would_need():

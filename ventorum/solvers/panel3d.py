@@ -1544,6 +1544,13 @@ def _build_geometry(
             _check_surface_contact(mesh, all_names)
         mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
         _check_self_intersection(mesh_stats, all_names)
+        # Enclosed volume of each body mesh against the exact body volume (the
+        # graded body mesh rule of the trust score). A half mesh holds half the volume.
+        component_volume = mesh_stats.get("component_volume", {})
+        for b_idx, (body, info) in enumerate(zip(bodies, body_entries)):
+            volume = float(component_volume.get(len(ac.surfaces) + b_idx, float("nan")))
+            info["profile"] = str(body.profile)
+            info["volume_error"] = (2.0 if use_half else 1.0) * volume / float(body.volume()) - 1.0
         mesh_stats["body_meshes"] = body_entries
         mesh_stats["n_panels_total"] = int(n_panels_total)
         mesh_stats["body_only"] = not ac.surfaces

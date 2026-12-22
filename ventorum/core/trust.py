@@ -45,6 +45,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
+import types
 
 from ventorum.core.constants import (
     A_SL,
@@ -251,15 +252,35 @@ PANEL3D_BODY_PANEL_CAP = 2000
 PANEL3D_TOTAL_PANEL_WARN = 8000
 PANEL3D_TOTAL_PANEL_CAP = 10000
 
-#: Penalty [-] of the factor ``body_resolution`` of a 3D panel solve with
-#: slender bodies when a body mesh is below the default counts of
+#: Penalty [-] of the factor ``body_resolution`` of the count rule: a body
+#: mesh entry without a volume error (a direct call of the mesh checks with
+#: hand-made statistics) below the default counts of
 #: :data:`ventorum.panel3d.body_mesh.BODY_N_RINGS` and
-#: :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` (the default mesh keeps the
-#: spheroid Munk moment error below 1 %; see validation/panel3d_body_mesh.py,
-#: and tests/test_panel3d_body_mesh.py checks a spheroid of fineness 8). The
-#: same value as the warning level of the wing mesh resolution, a cap rule
-#: not calibrated.
+#: :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC`. The same value as the
+#: warning level of the wing mesh resolution, a cap rule not calibrated. The
+#: 3D panel solver gives the volume error of each body mesh, so its results
+#: use the graded rule of :data:`PANEL3D_BODY_VOLUME_FACTOR`.
 PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
+
+#: Volume factor [-] of the graded body mesh rule, by body profile
+#: (:attr:`ventorum.bodies.SlenderBody.profile`). The predicted Munk moment
+#: error of a body mesh is the factor of its profile times the absolute error
+#: of the enclosed volume of the mesh against the exact body volume, which
+#: the 3D panel solver computes for each body mesh. The penalty of the factor
+#: ``body_resolution`` is one minus :func:`error_score` of that predicted
+#: error (the largest over the bodies), so the rating follows the error bands
+#: of the trust score. validation/panel3d_body_mesh.py --volume-table measures
+#: the two errors on three spheroids (exact Lamb Munk moment) and on three
+#: linear bodies (a double cone, a cone-cylinder-cone hull and a pointed body
+#: with elliptic sections; Richardson value of the 40, 56 and 80 meshes) at
+#: counts from the refusal limits (4 rings, 16 circumferential panels) to
+#: 40 x 40. Each factor is the 90th percentile of the ratio of the Munk
+#: moment error to the volume error of its profile (the percentile of the
+#: factors k of the calibrated error model), rounded up to 0.05; the script
+#: checks these values. A linear body (straight lines between stations) has
+#: an exact axial shape, so its volume error does not change with the axial
+#: panel count, while its Munk moment error does: its factor is larger.
+PANEL3D_BODY_VOLUME_FACTOR = types.MappingProxyType({"linear": 3.3, "spheroid": 1.25})
 
 #: Penalty [-] of the factor ``body_blunt_end`` of a 3D panel result with a
 #: body that has a blunt end (an end with a positive section, which the body
@@ -1834,13 +1855,19 @@ def panel3d_body_checks(
       base intervals before the closure rings, the ``n_rings`` argument of
       :func:`ventorum.panel3d.body_mesh.mesh_body`), ``n_circ``
       (circumferential panels of a full ring) and ``n_panels`` (full body
-      mesh panels) [-]. A body mesh below the default counts of
+      mesh panels) [-], and from the 3D panel solver ``profile`` and
+      ``volume_error`` (enclosed volume of the mesh over the exact body
+      volume, minus one) [-]. The graded rule: the predicted Munk moment
+      error of a body mesh is the factor of its profile in
+      :data:`PANEL3D_BODY_VOLUME_FACTOR` times the absolute volume error,
+      and the penalty factor ``body_resolution`` is one minus
+      :func:`error_score` of the largest predicted error. A predicted error
+      in the MODERATE band or above (2 % or more) also gives a warning and a
+      recommendation. An entry without ``volume_error`` uses the count rule:
+      a body mesh below the default counts of
       :data:`ventorum.panel3d.body_mesh.BODY_N_RINGS` and
       :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` gets a warning and the
-      penalty factor ``body_resolution``
-      (:data:`PANEL3D_PENALTY_BODY_RESOLUTION`): the default counts keep the
-      spheroid Munk moment error below 1 % (validation/panel3d_body_mesh.py);
-      tests/test_panel3d_body_mesh.py checks a spheroid of fineness 8.
+      penalty :data:`PANEL3D_PENALTY_BODY_RESOLUTION`.
     * ``blunt_ends`` of each entry: the ends ("nose", "tail") that the body
       mesh closes with a flat disk. A body with a blunt end gets a warning
       and the penalty factor ``body_blunt_end``
@@ -1870,39 +1897,58 @@ def panel3d_body_checks(
     if body_meshes:
         from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
 
+        def advice(entries) -> str:
+            """Return the body mesh advice: the default counts, or the cap when the default is refused."""
+            if any(bool(info.get("default_mesh_refused", False)) for info in entries):
+                return ("Raise panel_body_n_rings and panel_body_n_circ as far as the 2000-panel "
+                        "body cap allows (the default 32 x 32 mesh is refused for this body), and "
+                        "check the moment with a finer body mesh.")
+            return ("Use the default body mesh counts (panel_body_n_rings=32 and "
+                    "panel_body_n_circ=32, or n_rings and n_circ of mesh_body for a direct "
+                    "call) and check the moment with a finer body mesh.")
+
+        graded = [info for info in body_meshes if info.get("volume_error") is not None]
+        counted = [info for info in body_meshes if info.get("volume_error") is None]
+        if graded:
+            largest = max(PANEL3D_BODY_VOLUME_FACTOR.values())
+            predicted = []
+            for info in graded:
+                factor = PANEL3D_BODY_VOLUME_FACTOR.get(str(info.get("profile", "linear")), largest)
+                volume_error = float(info["volume_error"])
+                predicted.append((factor * abs(volume_error), factor, volume_error, info))
+            worst = max(item[0] for item in predicted)
+            penalties["body_resolution"] = 1.0 - error_score(worst)
+            large = [item for item in predicted if item[0] >= ERROR_BAND_HIGH]
+            if large:
+                parts = "; ".join(
+                    f"{str(info.get('name', 'Body'))!r} ({int(info.get('n_rings', BODY_N_RINGS))} x "
+                    f"{int(info.get('n_circ', BODY_N_CIRC))}): volume error {100.0 * volume_error:+.2f} %, "
+                    f"predicted Munk moment error about {100.0 * error:.1f} % (band {error_band(error)})"
+                    for error, factor, volume_error, info in large
+                )
+                warnings.append(
+                    f"Body mesh error: {parts}. The predicted error is the volume factor of the body "
+                    "profile times the error of the enclosed volume of the body mesh "
+                    "(validation/panel3d_body_mesh.py --volume-table)."
+                )
+                recommendations.append(advice([info for _, _, _, info in large]))
         coarse = []
-        for info in body_meshes:
+        for info in counted:
             n_rings = int(info.get("n_rings", BODY_N_RINGS))
             n_circ = int(info.get("n_circ", BODY_N_CIRC))
             if n_rings < BODY_N_RINGS or n_circ < BODY_N_CIRC:
-                coarse.append((str(info.get("name", "Body")), n_rings, n_circ))
+                coarse.append((str(info.get("name", "Body")), n_rings, n_circ, info))
         if coarse:
-            parts = ", ".join(f"{name!r} ({rings} x {circ})" for name, rings, circ in coarse)
+            parts = ", ".join(f"{name!r} ({rings} x {circ})" for name, rings, circ, _ in coarse)
             warnings.append(
                 f"Coarse body mesh: body {parts} is below the default body mesh counts "
                 f"{BODY_N_RINGS} rings x {BODY_N_CIRC} circumferential panels. The default "
                 "counts keep the spheroid Munk moment error below 1 % "
                 "(validation/panel3d_body_mesh.py)."
             )
-            default_refused = any(
-                bool(info.get("default_mesh_refused", False))
-                for info in body_meshes
-                if (int(info.get("n_rings", BODY_N_RINGS)) < BODY_N_RINGS
-                    or int(info.get("n_circ", BODY_N_CIRC)) < BODY_N_CIRC)
-            )
-            if default_refused:
-                recommendations.append(
-                    "Raise panel_body_n_rings and panel_body_n_circ as far as the 2000-panel "
-                    "body cap allows (the default 32 x 32 mesh is refused for this body), and "
-                    "check the moment with a finer body mesh."
-                )
-            else:
-                recommendations.append(
-                    "Use the default body mesh counts (panel_body_n_rings=32 and "
-                    "panel_body_n_circ=32, or n_rings and n_circ of mesh_body for a direct "
-                    "call) and check the moment with a finer body mesh."
-                )
-            penalties["body_resolution"] = PANEL3D_PENALTY_BODY_RESOLUTION
+            recommendations.append(advice([info for _, _, _, info in coarse]))
+            penalties["body_resolution"] = max(
+                penalties.get("body_resolution", 0.0), PANEL3D_PENALTY_BODY_RESOLUTION)
         blunt = [(str(info.get("name", "Body")), list(info.get("blunt_ends") or ())) for info in body_meshes]
         blunt = [(name, ends) for name, ends in blunt if ends]
         if blunt:
