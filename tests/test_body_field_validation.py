@@ -1,6 +1,8 @@
 """Check the script that compares the load of a body in the field of a wing with a panel model."""
 
 import math
+import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -38,6 +40,12 @@ def test_extrapolation_limits_the_order():
         assert body_field.extrapolate(values, COUNTS) == pytest.approx(expected, abs=1e-12)
     assert body_field.extrapolate([0.1, 0.3, 0.2], COUNTS) == 0.2
     assert body_field.extrapolate([0.1, 0.3, None], COUNTS) == 0.3
+
+
+def test_data_file_names_only_files_of_the_repository():
+    """A reader can find each program that the description of the panel values names."""
+    root, text = Path(__file__).resolve().parents[1], body_field.DATA.read_text(encoding="utf-8")
+    assert [name for name in re.findall(r"[\w./-]+\.py\b", text) if not (root / name).is_file()] == []
 
 
 def test_layouts_cover_the_limits_of_the_trust_notes(layouts):
