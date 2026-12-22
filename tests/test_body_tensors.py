@@ -62,6 +62,17 @@ def _close(actual, expected, tol):
     np.testing.assert_allclose(actual, expected, rtol=0, atol=scale)
 
 
+def _close_induced(actual, expected, tol):
+    """Check the loads of the bodies in the field of the surfaces: all of them on one scale per kind."""
+    records = [result.details["body_induced_loads"] for result in (actual, expected)]
+    assert len(records[0]) == len(records[1]) == len(actual.details["body_loads"])
+    for key in ("force", "moment", *_OUTPUTS[:-1]):
+        a, b = (np.array([getattr(load, key) for load in loads]) for loads in records)
+        _close(a, b, tol)
+    for load in records[0]:
+        assert load.CY == load.Cl == load.Cn == 0.0 and load.force[1] == 0.0 and not load.moment[[0, 2]].any()
+
+
 def _close_totals(actual, expected, precision, tol):
     """Check each scalar total with its own relative tolerance and floor."""
     lateral = max(1e-14, _FLOAT32_UNIT_ROUNDOFF * abs(expected.CL))
@@ -107,6 +118,7 @@ def test_body_gpu_batch(settings, method, backend, precision, tol):
             for key in ("local_lift", "Cl", "alpha_i", "Cm_section"):
                 _close(getattr(a, key), getattr(b, key), tol)
         _close_totals(actual.totals, ref.totals, precision, tol)
+        _close_induced(actual, ref, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)
@@ -149,6 +161,7 @@ def test_body_ground_gpu_batch(settings, method, backend, precision, tol):
         _close(actual.details["gamma"], ref.details["gamma"], tol)
         for key in ("force_total_body", "moment_total_geometry_axes"):
             _close(actual.details["loads"].extras[key], ref.details["loads"].extras[key], tol)
+        _close_induced(actual, ref, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)
@@ -181,6 +194,7 @@ def test_body_ground_nonlinear_gpu_converged_matches_cpu(settings, backend, prec
         assert actual.details["device"] == "gpu" and actual.details["precision"] == precision
         _close(actual.details["gamma"], ref.details["gamma"], tol)
         _close_totals(actual.totals, ref.totals, precision, tol)
+        _close_induced(actual, ref, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)
@@ -221,6 +235,7 @@ def test_body_ground_nonlinear_gpu_redo_matches_cpu(settings, backend, precision
         assert "solved again on the cpu" in actual.details["dispatch"]["reason"]
         _close(actual.details["gamma"], ref.details["gamma"], tol)
         _close_totals(actual.totals, ref.totals, precision, tol)
+        _close_induced(actual, ref, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)
@@ -254,6 +269,46 @@ def test_body_ground_field_matches_cpu():
         img_f, img_m = image_loads(body, fc, ref_point, ground)
         _close(force[0, i].numpy(), free.force + img_f, 1e-12)
         _close(moment[0, i].numpy(), free.moment + img_m, 1e-12)
+
+
+@pytest.mark.parametrize("ground", [False, True])
+def test_induced_loads_match_the_host(ground):
+    """The tensor form of the load in the field of the surfaces matches the CPU model.
+
+    The coefficients come from the host, or from the tensors of the ground
+    plane (the path of the adjoint). The case has a surface that crosses each
+    body and a tail that clears both, with leg chains and hinge nodes.
+    """
+    torch = pytest.importorskip("torch")
+    from ventorum.aero.system import freestream_direction, ground_plane_from_condition, rotation_vector
+    from ventorum.core.datatypes import ControlSurface
+    from ventorum.gpu.bodies import BodyFlow
+
+    ac, fc, st = _ground_case("vlm")
+    for section in ac.surfaces[0].sections:
+        section.shape = "2412"
+    ac.surfaces[1].controls = [ControlSurface(name="flap", eta_start=0.2, eta_end=0.7, hinge_x_c=0.7, deflection=0.1)]
+    ac.compute_reference_values()
+    lattice = make_solver("vlm").build(ac, replace(st, n_chord=3), fc)
+    assert lattice.leg_next.any()
+    ref_point = ac.moment_reference()
+    plane = ground_plane_from_condition(lattice, fc, ref_point) if ground else None
+    model = lattice.geom_cache["body_model"].for_ground(plane)
+    assert model.field.crosses[:, 0].all() and not model.field.crosses[:, 1].any()
+    gamma = np.random.default_rng(5).normal(size=lattice.n_panels)
+    expected = model.induced_loads(gamma, fc, ac.S_ref, ac.c_ref, ref_point)
+    lift = [-np.sin(fc.alpha), 0.0, np.cos(fc.alpha)]
+    for planes in (None, [plane]) if ground else (None,):
+        flow = BodyFlow(model, torch.tensor(freestream_direction(fc.alpha, fc.beta))[None],
+                        torch.tensor([fc.V_inf], dtype=torch.float64), torch.tensor(rotation_vector(fc))[None],
+                        torch.tensor(ref_point), planes=planes)
+        force, moment = flow.induced_loads(torch.tensor(gamma)[None], torch.tensor([fc.rho], dtype=torch.float64),
+                                           torch.tensor(lift, dtype=torch.float64)[None])
+        assert flow.has_clear_surface
+        for k, load in enumerate(expected):
+            assert load.CL != 0.0 and load.Cm != 0.0
+            assert float(force[0, k]) == pytest.approx(load.force @ lift, rel=1e-11)
+            assert float(moment[0, k]) == pytest.approx(load.moment[1], rel=1e-11)
 
 
 def test_image_field_chunks_with_the_pair_budget(monkeypatch):
@@ -337,12 +392,13 @@ def _same_body_results(actual, expected):
     for a, b in zip(actual.spanwise, expected.spanwise, strict=True):
         for key in ("local_lift", "Cl", "alpha_i", "Cm_section"):
             assert np.array_equal(getattr(a, key), getattr(b, key)), key
-    loads = (actual.details.get("body_loads"), expected.details.get("body_loads"))
-    assert (loads[0] is None) == (loads[1] is None)
-    for a, b in zip(*(load or () for load in loads), strict=True):
-        assert np.array_equal(a.force, b.force) and np.array_equal(a.moment, b.moment)
-        for key in _OUTPUTS[:-1]:
-            assert getattr(a, key) == getattr(b, key), key
+    for name in ("body_loads", "body_induced_loads"):
+        loads = (actual.details.get(name), expected.details.get(name))
+        assert (loads[0] is None) == (loads[1] is None)
+        for a, b in zip(*(load or () for load in loads), strict=True):
+            assert np.array_equal(a.force, b.force) and np.array_equal(a.moment, b.moment)
+            for key in _OUTPUTS[:-1]:
+                assert getattr(a, key) == getattr(b, key), key
 
 
 @pytest.mark.gpu

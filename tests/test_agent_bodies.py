@@ -47,6 +47,13 @@ def test_body_schema_and_loads():
     for key in ("CL", "CY", "Cl", "Cm", "Cn"):
         assert row[key] == pytest.approx(getattr(load, key), rel=1e-12, abs=1e-14)
     assert out["body_wash"] == "Body wash on Tail."
+    # The wing crosses both bodies, and the tail clears them.
+    assert [row["name"] for row in out["body_induced_loads"]] == ["Hull", "Pod"]
+    direct = vt.analyze(parsed, fc, tools.parse_settings(_SETTINGS))
+    for row, load in zip(out["body_induced_loads"], direct.details["body_induced_loads"], strict=True):
+        assert row["force_N"] == load.force.tolist() and row["moment_N_m"] == load.moment.tolist()
+        assert row["CL"] == load.CL != 0.0 and row["Cm"] == load.Cm != 0.0
+        assert row["CY"] == row["Cl"] == row["Cn"] == 0.0
 
 
 @pytest.mark.parametrize("bodies", [
@@ -76,6 +83,7 @@ def test_body_rows_and_unsupported_methods():
     assert polar["status"] == "success", polar
     first, second = polar["polar_table"]
     assert first["body_loads"][0]["Cm"] != second["body_loads"][0]["Cm"]
+    assert first["body_induced_loads"][0]["Cm"] != second["body_induced_loads"][0]["Cm"]
     batch = tools.batch_evaluate([{"aircraft": _AC}, {"wing": _WING}], settings=_SETTINGS, n_jobs=1)
     a, b = sorted(batch["rankings"], key=lambda row: row["index"])
     assert a["body_loads"][0]["name"] == "Hull" and "body_loads" not in b
@@ -261,7 +269,7 @@ def test_body_summaries_for_steady_tools():
                    CL_target=0.35, pitch_control="elevator"),
     ):
         assert payload["status"] == "success", payload
-        assert payload["body_loads"][0]["name"] == "Hull"
+        assert payload["body_loads"][0]["name"] == payload["body_induced_loads"][0]["name"] == "Hull"
         assert payload["body_wash"] == "Body wash on Tail."
 
 

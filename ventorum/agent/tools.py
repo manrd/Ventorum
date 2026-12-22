@@ -678,15 +678,22 @@ def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onse
 
 
 def _body_summary(ac: Aircraft, result: Any) -> dict[str, Any]:
-    """Return the isolated forces [N], moments [N m] and coefficients in input order."""
+    """Return the forces [N], moments [N m] and coefficients of the bodies in input order.
+
+    ``body_loads`` has the isolated bodies with their ground images.
+    ``body_induced_loads`` has the loads in the field of the surfaces.
+    """
     if not ac.bodies or result is None:
         return {}
-    rows = [
-        {"name": body.name, "force_N": load.force.tolist(), "moment_N_m": load.moment.tolist(),
-         "CL": load.CL, "CY": load.CY, "Cl": load.Cl, "Cm": load.Cm, "Cn": load.Cn}
-        for body, load in zip(ac.bodies, result.details["body_loads"], strict=True)
-    ]
-    return {"body_loads": rows, "body_wash": result.details["lattice"].geom_cache["body_model"].wash_note}
+    summary = {
+        key: [
+            {"name": body.name, "force_N": load.force.tolist(), "moment_N_m": load.moment.tolist(),
+             "CL": load.CL, "CY": load.CY, "Cl": load.Cl, "Cm": load.Cm, "Cn": load.Cn}
+            for body, load in zip(ac.bodies, result.details[key], strict=True)
+        ]
+        for key in ("body_loads", "body_induced_loads")
+    }
+    return {**summary, "body_wash": result.details["lattice"].geom_cache["body_model"].wash_note}
 
 
 def _check_call_work(estimate: int, hint: str) -> None:
