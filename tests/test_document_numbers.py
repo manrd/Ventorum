@@ -243,6 +243,7 @@ def test_check_detects_stale_results_without_writing(tmp_path, monkeypatch):
     ("theory/panel2d_viscous", "The branch that a solve takes near a fold can depend on the platform"),
     ("theory/panel2d_viscous", "The same entries in float32"),
     ("theory/panel2d_viscous", "The two float32 limits come from the routes of this matrix"),
+    ("theory/panel2d_viscous", "In float32 the platform has more effect than in float64"),
     ("user/how_to_check_airfoil", "can also depend on the platform"),
     ("theory/ventorum_2d", "study of 72 angles"),
 ])

@@ -1150,14 +1150,14 @@ The known pairs are not all pairs of the matrix. So the number of missed
 pairs and the miss rate per row are lower bounds.
 
 The same entries in float32 (the opt-in precision of the batched solver, on
-the CUDA GPU with the tolerance floor) give the second table (measured on
-2026-12-22). 26 sweep and 30 single known-pair rows converge, and 17 and 13
-do not converge. In each table "Genuine pairs" counts the converged
-known-pair rows, and the miss rates use that count and the converged rows.
-In float32 the primary solution can follow another branch: 1 sweep and 2
-single rows follow another branch and lose a flag that float64 gives. On
-the rows that keep the same branch, the largest change against float64 is
-2.15e-5 in Cl (sweep) and 1.26e-4 in Cl (single).
+the CUDA GPU with the tolerance floor) give the second table
+(measured on 2026-12-22). 26 sweep and 30 single known-pair rows converge,
+and 17 and 13 do not converge. In each table "Genuine pairs" counts the
+converged known-pair rows, and the miss rates use that count and the
+converged rows. In float32 the primary solution can follow another branch:
+1 sweep and 2 single rows follow another branch and lose a flag that
+float64 gives. On the rows that keep the same branch, the largest change
+against float64 is 2.15e-5 in Cl (sweep) and 1.26e-4 in Cl (single).
 
 | Stage | Window (deg) | Converged rows | Flagged | Genuine pairs | Missed pairs | Miss rate (pairs) | Miss rate (rows) | Check+opened iterations: mean / median / max | Newton solves: mean / median / max |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1168,10 +1168,18 @@ The two float32 limits come from the routes of this matrix (CPU, float32,
 170 converged rows, measured on 2026-12-22). Two solves of one solution
 differed by at most 9.5e-5, and by at most 1.3e-5 after the second solve of
 a stalled route. Two solutions differed by at least 8.7e-4. The limits 2e-4
-and 6e-4 lie between these values. Each of the 57 float32 flags of these
-rows is a pair of solutions of the float64 equations: a float64 Newton
-solve at a tolerance of 1e-11 converges from both states and changes their
-loads by at most 2.1e-4.
+and 6e-4 lie between these values. On the second platform (149 converged
+rows) the same values are 1.9e-5, 1.0e-5 and 2.8e-3, so the limits hold
+there too. Each float32 flag of these rows (57 and 32 flags) is a pair of
+solutions of the float64 equations: a float64 Newton solve at a tolerance
+of 1e-11 converges from both states and changes their loads by at most
+2.1e-4.
+
+In float32 the platform has more effect than in float64. A solve ends just
+below the tolerance floor, or it stalls just above it. 25 rows converge on
+the first platform only and 4 on the second platform only. Of the 145 rows
+that converge on both, 17 have a flag on one platform only (CPU,
+measured on 2026-12-22).
 
 ### The hysteresis option
 
