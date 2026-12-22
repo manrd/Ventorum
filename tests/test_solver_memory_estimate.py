@@ -877,7 +877,7 @@ def test_docs_gpu_host_term_notes_the_matplotlib_import():
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear", "panel3d"])
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear", "nonlinear_low_memory", "panel3d"])
 def test_estimate_is_at_least_the_measured_slope(solver):
     """The estimate of each solver is at least the measured slope of its peak.
 
@@ -891,6 +891,13 @@ def test_estimate_is_at_least_the_measured_slope(solver):
     count; the tolerance covers that. The compiled kernels allocate their
     outputs inside compiled code, which tracemalloc does not see, so for the
     3D panel method (Numba backend) the measured slope is a lower bound.
+
+    The case ``nonlinear_low_memory`` is the nonlinear lifting line with
+    ``SolverSettings.nonlinear_low_memory=True``. Its slope is checked
+    against the n-squared count of its estimate
+    (:data:`ventorum.utils.validation.NONLINEAR_LOW_MEMORY_MATRICES`: the
+    Jacobian and its LU copy); the block and state terms of its estimate are
+    linear in n, and their part of the pair slope is inside the tolerance.
     """
     import os
     import subprocess
@@ -911,7 +918,10 @@ def test_estimate_is_at_least_the_measured_slope(solver):
     n_large, peak_large = measure(large)
     assert n_large > n_small
     slope = (peak_large - peak_small) / (n_large**2 - n_small**2)
-    estimate = 8 * validation.DENSE_WORK_MATRICES[solver]
+    if solver == "nonlinear_low_memory":
+        estimate = 8 * validation.NONLINEAR_LOW_MEMORY_MATRICES
+    else:
+        estimate = 8 * validation.DENSE_WORK_MATRICES[solver]
     assert slope <= 1.01 * estimate, f"{slope:.2f} B/n^2 above the estimate {estimate} B/n^2"
 
 
@@ -927,6 +937,9 @@ from ventorum.solvers.factory import make_solver
 solver_name = {solver!r}
 target = {target!r}
 condition = vt.FlightCondition(V_inf=30.0, alpha=0.02)
+low_memory = solver_name == "nonlinear_low_memory"
+if low_memory:
+    solver_name = "nonlinear"
 
 
 def wing(count):
@@ -949,7 +962,8 @@ if solver_name == "panel3d":
         return solver.solve(surface, condition, settings)
     n = None
 else:
-    settings = vt.SolverSettings(n_panels=target, n_chord=1, use_symmetry=True, max_iterations=5)
+    settings = vt.SolverSettings(n_panels=target, n_chord=1, use_symmetry=True, max_iterations=5,
+                                 nonlinear_low_memory=low_memory)
     aircraft = vt.Aircraft(surfaces=[wing(target)])
     aircraft.compute_reference_values()
     solver = make_solver(solver_name)
