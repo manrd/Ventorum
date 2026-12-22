@@ -836,18 +836,20 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
     return int(itemsize) * int(n_unknowns) ** 2 * int(n_matrices)
 
 
-def gpu_bytes_per_unknown2(solver: str, itemsize: int) -> int:
+def gpu_bytes_per_unknown2(solver: str, itemsize: int, kernels: str | None = None) -> int:
     """Return the GPU device term per unknown squared [B] of a lifting-line solver.
 
     The term is the largest measured device solve peak per unknown squared
     of :data:`ventorum.utils.gpu_peak_records.PEAK_BYTES_PER_UNKNOWN2` for
-    the solver and the precision, times ``1 + GPU_LLT_PEAK_MARGIN``, rounded
-    up to a whole byte. ``validation/gpu_memory_peaks.py`` measures the
-    peaks (``torch.cuda.max_memory_allocated``, one solve per process, over
-    the size range and the cases of the script, with the Warp kernels) and
-    writes that module. The solve peak is the device memory of a solve of a
-    lattice without device data, so it includes the device lattice caches
-    (the fixed velocity tensor and its normal part in the solve precision).
+    the solver, the precision and the kernel backend, times
+    ``1 + GPU_LLT_PEAK_MARGIN``, rounded up to a whole byte.
+    ``validation/gpu_memory_peaks.py`` measures the peaks
+    (``torch.cuda.max_memory_allocated``, one solve per process, over the
+    size range and the cases of the script) and writes that module. The
+    solve peak is the device memory of a solve of a lattice without device
+    data, so it includes the device lattice caches (the fixed velocity
+    tensor and its normal part in the solve precision). The PyTorch kernels
+    need the memory of the Warp kernels or more.
 
     Parameters
     ----------
@@ -856,6 +858,12 @@ def gpu_bytes_per_unknown2(solver: str, itemsize: int) -> int:
     itemsize : int
         Bytes of one element of the dense device arrays [B]: 4 or less
         selects the float32 record, a larger value the float64 record.
+    kernels : str or None, optional
+        GPU kernel backend, ``"warp"`` or ``"torch"``. None (default) uses the
+        lattice backend that is selected now
+        (:func:`ventorum.gpu.kernel_backend`). A backend without a record
+        (Tenuon, or no GPU) uses the largest record of the solver and the
+        precision.
 
     Returns
     -------
@@ -873,11 +881,18 @@ def gpu_bytes_per_unknown2(solver: str, itemsize: int) -> int:
     from ventorum.utils import gpu_peak_records
 
     precision = "float32" if int(itemsize) <= GPU_PRECISION_ITEMSIZE["float32"] else "float64"
-    peak = float(gpu_peak_records.PEAK_BYTES_PER_UNKNOWN2[(solver, precision)])
+    if kernels is None:
+        from ventorum import gpu
+
+        kernels = gpu.kernel_backend("lattice")
+    records = {key[2]: value for key, value in gpu_peak_records.PEAK_BYTES_PER_UNKNOWN2.items()
+               if key[:2] == (solver, precision)}
+    peak = float(records.get(kernels, max(records.values())))
     return int(math.ceil(peak * (1.0 + GPU_LLT_PEAK_MARGIN)))
 
 
-def gpu_dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int, batch: bool = False) -> int:
+def gpu_dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int, batch: bool = False,
+                         kernels: str | None = None) -> int:
     """Return the device term of one GPU solve [bytes]: the dense device work space of one case.
 
     For the lifting line (:data:`GPU_MEASURED_SOLVERS`) the term is
@@ -899,6 +914,10 @@ def gpu_dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int, batch: 
         8 for float64.
     batch : bool, optional
         False (default) for one single solve, True for the batch path.
+    kernels : str or None, optional
+        GPU kernel backend of a lifting-line solve (see
+        :func:`gpu_bytes_per_unknown2`). None (default) uses the backend that
+        is selected now.
 
     Returns
     -------
@@ -912,7 +931,7 @@ def gpu_dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int, batch: 
     """
     if solver not in GPU_MEASURED_SOLVERS:
         return dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
-    return gpu_bytes_per_unknown2(solver, itemsize) * int(n_unknowns) ** 2
+    return gpu_bytes_per_unknown2(solver, itemsize, kernels) * int(n_unknowns) ** 2
 
 
 #: Thread-local free device memory value of one solve or sweep (see :func:`_memory_query_scope`).
