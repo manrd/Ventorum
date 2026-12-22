@@ -1146,8 +1146,8 @@ build) gives Cl = 1.2491 without a flag. The other 240 converged rows of
 the float64 matrix have the same solution and the same flag on both
 platforms. Their loads differ by at most 2.0e-12 (measured on 2026-12-22).
 
-The known pairs are not all pairs of the matrix, so the miss rates are
-lower bounds.
+The known pairs are not all pairs of the matrix. So the number of missed
+pairs and the miss rate per row are lower bounds.
 
 The same entries in float32 (the opt-in precision of the batched solver, on
 the CUDA GPU with the tolerance floor) give the second table (measured on
