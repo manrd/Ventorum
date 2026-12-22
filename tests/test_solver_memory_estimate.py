@@ -351,6 +351,10 @@ def test_docs_describe_the_nonlinear_low_memory_option():
     assert "default" in page and "fast" in page
     assert "bit-identical" in solvers
     assert "three passes" in solvers and "three passes" in page
+    # The block term counts the compiled tensor kernels; the page states the
+    # limit for the numpy reference kernel.
+    assert "numpy reference kernel" in page and "_CHUNK_BUDGET" in page
+
 
 
 def test_docs_name_the_full_tensor_exception_of_the_low_memory_option():

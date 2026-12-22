@@ -754,7 +754,12 @@ NONLINEAR_LOW_MEMORY_MATRICES = 2
 #: ``vn``, ``va`` and ``dwxn`` and the term ``dalpha`` (4), and at most 3
 #: temporaries of the products at one time (the two products of a
 #: difference and the difference). The linear start needs fewer (the block,
-#: the contraction, the diagonal rows and their difference: 6).
+#: the contraction, the diagonal rows and their difference: 6). The count is
+#: that of the compiled tensor kernels (Numba, Cython), which write the block
+#: directly. The numpy reference kernel first builds the tensor per source of
+#: a block (up to 4 sources per unknown) and keeps its temporaries under
+#: ``_CHUNK_BUDGET`` of :mod:`ventorum.aero.vortex`; this count does not
+#: include them.
 NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS = 10
 
 #: Float64 values per unknown [count] of the arrays of the size n_unknowns

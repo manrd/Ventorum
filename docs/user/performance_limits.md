@@ -565,7 +565,13 @@ peak, not from a fit:
   of the size n (`NONLINEAR_LOW_MEMORY_STATE_VALUES`: the Newton and
   line-search states, the strip data and the sources of the influence). The
   sum is an upper bound of the peak, because the block arrays and the LU copy
-  are not alive at the same time. The slow test
+  are not alive at the same time. The block term counts the arrays of the
+  compiled tensor kernels (Numba, Cython), which write the block directly. The
+  numpy reference kernel first builds the tensor per source of a block (up to
+  4 sources per unknown) and keeps its temporaries under `_CHUNK_BUDGET`
+  (`ventorum.aero.vortex`): with that kernel the peak can be above the
+  estimate. The tuner selects the numpy kernel only where it is the fastest
+  backend. The slow test
   `test_low_memory_estimate_is_an_upper_bound_of_the_measured_peak`
   (`tests/test_nonlinear_block_memory.py`) checks it against the measured
   peak at several sizes. The default path is the fast one: it evaluates the
