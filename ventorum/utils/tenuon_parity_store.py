@@ -192,8 +192,10 @@ def remember_entry(backend: str, entry: dict[str, Any]) -> None:
 def save_entry(backend: str, entry: dict[str, Any]) -> bool:
     """Write *entry* under *backend* in ``tenuon_parity.json`` and return True on success.
 
-    The write merges the other backend entry of the cached file and uses a
-    temporary file in the same folder followed by ``os.replace``. A missing
+    The write reads the file again from disk and merges the other backend
+    entry, so an entry that another process wrote after the first read of
+    this process stays. It uses a temporary file in the same folder followed
+    by ``os.replace``. A missing
     configuration folder is created first (for this file only; no machine
     profile is written). The temporary file is opened once with a unique
     name: a folder that refuses new files (``PermissionError``) is a failed
@@ -227,7 +229,7 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
             ok = False
         else:
             _memory.setdefault(key, {})[backend] = entry
-            data = _read_file_locked(key, path)
+            data = _parse_file(path)
             merged = dict(data)
             merged["schema"] = SCHEMA
             merged[backend] = entry

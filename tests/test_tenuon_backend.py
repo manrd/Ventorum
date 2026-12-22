@@ -871,6 +871,38 @@ def test_parity_file_in_a_write_denied_folder_warns_once_without_retries(tmp_pat
         profile.reset_profile_cache()
 
 
+def test_parity_file_write_keeps_an_entry_that_another_process_wrote(tmp_path, monkeypatch):
+    """A write reads the file again: an entry that another process wrote after the first read stays."""
+    from ventorum.hardware import profile
+    from ventorum.utils import tenuon_parity_store as store
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    store.reset_cache()
+    path = tmp_path / "tenuon_parity.json"
+    fingerprint = store.machine_fingerprint()
+    keys = {"ventorum_version": store.ventorum_version(), "check_suite": 1}
+    cpu = {"version": "0.7.0", "capability_key": "c", "fingerprint": fingerprint, **keys,
+           "record": {"parity_ok": True}}
+    gpu = {"version": "0.7.0", "capability_key": "g", "fingerprint": fingerprint, "gpu": "Test GPU", **keys,
+           "record": {"parity": "ok"}}
+    try:
+        # This process reads the file once: there is no file yet.
+        assert store.load_entry("cpu", "0.7.0", "c", check_suite=1) is None
+        # Another process writes its GPU entry.
+        path.write_text(json.dumps({"schema": 1, "gpu": gpu}), encoding="utf-8")
+        # This process writes its CPU entry: the GPU entry of the other process stays.
+        assert store.save_entry("cpu", cpu) is True
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["cpu"] == cpu
+        assert data["gpu"] == gpu
+        assert store.load_entry("gpu", "0.7.0", "g", check_suite=1, gpu="Test GPU") == {"parity": "ok"}
+    finally:
+        store.reset_cache()
+        profile.reset_profile_cache()
+
+
 @pytest.mark.parametrize("with_profile", [False, True])
 def test_tenuon_selection_in_a_write_denied_folder_keeps_the_record_in_memory(
         tmp_path, monkeypatch, restore_kernel_backend, fresh_probe, deny_file_creation, with_profile):
