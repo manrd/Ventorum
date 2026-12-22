@@ -1106,6 +1106,36 @@ def test_backward_error_limit_follows_the_primal_precision() -> None:
     assert _residual_floor("float32") == pytest.approx(32.0 * 2.0 ** -24, rel=1e-15)
 
 
+@pytest.mark.parametrize("kind, rows_zero", [("rect", True), ("tapered", False),
+                                             ("swept", False), ("flap", False)])
+def test_section_slope_rows_and_the_v1_section_relation_use_two_strip_slopes(
+        kind: str, rows_zero: bool) -> None:
+    """The section slope rows calibrate another strip section than the V1 section relation.
+
+    The rows match the slope a_* of the strip points projected on the strip
+    chord and normal (ventorum.aero.section_slope). The V1 section relation
+    uses the strip section in its section plane, scaled to the strip chord.
+    On a rectangular flat wing both are 2 pi, so the rows at a0 = 2 pi are
+    zero. On tapered, swept and flapped wings a_* differs from 2 pi, so the
+    rows at a0 = 2 pi are not zero, while the V1 section relation of the flat
+    strips gives a_sec = 2 pi.
+    """
+    from ventorum.aero.section_slope import steady_rows
+
+    wing, polar, settings = fixed_point_case(kind, TWO_PI)
+    state: dict = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings, polar,
+                      model="vlm", tol=1e-13, _state=state)
+    assert np.allclose(state["a_sec"], TWO_PI, rtol=1e-12, atol=0.0), kind
+    rows = np.max(np.abs(steady_rows(state["lattice"])))
+    if rows_zero:
+        assert rows == 0.0, (kind, rows)
+    else:
+        assert rows > 1e-5, (kind, rows)
+
+
 def test_forward_check_limit_follows_the_primal_precision() -> None:
     """The V1 forward check uses 1e-4 for a float32 primal and 1e-8 for float64."""
     torch = pytest.importorskip("torch")
