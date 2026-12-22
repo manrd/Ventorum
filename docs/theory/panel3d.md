@@ -582,15 +582,22 @@ moment is larger than the moment of a real body, and a blunt base
 separates in real flow.
 
 A wing and a body clear of it stay released. When the smallest surface-body
-gap is below the threshold `_PANEL3D_BODY_GAP_RATIO` of
-`ventorum.core.trust` local panel sizes, the result gets a trust note (no
-penalty) that it depends on the mesh at this gap. The threshold comes from
-the mesh-pair spread measured by `validation/panel3d_body_gap.py`: the
-script solves the wing-body case on two mesh levels and tabulates the total
-lift coefficient change against the gap in local panel sizes. The script
-also prints whether the measured spread is in the LOW band of the error
-table; the rating is lowered one band below the threshold only when it is,
-and here it is not, so the note adds no penalty.
+gap is below the small-gap threshold of `ventorum.core.trust` in local
+panel sizes, the result gets a trust note (no penalty) that it depends on
+the mesh at this gap. The threshold comes from the mesh-pair spread measured
+by `validation/panel3d_body_gap.py`: the script solves the wing-body case
+on two mesh levels and tabulates the total lift coefficient change against
+the gap in local panel sizes. The script derives the threshold from a
+stated spread criterion and checks it:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-gap-threshold:start -->
+:end-before: <!-- body-gap-threshold:end -->
+:::
+
+The script also prints whether the measured spread is in the LOW band of
+the error table; the rating is lowered one band below the threshold only
+when it is, and here it is not, so the note adds no penalty.
 
 In ground effect the body panels get the same method-of-images system as
 the lifting surfaces. The clearance of a body above the pitched ground

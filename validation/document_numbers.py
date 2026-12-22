@@ -420,6 +420,17 @@ def relaxed_wake_sections() -> dict[str, str]:
     return {"relaxed-wake-flap": flap, "relaxed-wake-length": free_length, "relaxed-wake-clearance": clearance}
 
 
+def _body_gap_threshold() -> str:
+    """Return the small wing-body gap threshold sentence [-]."""
+    from ventorum.core import trust
+
+    threshold = float(trust._PANEL3D_BODY_GAP_RATIO)
+    return (
+        f"The small wing-body gap trust note applies below {threshold:.1f} local panel size(s) "
+        "(derived by validation/panel3d_body_gap.py from the measured mesh-pair spread)."
+    )
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     return {
@@ -430,6 +441,7 @@ def measurements() -> dict[str, str]:
         "span-convergence": _span_convergence(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
+        "body-gap-threshold": _body_gap_threshold(),
     }
 
 

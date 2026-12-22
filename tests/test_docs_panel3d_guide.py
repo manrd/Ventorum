@@ -167,6 +167,14 @@ def test_panel3d_guide_states_the_nominal_gap_and_true_skin_distance() -> None:
     assert "true smallest skin-to-skin distance" in flat
 
 
+def test_body_gap_threshold_docs_do_not_name_the_private_constant() -> None:
+    """The public body pages describe the small-gap threshold without its private name."""
+    docs = DOCS_DIR.parent
+    for rel in ("user/how_to_panel3d.md", "theory/panel3d.md", "theory/trust_score.md"):
+        text = (docs / rel).read_text(encoding="utf-8")
+        assert "_PANEL3D_BODY_GAP_RATIO" not in text, rel
+
+
 def test_chordwise_bias_matches_the_trust_rule() -> None:
     """The two pages give the lift bias of the default mesh in percent."""
     from ventorum.core.trust import PANEL3D_CHORD_BIAS_COEFFICIENTS

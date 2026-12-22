@@ -61,3 +61,7 @@ The change in `Cm` from the rigid value was -0.0010562 at 2 chords and +0.000416
 <!-- relaxed-wake-clearance:start -->
 For example, take a plain rectangular wing with 1 m chord and aspect ratio 6 at alpha = 8 deg and h/c = 0.25. Use 8 strips per half-span on the default spacing and 4 chordwise panels. The wake stopped after 13 updates with the message "Nonpositive or invalid downstream velocity."
 <!-- relaxed-wake-clearance:end -->
+
+<!-- body-gap-threshold:start -->
+The small wing-body gap trust note applies below 1.0 local panel size(s) (derived by validation/panel3d_body_gap.py from the measured mesh-pair spread).
+<!-- body-gap-threshold:end -->
