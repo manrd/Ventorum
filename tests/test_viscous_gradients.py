@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import types
 import warnings
 
 import numpy as np
 import pytest
+
+from parity_platform import on_recording_platform
 
 import ventorum as vt
 from ventorum.aero.polar_table import PolarTable
@@ -361,16 +364,110 @@ def assert_close_to_differences(label: str, difference: dict[str, float],
         assert abs(adj - fd) <= rtol * scale, (label, name, adj, fd)
 
 
+#: Platform key of the pinned no-rate V1 gradients (see ``tests/parity_platform.py``).
+_GRADIENT_PIN_PLATFORM = {
+    "platform": "win32", "machine": "amd64", "python": "3.12",
+    "numpy": "2.5", "scipy": "1.18", "numba": "0.68",
+    "blas": "scipy-openblas 0.3.34.0.0", "isa": "avx2",
+}
+
+#: Library facts of the pinned no-rate V1 gradients that the platform key does
+#: not hold. ``openblas_core`` is the kernel set that OpenBLAS selects for the
+#: CPU (another CPU family, for example an AMD CPU, gets another core type),
+#: and ``torch`` is the PyTorch minor version: the adjoint solves run in
+#: PyTorch, with the MKL build of PyTorch. On this platform the OpenBLAS core
+#: type Sandybridge instead of Haswell changes 10 of the 28 values, and MKL
+#: with SSE4.2 instructions instead of AVX2 changes 5 of them.
+_GRADIENT_PIN_LIBRARIES = {"openblas_core": "Haswell", "torch": "2.6"}
+
+#: Environment variables that force another MKL code path than the one MKL
+#: selects for the CPU. The pinned bits need the selected path.
+_MKL_PATH_VARIABLES = ("MKL_ENABLE_INSTRUCTIONS", "MKL_CBWR", "MKL_DEBUG_CPU_TYPE")
+
+#: PyTorch thread counts that give the pinned bits under these conditions.
+#: Measured with 1, 2, 3 and 4 threads (the same count for Numba, OpenMP, MKL
+#: and OpenBLAS): 2, 3 and 4 threads give the pinned bits, and 1 thread
+#: changes four values (see ``GRADIENT_PIN_RTOL``). One Numba thread or one
+#: OpenBLAS thread does not change the bits; one PyTorch thread does, also
+#: when it is set with ``torch.set_num_threads``.
+_GRADIENT_PIN_THREADS = (2, 3, 4)
+
+#: Relative tolerance of the pinned no-rate V1 gradients [-] away from the
+#: recording conditions (another platform, other library facts or another
+#: PyTorch thread count). The measured largest changes against the pinned
+#: values are:
+#:
+#: * 1 PyTorch thread: 3.9e-15 (21 ulp of dCn/dalpha = 1.2e-3, a small
+#:   derivative; three other values change by 1 or 2 ulp);
+#: * the OpenBLAS core type Sandybridge: 1.8e-15; MKL with SSE4.2
+#:   instructions: 7.8e-16;
+#: * emulated older CPUs (OpenBLAS core type Sandybridge or Prescott, MKL
+#:   with SSE4.2 instructions, Numba for a generic CPU, PyTorch without AVX,
+#:   also with the FMA3 paths of the C math library and of NumPy off) with 1,
+#:   2 and 4 threads: 2.8e-15 (15 ulp of dCn/dalpha);
+#: * a second Windows machine with an AMD CPU: 1 ulp of dCL/dbeta (only the
+#:   first value that changed is known).
+#:
+#: Five times the largest measured change is 2e-14. The emulation keeps the
+#: compiler, the C math library and the PyTorch build of this platform, and
+#: the CI runners (Linux and Windows, another PyTorch build) change them too.
+#: Thus the bound has a larger margin: 1e-13, 25 times the largest measured
+#: change and the bound of the free-air V2 pins on another platform
+#: (``tests/test_strip_ibl.py``). A changed method stays above the bound: a
+#: ten times larger step of the section differences (1e-5 instead of 1e-6)
+#: changes 10 of the 28 values by 3.0e-14 to 5.5e-11, and 9 of them by more
+#: than 1e-13. The four values that are zero by construction (the moment
+#: about an axis does not change with the reference coordinate along that
+#: axis) are exact zeros in all these runs, so the bound keeps them exact.
+GRADIENT_PIN_RTOL = 1e-13
+
+
+def _gradient_pin_libraries() -> dict[str, str]:
+    """Return the OpenBLAS core types and the PyTorch minor version of this process."""
+    import torch
+    from threadpoolctl import threadpool_info
+
+    cores = sorted({str(info.get("architecture")) for info in threadpool_info()
+                    if info.get("internal_api") == "openblas"})
+    return {"openblas_core": ",".join(cores), "torch": ".".join(torch.__version__.split(".")[:2])}
+
+
+def _gradient_pin_is_exact() -> bool:
+    """Return True under the recording conditions of the pinned no-rate V1 gradients."""
+    import torch
+
+    return (on_recording_platform(_GRADIENT_PIN_PLATFORM)
+            and _gradient_pin_libraries() == _GRADIENT_PIN_LIBRARIES
+            and not any(os.environ.get(name) for name in _MKL_PATH_VARIABLES)
+            and torch.get_num_threads() in _GRADIENT_PIN_THREADS)
+
+
 def test_v1_gradients_without_rates_stay_bit_identical() -> None:
-    """Pin the V1 gradients without body rates to the base commit bit for bit.
+    """Pin the V1 gradients without body rates to the base commit.
 
     The reference-point term of the correction column is added only with body
     rates, and the Reynolds refusal for alpha, beta and the reference point
     applies only with body rates. The no-rate gradients, in free air and in
     ground effect, and a Reynolds-varying table without rates must stay the
     same.
+
+    The values are the same bits under the recording conditions: the platform
+    key ``_GRADIENT_PIN_PLATFORM``, the library facts
+    ``_GRADIENT_PIN_LIBRARIES`` and a PyTorch thread count in
+    ``_GRADIENT_PIN_THREADS``. Elsewhere the last bits change with the CPU,
+    the libraries and the thread count, and the values must agree to the
+    measured bound ``GRADIENT_PIN_RTOL``.
     """
     from ventorum import gpu
+
+    exact = _gradient_pin_is_exact()
+
+    def check(got: object, want: float) -> None:
+        value = float(got)
+        if exact:
+            assert value == want, (value, want)
+        else:
+            assert value == pytest.approx(want, rel=GRADIENT_PIN_RTOL, abs=0.0), (value, want)
 
     old_dev, old_prec = gpu.get_device(), gpu.get_precision()
     gpu.set_device("cpu")
@@ -385,49 +482,53 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         g = vt.gradients(aircraft, condition, vlm_settings(), outputs=outputs,
                          wrt=("alpha", "beta", "V_inf", "rho", "reference"), coupling="v1",
                          polars=polar, tol=1e-13)
-        assert float(g.jacobian["CL"]["alpha"]) == 4.1147749806121094
-        assert float(g.jacobian["CL"]["beta"]) == -0.025670791154930254
-        assert float(g.jacobian["Cm"]["alpha"]) == 0.24955637445589682
-        assert float(g.jacobian["Cl"]["beta"]) == -0.009745238491251251
-        assert float(g.jacobian["Cn"]["alpha"]) == 0.0011692672088692883
+        check(g.jacobian["CL"]["alpha"], 4.1147749806121094)
+        check(g.jacobian["CL"]["beta"], -0.025670791154930254)
+        check(g.jacobian["Cm"]["alpha"], 0.24955637445589682)
+        check(g.jacobian["Cl"]["beta"], -0.009745238491251251)
+        check(g.jacobian["Cn"]["alpha"], 0.0011692672088692883)
         ref = g.jacobian["Cm"]["reference"]
-        assert float(ref["S_ref"]) == 0.010191085882896252
-        assert float(ref["c_ref"]) == 0.08152868706317001
-        assert [float(x) for x in ref["ref_point"]] == [
-            0.3597340917407833, 0.0, 0.016058234299912495]
+        check(ref["S_ref"], 0.010191085882896252)
+        check(ref["c_ref"], 0.08152868706317001)
+        for got, want in zip(ref["ref_point"], [0.3597340917407833, 0.0, 0.016058234299912495],
+                             strict=True):
+            check(got, want)
 
         llt = SolverSettings(solver_type="linear", n_panels=12)
         l = vt.gradients(aircraft, condition, llt, outputs=outputs,
                          wrt=("alpha", "beta", "reference"), coupling="v1",
                          polars=polar, tol=1e-13)
-        assert float(l.jacobian["CL"]["alpha"]) == 4.09679250633546
-        assert float(l.jacobian["CL"]["beta"]) == -0.016786985489929476
+        check(l.jacobian["CL"]["alpha"], 4.09679250633546)
+        check(l.jacobian["CL"]["beta"], -0.016786985489929476)
         lref = l.jacobian["Cm"]["reference"]
-        assert float(lref["S_ref"]) == 0.010460334444225904
-        assert float(lref["c_ref"]) == 0.08368267555380723
-        assert [float(x) for x in lref["ref_point"]] == [
-            0.3583458371758043, 0.0, 0.015993123410028433]
+        check(lref["S_ref"], 0.010460334444225904)
+        check(lref["c_ref"], 0.08368267555380723)
+        for got, want in zip(lref["ref_point"], [0.3583458371758043, 0.0, 0.015993123410028433],
+                             strict=True):
+            check(got, want)
 
         ground = dataclasses.replace(condition, h=2.0)
         gl = vt.gradients(aircraft, ground, llt, outputs=outputs,
                           wrt=("alpha", "beta", "V_inf", "rho", "h", "reference"), coupling="v1",
                           polars=polar, tol=1e-13)
-        assert float(gl.jacobian["CL"]["alpha"]) == 4.22618062257364
-        assert float(gl.jacobian["CL"]["h"]) == -0.010207251185235437
+        check(gl.jacobian["CL"]["alpha"], 4.22618062257364)
+        check(gl.jacobian["CL"]["h"], -0.010207251185235437)
         glref = gl.jacobian["Cm"]["reference"]
-        assert float(glref["S_ref"]) == 0.010359956014402164
-        assert [float(x) for x in glref["ref_point"]] == [
-            0.37315273759489104, 0.0, 0.018672550113371784]
+        check(glref["S_ref"], 0.010359956014402164)
+        for got, want in zip(glref["ref_point"], [0.37315273759489104, 0.0, 0.018672550113371784],
+                             strict=True):
+            check(got, want)
 
         table = make_polar_table(re_axis=True)
         t = vt.gradients(aircraft, condition, vlm_settings(), outputs=outputs,
                          wrt=("alpha", "beta", "reference"), coupling="v1",
                          polars=table, tol=1e-13)
-        assert float(t.jacobian["CL"]["alpha"]) == 4.691043746124897
-        assert float(t.jacobian["Cl"]["beta"]) == -0.011483846274124496
+        check(t.jacobian["CL"]["alpha"], 4.691043746124897)
+        check(t.jacobian["Cl"]["beta"], -0.011483846274124496)
         tref = t.jacobian["Cl"]["reference"]
-        assert [float(x) for x in tref["ref_point"]] == [
-            0.0, 0.05130698599547497, 4.935585214495958e-05]
+        for got, want in zip(tref["ref_point"], [0.0, 0.05130698599547497, 4.935585214495958e-05],
+                             strict=True):
+            check(got, want)
     finally:
         gpu.set_device(old_dev)
         gpu.set_precision(old_prec)
