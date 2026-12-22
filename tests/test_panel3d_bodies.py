@@ -887,6 +887,20 @@ def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
     assert "mesh error is probably" not in body_checks[0]
 
 
+def test_body_alone_pressure_force_check_gives_body_advice_not_wing_advice():
+    """The body pressure force check advises the body mesh settings, not the wing chordwise count."""
+    stats = {"body_only": True, "body_meshes": [{"name": "Blunt", "n_rings": 32, "n_circ": 32}]}
+    penalties, warnings_list, recommendations = panel3d_mesh_checks(stats, 0.0, -0.9, None, error_model=True)
+    assert penalties["mesh_resolution"] == pytest.approx(0.40)
+    assert any(msg.startswith("Body pressure force check") for msg in warnings_list)
+    advice = " ".join(recommendations)
+    assert "n_chord" not in advice
+    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+    # A wing result keeps the chordwise advice.
+    _, _, wing_advice = panel3d_mesh_checks({}, 0.01, 0.02, 40, error_model=True)
+    assert any("Increase n_chord" in msg for msg in wing_advice)
+
+
 def test_pointed_body_default_mesh_keeps_high_rating_with_pressure_force_check():
     """A pointed body with the default mesh stays HIGH with the restored drag check."""
     result = vt.analyze(

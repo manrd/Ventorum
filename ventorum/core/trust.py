@@ -2067,7 +2067,13 @@ def panel3d_mesh_checks(
     if levels:
         worst = max(levels)
         penalties["mesh_resolution"] = (0.0, PANEL3D_PENALTY_RESOLUTION_WARN, PANEL3D_PENALTY_RESOLUTION_STRONG)[worst]
-        if worst:
+        if worst and bool(mesh_stats and mesh_stats.get("body_only")):
+            # A body has no chordwise panels: n_chord does not change its mesh.
+            recommendations.append(
+                "Refine the body mesh (panel_body_n_rings, panel_body_n_circ) and compare. A force that "
+                "does not decrease with the body mesh comes from a blunt end or a sharp edge."
+            )
+        elif worst:
             recommendations.append(
                 "Increase n_chord: the chordwise panel count controls most of the 3D panel mesh error. "
                 "Set panel_estimate_mesh_error=True for an error estimate of this mesh."
