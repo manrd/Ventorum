@@ -661,6 +661,43 @@ def test_gpu_failed_parity_record_file_saved_and_reused(tenuon_env, monkeypatch,
     assert gpu.get_kernel_backend() == "auto"
 
 
+def test_gpu_refusal_from_a_saved_failed_record_says_so(tenuon_env, monkeypatch, tmp_path):
+    """The refusal from a saved failed GPU record gives its date, says that no check ran and how to check again."""
+    import re
+
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    calls = []
+
+    def check(families=None, device=None, record=True):
+        calls.append(record)
+        report = _ok_report(meta, ok=False)
+        if record:
+            tenuon_parity.record_tenuon_parity(report)
+        return report
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", check)
+    with pytest.raises(ValueError, match="parity check failed") as fresh:
+        gpu.set_kernel_backend("tenuon")
+    assert calls == [True]
+    assert "lattice.normal_free" in str(fresh.value) and "no new check ran" not in str(fresh.value)
+    parity_path = tmp_path / "tenuon_parity.json"
+    date = json.loads(parity_path.read_text(encoding="utf-8"))["gpu"]["record"]["date"]
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", date)
+    # A new process reads the saved failed record.
+    profile_mod.reset_profile_cache()
+    with pytest.raises(ValueError, match="parity check failed") as saved:
+        gpu.set_kernel_backend("tenuon")
+    assert calls == [True]
+    text = str(saved.value)
+    assert "no new check ran" in text and "lattice.normal_free" in text
+    assert f"on {date}" in text
+    assert "ventorum-tune" in text and str(parity_path) in text
+
+
 def test_gpu_parity_records_follow_the_ventorum_version_and_check_suite(tenuon_env, monkeypatch, tmp_path):
     """A Ventorum update, a new check suite or a record without these keys makes a saved GPU record stale."""
     import ventorum

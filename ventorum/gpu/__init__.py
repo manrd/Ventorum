@@ -678,6 +678,20 @@ def _tenuon_failure_detail(record: dict | None) -> str:
     return ""
 
 
+def _tenuon_record_place() -> tuple[str, str]:
+    """Return (place of the GPU parity record, how to check again) for a refusal text."""
+    from ventorum.hardware import profile as prof
+    from ventorum.utils import tenuon_parity_store as store
+
+    if isinstance(prof.tuned_setting("gpu", "tenuon", default=None), dict):
+        return (f"in the machine profile {prof.profile_path()}",
+                "run ventorum-tune (it replaces the record in the machine profile)")
+    path = store.parity_file_path()
+    if path.is_file():
+        return f"in {path}", f"run ventorum-tune or delete {path}"
+    return "in the memory of this process", "start a new process or run ventorum-tune"
+
+
 def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict:
     """Run the fixed Tenuon parity check on the GPU and record its result in the machine profile.
 
@@ -714,7 +728,9 @@ def set_kernel_backend(name: str) -> None:
     runs the parity check once when there is no valid parity record for the
     installed Tenuon capability set and this GPU, records the result in the
     active profile or in ``tenuon_parity.json``, and refuses with the
-    measured errors when the check fails. A matching failed record is reused.
+    measured errors when the check fails. A matching failed record is reused:
+    the refusal then gives the date of the record, its place and how to run
+    the check again.
 
     Raises
     ------
@@ -733,13 +749,21 @@ def set_kernel_backend(name: str) -> None:
         if not ok:
             raise ValueError(f"The Tenuon kernels cannot run: {reason}")
         state, reason, record = _tenuon_record_state()
+        checked = False
         if state in ("missing", "stale"):
             check_tenuon_parity(record=True)
+            checked = True
             state, reason, record = _tenuon_record_state()
         if state != "ok":
             detail = _tenuon_failure_detail(record)
             if detail:
-                raise ValueError(f"The Tenuon parity check failed: {detail}")
+                place, how = _tenuon_record_place()
+                if checked:
+                    raise ValueError(f"The Tenuon parity check failed: {detail}. The result is saved {place}; "
+                                     f"a later selection is refused without a new check. To check again, {how}.")
+                date = record.get("date") or "an unknown date"
+                raise ValueError(f"The Tenuon parity check failed on {date} (a saved record of this machine and GPU "
+                                 f"{place}; no new check ran): {detail}. To check again, {how}.")
             raise ValueError(reason or "The Tenuon kernels cannot be used.")
     _kernels = key
 

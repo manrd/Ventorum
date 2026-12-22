@@ -540,7 +540,7 @@ def check_tenuon_parity(families=None, device=None) -> dict:
         family), ``families`` (per-case errors and tolerances), ``errors``
         (failed cases with their measured errors), ``tolerances``,
         ``version``, ``gpu``, ``capabilities``, ``ventorum_version``,
-        ``check_suite`` and ``seconds``.
+        ``check_suite``, ``date`` (UTC, ISO 8601) and ``seconds``.
 
     Raises
     ------
@@ -612,6 +612,7 @@ def check_tenuon_parity(families=None, device=None) -> dict:
         "capabilities": meta.get("capabilities"),
         "ventorum_version": store.ventorum_version(),
         "check_suite": CHECK_SUITE_VERSION,
+        "date": store.utc_date(),
         "tolerances": dict(TOLERANCES),
         "worst": worst,
         "families": families_report,
@@ -627,8 +628,9 @@ def parity_record(report: dict) -> dict:
     and covers every family), the version, the GPU name, the capability set,
     the Ventorum version and the check-suite version of the report (the
     running Ventorum and :data:`CHECK_SUITE_VERSION` when the report has no
-    such key), the tolerances, the worst errors, the family results, the
-    errors and the run time.
+    such key), the date of the check (UTC; now when the report has no date),
+    the tolerances, the worst errors, the family results, the errors and the
+    run time.
     """
     from ventorum.utils import tenuon_parity_store as store
 
@@ -644,6 +646,7 @@ def parity_record(report: dict) -> dict:
         "capabilities": report.get("capabilities"),
         "ventorum_version": report.get("ventorum_version", store.ventorum_version()),
         "check_suite": report.get("check_suite", CHECK_SUITE_VERSION),
+        "date": report.get("date") or store.utc_date(),
         "tolerances": report.get("tolerances"),
         "worst": {name: report["worst"][name] for name in report.get("worst", {})},
         "families": families,

@@ -551,6 +551,8 @@ CHECK_SUITE_VERSION = 1
 
 _last_record: dict[str, Any] | None = None
 _last_failed: dict[str, Any] | None = None
+#: Where the failed record of this process is kept: "file", "profile" or "memory".
+_last_failed_where = "memory"
 _parity_local = threading.local()
 
 
@@ -616,7 +618,7 @@ def run_parity_check() -> dict[str, Any]:
     The record has the keys ``version``, ``capability_key``, ``parity_ok``,
     ``max_rel`` (largest relative error per check), ``tolerance``, ``failed``
     (error text per failed check), ``checks``, ``ventorum_version``,
-    ``check_suite`` and ``seconds``.
+    ``check_suite``, ``date`` (UTC, ISO 8601) and ``seconds``.
     """
     from ventorum.utils import tenuon as tp
 
@@ -643,6 +645,7 @@ def run_parity_check() -> dict[str, Any]:
         "failed": failed,
         "ventorum_version": _store.ventorum_version(),
         "check_suite": CHECK_SUITE_VERSION,
+        "date": _store.utc_date(),
         "seconds": float(time.perf_counter() - start),
     }
 
@@ -688,6 +691,36 @@ def _matching_failed(record: Any, result: Any) -> dict[str, Any] | None:
     return _record_for_storage(record)
 
 
+def _where_text(where: str) -> tuple[str, str]:
+    """Return (place of a failed record, how to check again) for *where* ("file", "profile" or "memory")."""
+    from ventorum.hardware import profile
+
+    if where == "file":
+        path = _store.parity_file_path()
+        return f"in {path}", f"run ventorum-tune or delete {path}"
+    if where == "profile":
+        return (f"in the machine profile {profile.profile_path()}",
+                "run ventorum-tune (it replaces the record in the machine profile)")
+    return "in the memory of this process", "start a new process or run ventorum-tune"
+
+
+def _fresh_failure_message(payload: dict[str, Any], where: str) -> str:
+    """Return the refusal text of a parity check that ran now and failed; *where* is the place of its record."""
+    text = "The tenuon parity check failed on this machine: " + _failed_reason(payload) + "."
+    if where != "memory":
+        place, how = _where_text(where)
+        text += f" The result is saved {place}; a later selection is refused without a new check. To check again, {how}."
+    return text
+
+
+def _saved_failure_message(payload: dict[str, Any], where: str) -> str:
+    """Return the refusal text of a saved failed record (no check ran now); *where* is the place of the record."""
+    date = payload.get("date") or "an unknown date"
+    place, how = _where_text(where)
+    return (f"The tenuon parity check failed on this machine on {date} (a saved record {place}; "
+            f"no new check ran): {_failed_reason(payload)}. To check again, {how}.")
+
+
 def _save_active_profile(record: dict[str, Any]) -> bool:
     """Store the parity record in the active profile file when one exists (schema 4 keys)."""
     from ventorum.hardware import profile
@@ -709,6 +742,7 @@ def _save_active_profile(record: dict[str, Any]) -> bool:
         "checks": list(payload["checks"]),
         "ventorum_version": payload.get("ventorum_version"),
         "check_suite": payload.get("check_suite"),
+        "date": payload.get("date"),
     }
     if not payload["parity_ok"]:
         summary["failed"] = dict(payload.get("failed", {}))
@@ -762,8 +796,10 @@ def ensure_parity() -> dict[str, Any]:
     ValueError
         When Tenuon is not available, or when the parity check fails. The
         message includes the measured relative errors of each failed check.
+        For a saved failed record (no check ran now), it also gives the date
+        of the record, its place and how to run the check again.
     """
-    global _last_record, _last_failed
+    global _last_record, _last_failed, _last_failed_where
     from ventorum.hardware import profile
     from ventorum.utils import tenuon as tp
 
@@ -787,29 +823,21 @@ def ensure_parity() -> dict[str, Any]:
         for candidate in (cand_m, cand):
             failed = _matching_failed(candidate, result)
             if failed is not None:
-                _last_failed = failed
-                raise ValueError(
-                    "The tenuon parity check failed on this machine: " + _failed_reason(failed)
-                )
+                _last_failed, _last_failed_where = failed, "profile"
+                raise ValueError(_saved_failure_message(failed, "profile"))
         if _last_failed is not None and _matching_failed(_last_failed, result) is not None:
-            raise ValueError(
-                "The tenuon parity check failed on this machine: " + _failed_reason(_last_failed)
-            )
+            raise ValueError(_saved_failure_message(_last_failed, _last_failed_where))
     else:
         if _last_failed is not None and _matching_failed(_last_failed, result) is not None:
-            raise ValueError(
-                "The tenuon parity check failed on this machine: " + _failed_reason(_last_failed)
-            )
+            raise ValueError(_saved_failure_message(_last_failed, _last_failed_where))
         cand = _store.load_entry("cpu", result.version, result.capability_key, check_suite=CHECK_SUITE_VERSION)
         if _record_valid(cand):
             _last_record = cand
             return cand
         failed = _matching_failed(cand, result)
         if failed is not None:
-            _last_failed = failed
-            raise ValueError(
-                "The tenuon parity check failed on this machine: " + _failed_reason(failed)
-            )
+            _last_failed, _last_failed_where = failed, "file"
+            raise ValueError(_saved_failure_message(failed, "file"))
     if getattr(_parity_local, "running", False):
         raise RuntimeError("The Tenuon parity check is already in progress.")
     _parity_local.running = True
@@ -820,10 +848,10 @@ def ensure_parity() -> dict[str, Any]:
     if not record["parity_ok"]:
         payload = _record_for_storage(record)
         _last_failed = payload
-        _save_record(payload)
-        raise ValueError(
-            "The tenuon parity check failed on this machine: " + _failed_reason(payload)
-        )
+        saved = _save_record(payload)
+        where = ("profile" if prof is not None else "file") if saved else "memory"
+        _last_failed_where = where
+        raise ValueError(_fresh_failure_message(payload, where))
     _last_record = record
     _last_failed = None
     _save_record(record)
@@ -847,7 +875,7 @@ def remember(record: Any) -> bool:
     bool
         True when *record* is a valid ok record for the current capability set.
     """
-    global _last_record, _last_failed
+    global _last_record, _last_failed, _last_failed_where
     if not isinstance(record, dict):
         return False
     from ventorum.utils import tenuon as tp
@@ -861,13 +889,15 @@ def remember(record: Any) -> bool:
         return True
     if record.get("parity_ok") is False:
         _last_failed = _record_for_storage(record)
+        _last_failed_where = "memory"
         _last_record = None
     return False
 
 
 def reset_cache() -> None:
     """Forget the in-process parity records and the parity file cache (for tests and tools)."""
-    global _last_record, _last_failed
+    global _last_record, _last_failed, _last_failed_where
     _last_record = None
     _last_failed = None
+    _last_failed_where = "memory"
     _store.reset_cache()

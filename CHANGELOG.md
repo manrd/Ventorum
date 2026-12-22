@@ -527,6 +527,11 @@ a minor version can change a public interface.
   (from an older Ventorum) are stale too: the next Tenuon selection runs
   the parity check again, and a tuned `tenuon` entry needs a new
   `ventorum-tune` run. Results do not change.
+- The Tenuon parity records also hold the date of the check (UTC, key
+  `date`). A refusal from a saved failed record now gives this date, says
+  that no new check ran, names the place of the record (the file, the
+  machine profile or the memory of the process) and tells how to check
+  again.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,

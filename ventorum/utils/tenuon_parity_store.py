@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 import warnings
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,14 @@ def ventorum_version() -> str:
     import ventorum
 
     return str(getattr(ventorum, "__version__", "unknown"))
+
+
+def utc_date() -> str:
+    """Return the current UTC date and time in ISO 8601 form, the date of a new parity record.
+
+    Example: ``"2026-12-21T22:40:03Z"``.
+    """
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def machine_fingerprint() -> str:

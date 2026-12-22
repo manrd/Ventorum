@@ -1039,6 +1039,81 @@ def test_tenuon_failed_parity_record_profile_saved_and_reused(tmp_path, monkeypa
         tup.reset_cache()
 
 
+@pytest.mark.parametrize("where", ["file", "profile", "memory"])
+def test_tenuon_refusal_from_a_saved_failed_record_says_so(tmp_path, monkeypatch, where):
+    """The refusal from a saved failed record gives its date, says that no check ran and how to check again."""
+    _require_tenuon()
+    import re
+
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    if where == "memory":
+        blocker = tmp_path / "not_a_folder"
+        blocker.write_text("A file in the place of the configuration folder.", encoding="utf-8")
+        folder = blocker / "Ventorum"
+    else:
+        folder = tmp_path / "cfg"
+        folder.mkdir()
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(folder))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    if where == "profile":
+        profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": get_machine_fingerprint(),
+                              "settings": {}, "measurements": {}})
+    profile.reset_profile_cache()
+    tup.reset_cache()
+
+    def boom():
+        raise RuntimeError("boom")
+
+    # The real check function with fast fixed checks, one of which fails.
+    monkeypatch.setattr(tup, "_CHECKS", {**{name: (lambda: 0.0) for name in tup._CHECKS}, "vortex.tensor": boom})
+    calls = []
+    real_run = tup.run_parity_check
+
+    def counting_run():
+        calls.append(1)
+        return real_run()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    iso = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            with pytest.raises(ValueError, match="parity check failed") as fresh:
+                tup.ensure_parity()
+            assert len(calls) == 1
+            assert "RuntimeError: boom" in str(fresh.value)
+            assert "no new check ran" not in str(fresh.value)
+            if where == "file":
+                record = json.loads((folder / "tenuon_parity.json").read_text(encoding="utf-8"))["cpu"]["record"]
+                assert re.fullmatch(iso, record["date"])
+            if where == "profile":
+                raw = profile.read_profile()
+                assert re.fullmatch(iso, raw["settings"]["tenuon"]["date"])
+                assert raw["measurements"]["tenuon"]["date"] == raw["settings"]["tenuon"]["date"]
+            if where != "memory":
+                # A new process reads the saved record.
+                profile.reset_profile_cache()
+                tup.reset_cache()
+            with pytest.raises(ValueError, match="parity check failed") as saved:
+                tup.ensure_parity()
+        assert len(calls) == 1
+        text = str(saved.value)
+        assert "no new check ran" in text and "RuntimeError: boom" in text
+        assert re.search("on " + iso, text), text
+        assert "ventorum-tune" in text
+        if where == "file":
+            assert str(folder / "tenuon_parity.json") in text
+        if where == "profile":
+            assert "machine profile" in text
+        if where == "memory":
+            assert "memory of this process" in text
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
 def test_tenuon_parity_file_records_follow_the_ventorum_version_and_check_suite(tmp_path, monkeypatch):
     """A Ventorum update, a new check suite or an entry without these keys makes a saved record stale."""
     _require_tenuon()
