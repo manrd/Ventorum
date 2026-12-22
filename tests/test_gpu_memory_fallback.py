@@ -117,6 +117,85 @@ def test_forced_gpu_setting_checks_the_device(monkeypatch):
         validation.check_solve_memory(10, "vlm")
 
 
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear", "panel3d"])
+def test_host_only_check_leaves_the_device_memory_to_the_gpu_path(monkeypatch, solver):
+    """With ``host_only`` the check of a GPU solve compares only its host term and does not read the device (CPU test).
+
+    The solvers check before the GPU path runs. The GPU path checks the
+    device memory itself and falls back with one warning, so an early
+    warning that the solve continues would be false. A forced GPU that is
+    not usable solves on the CPU: the check then counts the CPU work space.
+    """
+
+    def refused(device=None):
+        raise AssertionError("the early check read the device memory")
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", refused)
+    n = 300
+    host = validation.gpu_host_bytes(n, solver)
+    work = validation.dense_work_bytes(n, solver)
+    assert host > work
+    for device in (None, "gpu"):
+        monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: host)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            validation.check_solve_memory(n, solver, device=device, host_only=True)
+        assert _memory_warnings(caught) == []
+        monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: host - 1)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            validation.check_solve_memory(n, solver, device=device, host_only=True)
+        messages = [str(w.message) for w in _memory_warnings(caught)]
+        assert len(messages) == 1 and f"{host} bytes" in messages[0] and "GPU runtime buffers" in messages[0]
+    # The GPU cannot run: the CPU work space decides.
+    monkeypatch.setattr(gpu, "available", lambda: False)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: work - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, solver, host_only=True)
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages) == 1 and f"{work} bytes" in messages[0] and "in host memory" in messages[0]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("solver_name", ["vlm", "linear", "nonlinear"])
+def test_forced_gpu_lattice_gives_one_warning_for_a_short_device_memory(monkeypatch, solver_name, batch):
+    """The build and the solve with a forced GPU give one warning in total: the CPU fallback (CPU test).
+
+    The free device memory is one byte, and the group solve raises as its
+    device check does. Before the change, the check of the build and the
+    check of the solve each said that the solve continues, and then the case
+    went to the CPU.
+    """
+    from ventorum.gpu import pipeline
+    from ventorum.solvers.factory import make_solver
+
+    def short(*args, **kwargs):
+        raise memory.DeviceMemoryShort("The test system", 2**20, 1, "cuda:0")
+
+    monkeypatch.setattr(pipeline, "_solve_group", short)
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "use_gpu", lambda *a, return_reason=False, **k: (True, "test") if return_reason else True)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    condition = vt.FlightCondition(alpha=0.02)
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, max_iterations=10)
+    aircraft = vt.Aircraft(surfaces=[_wing()])
+    aircraft.compute_reference_values()
+    solver, ref_point = make_solver(solver_name), aircraft.moment_reference()
+    refs = (aircraft.S_ref, aircraft.b_ref, aircraft.c_ref)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        lattice = solver.build(aircraft, settings, condition, None, ref_point)
+        result = (solver.solve_batch(lattice, [condition, condition], settings, *refs, ref_point=ref_point)[1] if batch
+                  else solver.solve_lattice(lattice, condition, settings, *refs, ref_point=ref_point))
+    assert result.details["dispatch"]["device"] == "cpu"
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages) == 1 and "falls back to the CPU" in messages[0], messages
+
+
 def test_device_memory_short_text_and_reason():
     """The error text and the dispatch reason give the estimate, the free memory and the device."""
     exc = memory.DeviceMemoryShort("The test system", 2 * 2**20, 2**20, "cuda:0", hint="A hint.")
@@ -426,6 +505,8 @@ def test_gpu_lattice_falls_back_on_short_device_memory(monkeypatch, solver_name)
     assert len(fallbacks) == 1
     assert "dense float32 arrays in device memory" in fallbacks[0]
     assert "MiB of device memory" in fallbacks[0] and "MiB is free on cuda:0" in fallbacks[0]
+    # The early checks of the build and of the solve do not warn about the device.
+    assert [str(w.message) for w in _memory_warnings(caught)] == fallbacks
     assert len(calls) == 2
     _memory_note(result)
     monkeypatch.setattr(gpu, "_device", "cpu")
@@ -562,8 +643,8 @@ def test_auto_panel_solve_checks_the_device_after_dispatch(monkeypatch):
 
     With the host limit at the constant GPU host term and a large device,
     the GPU case gives no host warning. A host limit below the constant
-    warns. With the device memory short, the device warning comes and the
-    solve falls back to the CPU.
+    warns. With the device memory short, the solve falls back to the CPU
+    with one warning.
     """
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
@@ -590,14 +671,18 @@ def test_auto_panel_solve_checks_the_device_after_dispatch(monkeypatch):
         short = PanelMethodSolver().solve(wing, condition, settings)
     assert short.details["dispatch"]["device"] == "cpu"
     _memory_note(short)
-    texts = [str(w.message) for w in caught]
-    assert any("device memory" in t and "falls back" not in t for t in texts)
-    assert any("falls back to the CPU" in t for t in texts)
+    texts = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(texts) == 1 and "device memory" in texts[0] and "falls back to the CPU" in texts[0], texts
 
 
 @pytest.mark.gpu
 def test_forced_gpu_retry_warns_once_per_cause(monkeypatch):
-    """The CPU retry after a short device memory does not warn about the device again."""
+    """A forced GPU panel solve with short device memory gives one warning: the CPU fallback.
+
+    The check at the mesh build and the check after the dispatch leave the
+    device memory to the GPU path, and the CPU retry does not warn about the
+    device again.
+    """
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     monkeypatch.setattr(gpu, "_device", "gpu")
@@ -609,14 +694,47 @@ def test_forced_gpu_retry_warns_once_per_cause(monkeypatch):
         warnings.simplefilter("always")
         result = PanelMethodSolver().solve(wing, condition, settings)
     assert result.details["dispatch"]["device"] == "cpu"
-    texts = [str(w.message) for w in caught]
-    # One device check at the mesh build and one after the dispatch of the
-    # first pass. The retry runs on the CPU: no device warning from it.
-    device_checks = [t for t in texts if "arrays in device memory" in t]
-    assert len(device_checks) == 2
-    fallbacks = [t for t in texts if "falls back to the CPU" in t]
-    assert len(fallbacks) == 1
+    texts = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(texts) == 1 and "falls back to the CPU" in texts[0], texts
     _memory_note(result)
+
+
+@pytest.mark.gpu
+def test_forced_gpu_entry_points_give_one_warning_for_a_short_device_memory(monkeypatch):
+    """Each public entry point gives one memory warning per solve when a forced GPU has too little memory.
+
+    A sweep or a batch is one solve. The user guide states this number.
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.viscous.alpha_correction import solve_viscous
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 1)
+    wing, condition = _wing(), vt.FlightCondition(V_inf=30.0, alpha=0.05)
+    polar = _tabulated(21)
+    viscous_wing = vt.LiftingSurface(semi_span=3.0, n_panels=6, sections=[
+        vt.WingSection(0.0, 1.0, airfoil=polar), vt.WingSection(1.0, 1.0, airfoil=polar)])
+    alphas = np.array([0.0, 2.0, 4.0])
+    calls = {}
+    for solver_name in ("vlm", "linear", "nonlinear", "panel3d"):
+        settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, n_chord=1 if "linear" in solver_name else 2)
+        calls[f"analyze {solver_name}"] = lambda s=settings: vt.analyze(wing, condition, s)
+        calls[f"sweep {solver_name}"] = lambda s=settings: vt.analyze_sweep(
+            wing, alphas, V_inf=30.0, settings=s, backend="serial")
+        if solver_name != "panel3d":
+            calls[f"heights {solver_name}"] = lambda s=settings: vt.sweep_height(
+                wing, [2.0, 3.0], alpha_deg=3.0, settings=s)
+    for model in ("vlm", "llt"):
+        settings = vt.SolverSettings(n_panels=6, n_chord=2 if model == "vlm" else 1)
+        calls[f"viscous {model}"] = lambda m=model, s=settings: solve_viscous(viscous_wing, condition, s, polar, model=m)
+    for name, call in calls.items():
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            call()
+        texts = [str(w.message) for w in caught if "device memory" in str(w.message)]
+        assert len(texts) == 1 and "falls back to the CPU" in texts[0], (name, texts)
 
 
 @pytest.mark.gpu
@@ -1285,8 +1403,11 @@ def test_one_device_memory_query_per_solve(monkeypatch):
 
 
 @pytest.mark.gpu
-def test_one_device_memory_query_per_panel_solve(monkeypatch):
-    """The early checks of one 3D panel solve read the free device memory once."""
+def test_early_checks_of_a_panel_solve_do_not_read_the_device_memory(monkeypatch):
+    """The early checks of a 3D panel solve on the GPU leave the device memory to the GPU path of the solver.
+
+    That path reads it with its own function (``panel_gpu.free_device_bytes``).
+    """
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     from ventorum.gpu import memory as gpu_memory
@@ -1305,4 +1426,4 @@ def test_one_device_memory_query_per_panel_solve(monkeypatch):
     settings = vt.SolverSettings(n_panels=6, n_chord=2, panel_backend="gpu", panel_cache=False)
     result = PanelMethodSolver().solve(wing, condition, settings)
     assert result.details["dispatch"]["device"] == "gpu"
-    assert len(called) == 1
+    assert called == []

@@ -1038,11 +1038,11 @@ _memory_query = threading.local()
 def _memory_query_scope() -> Iterator[None]:
     """Reuse the free device memory value of all checks in one solve or sweep.
 
-    The memory check of a solve runs at the lattice build, at the solve and
-    in the GPU pipeline, and the early mesh check of the 3D panel solver
-    runs for each surface and once more after the dispatch. The first check
-    in the block queries the free device memory and the other checks reuse
-    that value. A nested block shares the value of the outer block. Outside
+    A solve can make several device checks, for example one per group of
+    cases in the GPU pipeline. The first check in the block queries the free
+    device memory and the other checks reuse that value. (The checks before
+    the GPU path compare only the host memory and make no query.) A nested
+    block shares the value of the outer block. Outside
     the block every check reads the current memory state. A release of the
     cached GPU data (:func:`ventorum.gpu.memory.release`) inside the block
     makes the next check read the memory again
@@ -1196,7 +1196,7 @@ def _precision_itemsize(dtype) -> int:
     return _precision_itemsize(str(dtype))
 
 
-def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]:
+def _solve_memory_device(device: str | None, dtype, host_only: bool = False) -> tuple[str, int, str, int]:
     """Return (device, limit [B], limit source, element size [B]) of the memory check.
 
     The solve device is *device*, or the Ventorum device setting: a forced
@@ -1206,11 +1206,15 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
     before the GPU dispatch decision: the early checks do not import PyTorch
     or ask the GPU. The GPU pipeline checks the device memory after its
     dispatch decision (see :func:`ventorum.gpu.pipeline.solve_batch`).
+
+    With *host_only* the check of a GPU solve does not read the free device
+    memory (the limit is then 0 and has no use), and a forced ``"gpu"``
+    setting without a usable GPU gives the check of the CPU solve.
     """
     if device is None:
         from ventorum import gpu
 
-        device = "gpu" if gpu.get_device() == "gpu" else "cpu"
+        device = "gpu" if gpu.get_device() == "gpu" and (not host_only or gpu.available()) else "cpu"
     if str(device).strip().lower() != "gpu":
         return "cpu", _dense_matrix_limit(), "the physical memory of this machine", 8
     if dtype is None:
@@ -1218,12 +1222,13 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
 
         dtype = gpu.get_precision()
     itemsize = _precision_itemsize(dtype)
-    return "gpu", _free_device_memory(), "the free device memory of this GPU", int(itemsize)
+    free = 0 if host_only else _free_device_memory()
+    return "gpu", free, "the free device memory of this GPU", int(itemsize)
 
 
 def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None,
                        batch: bool = False, low_memory: bool = False, full_tensor: bool = False,
-                       raise_short: bool = False, lattice=None) -> None:
+                       raise_short: bool = False, lattice=None, host_only: bool = False) -> None:
     """Warn when the dense work space of one solve is larger than the memory.
 
     The dense estimate is :func:`dense_work_bytes`: the dense arrays that the
@@ -1300,6 +1305,14 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         term (:func:`ventorum.gpu.memory.fixed_tensor_bytes`,
         :func:`ventorum.gpu.memory.held_polar_bytes`). None (default) counts
         the full term without polar tables. The other solvers do not use it.
+    host_only : bool, optional
+        False (default). True leaves out the device term of a GPU solve: the
+        check compares only its host term with the physical memory and does
+        not read the device memory. The solvers use it for the checks before
+        the GPU path runs. The GPU paths check the device memory themselves,
+        before they allocate, and a short device memory sends the case to
+        the CPU with one warning. An early warning that the solve continues
+        would be false for such a case. A CPU solve has the full check.
 
     Raises
     ------
@@ -1307,13 +1320,15 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         If *raise_short* is True, the device is the GPU, and the device term
         is larger than the free device memory.
     """
-    dev, limit, source, itemsize = _solve_memory_device(device, dtype)
+    dev, limit, source, itemsize = _solve_memory_device(device, dtype, host_only)
     # A path that builds the full velocity tensor gets no help from the
     # option: count the default estimate and do not name the option.
     host_low_memory = bool(low_memory) and not full_tensor
     hint_low_memory = bool(low_memory) or bool(full_tensor)
     tables = 0
-    if dev == "gpu":
+    if dev == "gpu" and host_only:
+        memory = 0
+    elif dev == "gpu":
         # The GPU nonlinear pipeline keeps its full tensors: the low-memory
         # option changes only the CPU solve and the CPU fallback host term.
         memory = gpu_dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch, lattice=lattice)

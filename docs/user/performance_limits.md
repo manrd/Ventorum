@@ -781,22 +781,24 @@ estimate.
 
 On a GPU solve the dense arrays live in the device memory, and their element
 size is the one of the selected precision (4 bytes in float32, 8 in float64,
-the device term of the table above). The check of such a solve compares this
-device term with the free device memory, and the warning names the device
-memory. The device is known when the device setting is forced to `"gpu"` (the
-check then runs at every entry point), and always after the GPU dispatch
-decision (the GPU paths check again before they allocate). With the `"auto"`
-setting the early checks use the physical memory and float64 arrays and do
-not import PyTorch or ask the GPU; the GPU path checks the device memory after
-its dispatch decision, when the solve really runs on the GPU.
+the device term of the table above). The GPU path compares the device term
+with the free device memory after its dispatch decision and before it
+allocates. The checks before the GPU path, at the mesh build and at the start
+of a solve, compare only the host memory. With the `"auto"` setting they count
+the float64 arrays of a CPU solve, and they do not import PyTorch or ask the
+GPU. With the forced `"gpu"` setting they count the host term of a GPU solve
+(see below), and they do not read the device memory.
 
 When the free device memory is below the device term, the GPU path does not
-refuse the case: it warns once and solves the case on the CPU (owner decision:
-a case that needs more memory than is available is not refused). The lattice
-and lifting-line GPU path first releases the cached GPU data, reads the free
-device memory again and tries once more; only a second short device memory
-sends the case to the CPU. This holds
-for a GPU that the user forced too. The warning gives the estimate, the free
+refuse the case: it gives one warning and solves the case on the CPU (owner
+decision: a case that needs more memory than is available is not refused).
+This holds for a GPU that the user forced too, and it is the only warning about
+the device memory that the solve gives. A sweep or a batch of an inviscid
+solver is one solve. A function that makes several solves, for example a
+viscous sweep, a trim or a mesh study, gives one warning for each of them. The
+lattice and lifting-line GPU path first releases the cached GPU data, reads
+the free device memory again and tries once more; only a second short device
+memory sends the case to the CPU. The warning gives the estimate, the free
 device memory and the device. The dispatch record of a lattice, lifting-line,
 viscous or 3D panel result gives the same reason
 (`details["dispatch"]["reason"]`); a time march has no dispatch record, so its

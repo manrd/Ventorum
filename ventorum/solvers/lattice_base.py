@@ -747,6 +747,7 @@ class LatticeSolver(BaseSolver):
         ))
         # The memory limit can be lower now than when the lattice was cached.
         # The ground plane is the one of the solve (condition.h with its bank).
+        # The GPU path checks the device memory itself (host_only).
         low_memory = _nonlinear_low_memory(settings, self.name)
         if not low_memory:
             # Before the body binding, the path of a body in ground effect is
@@ -755,7 +756,7 @@ class LatticeSolver(BaseSolver):
             check_solve_memory(
                 _unknown_count(lattice, condition, memory_ground, settings), self.name,
                 full_tensor=self.name == "nonlinear" and bool(aircraft.bodies) and memory_ground is not None,
-                lattice=lattice)
+                host_only=True)
         if aircraft.bodies:
             from ventorum.bodies.lattice import bind_bodies
 
@@ -766,7 +767,7 @@ class LatticeSolver(BaseSolver):
             memory_ground = _memory_ground(lattice, condition, ground, ref_point)
             check_solve_memory(
                 _unknown_count(lattice, condition, memory_ground, settings), self.name,
-                low_memory=True, full_tensor=_full_tensor_case(lattice, memory_ground), lattice=lattice)
+                low_memory=True, full_tensor=_full_tensor_case(lattice, memory_ground), host_only=True)
         if ground is not None or condition.h is not None:
             # The ground clearance rule uses the base grid. A fitted hinge
             # row can make a chord panel longer than the gap allows.
@@ -829,7 +830,7 @@ class LatticeSolver(BaseSolver):
         full_tensor = self.name == "nonlinear" and _full_tensor_case(lattice, memory_ground)
         with _memory_query_scope():
             check_solve_memory(n_unknowns, self.name, low_memory=low_memory, full_tensor=full_tensor,
-                               lattice=lattice)
+                               host_only=True)
             with solve_threads(lattice.n_panels), memory.allocation_guard(
                     "dense lattice solve",
                     dense_work_bytes(n_unknowns, self.name, low_memory=low_memory and not full_tensor)):
@@ -1429,7 +1430,7 @@ class LatticeSolver(BaseSolver):
                 self.name, batch=True, low_memory=_nonlinear_low_memory(settings, self.name),
                 full_tensor=self.name == "nonlinear" and _full_tensor_batch(lattice, conditions, explicit,
                                                                             ref_point),
-                lattice=lattice)
+                host_only=True)
             gpu_reason = None
             if not _cpu_only:
                 gpu_results, gpu_reason = self._gpu_batch(

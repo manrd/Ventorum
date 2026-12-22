@@ -1342,7 +1342,8 @@ def _build_geometry(
         halves = 2 if surf.is_symmetric and not use_half else 1
         caps = halves if surf.is_symmetric else 2
         if check_memory:
-            check_solve_memory(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord, "panel3d")
+            check_solve_memory(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord, "panel3d",
+                               host_only=True)
         sub = mesh_lifting_surface(
             surf,
             coords,
@@ -2767,10 +2768,12 @@ class PanelMethodSolver(BaseSolver):
             backend, device, precision, reason = self._resolve_backend(
                 settings, n_panels_total, n_configs, bool(ground_keys)
             )
-            # The dense systems of a GPU solve live in device memory: check that
-            # memory with the element size of the precision (a host check with
-            # float64 would not be the right limit).
-            check_solve_memory(n_panels_total, "panel3d", device=device, dtype=precision)
+            # The dense systems of a GPU solve live in device memory. The GPU path
+            # checks that memory with its own estimate before it allocates
+            # (ventorum.panel3d.gpu.check_device_memory), and a short memory
+            # sends the case to the CPU with one warning. Check only the host
+            # term of a GPU solve here, or the dense work space of a CPU solve.
+            check_solve_memory(n_panels_total, "panel3d", device=device, dtype=precision, host_only=True)
         if _fallback_reason:
             reason = f"{reason}; {_fallback_reason}"
         t0 = time.perf_counter()
