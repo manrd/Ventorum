@@ -25,6 +25,7 @@ from ventorum.aero.system import freestream_direction, rotation_vector
 from ventorum.core.errors import GroundStrikeError, ValidityError
 from ventorum.panel3d.images import check_ground_clearance, mirror_panels_y, reflect_panels_plane
 from ventorum.panel3d.kernels import doublet_velocity, source_velocity
+from ventorum.panel3d.mesh import _refuse_jump_lines
 from ventorum.panel3d.solver import PanelResult, PanelSolver, _Configuration
 from ventorum.panel3d.wake import PanelWake, _wake_body_contact, _wake_triangles
 from ventorum.utils.validation import check_flight_condition_values
@@ -203,6 +204,7 @@ def _update(solver, lines, result, full, ground, axis, step):
 
 def solve_relaxed(solver: PanelSolver, condition, ground, tol, max_iter) -> RelaxedWakeResult:
     """Solve one wake with the controls of :meth:`PanelSolver.solve_relaxed`."""
+    _refuse_jump_lines(solver.mesh, "The relaxed wake")
     check_flight_condition_values(condition)
     if condition.mach is not None and float(condition.mach) > 0.0:
         raise ValidityError("The 3D panel method does not support compressibility. Use mach=None or mach=0.")

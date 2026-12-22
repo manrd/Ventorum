@@ -668,6 +668,9 @@ class _StripCoupling(_PanelCoupling):
 
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Build the V1 cut sections without a polar target or angle response."""
+        from ventorum.panel3d.mesh import _refuse_jump_lines
+
+        _refuse_jump_lines(solver.mesh, "The viscous coupling")
         # The operator belongs to the solver of this call: a retry on another
         # device (after a short device memory) must build it again.
         self.operator = None

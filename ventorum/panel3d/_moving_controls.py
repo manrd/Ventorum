@@ -229,7 +229,7 @@ def _update_gradient(solver, moved):
     wake[:, :2] = np.searchsorted(ids, wake[:, :2])
     local = build_surface_gradient_operator(
         mesh.nodes, panels[ids], geom.centroid[ids], geom.normal[ids], geom.area[ids],
-        wake, kinds=mesh.kind[ids],
+        wake, kinds=mesh.kind[ids], cut_edges=mesh.cut_edges,
     ).tocoo()
     # A weight can become zero or appear for the first time at neutral.
     # Replace complete rows, including their sparse column indices.

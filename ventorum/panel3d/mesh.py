@@ -419,6 +419,33 @@ class PanelMesh:
     cut_edges: np.ndarray | None = None
 
 
+def _refuse_jump_lines(mesh: PanelMesh, analysis: str) -> None:
+    """Refuse a wing-body mesh in an analysis that is not checked for its jump lines.
+
+    Parameters
+    ----------
+    mesh : PanelMesh
+        Mesh of the analysis.
+    analysis : str
+        Name of the analysis at the start of the message, for example "The
+        relaxed wake".
+
+    Raises
+    ------
+    ValidityError
+        If the mesh has jump lines (``cut_edges``).
+    """
+    if mesh.cut_edges is None:
+        return
+    from ventorum.core.errors import ValidityError
+
+    raise ValidityError(
+        f"{analysis} of the 3D panel method is not checked for a wing-body junction (a mesh with the wake of the "
+        "wing root along the body), so it refuses this case. Use the steady inviscid solve with the rigid wake in "
+        "free air, or move the surface away from the body."
+    )
+
+
 def _target_x(n_chord: int, chord_spacing: str) -> np.ndarray:
     """Chordwise stations in unit chord for one surface, from 0 to 1."""
     m = str(chord_spacing).lower().replace("_", "-")

@@ -790,6 +790,7 @@ class PanelSolver:
                 self._full_mesh.wake_edges,
                 kinds=self._full_mesh.kind,
                 stats=self.gradient_stencil_stats,
+                cut_edges=self._full_mesh.cut_edges,
             )
         else:
             # The parent already prepared these full-mesh pieces.

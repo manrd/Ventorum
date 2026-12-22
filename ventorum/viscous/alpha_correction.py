@@ -4721,8 +4721,10 @@ class _PanelCoupling:
         import scipy.sparse
 
         from ventorum.airfoil import airfoil
+        from ventorum.panel3d.mesh import _refuse_jump_lines
         from ventorum.solvers.panel3d import SECTION_REFERENCE_PANELS, _build_geometry, _panel_section_lines
 
+        _refuse_jump_lines(solver.mesh, "The viscous coupling")
         # The lattice supplies only section/polar metadata, never aerodynamic
         # loads or section slopes. Its strips have the same reporting stations.
         # Spanwise panel count of the error model: the smallest per-semi-span count of the surfaces, as
