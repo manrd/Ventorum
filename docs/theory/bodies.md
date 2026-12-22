@@ -357,9 +357,15 @@ gives the load of every case. In free air the wake rays run along the body
 axis, and the row depends on the geometry only. In ground effect it also
 depends on the plane. The geometry cache keeps the rows, so sweeps and
 batches do not calculate them again. The integrals use 60 cosine-spaced
-cells and one more cell edge at each joint of the body. A leg of a
-chordwise row that does not cross the skin can run inside the body (the
-body ends inside the chord). Its field then has the section as a core.
+cells and one more cell edge at each joint of the body.
+
+Some vortices come close to the axis, where their field is singular. If the
+nose of the body is inside the chord, a leg that starts ahead of the nose
+runs inside the body. If the body has an open end, a bound vortex can pass
+close behind the centre of the end, where the end terms use the upwash.
+These vortices have the section as a core: at the fraction $s<1$ of the
+section radius, the upwash has the factor $s^2$, as in a vortex with a
+constant vorticity. So the load is finite for each place of the surface.
 
 ### Comparison with a panel model of the junction
 

@@ -331,6 +331,61 @@ def test_tail_through_the_end_of_the_fuselage(end, fin):
                 assert result.totals.trust.rating != "UNRELIABLE"
 
 
+@pytest.mark.parametrize("sweep, nose", [(0.0, False), (20.0, False), (-20.0, False), (0.0, True)])
+@pytest.mark.parametrize("width", [0.3, 0.6])
+def test_surface_at_an_open_end_gives_a_steady_load(width, sweep, nose):
+    """The load changes little when a bound vortex of a tail or a canard passes close to the centre of an end face.
+
+    The field of the vortex is singular there. The end section is its core.
+    """
+    x, size = np.array([-2.0, -1.0, 1.0, 5.0]), np.array([0.0, 1.0, 1.0, width])
+    body = SlenderBody(-x[::-1], size[::-1], size[::-1]) if nose else SlenderBody(x, size, size)
+    settings, loads = _settings(12, 6), []
+    # The root of the bound vortex of the third chordwise row, from the leading edge of the surface [m].
+    lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[_swept_tail(False, 0.0, 0.8, np.radians(sweep))]), settings,
+                                       vt.FlightCondition())
+    row = lattice.a[(lattice.a[:, 1] == 0.0), 0][2]
+    for distance in (-1e-2, -1e-3, 0.0, 1e-15, 1e-12, 1e-9, 1e-6, 1e-4, 1e-3, 1e-2, 3e-2, 1e-1):
+        # The bound vortex is at this distance outside the body.
+        station = (-5.0 - distance if nose else 5.0 + distance) - row
+        surfaces = [_wing(4.0), _swept_tail(False, station, 0.8, np.radians(sweep))]
+        result = vt.analyze(_aircraft(surfaces=surfaces, bodies=[body]), vt.FlightCondition(alpha=0.05), settings)
+        loads.append(result.details["body_induced_loads"][0].Cm / 0.05)
+    assert np.ptp(loads) < 0.03, loads
+
+
+@pytest.mark.parametrize("width", [0.3, 0.6])
+def test_clear_tail_directly_behind_an_open_end(width):
+    """A tail plane that starts at the end face gives nearly the load of a tail plane behind a pointed body."""
+    loads = []
+    for end in (width, 0.0):
+        body = SlenderBody([-2.0, -1.0, 1.0, 5.0], [0.0, 1.0, 1.0, end], [0.0, 1.0, 1.0, end])
+        surfaces = [_wing(4.0), _swept_tail(False, 5.0, 0.8, 0.0)]
+        result = vt.analyze(_aircraft(surfaces=surfaces, bodies=[body]), vt.FlightCondition(alpha=0.05), _settings(12, 6))
+        assert result.details["lattice"].geom_cache["body_model"].field.outer[0].clears.any()
+        loads.append(result.details["body_induced_loads"][0].Cm / 0.05)
+    assert loads[0] == pytest.approx(loads[1], abs=0.15)
+
+
+@pytest.mark.parametrize("end", ["blunt end", "flat tail", "rudder post", "point"])
+@pytest.mark.parametrize("sweep", [0.0, 30.0])
+def test_strip_edge_on_the_axis_of_a_pod(end, sweep):
+    """A pod starts inside the chord of a wing, and a strip edge of the wing is on its axis.
+
+    The legs that start at this edge ahead of the nose run inside the pod.
+    A distance of round-off size between them and the axis changes nothing.
+    """
+    width, height = _ENDS[end]
+    nose, loads = 1.5 * np.tan(np.radians(sweep)) + 0.3, []
+    lattice, gamma = _solve(_wing(sweep_le=np.radians(sweep)), replace(_settings(12, 4), spacing="uniform"), beta=0.05)
+    assert np.any(np.abs(lattice.a[:, 1] - 1.5) < 1e-12)
+    for offset in (0.0, 3e-16, 1e-12, 1e-9, 1e-6, 1e-4):
+        body = SlenderBody([nose, nose + 0.4, nose + 2.0, nose + 3.0], [width, 0.4, 0.4, 0.0], [height, 0.4, 0.4, 0.0],
+                           position=[0.0, 1.5 + offset, 0.0])
+        loads.append(induced.direct_rows(_outer(body, lattice, [True])).moment @ gamma)
+    np.testing.assert_allclose(loads, loads[0], atol=0.002)
+
+
 # --- complete rows -----------------------------------------------------------
 
 #: Height / width, transverse factor kz, and the complete moment K M(P) [1/rad].
@@ -470,12 +525,12 @@ def test_only_the_legs_inside_the_body_are_calculated_again(monkeypatch):
     wing = _wing(sections=[vt.WingSection(y_frac=y, chord=1.0, shape="2412") for y in (0.0, 1.0)])
     lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[wing]), _settings(12, 8), vt.FlightCondition())
     outer = _outer(SlenderBody([0.4, 1.4, 5.0], [0.0, 0.5, 0.0], [0.0, 0.5, 0.0]), lattice, [True])
-    assert outer.chain.any() and 0 < outer.free_row.sum() < lattice.n_panels
+    assert outer.chain.any() and 0 < outer.cored.sum() < 2 * lattice.n_panels
     rows = induced.direct_rows(outer)
     inside = np.abs(np.stack((lattice.a[:, 1], lattice.b[:, 1]))) < 0.25
     assert 1 < len(calls) <= 1 + inside.sum() + 2 * lattice.n_strips
     # With all legs calculated again, the rows have the same bits.
-    monkeypatch.setattr(induced, "chain_prefix", lambda flags, chain: np.ones_like(flags))
+    monkeypatch.setattr(induced, "chain_prefix", lambda flags, chain, axis: np.ones_like(flags))
     np.testing.assert_array_equal(induced.direct_rows(outer).moment, rows.moment)
 
 
