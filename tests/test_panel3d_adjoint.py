@@ -562,6 +562,48 @@ def test_panel_gradients_gpu_ground_lateral() -> None:
             assert diff <= 1e-5 * max(abs(cpu), 1e-6), (o, w, diff, cpu)
 
 
+@pytest.mark.gpu
+def test_panel_gradients_gpu_free_air_off_plane_rates() -> None:
+    """The GPU float32 free-air p and r gradients with an off-plane reference point are right.
+
+    The free-air full-mesh source sums of these inputs are assembled on the
+    host in float64; the GPU float32 factors give the adjoint vectors. The
+    reference is the central difference of the production solve on the
+    full mesh (CPU, float64), as in the CPU test above.
+    """
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    ac = vt.Aircraft(surfaces=[_wing(shape="0012")], ref_point=np.array([0.5, 0.3, 0.0]))
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    outs = ("CL", "CY", "CDi", "Cl", "Cm", "Cn")
+    wrt = ("p", "r")
+    on_gpu = vt.gradients(ac, cond, _settings(panel_backend="gpu"), outputs=outs, wrt=wrt)
+    assert on_gpu.precision_gradient == "float32"
+    assert on_gpu.device == "cuda"
+    ref_st = _settings(panel_backend="numpy")
+    ref_st.use_symmetry = False
+    step = 1e-3
+    fd = {}
+    for w in wrt:
+        plus = _panel_all_values(ac, dataclasses.replace(cond, **{w: step}), ref_st)
+        minus = _panel_all_values(ac, dataclasses.replace(cond, **{w: -step}), ref_st)
+        fd[w] = {o: (plus[o] - minus[o]) / (2.0 * step) for o in outs}
+    for o in outs:
+        # dCY/dp and dCDi/dr are zero for this wing (no panel faces sideways,
+        # and a surge along the chord of a symmetric section sheds no
+        # circulation), so they have no relative scale of their own. They
+        # use the largest derivative of the same output: float32 gives
+        # them 5.9e-11 absolute, 3.7e-7 of that scale.
+        scale = max(abs(fd[w][o]) for w in wrt)
+        for w in wrt:
+            diff = abs(on_gpu.jacobian[o][w] - fd[w][o])
+            # Measured against the CPU float64 adjoint (which equals the
+            # differences to 1e-10): at most 3.5e-7 relative for the nonzero
+            # components (gate 1e-5, as the other GPU adjoint tests of this wing).
+            assert diff <= 1e-5 * max(abs(fd[w][o]), scale), (o, w, diff, fd[w][o])
+
+
 _GROUND_LONGITUDINAL_BASELINE = {
     "CL": {"alpha": 4.996241567375001, "h": -0.06262776115198543,
            "V_inf": -3.119206282153897e-14, "rho": -2.416812026394898e-12,
