@@ -569,6 +569,18 @@ a minor version can change a public interface.
   h 1.6 m) was MODERATE 0.7319 and is MODERATE 0.6890. Where the
   calibrated error model sets the score (the same case in free air), the
   score does not change. The loads do not change.
+- V2 strip coupling: one rule for the profile drag with and without body
+  rates. The profile-drag force of each strip acts at its quarter chord along
+  the local onset, and its moment enters `Cl`, `Cm` and `Cn`. Without rates
+  this changes `Cm`, and in sideslip, with dihedral or with a fin also `Cl`,
+  `Cn` and `CDp`; with rates it adds the profile-drag force and moment. The
+  base drag uses the local stream of the strip. A note states that part of
+  the form drag can be counted twice in the moments. The reported section
+  wake follows the wake of the panel solver also with body rates.
+- Trust rule of polars with two converged solutions: an UNRELIABLE flag never
+  gives a higher score or narrower uncertainty bands than a lower flag on the
+  same strips, also with reverse flow at the trailing edge. A blend of two
+  polars keeps the flagged intervals of its inputs and does not widen them.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,

@@ -367,7 +367,13 @@ def blend_tabulated(
         (:attr:`ventorum.core.datatypes.TabulatedAirfoil.two_solution_rating`)
         at a grid point is the worst rating of the input polars that have a
         weight above 0 there (None when neither has one), so a polar with a
-        zero weight does not mark the blend.
+        zero weight does not mark the blend. At a grid point that is a knot
+        of an input polar, that input gives the rating of the knot itself.
+        At a grid point inside an interval of an input polar, that input
+        gives the worst rating of its PCHIP stencil there
+        (:meth:`ventorum.core.datatypes.TabulatedAirfoil.two_solution_rating_at`),
+        because the blend value there uses those knots. A read of the blend
+        thus widens a flag once, as a direct read of an input does.
     """
     _finite_value("weight [-]", weight)
     if not 0.0 <= weight <= 1.0:
@@ -420,14 +426,24 @@ def blend_tabulated(
                 bridged |= np.atleast_1d(af.in_gap(mid))
 
     # The same rule for the two-solution rating: a grid point keeps the worst
-    # rating of the input polars that have a weight there.
+    # rating of the input polars that have a weight there. At a grid point that
+    # is a knot of an input, the input value uses that knot only, so the input
+    # gives the rating of that knot. At a grid point inside an interval of an
+    # input, the PCHIP value uses the knots of the stencil there, so the input
+    # gives the worst rating of that stencil. A read of the blend thus widens a
+    # flag once, as a direct read of the input does.
     ratings = np.full(alpha_common.size, None, dtype=object)
     if alpha_common.size:
-        for af, wk in ((af1, 1.0 - w), (af2, w)):
+        for af, wk, knots in ((af1, 1.0 - w, alpha1), (af2, w, alpha2)):
             if wk <= 0.0 or af.two_solution_rating is None:
                 continue
             at = np.atleast_1d(af.two_solution_rating_at(alpha_common))
+            flagged = af.two_solution_angles()
+            own = {} if flagged is None else dict(zip(flagged[0].tolist(), flagged[1].tolist()))
+            on_knot = np.isin(alpha_common, knots)
             for i, value in enumerate(at):
+                if on_knot[i]:
+                    value = own.get(float(alpha_common[i]))
                 if value is None:
                     continue
                 if ratings[i] is None or (TRUST_RATING_ORDER.index(value)
