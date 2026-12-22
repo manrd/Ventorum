@@ -328,6 +328,16 @@ has no lift of the body for it. The body then gets the component of $F$ in
 the lift direction and the moment $M$, with $K=1$. This force is a part of
 $C_L$. It is not in the span loads or in the span efficiency.
 
+A fin or a pylon can hold such a surface and pass through the body. The
+covered strips of a vertical surface have no lateral width, so they do not
+carry the lift of the body. Thus a tail plane on a fin and a wing on a pylon
+clear the body, although the lattice joins them to a surface in the body.
+Here a surface is vertical if its inclination from the lateral direction of
+the body is 60 deg or more. At about this inclination, the force of the
+outer panels of a gull wing on the body changes from up (a wing beside the
+body) to down (a wing above the body). A fin in the plane of the body axis
+gives no upwash on the axis, so it adds no load.
+
 #### Ground effect and lateral flow
 
 With a ground plane, the upwash contains the field of the images of all

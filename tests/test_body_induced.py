@@ -495,6 +495,124 @@ def test_surface_that_clears_the_body(height, force, moment):
     assert (rows.moment + 0.175 * rows.force) @ gamma / lift == pytest.approx(moment, abs=2e-4)
 
 
+# --- fins and pylons ----------------------------------------------------------
+
+
+def _upright(name, height, chord, position, sweep=0.0, dihedral=np.pi / 2):
+    """Return a fin or a pylon with the leading edge of its root at *position* [m]."""
+    return _wing(height, chord, name=name, sweep_le=sweep, dihedral=dihedral, is_symmetric=False,
+                 position=np.array(position, dtype=float))
+
+
+def _gull_wing(dihedral, inner=0.7):
+    """Return a wing with an inner panel of this length [m] and dihedral [rad] from the plane of symmetry."""
+    y, z = inner * np.cos(dihedral), inner * np.sin(dihedral)
+    outer = _wing(3.0 - y, name="Outer", position=np.array([0.0, y, z]), is_symmetric=False)
+    return [_wing(inner, name="Inner", dihedral=dihedral), outer, outer.mirrored()]
+
+
+@pytest.mark.parametrize("angle, carries", [(0.0, True), (30.0, True), (59.0, True), (60.0, False), (80.0, False)])
+def test_steep_panels_do_not_carry_the_lift_of_the_body(angle, carries):
+    """The panels of a gull wing are one surface. An inner panel of 60 deg or more is a pylon."""
+    lattice = make_solver("vlm").build(vt.Aircraft(surfaces=_gull_wing(np.radians(angle))), _settings(8, 2),
+                                       vt.FlightCondition())
+    assert len(set(lattice.strip_core_group)) == 1
+    outer = _outer(_spheroid(0.5, 0.25), lattice, [True, False, False])
+    np.testing.assert_array_equal(outer.carries, [carries, False, False])
+    surface = lattice.strip_surface[lattice.panel_strip]
+    np.testing.assert_array_equal(outer.clears, (surface > 0) & (not carries))
+
+
+@pytest.mark.parametrize("radius", [0.3, 0.5, 0.9])
+def test_force_of_the_outer_panels_changes_its_sign_with_the_dihedral(radius):
+    """This is the reason for the limit between a panel of a wing and a pylon.
+
+    Beside the body, the outer panels lift the body, and the covered strips
+    of the inner panel carry this lift. Above the body, they push it down.
+    """
+    force = []
+    for angle in (0.0, 40.0, 80.0, 89.0):
+        lattice, gamma = _solve(_gull_wing(np.radians(angle), 1.4 * radius), _settings(12, 4))
+        rows = induced.direct_rows(_outer(_spheroid(radius, 0.25), lattice, [False] * 3))
+        panels = lattice.strip_surface[lattice.panel_strip] > 0
+        force.append(rows.force[panels] @ gamma[panels])
+    assert force[0] > force[1] > 0.0 > force[2] > force[3]
+
+
+def _held_surfaces(layout):
+    """Return a body, the lifting surfaces, and the fin or the pylon that holds one of them.
+
+    The chords are equal at each joint, so the lattice joins the surfaces.
+    """
+    if layout.startswith("T-tail"):
+        sweep, (x, z) = 0.35, (3.6, 1.2)
+        tail = _wing(1.1, 0.6, name="Tail", position=np.array([x + z * np.tan(sweep), 0.0, z]))
+        if layout == "T-tail":
+            return _spheroid(0.5, 0.75), [_wing(), tail], [_upright("Fin", z, 0.6, [x, 0.0, 0.0], sweep)]
+        tail.is_symmetric = False
+        fins = [_upright("Low fin", 0.7, 0.6, [x, 0.0, 0.0], sweep),
+                _upright("High fin", 0.5, 0.6, [x + 0.7 * np.tan(sweep), 0.0, 0.7], sweep)]
+        return _spheroid(0.5, 0.75), [_wing(), tail, tail.mirrored()], fins
+    height = 1.3 * 0.9
+    pylon = _upright("Pylon", height, 1.0, [0.0, 0.0, 0.0])
+    if layout == "wing on a pylon":
+        return _spheroid(0.9, 0.25), [_wing(height=height)], [pylon]
+    outer = _wing(1.5, height=height, name="Outer", is_symmetric=False)
+    outer.position[1] = 1.5
+    return _spheroid(0.9, 0.25), [_wing(1.5, height=height), outer, outer.mirrored()], [pylon]
+
+
+@pytest.mark.parametrize("layout", ["T-tail", "T-tail of two halves", "wing on a pylon", "wing of three panels"])
+@pytest.mark.parametrize("condition", [{}, dict(q=0.2, h=1.5)])
+def test_fin_or_pylon_without_circulation_changes_nothing(layout, condition):
+    """A tail plane on a fin and a wing on a pylon clear the body, as without the fin or the pylon."""
+    body, surfaces, holders = _held_surfaces(layout)
+    case, results = vt.FlightCondition(alpha=0.05, **condition), []
+    for extra in ([], holders):
+        aircraft = _aircraft(surfaces=surfaces + extra, bodies=[body])
+        results.append(vt.analyze(aircraft, case, _settings(10, 4)))
+    free, held = results
+    groups = [len(set(result.details["lattice"].strip_core_group)) for result in results]
+    assert groups[0] == groups[1]
+    for key in ("CL", "Cm"):
+        assert getattr(held.totals, key) == pytest.approx(getattr(free.totals, key), rel=1e-9)
+    first, second = (result.details["body_induced_loads"][0] for result in results)
+    assert first.CL < 0.0
+    np.testing.assert_allclose([second.CL, second.Cm], [first.CL, first.Cm], rtol=1e-9)
+    # A fin in the plane of the body axis gives no load, so it needs no note.
+    assert _load_notes(held) == _load_notes(free)
+
+
+def _load_notes(result):
+    """Return the trust notes on the load in the field of the surfaces."""
+    return [note for note in result.totals.trust.warnings if note.startswith("Body load in the field of the surfaces")]
+
+
+def test_fin_with_a_small_inclination_changes_little():
+    """A fin with a dihedral of 1.57 rad is vertical too: the body keeps the force from the tail plane."""
+    body, surfaces, (fin,) = _held_surfaces("T-tail")
+    fin.dihedral = 1.57
+    free, held = (vt.analyze(_aircraft(surfaces=surfaces + extra, bodies=[body]), vt.FlightCondition(alpha=0.05),
+                             _settings(10, 4)) for extra in ([], [fin]))
+    first, second = (result.details["body_induced_loads"][0] for result in (free, held))
+    np.testing.assert_allclose([second.CL, second.Cm], [first.CL, first.Cm], rtol=1e-4)
+    assert _load_notes(held) == _load_notes(free)
+
+
+def test_left_fin_does_not_need_a_mirror_copy():
+    """A left fin with its own position has the rows of the mirror copy of the right fin."""
+    right = _upright("Right", 1.0, 0.8, [1.0, 0.2, 0.0], 0.3)
+    left, rows = _upright("Left", 1.0, 0.8, [1.0, -0.2, 0.0], 0.3), []
+    for other in (right.mirrored(), left):
+        lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[right, other]), _settings(8, 2), vt.FlightCondition())
+        outer = _outer(_spheroid(0.5, 0.25), lattice, [True, True])
+        assert not outer.carries.any() and np.all(outer.junction[..., 2] < 1.0)
+        moment = induced.direct_rows(outer).moment
+        rows.append([np.sort(np.abs(moment[lattice.strip_surface[lattice.panel_strip] == k])) for k in (0, 1)])
+    np.testing.assert_allclose(rows[0][1], rows[0][0], rtol=1e-9)
+    np.testing.assert_allclose(rows[1], rows[0], rtol=1e-9)
+
+
 # --- ground ------------------------------------------------------------------
 
 #: Radius [m], station of the body centre [m], height [m] and K M(P) [1/rad].
@@ -823,6 +941,19 @@ def test_notes_name_each_value_outside_the_comparison():
     # Bodies with the same name give one note.
     notes, _ = _field_notes(_aircraft(bodies=[replace(body, name="Pod") for body in twins]))
     assert len(notes) == 1
+
+
+def test_pylons_do_not_change_the_notes():
+    """A wing on a fuselage above two pods is on one body only, also when pylons join the pods to the wing."""
+    pod = SlenderBody([-0.4, 0.4, 1.4, 2.4], [0.0, 0.4, 0.4, 0.0], [0.0, 0.4, 0.4, 0.0], name="Pod",
+                      position=[0.0, 1.5, -0.5])
+    pylon = _upright("Pylon", 0.5, 1.0, [0.0, 1.5, -0.5])
+    bodies, settings, notes = [_spheroid(0.5, 0.25), pod, pod.mirrored()], replace(_settings(8, 3), spacing="uniform"), []
+    for pylons in ([], [pylon, pylon.mirrored()]):
+        result = vt.analyze(_aircraft(surfaces=[_wing(), *pylons], bodies=bodies), vt.FlightCondition(alpha=0.03), settings)
+        assert len(set(result.details["lattice"].strip_core_group)) == 1
+        notes.append([note for note in result.details["notes"] if "field of the surfaces" in note])
+    assert notes[0] == notes[1] and "more than one body" not in " ".join(notes[0])
 
 
 def test_notes_of_clear_surfaces_sideslip_and_ground():

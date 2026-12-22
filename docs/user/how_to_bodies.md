@@ -86,7 +86,8 @@ input order:
   body. A surface that clears the body, such as a T-tail or a wing above the
   body, also gives a force along the lift direction. This force is a part of
   `CL`, and it is negative for a surface with positive lift above or below
-  the body.
+  the body. A fin or a pylon that holds the surface and passes through the
+  body does not change this.
 
 Each entry is a `BodyLoads` record. Its `force` [N] and `moment` [N m] use
 geometry axes. The moment is about the solver reference point. The

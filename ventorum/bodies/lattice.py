@@ -279,28 +279,30 @@ class _SurfaceField:
     def facts(self, main: int) -> list[dict]:
         """Return the geometry of each body for :func:`ventorum.core.trust.body_field_notes`.
 
-        *main* is the index of the main wing.
+        *main* is the index of the main wing. A fin in the plane of the body
+        axis gives no load, so its junction is not a part of the facts.
         """
         if main in self._facts:
             return self._facts[main]
         group = self.vortices.group
-        shared = [np.count_nonzero(self.crosses[:, group == g].any(axis=1)) > 1 for g in group]
+        carries = np.array([outer.carries for outer in self.outer])
+        shared = [np.count_nonzero(carries[:, group == g].any(axis=1)) > 1 for g in group]
         facts = []
         for body, outer, crosses in zip(self.bodies, self.outer, self.crosses, strict=True):
             junctions = []
-            for k in np.flatnonzero(crosses):
+            for k in np.flatnonzero(crosses & ~outer.central):
                 sides = [Junction(*side) for side in outer.junction[k]]
                 side = max(sides, key=lambda junction: junction.ratio)
                 middle = side.station + 0.25 * side.chord
                 junctions.append(dict(
-                    surface=self.names[k], main=bool(group[k] == group[main]), radius=side.ratio,
+                    surface=self.names[k], main=bool(outer.carries[k] and group[k] == group[main]), radius=side.ratio,
                     height=max(abs(junction.height) for junction in sides), chord=side.chord,
                     nose=middle - body.x[0], tail=body.x[-1] - middle,
                     ahead=(side.station - body.x[0]) / body.length, partial=bool(outer.partial[k])))
             facts.append(dict(
                 fineness=body.fineness(), section=float(np.max(body.height) / np.max(body.width)),
                 junctions=junctions, clears=bool(outer.clears.any()),
-                shared=any(shared[k] for k in np.flatnonzero(crosses)),
+                shared=any(shared[k] for k in np.flatnonzero(outer.carries)),
                 beside=bool(body.position[1] or body.roll or body.yaw),
                 open_end=body.separation_x is not None or bool(np.any(body.area(body.x[[0, -1]]) > 0.0))))
         self._facts[main] = facts

@@ -64,6 +64,16 @@ _SEARCH = np.linspace(0.0, 1.0, 33)
 #: changes the field by the square of the inverse, which is below round-off.
 _RAY_LENGTH = 1.0e9
 
+#: Least inclination [deg] of a vertical surface, such as a fin or a pylon, from
+#: the lateral direction of a body. At about this inclination, the force of the
+#: outer panels of a gull wing on the body changes from up to down: the wing is
+#: then above the body, not beside it (tests/test_body_induced.py).
+_VERTICAL_DEG = 60.0
+
+#: Largest distance [body lengths] from the plane of the body axis of a surface
+#: that is in this plane. A fin with a dihedral of 1.57 rad is in the plane.
+_CENTRAL = 1.0e-3
+
 _LEFT, _RIGHT = 0, 1
 
 
@@ -394,6 +404,12 @@ class OuterVortices:
     partial : numpy.ndarray
         True for a surface that crosses with a part of its chordwise rows:
         an end of the body is inside its chord. Shape (n_surfaces,).
+    carries : numpy.ndarray
+        True for a surface that crosses the body and is not vertical. Its
+        covered strips carry the lift of the body. Shape (n_surfaces,).
+    central : numpy.ndarray
+        True for a surface in the plane of the body axis, such as a fin. It
+        gives no load. Shape (n_surfaces,).
     """
 
     body: SlenderBody
@@ -417,6 +433,8 @@ class OuterVortices:
     carried: np.ndarray
     junction: np.ndarray
     partial: np.ndarray
+    carries: np.ndarray
+    central: np.ndarray
 
 
 class Junction(NamedTuple):
@@ -487,9 +505,11 @@ def _junction(body, up, line, chord, cut, extent) -> tuple[Junction, Junction]:
     half width of the full section at P to the semi-span of the surface.
     *extent* is the lateral extent [m] of the two sides with the joined
     surfaces: a wing with a break has the semi-span of the complete wing. A
-    side without a point P takes the values of the other side. If the line
-    does not enter the body, P is in the plane of the body axis, the section
-    there has no width and K is one.
+    side without a point P takes the values of the other side, and a side
+    without a span takes the span of the other side: a fin beside the plane
+    of the body axis has one side only. If the line does not enter the body,
+    P is in the plane of the body axis, the section there has no width and K
+    is one.
     """
     lateral, upward = _lateral(body, up, line)
     inside = np.flatnonzero(cut[:, 0] < cut[:, 1])
@@ -504,6 +524,7 @@ def _junction(body, up, line, chord, cut, extent) -> tuple[Junction, Junction]:
     found = np.array([k[0] + t[0] > 0.0, k[1] + t[1] < len(line) - 1])
     a, b = _section(body, station)[:2]
     span = np.maximum(_spans(lateral, upward), extent)
+    span = np.where(span > 0.0, span, span[::-1])
     ratio = np.hypot(up[2] * a, up[1] * b) / (np.mean(span[found]) if found.any() else np.inf)
     level = height / np.hypot(up[1] * a, up[2] * b)
     sides = [Junction(interference_factors(min(float(tau), 0.999))[0], float(x), float(tau), float(z), float(c))
@@ -537,7 +558,10 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
 
     The surfaces of one join group are one surface: the outer panels of a
     wing with a break, or a winglet, use the gain and the moment station of
-    the part that crosses the body.
+    the part that crosses the body. This does not apply to the surfaces on a
+    vertical surface: the covered strips of a fin or a pylon have no lateral
+    width, so they do not carry the lift of the body. A tail plane on a fin
+    and a wing on a pylon clear the body.
 
     Parameters
     ----------
@@ -575,17 +599,21 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
     # One gain and one moment station per surface and side.
     junction = np.full((n_surfaces, 2, len(Junction._fields)), np.nan)
     gains, stations = np.ones((n_surfaces, 2)), np.zeros((n_surfaces, 2))
-    lateral = [_lateral(body, up, line)[0] for line in lines]
+    lateral, upward = zip(*(_lateral(body, up, line) for line in lines))
     extent = np.maximum([[-np.min(h), np.max(h)] for h in lateral], 0.0)
+    central = np.max(extent, axis=1) <= _CENTRAL * body.length
+    width, rise = (np.array([np.abs(np.diff(h)).sum() for h in side]) for side in (lateral, upward))
+    carries = crosses & (rise < math.tan(math.radians(_VERTICAL_DEG)) * (1.0 - 1e-9) * width)
     for k, part in zip(crossing, parts):
         junction[k] = _junction(body, up, lines[k], vortices.chord[k], part,
                                 np.max(extent[group == group[k]], axis=0))
         gains[k], stations[k] = junction[k, :, 0], junction[k, :, 1]
-    clears = ~np.isin(group, group[crosses])
-    for k in np.flatnonzero(~crosses & ~clears):
-        members = np.flatnonzero(crosses & (group == group[k]))
+    joined = ~crosses & np.isin(group, group[carries])
+    for k in np.flatnonzero(joined):
+        members = np.flatnonzero(carries & (group == group[k]))
         main = members[np.argmax(extent[members].sum(axis=1))]
         gains[k], stations[k] = gains[main], stations[main]
+    clears = ~(crosses | joined | central)
 
     whole = cut[:, 0] > cut[:, 1]
     covered = np.flatnonzero(~whole)
@@ -620,6 +648,7 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
         gain=np.concatenate((gains[surface, side], gains[surface[right], _RIGHT])),
         station=np.concatenate((stations[surface, side], stations[surface[right], _RIGHT])), carried=carried,
         junction=junction, partial=crosses & free.reshape(n_surfaces, rows).any(axis=1),
+        carries=carries, central=central,
     )
 
 

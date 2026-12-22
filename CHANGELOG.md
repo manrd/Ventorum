@@ -674,7 +674,8 @@ a minor version can change a public interface.
   `Cm`: the lift, the side force, the drag, the span loads, the circulation
   and the lateral moments keep every bit. A surface that clears a body, such
   as a T-tail, also gives the body a force along the lift direction, so `CL`
-  changes too.
+  changes too. This is also true if the surface is on a fin or a pylon that
+  passes through the body.
   The neutral point, the trim, the ground sweeps and all derivatives of `Cm`
   of an aircraft with bodies change. The load is always on and has no
   setting. `details["body_induced_loads"]` has one record per body, and the

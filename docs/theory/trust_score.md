@@ -355,6 +355,9 @@ slope. More notes come only when they apply:
 | Surface that clears a body | The comparison has only plain wings and a plain tail above a round body. The note gives the range of the height. |
 | Vertical part only | With sideslip, a roll rate or a yaw rate: the side force, the rolling moment and the yawing moment of the bodies do not contain the field of the surfaces. |
 
+A fin in the plane of the body axis gives no load on the body, so no note
+names it.
+
 `validation/body_field.py` measures the errors of all layouts, and
 `tests/test_body_field_validation.py` checks that each limit is inside the
 range of the layouts.
