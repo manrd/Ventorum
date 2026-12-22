@@ -2832,7 +2832,7 @@ def mesh_aircraft(
     return combined
 
 
-def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
+def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> dict:
     """Raise InputError when a lifting surface touches a body or two bodies touch.
 
     The components of *mesh* are the surfaces of the aircraft first and the
@@ -2849,6 +2849,14 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
     aircraft : Aircraft
         Aircraft that gives the names of the components.
 
+    Returns
+    -------
+    dict
+        The contact report of :func:`check_contact`, with the key
+        ``min_surface_body_gap_ratio``: the smallest gap over the local panel
+        size [-] between a lifting surface and a body (inf when there is no
+        such pair).
+
     Raises
     ------
     InputError
@@ -2859,6 +2867,12 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
 
     info = check_contact(mesh)
     n_surf = len(aircraft.surfaces)
+    surface_body = [
+        float(ratio)
+        for (first, second), ratio in info.get("pair_min_gap_ratio", {}).items()
+        if (first < n_surf <= second) or (second < n_surf <= first)
+    ]
+    info["min_surface_body_gap_ratio"] = min(surface_body) if surface_body else float("inf")
     for first, second, count, gap, ratio in info["contact_pairs"]:
         if first < n_surf <= second:
             surf = aircraft.surfaces[first]
@@ -2888,6 +2902,7 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> None:
                 "Two closed bodies in contact make the influence matrix nearly singular; move the "
                 "bodies apart."
             )
+    return info
 
 
 def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
@@ -4216,6 +4231,9 @@ def check_contact(mesh: PanelMesh, gap_fraction: float | None = None, n_near: in
         component (inf with one component).
         min_gap_ratio : smallest gap over the local panel size [-] (inf
         with one component).
+        pair_min_gap_ratio : dict that maps each ordered pair of component
+        indices (a, b) to the smallest gap over the local panel size [-]
+        from a panel of a to the surface of b.
     """
     from scipy.spatial import cKDTree
 
@@ -4226,7 +4244,10 @@ def check_contact(mesh: PanelMesh, gap_fraction: float | None = None, n_near: in
     comp_raw = np.asarray(mesh.component).reshape(-1)
     comp_of = comp_raw.astype(np.int64) if comp_raw.shape[0] == n_p else np.zeros(n_p, dtype=np.int64)
     comp_ids = sorted({int(c) for c in comp_of})
-    result = {"n_contact_panels": 0, "contact_pairs": [], "min_gap": float("inf"), "min_gap_ratio": float("inf")}
+    result = {
+        "n_contact_panels": 0, "contact_pairs": [], "min_gap": float("inf"),
+        "min_gap_ratio": float("inf"), "pair_min_gap_ratio": {},
+    }
     if len(comp_ids) < 2:
         return result
     half = bool(mesh.half)
@@ -4283,6 +4304,7 @@ def check_contact(mesh: PanelMesh, gap_fraction: float | None = None, n_near: in
                     hit |= np.any(np.isin(panels[da["idx"]], da["node_ids"][node_in]), axis=1)
             result["min_gap"] = min(result["min_gap"], float(np.min(gap)))
             result["min_gap_ratio"] = min(result["min_gap_ratio"], float(np.min(ratio)))
+            result["pair_min_gap_ratio"][(int(a), int(b))] = float(np.min(ratio))
             if np.any(hit):
                 flagged[da["idx"][hit]] = True
                 result["contact_pairs"].append(

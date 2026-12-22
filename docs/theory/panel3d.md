@@ -518,7 +518,7 @@ The builder lays rings of nodes at axial stations and joins neighbour rings with
 
 ### Closure of the ends
 
-A pointed end (zero width and height at the end station) is closed by a sequence of rings with geometric size fractions that follow the body shape, and a flat disk of triangles closes the smallest ring. A pole fan is not used: at a pole every triangle has two corners at the same node and zero-length edges, and the measured Morino system of such a mesh is singular (study of the thick body in the 3D panel method). The disk is 1/16 of the end ring size. The flat closure panels at a pointed end are the local accuracy limit of the mesh: the surface $C_p$ RMS of the tip region falls only slowly with refinement (a flat-panel closure at a pointed end), so the total $C_p$ RMS can be non-monotone on coarse meshes. The middle-body $C_p$ RMS falls over three meshes (a convergence check in `tests/test_panel3d_body_mesh.py`). A blunt end (positive section at the last station) is closed by a flat base disk at that station. The lateral panels carry the kind "body" and the disks the kind "base". No body edge is a lifting trailing edge: the wake edges are an explicit input and the body has none. The surface gradient cuts at the flat ends, where the kind changes.
+A pointed end (zero width and height at the end station) is closed by a sequence of rings with geometric size fractions that follow the body shape, and a flat disk of triangles closes the smallest ring. A pole fan is not used; this is a choice of the mesher, not a limit of the method. A pole fan whose panels have a positive area gives a regular system (a spheroid meshed with pole fans gives zero lift to round-off and a Munk moment that converges with the mesh). A mesh with zero-area panels at a pole, for example a ring of zero radius fanned to the pole, makes any panel system singular. The disk is 1/16 of the end ring size. The flat closure panels at a pointed end are the local accuracy limit of the mesh: the surface $C_p$ RMS of the tip region falls only slowly with refinement (a flat-panel closure at a pointed end), so the total $C_p$ RMS can be non-monotone on coarse meshes. The middle-body $C_p$ RMS falls over three meshes (a convergence check in `tests/test_panel3d_body_mesh.py`). A blunt end (positive section at the end station) is closed by a flat base disk at that station with $n_b$ rings at the radius fractions $\cos(\pi i / (2 n_b))$, $i = 0, \ldots, n_b - 1$, clustered at the rim, and a fan of triangles at the centre ($n_b$ is the larger of 8 and half of the axial base interval count, so `panel_body_n_rings` also sets it; `mesh_body` takes `n_base`). The surface gradient cuts the rim, so a single fan of triangles cannot carry a radial change of the doublet: its panels keep the stagnation pressure and give a false thrust of about $q S_b$ on the base area $S_b$. With the base rings the base-centre $C_p$ is near +1 at zero incidence and the ring $C_p$ falls toward the rim, where exact attached potential flow is singular: the speed grows like $d^{-1/3}$ at a 90 deg convex rim ($d$ the distance to the rim), and the pressure stays integrable. The thin rim ring keeps a $C_p$ near +1 on the measured meshes, also with a finer side mesh; its area is a small part of the base. Exact attached potential flow gives zero force on the closed body, and the force of the panel solve falls only slowly with the mesh, so the pressure force check of the trust score stays on. `tests/test_panel3d_body_mesh.py` checks the base-centre $C_p$, the fall of the ring $C_p$ to the ring next to the rim and the fall of the force over three meshes. The lateral panels carry the kind "body" and the disks the kind "base". No body edge is a lifting trailing edge: the wake edges are an explicit input and the body has none. The surface gradient cuts at the flat ends, where the kind changes.
 
 ### Half mesh and merge
 
@@ -541,26 +541,198 @@ wake and that body carry-over at a junction is not modelled. A body clear
 of every lifting surface has no junction, so no carry-over term is
 missing for it; a wing-body junction is refused before the solve.
 
-A body mesh may have at most 2000 panels (the full body mesh). A
-configuration with bodies that exceeds 8000 solved panels gets a trust
-warning, and a configuration with more than 10000 solved panels is refused
-with `InputError`. A body mesh below the default counts (32 axial base
-intervals by 32 circumferential panels) gets the trust warning of the
-factor `body_resolution`: the default counts keep the Munk moment error
-below 1 % for fineness 4 to 16. The mesh-error study includes the bodies at every
-level and adds a note that the body mesh keeps its default counts; a
-body-only configuration gets a note and no mesh refinement study.
+The solver reads the body mesh counts from
+`SolverSettings.panel_body_n_rings` (axial base intervals [-]) and
+`SolverSettings.panel_body_n_circ` (circumferential panels of a full ring
+[-]). None (the default) keeps the defaults of `mesh_body`: 32 axial base
+intervals by 32 circumferential panels. The default call and its mesh are
+unchanged. The solver cache key includes both counts. The settings refuse
+counts below a minimum with `InputError` (the numbers are below).
+
+A body mesh may have at most 2000 panels (the full body mesh). The refusal
+message names `panel_body_n_rings` and `panel_body_n_circ` and gives an
+example count with the full panel count it gives (a coarser mesh that fits
+the cap, never below the minimum counts). A configuration with bodies that
+exceeds 8000 solved panels gets a trust warning, and a configuration with
+more than 10000 solved panels is refused with `InputError`.
+
+The trust factor `body_resolution` grades each body mesh. The solver
+computes the enclosed volume of each body mesh (the half mesh holds half
+the volume) and its relative error against the exact volume of the body
+(`SlenderBody.volume`). The flat panels lie inside the curved surface, so
+the error is negative. The predicted Munk moment error of the mesh is the
+volume factor of the body profile times the absolute volume error, and the
+penalty is one minus the trust score of that predicted error, so the rating
+follows the error bands of the [trust score](trust_score.md). A predicted
+error of 2 % or more also gives the warning `Body mesh error` and the body
+mesh advice. `validation/panel3d_body_mesh.py --volume-table` measures the
+volume error and the Munk moment error of three spheroids (exact Lamb
+value) and of three linear bodies (a double cone, a cone-cylinder-cone hull
+and a pointed body with elliptic sections; Richardson value of the 40, 56
+and 80 meshes) from the minimum counts to 40 x 40. Each factor is the 90th
+percentile of the ratio of the two errors of its profile, the percentile of
+the factors of the calibrated error model, rounded up to 0.05; the script
+checks the constants of the trust rule. On a spheroid the volume error
+tracks the Munk moment error closely. A linear body has straight lines
+between its stations, so its mesh has the exact axial shape at any axial
+count: the volume error sees only the circumferential count, while the Munk
+moment error also falls with the axial count (most at a cylinder part with
+few rings). Its factor is therefore larger and conservative for a mesh with
+balanced counts. The tests in `tests/test_panel3d_body_mesh.py` check a
+spheroid of fineness 8: the default mesh keeps its Munk moment within 1 %
+of the exact Lamb value and its enclosed volume within 2 %, and the volume
+error falls over three meshes. `validation/panel3d_body_mesh.py` measures
+the spheroid range of the default mesh:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-mesh-default:start -->
+:end-before: <!-- body-mesh-default:end -->
+:::
+
+The penalty of the default body mesh, and its effect on a wing with bodies:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-mesh-penalty:start -->
+:end-before: <!-- body-mesh-penalty:end -->
+:::
+
+The numbers of the body trust rules come from the code:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-trust-rules:start -->
+:end-before: <!-- body-trust-rules:end -->
+:::
+
+The mesh-error study includes the bodies at every level with the counts of
+`panel_body_n_rings` and `panel_body_n_circ` (the defaults when None) and
+adds a note that the body mesh counts do not change; a body-only
+configuration gets a note and no mesh refinement study.
+
+A body-only result (no lifting surface) has no wing trust rules. The
+spanwise panel count warning, the calibrated wing error model, the
+chordwise lift bias, the chordwise panels-longer-than-gap rule, the
+Morino Kutta note, the near-field/far-field Trefftz lateral comparison and
+the sideslip penalty do not apply (the body incidence rule counts beta).
+The near-field pressure drag and far-field Trefftz induced drag comparison
+stays as the body pressure force check: a closed body without a wake has
+no pressure force in steady potential flow (d'Alembert's result). The
+check measures the force on q times the largest body section area, not on
+the reference area of the coefficients, so the check does not depend on
+`S_ref`. Above a warning level and a strong level it gives the factor
+`mesh_resolution` with a body-specific warning and the advice to refine
+the body mesh. `validation/panel3d_body_mesh.py --force-table` measures
+the force of pointed bodies alone (three spheroids, and a double cone, a
+cone-cylinder-cone hull and a pointed body with elliptic sections, each
+at three section sizes) from the minimum counts to 40 x 40 at alpha 0, 4
+and 8 deg. The spheroids and the fore-aft symmetric double cone have no
+force; the corner force of the other linear bodies (slope discontinuities
+at their inner stations) changes sign with the mesh and is largest on
+the thickest body. The warning level is above the largest measured force,
+so the measured bodies get no penalty at the measured counts, and the
+graded body mesh rule rates their mesh. Another count, or a body with a
+steeper nose or tail cone, can give a corner force above a level. The
+check then lowers the rating of a correct solution, and the rating can
+change between two similar meshes.
+The strong level is the warning level times the ratio of the two levels of
+the lifting-surface drag rule. The script derives and checks both levels
+(see the numbers of the body rules below). A body with a blunt end keeps
+its blunt end rule. The
+rating comes from the body rules: the body mesh resolution factor
+`body_resolution`, the pressure force check, the blunt end factor
+`body_blunt_end`, the body incidence rule and the panel validity rules
+`mesh_adequacy`. A body alone at any wing setting that does not change its
+body mesh keeps the same rating and notes.
+
+Three owner rules act on results with bodies (a body alone or a wing with
+bodies; a body with a blunt end is solved alone only):
+
+* Blunt end. A body end with a positive section is blunt: the body mesh
+  closes it with a flat nose or base disk (the same end test as the mesh
+  builder). The panel solve gives attached potential flow at the end. At
+  a base disk this gives no base drag and no base lift, while a real base
+  separates (base pressure coefficient about -0.1 for small bodies, from
+  the empirical relation of Hoerner 1965 as given by Diebler and Smith
+  2002). That base pressure applies to a base only. At a flat nose a real
+  flow separates at the sharp rim and reattaches on the body side behind
+  it (a separation bubble; Sigurdson 1986). The result includes the
+  attached-flow pressure on the nose disk and does not include the bubble,
+  its pressure change on the body side or its drag. The warning gives the
+  text of each end type. In exact attached flow the suction at the sharp
+  rim cancels the stagnation pressure of the disk; the panel solve
+  resolves that suction only slowly, so `CD_pressure`, `CL` and the
+  moments keep a spurious end force. A blunt body alone gets a warning and
+  the penalty of the factor `body_blunt_end`, which alone gives the rating
+  LOW. A blunt body together with a lifting surface is refused with
+  `InputError`: its end would also change the moment of the
+  configuration. Both are interim rules until a base-separation model
+  exists (and, for a flat nose, a separation model of the nose). The pressure force check reads the same
+  spurious force, so the two penalties do not add: `body_blunt_end` is its
+  penalty minus the `mesh_resolution` penalty, and at least 0.
+* Ground effect. A body alone in ground effect is at most MODERATE: the
+  factor `ground_proximity` is at least the strong ground effect penalty,
+  and a note gives the measured ground suction error of the default body
+  mesh. A wing with bodies in ground effect gets the note without the cap. `validation/panel3d_body_mesh.py --ground` solves a
+  spheroid alone (length 6 m, diameter 1 m) at two incidences and six gaps
+  with the body mesh counts 20, 28 and 40 and the default 32 x 32, and
+  compares the lift of the default mesh with the Richardson value of the
+  other three. The ground suction force of the default mesh is low; the
+  script checks the range in the note.
+* Incidence. The incidence of a body is the angle between its axis (nose to
+  tail) and the free stream, with alpha, beta and the body attitude. The
+  panel solve has no viscous cross-flow force: a real inclined body gets a
+  normal force from its separated cross flow that the potential-flow solve
+  does not give (Allen and Perkins 1951). The result gets a warning from
+  the first incidence limit; from the second the rating is one band lower,
+  and from the third it is also at most LOW. For the band step a HIGH or
+  MODERATE score goes to the lower limit of the next band; a lower score is
+  multiplied by 0.40/0.65 (the LOW limit over the MODERATE limit), so a LOW
+  score becomes UNRELIABLE and the band step does not make the score rise
+  with the incidence.
+  The factor `body_incidence` records the change.
+
+Every result with bodies adds the potential-flow
+limits note: the panel solve has no viscous cross-flow lift, its Munk
+moment is usually larger than the moment of a real body (afterbody
+separation), and a blunt base separates in real flow. The note also states
+that a closed body without a wake has no pressure force in steady potential
+flow (d'Alembert's paradox) and that a blunt base or a sharp edge gives a
+spurious force. The limits follow Munk (1924), Multhopp (1942), Allen and
+Perkins (1951) and Jorgensen (1977); see [Slender bodies](bodies.md).
+
+A wing and a body clear of it stay released. When the smallest surface-body
+gap is below the small-gap threshold of `ventorum.core.trust` in local
+panel sizes, the result gets a trust note (no penalty) that it depends on
+the mesh at this gap. The threshold comes from the mesh-pair spread measured
+by `validation/panel3d_body_gap.py`: the script solves the wing-body case
+on two mesh levels and tabulates the total lift coefficient change against
+the gap in local panel sizes. The script derives the threshold from a
+stated spread criterion and checks it:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-gap-threshold:start -->
+:end-before: <!-- body-gap-threshold:end -->
+:::
+
+The script also prints whether the measured spread is in the LOW band of
+the error table; the rating is lowered one band below the threshold only
+when it is, and here it is not, so the note adds no penalty. The rule stays
+on the total lift. The body component loads change more with the mesh at
+small gaps than the totals do, so the note also says that they change most
+and gives the body Cm change between the two wing meshes at the smallest
+measured gaps (the script derives and checks this range).
 
 In ground effect the body panels get the same method-of-images system as
 the lifting surfaces. The clearance of a body above the pitched ground
 plane uses the exact skin of the body (`ventorum.bodies.clearance.probe_gap`),
 not the inscribed panel mesh, and enters `details["h_min"]`; contact raises
-`GroundStrikeError` with the body name. The GPU backend solves the body
-cases with the same influence kernels as the lifting-surface panels.
+`GroundStrikeError` with the body name. For a body alone the ground
+proximity rule compares the clearance with the largest body diameter, not
+the body length (`h_min/D`). The GPU backend solves the body cases with the
+same influence kernels as the lifting-surface panels.
 
 ### Defaults and published sources
 
-The default counts (32 axial base intervals and 32 circumferential panels) keep the Munk moment of the spheroid within 1 % of the exact Lamb value for fineness 4 to 16 (checked by `tests/test_panel3d_body_mesh.py`), inside the body panel budget of the release.
+The default counts (32 axial base intervals and 32 circumferential panels) are inside the body panel budget of the release. The tests in `tests/test_panel3d_body_mesh.py` check a spheroid of fineness 8, and `validation/panel3d_body_mesh.py` measures the spheroid fineness range. `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ` change the body mesh counts; `None` keeps these defaults.
 
 Sources: Hess and Smith (1967) for quadrilateral panels on closed bodies; Lamb (1932, articles 105 and 114) for the exact spheroid pressure and inertia coefficients (used through `ventorum.reference.analytic3d`).
 
@@ -882,7 +1054,7 @@ $$\mathbf{x}' = \mathbf{x} - 2 (\mathbf{x} \cdot \hat{\mathbf{k}} - o) \hat{\mat
 
 The loop order of the reflected panel vertices is reversed to preserve an outward-pointing unit normal on the image body: $\hat{\mathbf{n}}' = \mathcal{R} \hat{\mathbf{n}}$.
 
-The default far-field kernel is a second-moment expansion about the panel centroid; in the tested cases it agreed with exact integration within about 0.03 % in lift and induced drag and about 0.1 % in the moment, in free air and in ground effect, also at fine spanwise meshes. In ground effect the largest differences are 0.0044 % in lift, 0.035 % in the moment and 0.0073 % in induced drag at h/c 0.2, and 0.029 %, 0.022 % and 0.031 % at h/c 0.1. Use `far_ratio=inf` for reference values.
+The default far-field kernel is a second-moment expansion about the panel centroid; in the tested cases it agreed with exact integration within about 0.03 % in lift and induced drag and about 0.1 % in the moment, in free air and in ground effect, also at fine spanwise meshes. In ground effect the largest differences are 0.0044 % in lift, 0.035 % in the moment and 0.0073 % in induced drag at h/c 0.2, and 0.029 %, 0.022 % and 0.031 % at h/c 0.1. Use `far_ratio=inf` for reference values. The trust note that quotes these figures is for lifting-surface results; its figures are lifting-surface figures, so a body-alone result does not get it.
 
 ### Boundary Condition and Mirror Signs
 
@@ -1155,3 +1327,6 @@ The solve returns a standard `SolverResult`:
 13. Moller, T. and Trumbore, B., 1997, "Fast, minimum storage ray-triangle intersection", Journal of Graphics Tools, Vol. 2, No. 1, pp. 21-28 (segment-triangle test of the self-intersection check).
 14. Bose, N., 1994, [Explicit Kutta condition for an unsteady two-dimensional constant potential panel method](https://doi.org/10.2514/3.12097), AIAA Journal, Vol. 32, No. 5, pp. 1078-1080.
 15. Chouliaras, S. P., Kaklis, P. D., Kostas, K. V., Ginnis, A. I. and Politis, C. G., 2021, [An Isogeometric Boundary Element Method for 3D lifting flows using T-splines](https://doi.org/10.1016/j.cma.2020.113556), Computer Methods in Applied Mechanics and Engineering, Vol. 373, article 113556 (tip singularity, section 4.2 not verified).
+16. Hoerner, S. F., 1965, "Fluid-Dynamic Drag", published by the author (empirical base drag of bodies with a blunt base).
+17. Diebler, C. and Smith, M., 2002, [A Ground-Based Research Vehicle for Base Studies at Subsonic Speeds](https://ntrs.nasa.gov/citations/20030003914), NASA/TM-2002-210737 (Hoerner's base drag relations and their range).
+18. Sigurdson, L. W., 1986, [The Structure and Control of a Turbulent Reattaching Flow](https://doi.org/10.7907/prfm-x404), PhD thesis, California Institute of Technology (the separation bubble behind the sharp-edged blunt face of a circular cylinder in axial flow).
