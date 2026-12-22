@@ -262,6 +262,44 @@ def test_lattice_device_memory_fallback_adds_the_note(monkeypatch, solver_name, 
     np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
 
 
+@pytest.mark.parametrize("bodies", [False, True])
+@pytest.mark.parametrize("solver_name", ["vlm", "linear", "nonlinear"])
+def test_ground_sweep_device_memory_fallback_adds_the_note_to_each_case(monkeypatch, solver_name, bodies):
+    """Each case of a ground sweep that falls back has the note once, also with a slender body (CPU test).
+
+    A sweep with a body in ground effect solves its cases one by one on the
+    CPU, on another branch than the batch of the lifting surfaces alone.
+    """
+    from ventorum.bodies import SlenderBody
+    from ventorum.gpu import pipeline
+    from ventorum.ground_effect import GroundEffectSweep
+
+    def short(*args, **kwargs):
+        raise memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+
+    monkeypatch.setattr(pipeline, "_solve_group", short)
+    _gpu_dispatch(monkeypatch)
+    body = SlenderBody(x=[-2.0, 0.0, 2.0], width=[0.0, 0.3, 0.0], height=[0.0, 0.3, 0.0], name="Hull")
+    aircraft = vt.Aircraft(surfaces=[vt.LiftingSurface(n_panels=6)], bodies=[body] if bodies else [])
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, n_chord=1, max_iterations=30)
+
+    def run():
+        sweep = GroundEffectSweep(aircraft, settings=settings, backend="serial")
+        return sweep.run_sweep([4.0, 6.0], [2.0, 4.0], compute_strike_limit=False).results
+
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        results = run()
+    assert len(results) == 4
+    note = memory.device_memory_note(_short_reason())
+    for case in results:
+        assert case.solver_result.details["dispatch"]["reason"] == _short_reason()
+        assert _memory_note(case.solver_result) == note
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    for case, cpu in zip(results, run(), strict=True):
+        assert case.CL == cpu.CL
+        assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in cpu.solver_result.details["notes"])
+
+
 def test_panel_device_memory_fallback_adds_the_note(monkeypatch):
     """A device-memory fallback of the 3D panel solve adds the result note with the device reason (CPU test).
 

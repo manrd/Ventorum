@@ -326,6 +326,18 @@ def test_pressure_march(cuda, precision, section, start, monkeypatch):
         _roundoff(getattr(result, key), getattr(expected, key), scale_floor=1.0)
 
 
+def _memory_notes(result):
+    """Return the number of device-memory notes; check that the notes, trust notes and trust warnings agree."""
+    from ventorum.gpu import memory
+
+    notes = [n for n in result.notes if n.startswith(memory.NOTE_DEVICE_MEMORY)]
+    assert [n for n in result.trust_notes if n.startswith(memory.NOTE_DEVICE_MEMORY)] == notes
+    assert [w for w in result.trust.warnings if w.startswith(memory.NOTE_DEVICE_MEMORY)] == notes
+    for note in notes:
+        assert "gpu: device memory short (The CUDA panel march for the system and wake" in note
+    return len(notes)
+
+
 def test_device_memory_fallback(cuda, monkeypatch):
     """A short device memory falls back to the CPU with a warning (owner decision)."""
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda *args: 1)
@@ -333,14 +345,7 @@ def test_device_memory_fallback(cuda, monkeypatch):
         result = vt.time_response(_wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03),
                                   _settings(), n_steps=3)
     assert (result.device, result.precision) == ("cpu", "float64")
-    from ventorum.gpu import memory
-
-    # One note with the device reason, in the notes, the trust notes and the trust warnings.
-    notes = [n for n in result.notes if n.startswith(memory.NOTE_DEVICE_MEMORY)]
-    assert len(notes) == 1 and "gpu: device memory short (" in notes[0]
-    assert "The CUDA panel march for the system and wake" in notes[0]
-    assert [n for n in result.trust_notes if n.startswith(memory.NOTE_DEVICE_MEMORY)] == notes
-    assert [w for w in result.trust.warnings if w.startswith(memory.NOTE_DEVICE_MEMORY)] == notes
+    assert _memory_notes(result) == 1
 
 
 def test_body_without_wake(cuda):
@@ -509,6 +514,8 @@ def test_auto_device_memory_fallback(cuda, monkeypatch, case):
         forced = run(ac, cond, _settings("gpu"), **kw)
     assert (forced.device, forced.precision) == ("cpu", "float64")
     np.testing.assert_array_equal(forced.CL, reference.CL)
+    # The fallback note is there once, also for the two histories of an indicial pair.
+    assert [_memory_notes(r) for r in (result, forced, reference)] == [1, 1, 0]
 
 
 def test_indicial_mean_memory_fallback(cuda, monkeypatch):
@@ -536,6 +543,8 @@ def test_indicial_mean_memory_fallback(cuda, monkeypatch):
     assert r.device == "cpu" and any("MiB" in s for s in r.notes)
     ref = vt.indicial_response(ac, cond, _settings("numba"), **kw)
     np.testing.assert_array_equal(r.CL, ref.CL)
+    # The first history runs again on the CPU because of the second one: one note.
+    assert [_memory_notes(r), _memory_notes(ref)] == [1, 0]
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
