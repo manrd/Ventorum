@@ -405,6 +405,16 @@ float64 and 1e-4 when it is float32; the result note names the precision and the
 device of the production solve. A float32 GPU gradient agrees with the CPU float64
 gradient at the float32 level.
 
+The production coupling solve keeps its precision, and the V1 gradient step runs in
+float64 for three reasons. The gradient step takes the derivatives of the section
+relation and of the correction column from central differences of the production
+functions. In float32 these differences have a relative error of about 1e-4 to 1e-3.
+An optimizer needs derivatives that agree with the function that it computes. In
+float64 a check against central differences of the coupling solve reaches 1e-8
+relative, so it finds small defects of the adjoint. The script
+`validation/v1_gradient_cost.py` in the source repository measures the time of the
+float64 gradient step against the time of the production solve.
+
 `check_gradients` with `coupling="v1"` solves its finite differences in the
 production precision, so its default tolerance follows the production solve:
 `rtol=1e-6` for a float64 production solve and `rtol=1e-2` (`RTOL_V1_FLOAT32`) for
