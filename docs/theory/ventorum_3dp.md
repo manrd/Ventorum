@@ -893,7 +893,7 @@ $$
 \mathbf M_{\rm FK}=(\mathbf r_c-\mathbf r_p)\times\mathbf F_{\rm FK}.
 $$
 
-The force is the density times the displaced mass times the gust
+The force is the density times the displaced volume times the gust
 acceleration, and it acts at the volume centroid. With
 $q=\tfrac12\rho V_\infty^2$ and the reference area $S$ [m$^2$] it gives
 $C_{L,\rm FK}=2\,(\mathcal V/S)\,({\rm d}w_g/{\rm d}t)/V_\infty^2
@@ -919,10 +919,12 @@ gust field the march checks whether its samples (the panel centroids and
 the pivot) agree (relative limit $10^{-12}$ of the speed) at every time
 level used by the backward difference and inside every step between
 those levels. Inside a step it evaluates the field at the samples of the
-current level at intermediate times, spaced so that the stream moves
-less than the extent of the samples along the free stream between two
-evaluations. A front that convects with the stream thus cannot cross
-every sample inside one step unseen. If the samples do not agree, the
+current level at intermediate times, spaced so that the stream or the
+gust front (whichever is faster) moves less than the extent of the
+samples along the free stream between two evaluations. A front of a gust
+of this package thus cannot cross every sample inside one step unseen.
+The front speed of a gust function of the user is not known; the march
+then uses the stream speed. If the samples do not agree, the
 march gives a trust note and no term; this also excludes a convected
 gust front from the difference. In ground
 effect the integral stays over the real body, since the ground does not

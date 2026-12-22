@@ -122,9 +122,11 @@ The default keeps the previous results. The term applies to uniform gusts
 only; a spatially varying gust field skips the term and gives a trust note.
 A gust field counts as uniform when its samples on the body agree at every
 time level of the backward difference and inside every step between those
-levels. When a step is longer than the time the stream needs to cross the
-samples, the march also evaluates the field inside the step, so a gust
-front that crosses the body inside one step also skips the term. The
+levels. When a step is longer than the time that the stream or the gust
+front (whichever is faster) needs to cross the samples, the march also
+evaluates the field inside the step, so a gust front that crosses the body
+inside one step also skips the term. The front speed of your own gust
+function is not known: there the march uses the stream speed. The
 volume and centroid come from the closed mesh of the current pose (the
 mean mesh when no control moves). The term depends only on the gust
 acceleration, not on the body motion: the panel solve carries the relative

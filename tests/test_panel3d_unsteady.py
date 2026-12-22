@@ -811,27 +811,31 @@ def test_froude_krylov_skips_a_convected_sharp_edged_gust():
             assert np.max(np.abs(march._fk_load[0])) <= 1e-9
 
 
-def test_froude_krylov_skips_a_front_that_crosses_the_body_inside_one_step():
+@pytest.mark.parametrize("dt, front_speed", [(0.1, None), (0.09, None), (0.03, 60.0)])
+def test_froude_krylov_skips_a_front_that_crosses_the_body_inside_one_step(dt, front_speed):
     """A gust front that crosses every sample inside one step gives no Froude-Krylov load.
 
     With dt = 0.1 s the stream moves 2 m in one step, more than the 1 m chord
     and the pivot at the quarter chord. Every time level then sees a gust that
     is uniform over the samples (zero before the front, the amplitude after
     it), but the gust is not uniform inside the step. Regression: the term
-    was applied (+5.73 N, then -2.87 N) without the trust note.
+    was applied (+5.73 N, then -2.87 N) without the trust note. With
+    dt = 0.09 s one intermediate time is not sufficient. A front with its own
+    speed of 60 m/s crosses the chord in one step of 0.03 s, although the
+    stream (20 m/s) does not.
     """
     ac = _wing(section="0012", n_span=4)
     cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(2.0))
-    gust = vt.sharp_edged(amplitude=1.0, direction="vertical", x_front=-0.5)
+    gust = vt.sharp_edged(amplitude=1.0, direction="vertical", x_front=-0.5, V_inf=front_speed)
     on = vt.SolverSettings(solver_type="panel3d", n_chord=6, panel_gust_froude_krylov=True)
     off = on.clone()
     off.panel_gust_froude_krylov = False
-    a = vt.time_response(ac, cond, on, n_steps=4, dt=0.1, gust=gust)
-    b = vt.time_response(ac, cond, off, n_steps=4, dt=0.1, gust=gust)
+    a = vt.time_response(ac, cond, on, n_steps=4, dt=dt, gust=gust)
+    b = vt.time_response(ac, cond, off, n_steps=4, dt=dt, gust=gust)
     assert any("Froude-Krylov" in note and "non-uniform" in note for note in a.trust_notes)
     for key in ("CL", "Cm", "strip_cl"):
         _roundoff(getattr(a, key), getattr(b, key))
-    march = _PanelStepper.from_aircraft(ac, cond, on, backend="numba", gust=gust, dt=0.1)
+    march = _PanelStepper.from_aircraft(ac, cond, on, backend="numba", gust=gust, dt=dt)
     for _ in range(5):
         march.advance()
         if march._fk_load is not None:

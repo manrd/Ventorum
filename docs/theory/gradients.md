@@ -893,8 +893,9 @@ smaller finite-difference step.
   on a half mesh with an off-plane reference point against full-mesh central
   differences (1e-8 relative), parity pins of the ground
   longitudinal and free-air gradients (1e-12 relative; 3e-7 relative for the ground
-  alpha and h derivatives, which hold the round-off of the assembly difference; the test
-  gives the derivation of that bound), the refusals, the unchanged plain solve (factors
+  alpha and h derivatives, which hold the round-off of the assembly difference, and
+  1e-11 for the free-air alpha and beta derivatives, which hold the round-off of a load
+  difference; the test gives the derivation of both bounds), the refusals, the unchanged plain solve (factors
   still dropped), the forced direct ground LU, and the GPU float32 path against the CPU
   float64 gradients (1e-5 per component). The bounds 1e-8 of the lateral ground test,
   1e-10 of its symmetry zeros and 1e-5 of the GPU tests hold for the test wings, not in

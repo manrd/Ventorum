@@ -832,15 +832,20 @@ class _PanelStepper:
         free stream, a gust front can cross every sample between two time
         levels, and both levels then see a field that is uniform over the
         samples. Evaluate the field at the current samples [m] at
-        intermediate times [s] inside the step, so that the stream moves
+        intermediate times [s] inside the step, so that the front moves
         less than that extent between two evaluations. A step that is
         shorter than the transit time needs no intermediate evaluation.
+        A gust of the package can carry its own front speed [m/s]; use the
+        larger of that speed and the stream speed. The front speed of a gust
+        function of the user is not known: the check then uses the stream
+        speed.
         """
         along = samples @ self.wind[0]
         extent = float(np.max(along) - np.min(along))
         if extent <= 0.0:
             return True
-        n_sub = int(np.floor(self.speed * self.dt / extent)) + 1
+        speed = max(self.speed, abs(float(getattr(self._field, "_V_inf", None) or 0.0)))
+        n_sub = int(np.floor(speed * self.dt / extent)) + 1
         for k in range(1, n_sub):
             if not self._samples_agree(self._sample_field(samples, time - k * self.dt / n_sub)):
                 return False

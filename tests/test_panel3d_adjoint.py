@@ -461,7 +461,7 @@ def test_panel_gradients_ground_lateral_match_full_mesh_differences(ref_y) -> No
     hold the round-off of the assembly difference (step 1e-5), which limits
     their accuracy to about 1e-7 (a swept wing and tail gives 3.2e-8 for
     dCY/dbeta, the same as the full-mesh adjoint). Here the largest measured
-    difference is 1.1e-9.
+    difference on two platforms is 1.6e-9 (dCl/dbeta).
     """
     ac = vt.Aircraft(surfaces=[_wing(shape="0012")],
                      ref_point=np.array([0.5, ref_y, 0.0]))
@@ -473,7 +473,10 @@ def test_panel_gradients_ground_lateral_match_full_mesh_differences(ref_y) -> No
     assert grad.symmetric and grad.n_adjoint == 2
     ref_st = st.clone()
     ref_st.use_symmetry = False
-    steps = {"beta": 1e-5, "p": 1e-4, "r": 1e-4}
+    # The loads are quadratic in the rates (Morino Kutta condition), so a rate
+    # step has no truncation error and a large step only lowers the round-off.
+    # The loads are not polynomials in beta: keep its small step.
+    steps = {"beta": 1e-5, "p": 1e-2, "r": 1e-2}
     for name in wrt:
         x0 = float(getattr(cond, name))
         step = steps[name]
@@ -688,11 +691,18 @@ _PIN_FREE_WRT = ("alpha", "beta", "V_inf", "rho", "p", "q", "r")
 #: library, BLAS or vector instruction set does. With 1, 2 and 4 BLAS threads
 #: the change is at most 7.1e-15. The bound 3e-7 is 5.8 times the largest
 #: measured change. The other pinned components do not use the assembly
-#: difference and keep their check (1e-12 relative with a 1e-12 absolute
-#: floor). A move of alpha, h or V_inf by 1 to 4 ulps uses at most 0.96 of
-#: that check (free-air dCL/dalpha: 4.2e-12 against 4.3e-12) and at most
-#: 0.12 in ground effect.
+#: difference. The rates, V_inf and rho keep 1e-12 relative with a 1e-12
+#: absolute floor (largest measured share of the check 0.08 in free air and
+#: 0.12 in ground effect).
 _GROUND_ASSEMBLY_PIN_RTOL = 3e-7
+
+#: Bound [-] of the pinned free-air alpha and beta derivatives, relative with
+#: a floor of the same size. They hold the round-off of a central difference
+#: of the loads (step 1e-4 rad): one rounding unit of CL (5.6e-17) gives about
+#: 5.6e-13 in dCL/dalpha, and several of them add. A move of alpha or V_inf by
+#: 1 to 4 ulps changes them by up to 1.45 times 1e-12 on a second platform
+#: (Zen 2); the largest change is 0.15 of this bound.
+_FREE_ANGLE_PIN_TOL = 1e-11
 
 
 def _pin_case(cond, wrt):
@@ -705,7 +715,8 @@ def _pin_case(cond, wrt):
 def _assert_pins(grad, cond, wrt, baseline) -> None:
     """Compare the gradients of one pinned condition with their pins.
 
-    The ground alpha and h derivatives use ``_GROUND_ASSEMBLY_PIN_RTOL``.
+    The ground alpha and h derivatives use ``_GROUND_ASSEMBLY_PIN_RTOL``,
+    the free-air alpha and beta derivatives ``_FREE_ANGLE_PIN_TOL``.
     The other components keep 1e-12 relative with an explicit 1e-12
     absolute floor (the default floor of ``pytest.approx``).
     """
@@ -717,6 +728,8 @@ def _assert_pins(grad, cond, wrt, baseline) -> None:
                 assert abs(got) <= 1e-9, (o, w, got, want)
             elif cond.h is not None and w in ("alpha", "h"):
                 assert abs(got - want) <= _GROUND_ASSEMBLY_PIN_RTOL * abs(want), (o, w, got, want)
+            elif cond.h is None and w in ("alpha", "beta"):
+                assert abs(got - want) <= _FREE_ANGLE_PIN_TOL * max(abs(want), 1.0), (o, w, got, want)
             else:
                 assert got == pytest.approx(want, rel=1e-12, abs=1e-12), (o, w, got, want)
 
