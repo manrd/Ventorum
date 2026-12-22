@@ -273,6 +273,32 @@ a minor version can change a public interface.
   sharp edge). A wing-body gap below the measured small-gap threshold gets a
   trust note that the result depends on the mesh at this gap and that the body
   component loads change most, without a penalty.
+- Optional kernels of the Tenuon library for the CPU and the GPU (extra
+  `tenuon`, experimental): lattice, vortex-ring, adjoint (VJP), 2D panel, 3D
+  panel and body kernels, and the dense LU on the GPU. Tenuon is never a
+  default. A manual selection (`set_kernel_backend("tenuon")`,
+  `ventorum.gpu.set_kernel_backend("tenuon")` or the environment variables
+  `VENTORUM_KERNEL` and `VENTORUM_GPU_KERNELS`) and a choice of the tuner
+  both need a passed parity check against the numpy reference kernels on the
+  machine. The tuner can choose Tenuon for the lattice kernels, the VJP
+  kernels and the CPU kernels of the 3D panel solver; on the GPU only at
+  float64, where its lattice and VJP kernels run. The GPU 3D panel path, the
+  2D panel kernels and the body kernels use Tenuon only after a manual
+  selection. A manual selection that cannot run refuses the GPU solves with
+  the reason; `gpu.info()` and the machine tool of the agents then give it in
+  the key `kernels_reason`. Without Tenuon, or with Tenuon not selected, no
+  result changes.
+- The dispatch records name Tenuon where it ran. In a GPU lattice solve,
+  `dense_solve` is `"tenuon"` when Tenuon `DenseLU` solved a system (the
+  Newton steps of the nonlinear lifting line and large float32 systems). In
+  a GPU 3D panel solve, `kernel_backend` is `"tenuon"`, and `solve` is
+  `"tenuon"` or, for float64 systems of 256 rows or more, `"tenuon_mixed"`: a
+  float32 factor with refinement in float64, with the keys
+  `refinement_steps` and `refinement_fallback`. The device note of a GPU
+  panel time march names the Tenuon dense solver. `bodies` is `"tenuon"` when
+  the Tenuon body kernel ran. `GradientResult.partials` names the kernels
+  that computed the partials: a float32 GPU gradient with a Tenuon choice
+  runs the Warp or PyTorch kernels, and a note gives the reason.
 - `Panel2DResult` has a new optional `details` dict field (empty by default).
   The 2D panel inviscid and viscous results record
   `details["dispatch"] = {"backend": "tenuon"}` only when numbers of the
@@ -587,6 +613,17 @@ a minor version can change a public interface.
   gives a higher score or narrower uncertainty bands than a lower flag on the
   same strips, also with reverse flow at the trailing edge. A blend of two
   polars keeps the flagged intervals of its inputs and does not widen them.
+- The machine profile has schema 5; profiles of schema 2, 3 and 4 still
+  load. The tuner times the GPU kernel backends separately for float32 and
+  float64 and stores one choice per precision in
+  `settings.gpu.kernels.<precision>`. It does the same for the GPU kernels
+  of the adjoint gradients (VJP) in
+  `settings.grad_vjp.<size class>.gpu.<precision>`. One name of an older
+  profile applies to both precisions (`tenuon` to float64 only).
+- Every float64 case of the GPU Tenuon parity check has the tolerance 1e-12
+  (it was 1e-11), and the check covers every Tenuon operator of the GPU
+  paths. The GPU check suite has version 2, so a GPU parity record of
+  version 1 is stale.
 - Without an active machine profile, the CPU and GPU Tenuon parity records
   are stored in `tenuon_parity.json` in the Ventorum configuration folder
   instead of memory only or a new minimal machine profile. A missing
