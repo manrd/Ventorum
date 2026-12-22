@@ -161,7 +161,8 @@ warm start, and for both entries warm seeds 1 to 4 deg below the angle
 (with the 0 deg seed for small angles, and the previous converged angle
 of a sweep). Both routes solve the same mesh; a sharp-edge bisection of
 the other route is not a second solution. If both converge and Cl, Cd or
-Cm differ by more than `TWO_SOLUTION_TOL` (1e-4), the result is flagged:
+Cm differ by more than `TWO_SOLUTION_TOL` (1e-4; 2e-4 for a batch solve
+with `dtype="float32"`, which is less accurate), the result is flagged:
 
 - the reason of the angle holds a note that starts with
   `two converged solutions` and names both solutions (Cl, Cd and Cm of

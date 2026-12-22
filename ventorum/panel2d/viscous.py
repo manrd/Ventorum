@@ -181,7 +181,8 @@ REJECTION_RETRY_NOTE = ("sharp-edge retry: a candidate with an excessive wake so
 #: Newton tolerance (1e-6), far above the same-route round-off and far below the branch
 #: differences. It does not scale with the Newton tolerance: the check runs only when the
 #: tolerance is well below the limit, 100 * tol <= TWO_SOLUTION_TOL (see
-#: :func:`two_solution_check_allowed`).
+#: :func:`two_solution_check_allowed`). In float32 the check uses a larger limit (see
+#: :func:`two_solution_tolerance`).
 TWO_SOLUTION_TOL = 1e-4
 #: Angle steps [deg] of the seed solves of the two-solution check: the solver solves
 #: at this distance below the angle, then warm starts the angle. Both the sweep
@@ -193,6 +194,10 @@ TWO_SOLUTION_TOL = 1e-4
 #: solution; at 240 panels and 6 deg it is the reverse. The check tries each
 #: seed until one finds a second solution.
 TWO_SOLUTION_SEED_STEPS = (1.0, 2.0, 3.0, 4.0)
+#: Factor [-] on the float32 tolerance floor below which the two-solution check uses a float32
+#: solve that did not meet the stop tests (see :func:`_stalled_in_float32`). It covers the stalls
+#: of the float32 test workload (largest residual up to 5.4e-6 at a floor of 2e-6).
+TWO_SOLUTION_STALL_FACTOR = 3.0
 #: Start of the reason note of an angle with two converged solutions.
 TWO_SOLUTION_NOTE = "two converged solutions"
 #: Note of a converged angle of a closed sharp edge when the two-solution check is off
@@ -1256,8 +1261,7 @@ def solve_viscous(
                     down_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
                     if down_by_angle[a]["converged"]:
                         prev = state
-                _attach_hysteresis(rows_by_angle, down_by_angle, start_label,
-                                   tolerance=two_solution_tolerance(tol))
+                _attach_hysteresis(rows_by_angle, down_by_angle, start_label)
         return rows_by_angle
 
     out = sweep(body, detect=bool(check_two_solutions))
@@ -2159,26 +2163,38 @@ def _set_details(row, entries: dict) -> None:
     row["details"] = {**row.get("details", {}), **entries}
 
 
-def two_solution_tolerance(tol: float) -> float:
-    """Return the comparison limit of Cl, Cd and Cm [-] for Newton tolerance *tol* [-].
+def two_solution_tolerance(dtype=None) -> float:
+    """Return the comparison limit of Cl, Cd and Cm [-] of the check for a precision.
 
-    The limit is :data:`TWO_SOLUTION_TOL` (1e-4) and does not scale with
-    *tol*. The check runs only when the Newton tolerance is well below the
-    limit, 100 * tol <= TWO_SOLUTION_TOL (see
+    The limit is :data:`TWO_SOLUTION_TOL` (1e-4) in float64. It does not
+    scale with the requested Newton tolerance. The check runs only when that
+    tolerance is well below the limit, 100 * tol <= TWO_SOLUTION_TOL (see
     :func:`two_solution_check_allowed`). A looser tolerance could make two
     solves of one route differ by more than the limit, so the solver refuses
     the check instead of raising the limit.
 
+    In float32 a Newton solve stops at
+    :data:`ventorum.panel2d.vii.FLOAT32_TOL_FLOOR` (2e-6), above a requested
+    tolerance of 1e-6. Two solves of one solution can then differ by more
+    than 1e-4: measured 1.2e-4 in Cl on closed NACA 0012 (160 panels, Re
+    5e5, 8 deg). The limit in float32 is 100 times this floor (2e-4). A
+    smaller spread counts as the same solution, and the check goes on with
+    the next route. A route that stalls above the floor has a larger
+    tolerance and a larger limit by the same factor (see
+    :func:`_solve_stalled_route`).
+
     Parameters
     ----------
-    tol : float
-        Newton tolerance [-].
+    dtype : numpy or torch dtype, optional
+        Precision of the Newton solves. None means float64.
 
     Returns
     -------
     float
         Comparison limit of Cl, Cd and Cm [-].
     """
+    if vii._is_float32(dtype):
+        return max(TWO_SOLUTION_TOL, 100.0 * vii.FLOAT32_TOL_FLOOR)
     return TWO_SOLUTION_TOL
 
 
@@ -2240,7 +2256,7 @@ def _limited_rules(rules, limit: int):
     return (rules, False) if int(limit) <= 0 else (replace(rules, work_budget=int(limit)), True)
 
 
-def _solutions_differ(first, second, tolerance: float = TWO_SOLUTION_TOL) -> bool:
+def _solutions_differ(first, second, tolerance: float) -> bool:
     """Return True when one of Cl, Cd or Cm differs by more than *tolerance* [-]."""
     gap = [abs(float(second[key]) - float(first[key])) for key in ("Cl", "Cd", "Cm")]
     return all(np.isfinite(gap)) and max(gap) > float(tolerance)
@@ -2559,7 +2575,7 @@ def _two_solution_level(rating: str, spread: dict) -> str:
 
 
 def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, work: dict,
-                        tolerance: float = TWO_SOLUTION_TOL) -> None:
+                        tolerance: float) -> None:
     """Add the two-solution note and both full results to a row (in place).
 
     The public loads of the row do not change: the row keeps the solution of
@@ -2569,7 +2585,7 @@ def _flag_two_solutions(row, other_row, primary_route: str, other_route: str, wo
     its graded limit (:func:`two_solution_limits`). A smaller spread gives
     MODERATE (one step below the highest rating) and the spread as an
     uncertainty in the details. ``tolerance`` is the comparison limit of
-    Cl, Cd and Cm [-].
+    Cl, Cd and Cm [-] that the check used (:func:`two_solution_tolerance`).
     """
     comparison = _grade_two_solutions(row, other_row, ("Cl", "Cd", "Cm"), TWO_SOLUTION_ABSOLUTE_LIMIT)
     spread = comparison["spread"]
@@ -2643,6 +2659,78 @@ def _same_mesh(first, second) -> bool:
     return a.shape == b.shape and bool(np.allclose(a, b, rtol=0.0, atol=1e-12))
 
 
+def _stalled_in_float32(result, bk) -> bool:
+    """Return True for a float32 solve of the check that stalled near the tolerance floor.
+
+    Such a solve ends at its iteration limit with a residual near
+    :data:`ventorum.panel2d.vii.FLOAT32_TOL_FLOOR`: at most
+    :data:`TWO_SOLUTION_STALL_FACTOR` times the floor (6e-6). The state is a
+    solution to the round-off of float32, but it does not meet the stop
+    tests. The check uses it as a start value, because a start value need
+    not meet them, and solves a stalled route on (see
+    :func:`_solve_stalled_route`). A float64 solve never stalls so: its
+    round-off is far below the tolerance.
+
+    Parameters
+    ----------
+    result : ventorum.panel2d.vii.NewtonResult
+        Result of a Newton solve.
+    bk : dict or None
+        Linear-algebra backend.
+
+    Returns
+    -------
+    bool
+        True when the solve stalled near the float32 floor.
+    """
+    if result.converged or not vii._is_float32((bk or _NUMPY)["dtype"]) or result.state is None:
+        return False
+    return bool(result.residual <= TWO_SOLUTION_STALL_FACTOR * vii.FLOAT32_TOL_FLOOR)
+
+
+def _solve_stalled_route(setup, result, max_iter, bk, ctl):
+    """Solve a stalled float32 route of the check on; return (result, factor on the comparison limit [-]).
+
+    A second solution at a state of :func:`_stalled_in_float32` would be
+    lost, because the solve did not converge. More iterations with the same
+    tolerance gave the same state in the measured case: no step reduces the
+    residual there. The check therefore starts one more Newton solve from
+    the state with :data:`TWO_SOLUTION_STALL_FACTOR` times the floor (6e-6)
+    as the tolerance. This solve applies all acceptance tests of the solver.
+    Its solution is less accurate, so the comparison limit grows by the same
+    factor (6e-4): it stays 100 times the tolerance. The solver does not use
+    this tolerance for its own rows. Every other result comes back unchanged
+    with the factor 1.
+
+    Parameters
+    ----------
+    setup : ventorum.panel2d.vii.CaseSetup
+        Setup of the route at the angle.
+    result : ventorum.panel2d.vii.NewtonResult
+        Result of the last solve of the route.
+    max_iter : int
+        Iterations per Newton solve [-].
+    bk : dict or None
+        Linear-algebra backend.
+    ctl : _AngleWork
+        Work record of the check.
+
+    Returns
+    -------
+    tuple
+        The result of the route and the factor on the comparison limit [-].
+    """
+    if not _stalled_in_float32(result, bk):
+        return result, 1.0
+    tolerance = TWO_SOLUTION_STALL_FACTOR * vii.FLOAT32_TOL_FLOOR
+    stalled = float(result.residual)
+    result = _solve_one(setup, result.state.copy(), tolerance, max_iter, 1.0, bk, ctl)
+    result.reason += (f"{'' if result.reason.endswith('.') else '.'} Float32 route of the two-solution check: the solve "
+                      f"at the tolerance floor {vii.FLOAT32_TOL_FLOOR:g} stalled at a largest residual of "
+                      f"{stalled:.3g}. A second solve from that state used the tolerance {tolerance:g}")
+    return result, TWO_SOLUTION_STALL_FACTOR
+
+
 def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, rules, cache) -> None:
     """Look for a second converged solution at a closed sharp trailing edge (in place).
 
@@ -2656,8 +2744,13 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     also try warm seeds below the angle: each seed angle of
     :func:`_two_solution_seed_angles` is solved cold, then warm started to the
     angle. The first route that gives a different converged solution is the
-    other route. If one of Cl, Cd or Cm differs by more than the comparison
-    limit :func:`two_solution_tolerance` (:data:`TWO_SOLUTION_TOL`), and the
+    other route. A solution is different when one of Cl, Cd or Cm differs by
+    more than the comparison limit of the precision
+    (:func:`two_solution_tolerance`: 1e-4, in float32 2e-4). A smaller
+    spread is the same solution, and the check tries the next route. A
+    float32 seed that stalls near the tolerance floor is still a start
+    value, and a float32 route that stalls there is solved on (see
+    :func:`_stalled_in_float32` and :func:`_solve_stalled_route`). If the
     other solution passes the acceptance tests that the solver applies to
     its own rows (see :func:`_acceptance_note`), the check adds the note
     and ``details["two_solutions"]`` (see :func:`_flag_two_solutions`). The
@@ -2687,7 +2780,7 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     if layout is None or not layout.sharp[0]:
         return
     alpha = float(row["alpha"])
-    tolerance = two_solution_tolerance(tol)
+    limit = two_solution_tolerance((bk or _NUMPY)["dtype"])
     total_limit = two_solution_work_limit(max_iter, rules)
     check_rules, bounded = _limited_rules(rules, total_limit)
     ctl = _AngleWork(alpha, check_rules)
@@ -2695,8 +2788,9 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
     check_body = np.asarray(getattr(setup.sys, "nodes_ref", body), dtype=np.float64)
     # The other route stays on the primary mesh: no sharp-edge bisection.
     cache["refine_edge"] = False
-    other_setup = other = None
+    other_setup = other_row = None
     other_route = None
+    tolerance = limit
     found = False
     try:
         if warm_from is not None:
@@ -2707,7 +2801,9 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
             else:
                 other_setup, other = _cold_path(check_body, alpha, re, tol, max_iter, kw, bk, ctl=ctl,
                                                 cache=cache)
-            if other is not None and other.converged:
+            other, factor = _solve_stalled_route(other_setup, other, max_iter, bk, ctl)
+            tolerance = factor * limit
+            if other.converged:
                 other_row = row_from_result(other_setup, other, alpha)
                 found = _solutions_differ(row, other_row, tolerance)
         if not found:
@@ -2716,25 +2812,23 @@ def _two_solution_check(setup, row, warm_from, body, re, tol, max_iter, kw, bk, 
                     continue
                 seed_setup = prepare_case(check_body, seed_angle, re, **kw)
                 seed = _cold_solve(seed_setup, tol, max_iter, bk, ctl)
-                if not seed.converged:
+                if not seed.converged and not _stalled_in_float32(seed, bk):
                     continue
-                trial_setup = setup
-                trial = _solve_one(setup, warm_state(setup, seed_setup, seed.state), tol, max_iter, 1.0,
+                other_setup = setup
+                other_route = f"warm start from {seed_angle:g} deg"
+                other = _solve_one(setup, warm_state(setup, seed_setup, seed.state), tol, max_iter, 1.0,
                                    bk, ctl)
-                if not trial.converged:
+                other, factor = _solve_stalled_route(setup, other, max_iter, bk, ctl)
+                tolerance = factor * limit
+                if not other.converged:
                     continue
-                trial_row = row_from_result(trial_setup, trial, alpha)
-                if _solutions_differ(row, trial_row, tolerance):
-                    other_setup, other = trial_setup, trial
-                    other_route = f"warm start from {seed_angle:g} deg"
-                    found = True
+                other_row = row_from_result(setup, other, alpha)
+                found = _solutions_differ(row, other_row, tolerance)
+                if found:
                     break
     except (_BudgetUsedUp, _StageBudgetUsedUp, cp.WakeGroundError, *vii.linalg_errors((bk or _NUMPY)["xp"])):
         return
-    if not found or other is None or not other.converged or other_route is None:
-        return
-    other_row = row_from_result(other_setup, other, alpha)
-    if not _solutions_differ(row, other_row, tolerance):
+    if not found:
         return
     if not _same_mesh(setup, other_setup):
         _set_details(row, {"two_solution_check": {"skipped": "the other solution is on another mesh",

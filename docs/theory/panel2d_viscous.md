@@ -971,6 +971,28 @@ limit, so the solver refuses the check: each converged angle of a closed
 sharp edge gets the note "not checked for a second converged solution:
 the Newton tolerance is too large for the comparison limit" and no flag.
 
+In float32 the limit is larger. A float32 Newton solve stops at the
+tolerance floor `FLOAT32_TOL_FLOOR` (2e-6), and two solves of one solution
+can then differ by more than 1e-4. On closed NACA 0012 (160 panels, Re 5e5,
+8 deg) the cold solve and the warm start from 7 deg differ by 1.2e-4 in Cl.
+The limit in float32 is 100 times the floor (2e-4, `two_solution_tolerance`).
+A smaller spread counts as the same solution, and the check goes on with
+the next route. With the float64 limit the check stopped at that round-off
+difference and did not reach the second solution of this case (Cl 0.9444
+against 0.9026).
+
+A float32 solve of the check can also stall. Its residual then stays near
+the floor and the solve ends at its iteration limit, although its state is
+a solution to the round-off of float32. The check uses a state with a
+largest residual of at most three times the floor (6e-6,
+`TWO_SOLUTION_STALL_FACTOR`) in two ways. A stalled seed is a start value:
+a start value need not meet the stop tests. From a stalled route the check
+starts one more Newton solve with 6e-6 as the tolerance, and it compares
+the result with three times the limit (6e-4), so the limit stays 100 times
+the tolerance. All acceptance tests of the solver apply to this solve. The
+solver does not use this tolerance for its own rows, and no solver forces
+float64.
+
 A pair above this limit is always flagged, with the note and both results.
 Its trust rating is graded. The rating is `UNRELIABLE` when Cl, Cd or Cm
 differs by more than `max(1 % of |value|, absolute limit)`, with the
@@ -1026,8 +1048,8 @@ with one solution does not change. The reason of the angle names both
 solutions and their routes. `details["two_solutions"]` holds:
 
 - `trust_rating`: `UNRELIABLE` or `MODERATE` (the graded rating above);
-- `tolerance`: the comparison limit of Cl, Cd and Cm
-  (`TWO_SOLUTION_TOL`, 1e-4);
+- `tolerance`: the comparison limit of Cl, Cd and Cm (1e-4; in float32
+  2e-4, and 6e-4 for a route that stalled);
 - `limits`: the graded limit of Cl, Cd and Cm [-];
 - `spread`: the absolute differences of Cl, Cd and Cm between the two
   solutions [-];

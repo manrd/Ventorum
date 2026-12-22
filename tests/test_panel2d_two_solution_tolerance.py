@@ -1,4 +1,4 @@
-"""The two-solution check refuses a Newton tolerance that is too large for its fixed limit."""
+"""The comparison limit of the two-solution check: the Newton tolerance and the precision."""
 
 import warnings
 
@@ -37,10 +37,19 @@ def _solve(*args, **kwargs):
         return solve_viscous(*args, **kwargs)
 
 
-def test_two_solution_tolerance_does_not_scale_with_the_newton_tolerance():
-    assert viscous.two_solution_tolerance(1e-6) == viscous.TWO_SOLUTION_TOL
-    assert viscous.two_solution_tolerance(1e-8) == viscous.TWO_SOLUTION_TOL
-    assert viscous.two_solution_tolerance(1e-4) == viscous.TWO_SOLUTION_TOL
+def test_two_solution_limit_follows_the_precision_and_not_the_newton_tolerance():
+    """The limit is 1e-4 in float64 and 100 times the float32 tolerance floor (2e-4) in float32.
+
+    A looser Newton tolerance does not raise it: the check is refused.
+    """
+    import torch
+
+    from ventorum.panel2d import vii
+
+    for dtype in (None, np.float64, torch.float64):
+        assert viscous.two_solution_tolerance(dtype) == viscous.TWO_SOLUTION_TOL == 1e-4
+    for dtype in (np.float32, torch.float32):
+        assert viscous.two_solution_tolerance(dtype) == 100.0 * vii.FLOAT32_TOL_FLOOR == pytest.approx(2e-4)
     assert viscous.two_solution_check_allowed(1e-6)
     assert viscous.two_solution_check_allowed(1e-8)
     assert not viscous.two_solution_check_allowed(1e-4)
@@ -60,6 +69,145 @@ def test_loose_newton_tolerance_skips_the_check_routes(monkeypatch):
     viscous._two_solution_check(setup, row, 4.0, np.zeros((3, 2)), 1e6, 1e-4, 50, {}, None,
                                 viscous.StopRules(), {})
     assert calls == []
+
+
+class _State:
+    """State of a stub solve: only its lift coefficient [-]."""
+
+    def __init__(self, cl):
+        self.cl = cl
+
+    def copy(self):
+        return _State(self.cl)
+
+
+def _stub_routes(monkeypatch, cl_of_seed, stalls=None, seed_stalls=None, primary=0.9026):
+    """Replace the solves of the check: the warm start from each seed angle [deg] gives the Cl of *cl_of_seed*.
+
+    *stalls* gives the largest residual [-] of the seeds whose solve at the angle stops above the tolerance;
+    a second solve from that state converges. *seed_stalls* gives the same for the solve at the seed angle
+    itself. Return the arguments of a check of a cold row at 8 deg with the Cl *primary*, the list of the
+    seed angles that the check solves, and the tolerances of the solves at the angle.
+    """
+    from types import SimpleNamespace
+
+    stalls, seed_stalls = stalls or {}, seed_stalls or {}
+    layout = SimpleNamespace(sharp=[True])
+    setup = SimpleNamespace(sys=SimpleNamespace(alpha=8.0, nodes_ref=np.zeros((3, 2)), layout=layout))
+    row = {"alpha": 8.0, "converged": True, "Cl": primary, "Cd": 0.015, "Cm": -0.003, "reason": "converged"}
+    solved, tolerances = [], []
+
+    def prepare(body, angle, re, **kw):
+        solved.append(angle)
+        return SimpleNamespace(sys=SimpleNamespace(alpha=angle, nodes_ref=np.zeros((3, 2)), layout=layout))
+
+    def solve(setup, start, tol, *args, **kwargs):
+        tolerances.append(tol)
+        if isinstance(start, _State):
+            return SimpleNamespace(converged=True, state=start, residual=0.5 * tol, reason="converged")
+        residual = stalls.get(start)
+        return SimpleNamespace(converged=residual is None, state=_State(cl_of_seed[start]), reason="stub",
+                               residual=0.5 * tol if residual is None else residual)
+
+    def loads(setup, res, alpha):
+        return {"alpha": alpha, "converged": True, "Cl": res.state.cl, "Cd": 0.015, "Cm": -0.003,
+                "reason": res.reason}
+
+    monkeypatch.setattr(viscous, "prepare_case", prepare)
+    monkeypatch.setattr(viscous, "_cold_solve", lambda setup, *a, **k: SimpleNamespace(
+        converged=setup.sys.alpha not in seed_stalls, state=setup.sys.alpha,
+        residual=seed_stalls.get(setup.sys.alpha, 5e-7)))
+    monkeypatch.setattr(viscous, "warm_state", lambda setup, seed_setup, state: state)
+    monkeypatch.setattr(viscous, "_solve_one", solve)
+    monkeypatch.setattr(viscous, "row_from_result", loads)
+    monkeypatch.setattr(viscous, "_opened_edge_solve", lambda *a, **k: None)
+    return setup, row, solved, tolerances
+
+
+def _torch_backend(precision):
+    import torch
+
+    return {"xp": torch, "device": torch.device("cpu"), "dtype": getattr(torch, precision)}
+
+
+@pytest.mark.parametrize("precision,seeds,rating", [("float64", [7.0], "MODERATE"),
+                                                    ("float32", [7.0, 6.0, 5.0], "UNRELIABLE")])
+def test_a_float32_round_off_split_does_not_end_the_search(monkeypatch, precision, seeds, rating):
+    """In float32 a seed that differs by 1.2e-4 gives the same solution: the check tries the next seeds.
+
+    The values are those of closed NACA 0012, 160 panels, Re 5e5, 8 deg: the 7 deg seed differs by
+    1.2e-4 in Cl at the float32 tolerance floor, and the 5 deg seed reaches the second solution.
+    In float64 a difference of 1.2e-4 is above the limit.
+    """
+    setup, row, solved, _ = _stub_routes(monkeypatch, {7.0: 0.90272, 6.0: 0.9026, 5.0: 0.94435, 4.0: 0.94435})
+    bk = _torch_backend(precision)
+    viscous._two_solution_check(setup, row, None, np.zeros((3, 2)), 5e5, 1e-6, 50, {}, bk,
+                                viscous.StopRules(), {})
+    two = row["details"]["two_solutions"]
+    assert solved == seeds
+    assert two["check_work"]["route"] == f"warm start from {seeds[-1]:g} deg"
+    assert two["trust_rating"] == rating
+    assert two["tolerance"] == viscous.two_solution_tolerance(bk["dtype"])
+
+
+def test_a_stalled_float32_route_is_solved_on_with_a_larger_tolerance(monkeypatch):
+    """A float32 route that stalls near the tolerance floor still shows its solution.
+
+    The 7 deg route stalls at 2.7e-6 and is the primary solution to 5e-4, inside the larger limit of
+    such a route. The 6 deg route stops at 2e-5: it is no solution and is not solved on. The 5 deg
+    route stalls at 2.7e-6 at the second solution. Its seed stalled too: it is a start value only. The
+    second solve of a stalled route uses three times the floor, and its limit stays 100 times its
+    tolerance.
+    """
+    from ventorum.panel2d import vii
+
+    cl = {7.0: 0.9031, 6.0: 0.7, 5.0: 0.94435, 4.0: 0.94435}
+    stalls = {7.0: 2.7e-6, 6.0: 2e-5, 5.0: 2.7e-6}
+    setup, row, solved, tolerances = _stub_routes(monkeypatch, cl, stalls, {5.0: 3.1e-6})
+    viscous._two_solution_check(setup, row, None, np.zeros((3, 2)), 5e5, 1e-6, 50, {}, _torch_backend("float32"),
+                                viscous.StopRules(), {})
+    larger = 3.0 * vii.FLOAT32_TOL_FLOOR
+    assert solved == [7.0, 6.0, 5.0]
+    assert tolerances == [1e-6, larger, 1e-6, 1e-6, larger]
+    two = row["details"]["two_solutions"]
+    assert two["trust_rating"] == "UNRELIABLE"
+    assert two["check_work"]["route"] == "warm start from 5 deg"
+    assert two["tolerance"] == pytest.approx(100.0 * larger) == pytest.approx(6e-4)
+    assert "stalled at a largest residual of 2.7e-06" in two["other"]["reason"]
+    # In float64 a solve that stops above its tolerance is no solution and no start value, however
+    # small its residual is.
+    setup, row, solved, tolerances = _stub_routes(monkeypatch, cl, {k: 2.7e-6 for k in cl}, {5.0: 3.1e-6})
+    viscous._two_solution_check(setup, row, None, np.zeros((3, 2)), 5e5, 1e-6, 50, {}, _torch_backend("float64"),
+                                viscous.StopRules(), {})
+    assert solved == [7.0, 6.0, 5.0, 4.0] and tolerances == [1e-6] * 3
+    assert "details" not in row
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_float32_batch_finds_the_second_solution_behind_a_round_off_split():
+    """Closed NACA 0012, 160 panels, Re 5e5, 8 deg on CUDA in float32: the pair of float64 is found.
+
+    The 7 deg seed agrees with the primary solution to 1.2e-4 in Cl (the float32 round-off at the
+    tolerance floor). It counted as a second solution, the check stopped there and gave MODERATE with
+    a spread of 1.2e-4. The 5 deg seed reaches the second solution (Cl = 0.9444), as in float64. Its
+    solve stalls at a residual of about 2.7e-6, above the tolerance floor of 2e-6.
+    """
+    import torch
+
+    from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = solve_viscous_batch([ViscousCase(_sharp("0012", 160), 8.0, 5e5)], device="cuda", dtype="float32")[0]
+    assert r.converged and "Float32 tolerance floor" in r.reason
+    two = r.details["two_solutions"]
+    # 100 times the tolerance of the route: the floor, or the larger tolerance of a stalled route.
+    assert round(two["tolerance"], 6) in (2e-4, 6e-4)
+    assert two["trust_rating"] == "UNRELIABLE"
+    assert {round(r.Cl, 3), round(two["other"]["Cl"], 3)} == {0.903, 0.944}
 
 
 @pytest.mark.slow
