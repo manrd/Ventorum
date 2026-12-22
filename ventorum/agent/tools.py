@@ -6302,18 +6302,24 @@ def _polar_angles(
 
 def _check_airfoil_work(
     n_solves: int, max_iter: int, n_panels: int, *, source: str = "ventorum2d", steps: int = 0,
-    sharp: bool = False,
+    sharp: bool = False, passes: int = 1,
 ) -> None:
     """Check the work at the requested angles, then include the longest continuation path.
 
-    ``sharp`` (a closed sharp trailing edge) adds the work allowance of the
-    two-solution check and of the opened-edge solve, which run at every
-    converged angle of such an edge. Together they run with a total work
-    limit of :func:`ventorum.panel2d.viscous.two_solution_work_limit`
+    ``sharp`` (a closed sharp trailing edge with the two-solution check on)
+    adds the work allowance of the check and of the opened-edge solve,
+    which run at every converged angle of such an edge. Together they run
+    with a total work limit of
+    :func:`ventorum.panel2d.viscous.two_solution_work_limit`
     (two times the work budget plus the warm-path allowance). A
     false-branch restart replaces a flagged row and runs the check again
     with a new limit, so the estimate reserves two such limits per angle.
     The reserved allowance is an upper bound for their work.
+
+    ``passes`` is the number of passes over the angles: 2 with the
+    hysteresis option, else 1. The descending pass solves each angle once
+    more, with the same budgets of the angle and of its continuation path.
+    The restart and the check run in the first pass only.
     """
     if source == "xfoil":
         per_angle = max_iter * n_panels**2
@@ -6324,8 +6330,14 @@ def _check_airfoil_work(
 
         # Each warm path can visit both halves at every subdivision.
         warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * max_iter
+        one_pass = viscous.WORK_BUDGET
+        if steps:
+            # Each of the two wake weights can require a cold start (three
+            # initial states) and a separate budget for each path step.
+            cold = min(3 * max_iter, viscous.COLD_START_BUDGET)
+            one_pass += 2 * (cold + steps * min(warm, viscous.STEP_BUDGET))
         # The false-branch restart has its own angle budget.
-        iterations = viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)
+        iterations = passes * one_pass + min(warm, viscous.WORK_BUDGET)
         if sharp:
             # The two-solution check and the minimally opened section that it
             # solves after a flag run with a total work limit of
@@ -6335,11 +6347,6 @@ def _check_airfoil_work(
             # flag and a restart at every angle, so reserve two limits.
             iterations += 2 * viscous.two_solution_work_limit(
                 max_iter, viscous.StopRules(work_budget=viscous.WORK_BUDGET))
-        if steps:
-            # Each of the two wake weights can require a cold start (three
-            # initial states) and a separate budget for each path step.
-            cold = min(3 * max_iter, viscous.COLD_START_BUDGET)
-            iterations += 2 * (cold + steps * min(warm, viscous.STEP_BUDGET))
         # Three unknowns at every section node and every wake node.
         size = 3 * (n_panels + 1 + _AIRFOIL_WAKE_PANELS + 1)
         per_angle = iterations * (1 + vii.LM_TRIALS) * _lu_work(size)
@@ -6581,8 +6588,8 @@ def airfoil_polar(
     # smaller tolerance, so the estimate reserves its work only when the solve uses that tolerance.
     sharp = solved is not None and check_two_solutions and bool(panel_layout([solved.coords]).sharp[0])
     tol = AIRFOIL_V2D_CHECK_TOL if sharp else AIRFOIL_V2D_TOL
-    work_solves = n_solves * (2 if hysteresis and len(alphas) > 1 else 1)
-    _check_airfoil_work(work_solves, iters, n_pan, source=src_name, sharp=sharp)
+    passes = 2 if hysteresis and n_solves > 1 else 1
+    _check_airfoil_work(n_solves, iters, n_pan, source=src_name, sharp=sharp, passes=passes)
 
     if src_name == "xfoil":
         if hysteresis:
@@ -6630,7 +6637,7 @@ def airfoil_polar(
         with blas_single_thread():
             steps = _airfoil_path_steps(solved, alphas, chord_used, moment_used, h_val)
             if steps:
-                _check_airfoil_work(n_solves, iters, n_pan, steps=steps, sharp=sharp)
+                _check_airfoil_work(n_solves, iters, n_pan, steps=steps, sharp=sharp, passes=passes)
             res = solve_viscous(
                 solved,
                 np.asarray(alphas, dtype=float),
