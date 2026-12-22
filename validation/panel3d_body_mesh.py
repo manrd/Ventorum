@@ -17,10 +17,13 @@ Options:
   against a Richardson value), derives the volume factor of each body
   profile and checks it against the body mesh trust rule
   (``ventorum.core.trust.PANEL3D_BODY_VOLUME_FACTOR``).
+* ``--ground`` measures the lift (ground suction) error of the default body
+  mesh of a spheroid alone in ground effect against a Richardson value and
+  checks the range in the body ground trust note.
 * ``--refused-cases`` measures the bodies that the default mesh refuses
   against a Richardson value.
 
-The check option returns 1 when a trust constant differs from the value
+The two check options return 1 when a trust constant differs from the value
 that the measurement gives.
 
 Sources: M. M. Munk (1924), The Aerodynamic Forces on Airship Hulls, NACA
@@ -37,7 +40,7 @@ import numpy as np
 
 import ventorum as vt
 from ventorum.bodies import SlenderBody
-from ventorum.core.datatypes import FlightCondition
+from ventorum.core.datatypes import Aircraft, FlightCondition, SolverSettings
 from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS, mesh_body
 from ventorum.panel3d.mesh import check_mesh
 from ventorum.panel3d.solver import PanelSolver
@@ -303,6 +306,63 @@ def derive_volume_factors(rows: list[dict], percentile: float = VOLUME_FACTOR_PE
     return factors
 
 
+#: Gap of the lowest body point over the largest body diameter [-] of the
+#: ground measurement.
+GROUND_GAPS_OVER_D = (0.05, 0.1, 0.2, 0.3, 0.5, 1.0)
+#: Incidences [deg] of the ground measurement.
+GROUND_ALPHAS_DEG = (0.0, 4.0)
+#: Body mesh counts n x n [-] of the Richardson value of the ground force.
+GROUND_RICHARDSON_COUNTS = (20, 28, 40)
+
+
+def measure_ground_bias(gaps: tuple[float, ...] = GROUND_GAPS_OVER_D,
+                        alphas: tuple[float, ...] = GROUND_ALPHAS_DEG) -> list[dict]:
+    """Return the lift error [-] of the default body mesh of a spheroid alone in ground effect.
+
+    The spheroid has length 6 m and diameter 1 m. The 3D panel solver
+    solves it with the body mesh counts :data:`GROUND_RICHARDSON_COUNTS` and
+    the default 32 x 32 counts. The lift of a closed body alone in ground
+    effect is the ground suction force. The error of the default mesh is
+    against the Richardson value of the three other meshes.
+    """
+    body = SlenderBody(
+        name="Spheroid", x=[0.0, 3.0, 6.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0],
+        profile="spheroid",
+    )
+    aircraft = Aircraft(
+        name="GroundBody", surfaces=[], bodies=[body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0,
+        ref_point=np.array([3.0, 0.0, 0.0]),
+    )
+    rows = []
+    for alpha_deg in alphas:
+        alpha = math.radians(alpha_deg)
+        # Lowest point of the pitched spheroid below its centre [m].
+        lowest = math.hypot(3.0 * math.sin(alpha), 0.5 * math.cos(alpha))
+        for gap in gaps:
+            condition = FlightCondition(V_inf=V_INF_M_S, alpha=alpha, rho=RHO_KG_M3, h=lowest + gap)
+            lift = {}
+            for n in (*GROUND_RICHARDSON_COUNTS, BODY_N_RINGS):
+                settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=n, panel_body_n_circ=n)
+                lift[n] = float(vt.analyze(aircraft, condition=condition, settings=settings).totals.CL)
+            hs = tuple(1.0 / n for n in GROUND_RICHARDSON_COUNTS)
+            reference, order = richardson(hs, tuple(lift[n] for n in GROUND_RICHARDSON_COUNTS))
+            rows.append({
+                "alpha_deg": float(alpha_deg),
+                "gap_over_d": float(gap),
+                "CL_default": lift[BODY_N_RINGS],
+                "CL_reference": reference,
+                "order": order,
+                "error": lift[BODY_N_RINGS] / reference - 1.0,
+            })
+    return rows
+
+
+def derive_ground_range(rows: list[dict]) -> tuple[int, int]:
+    """Return the stated range [%] of the ground force error: floor of the smallest, ceil of the largest."""
+    magnitudes = [100.0 * abs(row["error"]) for row in rows]
+    return int(math.floor(min(magnitudes))), int(math.ceil(max(magnitudes)))
+
+
 def _check(label: str, stated, derived) -> bool:
     """Print the comparison of a trust constant with its derived value; return True when they agree."""
     if stated == derived:
@@ -338,6 +398,28 @@ def _run_volume_table() -> int:
     return 0 if _check("Volume factor", stated, derived) else 1
 
 
+def _run_ground() -> int:
+    """Measure and print the ground force error of the default body mesh, and check the trust note range."""
+    from ventorum.core import trust
+
+    rows = measure_ground_bias()
+    print("Spheroid L 6 m, D 1 m alone in ground effect: lift (ground suction) of the default "
+          f"{BODY_N_RINGS} x {BODY_N_CIRC} body mesh against the Richardson value of "
+          f"{'/'.join(str(n) for n in GROUND_RICHARDSON_COUNTS)}:")
+    print()
+    print("| alpha [deg] | gap/D | CL default [-] | CL Richardson [-] | order | error [%] |")
+    print("| ---: | ---: | ---: | ---: | ---: | ---: |")
+    for row in rows:
+        print(f"| {row['alpha_deg']:g} | {row['gap_over_d']:g} | {row['CL_default']:+.6f} | "
+              f"{row['CL_reference']:+.6f} | {row['order']:.2f} | {100.0 * row['error']:+.2f} |")
+    derived = derive_ground_range(rows)
+    print()
+    print(f"Ground force error of the default mesh: {derived[0]} to {derived[1]} % low "
+          "(floor of the smallest and ceiling of the largest magnitude).")
+    stated = tuple(trust._PANEL3D_BODY_GROUND_BIAS_PERCENT)
+    return 0 if _check("Ground note range", stated, derived) else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the measurement and print the table."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -352,11 +434,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--volume-table", action="store_true",
                         help="Measure the volume error against the Munk error and check the volume "
                              "factors of the body mesh trust rule (slow).")
+    parser.add_argument("--ground", action="store_true",
+                        help="Measure the ground force error of the default body mesh and check the "
+                             "range of the body ground trust note (slow).")
     args = parser.parse_args(argv)
     warnings.simplefilter("ignore")
     print("ventorum:", vt.__file__)
     if args.volume_table:
         return _run_volume_table()
+    if args.ground:
+        return _run_ground()
     if args.refused_cases:
         rows = measure_refused_cases()
         print("Default-refused bodies against Richardson (32, 40, 56):")

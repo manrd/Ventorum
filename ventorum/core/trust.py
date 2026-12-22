@@ -304,6 +304,29 @@ _PANEL3D_BODY_BLUNT_END_WARNING = (
     "exists."
 )
 
+#: Smallest penalty [-] of the factor ``ground_proximity`` of a 3D panel
+#: result with a body in ground effect (owner rule: such a result is at most
+#: MODERATE). The value of the strong ground effect rule: alone it gives
+#: MODERATE. The rule takes the larger of this value and the ground
+#: proximity penalty of the clearance, so the two do not add.
+PANEL3D_PENALTY_BODY_GROUND = 0.20
+
+#: Range [%] of the ground force error of the default body mesh: the lift
+#: (ground suction) of a spheroid alone in ground effect was this much low
+#: against a Richardson value on the measured cases. The floor of the
+#: smallest and the ceiling of the largest measured magnitude;
+#: validation/panel3d_body_mesh.py --ground measures and checks it.
+_PANEL3D_BODY_GROUND_BIAS_PERCENT = (3, 5)
+
+#: Trust note of a 3D panel result with a body in ground effect [-].
+_PANEL3D_BODY_GROUND_NOTE = (
+    "Body in ground effect: the panel suction force of a body near the ground was "
+    f"{_PANEL3D_BODY_GROUND_BIAS_PERCENT[0]} to {_PANEL3D_BODY_GROUND_BIAS_PERCENT[1]} % low with the "
+    "default body mesh on the measured cases (a spheroid alone against a Richardson value; "
+    "validation/panel3d_body_mesh.py --ground). The rating of a result with a body in ground effect is "
+    "at most MODERATE."
+)
+
 #: Trust note of a 3D panel solve with bodies when the mesh-error study is
 #: requested [-].
 PANEL3D_BODY_MESH_NOTE = (
@@ -4745,7 +4768,13 @@ def _evaluate_aerodynamic_trust_case(
 
     # 5. Ground proximity (stated in h/c): thickness and viscous effects (a cap) ----------
     # The discretization error of the gap is in the error model of the vortex lattice.
+    # A 3D panel result with a body in ground effect is at most MODERATE: the measured
+    # ground suction force of the default body mesh is low (owner rule).
     ground_pen = 0.0
+    body_in_ground = (
+        h_over_c is not None and solver in ("panel3d", "3dp")
+        and bool(mesh_stats and mesh_stats.get("body_meshes"))
+    )
     if h_over_c is not None:
         hc = float(h_over_c)
         size_label = "h_min/D" if body_only else "h_min/c_max"
@@ -4780,6 +4809,9 @@ def _evaluate_aerodynamic_trust_case(
                 f"than the ground gap (h_min/c_max={hc:.3f})."
             )
             recommendations.append("Increase n_chord so that c/n_chord < h_min.")
+    if body_in_ground:
+        ground_pen = max(ground_pen, PANEL3D_PENALTY_BODY_GROUND)
+        warnings.append(_PANEL3D_BODY_GROUND_NOTE)
     penalties["ground_proximity"] = ground_pen
 
     # 5b. Trailing-edge ground clearance (Trefftz CDi far-wake height dependence)

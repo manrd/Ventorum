@@ -496,13 +496,16 @@ def test_volume_factor_script_derives_the_factors_from_the_measurement():
 
 @pytest.mark.slow
 def test_body_trust_constants_match_the_measurements():
-    """The volume factors of the body mesh trust rule match their measurement."""
+    """The volume factors and the ground note range of the body trust rules match their measurement."""
     from validation import panel3d_body_mesh
 
     from ventorum.core import trust
 
     rows = panel3d_body_mesh.measure_volume_table()
     assert panel3d_body_mesh.derive_volume_factors(rows) == dict(trust.PANEL3D_BODY_VOLUME_FACTOR)
+    ground = panel3d_body_mesh.measure_ground_bias()
+    assert all(row["error"] < 0.0 for row in ground)
+    assert panel3d_body_mesh.derive_ground_range(ground) == tuple(trust._PANEL3D_BODY_GROUND_BIAS_PERCENT)
 
 
 def test_panel_budget_warning_at_8000_and_no_warning_below():
@@ -964,10 +967,47 @@ def test_body_alone_ground_effect_uses_largest_diameter():
     assert low.totals.trust.rating == "MODERATE"
 
     far = vt.analyze(ac, condition=_condition(h=1.0), settings=_settings())
-    assert far.totals.trust.rating == "HIGH"
     far_text = " ".join(far.totals.trust.warnings)
-    assert "ground proximity" not in far_text.lower()
+    assert "Extreme ground proximity" not in far_text and "Strong ground effect" not in far_text
     assert "far-field kernel" not in far_text
+    # A body in ground effect is at most MODERATE (body ground rule).
+    assert far.totals.trust.rating == "MODERATE"
+
+
+def _body_ground_notes(trust) -> list[str]:
+    """Return the body ground notes of a trust score."""
+    return [msg for msg in trust.warnings if msg.startswith("Body in ground effect")]
+
+
+def test_body_in_ground_effect_is_at_most_moderate_with_the_measured_ground_note():
+    """A body in ground effect gets the measured ground note and at least the MODERATE ground penalty."""
+    from ventorum.core.trust import _PANEL3D_BODY_GROUND_BIAS_PERCENT, PANEL3D_PENALTY_BODY_GROUND
+
+    assert 1.0 - PANEL3D_PENALTY_BODY_GROUND < 0.85
+    lo, hi = _PANEL3D_BODY_GROUND_BIAS_PERCENT
+    ac = _aircraft([], [_body()], **_body_references())
+    expected_ground = {1.0: PANEL3D_PENALTY_BODY_GROUND, 0.65: 0.20, 0.58: 0.45}
+    for h, ground in expected_ground.items():
+        result = vt.analyze(ac, condition=_condition(h=h), settings=_settings())
+        trust = result.totals.trust
+        notes = _body_ground_notes(trust)
+        assert len(notes) == 1, (h, trust.warnings)
+        assert f"{lo} to {hi} % low" in notes[0]
+        assert "at most MODERATE" in notes[0] and "validation/panel3d_body_mesh.py" in notes[0]
+        assert trust.factors["ground_proximity"] == pytest.approx(ground)
+        assert trust.rating in ("MODERATE", "LOW", "UNRELIABLE")
+    free = vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert _body_ground_notes(free.totals.trust) == []
+    assert free.totals.trust.factors["ground_proximity"] == 0.0
+    assert free.totals.trust.rating == "HIGH"
+    both = vt.analyze(_aircraft([_wing(z=2.0)], [_body()]), condition=_condition(h=1.5),
+                      settings=_settings(n_panels=8, n_chord=8))
+    assert len(_body_ground_notes(both.totals.trust)) == 1
+    assert both.totals.trust.factors["ground_proximity"] >= PANEL3D_PENALTY_BODY_GROUND
+    assert both.totals.trust.rating != "HIGH"
+    wing = vt.analyze(_aircraft([_wing(z=2.0)], []), condition=_condition(h=1.5),
+                      settings=_settings(n_panels=8, n_chord=8))
+    assert _body_ground_notes(wing.totals.trust) == []
 
 
 def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
