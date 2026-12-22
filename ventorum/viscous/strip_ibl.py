@@ -1015,7 +1015,14 @@ class _StripCoupling(_PanelCoupling):
                 "V2 uses CPU float64 because the strip layers and the field updates run on the host. "
                 + reason
             )
-        totals.trust = trust.evaluate_aerodynamic_trust(
+        evaluate = trust.evaluate_aerodynamic_trust
+        private_inputs = {}
+        if h_min_over_c is not None:
+            # The public trust entry does not take the height flags. The strip
+            # layers see the edge velocity of the ground solution.
+            evaluate = trust._evaluate_aerodynamic_trust_case
+            private_inputs["uses_height"] = np.ones(len(self.strips), dtype=bool)
+        totals.trust = evaluate(
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
             CL=totals.CL, CDi=totals.CDi, CD_total=totals.CD_total, converged=result.converged,
             n_panels=main_n_span, solver_type=result.solver_type, n_chord=d["panel"]["n_chord"],
@@ -1028,6 +1035,7 @@ class _StripCoupling(_PanelCoupling):
             kutta_residual=d["panel_result"].kutta_residual,
             reverse_flow_strips=d["panel_result"].reverse_flow_strips,
             local_speed_max=_max_onset_speed(result.condition, solver),
+            **private_inputs,
         )
         _separation_trust(totals, open_tail)
         _record_refinement(result, refinement, REFINEMENT_FLOOR_PANEL)

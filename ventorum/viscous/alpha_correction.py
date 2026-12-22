@@ -5119,7 +5119,7 @@ class _PanelCoupling:
                         if all(abs(other["panel"].CL - s["panel"].CL) > BRANCH_CL_DIFFERENCE
                                for s in [primary, *branches]):
                             branches.append(other)
-        self.states[id(condition)] = (primary, branches, polars, offset, h_over_c, branch_runs, fallback)
+        self.states[id(condition)] = (primary, branches, polars, offset, h_over_c, branch_runs, fallback, uses_height)
         for state in [primary, *branches]:
             if self.fixed_lift:
                 # A sweep can resolve another set of polars before finish_result.
@@ -5242,7 +5242,8 @@ class _PanelCoupling:
         if self.moment_only:
             self._finish_moment_only(result, solver, aircraft)
             return
-        primary, branches, polars, offset, heights, branch_runs, fallback = self.states[id(result.condition)]
+        (primary, branches, polars, offset, heights, branch_runs, fallback,
+         uses_height) = self.states[id(result.condition)]
         for note in fallback:
             if note not in result.details["notes"]:
                 result.details["notes"].append(note)
@@ -5378,7 +5379,10 @@ class _PanelCoupling:
                                              "hard_lift": coverage.get("two_lift", 0.0),
                                              "flagged_reads": int(two_flags.sum()),
                                              "note": state["two_note"]}
-            res.totals.trust = evaluate_aerodynamic_trust(
+            # The public trust entry does not take the height flags.
+            private_inputs = {"uses_height": uses_height} if np.any(uses_height) else {}
+            evaluate = _evaluate_aerodynamic_trust_case if private_inputs else evaluate_aerodynamic_trust
+            res.totals.trust = evaluate(
                 AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,
                 CL=res.totals.CL, CDi=res.totals.CDi, CD_total=res.totals.CD_total,
                 converged=res.converged, n_panels=main_n_span,
@@ -5396,6 +5400,7 @@ class _PanelCoupling:
                 CY=res.totals.CY, CY_farfield=res.totals.CY_farfield, Cn_trefftz=res.totals.Cn_trefftz,
                 local_speed_max=_max_onset_speed(res.condition, solver),
                 CDp=res.totals.CDp, Cl=res.totals.Cl, Cm=res.totals.Cm, Cn=res.totals.Cn,
+                **private_inputs,
             )
             if self.fixed_lift:
                 _record_fixed_lift(res, self.full(angles), self.full(flags), delta_cm)

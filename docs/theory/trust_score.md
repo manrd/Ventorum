@@ -190,6 +190,11 @@ text of the warning depends on the method:
   at their height, the text names both parts.
 - 3D panel method: the method includes the section thickness. It does not model
   viscous flow in the gap.
+- Viscous coupling of the 3D panel method with section polars at the strip
+  height (V1) or with strip boundary layers (V2): the coupling adds 2D viscous
+  effects at the strip height. The model has no three-dimensional viscous flow
+  in the gap. With free-air section polars the text is that of the 3D panel
+  method.
 
 ## Sideslip
 

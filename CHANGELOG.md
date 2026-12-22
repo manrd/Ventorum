@@ -569,6 +569,11 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The ground-proximity warning of the 3D panel method says that the viscous
+  coupling adds 2D viscous effects at the strip height, with section polars at
+  that height (V1) or with strip boundary layers (V2). Before, it said that the
+  method does not model viscous flow in the gap. Three-dimensional viscous flow
+  in the gap stays outside the model.
 - Below h/c 0.3 (before: only below h/c 0.1), the ground-proximity warning of
   the vortex lattice says what a real thick section does there. At low lift
   it gains less lift than the sheet of the lattice, or loses lift (Paulson

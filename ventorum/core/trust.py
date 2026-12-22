@@ -434,6 +434,27 @@ def _thin_wing_ground_limit(uses_height: Sequence[bool] | None) -> str:
     return _GROUND_POLAR_LIMIT if flags.all() else _MIXED_GROUND_POLAR_LIMIT
 
 
+def _panel_ground_limit(uses_height: Sequence[bool] | None, extreme: bool) -> str:
+    """Return the ground proximity text of the 3D panel method.
+
+    *uses_height* has one flag [-] per strip of a viscous coupling: True when
+    the section polar or the boundary layer of the strip is at its height
+    above the ground. None means a solve without such strips. *extreme* is
+    True below h/c 0.1.
+    """
+    flags = np.asarray(() if uses_height is None else uses_height, dtype=bool)
+    model = "It does not model viscous flow in the gap."
+    if flags.any():
+        strips = ("The viscous coupling adds 2D viscous effects at the strip height." if flags.all() else
+                  "Some strips read their section polar at the strip height, with 2D viscous effects. "
+                  "The other strips do not include these effects in the gap.")
+        model = f"{strips} Three-dimensional viscous flow in the gap is not modelled."
+    text = f"The 3D panel method includes section thickness. {model} Check the loads with a finer mesh near the ground."
+    if extreme and not flags.any():
+        text += " Viscous effects in the gap, which this method does not model, can change the loads here."
+    return text
+
+
 #: Body incidence limits [deg] of a 3D panel result with bodies. The
 #: incidence of a body is the angle between its axis (nose to tail) and the
 #: free stream (alpha and beta with the body attitude). From the first limit
@@ -4799,11 +4820,11 @@ def _evaluate_aerodynamic_trust_case(
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation.
 
-    The angle-of-attack coupling gives two inputs that the public entry does
-    not take: *strip_spike_strips* (the strip indices of a strip spike) and
-    *uses_height* (one flag [-] per strip: the section polar is read at the
-    height of the strip). The second one selects only the text of the ground
-    proximity warning.
+    The viscous coupling gives two inputs that the public entry does not
+    take: *strip_spike_strips* (the strip indices of a strip spike) and
+    *uses_height* (one flag [-] per strip: the section polar or the boundary
+    layer is at the height of the strip). The second one selects only the text
+    of the ground proximity warning.
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
@@ -5018,14 +5039,8 @@ def _evaluate_aerodynamic_trust_case(
             ground_pen = 0.20
             proximity = f"Strong ground effect ({size_label}={hc:.3f} < 0.3)."
         if ground_pen:
-            panel = solver in ("panel3d", "3dp")
-            if panel:
-                limit = ("The 3D panel method includes section thickness. It does not model viscous flow "
-                         "in the gap. Check the loads with a finer mesh near the ground.")
-                if hc < 0.1:
-                    limit += " Viscous effects in the gap, which this method does not model, can change the loads here."
-            else:
-                limit = _thin_wing_ground_limit(uses_height)
+            limit = (_panel_ground_limit(uses_height, hc < 0.1) if solver in ("panel3d", "3dp")
+                     else _thin_wing_ground_limit(uses_height))
             warnings.append(f"{proximity} {limit}")
         if (not body_only and hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
