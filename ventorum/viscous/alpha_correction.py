@@ -3382,8 +3382,15 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
+        # The public trust entry does not take these two inputs. The height flags
+        # change only the text of the ground proximity warning.
+        private_inputs = {}
         if spike_strips:
-            totals.trust = _evaluate_aerodynamic_trust_case(**trust_inputs, strip_spike_strips=spike_strips)
+            private_inputs["strip_spike_strips"] = spike_strips
+        if np.any(uses_height):
+            private_inputs["uses_height"] = uses_height
+        if private_inputs:
+            totals.trust = _evaluate_aerodynamic_trust_case(**trust_inputs, **private_inputs)
         else:
             totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
         flags = _strip_flag_names(sol_post, sol_outside)

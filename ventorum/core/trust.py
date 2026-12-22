@@ -398,6 +398,42 @@ _PANEL3D_BODY_GROUND_NOTE = (
 #: End of the body ground note of a body alone in ground effect [-].
 _PANEL3D_BODY_GROUND_CAP_NOTE = " The rating of a body alone in ground effect is at most MODERATE."
 
+#: Ground proximity text of the thin-wing methods [-]. The sheet of the method
+#: has no section thickness. The effect of the thickness depends on the lift
+#: coefficient; docs/user/ground_effect.md gives its sources and its size.
+_THIN_WING_GROUND_LIMIT = (
+    "The ground model uses thin-wing theory without thickness or viscous effects in the gap. "
+    "At low lift, a real thick section gains less lift here, or loses lift."
+)
+
+#: Ground proximity text of the angle-of-attack coupling when every strip reads
+#: its section polar at its height above the ground [-].
+_GROUND_POLAR_LIMIT = (
+    "The section polars include 2D thickness and viscous effects at the strip height. "
+    "Three-dimensional viscous flow in the gap is not modelled."
+)
+
+#: The same text when only some of the strips read their polar at their height [-].
+_MIXED_GROUND_POLAR_LIMIT = (
+    "Some strips read their section polar at the strip height, with 2D thickness and viscous effects. "
+    "The other strips do not include these effects in the gap. At low lift, a real thick section "
+    "gains less lift there, or loses lift. Three-dimensional viscous flow in the gap is not modelled."
+)
+
+
+def _thin_wing_ground_limit(uses_height: Sequence[bool] | None) -> str:
+    """Return the ground proximity text of a thin-wing method.
+
+    *uses_height* has one flag [-] per strip of the angle-of-attack coupling:
+    True when the strip reads its section polar at its height above the
+    ground. None means a method without such polars.
+    """
+    flags = np.asarray(() if uses_height is None else uses_height, dtype=bool)
+    if not flags.any():
+        return _THIN_WING_GROUND_LIMIT
+    return _GROUND_POLAR_LIMIT if flags.all() else _MIXED_GROUND_POLAR_LIMIT
+
+
 #: Body incidence limits [deg] of a 3D panel result with bodies. The
 #: incidence of a body is the angle between its axis (nose to tail) and the
 #: free stream (alpha and beta with the body attitude). From the first limit
@@ -4758,9 +4794,17 @@ def _evaluate_aerodynamic_trust_case(
     local_speed_max: float | None = None,
     section_feedback_margin: float | None = None,
     strip_spike_strips: Sequence[int] | None = None,
+    uses_height: Sequence[bool] | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
-    """Evaluate one case with optional values from the batch preparation."""
+    """Evaluate one case with optional values from the batch preparation.
+
+    The angle-of-attack coupling gives two inputs that the public entry does
+    not take: *strip_spike_strips* (the strip indices of a strip spike) and
+    *uses_height* (one flag [-] per strip: the section polar is read at the
+    height of the strip). The second one selects only the text of the ground
+    proximity warning.
+    """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
         and solver_type is not None
@@ -4979,8 +5023,7 @@ def _evaluate_aerodynamic_trust_case(
                 if hc < 0.1:
                     limit += " Viscous effects in the gap, which this method does not model, can change the loads here."
             else:
-                limit = ("The ground model uses thin-wing theory without thickness or viscous effects in the gap."
-                         " At low lift, a real thick section gains less lift here, or loses lift.")
+                limit = _thin_wing_ground_limit(uses_height)
             warnings.append(f"{proximity} {limit}")
         if (not body_only and hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):

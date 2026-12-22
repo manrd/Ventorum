@@ -1,8 +1,15 @@
-"""The thickness note of the thin solvers in ground effect starts below h/c 0.3."""
+"""The ground proximity text of each solver: section thickness and viscous flow in the gap."""
 
+import math
+import warnings
+
+import numpy as np
 import pytest
 
+import ventorum as vt
+from ventorum.aero.polar_table import PolarTable
 from ventorum.core.trust import evaluate_aerodynamic_trust
+from ventorum.viscous import alpha_correction
 
 THIN_SOLVERS = (
     "vlm",
@@ -18,6 +25,12 @@ PANEL_SOLVERS = ("panel3d", "3dp", "viscous_panel3d")
 GAPS = (0.05, 0.2, 0.29, 0.31, 0.5)
 THICK_SENTENCE = "At low lift, a real thick section gains less lift here, or loses lift."
 THIN_LIMIT = "The ground model uses thin-wing theory without thickness or viscous effects in the gap."
+GROUND_POLAR_LIMIT = ("The section polars include 2D thickness and viscous effects at the strip height. "
+                      "Three-dimensional viscous flow in the gap is not modelled.")
+MIXED_POLAR_LIMIT = ("Some strips read their section polar at the strip height, with 2D thickness and viscous "
+                     "effects. The other strips do not include these effects in the gap. At low lift, a real "
+                     "thick section gains less lift there, or loses lift. Three-dimensional viscous flow in "
+                     "the gap is not modelled.")
 
 
 def _trust(solver, gap):
@@ -89,3 +102,86 @@ def test_ground_proximity_penalty_does_not_change(solver, gap, penalty):
     trust = _trust(solver, gap)
     assert trust.factors["ground_proximity"] == penalty
     assert bool(_proximity_notes(trust)) == (gap < 0.3)
+
+
+def _polar_table(heights=None):
+    """Return a section polar table [-]; with *heights* [-] it has a ground height axis."""
+    alpha_deg = np.linspace(-10.0, 20.0, 31)
+    base = 5.9 * np.radians(alpha_deg)
+    if heights is None:
+        cl = np.stack([base, base])[:, None, :]
+    else:
+        cl = np.stack([np.stack([base * (1.0 + 0.02 / h) for h in heights])] * 2)[:, None]
+    return PolarTable(
+        Re=np.array([1e5, 1e8]), flap_deg=np.array([0.0]), alpha_deg=alpha_deg, Cl=cl,
+        Cd=np.full(cl.shape, 0.01), Cm=np.zeros(cl.shape), Cl_circulation=cl.copy(),
+        h_over_c=None if heights is None else np.asarray(heights),
+        source_info={"section": "synthetic"},
+    )
+
+
+def _coupled(polars, gap):
+    """Solve a wing and a tail at one height with the lattice coupling; the smallest gap is *gap* [-]."""
+    alpha = math.radians(3.0)
+    surfaces = [
+        vt.LiftingSurface(name=name, semi_span=span, position=np.array([x, 0.0, 0.0]),
+                          sections=[vt.WingSection(y, 1.0) for y in (0.0, 1.0)])
+        for name, span, x in (("Wing", 3.0, 0.0), ("Tail", 1.0, 3.0))
+    ]
+    aircraft = vt.Aircraft(surfaces=surfaces)
+    aircraft.compute_reference_values()
+    # The trailing edge of the tail is the lowest point.
+    condition = vt.FlightCondition(V_inf=40.0, alpha=alpha, h=gap + 4.0 * math.sin(alpha))
+    settings = vt.SolverSettings(n_panels=6, n_chord=8)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        result = alpha_correction.solve_viscous(aircraft, condition, settings, polars, model="vlm")
+    assert result.converged
+    assert result.details["h_min"] == pytest.approx(gap, abs=1e-12)
+    return result
+
+
+HEIGHTS = (0.05, 0.1, 0.2, 0.4, 0.8, 2.0)
+
+
+@pytest.mark.parametrize("gap", (0.08, 0.2, 0.29, 0.31))
+@pytest.mark.parametrize("case, limit", [
+    ("free air", f"{THIN_LIMIT} {THICK_SENTENCE}"),
+    ("ground", GROUND_POLAR_LIMIT),
+    ("ground on the wing only", MIXED_POLAR_LIMIT),
+], ids=["free_air", "ground", "mixed"])
+def test_coupling_text_follows_the_height_of_the_polars(case, limit, gap):
+    """A polar at the strip height includes thickness and viscous effects; a free-air polar does not."""
+    free, ground = _polar_table(), _polar_table(HEIGHTS)
+    polars = {"free air": free, "ground": ground,
+              "ground on the wing only": {"Wing": ground, "Tail": free}}[case]
+    notes = _proximity_notes(_coupled(polars, gap).totals.trust)
+    if gap >= 0.3:
+        assert notes == []
+        return
+    head = "Extreme ground proximity" if gap < 0.1 else "Strong ground effect"
+    note, = notes
+    assert note.startswith(f"{head} (h_min/c_max={gap:.3f} < ")
+    assert note.endswith(f"). {limit}")
+
+
+def test_ground_polars_change_only_the_text(monkeypatch):
+    """The flag of the polar height leaves the score, the rating, the factors and the bands unchanged."""
+    calls = []
+    case = alpha_correction._evaluate_aerodynamic_trust_case
+
+    def record(**kwargs):
+        calls.append(kwargs)
+        return case(**kwargs)
+
+    monkeypatch.setattr(alpha_correction, "_evaluate_aerodynamic_trust_case", record)
+    trust = _coupled(_polar_table(HEIGHTS), 0.2).totals.trust
+    inputs, = calls
+    assert np.all(inputs.pop("uses_height"))
+    plain = evaluate_aerodynamic_trust(**inputs)
+    for name in ("score", "rating", "factors", "recommendations", "uncertainty_CL", "uncertainty_CDi",
+                 "uncertainty_LD", "drag_rating"):
+        assert getattr(trust, name) == getattr(plain, name), name
+    changed = [(a, b) for a, b in zip(trust.warnings, plain.warnings, strict=True) if a != b]
+    (new, old), = changed
+    assert new.replace(GROUND_POLAR_LIMIT, f"{THIN_LIMIT} {THICK_SENTENCE}") == old
