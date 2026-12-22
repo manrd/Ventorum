@@ -94,14 +94,18 @@ def test_tenuon_dense_solve_documentation_matches_the_code():
 
 
 def test_tenuon_mixed_dense_solve_documentation():
-    """The GPU documents state the mixed-precision panel solve, its record keys and its agreement."""
+    """The GPU documents state the mixed-precision panel solve and its record keys; a script gives its agreement."""
     guide = " ".join(_page("user/how_to_gpu").split())
     panel = " ".join(_page("user/how_to_panel3d").split())
+    measured = (_DOCS / "_measured.inc").read_text(encoding="utf-8")
+    block = measured.split("<!-- tenuon-mixed-solve:start -->")[1].split("<!-- tenuon-mixed-solve:end -->")[0]
+    assert all(term in block for term in ("CL", "CDi", "Cm", "free air", "ground effect", "relative"))
     for text in (guide, panel):
         assert "tenuon_mixed" in text and "refinement_steps" in text
         assert "256" in text and "mixed" in text
-        assert "CL" in text and "Cm" in text
-        assert "free air" in text and "ground effect" in text
+        assert "<!-- tenuon-mixed-solve:start -->" in text
+        # No measured agreement is typed in the pages.
+        assert "2.897e-14" not in text and "4.144e-12" not in text
 
 
 def test_backend_guide_states_the_path_limit_of_the_record_files(tmp_path, monkeypatch):

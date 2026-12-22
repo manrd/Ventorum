@@ -435,3 +435,29 @@ def test_tenuon_panel3d_viscous_source_response_matches_cpu(tenuon_backend, monk
     for key in ("CL", "CDi", "CDp", "Cm"):
         assert getattr(device.totals, key) == pytest.approx(getattr(cpu.totals, key), rel=1.0e-9, abs=1.0e-12)
     np.testing.assert_allclose(device.details["cp"], cpu.details["cp"], rtol=0, atol=1.0e-8)
+
+
+@pytest.mark.gpu
+def test_the_measurement_script_supports_the_sentence_of_the_guides():
+    """The script that measures the mixed solve runs here and its result agrees with the stored sentence."""
+    _need_tenuon()
+    pytest.importorskip("torch")
+    import re
+    from pathlib import Path
+
+    from validation import document_numbers as numbers
+    from validation import panel3d_tenuon_solve as measurement
+
+    old = (gpu.get_kernel_backend(), gpu.get_device(), gpu._precision)
+    rows = measurement.measure()
+    assert (gpu.get_kernel_backend(), gpu.get_device(), gpu._precision) == old
+    assert [row["height_m"] for row in rows] == [None, 0.5]
+    for row in rows:
+        assert row["solver"] == "tenuon_mixed" and row["unknowns"] >= 256
+        assert row["refinement_steps"] >= 1 and row["refinement_fallback"] is False
+        assert max(row["CL"], row["CDi"], row["Cm"]) < 1.0e-9
+    # The stored bounds hold here too (the measured values depend on the GPU, so the test does not compare the text).
+    stored = (Path(numbers.ROOT) / "docs" / "_measured.inc").read_text(encoding="utf-8")
+    for row, place in zip(rows, ("free air", "ground effect")):
+        bound = float(re.search(rf"less than (\S+) relative in {place}", stored).group(1))
+        assert max(row["CL"], row["CDi"], row["Cm"]) < bound
