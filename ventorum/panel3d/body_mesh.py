@@ -38,9 +38,10 @@ and a closed body in uniform flow gives exactly zero lift.
 Closure of the ends
 -------------------
 A pointed end (zero width and height at the end station) is not closed by a
-pole fan. At a pole, every triangle of the fan has two corners at the same
-node and its edges shrink to zero, and the measured Morino system of such a
-mesh is singular. Instead a sequence of rings with geometric size fractions
+pole fan; this is a choice of this mesher. A pole fan whose panels have a
+positive area gives a regular panel system. Only a mesh with zero-area
+panels at the pole (a ring of zero radius fanned to the pole) makes the
+system singular. A sequence of rings with geometric size fractions
 (``_CAP_FRACTIONS``) follows the body shape toward the tip, and a flat disk
 of triangles closes the smallest ring. The disk is small enough for its
 stagnation pressure to match the exact tip value. A blunt end (positive
