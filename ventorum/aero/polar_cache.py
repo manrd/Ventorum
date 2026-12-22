@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
+import threading
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
@@ -86,6 +86,37 @@ def _polar_from_dict(data: dict[str, Any]) -> TabulatedAirfoil:
             else np.asarray(data["two_solution_rating"], dtype=object)
         ),
     )
+
+
+def _open_temporary(folder: Path) -> tuple[int, Path]:
+    """Create a new temporary file in *folder* with one attempt.
+
+    The name holds the process, the thread and a random part, so no other
+    writer uses it. ``tempfile.mkstemp`` does not fit here: on Windows it
+    takes a refused write for a name that exists, and it tries again,
+    practically without end. The name is shorter than the name of a cache
+    entry, because Windows limits the length of a path.
+
+    Parameters
+    ----------
+    folder : Path
+        Cache folder.
+
+    Returns
+    -------
+    int
+        Descriptor of the open file.
+    Path
+        Path of the file.
+
+    Raises
+    ------
+    OSError
+        If the system refuses the file, for example in a folder that denies
+        writes.
+    """
+    path = folder / f"{os.getpid():x}-{threading.get_ident():x}-{os.urandom(4).hex()}.tmp"
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), path
 
 
 class PolarCache:
@@ -172,12 +203,18 @@ class PolarCache:
         Path
             The intended cache path. A failed atomic replace emits a warning;
             the solved polar remains usable and the prior entry stays intact.
+
+        Raises
+        ------
+        OSError
+            If the folder does not accept a new file or the write fails (for
+            example a folder that denies writes, or a full disk). The error
+            comes after one attempt. The prior entry stays intact, and no
+            temporary file stays.
         """
         path = self.path_for(payload)
         text = json.dumps(_polar_to_dict(polar), indent=2)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=self._directory, prefix=path.stem + ".", suffix=".tmp"
-        )
+        fd, tmp_name = _open_temporary(self._directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
