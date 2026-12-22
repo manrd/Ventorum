@@ -14,6 +14,7 @@ import warnings
 import numpy as np
 import pytest
 
+import ventorum as vt
 from ventorum import gpu
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, SolverSettings, TabulatedAirfoil, WingSection
 from ventorum.core.trust import NONCONVERGENCE_PENALTY
@@ -328,3 +329,20 @@ def test_moment_only_mode_has_no_correction_to_limit():
     assert result.converged
     assert not np.any(result.details["delta"])
     assert not any(note.startswith(NOT_CONVERGED) for note in result.details["notes"])
+
+
+@pytest.mark.parametrize(("model", "solver_type"), [("vlm", "vlm"), ("llt", "linear")])
+def test_gradients_refuse_a_state_above_the_limit(model, solver_type):
+    """The check of the gradients for a solve that did not converge refuses the state."""
+    wing, settings = _case(model)
+    settings.solver_type = solver_type
+    options = dict(outputs=("CL",), wrt=("alpha",), coupling="v1")
+    polar, alpha = _plateau(180.0), BELOW[model][1]
+    below = vt.gradients(wing, FlightCondition(V_inf=30.0, alpha=np.radians(alpha)), settings, polars=polar, **options)
+    assert np.isfinite(below.jacobian["CL"]["alpha"])
+    polar, alpha = INSIDE[model]
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(alpha))
+    for call in (vt.gradients, vt.check_gradients):
+        with pytest.warns(RuntimeWarning, match="strips have a correction of 90 deg or more"):
+            with pytest.raises(vt.GradientScopeError, match="The V1 coupling did not converge"):
+                call(wing, condition, settings, polars=polar, **options)
