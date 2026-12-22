@@ -1038,10 +1038,9 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
         The layout. Treat its arrays as read-only.
     """
     from ventorum.aero.loads import LEG_FREE, leg_force_rules
-    from ventorum.aero.system import make_unknown_map, panel_targets
+    from ventorum.aero.system import make_unknown_map
     from ventorum.geometry.lattice import _wake_nodes
 
-    n_p = int(lattice.n_panels)
     panel_strip = np.asarray(lattice.panel_strip, dtype=np.int64)
     collocation = str(lattice.collocation)
     use_sym = bool(symmetric)
@@ -1063,8 +1062,10 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
         "strip_of_unknown": strip_of_unknown,
         "strip_groups": strip_groups,
         "src_group": strip_groups[panel_strip],
-        "tg_u_group": np.asarray(panel_targets(lattice, unknown_panels).group, dtype=np.int64),
-        "tg_p_group": np.asarray(panel_targets(lattice, np.arange(n_p)).group, dtype=np.int64),
+        # The core group of a target is the group of its strip, as in
+        # ventorum.aero.system.panel_targets.
+        "tg_u_group": strip_groups[strip_of_unknown],
+        "tg_p_group": strip_groups[panel_strip],
         "xi": _recover_xi(lattice, aircraft),
     }
     # Per-surface defining edges and global strip edge indices.

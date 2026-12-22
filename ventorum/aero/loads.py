@@ -1631,7 +1631,8 @@ def _load_points(lattice: VortexLattice, eval_panels: np.ndarray, points: list[n
     more than one group, or no repeated point, *repeat* is None.
     """
     P = np.vstack([pk[eval_panels] for pk in points])
-    tgt = panel_targets(lattice, np.tile(eval_panels, len(points)))
+    # The loads use velocities only, not the section slope rows.
+    tgt = panel_targets(lattice, np.tile(eval_panels, len(points)), section_rows=False)
     if np.unique(tgt.group).size > 1 or np.unique(_core_group_of(lattice)).size > 1:
         return P, tgt, None
     P_u, first, inverse = np.unique(P, axis=0, return_index=True, return_inverse=True)

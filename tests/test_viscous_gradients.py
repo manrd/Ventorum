@@ -1097,6 +1097,103 @@ def test_wing_section_slope_does_not_enter_the_fixed_point_coupling() -> None:
     assert values[2] == values[0]
 
 
+def falling_lift_wing(a0: float | None) -> LiftingSurface:
+    """Return a swept tapered wing for the tests of the unused section slope rows.
+
+    With *a0* None each section airfoil is a table with a falling lift curve
+    (slope -1 per rad). Else it is a linear airfoil with the slope *a0* [1/rad].
+    The zero-lift angle is 0 in all cases.
+    """
+    alpha = np.radians(np.linspace(-20.0, 20.0, 81))
+    airfoil = LinearAirfoil(a0=a0) if a0 is not None else TabulatedAirfoil(
+        name="Falling", alpha=alpha, Cl_data=-alpha, Cd_data=0.01 + 0.0 * alpha, Re=1e6)
+    return LiftingSurface(name="Wing", semi_span=3.5, sweep_le=np.radians(20.0), sections=[
+        WingSection(y_frac=y, chord=c, airfoil=airfoil) for y, c in ((0.0, 1.0), (1.0, 0.5))])
+
+
+@pytest.mark.parametrize("h", [None, 1.0], ids=["free_air", "ground"])
+def test_wing_airfoil_without_a_positive_slope_is_not_refused_with_fixed_points(h: float | None) -> None:
+    """The V1 coupling with fixed points and its gradient accept a wing airfoil with a falling lift curve.
+
+    The coupling does not use the section slope of the wing airfoils, so it
+    does not need the section slope rows. These rows need a positive slope.
+    The result equals the result with a linear airfoil of the slope 5.5.
+    """
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=4, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0), h=h)
+    polar = slope_polar(5.1, -1.5)
+    values, slopes = [], []
+    for a0 in (5.5, None):
+        wing = falling_lift_wing(a0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            values.append(output_scalars(solve_viscous(wing, condition, settings, polar, model="vlm", tol=1e-13)))
+            slopes.append(vt.gradients(wing, condition, settings, outputs=("CL", "CD", "Cm"), wrt=("alpha",),
+                                       coupling="v1", polars=polar, tol=1e-13).jacobian)
+    for name in ("CL", "CD", "Cm"):
+        assert values[1][name] == pytest.approx(values[0][name], rel=1e-12), name
+        assert slopes[1][name]["alpha"] == pytest.approx(slopes[0][name]["alpha"], rel=1e-11), name
+
+
+def test_inviscid_fixed_points_still_refuse_an_airfoil_without_a_positive_slope() -> None:
+    """The inviscid solve uses the section slope rows, so it still needs a positive section slope."""
+    from ventorum.core.errors import ValidityError
+
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=4, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    with pytest.raises(ValidityError, match="finite positive section lift slope"):
+        vt.analyze(Aircraft(surfaces=[falling_lift_wing(None)]), condition=condition, settings=settings)
+
+
+@pytest.mark.parametrize("h", [None, 1.0], ids=["free_air", "ground"])
+def test_v1_coupling_and_its_gradient_compute_no_section_slope_rows(
+        h: float | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The V1 solve with fixed points and its gradient do not compute the rows of the inviscid solve."""
+    from ventorum.aero import section_slope
+
+    def refuse(lattice: object) -> None:
+        raise AssertionError("The section slope rows are not used here.")
+
+    monkeypatch.setattr(section_slope, "steady_rows", refuse)
+    wing, polar, settings = fixed_point_case("flap", 5.5)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0), h=h)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        solve_viscous(wing, condition, settings, polar, model="vlm")
+        vt.gradients(wing, condition, settings, outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar)
+
+
+def test_reference_layout_has_the_core_groups_of_the_targets() -> None:
+    """The layout of the reference copy gives each target the core group of the production targets.
+
+    The aircraft has an inner wing and two outer wings that join it at
+    y = 2 m and y = -2 m. They share one core group. The tail has its own group.
+    """
+    from ventorum.aero.system import make_unknown_map, panel_targets
+    from ventorum.sensitivity.adjoint import _reference_layout
+    from ventorum.solvers.factory import make_solver
+
+    def surface(name: str, x: float, y: float, span: float, **options: bool) -> LiftingSurface:
+        return LiftingSurface(name=name, semi_span=span, position=np.array([x, y, 0.0]), n_panels=4,
+                              sections=[WingSection(y_frac=eta, chord=1.0) for eta in (0.0, 1.0)], **options)
+
+    aircraft = Aircraft(surfaces=[
+        surface("Inner", 0.0, 0.0, 2.0), surface("Right", 0.0, 2.0, 1.0, is_symmetric=False),
+        surface("Left", 0.0, 2.0, 1.0, is_symmetric=False, mirror_y=True), surface("Tail", 4.0, 0.0, 1.0)])
+    aircraft.compute_reference_values()
+    settings = VLMSettings(solver_type="vlm", n_panels=4, n_chord=2, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    lattice = make_solver("vlm").build(aircraft, settings, condition, None, aircraft.moment_reference())
+    for symmetric in (True, False):
+        layout = _reference_layout(aircraft, settings, lattice, symmetric)
+        unknown = make_unknown_map(lattice, symmetric).unknown_panels
+        panels = np.arange(lattice.n_panels)
+        for key, targets in (("tg_u_group", panel_targets(lattice, unknown)), ("tg_p_group", panel_targets(lattice, panels))):
+            assert layout[key].dtype == np.int64
+            assert np.array_equal(layout[key], targets.group)
+        assert np.unique(layout["tg_p_group"]).size == 2
+
+
 @pytest.mark.slow
 def test_fixed_control_points_default_slope_matches_central_differences() -> None:
     """Fixed control points with the default 2 pi section slope match central differences."""
