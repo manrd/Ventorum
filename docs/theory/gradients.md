@@ -827,8 +827,10 @@ device and the size class, else the default backend of the device: Numba (then C
 then numpy) on the CPU, Warp on the GPU, and the PyTorch reference copy on a GPU without
 Warp. `method="kernels"` takes the forced or the default compiled backend and raises
 `ValueError` when the device has no compiled backend. `method="reference"` takes the
-PyTorch reference copy. `GradientResult.partials` names the path and the backend (for example
-`"kernels:numba"` or `"reference:torch"`); `GradientResult.method` stays `"adjoint"`.
+PyTorch reference copy. `GradientResult.partials` names the path and the backend that ran (for
+example `"kernels:numba"` or `"reference:torch"`); `GradientResult.method` stays `"adjoint"`.
+The optional Tenuon kernels of the GPU run in float64 only: float32 partials with a Tenuon
+choice run on Warp or the PyTorch kernels, and a note gives the reason.
 
 Device and precision: the gradients run on the device of the production solve (the
 device selection of `ventorum.gpu`). The gradient partials and the adjoint solve use the

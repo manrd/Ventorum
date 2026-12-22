@@ -446,6 +446,47 @@ def test_forced_vjp_tenuon_on_gpu_falls_back_with_a_warning(tenuon_env, monkeypa
     assert path == "kernels" and backend == "warp"
 
 
+@pytest.mark.parametrize("source", ["forced", "tuned", "default"])
+@pytest.mark.parametrize("warp", [True, False])
+def test_gpu_tenuon_vjp_choice_names_the_kernels_that_run(tenuon_env, monkeypatch, source, warp):
+    """The GPU Tenuon VJP kernels run in float64 only: float32 partials name the Warp or PyTorch kernels and the reason."""
+    from ventorum.sensitivity import kernels as K
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: warp)
+    monkeypatch.setattr(K, "_warp_state", None)
+    monkeypatch.setattr(K, "_HAVE_TORCH", True)
+    monkeypatch.setattr(K.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(K, "_forced", "tenuon" if source == "forced" else None)
+    tenuon_env["gpu"] = {"tenuon": _valid_record(meta)}
+    if source == "tuned":
+        # A profile that names Tenuon for float32 cannot select it there: the default applies.
+        tenuon_env["grad_vjp"] = {"small": {"gpu": {"float32": "warp" if warp else "torch_kernels", "float64": "tenuon"}}}
+    if source == "default":
+        gpu.set_kernel_backend("tenuon")
+    fallback = "warp" if warp else "torch_kernels"
+    for method in ("auto", "kernels"):
+        if source == "tuned" and method == "kernels":
+            continue  # "kernels" does not read the profile.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert K.resolve(method, "cuda", 100, "float64") == ("kernels", "tenuon")
+            assert K.resolve(method, "cuda", 100, "float32") == ("kernels", fallback)
+            path, backend, note = K._resolve(method, "cuda", 100, "float64")
+            assert (path, backend, note) == ("kernels", "tenuon", None)
+            path, backend, note = K._resolve(method, "cuda", 100, "float32")
+        assert (path, backend) == ("kernels", fallback)
+        if source == "tuned":
+            assert note is None  # The profile chose this backend: nothing fell back.
+        else:
+            assert "float64" in note and "Tenuon" in note and fallback in note
+    # Without a precision, the GPU precision setting decides (float32 is the default).
+    monkeypatch.setattr(gpu, "_precision", "float64")
+    assert K.resolve("auto", "cuda", 100)[1] == "tenuon"
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    assert K.resolve("auto", "cuda", 100)[1] == fallback
+
+
 def test_manual_tenuon_failed_check_refuses_with_measured_errors(tenuon_env, monkeypatch):
     """A failed parity check is recorded once and the selection raises with the measured errors."""
     calls = _fake_check(tenuon_env, monkeypatch, ok=False)

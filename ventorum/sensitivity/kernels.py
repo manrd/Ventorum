@@ -253,12 +253,33 @@ def _tenuon_gpu_reason() -> str:
     return "Tenuon is not available on the GPU."
 
 
+#: Names of the GPU kernel sets in the notes of a gradient result.
+_GPU_KERNEL_NAMES = {"warp": "NVIDIA Warp", "torch_kernels": "PyTorch"}
+
+
+def _tenuon_fallback() -> str:
+    """Return the backend that the GPU Tenuon VJP wrappers use for the calls that Tenuon does not cover."""
+    from ventorum import gpu
+
+    return "warp" if gpu.warp_available() else "torch_kernels"
+
+
+def tenuon_leg_node_note() -> str:
+    """Return the note of a GPU Tenuon VJP run on a lattice with nodes on its chordwise legs."""
+    return ("Tenuon has no VJP kernels for chordwise legs with a node (at a hinge line or on a cambered section): "
+            f"the {_GPU_KERNEL_NAMES[_tenuon_fallback()]} kernels computed the system rows and the velocities at the "
+            "load points, and the Tenuon kernels computed the Trefftz-plane wash.")
+
+
 def resolve(method: str, device: Any, n_panels: int | None = None,
             precision: str | None = None) -> tuple[str, str]:
     """Return (path, backend) of a gradient call.
 
     A forced ``"tenuon"`` backend that cannot run on the GPU falls back to
     the default GPU backend and gives one RuntimeWarning with the reason.
+    The Tenuon VJP kernels of the GPU run in float64 only. For float32
+    partials the result names the Warp or PyTorch kernels that run instead,
+    also when Tenuon is forced or is the selected GPU kernel backend.
 
     Parameters
     ----------
@@ -269,18 +290,28 @@ def resolve(method: str, device: Any, n_panels: int | None = None,
     n_panels : int or None
         Panel count of the lattice (selects the size class of the profile).
     precision : str or None, optional
-        Precision of the partials (selects the GPU entry of the profile).
-        None (default) takes the GPU precision setting.
+        Precision of the partials, ``"float32"`` or ``"float64"``. None
+        (default) takes the GPU precision setting.
 
     Returns
     -------
     tuple of str
         ``("kernels", backend)`` or ``("reference", "torch")``.
     """
+    return _resolve(method, device, n_panels, precision)[:2]
+
+
+def _resolve(method: str, device: Any, n_panels: int | None = None,
+             precision: str | None = None) -> tuple[str, str, str | None]:
+    """Return (path, backend, note) of a gradient call (see :func:`resolve`).
+
+    The note gives the reason when other kernels than the selected Tenuon
+    kernels run, else None.
+    """
     if method not in METHODS:
         raise ValueError(f"Unknown gradient method {method!r}; use one of {list(METHODS)}.")
     if method == "reference":
-        return "reference", "torch"
+        return "reference", "torch", None
     dev_gpu = _device_key(device) == "gpu"
     forced_ok = _forced is not None and available(_forced, device)
     forced = _forced if forced_ok else None
@@ -306,11 +337,23 @@ def resolve(method: str, device: Any, n_panels: int | None = None,
         if backend is None:
             backend = default_backend(device)
         result = ("reference", "torch") if backend == "torch" else ("kernels", backend)
+    note = None
+    if dev_gpu and result[1] == "tenuon":
+        if precision is None:
+            from ventorum import gpu
+
+            precision = gpu.get_precision()
+        if precision != "float64":
+            fallback = _tenuon_fallback()
+            note = (f"The Tenuon VJP kernels of the GPU run in float64 only. The partials of this gradient are {precision}, "
+                    f"so the {_GPU_KERNEL_NAMES[fallback]} kernels computed them ({fallback}). Select float64 with "
+                    "ventorum.gpu.set_precision to use Tenuon.")
+            result = (result[0], fallback)
     if _forced == "tenuon" and dev_gpu and not forced_ok:
         warnings.warn(
             f"The forced VJP backend 'tenuon' cannot run on the GPU ({_tenuon_gpu_reason()}); "
-            f"the gradient uses {result[1]!r} instead.", RuntimeWarning, stacklevel=2)
-    return result
+            f"the gradient uses {result[1]!r} instead.", RuntimeWarning, stacklevel=3)
+    return (*result, note)
 
 
 # --------------------------------------------------------------------------

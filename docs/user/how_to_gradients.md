@@ -491,6 +491,13 @@ rows, load points, Trefftz points) are made:
   [Force a kernel backend](how_to_backends)). If the forced `"tenuon"` backend cannot run on
   the GPU (no valid GPU parity record), a GPU gradient call falls back to the GPU default
   (`"warp"` or `"torch_kernels"`) and gives a `RuntimeWarning` with the reason.
+  The Tenuon VJP kernels of the GPU run in float64 only. With the float32 setting (the
+  default), a gradient with a Tenuon choice runs the Warp or PyTorch kernels:
+  `result.partials` names them, and a note in `result.notes` gives the reason
+  (`gradient_vjp` returns no notes, so it gives a `RuntimeWarning` when you forced Tenuon).
+  Select float64 with `ventorum.gpu.set_precision("float64")` to use Tenuon. On a lattice
+  with nodes on its chordwise legs (a hinge line or a cambered section), Tenuon computes
+  the Trefftz-plane wash only, and a note names the kernels of the other products.
 * `"kernels"`: the compiled vector-Jacobian-product kernels of the device (a
   `ValueError` when the device has none).
 * `"reference"`: the PyTorch reference copy (slower; the correctness reference).
