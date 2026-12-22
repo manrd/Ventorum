@@ -204,17 +204,38 @@ def default_backend(device: Any) -> str:
     return "numpy"
 
 
-def tuned_backend(device: Any, n_panels: int | None) -> str | None:
+def tuned_backend(device: Any, n_panels: int | None, precision: str | None = None) -> str | None:
     """Return the ``grad_vjp`` backend of the machine profile, or None.
 
     The profile entry is ``settings["grad_vjp"][size_class][device]`` with
-    the device ``"cpu"`` or ``"gpu"``. A profile without the entry (an
-    older profile) gives None.
-    """
-    from ventorum.hardware.profile import size_class, tuned_setting
+    the device ``"cpu"`` or ``"gpu"``. The CPU entry is one backend name. The
+    GPU entry holds one name per precision of the partials; an older profile
+    has one name for both precisions (see
+    :func:`ventorum.hardware.profile.tuned_gpu_vjp`). A profile without the
+    entry gives None.
 
-    value = tuned_setting("grad_vjp", size_class(n_panels), _device_key(device), default=None)
-    return value if isinstance(value, str) else None
+    Parameters
+    ----------
+    device : str
+        Torch device of the gradient computation.
+    n_panels : int or None
+        Panel count of the lattice (selects the size class of the profile).
+    precision : str or None, optional
+        Precision of the partials, ``"float32"`` or ``"float64"``. None
+        (default) takes the GPU precision setting. The CPU entry does not
+        use it.
+    """
+    from ventorum.hardware.profile import size_class, tuned_gpu_vjp, tuned_setting
+
+    key = _device_key(device)
+    value = tuned_setting("grad_vjp", size_class(n_panels), key, default=None)
+    if key == "cpu":
+        return value if isinstance(value, str) else None
+    if precision is None:
+        from ventorum import gpu
+
+        precision = gpu.get_precision()
+    return tuned_gpu_vjp(precision, value)
 
 
 def _tenuon_gpu_reason() -> str:
@@ -232,7 +253,8 @@ def _tenuon_gpu_reason() -> str:
     return "Tenuon is not available on the GPU."
 
 
-def resolve(method: str, device: Any, n_panels: int | None = None) -> tuple[str, str]:
+def resolve(method: str, device: Any, n_panels: int | None = None,
+            precision: str | None = None) -> tuple[str, str]:
     """Return (path, backend) of a gradient call.
 
     A forced ``"tenuon"`` backend that cannot run on the GPU falls back to
@@ -246,6 +268,9 @@ def resolve(method: str, device: Any, n_panels: int | None = None) -> tuple[str,
         Torch device of the gradient computation.
     n_panels : int or None
         Panel count of the lattice (selects the size class of the profile).
+    precision : str or None, optional
+        Precision of the partials (selects the GPU entry of the profile).
+        None (default) takes the GPU precision setting.
 
     Returns
     -------
@@ -270,7 +295,7 @@ def resolve(method: str, device: Any, n_panels: int | None = None) -> tuple[str,
     else:
         backend = forced
         if backend is None:
-            tuned = tuned_backend(device, n_panels)
+            tuned = tuned_backend(device, n_panels, precision)
             if tuned == "tenuon" and not dev_gpu:
                 from ventorum.utils import tenuon_parity as _tup
 

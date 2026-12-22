@@ -41,9 +41,11 @@ ACCEPTED_SCHEMAS = (2, 3, 4, SCHEMA_VERSION)
 # defaults for them. A schema-3 profile with the old flat ``batch_threads``
 # form (per size class, without the family) still loads; the reader ignores
 # that form and uses all cores. Schema 5 stores the GPU kernel backend
-# choice per precision (``settings.gpu.kernels.<precision>``); a schema-4
-# scalar choice still loads (warp and torch for both precisions, and tenuon
-# for float64 only).
+# choice per precision (``settings.gpu.kernels.<precision>``) and the GPU
+# backend of the vector-Jacobian products per precision
+# (``settings.grad_vjp.<size class>.gpu.<precision>``). The scalar choice of
+# an older schema still loads: it applies to both precisions, and tenuon
+# applies to float64 only.
 
 # Case classes by the number of panels of the lattice.
 SIZE_CLASSES = ("small", "medium", "large")
@@ -238,6 +240,47 @@ def active_profile() -> dict[str, Any] | None:
     return data
 
 
+def _tuned_for_precision(precision: str, tuned: Any, names: tuple[str, ...]) -> str | None:
+    """Return the backend name for *precision* from the GPU profile entry *tuned*, or None.
+
+    *tuned* is a mapping from the precision to a name of *names* (schema 5),
+    or one name for both precisions (older schemas). The Tenuon GPU kernels
+    that the tuner can choose run in float64 only, so ``"tenuon"`` applies to
+    float64 only.
+    """
+    value = tuned.get(precision) if isinstance(tuned, dict) else tuned
+    if not isinstance(value, str) or value not in names:
+        return None
+    if value == "tenuon" and precision != "float64":
+        return None
+    return value
+
+
+def tuned_gpu_vjp(precision: str, tuned: Any) -> str | None:
+    """Return the tuned GPU backend of the vector-Jacobian products for *precision*, or None.
+
+    Schema 5 stores ``settings.grad_vjp.<size class>.gpu`` as a mapping from
+    the precision (``"float32"`` or ``"float64"``) to a backend name. One
+    name of an older profile still loads: it applies to both precisions, and
+    ``"tenuon"`` applies to float64 only.
+
+    Parameters
+    ----------
+    precision : str
+        Precision of the gradient partials (``"float32"`` or ``"float64"``).
+    tuned : Any
+        Value of ``settings.grad_vjp.<size class>.gpu`` of the machine profile.
+
+    Returns
+    -------
+    str or None
+        ``"warp"``, ``"torch_kernels"``, ``"tenuon"`` or ``"torch"`` (the
+        PyTorch reference copy), or None when there is no valid choice for
+        *precision*.
+    """
+    return _tuned_for_precision(precision, tuned, ("warp", "torch_kernels", "tenuon", "torch"))
+
+
 def tuned_gpu_kernels(precision: str, tuned: Any) -> str | None:
     """Return the tuned GPU kernel backend for *precision* from the profile entry *tuned*, or None.
 
@@ -260,20 +303,7 @@ def tuned_gpu_kernels(precision: str, tuned: Any) -> str | None:
         ``"warp"``, ``"torch"`` or ``"tenuon"``, or None when there is no
         valid choice for *precision*.
     """
-    if isinstance(tuned, dict):
-        value = tuned.get(precision)
-    elif isinstance(tuned, str):
-        value = tuned
-    else:
-        return None
-    if value not in ("warp", "torch", "tenuon"):
-        return None
-    if value == "tenuon" and precision != "float64":
-        return None
-    if value == "tenuon" and isinstance(tuned, str):
-        # The old scalar form came from one timing run; use it for float64 only.
-        return "tenuon"
-    return value
+    return _tuned_for_precision(precision, tuned, ("warp", "torch", "tenuon"))
 
 
 def tuned_setting(*keys: str, default: Any = None) -> Any:

@@ -450,7 +450,7 @@ def _prepare_viscous(
         base["Cd0"][i] = float(getattr(af, "Cd0", 0.0))
         base["Cm0"][i] = float(getattr(af, "Cm0", 0.0))
     t = make_input_tensors(ref_model, base, wrt, device, precision)
-    path, backend = resolve(method, device, int(lattice.n_panels))
+    path, backend = resolve(method, device, int(lattice.n_panels), precision)
     ref_model.b["vjp_backend"] = backend if path == "kernels" else None
     prep = {
         "aircraft": ac, "settings": st_ref, "condition": condition, "canonical": canonical,

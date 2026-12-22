@@ -364,7 +364,7 @@ def test_tuner_stores_the_tenuon_record_in_the_profile(monkeypatch, tmp_path):
 
 
 def test_tuner_grad_vjp_tie_keeps_the_gpu_incumbent(monkeypatch):
-    """The GPU VJP step times Tenuon; on a tie the incumbent (Warp, else PyTorch) stays."""
+    """The GPU VJP step times Tenuon at float64; on a tie the incumbent (Warp, else PyTorch) stays."""
     from ventorum.sensitivity import kernels as K
 
     state = {"backend": None}
@@ -387,16 +387,17 @@ def test_tuner_grad_vjp_tie_keeps_the_gpu_incumbent(monkeypatch):
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(K, "available", lambda b, dev: True)
     choices, times = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
-    assert choices["gpu"] == "tenuon" and "tenuon" in times["gpu"]
+    assert choices["gpu"] == {"float32": "warp", "float64": "tenuon"}
+    assert "tenuon" in times["gpu"]["float64"] and "tenuon" not in times["gpu"]["float32"]
     # Tenuon ties with Warp: Warp stays.
     table["tenuon"] = 0.5
     choices, _ = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
-    assert choices["gpu"] == "warp"
+    assert choices["gpu"] == {"float32": "warp", "float64": "warp"}
     # Warp cannot run: PyTorch kernels are the incumbent and win a tie with Tenuon.
     monkeypatch.setattr(K, "available", lambda b, dev: b != "warp")
     table["tenuon"] = 1.0
     choices, _ = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
-    assert choices["gpu"] == "torch_kernels"
+    assert choices["gpu"] == {"float32": "torch_kernels", "float64": "torch_kernels"}
 
 
 def test_tuner_grad_vjp_gpu_torch_reference_fastest_is_chosen(monkeypatch):
@@ -423,4 +424,82 @@ def test_tuner_grad_vjp_gpu_torch_reference_fastest_is_chosen(monkeypatch):
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(K, "available", lambda b, dev: True)
     choices, times = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
-    assert choices["gpu"] == "torch" and "torch" in times["gpu"]
+    assert choices["gpu"] == {"float32": "torch", "float64": "torch"}
+    assert "torch" in times["gpu"]["float32"] and "torch" in times["gpu"]["float64"]
+
+
+def _vjp_step_doubles(monkeypatch, seconds):
+    """Replace the partials and the timer of the GPU VJP step; return the list of the (precision, backend) calls.
+
+    ``seconds`` maps (precision, backend) to a time [s] or to an exception.
+    The precision is the one at the build of the partials.
+    """
+    from ventorum.sensitivity import kernels as K
+
+    seen, last = [], {}
+
+    def grad_fn(ac, st, dev):
+        built = gpu.get_precision() if dev == "cuda" else "cpu"
+
+        def fn(backend):
+            last["key"] = (built, backend)
+            seen.append(last["key"])
+
+        return fn
+
+    def timed(fn, reps, warm=0.5):
+        fn()
+        value = seconds[last["key"]]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(tuner, "_grad_fn", grad_fn)
+    monkeypatch.setattr(tuner, "_time_warm", timed)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: (fn(), 1.0)[1])
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(K, "available", lambda b, dev: True)
+    return seen
+
+
+def test_tuner_grad_vjp_times_each_precision_and_tenuon_only_in_float64(monkeypatch):
+    """The GPU VJP step builds and times the partials per precision; the Tenuon wrappers run Tenuon only in float64."""
+    seconds = {("float32", "warp"): 1.0, ("float32", "torch_kernels"): 0.5, ("float32", "torch"): 9.0,
+               ("float64", "warp"): 1.0, ("float64", "torch_kernels"): 2.0, ("float64", "tenuon"): 0.5,
+               ("float64", "torch"): 9.0}
+    seen = _vjp_step_doubles(monkeypatch, seconds)
+    monkeypatch.setattr(gpu, "_precision", "auto")
+    lines = []
+    choices, times = tuner._measure_grad_vjp("small", None, None, 1, lines.append, quick=False)
+    assert choices["gpu"] == {"float32": "torch_kernels", "float64": "tenuon"}
+    assert set(times["gpu"]["float32"]) == {"warp", "torch_kernels", "torch"}
+    assert set(times["gpu"]["float64"]) == {"warp", "torch_kernels", "tenuon", "torch"}
+    assert ("float32", "tenuon") not in seen
+    assert isinstance(choices["cpu"], str)
+    # The precision setting of the user is back, also the setting "auto".
+    assert gpu._precision == "auto"
+    assert any("float32" in line and "torch_kernels" in line for line in lines)
+    assert any("float64" in line and "tenuon" in line for line in lines)
+
+
+def test_tuner_grad_vjp_skips_a_candidate_without_gpu_memory(monkeypatch):
+    """A candidate that runs out of GPU memory is not timed; another error still stops the tuner."""
+    seconds = {("float32", "warp"): 1.0, ("float32", "torch_kernels"): 2.0, ("float32", "torch"): 9.0,
+               ("float64", "warp"): 1.0, ("float64", "torch_kernels"): 2.0, ("float64", "tenuon"): 3.0,
+               ("float64", "torch"): RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB.")}
+    _vjp_step_doubles(monkeypatch, seconds)
+    lines = []
+    choices, times = tuner._measure_grad_vjp("large", None, None, 1, lines.append, quick=False)
+    assert choices["gpu"] == {"float32": "warp", "float64": "warp"}
+    assert "torch" in times["gpu"]["float32"] and "torch" not in times["gpu"]["float64"]
+    assert any("memory" in line for line in lines)
+    # Without memory for any candidate the precision gets no choice: the built-in default applies.
+    for name in ("warp", "torch_kernels", "tenuon"):
+        seconds[("float64", name)] = seconds[("float64", "torch")]
+    choices, times = tuner._measure_grad_vjp("large", None, None, 1, lines.append, quick=False)
+    assert choices["gpu"] == {"float32": "warp"} and times["gpu"]["float64"] == {}
+    seconds[("float64", "warp")] = RuntimeError("bad shape")
+    old = gpu._precision
+    with pytest.raises(RuntimeError, match="bad shape"):
+        tuner._measure_grad_vjp("large", None, None, 1, lines.append, quick=False)
+    assert gpu._precision == old

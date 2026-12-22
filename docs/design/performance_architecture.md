@@ -172,7 +172,7 @@ Rules for a change:
 
 Rules:
 
-* The selection: `method="auto"` takes the machine profile entry `grad_vjp` (`settings["grad_vjp"][size_class][device]`, device `"cpu"` or `"gpu"`, the tuner step 5); without the entry Numba on the CPU (else Cython, else numpy) and Warp on the GPU (else the PyTorch reference copy). `"torch"` in the profile selects the reference copy. A schema-2 profile without the newer entries still loads; the missing entries use the built-in defaults.
+* The selection: `method="auto"` takes the machine profile entry `grad_vjp` (`settings["grad_vjp"][size_class][device]`, device `"cpu"` or `"gpu"`, the tuner step 5; the GPU entry holds one backend per precision of the partials, and one name of an older profile applies to both precisions, Tenuon to float64 only); without the entry Numba on the CPU (else Cython, else numpy) and Warp on the GPU (else the PyTorch reference copy). `"torch"` in the profile selects the reference copy. A schema-2 profile without the newer entries still loads; the missing entries use the built-in defaults.
 * Every VJP backend must agree with the PyTorch reference VJP to round-off: 1e-12 in float64, 1e-5 in float32, for the products and every input gradient (`tests/test_vjp_kernels.py`).
 * A change of the kernel formula of the reference copy (`seg_vel`, `ray_vel`, the masks) needs the same change in all VJP backends and in the derivation.
 * The CPU kernels compute each pair in float64 (scalar code has the same speed in float32). The float32 GPU kernels compute each pair in float32 and add at most 32 terms in float32 before the float64 block sums.

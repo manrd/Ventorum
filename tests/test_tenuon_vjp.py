@@ -146,3 +146,66 @@ def test_forced_vjp_tenuon_on_gpu_without_gpu_record_warns(tmp_path, monkeypatch
         K.set_vjp_backend(old_forced)
         prof.reset_profile_cache()
         tup.reset_cache()
+
+
+@pytest.mark.gpu
+def test_tuner_vjp_step_runs_tenuon_kernels_only_in_float64(tenuon_backend, monkeypatch):
+    """Counted kernel calls of the GPU VJP tuner step (no times): Tenuon is a candidate only where its kernels run."""
+    from collections import Counter
+
+    from tenuon import ops as tops
+
+    from ventorum.gpu import vjp_kernels as warp_kernels
+    from ventorum.hardware import tuner
+
+    if not gpu.warp_available():
+        pytest.skip("needs the Warp VJP kernels as the other candidate")
+    counts = Counter()
+
+    def count(module, name, label):
+        real = getattr(module, name)
+
+        def counted(*args, **kwargs):
+            counts[label] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, counted)
+
+    for name in ("biot_savart_open_polyline_masked_forward", "biot_savart_open_polyline_vjp",
+                 "biot_savart_2d_proj", "biot_savart_2d_proj_vjp"):
+        count(tops, name, "tenuon")
+    for name in ("horseshoe_forward", "horseshoe_vjp", "trefftz_forward", "trefftz_vjp"):
+        count(warp_kernels, name, "warp")
+    rows = {}
+    real_grad_fn = tuner._grad_fn
+
+    def counting_grad_fn(ac, st, device):
+        fn = real_grad_fn(ac, st, device)
+        precision = gpu.get_precision()
+
+        def run(backend):
+            before = counts.copy()
+            out = fn(backend)
+            if device == "cuda":
+                rows[precision, backend] = dict(counts - before)
+            return out
+
+        return run
+
+    monkeypatch.setattr(tuner, "_grad_fn", counting_grad_fn)
+    monkeypatch.setattr(tuner, "_time_warm", lambda fn, repeats, warm=0.5: (fn(), 1.0)[1])
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)
+    ac, st = tuner._wing(6, 2)
+    choices, times = tuner._measure_grad_vjp("small", ac, st, 2, lambda _msg: None, quick=False)
+    assert set(rows) == {("float32", "warp"), ("float32", "torch_kernels"), ("float32", "torch"),
+                         ("float64", "warp"), ("float64", "torch_kernels"), ("float64", "tenuon"),
+                         ("float64", "torch")}
+    # Each compiled candidate runs its own kernels and no other ones.
+    assert rows["float64", "tenuon"].get("tenuon", 0) > 0 and "warp" not in rows["float64", "tenuon"]
+    for precision in ("float32", "float64"):
+        assert rows[precision, "warp"].get("warp", 0) > 0 and "tenuon" not in rows[precision, "warp"]
+        for backend in ("torch_kernels", "torch"):
+            assert rows[precision, backend] == {}
+    # Equal times: the incumbent stays in both precisions.
+    assert choices["gpu"] == {"float32": "warp", "float64": "warp"}
+    assert "tenuon" in times["gpu"]["float64"] and "tenuon" not in times["gpu"]["float32"]

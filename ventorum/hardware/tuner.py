@@ -31,8 +31,11 @@ It measures, for each case size (see :data:`ventorum.hardware.profile.SIZE_CLASS
 * the backend of the vector-Jacobian products of the adjoint gradients
   (entry ``grad_vjp``: per size class and device, the fastest of the
   compiled VJP kernels and the PyTorch reference copy, see
-  :mod:`ventorum.sensitivity.kernels`). A profile without this entry (an
-  older profile) still loads; the gradients then use the built-in default.
+  :mod:`ventorum.sensitivity.kernels`). The GPU candidates are timed per
+  precision, Tenuon only at float64 (its VJP kernels run in float64 only),
+  and the GPU entry has one choice per precision. A profile without this
+  entry, or with one GPU name for both precisions (an older profile), still
+  loads; without an entry the gradients use the built-in default.
 
 It measures once per machine, from the rows of the GPU step (no extra
 timing), the smallest work where the GPU median beats the CPU median per
@@ -1098,20 +1101,68 @@ def _grad_fn(ac, st, device: str):
     return fn
 
 
+# Preference order of the VJP backends whose times are within the tie margin
+# (_TIE) of the fastest one. On the GPU the incumbent (Warp, or PyTorch where
+# Warp cannot run) stays on a tie, so Tenuon must win by more than _TIE. The
+# PyTorch reference copy ("torch") comes last.
+_VJP_ORDER = {"cpu": ("numba", "cython", "tenuon", "numpy", "torch"),
+              "gpu": ("warp", "torch_kernels", "tenuon", "torch")}
+
+
+def _pick_vjp(times: dict[str, float], order: tuple[str, ...]) -> str:
+    """Return the fastest VJP backend of *times* [s]; within the tie margin the first name of *order* wins."""
+    best = min(times.values())
+    close = [b for b, t in times.items() if t <= best * (1.0 + _TIE)]
+    return next((b for b in order if b in close), min(close, key=times.get))
+
+
+def _time_gpu_vjp(ac, st, names: list[str], cores: int, reps: int) -> tuple[dict[str, float], list[str]]:
+    """Return the median times [s] of the GPU VJP backends *names* in the GPU precision setting.
+
+    A candidate that runs out of GPU memory is not timed (the float64
+    partials need about twice the memory of the float32 ones). The second
+    return value names these candidates.
+    """
+    from ventorum.gpu import memory
+    from ventorum.gpu.pipeline import is_out_of_memory
+    from ventorum.utils import parallel as par
+
+    times: dict[str, float] = {}
+    short: list[str] = []
+    fn = _grad_fn(ac, st, "cuda")
+    for backend in names:
+        try:
+            with par.forced_single_threads(cores), par.solve_threads(None):
+                times[backend] = _time_warm(lambda b=backend, f=fn: f(b), reps)
+        except (RuntimeError, MemoryError) as exc:
+            if not is_out_of_memory(exc):
+                raise
+            short.append(backend)
+        if short and short[-1] == backend:
+            memory.release()
+    return times, short
+
+
 def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False,
-                      no_gpu: bool = False) -> tuple[dict[str, str], dict[str, dict[str, float]]]:
+                      no_gpu: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Time the VJP backends of the gradient partials for one case size; return the choices and the times.
 
-    The choice per device (``"cpu"``, ``"gpu"``) is the fastest backend
-    (a compiled backend wins a tie with the reference copy). A quick run
-    measures the CPU device only.
+    The CPU choice (key ``"cpu"``) is one backend name: the CPU kernels
+    evaluate every pair in float64. The GPU choice (key ``"gpu"``) has one
+    name per precision (``"float32"`` and ``"float64"``): the step builds the
+    partials and times the candidates in each precision. Tenuon is a GPU
+    candidate only at float64, because the Tenuon VJP wrappers run the Warp
+    or PyTorch kernels for float32 partials. The choice is the fastest
+    backend (a compiled backend wins a tie with the reference copy, see
+    :data:`_VJP_ORDER`). A precision without a timed candidate has no choice.
+    A quick run measures the CPU device only.
     """
     from ventorum import gpu
     from ventorum.sensitivity import kernels as K
     from ventorum.utils import parallel as par
 
-    choices: dict[str, str] = {}
-    times: dict[str, dict[str, float]] = {}
+    choices: dict[str, Any] = {}
+    times: dict[str, Any] = {}
     devices = ["cpu"]
     if not quick and not no_gpu and gpu.available() and any(K.available(b, "cuda") for b in K.GPU_BACKENDS):
         devices.append("gpu")
@@ -1120,27 +1171,34 @@ def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False,
         torch_dev = "cuda" if dev == "gpu" else "cpu"
         names = list(K.GPU_BACKENDS if dev == "gpu" else K.CPU_BACKENDS) + ["torch"]
         names = [b for b in names if K.available(b, torch_dev) and b not in _GRAD_SKIP[dev].get(cls, ())]
-        if dev == "cpu" and "tenuon" in names and not _tenuon_ok():
-            names = [b for b in names if b != "tenuon"]
-        fn = _grad_fn(ac, st, torch_dev)
-        times[dev] = {}
-        for backend in names:
-            with par.forced_single_threads(cores), par.solve_threads(None):
-                if dev == "gpu":
-                    times[dev][backend] = _time_warm(lambda b=backend, f=fn: f(b), reps)
-                else:
+        if dev == "cpu":
+            if "tenuon" in names and not _tenuon_ok():
+                names = [b for b in names if b != "tenuon"]
+            fn = _grad_fn(ac, st, torch_dev)
+            times[dev] = {}
+            for backend in names:
+                with par.forced_single_threads(cores), par.solve_threads(None):
                     times[dev][backend] = _time(lambda b=backend, f=fn: f(b), reps)
-        best = min(times[dev].values())
-        close = [b for b, t in times[dev].items() if t <= best * (1.0 + _TIE)]
-        if dev == "gpu":
-            # The incumbent (Warp, or PyTorch where Warp cannot run) stays on a tie; Tenuon must win by more than _TIE.
-            # The PyTorch reference copy ("torch") is the fallback when it is the fastest timed name.
-            order = ("warp", "torch_kernels", "tenuon", "torch")
-        else:
-            order = ("numba", "cython", "tenuon", "numpy", "torch")
-        choices[dev] = next((b for b in order if b in close), min(close, key=lambda b: times[dev][b]))
-        say(f"{cls:6s} gradient VJP {dev}: {choices[dev]} (" + ", ".join(
-            f"{b} {1e3 * t:.1f} ms" for b, t in times[dev].items()) + ")")
+            choices[dev] = _pick_vjp(times[dev], _VJP_ORDER[dev])
+            say(f"{cls:6s} gradient VJP cpu: {choices[dev]} (" + ", ".join(
+                f"{b} {1e3 * t:.1f} ms" for b, t in times[dev].items()) + ")")
+            continue
+        choices[dev], times[dev] = {}, {}
+        old_precision = gpu._precision
+        try:
+            for precision in ("float32", "float64"):
+                gpu.set_precision(precision)
+                candidates = [b for b in names if b != "tenuon" or precision == "float64"]
+                timed, short = _time_gpu_vjp(ac, st, candidates, cores, reps)
+                times[dev][precision] = timed
+                if timed:
+                    choices[dev][precision] = _pick_vjp(timed, _VJP_ORDER[dev])
+                text = ", ".join(f"{b} {1e3 * t:.1f} ms" for b, t in timed.items())
+                if short:
+                    text += ("; " if text else "") + "too little GPU memory for " + ", ".join(short)
+                say(f"{cls:6s} gradient VJP gpu {precision}: {choices[dev].get(precision, 'default')} ({text})")
+        finally:
+            gpu.set_precision(old_precision)
     return choices, times
 
 

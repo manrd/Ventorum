@@ -1654,7 +1654,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
                                   layout=layout)
     if any(w in RATE_INPUTS for w in wrt):
         model.b["rates"] = True
-    path, backend = resolve(method, device, int(lattice.n_panels))
+    path, backend = resolve(method, device, int(lattice.n_panels), precision)
     model.b["vjp_backend"] = backend if path == "kernels" else None
     gamma_panel = np.asarray(result.details["gamma"], dtype=float)
     col = np.asarray(model.b["panel_column_full"].cpu())
