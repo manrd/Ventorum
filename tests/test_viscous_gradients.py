@@ -577,19 +577,39 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         ("llt_ground", SolverSettings(solver_type="linear", n_panels=12),
          FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
                          p=1.0, r=0.5, h=2.0), 4.0, "llt"),
+        # p, q and r together, for both models in free air and in ground effect.
+        ("vlm_free_pqr", SolverSettings(solver_type="vlm", n_panels=12, n_chord=2),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, q=0.5, r=0.5), 5.5, "vlm"),
+        ("vlm_ground_pqr", SolverSettings(solver_type="vlm", n_panels=12, n_chord=2),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, q=0.5, r=0.5, h=2.0), 5.5, "vlm"),
+        ("llt_free_pqr", SolverSettings(solver_type="linear", n_panels=12, n_chord=2),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, q=0.5, r=0.5), 5.5, "llt"),
+        ("llt_ground_pqr", SolverSettings(solver_type="linear", n_panels=12, n_chord=2),
+         FlightCondition(V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
+                         p=1.0, q=0.5, r=0.5, h=2.0), 5.5, "llt"),
     ],
+    ids=["vlm_free", "vlm_ground", "llt_free", "llt_ground",
+         "vlm_free_pqr", "vlm_ground_pqr", "llt_free_pqr", "llt_ground_pqr"],
 )
 def test_reference_point_gradients_with_body_rates_match_central_differences(
         label: str, settings: SolverSettings, condition: FlightCondition, slope: float,
         model: str) -> None:
     """With body rates the reference-point gradient includes the rotation centre of B.
 
-    The local onset of each strip has the rotation velocity about the moment
-    reference point. The correction column B is linear in that onset, so its
-    dependence on the reference point enters the coupling adjoint as a new
-    central-difference term. Without it dCL/dref_point_z is 9 percent wrong
-    for the vortex lattice and 1.7 to 2.4 percent for the lifting line in
-    ground effect (slope other than 2 pi).
+    The local onset of each strip is V_inf d(alpha, beta) - Omega x (x_qc - x_ref)
+    at its quarter-chord point x_qc, with Omega = (-p, q, -r) [rad/s] in the
+    geometry axes, so it changes with the moment reference point x_ref. The
+    correction column B is linear in that onset, so its dependence on the
+    reference point enters the coupling adjoint as a new central-difference
+    term. Without it dCL/dref_point_z is 9 percent wrong for the vortex
+    lattice and 1.7 to 2.4 percent for the lifting line in ground effect
+    (slope other than 2 pi). The cases cover the vortex lattice and the
+    lifting line, in free air and in ground effect, with q alone, p and r
+    together, and p, q and r together. Central differences of solve_viscous
+    (step 1e-5 c_ref) check the five outputs at 1e-8 in float64.
     """
     from ventorum import gpu
 
@@ -1303,64 +1323,6 @@ def test_section_difference_terms_include_a_sec_alpha0_and_alpha0_ta() -> None:
     expected = (float(np.dot(part_a, da)) + float(np.dot(part_a0, da0))
                 + float(np.dot(part_a0ta, da0ta)))
     assert entry["h"] == pytest.approx(expected, rel=1e-12, abs=1e-15)
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize("solver_type", ["vlm", "linear"])
-@pytest.mark.parametrize("ground", [False, True], ids=["free_air", "ground"])
-def test_reference_point_gradient_with_body_rates_matches_central_differences(
-        solver_type: str, ground: bool) -> None:
-    """With body rates the reference-point gradient includes the rotation centre.
-
-    The local onset of each strip is V_inf d(alpha, beta) - Omega x (x_qc - x_ref)
-    at its quarter-chord point x_qc, with Omega = (-p, q, -r) [rad/s] in the
-    geometry axes, so the correction column B changes with the moment
-    reference point x_ref.
-    The V1 adjoint adds the central-difference term of B for the three
-    coordinates of ref_point. Central differences of solve_viscous with a
-    polar slope of 5.5 (not 2 pi) check the result at 1e-8 in float64, for
-    the vortex lattice and the lifting line, in free air and in ground effect.
-    """
-    from ventorum import gpu
-
-    wing = make_wing(aspect_ratio=8.0)
-    aircraft = Aircraft(name="SingleWing", surfaces=[wing])
-    aircraft.compute_reference_values()
-    condition = FlightCondition(
-        V_inf=40.0, alpha=np.radians(6.0), beta=np.radians(2.0),
-        p=1.0, q=0.5, r=0.5, h=2.0 if ground else None)
-    settings = SolverSettings(solver_type=solver_type, n_panels=12, n_chord=2)
-    polar = make_slope_polar(5.5)
-    model = "vlm" if solver_type == "vlm" else "llt"
-    outputs = ("CL", "CD", "Cm")
-    old = gpu.get_precision()
-    gpu.set_precision("float64")
-    try:
-        gradient = vt.gradients(
-            aircraft, condition, settings, outputs=outputs, wrt=("reference",),
-            coupling="v1", polars=polar, tol=1e-13)
-    finally:
-        gpu.set_precision(old)
-
-    def solve(ac: Aircraft) -> dict[str, float]:
-        return output_scalars(solve_viscous(ac, condition, settings, polar, model=model, tol=1e-13))
-
-    ref_point = np.asarray(aircraft.moment_reference(), dtype=float)
-    step = 1e-5 * float(aircraft.c_ref)
-    for k in range(3):
-        def at_point(value: float, kk: int = k) -> dict[str, float]:
-            ac = aircraft.clone()
-            point = ref_point.copy()
-            point[kk] = value
-            ac.ref_point = point
-            return solve(ac)
-
-        plus, minus = at_point(ref_point[k] + step), at_point(ref_point[k] - step)
-        difference = {name: (plus[name] - minus[name]) / (2.0 * step) for name in outputs}
-        adjoint = {name: float(np.asarray(gradient.jacobian[name]["reference"]["ref_point"])
-                              .reshape(3)[k]) for name in outputs}
-        assert_close_to_differences(
-            f"{solver_type} ground={ground} ref_point[{k}]", difference, adjoint, outputs)
 
 
 @pytest.mark.slow
