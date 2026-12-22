@@ -690,7 +690,7 @@ class LatticeSolver(BaseSolver):
         check_solve_memory(
             _unknown_count(lattice, condition, _memory_ground(lattice, condition, ground, ref_point),
                            settings),
-            self.name)
+            self.name, lattice=lattice)
         if aircraft.bodies:
             from ventorum.bodies.lattice import bind_bodies
 
@@ -754,7 +754,7 @@ class LatticeSolver(BaseSolver):
         n_unknowns = _unknown_count(lattice, condition,
                                     _memory_ground(lattice, condition, ground, ref_point), settings)
         with _memory_query_scope():
-            check_solve_memory(n_unknowns, self.name)
+            check_solve_memory(n_unknowns, self.name, lattice=lattice)
             with solve_threads(lattice.n_panels), memory.allocation_guard(
                     "dense lattice solve", dense_work_bytes(n_unknowns, self.name)):
                 return self._solve_lattice(
@@ -1354,7 +1354,7 @@ class LatticeSolver(BaseSolver):
             check_solve_memory(
                 max(_unknown_count(lattice, c, _memory_ground(lattice, c, g, ref_point), settings)
                     for c, g in zip(conditions, explicit)),
-                self.name, batch=True)
+                self.name, batch=True, lattice=lattice)
             gpu_reason = None
             if not _cpu_only:
                 gpu_results, gpu_reason = self._gpu_batch(

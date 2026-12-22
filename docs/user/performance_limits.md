@@ -571,11 +571,9 @@ term is an upper bound for the larger systems, where the check matters. The
 script writes the records to `ventorum/utils/gpu_peak_records.py` and the
 tables below; do not edit them by hand, run the script again.
 
-The device term of the lifting line counts the device lattice caches, so a
-solve of a lattice whose device data are still cached needs less than the
-term. When the term does not fit next to the cached data, the second try of
-the GPU path after the release of the cached GPU data (see below) solves the
-case on the GPU.
+The term counts the fixed velocity tensors of the device lattice. A lattice
+that the GPU solved before still holds them, and the next solve does not
+allocate them again, so the check then counts only the rest of the term.
 
 On Windows, a solve that needs more device memory than is free can run
 without an out-of-memory error, because the driver can move device memory to

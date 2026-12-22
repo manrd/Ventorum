@@ -933,6 +933,105 @@ def test_gpu_lattice_retry_after_the_release_runs_on_the_gpu(monkeypatch, solver
     assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in result.details["notes"])
 
 
+def test_device_check_leaves_out_the_fixed_tensors_that_the_lattice_holds(monkeypatch):
+    """The lifting-line check counts only the memory that the solve still allocates (CPU test).
+
+    The device term counts the fixed velocity tensors. A lattice that holds
+    them for the same precision, kernel backend and unknown count needs only
+    the rest of the term. The vortex lattice term does not count them.
+    """
+    from types import SimpleNamespace
+
+    import torch
+
+    def pair(m):
+        return torch.empty((m, m, 3), dtype=torch.float32), torch.empty((m, m), dtype=torch.float32)
+
+    n = 40
+    lattice = SimpleNamespace(geom_cache={
+        "panels": object(),
+        ("gpu_lattice", "cuda:0", "float32", "warp"): SimpleNamespace(
+            _fixed={(True, True, False): pair(n), (True, True, True): pair(n), (False, True, False): pair(2 * n)}),
+        ("gpu_lattice", "cuda:0", "float32", "torch"): SimpleNamespace(_fixed={(True, True, False): pair(n)}),
+    })
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    held = 2 * 16 * n * n
+    assert memory.fixed_tensor_bytes(lattice, "float32", n) == held
+    assert memory.fixed_tensor_bytes(lattice, "float32", 2 * n) == 16 * (2 * n) ** 2
+    assert memory.fixed_tensor_bytes(lattice, "float32", n + 1) == 0
+    assert memory.fixed_tensor_bytes(lattice, "float64", n) == 0
+    assert memory.fixed_tensor_bytes(None, "float32", n) == 0
+
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
+    for solver in ("linear", "nonlinear"):
+        term = validation.gpu_dense_work_bytes(n, solver, itemsize=4)
+        check = dict(device="gpu", dtype="float32", raise_short=True)
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=term - held: v)
+        validation.check_solve_memory(n, solver, lattice=lattice, **check)
+        with pytest.raises(memory.DeviceMemoryShort) as info:
+            validation.check_solve_memory(n, solver, **check)
+        assert info.value.need_bytes == term
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=term - held - 1: v)
+        with pytest.raises(memory.DeviceMemoryShort) as info:
+            validation.check_solve_memory(n, solver, lattice=lattice, **check)
+        assert info.value.need_bytes == term - held
+    term = validation.gpu_dense_work_bytes(n, "vlm", itemsize=4)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: term - 1)
+    with pytest.raises(memory.DeviceMemoryShort):
+        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32", raise_short=True, lattice=lattice)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+def test_repeated_gpu_solve_does_not_count_the_tensors_it_holds(monkeypatch, solver_name):
+    """A repeated solve whose rest of the term fits runs on the GPU at once, without a release or a warning.
+
+    One byte less of free device memory makes the check short: the GPU path
+    then releases the cached data and falls back, because the free memory of
+    this test does not grow.
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.solvers.factory import make_solver
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    aircraft = vt.Aircraft(surfaces=[_wing()])
+    aircraft.compute_reference_values()
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, use_symmetry=True, max_iterations=10)
+    solver, ref_point = make_solver(solver_name), aircraft.moment_reference()
+
+    def solve():
+        condition = vt.FlightCondition(alpha=0.02)
+        lattice = solver.build(aircraft, settings, condition, None, ref_point)
+        return lattice, solver.solve_lattice(lattice, condition, settings, aircraft.S_ref, aircraft.b_ref,
+                                             aircraft.c_ref, ref_point=ref_point)
+
+    lattice, first = solve()
+    assert first.details["dispatch"]["device"] == "gpu"
+    n = 6
+    held = memory.fixed_tensor_bytes(lattice, "float32", n)
+    assert held in (16 * n * n, 32 * n * n)
+    free = validation.gpu_dense_work_bytes(n, solver_name, itemsize=4) - held
+    limit = [free]
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: limit[0])
+    released = []
+    real_release = memory.release
+    monkeypatch.setattr(memory, "release", lambda: released.append(True) or real_release())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _, again = solve()
+    assert again.details["dispatch"]["device"] == "gpu"
+    assert not released and _memory_warnings(caught) == []
+    assert again.totals.CL == first.totals.CL
+    np.testing.assert_array_equal(again.details["gamma"], first.details["gamma"])
+    limit[0] = free - 1
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        _, short = solve()
+    assert short.details["dispatch"]["device"] == "cpu" and released
+    _memory_note(short)
+
+
 def test_memory_query_scope_reuses_one_query_and_requeries_after(monkeypatch):
     """One query serves the checks of a scope, and the next scope reads the memory again."""
     monkeypatch.setattr(gpu, "_device", "gpu")

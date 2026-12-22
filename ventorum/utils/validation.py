@@ -1121,7 +1121,7 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
 
 
 def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None,
-                       batch: bool = False, raise_short: bool = False) -> None:
+                       batch: bool = False, raise_short: bool = False, lattice=None) -> None:
     """Warn when the dense work space of one solve is larger than the memory.
 
     The dense estimate is :func:`dense_work_bytes`: the dense arrays that the
@@ -1171,6 +1171,13 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         back to the CPU with one warning. The host term still warns and
         continues. The GPU pipelines pass True after the dispatch decision,
         before they allocate their device arrays.
+    lattice : VortexLattice or None, optional
+        The lattice of the solve. The device term of the lifting line counts
+        the fixed velocity tensors of the lattice. When *lattice* already
+        holds them on the GPU, the solve does not allocate them again, and
+        the check counts only the rest of the term
+        (:func:`ventorum.gpu.memory.fixed_tensor_bytes`). None (default)
+        counts the full term. The other solvers do not use it.
 
     Raises
     ------
@@ -1181,12 +1188,18 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     dev, limit, source, itemsize = _solve_memory_device(device, dtype)
     if dev == "gpu":
         memory = gpu_dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
+        if memory > limit and lattice is not None and solver in GPU_MEASURED_SOLVERS:
+            # Read the tensors only when the full term does not fit.
+            from ventorum.gpu.memory import fixed_tensor_bytes
+
+            name = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
+            memory -= fixed_tensor_bytes(lattice, name, n_unknowns)
     else:
         memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
     if memory > limit:
         precision = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
         if dev == "gpu" and solver in GPU_MEASURED_SOLVERS:
-            count = gpu_bytes_per_unknown2(solver, itemsize) / int(itemsize)
+            count = memory / (int(itemsize) * max(int(n_unknowns), 1) ** 2)
             arrays = f"{count:.3g} dense {precision} arrays in device memory, from the measured GPU peak"
         else:
             table = DENSE_WORK_MATRICES_BATCH if batch else DENSE_WORK_MATRICES

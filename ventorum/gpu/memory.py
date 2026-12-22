@@ -444,6 +444,42 @@ def lattice_bytes(lattice: Any) -> int:
     return sum(_tensor_bytes(v, seen) for k, v in list(cache.items()) if _is_gpu_key(k))
 
 
+def fixed_tensor_bytes(lattice: Any, precision: str, n_unknowns: int) -> int:
+    """Return the bytes of the fixed velocity tensors on the GPU that a solve of *lattice* can use again [B].
+
+    A lattice that the GPU solved before keeps these tensors (see
+    :meth:`ventorum.gpu.engine.DeviceLattice.fixed`) in its device data. The
+    next solve with the same precision, kernel backend and unknown count
+    does not allocate them again.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the solve.
+    precision : str
+        Precision of the solve, ``"float32"`` or ``"float64"``.
+    n_unknowns : int
+        Number of unknowns of the solve after symmetry [-].
+
+    Returns
+    -------
+    int
+        Bytes of the tensors [B]; 0 for a lattice without such device data.
+    """
+    from ventorum import gpu
+
+    total = 0
+    for key, value in list((getattr(lattice, "geom_cache", None) or {}).items()):
+        if not _is_gpu_key(key) or key[0] != "gpu_lattice" or key[2] != precision:
+            continue
+        if key[3] != (gpu.kernel_backend("lattice") or "torch"):
+            continue
+        for tensors in list(value._fixed.values()):
+            if tensors[1].shape[0] == int(n_unknowns):
+                total += sum(int(t.numel()) * int(t.element_size()) for t in tensors)
+    return total
+
+
 def drop(lattice: Any) -> bool:
     """Remove the GPU data of *lattice* from its ``geom_cache``.
 
