@@ -419,3 +419,97 @@ def test_ground_effect_of_a_junction_is_refused():
     with pytest.raises(ValidityError, match="Ground effect.*wing-body"):
         solver.solve(_condition(), ground=(np.array([0.0, 0.0, 1.0]), -2.0))
     assert solver.solve(_condition()).CL > 0.0
+
+
+# --------------------------------------------------------------------------
+# GPU parity of the solve with a junction
+# --------------------------------------------------------------------------
+
+def _gpu_solver(mesh, precision: str) -> PanelSolver:
+    """Return the GPU solver of a mesh in the given precision, or skip without a free CUDA GPU."""
+    torch = pytest.importorskip("torch")
+    from ventorum import gpu
+
+    if not gpu.has_kernels("panel3d"):
+        pytest.skip(gpu.kernels_reason("panel3d"))
+    if not torch.cuda.is_available():
+        pytest.skip("A CUDA GPU is not available.")
+    if torch.cuda.mem_get_info()[0] < 512 * 2**20:
+        pytest.skip("Less than 512 MiB are free on the shared GPU.")
+    return _solver(mesh, backend="gpu", dtype=getattr(torch, precision))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("precision", "tol"), [("float64", 1e-10), ("float32", 1e-6)])
+@pytest.mark.parametrize(("surface", "half"), [(_wing(), True), (_wing(0.3), False), (_swept_wing(), True)],
+                         ids=["half", "full", "swept"])
+def test_gpu_solve_of_a_junction_matches_the_cpu(surface, half, precision, tol):
+    """The GPU gives the loads, the pressures and the root wake strength of the CPU in both precisions.
+
+    The root wake strip has more panels than the other strips, so the strip
+    sums of the device take the path for strips of different length.
+    """
+    mesh = _mesh(surface, half=half)
+    conditions = [_condition(a) for a in (0.0, 4.0, 8.0)]
+    device = _gpu_solver(mesh, precision)
+    lengths = {len(strip) for strip in device.wake.strip_panel_indices}
+    assert len(lengths) == 2
+    for a, b in zip(device.solve_conditions(conditions), _solver(mesh).solve_conditions(conditions)):
+        assert abs(a.CL - b.CL) <= tol
+        assert abs(a.CDi_trefftz - b.CDi_trefftz) <= tol
+        assert abs(a.Cm - b.Cm) <= 10.0 * tol
+        assert abs(a.CD_pressure - b.CD_pressure) <= 10.0 * tol
+        np.testing.assert_allclose(a.cp, b.cp, rtol=0.0, atol=2e3 * tol)
+        np.testing.assert_allclose(a.mu_w, b.mu_w, rtol=0.0, atol=1e2 * tol)
+    assert device._gpu_dtype == getattr(pytest.importorskip("torch"), precision)
+
+
+@pytest.mark.gpu
+def test_gpu_single_condition_and_sideslip_of_a_junction_match_the_cpu():
+    """One condition and a condition with sideslip on the full mesh agree with the CPU in float64."""
+    mesh = _mesh()
+    for condition in (_condition(4.0), _condition(3.0, beta=0.05), _condition(2.0, q=0.2)):
+        a, b = _gpu_solver(mesh, "float64").solve(condition), _solver(mesh).solve(condition)
+        for name in ("CL", "CY", "Cl", "Cm", "Cn", "CDi_trefftz", "CD_pressure"):
+            assert getattr(a, name) == pytest.approx(getattr(b, name), abs=1e-9)
+
+
+# --------------------------------------------------------------------------
+# Pressure Kutta condition with a junction
+# --------------------------------------------------------------------------
+
+def test_pressure_kutta_with_a_junction_acts_as_on_the_joined_exposed_wing():
+    """The pressure Kutta condition closes, changes the lift as on the joined wing and keeps the body jump.
+
+    The condition corrects the wake strengths of the strips. The jump of the
+    body doublet at the side line follows the corrected strength of the root
+    strip, although no equation asks for it.
+    """
+    from ventorum.panel3d.mesh import mesh_lifting_surface
+    from ventorum.panel3d.post import surface_gradient
+
+    k, tau = 3, 1.0 / 6.0
+    mesh = _mesh(half=True, k=k)
+    exposed = _wing(0.5 / (0.5 / tau - 0.5))
+    joined = mesh_lifting_surface(exposed, _coords(exposed), n_chord=_LEVELS[k]["n_chord"],
+                                  n_span=_LEVELS[k]["n_span"], half=True)
+    condition = _condition(4.0)
+    ratio = []
+    for case in (mesh, joined):
+        morino, pressure = (_solver(case, kutta=kutta).solve(condition) for kutta in ("morino", "pressure"))
+        assert pressure.kutta_converged and pressure.kutta_residual < 1e-6
+        ratio.append(pressure.CL / morino.CL)
+    assert 1.0 < ratio[0] < 1.02
+    assert ratio[0] == pytest.approx(ratio[1], abs=0.003)
+
+    solver = _solver(mesh, kutta="pressure")
+    result = solver.solve(condition)
+    owners, _ = _edges(mesh.panels)
+    gradient = surface_gradient(solver._grad_op, np.concatenate([result.mu, result.mu]))
+    root = _root_strips(solver)[0][0]
+    for a, b in np.asarray(mesh.cut_edges)[:-1].tolist():
+        middle = 0.5 * (mesh.nodes[a] + mesh.nodes[b])
+        value = {}
+        for p in owners[(min(a, b), max(a, b))]:
+            value[solver.centroids[p, 2] > 0.0] = result.mu[p] + gradient[p] @ (middle - solver.centroids[p])
+        assert (value[True] - value[False]) / result.mu_w[root] == pytest.approx(1.0, abs=0.01)
