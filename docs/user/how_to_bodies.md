@@ -171,6 +171,16 @@ including when it checks the final surface mesh.
   (see the [trust page](../theory/trust_score.md#slender-bodies-in-the-lattice-solvers)).
   Near the ground, the moment can be too small for a body that is mostly
   ahead of the wing.
+- When you move a wing up through the crown of the body, `CL` falls in one
+  step: the strips of a wing in the body carry the lift of the body, but a
+  wing above the body pushes the body down. This step is a part of the
+  model, not an error of the mesh. The
+  [comparison](../theory/bodies.md#comparison-with-a-panel-model-of-the-junction)
+  gives the size of the downward force.
+- The load in the field of the surfaces changes a little, and not steadily,
+  with the number of spanwise panels, because the skin of the body cuts the
+  strips at other places. So `numerical_error_bars` can give no interval for
+  `Cm`.
 - The side force, the rolling moment and the yawing moment of a body do not
   contain the field of the surfaces.
 - The body is inviscid. The model does not predict afterbody separation,
