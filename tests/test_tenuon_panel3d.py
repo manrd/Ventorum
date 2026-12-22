@@ -461,3 +461,70 @@ def test_the_measurement_script_supports_the_sentence_of_the_guides():
     for row, place in zip(rows, ("free air", "ground effect")):
         bound = float(re.search(rf"less than (\S+) relative in {place}", stored).group(1))
         assert max(row["CL"], row["CDi"], row["Cm"]) < bound
+
+
+def _march_case(ground: bool):
+    """Return the arguments of a short time march of a wing with more than 256 panels on its half mesh."""
+    from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
+
+    wing = LiftingSurface(name="wing", semi_span=1.5, sections=[
+        WingSection(y_frac=0.0, chord=1.0, shape="0012"), WingSection(y_frac=1.0, chord=0.7, shape="0012")])
+    settings = SolverSettings(solver_type="panel3d", n_panels=12, n_chord=12, panel_backend="gpu", panel_cache=False)
+    return (Aircraft(name="w", surfaces=[wing]),
+            FlightCondition(V_inf=30.0, alpha=float(np.radians(4.0)), h=0.6 if ground else None), settings)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision,ground", [("float64", False), ("float64", True), ("float32", False)])
+def test_panel_time_march_names_the_tenuon_dense_solver(tenuon_backend, precision, ground):
+    """The execution note of the march names Tenuon DenseLU, its mixed mode and the refinement steps."""
+    pytest.importorskip("torch")
+    import warnings
+
+    import ventorum as vt
+
+    if not gpu.warp_available():
+        pytest.skip("The panel march needs Warp for the wake.")
+    results = {}
+    for backend in ("tenuon", "warp"):
+        gpu.set_kernel_backend(backend)
+        gpu.set_precision(precision)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            results[backend] = vt.time_response(*_march_case(ground), n_steps=3, motion={"pitch": lambda t: 0.5 * t})
+    new, ref = results["tenuon"], results["warp"]
+    assert (new.device, new.precision) == (ref.device, ref.precision) == ("gpu", precision)
+    note = next(text for text in new.notes if text.startswith("The source-doublet march ran on the GPU"))
+    assert "Tenuon DenseLU" in note
+    if precision == "float64":
+        assert "mixed precision" in note and "refinement" in note
+        steps = int(note.split(" refinement step")[0].rsplit(" ", 1)[1])
+        assert 1 <= steps <= 10
+    else:
+        assert "mixed precision" not in note
+    assert not any("Tenuon" in text for text in ref.notes)
+    tolerance = 1.0e-9 if precision == "float64" else 1.0e-5
+    np.testing.assert_allclose(new.CL, ref.CL, rtol=tolerance)
+    np.testing.assert_allclose(new.Cm, ref.Cm, rtol=tolerance)
+
+
+def test_dense_solve_record_keeps_one_summary_of_many_solves():
+    """The record of the Tenuon dense solves is one summary: a long march does not store one entry per solve."""
+    from types import SimpleNamespace
+
+    from ventorum.panel3d.solver import PanelSolver
+
+    solver = object.__new__(PanelSolver)
+    solver._full_solver = None
+    solver._tenuon_solve_last = None
+    solver.reset_dense_solve_record()
+    assert solver.dense_solve_record() is None
+    for steps in (1, 4, 2):
+        solver._record_tenuon_solve(SimpleNamespace(mixed=True, last_refinement_iterations=steps, refinement_fallback=False))
+    solver._record_tenuon_solve(SimpleNamespace(mixed=False, last_refinement_iterations=0, refinement_fallback=False))
+    assert solver.dense_solve_record() == {"solve": "tenuon_mixed", "refinement_steps": 4, "refinement_fallback": False}
+    held = [value for value in vars(solver).values() if isinstance(value, list)]
+    assert all(len(value) <= 1 for value in held)
+    # A call that uses cached solutions names the last solve that served the solver.
+    solver.reset_dense_solve_record()
+    assert solver.dense_solve_record() == {"solve": "tenuon", "refinement_steps": 0, "refinement_fallback": False}

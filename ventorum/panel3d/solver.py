@@ -865,8 +865,8 @@ class PanelSolver:
         self._viscous_solve_count = 0
         self._viscous_rhs_count = 0
         self._pressure_solve_count = 0
-        # Tenuon dense solves of the current call and the last one that served a solve.
-        self._tenuon_solve_events: list[dict[str, object]] = []
+        # Summary of the Tenuon dense solves of the current call, and the last one that served a solve.
+        self._tenuon_solves: dict[str, object] | None = None
         self._tenuon_solve_last: dict[str, object] | None = None
         if self.backend == "gpu":
             import torch
@@ -903,24 +903,36 @@ class PanelSolver:
         return int(self._own_factorizations + sub)
 
     def reset_dense_solve_record(self) -> None:
-        """Forget the Tenuon dense-solve events of the current solve call.
+        """Forget the Tenuon dense solves of the current solve call.
 
         The last Tenuon dense solve that served the solver is kept for a call
         that uses cached unit solutions without a new dense solve.
         """
-        self._tenuon_solve_events = []
+        self._tenuon_solves = None
         if self._full_solver is not None:
             self._full_solver.reset_dense_solve_record()
 
     def _record_tenuon_solve(self, factor) -> None:
-        """Remember one Tenuon dense solve of the current call."""
+        """Add one Tenuon dense solve to the summary of the current call."""
         info = {
             "mixed": bool(getattr(factor, "mixed", False)),
             "refinement_steps": int(getattr(factor, "last_refinement_iterations", 0)),
             "refinement_fallback": bool(getattr(factor, "refinement_fallback", False)),
         }
-        self._tenuon_solve_events.append(info)
+        self._tenuon_solves = self._join_solves([self._tenuon_solves, info])
         self._tenuon_solve_last = info
+
+    @staticmethod
+    def _join_solves(solves) -> dict[str, object] | None:
+        """Return one summary of Tenuon dense-solve summaries (None entries do not count), or None."""
+        solves = [solve for solve in solves if solve is not None]
+        if not solves:
+            return None
+        return {
+            "mixed": any(bool(solve["mixed"]) for solve in solves),
+            "refinement_steps": max(int(solve["refinement_steps"]) for solve in solves),
+            "refinement_fallback": any(bool(solve["refinement_fallback"]) for solve in solves),
+        }
 
     def dense_solve_record(self) -> dict[str, object] | None:
         """Return the Tenuon dense solve that ran, or None when no Tenuon dense solve served the solver.
@@ -934,21 +946,15 @@ class PanelSolver:
             of the call and ``refinement_fallback`` is True when the float64
             LU fallback ran. Includes the full-mesh solver of a half mesh.
         """
-        events = list(self._tenuon_solve_events)
-        if self._full_solver is not None:
-            events.extend(self._full_solver._tenuon_solve_events)
-        if not events:
-            if self._tenuon_solve_last is not None:
-                events.append(self._tenuon_solve_last)
-            if self._full_solver is not None and self._full_solver._tenuon_solve_last is not None:
-                events.append(self._full_solver._tenuon_solve_last)
-        if not events:
+        solvers = [self] if self._full_solver is None else [self, self._full_solver]
+        ran = (self._join_solves([solver._tenuon_solves for solver in solvers])
+               or self._join_solves([solver._tenuon_solve_last for solver in solvers]))
+        if ran is None:
             return None
-        mixed = any(bool(event["mixed"]) for event in events)
         return {
-            "solve": "tenuon_mixed" if mixed else "tenuon",
-            "refinement_steps": max(int(event["refinement_steps"]) for event in events),
-            "refinement_fallback": any(bool(event["refinement_fallback"]) for event in events),
+            "solve": "tenuon_mixed" if ran["mixed"] else "tenuon",
+            "refinement_steps": ran["refinement_steps"],
+            "refinement_fallback": ran["refinement_fallback"],
         }
 
     @property
