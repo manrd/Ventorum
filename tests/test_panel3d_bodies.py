@@ -624,15 +624,18 @@ def _need_cuda(min_free_mb: int = 512):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision,tol", [("float32", 1e-6), ("float64", 1e-10)])
-@pytest.mark.parametrize("case", ["body", "wing_body"])
+@pytest.mark.parametrize("case", ["body", "wing_body", "blunt_base"])
 def test_gpu_body_cases_parity(case, precision, tol):
-    """The GPU body solves match the numpy CPU reference in float32 and float64."""
+    """The GPU body solves match the numpy CPU reference in float32 and float64 (also the base disk mesh)."""
     _need_cuda()
     from ventorum import gpu
 
     body = _body()
     if case == "body":
         ac = _aircraft([], [body], **_body_references())
+    elif case == "blunt_base":
+        ac = _aircraft([], [SlenderBody(name="BluntBase", x=[0.0, 1.0, 6.0], width=[0.0, 1.0, 1.0],
+                                        height=[0.0, 1.0, 1.0])], **_body_references())
     else:
         ac = _aircraft([_wing(z=1.5)], [body])
     cond = _condition()
