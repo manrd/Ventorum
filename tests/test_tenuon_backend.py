@@ -1315,6 +1315,36 @@ def test_tenuon_profile_record_follows_the_ventorum_version_and_check_suite(tmp_
         tup.reset_cache()
 
 
+def test_tenuon_refusal_from_a_tuner_record_names_the_failure_once(tmp_path, monkeypatch):
+    """The refusal from a failed record that the tuner saved in the profile does not repeat the failure prefix."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware import tuner
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    monkeypatch.setattr(tup, "run_parity_check", lambda: _failed_record_probe())
+    tuner.reset_tenuon_gate()
+    try:
+        gate = tuner._tenuon_gate(refresh=True)
+        assert gate["reason"].startswith("Tenuon parity check failed: ")
+        settings_entry, measurements_entry = tuner._tenuon_profile_keys(gate)
+        profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": get_machine_fingerprint(),
+                              "settings": {"tenuon": settings_entry}, "measurements": {"tenuon": measurements_entry}})
+        profile.reset_profile_cache()
+        tup.reset_cache()
+        with pytest.raises(ValueError, match="RuntimeError: boom") as info:
+            tup.ensure_parity()
+        text = str(info.value)
+        assert text.lower().count("parity check failed") == 1, text
+        assert "no new check ran" in text and "machine profile" in text
+    finally:
+        tuner.reset_tenuon_gate()
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
 def test_tenuon_tune_machine_removes_the_parity_file_entry_it_replaced(tmp_path, monkeypatch):
     """A saved tuner run removes the CPU entry of tenuon_parity.json, so the old record never applies again."""
     _require_tenuon()

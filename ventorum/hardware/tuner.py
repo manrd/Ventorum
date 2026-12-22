@@ -854,8 +854,11 @@ def _measure_kernel_backend(quick: bool, say) -> tuple[str | None, dict[str, Any
     (after a warm-up, the median of the repeats) and chooses the smaller
     sum of the times; Warp wins a tie (``_TIE``). The optional Tenuon
     kernel set is a candidate only when its capability probe passes and the
-    machine parity check passes (a missing or stale record runs the check
-    and records it in the profile). Tenuon must beat the incumbent backend
+    machine parity check passes. The step runs the GPU parity check on every
+    tuner run and does not reuse a saved record; the new ok or failed record
+    goes to the profile (``settings.gpu.tenuon``) when the tuner saves it,
+    and the tuner then removes the GPU entry of ``tenuon_parity.json``.
+    Tenuon must beat the incumbent backend
     (Warp when it can run, else PyTorch) by more than the tie margin
     (``_TIE``); on a tie the incumbent stays. Elsewhere (no Warp and no
     usable Tenuon) the choice is ``"torch"`` without a measurement. Without

@@ -674,11 +674,22 @@ def _record_for_storage(record: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+#: Prefix of the failure reason of the tuner gate (``ventorum.hardware.tuner._tenuon_gate``).
+_GATE_REASON_PREFIX = "tenuon parity check failed: "
+
+
 def _failed_reason(record: dict[str, Any]) -> str:
-    """Return the saved failure reason of *record*, or its computed failure text."""
+    """Return the saved failure reason of *record*, or its computed failure text.
+
+    A reason that the tuner gate saved starts with "Tenuon parity check
+    failed: ". The prefix is removed, because the refusal text says it.
+    """
     reason = record.get("reason")
     if isinstance(reason, str) and reason.strip():
-        return reason
+        text = reason.strip()
+        if text.lower().startswith(_GATE_REASON_PREFIX):
+            text = text[len(_GATE_REASON_PREFIX):]
+        return text
     return failure_text(record)
 
 

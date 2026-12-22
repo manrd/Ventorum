@@ -634,7 +634,8 @@ def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
 
         record = tenuon_parity.record_from_parity_file()
     if not isinstance(record, dict):
-        return "missing", "Tenuon is not chosen: the machine profile has no Tenuon parity record.", None
+        return ("missing", "Tenuon is not chosen: there is no Tenuon parity record of this machine and GPU "
+                "(in the machine profile or in tenuon_parity.json).", None)
     meta = tenuon_support.tenuon_metadata()
     if record.get("capabilities") != tenuon_support.tenuon_capabilities():
         return "stale", "Tenuon is not chosen: the parity record is for another Tenuon capability set.", record
