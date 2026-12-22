@@ -819,14 +819,13 @@ def test_reference_matrix_equals_the_coupling_matrix(
 
 
 def fixed_point_gpu_cases() -> list[tuple[str, float, float | None]]:
-    """Return (kind, a0, h) of the GPU cases with fixed control points.
+    """Return (kind, a0, h) of the GPU cases with fixed control points: the CPU case matrix.
 
     At a0 = 2 pi the section slope rows are not zero on tapered, swept,
     cambered and flapped strips; the GPU coupling never assembles them.
     """
-    return [("tapered", TWO_PI, None), ("swept", TWO_PI, FIXED_POINT_HEIGHT),
-            ("camber", TWO_PI, None), ("flap", TWO_PI, None),
-            ("tapered", 5.5, FIXED_POINT_HEIGHT), ("camber", 5.5, None)]
+    return [(kind, a0, h) for kind in FIXED_POINT_KINDS for a0 in (TWO_PI, 5.5, 4.0)
+            for h in (None, FIXED_POINT_HEIGHT)]
 
 
 def _gpu_ids() -> list[str]:
