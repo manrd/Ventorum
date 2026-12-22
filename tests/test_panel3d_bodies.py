@@ -1076,14 +1076,48 @@ def test_body_mesh_resolution_setting_is_in_the_geometry_cache_key():
     ("panel_body_n_rings", -1),
     ("panel_body_n_rings", 1),
     ("panel_body_n_rings", 2),
+    ("panel_body_n_rings", 3),
     ("panel_body_n_circ", 2),
+    ("panel_body_n_circ", 8),
+    ("panel_body_n_circ", 12),
+    ("panel_body_n_circ", 14),
+    ("panel_body_n_circ", 15),
 ])
 def test_body_mesh_resolution_setting_rejects_invalid_counts(field, value):
-    """Invalid body mesh counts raise InputError with the setting name."""
+    """Body mesh counts below 4 rings or 16 circumferential panels raise InputError with the setting name."""
     ac = _aircraft([], [_body()], **_body_references())
     settings = SolverSettings(solver_type="panel3d", **{field: value})
-    with pytest.raises(InputError, match=field):
+    with pytest.raises(InputError, match=field) as exc:
         vt.analyze(ac, condition=_condition(), settings=settings)
+    minimum = 4 if field == "panel_body_n_rings" else 16
+    assert f">= {minimum}" in str(exc.value)
+
+
+def test_body_mesh_resolution_setting_accepts_the_smallest_counts():
+    """The smallest accepted body mesh counts are 4 rings and 16 circumferential panels."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(),
+                        settings=SolverSettings(solver_type="panel3d", panel_body_n_rings=4, panel_body_n_circ=16))
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert info["n_rings"] == 4 and info["n_circ"] == 16
+
+
+def test_body_cap_refusal_hint_stays_above_the_smallest_counts():
+    """The cap refusal hint never proposes counts below 4 rings or 16 circumferential panels."""
+    ac = _aircraft([], [_body()], **_body_references())
+    settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=300, panel_body_n_circ=16)
+    with pytest.raises(InputError) as exc:
+        vt.analyze(ac, condition=_condition(), settings=settings)
+    match = re.search(r"panel_body_n_rings=(\d+) and panel_body_n_circ=(\d+) gives (\d+) panels",
+                      str(exc.value))
+    assert match is not None, str(exc.value)
+    rings, circ, panels = (int(value) for value in match.groups())
+    assert rings >= 4 and circ >= 16
+    assert panels <= PANEL3D_BODY_PANEL_CAP
+    result = vt.analyze(ac, condition=_condition(),
+                        settings=SolverSettings(solver_type="panel3d", panel_body_n_rings=rings,
+                                                panel_body_n_circ=circ))
+    assert result.details["mesh_stats"]["body_meshes"][0]["n_panels"] == panels
 
 
 def test_body_mesh_resolution_setting_rejects_an_odd_count_for_the_half_mesh():

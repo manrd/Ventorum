@@ -1211,11 +1211,14 @@ def _body_mesh_reduction(body, n_rings: int, n_circ: int, half: bool) -> tuple[i
     """
     from ventorum.panel3d import body_mesh as body_mesh_module
 
+    # The hint stays at or above the smallest counts that the settings accept.
+    min_rings = body_mesh_module.BODY_MIN_N_RINGS
+    min_circ = body_mesh_module.BODY_MIN_N_CIRC
     for factor in (0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.6, 0.5, 0.4, 0.3):
-        rings = max(1, int(round(n_rings * factor)))
-        circ = max(3, int(round(n_circ * factor)))
+        rings = max(min_rings, int(round(n_rings * factor)))
+        circ = max(min_circ, int(round(n_circ * factor)))
         if half:
-            circ = max(4, circ - (circ % 2))
+            circ = max(min_circ, circ - (circ % 2))
         if rings == n_rings and circ == n_circ:
             continue
         try:
@@ -1441,7 +1444,7 @@ def _build_geometry(
         n_panels_total += int(np.asarray(sub.panels).shape[0])
 
     body_entries = []
-    from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
+    from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS, BODY_N_CIRC, BODY_N_RINGS
 
     if bodies and use_half and body_n_circ is not None and int(body_n_circ) % 2:
         raise InputError(
@@ -1465,8 +1468,9 @@ def _build_geometry(
             hint = _body_mesh_reduction(body, current_rings, current_circ, use_half)
             if hint is None:
                 suggestion = (
-                    "Reduce panel_body_n_rings or panel_body_n_circ so that the body mesh has at most "
-                    f"{PANEL3D_BODY_PANEL_CAP} panels."
+                    "Reduce panel_body_n_rings or panel_body_n_circ (at least "
+                    f"{BODY_MIN_N_RINGS} and {BODY_MIN_N_CIRC}) so that the body mesh has at most "
+                    f"{PANEL3D_BODY_PANEL_CAP} panels, or use fewer body stations (each station is a ring)."
                 )
             else:
                 rings, circ, count = hint

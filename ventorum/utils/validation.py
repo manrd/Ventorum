@@ -1142,12 +1142,19 @@ def _validate_solver_settings(ss: SolverSettings, *, panel_surfaces: Sequence[Li
         ss.min_panels = _check_int("min_panels", min_panels)
         if ss.min_panels < 1:
             raise InputError(f"min_panels={ss.min_panels} must be a positive integer.")
-    for name, minimum in (("panel_body_n_rings", 3), ("panel_body_n_circ", 3)):
+    for name in ("panel_body_n_rings", "panel_body_n_circ"):
         value = getattr(ss, name, None)
         if value is not None:
+            # Import only for a set count: the other solvers do not need the body mesh module.
+            from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS
+
+            minimum = BODY_MIN_N_RINGS if name == "panel_body_n_rings" else BODY_MIN_N_CIRC
             count = _check_int(name, value)
             if count < minimum:
-                raise InputError(f"{name}={count} must be an integer >= {minimum}.")
+                raise InputError(
+                    f"{name}={count} must be an integer >= {minimum}: a coarser body mesh is not "
+                    "accepted (its Munk moment error can be above 5 %)."
+                )
             setattr(ss, name, count)
     if getattr(ss, "chord_spacing", "uniform") not in ("uniform", "cosine"):
         raise InputError(f"chord_spacing={ss.chord_spacing!r} must be 'uniform' or 'cosine'.")

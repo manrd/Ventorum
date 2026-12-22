@@ -75,7 +75,7 @@ from ventorum.bodies.geometry import SlenderBody, validate_body
 from ventorum.core.errors import InputError
 from ventorum.panel3d.mesh import PanelMesh
 
-__all__ = ["BODY_N_CIRC", "BODY_N_RINGS", "mesh_body"]
+__all__ = ["BODY_MIN_N_CIRC", "BODY_MIN_N_RINGS", "BODY_N_CIRC", "BODY_N_RINGS", "mesh_body"]
 
 #: Default circumferential panels of a full body ring [-]. Chosen by a
 #: convergence study of the Munk moment and the enclosed volume (see the
@@ -86,6 +86,13 @@ __all__ = ["BODY_N_CIRC", "BODY_N_RINGS", "mesh_body"]
 BODY_N_CIRC = 32
 #: Default axial base intervals of the cosine station distribution [-].
 BODY_N_RINGS = 32
+#: Smallest body mesh counts [-] that the 3D panel solver accepts in its
+#: settings panel_body_n_rings and panel_body_n_circ. Below 16
+#: circumferential panels or 4 axial base intervals the measured spheroid
+#: Munk moment error leaves the band of the coarse mesh rule (above about 5 %
+#: at 12 panels or 3 intervals). mesh_body itself accepts smaller counts.
+BODY_MIN_N_RINGS = 4
+BODY_MIN_N_CIRC = 16
 #: Samples of the ellipse parameter for the equal-arc-length nodes [-].
 _ARC_SAMPLES = 2048
 #: Section size fractions of the rounded closure rings at a pointed end,
