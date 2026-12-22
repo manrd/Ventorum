@@ -1113,7 +1113,9 @@ class LatticeSolver(BaseSolver):
             "dispatch": {**dispatch, "backends": dict(dispatch["backends"])},
         }
         if "body_loads" in loads.extras:
-            res.details["body_loads"] = loads.extras["body_loads"]
+            for key in ("body_loads", "body_induced_loads"):
+                if key in loads.extras:
+                    res.details[key] = loads.extras[key]
             # Report the selection separately from the trust warnings.
             res.details["notes"] = [*notes, lattice.geom_cache["body_model"].wash_note]
         if margin is not None:

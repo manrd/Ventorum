@@ -1421,7 +1421,7 @@ def compute_loads_batch(
             CY_farfield=float(CY_ff[k]), Cn_trefftz=float(Cn_tr[k]),
         ))
         if models is not None:
-            models[k].add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp)
+            models[k].add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp, G[k])
     return out
 
 

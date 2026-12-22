@@ -114,11 +114,17 @@ def test_loads_and_reference_point(method):
         np.testing.assert_array_equal(load.force, isolated.force)
         np.testing.assert_array_equal(load.moment, isolated.moment)
     assert loads[0].CL > 0 and loads[0].CY < 0
+    # The wing crosses both bodies. Its field gives each body a pitching
+    # couple and nothing else, so the totals have this part too.
+    induced = result.details["body_induced_loads"]
+    assert len(induced) == len(bodies) and all(load.Cm != 0 for load in induced)
+    assert all(load.CL == load.CY == load.Cl == load.Cn == 0 and not load.force.any() for load in induced)
+    parts = [*loads, *induced]
     for key in ("CL", "CY", "Cm", "Cn"):
         delta = getattr(result.totals, key) - getattr(clean.totals, key)
-        assert delta == pytest.approx(sum(getattr(b, key) for b in loads), rel=1e-12, abs=1e-14)
+        assert delta == pytest.approx(sum(getattr(b, key) for b in parts), rel=1e-12, abs=1e-14)
     for key, attr in (("force_total_body", "force"), ("moment_total_geometry_axes", "moment")):
-        expected = clean.details["loads"].extras[key] + sum(getattr(b, attr) for b in loads)
+        expected = clean.details["loads"].extras[key] + sum(getattr(b, attr) for b in parts)
         np.testing.assert_allclose(result.details["loads"].extras[key], expected, rtol=1e-12, atol=1e-14)
     assert np.array_equal(result.details["gamma"], clean.details["gamma"])
     assert result.totals.CDi == clean.totals.CDi
@@ -141,11 +147,15 @@ def test_munk_spheroid(method):
     fc = vt.FlightCondition(alpha=0.05, beta=0.03)
     ac = vt.Aircraft(bodies=[body])
     clean = vt.analyze(vt.Aircraft(), fc, st).totals
-    totals = vt.analyze(ac, fc, st).totals
+    result = vt.analyze(ac, fc, st)
+    totals = result.totals
+    # Subtract the couple of the body in the field of the wing: the Munk
+    # moment is the load of the isolated body.
+    induced, = result.details["body_induced_loads"]
     axial, transverse, _ = prolate_spheroid_coefficients(a, r)
     factor = transverse / (2 - transverse) - axial / (2 - axial)
     slope = 2 * factor * (4 * np.pi * a * r**2 / 3) / ac.S_ref
-    assert totals.Cm - clean.Cm == pytest.approx(slope * fc.alpha / ac.c_ref, rel=1e-12, abs=1e-14)
+    assert totals.Cm - induced.Cm - clean.Cm == pytest.approx(slope * fc.alpha / ac.c_ref, rel=1e-12, abs=1e-14)
     assert totals.Cn - clean.Cn == pytest.approx(-slope * fc.beta / ac.b_ref, rel=1e-12, abs=1e-14)
     assert totals.CL == clean.CL and totals.CY == clean.CY
 
@@ -250,7 +260,11 @@ def test_tail_carry_over(method, span, band):
         radius = tau * span
         ac = vt.Aircraft(surfaces=[wing, tail], bodies=[_body(radius)])
         result = vt.analyze(ac, fc, st)
-        assert result.totals.CL == clean.totals.CL
+        # The far wing clears the body and gives it a small force. The tail
+        # crosses the body and gives it no force.
+        induced, = result.details["body_induced_loads"]
+        assert 0 < abs(induced.CL) < 1e-4 * clean.totals.CL
+        assert result.totals.CL == clean.totals.CL + induced.CL
         np.testing.assert_array_equal(result.details["gamma"], clean.details["gamma"])
         assert "Body wash on no surfaces." in result.details["notes"]
         joined = vt.Aircraft(surfaces=[wing, replace(tail, semi_span=span - radius)])

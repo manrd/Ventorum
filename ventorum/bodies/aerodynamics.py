@@ -70,7 +70,11 @@ def reset_tenuon_run() -> None:
 
 @dataclass(frozen=True, slots=True)
 class BodyLoads:
-    """Isolated loads about the specified reference point.
+    """Loads of one body about the specified reference point.
+
+    :func:`isolated_loads` and ``SolverResult.details["body_loads"]`` give the
+    isolated body with its ground image. ``details["body_induced_loads"]``
+    gives the load in the field of the lifting surfaces.
 
     Attributes
     ----------
@@ -203,6 +207,19 @@ def _body_loads(force, moment, condition, S_ref, b_ref, c_ref):
         CY=float(force @ side_direction(condition.alpha, condition.beta) / scale),
         Cl=float(-moment[0] / (scale * b_ref)), Cm=float(moment[1] / (scale * c_ref)),
         Cn=float(-moment[2] / (scale * b_ref)),
+    )
+
+
+def _pitch_loads(lift, moment, condition, S_ref, c_ref):
+    """Return the record of a lift [N] and a pitching moment [N m] with aircraft area [m^2] and chord [m].
+
+    The force is along the lift direction. The side force, the rolling
+    moment and the yawing moment are exactly zero.
+    """
+    scale = 0.5 * condition.rho * condition.V_inf**2 * S_ref
+    return BodyLoads(
+        force=lift * lift_direction(condition.alpha), moment=np.array([0.0, moment, 0.0]),
+        CL=float(lift / scale), CY=0.0, Cl=0.0, Cm=float(moment / (scale * c_ref)), Cn=0.0,
     )
 
 

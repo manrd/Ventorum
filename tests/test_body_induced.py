@@ -457,3 +457,226 @@ def test_image_field(radius, centre, height, moment):
     assert _complete(outer, gamma, rows) == pytest.approx(moment, abs=0.003)
     far = induced.image_rows(outer, GroundPlane([0.0, 0.0, 1.0], -1000.0))
     assert abs(far.moment @ gamma) / 3.0 < 1e-4
+
+
+# --- lattice solvers ---------------------------------------------------------
+
+_METHODS = ("vlm", "linear", "nonlinear")
+
+
+def _swept(semi_span, taper=1.0, sweep=0.0, height=0.0):
+    """Return a wing with a root chord of 1 m and its area, mean chord and reference point.
+
+    *sweep* is the sweep of the quarter-chord line [deg].
+    """
+    slope = np.tan(np.radians(sweep)) + 0.25 * (1.0 - taper) / semi_span
+    airfoil = vt.LinearAirfoil(a0=2.0 * np.pi, alpha_L0=0.0, Cd0=0.0, Cm0=0.0)
+    wing = _wing(semi_span, height=height, sweep_le=np.arctan(slope),
+                 sections=[vt.WingSection(y_frac=y, chord=c, airfoil=airfoil) for y, c in ((0.0, 1.0), (1.0, taper))])
+    chord = 2.0 / 3.0 * (1.0 + taper + taper**2) / (1.0 + taper)
+    station = semi_span / 3.0 * (1.0 + 2.0 * taper) / (1.0 + taper) * slope + 0.25 * chord
+    return wing, dict(S_ref=semi_span * (1.0 + taper), c_ref=chord, b_ref=2.0 * semi_span,
+                      ref_point=np.array([station, 0.0, height]))
+
+
+def _two_half_spheroids(radius, joint, nose, tail, intervals=60):
+    angle = np.linspace(0.0, 0.5 * np.pi, intervals + 1)
+    x = np.concatenate((joint - nose * np.cos(angle), joint + tail * np.sin(angle)[1:]))
+    size = 2.0 * radius * np.concatenate((np.sin(angle), np.cos(angle)[1:]))
+    size[[0, -1]] = 0.0
+    return SlenderBody(x, size, size)
+
+
+#: Body, wing (semi-span [m], taper, sweep [deg], height [m]), K, and the
+#: increment K M(P) - M_c(P) of the pitching moment [1/rad].
+_LAYOUTS = {
+    "tau 0.1": (_spheroid(0.3, 0.25), (3.0,), 1.0770, -0.0895),
+    "tau 0.167": (_spheroid(0.5, 0.25), (3.0,), 1.1326, -0.2428),
+    "wing aft": (_spheroid(0.5, -1.0), (3.0,), 1.1255, 0.0132),
+    "wing ahead": (_spheroid(0.5, 2.0), (3.0,), 1.1183, -0.5910),
+    "tau 0.3": (_spheroid(0.9, 0.25), (3.0,), 1.2528, -0.7257),
+    "tau 0.3, wing aft": (_spheroid(0.9, -1.5), (3.0,), 1.2246, 0.3078),
+    "fineness 13": (_spheroid(0.5, 0.25, 6.5), (3.0,), 1.1326, -0.4131),
+    "aspect ratio 12": (_spheroid(0.5, 0.25), (6.0,), 1.0636, -0.0617),
+    "sweep 35 deg": (_spheroid(0.5, 0.25), (3.0, 1.0, 35.0), 1.1321, -0.3436),
+    "taper 0.5": (_spheroid(0.5, 0.25), (3.0, 0.5), 1.1326, -0.4284),
+    "raised wing": (_spheroid(0.5, 0.25), (3.0, 1.0, 0.0, 0.35), 1.1326, -0.2384),
+    "two half spheroids": (
+        _two_half_spheroids(0.828707, 0.5, 0.555470 * 18.854302, 0.444530 * 18.854302),
+        (3.724171, 0.742365, 29.980733), 1.1816, -1.4709),
+    "swept and tapered": (_spheroid(0.807810, 0.5 + 7.530218 * (1.0 - 2.0 * 0.503481), 7.530218),
+                          (4.463850, 0.614966, 28.919953), 1.1449, -1.1671),
+}
+
+
+@pytest.mark.parametrize("name", _LAYOUTS)
+def test_reference_layouts(name):
+    body, shape, gain, increment = _LAYOUTS[name]
+    wing, reference = _swept(*shape)
+    aircraft = vt.Aircraft(surfaces=[wing], bodies=[body], **reference)
+    result = vt.analyze(aircraft, vt.FlightCondition(alpha=0.03), _settings(48, 8))
+    load, = result.details["body_induced_loads"]
+    assert load.Cm / np.sin(0.03) == pytest.approx(increment, abs=0.002)
+    outer, = result.details["lattice"].geom_cache["body_model"].field.outer
+    np.testing.assert_allclose(outer.gain, gain, atol=1e-4)
+
+
+def _aircraft(tail_height=None, **changes):
+    surfaces = [_wing()]
+    if tail_height is not None:
+        surfaces.append(_wing(1.2, 0.6, tail_height, name="Tail"))
+        surfaces[-1].position[0] = 3.2
+    options = dict(surfaces=surfaces, bodies=[_spheroid(0.5, 0.25)], S_ref=6.0, c_ref=1.0, b_ref=6.0,
+                   ref_point=np.array([0.25, 0.0, 0.0]))
+    return vt.Aircraft(**(options | changes))
+
+
+@pytest.mark.parametrize("method", _METHODS)
+def test_crossing_surfaces_change_the_pitching_moment_only(method):
+    """Every other output keeps its bits: loads, drag, span loads and circulation."""
+    settings = _settings(12, 4 if method == "vlm" else 1, method)
+    case = vt.FlightCondition(alpha=0.05, beta=0.03, p=0.2, q=0.1, r=0.05)
+    aircraft = _aircraft(0.0)
+    clean = vt.analyze(replace(aircraft, bodies=[]), case, settings)
+    result = vt.analyze(aircraft, case, settings)
+    np.testing.assert_array_equal(result.details["gamma"], clean.details["gamma"])
+    isolated, = result.details["body_loads"]
+    load, = result.details["body_induced_loads"]
+    assert isolated.CL == isolated.CY == 0.0 != load.Cm
+    assert not load.force.any() and not load.moment[[0, 2]].any()
+    for key in ("CL", "CY", "CDi", "CDi_nearfield", "e", "CY_farfield", "Cn_trefftz"):
+        assert getattr(result.totals, key) == getattr(clean.totals, key), key
+    assert result.totals.Cl == clean.totals.Cl + isolated.Cl and result.totals.Cn == clean.totals.Cn + isolated.Cn
+    assert result.totals.Cm == clean.totals.Cm + isolated.Cm + load.Cm
+    moment = result.details["loads"].extras["moment_total_geometry_axes"]
+    scale = 0.5 * case.rho * case.V_inf**2 * 6.0
+    assert moment[1] / scale == pytest.approx(result.totals.Cm, rel=1e-12)
+    np.testing.assert_array_equal(result.details["loads"].extras["force_total_body"],
+                                  clean.details["loads"].extras["force_total_body"] + isolated.force)
+    for left, right in zip(result.spanwise, clean.spanwise, strict=True):
+        for key in ("gamma", "Cl", "local_lift", "Cd_i", "alpha_i"):
+            np.testing.assert_array_equal(getattr(left, key), getattr(right, key))
+
+
+@pytest.mark.parametrize("method", _METHODS)
+def test_reference_point_and_clear_surface(method):
+    """A couple does not depend on the reference point. The force of a clear tail has an arm."""
+    settings = _settings(12, 4 if method == "vlm" else 1, method)
+    case = vt.FlightCondition(alpha=0.05, beta=0.03)
+    for height in (0.0, 0.75):
+        records = [vt.analyze(_aircraft(height, ref_point=np.array(point)), case, settings)
+                   for point in ([0.25, 0.0, 0.0], [-1.0, 0.3, 0.4])]
+        first, second = (record.details["body_induced_loads"][0] for record in records)
+        if height == 0.0:
+            assert first.Cm == second.Cm and first.CL == 0.0
+            continue
+        assert first.CL == second.CL != 0.0
+        assert second.Cm == pytest.approx(first.Cm - 1.25 * first.CL / np.cos(case.alpha), rel=1e-12)
+        assert first.CY == first.Cl == first.Cn == 0.0 and not first.moment[[0, 2]].any()
+        # The force is along the lift direction. It is a separate part of the lift.
+        lift = np.array([-np.sin(case.alpha), 0.0, np.cos(case.alpha)])
+        scale = 3.0 * case.rho * case.V_inf**2
+        np.testing.assert_allclose(first.force, first.CL * scale * lift, rtol=1e-12, atol=1e-14)
+        surfaces = records[0].details["loads"].strip_force.sum(axis=0) @ lift / scale
+        assert records[0].totals.CL - first.CL == pytest.approx(surfaces, rel=1e-12)
+
+
+def test_lifting_lines_agree_with_the_lattice():
+    values = []
+    for method in _METHODS:
+        settings = _settings(24, 8 if method == "vlm" else 1, method)
+        result = vt.analyze(_aircraft(), vt.FlightCondition(alpha=0.04), settings)
+        values.append(result.details["body_induced_loads"][0].Cm / np.sin(0.04))
+    assert values[0] == pytest.approx(-0.2428, abs=0.003)
+    assert values[1] == pytest.approx(values[0], abs=0.02) and values[2] == pytest.approx(values[0], abs=0.02)
+
+
+@pytest.mark.parametrize("method", _METHODS)
+def test_sweep_and_batch_match_single(method):
+    """Sweeps and mixed batches give the load of a single solve."""
+    settings = replace(_settings(8, 3 if method == "vlm" else 1, method), tolerance=1e-13)
+    aircraft = _aircraft(0.75)
+    aircraft.compute_reference_values()
+    solver = make_solver(method)
+    cases = [vt.FlightCondition(alpha=a) for a in (0.02, 0.05)]
+    cases += [replace(case, h=2.5, beta=0.02) for case in cases]
+    lattice = solver.build(aircraft, settings, cases[0])
+    batch = solver.solve_batch(lattice, cases, settings, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                               ref_point=aircraft.moment_reference(), continuation=False)
+    sweep = vt.analyze_sweep(aircraft, np.degrees([0.02, 0.05]), settings=settings)
+    for index, result in enumerate((*batch, *sweep)):
+        single = vt.analyze(aircraft, cases[index % 4], settings)
+        for key in ("body_loads", "body_induced_loads"):
+            for left, right in zip(result.details[key], single.details[key], strict=True):
+                np.testing.assert_allclose(left.force, right.force, rtol=1e-11, atol=1e-13)
+                np.testing.assert_allclose(left.moment, right.moment, rtol=1e-11, atol=1e-13)
+        assert result.totals.Cm == pytest.approx(single.totals.Cm, rel=1e-11)
+        assert result.totals.CL == pytest.approx(single.totals.CL, rel=1e-11)
+    assert batch[2].details["body_induced_loads"][0].Cm != batch[0].details["body_induced_loads"][0].Cm
+
+
+def test_rows_are_calculated_once_per_geometry_and_plane(monkeypatch):
+    from ventorum.bodies import lattice as body_lattice
+    from ventorum.geometry import lattice_cache
+
+    lattice_cache.clear()
+    count = {"direct_rows": 0, "image_rows": 0, "_crosses_body": 0}
+    for name in count:
+        original = getattr(body_lattice, name)
+
+        def counted(*args, original=original, name=name):
+            count[name] += 1
+            return original(*args)
+
+        monkeypatch.setattr(body_lattice, name, counted)
+    aircraft, settings = _aircraft(), _settings(8, 3)
+    vt.analyze_sweep(aircraft, [1.0, 2.0, 3.0], settings=settings)
+    first = vt.analyze(aircraft, vt.FlightCondition(alpha=0.03), settings)
+    assert count == {"direct_rows": 1, "image_rows": 0, "_crosses_body": 1}
+    for height in (2.0, 3.0, 2.0):
+        vt.analyze(aircraft, vt.FlightCondition(alpha=0.03, h=height), settings)
+    assert count == {"direct_rows": 1, "image_rows": 2, "_crosses_body": 1}
+    # Another body or another wing has other rows. The first rows stay correct.
+    aircraft.bodies[0].width *= 1.1
+    aircraft.bodies[0].height *= 1.1
+    second = vt.analyze(aircraft, vt.FlightCondition(alpha=0.03), settings)
+    aircraft.surfaces[0].position[0] += 0.1
+    third = vt.analyze(aircraft, vt.FlightCondition(alpha=0.03), settings)
+    assert count["direct_rows"] == 3
+    again = vt.analyze(_aircraft(), vt.FlightCondition(alpha=0.03), settings)
+    moments = [result.details["body_induced_loads"][0].Cm for result in (first, second, third, again)]
+    assert moments[0] == moments[3] and len(set(moments)) == 3
+
+
+def test_ground_limit_and_height():
+    """Far above the ground the load is that of free air. Near the ground the image reduces the couple."""
+    settings, case = _settings(12, 4), vt.FlightCondition(alpha=0.03)
+    free, far, near = (vt.analyze(_aircraft(), replace(case, h=h), settings).details["body_induced_loads"][0].Cm
+                       for h in (None, 1000.0, 1.0))
+    assert far == pytest.approx(free, abs=1e-4 * case.alpha)
+    assert free < 0.0 and 0.4 < near / free < 0.7
+
+
+@pytest.mark.parametrize("method", _METHODS)
+def test_derivatives_and_trim_have_the_new_moment(method):
+    """The static margin and the trim follow the pitching moment of the solves."""
+    from ventorum.core.datatypes import ControlSurface
+
+    settings = _settings(8, 3 if method == "vlm" else 1, method)
+    aircraft = _aircraft(0.0)
+    aircraft.surfaces[1].controls = [ControlSurface(name="elevator", eta_start=0.0, eta_end=1.0, hinge_x_c=0.7)]
+    case = vt.FlightCondition(alpha=0.03)
+    step = np.radians(0.5)
+    low, high = (vt.analyze(aircraft, replace(case, alpha=case.alpha + d), settings) for d in (-step, step))
+    slope = {key: (getattr(high.totals, key) - getattr(low.totals, key)) / (2.0 * step) for key in ("CL", "Cm")}
+    result = vt.static_derivatives(aircraft, case, settings)
+    assert result.derivatives["Cm_alpha"] == pytest.approx(slope["Cm"], rel=1e-9)
+    assert result.neutral_point_x == pytest.approx(0.25 - slope["Cm"] / slope["CL"], rel=1e-9)
+    clean = vt.static_derivatives(replace(aircraft, bodies=[]), case, settings)
+    parts = [(high.details[key][0].Cm - low.details[key][0].Cm) / (2.0 * step)
+             for key in ("body_loads", "body_induced_loads")]
+    assert result.derivatives["Cm_alpha"] - clean.derivatives["Cm_alpha"] == pytest.approx(sum(parts), rel=1e-9)
+    assert parts[0] > 1.0 and parts[1] < -0.1
+    trimmed = vt.trim(aircraft, case, settings, CL_target=0.3, pitch_control="elevator")
+    assert trimmed.converged and abs(trimmed.result.totals.Cm) < 1e-7
+    assert abs(trimmed.result.details["body_induced_loads"][0].Cm) > 1e-3

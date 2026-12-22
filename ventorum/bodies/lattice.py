@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, replace
 
@@ -9,14 +10,25 @@ import numpy as np
 from numpy.polynomial import Polynomial
 from scipy.spatial import cKDTree
 
-from ventorum.aero.system import GroundPlane, freestream_direction, rotation_velocity
-from ventorum.bodies.aerodynamics import _body_loads, isolated_loads, line_velocity
+from ventorum.aero.system import GroundPlane, freestream_direction, lift_direction, rotation_velocity
+from ventorum.bodies.aerodynamics import BodyLoads, _body_loads, _pitch_loads, isolated_loads, line_velocity
 from ventorum.bodies.geometry import SlenderBody, validate_body
+from ventorum.bodies.induced import (
+    InducedRows,
+    direct_rows,
+    image_rows,
+    outer_vortices,
+    pitch_plane,
+    surface_vortices,
+)
 from ventorum.core.datatypes import Aircraft, FlightCondition
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.utils.validation import _check_type
 
 _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(16)
+
+#: Numbers [-] of body sets kept per lattice and of ground planes kept per set.
+_KEPT_FIELDS, _KEPT_PLANES = 4, 32
 
 
 def _linear(values):
@@ -209,6 +221,75 @@ def _body_velocity(body, targets, condition, ref_point, ground):
     return induced
 
 
+class _SurfaceField:
+    """The bodies of an aircraft in the field of the vortices of one lattice.
+
+    The coefficients depend only on the geometry and on the ground plane, so
+    they are calculated once, at their first use (see
+    :mod:`ventorum.bodies.induced`). ``crosses`` is True where a surface
+    passes through a body, shape (n_bodies, n_surfaces).
+    """
+
+    def __init__(self, bodies: tuple[SlenderBody, ...], lattice: VortexLattice):
+        self.bodies = bodies
+        self.arrays = self._arrays(lattice)
+        self.crosses = np.array([[_crosses_body(surface, body) for surface in lattice.surfaces]
+                                 for body in bodies]).reshape(len(bodies), len(lattice.surfaces))
+        self.vortices = surface_vortices(lattice)
+        self._outer = self._direct = None
+        self._images: OrderedDict = OrderedDict()
+
+    @staticmethod
+    def _arrays(lattice) -> tuple:
+        return lattice.a, lattice.b, lattice.a_te, lattice.b_te, lattice.a_kink, lattice.b_kink
+
+    def valid_for(self, lattice: VortexLattice) -> bool:
+        """Return True if the lattice still has the points [m] of this field."""
+        return all(old is new for old, new in zip(self.arrays, self._arrays(lattice), strict=True))
+
+    @property
+    def outer(self) -> tuple:
+        """The vortices outside each body."""
+        if self._outer is None:
+            self._outer = tuple(outer_vortices(body, self.vortices, crosses)
+                                for body, crosses in zip(self.bodies, self.crosses, strict=True))
+        return self._outer
+
+    def rows(self, ground: GroundPlane | None) -> tuple[InducedRows, ...]:
+        """Return the coefficients of each body in free air or above a plane."""
+        if self._direct is None:
+            self._direct = tuple(direct_rows(outer) for outer in self.outer)
+        if ground is None:
+            return self._direct
+        key = (ground.normal.tobytes(), float(ground.offset))
+        rows = self._images.get(key)
+        if rows is None:
+            images = (image_rows(outer, ground) for outer in self.outer)
+            rows = tuple(InducedRows(direct.force + image.force, direct.moment + image.moment)
+                         for direct, image in zip(self._direct, images, strict=True))
+            self._images[key] = rows
+            while len(self._images) > _KEPT_PLANES:
+                self._images.popitem(last=False)
+        return rows
+
+
+def _surface_field(lattice: VortexLattice, bodies: tuple[SlenderBody, ...]) -> _SurfaceField:
+    """Return the field of the lattice at the bodies from the geometry cache."""
+    def key(body):
+        centre = None if body.centerline_z is None else body.centerline_z.tobytes()
+        return (body.profile, body.separation_x, body.roll, body.pitch, body.yaw, body.mirror_y, centre,
+                *(value.tobytes() for value in (body.x, body.width, body.height, body.position)))
+
+    fields = lattice.geom_cache.setdefault("body_fields", OrderedDict())
+    name = tuple(key(body) for body in bodies)
+    field = fields.get(name)
+    if field is None or not field.valid_for(lattice):
+        field = fields[name] = _SurfaceField(bodies, lattice)
+        while len(fields) > _KEPT_FIELDS:
+            fields.popitem(last=False)
+    return field
+
+
 @dataclass(frozen=True)
 class _BodyModel:
     """Store the bodies and the exposed-tail calculation for one lattice."""
@@ -218,6 +299,7 @@ class _BodyModel:
     symmetric: bool
     warnings: tuple[str, ...]
     wash_note: str
+    field: _SurfaceField
     ground: GroundPlane | None = None
 
     def for_ground(self, ground: GroundPlane | None) -> _BodyModel:
@@ -233,13 +315,33 @@ class _BodyModel:
             velocity[mask] += _transverse_velocity(body, targets, condition, ref_point, self.ground)
         return velocity
 
-    def add_loads(self, loads, condition, S_ref, b_ref, c_ref, ref_point):
+    def induced_loads(self, gamma, condition, S_ref, c_ref, ref_point) -> list[BodyLoads]:
+        """Return the load of each body in the field of the surfaces.
+
+        *gamma* is the circulation of each panel [m^2/s]. A surface that
+        crosses the body gives a pitching moment only. A surface that clears
+        the body also gives a force. The model has the vertical part only:
+        the force is along the lift direction, and there is no side force,
+        rolling moment or yawing moment.
+        """
+        direction = lift_direction(condition.alpha)
+        momentum = condition.rho * condition.V_inf
+        loads = []
+        for body, rows in zip(self.bodies, self.field.rows(self.ground), strict=True):
+            up, turn, arm = pitch_plane(body, ref_point)
+            normal = momentum * float(rows.force @ gamma)
+            moment = turn * (momentum * float(rows.moment @ gamma) + arm * normal)
+            loads.append(_pitch_loads(normal * float(up @ direction), moment, condition, S_ref, c_ref))
+        return loads
+
+    def add_loads(self, loads, condition, S_ref, b_ref, c_ref, ref_point, gamma):
         """Add the body loads about the same reference point [m].
 
-        Use the Munk moment with Multhopp's elliptic-section weighting,
-        without the wing-induced upwash and downwash on the body.
-        Use the aircraft area [m^2], span and chord [m]. Keep the surface
-        span efficiency because the body adds no induced drag.
+        Use the Munk moment with Multhopp's elliptic-section weighting, and
+        add the load in the field of the surfaces with the circulation
+        *gamma* [m^2/s] of the panels (:meth:`induced_loads`). Use the
+        aircraft area [m^2], span and chord [m]. Keep the surface span
+        efficiency because the body adds no induced drag.
         """
         bodies = [isolated_loads(body, condition, S_ref, b_ref, c_ref, ref_point) for body in self.bodies]
         if self.ground is not None:
@@ -258,6 +360,15 @@ class _BodyModel:
             totals.Cl += body.Cl
             totals.Cm += body.Cm
             totals.Cn += body.Cn
+        induced = self.induced_loads(gamma, condition, S_ref, c_ref, ref_point)
+        loads.extras["body_induced_loads"] = induced
+        for body in induced:
+            loads.extras["moment_total_geometry_axes"][1] += body.moment[1]
+            totals.Cm += body.Cm
+            # Without a clear surface the lift and the force keep every bit.
+            if body.CL != 0.0:
+                loads.extras["force_total_body"] += body.force
+                totals.CL += body.CL
 
 
 def bind_bodies(lattice: VortexLattice, aircraft: Aircraft) -> None:
@@ -276,28 +387,31 @@ def bind_bodies(lattice: VortexLattice, aircraft: Aircraft) -> None:
 
     # A tail is aft of the main wing. Keep all joined wing panels and
     # mirror copies in the same group, independent of names and list order.
+    bodies = tuple(body.clone() for body in aircraft.bodies)
+    field = _surface_field(lattice, bodies)
     main = aircraft.main_surface_index()
     groups = lattice.strip_core_group
     wing = groups == groups[lattice.surfaces[main].strips.start]
     aft = aircraft.root_point("te")[0]
     tail = np.zeros(lattice.n_strips, dtype=bool)
     names = []
-    for surface in lattice.surfaces:
+    for surface, crosses in zip(lattice.surfaces, field.crosses.any(axis=0), strict=True):
         if wing[surface.strips.start] or np.min(surface.edge_le[:, 0]) <= aft:
             continue
         # A continuous tail already carries the lift across the body.
-        if any(_crosses_body(surface, body) for body in aircraft.bodies):
+        if crosses:
             continue
         tail[surface.strips] = True
         names.append(surface.name)
-    bodies = tuple(body.clone() for body in aircraft.bodies)
     symmetric = not tail.any() or all(b.position[1] == b.roll == b.yaw == 0 for b in bodies)
     note = "Body wash on " + (", ".join(names) or "no surfaces") + "."
-    model = _BodyModel(bodies, tail, symmetric, tuple(warnings), note)
+    model = _BodyModel(bodies, tail, symmetric, tuple(warnings), note, field)
     # Give the body lattice its own shallow copy of the geometry cache.
     # The copy keeps the cache type, so the side-car attributes (for
     # example the wake rows of the trust check) stay available. It also
     # keeps the wake cores of an earlier surface solve, with or without
-    # images. The cache of the surface lattice does not change.
+    # images. The surface lattice does not get the body model. Its cache
+    # keeps only the coefficients of the last body sets, which a surface
+    # solve does not read.
     lattice.geom_cache = copy(lattice.geom_cache)
     lattice.geom_cache["body_model"] = model
