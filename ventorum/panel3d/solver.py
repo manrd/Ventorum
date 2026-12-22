@@ -133,7 +133,7 @@ from ventorum.panel3d.kutta import (
     solve_pressure_kutta,
     strip_influence_matrix,
 )
-from ventorum.panel3d.mesh import PanelMesh
+from ventorum.panel3d.mesh import PanelMesh, _refuse_jump_lines
 from ventorum.panel3d.post import (
     _condition_arrays,
     _force_coefficients_batch,
@@ -156,6 +156,7 @@ from ventorum.panel3d.post import (
 from ventorum.panel3d.wake import (
     DEFAULT_WAKE_CHORDS,
     PanelWake,
+    _released_wake,
     build_wake,
     check_wake_crossing,
     largest_streamwise_chord,
@@ -753,7 +754,7 @@ class PanelSolver:
         self.wake: PanelWake = (
             self._build_wake(
                 mesh.nodes, self.standardized_panels, mesh.wake_edges, self.normals,
-                getattr(mesh, "wake_cp_frac", None), None,
+                getattr(mesh, "wake_cp_frac", None), None, mesh.cut_edges,
             )
             if _reuse_full_from is None else _reuse_full_from._full_wake
         )
@@ -779,6 +780,7 @@ class PanelSolver:
                 self._full_geom.normal,
                 getattr(self._full_mesh, "wake_cp_frac", None),
                 None,
+                self._full_mesh.cut_edges,
             )
             self.gradient_stencil_stats = {}
             self._grad_op = build_surface_gradient_operator(
@@ -1089,14 +1091,15 @@ class PanelSolver:
             self._drop_factors(cfg)
             self._configurations_evicted += 1
 
-    def _build_wake(self, nodes, panels, wake_edges, normals, cp_frac, wake_dir) -> PanelWake:
+    def _build_wake(self, nodes, panels, wake_edges, normals, cp_frac, wake_dir, cut_edges=None) -> PanelWake:
         """Build one wake with the wake length and panel count of the solver.
 
         The caller gives ``cp_frac`` (the Trefftz control-point span fraction
         of each wake strip, or None) of the mesh that owns ``wake_edges``.
         The solver does not find it from the identity of the edge array, so a
         copy of the edges keeps its fractions. :func:`build_wake` checks the
-        length of ``cp_frac`` against the strip count.
+        length of ``cp_frac`` against the strip count. ``cut_edges`` (the jump
+        lines of a wing-body mesh, or None) sets the path of the root strips.
         """
         return build_wake(
             nodes,
@@ -1107,6 +1110,7 @@ class PanelSolver:
             n_wake=self.n_wake,
             wake_dir=wake_dir,
             cp_frac=cp_frac,
+            cut_edges=cut_edges,
         )
 
     def _factorize(self, mat_a):
@@ -1617,6 +1621,9 @@ class PanelSolver:
         gp = self._ground_of(condition, ground)
         if gp is None:
             return ("free",), None, None
+        # In ground effect the wake follows the free stream. The path of the
+        # root wake along a body is checked for the body-axis wake only.
+        _refuse_jump_lines(self.mesh, "Ground effect")
         normal, offset = gp
         wake_dir = self._ground_wake_dir(condition, normal)
         key = (
@@ -1645,6 +1652,12 @@ class PanelSolver:
         wing at the height of the front wing, 2 m behind it, gave CL of
         about -2.5 at alpha 4 deg instead of about 0.54.
 
+        The root wake of a wing on a body lies against the body side by
+        construction. The check uses these strips slightly away from the
+        surface (see :func:`ventorum.panel3d.wake._released_wake`), so it
+        finds a wake that enters the body, for example of a body that grows
+        behind the wing.
+
         Parameters
         ----------
         full_wake : PanelWake
@@ -1655,15 +1668,23 @@ class PanelSolver:
         ValidityError
             If a wake sheet touches or crosses another component.
         """
+        cut_edges = self._full_mesh.cut_edges
         crossing = check_wake_crossing(
             self._full_mesh.nodes,
             self._standardized_full_panels,
             self._full_mesh.component,
-            full_wake,
+            full_wake if cut_edges is None else _released_wake(full_wake, cut_edges),
         )
         if not crossing["crossing_pairs"]:
             return
         src, dst, n_edges = crossing["crossing_pairs"][0]
+        if cut_edges is not None:
+            raise ValidityError(
+                f"The wake of the wing enters the body behind the trailing edge ({n_edges} body or wake edges touch "
+                "or cross the other surface). The wake is rigid and follows the body x axis, so the body must not "
+                "be wider behind the wing than the first wake strip leaves free. Move the wing aft, or use fewer, "
+                "wider spanwise panels at the root."
+            )
         raise ValidityError(
             f"The wake of 3D panel component {src} touches or passes through component {dst} "
             f"({n_edges} body or wake edges touch or cross the other surface; the "

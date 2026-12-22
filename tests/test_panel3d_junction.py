@@ -10,9 +10,14 @@ import numpy as np
 import pytest
 from test_panel3d_junction_mesh import _LEVELS, _coords, _edges, _loop, _mesh, _swept_wing, _wing
 
-from ventorum.core.errors import ValidityError
-from ventorum.panel3d.post import _build_surface_gradient_operator_reference, build_surface_gradient_operator
+from ventorum.core.errors import InputError, ValidityError
+from ventorum.panel3d.post import (
+    TREFFTZ_CORE_FRACTION,
+    _build_surface_gradient_operator_reference,
+    build_surface_gradient_operator,
+)
 from ventorum.panel3d.solver import PanelSolver
+from ventorum.panel3d.wake import build_wake
 
 
 def _solver(mesh, **changes) -> PanelSolver:
@@ -187,3 +192,230 @@ def test_public_entries_refuse_bodies_in_unchecked_analyses():
 def test_loop_helper_drops_repeated_corners():
     """The edge helper of these tests reads a triangle with a repeated corner."""
     assert _loop([3, 4, 5, 5]) == [3, 4, 5]
+
+
+# --------------------------------------------------------------------------
+# Root wake along the body
+# --------------------------------------------------------------------------
+
+def _root_strips(solver) -> list[tuple[int, np.ndarray]]:
+    """Return the index and the wake panels [m] of each strip that starts at a jump line of the solved mesh."""
+    starts = set(np.asarray(solver.mesh.cut_edges)[:, 0]) - set(np.asarray(solver.mesh.cut_edges)[:, 1])
+    wake = solver.wake
+    return [(k, np.asarray(wake.panels)[wake.strip_panel_indices[k]])
+            for k in range(len(wake.wake_up)) if starts & set(wake.wake_edges[k, 2:].tolist())]
+
+
+def _polygon_area(points) -> float:
+    """Return the area [m^2] of a plane polygon in a z = constant plane (shoelace formula)."""
+    x, y = np.asarray(points)[:, 0], np.asarray(points)[:, 1]
+    return 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def _panel_area(panels) -> np.ndarray:
+    """Return the area [m^2] of each wake panel (half the cross product of its diagonals)."""
+    p = np.asarray(panels)
+    return 0.5 * np.linalg.norm(np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 1]), axis=1)
+
+
+def _forward_swept_edge_wing():
+    """Return a tapered wing with a trailing edge that is swept forward."""
+    from ventorum.core.datatypes import WingSection
+
+    return _wing(sections=[WingSection(y_frac=0.0, chord=1.2, x_le=0.0, shape="0012"),
+                           WingSection(y_frac=1.0, chord=0.6, x_le=0.15, shape="0012")])
+
+
+@pytest.mark.parametrize("half", [True, False])
+@pytest.mark.parametrize("surface", [_wing(), _swept_wing(), _forward_swept_edge_wing()],
+                         ids=["rectangular", "swept", "forward_edge"])
+def test_root_wake_strip_covers_the_plane_between_the_body_and_the_next_strip(surface, half):
+    """The inboard edge follows the cut edges and the axis, and the strip has no gap and no overlap."""
+    solver = _solver(_mesh(surface, half=half), n_wake=3)
+    mesh = solver.mesh
+    strips = _root_strips(solver)
+    assert len(strips) == (1 if half else 2)
+    after = {int(a): int(b) for a, b in np.asarray(mesh.cut_edges)}
+    for k, panels in strips:
+        na, nb = (int(v) for v in solver.wake.wake_edges[k, 2:])
+        start, other = (na, nb) if na in after else (nb, na)
+        line = [start]
+        while line[-1] in after:
+            line.append(after[line[-1]])
+        side = np.asarray(mesh.nodes)[line]
+        outer = np.asarray(mesh.nodes)[other]
+        end = side[0, 0] + 50.0
+        boundary = [*side, [end, 0.0, 0.0], [outer[0] + 50.0, outer[1], outer[2]], outer]
+        assert _panel_area(panels).min() > 0.0
+        assert _panel_area(panels).sum() == pytest.approx(_polygon_area(boundary), rel=1e-6)
+        # Every edge of the jump line on the body side is the edge of one wake panel.
+        corners = [{tuple(np.round(c, 12)) for c in p} for p in panels]
+        for a, b in zip(side[:-2], side[1:-1]):
+            ends = {tuple(np.round(a, 12)), tuple(np.round(b, 12))}
+            assert sum(ends <= c for c in corners) == 1
+        # Behind the body the inboard edge is on the axis.
+        free = panels[panels[:, :, 0].min(axis=1) >= side[-1, 0] - 1e-9]
+        assert np.abs(free[:, :, 1]).min(axis=1).max() == 0.0 and len(free) >= 3
+
+
+def test_root_wake_strip_is_closed_when_the_twist_starts_at_the_body_side():
+    """A strip that is not flat has each inner edge on two panels, also at the tail disk, and it can be solved."""
+    from ventorum.core.datatypes import WingSection
+
+    surface = _wing(1.0 / 6.0, sections=[
+        WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+        WingSection(y_frac=0.17, chord=1.0, shape="0012"),
+        WingSection(y_frac=1.0, chord=1.0, twist=-0.15, shape="0012"),
+    ])
+    solver = _solver(_mesh(surface, half=True), n_wake=2)
+    k, panels = _root_strips(solver)[0]
+    after = {int(a): int(b) for a, b in np.asarray(solver.mesh.cut_edges)}
+    start, other = (int(v) for v in solver.wake.wake_edges[k, 2:])
+    line = [start]
+    while line[-1] in after:
+        line.append(after[line[-1]])
+    side, outer = np.asarray(solver.mesh.nodes)[line], np.asarray(solver.mesh.nodes)[other]
+    assert outer[2] > 1e-3
+    count: dict = {}
+    for panel in panels:
+        loop = [tuple(np.round(p, 10) + 0.0) for p in panel]
+        loop = [p for i, p in enumerate(loop) if p != loop[i - 1]]
+        for a, b in zip(loop, loop[1:] + loop[:1]):
+            count[frozenset((a, b))] = count.get(frozenset((a, b)), 0) + 1
+    border = {edge for edge, n in count.items() if n == 1}
+    assert max(count.values()) == 2
+    line_edges = {frozenset((tuple(np.round(a, 10) + 0.0), tuple(np.round(b, 10) + 0.0)))
+                  for a, b in zip(side[:-1], side[1:])}
+    assert line_edges <= border
+    # The other border edges are the trailing edge, two on the axis, the end and the outboard line.
+    assert len(border) == len(line_edges) + 1 + 2 + 1 + (len(side) - 2) + 2
+    half, full = (_solver(_mesh(surface, half=h)).solve(_condition()) for h in (True, False))
+    assert half.CL == pytest.approx(full.CL, rel=1e-9) and half.CL > 0.0
+
+
+def test_wake_strips_next_to_the_root_strip_do_not_change():
+    """Only the root strips differ from the wake of a mesh without jump lines."""
+    solver = _solver(_mesh(_swept_wing()), n_wake=2)
+    mesh = solver.mesh
+    plain = build_wake(mesh.nodes, solver.standardized_panels, mesh.wake_edges, solver.normals,
+                       wake_length=solver.wake_length, n_wake=2, cp_frac=mesh.wake_cp_frac)
+    root = {k for k, _ in _root_strips(solver)}
+    for k in range(len(plain.wake_up)):
+        if k in root:
+            assert solver.wake.cp_frac[k] == 0.5
+            continue
+        np.testing.assert_array_equal(np.asarray(solver.wake.panels)[solver.wake.strip_panel_indices[k]],
+                                      np.asarray(plain.panels)[plain.strip_panel_indices[k]])
+        np.testing.assert_array_equal(solver.wake.p_left[k], plain.p_left[k])
+        np.testing.assert_array_equal(solver.wake.p_right[k], plain.p_right[k])
+        assert solver.wake.cp_frac[k] == plain.cp_frac[k]
+
+
+def _strip_sum_drag(mesh, strength, speed: float, area: float) -> float:
+    """Return the induced drag coefficient [-] of a flat trace from a strip sum written for this test.
+
+    The trace comes from the trailing-edge nodes of the half mesh, not from
+    the wake of the solver: the root strip starts on the axis. The circulation
+    is constant on each strip and its jump at each node is one point vortex
+    with the core of the Trefftz model, a fixed part of the shortest strip
+    next to the node. The wash at the control point of each strip gives the
+    drag: the middle of the root strip and the stored fraction of the others.
+    """
+    side = np.unique(np.asarray(mesh.nodes)[np.unique(mesh.wake_edges[:, 2:]), 1])
+    right = np.append(0.0, side[1:])
+    node = np.append(-right[:0:-1], right)
+    width = np.diff(node)
+    gamma = np.append(np.asarray(strength)[::-1], strength)
+    # The two root strips meet on the axis with equal strength.
+    vortex = np.append(gamma, 0.0) - np.append(0.0, gamma)
+    core = TREFFTZ_CORE_FRACTION * np.minimum(np.append(width, np.inf), np.append(np.inf, width))
+    fraction = np.append(0.5, np.asarray(mesh.wake_cp_frac)[1:])
+    point = right[:-1] + fraction * np.diff(right)
+    point = np.append(-point[::-1], point)
+    distance = point[:, None] - node
+    wash = np.sum(vortex * distance / (2.0 * np.pi * (distance**2 + core**2)), axis=1)
+    return abs(float(np.sum(gamma * wash * width))) / (speed**2 * area)
+
+
+@pytest.mark.parametrize("tau", [0.1, 0.3])
+def test_trefftz_trace_keeps_one_node_per_strip_end_and_matches_a_strip_sum(tau):
+    """The root strips end on the axis, neighbour strips share their node, and CDi equals a strip sum."""
+    solver = _solver(_mesh(_wing(tau), k=3, half=True))
+    wake = solver._full_wake
+    ends = np.concatenate([wake.p_left, wake.p_right])
+    n_strips = len(wake.wake_up)
+    assert len(np.unique(ends, axis=0)) == n_strips + 1
+    assert np.count_nonzero(np.all(ends == [4.5, 0.0, 0.0], axis=1)) == 2
+    result = solver.solve(_condition(4.0))
+    assert result.CDi_trefftz > 0.0
+    assert result.CDi_trefftz == pytest.approx(_strip_sum_drag(solver.mesh, result.mu_w, 30.0, 6.0), rel=1e-10)
+
+
+@pytest.mark.parametrize("surface", [_wing(), _swept_wing()], ids=["rectangular", "swept"])
+def test_half_and_full_wing_body_solves_agree(surface):
+    """The half mesh gives the loads, the wake strengths and the pressures of the full mesh."""
+    conditions = [_condition(a) for a in (2.0, 6.0)]
+    half = _solver(_mesh(surface, half=True)).solve_conditions(conditions)
+    full = _solver(_mesh(surface)).solve_conditions(conditions)
+    for a, b in zip(half, full):
+        for name in ("CL", "Cm", "CD_pressure", "CDi_trefftz"):
+            assert getattr(a, name) == pytest.approx(getattr(b, name), rel=1e-9, abs=1e-12)
+        np.testing.assert_allclose(a.cp, b.cp[:len(a.cp)], atol=1e-8)
+        np.testing.assert_allclose(a.mu_w, b.mu_w[:len(a.mu_w)], rtol=1e-9)
+        np.testing.assert_allclose(b.mu_w[:len(a.mu_w)], b.mu_w[len(a.mu_w):], rtol=1e-9)
+
+
+def test_symmetric_section_has_no_lift_at_zero_incidence_and_odd_lift():
+    """A symmetric mid wing on a body has zero lift and moment at zero incidence, and odd loads."""
+    zero, up, down = _solver(_mesh(half=True)).solve_conditions([_condition(a) for a in (0.0, 5.0, -5.0)])
+    assert abs(zero.CL) < 1e-10 and abs(zero.Cm) < 1e-10 and abs(zero.CDi_trefftz) < 1e-12
+    assert up.CL == pytest.approx(-down.CL, rel=1e-10) and up.Cm == pytest.approx(-down.Cm, rel=1e-10)
+    assert up.CL > 0.3
+
+
+def test_body_doublet_jump_equals_the_root_wake_strength():
+    """The jump of the body doublet across the side line is the strength of the root wake strip."""
+    solver = _solver(_mesh(half=True, k=4))
+    owners, _ = _edges(solver.mesh.panels)
+    centre = solver.centroids
+    result = solver.solve(_condition(4.0))
+    root = _root_strips(solver)[0][0]
+    ratio = []
+    for a, b in np.asarray(solver.mesh.cut_edges)[:-1].tolist():
+        p, q = owners[(min(a, b), max(a, b))]
+        up, low = (p, q) if centre[p, 2] > centre[q, 2] else (q, p)
+        ratio.append(((result.mu[up] - result.mu[low]) / result.mu_w[root], centre[up, 0]))
+    ratio = np.array(ratio)
+    assert abs(ratio[0, 0] - 1.0) < 0.04
+    assert np.all(np.abs(ratio[ratio[:, 1] > 5.5, 0] - 1.0) < 0.015)
+
+
+def test_wake_that_enters_a_body_behind_the_wing_is_refused():
+    """A body that grows behind the wing into the wake of the wing is refused, and a small growth is solved."""
+    from test_panel3d_junction_mesh import _body
+
+    body = _body(profile="linear", x=[0.0, 1.0, 3.0, 4.5, 8.0], width=[0.0, 0.5, 0.5, 2.4, 0.0],
+                 height=[0.0, 0.5, 0.5, 2.4, 0.0])
+    surface = _wing(position=np.array([1.5, 0.0, 0.0]))
+    with pytest.raises(ValidityError, match="wake of the wing enters the body"):
+        _solver(_mesh(surface, body, half=True, n_span=8)).solve(_condition())
+    small = _body(profile="linear", x=[0.0, 1.0, 3.0, 4.5, 8.0], width=[0.0, 0.5, 0.5, 0.6, 0.0],
+                  height=[0.0, 0.5, 0.5, 0.6, 0.0])
+    assert _solver(_mesh(surface, small, half=True, n_span=4)).solve(_condition()).CL > 0.0
+
+
+def test_wake_must_reach_behind_the_body():
+    """A wake that ends on the body side is refused with the length that it needs."""
+    with pytest.raises(InputError, match="ends on the body"):
+        _solver(_mesh(half=True), wake_length=3.0)
+    assert _solver(_mesh(half=True), wake_length=6.0).solve(_condition()).CL > 0.0
+
+
+def test_ground_effect_of_a_junction_is_refused():
+    """The root wake along the body is checked for the free-air wake only."""
+    solver = _solver(_mesh(half=True))
+    with pytest.raises(ValidityError, match="Ground effect.*wing-body"):
+        solver.solve(_condition(h=2.0))
+    with pytest.raises(ValidityError, match="Ground effect.*wing-body"):
+        solver.solve(_condition(), ground=(np.array([0.0, 0.0, 1.0]), -2.0))
+    assert solver.solve(_condition()).CL > 0.0
