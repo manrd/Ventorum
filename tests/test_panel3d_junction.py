@@ -1,7 +1,7 @@
-"""Tests of the wing-body junction in the 3D panel solver: jump lines, root wake, loads and trust.
+"""Tests of the wing-body junction in the 3D panel solver: jump lines, root wake, GPU solve and loads.
 
-The mesh tests are in test_panel3d_junction_mesh.py. The acceptance values of
-the released envelope come from validation/panel3d_wing_body.py.
+The mesh tests are in test_panel3d_junction_mesh.py. The checks of the loads
+use validation/panel3d_wing_body.py.
 """
 
 from __future__ import annotations
@@ -513,3 +513,57 @@ def test_pressure_kutta_with_a_junction_acts_as_on_the_joined_exposed_wing():
         for p in owners[(min(a, b), max(a, b))]:
             value[solver.centroids[p, 2] > 0.0] = result.mu[p] + gradient[p] @ (middle - solver.centroids[p])
         assert (value[True] - value[False]) / result.mu_w[root] == pytest.approx(1.0, abs=0.01)
+
+
+# --------------------------------------------------------------------------
+# Loads of the configuration (validation/panel3d_wing_body.py)
+# --------------------------------------------------------------------------
+
+@pytest.mark.slow
+def test_loads_of_a_wing_on_a_body_pass_the_checks_of_the_validation_script():
+    """Lift ratio, linearity, suction, drag, body moment and closure at a body radius of 1/6 of the semi-span.
+
+    The change of the neutral point needs a finer level, so the script gives
+    no value for it here.
+    """
+    from validation import panel3d_wing_body as script
+
+    rows = [script.measure(level, 1.0 / 6.0) for level in (3, 4)]
+    checks = {c["item"]: c for c in script.acceptance(rows)}
+    assert not checks.pop("7")["ok"]
+    checks.pop("5b")  # the ratio 0.3 is not in the rows
+    assert len(checks) == 15
+    failed = [f"{c['check']}: {c['value']} against {c['limit']}" for c in checks.values() if not c["ok"]]
+    assert not failed, failed
+    # Without the list of cut edges, stencils cross the side line.
+    assert all(r["entries_across_without_list"] > 0 for r in rows)
+
+
+def test_load_on_the_rigid_wake_closes_the_drag_balance_of_a_wing_on_a_body():
+    """The momentum balance with the load on the wake holds as on the joined exposed wing, and better on a finer mesh.
+
+    The case has the largest checked body, where the wake carries the largest
+    part of the lift.
+    """
+    from validation import panel3d_wing_body as script
+
+    rows = [script.measure(level, 0.3) for level in (3, 4)]
+    at4 = script.ALPHAS.index(4.0) - 1
+    gap = [abs(r["balance"][at4] - r["balance_joined"][at4]) for r in rows]
+    plain = [abs(r["near"][at4] - r["near_joined"][at4]) for r in rows]
+    assert gap[0] < 0.6 * plain[0] and gap[1] < 0.6 * plain[1]
+    assert gap[1] < gap[0]
+
+
+def test_extrapolation_of_the_validation_script_recovers_a_power_law():
+    """Values f + c h^p on three levels with unequal ratios give back f and p."""
+    from validation.panel3d_wing_body import extrapolate
+
+    levels = [4, 6, 8]
+    order, value, index = extrapolate(levels, [2.0 + 3.0 * (1.0 / k) ** 1.5 for k in levels])
+    assert order == pytest.approx(1.5, abs=1e-6)
+    assert value == pytest.approx(2.0, abs=1e-6)
+    assert index == pytest.approx(1.25 * abs(value - 2.0 - 3.0 * (1.0 / 8.0) ** 1.5) / (2.0 + 3.0 * (1 / 8) ** 1.5),
+                                  rel=1e-6)
+    assert np.isnan(extrapolate(levels, [1.0, 2.0, 1.5])[0])
+    assert np.isnan(extrapolate(levels[:2], [1.0, 2.0])[1])
