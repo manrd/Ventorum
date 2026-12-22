@@ -2577,6 +2577,23 @@ class PanelMethodSolver(BaseSolver):
             from ventorum.bodies import check_body_support
 
             check_body_support(ac, self.name)
+            if ac.surfaces:
+                # A blunt end has attached potential flow (no base drag, no base
+                # lift) while a real base separates, and its base changes the
+                # configuration moment: refused with a wing until a
+                # base-separation model exists (owner rule).
+                for body in ac.bodies:
+                    nose_pointed, tail_pointed = _pointed_ends(body)
+                    if not (nose_pointed and tail_pointed):
+                        ends = " and ".join(end for end, pointed in (("nose", nose_pointed), ("tail", tail_pointed))
+                                            if not pointed)
+                        raise InputError(
+                            f"Body {body.name!r} has a blunt {ends} (a flat end disk). The 3D panel method "
+                            "refuses a body with a blunt end together with a lifting surface until a "
+                            "base-separation model exists: attached potential flow gives no base drag and no "
+                            "base lift, and a real base separates. Use a pointed or rounded end, or solve the "
+                            "body alone."
+                        )
         _validate_solver_settings(settings, panel_surfaces=ac.surfaces)
         is_single = isinstance(condition, FlightCondition)
         cond_list: list[FlightCondition] = [condition] if is_single else list(condition)

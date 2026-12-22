@@ -296,12 +296,14 @@ PANEL3D_BODY_VOLUME_FACTOR = types.MappingProxyType({"linear": 3.3, "spheroid": 
 PANEL3D_PENALTY_BODY_BLUNT_END = 0.40
 
 #: Trust warning of a body with a blunt end [-]. The placeholders take the
-#: body names and their blunt ends.
+#: body names and their blunt ends. The base pressure coefficient of a real
+#: separated base is from the empirical relation of Hoerner (1965),
+#: Fluid-Dynamic Drag, as given by Diebler and Smith (2002), NASA/TM-2002-210737.
 _PANEL3D_BODY_BLUNT_END_WARNING = (
-    "Blunt body end: {parts}. Real flow separates at a blunt end (a flat nose or base disk), and the "
-    "potential-flow pressure force on the disk and at its edge is not physical, so CD_pressure, CL and "
-    "the moments include a spurious end force. The rating is at most LOW until a base-separation model "
-    "exists."
+    "Blunt body end: {parts}. The panel solve gives attached potential flow at a blunt end (a flat nose "
+    "or base disk), so no base drag and no base lift. A real base separates: its base pressure "
+    "coefficient is about -0.1 for small bodies (Hoerner). The pressure force on the disk and at its "
+    "sharp rim is not physical. The rating is at most LOW until a base-separation model exists."
 )
 
 #: Smallest penalty [-] of the factor ``ground_proximity`` of a 3D panel

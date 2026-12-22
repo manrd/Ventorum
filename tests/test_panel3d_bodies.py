@@ -1135,7 +1135,9 @@ def test_blunt_end_rule_warns_and_keeps_the_rating_at_low_or_below():
     blunt = [msg for msg in warnings_list if msg.startswith("Blunt body end")]
     assert len(blunt) == 1
     assert "'Hull'" in blunt[0] and "tail" in blunt[0]
-    assert "separates" in blunt[0] and "not physical" in blunt[0]
+    assert "separates" in blunt[0] and "attached potential flow" in blunt[0]
+    assert "no base drag and no base lift" in blunt[0]
+    assert "about -0.1 for small bodies" in blunt[0] and "Hoerner" in blunt[0]
     assert "at most LOW" in blunt[0] and "base-separation model" in blunt[0]
     assert any("pointed or rounded end" in msg for msg in recommendations)
     # The pressure force check reads the same base force: the two penalties do not add.
@@ -1175,13 +1177,17 @@ def test_body_alone_with_a_blunt_end_is_rated_low_or_below(name, body, ends):
     assert combined == pytest.approx(0.40)
 
 
-def test_wing_with_a_blunt_body_is_rated_low_or_below_and_pointed_body_has_no_blunt_rule():
-    """A wing with a blunt-base body is LOW or below; a pointed body gets no blunt end rule."""
-    blunt = vt.analyze(_aircraft([_wing(z=1.5)], [_blunt_base_body()]), condition=_condition(),
+def test_wing_with_a_blunt_body_is_refused_and_pointed_body_has_no_blunt_rule():
+    """A wing with a blunt-end body is refused until a base-separation model exists; a pointed body solves."""
+    for body in (_blunt_base_body(),
+                 SlenderBody(name="BluntNose", x=[0.0, 5.0, 6.0], width=[1.0, 1.0, 0.0], height=[1.0, 1.0, 0.0])):
+        with pytest.raises(InputError) as exc:
+            vt.analyze(_aircraft([_wing(z=1.5)], [body]), condition=_condition(),
                        settings=_settings(n_panels=8, n_chord=8))
-    assert blunt.totals.trust.rating in ("LOW", "UNRELIABLE")
-    assert len(_blunt_warnings(blunt.totals.trust)) == 1
-    assert "body_blunt_end" in blunt.totals.trust.factors
+        message = str(exc.value)
+        assert repr(body.name) in message and "blunt" in message
+        assert "lifting surface" in message and "base-separation model" in message
+        assert "pointed or rounded end" in message
     pointed = vt.analyze(_aircraft([_wing(z=1.5)], [_body()]), condition=_condition(),
                          settings=_settings(n_panels=8, n_chord=8))
     assert pointed.details["mesh_stats"]["body_meshes"][0]["blunt_ends"] == []
