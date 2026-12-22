@@ -1,5 +1,6 @@
 """Check the tuning and GPU guidance against the settings and work estimates."""
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -101,6 +102,23 @@ def test_tenuon_mixed_dense_solve_documentation():
         assert "256" in text and "mixed" in text
         assert "CL" in text and "Cm" in text
         assert "free air" in text and "ground effect" in text
+
+
+def test_backend_guide_states_the_path_limit_of_the_record_files(tmp_path, monkeypatch):
+    """The longest configuration folder on Windows follows from the name of the temporary file of a write."""
+    names = []
+    real = os.replace
+
+    def replace(src, dst):
+        names.append(Path(src).name)
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    profile._write_text_atomic(tmp_path / profile.PROFILE_FILENAME, "{}")
+    # A Windows path has at most 259 characters: the folder, a backslash and the temporary name.
+    longest = 259 - 1 - len(names[0])
+    assert abs(longest - 200) <= 5
+    assert "a path of at most about 200 characters" in _page("user/how_to_backends")
 
 
 def test_environment_lists_gpu_kernel_backends():

@@ -606,7 +606,8 @@ a minor version can change a public interface.
   makes saved ok and failed records stale, and records without these keys
   (from an older Ventorum) are stale too: the next Tenuon selection runs
   the parity check again, and a tuned `tenuon` entry needs a new
-  `ventorum-tune` run. Results do not change.
+  `ventorum-tune` run or one manual Tenuon selection that passes the check.
+  Results do not change.
 - With `VENTORUM_DISABLE_AUTOTUNE=1`, a manual GPU Tenuon selection no
   longer reads the GPU parity record of an existing machine profile file.
   As for the CPU record and as the environment variable page says, the
