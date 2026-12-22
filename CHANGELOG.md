@@ -240,6 +240,15 @@ a minor version can change a public interface.
 
 ### Added
 
+- A result note says when a solve ran on the CPU because the GPU had too
+  little memory. It gives the memory estimate, the free memory and the
+  device, or the out-of-memory error. It is in `details["notes"]` and in
+  the trust warnings of a solver result, and in the notes of a time march.
+  The derivatives and their matrix, the gradients of the lattice solvers,
+  the trim, the mesh studies and the numerical error bars have it once in
+  their notes. `RelaxedWakeResult`, the result of
+  `PanelSolver.solve_relaxed`, has the new field `notes` for it.
+  Coefficients, trust scores and ratings do not change.
 - 3D panel body trust rules, body mesh counts and a small wing-body gap note.
   `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
   set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
@@ -638,6 +647,26 @@ a minor version can change a public interface.
   chordwise panel count in use (from a chord refinement study: about 30 %
   at 8 panels, 10 % at 24, below 3 % from 48) instead of a qualitative
   note, below 48 chordwise panels. Loads and trust scores do not change.
+- The GPU path of the lattice and lifting-line solvers compares its memory
+  estimate with the free device memory before it allocates. When the memory
+  is too short, the path releases the cached GPU data and tries once more.
+  Then the CPU solves the case with one warning, and the dispatch record
+  gives the reason. A case that cannot fit also without the cached data goes
+  to the CPU at once. A forced GPU follows the same rule. Before, only an
+  out-of-memory error of the GPU started this fallback. The results are
+  those of a CPU solve.
+- The device memory estimate of the GPU lifting line comes from measured
+  device peaks with a margin of 5 % (`validation/gpu_memory_peaks.py`). It
+  has a value for each solver, precision, kernel backend and kind of section
+  points. It counts the data that stay on the GPU between two solves, the
+  section polar tables, and each case that a batch holds together. A large
+  sweep that does not fit goes to the CPU as a whole, and its results say
+  so. The estimates of the CPU solves do not change.
+- The tuner adds the one-time PyTorch import to the time of the PyTorch LU
+  of the 3D panel solver when the import has no other use: on a machine
+  without a GPU driver and in a `--no-gpu` run. It measures the import in a
+  new process and records it in the profile. PyTorch then wins only when it
+  saves more time than its import costs.
 - A case that needs more memory than the machine has is no longer refused.
   The dense-matrix and Fourier set-up guards, the relaxed-wake array check
   and the new one-case check of the lattice and lifting-line sweeps give a
@@ -824,8 +853,9 @@ a minor version can change a public interface.
   stride of an array dimension as a 32-bit integer, and one case of the
   velocity tensor (n x n vectors of three float64) passes 2^31 bytes at
   about 9,461 unknowns (13,378 in float32). Such matrices are now passed
-  to the kernels in two-dimensional form. Results below the limit do not
-  change.
+  to the kernels in two-dimensional form, also when the stride is exactly
+  2^31 bytes (a float64 matrix of 16,384 unknowns). Results below the limit
+  do not change.
 - When the PyTorch build has no kernel for the compute capability of the
   GPU, Ventorum names the capability and the architecture list of the
   build and solves on the CPU (`auto`), or `set_device("gpu")` raises a

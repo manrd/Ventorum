@@ -219,7 +219,7 @@ The GPU keeps the data of each cached lattice (the lattice arrays and the GPU ke
 * After each GPU batch, the least recently used lattices lose their GPU data until the total is at or below the limit. The CPU lattice stays in the lattice cache. The most recent lattice loses its GPU data only when it alone is above the limit. A limit of 0 keeps no GPU data after a batch.
 * A lattice that leaves the lattice cache also loses its GPU data. Thus a result that you keep (it keeps its lattice in `details["lattice"]`) does not keep GPU memory.
 * `gpu.release()` frees the GPU data of all cached lattices and of the 3D panel cache, and gives the cached blocks of the PyTorch memory pool back to the driver. CPU lattices and CPU-only panel entries stay cached. Use it in a long-lived process (for example the MCP server) before other GPU work.
-* When a GPU solve runs out of memory, Ventorum releases the GPU data of the cached lattices and runs the solve once more. If it runs out of memory again, the cases are solved on the CPU, with one `RuntimeWarning`. Each result then gives the reason in `details["dispatch"]["reason"]` (device `"cpu"`).
+* Before a GPU solve allocates, it compares its memory estimate with the free GPU memory. When the free memory is too short, or when the solve runs out of memory, Ventorum releases the GPU data of the cached lattices and tries once more. If the second try fails too, the CPU solves the cases, with one `RuntimeWarning`. Each result then gives the reason in `details["dispatch"]["reason"]` (device `"cpu"`) and in a note. A case that is too large also without the cached data goes to the CPU at once (see [Performance limits](performance_limits.md)).
 
 ```python
 import ventorum as vt

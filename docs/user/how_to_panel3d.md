@@ -319,6 +319,7 @@ rigid = panel.solve(cond_free)
 state = panel.solve_relaxed(cond_free)
 corners = state.wake.panels  # Full wake, four corners per face [m].
 print(state.result.trust_note)
+print(state.notes)            # Empty, or the reason of a CPU solve after a GPU memory problem.
 print(state.iterations, state.residual)
 if state.converged:
     print(state.result.CL - rigid.CL)

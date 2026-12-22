@@ -538,78 +538,103 @@ vortex lattice and the 3D panel method uses the counts of the table above:
 The GPU lifting line (`linear` and `nonlinear`) holds more device arrays than
 its CPU count. A case has its velocity tensor, the system matrix and their
 copies in the dense solves. The nonlinear solve adds the chordwise
-projection, the Jacobian and its LU factors. The device lattice keeps its
-fixed velocity tensor with its normal part in the solve precision (two sets
-when the strips use section points) and the section polar tables. The device
-term therefore comes from measured device peaks (owner decision). The script
-`validation/gpu_memory_peaks.py` runs each solve in a new process and reads
-the peak with `torch.cuda.max_memory_allocated`. It solves a tapered wing in
-free air, a swept tapered wing in ground effect, this swept wing with two
-section polars, and the tapered wing in ground effect with quarter-chord
-points. The cases have 2000 to 4000 unknowns, and each runs with the Warp and
-with the PyTorch kernels. The script also states the device lattice caches
-that stay after the solve (column "caches", with the fixed tensors and the
-polar tables in their own columns). The solve peak of a row is the device
-memory of a solve of a lattice without device data: the larger of the
-first-solve peak and the peak of a second solve plus the caches.
+projection, the Jacobian and its LU factors. The device lattice keeps the
+section polar tables. It also keeps its fixed velocity tensor with the normal
+part in the solve precision (two sets when the strips use section points). The
+device term therefore comes from measured device peaks (owner decision).
 
-The device term is the largest solve peak per unknown squared of the kernel
-backend that runs the solve, over the measured sizes and cases, plus a
-margin of 5 % (`GPU_LLT_PEAK_MARGIN`), rounded up to a whole byte
-(`ventorum.utils.validation.gpu_dense_work_bytes`). A lattice whose strips all
-use the quarter-chord points in the section equation needs less memory, so it
-has its own term. These are the lattices with `section_point="quarter_chord"`,
-and with `"auto"` when no surface has a swept quarter-chord line (see
-`ventorum.solvers.linear.LLTSettings`). With the PyTorch kernels this term is
-not below the term with section points less one set of fixed tensors, because
-these kernels need more memory from the driver than the peak of their tensors
-shows. This part of the term leaves out the
-section polar tables, because they do not grow with the square of the unknown
-count. The code adds the tables of the lattice of each solve
-(`ventorum.gpu.memory.polar_table_bytes`). They have one row per distinct
-section polar, with 8 bytes per table point and 128 bytes per interval. The
-linear solve has them once and the nonlinear solve twice. A wing with one
-polar has one row, which is small. A wing with other polars at two sections
-has a blended polar on each strip between them, so its tables have one row
-per strip, and they can be larger than the margin.
+**The measurement.** The script `validation/gpu_memory_peaks.py` runs each
+solve in a new process and reads the peak with
+`torch.cuda.max_memory_allocated`. It solves four cases with 2000 to 4000
+unknowns:
 
-The optional Tenuon kernels are not measured; they use the larger of the two
-terms. The PyTorch kernels compute their pair sums in chunks that shrink when
-less device memory is free, so their rows are measured with the smallest
-chunk: this is the memory that they need when little memory is free. With more
-free memory they use more. In float32, and
-in the nonlinear solve, they need more than the Warp kernels, because they
-copy arrays of the size of the velocity tensor. Without the polar tables, the
-peak per unknown squared falls with the size (the arrays of size n and the
-constant workspace), so the term is an upper bound for the larger systems,
-where the check matters. The script writes the records to
-`ventorum/utils/gpu_peak_records.py` and the tables below; do not edit them by
-hand, run the script again.
+- a tapered wing in free air;
+- a swept tapered wing in ground effect;
+- this swept wing with two section polars;
+- the tapered wing in ground effect with quarter-chord points.
 
-The term counts the fixed velocity tensors and the polar tables of the device
-lattice. A lattice that the GPU solved before still holds them, and the next
-solve does not allocate them again, so the check then counts only the rest of
-the term.
+Each case runs with the Warp and with the PyTorch kernels. The PyTorch kernels
+compute their pair sums in chunks that shrink when less device memory is free.
+Their rows have the smallest chunk, so they give the memory that these kernels
+need when little memory is free. With more free memory they use more. In
+float32, and in the nonlinear solve, they need more than the Warp kernels,
+because they copy arrays of the size of the velocity tensor.
 
-A sweep or another batch of the lifting line needs more device memory than one
-case. The check counts the cases that the GPU holds together: each further
-case adds the largest warm peak of the table below, with the same margin. The
-nonlinear GPU batch holds all its cases together, so its device memory grows
-with the number of cases. The linear GPU batch works in chunks of cases
-(`ventorum.gpu.engine.linear_chunks`), and the velocity tensors of a chunk
-live until those of the next chunk exist. The count is on the safe side for a
-linear chunk of four or more cases, because these cases share one
+The solve peak of a row is the device memory of a solve of a lattice without
+device data. It is the larger of two values. The first is the peak of the first
+solve. The second is the peak of a second solve plus the device lattice caches,
+which stay after a solve (column "caches"). The fixed tensors and the polar
+tables are parts of the caches and have their own columns. The script writes
+the records to `ventorum/utils/gpu_peak_records.py` and the tables below. Do not
+edit them by hand, run the script again.
+
+**The term of one case.** The device term has two parts
+(`ventorum.utils.validation.gpu_dense_work_bytes`):
+
+- The largest solve peak per unknown squared over the measured sizes and cases,
+  without the polar tables. A margin of 5 % (`GPU_LLT_PEAK_MARGIN`) is added,
+  and the value is rounded up to a whole byte. It is the value of the kernel
+  backend that runs the solve. The optional Tenuon kernels are not measured, so
+  they use the larger value. The peak per unknown squared falls with the size,
+  because the arrays of size n and the constant workspace matter less. The
+  value is thus an upper bound for the larger systems, where the check
+  matters.
+- The section polar tables of the lattice
+  (`ventorum.gpu.memory.polar_table_bytes`), which do not grow with the square
+  of the unknown count. They have one row per distinct section polar, with
+  8 bytes per table point and 128 bytes per interval. The linear solve has them
+  once and the nonlinear solve twice. A wing with one polar has one small row.
+  A wing with other polars at two sections has a blended polar on each strip
+  between them. Its tables have one row per strip, and they can be larger than
+  the margin.
+
+A lattice whose strips all use the quarter-chord points in the section
+equation needs less memory, so it has its own value. These are the lattices
+with `section_point="quarter_chord"`, and those with `"auto"` when no surface
+has a swept quarter-chord line (`ventorum.solvers.linear.LLTSettings`). With
+the PyTorch kernels this value is not below the value with section points less
+one set of fixed tensors. These kernels need more memory from the driver than
+the peak of their tensors shows.
+
+A lattice that the GPU solved before still holds its fixed velocity tensors
+and polar tables. The next solve does not allocate them again, so the check
+then counts only the rest of the term.
+
+**The term of a batch.** A sweep or another batch of the lifting line needs more
+device memory than one case. The check counts the cases that the GPU holds
+together: each further case adds the largest warm peak of the table below, with
+the same margin. The nonlinear GPU batch holds all its cases together, so its
+device memory grows with the number of cases. The linear GPU batch works in
+chunks of cases (`ventorum.gpu.engine.linear_chunks`), and the velocity tensors
+of a chunk live until those of the next chunk exist. For a linear chunk of four
+or more cases the count is on the safe side, because these cases share one
 factorisation. A batch that does not fit goes to the CPU as a whole, with the
-warning and the result note of the CPU fallback (see below). The text gives
-the number of cases. To keep a large sweep on the GPU, divide it into sweeps
-with fewer cases.
+warning and the result note of the CPU fallback (see below). The text gives the
+number of cases. To keep a large sweep on the GPU, divide it into sweeps with
+fewer cases.
 
-The term counts the bytes of the tensors. The PyTorch allocator takes its
-memory from the driver in segments, and it cannot use all parts of them, so a
-solve takes a little more memory than its tensors. The margin covers this for
-the larger systems. A small system, or a wing with many polar tables, can pass
-the check with a free memory just above the term and then run out of memory.
-The path then solves the case on the CPU, and the result says so.
+**Near the limit.** The term counts the bytes of the tensors. A solve takes more
+memory from the driver, so the check is not exact when the free memory is only
+a little above the term:
+
+- The PyTorch allocator takes its memory in segments and cannot use all parts of
+  them. The margin covers this for the larger systems. A small system, a batch,
+  or a wing with many polar tables can pass the check and then run out of
+  memory.
+- The PyTorch kernels make large float64 copies, which often need a new segment.
+  With these kernels a repeated solve can pass the check, run out of memory,
+  release the GPU data and then solve on the GPU. Each such solve builds its
+  device data again, so it is slower. With more free memory this does not
+  occur. The Warp kernels make no such copies, and this range of the free memory
+  is much smaller for them.
+- The first GPU solve of a process also takes device memory outside the PyTorch
+  allocator: the CUDA linear-algebra libraries put their code and their buffers
+  there. The term does not count it. The last table below gives the measured
+  amount.
+
+After an out-of-memory error the path releases the GPU data and tries once more.
+After a second one the CPU solves the case, and the result says so. The results
+of both devices are correct in each of these cases.
 
 On Windows, a solve that needs more device memory than is free can run
 without an out-of-memory error, because the driver can move device memory to
@@ -838,52 +863,58 @@ number of cases. A batch and a sweep also hold the loads and the results of all
 their cases. This part grows with the number of cases and is not in the
 estimate.
 
-On a GPU solve the dense arrays live in the device memory, and their element
-size is the one of the selected precision (4 bytes in float32, 8 in float64,
-the device term of the table above). The GPU path compares the device term
-with the free device memory after its dispatch decision and before it
-allocates. The checks before the GPU path, at the mesh build and at the start
-of a solve, compare only the host memory. With the `"auto"` setting they count
-the float64 arrays of a CPU solve, and they do not import PyTorch or ask the
-GPU. With the forced `"gpu"` setting they count the host term of a GPU solve
-(see below), and they do not read the device memory.
+On a GPU solve the dense arrays live in the device memory. Their element size
+is the one of the selected precision: 4 bytes in float32 and 8 bytes in
+float64. The GPU path compares the device term with the free device memory
+after its dispatch decision and before it allocates. The checks before the GPU
+path, at the mesh build and at the start of a solve, compare only the host
+memory. With the `"auto"` setting they count the float64 arrays of a CPU solve,
+and they do not import PyTorch or ask the GPU. With the forced `"gpu"` setting
+they count the host term of a GPU solve (see below), and they do not read the
+device memory.
 
 When the free device memory is below the device term, the GPU path does not
-refuse the case: it gives one warning and solves the case on the CPU (owner
+refuse the case. It gives one warning, and the CPU solves the case (owner
 decision: a case that needs more memory than is available is not refused).
-This holds for a GPU that the user forced too, and it is the only warning about
-the device memory that the solve gives. A sweep or a batch of an inviscid
-solver is one solve. A function that makes several solves, for example a
-viscous sweep, a trim or a mesh study, gives one warning for each of them.
+This holds for a GPU that the user forced too. It is the only warning about the
+device memory that the solve gives. A sweep or a batch of an inviscid solver is
+one solve. A function that makes several solves, for example a viscous sweep, a
+trim or a mesh study, gives one warning for each of them. This covers the
+lattice, lifting-line, viscous and 3D panel solves and the time marches.
 
-The lattice and lifting-line GPU path first releases the cached GPU data,
-reads the free device memory again and tries once more; only a second short
-device memory sends the case to the CPU. A case that is too large also without
-the cached data (its full need is above the free memory plus all live GPU
-tensors of the process) goes to the CPU at once, and the other cached lattices
-keep their GPU data. The cases of a batch that differ in their unknowns or in
-the ground presence form groups. Each group has its own check, with the free
-memory after the groups before it.
+The lattice and lifting-line GPU path first releases the cached GPU data, reads
+the free device memory again and tries once more. Only a second short device
+memory sends the case to the CPU. Some cases are too large also without the
+cached data: their full need is above the free memory plus all live GPU tensors
+of the process. Such a case goes to the CPU at once, and the other cached
+lattices keep their GPU data. The cases of a batch that differ in their unknowns
+or in the ground presence form groups. Each group has its own check, with the
+free memory after the groups before it.
 
-The warning gives the estimate, the free
-device memory and the device. The dispatch record of a lattice, lifting-line,
-viscous or 3D panel result gives the same reason
-(`details["dispatch"]["reason"]`); a time march has no dispatch record, so its
-notes give the reason. The CPU result is the result of a CPU run of the same
-case. This covers the lattice, lifting-line, viscous and 3D panel solves and
-the time marches.
+The warning gives the estimate, the free device memory and the device. The
+dispatch record of a lattice, lifting-line, viscous or 3D panel result gives the
+same reason (`details["dispatch"]["reason"]`). A time march has no dispatch
+record, so its notes give the reason. The CPU result is the result of a CPU run
+of the same case.
 
-Each result of such a fallback also has a result note (owner decision). The
-note starts with `GPU device memory short` (`ventorum.gpu.memory.NOTE_DEVICE_MEMORY`)
-and gives the device reason of the fallback: the estimate, the free device
-memory and the device, or the GPU out-of-memory error of a 3D panel or
-relaxed-wake solve, or of a lattice solve after a release of the cached data.
-The note is in `details["notes"]` and in the warnings of
-the trust score; the trust score, the rating and the coefficients do not
-change. A time march has the note in its notes, its trust notes and its trust
-warnings, and a relaxed-wake result (`PanelSolver.solve_relaxed`) in its
-`notes`. The lattice fallback after two GPU out-of-memory errors keeps its own
-note (`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`), and so do the harmonic and
+Each result of such a fallback also has a result note (owner decision). The note
+starts with `GPU device memory short`
+(`ventorum.gpu.memory.NOTE_DEVICE_MEMORY`) and gives the reason of the fallback.
+The reason is the estimate with the free device memory and the device, or the
+text of one GPU out-of-memory error. The places of the note are:
+
+- a solver result: `details["notes"]` and the warnings of the trust score. The
+  trust score, the rating and the coefficients do not change;
+- a time march: its notes, its trust notes and its trust warnings;
+- a relaxed-wake result (`PanelSolver.solve_relaxed`): its `notes`;
+- a result that combines several solves: its `notes`, once, with the text of the
+  first solve. When only a part of the solves fell back, the note says so. These
+  results are the derivatives (static, rate, height and control) and their
+  matrix, the gradients of the lattice solvers, the trim, the mesh studies, and
+  the numerical error bars.
+
+The lattice fallback after two GPU out-of-memory errors has its own note
+(`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`), and so do the harmonic and
 time-domain marches after two out-of-memory errors.
 
 The device term of the vortex lattice does not count the additional device
