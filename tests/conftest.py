@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -110,6 +111,30 @@ def machine_profile(monkeypatch):
         yield profile.profile_path()
     finally:
         profile.reset_profile_cache()
+
+
+@pytest.fixture(autouse=True)
+def _forget_session_tenuon_parity_records(request):
+    """Remove the Tenuon parity record file of the session folder after each test.
+
+    A manual Tenuon selection without an active profile writes
+    ``tenuon_parity.json`` into the configuration folder, and the store of
+    the records keeps the parsed file in memory. Without this cleanup a
+    later test (and its subprocesses) would reuse the record of an earlier
+    test, so its result would depend on the test order. The in-process
+    record of ``ventorum.utils.tenuon_parity`` stays, as before the parity
+    file existed, so the Tenuon tests do not run the check once per test.
+    """
+    yield
+    folder = getattr(request.config, "_ventorum_no_profile_dir", None)
+    if folder is not None:
+        try:
+            (Path(folder) / "tenuon_parity.json").unlink()
+        except FileNotFoundError:
+            pass
+    store = sys.modules.get("ventorum.utils.tenuon_parity_store")
+    if store is not None:
+        store.reset_cache()
 
 
 def _windows_user_sid() -> str | None:

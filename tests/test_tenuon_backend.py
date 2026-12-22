@@ -1039,6 +1039,32 @@ def test_tenuon_failed_parity_record_profile_saved_and_reused(tmp_path, monkeypa
         tup.reset_cache()
 
 
+def _session_parity_file() -> Path:
+    """Return the parity file path of the session configuration folder (set in conftest.py)."""
+    from ventorum.utils import tenuon_parity_store as store
+
+    return store.parity_file_path()
+
+
+def test_session_folder_parity_file_a_written_by_a_test():
+    """A record write without a test folder goes to the session folder (the next test checks the cleanup)."""
+    from ventorum.utils import tenuon_parity_store as store
+
+    entry = {"version": "0.7.0", "capability_key": "session", "fingerprint": store.machine_fingerprint(),
+             "ventorum_version": store.ventorum_version(), "check_suite": 1, "record": {"parity_ok": True}}
+    assert store.save_entry("cpu", entry) is True
+    assert _session_parity_file().is_file()
+    assert store.load_entry("cpu", "0.7.0", "session", check_suite=1) == {"parity_ok": True}
+
+
+def test_session_folder_parity_file_b_removed_after_each_test():
+    """The session folder has no parity record of an earlier test, on disk or in the store memory."""
+    from ventorum.utils import tenuon_parity_store as store
+
+    assert not _session_parity_file().exists()
+    assert store.load_entry("cpu", "0.7.0", "session", check_suite=1) is None
+
+
 def test_tenuon_parity_file_entry_of_another_machine_is_not_used(tmp_path, monkeypatch):
     """An ok or failed entry of another machine fingerprint (a copied folder) is no record: the check runs."""
     _require_tenuon()
