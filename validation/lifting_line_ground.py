@@ -1,0 +1,209 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Compare the ground lift increment of the lifting lines and of the vortex lattice.
+
+Run from the repository root::
+
+    python validation/lifting_line_ground.py
+
+The numerical lifting lines (``solver_type="linear"`` and ``"nonlinear"``)
+have one horseshoe per strip. One horseshoe does not follow the chordwise
+variation of the image flow. The solvers are refused below ``h_min/c = 1``
+and give a note below ``h_min/c = 2``. The script measures the lift
+difference that the note states. It extends the verification case V7
+(``validation/run_verification.py``) to other aspect ratios, taper ratios,
+angles of attack and to the nonlinear solver.
+
+Cases
+-----
+* Geometry: unswept wings (straight quarter-chord line) without twist and
+  camber. The root chord is 1 m. The quarter-chord line is the y axis, and
+  the reference point is the origin.
+* Height: ``h_min`` [m] is the smallest clearance of the lattice, here at the
+  root trailing edge. ``c`` is the root chord, the largest physical chord.
+  All solvers have the same height. The lowest height is a round-off margin
+  above the limit of the lifting lines.
+* Difference, in per cent of the free-air CL of the lattice::
+
+      100 * (dCL_line - dCL_lattice) / CL_lattice(free air)
+
+  with ``dCL = CL(h) - CL(free air)`` of each solver. A positive value means
+  that the lifting line gives the larger ground increment.
+* Mesh: the same strips per semi-span for all solvers, and chordwise panels
+  for the lattice only. The lifting lines use the default section points.
+* Device: the CPU. The script restores the device setting.
+
+``main`` compares the values of the notes
+(``ventorum.solvers.lattice_base``) with the measurement and returns a
+nonzero status when they differ.
+
+The section equations of the lifting lines are those of W. F. Phillips and
+D. O. Snyder, "Modern adaptation of Prandtl's classic lifting-line theory",
+Journal of Aircraft 37(4), 2000, pp. 662-670.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import warnings
+
+import ventorum as vt
+from ventorum.solvers import lattice_base
+
+#: Aspect ratios [-].
+AR_VALUES = (4.0, 8.0, 16.0)
+#: Tip chord over root chord [-].
+TAPER_VALUES = (1.0, 0.5)
+#: Angles of attack [deg].
+ALPHA_VALUES_DEG = (2.0, 4.0, 8.0)
+#: Smallest clearance over the root chord [-], from the refusal limit to the end of the note.
+GAP_RATIOS = (lattice_base.LLT_GE_MIN_H_OVER_C, 1.25, 1.5, lattice_base.LLT_GE_WARN_H_OVER_C)
+#: Lifting lines measured.
+SOLVERS = ("linear", "nonlinear")
+#: Strips per semi-span of all solvers and chordwise panels of the lattice [-].
+MESH = (32, 8)
+#: Free-stream speed [m/s].
+V_INF = 30.0
+#: Round-off margin of the height [-], so that the lowest height is not refused.
+_MARGIN = 1.0e-9
+
+
+def make_aircraft(ar: float, taper: float) -> vt.Aircraft:
+    """Return an unswept wing with a root chord of 1 m.
+
+    Parameters
+    ----------
+    ar : float
+        Aspect ratio [-].
+    taper : float
+        Tip chord over root chord [-].
+
+    Returns
+    -------
+    vt.Aircraft
+        Aircraft with the wing and its computed reference values.
+    """
+    semi_span = 0.25 * float(ar) * (1.0 + float(taper))
+    wing = vt.LiftingSurface(semi_span=semi_span, sections=[
+        vt.WingSection(eta, chord, x_le=-0.25 * chord) for eta, chord in ((0.0, 1.0), (1.0, float(taper)))
+    ])
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    return aircraft
+
+
+def _solve(aircraft: vt.Aircraft, solver: str, alpha: float, h: float | None,
+           mesh: tuple[int, int]) -> vt.SolverResult:
+    """Solve one case: angle of attack [rad], height [m] of the quarter-chord line (None is free air)."""
+    n_panels, n_chord = mesh
+    settings = vt.SolverSettings(solver_type=solver, n_panels=n_panels, n_chord=n_chord if solver == "vlm" else None)
+    return vt.analyze(aircraft, vt.FlightCondition(V_inf=V_INF, alpha=alpha, h=h), settings)
+
+
+def measure(ar_values: tuple[float, ...] = AR_VALUES, taper_values: tuple[float, ...] = TAPER_VALUES,
+            alphas_deg: tuple[float, ...] = ALPHA_VALUES_DEG, gaps: tuple[float, ...] = GAP_RATIOS,
+            mesh: tuple[int, int] = MESH) -> list[dict]:
+    """Return one row per wing, angle of attack and height.
+
+    Parameters
+    ----------
+    ar_values, taper_values : tuple of float, optional
+        Aspect ratios and taper ratios [-].
+    alphas_deg : tuple of float, optional
+        Angles of attack [deg].
+    gaps : tuple of float, optional
+        Smallest clearance over the root chord [-].
+    mesh : tuple of (int, int), optional
+        Strips per semi-span and chordwise panels of the lattice [-].
+
+    Returns
+    -------
+    list of dict
+        The keys ``ar``, ``taper``, ``alpha_deg`` and ``gap`` give the case.
+        ``lattice_cl`` [-] is the free-air CL of the lattice, and
+        ``lattice_increment`` [%] is its ground increment. ``linear`` and
+        ``nonlinear`` [%] are the differences of the two lifting lines. All
+        percentages are relative to ``lattice_cl``. ``device`` is the device
+        of the solves.
+    """
+    rows = []
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        with warnings.catch_warnings():
+            # The notes of the lifting lines are the subject of the script.
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for ar, taper, alpha_deg in itertools.product(ar_values, taper_values, alphas_deg):
+                aircraft, alpha = make_aircraft(ar, taper), math.radians(alpha_deg)
+                free = {name: _solve(aircraft, name, alpha, None, mesh).totals.CL for name in ("vlm", *SOLVERS)}
+                for gap in gaps:
+                    clearance = gap * (1.0 + _MARGIN)
+                    # The root trailing edge is 0.75 m aft of the reference point.
+                    h = clearance + 0.75 * math.sin(alpha)
+                    increment, devices = {}, set()
+                    for name in free:
+                        result = _solve(aircraft, name, alpha, h, mesh)
+                        if not math.isclose(result.details["h_min"], clearance, rel_tol=0.0, abs_tol=1.0e-9):
+                            raise RuntimeError(f"Height mismatch for {name}: expected {clearance!r} m, "
+                                               f"got {result.details['h_min']!r} m.")
+                        increment[name] = 100.0 * (result.totals.CL - free[name]) / free["vlm"]
+                        devices.add(result.details["dispatch"]["device"])
+                    device, = devices
+                    rows.append({
+                        "ar": float(ar), "taper": float(taper), "alpha_deg": float(alpha_deg), "gap": float(gap),
+                        "lattice_cl": float(free["vlm"]), "lattice_increment": increment["vlm"],
+                        **{name: increment[name] - increment["vlm"] for name in SOLVERS}, "device": device,
+                    })
+    finally:
+        vt.gpu.set_device(previous)
+    return rows
+
+
+def difference_range(rows: list[dict], solver: str) -> tuple[float, float]:
+    """Return the smallest and the largest difference [%] of one lifting line in *rows*."""
+    values = [row[solver] for row in rows]
+    return min(values), max(values)
+
+
+def stated_values(rows: list[dict]) -> dict[str, float]:
+    """Return the values [% of CL] for the notes of the two lifting lines.
+
+    The linear value is the largest magnitude, rounded up to 0.1 %. The
+    nonlinear value is the largest difference, rounded to 1 %.
+    """
+    linear = max(map(abs, difference_range(rows, "linear")))
+    return {"linear": math.ceil(10.0 * linear) / 10.0, "nonlinear": float(round(difference_range(rows, "nonlinear")[1]))}
+
+
+def summary_table(rows: list[dict]) -> str:
+    """Return the range of the difference per height as a Markdown table."""
+    lines = ["| h_min/c | Linear solver [% of CL] | Nonlinear solver [% of CL] |", "| ---: | ---: | ---: |"]
+    for gap in sorted({row["gap"] for row in rows}):
+        at_gap = [row for row in rows if row["gap"] == gap]
+        cells = [" to ".join(f"{value:+.2f}" for value in difference_range(at_gap, solver)) for solver in SOLVERS]
+        lines.append(f"| {gap:g} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    """Print all cases and the ranges, and check the values of the notes."""
+    print("ventorum:", vt.__file__)
+    print(f"Mesh: {MESH[0]} strips per semi-span, {MESH[1]} chordwise panels of the lattice.")
+    print()
+    print("| AR | taper | alpha [deg] | h_min/c | CL free vlm | dCL vlm [% of CL] | linear - vlm [% of CL] "
+          "| nonlinear - vlm [% of CL] |")
+    print("|" + " ---: |" * 8)
+    rows = measure()
+    for row in rows:
+        print(f"| {row['ar']:g} | {row['taper']:g} | {row['alpha_deg']:g} | {row['gap']:g} | {row['lattice_cl']:.4f} | "
+              f"{row['lattice_increment']:+.2f} | {row['linear']:+.2f} | {row['nonlinear']:+.2f} |")
+    print()
+    print(summary_table(rows))
+    print()
+    stated, measured = lattice_base._LLT_GE_LIFT_DIFFERENCE_PERCENT, stated_values(rows)
+    print(f"Values of the notes [% of CL]: {stated}. Measured: {measured}.")
+    return int(stated != measured)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

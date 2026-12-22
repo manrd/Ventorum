@@ -231,7 +231,7 @@ def test_linear_llt_ground_effect():
     cond_low = vt.FlightCondition(V_inf=45.0, alpha=np.radians(4.0), h=0.4)
 
     res_free = LinearLLTSolver().solve(ac, cond_free, sett)
-    with pytest.warns(RuntimeWarning, match="under-predicts"):
+    with pytest.warns(RuntimeWarning, match="Lifting line in ground effect .* agreed with the VLM"):
         res_ge = LinearLLTSolver().solve(ac, cond_ge, sett)
 
     assert res_ge.totals.CL > res_free.totals.CL

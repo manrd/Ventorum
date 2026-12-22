@@ -96,3 +96,14 @@ The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_r
 
 The wings are rectangular with a NACA 0012 section, on a 32 x 32 mesh (spanwise panels per semi-span x chordwise panels). At 2 deg the difference is between -222 % and -87 %. At 8 deg it is between -5 % and +5 %. With a NACA 0001 section the largest difference in the same cases is 8 %. Thus the section thickness causes the difference at low lift, under both height definitions.
 <!-- ground-spread:end -->
+
+<!-- lifting-line-ground:start -->
+| h_min/c | Linear solver [% of CL] | Nonlinear solver [% of CL] |
+| ---: | ---: | ---: |
+| 1 | -0.09 to +0.34 | +0.21 to +6.11 |
+| 1.25 | -0.12 to +0.18 | +0.11 to +4.54 |
+| 1.5 | -0.11 to +0.12 | +0.07 to +3.58 |
+| 2 | -0.08 to +0.07 | +0.04 to +2.45 |
+
+The table gives the range over unswept wings of aspect ratio 4, 8 and 16 and taper ratio 1 and 0.5, at 2, 4 and 8 deg. The mesh has 32 strips per semi-span, with 8 chordwise panels in the vortex lattice.
+<!-- lifting-line-ground:end -->

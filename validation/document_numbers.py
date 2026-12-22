@@ -540,6 +540,23 @@ def _ground_spread() -> str:
     return ground_spread_text(spread, data, thin)
 
 
+def _lifting_line_ground() -> str:
+    """Return the ground lift difference of the lifting lines from the lattice (Markdown)."""
+    from validation import lifting_line_ground as measurement
+
+    def listed(values) -> str:
+        *first, last = (f"{value:g}" for value in values)
+        return f"{', '.join(first)} and {last}"
+
+    strips, panels = measurement.MESH
+    return (
+        f"{measurement.summary_table(measurement.measure())}\n\n"
+        f"The table gives the range over unswept wings of aspect ratio {listed(measurement.AR_VALUES)} and taper "
+        f"ratio {listed(measurement.TAPER_VALUES)}, at {listed(measurement.ALPHA_VALUES_DEG)} deg. The mesh has "
+        f"{strips} strips per semi-span, with {panels} chordwise panels in the vortex lattice."
+    )
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     return {
@@ -554,6 +571,7 @@ def measurements() -> dict[str, str]:
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
         "ground-spread": _ground_spread(),
+        "lifting-line-ground": _lifting_line_ground(),
     }
 
 
