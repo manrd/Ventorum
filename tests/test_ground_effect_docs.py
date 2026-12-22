@@ -1,29 +1,61 @@
-"""Checks for the thin-solver ground-effect limit in the documentation."""
+"""Checks of the text about section thickness near the ground in the documentation."""
 
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from ventorum.core import trust
+
+DOCS = Path(__file__).resolve().parents[1] / "docs"
+HEADING = "## Section thickness near the ground"
 
 
-def test_ground_effect_docs_name_both_definitions_and_sources():
-    """The user ground-effect page and the trust page state the limit and its source."""
-    pages = (ROOT / "docs" / "user" / "ground_effect.md",
-             ROOT / "docs" / "theory" / "trust_score.md")
-    for page in pages:
-        text = " ".join(page.read_text(encoding="utf-8").split())
-        assert "over-predict" in text or "over-predicts" in text
-        assert "Tomotika" in text and "Coulliette" in text
-        assert "validation/panel3d_ground_spread.py" in text
-        assert "chord-line height" in text
-        assert "same minimum clearance" in text
-        assert "mid-surface sits higher" in text
+def _read(page):
+    """Return the text of one page of the manual."""
+    return (DOCS / page).read_text(encoding="utf-8")
+
+
+def _section(page, heading):
+    """Return one section of a page with single spaces."""
+    return " ".join(_read(page).split(f"{heading}\n", 1)[1].split("\n## ", 1)[0].split())
+
+
+def test_user_page_limits_the_thickness_statement():
+    """The statement is about the vortex lattice at small clearance and low lift."""
+    text = _section("user/ground_effect.md", HEADING)
+    assert text.startswith("The vortex lattice models the wing as a sheet without thickness.")
+    assert "At small clearance and low lift coefficient, the vortex lattice" in text
+    assert "The effect decreases when the lift coefficient increases." in text
+    # The lifting lines never give a result at these heights.
+    assert "The lifting lines do not reach this clearance" in text
+    assert "at all heights" not in text and "lattice and lifting line" not in text
+    # The warning of the code, word for word.
+    sentence = trust._THIN_WING_GROUND_LIMIT.split("in the gap. ", 1)[1]
+    assert f'"{sentence}"' in text
+    for source in ("Tomotika", "Coulliette", "validation/panel3d_ground_spread.py"):
+        assert source in text
+
+
+def test_user_page_defines_both_heights():
+    """The page says what the same chord line and the same minimum clearance mean."""
+    text = _section("user/ground_effect.md", HEADING)
+    assert "the trailing edges of the two chord lines have the same height" in text
+    assert "the lowest points of the thick wing and of the sheet have the same height" in text
+    # The height definition is not a cause of the difference.
+    assert "comes from the height definition" not in text
+
+
+def test_trust_page_links_to_the_user_page():
+    """One page has the text and the numbers. The trust page gives the rule and a link."""
+    page = _read("theory/trust_score.md")
+    assert page.count("../user/ground_effect.md#section-thickness-near-the-ground") == 1
+    assert "ground-spread" not in page
+    assert "Tomotika" not in page
+    # The heading must not capture the list of the checks without a penalty.
+    before, after = page.split("The following checks add a warning without a penalty.")
+    assert "### Ground proximity text" not in before
+    assert after.index("### Ground proximity text") < after.index("## Sideslip")
 
 
 def test_panel3d_ground_pages_have_no_thin_solver_caveat():
-    """The 3D panel ground pages do not get the thin-solver caveat."""
-    pages = (ROOT / "docs" / "user" / "how_to_panel3d.md",
-             ROOT / "docs" / "theory" / "panel3d.md",
-             ROOT / "docs" / "theory" / "ventorum_3dp.md")
-    for page in pages:
-        text = page.read_text(encoding="utf-8")
-        assert "a real thick section gains less lift here" not in text
+    """The 3D panel ground pages do not get the text of the vortex lattice."""
+    for page in ("user/how_to_panel3d.md", "theory/panel3d.md", "theory/ventorum_3dp.md"):
+        assert "a real thick section gains less lift here" not in _read(page)

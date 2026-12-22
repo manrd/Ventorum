@@ -10,9 +10,10 @@ Model
   at the requested height (see :func:`ventorum.aero.system.make_ground_plane`).
 * The image method makes the velocity normal to the ground zero. The wake
   leaves the trailing edge parallel to the ground.
-* Lifting surfaces are thin (no thickness) and inviscid. At small gaps a real
-  thick section can lose lift (suction under the wing); this model cannot
-  show that. The trust score warns below h_min/c = 0.3.
+* Lifting surfaces are thin (no thickness) and inviscid. At small gaps and
+  low lift, a real thick section gains less lift than the sheet, or loses
+  lift (suction under the wing). This model cannot show that. The trust
+  score warns below h_min/c = 0.3.
 
 Solver limits
 -------------

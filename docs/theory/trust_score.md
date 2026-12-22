@@ -165,35 +165,6 @@ The numbers of the body rules are:
 :end-before: <!-- body-trust-rules:end -->
 :::
 
-### Ground proximity and section thickness
-
-The thin solvers (vortex lattice and lifting lines) model the wing as a sheet
-without thickness. At small clearance they over-predict the ground lift gain
-of real thick sections: the flow speeds up in the gap below the lower
-surface, so a thick section loses lift that a sheet does not. Published 2D
-results give this thickness reduction at all heights in ground effect
-(S. Tomotika, Z. Hasimoto and K. Urano, 1951; C. Coulliette and A. Plotkin,
-1996). The script `validation/panel3d_ground_spread.py` measures the ground
-increment of the 3D panel method and of the vortex lattice on rectangular
-NACA 0012 wings at aspect ratio 4 and 8. It gives both height definitions:
-(a) the same minimum clearance (the definition of the trust score), for
-which the chord line (mid-surface) of the thick panel wing sits higher than
-the lattice sheet, and (b) the same chord-line height, with the panel chord
-line at the height of the lattice sheet. Part of the difference under (a)
-comes from the height definition, because the thick wing's mid-surface sits
-higher.
-
-:::{include} ../_measured.inc
-:start-after: <!-- ground-spread:start -->
-:end-before: <!-- ground-spread:end -->
-:::
-
-The ground-proximity cap applies below $h_\text{min}/c_\text{max} = 0.3$
-(penalty 0.20) and below 0.1 (penalty 0.45). The warning of the thin solvers
-adds "At low lift, a real thick section gains less lift here, or loses
-lift." below $h_\text{min}/c_\text{max} = 0.3$. The 3D panel method includes
-section thickness; its warning text does not change.
-
 The following checks add a warning without a penalty.
 
 - On a [vortex lattice](vortex_lattice.md), an explicit count of 2 to 15 chordwise panels per side on a lifting surface with nonzero geometric camber (a mean line with nonzero ordinates or cambered section data) gives a trust warning without a penalty. A flat symmetric mean line such as NACA 0012 has no camber and gives no warning. On the main surface the warning says that a coarse chordwise grid can change the sign of the pitching moment: a chordwise mesh study on cambered sections found that NACA 23012 at aspect ratio 40 with 4 uniform chord rows gave a pitching moment of opposite sign to the 2D panel reference and to finer grids. Repeat the case with at least 16 chord rows. On another lifting surface the warning says that the mean line has too few chordwise panels to resolve the camber moment. In both cases the panel loads supply the camber moment in place of the polar `Cm0`. The automatic count is at least 16. The score and the factors do not change.
@@ -202,6 +173,22 @@ The following checks add a warning without a penalty.
 - The near-field side force and yawing moment are compared with the far-field values of the Trefftz plane (`CY_farfield`, `Cn_trefftz`). The rule and its reason are in [Forces and moments](forces_and_moments.md) (section *Far-field lateral diagnostics*).
 - Morino Kutta condition of the 3D panel method: the condition is linear, so the panel solve has no Kutta iteration (`kutta_converged` is always True and `kutta_iters` is 0) and the convergence flag refers only to the linear solve. The note gives the trailing-edge pressure jump (`kutta_residual`) when the result has it (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
 - Mean-line lattice conditioning: on a vortex lattice on a cambered section mean line, straight horseshoe legs would leave the curved mean surface; with narrow strips they passed close to control points of other strips, and the solve was near-singular. The legs now follow the mean surface (see [Vortex kernels](vortex_kernels.md)). The rule stays as a diagnostic: the vortex lattice warns when the strip lift changes by more than 0.3 between neighbouring strips of such a surface (strips at a deflected control are left out).
+
+### Ground proximity text
+
+The penalty of `ground_proximity` is the same for all methods. The text of the
+warning depends on the method:
+
+- Vortex lattice, also with the viscous coupling and free-air section polars:
+  the model has no thickness and no viscous effects in the gap. At low lift, a
+  real thick section gains less lift here, or loses lift.
+  [Section thickness near the ground](../user/ground_effect.md#section-thickness-near-the-ground)
+  gives the reason, the sources and the measured size of this effect.
+- Viscous coupling of the vortex lattice with section polars at the strip
+  height: the polars include 2D thickness and viscous effects. The model has no
+  three-dimensional viscous flow in the gap.
+- 3D panel method: the method includes the section thickness. It does not model
+  viscous flow in the gap.
 
 ## Sideslip
 
@@ -481,5 +468,3 @@ The rules are tested in the test suite (for example the penalties at the limits 
 - I. B. Celik, U. Ghia, P. J. Roache, C. J. Freitas, H. Coleman and P. E. Raad, "Procedure for estimation and reporting of uncertainty due to discretization in CFD applications", *Journal of Fluids Engineering* 130(7), 078001, 2008.
 - E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings based on a leading-edge-suction analogy", NASA TN D-3767, 1966.
 - J. E. Lamar, "Extension of leading-edge-suction analogy to wings with separated flow around the side edges at subsonic speeds", NASA TR R-428, 1974.
-- S. Tomotika, Z. Hasimoto and K. Urano, [The forces acting on an aerofoil of approximate Joukowski type in a stream bounded by a plane wall](https://doi.org/10.1093/qjmam/4.3.289), *Quarterly Journal of Mechanics and Applied Mathematics* 4, 1951, pp. 289-307.
-- C. Coulliette and A. Plotkin, [Aerofoil ground effect revisited](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996.

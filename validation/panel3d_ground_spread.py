@@ -1,69 +1,80 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Measure the steady ground increment of the 3D panel method and the vortex lattice.
+"""Compare the ground lift gain of the 3D panel method and of the vortex lattice.
 
-The script measures the steady ground increment ``CL(h) - CL(free air)`` of
-the 3D panel solver (``solver_type="panel3d"``) and of the thin-surface
-vortex lattice (``solver_type="vlm"``) on a rectangular NACA 0012 wing of
-aspect ratio 4 and 8 at ``alpha = 4 deg``. It evaluates the gaps
-``h/c = 1.0, 0.6, 0.45, 0.3, 0.2 and 0.12`` at two panel levels and prints
-the relative difference per gap.
+Run from the repository root::
 
-The thickness of a real section reduces the lift in ground effect at all
-heights (S. Tomotika, Z. Hasimoto and K. Urano, "The forces acting on an
-aerofoil of approximate Joukowski type in a stream bounded by a plane wall",
-Quarterly Journal of Mechanics and Applied Mathematics 4, 289-307, 1951;
-C. Coulliette and A. Plotkin, "Aerofoil ground effect revisited", The
-Aeronautical Journal 100, 1996). The thin solvers (vortex lattice and
-lifting line) model the wing as a sheet without thickness. They over-predict
-the ground lift gain of real thick sections at small clearance.
+    python validation/panel3d_ground_spread.py
+
+The vortex lattice (``solver_type="vlm"``) models the wing as a sheet
+without thickness. The 3D panel method (``solver_type="panel3d"``) includes
+the section thickness. The script measures the steady ground increment
+``dCL = CL(h) - CL(free air)`` of both methods on rectangular NACA 0012
+wings of aspect ratio 4 and 8. The angles of attack of 2, 4 and 8 deg give
+three lift coefficients. Each table gives the free-air CL of both methods.
+
+Near the ground, section thickness adds speed in the gap below the wing and
+lowers the pressure on the lower surface. A sheet does not show this effect.
+At small clearance and low lift coefficient, the vortex lattice therefore
+gives a larger ground increment than the 3D panel method. The difference
+decreases when the lift coefficient increases. The control case is a wing
+with the NACA 0001 section, which is almost a sheet. Two-dimensional theory
+also gives less ground lift for a thicker section:
+
+* S. Tomotika, Z. Hasimoto and K. Urano, "The forces acting on an aerofoil
+  of approximate Joukowski type in a stream bounded by a plane wall",
+  Quarterly Journal of Mechanics and Applied Mathematics 4, 1951,
+  pp. 289-307.
+* C. Coulliette and A. Plotkin, "Aerofoil ground effect revisited", The
+  Aeronautical Journal 100, 1996, pp. 65-74.
+
+Both methods are inviscid. The script compares two models. It does not
+compare a model with a measurement.
 
 Case, reference point and height definitions
 --------------------------------------------
 * Geometry: rectangular wing, chord ``c = 1 m``, semi-span ``b/2 = AR c / 2``,
-  NACA 0012 section at the root and the tip. The leading edge is at ``x = 0``
-  and the wing lies on the chord plane ``z = 0`` [m].
+  one symmetric section. The leading edge is at ``x = 0`` and the chord
+  plane is ``z = 0`` [m]. The lattice sheet is the chord plane.
 * Reference point: the aircraft moment reference point ``Aircraft.ref_point``
   (the origin ``(0, 0, 0)`` [m]). ``FlightCondition.h`` [m] is the height of
-  this reference point above the ground plane. The ground plane is parallel
-  to the free stream at ``alpha = 4 deg``, as :func:`ventorum.analyze` uses.
-* Height definitions: the script gives both height definitions and prints a
-  separate table for each one.
+  this point above the ground plane. The ground plane is parallel to the
+  free stream.
+* Chord-line height ``h_te`` [m]: the height of the trailing edge of the
+  chord line above the ground. At a positive angle of attack this is the
+  lowest point of the chord line and of the lattice sheet.
+* Minimum clearance ``h_min`` [m]: the height of the lowest point of the
+  complete panel skin or of the lattice sheet. ``h_min / c_max`` is the
+  ratio ``h_over_c`` of the trust score, with the largest physical chord
+  ``c_max`` [m].
+* Height definitions: the script prints a separate table for each one.
 
-  (a) ``min_clearance``: the same minimum clearance ``h_min / c_max`` [-].
-  The lowest point of the complete panel skin (3D panel method, full mesh
-  nodes) and the lowest point of the lattice sheet (vortex lattice) have the
-  same height above the ground. This is the ratio ``h_over_c`` of the trust
-  score. Because the lower skin of the thick section is the lowest point,
-  the chord line (mid-surface) of the 3D panel wing sits higher above the
-  ground than the lattice sheet at the same minimum clearance.
+  (a) ``min_clearance``: both wings have the same ``h_min / c_max`` [-]. The
+  lower skin of a thick wing can be lower than its trailing edge. The chord
+  line of the panel wing is then higher than the lattice sheet.
 
-  (b) ``chord_line``: the same chord-line height ``h_ch / c_max`` [-]. The
-  panel chord line lies at the height of the lattice sheet (both wings use
-  the same reference height ``h``). The NACA 0012 section has no camber, so
-  the lattice sheet lies on the chord plane. The skin of the panel wing is
-  then closer to the ground than the lattice sheet.
+  (b) ``chord_line``: both wings have the same ``h_te / c_max`` [-]. The two
+  chord lines are at the same place above the ground. The lower skin of the
+  thick wing can then be closer to the ground than the lattice sheet.
 
-  ``h_min`` [m] is the smallest clearance of the complete panel skin or of
-  the lattice nodes above the ground plane. ``c_max`` [m] is the largest
-  physical chord. For each listed gap the script sets ``condition.h`` for
-  the selected definition, and it checks the achieved clearance ratio.
-* Meshes: two levels, each given as ``(n_panels, n_chord)``: level 1 is
-  ``(16, 16)`` and level 2 is ``(32, 32)``. ``n_panels`` is the spanwise
-  panel count per semi-span and ``n_chord`` the chordwise panel count.
+* Meshes: two levels ``(n_panels, n_chord)``: ``(16, 16)`` and ``(32, 32)``.
+  ``n_panels`` is the spanwise panel count per semi-span and ``n_chord`` the
+  chordwise panel count (per side of the section for the 3D panel method).
   Both solvers use their default spacings: cosine chordwise spacing for the
   3D panel method (``panel_chord_spacing="cosine"``) and uniform chordwise
-  spacing for the vortex lattice (``chord_spacing="uniform"``). The 3D panel
-  backend is ``"numba"`` in float64 on the CPU; the vortex lattice runs on
-  the CPU in float64 (the script saves and restores the device setting).
+  spacing for the vortex lattice (``chord_spacing="uniform"``).
+* Device: both solvers run on the CPU in float64. The script sets the device
+  for each measurement and restores the setting after it. The 3D panel
+  backend is ``"numba"``.
 * Relative difference::
 
       rel(h) = 100 * (dCL_panel(h) - dCL_lattice(h)) / dCL_lattice(h) [%]
 
-  where ``dCL(h) = CL(h) - CL(free air)`` is the ground increment at the
-  same mesh and solver. A negative value means that the panel ground
-  increment is smaller than the vortex-lattice ground increment.
-* The summary for the documentation uses the main mesh
-  ``SUMMARY_MESH = (32, 32)`` and the gaps from 0.3 to 0.12.
+  Each increment uses the free-air CL of its own method on the same mesh. A
+  negative value means that the 3D panel method has the smaller ground
+  increment. Below -100 % it has less lift than in free air.
+* The table for the documentation uses the main mesh ``SUMMARY_MESH`` and
+  the gaps ``SUMMARY_GAPS``. It gives whole per cent, because the mesh error
+  has this order.
 """
 
 from __future__ import annotations
@@ -77,24 +88,29 @@ import ventorum as vt
 AR_VALUES = (4.0, 8.0)
 #: Gaps of the measurement [-].
 GAP_RATIOS = (1.0, 0.6, 0.45, 0.3, 0.2, 0.12)
-#: Angle of attack [deg].
-ALPHA_DEG = 4.0
+#: Angles of attack [deg], in increasing order.
+ALPHA_VALUES_DEG = (2.0, 4.0, 8.0)
+#: NACA section of the wing.
+SHAPE = "0012"
+#: NACA section of the control case with almost no thickness.
+THIN_SHAPE = "0001"
 #: Free-stream speed [m/s].
 V_INF = 30.0
 #: Wing chord [m].
 CHORD = 1.0
 #: Panel levels (n_panels per semi-span, n_chord) [-].
 PANEL_LEVELS = ((16, 16), (32, 32))
-#: Solvers measured [-].
+#: Solvers measured.
 SOLVERS = ("panel3d", "vlm")
-#: Height definitions of the two tables.
-HEIGHT_DEFINITIONS = ("min_clearance", "chord_line")
-#: Main mesh of the summary: (n_panels, n_chord) [-].
+#: Height definitions: the key of the results and the text of the tables.
+HEIGHT_DEFINITIONS = {
+    "min_clearance": "(a) same minimum clearance",
+    "chord_line": "(b) same chord-line height",
+}
+#: Main mesh of the documentation: (n_panels, n_chord) [-].
 SUMMARY_MESH = (32, 32)
-#: Gaps of the summary range [-].
+#: Gaps of the documentation [-].
 SUMMARY_GAPS = (0.3, 0.2, 0.12)
-#: Height [m] of the probe solve that gives the offset between h and h_min.
-_PROBE_H = 2.0 * max(GAP_RATIOS) * CHORD
 
 
 @contextlib.contextmanager
@@ -108,13 +124,24 @@ def _cpu_device():
         vt.gpu.set_device(previous)
 
 
-def make_aircraft(ar: float) -> vt.Aircraft:
-    """Return the rectangular NACA 0012 aircraft of aspect ratio *ar*.
+def _check_definition(height_definition: str) -> None:
+    """Refuse an unknown height definition."""
+    if height_definition not in HEIGHT_DEFINITIONS:
+        raise ValueError(
+            f"Unknown height_definition {height_definition!r}. "
+            f"Expected one of {', '.join(HEIGHT_DEFINITIONS)}."
+        )
+
+
+def make_aircraft(ar: float, shape: str = SHAPE) -> vt.Aircraft:
+    """Return the rectangular wing of aspect ratio *ar* with a NACA section.
 
     Parameters
     ----------
     ar : float
         Aspect ratio of the wing [-].
+    shape : str, optional
+        NACA designation of the symmetric section.
 
     Returns
     -------
@@ -122,14 +149,10 @@ def make_aircraft(ar: float) -> vt.Aircraft:
         Aircraft with one rectangular wing of chord 1 m and the computed
         reference values.
     """
-    semi_span = 0.5 * float(ar) * CHORD
     wing = vt.LiftingSurface(
         name=f"Rectangular AR {ar:g}",
-        semi_span=semi_span,
-        sections=[
-            vt.WingSection(y_frac=0.0, chord=CHORD, shape="0012"),
-            vt.WingSection(y_frac=1.0, chord=CHORD, shape="0012"),
-        ],
+        semi_span=0.5 * float(ar) * CHORD,
+        sections=[vt.WingSection(y_frac=y, chord=CHORD, shape=shape) for y in (0.0, 1.0)],
     )
     aircraft = vt.Aircraft(name=f"Wing AR {ar:g}", surfaces=[wing])
     aircraft.compute_reference_values()
@@ -137,20 +160,7 @@ def make_aircraft(ar: float) -> vt.Aircraft:
 
 
 def _settings(solver: str, level: tuple[int, int]) -> vt.SolverSettings:
-    """Return the solver settings of one solver and panel level.
-
-    Parameters
-    ----------
-    solver : str
-        Solver name: ``"panel3d"`` or ``"vlm"``.
-    level : tuple of (int, int)
-        Spanwise panels per semi-span and chordwise panels [-].
-
-    Returns
-    -------
-    vt.SolverSettings
-        Solver settings with the stated mesh counts.
-    """
+    """Return the settings of one solver and mesh level (spanwise and chordwise panels [-])."""
     n_panels, n_chord = level
     return vt.SolverSettings(
         solver_type=solver,
@@ -162,27 +172,7 @@ def _settings(solver: str, level: tuple[int, int]) -> vt.SolverSettings:
 
 def _solve(aircraft: vt.Aircraft, solver: str, level: tuple[int, int],
            alpha: float, h: float | None) -> vt.SolverResult:
-    """Solve one condition on the given mesh.
-
-    Parameters
-    ----------
-    aircraft : vt.Aircraft
-        Aircraft geometry.
-    solver : str
-        Solver name: ``"panel3d"`` or ``"vlm"``.
-    level : tuple of (int, int)
-        Spanwise panels per semi-span and chordwise panels [-].
-    alpha : float
-        Angle of attack [rad].
-    h : float or None
-        Height of the reference point above the ground plane [m], or None
-        for free air.
-
-    Returns
-    -------
-    vt.SolverResult
-        Solver result of the case.
-    """
+    """Solve one condition: angle of attack [rad] and reference height [m] (None is free air)."""
     condition = vt.FlightCondition(V_inf=V_INF, alpha=alpha, h=h)
     return vt.analyze(aircraft, condition, _settings(solver, level))
 
@@ -192,98 +182,68 @@ def _max_chord(aircraft: vt.Aircraft) -> float:
     return max(float(section.chord) for surface in aircraft.surfaces for section in surface.sections)
 
 
-def _chord_line_offset(alpha: float) -> float:
-    """Return the height [m] of the chord plane below the reference point.
+class _WingCase:
+    """One wing, solver, mesh and angle of attack: the free-air CL and the ground solves.
 
-    The reference point is the leading edge of the chord plane at ``z = 0``.
-    The ground normal has the body-x component ``-sin(alpha)``, so the
-    trailing edge of the chord line is lower than the reference point by
-    ``CHORD * sin(alpha)`` [m] for a positive angle of attack *alpha* [rad].
+    Each height is solved once. The two height definitions of the lattice
+    are the same height, and also those of a thick wing whose trailing edge
+    is its lowest point.
     """
-    return float(CHORD * math.sin(float(alpha)))
 
+    def __init__(self, ar: float, shape: str, solver: str, level: tuple[int, int], alpha: float) -> None:
+        self.aircraft = make_aircraft(ar, shape)
+        self.solver, self.level, self.alpha = solver, level, float(alpha)
+        self.c_max = _max_chord(self.aircraft)
+        self.cl_free = float(_solve(self.aircraft, solver, level, self.alpha, None).totals.CL)
+        #: Depth [m] of the trailing edge of the chord line below the reference
+        #: point (the leading edge), normal to the ground.
+        self.te_offset = CHORD * math.sin(self.alpha)
+        self._solved: dict[float, tuple[float, float]] = {}
+        # The clearance is linear in the reference height: h_min = h - h_offset.
+        probe = 0.3 * self.c_max + self.te_offset
+        #: Depth [m] of the lowest point below the reference point.
+        self.h_offset = probe - self.ground(probe)[1]
 
-def _measure_base(ar: float, solver: str, level: tuple[int, int],
-                  alpha: float) -> tuple[vt.Aircraft, float, float, float]:
-    """Return the geometry, chord, free-air CL and height offset of one solver.
+    def ground(self, h: float) -> tuple[float, float]:
+        """Return CL [-] and the smallest clearance [m] at the reference height *h* [m]."""
+        key = round(float(h), 12)
+        if key not in self._solved:
+            result = _solve(self.aircraft, self.solver, self.level, self.alpha, h)
+            self._solved[key] = float(result.totals.CL), float(result.details["h_min"])
+        return self._solved[key]
 
-    Parameters
-    ----------
-    ar : float
-        Aspect ratio of the wing [-].
-    solver : str
-        Solver name: ``"panel3d"`` or ``"vlm"``.
-    level : tuple of (int, int)
-        Spanwise panels per semi-span and chordwise panels [-].
-    alpha : float
-        Angle of attack [rad].
-
-    Returns
-    -------
-    tuple
-        Aircraft, largest chord [m], free-air lift coefficient [-] and the
-        offset ``h - h_min`` [m] between the reference point height and the
-        smallest clearance.
-    """
-    aircraft = make_aircraft(ar)
-    c_max = _max_chord(aircraft)
-    cl_free = float(_solve(aircraft, solver, level, alpha, None).totals.CL)
-    # The clearance is linear in condition.h: h_min(h) = h - h_offset.
-    probe = _solve(aircraft, solver, level, alpha, _PROBE_H)
-    h_offset = float(_PROBE_H) - float(probe.details["h_min"])
-    return aircraft, c_max, cl_free, h_offset
-
-
-def _measure_from_base(aircraft: vt.Aircraft, solver: str, level: tuple[int, int],
-                       alpha: float, c_max: float, cl_free: float, h_offset: float,
-                       gaps: tuple[float, ...], height_definition: str) -> dict:
-    """Measure the gaps of one solver with the already computed base values."""
-    chord_offset = _chord_line_offset(alpha)
-    measured = {}
-    for gap in gaps:
-        if height_definition == "min_clearance":
-            h = float(gap) * c_max + h_offset
-        else:
-            h = float(gap) * c_max + chord_offset
-        result = _solve(aircraft, solver, level, alpha, h)
-        achieved = float(result.details["h_min"]) / c_max
-        chord_ratio = (h - chord_offset) / c_max
-        if height_definition == "min_clearance":
-            if not math.isclose(achieved, float(gap), rel_tol=0.0, abs_tol=1.0e-12):
+    def measure(self, gaps: tuple[float, ...], height_definition: str) -> dict:
+        """Return the measurement of all *gaps* [-]; see :func:`measure_solver`."""
+        offset = self.h_offset if height_definition == "min_clearance" else self.te_offset
+        measured = {}
+        for gap in gaps:
+            h = float(gap) * self.c_max + offset
+            cl, h_min = self.ground(h)
+            # Check the achieved clearance against the geometry.
+            expected = (h - self.h_offset) / self.c_max
+            if not math.isclose(h_min / self.c_max, expected, rel_tol=0.0, abs_tol=1.0e-12):
                 raise RuntimeError(
-                    f"Height definition mismatch for {solver}, AR {aircraft.name}, mesh {level}: "
-                    f"target h_min/c_max={gap:g}, achieved h_min/c_max={achieved!r}."
+                    f"Height mismatch for {self.solver}, {self.aircraft.name}, mesh {self.level}: "
+                    f"expected h_min/c_max={expected!r}, achieved h_min/c_max={h_min / self.c_max!r}."
                 )
-        else:
-            expected = float(gap) + (chord_offset - h_offset) / c_max
-            if not math.isclose(achieved, expected, rel_tol=0.0, abs_tol=1.0e-12):
-                raise RuntimeError(
-                    f"Chord-line height mismatch for {solver}, AR {aircraft.name}, mesh {level}: "
-                    f"expected h_min/c_max={expected!r}, achieved h_min/c_max={achieved!r}."
-                )
-            if not math.isclose(chord_ratio, float(gap), rel_tol=0.0, abs_tol=1.0e-12):
-                raise RuntimeError(
-                    f"Chord-line height mismatch for {solver}, AR {aircraft.name}, mesh {level}: "
-                    f"target h_ch/c_max={gap:g}, achieved h_ch/c_max={chord_ratio!r}."
-                )
-        measured[float(gap)] = {
-            "h_m": h,
-            "h_min_over_c": achieved,
-            "h_chord_over_c": chord_ratio,
-            "CL": float(result.totals.CL),
-            "increment": float(result.totals.CL) - cl_free,
+            measured[float(gap)] = {
+                "h_m": h,
+                "h_min_over_c": h_min / self.c_max,
+                "h_chord_over_c": (h - self.te_offset) / self.c_max,
+                "CL": cl,
+                "increment": cl - self.cl_free,
+            }
+        return {
+            "height_definition": height_definition,
+            "cl_free": self.cl_free,
+            "h_offset": self.h_offset,
+            "gaps": measured,
         }
-    return {
-        "height_definition": height_definition,
-        "cl_free": cl_free,
-        "h_offset": h_offset,
-        "gaps": measured,
-    }
 
 
-def measure_solver(ar: float, solver: str, level: tuple[int, int],
-                   alpha_deg: float = ALPHA_DEG, gaps: tuple[float, ...] = GAP_RATIOS,
-                   height_definition: str = "min_clearance") -> dict:
+def measure_solver(ar: float, solver: str, level: tuple[int, int], alpha_deg: float = 4.0,
+                   gaps: tuple[float, ...] = GAP_RATIOS, height_definition: str = "min_clearance",
+                   shape: str = SHAPE) -> dict:
     """Measure the ground increment of one solver, aspect ratio and mesh level.
 
     Parameters
@@ -298,39 +258,36 @@ def measure_solver(ar: float, solver: str, level: tuple[int, int],
         Angle of attack [deg].
     gaps : tuple of float, optional
         Gap ratios ``h_min / c_max`` [-] for ``height_definition="min_clearance"``,
-        or chord-line ratios ``h_ch / c_max`` [-] for
+        or chord-line ratios ``h_te / c_max`` [-] for
         ``height_definition="chord_line"``.
     height_definition : str, optional
-        Height definition: ``"min_clearance"`` (the same minimum clearance
-        of the panel skin and of the lattice sheet) or ``"chord_line"``
-        (the panel chord line at the height of the lattice sheet).
+        A key of :data:`HEIGHT_DEFINITIONS`.
+    shape : str, optional
+        NACA designation of the symmetric section.
 
     Returns
     -------
     dict
-        Dictionary with ``height_definition``, ``cl_free`` [-], ``h_offset``
-        [m] and ``gaps``: a dictionary per gap ratio with the reference
-        height ``h_m`` [m], the achieved ratios ``h_min_over_c`` [-] and
+        The keys are ``height_definition``, ``cl_free``, ``h_offset`` and
+        ``gaps``. ``cl_free`` [-] is the free-air lift coefficient.
+        ``h_offset`` [m] is the depth of the lowest point below the reference
+        point. ``gaps`` has one dictionary per gap ratio. It holds the
+        reference height ``h_m`` [m], the ratios ``h_min_over_c`` [-] and
         ``h_chord_over_c`` [-], the lift coefficient ``CL`` [-] and the
-        ground increment ``increment`` [-] of CL.
+        ground increment ``increment`` [-].
     """
-    if height_definition not in HEIGHT_DEFINITIONS:
-        raise ValueError(
-            f"Unknown height_definition {height_definition!r}. "
-            f"Expected one of {', '.join(HEIGHT_DEFINITIONS)}."
-        )
-    alpha = math.radians(float(alpha_deg))
+    _check_definition(height_definition)
     with _cpu_device():
-        aircraft, c_max, cl_free, h_offset = _measure_base(ar, solver, level, alpha)
-        return _measure_from_base(aircraft, solver, level, alpha, c_max, cl_free,
-                                  h_offset, gaps, height_definition)
+        case = _WingCase(ar, shape, solver, level, math.radians(float(alpha_deg)))
+        return case.measure(gaps, height_definition)
 
 
 def relative_difference(panel: dict, lattice: dict, gap: float) -> float:
     """Return the relative difference [%] of the two ground increments.
 
     The difference is ``100 * (dCL_panel - dCL_lattice) / dCL_lattice``,
-    with the ground increments from :func:`measure_solver`.
+    with the ground increments from :func:`measure_solver`. It is negative
+    when the 3D panel method has the smaller increment.
     """
     panel_inc = panel["gaps"][float(gap)]["increment"]
     lattice_inc = lattice["gaps"][float(gap)]["increment"]
@@ -338,9 +295,9 @@ def relative_difference(panel: dict, lattice: dict, gap: float) -> float:
 
 
 def measure_level(level: tuple[int, int], ar_values: tuple[float, ...] = AR_VALUES,
-                  gaps: tuple[float, ...] = GAP_RATIOS,
-                  alpha_deg: float = ALPHA_DEG) -> dict:
-    """Measure both solvers at both height definitions on one mesh level.
+                  gaps: tuple[float, ...] = GAP_RATIOS, alpha_deg: float = 4.0,
+                  shape: str = SHAPE) -> dict:
+    """Measure both solvers at both height definitions at one angle of attack.
 
     Parameters
     ----------
@@ -352,130 +309,127 @@ def measure_level(level: tuple[int, int], ar_values: tuple[float, ...] = AR_VALU
         Gap ratios of both height definitions [-].
     alpha_deg : float, optional
         Angle of attack [deg].
+    shape : str, optional
+        NACA designation of the symmetric section.
 
     Returns
     -------
     dict
-        Dictionary with one entry per key of :data:`HEIGHT_DEFINITIONS`. Each
-        entry has ``panel3d`` and ``vlm`` dictionaries of aspect ratio to the
-        output of :func:`measure_solver`, and ``relative``: aspect ratio to
-        gap ratio to the relative difference [%] of the ground increments.
+        One entry per key of :data:`HEIGHT_DEFINITIONS`. Its dictionaries
+        ``panel3d`` and ``vlm`` map the aspect ratio to the output of
+        :func:`measure_solver`. Its dictionary ``relative`` maps the aspect
+        ratio and the gap ratio to the relative difference [%].
     """
-    alpha = math.radians(float(alpha_deg))
-    data = {definition: {"panel3d": {}, "vlm": {}, "relative": {}}
-            for definition in HEIGHT_DEFINITIONS}
+    data = {definition: {"panel3d": {}, "vlm": {}, "relative": {}} for definition in HEIGHT_DEFINITIONS}
     with _cpu_device():
-        for ar in ar_values:
-            bases = {}
-            for solver in SOLVERS:
-                bases[solver] = _measure_base(float(ar), solver, level, alpha)
-            for definition in HEIGHT_DEFINITIONS:
-                for solver in SOLVERS:
-                    aircraft, c_max, cl_free, h_offset = bases[solver]
-                    data[definition][solver][float(ar)] = _measure_from_base(
-                        aircraft, solver, level, alpha, c_max, cl_free, h_offset,
-                        gaps, definition)
-                data[definition]["relative"][float(ar)] = {
-                    float(gap): relative_difference(data[definition]["panel3d"][float(ar)],
-                                                    data[definition]["vlm"][float(ar)], gap)
-                    for gap in gaps
+        for ar in map(float, ar_values):
+            cases = {solver: _WingCase(ar, shape, solver, level, math.radians(float(alpha_deg)))
+                     for solver in SOLVERS}
+            for definition, entry in data.items():
+                for solver, case in cases.items():
+                    entry[solver][ar] = case.measure(gaps, definition)
+                entry["relative"][ar] = {
+                    float(gap): relative_difference(entry["panel3d"][ar], entry["vlm"][ar], gap) for gap in gaps
                 }
     return data
 
 
-def below_range(definition_data: dict, gaps: tuple[float, ...] = SUMMARY_GAPS) -> tuple[float, float]:
-    """Return the low and high values [%] below the lattice increment.
+def measure(level: tuple[int, int], gaps: tuple[float, ...] = GAP_RATIOS,
+            alphas_deg: tuple[float, ...] = ALPHA_VALUES_DEG,
+            ar_values: tuple[float, ...] = AR_VALUES, shape: str = SHAPE) -> dict:
+    """Return the output of :func:`measure_level` per angle of attack [deg]."""
+    return {float(alpha): measure_level(level, ar_values, gaps, alpha, shape) for alpha in alphas_deg}
 
-    The values are positive percentages by which the 3D panel ground
-    increment is below the vortex-lattice ground increment, over all aspect
-    ratios and all given gaps of one height definition of *definition_data*
-    (one entry of the output of :func:`measure_level`).
+
+def differences(data: dict, height_definition: str | None = None) -> list[float]:
+    """Return all relative differences [%] of :func:`measure` (one height definition or both)."""
+    names = HEIGHT_DEFINITIONS if height_definition is None else (height_definition,)
+    return [value for level in data.values() for name in names
+            for row in level[name]["relative"].values() for value in row.values()]
+
+
+def check_trend(data: dict) -> None:
+    """Check that the difference increases with the free-air CL at each gap.
+
+    The difference is negative at low lift, so an increase means that the
+    effect of the section thickness decreases. The documentation states
+    this trend. A measurement that does not show it raises
+    ``RuntimeError``.
     """
-    below = [
-        -definition_data["relative"][ar][float(gap)]
-        for ar in definition_data["relative"]
-        for gap in gaps
+    alphas = sorted(data)
+    for name in HEIGHT_DEFINITIONS:
+        for ar, row in data[alphas[0]][name]["relative"].items():
+            lift = [data[alpha][name]["vlm"][ar]["cl_free"] for alpha in alphas]
+            for gap in row:
+                values = [data[alpha][name]["relative"][ar][gap] for alpha in alphas]
+                rising = all(b > a for a, b in zip(values, values[1:]))
+                if not (rising and all(b > a for a, b in zip(lift, lift[1:]))):
+                    raise RuntimeError(
+                        f"The difference does not increase with the free-air CL at {name}, AR {ar:g}, "
+                        f"gap {gap:g}: CL {lift}, differences {values} %."
+                    )
+
+
+def summary_table(data: dict) -> str:
+    """Return the relative differences of :func:`measure` as a Markdown table (whole per cent)."""
+    first = next(iter(data.values()))
+    gaps = list(next(iter(first["chord_line"]["relative"].values())))
+    lines = [
+        "| Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | "
+        + " | ".join(f"h/c = {gap:g}" for gap in gaps) + " |",
+        "| --- | ---: | ---: | ---: | ---: |" + " ---: |" * len(gaps),
     ]
-    return float(min(below)), float(max(below))
+    for name, label in (("chord_line", "chord line"), ("min_clearance", "minimum clearance")):
+        for ar in first[name]["relative"]:
+            for alpha, level in data.items():
+                entry = level[name]
+                values = " | ".join(f"{entry['relative'][ar][gap]:+.0f} %" for gap in gaps)
+                lines.append(f"| {label} | {ar:g} | {alpha:g} | {entry['vlm'][ar]['cl_free']:.3f} | "
+                             f"{entry['panel3d'][ar]['cl_free']:.3f} | {values} |")
+    return "\n".join(lines)
 
 
-def _print_table(level: tuple[int, int], data: dict, gaps: tuple[float, ...],
-                 height_definition: str) -> None:
-    """Print the measurement table of one mesh level and height definition."""
-    if height_definition not in HEIGHT_DEFINITIONS:
-        raise ValueError(
-            f"Unknown height_definition {height_definition!r}. "
-            f"Expected one of {', '.join(HEIGHT_DEFINITIONS)}."
-        )
+def print_table(level: tuple[int, int], data: dict, height_definition: str) -> None:
+    """Print the complete measurement of one mesh level and height definition."""
+    _check_definition(height_definition)
     n_panels, n_chord = level
     print()
-    print(f"### Mesh level {n_panels} x {n_chord} (spanwise panels per semi-span x chordwise panels)")
-    if height_definition == "min_clearance":
-        print("Height definition: (a) same minimum clearance h_min/c_max of the lowest point")
-        print("of the panel skin and of the lattice sheet (the trust-score definition).")
-    else:
-        print("Height definition: (b) same chord-line height h_chord/c_max (the panel chord line")
-        print("at the height of the lattice sheet).")
+    print(f"### Mesh {n_panels} x {n_chord} (spanwise panels per semi-span x chordwise panels)")
+    print(f"Height definition: {HEIGHT_DEFINITIONS[height_definition]}")
     print()
-    for ar in data["relative"]:
-        print(f"Aspect ratio {ar:g}: free-air CL panel3d {data['panel3d'][ar]['cl_free']:.6f}, "
-              f"vlm {data['vlm'][ar]['cl_free']:.6f}")
-        print()
-        if height_definition == "min_clearance":
-            print("| Gap h_min/c_max (both) | h panel3d [m] | h vlm [m] | h_chord/c_max panel3d "
-                  "| dCL panel3d [-] | dCL vlm [-] | Relative difference [%] |")
-            print("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-        else:
-            print("| Gap h_chord/c_max (both) | h panel3d [m] | h vlm [m] | h_min/c_max panel3d "
-                  "| h_min/c_max vlm | dCL panel3d [-] | dCL vlm [-] | Relative difference [%] |")
-            print("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for gap in gaps:
-            panel = data["panel3d"][ar]["gaps"][float(gap)]
-            lattice = data["vlm"][ar]["gaps"][float(gap)]
-            rel = data["relative"][ar][float(gap)]
-            if height_definition == "min_clearance":
-                print(f"| {float(gap):g} | {panel['h_m']:.6f} | {lattice['h_m']:.6f} | "
-                      f"{panel['h_chord_over_c']:.4f} | "
-                      f"{panel['increment']:+.6f} | {lattice['increment']:+.6f} | {rel:+.1f} |")
-            else:
-                print(f"| {float(gap):g} | {panel['h_m']:.6f} | {lattice['h_m']:.6f} | "
-                      f"{panel['h_min_over_c']:.4f} | {lattice['h_min_over_c']:.4f} | "
-                      f"{panel['increment']:+.6f} | {lattice['increment']:+.6f} | {rel:+.1f} |")
-        print()
+    print("| AR | alpha [deg] | CL free vlm | CL free panel3d | Gap | h vlm [m] | h panel3d [m] "
+          "| h_te/c_max panel3d | h_min/c_max panel3d | dCL vlm | dCL panel3d | Relative difference [%] |")
+    print("|" + " ---: |" * 12)
+    for alpha, measured in data.items():
+        entry = measured[height_definition]
+        for ar, row in entry["relative"].items():
+            panel, lattice = entry["panel3d"][ar], entry["vlm"][ar]
+            for gap, rel in row.items():
+                p, v = panel["gaps"][gap], lattice["gaps"][gap]
+                print(f"| {ar:g} | {alpha:g} | {lattice['cl_free']:.4f} | {panel['cl_free']:.4f} | {gap:g} | "
+                      f"{v['h_m']:.6f} | {p['h_m']:.6f} | {p['h_chord_over_c']:.4f} | {p['h_min_over_c']:.4f} | "
+                      f"{v['increment']:+.6f} | {p['increment']:+.6f} | {rel:+.1f} |")
 
 
 def main() -> None:
-    """Measure both solvers at both panel levels and both height definitions."""
+    """Measure both solvers on both meshes and print the tables of both height definitions."""
     print(f"ventorum: {vt.__file__}")
-    print()
-    print("Rectangular NACA 0012 wing, AR 4 and 8, alpha 4 deg, V_inf 30 m/s, chord 1 m.")
-    print("Reference point: Aircraft.ref_point (origin). FlightCondition.h is the height of the")
-    print("reference point above the ground plane, which is parallel to the free stream.")
-    print("Height definitions: each table names its definition.")
-    print("(a) same minimum clearance h_min/c_max: lowest point of the panel skin and of the")
-    print("lattice sheet at the same height (the trust-score definition).")
-    print("(b) same chord-line height h_chord/c_max: the panel chord line at the height of the")
-    print("lattice sheet. The NACA 0012 section has no camber, so the lattice sheet lies on the")
-    print("chord plane.")
-    print("Relative difference: 100 * (dCL_panel3d - dCL_vlm) / dCL_vlm, with dCL = CL(h) - CL(free air).")
-    print("Meshes: 16 x 16 and 32 x 32 (spanwise panels per semi-span x chordwise panels).")
-    print("panel3d: panel_backend='numba', float64 CPU, cosine chord spacing; vlm: float64 CPU,")
-    print("uniform chord spacing. Both solvers use the default symmetry folding.")
-    results = {}
+    print(f"Rectangular NACA {SHAPE} wings, V_inf {V_INF:g} m/s, chord {CHORD:g} m, CPU, float64.")
+    print("Gap: h_min/c_max for definition (a), h_te/c_max for definition (b). h_te is the height of the")
+    print("trailing edge of the chord line. h is the height of the reference point (the leading edge).")
+    print("Relative difference: 100 * (dCL panel3d - dCL vlm) / dCL vlm, with dCL = CL(h) - CL(free air).")
     for level in PANEL_LEVELS:
-        results[level] = measure_level(level)
+        data = measure(level)
+        check_trend(data)
         for definition in HEIGHT_DEFINITIONS:
-            _print_table(level, results[level][definition], GAP_RATIOS, definition)
-    summary = results[SUMMARY_MESH]
-    print("Summary on the main mesh "
-          f"{SUMMARY_MESH[0]} x {SUMMARY_MESH[1]} for gaps "
-          f"{', '.join(f'{gap:g}' for gap in SUMMARY_GAPS)}, "
-          f"AR {', '.join(f'{ar:g}' for ar in AR_VALUES)}:")
-    for definition, label in (("min_clearance", "(a) same minimum clearance"),
-                              ("chord_line", "(b) same chord-line height")):
-        low, high = below_range(summary[definition], gaps=SUMMARY_GAPS)
-        print(f"under {label}: the panel ground increment is {low:.1f} % to {high:.1f} % "
-              "below the lattice ground increment.")
+            print_table(level, data, definition)
+    print()
+    print(f"### Table of the documentation, mesh {SUMMARY_MESH[0]} x {SUMMARY_MESH[1]}")
+    print()
+    print(summary_table(measure(SUMMARY_MESH, SUMMARY_GAPS)))
+    thin = measure(SUMMARY_MESH, SUMMARY_GAPS, shape=THIN_SHAPE)
+    print()
+    print(f"Control case NACA {THIN_SHAPE}: largest difference {max(map(abs, differences(thin))):.1f} %.")
 
 
 if __name__ == "__main__":

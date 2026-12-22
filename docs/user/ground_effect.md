@@ -79,41 +79,54 @@ The bank strike search stops at `ventorum.ground_effect.solver.MAX_BANK_DEG`. If
 no contact up to that limit, `strike_limit_found` is False; the reported limit
 is not a measured contact angle.
 
-## Thin-wing ground lift
-
-The thin solvers (vortex lattice and lifting lines) model the wing as a sheet
-without thickness. At small clearance they over-predict the ground lift gain
-of real thick sections: the flow speeds up in the gap below the lower
-surface, so a thick section loses lift that a sheet does not. Published 2D
-results give this thickness reduction at all heights in ground effect
-(S. Tomotika, Z. Hasimoto and K. Urano, 1951; C. Coulliette and A. Plotkin,
-1996). The script `validation/panel3d_ground_spread.py` measures the ground
-increment of the 3D panel method and of the vortex lattice on rectangular
-NACA 0012 wings at aspect ratio 4 and 8. It gives both height definitions:
-(a) the same minimum clearance (the definition of the trust score), for
-which the chord line (mid-surface) of the thick panel wing sits higher than
-the lattice sheet, and (b) the same chord-line height, with the panel chord
-line at the height of the lattice sheet. Part of the difference under (a)
-comes from the height definition, because the thick wing's mid-surface sits
-higher.
-
-:::{include} ../_measured.inc
-:start-after: <!-- ground-spread:start -->
-:end-before: <!-- ground-spread:end -->
-:::
-
-Below h_min/c_max = 0.3 the ground-proximity warning of the thin solvers
-adds the sentence "At low lift, a real thick section gains less lift here,
-or loses lift." The 3D panel method includes section thickness; its ground
-warnings are separate.
-
 For a thin lattice, thickness-induced suction and three-dimensional viscous
 flow are not resolved. Small gaps reduce trust. Use the
 [3D panel method](how_to_panel3d.md) to include section thickness, and read
 its separate convergence and validity notes. For the thin-wing bank
 derivative, `Cl_phi < 0` is restoring.
 
+## Section thickness near the ground
+
+The vortex lattice models the wing as a sheet without thickness. The unsteady
+lattice and the viscous coupling with free-air section polars use the same
+sheet. Near the ground, section thickness adds speed in the gap and lowers the
+pressure on the lower surface. A sheet does not show this effect. At small
+clearance and low lift coefficient, the vortex lattice therefore gives too much
+ground lift gain for a thick section. The effect decreases when the lift
+coefficient increases. Two-dimensional theory also gives less ground lift for a
+thicker section (Tomotika, Hasimoto and Urano, 1951; Coulliette and Plotkin,
+1996).
+
+Below h_min/c_max = 0.3 the warning of the vortex lattice says: "At low lift, a
+real thick section gains less lift here, or loses lift." The lifting lines do
+not reach this clearance. The linear and nonlinear solvers refuse a height below
+h_min/c = 1, and the Fourier solver has no ground effect.
+
+The script `validation/panel3d_ground_spread.py` compares the vortex lattice
+with the 3D panel method, which includes the section thickness. The ground lift
+gain is the CL near the ground minus the CL in free air. The table gives the
+difference of the 3D panel gain from the lattice gain, in per cent of the
+lattice gain. Below -100 % the thick wing has less lift than in free air. The
+script uses two definitions of the same height:
+
+- Chord line: the trailing edges of the two chord lines have the same height.
+  h/c is this height divided by the chord.
+- Minimum clearance: the lowest points of the thick wing and of the sheet have
+  the same height. h/c is the ratio h_min/c_max of the trust score.
+
+:::{include} ../_measured.inc
+:start-after: <!-- ground-spread:start -->
+:end-before: <!-- ground-spread:end -->
+:::
+
+Both solvers are inviscid. The table compares two models. It does not compare a
+model with a measurement.
+
+To add the 2D thickness and viscous effects of the gap to the lattice, use the
+[viscous coupling](../theory/viscous_alpha_correction.md) with section polars at
+the strip height. Its warning near the ground gives the limit of that method.
+
 ## References
 
 - S. Tomotika, Z. Hasimoto and K. Urano, [The forces acting on an aerofoil of approximate Joukowski type in a stream bounded by a plane wall](https://doi.org/10.1093/qjmam/4.3.289), *Quarterly Journal of Mechanics and Applied Mathematics* 4, 1951, pp. 289-307.
-- C. Coulliette and A. Plotkin, [Aerofoil ground effect revisited](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996.
+- C. Coulliette and A. Plotkin, [Aerofoil ground effect revisited](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996, pp. 65-74.

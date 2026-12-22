@@ -79,5 +79,20 @@ The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_r
 <!-- body-trust-rules:end -->
 
 <!-- ground-spread:start -->
-The script `validation/panel3d_ground_spread.py` measures rectangular NACA 0012 wings of aspect ratio 4 and 8 at 4 deg on the 32 x 32 mesh for gaps h/c = 0.3, 0.2, 0.12. The 3D panel ground increment is 31.2 % to 66.0 % below the vortex-lattice ground increment under definition (a) (the same minimum clearance) and 29.5 % to 68.6 % below it under definition (b) (the same chord-line height). Under definition (a) the chord line (mid-surface) of the thick panel wing sits 0.0179 c_max higher than the lattice sheet, so part of the difference under (a) comes from the height definition.
+| Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| chord line | 4 | 2 | 0.126 | 0.133 | -97 % | -142 % | -220 % |
+| chord line | 4 | 4 | 0.252 | 0.266 | -30 % | -47 % | -69 % |
+| chord line | 4 | 8 | 0.502 | 0.528 | +5 % | -1 % | -5 % |
+| chord line | 8 | 2 | 0.160 | 0.170 | -97 % | -143 % | -222 % |
+| chord line | 8 | 4 | 0.320 | 0.340 | -29 % | -46 % | -68 % |
+| chord line | 8 | 8 | 0.638 | 0.677 | +5 % | -1 % | -5 % |
+| minimum clearance | 4 | 2 | 0.126 | 0.133 | -87 % | -119 % | -159 % |
+| minimum clearance | 4 | 4 | 0.252 | 0.266 | -32 % | -47 % | -66 % |
+| minimum clearance | 4 | 8 | 0.502 | 0.528 | +5 % | -1 % | -5 % |
+| minimum clearance | 8 | 2 | 0.160 | 0.170 | -87 % | -119 % | -160 % |
+| minimum clearance | 8 | 4 | 0.320 | 0.340 | -31 % | -47 % | -65 % |
+| minimum clearance | 8 | 8 | 0.638 | 0.677 | +5 % | -1 % | -5 % |
+
+The wings are rectangular with a NACA 0012 section, on a 32 x 32 mesh (spanwise panels per semi-span x chordwise panels). At 2 deg the difference is between -222 % and -87 %. At 8 deg it is between -5 % and +5 %. With a NACA 0001 section the largest difference in the same cases is 8 %. Thus the section thickness causes the difference at low lift, under both height definitions.
 <!-- ground-spread:end -->

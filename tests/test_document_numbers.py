@@ -34,7 +34,6 @@ DOCS = ROOT / "docs"
     ("theory/panel3d", "body-trust-rules"),
     ("theory/trust_score", "body-trust-rules"),
     ("user/ground_effect", "ground-spread"),
-    ("theory/trust_score", "ground-spread"),
 ])
 def test_page_includes_the_measured_section(page, section):
     text = (DOCS / f"{page}.md").read_text(encoding="utf-8")

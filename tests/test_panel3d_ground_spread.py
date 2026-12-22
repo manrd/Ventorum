@@ -1,4 +1,4 @@
-"""Checks for the panel3d ground-spread measurement script."""
+"""Checks for the script that compares the ground lift gain of the 3D panel method and the lattice."""
 
 import math
 
@@ -6,6 +6,16 @@ import pytest
 
 import ventorum as vt
 from validation import panel3d_ground_spread as spread
+
+
+def _fake(values, lift=(0.1, 0.3, 0.6), alphas=(2.0, 4.0, 8.0)):
+    """Return measured data with one difference [%] and one free-air CL [-] per angle [deg]."""
+    return {
+        alpha: {name: {"vlm": {4.0: {"cl_free": cl}}, "panel3d": {4.0: {"cl_free": cl + 0.01}},
+                       "relative": {4.0: {0.3: value - shift}}}
+                for name, shift in (("min_clearance", 0.0), ("chord_line", 10.0))}
+        for alpha, cl, value in zip(alphas, lift, values)
+    }
 
 
 def test_measure_level_reports_both_height_definitions():
@@ -69,14 +79,57 @@ def test_invalid_height_definition_is_refused():
         spread.measure_solver(4.0, "vlm", (4, 4), gaps=(0.3,), height_definition="other")
 
 
-def test_tables_name_their_height_definition(capsys):
-    """Each printed table says which height definition it uses."""
+def test_tables_give_the_height_definition_and_the_free_air_lift(capsys):
+    """Each printed table names its height definition and gives the free-air CL of each angle."""
     level = (4, 4)
-    gaps = (0.3,)
-    data = spread.measure_level(level, ar_values=(4.0,), gaps=gaps)
-    spread._print_table(level, data["min_clearance"], gaps, "min_clearance")
-    spread._print_table(level, data["chord_line"], gaps, "chord_line")
-    text = capsys.readouterr().out
-    assert "(a) same minimum clearance" in text
-    assert "(b) same chord-line height" in text
-    assert text.count("Height definition") >= 2
+    data = spread.measure(level, gaps=(0.3,), ar_values=(4.0,))
+    assert tuple(data) == spread.ALPHA_VALUES_DEG == (2.0, 4.0, 8.0)
+    for name, label in spread.HEIGHT_DEFINITIONS.items():
+        spread.print_table(level, data, name)
+        text = capsys.readouterr().out
+        assert text.count(f"Height definition: {label}") == 1
+        rows = [line for line in text.splitlines() if line.startswith("| 4 |")]
+        assert len(rows) == 3
+        for row, measured in zip(rows, data.values()):
+            entry = measured[name]
+            assert f"| {entry['vlm'][4.0]['cl_free']:.4f} | {entry['panel3d'][4.0]['cl_free']:.4f} |" in row
+            assert row.endswith(f"| {entry['relative'][4.0][0.3]:+.1f} |")
+    with pytest.raises(ValueError, match="height_definition"):
+        spread.print_table(level, data, "other")
+
+
+def test_summary_table_keeps_the_definitions_apart():
+    """Each row of the documentation table takes the values of its own definition and angle."""
+    rows = [[cell.strip() for cell in line.strip("|").split("|")]
+            for line in spread.summary_table(_fake((-80.0, -30.0, 5.0))).splitlines()[2:]]
+    assert rows == [
+        ["chord line", "4", "2", "0.100", "0.110", "-90 %"],
+        ["chord line", "4", "4", "0.300", "0.310", "-40 %"],
+        ["chord line", "4", "8", "0.600", "0.610", "-5 %"],
+        ["minimum clearance", "4", "2", "0.100", "0.110", "-80 %"],
+        ["minimum clearance", "4", "4", "0.300", "0.310", "-30 %"],
+        ["minimum clearance", "4", "8", "0.600", "0.610", "+5 %"],
+    ]
+
+
+def test_trend_check_guards_the_statement_of_the_manual():
+    """The effect must decrease when the free-air CL increases."""
+    spread.check_trend(_fake((-80.0, -30.0, 5.0)))
+    with pytest.raises(RuntimeError, match="does not increase with the free-air CL"):
+        spread.check_trend(_fake((-80.0, -90.0, 5.0)))
+    with pytest.raises(RuntimeError, match="does not increase with the free-air CL"):
+        spread.check_trend(_fake((-80.0, -30.0, 5.0), lift=(0.3, 0.1, 0.6)))
+
+
+def test_manual_text_uses_the_values_of_each_case():
+    """The sentences below the table take the lowest angle, the highest angle and the control case."""
+    from validation import document_numbers as numbers
+
+    text = numbers.ground_spread_text(spread, _fake((-80.0, -30.0, 5.0)), _fake((-6.0, 1.0, 2.0)))
+    assert spread.summary_table(_fake((-80.0, -30.0, 5.0))) in text
+    assert "At 2 deg the difference is between -90 % and -80 %." in text
+    assert "At 8 deg it is between -5 % and +5 %." in text
+    # The control case includes both height definitions: -6 % - 10 % is its largest difference.
+    assert "largest difference in the same cases is 16 %" in text
+    with pytest.raises(RuntimeError, match="free-air CL"):
+        numbers.ground_spread_text(spread, _fake((-80.0, -90.0, 5.0)), _fake((-6.0, 1.0, 2.0)))
