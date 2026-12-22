@@ -70,14 +70,32 @@ def denied(tmp_path):
             folder.chmod(0o755)
 
 
-def test_folder_that_denies_writes_gives_one_attempt_and_the_system_error(denied, opened):
-    """Regression: on Windows the writer took the permission error for a name collision and tried again without end."""
+def test_folder_that_denies_writes_gives_one_attempt_and_a_warning(denied, opened):
+    """The polar stays usable when the folder denies writes.
+
+    Regression: on Windows the writer took the permission error for a name
+    collision and tried again without end. The error then ended the run.
+    """
     cache = PolarCache(denied)
-    with pytest.raises(PermissionError):
+    with pytest.warns(UserWarning, match="Could not write polar cache entry") as caught:
         cache.put({"key": 1}, _polar())
-    assert len(opened) == 1
+        cache.put({"key": 2}, _polar())
+    assert len(opened) == 2
+    # The same text for each entry: Python then shows it once.
+    assert len({str(w.message) for w in caught}) == 1 and str(denied) in str(caught[0].message)
     assert _entries(denied) == []
     assert cache.get({"key": 1}) is None
+
+
+def test_polar_source_returns_the_polar_when_the_folder_denies_writes(denied):
+    """A solve with a cache that cannot be written gives the same polar as a solve without a cache."""
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+
+    want = Ventorum2DPolarSource(cache=False, n_panels=80).polar("NACA 0012", 1e6, [0.0, 2.0])
+    with pytest.warns(UserWarning, match="Could not write polar cache entry"):
+        got = Ventorum2DPolarSource(cache=PolarCache(denied), n_panels=80).polar("NACA 0012", 1e6, [0.0, 2.0])
+    np.testing.assert_array_equal(got.Cl_data, want.Cl_data)
+    np.testing.assert_array_equal(got.Cd_data, want.Cd_data)
 
 
 def test_temporary_name_is_unique_short_and_in_the_cache_folder(tmp_path, opened):
@@ -115,7 +133,7 @@ def test_entry_keeps_its_bytes(tmp_path):
 
 @pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "No space left on device"), KeyboardInterrupt()])
 def test_failed_write_leaves_no_temporary_file(tmp_path, monkeypatch, error):
-    """An error during the write goes to the caller. The former entry stays, and the temporary file goes."""
+    """The former entry stays and the temporary file goes. An interrupt goes to the caller, a full disk gives a warning."""
     cache = PolarCache(tmp_path)
     path = cache.put({"key": 1}, _polar())
     before = path.read_bytes()
@@ -132,7 +150,8 @@ def test_failed_write_leaves_no_temporary_file(tmp_path, monkeypatch, error):
         return handle
 
     monkeypatch.setattr(os, "fdopen", broken)
-    with pytest.raises(type(error)):
+    disk = isinstance(error, OSError)
+    with (pytest.warns(UserWarning, match="No space left on device") if disk else pytest.raises(type(error))):
         cache.put({"key": 1}, _polar(0.1))
     monkeypatch.undo()
     assert path.read_bytes() == before

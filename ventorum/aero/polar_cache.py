@@ -201,38 +201,33 @@ class PolarCache:
         Returns
         -------
         Path
-            The intended cache path. A failed atomic replace emits a warning;
-            the solved polar remains usable and the prior entry stays intact.
-
-        Raises
-        ------
-        OSError
-            If the folder does not accept a new file or the write fails (for
-            example a folder that denies writes, or a full disk). The error
-            comes after one attempt. The prior entry stays intact, and no
-            temporary file stays.
+            The intended cache path. A failed write or a failed atomic
+            replace emits a warning after one attempt (for example a folder
+            that denies writes, or a full disk). The cache only saves time:
+            the solved polar remains usable, the prior entry stays intact,
+            and no temporary file stays.
         """
         path = self.path_for(payload)
         text = json.dumps(_polar_to_dict(polar), indent=2)
-        fd, tmp_name = _open_temporary(self._directory)
+        tmp_name = None
+        action = "write"
         try:
+            fd, tmp_name = _open_temporary(self._directory)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
-            try:
-                os.replace(tmp_name, path)
-            except OSError as error:
-                warnings.warn(f"Could not replace polar cache entry: {error}",
-                              UserWarning, stacklevel=2)
+            action = "replace"
+            os.replace(tmp_name, path)
+        except BaseException as error:
+            if tmp_name is not None:
                 try:
                     os.unlink(tmp_name)
                 except OSError:
                     pass
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+            if not isinstance(error, OSError):
+                raise
+            # The text has no temporary name, so Python shows it once per folder.
+            warnings.warn(f"Could not {action} polar cache entry in {self._directory}: {error.strerror or error}. "
+                          "The polar is not saved, and the next run solves it again.", UserWarning, stacklevel=2)
         return path
 
     def clear(self) -> int:

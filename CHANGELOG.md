@@ -758,9 +758,10 @@ a minor version can change a public interface.
   of the other kernels, which differs in round-off, so the run did not
   repeat bit for bit. The key of the default kernels does not change: the
   present cache files stay valid.
-- Disk cache of the section polars: a write in a folder that denies new
-  files now stops after one attempt with the error of the system. Before,
-  on Windows, the writer took the refused write for a name that exists and
+- Disk cache of the section polars: when an entry cannot be written (a
+  folder that denies new files, a full disk), the solve now gives a warning
+  after one attempt and returns the polar. Before, the error ended the run.
+  On Windows the writer took the refused write for a name that exists and
   tried again, practically without end. The name of the temporary file is
   now shorter than the name of the entry. Thus a long folder path that can
   hold the entry can also hold the temporary file.
