@@ -918,7 +918,7 @@ def test_every_body_result_has_the_potential_flow_limits_note():
 
 
 
-def _body_m2_cases() -> dict[str, SlenderBody]:
+def _refused_body_cases() -> dict[str, SlenderBody]:
     """Return the three bodies that the default body mesh refuses above the 2000-panel cap."""
     return {
         "spheroid20": SlenderBody(
@@ -967,8 +967,8 @@ def test_body_mesh_resolution_setting_default_mesh_is_bit_identical():
 
 @pytest.mark.parametrize("case", ["spheroid20", "double_cone", "lattice_hull"])
 def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
-    """The refused M2 bodies solve with a coarser explicit body mesh below the cap."""
-    body = _body_m2_cases()[case]
+    """The three bodies that the default mesh refuses solve with a coarser explicit mesh."""
+    body = _refused_body_cases()[case]
     ac = _body_aircraft(body)
     with pytest.raises(InputError) as exc:
         vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
