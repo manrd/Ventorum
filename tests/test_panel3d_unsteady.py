@@ -681,6 +681,40 @@ def test_froude_krylov_history_survives_a_restored_trial():
         _roundoff(_coeffs(actual), _coeffs(target))
 
 
+@pytest.mark.parametrize("ref_x, dt", [(3.0, None), (0.25, 0.1)])
+def test_froude_krylov_flags_survive_a_restored_trial(ref_x, dt):
+    """A rejected trial must not shift the uniformity flags of a convected gust.
+
+    With the pivot at x = 3 m the front passes the body samples before the
+    pivot, so a time level with a non-uniform gust enters the backward
+    difference. With dt = 0.1 s the front crosses every sample inside one
+    step. If a restore keeps the flags of the trial, the next sample applies
+    the term with the front in the difference, and its loads differ from
+    the march without trials.
+    """
+    ac = _wing(section="0012", n_span=4)
+    ac.ref_point = np.array([ref_x, 0.0, 0.0])
+    ac.compute_reference_values()
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(2.0))
+    gust = vt.sharp_edged(amplitude=1.0, direction="vertical", x_front=-0.5)
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=6, panel_gust_froude_krylov=True)
+    kw = {} if dt is None else {"dt": dt}
+
+    def make():
+        return _PanelStepper.from_aircraft(ac, cond, settings, backend="numba", gust=gust, **kw)
+
+    march, reference = make(), make()
+    for _ in range(26 if dt is None else 5):
+        target = reference.advance()
+        saved = march.save_state()
+        march.advance(z=0.02, pitch=0.01)
+        march.restore_state(saved)
+        actual = march.advance()
+        _roundoff(_coeffs(actual), _coeffs(target))
+        _roundoff(actual.F_tot, target.F_tot, scale_floor=1.0)
+    assert march.fk_skipped and reference.fk_skipped
+
+
 def test_froude_krylov_volume_follows_a_moving_control():
     """A moving control changes the closed mesh, so the integral is not cached."""
     from ventorum.panel3d.unsteady import _body_volume_and_centroid
