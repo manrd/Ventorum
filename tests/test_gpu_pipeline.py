@@ -1043,6 +1043,38 @@ def _record_gpu_groups(monkeypatch) -> list:
 
 
 @pytest.mark.gpu
+def test_gpu_pipeline_host_term_uses_the_low_memory_fallback_case(gpu_device, monkeypatch):
+    """The GPU pipeline passes the option to its host term: the CPU fallback case uses the low count.
+
+    The host limit is one byte below the GPU host term with the low-memory
+    CPU case, so every host-term warning of the solve (the lattice checks
+    and the check of the GPU pipeline) must give the low-memory case.
+    """
+    from ventorum.utils import validation
+
+    wing, condition = _study_fallback_case()
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=32, use_symmetry=True,
+                                 nonlinear_low_memory=True)
+    n = 32
+    low = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    assert validation.dense_work_bytes(n, "nonlinear") > low
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + low - 1)
+    seen = _record_gpu_groups(monkeypatch)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        vt.analyze(wing, condition=condition, settings=settings)
+    assert seen, "the GPU pipeline must run"
+    messages = _gpu_host_term_messages(caught)
+    assert len(messages) >= 3, messages
+    for message in messages:
+        assert f"plus {low} bytes of one CPU dense case" in message, message
+        assert "nonlinear_low_memory" not in message, message
+
+
+@pytest.mark.gpu
 def test_gpu_body_tail_in_ground_effect_host_term_counts_the_full_tensor(gpu_device, monkeypatch):
     """A body with a washed tail in ground effect: the GPU host term counts the default CPU case.
 
