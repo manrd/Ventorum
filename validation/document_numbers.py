@@ -457,6 +457,38 @@ def _body_mesh_sections() -> dict[str, str]:
     }
 
 
+def _rounded_body(radius: float, nose: float, middle: float, tail: float, intervals: int = 12):
+    """Return a round body [m]: an elliptic nose, a cylinder of length *middle* and an elliptic tail."""
+    from ventorum.bodies import SlenderBody
+
+    angle = np.linspace(0.0, 0.5 * math.pi, intervals + 1)
+    x = np.concatenate((nose * (1.0 - np.cos(angle)), nose + middle + tail * np.sin(angle)))
+    size = 2.0 * radius * np.concatenate((np.sin(angle), np.cos(angle)))
+    size[-1] = 0.0
+    keep = np.append(True, np.diff(x) > 0.0)
+    return SlenderBody(x[keep], size[keep], size[keep])
+
+
+def _body_length_factor() -> str:
+    """Compare the finite-length factor [-] of the isolated body moment with the 3D panel method."""
+    from ventorum.bodies import isolated_loads, lamb_factor
+
+    condition = vt.FlightCondition(alpha=math.radians(2.0))
+    settings = vt.SolverSettings(solver_type="panel3d", panel_body_n_rings=16, panel_body_n_circ=32)
+    rows = ["| Nose, cylinder, tail [diameters] | Fineness | Panel method | Factor | Difference |",
+            "| --- | ---: | ---: | ---: | ---: |"]
+    for radius, *parts in ((0.5, 4.0, 0.0, 4.0), (0.5, 1.0, 4.0, 3.0), (0.9, 1.5, 3.5, 3.0), (0.9, 6.0, 0.0, 3.0),
+                           (0.5, 6.0, 0.0, 2.5)):
+        body = _rounded_body(radius, *parts)
+        factor = lamb_factor(body.fineness())
+        slender = isolated_loads(body, condition, 1.0, 1.0, 1.0).Cm / factor
+        aircraft = vt.Aircraft(surfaces=[], bodies=[body], S_ref=1.0, b_ref=1.0, c_ref=1.0)
+        panel = vt.analyze(aircraft, condition, settings).totals.Cm / slender
+        shape = ", ".join(f"{length / (2.0 * radius):.2f}" for length in parts)
+        rows.append(f"| {shape} | {body.fineness():.2f} | {panel:.3f} | {factor:.3f} | {100 * (factor / panel - 1):+.1f} % |")
+    return "\n".join(rows)
+
+
 def _body_gap_threshold() -> str:
     """Return the small wing-body gap threshold sentence [-]."""
     from ventorum.core import trust
@@ -512,6 +544,7 @@ def measurements() -> dict[str, str]:
         "body-gap-threshold": _body_gap_threshold(),
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
+        "body-length-factor": _body_length_factor(),
     }
 
 

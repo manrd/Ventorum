@@ -23,7 +23,7 @@ import numpy as np
 import torch
 
 from ventorum.aero.system import GroundPlane
-from ventorum.bodies.aerodynamics import lamb_factor
+from ventorum.bodies.aerodynamics import _mass_difference
 from ventorum.bodies.induced import OuterVortices, pitch_plane, straight_closure
 from ventorum.bodies.lattice import _quadrature
 from ventorum.gpu.kernels_torch import BLOCK_BYTES, PAIR_BYTES, pair_budget
@@ -309,7 +309,7 @@ class BodyFlow:
             moment = (torch.linalg.cross(arms[-1].expand_as(base), base)
                       - torch.linalg.cross(arms[0].expand_as(nose), nose)
                       - torch.linalg.cross(dr.expand_as(mean), mean).sum(1))
-            factor = lamb_factor(body.fineness()) if body.profile == "spheroid" else 1.
+            factor = _mass_difference(body.fineness())
             force = factor * (base - nose)
             moment = factor * moment
             if self.normal is not None:

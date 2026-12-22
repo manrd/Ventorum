@@ -114,11 +114,12 @@ does not predict it. Simpson integration on each interval is exact for
 the cubic momentum. A change in camber slope uses the slope on each side
 of the joint.
 
-### Uniform flow and the finite spheroid
+### Uniform flow and the finite length
 
 For a circular body with a pointed nose, constant incidence and zero
 rates, let $S_B$ be the area at the effective base and $\mathcal V_B$
-the volume ahead of it. With $Q=\rho V^2/2$ in N/m$^2$,
+the volume ahead of it. With $Q=\rho V^2/2$ in N/m$^2$, the slender
+limit is
 
 $$
 F_z=2Q S_B\alpha,\qquad
@@ -142,10 +143,28 @@ $$
 The factor vanishes for a sphere and tends to unity in the slender limit.
 Allen and Perkins (1951, equation 2) give the linear potential cross force
 per unit length. Jorgensen (1977, equation 2.1) includes the factor
-$k_2-k_1$ in this local force. For a spheroid, multiply both $\mathbf F$
-and $\mathbf M$ by this factor at every choice of the effective base.
-The complete geometry sets the fineness. The other profiles use the
-slender limit.
+$k_2-k_1$ in this local force. For every profile, multiply both
+$\mathbf F$ and $\mathbf M$ by the factor of the spheroid with the
+fineness $f$ of the body, at every choice of the effective base. The
+complete geometry sets the fineness.
+
+The factor is exact for a closed spheroid. For another closed body it is
+an estimate. The table gives the moment of round bodies in uniform flow
+divided by the slender limit. The 3D panel method has no slender-body
+assumption. The first body is a spheroid, so its difference is the mesh
+error of the panel method.
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-length-factor:start -->
+:end-before: <!-- body-length-factor:end -->
+:::
+
+An elliptic section changes the two added masses of a finite body by
+different amounts. The factor of the round body of equal area does not
+include this difference. For a body with an open end, the factor also
+decreases the force. This is the published form, but no test here compares
+it with a measurement. Below the fineness one the factor is negative: the
+moment of an oblate spheroid has the opposite sign.
 
 The output force and moment vectors use geometry axes. Project the force
 onto the [wind axes](conventions.md) to get lift and side force. Divide
@@ -389,9 +408,10 @@ the skin clears the plane at both ends of the search interval.
 
 Use slender bodies in steady incompressible potential flow with small
 local angles, small slopes and small rate velocities relative to $V$.
-Rates enter as a quasi-steady change of onset. The spheroid factor is
-exact for the complete body in uniform flow. Its use with rates or a
-prescribed separation station ahead of the tail is an approximation.
+Rates enter as a quasi-steady change of onset. The finite-length factor is
+exact for a complete spheroid in uniform flow. Its use for another
+profile, with rates, or with a prescribed separation station ahead of the
+tail is an approximation.
 The model excludes viscous cross-flow, base drag, a prediction of
 afterbody separation, direct body wash on the wing, wing wash on the
 body and interactions between bodies. Later stages will address Multhopp's wing-induced

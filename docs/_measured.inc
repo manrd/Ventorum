@@ -77,3 +77,13 @@ The graded body mesh rule gives these default spheroid meshes the penalty 0.096 
 <!-- body-trust-rules:start -->
 The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 3.30, spheroid 1.25) times the error of the enclosed volume of the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a body alone measures the pressure drag on q times the largest body section area: it gives the warning penalty above 0.07 and the strong penalty above 0.21 (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body alone in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing with bodies in ground effect gets the note only. A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
 <!-- body-trust-rules:end -->
+
+<!-- body-length-factor:start -->
+| Nose, cylinder, tail [diameters] | Fineness | Panel method | Factor | Difference |
+| --- | ---: | ---: | ---: | ---: |
+| 4.00, 0.00, 4.00 | 8.00 | 0.908 | 0.915 | +0.8 % |
+| 1.00, 4.00, 3.00 | 8.00 | 0.884 | 0.915 | +3.6 % |
+| 0.83, 1.94, 1.67 | 4.44 | 0.773 | 0.807 | +4.4 % |
+| 3.33, 0.00, 1.67 | 5.00 | 0.823 | 0.835 | +1.5 % |
+| 6.00, 0.00, 2.50 | 8.50 | 0.913 | 0.923 | +1.1 % |
+<!-- body-length-factor:end -->
