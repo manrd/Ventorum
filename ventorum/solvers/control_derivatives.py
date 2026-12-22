@@ -534,6 +534,9 @@ def control_derivatives(
     stepped = stepped_trust_minimum(results, labels)
     if stepped is not None:
         notes.append(stepped_trust_note(stepped))
+    from ventorum.gpu.memory import combined_memory_notes
+
+    notes.extend(combined_memory_notes(r.details.get("notes", ()) for r in results))
     return ControlDerivativesResult(
         derivatives=derivs, hinge=hinge, axes=axes, drag_basis="CD_total" if use_cd_total else "CDi",
         base=base,

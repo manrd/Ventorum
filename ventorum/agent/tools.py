@@ -3602,7 +3602,9 @@ def _panel_error_bars(
         spec = _interval_format(low, high)
         lines.append(f"{name}={fmt(value, spec)} [{fmt(low, spec)}, {fmt(high, spec)}] ({est.state})")
 
-    notes = [PANEL_BAR_NOTE] + list(report.notes[:1])
+    from ventorum.gpu.memory import is_memory_note
+
+    notes = [PANEL_BAR_NOTE] + list(report.notes[:1]) + [note for note in report.notes[1:] if is_memory_note(note)]
     airfoil_note = _panel_ignored_airfoil_note(wing, aircraft, ac)
     if airfoil_note is not None:
         notes.append(airfoil_note)

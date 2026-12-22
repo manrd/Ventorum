@@ -264,6 +264,67 @@ def add_device_memory_note(results: list, reason: str) -> list:
     return results
 
 
+#: Last sentence of the memory note of a combined result when only some of its solves have the note.
+_PART_OF_THE_SOLVES = " This is the case for a part of the solves of this result."
+
+
+def is_memory_note(note: str) -> bool:
+    """Return True if *note* is the note of a CPU fallback after a memory problem of the GPU.
+
+    Parameters
+    ----------
+    note : str
+        A note of a solver result, or of a result of :func:`combined_memory_notes`.
+
+    Returns
+    -------
+    bool
+        True for the note of :func:`device_memory_note` and for the note of
+        two out-of-memory errors (:data:`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`).
+    """
+    from ventorum.gpu.pipeline import NOTE_OUT_OF_MEMORY
+
+    return note.startswith((NOTE_DEVICE_MEMORY, NOTE_OUT_OF_MEMORY))
+
+
+def combined_memory_notes(note_lists) -> list[str]:
+    """Return the GPU memory notes of a result that combines several solves.
+
+    A derivative, a trim or a mesh study combines several solver results and
+    has its own notes. These notes must also say that the CPU solved cases
+    because of the GPU memory.
+
+    Parameters
+    ----------
+    note_lists : iterable of iterable of str
+        The notes of each solve (``details["notes"]`` of its result), or the
+        notes of each part when a result joins combined results.
+
+    Returns
+    -------
+    list of str
+        At most two notes: one of a short device memory (or of one
+        out-of-memory error) and one of two out-of-memory errors. The first
+        note of each kind stands for all: the estimate and the free memory of
+        the other solves can be different. When not all solves have the note,
+        a last sentence says so.
+    """
+    first: dict[bool, str] = {}
+    full: dict[bool, int] = {}
+    total = 0
+    for notes in note_lists:
+        total += 1
+        found: dict[bool, str] = {}
+        for note in notes:
+            if is_memory_note(note):
+                found.setdefault(note.startswith(NOTE_DEVICE_MEMORY), note)
+        for kind, note in found.items():
+            text = note.removesuffix(_PART_OF_THE_SOLVES)
+            first.setdefault(kind, text)
+            full[kind] = full.get(kind, 0) + (text == note)
+    return [note if full[kind] == total else note + _PART_OF_THE_SOLVES for kind, note in first.items()]
+
+
 def parse_bytes(text: str) -> int:
     """Return the number of bytes that *text* gives.
 

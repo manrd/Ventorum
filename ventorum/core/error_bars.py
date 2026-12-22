@@ -1172,6 +1172,9 @@ def numerical_error_bars(
     ratio_note = _surface_ratio_note(all_level_aircraft, levels)
     if ratio_note is not None:
         notes.append(ratio_note)
+    from ventorum.gpu.memory import combined_memory_notes
+
+    notes.extend(combined_memory_notes(res.details.get("notes", ()) for res in level_results))
     return ErrorBarResult(
         bars=bars,
         axes=axes,

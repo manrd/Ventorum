@@ -322,7 +322,8 @@ class ConvergenceReport:
         Study cost relative to one base solve [-], as dense LU work
         ``sum((Nk / N0)**3)`` over the solved meshes.
     notes : list of str
-        Human-readable notes, one per quantity plus the study header.
+        Human-readable notes: the study header, one per quantity, and one
+        when the CPU solved meshes because of the GPU memory.
     results : list of SolverResult
         Solver results of each mesh of *meshes* (not in ``to_dict``).
     """
@@ -864,7 +865,10 @@ def panel_mesh_convergence(
             f"{float(ratio):.3f}): chord panels {chords} at {span_counts[0]} span panels, span panels {span_counts} at "
             f"{chords[0]} chord panels, cost factor {cost:.1f} relative to one base solve (dense LU work)."
         )
+        from ventorum.gpu.memory import combined_memory_notes
+
         notes = [header] + [est.note for est in estimates.values()]
+        notes.extend(combined_memory_notes(res.details.get("notes", ()) for res in results))
         reports.append(ConvergenceReport(
             quantities=estimates,
             n_span_levels=[int(n) for n in span_counts],

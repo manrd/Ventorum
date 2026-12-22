@@ -519,6 +519,117 @@ def test_ground_sweep_device_memory_fallback_adds_the_note_to_each_case(monkeypa
         assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in cpu.solver_result.details["notes"])
 
 
+def test_combined_memory_notes_give_one_note_per_kind():
+    """A result of several solves gets the first memory note of each kind; it says when only a part of them have it."""
+    from ventorum.gpu.pipeline import NOTE_OUT_OF_MEMORY
+
+    first, second = (memory.device_memory_note(memory.device_memory_reason(
+        memory.DeviceMemoryShort("The test system", 2**20, free, "cuda:0"))) for free in (2**18, 2**19))
+    assert first != second
+    other = ["a method note"]
+    combine = memory.combined_memory_notes
+    assert combine([]) == combine([other, other]) == []
+    assert combine([[*other, first], [first]]) == [first]
+    # Another free memory in a later solve: the first note stands for both.
+    assert combine([[first], [second, *other]]) == [first]
+    part = " This is the case for a part of the solves of this result."
+    assert combine([other, [second], [first]]) == [second + part]
+    # Two notes of one solve do not count as the notes of two solves.
+    assert combine([[first, second], other]) == [first + part]
+    assert combine(iter([[NOTE_OUT_OF_MEMORY], [first]])) == [NOTE_OUT_OF_MEMORY + part, first + part]
+    # A result that joins combined results (the derivative matrix) has the sentence once.
+    assert combine([[first], [second + part]]) == combine([[first + part], [second]]) == [first + part]
+    assert all(memory.is_memory_note(n + end) for n in (first, NOTE_OUT_OF_MEMORY) for end in ("", part))
+    assert not memory.is_memory_note(other[0])
+
+
+def _combined_results():
+    """Return the functions whose result combines several solves, by name, each as a call without arguments."""
+    from ventorum.core.error_bars import numerical_error_bars
+
+    def aircraft(control=False, n_panels=8):
+        controls = [vt.ControlSurface(name="flap", eta_start=0.0, eta_end=1.0, hinge_x_c=0.75)] if control else []
+        wing = vt.LiftingSurface(semi_span=4.0, n_panels=n_panels, controls=controls, sections=[
+            vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 0.7)])
+        return vt.Aircraft(surfaces=[wing])
+
+    free, ground = vt.FlightCondition(alpha=0.05), vt.FlightCondition(alpha=0.05, h=2.0)
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4)
+    return {
+        "static": lambda: vt.static_derivatives(aircraft(), free, settings),
+        "rate": lambda: vt.rate_derivatives(aircraft(), free, settings),
+        "height": lambda: vt.height_derivatives(aircraft(), ground, settings),
+        "control": lambda: vt.control_derivatives(aircraft(control=True), free, settings),
+        "matrix": lambda: vt.derivative_matrix(aircraft(control=True), ground, settings),
+        "trim": lambda: vt.trim(aircraft(control=True), free, settings, CL_target=0.3, pitch_control="flap"),
+        "mesh study": lambda: vt.run_mesh_convergence_study(
+            aircraft(), free, solver_type="vlm", panel_counts=[8, 12], ref_n_panels=16, spacing_schemes=("cosine",),
+            alpha_sweep_deg=[0.0, 4.0]),
+        "error bars": lambda: numerical_error_bars(aircraft(n_panels=16), free, settings),
+        "gradients": lambda: vt.gradients(aircraft(), free, settings, wrt=("alpha",)),
+    }
+
+
+def _short_groups(monkeypatch):
+    """Let every GPU group find the device memory short, each with another free memory (0.5 MiB, 1.0 MiB, 1.5 MiB ...)."""
+    from itertools import count
+
+    from ventorum.gpu import pipeline
+
+    free = count(2**19, 2**19)
+
+    def short(*args, **kwargs):
+        raise memory.DeviceMemoryShort("The test system", 2**40, next(free), "cuda:0")
+
+    monkeypatch.setattr(pipeline, "_solve_group", short)
+    monkeypatch.setattr(memory, "_allocated_bytes", lambda: 0)
+
+
+@pytest.mark.parametrize("name", ["static", "rate", "height", "control", "matrix", "trim", "mesh study", "error bars",
+                                  "gradients"])
+def test_results_of_several_solves_carry_the_memory_note_once(monkeypatch, name):
+    """A derivative, a trim and a mesh study whose solves fell back to the CPU have the memory note once (CPU test).
+
+    Before the change these results gave only the device ``"cpu"``. The text
+    is the one of the first solve. A run with the CPU device has the same
+    notes without this one.
+    """
+    if name == "gradients":
+        pytest.importorskip("torch")
+    _short_groups(monkeypatch)
+    _gpu_dispatch(monkeypatch)
+    run = _combined_results()[name]
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = run()
+    notes = [n for n in result.notes if memory.is_memory_note(n)]
+    assert len(notes) == 1, result.notes
+    assert notes[0].startswith(memory.NOTE_DEVICE_MEMORY) and "0.5 MiB free on cuda:0" in notes[0]
+    assert notes[0].endswith("solved on the cpu).")
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    assert run().notes == [n for n in result.notes if n not in notes]
+
+
+def test_memory_note_says_when_only_a_part_of_the_solves_fell_back(monkeypatch):
+    """The first mesh of an error bar stays on the CPU by the device rule, and the finer meshes fall back (CPU test)."""
+    _short_groups(monkeypatch)
+    calls = []
+
+    def use(*args, return_reason=False, **kwargs):
+        calls.append(args)
+        decision = len(calls) > 1
+        return (decision, "the test sends the finer meshes to the GPU") if return_reason else decision
+
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "use_gpu", use)
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = _combined_results()["error bars"]()
+    assert len(calls) == len(result.results) > 2
+    note = next(n for n in result.notes if memory.is_memory_note(n))
+    assert note.endswith("solved on the cpu). This is the case for a part of the solves of this result.")
+    assert not any(memory.is_memory_note(n) for n in result.results[0].details["notes"])
+    assert all(any(memory.is_memory_note(n) for n in res.details["notes"]) for res in result.results[1:])
+
+
 def test_panel_device_memory_fallback_adds_the_note(monkeypatch):
     """A device-memory fallback of the 3D panel solve adds the result note with the device reason (CPU test).
 
@@ -556,6 +667,50 @@ def test_panel_device_memory_fallback_adds_the_note(monkeypatch):
     np.testing.assert_array_equal(result.details["cp"], cpu.details["cp"])
     assert result.totals.CL == cpu.totals.CL
     assert (result.totals.trust.score, result.totals.trust.rating) == (cpu.totals.trust.score, cpu.totals.trust.rating)
+
+
+def test_panel_mesh_study_carries_the_memory_note_once(monkeypatch):
+    """The panel mesh study has one memory note when its meshes fell back, and so has a result with a mesh estimate (CPU test).
+
+    The first panel solve of each mesh finds the device memory short, each
+    time with another free memory. The study gives the note of the first
+    mesh. A result with ``panel_estimate_mesh_error`` keeps the note of its
+    own solve, and the note of the study stays in the study.
+    """
+    from itertools import count
+
+    from ventorum.panel3d.convergence import panel_mesh_convergence
+    from ventorum.panel3d.solver import PanelSolver
+
+    real = PanelSolver.solve_conditions
+    calls, free = [], count(2**19, 2**19)
+
+    def short_first(self, *args, **kwargs):
+        calls.append(True)
+        if len(calls) % 2:
+            raise memory.DeviceMemoryShort("The test system", 2**40, next(free), "cuda:0")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(PanelSolver, "solve_conditions", short_first)
+    wing, condition = _wing(), vt.FlightCondition(alpha=0.05)
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_cache=False)
+
+    def one_note(notes):
+        found = [n for n in notes if memory.is_memory_note(n)]
+        assert len(found) == 1 and found[0].endswith("solved on the cpu)."), notes
+        return found[0]
+
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        report = panel_mesh_convergence(wing, condition, settings, levels=3)
+    assert len(calls) == 2 * len(report.results) == 10
+    assert "0.5 MiB free" in one_note(report.notes)
+    settings.panel_estimate_mesh_error = True
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = vt.analyze(wing, condition, settings)
+    own, study = one_note(result.details["notes"]), one_note(result.details["mesh_convergence"]["notes"])
+    assert own == one_note(result.totals.trust.warnings) == study and "3.0 MiB free" in own
+    monkeypatch.setattr(PanelSolver, "solve_conditions", real)
+    assert not any(memory.is_memory_note(n) for n in panel_mesh_convergence(wing, condition, settings, levels=3).notes)
 
 
 # ------------------------------------------------------------------ GPU tests
