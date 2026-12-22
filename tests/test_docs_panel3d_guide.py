@@ -200,3 +200,27 @@ def test_chordwise_bias_matches_the_trust_rule() -> None:
     lo, hi = (c / _DEFAULT_N_CHORD for c in PANEL3D_CHORD_BIAS_COEFFICIENTS)
     for path in (GUIDE_PATH, DOCS_DIR.parent / "theory" / "ventorum_3dp.md"):
         assert f"{lo:.1f} to {hi:.1f} % low" in path.read_text(encoding="utf-8")
+
+
+def _flat_text(text: str) -> str:
+    """Return the text with each run of white space as one space."""
+    return " ".join(text.split())
+
+
+_BODY_RULE_PHRASES = (
+    "until a base-separation model exists",
+    "body_blunt_end",
+    "at most MODERATE",
+    "Allen and Perkins 1951",
+    "body-trust-rules",
+    "Body mesh error",
+)
+
+
+def test_body_trust_rule_docs_state_the_owner_rules() -> None:
+    """The pages state the graded mesh, blunt end, ground and incidence rules of bodies."""
+    docs = DOCS_DIR.parent
+    for rel in ("user/how_to_panel3d.md", "theory/panel3d.md", "theory/trust_score.md"):
+        text = _flat_text((docs / rel).read_text(encoding="utf-8"))
+        for phrase in _BODY_RULE_PHRASES:
+            assert phrase in text, (rel, phrase)

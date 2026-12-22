@@ -142,8 +142,9 @@ including when it checks the final surface mesh.
   surface and refuses a wing-body junction; see
   [Slender bodies](how_to_panel3d.md#slender-bodies). That page gives the
   body mesh count settings (`panel_body_n_rings` and `panel_body_n_circ`),
-  the body-only trust rules, the potential-flow limits note and the small
-  wing-body gap note.
+  the body trust rules (graded body mesh, blunt end, ground effect and
+  incidence), the potential-flow limits note and the small wing-body gap
+  note.
 - The lattice solvers support bodies on the CPU and GPU in free air and in
   ground effect. Check `result.details["dispatch"]` for the selected device
   and precision. The GPU computes the body loads and wash, with their ground

@@ -121,9 +121,10 @@ and `SolverSettings.panel_body_n_circ` (circumferential panels of a full
 ring [-]). `None` (the default) keeps the default counts. Set smaller
 counts to solve a body whose default mesh is refused above the 2000-panel
 body cap: the refusal message names the setting and gives an example count
-with the full panel count it gives. A count below the default gives the
-trust warning "Coarse body mesh" and the penalty factor `body_resolution`
-(0.20). The tests in `tests/test_panel3d_body_mesh.py` check a spheroid of
+with the full panel count it gives. Counts below a minimum are refused with
+`InputError`. The trust factor `body_resolution` grades each body mesh from
+the error of its enclosed volume against the exact body volume (see below).
+The tests in `tests/test_panel3d_body_mesh.py` check a spheroid of
 fineness 8: the default mesh keeps its Munk moment within 1 % of the exact
 Lamb value and its enclosed volume within 2 %, and the volume error falls
 over three meshes. `validation/panel3d_body_mesh.py` measures the spheroid
@@ -132,6 +133,15 @@ range:
 :::{include} ../_measured.inc
 :start-after: <!-- body-mesh-default:start -->
 :end-before: <!-- body-mesh-default:end -->
+:::
+
+The numbers of the body trust rules (minimum counts, volume factors, blunt
+end penalty, ground note, incidence limits and the body Cm change of the
+small-gap note) come from the code:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-trust-rules:start -->
+:end-before: <!-- body-trust-rules:end -->
 :::
 
 A body-only aircraft is solved too; when `S_ref`, `b_ref`
@@ -177,13 +187,27 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   A body mesh above 2000 panels is refused with `InputError`; the message
   names `panel_body_n_rings` and `panel_body_n_circ` and gives an example
   count that fits.
-* A body mesh below the default counts (32 axial base intervals by 32
-  circumferential panels) gets the trust warning `Coarse body mesh` and
-  the penalty factor `body_resolution` (0.20). The tests in
-  `tests/test_panel3d_body_mesh.py` check a spheroid of fineness 8 (Munk
-  moment within 1 % of the exact Lamb value and enclosed volume within
-  2 % at the default mesh, and volume convergence over three meshes).
-  `validation/panel3d_body_mesh.py` measures the spheroid range.
+* The trust factor `body_resolution` grades each body mesh: the predicted
+  Munk moment error is the volume factor of the body profile times the
+  error of the enclosed volume of the mesh, and the penalty follows the
+  error bands of the trust score. A predicted error of 2 % or more gives
+  the trust warning `Body mesh error` and the advice to raise the counts.
+  `validation/panel3d_body_mesh.py --volume-table` measures the factors. The
+  volume of a linear body (straight lines between stations) does not change
+  with the axial count, so its factor is larger.
+* A body with a blunt end (a flat nose or base disk) is rated LOW or below,
+  with a warning: real flow separates at a blunt end, and the
+  potential-flow pressure force on the disk and at its edge is not
+  physical. This is an interim rule until a base-separation model exists.
+  To check the loads, solve the body with a pointed or rounded end in place
+  of each blunt end and compare.
+* A result with a body in ground effect is at most MODERATE, with a note
+  that the ground suction force of the default body mesh was low on the
+  measured cases (`validation/panel3d_body_mesh.py --ground`).
+* A body at a large incidence (the angle between its axis and the free
+  stream) gets a warning: the panel solve has no viscous cross-flow force
+  (Allen and Perkins 1951). At larger incidences the rating is one band
+  lower, and then also at most LOW.
 * A body alone (no lifting surface) has no wing trust rules: the spanwise
   count warning, the calibrated wing error model, the chordwise lift bias,
   the Morino Kutta note and the Trefftz lateral comparison do not apply.
@@ -192,14 +216,16 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   pressure force in potential flow, and a blunt base or a sharp edge gives
   a spurious force. Its rating comes from the body rules: the body mesh
   resolution (`body_resolution`), the pressure force check
-  (`mesh_resolution`) and the panel validity rules (`mesh_adequacy`). A
-  body alone at any wing setting that does not change its body mesh keeps
-  the same rating and notes.
+  (`mesh_resolution`), the blunt end rule (`body_blunt_end`), the ground and
+  incidence rules and the panel validity rules (`mesh_adequacy`). A body
+  alone at any wing setting that does not change its body mesh keeps the
+  same rating and notes.
 * A wing and a body clear of it stay released. When the smallest wing-body
   gap is below the small-gap threshold of `ventorum.core.trust` in local
   panel sizes (set from the mesh-pair spread measured by
   `validation/panel3d_body_gap.py`), the result gets a trust
-  note (no penalty) that it depends on the mesh at this gap. Refine the
+  note (no penalty) that it depends on the mesh at this gap. The note also
+  says that the body component loads change most at small gaps. Refine the
   wing and body meshes and compare.
 * The mesh error option `panel_estimate_mesh_error=True` includes the
   bodies in every level with the counts of `panel_body_n_rings` and

@@ -236,20 +236,34 @@ a minor version can change a public interface.
 - 3D panel body trust rules, body mesh counts and a small wing-body gap note.
   `SolverSettings.panel_body_n_rings` and
   `SolverSettings.panel_body_n_circ` set the body surface mesh counts; `None`
-  keeps the default 32 x 32 mesh, whose loads stay bit-identical. The
-  2000-panel body cap stays, and its refusal message names both settings and
-  gives an example count that fits. A body-only 3D panel result gets the body
-  mesh resolution rule, the panel validity rule and the closed-body pressure
-  force check (a closed body without a wake has no pressure force in steady
-  potential flow; a blunt base or a sharp edge gives a spurious force)
-  instead of the wing rules, so its rating does not depend on wing settings
-  that do not change its body mesh. In ground effect the ground proximity
-  rule of a body uses its largest diameter. Every result with bodies adds a
-  potential-flow limits note (no viscous cross-flow lift, Munk moment usually
-  larger than the moment of a real body, blunt base separation, and the
-  spurious force of a blunt base or sharp edge). A wing-body gap below the
-  measured small-gap threshold gets a trust note that the result depends on
-  the mesh at this gap, without a penalty.
+  keeps the default 32 x 32 mesh, whose loads stay bit-identical. Counts
+  below 4 rings or 16 circumferential panels are refused with `InputError`.
+  The 2000-panel body cap stays, and its refusal message names both settings
+  and gives an example count that fits, never below the minimum. A body-only
+  3D panel result gets the body mesh resolution rule, the panel validity rule
+  and the closed-body pressure force check (a closed body without a wake has
+  no pressure force in steady potential flow; a blunt base or a sharp edge
+  gives a spurious force; the check advises the body mesh settings) instead
+  of the wing rules, so its rating does not depend on wing settings that do
+  not change its body mesh. The body mesh rule (`body_resolution`) is graded
+  from the error of the enclosed volume of each body mesh, with a volume
+  factor per body profile that `validation/panel3d_body_mesh.py
+  --volume-table` measures against the Munk moment error; the default
+  spheroid mesh is rated HIGH with a score below 1. A body with a blunt end
+  (a flat nose or base disk) gets a warning and the factor `body_blunt_end`,
+  so it is rated LOW or below (an interim rule until a base-separation model
+  exists). A result with a body in ground effect is at most MODERATE, with a
+  note of the measured ground suction error of the default body mesh. A body
+  at an incidence of 10 deg or more gets a warning (no viscous cross-flow
+  force, Allen and Perkins 1951); from 15 deg the rating is one band lower and
+  from 20 deg also at most LOW (factor `body_incidence`). In ground effect the
+  ground proximity rule of a body uses its largest diameter. Every result
+  with bodies adds a potential-flow limits note (no viscous cross-flow lift,
+  Munk moment usually larger than the moment of a real body, blunt base
+  separation, and the spurious force of a blunt base or sharp edge). A
+  wing-body gap below the measured small-gap threshold gets a trust note that
+  the result depends on the mesh at this gap and that the body component
+  loads change most, without a penalty.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in

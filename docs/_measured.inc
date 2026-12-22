@@ -69,3 +69,7 @@ The small wing-body gap trust note applies below 1.0 local panel size(s) (derive
 <!-- body-mesh-default:start -->
 At the default 32 x 32 body mesh counts, the Munk moment error of spheroid bodies from fineness 2 to 40 ranges from -0.93 % to -0.75 % against the exact Lamb value (validation/panel3d_body_mesh.py).
 <!-- body-mesh-default:end -->
+
+<!-- body-trust-rules:start -->
+The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 3.30, spheroid 1.25) times the error of the enclosed volume of the body mesh (validation/panel3d_body_mesh.py --volume-table). A body with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground). A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
+<!-- body-trust-rules:end -->

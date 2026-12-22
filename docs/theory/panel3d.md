@@ -546,24 +546,54 @@ The solver reads the body mesh counts from
 `SolverSettings.panel_body_n_circ` (circumferential panels of a full ring
 [-]). None (the default) keeps the defaults of `mesh_body`: 32 axial base
 intervals by 32 circumferential panels. The default call and its mesh are
-unchanged. The solver cache key includes both counts.
+unchanged. The solver cache key includes both counts. The settings refuse
+counts below a minimum with `InputError` (the numbers are below).
 
 A body mesh may have at most 2000 panels (the full body mesh). The refusal
 message names `panel_body_n_rings` and `panel_body_n_circ` and gives an
 example count with the full panel count it gives (a coarser mesh that fits
-the cap). A configuration with bodies that exceeds 8000 solved panels gets
-a trust warning, and a configuration with more than 10000 solved panels is
-refused with `InputError`. A body mesh below the default counts (32 axial
-base intervals by 32 circumferential panels) gets the trust warning of the
-factor `body_resolution` (penalty 0.20). The tests in
-`tests/test_panel3d_body_mesh.py` check a spheroid of fineness 8: the
-default mesh keeps its Munk moment within 1 % of the exact Lamb value and
-its enclosed volume within 2 %, and the volume error falls over three
-meshes. `validation/panel3d_body_mesh.py` measures the spheroid range:
+the cap, never below the minimum counts). A configuration with bodies that
+exceeds 8000 solved panels gets a trust warning, and a configuration with
+more than 10000 solved panels is refused with `InputError`.
+
+The trust factor `body_resolution` grades each body mesh. The solver
+computes the enclosed volume of each body mesh (the half mesh holds half
+the volume) and its relative error against the exact volume of the body
+(`SlenderBody.volume`). The flat panels lie inside the curved surface, so
+the error is negative. The predicted Munk moment error of the mesh is the
+volume factor of the body profile times the absolute volume error, and the
+penalty is one minus the trust score of that predicted error, so the rating
+follows the error bands of the [trust score](trust_score.md). A predicted
+error of 2 % or more also gives the warning `Body mesh error` and the body
+mesh advice. `validation/panel3d_body_mesh.py --volume-table` measures the
+volume error and the Munk moment error of three spheroids (exact Lamb
+value) and of three linear bodies (a double cone, a cone-cylinder-cone hull
+and a pointed body with elliptic sections; Richardson value of the 40, 56
+and 80 meshes) from the minimum counts to 40 x 40. Each factor is the 90th
+percentile of the ratio of the two errors of its profile, the percentile of
+the factors of the calibrated error model, rounded up to 0.05; the script
+checks the constants of the trust rule. On a spheroid the volume error
+tracks the Munk moment error closely. A linear body has straight lines
+between its stations, so its mesh has the exact axial shape at any axial
+count: the volume error sees only the circumferential count, while the Munk
+moment error also falls with the axial count (most at a cylinder part with
+few rings). Its factor is therefore larger and conservative for a mesh with
+balanced counts. The tests in `tests/test_panel3d_body_mesh.py` check a
+spheroid of fineness 8: the default mesh keeps its Munk moment within 1 %
+of the exact Lamb value and its enclosed volume within 2 %, and the volume
+error falls over three meshes. `validation/panel3d_body_mesh.py` measures
+the spheroid range of the default mesh:
 
 :::{include} ../_measured.inc
 :start-after: <!-- body-mesh-default:start -->
 :end-before: <!-- body-mesh-default:end -->
+:::
+
+The numbers of the body trust rules come from the code:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-trust-rules:start -->
+:end-before: <!-- body-trust-rules:end -->
 :::
 
 The mesh-error study includes the bodies at every level with the counts of
@@ -580,11 +610,47 @@ drag comparison stays as the body pressure force check: a closed body
 without a wake has no pressure force in steady potential flow
 (d'Alembert's result), so a difference above the absolute floor comes
 from a blunt base or a sharp edge and gives the factor `mesh_resolution`
-with a body-specific warning. The rating comes from the body rules: the
-body mesh resolution factor `body_resolution`, the pressure force check
-and the panel validity rules `mesh_adequacy`. A body
-alone at any wing setting that does not change its body mesh keeps the
-same rating and notes. Every result with bodies adds the potential-flow
+with a body-specific warning and the advice to refine the body mesh. The
+rating comes from the body rules: the body mesh resolution factor
+`body_resolution`, the pressure force check, the blunt end factor
+`body_blunt_end`, the body incidence rule and the panel validity rules
+`mesh_adequacy`. A body alone at any wing setting that does not change its
+body mesh keeps the same rating and notes.
+
+Three owner rules act on every result with bodies (a body alone or a wing
+with bodies):
+
+* Blunt end. A body end with a positive section is blunt: the body mesh
+  closes it with a flat nose or base disk (the same end test as the mesh
+  builder). Real flow separates at a blunt end, and the potential-flow
+  pressure force on the disk and at its edge is not physical. In exact
+  potential flow the suction peak at the sharp edge cancels the stagnation
+  pressure of the disk; the panel solve does not resolve that peak, so
+  `CD_pressure`, `CL` and the moments include a spurious end force. The
+  result gets a warning and the penalty of the factor `body_blunt_end`,
+  which alone gives the rating LOW. This is an interim rule until a
+  base-separation model exists. The pressure force check reads the same
+  spurious force, so the two penalties do not add: `body_blunt_end` is its
+  penalty minus the `mesh_resolution` penalty, and at least 0.
+* Ground effect. A body in ground effect makes the result at most
+  MODERATE: the factor `ground_proximity` is at least the strong ground
+  effect penalty, and a note gives the measured ground suction error of
+  the default body mesh. `validation/panel3d_body_mesh.py --ground` solves a
+  spheroid alone (length 6 m, diameter 1 m) at two incidences and six gaps
+  with the body mesh counts 20, 28 and 40 and the default 32 x 32, and
+  compares the lift of the default mesh with the Richardson value of the
+  other three. The ground suction force of the default mesh is low; the
+  script checks the range in the note.
+* Incidence. The incidence of a body is the angle between its axis (nose to
+  tail) and the free stream, with alpha, beta and the body attitude. The
+  panel solve has no viscous cross-flow force: a real inclined body gets a
+  normal force from its separated cross flow that the potential-flow solve
+  does not give (Allen and Perkins 1951). The result gets a warning from
+  the first incidence limit; from the second the rating is one band lower,
+  and from the third it is also at most LOW. The score goes to the lower
+  limit of the band, and the factor `body_incidence` records the change.
+
+Every result with bodies adds the potential-flow
 limits note: the panel solve has no viscous cross-flow lift, its Munk
 moment is usually larger than the moment of a real body (afterbody
 separation), and a blunt base separates in real flow. The note also states
@@ -609,7 +675,11 @@ stated spread criterion and checks it:
 
 The script also prints whether the measured spread is in the LOW band of
 the error table; the rating is lowered one band below the threshold only
-when it is, and here it is not, so the note adds no penalty.
+when it is, and here it is not, so the note adds no penalty. The rule stays
+on the total lift. The body component loads change more with the mesh at
+small gaps than the totals do, so the note also says that they change most
+and gives the body Cm change between the two wing meshes at the smallest
+measured gaps (the script derives and checks this range).
 
 In ground effect the body panels get the same method-of-images system as
 the lifting surfaces. The clearance of a body above the pitched ground

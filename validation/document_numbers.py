@@ -447,6 +447,32 @@ def _body_gap_threshold() -> str:
     )
 
 
+def _body_trust_rules() -> str:
+    """Return the sentence of the body trust rule numbers [-] from the code constants."""
+    from ventorum.core import trust
+    from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS
+
+    factors = ", ".join(f"{profile} {value:.2f}" for profile, value in sorted(trust.PANEL3D_BODY_VOLUME_FACTOR.items()))
+    ground_lo, ground_hi = trust._PANEL3D_BODY_GROUND_BIAS_PERCENT
+    cm_lo, cm_hi = trust._PANEL3D_BODY_GAP_CM_PERCENT
+    warn, lower, low = trust.PANEL3D_BODY_INCIDENCE_DEG
+    return (
+        f"The body mesh settings refuse fewer than {BODY_MIN_N_RINGS} axial base intervals "
+        f"(`panel_body_n_rings`) and fewer than {BODY_MIN_N_CIRC} circumferential panels "
+        "(`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the "
+        f"volume factor of the body profile ({factors}) times the error of the enclosed volume of "
+        "the body mesh (validation/panel3d_body_mesh.py --volume-table). A body with a blunt end gets "
+        f"the penalty {trust.PANEL3D_PENALTY_BODY_BLUNT_END:.2f} (factor `body_blunt_end`). A body in "
+        f"ground effect gets at least the ground penalty {trust.PANEL3D_PENALTY_BODY_GROUND:.2f} and "
+        f"the note that the ground suction force of the default body mesh was {ground_lo} to "
+        f"{ground_hi} % low on the measured cases (validation/panel3d_body_mesh.py --ground). A body "
+        f"at an incidence of {warn:.1f} deg or more gets a warning; from {lower:.1f} deg the rating "
+        f"is one band lower, and from {low:.1f} deg it is also at most LOW. At the smallest measured "
+        f"wing-body gaps the body Cm changed by {cm_lo} to {cm_hi} % between two wing meshes "
+        "(validation/panel3d_body_gap.py)."
+    )
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     return {
@@ -459,6 +485,7 @@ def measurements() -> dict[str, str]:
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),
         "body-mesh-default": _body_mesh_default(),
+        "body-trust-rules": _body_trust_rules(),
     }
 
 
