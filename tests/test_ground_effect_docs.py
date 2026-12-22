@@ -1,5 +1,6 @@
 """Checks of the text about section thickness near the ground in the documentation."""
 
+import re
 from pathlib import Path
 
 from ventorum.core import trust
@@ -45,6 +46,21 @@ def test_measured_lift_loss_has_its_source():
     assert "(https://ntrs.nasa.gov/citations/19830001746), NASA TP-2068, 1982" in references
     for doc in (spread.__doc__, solver.__doc__):
         assert "Kjelgaard" in doc and "NASA TP-2068" in " ".join(doc.split())
+
+
+def test_no_solver_is_the_truth_near_the_ground():
+    """The measured lift of a thick wing is between the two inviscid solvers. The page says this in words."""
+    text = _section("user/ground_effect.md", HEADING)
+    measured = text.split("Both solvers are inviscid.", 1)[1].split("To add the 2D thickness", 1)[0]
+    assert "Neither solver gives the true lift near the ground." in measured
+    assert "the measured lift is between the results of the two solvers" in measured
+    assert "The vortex lattice misses the lift loss. The inviscid 3D panel method overstates it." in measured
+    assert "Neither solver models the viscous flow in the gap." in measured
+    assert "(Kjelgaard and Paulson, 1981; Paulson and Kjelgaard, 1982)" in measured
+    # A measured number would need a script and reference data.
+    assert not re.search(r"\d\.\d|\d %|\d deg", measured)
+    references = _section("user/ground_effect.md", "## References")
+    assert "(https://ntrs.nasa.gov/citations/19810023576), NASA TM-80199, 1981" in references
 
 
 def test_user_page_defines_both_heights():

@@ -33,7 +33,8 @@ for a thicker section:
   Aeronautical Journal 100, 1996, pp. 65-74.
 
 Both methods are inviscid. The script compares two models. It does not
-compare a model with a measurement.
+compare a model with a measurement. Neither method models the viscous flow in
+the gap, so neither gives the true lift near the ground.
 
 Case, reference point and height definitions
 --------------------------------------------
