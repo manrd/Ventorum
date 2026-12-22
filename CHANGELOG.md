@@ -233,6 +233,23 @@ a minor version can change a public interface.
 
 ### Added
 
+- 3D panel body trust rules, body mesh counts and a small wing-body gap note.
+  `SolverSettings.panel_body_n_rings` and
+  `SolverSettings.panel_body_n_circ` set the body surface mesh counts; `None`
+  keeps the default 32 x 32 mesh, whose loads stay bit-identical. The
+  2000-panel body cap stays, and its refusal message names both settings and
+  gives an example count that fits. A body-only 3D panel result gets the body
+  mesh resolution rule, the panel validity rule and the closed-body pressure
+  force check (a closed body without a wake has no pressure force in steady
+  potential flow; a blunt base or a sharp edge gives a spurious force)
+  instead of the wing rules, so its rating does not depend on wing settings
+  that do not change its body mesh. In ground effect the ground proximity
+  rule of a body uses its largest diameter. Every result with bodies adds a
+  potential-flow limits note (no viscous cross-flow lift, Munk moment usually
+  larger than the moment of a real body, blunt base separation, and the
+  spurious force of a blunt base or sharp edge). A wing-body gap below the
+  measured small-gap threshold gets a trust note that the result depends on
+  the mesh at this gap, without a penalty.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
