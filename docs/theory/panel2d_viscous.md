@@ -928,7 +928,8 @@ from the other start route that it has:
   angle: the solver solves a seed angle cold, then warm starts the angle.
   The seed angles are those of `TWO_SOLUTION_SEED_STEPS` below the angle
   (1, 2, 3 and 4 deg, with the 0 deg seed for small positive angles) and
-  the previous converged angle of a sweep, nearest first. The seed
+  the previous converged angle of a sweep, nearest first. The seeds of a
+  negative angle also lie below it, so farther from 0 deg. The seed
   distance changes the branch that the warm start reaches: on a closed
   NACA 4412 (160 panels, Re 1e6, 8 deg) the 1 deg seed keeps the cold
   solution and the 2 deg seed reaches the sweep solution; at 240 panels
@@ -949,7 +950,7 @@ on every entry point: `solve_viscous`, `solve_viscous_batch` (the field of
 agent airfoil polar tool. With False, a closed sharp edge gets no check,
 and the reason of each converged angle ends with "not checked for a second
 converged solution". A Newton tolerance above `TWO_SOLUTION_TOL / 100`
-also refuses the check and adds the tolerance note above. An open or
+also refuses the check and adds the tolerance note below. An open or
 blunt edge is never checked, so it never gets that note. The final row of
 `solve_viscous_flapped` from the deflection continuation is checked on
 the target section with the warm seeds, and its flag names the start
@@ -1117,12 +1118,15 @@ interpolation reads (a corner with zero weight does not count), and
 `to_npz` and `from_npz` keep the rating (an older file without it reads
 None).
 
-The check finds a second solution only when the tried route reaches it.
-It cannot prove that a solution is unique. On a measurement matrix (three
-sections, 160 and 240 panels, Re 5e5, 1e6 and 3e6, 0 to 12 deg, 43
-converged rows with a known second solution per entry) the float64 results
-are in the first table (measured on 2026-12-21). The 1 to 4 deg window is
-the implemented setting.
+The check finds a second solution only when the tried route reaches it. It
+cannot prove that a solution is unique. The tables below give its miss rate
+on a measurement matrix (three sections, 160 and 240 panels, Re 5e5, 1e6
+and 3e6, 0 to 12 deg). The matrix has 43 converged rows with a known second
+solution per entry.
+
+The first table holds the float64 results (measured on 2026-12-21). The
+measurement solved every route once, and the counts follow from the route
+order of the check. The 1 to 4 deg window is the implemented setting.
 
 | Stage | Window (deg) | Converged rows | Flagged | Genuine pairs | Missed pairs | Miss rate (pairs) | Miss rate (rows) | Check+opened iterations: mean / median / max | Newton solves: mean / median / max |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1133,22 +1137,32 @@ the implemented setting.
 | Single | 3 | 119 | 41 | 43 | 3 | 7.0% | 2.5% | 193 / 187 / 491 | 9.30 / 9.0 / 23 |
 | Single | 4 | 119 | 43 | 43 | 1 | 2.3% | 0.8% | 235 / 244 / 491 | 10.95 / 12.0 / 23 |
 
-The same sweep and single-angle entries in float32 (the opt-in precision
-of the batched solver, on the CUDA GPU in float32 with the tolerance floor)
-with the 1 to 4 deg window give the second table (measured on 2026-12-21).
-In float32 26 sweep and 30 single known-pair rows converge
-and 17 and 13 do not converge. In each table "Genuine pairs"
-counts the converged known-pair rows and the miss rates use that count and
-the converged rows. In float32 the primary solution can follow another
-branch: 2 sweep rows and 5 single rows follow another branch and lose
-a flag that float64 gives. On the rows that keep the same branch, the largest
-change against float64 is 2.15e-5 in Cl (sweep) and 1.26e-4 in Cl (single).
-No solver forces float64.
+The known pairs are not all pairs of the matrix, so the miss rates are
+lower bounds.
+
+The same entries in float32 (the opt-in precision of the batched solver, on
+the CUDA GPU with the tolerance floor) give the second table (measured on
+2026-12-22). 26 sweep and 30 single known-pair rows converge, and 17 and 13
+do not converge. In each table "Genuine pairs" counts the converged
+known-pair rows, and the miss rates use that count and the converged rows.
+In float32 the primary solution can follow another branch: 1 sweep and 2
+single rows follow another branch and lose a flag that float64 gives. On
+the rows that keep the same branch, the largest change against float64 is
+2.15e-5 in Cl (sweep) and 1.26e-4 in Cl (single).
 
 | Stage | Window (deg) | Converged rows | Flagged | Genuine pairs | Missed pairs | Miss rate (pairs) | Miss rate (rows) | Check+opened iterations: mean / median / max | Newton solves: mean / median / max |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Sweep | 1 to 4 | 85 | 20 | 26 | 8 | 30.8% | 9.4% | 318 / 264 / 1000 | 13.06 / 12.0 / 35 |
-| Single | 1 to 4 | 90 | 17 | 30 | 13 | 43.3% | 14.4% | 279 / 292 / 705 | 11.13 / 12.0 / 27 |
+| Sweep | 1 to 4 | 85 | 26 | 26 | 4 | 15.4% | 4.7% | 313 / 264 / 976 | 13.18 / 12.0 / 38 |
+| Single | 1 to 4 | 90 | 26 | 30 | 5 | 16.7% | 5.6% | 291 / 275 / 873 | 12.04 / 12.0 / 32 |
+
+The two float32 limits come from the routes of this matrix (CPU, float32,
+170 converged rows, measured on 2026-12-22). Two solves of one solution
+differed by at most 9.5e-5, and by at most 1.3e-5 after the second solve of
+a stalled route. Two solutions differed by at least 8.7e-4. The limits 2e-4
+and 6e-4 lie between these values. Each of the 57 float32 flags of these
+rows is a pair of solutions of the float64 equations: a float64 Newton
+solve at a tolerance of 1e-11 converges from both states and changes their
+loads by at most 2.1e-4.
 
 ### The hysteresis option
 

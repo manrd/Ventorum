@@ -2200,7 +2200,7 @@ def two_solution_tolerance(dtype=None) -> float:
     than 1e-4: measured 1.2e-4 in Cl on closed NACA 0012 (160 panels, Re
     5e5, 8 deg). The limit in float32 is 100 times this floor (2e-4). A
     smaller spread counts as the same solution, and the check goes on with
-    the next route. A route that stalls above the floor has a larger
+    the next route. A route that stalls near the floor has a larger
     tolerance and a larger limit by the same factor (see
     :func:`_solve_stalled_route`).
 
@@ -2685,8 +2685,8 @@ def _stalled_in_float32(result, bk) -> bool:
     solution to the round-off of float32, but it does not meet the stop
     tests. The check uses it as a start value, because a start value need
     not meet them, and solves a stalled route on (see
-    :func:`_solve_stalled_route`). A float64 solve never stalls so: its
-    round-off is far below the tolerance.
+    :func:`_solve_stalled_route`). In float64 the round-off is far below the
+    tolerance, so a solve that stops above the tolerance is not such a stall.
 
     Parameters
     ----------

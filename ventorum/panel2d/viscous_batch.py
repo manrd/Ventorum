@@ -144,7 +144,9 @@ class ViscousCase:
         of a closed sharp trailing edge. False skips it and the reason of
         each converged angle of such an edge ends with "not checked for a
         second converged solution". See
-        :func:`ventorum.panel2d.viscous.solve_viscous`.
+        :func:`ventorum.panel2d.viscous.solve_viscous`. In float32 the
+        comparison limit is larger than in float64 (see
+        :func:`ventorum.panel2d.viscous.two_solution_tolerance`).
     """
 
     coordinates: np.ndarray
