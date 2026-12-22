@@ -1012,6 +1012,8 @@ def test_body_mesh_resolution_setting_is_in_the_geometry_cache_key():
 @pytest.mark.parametrize(("field", "value"), [
     ("panel_body_n_rings", 0),
     ("panel_body_n_rings", -1),
+    ("panel_body_n_rings", 1),
+    ("panel_body_n_rings", 2),
     ("panel_body_n_circ", 2),
 ])
 def test_body_mesh_resolution_setting_rejects_invalid_counts(field, value):
@@ -1020,6 +1022,19 @@ def test_body_mesh_resolution_setting_rejects_invalid_counts(field, value):
     settings = SolverSettings(solver_type="panel3d", **{field: value})
     with pytest.raises(InputError, match=field):
         vt.analyze(ac, condition=_condition(), settings=settings)
+
+
+def test_body_mesh_resolution_setting_rejects_an_odd_count_for_the_half_mesh():
+    """An odd circumferential count on the half body mesh raises InputError, not a bare ValueError."""
+    ac = _aircraft([], [_body()], **_body_references())
+    settings = SolverSettings(solver_type="panel3d", panel_body_n_circ=31)
+    with pytest.raises(InputError, match="panel_body_n_circ"):
+        vt.analyze(ac, condition=_condition(), settings=settings)
+    # The same odd count is valid on the full mesh (sideslip uses the full mesh).
+    full = vt.analyze(ac, condition=_condition(beta=math.radians(3.0)),
+                      settings=SolverSettings(solver_type="panel3d", panel_body_n_circ=31))
+    assert full.details["mesh"].half is False
+    assert full.details["mesh_stats"]["body_meshes"][0]["n_circ"] == 31
 
 
 # --------------------------------------------------------------------------

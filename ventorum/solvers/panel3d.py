@@ -1443,6 +1443,13 @@ def _build_geometry(
     body_entries = []
     from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
 
+    if bodies and use_half and body_n_circ is not None and int(body_n_circ) % 2:
+        raise InputError(
+            f"panel_body_n_circ={int(body_n_circ)} must be even for a half body mesh "
+            "(use_symmetry with a symmetric body and flow). Use an even count, or "
+            "use_symmetry=False for the full mesh."
+        )
+
     for b_idx, body in enumerate(bodies):
         body_kwargs = {}
         if body_n_rings is not None:

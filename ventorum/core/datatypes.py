@@ -1800,7 +1800,8 @@ class SolverSettings:
         Axial base intervals of the body surface mesh [-] of the 3D panel
         solver (the ``n_rings`` argument of
         :func:`ventorum.panel3d.body_mesh.mesh_body`). None (default) keeps
-        the default count of 32 intervals. A count below the default gives
+        the default count of 32 intervals; the count must be at least 3.
+        A count below the default gives
         the coarse body mesh trust warning and the ``body_resolution``
         penalty. A body mesh above the 2000-panel body cap is refused; the
         message gives a setting that fits. The other solvers ignore it.

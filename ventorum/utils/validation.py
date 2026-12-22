@@ -1142,7 +1142,7 @@ def _validate_solver_settings(ss: SolverSettings, *, panel_surfaces: Sequence[Li
         ss.min_panels = _check_int("min_panels", min_panels)
         if ss.min_panels < 1:
             raise InputError(f"min_panels={ss.min_panels} must be a positive integer.")
-    for name, minimum in (("panel_body_n_rings", 1), ("panel_body_n_circ", 3)):
+    for name, minimum in (("panel_body_n_rings", 3), ("panel_body_n_circ", 3)):
         value = getattr(ss, name, None)
         if value is not None:
             count = _check_int(name, value)
