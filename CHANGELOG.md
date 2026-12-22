@@ -795,6 +795,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The V1 viscous coupling of a vortex lattice with fixed control points no
+  longer refuses a wing airfoil table with a falling lift curve. The
+  coupling takes the lift law from the section polar, not from the section
+  lift slope of the wing airfoil. The loads still computed the section slope
+  rows of the inviscid solve, which need a positive slope, and did not use
+  them. The change applies to the solve on the CPU and on the GPU, to the
+  hinge moments of its result and to its adjoint gradients. The inviscid solve
+  uses the rows and still refuses such a table. All other results are
+  bit-identical.
 - The adjoint gradients of the 3D panel solver on a half mesh give the
   right lateral derivatives where the perturbed production solve needs
   the full mesh: beta in ground effect, and the roll and yaw rates p and

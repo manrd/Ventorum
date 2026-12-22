@@ -1135,14 +1135,68 @@ def test_wing_airfoil_without_a_positive_slope_is_not_refused_with_fixed_points(
         assert slopes[1][name]["alpha"] == pytest.approx(slopes[0][name]["alpha"], rel=1e-11), name
 
 
-def test_inviscid_fixed_points_still_refuse_an_airfoil_without_a_positive_slope() -> None:
-    """The inviscid solve uses the section slope rows, so it still needs a positive section slope."""
-    from ventorum.core.errors import ValidityError
+@pytest.mark.gpu
+@pytest.mark.parametrize("h", [None, 1.0], ids=["free_air", "ground"])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_gpu_wing_airfoil_without_a_positive_slope_is_not_refused_with_fixed_points(
+        precision: str, h: float | None) -> None:
+    """The GPU path of the V1 coupling accepts the same wing airfoil as the CPU path.
+
+    The result equals the GPU result with a linear airfoil of the slope 5.5.
+    """
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=4, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0), h=h)
+    polar = slope_polar(5.1, -1.5)
+    kwargs = {"outputs": ("CL", "CD", "Cm"), "wrt": ("alpha",), "coupling": "v1", "polars": polar}
+    linear, falling = (gpu_gradient(precision, falling_lift_wing(a0), condition, settings, **kwargs)
+                       for a0 in (5.5, None))
+    assert falling.device == "cuda" and falling.precision_primal == precision
+    rtol = 1e-11 if precision == "float64" else 1e-5
+    for name in kwargs["outputs"]:
+        assert falling.values[name] == pytest.approx(linear.values[name], rel=rtol), name
+        assert falling.jacobian[name]["alpha"] == pytest.approx(linear.jacobian[name]["alpha"], rel=rtol), name
+
+
+def test_hinge_moment_of_a_v1_result_needs_no_positive_wing_slope() -> None:
+    """The hinge moment of a V1 result with fixed points does not need the section slope rows."""
+    from ventorum.aero.hinge import hinge_moments
+    from ventorum.core.datatypes import ControlSurface
 
     settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=4, fixed_control_points=True)
     condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
-    with pytest.raises(ValidityError, match="finite positive section lift slope"):
-        vt.analyze(Aircraft(surfaces=[falling_lift_wing(None)]), condition=condition, settings=settings)
+    found = []
+    for a0 in (5.5, None):
+        wing = falling_lift_wing(a0)
+        wing.controls = [ControlSurface(name="flap", eta_start=0.2, eta_end=0.6, hinge_x_c=0.75,
+                                        deflection=np.radians(5.0), symmetric=True)]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = solve_viscous(wing, condition, settings, slope_polar(5.1, -1.5), model="vlm", tol=1e-13)
+            found.append(hinge_moments(result))
+    assert len(found[0]) == len(found[1]) == 2
+    for linear, falling in zip(*found, strict=True):
+        assert linear.mode == falling.mode == "chordwise"
+        assert falling.H == pytest.approx(linear.H, rel=1e-11)
+        assert falling.Ch == pytest.approx(linear.Ch, rel=1e-11)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_inviscid_fixed_points_still_refuse_an_airfoil_without_a_positive_slope(device: str) -> None:
+    """The inviscid solve uses the section slope rows, so it still needs a positive section slope."""
+    from ventorum import gpu
+    from ventorum.core.errors import ValidityError
+
+    if device == "gpu" and not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    settings = VLMSettings(solver_type="vlm", n_panels=7, n_chord=4, fixed_control_points=True)
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    old = gpu.get_device()
+    try:
+        gpu.set_device(device)
+        with pytest.raises(ValidityError, match="finite positive section lift slope"):
+            vt.analyze(Aircraft(surfaces=[falling_lift_wing(None)]), condition=condition, settings=settings)
+    finally:
+        gpu.set_device(old)
 
 
 @pytest.mark.parametrize("h", [None, 1.0], ids=["free_air", "ground"])
