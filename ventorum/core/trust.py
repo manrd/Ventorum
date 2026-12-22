@@ -283,13 +283,14 @@ PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 PANEL3D_BODY_VOLUME_FACTOR = types.MappingProxyType({"linear": 3.3, "spheroid": 1.25})
 
 #: Penalty [-] of the factor ``body_blunt_end`` of a 3D panel result with a
-#: body that has a blunt end (an end with a positive section, which the body
-#: mesh closes with a flat nose or base disk). Real flow separates at a blunt
-#: end, and the potential-flow pressure force on the disk and at its edge is
-#: not physical: exact potential flow has a suction peak at the sharp edge
-#: that the panel solve does not resolve. An owner rule until a
-#: base-separation model exists (a cap rule, not calibrated): alone it gives
-#: the rating LOW. The near-field pressure drag check of the same result
+#: body alone that has a blunt end (an end with a positive section, which the
+#: body mesh closes with a flat nose or base disk; with a lifting surface the
+#: solver refuses such a body). The panel solve gives attached potential flow
+#: at the end, while real flow separates there, and the pressure force on the
+#: disk and at its edge is not physical: exact attached flow has a singular
+#: suction at the sharp rim that the base rings of the mesh resolve only
+#: slowly. An owner rule until a base-separation model exists (a cap rule,
+#: not calibrated): alone it gives the rating LOW. The near-field pressure drag check of the same result
 #: (factor ``mesh_resolution``) reads the same spurious base force, so the
 #: two penalties do not add: ``body_blunt_end`` is this value minus the
 #: ``mesh_resolution`` penalty, and at least 0.
