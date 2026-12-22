@@ -171,3 +171,51 @@ def test_tenuon_float32_lattice_uses_the_fallback(tenuon_gpu):
     for r in new:
         assert r.details["dispatch"]["backends"] == expected
     _assert_close(ref, new, TOL["float32"])
+
+
+@pytest.mark.gpu
+def test_dense_solve_record_names_tenuon_when_its_lu_solved_the_newton_steps(tenuon_gpu, monkeypatch):
+    """The record names the dense solver that ran: Tenuon DenseLU for the Newton steps, PyTorch otherwise."""
+    from ventorum.gpu import linalg_tenuon
+
+    calls = []
+    real = linalg_tenuon.solve
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(linalg_tenuon, "solve", counted)
+    ac = _aircraft(False)
+    alphas = np.radians([2.0, 6.0])
+    solvers = {"nonlinear": vt.NonlinearLLTSolver, "linear": vt.LinearLLTSolver}
+    for selection in ("tenuon", "auto"):
+        gpu.set_kernel_backend(selection)
+        for solver_type, solver in solvers.items():
+            for precision in ("float64", "float32"):
+                calls.clear()
+                st = vt.SolverSettings(solver_type=solver_type, n_panels=8)
+                res = _sweep(solver(), ac, st, alphas, "gpu", precision, None)
+                ran = len(calls) > 0
+                # Newton steps use the Tenuon LU in both precisions; the small linear systems use PyTorch.
+                assert ran is (selection == "tenuon" and solver_type == "nonlinear"), (selection, solver_type, precision)
+                for r in res:
+                    assert r.details["device"] == "gpu"
+                    assert r.details["dispatch"]["backends"]["dense_solve"] == ("tenuon" if ran else "torch")
+
+
+def test_dense_solve_marks_of_parallel_threads_do_not_mix():
+    """A Tenuon dense solve in one thread does not mark the solve of another thread."""
+    import threading
+
+    pytest.importorskip("torch")
+    from ventorum.gpu import linalg_tenuon
+
+    linalg_tenuon.reset_solve_run()
+    other = threading.Thread(target=linalg_tenuon._note_solve)
+    other.start()
+    other.join()
+    assert linalg_tenuon.consume_solve_run() is False
+    linalg_tenuon._note_solve()
+    assert linalg_tenuon.consume_solve_run() is True
+    assert linalg_tenuon.consume_solve_run() is False

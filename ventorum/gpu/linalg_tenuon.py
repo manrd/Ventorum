@@ -18,6 +18,8 @@ Tenuon.
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import torch
 
@@ -27,14 +29,37 @@ MIXED_MIN_SIZE = 256
 __all__ = [
     "TenuonFactor",
     "MIXED_MIN_SIZE",
+    "consume_solve_run",
     "factorize",
     "factor_bytes",
     "f_order_copy",
     "is_factor",
     "ready",
+    "reset_solve_run",
     "solve",
     "solve_like",
 ]
+
+# Tenuon solves since the last reset, per thread: the marks of GPU solves in
+# parallel threads do not mix.
+_run_state = threading.local()
+
+
+def _note_solve() -> None:
+    """Record that one Tenuon dense solve ran in this thread."""
+    _run_state.count = int(getattr(_run_state, "count", 0)) + 1
+
+
+def reset_solve_run() -> None:
+    """Forget the Tenuon dense solves of earlier GPU solves in this thread."""
+    _run_state.count = 0
+
+
+def consume_solve_run() -> bool:
+    """Return True when a Tenuon dense solve ran in this thread since the reset, and reset the mark."""
+    used = int(getattr(_run_state, "count", 0)) > 0
+    _run_state.count = 0
+    return used
 
 
 class TenuonFactor:
@@ -246,6 +271,7 @@ def solve(factor: TenuonFactor, rhs: torch.Tensor, *, stream=None) -> torch.Tens
     if stream is None:
         stream = torch.cuda.current_stream(factor.device)
     factor.lu.solve(work, stream=_tenuon_stream(stream))
+    _note_solve()
     factor.last_refinement_iterations = int(getattr(factor.lu, "last_refinement_iterations", 0))
     factor.refinement_fallback = bool(getattr(factor.lu, "refinement_fallback", False))
     return work.squeeze(-1) if squeeze else work

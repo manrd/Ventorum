@@ -301,21 +301,24 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
                 return (None, "continuation needs the cases in order: the CPU path") if return_reason else None
             solved = []
             from ventorum.gpu import bodies as gpu_bodies
+            from ventorum.gpu import linalg_tenuon
 
             for idx in groups.values():
                 gpu_bodies.reset_tenuon_line_run()
+                linalg_tenuon.reset_solve_run()
                 sub, group_reason = _solve_group(solver, lattice, [conditions[k] for k in idx], [setups[k] for k in idx], settings,
                                                  S_ref, b_ref, c_ref, ref_point, continuation, gamma0, precision, use_sym)
                 if sub is None:
                     return (None, group_reason) if return_reason else None
-                solved.append((idx, sub, gpu_bodies.consume_tenuon_line_run()))
+                solved.append((idx, sub, gpu_bodies.consume_tenuon_line_run(), linalg_tenuon.consume_solve_run()))
             share = (time.perf_counter() - t0) / K
             out: list = [None] * K
             reason = _dispatch_reason(use_gpu_reason if gpu.get_device() == "auto" else "device setting is gpu")
-            for idx, (arrays, infos, umap, cpu_cases), bodies_tenuon in solved:
+            for idx, (arrays, infos, umap, cpu_cases), bodies_tenuon, dense_tenuon in solved:
                 res = _results(solver, lattice, [conditions[k] for k in idx], arrays, [setups[k] for k in idx], umap, b_ref,
                                c_ref, main_surface, t0, share, precision, infos=infos, ref_point=ref_point, S_ref=S_ref,
-                               dispatch_reason=reason, cpu_cases=cpu_cases, bodies_tenuon=bodies_tenuon)
+                               dispatch_reason=reason, cpu_cases=cpu_cases, bodies_tenuon=bodies_tenuon,
+                               dense_tenuon=dense_tenuon)
                 for k, r in zip(idx, res):
                     out[k] = r
             memory.trim()
@@ -693,8 +696,9 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
 # backend placeholder: the dispatch record gives the backend of each step as
 # it ran (see ventorum.gpu.engine.step_backend): "tenuon" for the float64
 # lattice steps it covers, else "warp" or "torch". The loads and newton
-# entries name the backend that ran; "dense_solve" is the documented
-# placeholder with the value "torch".
+# entries name the backend that ran. "dense_solve" is "torch" here; the
+# record of a group gives "tenuon" when Tenuon DenseLU solved a system of
+# the group (see _results).
 GPU_BACKENDS = {
     "vlm": {"influence": "warp", "induced": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
     "linear": {"tensor": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
@@ -714,7 +718,7 @@ def _backends(name: str, precision: str | None = None, chains: bool = False) -> 
 def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_ref: float, c_ref: float,
              main_surface: int, t0: float, share: float, precision: str, infos: list | None = None,
              ref_point=None, S_ref: float | None = None, dispatch_reason: str = "device setting is gpu",
-             cpu_cases: dict | None = None, bodies_tenuon: bool = False) -> list:
+             cpu_cases: dict | None = None, bodies_tenuon: bool = False, dense_tenuon: bool = False) -> list:
     """Return the result objects of a GPU batch (the loads objects and the CPU result builder).
 
     The far-field lateral diagnostics (``CY_farfield``, ``Cn_trefftz``) are
@@ -729,6 +733,10 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
     case gets that record and no ``details["device"]`` and
     ``details["precision"]`` (the convention of a CPU result: device cpu,
     float64; its loads are computed on the GPU in float64).
+    *bodies_tenuon* and *dense_tenuon* are True when the Tenuon body line
+    kernel and the Tenuon ``DenseLU`` ran for the group; the ``backends`` of
+    the record then name ``"tenuon"`` for ``"bodies"`` and
+    ``"dense_solve"``.
     """
     from ventorum.aero.loads import loads_result, strip_onset_speed, trefftz_lateral_batch
     from ventorum.aero.system import has_rates
@@ -748,6 +756,8 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
         "profile": prof is not None,
         "reason": dispatch_reason,
     }
+    if dense_tenuon:
+        dispatch["backends"]["dense_solve"] = "tenuon"
     totals = arrays["totals"].tolist()
     if "body_loads" in arrays:
         from ventorum.bodies.aerodynamics import BodyLoads

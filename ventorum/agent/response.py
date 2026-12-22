@@ -394,9 +394,10 @@ def dispatch_payload(res: Any | None) -> dict[str, Any] | None:
     ``"influence"``, ``"induced"``, ``"trefftz"``), and integer
     ``threads`` and ``workers`` with their ``plan_source``. A GPU record has
     ``device`` ``"gpu"``, the GPU precision, ``backends`` with the kernel
-    groups that ran on the GPU for the solver family (``"warp"``) and
-    ``"dense_solve": "torch"``, and None for ``threads``, ``workers`` and
-    ``plan_source`` (the CPU thread plan does not apply).
+    groups that ran on the GPU for the solver family (``"warp"``, ``"torch"``
+    or ``"tenuon"``) and ``"dense_solve"`` (``"torch"``, or ``"tenuon"`` when
+    Tenuon ``DenseLU`` solved a dense system), and None for ``threads``,
+    ``workers`` and ``plan_source`` (the CPU thread plan does not apply).
     """
     target = res
     if target is not None and not hasattr(target, "details") and hasattr(target, "solver_result"):

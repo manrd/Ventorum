@@ -89,7 +89,7 @@ def test_tenuon_dense_solve_documentation_matches_the_code():
     assert "Newton step solves" in pl12 and "large float32 direct solves" in pl12
     assert "Tenuon DenseLU" in pl12
     arch = " ".join(_page("design/performance_architecture").split())
-    assert "`dense_solve` is the documented placeholder" in arch
+    assert '`"dense_solve"` names the solver of the dense systems' in arch
     assert "Tenuon `DenseLU`" in arch
 
 
