@@ -297,16 +297,57 @@ _PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25
 #: ``mesh_resolution`` penalty, and at least 0.
 _PANEL3D_PENALTY_BODY_BLUNT_END = 0.40
 
-#: Trust warning of a body with a blunt end [-]. The placeholders take the
-#: body names and their blunt ends. The base pressure coefficient of a real
-#: separated base is from the empirical relation of Hoerner (1965),
-#: Fluid-Dynamic Drag, as given by Diebler and Smith (2002), NASA/TM-2002-210737.
-_PANEL3D_BODY_BLUNT_END_WARNING = (
-    "Blunt body end: {parts}. The panel solve gives attached potential flow at a blunt end (a flat nose "
-    "or base disk), so no base drag and no base lift. A real base separates: its base pressure "
-    "coefficient is about -0.1 for small bodies (Hoerner). The pressure force on the disk and at its "
-    "sharp rim is not physical. The rating is at most LOW until a base-separation model exists."
+#: Text of the blunt body end warning for a base disk (a blunt tail) [-].
+#: The base pressure coefficient of a real separated base is from the
+#: empirical relation of Hoerner (1965), Fluid-Dynamic Drag, as given by
+#: Diebler and Smith (2002), NASA/TM-2002-210737. It applies to a base only.
+_PANEL3D_BODY_BLUNT_BASE_TEXT = (
+    "The panel solve gives attached potential flow at a base disk, so no base drag and no base lift. "
+    "A real base separates: its base pressure coefficient is about -0.1 for small bodies (Hoerner)."
 )
+
+#: Text of the blunt body end warning for a flat nose disk (a blunt nose)
+#: [-]. A real flow separates at the sharp rim of the flat face and
+#: reattaches on the body side behind it: L. W. Sigurdson (1986), The
+#: Structure and Control of a Turbulent Reattaching Flow, PhD thesis,
+#: California Institute of Technology, doi:10.7907/prfm-x404 (the
+#: separation bubble behind the sharp-edged blunt face of a circular
+#: cylinder in axial flow).
+_PANEL3D_BODY_FLAT_NOSE_TEXT = (
+    "The panel solve gives attached potential flow at a flat nose: the result includes the "
+    "attached-flow pressure on the nose disk (stagnation at its centre and suction toward its sharp "
+    "rim, which the mesh resolves only in part). A real flow separates at the sharp rim of a flat nose "
+    "and reattaches on the body side behind it (a separation bubble; Sigurdson 1986). The panel solve "
+    "has no separation model, so the result does not include this bubble, its pressure change on the "
+    "body side or its drag."
+)
+
+#: End of the blunt end warning for each set of blunt ends [-]: the model
+#: that the rating waits for.
+_PANEL3D_BODY_BLUNT_END_MODEL = _MappingProxyType({
+    ("tail",): "until a base-separation model exists",
+    ("nose",): "until a separation model of a flat nose exists",
+    ("nose", "tail"): "until separation models of a flat nose and of a base exist",
+})
+
+
+def _blunt_end_warning(parts: str, ends) -> str:
+    """Return the blunt body end warning [-] for the body names *parts* and the blunt *ends*.
+
+    A flat nose and a base disk get their own text: the base pressure of a
+    real separated base applies to a base only.
+    """
+    key = tuple(end for end in ("nose", "tail") if end in set(ends))
+    texts = [f"Blunt body end: {parts}."]
+    if "nose" in key:
+        texts.append(_PANEL3D_BODY_FLAT_NOSE_TEXT)
+    if "tail" in key:
+        texts.append(_PANEL3D_BODY_BLUNT_BASE_TEXT)
+    texts.append(
+        "The pressure force on the disk and at its sharp rim is not physical. The rating is at most LOW "
+        f"{_PANEL3D_BODY_BLUNT_END_MODEL[key]}."
+    )
+    return " ".join(texts)
 
 #: Smallest penalty [-] of the factor ``ground_proximity`` of a 3D panel
 #: result of a body alone in ground effect (owner rule: such a result is at
@@ -1940,7 +1981,8 @@ def panel3d_body_checks(
       penalty :data:`PANEL3D_PENALTY_BODY_RESOLUTION`.
     * ``blunt_ends`` of each entry: the ends ("nose", "tail") that the body
       mesh closes with a flat disk. A body with a blunt end gets a warning
-      and the penalty factor ``body_blunt_end``
+      (a flat nose and a base disk each get their own text) and the penalty
+      factor ``body_blunt_end``
       (``_PANEL3D_PENALTY_BODY_BLUNT_END``, an interim owner rule until a
       base-separation model exists).
     * ``n_panels_total``: solved panels of the configuration [-]. Above
@@ -2023,7 +2065,7 @@ def panel3d_body_checks(
         blunt = [(name, ends) for name, ends in blunt if ends]
         if blunt:
             parts = "; ".join(f"body {name!r} has a blunt {' and a blunt '.join(ends)}" for name, ends in blunt)
-            warnings.append(_PANEL3D_BODY_BLUNT_END_WARNING.format(parts=parts))
+            warnings.append(_blunt_end_warning(parts, [end for _, ends in blunt for end in ends]))
             recommendations.append(
                 "To check the loads, solve the body with a pointed or rounded end in place of each "
                 "blunt end and compare."

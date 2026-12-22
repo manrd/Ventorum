@@ -254,9 +254,10 @@ a minor version can change a public interface.
   least 8, half the axial count by default) in place of one fan of
   triangles, which kept the stagnation pressure and gave a false thrust of
   about q times the base area; pointed ends do not change. A body alone with
-  a blunt end gets a warning (attached potential flow: no base drag and no
-  base lift; a real base separates) and the factor `body_blunt_end`, so it
-  is rated LOW or below; a blunt body together with a lifting surface is
+  a blunt end gets a warning (attached potential flow; at a base: no base
+  drag and no base lift, and a real base separates; at a flat nose: a real
+  flow separates at the sharp rim and reattaches on the body side) and the
+  factor `body_blunt_end`, so it is rated LOW or below; a blunt body together with a lifting surface is
   refused with `InputError` (interim rules until a base-separation model
   exists). A body alone in ground effect is at most MODERATE, with a
   note of the measured ground suction error of the default body mesh. A body

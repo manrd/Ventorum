@@ -1283,6 +1283,47 @@ def test_blunt_end_rule_warns_and_keeps_the_rating_at_low_or_below():
     assert not any(msg.startswith("Blunt body end") for msg in warnings_list)
 
 
+def _blunt_nose_body() -> SlenderBody:
+    """Return the body with a flat nose disk and a conical tail (length 6 m, diameter 1 m)."""
+    return SlenderBody(name="BluntNose", x=[0.0, 5.0, 6.0], width=[1.0, 1.0, 0.0], height=[1.0, 1.0, 0.0])
+
+
+def test_blunt_end_warning_gives_a_flat_nose_its_own_text():
+    """A flat nose gets its own text; the base separation text with the Hoerner base pressure is for a base only."""
+    def warning(ends):
+        stats = {"body_meshes": [{"name": "Body", "n_rings": 32, "n_circ": 32, "blunt_ends": ends}]}
+        blunt = [msg for msg in panel3d_mesh_checks(stats)[1] if msg.startswith("Blunt body end")]
+        assert len(blunt) == 1
+        return blunt[0]
+
+    base_only = ("Hoerner", "base pressure coefficient", "-0.1", "no base drag", "base-separation model",
+                 "A real base separates")
+    nose_only = ("flat nose", "separates at the sharp rim", "reattaches on the body side", "separation bubble",
+                 "Sigurdson", "does not include")
+    nose = warning(["nose"])
+    assert "'Body' has a blunt nose" in nose and "at most LOW" in nose
+    assert all(phrase in nose for phrase in nose_only), nose
+    assert not any(phrase in nose for phrase in base_only), nose
+    tail = warning(["tail"])
+    assert all(phrase in tail for phrase in base_only), tail
+    assert not any(phrase in tail for phrase in nose_only[1:]), tail
+    both = warning(["nose", "tail"])
+    assert all(phrase in both for phrase in nose_only + base_only[:2]), both
+    # A flat-nose body alone gets the nose text from the solver.
+    ac = Aircraft(name="A", surfaces=[], bodies=[_blunt_nose_body()], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0,
+                  ref_point=np.array([3.0, 0.0, 0.0]))
+    trust = vt.analyze(ac, condition=_condition(), settings=_settings()).totals.trust
+    assert len(_blunt_warnings(trust)) == 1
+    assert "separates at the sharp rim" in _blunt_warnings(trust)[0]
+    assert "Hoerner" not in _blunt_warnings(trust)[0]
+    # A wing with a flat-nose body is refused with the nose reason, not the base reason.
+    with pytest.raises(InputError) as exc:
+        vt.analyze(_aircraft([_wing(z=1.5)], [_blunt_nose_body()]), condition=_condition(),
+                   settings=_settings(n_panels=8, n_chord=8))
+    assert "separates at the sharp rim" in str(exc.value)
+    assert "a real base separates" not in str(exc.value) and "no base drag" not in str(exc.value)
+
+
 @pytest.mark.parametrize(("name", "body", "ends"), [
     ("blunt_base", _blunt_base_body(), ["tail"]),
     ("blunt_nose", SlenderBody(name="BluntNose", x=[0.0, 5.0, 6.0], width=[1.0, 1.0, 0.0],
@@ -1309,15 +1350,15 @@ def test_body_alone_with_a_blunt_end_is_rated_low_or_below(name, body, ends):
 
 
 def test_wing_with_a_blunt_body_is_refused_and_pointed_body_has_no_blunt_rule():
-    """A wing with a blunt-end body is refused until a base-separation model exists; a pointed body solves."""
-    for body in (_blunt_base_body(),
-                 SlenderBody(name="BluntNose", x=[0.0, 5.0, 6.0], width=[1.0, 1.0, 0.0], height=[1.0, 1.0, 0.0])):
+    """A wing with a blunt-end body is refused until a separation model of the end exists; a pointed body solves."""
+    for body, model in ((_blunt_base_body(), "base-separation model"),
+                        (_blunt_nose_body(), "separation model of a flat nose")):
         with pytest.raises(InputError) as exc:
             vt.analyze(_aircraft([_wing(z=1.5)], [body]), condition=_condition(),
                        settings=_settings(n_panels=8, n_chord=8))
         message = str(exc.value)
         assert repr(body.name) in message and "blunt" in message
-        assert "lifting surface" in message and "base-separation model" in message
+        assert "lifting surface" in message and model in message
         assert "pointed or rounded end" in message
     pointed = vt.analyze(_aircraft([_wing(z=1.5)], [_body()]), condition=_condition(),
                          settings=_settings(n_panels=8, n_chord=8))

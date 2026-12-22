@@ -197,9 +197,13 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   with the axial count, so its factor is larger.
 * A blunt end (a flat nose or base disk) is closed by a base disk with
   rings clustered at the rim. The panel solve gives attached potential flow
-  there: no base drag and no base lift, while a real base separates (base
-  pressure coefficient about -0.1 for small bodies, Hoerner). A blunt body
-  alone is rated LOW or below, with a warning. A blunt body together with a
+  there. At a base: no base drag and no base lift, while a real base
+  separates (base pressure coefficient about -0.1 for small bodies,
+  Hoerner). At a flat nose: a real flow separates at the sharp rim and
+  reattaches on the body side behind it (a separation bubble, Sigurdson
+  1986); the result includes the attached-flow pressure on the nose disk
+  and not the bubble or its drag. A blunt body alone is rated LOW or
+  below, with a warning that gives the text of each end type. A blunt body together with a
   lifting surface is refused with `InputError`. Both are interim rules until
   a base-separation model exists. To check the loads, solve the body with a
   pointed or rounded end in place of each blunt end and compare.

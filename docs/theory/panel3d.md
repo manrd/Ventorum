@@ -622,18 +622,24 @@ bodies; a body with a blunt end is solved alone only):
 
 * Blunt end. A body end with a positive section is blunt: the body mesh
   closes it with a flat nose or base disk (the same end test as the mesh
-  builder). The panel solve gives attached potential flow at the end, so
-  no base drag and no base lift, while a real base separates (base
-  pressure coefficient about -0.1 for small bodies, from the empirical
-  relation of Hoerner 1965 as given by Diebler and Smith 2002). In exact
-  attached flow the suction at the sharp rim cancels the stagnation
-  pressure of the disk; the panel solve resolves that suction only slowly,
-  so `CD_pressure`, `CL` and the moments keep a spurious end force. A blunt
-  body alone gets a warning and the penalty of the factor `body_blunt_end`,
-  which alone gives the rating LOW. A blunt body together with a lifting
-  surface is refused with `InputError`: its base would also change the
-  moment of the configuration. Both are interim rules until a
-  base-separation model exists. The pressure force check reads the same
+  builder). The panel solve gives attached potential flow at the end. At
+  a base disk this gives no base drag and no base lift, while a real base
+  separates (base pressure coefficient about -0.1 for small bodies, from
+  the empirical relation of Hoerner 1965 as given by Diebler and Smith
+  2002). That base pressure applies to a base only. At a flat nose a real
+  flow separates at the sharp rim and reattaches on the body side behind
+  it (a separation bubble; Sigurdson 1986). The result includes the
+  attached-flow pressure on the nose disk and does not include the bubble,
+  its pressure change on the body side or its drag. The warning gives the
+  text of each end type. In exact attached flow the suction at the sharp
+  rim cancels the stagnation pressure of the disk; the panel solve
+  resolves that suction only slowly, so `CD_pressure`, `CL` and the
+  moments keep a spurious end force. A blunt body alone gets a warning and
+  the penalty of the factor `body_blunt_end`, which alone gives the rating
+  LOW. A blunt body together with a lifting surface is refused with
+  `InputError`: its end would also change the moment of the
+  configuration. Both are interim rules until a base-separation model
+  exists (and, for a flat nose, a separation model of the nose). The pressure force check reads the same
   spurious force, so the two penalties do not add: `body_blunt_end` is its
   penalty minus the `mesh_resolution` penalty, and at least 0.
 * Ground effect. A body alone in ground effect is at most MODERATE: the
@@ -1296,3 +1302,4 @@ The solve returns a standard `SolverResult`:
 15. Chouliaras, S. P., Kaklis, P. D., Kostas, K. V., Ginnis, A. I. and Politis, C. G., 2021, [An Isogeometric Boundary Element Method for 3D lifting flows using T-splines](https://doi.org/10.1016/j.cma.2020.113556), Computer Methods in Applied Mechanics and Engineering, Vol. 373, article 113556 (tip singularity, section 4.2 not verified).
 16. Hoerner, S. F., 1965, "Fluid-Dynamic Drag", published by the author (empirical base drag of bodies with a blunt base).
 17. Diebler, C. and Smith, M., 2002, [A Ground-Based Research Vehicle for Base Studies at Subsonic Speeds](https://ntrs.nasa.gov/citations/20030003914), NASA/TM-2002-210737 (Hoerner's base drag relations and their range).
+18. Sigurdson, L. W., 1986, [The Structure and Control of a Turbulent Reattaching Flow](https://doi.org/10.7907/prfm-x404), PhD thesis, California Institute of Technology (the separation bubble behind the sharp-edged blunt face of a circular cylinder in axial flow).
