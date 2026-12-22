@@ -308,8 +308,9 @@ _PANEL3D_BODY_BLUNT_END_WARNING = (
 )
 
 #: Smallest penalty [-] of the factor ``ground_proximity`` of a 3D panel
-#: result with a body in ground effect (owner rule: such a result is at most
-#: MODERATE). The value of the strong ground effect rule: alone it gives
+#: result of a body alone in ground effect (owner rule: such a result is at
+#: most MODERATE; a wing with bodies in ground effect gets the ground note
+#: only). The value of the strong ground effect rule: alone it gives
 #: MODERATE. The rule takes the larger of this value and the ground
 #: proximity penalty of the clearance, so the two do not add.
 _PANEL3D_PENALTY_BODY_GROUND = 0.20
@@ -321,14 +322,17 @@ _PANEL3D_PENALTY_BODY_GROUND = 0.20
 #: validation/panel3d_body_mesh.py --ground measures and checks it.
 _PANEL3D_BODY_GROUND_BIAS_PERCENT = (3, 5)
 
-#: Trust note of a 3D panel result with a body in ground effect [-].
+#: Trust note of a 3D panel result with a body in ground effect [-]. A body
+#: alone also gets ``_PANEL3D_BODY_GROUND_CAP_NOTE`` appended.
 _PANEL3D_BODY_GROUND_NOTE = (
     "Body in ground effect: the panel suction force of a body near the ground was "
     f"{_PANEL3D_BODY_GROUND_BIAS_PERCENT[0]} to {_PANEL3D_BODY_GROUND_BIAS_PERCENT[1]} % low with the "
     "default body mesh on the measured cases (a spheroid alone against a Richardson value; "
-    "validation/panel3d_body_mesh.py --ground). The rating of a result with a body in ground effect is "
-    "at most MODERATE."
+    "validation/panel3d_body_mesh.py --ground)."
 )
+
+#: End of the body ground note of a body alone in ground effect [-].
+_PANEL3D_BODY_GROUND_CAP_NOTE = " The rating of a body alone in ground effect is at most MODERATE."
 
 #: Body incidence limits [deg] of a 3D panel result with bodies. The
 #: incidence of a body is the angle between its axis (nose to tail) and the
@@ -4827,8 +4831,9 @@ def _evaluate_aerodynamic_trust_case(
 
     # 5. Ground proximity (stated in h/c): thickness and viscous effects (a cap) ----------
     # The discretization error of the gap is in the error model of the vortex lattice.
-    # A 3D panel result with a body in ground effect is at most MODERATE: the measured
-    # ground suction force of the default body mesh is low (owner rule).
+    # A 3D panel result of a body alone in ground effect is at most MODERATE: the measured
+    # ground suction force of the default body mesh is low (owner rule). A wing with
+    # bodies in ground effect gets the ground note without the cap.
     ground_pen = 0.0
     body_in_ground = (
         h_over_c is not None and solver in ("panel3d", "3dp")
@@ -4868,8 +4873,10 @@ def _evaluate_aerodynamic_trust_case(
                 f"than the ground gap (h_min/c_max={hc:.3f})."
             )
             recommendations.append("Increase n_chord so that c/n_chord < h_min.")
-    if body_in_ground:
+    if body_in_ground and body_only:
         ground_pen = max(ground_pen, _PANEL3D_PENALTY_BODY_GROUND)
+        warnings.append(_PANEL3D_BODY_GROUND_NOTE + _PANEL3D_BODY_GROUND_CAP_NOTE)
+    elif body_in_ground:
         warnings.append(_PANEL3D_BODY_GROUND_NOTE)
     penalties["ground_proximity"] = ground_pen
 

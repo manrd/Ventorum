@@ -1045,7 +1045,7 @@ def _body_ground_notes(trust) -> list[str]:
 
 
 def test_body_in_ground_effect_is_at_most_moderate_with_the_measured_ground_note():
-    """A body in ground effect gets the measured ground note and at least the MODERATE ground penalty."""
+    """A body alone in ground effect is at most MODERATE; a wing with a body gets the ground note only."""
     from ventorum.core.trust import _PANEL3D_BODY_GROUND_BIAS_PERCENT, _PANEL3D_PENALTY_BODY_GROUND
 
     assert 1.0 - _PANEL3D_PENALTY_BODY_GROUND < 0.85
@@ -1067,9 +1067,13 @@ def test_body_in_ground_effect_is_at_most_moderate_with_the_measured_ground_note
     assert free.totals.trust.rating == "HIGH"
     both = vt.analyze(_aircraft([_wing(z=2.0)], [_body()]), condition=_condition(h=1.5),
                       settings=_settings(n_panels=8, n_chord=8))
-    assert len(_body_ground_notes(both.totals.trust)) == 1
-    assert both.totals.trust.factors["ground_proximity"] >= _PANEL3D_PENALTY_BODY_GROUND
-    assert both.totals.trust.rating != "HIGH"
+    both_notes = _body_ground_notes(both.totals.trust)
+    assert len(both_notes) == 1
+    assert f"{lo} to {hi} % low" in both_notes[0]
+    assert "at most MODERATE" not in both_notes[0]
+    # No body ground cap with a wing: the clearance (h_min / c_max >= 0.3 here) gives no ground penalty.
+    assert both.details["h_min"] / 1.0 >= 0.3
+    assert both.totals.trust.factors["ground_proximity"] == pytest.approx(0.0)
     wing = vt.analyze(_aircraft([_wing(z=2.0)], []), condition=_condition(h=1.5),
                       settings=_settings(n_panels=8, n_chord=8))
     assert _body_ground_notes(wing.totals.trust) == []

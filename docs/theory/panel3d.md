@@ -636,10 +636,10 @@ bodies; a body with a blunt end is solved alone only):
   base-separation model exists. The pressure force check reads the same
   spurious force, so the two penalties do not add: `body_blunt_end` is its
   penalty minus the `mesh_resolution` penalty, and at least 0.
-* Ground effect. A body in ground effect makes the result at most
-  MODERATE: the factor `ground_proximity` is at least the strong ground
-  effect penalty, and a note gives the measured ground suction error of
-  the default body mesh. `validation/panel3d_body_mesh.py --ground` solves a
+* Ground effect. A body alone in ground effect is at most MODERATE: the
+  factor `ground_proximity` is at least the strong ground effect penalty,
+  and a note gives the measured ground suction error of the default body
+  mesh. A wing with bodies in ground effect gets the note without the cap. `validation/panel3d_body_mesh.py --ground` solves a
   spheroid alone (length 6 m, diameter 1 m) at two incidences and six gaps
   with the body mesh counts 20, 28 and 40 and the default 32 x 32, and
   compares the lift of the default mesh with the Richardson value of the

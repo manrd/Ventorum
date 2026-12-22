@@ -203,9 +203,10 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   lifting surface is refused with `InputError`. Both are interim rules until
   a base-separation model exists. To check the loads, solve the body with a
   pointed or rounded end in place of each blunt end and compare.
-* A result with a body in ground effect is at most MODERATE, with a note
-  that the ground suction force of the default body mesh was low on the
-  measured cases (`validation/panel3d_body_mesh.py --ground`).
+* A body alone in ground effect is at most MODERATE, with a note that the
+  ground suction force of the default body mesh was low on the measured
+  cases (`validation/panel3d_body_mesh.py --ground`). A wing with bodies in
+  ground effect gets the note without the cap.
 * A body at a large incidence (the angle between its axis and the free
   stream) gets a warning: the panel solve has no viscous cross-flow force
   (Allen and Perkins 1951). At larger incidences the rating is one band

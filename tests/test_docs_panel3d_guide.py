@@ -215,6 +215,7 @@ _BODY_RULE_PHRASES = (
     "body-trust-rules",
     "Body mesh error",
     "no base drag and no base lift",
+    "without the cap",
 )
 
 

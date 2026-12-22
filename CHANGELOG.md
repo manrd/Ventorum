@@ -258,7 +258,7 @@ a minor version can change a public interface.
   base lift; a real base separates) and the factor `body_blunt_end`, so it
   is rated LOW or below; a blunt body together with a lifting surface is
   refused with `InputError` (interim rules until a base-separation model
-  exists). A result with a body in ground effect is at most MODERATE, with a
+  exists). A body alone in ground effect is at most MODERATE, with a
   note of the measured ground suction error of the default body mesh. A body
   at an incidence of 10 deg or more gets a warning (no viscous cross-flow
   force, Allen and Perkins 1951); from 15 deg the rating is one band lower and
