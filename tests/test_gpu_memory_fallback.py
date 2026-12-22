@@ -384,13 +384,14 @@ class _Tries:
         return result, [str(w.message) for w in _memory_warnings(caught)]
 
 
-@pytest.mark.parametrize("allocated, full_mib, tries", [
-    (None, 1.0, 2),         # no counters: a release can help
-    (2**19, 1.0, 2),        # the live tensors are just enough
-    (2**19 - 1, 1.0, 1),    # one byte too few: the case can never fit
-    (2**20, 2.0, 1),        # it fits only next to the device data that a release drops
+@pytest.mark.parametrize("allocated, tenuon, full_mib, tries", [
+    (None, 0, 1.0, 2),         # no counters: a release can help
+    (2**19, 0, 1.0, 2),        # the live tensors are just enough
+    (2**19 - 1, 0, 1.0, 1),    # one byte too few: the case can never fit
+    (2**20, 0, 2.0, 1),        # it fits only next to the device data that a release drops
+    (0, 8, 1.0, 2),            # Tenuon geometry is outside the counters: a release can help
 ])
-def test_lattice_path_releases_the_cached_data_only_when_that_can_help(monkeypatch, allocated, full_mib, tries):
+def test_lattice_path_releases_the_cached_data_only_when_that_can_help(monkeypatch, allocated, tenuon, full_mib, tries):
     """A case that can never fit goes to the CPU at once and keeps the cached GPU data (CPU test).
 
     The check needs 1 MiB and finds 0.5 MiB free. A release frees at most
@@ -399,6 +400,7 @@ def test_lattice_path_releases_the_cached_data_only_when_that_can_help(monkeypat
     released the data of all cached lattices twice.
     """
     monkeypatch.setattr(memory, "_allocated_bytes", lambda: allocated)
+    monkeypatch.setattr(memory, "tenuon_geometry_bytes", lambda: tenuon)
     error = memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0", full_bytes=int(full_mib * 2**20))
     run = _Tries(monkeypatch, [error, error])
     result, texts = run.analyze()
@@ -562,6 +564,9 @@ def _combined_results():
         "control": lambda: vt.control_derivatives(aircraft(control=True), free, settings),
         "matrix": lambda: vt.derivative_matrix(aircraft(control=True), ground, settings),
         "trim": lambda: vt.trim(aircraft(control=True), free, settings, CL_target=0.3, pitch_control="flap"),
+        # The automatic chordwise count in ground effect: the trim joins one or more passes.
+        "trim passes": lambda: vt.trim(aircraft(control=True), ground, vt.SolverSettings(solver_type="vlm", n_panels=8),
+                                       CL_target=0.3, pitch_control="flap"),
         "mesh study": lambda: vt.run_mesh_convergence_study(
             aircraft(), free, solver_type="vlm", panel_counts=[8, 12], ref_n_panels=16, spacing_schemes=("cosine",),
             alpha_sweep_deg=[0.0, 4.0]),
@@ -585,8 +590,8 @@ def _short_groups(monkeypatch):
     monkeypatch.setattr(memory, "_allocated_bytes", lambda: 0)
 
 
-@pytest.mark.parametrize("name", ["static", "rate", "height", "control", "matrix", "trim", "mesh study", "error bars",
-                                  "gradients"])
+@pytest.mark.parametrize("name", ["static", "rate", "height", "control", "matrix", "trim", "trim passes", "mesh study",
+                                  "error bars", "gradients"])
 def test_results_of_several_solves_carry_the_memory_note_once(monkeypatch, name):
     """A derivative, a trim and a mesh study whose solves fell back to the CPU have the memory note once (CPU test).
 
@@ -628,6 +633,34 @@ def test_memory_note_says_when_only_a_part_of_the_solves_fell_back(monkeypatch):
     assert note.endswith("solved on the cpu). This is the case for a part of the solves of this result.")
     assert not any(memory.is_memory_note(n) for n in result.results[0].details["notes"])
     assert all(any(memory.is_memory_note(n) for n in res.details["notes"]) for res in result.results[1:])
+
+
+def test_mesh_study_counts_the_sideslip_solves_of_its_target(monkeypatch):
+    """Only the solves at plus and minus beta of a sideslip derivative fell back: the mesh study says so (CPU test)."""
+    from ventorum.gpu import pipeline
+
+    _short_groups(monkeypatch)
+    real, sideslip = pipeline.solve_batch, []
+
+    def solve_batch(solver, lattice, conditions, *args, **kwargs):
+        sideslip.append(any(c.beta != 0.0 for c in conditions))
+        return real(solver, lattice, conditions, *args, **kwargs)
+
+    def use(*args, return_reason=False, **kwargs):
+        return (sideslip[-1], "the test sends the sideslip cases to the GPU") if return_reason else sideslip[-1]
+
+    monkeypatch.setattr(pipeline, "solve_batch", solve_batch)
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "use_gpu", use)
+    wing = vt.LiftingSurface(semi_span=4.0, n_panels=8, dihedral=0.05, sections=[
+        vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 0.7)])
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        study = vt.run_mesh_convergence_study(
+            wing, vt.FlightCondition(alpha=0.05), solver_type="vlm", target_metric="Cl_beta", panel_counts=[8, 12],
+            ref_n_panels=16, spacing_schemes=("cosine",), evaluate_sweep=False)
+    assert True in sideslip and False in sideslip
+    notes = [n for n in study.notes if memory.is_memory_note(n)]
+    assert len(notes) == 1 and notes[0].endswith("This is the case for a part of the solves of this result.")
 
 
 def test_dynamic_derivatives_carry_the_memory_note_of_their_mean_state(monkeypatch):
@@ -1483,7 +1516,8 @@ def test_polar_table_bytes_are_the_size_of_the_device_tables(monkeypatch):
     monkeypatch.setattr(gpu, "kernel_backend", lambda family: "torch")
     data = SimpleNamespace(k=kernels_torch.kernels("float32"), _cache={})
     line, small, large = vt.LinearAirfoil(), _tabulated(5), _tabulated(9, circulation=True)
-    for airfoils, rows in (([line] * 4, _rows(1, 2)), ([small] * 4, _rows(1, 5)), ([large, small] * 3, _rows(2, 9)),
+    # The largest table is not the first one in the third list.
+    for airfoils, rows in (([line] * 4, _rows(1, 2)), ([small] * 4, _rows(1, 5)), ([small, large] * 3, _rows(2, 9)),
                            ([line, small, _tabulated(5), small], _rows(2, 5))):
         for circulation in (False, True):
             _, tensors = engine.polar_struct(data, airfoils, circulation=circulation)
