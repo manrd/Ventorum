@@ -301,8 +301,9 @@ with a clear message.
 
 `coupling="v1"` extends the gradients to the V1 viscous coupling
 ([Viscous alpha correction](../theory/viscous_alpha_correction.md)): pass the section
-polars with `polars`. A value of `polars` without `coupling="v1"` raises `ValueError`:
-the inviscid path would ignore it. The coupling solve is the implicit function; its
+polars with `polars`. A value of `polars`, or a value other than the default of
+`decambering`, `max_iter`, `tol` or `relaxation`, without `coupling="v1"` raises
+`ValueError`: the inviscid path would ignore it. The coupling solve is the implicit function; its
 small dense Jacobian and the existing lattice adjoint give the gradient, without
 finite differences of the coupling.
 

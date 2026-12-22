@@ -345,6 +345,71 @@ def test_polars_without_coupling_raise_value_error() -> None:
                            wrt=("alpha",), polars=polar)
 
 
+@pytest.mark.parametrize("keyword, value", [
+    ("decambering", "moment_only"),
+    ("max_iter", 10),
+    ("tol", 1e-12),
+    ("relaxation", 0.5),
+])
+def test_coupling_settings_without_coupling_raise_value_error(keyword: str, value: object) -> None:
+    """A V1 coupling setting other than its default without a coupling raises ValueError.
+
+    The inviscid path does not use decambering, max_iter, tol and
+    relaxation, so such a value would be ignored without a message (for
+    example tol=1e-12 given to check_gradients as a comparison tolerance).
+    """
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    with pytest.raises(ValueError, match=f"'{keyword}'") as info:
+        vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",),
+                     **{keyword: value})
+    message = str(info.value)
+    assert "coupling='v1'" in message
+    assert "ignored" in message
+    with pytest.raises(ValueError, match=f"'{keyword}'"):
+        vt.check_gradients(make_wing(), condition, vlm_settings(), outputs=("CL",),
+                           wrt=("alpha",), **{keyword: value})
+
+
+def test_coupling_settings_without_coupling_are_named_together() -> None:
+    """One message names every V1 keyword that a call without a coupling would ignore."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    with pytest.raises(ValueError) as info:
+        vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",),
+                     polars=make_stalling_polar(), tol=1e-12, relaxation=0.5)
+    message = str(info.value)
+    for keyword in ("'polars'", "'tol'", "'relaxation'"):
+        assert keyword in message
+    assert "'max_iter'" not in message and "'decambering'" not in message
+    assert "ignored" in message
+
+
+def test_coupling_settings_at_their_defaults_are_accepted_without_coupling() -> None:
+    """The default values of the V1 coupling settings, given explicitly, keep the inviscid call valid."""
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    plain = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",))
+    explicit = vt.gradients(make_wing(), condition, vlm_settings(), outputs=("CL",), wrt=("alpha",),
+                            decambering="one_variable", max_iter=50, tol=1e-6, relaxation=1.0)
+    assert explicit.jacobian["CL"]["alpha"] == plain.jacobian["CL"]["alpha"]
+
+
+def test_coupling_setting_defaults_agree_with_the_refusal() -> None:
+    """gradients and check_gradients have the defaults that the refusal compares with.
+
+    check_gradients passes its V1 settings to gradients, so a default of
+    check_gradients that differs from the refused default would make every
+    inviscid check raise ValueError.
+    """
+    import inspect
+
+    from ventorum.sensitivity.adjoint import _V1_SETTING_DEFAULTS
+
+    for function in (vt.gradients, vt.check_gradients):
+        parameters = inspect.signature(function).parameters
+        for name, default in _V1_SETTING_DEFAULTS.items():
+            assert parameters[name].default == default, (function.__name__, name)
+        assert parameters["polars"].default is None
+
+
 def tapered_swept_wing() -> LiftingSurface:
     """Return a tapered swept wing (AR about 8, 20 deg of leading-edge sweep)."""
     return LiftingSurface(
