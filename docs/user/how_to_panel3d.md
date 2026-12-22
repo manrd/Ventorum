@@ -195,12 +195,14 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   `validation/panel3d_body_mesh.py --volume-table` measures the factors. The
   volume of a linear body (straight lines between stations) does not change
   with the axial count, so its factor is larger.
-* A body with a blunt end (a flat nose or base disk) is rated LOW or below,
-  with a warning: real flow separates at a blunt end, and the
-  potential-flow pressure force on the disk and at its edge is not
-  physical. This is an interim rule until a base-separation model exists.
-  To check the loads, solve the body with a pointed or rounded end in place
-  of each blunt end and compare.
+* A blunt end (a flat nose or base disk) is closed by a base disk with
+  rings clustered at the rim. The panel solve gives attached potential flow
+  there: no base drag and no base lift, while a real base separates (base
+  pressure coefficient about -0.1 for small bodies, Hoerner). A blunt body
+  alone is rated LOW or below, with a warning. A blunt body together with a
+  lifting surface is refused with `InputError`. Both are interim rules until
+  a base-separation model exists. To check the loads, solve the body with a
+  pointed or rounded end in place of each blunt end and compare.
 * A result with a body in ground effect is at most MODERATE, with a note
   that the ground suction force of the default body mesh was low on the
   measured cases (`validation/panel3d_body_mesh.py --ground`).

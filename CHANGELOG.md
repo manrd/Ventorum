@@ -249,9 +249,15 @@ a minor version can change a public interface.
   from the error of the enclosed volume of each body mesh, with a volume
   factor per body profile that `validation/panel3d_body_mesh.py
   --volume-table` measures against the Munk moment error; the default
-  spheroid mesh is rated HIGH with a score below 1. A body with a blunt end
-  (a flat nose or base disk) gets a warning and the factor `body_blunt_end`,
-  so it is rated LOW or below (an interim rule until a base-separation model
+  spheroid mesh is rated HIGH with a score below 1. A blunt body end is now
+  closed by a radially resolved base disk (rings clustered at the rim, at
+  least 8, half the axial count by default) in place of one fan of
+  triangles, which kept the stagnation pressure and gave a false thrust of
+  about q times the base area; pointed ends do not change. A body alone with
+  a blunt end gets a warning (attached potential flow: no base drag and no
+  base lift; a real base separates) and the factor `body_blunt_end`, so it
+  is rated LOW or below; a blunt body together with a lifting surface is
+  refused with `InputError` (interim rules until a base-separation model
   exists). A result with a body in ground effect is at most MODERATE, with a
   note of the measured ground suction error of the default body mesh. A body
   at an incidence of 10 deg or more gets a warning (no viscous cross-flow

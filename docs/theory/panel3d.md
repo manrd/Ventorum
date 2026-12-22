@@ -518,7 +518,7 @@ The builder lays rings of nodes at axial stations and joins neighbour rings with
 
 ### Closure of the ends
 
-A pointed end (zero width and height at the end station) is closed by a sequence of rings with geometric size fractions that follow the body shape, and a flat disk of triangles closes the smallest ring. A pole fan is not used; this is a choice of the mesher, not a limit of the method. A pole fan whose panels have a positive area gives a regular system (a spheroid meshed with pole fans gives zero lift to round-off and a Munk moment that converges like the one of the closure rings). A mesh with zero-area panels at a pole, for example a ring of zero radius fanned to the pole, makes any panel system singular. The disk is 1/16 of the end ring size. The flat closure panels at a pointed end are the local accuracy limit of the mesh: the surface $C_p$ RMS of the tip region falls only slowly with refinement (a flat-panel closure at a pointed end), so the total $C_p$ RMS can be non-monotone on coarse meshes. The middle-body $C_p$ RMS falls over three meshes (a convergence check in `tests/test_panel3d_body_mesh.py`). A blunt end (positive section at the last station) is closed by a flat base disk at that station. The lateral panels carry the kind "body" and the disks the kind "base". No body edge is a lifting trailing edge: the wake edges are an explicit input and the body has none. The surface gradient cuts at the flat ends, where the kind changes.
+A pointed end (zero width and height at the end station) is closed by a sequence of rings with geometric size fractions that follow the body shape, and a flat disk of triangles closes the smallest ring. A pole fan is not used; this is a choice of the mesher, not a limit of the method. A pole fan whose panels have a positive area gives a regular system (a spheroid meshed with pole fans gives zero lift to round-off and a Munk moment that converges with the mesh). A mesh with zero-area panels at a pole, for example a ring of zero radius fanned to the pole, makes any panel system singular. The disk is 1/16 of the end ring size. The flat closure panels at a pointed end are the local accuracy limit of the mesh: the surface $C_p$ RMS of the tip region falls only slowly with refinement (a flat-panel closure at a pointed end), so the total $C_p$ RMS can be non-monotone on coarse meshes. The middle-body $C_p$ RMS falls over three meshes (a convergence check in `tests/test_panel3d_body_mesh.py`). A blunt end (positive section at the end station) is closed by a flat base disk at that station with $n_b$ rings at the radius fractions $\cos(\pi i / (2 n_b))$, $i = 0, \ldots, n_b - 1$, clustered at the rim, and a fan of triangles at the centre ($n_b$ is the larger of 8 and half of the axial base interval count, so `panel_body_n_rings` also sets it; `mesh_body` takes `n_base`). The surface gradient cuts the rim, so a single fan of triangles cannot carry a radial change of the doublet: its panels keep the stagnation pressure and give a false thrust of about $q S_b$ on the base area $S_b$. With the base rings the base-centre $C_p$ is near +1 at zero incidence and the ring $C_p$ falls toward the rim, where exact attached potential flow is singular: the speed grows like $d^{-1/3}$ at a 90 deg convex rim ($d$ the distance to the rim), and the pressure stays integrable. The thin rim ring keeps a $C_p$ near +1 on the measured meshes, also with a finer side mesh; its area is a small part of the base. Exact attached potential flow gives zero force on the closed body, and the force of the panel solve falls only slowly with the mesh, so the pressure force check of the trust score stays on. `tests/test_panel3d_body_mesh.py` checks the base-centre $C_p$, the fall of the ring $C_p$ to the ring next to the rim and the fall of the force over three meshes. The lateral panels carry the kind "body" and the disks the kind "base". No body edge is a lifting trailing edge: the wake edges are an explicit input and the body has none. The surface gradient cuts at the flat ends, where the kind changes.
 
 ### Half mesh and merge
 
@@ -617,18 +617,22 @@ rating comes from the body rules: the body mesh resolution factor
 `mesh_adequacy`. A body alone at any wing setting that does not change its
 body mesh keeps the same rating and notes.
 
-Three owner rules act on every result with bodies (a body alone or a wing
-with bodies):
+Three owner rules act on results with bodies (a body alone or a wing with
+bodies; a body with a blunt end is solved alone only):
 
 * Blunt end. A body end with a positive section is blunt: the body mesh
   closes it with a flat nose or base disk (the same end test as the mesh
-  builder). Real flow separates at a blunt end, and the potential-flow
-  pressure force on the disk and at its edge is not physical. In exact
-  potential flow the suction peak at the sharp edge cancels the stagnation
-  pressure of the disk; the panel solve does not resolve that peak, so
-  `CD_pressure`, `CL` and the moments include a spurious end force. The
-  result gets a warning and the penalty of the factor `body_blunt_end`,
-  which alone gives the rating LOW. This is an interim rule until a
+  builder). The panel solve gives attached potential flow at the end, so
+  no base drag and no base lift, while a real base separates (base
+  pressure coefficient about -0.1 for small bodies, from the empirical
+  relation of Hoerner 1965 as given by Diebler and Smith 2002). In exact
+  attached flow the suction at the sharp rim cancels the stagnation
+  pressure of the disk; the panel solve resolves that suction only slowly,
+  so `CD_pressure`, `CL` and the moments keep a spurious end force. A blunt
+  body alone gets a warning and the penalty of the factor `body_blunt_end`,
+  which alone gives the rating LOW. A blunt body together with a lifting
+  surface is refused with `InputError`: its base would also change the
+  moment of the configuration. Both are interim rules until a
   base-separation model exists. The pressure force check reads the same
   spurious force, so the two penalties do not add: `body_blunt_end` is its
   penalty minus the `mesh_resolution` penalty, and at least 0.
@@ -1287,3 +1291,5 @@ The solve returns a standard `SolverResult`:
 13. Moller, T. and Trumbore, B., 1997, "Fast, minimum storage ray-triangle intersection", Journal of Graphics Tools, Vol. 2, No. 1, pp. 21-28 (segment-triangle test of the self-intersection check).
 14. Bose, N., 1994, [Explicit Kutta condition for an unsteady two-dimensional constant potential panel method](https://doi.org/10.2514/3.12097), AIAA Journal, Vol. 32, No. 5, pp. 1078-1080.
 15. Chouliaras, S. P., Kaklis, P. D., Kostas, K. V., Ginnis, A. I. and Politis, C. G., 2021, [An Isogeometric Boundary Element Method for 3D lifting flows using T-splines](https://doi.org/10.1016/j.cma.2020.113556), Computer Methods in Applied Mechanics and Engineering, Vol. 373, article 113556 (tip singularity, section 4.2 not verified).
+16. Hoerner, S. F., 1965, "Fluid-Dynamic Drag", published by the author (empirical base drag of bodies with a blunt base).
+17. Diebler, C. and Smith, M., 2002, [A Ground-Based Research Vehicle for Base Studies at Subsonic Speeds](https://ntrs.nasa.gov/citations/20030003914), NASA/TM-2002-210737 (Hoerner's base drag relations and their range).

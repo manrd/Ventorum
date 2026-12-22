@@ -45,8 +45,12 @@ system singular. A sequence of rings with geometric size fractions
 (``_CAP_FRACTIONS``) follows the body shape toward the tip, and a flat disk
 of triangles closes the smallest ring. The disk is small enough for its
 stagnation pressure to match the exact tip value. A blunt end (positive
-section at the last station) is closed by a flat base disk at that station.
-All disks carry the kind "base".
+section at the end station) is closed by a flat base disk at that station
+with n_base rings at the radius fractions cos(pi i / (2 n_base)), clustered
+at the rim, and a fan of triangles at the centre. The surface gradient cuts
+the rim, so a single fan cannot carry a radial change of the doublet: its
+panels keep the stagnation pressure and give a false thrust of about q times
+the base area. All disks carry the kind "base".
 
 Half mesh
 ---------

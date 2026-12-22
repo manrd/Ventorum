@@ -214,6 +214,7 @@ _BODY_RULE_PHRASES = (
     "Allen and Perkins 1951",
     "body-trust-rules",
     "Body mesh error",
+    "no base drag and no base lift",
 )
 
 
