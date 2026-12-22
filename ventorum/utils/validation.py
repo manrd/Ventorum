@@ -1017,7 +1017,7 @@ def _solve_memory_device(device: str | None, dtype) -> tuple[str, int, str, int]
 
 
 def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None,
-                       batch: bool = False, low_memory: bool = False) -> None:
+                       batch: bool = False, low_memory: bool = False, full_tensor: bool = False) -> None:
     """Warn when the dense work space of one solve is larger than the memory.
 
     The dense estimate is :func:`dense_work_bytes`: the dense arrays that the
@@ -1040,7 +1040,10 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     adds one sentence that names the low-memory option only where the option
     lowers the estimate: the dense warning of a host solve and the host-term
     warning of a GPU solve (its CPU fallback case). The device warning of a
-    GPU solve does not name the option.
+    GPU solve does not name the option. A nonlinear solve that builds the
+    full velocity tensor whatever the option (*full_tensor* True: a body
+    with a washed tail in ground effect) uses the default count, and its
+    warnings do not name the option.
 
     Parameters
     ----------
@@ -1062,11 +1065,21 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     low_memory : bool, optional
         False (default). True uses the low-memory nonlinear lifting-line
         estimate (see :func:`dense_work_bytes`).
+    full_tensor : bool, optional
+        False (default). True when the nonlinear solve builds the full
+        velocity tensor whatever *low_memory*: a body with a washed tail in
+        ground effect (see :func:`ventorum.bodies.coupling.ground_circulation`),
+        or a case whose path is not known yet. The estimate then uses the
+        default count, and the warnings do not name the low-memory option.
     """
     dev, limit, source, itemsize = _solve_memory_device(device, dtype)
+    # A path that builds the full velocity tensor gets no help from the
+    # option: count the default estimate and do not name the option.
+    host_low_memory = bool(low_memory) and not full_tensor
+    hint_low_memory = bool(low_memory) or bool(full_tensor)
     # The GPU nonlinear pipeline keeps its full tensors; the low-memory
     # option changes the CPU dense solve and the CPU fallback host term.
-    dense_low_memory = bool(low_memory) and dev != "gpu"
+    dense_low_memory = host_low_memory and dev != "gpu"
     memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch,
                               low_memory=dense_low_memory)
     if memory > limit:
@@ -1079,13 +1092,13 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         where = "device" if dev == "gpu" else "host"
         # The option does not change the GPU device term, so the device
         # warning does not name it.
-        hint = _low_memory_hint(solver, low_memory) if dev != "gpu" else None
+        hint = _low_memory_hint(solver, hint_low_memory) if dev != "gpu" else None
         warn_memory_short(
             f"The {solver} solve with {int(n_unknowns)} unknowns "
             f"({count} dense {precision} arrays in {where} memory)",
             memory, limit, source, hint=hint)
     if dev == "gpu":
-        host = gpu_host_bytes(n_unknowns, solver, batch=batch, low_memory=low_memory)
+        host = gpu_host_bytes(n_unknowns, solver, batch=batch, low_memory=host_low_memory)
         host_limit = _dense_matrix_limit()
         if host > host_limit:
             from ventorum.utils.memory import warn_memory_short
@@ -1093,7 +1106,7 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
             fallback = ""
             if solver == "nonlinear":
                 cpu_case = dense_work_bytes(n_unknowns, solver, itemsize=8, batch=batch,
-                                            low_memory=low_memory)
+                                            low_memory=host_low_memory)
                 fallback = (
                     f", plus {cpu_case} bytes "
                     "of one CPU dense case if the nonlinear solve hands a case to the CPU"
@@ -1104,7 +1117,7 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
             )
             # The option lowers the CPU fallback case of the host term.
             warn_memory_short(what, host, host_limit, "the physical memory of this machine",
-                              hint=_low_memory_hint(solver, low_memory))
+                              hint=_low_memory_hint(solver, hint_low_memory))
 
 
 def _low_memory_hint(solver: str, low_memory: bool) -> str | None:

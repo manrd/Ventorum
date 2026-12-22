@@ -1880,6 +1880,13 @@ class SolverSettings:
         wall time at 500 to 4000 unknowns and 6.3 to 6.7 times on a post-stall
         case (measured on a shared 12-core machine). Use it only when the host
         memory of the default solve is too large. The other solvers ignore it.
+        A slender body with a washed tail in ground effect keeps the full
+        velocity tensor whatever the option
+        (:func:`ventorum.bodies.coupling.ground_circulation` assembles the
+        surface influence and the image system as one tensor): its memory
+        check uses the default estimate. The experimental relaxed wake
+        (:mod:`ventorum.solvers.relaxed_wake`) also keeps full tensors, with
+        its own memory check; it does not read the option.
         Default False: the fast path and its results do not change.
     """
 

@@ -426,8 +426,15 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     from ventorum.utils.validation import check_solve_memory
 
     low_memory = solver.name == "nonlinear" and bool(getattr(settings, "nonlinear_low_memory", False))
+    # A body with a washed tail in ground effect builds the full tensor on the
+    # CPU fallback whatever the option (see ventorum.bodies.coupling.ground_circulation).
+    full_tensor = False
+    if solver.name == "nonlinear":
+        from ventorum.solvers.lattice_base import _full_tensor_case
+
+        full_tensor = any(_full_tensor_case(lattice, g) for g in grounds)
     check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision, batch=K > 1,
-                       low_memory=low_memory)
+                       low_memory=low_memory, full_tensor=full_tensor)
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)

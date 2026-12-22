@@ -182,7 +182,13 @@ machine, set `SolverSettings.nonlinear_low_memory=True`. The single solve,
 the sweep, the batch, the chunked sweep and the CPU fallback of the GPU
 nonlinear solve then evaluate the influence in blocks of target rows
 (`_LLT_BLOCK_ROWS` in `ventorum.solvers.core`) and keep only the Jacobian and
-its LU copy. The estimate is 2 dense matrices, 16 bytes per unknown squared
+its LU copy. One case keeps the full velocity tensor whatever the option: a
+slender body with a washed tail in ground effect
+(`ventorum.bodies.coupling.ground_circulation` assembles the surface influence
+and the image system as one tensor). Its memory check uses the default
+estimate, and its warning does not name the option. The experimental relaxed
+wake (`ventorum.solvers.relaxed_wake`) also keeps full tensors; it has its own
+interface and memory check, and it does not read the option. The estimate is 2 dense matrices, 16 bytes per unknown squared
 (measured slope 16.2 to 16.5 bytes per unknown squared at large n; the O(n)
 state arrays add about 3 bytes per unknown squared at n = 500). The results
 are bit-identical to the default results, but the path is slower: about 1.53

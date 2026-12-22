@@ -968,6 +968,77 @@ def test_gpu_nonlinear_fallback_stall_18_deg_is_blockwise_and_equals_cpu(gpu_dev
         np.testing.assert_allclose(getattr(new.totals, name), getattr(ref.totals, name), rtol=1e-7, atol=1e-9)
 
 
+def _gpu_host_term_messages(caught) -> list[str]:
+    return [str(w.message) for w in caught if "GPU runtime buffers" in str(w.message)]
+
+
+def _record_gpu_groups(monkeypatch) -> list:
+    """Record the calls of the GPU group solve; return the list of the solver names."""
+    import ventorum.gpu.pipeline as pipeline_module
+
+    seen = []
+    real_group = pipeline_module._solve_group
+
+    def recording_group(*args, **kwargs):
+        seen.append(args[0].name)
+        return real_group(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "_solve_group", recording_group)
+    return seen
+
+
+@pytest.mark.gpu
+def test_gpu_body_tail_in_ground_effect_host_term_counts_the_full_tensor(gpu_device, monkeypatch):
+    """A body with a washed tail in ground effect: the GPU host term counts the default CPU case.
+
+    The CPU fallback of such a case builds the full velocity tensor whatever
+    the option, so every host-term check (the lattice checks and the check
+    of the GPU pipeline) uses the default count with the option on, and the
+    warnings do not name the option.
+    """
+    from ventorum.aero.system import ground_plane_from_condition
+    from ventorum.bodies import SlenderBody
+    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.lattice_base import _unknown_count
+    from ventorum.utils import validation
+
+    polar = _polar(stall=True)
+    wing = vt.LiftingSurface(name="wing", semi_span=5.0, position=np.array([0.0, 0.0, 0.5]), n_panels=24,
+                             sections=[vt.WingSection(y_frac=y, chord=1.0, airfoil=polar) for y in (0, 1)])
+    tail = vt.LiftingSurface(name="tail", semi_span=1.7, position=np.array([4.0, 0.0, 0.9]), n_panels=8,
+                             sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=polar) for y in (0, 1)])
+    body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1], separation_x=4.5)
+    aircraft = vt.Aircraft(surfaces=[wing, tail], bodies=[body], ref_point=[0.5, 0.0, 0.0])
+    aircraft.compute_reference_values()
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.5)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=24, max_iterations=40,
+                                 nonlinear_low_memory=True)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    solver = make_solver("nonlinear")
+    rp = aircraft.moment_reference()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        lattice = solver.build(aircraft, settings, condition, None, rp)
+    assert lattice.geom_cache["body_model"].tail.any()
+    n = _unknown_count(lattice, condition, ground_plane_from_condition(lattice, condition, rp), settings)
+    default = validation.dense_work_bytes(n, "nonlinear")
+    assert default > validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + default - 1)
+    seen = _record_gpu_groups(monkeypatch)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        vt.analyze(aircraft, condition=condition, settings=settings)
+    assert seen, "the GPU pipeline must run"
+    messages = _gpu_host_term_messages(caught)
+    assert len(messages) >= 3, messages
+    for message in messages:
+        assert f"plus {default} bytes of one CPU dense case" in message, message
+        assert "nonlinear_low_memory" not in message, message
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("tail", [False, True])

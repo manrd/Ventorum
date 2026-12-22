@@ -302,6 +302,29 @@ def test_docs_describe_the_nonlinear_low_memory_option():
     assert "bit-identical" in solvers
 
 
+def test_docs_name_the_full_tensor_exception_of_the_low_memory_option():
+    """The documents name the paths that keep the full tensor whatever the option.
+
+    A slender body with a washed tail in ground effect builds the full
+    velocity tensor with the option on, so its memory check uses the default
+    estimate; the experimental relaxed wake keeps full tensors too and does
+    not read the option. The user pages and the field docstring say so.
+    """
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    texts = {
+        "performance_limits.md": (root / "docs" / "user" / "performance_limits.md").read_text(encoding="utf-8"),
+        "solvers.md": (root / "docs" / "user" / "solvers.md").read_text(encoding="utf-8"),
+        "SolverSettings": vt.SolverSettings.__doc__,
+    }
+    for name, text in texts.items():
+        flat = " ".join(text.split())
+        assert "washed tail in ground effect" in flat, name
+        assert "ground_circulation" in flat, name
+        assert "relaxed wake" in flat and "relaxed_wake" in flat, name
+
+
 def test_docs_work_space_table_matches_the_constants():
     """The table of docs/user/performance_limits.md comes from the code constants.
 
@@ -584,6 +607,47 @@ def test_gpu_host_warning_names_the_low_memory_option_for_the_default_nonlinear_
     assert messages[False][0].endswith(_LOW_MEMORY_HINT)
     assert f"{low_cpu} bytes of one CPU dense case" in messages[True][0]
     assert "nonlinear_low_memory" not in messages[True][0]
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_full_tensor_path_counts_the_default_estimate_without_the_hint(monkeypatch, low_memory):
+    """A nonlinear path that builds the full velocity tensor counts the default estimate.
+
+    A body with a washed tail in ground effect builds the full tensor
+    whatever the option. With ``full_tensor=True`` the CPU check and the
+    GPU host term use the default count, also with the option on, and the
+    warnings do not name the option (it does not lower this solve).
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n = 120
+    default = validation.dense_work_bytes(n, "nonlinear")
+    assert default > validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: default)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "nonlinear", device="cpu", low_memory=low_memory, full_tensor=True)
+    assert _memory_warnings(caught) == []
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: default - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "nonlinear", device="cpu", low_memory=low_memory, full_tensor=True)
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages) == 1, messages
+    assert f"needs about {default} bytes" in messages[0]
+    assert "(11 dense float64 arrays in host memory)" in messages[0]
+    assert "nonlinear_low_memory" not in messages[0]
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**15)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + default - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32", low_memory=low_memory,
+                                      full_tensor=True)
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages) == 1, messages
+    assert f"plus {default} bytes of one CPU dense case" in messages[0]
+    assert "nonlinear_low_memory" not in messages[0]
 
 
 @pytest.mark.parametrize("solver", ["vlm", "linear", "panel3d"])

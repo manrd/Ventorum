@@ -553,6 +553,13 @@ peak, not from a fit:
   of target rows (block size `_LLT_BLOCK_ROWS` in `ventorum.solvers.core`):
   it evaluates a block of the velocity tensor, builds the Jacobian rows and
   the state vectors block by block, and keeps the Jacobian and its LU copy.
+  A slender body with a washed tail in ground effect is the exception: its
+  ground solve (`ventorum.bodies.coupling.ground_circulation`) assembles the
+  surface influence and the image system as one full velocity tensor
+  whatever the option, so its memory check uses the default count of 11
+  matrices and its warning does not name the option. The experimental
+  relaxed wake (`ventorum.solvers.relaxed_wake`) also keeps full tensors,
+  with its own memory check, and does not read the option.
   The estimate is 2 matrices, 16 bytes per unknown squared
   (`NONLINEAR_LOW_MEMORY_MATRICES`). That count is the coefficient of n
   squared: the O(n) state vectors and one block add a linear term of about 3
@@ -636,7 +643,9 @@ solver adds one CPU dense case of host memory: the `nonlinear` row of the
 float64 table above. With `SolverSettings.nonlinear_low_memory=True` the CPU
 fallback case uses the low-memory count of 2 matrices (16 bytes per unknown
 squared), while the GPU device term stays on the default nonlinear count
-because the GPU pipeline is unchanged. The host term is compared with the physical memory (the
+because the GPU pipeline is unchanged. A slender body with a washed tail in
+ground effect keeps the default count for its CPU fallback case, because that
+case builds the full velocity tensor whatever the option. The host term is compared with the physical memory (the
 total RAM) of the machine. When it is larger, Ventorum gives a
 `RuntimeWarning` with the host estimate, its parts and the limit, and the
 solve continues (warn and solve). The 3D panel path uses its own device

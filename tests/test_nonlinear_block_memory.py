@@ -359,6 +359,145 @@ def test_low_memory_option_matches_default_bits_on_every_path():
         _assert_same(x, y)
 
 
+def _body_tail_aircraft(n_wing: int, tail: bool = True):
+    """Return the review case: a wing, a tail aft of a hull and the hull (stall polar).
+
+    With *tail* True the hull washes the tail, so a solve in ground effect
+    goes through :func:`ventorum.bodies.coupling.ground_circulation` with
+    the full velocity tensor.
+    """
+    from ventorum.bodies import SlenderBody
+
+    polar = _stall_polar()
+    surfaces = [vt.LiftingSurface(name="wing", semi_span=5.0, position=np.array([0.0, 0.0, 0.5]), n_panels=n_wing,
+                                  sections=[vt.WingSection(y_frac=y, chord=1.0, airfoil=polar) for y in (0, 1)])]
+    if tail:
+        surfaces.append(vt.LiftingSurface(
+            name="tail", semi_span=1.7, position=np.array([4.0, 0.0, 0.9]), n_panels=max(4, n_wing // 3),
+            sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=polar) for y in (0, 1)]))
+    body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1], separation_x=4.5)
+    aircraft = vt.Aircraft(surfaces=surfaces, bodies=[body], ref_point=[0.5, 0.0, 0.0])
+    aircraft.compute_reference_values()
+    return aircraft
+
+
+def _memory_messages(caught) -> list[str]:
+    return [str(w.message) for w in caught if "needs about" in str(w.message)]
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_body_tail_in_ground_effect_counts_the_full_tensor_whatever_the_option(monkeypatch, low_memory):
+    """A body with a washed tail in ground effect builds the full tensor, so the check counts it.
+
+    This is the review case with 320 unknowns. The ground solve of a washed
+    tail assembles the surface influence with the image system as one full
+    velocity tensor, also with ``nonlinear_low_memory=True``. The memory
+    check must then use the default estimate: the warning appears one byte
+    below it with either option, and it does not name the option (the
+    option does not lower this solve).
+    """
+    import ventorum.solvers.lattice_base as lattice_base
+    from ventorum.utils import validation
+
+    aircraft = _body_tail_aircraft(240)
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.5)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=240, max_iterations=40,
+                                 nonlinear_low_memory=low_memory)
+    solver = make_solver("nonlinear")
+    rp = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, condition, None, rp)
+    assert lattice.geom_cache["body_model"].tail.any()
+    ground = ground_plane_from_condition(lattice, condition, rp)
+    n = lattice_base._unknown_count(lattice, condition, ground, settings)
+    assert n == 320
+    default = validation.dense_work_bytes(n, "nonlinear")
+    assert default > validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    calls = []
+    real = core.llt_velocity_tensors
+
+    def recording(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(core, "llt_velocity_tensors", recording)
+    for limit, expected in ((default, 0), (default - 1, 2)):
+        monkeypatch.setattr(validation, "_dense_matrix_limit", lambda value=limit: value)
+        calls.clear()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = solver.solve(aircraft, condition, settings)
+        assert result.converged
+        assert calls, "the body ground solve must build the full velocity tensor"
+        messages = _memory_messages(caught)
+        # One warning of the build check and one of the solve check.
+        assert len(messages) == expected, messages
+        for message in messages:
+            assert f"needs about {default} bytes" in message, message
+            assert "(11 dense float64 arrays in host memory)" in message, message
+            assert "nonlinear_low_memory" not in message, message
+
+
+def test_body_tail_in_ground_effect_batch_counts_the_full_tensor(monkeypatch):
+    """The batch check of a body with a washed tail in ground effect uses the default estimate."""
+    import ventorum.solvers.lattice_base as lattice_base
+    from ventorum.utils import validation
+
+    aircraft = _body_tail_aircraft(48)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=48, max_iterations=40,
+                                 nonlinear_low_memory=True)
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a), h=2.5) for a in (2.0, 4.0)]
+    solver = make_solver("nonlinear")
+    rp = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, conditions[0], None, rp)
+    ground = ground_plane_from_condition(lattice, conditions[0], rp)
+    n = lattice_base._unknown_count(lattice, conditions[0], ground, settings)
+    default = validation.dense_work_bytes(n, "nonlinear", batch=True)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: default - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        results = solver.solve_batch(lattice, conditions, settings, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                                     ref_point=rp)
+    assert all(r.converged for r in results)
+    messages = _memory_messages(caught)
+    assert messages and all(f"needs about {default} bytes" in m for m in messages), messages
+    assert all("nonlinear_low_memory" not in m for m in messages), messages
+
+
+def test_body_without_a_washed_tail_in_ground_effect_keeps_the_low_memory_path(monkeypatch):
+    """A body without a washed tail in ground effect solves blockwise, so the low estimate stays."""
+    import ventorum.solvers.lattice_base as lattice_base
+    import ventorum.solvers.nonlinear as nonlinear
+    from ventorum.utils import validation
+
+    aircraft = _body_tail_aircraft(48, tail=False)
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.5)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=48, max_iterations=40,
+                                 nonlinear_low_memory=True)
+    solver = make_solver("nonlinear")
+    rp = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, condition, None, rp)
+    assert not lattice.geom_cache["body_model"].tail.any()
+    ground = ground_plane_from_condition(lattice, condition, rp)
+    n = lattice_base._unknown_count(lattice, condition, ground, settings)
+    low = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("llt_velocity_tensors must not be called")
+
+    monkeypatch.setattr(core, "llt_velocity_tensors", forbidden)
+    monkeypatch.setattr(nonlinear, "llt_velocity_tensors", forbidden)
+    for limit, expected in ((low, 0), (low - 1, 2)):
+        monkeypatch.setattr(validation, "_dense_matrix_limit", lambda value=limit: value)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = solver.solve(aircraft, condition, settings)
+        assert result.converged
+        messages = _memory_messages(caught)
+        assert len(messages) == expected, messages
+        assert all(f"needs about {low} bytes" in m for m in messages), messages
+
+
 _MEASURE_CHILD = """
 import gc
 import os
