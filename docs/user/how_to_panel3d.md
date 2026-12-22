@@ -123,8 +123,18 @@ counts to solve a body whose default mesh is refused above the 2000-panel
 body cap: the refusal message names the setting and gives an example count
 with the full panel count it gives. A count below the default gives the
 trust warning "Coarse body mesh" and the penalty factor `body_resolution`
-(0.20); the default counts keep the Munk moment error below 1 % for
-fineness 4 to 16. A body-only aircraft is solved too; when `S_ref`, `b_ref`
+(0.20). The tests in `tests/test_panel3d_body_mesh.py` check a spheroid of
+fineness 8: the default mesh keeps its Munk moment within 1 % of the exact
+Lamb value and its enclosed volume within 2 %, and the volume error falls
+over three meshes. `validation/panel3d_body_mesh.py` measures the spheroid
+range:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-mesh-default:start -->
+:end-before: <!-- body-mesh-default:end -->
+:::
+
+A body-only aircraft is solved too; when `S_ref`, `b_ref`
 and `c_ref` are not set, they come from the body with the largest volume
 (its largest section area, largest width and length).
 
@@ -169,9 +179,11 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   count that fits.
 * A body mesh below the default counts (32 axial base intervals by 32
   circumferential panels) gets the trust warning `Coarse body mesh` and
-  the penalty factor `body_resolution` (0.20). The default counts keep the
-  Munk moment error below 1 % for fineness 4 to 16 (checked by the Munk
-  moment and volume tests in `tests/test_panel3d_body_mesh.py`).
+  the penalty factor `body_resolution` (0.20). The tests in
+  `tests/test_panel3d_body_mesh.py` check a spheroid of fineness 8 (Munk
+  moment within 1 % of the exact Lamb value and enclosed volume within
+  2 % at the default mesh, and volume convergence over three meshes).
+  `validation/panel3d_body_mesh.py` measures the spheroid range.
 * A body alone (no lifting surface) has no wing trust rules: the spanwise
   count warning, the calibrated wing error model, the chordwise lift bias,
   the Morino Kutta note and the Trefftz lateral comparison do not apply.

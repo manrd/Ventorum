@@ -183,6 +183,15 @@ def test_body_alone_far_field_note_limit_is_documented() -> None:
         assert "body-alone result does not get" in text, rel
 
 
+def test_body_mesh_docs_state_the_checked_fineness_and_the_measured_range() -> None:
+    """The pages state the fineness that the tests check and include the measured range."""
+    docs = DOCS_DIR.parent
+    for rel in ("user/how_to_panel3d.md", "theory/panel3d.md", "theory/trust_score.md"):
+        text = (docs / rel).read_text(encoding="utf-8")
+        assert "fineness 4 to 16" not in text, rel
+        assert "fineness 8" in text, rel
+
+
 def test_chordwise_bias_matches_the_trust_rule() -> None:
     """The two pages give the lift bias of the default mesh in percent."""
     from ventorum.core.trust import PANEL3D_CHORD_BIAS_COEFFICIENTS

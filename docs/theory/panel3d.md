@@ -555,10 +555,18 @@ the cap). A configuration with bodies that exceeds 8000 solved panels gets
 a trust warning, and a configuration with more than 10000 solved panels is
 refused with `InputError`. A body mesh below the default counts (32 axial
 base intervals by 32 circumferential panels) gets the trust warning of the
-factor `body_resolution` (penalty 0.20): the default counts keep the Munk
-moment error below 1 % for fineness 4 to 16, checked by the Munk moment
-and enclosed-volume checks in `tests/test_panel3d_body_mesh.py`. The
-mesh-error study includes the bodies at every level with the counts of
+factor `body_resolution` (penalty 0.20). The tests in
+`tests/test_panel3d_body_mesh.py` check a spheroid of fineness 8: the
+default mesh keeps its Munk moment within 1 % of the exact Lamb value and
+its enclosed volume within 2 %, and the volume error falls over three
+meshes. `validation/panel3d_body_mesh.py` measures the spheroid range:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-mesh-default:start -->
+:end-before: <!-- body-mesh-default:end -->
+:::
+
+The mesh-error study includes the bodies at every level with the counts of
 `panel_body_n_rings` and `panel_body_n_circ` (the defaults when None) and
 adds a note that the body mesh counts do not change; a body-only
 configuration gets a note and no mesh refinement study.
@@ -614,7 +622,7 @@ same influence kernels as the lifting-surface panels.
 
 ### Defaults and published sources
 
-The default counts (32 axial base intervals and 32 circumferential panels) keep the Munk moment of the spheroid within 1 % of the exact Lamb value for fineness 4 to 16 (checked by `tests/test_panel3d_body_mesh.py`), inside the body panel budget of the release. `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ` change the body mesh counts; `None` keeps these defaults.
+The default counts (32 axial base intervals and 32 circumferential panels) are inside the body panel budget of the release. The tests in `tests/test_panel3d_body_mesh.py` check a spheroid of fineness 8, and `validation/panel3d_body_mesh.py` measures the spheroid fineness range. `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ` change the body mesh counts; `None` keeps these defaults.
 
 Sources: Hess and Smith (1967) for quadrilateral panels on closed bodies; Lamb (1932, articles 105 and 114) for the exact spheroid pressure and inertia coefficients (used through `ventorum.reference.analytic3d`).
 

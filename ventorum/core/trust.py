@@ -254,9 +254,11 @@ PANEL3D_TOTAL_PANEL_CAP = 10000
 #: Penalty [-] of the factor ``body_resolution`` of a 3D panel solve with
 #: slender bodies when a body mesh is below the default counts of
 #: :data:`ventorum.panel3d.body_mesh.BODY_N_RINGS` and
-#: :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` (the default keeps the
-#: Munk moment error below 1 % for fineness 4 to 16). The same value as the
-#: warning level of the wing mesh resolution, a cap rule not calibrated.
+#: :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` (the default mesh keeps the
+#: spheroid Munk moment error below 1 %; see validation/panel3d_body_mesh.py,
+#: and tests/test_panel3d_body_mesh.py checks a spheroid of fineness 8). The
+#: same value as the warning level of the wing mesh resolution, a cap rule
+#: not calibrated.
 PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 
 #: Trust note of a 3D panel solve with bodies when the mesh-error study is
@@ -1815,7 +1817,8 @@ def panel3d_body_checks(
       :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` gets a warning and the
       penalty factor ``body_resolution``
       (:data:`PANEL3D_PENALTY_BODY_RESOLUTION`): the default counts keep the
-      Munk moment error below 1 % for fineness 4 to 16.
+      spheroid Munk moment error below 1 % (validation/panel3d_body_mesh.py);
+      tests/test_panel3d_body_mesh.py checks a spheroid of fineness 8.
     * ``n_panels_total``: solved panels of the configuration [-]. Above
       :data:`PANEL3D_TOTAL_PANEL_WARN` (8000) the result gets a warning
       without a penalty. The hard cap of :data:`PANEL3D_TOTAL_PANEL_CAP`
@@ -1851,7 +1854,8 @@ def panel3d_body_checks(
             warnings.append(
                 f"Coarse body mesh: body {parts} is below the default body mesh counts "
                 f"{BODY_N_RINGS} rings x {BODY_N_CIRC} circumferential panels. The default "
-                "counts keep the Munk moment error below 1 % for fineness 4 to 16."
+                "counts keep the spheroid Munk moment error below 1 % "
+                "(validation/panel3d_body_mesh.py)."
             )
             default_refused = any(
                 bool(info.get("default_mesh_refused", False))

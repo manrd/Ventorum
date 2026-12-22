@@ -79,8 +79,10 @@ __all__ = ["BODY_N_CIRC", "BODY_N_RINGS", "mesh_body"]
 
 #: Default circumferential panels of a full body ring [-]. Chosen by a
 #: convergence study of the Munk moment and the enclosed volume (see the
-#: theory page): 32 x 32 keeps the Munk error below 1 % of the exact Lamb
-#: value for fineness 4 to 16 with 1280 panels (body cap 2000).
+#: theory page): the 32 x 32 default mesh keeps the spheroid Munk moment
+#: error below 1 % of the exact Lamb value (validation/panel3d_body_mesh.py
+#: measures the fineness range; tests/test_panel3d_body_mesh.py checks a
+#: spheroid of fineness 8).
 BODY_N_CIRC = 32
 #: Default axial base intervals of the cosine station distribution [-].
 BODY_N_RINGS = 32

@@ -65,3 +65,7 @@ For example, take a plain rectangular wing with 1 m chord and aspect ratio 6 at 
 <!-- body-gap-threshold:start -->
 The small wing-body gap trust note applies below 1.0 local panel size(s) (derived by validation/panel3d_body_gap.py from the measured mesh-pair spread).
 <!-- body-gap-threshold:end -->
+
+<!-- body-mesh-default:start -->
+At the default 32 x 32 body mesh counts, the Munk moment error of spheroid bodies from fineness 2 to 40 ranges from -0.93 % to -0.75 % against the exact Lamb value (validation/panel3d_body_mesh.py).
+<!-- body-mesh-default:end -->

@@ -305,7 +305,9 @@ def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
         _aircraft([], [_body()], **_body_references()), condition=_condition(), settings=_settings()
     )
     assert result.totals.trust.factors["body_resolution"] == pytest.approx(0.20)
-    assert any("Coarse body mesh" in msg and "Fuselage" in msg for msg in result.totals.trust.warnings)
+    coarse_warning = [msg for msg in result.totals.trust.warnings if "Coarse body mesh" in msg]
+    assert any("Fuselage" in msg for msg in coarse_warning)
+    assert all("fineness 4 to 16" not in msg for msg in coarse_warning)
 
 
 @pytest.mark.parametrize(("n_rings", "n_circ", "use_symmetry", "penalised"), [

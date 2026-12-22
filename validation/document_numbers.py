@@ -420,6 +420,22 @@ def relaxed_wake_sections() -> dict[str, str]:
     return {"relaxed-wake-flap": flap, "relaxed-wake-length": free_length, "relaxed-wake-clearance": clearance}
 
 
+def _body_mesh_default() -> str:
+    """Return the measured default body mesh Munk error sentence [-]."""
+    from validation.panel3d_body_mesh import measure_spheroids
+
+    rows = measure_spheroids()
+    f_lo = min(row["fineness"] for row in rows)
+    f_hi = max(row["fineness"] for row in rows)
+    errors = [row["error"] for row in rows]
+    return (
+        f"At the default 32 x 32 body mesh counts, the Munk moment error of spheroid bodies "
+        f"from fineness {f_lo:g} to {f_hi:g} ranges from {100.0 * min(errors):+.2f} % to "
+        f"{100.0 * max(errors):+.2f} % against the exact Lamb value "
+        "(validation/panel3d_body_mesh.py)."
+    )
+
+
 def _body_gap_threshold() -> str:
     """Return the small wing-body gap threshold sentence [-]."""
     from ventorum.core import trust
@@ -442,6 +458,7 @@ def measurements() -> dict[str, str]:
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),
+        "body-mesh-default": _body_mesh_default(),
     }
 
 

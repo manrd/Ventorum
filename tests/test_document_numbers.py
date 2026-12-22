@@ -24,6 +24,9 @@ DOCS = ROOT / "docs"
     ("user/how_to_panel3d", "body-gap-threshold"),
     ("theory/panel3d", "body-gap-threshold"),
     ("theory/trust_score", "body-gap-threshold"),
+    ("user/how_to_panel3d", "body-mesh-default"),
+    ("theory/panel3d", "body-mesh-default"),
+    ("theory/trust_score", "body-mesh-default"),
 ])
 def test_page_includes_the_measured_section(page, section):
     text = (DOCS / f"{page}.md").read_text(encoding="utf-8")
