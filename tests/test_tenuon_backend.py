@@ -1283,6 +1283,91 @@ def test_tenuon_profile_record_follows_the_ventorum_version_and_check_suite(tmp_
         tup.reset_cache()
 
 
+def test_tenuon_tune_machine_removes_the_parity_file_entry_it_replaced(tmp_path, monkeypatch):
+    """A saved tuner run removes the CPU entry of tenuon_parity.json, so the old record never applies again."""
+    _require_tenuon()
+    import itertools
+    from types import SimpleNamespace
+
+    import ventorum as vt
+    from ventorum.hardware import detector
+    from ventorum.hardware import profile as prof
+    from ventorum.hardware import tuner
+    from ventorum.utils import parallel as par
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    prof.reset_profile_cache()
+    tup.reset_cache()
+    monkeypatch.setattr(detector, "scan_hardware", lambda **kw: SimpleNamespace(
+        fingerprint="test", public_dict=lambda: {}))
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test")
+    monkeypatch.setattr(par, "cpu_cores", lambda: 1)
+    monkeypatch.setattr(par, "estimate_panels", lambda *args: 160)
+    monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 2**32)
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=itertools.count().__next__))
+
+    def measure_kernels(*args, **kwargs):
+        gate = tuner._tenuon_gate()
+        return {"tensor": "numpy"}, {"tenuon": gate.get("reason")}
+
+    monkeypatch.setattr(tuner, "_measure_kernels", measure_kernels)
+    monkeypatch.setattr(tuner, "_measure_plans", lambda *a, **kw: None)
+    monkeypatch.setattr(tuner, "_measure_batch_threads", lambda *a, **kw: (None, {}))
+    monkeypatch.setattr(tuner, "_measure_kernel_backend", lambda *a, **kw: (None, {"skipped": "test"}))
+    monkeypatch.setattr(tuner, "_measure_gpu", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_measure_panel3d", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_measure_chunks", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_gpu_info", lambda: {})
+    monkeypatch.setattr(tuner, "_grad_available", lambda: False)
+    monkeypatch.setattr(tuner, "_torch_device", lambda: None)
+    monkeypatch.setattr(tuner, "_cython_threads", lambda: None)
+    monkeypatch.setattr(vt, "analyze", lambda ac, alpha_deg, settings: alpha_deg)
+    monkeypatch.setattr(vt, "analyze_sweep", lambda ac, alphas, settings, n_jobs: n_jobs)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)
+    calls = []
+    outcome = {"ok": False}
+
+    def run():
+        calls.append(1)
+        return _ok_record_probe() if outcome["ok"] else _failed_record_probe()
+
+    def new_process():
+        prof.reset_profile_cache()
+        tup.reset_cache()
+
+    monkeypatch.setattr(tup, "run_parity_check", run)
+    path = tmp_path / "tenuon_parity.json"
+    tuner.reset_tenuon_gate()
+    try:
+        # A failed CPU record in the file, and a GPU entry that the tuner run does not measure.
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["gpu"] = {"version": "0.7.0", "capability_key": "k", "fingerprint": "test", "gpu": "Test GPU",
+                       **_suite_keys(), "record": {"parity": "ok"}}
+        path.write_text(json.dumps(data), encoding="utf-8")
+        new_process()
+        # The check passes now. A run without save does not touch the file.
+        outcome["ok"] = True
+        tuner.tune_machine(quick=True, save=False, verbose=False)
+        assert set(json.loads(path.read_text(encoding="utf-8"))) == {"schema", "cpu", "gpu"}
+        new_process()
+        tuner.reset_tenuon_gate()
+        tuner.tune_machine(quick=True, save=True, verbose=False)
+        assert len(calls) == 3
+        assert set(json.loads(path.read_text(encoding="utf-8"))) == {"schema", "gpu"}
+        assert prof.read_profile()["settings"]["tenuon"]["parity_ok"] is True
+        # With the profile ignored, the old failed CPU record does not apply again: the check runs.
+        monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "1")
+        new_process()
+        assert tup.ensure_parity()["parity_ok"] is True
+        assert len(calls) == 4
+    finally:
+        tuner.reset_tenuon_gate()
+        new_process()
+
+
 def test_tenuon_tune_machine_remeasures_and_replaces_failed_record(tmp_path, monkeypatch):
     """A tuner run runs the parity check again and replaces a saved failed record."""
     _require_tenuon()

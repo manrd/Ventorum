@@ -214,6 +214,67 @@ def test_tuner_failed_parity_check_is_not_timed(gpu_doubles, monkeypatch):
     assert meas["tenuon_record"]["parity"] == "failed"
 
 
+@pytest.mark.parametrize("save", [True, False])
+def test_tuner_removes_the_gpu_parity_file_entry_it_replaced(monkeypatch, tmp_path, save):
+    """A saved tuner run with a new GPU record removes the GPU entry of tenuon_parity.json; nothing else."""
+    import itertools
+    import json
+    from types import SimpleNamespace
+
+    import ventorum as vt
+    from ventorum.hardware import detector
+    from ventorum.utils import parallel as par
+    from ventorum.utils import tenuon_parity_store as store
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    prof.reset_profile_cache()
+    record = _record(True)
+    monkeypatch.setattr(par, "cpu_cores", lambda: 1)
+    monkeypatch.setattr(par, "estimate_panels", lambda *args: 160)
+    monkeypatch.setattr(detector, "scan_hardware", lambda **kw: SimpleNamespace(
+        fingerprint="test", public_dict=lambda: {}))
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test")
+    monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 2**32)
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=itertools.count().__next__))
+    monkeypatch.setattr(tuner, "_measure_kernels", lambda *a, **kw: ({"tensor": "numpy"}, {}))
+    monkeypatch.setattr(tuner, "_measure_plans", lambda *a, **kw: None)
+    monkeypatch.setattr(tuner, "_measure_batch_threads", lambda *a: (None, {}))
+    monkeypatch.setattr(tuner, "_measure_kernel_backend", lambda *a: (
+        "tenuon", {"choice": "tenuon", "seconds": {}, "tenuon_record": record}))
+    monkeypatch.setattr(tuner, "_measure_gpu", lambda *a, **kw: ({"available": True, "precision": "float64"}, {}))
+    monkeypatch.setattr(tuner, "_measure_panel3d", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_measure_chunks", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_gpu_info", lambda: {})
+    monkeypatch.setattr(tuner, "_grad_available", lambda: False)
+    monkeypatch.setattr(tuner, "_torch_device", lambda: None)
+    monkeypatch.setattr(tuner, "_cython_threads", lambda: None)
+    monkeypatch.setattr(vt, "analyze", lambda ac, alpha_deg, settings: alpha_deg)
+    monkeypatch.setattr(vt, "analyze_sweep", lambda ac, alphas, settings, n_jobs: n_jobs)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)
+    # An older failed GPU entry and a CPU entry that this run does not measure (no CPU Tenuon step).
+    path = tmp_path / "tenuon_parity.json"
+    keys = {"ventorum_version": vt.__version__, "check_suite": 1}
+    path.write_text(json.dumps({
+        "schema": 1,
+        "gpu": {"version": "0.7.0", "capability_key": "k", "fingerprint": "test", "gpu": "Test GPU", **keys,
+                "record": _record(False)},
+        "cpu": {"version": "0.7.0", "capability_key": "c", "fingerprint": "test", **keys,
+                "record": {"parity_ok": False}},
+    }), encoding="utf-8")
+    store.reset_cache()
+    try:
+        tuner.tune_machine(quick=True, save=save, verbose=False)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert "cpu" in data
+        assert ("gpu" in data) is (not save)
+        if save:
+            assert prof.read_profile()["settings"]["gpu"]["tenuon"] == record
+    finally:
+        store.reset_cache()
+        prof.reset_profile_cache()
+
+
 def test_tuner_stores_the_tenuon_record_in_the_profile(monkeypatch, tmp_path):
     """A tuner run with an ok parity record writes settings.gpu.tenuon and its measurement."""
     from types import SimpleNamespace

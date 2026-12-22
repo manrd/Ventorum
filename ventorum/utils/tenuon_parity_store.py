@@ -98,18 +98,23 @@ def machine_fingerprint() -> str:
         return _fp_cache[path]
 
 
-def _read_file_locked(key: str, path: Path) -> dict[str, Any]:
-    """Return the parsed parity file *path*, cached for the process (caller holds the lock)."""
-    cached = _file_cache.get(key)
-    if cached is not None:
-        return cached
-    data: dict[str, Any] = {}
+def _parse_file(path: Path) -> dict[str, Any]:
+    """Return the content of the parity file *path* as it is on disk; an empty dict when unusable."""
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         parsed = None
     if isinstance(parsed, dict) and parsed.get("schema") == SCHEMA:
-        data = parsed
+        return parsed
+    return {}
+
+
+def _read_file_locked(key: str, path: Path) -> dict[str, Any]:
+    """Return the parsed parity file *path*, cached for the process (caller holds the lock)."""
+    cached = _file_cache.get(key)
+    if cached is not None:
+        return cached
+    data = _parse_file(path)
     _file_cache[key] = data
     return data
 
@@ -235,6 +240,59 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
             except (OSError, TypeError, ValueError) as exc:
                 failed = exc
                 ok = False
+    if failed is not None:
+        warn_write_failed(path, failed)
+    return ok
+
+
+def remove_entries(backends) -> bool:
+    """Remove the entries of *backends* from ``tenuon_parity.json`` and from the memory of this process.
+
+    A tuner run that saves a profile calls this for each backend that it
+    measured again: the new record is in the profile, and the older entry of
+    the file must not apply again when the profile is ignored
+    (``VENTORUM_DISABLE_AUTOTUNE``) or deleted. The file is read again from
+    disk first, so an entry that another process wrote stays. When no backend
+    entry stays, the file is deleted. A failed write warns once per path and
+    never raises.
+
+    Parameters
+    ----------
+    backends : iterable of {"cpu", "gpu"}
+        Backends of the entries to remove.
+
+    Returns
+    -------
+    bool
+        True when the file holds none of these entries now.
+    """
+    from ventorum.hardware import profile
+
+    names = set(backends)
+    path = parity_file_path()
+    key = str(path)
+    failed: OSError | None = None
+    with _lock:
+        memory = _memory.get(key)
+        if memory is not None:
+            for name in names:
+                memory.pop(name, None)
+        data = _parse_file(path)
+        if not names & set(data):
+            _file_cache[key] = data
+            return True
+        rest = {name: value for name, value in data.items() if name not in names}
+        try:
+            if set(rest) <= {"schema"}:
+                path.unlink(missing_ok=True)
+                rest = {}
+            else:
+                profile._write_text_atomic(path, json.dumps(rest, indent=2, sort_keys=True))
+            _file_cache[key] = rest
+            ok = True
+        except OSError as exc:
+            failed = exc
+            ok = False
     if failed is not None:
         warn_write_failed(path, failed)
     return ok

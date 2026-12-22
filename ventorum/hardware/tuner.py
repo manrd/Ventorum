@@ -1787,8 +1787,32 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True, *
         profile = _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, par, vt, warnings, no_gpu)
     if save:
         path = prof.save_profile(profile)
+        _forget_replaced_parity_entries(profile)
         say(f"Profile saved: {path} ({profile['tuning_seconds']} s)")
     return profile
+
+
+def _forget_replaced_parity_entries(profile: dict[str, Any]) -> None:
+    """Remove the entries of ``tenuon_parity.json`` that this tuner run measured again.
+
+    The saved profile holds the new CPU record (``measurements["tenuon"]`` of
+    a run with Tenuon available) and the new GPU record
+    (``measurements["gpu_tenuon_parity"]``). An older entry of the same
+    backend in the parity file would apply again when the profile is ignored
+    (``VENTORUM_DISABLE_AUTOTUNE``) or deleted, so it is removed. An entry of
+    a backend that the run did not measure stays.
+    """
+    meas = profile.get("measurements") if isinstance(profile.get("measurements"), dict) else {}
+    backends = []
+    gate = meas.get("tenuon")
+    if isinstance(gate, dict) and gate.get("available"):
+        backends.append("cpu")
+    if isinstance(meas.get("gpu_tenuon_parity"), dict):
+        backends.append("gpu")
+    if backends:
+        from ventorum.utils import tenuon_parity_store as store
+
+        store.remove_entries(backends)
 
 
 def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, par, vt, warnings, no_gpu) -> dict[str, Any]:

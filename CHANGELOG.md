@@ -516,8 +516,10 @@ a minor version can change a public interface.
   profile); a folder that cannot be created or refuses new files gives one
   warning and keeps the record in memory. A failed check is
   saved and reused until `ventorum-tune` runs again or the file is deleted;
-  the tuner always measures again and replaces the record. Results do not
-  change.
+  the tuner always measures again and replaces the record. A tuner run that
+  saves the profile also removes the file entries that it measured again,
+  so an older file record does not apply again when the profile is ignored
+  or deleted. Results do not change.
 - Every CPU and GPU Tenuon parity record (in the machine profile and in
   `tenuon_parity.json`) now holds the Ventorum version and the version
   number of its parity check suite (`CHECK_SUITE_VERSION` in
