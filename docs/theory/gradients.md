@@ -272,7 +272,7 @@ effect a height-reading polar
 (a polar table with a height axis, or a ground-capable live polar source) also
 refuses `"alpha"` and `"reference"` with `GradientScopeError` for the vortex
 lattice and the lifting line: the ground-plane normal rotates with `alpha` and
-its offset moves with the reference point, so the VLM strip section images and
+its offset moves with the reference point, so the strip section images and
 the polar read height of both models change with those inputs, and the adjoint
 freezes that dependence in this stage. `"beta"` stays available at zero bank
 only: with a nonzero bank the ground normal rotates with `beta` and `"beta"` is

@@ -10,11 +10,13 @@ the ground (see ``validation/v1_line_ground_polar.py``).
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import numpy as np
 import pytest
 
+import ventorum as vt
 from test_v1_ground_lift_definition import _linear_free_polar, _thin_joukowski, _wing_and_fin
 from test_viscous_gpu import _compare, cuda  # noqa: F401
 from validation import v1_line_ground_polar as measurement
@@ -264,6 +266,39 @@ def test_flapped_strip_reads_the_flap_effect_of_the_ground_polar():
     strips = result.spanwise[0]
     middle = np.argmin(np.abs(strips.y))
     assert float(strips.Cl[middle]) == pytest.approx(lift(3.0, 1.0), rel=1.5e-3)
+
+
+# ── Gradients ────────────────────────────────────────────────────────────────
+
+def _one_height_polar(height: float) -> PolarTable:
+    """Return a polar at one *height* [chord] whose data do not depend on this height."""
+    alpha_deg = np.linspace(-10.0, 20.0, 31)
+    alpha = np.radians(alpha_deg)
+    lift, drag, moment = (np.stack([values, values])[:, None, None] for values in (
+        5.5 * (alpha + 0.02), 0.01 + 0.02 * alpha**2, -0.05 - 0.1 * alpha))
+    return PolarTable(Re=np.array([1e5, 1e8]), flap_deg=np.array([0.0]), alpha_deg=alpha_deg, Cl=lift, Cd=drag,
+                      Cm=moment, h_over_c=np.array([height]), Cl_circulation=lift, source_info={"section": "one height"})
+
+
+@pytest.mark.parametrize("rule", ["weissinger", "quarter_chord"])
+def test_height_gradient_has_the_image_of_the_section(rule):
+    """The derivative with respect to the height agrees with central differences.
+
+    The adjoint keeps the polar data, so the stepped solves read the same
+    data at their own height. The slope of the section changes with the
+    height. Before the change of the gradient, it was a constant there.
+    """
+    wing = _wing()
+    condition = FlightCondition(V_inf=30.0, alpha=math.radians(4.0), h=1.1)
+    settings = LLTSettings(solver_type="linear", n_panels=8, section_point=rule)
+    gradient = vt.gradients(wing, condition, settings, outputs=("CL", "CD", "Cm"), wrt=("h",), coupling="v1",
+                            polars=_one_height_polar(condition.h), tol=1e-13)
+    step = 1e-4
+    up, down = (solve_viscous(wing, dataclasses.replace(condition, h=height), settings, _one_height_polar(height),
+                              model="llt", tol=1e-13).totals for height in (condition.h + step, condition.h - step))
+    for output, name in (("CL", "CL"), ("CD", "CD_total"), ("Cm", "Cm")):
+        difference = (getattr(up, name) - getattr(down, name)) / (2.0 * step)
+        assert gradient.jacobian[output]["h"] == pytest.approx(difference, rel=1e-6), output
 
 
 # ── GPU ──────────────────────────────────────────────────────────────────────
