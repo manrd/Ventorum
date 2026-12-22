@@ -52,6 +52,21 @@ _PRESSURE_AITKEN_UPPER = 5.0
 # screen on a swept rectangular wing at 2 deg only set these limits.
 # Convergence can fail inside them at other incidences and on finer grids.
 _SWEEP_RANGE_DEG = (-5.0, 20.0)
+# Note of a V2 result with body rates. The pressure moments come from a field
+# with the displacement sources, so they hold part of the profile drag as form
+# drag; the profile-drag force holds all of it (friction and form drag).
+# Measured on the AR 4 closed NACA 0012 wing (2 x 20 panels, 4 deg, Re 1e6):
+# the near-field pressure drag exceeds the Trefftz drag by 6.57e-4, against
+# -1.26e-4 for the inviscid solve on the same mesh, so 7.8e-4 (11.7 % of CDp)
+# is form drag in the pressure field. The pressure part of dCn/dr moves from
+# +6.1e-6 (inviscid) to -5.9e-6 per rad/s, 5.9 % of the total -2.0e-4; the
+# form-drag fraction of the profile-force part is 11.3 % of the total.
+_RATE_FORM_DRAG_NOTE = (
+    "V2 with body rates adds the moments of the strip profile-drag force to the pressure moments. "
+    "The pressure field already holds part of the profile drag as form drag (about 12 % of CDp on an "
+    "AR 4 NACA 0012 test wing at 4 deg). The rate derivatives can thus count that part twice: up to "
+    "about 6 to 12 % of the yaw damping Cn_r on that wing."
+)
 
 
 def _check_sweep(surface):
@@ -870,6 +885,8 @@ class _StripCoupling(_PanelCoupling):
         result.residual_history = history.copy()
         result.converged = bool(history[-1] < self.tol)
         notes = [*d["notes"], "V2 assumes attached strip flow. It omits spanwise layer transport and crossflow transition."]
+        if has_rates(result.condition):
+            notes.append(_RATE_FORM_DRAG_NOTE)
         for i, row in zip(self.strips, data):
             if not row["wake_join"]:
                 notes.append(f"Strip {i} has no valid sharp wake join. {row['reason']}")

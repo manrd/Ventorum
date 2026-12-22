@@ -538,6 +538,26 @@ chord. In ground effect it keeps the free-stream direction of the steady
 wake, which does not depend on the rates. With zero rates the result is
 bit for bit the unrated result.
 
+Form drag in the moments. The pressure moments come from a field with the
+displacement sources. They thus already hold part of the profile drag as
+form drag, while the added profile-drag force holds the full Squire-Young
+drag (friction and form drag). The profile-drag moments can count that
+part twice. On the AR 4 closed NACA 0012 wing (2 x 20 panels, 4 deg,
+$Re=10^6$) the near-field pressure drag of V2 exceeds the Trefftz drag by
+$6.57\times10^{-4}$, against $-1.26\times10^{-4}$ for the inviscid solve
+on the same mesh: about $7.8\times10^{-4}$, or 11.7 % of $C_{D_p}$, is
+form drag in the pressure field. The pressure part of the yaw damping
+$\partial C_n/\partial r$ moves from $+6.1\times10^{-6}$ (inviscid) to
+$-5.9\times10^{-6}$ per rad/s, against the total $-2.0\times10^{-4}$. The
+double count is thus about 6 to 12 % of $C_{n_r}$ on that wing: 5.9 % from
+the change of the pressure part, and 11.3 % from the form-drag fraction of
+the profile-force part. A V2 result with body rates carries a note that
+states this. The
+same rule adds the profile-drag moments without rates (for example the
+profile part of $C_n$ in sideslip), so these moments can count the same
+part twice. A later refinement can add only the drag in excess of the
+strip near-field pressure drag.
+
 ## Parasite-drag build-up
 
 ### Component build-up method

@@ -561,6 +561,27 @@ def test_profile_drag_rule_is_continuous_at_zero_rate(key, beta_deg):
         assert abs(second) < _CONTINUITY_BOUND, (name, values)
 
 
+def test_rate_result_notes_the_form_drag_double_count():
+    """A V2 result with body rates states the possible double count of the form drag.
+
+    The pressure moments hold part of the profile drag as form drag, and the
+    added profile-drag force holds all of it. The note goes to the notes and
+    to the trust warnings of a result with body rates only.
+    """
+    grid = replace(GRID, n_panels=2, n_chord=10)
+    rated = _solve(_wing(ar=4), flow=replace(FLOW, r=0.01), settings=grid)
+    plain = _solve(_wing(ar=4), settings=grid)
+    assert rated.converged and plain.converged
+
+    def double_count(texts):
+        return [t for t in texts if "form drag" in t and "twice" in t and "Cn_r" in t]
+
+    assert len(double_count(rated.details["notes"])) == 1
+    assert double_count(rated.totals.trust.warnings) == double_count(rated.details["notes"])
+    assert not double_count(plain.details["notes"])
+    assert not double_count(plain.totals.trust.warnings)
+
+
 def test_rate_profile_drag_gives_v1_yaw_damping():
     """V2 includes the strip profile-drag force and moment with body rates.
 

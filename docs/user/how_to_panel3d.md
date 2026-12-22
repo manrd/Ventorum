@@ -439,7 +439,12 @@ profile drag is estimated in the in-plane stream of the strip, and its
 force and moment follow the local onset (see the theory page). Without
 rates the same rule uses the free stream: the profile-drag force acts at
 the strip quarter chords along the free stream, and its moment enters
-`Cl`, `Cm` and `Cn`. The loads are thus continuous at zero rate. In free air the section
+`Cl`, `Cm` and `Cn`. The loads are thus continuous at zero rate. The
+pressure moments already hold part of the profile drag as form drag
+(about 12 % of `CDp` on an AR 4 NACA 0012 test wing at 4 deg), so the rate
+derivatives can count that part twice: up to about 6 to 12 % of the yaw
+damping `Cn_r` on that wing. A result with body rates carries a note that
+states this (see the theory page). In free air the section
 wake follows that onset when it turns away from the chord. In ground
 effect the wake keeps the free-stream direction of the steady wake,
 which does not depend on the rates. With zero rates the results are bit
