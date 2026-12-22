@@ -525,18 +525,77 @@ def test_blend_keeps_the_two_solution_rating():
     soft = TabulatedAirfoil(name="soft", alpha=alpha, Cl_data=np.array([0.1, 0.3, 0.5, 0.7]),
                             Cd_data=np.array([0.01, 0.011, 0.012, 0.013]),
                             two_solution_rating=[None, "MODERATE", None, None])
-    # Both input polars have a weight here: the worst rating wins, and a point
-    # far from every flag reads None.
+    # Both input polars have a weight here: the worst rating wins. Each
+    # grid point is a knot of both inputs, and the blend value there uses
+    # those knots only, so the blend keeps their own flags (0 deg UNRELIABLE,
+    # 2 deg MODERATE). The read widens them once by the PCHIP stencil: the
+    # interval (4, 6) deg uses the knots 2, 4 and 6 deg, so it reads the
+    # MODERATE flag at 2 deg and not the UNRELIABLE flag at 0 deg. A read at
+    # the last knot 6 deg uses that knot only.
     both = blend_tabulated(hard, soft, 0.5)
     assert both.two_solution_rating_at(np.radians(0.0)) == "UNRELIABLE"
-    assert both.two_solution_rating_at(np.radians(2.0)) == "MODERATE"
+    assert both.two_solution_rating_at(np.radians(2.0)) == "UNRELIABLE"
+    assert both.two_solution_rating_at(np.radians(4.0)) == "MODERATE"
+    assert both.two_solution_rating_at(np.radians(5.0)) == "MODERATE"
     assert both.two_solution_rating_at(np.radians(6.0)) is None
+    angles, ratings = both.two_solution_angles()
+    np.testing.assert_allclose(np.degrees(angles), [0.0, 2.0])
+    assert list(ratings) == ["UNRELIABLE", "MODERATE"]
     # A polar with a zero weight does not mark the blend.
     assert blend_tabulated(clean, hard, 0.0).two_solution_rating_at(np.radians(0.0)) is None
     assert blend_tabulated(hard, clean, 1.0).two_solution_rating_at(np.radians(0.0)) is None
     # A polar with a full weight keeps its flag.
     assert blend_tabulated(hard, clean, 0.0).two_solution_rating_at(np.radians(0.0)) == "UNRELIABLE"
     assert blend_tabulated(clean, hard, 1.0).two_solution_rating_at(np.radians(0.0)) == "UNRELIABLE"
+
+
+def test_blend_widens_a_two_solution_flag_once():
+    """A blend read flags exactly the intervals whose value uses the flagged input knot.
+
+    Knots every 2 deg from 0 to 20 deg, an UNRELIABLE flag at 10 deg, and a
+    50/50 blend with a clean polar on the same grid. A direct read flags the
+    four intervals (6, 8) to (12, 14) deg. The blend value at a grid point
+    that is an input knot uses that knot only, so the blend keeps the flag at
+    10 deg alone, and its read flags the same four intervals, not seven. A
+    blend grid point inside an input interval reads the PCHIP stencil of the
+    input there, because its value uses those knots.
+    """
+    from scipy.interpolate import PchipInterpolator
+
+    from ventorum.aero.polars import blend_tabulated
+    from ventorum.core.datatypes import TabulatedAirfoil
+
+    deg = np.arange(0.0, 22.0, 2.0)
+    alpha = np.radians(deg)
+    cl = 0.1 * deg
+    rating = [None] * deg.size
+    rating[5] = "UNRELIABLE"
+    flagged = TabulatedAirfoil(name="flagged", alpha=alpha, Cl_data=cl, Cd_data=np.full(deg.size, 0.01),
+                               two_solution_rating=rating)
+    clean = TabulatedAirfoil(name="clean", alpha=alpha, Cl_data=cl + 0.01, Cd_data=np.full(deg.size, 0.012))
+    blend = blend_tabulated(flagged, clean, 0.5)
+    angles, ratings = blend.two_solution_angles()
+    np.testing.assert_allclose(np.degrees(angles), [10.0])
+    assert list(ratings) == ["UNRELIABLE"]
+    mids = deg[:-1] + 1.0
+    direct = [flagged.two_solution_rating_at(np.radians(m)) is not None for m in mids]
+    read = [blend.two_solution_rating_at(np.radians(m)) is not None for m in mids]
+    # The blend value in an interval uses the 10 deg knot in these intervals only.
+    changed = cl.copy()
+    changed[5] += 0.05
+    uses = [float(PchipInterpolator(alpha, changed)(np.radians(m))) != float(PchipInterpolator(alpha, cl)(np.radians(m)))
+            for m in mids]
+    assert direct == uses
+    assert read == uses
+    assert sum(read) == 4
+    # A second polar with a knot at 9 deg puts a blend grid point inside the
+    # flagged polar's interval (8, 10) deg. That point uses the knots 6 to
+    # 12 deg of the flagged polar, so it reads the stencil flag.
+    odd = TabulatedAirfoil(name="odd", alpha=np.radians([0.0, 9.0, 20.0]), Cl_data=np.array([0.0, 0.9, 2.0]),
+                           Cd_data=np.full(3, 0.012))
+    mixed = blend_tabulated(flagged, odd, 0.5)
+    angles, _ = mixed.two_solution_angles()
+    np.testing.assert_allclose(np.degrees(angles), [9.0, 10.0])
 
 
 def test_two_solution_rating_at_a_knot_reads_the_knot_and_the_interval_above():
@@ -553,6 +612,57 @@ def test_two_solution_rating_at_a_knot_reads_the_knot_and_the_interval_above():
                             Cd_data=np.array([0.01, 0.02]),
                             two_solution_rating=[None, "MODERATE"])
     assert high.two_solution_rating_at(np.radians(4.0)) == "MODERATE"
+
+
+def test_two_solution_rating_at_uses_the_pchip_stencil():
+    """A flagged polar point flags every interval whose PCHIP interpolation uses it.
+
+    With knots every 2 deg, a flag at 8 deg (knot 4) marks the intervals
+    (4, 6), (6, 8), (8, 10) and (10, 12) deg: two intervals on each side of
+    the flagged knot. The interval (2, 4) deg and (12, 14) deg stay clean.
+    A read outside the table uses only the nearest end knot.
+    """
+    from scipy.interpolate import PchipInterpolator
+    from ventorum.core.datatypes import TabulatedAirfoil
+
+    alpha_deg = np.arange(0.0, 16.0, 2.0)
+    alpha = np.radians(alpha_deg)
+    cl = np.array([0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5])
+    rating = [None] * alpha.size
+    rating[4] = "UNRELIABLE"
+    polar = TabulatedAirfoil(name="stencil", alpha=alpha, Cl_data=cl,
+                             Cd_data=np.full(alpha.size, 0.01), two_solution_rating=rating)
+    for deg, expected in ((1.0, None), (3.0, None), (5.0, "UNRELIABLE"),
+                          (7.0, "UNRELIABLE"), (9.0, "UNRELIABLE"),
+                          (11.0, "UNRELIABLE"), (13.0, None)):
+        assert polar.two_solution_rating_at(np.radians(deg)) == expected, deg
+    # Exact knots use the interval above the knot.
+    assert polar.two_solution_rating_at(np.radians(2.0)) is None
+    assert polar.two_solution_rating_at(np.radians(4.0)) == "UNRELIABLE"
+    assert polar.two_solution_rating_at(np.radians(8.0)) == "UNRELIABLE"
+    assert polar.two_solution_rating_at(np.radians(14.0)) is None
+    # The PCHIP value in (4, 6) and (10, 12) deg depends on the flagged knot.
+    for deg in (5.0, 11.0):
+        changed = cl.copy()
+        changed[4] += 0.05
+        before = float(PchipInterpolator(alpha, cl)(np.radians(deg)))
+        after = float(PchipInterpolator(alpha, changed)(np.radians(deg)))
+        assert after != before, deg
+    # Outside the table the clamped end value uses the nearest end knot only.
+    first = TabulatedAirfoil(name="first", alpha=alpha, Cl_data=cl, Cd_data=np.full(alpha.size, 0.01),
+                             two_solution_rating=["MODERATE"] + [None] * (alpha.size - 1))
+    last = TabulatedAirfoil(name="last", alpha=alpha, Cl_data=cl, Cd_data=np.full(alpha.size, 0.01),
+                            two_solution_rating=[None] * (alpha.size - 1) + ["MODERATE"])
+    assert first.two_solution_rating_at(np.radians(-1.0)) == "MODERATE"
+    assert last.two_solution_rating_at(np.radians(15.0)) == "MODERATE"
+    # A flag one knot inside the last knot does not reach a clamped read above the table.
+    inside = list(rating)
+    inside[4] = None
+    inside[-2] = "MODERATE"
+    second_last = TabulatedAirfoil(name="second_last", alpha=alpha, Cl_data=cl,
+                                   Cd_data=np.full(alpha.size, 0.01), two_solution_rating=inside)
+    assert second_last.two_solution_rating_at(np.radians(15.0)) is None
+    assert second_last.two_solution_rating_at(np.radians(13.0)) == "MODERATE"
 
 
 def test_polar_cache_keeps_the_two_solution_rating(tmp_path):

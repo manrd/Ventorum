@@ -8,8 +8,11 @@ above the ground, the GPU parity of the body cases, and the agent tools.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
+import re
+import warnings
 
 import numpy as np
 import pytest
@@ -26,7 +29,12 @@ from ventorum.core.datatypes import (
     WingSection,
 )
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
-from ventorum.core.trust import panel3d_mesh_checks
+from ventorum.core.trust import (
+    _PANEL3D_BODY_FORCE_LEVELS,
+    PANEL3D_BODY_PANEL_CAP,
+    PANEL3D_DRAG_ABSOLUTE_FLOOR,
+    panel3d_mesh_checks,
+)
 from ventorum.panel3d.images import ground_plane_parameters
 
 _ALPHA = math.radians(4.0)
@@ -282,7 +290,7 @@ def _sphere(name: str = "Sphere", radius: float = 0.5, **changes) -> SlenderBody
 
 
 def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
-    """A body mesh below the default counts gets the body resolution penalty and warning."""
+    """A coarse body mesh gets the graded body resolution penalty and the body mesh warning."""
     import ventorum.panel3d.body_mesh as body_mesh_module
     import ventorum.solvers.panel3d as solver_module
 
@@ -292,13 +300,22 @@ def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
     default = vt.analyze(
         _aircraft([], [_body()], **_body_references()), condition=_condition(), settings=_settings()
     )
-    assert "body_resolution" not in default.totals.trust.factors
+    info = default.details["mesh_stats"]["body_meshes"][0]
+    assert default.totals.trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+    assert default.totals.trust.factors["body_resolution"] < 1.0 - 0.85
+    assert not any(msg.startswith("Body mesh error") for msg in default.totals.trust.warnings)
     monkeypatch.setattr(solver_module, "mesh_body", coarse)
     result = vt.analyze(
         _aircraft([], [_body()], **_body_references()), condition=_condition(), settings=_settings()
     )
-    assert result.totals.trust.factors["body_resolution"] == pytest.approx(0.20)
-    assert any("Coarse body mesh" in msg and "Fuselage" in msg for msg in result.totals.trust.warnings)
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert result.totals.trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+    assert result.totals.trust.factors["body_resolution"] > 1.0 - 0.65
+    coarse_warning = [msg for msg in result.totals.trust.warnings if msg.startswith("Body mesh error")]
+    assert any("Fuselage" in msg for msg in coarse_warning)
+    assert all("fineness 4 to 16" not in msg for msg in coarse_warning)
 
 
 @pytest.mark.parametrize(("n_rings", "n_circ", "use_symmetry", "penalised"), [
@@ -308,7 +325,7 @@ def test_body_resolution_trust_rule_from_coarse_mesh(monkeypatch):
     (32, 32, False, False),
 ])
 def test_body_resolution_trust_rule_boundary(monkeypatch, n_rings, n_circ, use_symmetry, penalised):
-    """The trust rule compares the base mesh counts (31 penalised, 32 not)."""
+    """The solver records the base mesh counts; the count rule without a volume error compares them."""
     import ventorum.panel3d.body_mesh as body_mesh_module
     import ventorum.solvers.panel3d as solver_module
 
@@ -324,13 +341,186 @@ def test_body_resolution_trust_rule_boundary(monkeypatch, n_rings, n_circ, use_s
     info = result.details["mesh_stats"]["body_meshes"][0]
     assert info["n_rings"] == n_rings
     assert info["n_circ"] == n_circ
-    warned = any("Coarse body mesh" in msg for msg in result.totals.trust.warnings)
+    # The solver result uses the graded rule (small error at these counts: no warning).
+    assert result.totals.trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+    assert not any(msg.startswith(("Body mesh error", "Coarse body mesh")) for msg in result.totals.trust.warnings)
+    # A direct call without the volume error uses the count rule (31 penalised, 32 not).
+    entry = {key: info[key] for key in ("name", "n_rings", "n_circ")}
+    penalties, warnings_list, _ = panel3d_mesh_checks({"body_meshes": [entry]})
+    warned = any("Coarse body mesh" in msg for msg in warnings_list)
     if penalised:
-        assert result.totals.trust.factors["body_resolution"] == pytest.approx(0.20)
+        assert penalties["body_resolution"] == pytest.approx(0.20)
         assert warned
     else:
-        assert "body_resolution" not in result.totals.trust.factors
+        assert "body_resolution" not in penalties
         assert not warned
+
+
+def _wing_rule_texts(trust) -> list[str]:
+    """Return the warnings of a body result that belong to wing rules only."""
+    markers = (
+        "Coarse spanwise mesh",
+        "Predicted error",
+        "Chordwise bias of the panel method",
+        "Morino Kutta condition",
+        "Near-field pressure drag",
+        "far-field kernel",
+        "Near field and far field do not agree",
+        "The wake length",
+    )
+    return [msg for msg in trust.warnings if any(marker in msg for marker in markers)]
+
+
+def test_body_alone_coarse_body_mesh_lowers_the_rating_by_the_body_rule(monkeypatch):
+    """The body resolution rule, not the wing error model, rates a coarse body mesh."""
+    import ventorum.panel3d.body_mesh as body_mesh_module
+    import ventorum.solvers.panel3d as solver_module
+
+    def coarse(body, half=False):
+        return body_mesh_module.mesh_body(body, n_rings=16, n_circ=16, half=half)
+
+    monkeypatch.setattr(solver_module, "mesh_body", coarse)
+    ac = _aircraft([], [_body()], **_body_references())
+    default = vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    small = vt.analyze(ac, condition=_condition(), settings=_settings())
+    for result in (default, small):
+        trust = result.totals.trust
+        info = result.details["mesh_stats"]["body_meshes"][0]
+        penalty = _graded_body_penalty(info["volume_error"], "spheroid")
+        assert trust.factors["body_resolution"] == pytest.approx(penalty, abs=1e-12)
+        assert trust.score == pytest.approx(1.0 - penalty, abs=1e-12)
+        assert trust.rating == "MODERATE"
+        assert "error_model" not in trust.factors
+        assert any(msg.startswith("Body mesh error") and "Fuselage" in msg for msg in trust.warnings)
+        assert _wing_rule_texts(trust) == []
+    assert default.totals.trust.rating == small.totals.trust.rating
+    assert default.totals.trust.score == small.totals.trust.score
+
+
+def test_body_resolution_recommendation_names_the_settings_and_respects_the_cap():
+    """The coarse body mesh advice names the settings and does not advise a refused default."""
+    coarse = {"body_meshes": [{"name": "Fus", "n_rings": 16, "n_circ": 16}]}
+    _, _, recommendations = panel3d_mesh_checks(coarse)
+    advice = " ".join(recommendations)
+    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+    assert "Use the default body mesh counts" in advice
+
+    refused = {"body_meshes": [
+        {"name": "F20", "n_rings": 24, "n_circ": 24, "default_mesh_refused": True},
+    ]}
+    _, _, recommendations = panel3d_mesh_checks(refused)
+    advice = " ".join(recommendations)
+    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+    assert "Use the default body mesh counts" not in advice
+    assert "2000" in advice
+
+
+def _graded_body_penalty(volume_error: float, profile: str) -> float:
+    """Return the graded body mesh penalty [-] of a volume error [-] and a body profile."""
+    from ventorum.core.trust import _PANEL3D_BODY_VOLUME_FACTOR, error_score
+
+    return 1.0 - error_score(_PANEL3D_BODY_VOLUME_FACTOR[profile] * abs(volume_error))
+
+
+def test_body_mesh_penalty_is_graded_from_the_volume_error():
+    """The body mesh penalty is graded from the enclosed-volume error and the factor of the profile."""
+    from ventorum.core.trust import _PANEL3D_BODY_VOLUME_FACTOR, error_band, error_score
+
+    assert set(_PANEL3D_BODY_VOLUME_FACTOR) == {"linear", "spheroid"}
+    assert _PANEL3D_BODY_VOLUME_FACTOR["linear"] > _PANEL3D_BODY_VOLUME_FACTOR["spheroid"] >= 1.0
+    fine = {"body_meshes": [{"name": "S", "n_rings": 32, "n_circ": 32, "profile": "spheroid",
+                             "volume_error": -0.0088}]}
+    penalties, warnings_list, recommendations = panel3d_mesh_checks(fine)
+    assert penalties["body_resolution"] == pytest.approx(_graded_body_penalty(-0.0088, "spheroid"), abs=1e-15)
+    assert 0.0 < penalties["body_resolution"] < 1.0 - 0.85
+    assert not any(msg.startswith(("Body mesh error", "Coarse body mesh")) for msg in warnings_list)
+    assert recommendations == []
+
+    coarse = {"body_meshes": [{"name": "S", "n_rings": 16, "n_circ": 16, "profile": "spheroid",
+                               "volume_error": -0.035}]}
+    penalties, warnings_list, recommendations = panel3d_mesh_checks(coarse)
+    predicted = _PANEL3D_BODY_VOLUME_FACTOR["spheroid"] * 0.035
+    assert penalties["body_resolution"] == pytest.approx(1.0 - error_score(predicted), abs=1e-15)
+    body_warnings = [msg for msg in warnings_list if msg.startswith("Body mesh error")]
+    assert len(body_warnings) == 1
+    assert "'S'" in body_warnings[0] and f"band {error_band(predicted)}" in body_warnings[0]
+    assert "validation/panel3d_body_mesh.py" in body_warnings[0]
+    advice = " ".join(recommendations)
+    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+
+    # The linear profile has its own, larger factor, and the worst body sets the penalty.
+    linear = {"name": "L", "n_rings": 24, "n_circ": 24, "profile": "linear", "volume_error": -0.0114}
+    penalties, _, _ = panel3d_mesh_checks({"body_meshes": [coarse["body_meshes"][0], linear]})
+    worst = max(_PANEL3D_BODY_VOLUME_FACTOR["spheroid"] * 0.035, _PANEL3D_BODY_VOLUME_FACTOR["linear"] * 0.0114)
+    assert penalties["body_resolution"] == pytest.approx(1.0 - error_score(worst), abs=1e-15)
+
+
+@pytest.mark.parametrize(("rings", "circ", "rating"), [(32, 32, "HIGH"), (16, 16, "MODERATE"), (4, 16, "LOW")])
+def test_body_alone_rating_follows_the_volume_error_of_its_mesh(rings, circ, rating):
+    """The solver records the volume error of each body mesh, and the rating follows it."""
+    from ventorum.panel3d.body_mesh import mesh_body
+    from ventorum.panel3d.mesh import check_mesh
+
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(), settings=SolverSettings(
+        solver_type="panel3d", panel_body_n_rings=rings, panel_body_n_circ=circ))
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    expected = 2.0 * check_mesh(mesh_body(_body(), n_rings=rings, n_circ=circ, half=True))["volume"]
+    expected = expected / _body().volume() - 1.0
+    assert info["profile"] == "spheroid"
+    assert info["volume_error"] == pytest.approx(expected, rel=1e-10, abs=1e-15)
+    assert info["volume_error"] < 0.0
+    trust = result.totals.trust
+    assert trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+    assert trust.score == pytest.approx(1.0 - trust.factors["body_resolution"], abs=1e-12)
+    assert trust.rating == rating
+
+
+def test_volume_factor_script_derives_the_factors_from_the_measurement():
+    """The volume table script derives each factor as the 90th percentile of the ratio, rounded up."""
+    from validation import panel3d_body_mesh
+
+    spheroid = [0.5, 1.0, 1.1, 1.2, 1.31]
+    linear = [1.5, 2.0, 3.0, 6.0]
+    rows = ([{"profile": "spheroid", "ratio": r} for r in spheroid]
+            + [{"profile": "linear", "ratio": r} for r in linear])
+    factors = panel3d_body_mesh.derive_volume_factors(rows)
+    for profile, ratios in (("spheroid", spheroid), ("linear", linear)):
+        value = float(np.percentile(ratios, 90.0))
+        # Rounded up to 0.05 (a round-off of 1e-9 of the percentile does not round up).
+        assert factors[profile] >= value - 1e-9
+        assert factors[profile] - value < 0.05
+        assert factors[profile] == pytest.approx(round(factors[profile] / 0.05) * 0.05, abs=1e-12)
+
+
+@pytest.mark.slow
+def test_body_trust_constants_match_the_measurements():
+    """The volume factors and the ground note range of the body trust rules match their measurement."""
+    from validation import panel3d_body_mesh
+
+    from ventorum.core import trust
+
+    rows = panel3d_body_mesh.measure_volume_table()
+    assert panel3d_body_mesh.derive_volume_factors(rows) == dict(trust._PANEL3D_BODY_VOLUME_FACTOR)
+    ground = panel3d_body_mesh.measure_ground_bias()
+    assert all(row["error"] < 0.0 for row in ground)
+    assert panel3d_body_mesh.derive_ground_range(ground) == tuple(trust._PANEL3D_BODY_GROUND_BIAS_PERCENT)
+
+
+@pytest.mark.slow
+def test_body_force_levels_match_the_measurement():
+    """The levels of the body pressure force check match the measured corner force of pointed bodies."""
+    from validation import panel3d_body_mesh
+
+    from ventorum.core import trust
+
+    rows = panel3d_body_mesh.measure_force_table()
+    assert {row["profile"] for row in rows} == {"linear", "spheroid"}
+    assert panel3d_body_mesh.derive_force_levels(rows) == tuple(trust._PANEL3D_BODY_FORCE_LEVELS)
+    # Every measured pointed body, at every count and incidence, is below the warning level.
+    assert max(abs(row["force"]) for row in rows) < trust._PANEL3D_BODY_FORCE_LEVELS[0]
 
 
 def test_panel_budget_warning_at_8000_and_no_warning_below():
@@ -385,7 +575,28 @@ def test_mesh_error_estimate_with_bodies():
     assert "mesh_convergence" in aircraft.details
     assert "component_loads" in aircraft.details
     notes = list(aircraft.details["notes"]) + list(aircraft.totals.trust.warnings)
-    assert any("body mesh" in msg and "default" in msg for msg in notes)
+    assert any(
+        "body mesh" in msg and "panel_body_n_rings" in msg and "panel_body_n_circ" in msg
+        for msg in notes
+    )
+    assert not any("keeps its default counts" in msg for msg in notes)
+
+
+def test_mesh_error_study_note_with_explicit_body_counts():
+    """The body mesh note does not say default when the study uses explicit body counts."""
+    aircraft = vt.analyze(
+        _aircraft([_wing(z=1.5)], [_body()]),
+        condition=_condition(),
+        settings=_settings(panel_estimate_mesh_error=True,
+                           panel_body_n_rings=24, panel_body_n_circ=24),
+    )
+    notes = list(aircraft.details["notes"]) + list(aircraft.totals.trust.warnings)
+    assert aircraft.details["mesh_stats"]["body_meshes"][0]["n_rings"] == 24
+    assert aircraft.details["mesh_stats"]["body_meshes"][0]["n_circ"] == 24
+    body_notes = [msg for msg in notes if "body mesh" in msg and "mesh error" in msg]
+    assert body_notes
+    assert all("panel_body_n_rings" in msg and "panel_body_n_circ" in msg for msg in body_notes)
+    assert not any("default" in msg for msg in body_notes)
 
 
 def test_body_exact_pitched_clearance_in_ground_effect():
@@ -428,15 +639,18 @@ def _need_cuda(min_free_mb: int = 512):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision,tol", [("float32", 1e-6), ("float64", 1e-10)])
-@pytest.mark.parametrize("case", ["body", "wing_body"])
+@pytest.mark.parametrize("case", ["body", "wing_body", "blunt_base"])
 def test_gpu_body_cases_parity(case, precision, tol):
-    """The GPU body solves match the numpy CPU reference in float32 and float64."""
+    """The GPU body solves match the numpy CPU reference in float32 and float64 (also the base disk mesh)."""
     _need_cuda()
     from ventorum import gpu
 
     body = _body()
     if case == "body":
         ac = _aircraft([], [body], **_body_references())
+    elif case == "blunt_base":
+        ac = _aircraft([], [SlenderBody(name="BluntBase", x=[0.0, 1.0, 6.0], width=[0.0, 1.0, 1.0],
+                                        height=[0.0, 1.0, 1.0])], **_body_references())
     else:
         ac = _aircraft([_wing(z=1.5)], [body])
     cond = _condition()
@@ -619,3 +833,1058 @@ def test_ground_effect_body_cases_free_air_limit_and_contact(case):
     # Exact contact of the sphere with the ground is refused with the body name.
     with pytest.raises(GroundStrikeError, match="Sphere"):
         vt.analyze(ac, condition=_condition(h=0.5), settings=_settings())
+
+
+# --------------------------------------------------------------------------
+# Trust of a body alone, body limits note and parity pins
+# --------------------------------------------------------------------------
+
+_WING_ONLY_WARNINGS_FREE = (
+    "Coarse spanwise mesh (n_panels=6 < 8).",
+    "Morino Kutta condition: the condition is linear, so the panel solve has no Kutta iteration "
+    "(kutta_converged is always True, kutta_iters is 0) and the convergence flag of the panel solve "
+    "refers only to the linear solve. The condition does not set the trailing-edge pressure jump to zero: "
+    "the largest jump of Cp between the upper and the lower trailing-edge panels (kutta_residual) is 0.0173. "
+    "Use panel_kutta=\"pressure\" to remove it.",
+    "Near-field pressure drag (0.0088) and far-field Trefftz induced drag (0.0059) differ by 0.0029 "
+    "(relative difference 48.6%, above 45%): the mesh error is probably above 5 % in CL or 10 % in CDi.",
+    "Near-field pressure drag (CD_pressure) can differ from the far-field value by more than 5 % with "
+    "6 chordwise panels (below 64). Use the Trefftz-plane CDi as the induced drag.",
+    "Predicted error about 18.9 % (calibrated error model of the 3D panel method: probable upper bound of "
+    "max(eCL, eCDi/2, eCm), band UNRELIABLE). The largest term (84 % of the error) comes from the chordwise "
+    "panel count.",
+    "Chordwise bias of the panel method: with 6 chordwise panels the lift is probably 9.2 to 14.2 % low "
+    "(about -(55 to 85)/n_chord % for t/c 6 to 24 %), a property of the constant-strength source and doublet "
+    "panels at a trailing edge with a finite angle. Set panel_estimate_mesh_error=True for a Richardson "
+    "estimate in n_chord.",
+    "For nose Cp on rounded sections, start with cosine chord spacing and n_chord >= 38 per side to fit "
+    "three panels within one nose radius. The predicted error covers integrated loads only. Refine the mesh "
+    "and compare Cp at the same position on the same side of the wing.",
+)
+
+
+def _shaped_wing(z: float = 2.0) -> LiftingSurface:
+    """Return the NACA 0012 test wing with explicit section shapes."""
+    return LiftingSurface(
+        name="Wing",
+        semi_span=2.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, shape="0012")],
+        is_symmetric=True,
+        position=np.array([0.0, 0.0, z]),
+    )
+
+
+def test_parity_wing_only_results_and_trust_are_unchanged():
+    """Pin the wing-only loads and trust of the base for free air and ground effect."""
+    wing = _shaped_wing(z=2.0)
+    settings = _settings(n_panels=6, n_chord=6)
+    free = vt.analyze(_aircraft([wing], []), condition=_condition(), settings=settings)
+    assert free.totals.CL == pytest.approx(0.2628324900201196, rel=1e-12, abs=1e-15)
+    assert free.totals.CDi == pytest.approx(0.005943819102600107, rel=1e-12, abs=1e-15)
+    assert free.totals.Cm == pytest.approx(-0.07898706054988842, rel=1e-10, abs=1e-14)
+    assert free.totals.trust.score == pytest.approx(0.34774815386163066, rel=1e-12)
+    assert free.totals.trust.rating == "UNRELIABLE"
+    assert free.totals.trust.factors == pytest.approx({
+        "aspect_ratio": 0.0, "stall_proximity": 0.0, "polar_range": 0.0, "side_edge_vortex": 0.0,
+        "compressibility": 0.0, "ground_proximity": 0.0, "numerical": 0.0, "mesh_adequacy": 0.0,
+        "mesh_resolution": 0.4, "post_stall_branch": 0.0, "error_model": 0.6522518461383693,
+    }, rel=1e-12, abs=1e-15)
+    assert tuple(free.totals.trust.warnings) == _WING_ONLY_WARNINGS_FREE
+
+    ground = vt.analyze(_aircraft([wing], []), condition=_condition(h=0.8), settings=settings)
+    assert ground.totals.CL == pytest.approx(0.26793998120566437, rel=1e-12, abs=1e-15)
+    assert ground.totals.CDi == pytest.approx(0.005858404238050507, rel=1e-12, abs=1e-15)
+    assert ground.totals.Cm == pytest.approx(-0.0808818068116159, rel=1e-10, abs=1e-14)
+    assert ground.totals.trust.score == pytest.approx(0.34774815386163066, rel=1e-12)
+    assert ground.totals.trust.rating == "UNRELIABLE"
+
+
+def test_parity_default_body_mesh_loads_are_unchanged():
+    """Pin the default body mesh panel count and pressure loads of the base."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    assert result.details["mesh"].panels.shape[0] == 640
+    assert result.totals.CL == pytest.approx(-2.186019558531171e-16, abs=1e-15)
+    assert result.totals.CDi == 0.0
+    assert result.totals.Cm == pytest.approx(0.08016904117294768, rel=1e-12, abs=1e-15)
+    body = result.details["component_loads"][0]
+    assert body.Cm == pytest.approx(0.08016904117294775, rel=1e-12, abs=1e-15)
+    np.testing.assert_allclose(body.force, [0.0, 0.0, 0.0], rtol=0.0, atol=1e-11)
+    np.testing.assert_allclose(body.moment, [-2.342083752419624e-16, 208.25547303801227, -1.3445773793781333e-14],
+                               rtol=1e-12, atol=1e-11)
+
+
+def test_parity_wing_body_default_body_mesh_loads_are_unchanged():
+    """Pin the wing and body component loads of the base with the default body mesh."""
+    ac = _aircraft([_shaped_wing(z=1.5)], [_body()])
+    result = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=6, n_chord=6))
+    assert result.totals.CL == pytest.approx(0.3092258408138095, rel=1e-12, abs=1e-15)
+    assert result.totals.CDi == pytest.approx(0.008328610159951427, rel=1e-12, abs=1e-15)
+    assert result.totals.Cm == pytest.approx(-0.013510593633234614, rel=1e-10, abs=1e-14)
+    wing, body = result.details["component_loads"]
+    assert wing.CL == pytest.approx(0.31312595837448487, rel=1e-12, abs=1e-15)
+    assert wing.Cm == pytest.approx(-0.09053336087072116, rel=1e-10, abs=1e-14)
+    assert body.CL == pytest.approx(-0.003900117560674904, rel=1e-10, abs=1e-14)
+    assert body.Cm == pytest.approx(0.07702276723748654, rel=1e-10, abs=1e-14)
+    np.testing.assert_allclose(np.asarray(body.moment), [0.0, 169.8352017586578, 0.0],
+                               rtol=1e-10, atol=1e-12)
+
+
+def test_body_alone_trust_does_not_depend_on_wing_settings():
+    """A body alone gets the same rating, factors and notes at different wing panel settings."""
+    ac = _aircraft([], [_body()], **_body_references())
+    coarse = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=4, n_chord=4))
+    fine = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=20, n_chord=20))
+    default = vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    info = default.details["mesh_stats"]["body_meshes"][0]
+    for res in (coarse, fine, default):
+        assert res.totals.trust.rating == "HIGH"
+        assert res.totals.trust.score == pytest.approx(
+            1.0 - _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+        assert res.totals.trust.score == default.totals.trust.score
+        assert res.totals.trust.factors == default.totals.trust.factors
+        assert res.totals.trust.warnings == default.totals.trust.warnings
+        assert res.totals.Cm == fine.totals.Cm
+        warnings_text = " ".join(res.totals.trust.warnings)
+        for wing_only in ("Coarse spanwise mesh", "Predicted error", "Chordwise bias",
+                          "Near-field pressure drag", "Morino Kutta condition"):
+            assert wing_only not in warnings_text
+
+
+def test_body_alone_beta_has_no_trefftz_cn_warning():
+    """A body alone in sideslip gets no wing near-field and far-field Trefftz comparison warning."""
+    ac = _aircraft([], [_body()], **_body_references())
+    beta = vt.analyze(ac, condition=_condition(beta=math.radians(4.0)), settings=_settings())
+    trust = beta.totals.trust
+    assert trust.rating == "HIGH"
+    assert not any("Near field and far field do not agree" in msg for msg in trust.warnings)
+
+
+def test_body_alone_high_alpha_has_no_low_aspect_ratio_warning():
+    """A body alone at a high angle of attack gets no wing side-edge vortex warning."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(alpha=math.radians(12.0)), settings=_settings())
+    assert result.totals.trust.rating == "HIGH"
+    assert not any("Low aspect ratio" in msg for msg in result.totals.trust.warnings)
+
+
+def test_body_alone_ground_effect_uses_largest_diameter():
+    """The body ground proximity rule compares the clearance with the body diameter, not its length."""
+    ac = _aircraft([], [_body()], **_body_references())
+    # h = 0.65 m and alpha = 4 deg give a skin clearance of about 0.108 m.
+    # Over the diameter 1 m it is 0.108 (strong ground effect); over the
+    # body length 6 m it would be 0.018 (extreme ground proximity).
+    low = vt.analyze(ac, condition=_condition(h=0.65), settings=_settings())
+    warnings_text = " ".join(low.totals.trust.warnings)
+    assert "Strong ground effect" in warnings_text
+    assert "Extreme ground proximity" not in warnings_text
+    assert "Drag rating UNRELIABLE" not in warnings_text
+    assert "strip loads of the outermost strip" not in warnings_text
+    assert low.totals.trust.factors["ground_proximity"] == pytest.approx(0.20)
+    assert low.totals.trust.rating == "MODERATE"
+
+    far = vt.analyze(ac, condition=_condition(h=1.0), settings=_settings())
+    far_text = " ".join(far.totals.trust.warnings)
+    assert "Extreme ground proximity" not in far_text and "Strong ground effect" not in far_text
+    assert "far-field kernel" not in far_text
+    # A body in ground effect is at most MODERATE (body ground rule).
+    assert far.totals.trust.rating == "MODERATE"
+
+
+def _incidence_warnings(trust) -> list[str]:
+    """Return the body incidence warnings of a trust score."""
+    return [msg for msg in trust.warnings if msg.startswith("Body at incidence")]
+
+
+def test_body_incidence_rule_warns_then_lowers_the_rating():
+    """A body alone: warning from 10 deg, one band lower from 15 deg, at most LOW from 20 deg."""
+    from ventorum.core.trust import _PANEL3D_BODY_INCIDENCE_DEG
+
+    assert tuple(_PANEL3D_BODY_INCIDENCE_DEG) == (10.0, 15.0, 20.0)
+    ac = _aircraft([], [_body()], **_body_references())
+    base = vt.analyze(ac, condition=_condition(), settings=_settings()).totals.trust
+    assert base.rating == "HIGH" and _incidence_warnings(base) == []
+    expected = {9.0: (None, "HIGH"), 12.0: (None, "HIGH"), 16.0: (0.65, "MODERATE"), 22.0: (0.40, "LOW")}
+    for alpha_deg, (score, rating) in expected.items():
+        trust = vt.analyze(ac, condition=_condition(alpha=math.radians(alpha_deg)), settings=_settings()).totals.trust
+        warned = _incidence_warnings(trust)
+        assert trust.rating == rating, (alpha_deg, trust.score)
+        if alpha_deg < 10.0:
+            assert warned == []
+            assert "body_incidence" not in trust.factors
+            continue
+        assert len(warned) == 1
+        assert f"{alpha_deg:.1f} deg" in warned[0] and "'Fuselage'" in warned[0]
+        assert "viscous cross-flow" in warned[0] and "Allen and Perkins (1951)" in warned[0]
+        if score is None:
+            assert "body_incidence" not in trust.factors
+            assert trust.score == pytest.approx(base.score, abs=1e-12)
+        else:
+            assert trust.score == pytest.approx(score, abs=1e-12)
+            assert trust.factors["body_incidence"] == pytest.approx(base.score - score, abs=1e-12)
+
+
+def test_body_incidence_uses_sideslip_and_body_pitch_and_lowers_a_moderate_or_low_rating():
+    """The incidence is the angle of the body axis to the free stream; the rule also lowers lower ratings."""
+    ac = _aircraft([], [_body()], **_body_references())
+    slip = vt.analyze(ac, condition=_condition(alpha=0.0, beta=math.radians(16.0)), settings=_settings())
+    assert len(_incidence_warnings(slip.totals.trust)) == 1
+    assert "16.0 deg" in _incidence_warnings(slip.totals.trust)[0]
+    assert "body_incidence" in slip.totals.trust.factors
+    pitched = _aircraft([], [_body(pitch=math.radians(12.0))], **_body_references())
+    nose_up = vt.analyze(pitched, condition=_condition(), settings=_settings())
+    assert "16.0 deg" in _incidence_warnings(nose_up.totals.trust)[0]
+    assert nose_up.totals.trust.rating == "MODERATE"
+    # A MODERATE result (body in ground effect) drops to LOW from 15 deg.
+    ground = vt.analyze(ac, condition=_condition(alpha=math.radians(16.0), h=2.0), settings=_settings())
+    assert ground.totals.trust.rating == "LOW"
+    assert ground.totals.trust.score == pytest.approx(0.40, abs=1e-12)
+    # A LOW result (blunt base) drops to UNRELIABLE from 15 deg.
+    blunt = Aircraft(name="A", surfaces=[], bodies=[_blunt_base_body()], S_ref=math.pi / 4.0, b_ref=1.0,
+                     c_ref=6.0, ref_point=np.array([3.0, 0.0, 0.0]))
+    low = vt.analyze(blunt, condition=_condition(alpha=math.radians(16.0)), settings=_settings())
+    assert low.totals.trust.rating == "UNRELIABLE"
+    # A wing with a body at incidence gets the warning too.
+    both = vt.analyze(_aircraft([_wing(z=1.5)], [_body()]), condition=_condition(alpha=math.radians(12.0)),
+                      settings=_settings(n_panels=8, n_chord=8))
+    assert len(_incidence_warnings(both.totals.trust)) == 1
+    wing = vt.analyze(_aircraft([_wing(z=1.5)], []), condition=_condition(alpha=math.radians(12.0)),
+                      settings=_settings(n_panels=8, n_chord=8))
+    assert _incidence_warnings(wing.totals.trust) == []
+
+
+@pytest.mark.parametrize("plane", ["alpha", "beta", "alpha_and_pitch"])
+@pytest.mark.parametrize(("limit_deg", "rating", "score"), [
+    (10.0, "HIGH", None), (15.0, "MODERATE", 0.65), (20.0, "LOW", 0.40),
+])
+def test_body_incidence_rules_act_at_exactly_their_limits(plane, limit_deg, rating, score):
+    """The incidence rules act at exactly 10, 15 and 20 deg, in alpha, in beta and with a body pitch.
+
+    The incidence comes from the arc cosine of the axis and free-stream
+    directions, so it has a round-off error (14.999999999999996 deg at
+    15 deg). The rules must still act at their limits.
+    """
+    body = _body()
+    condition = _condition(alpha=math.radians(limit_deg))
+    if plane == "beta":
+        condition = _condition(alpha=0.0, beta=math.radians(limit_deg))
+    elif plane == "alpha_and_pitch":
+        # 5 deg of alpha and the rest as body pitch (9.999999999999975 deg at the 10 deg limit).
+        body = _body(pitch=math.radians(limit_deg - 5.0))
+        condition = _condition(alpha=math.radians(5.0))
+    trust = vt.analyze(_aircraft([], [body], **_body_references()), condition=condition,
+                       settings=_settings()).totals.trust
+    warned = _incidence_warnings(trust)
+    assert len(warned) == 1 and f"{limit_deg:.1f} deg" in warned[0]
+    assert trust.rating == rating, trust.score
+    if score is None:
+        assert "body_incidence" not in trust.factors
+    else:
+        assert trust.score == pytest.approx(score, abs=1e-12)
+        assert trust.factors["body_incidence"] > 0.0
+
+
+@pytest.mark.parametrize("angle_deg", [6.0, 12.0, 16.0, 22.0])
+def test_body_alone_in_sideslip_rates_as_at_the_same_angle_of_attack(angle_deg):
+    """A body alone gets the body incidence rule for its sideslip, not the wing sideslip penalty.
+
+    An axisymmetric body at a sideslip angle gets the rating, the score and
+    the factors of the same angle of attack.
+    """
+    ac = _aircraft([], [_body()], **_body_references())
+    pitch = vt.analyze(ac, condition=_condition(alpha=math.radians(angle_deg)), settings=_settings()).totals.trust
+    slip = vt.analyze(ac, condition=_condition(alpha=0.0, beta=math.radians(angle_deg)),
+                      settings=_settings()).totals.trust
+    assert "sideslip" not in slip.factors
+    assert not any(msg.startswith("Sideslip") for msg in slip.warnings)
+    assert slip.rating == pitch.rating
+    assert slip.score == pytest.approx(pitch.score, abs=1e-12)
+    assert set(slip.factors) == set(pitch.factors)
+    for key, value in pitch.factors.items():
+        assert slip.factors[key] == pytest.approx(value, abs=1e-12), key
+    assert len(_incidence_warnings(slip)) == len(_incidence_warnings(pitch)) == (1 if angle_deg >= 10.0 else 0)
+
+
+def test_wing_and_wing_with_body_keep_the_sideslip_penalty():
+    """A wing alone and a wing with a body keep the wing sideslip penalty and its warning."""
+    for bodies in ([], [_body()]):
+        trust = vt.analyze(_aircraft([_wing(z=1.5)], bodies), condition=_condition(beta=math.radians(12.0)),
+                           settings=_settings(n_panels=8, n_chord=8)).totals.trust
+        assert trust.factors["sideslip"] == pytest.approx(0.40)
+        assert any(msg.startswith("Sideslip") for msg in trust.warnings)
+
+
+def test_body_incidence_band_step_is_monotone_and_one_band_lower():
+    """The band step of the body incidence rule keeps the order of the scores and lowers the band by one."""
+    from ventorum.core.trust import _lower_band_keep_order, _rating_from_score
+
+    order = ("UNRELIABLE", "LOW", "MODERATE", "HIGH")
+    scores = np.linspace(0.0, 1.0, 2001)
+    stepped = np.array([_lower_band_keep_order(float(score)) for score in scores])
+    assert np.all(np.diff(stepped) >= 0.0)
+    assert np.all(stepped <= scores)
+    for score, lower in zip(scores, stepped):
+        before = order.index(_rating_from_score(float(score)))
+        assert order.index(_rating_from_score(float(lower))) == max(0, before - 1)
+    # HIGH and MODERATE go to the lower limit of the next band; no LOW score goes to 0.
+    assert _lower_band_keep_order(1.0) == pytest.approx(0.65)
+    assert _lower_band_keep_order(0.70) == pytest.approx(0.40)
+    assert _lower_band_keep_order(0.40) > 0.0
+
+
+def _incidence_wing_body() -> Aircraft:
+    """Return a wing with a spheroid fuselage below it for the incidence score order test.
+
+    The rectangular NACA 0012 wing has a semi-span of 3 m and a chord of 1 m.
+    The fuselage has a length of 6 m and a diameter of 0.8 m, 0.9 m below the
+    wing. With 12 spanwise and 16 chordwise panels the calibrated error model
+    rates the result LOW at 12 and 16 deg; at 22 deg stall proximity makes it
+    UNRELIABLE before the body incidence rule acts.
+    """
+    wing = LiftingSurface(
+        name="Wing", semi_span=3.0, is_symmetric=True,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, shape="0012")],
+    )
+    fuselage = _body(x=[-1.0, 2.0, 5.0], width=[0.0, 0.8, 0.0], height=[0.0, 0.8, 0.0],
+                     position=np.array([0.0, 0.0, -0.9]))
+    return _aircraft([wing], [fuselage], ref_point=np.array([0.25, 0.0, 0.0]))
+
+
+def test_body_incidence_band_step_keeps_the_score_monotone_in_the_angle():
+    """From LOW the band step of the body incidence rule gives no jump to a score of 0.
+
+    A LOW wing + body result at 16 deg becomes UNRELIABLE, and it does not
+    score below the same case at 22 deg, which is UNRELIABLE before the step.
+    """
+    from ventorum.core.trust import RATING_SCORE_LOW, RATING_SCORE_MODERATE
+
+    ac = _incidence_wing_body()
+    settings = _settings(n_panels=12, n_chord=16)
+    trusts = {
+        alpha_deg: vt.analyze(ac, condition=_condition(alpha=math.radians(alpha_deg)),
+                              settings=settings).totals.trust
+        for alpha_deg in (12.0, 16.0, 22.0)
+    }
+    assert trusts[12.0].rating == "LOW" and "body_incidence" not in trusts[12.0].factors
+    step = trusts[16.0]
+    before = step.score + step.factors["body_incidence"]
+    assert RATING_SCORE_LOW <= before < RATING_SCORE_MODERATE
+    assert step.rating == "UNRELIABLE"
+    assert step.score == pytest.approx(before * RATING_SCORE_LOW / RATING_SCORE_MODERATE, abs=1e-12)
+    late = trusts[22.0]
+    assert late.rating == "UNRELIABLE"
+    assert trusts[12.0].score >= step.score >= late.score > 0.0
+
+
+def _body_ground_notes(trust) -> list[str]:
+    """Return the body ground notes of a trust score."""
+    return [msg for msg in trust.warnings if msg.startswith("Body in ground effect")]
+
+
+def test_body_in_ground_effect_is_at_most_moderate_with_the_measured_ground_note():
+    """A body alone in ground effect is at most MODERATE; a wing with a body gets the ground note only."""
+    from ventorum.core.trust import _PANEL3D_BODY_GROUND_BIAS_PERCENT, _PANEL3D_PENALTY_BODY_GROUND
+
+    assert 1.0 - _PANEL3D_PENALTY_BODY_GROUND < 0.85
+    lo, hi = _PANEL3D_BODY_GROUND_BIAS_PERCENT
+    ac = _aircraft([], [_body()], **_body_references())
+    expected_ground = {1.0: _PANEL3D_PENALTY_BODY_GROUND, 0.65: 0.20, 0.58: 0.45}
+    for h, ground in expected_ground.items():
+        result = vt.analyze(ac, condition=_condition(h=h), settings=_settings())
+        trust = result.totals.trust
+        notes = _body_ground_notes(trust)
+        assert len(notes) == 1, (h, trust.warnings)
+        assert f"{lo} to {hi} % low" in notes[0]
+        assert "at most MODERATE" in notes[0] and "validation/panel3d_body_mesh.py" in notes[0]
+        assert trust.factors["ground_proximity"] == pytest.approx(ground)
+        assert trust.rating in ("MODERATE", "LOW", "UNRELIABLE")
+    free = vt.analyze(ac, condition=_condition(), settings=_settings())
+    assert _body_ground_notes(free.totals.trust) == []
+    assert free.totals.trust.factors["ground_proximity"] == 0.0
+    assert free.totals.trust.rating == "HIGH"
+    both = vt.analyze(_aircraft([_wing(z=2.0)], [_body()]), condition=_condition(h=1.5),
+                      settings=_settings(n_panels=8, n_chord=8))
+    both_notes = _body_ground_notes(both.totals.trust)
+    assert len(both_notes) == 1
+    assert f"{lo} to {hi} % low" in both_notes[0]
+    assert "at most MODERATE" not in both_notes[0]
+    # No body ground cap with a wing: the clearance (h_min / c_max >= 0.3 here) gives no ground penalty.
+    assert both.details["h_min"] / 1.0 >= 0.3
+    assert both.totals.trust.factors["ground_proximity"] == pytest.approx(0.0)
+    wing = vt.analyze(_aircraft([_wing(z=2.0)], []), condition=_condition(h=1.5),
+                      settings=_settings(n_panels=8, n_chord=8))
+    assert _body_ground_notes(wing.totals.trust) == []
+
+
+def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
+    """A blunt-base body alone fails the closed-body pressure force check and is not HIGH."""
+    blunt = SlenderBody(
+        name="BluntBase", x=[0.0, 1.0, 6.0], width=[0.0, 1.0, 1.0], height=[0.0, 1.0, 1.0],
+    )
+    ac = Aircraft(
+        name="A", surfaces=[], bodies=[blunt], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0,
+        ref_point=np.array([3.0, 0.0, 0.0]),
+    )
+    result = vt.analyze(
+        ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"),
+    )
+    trust = result.totals.trust
+    assert abs(result.totals.CDi_nearfield) > PANEL3D_DRAG_ABSOLUTE_FLOOR
+    assert trust.factors["mesh_resolution"] == pytest.approx(0.40)
+    assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
+    assert trust.score <= 0.60 + 1e-12
+    assert trust.rating in ("LOW", "UNRELIABLE")
+    body_checks = [
+        msg for msg in trust.warnings if msg.startswith("Body pressure force check")
+    ]
+    assert len(body_checks) == 1
+    assert "closed body without a wake has no pressure force in steady potential flow" in body_checks[0]
+    assert "d'Alembert" in body_checks[0]
+    assert "blunt base or a sharp edge gives a spurious force" in body_checks[0]
+    assert "mesh error is probably" not in body_checks[0]
+
+
+def test_body_alone_pressure_force_check_gives_body_advice_not_wing_advice():
+    """The body pressure force check advises the body mesh settings, not the wing chordwise count."""
+    stats = {"body_only": True, "body_meshes": [{"name": "Blunt", "n_rings": 32, "n_circ": 32}]}
+    penalties, warnings_list, recommendations = panel3d_mesh_checks(stats, 0.0, -0.9, None, error_model=True)
+    assert penalties["mesh_resolution"] == pytest.approx(0.40)
+    assert any(msg.startswith("Body pressure force check") for msg in warnings_list)
+    advice = " ".join(recommendations)
+    assert "n_chord" not in advice
+    assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+    # A wing result keeps the chordwise advice.
+    _, _, wing_advice = panel3d_mesh_checks({}, 0.01, 0.02, 40, error_model=True)
+    assert any("Increase n_chord" in msg for msg in wing_advice)
+
+
+def test_body_pressure_force_check_uses_q_times_the_largest_section_area():
+    """The pressure force check of a body alone measures the force on q times the largest body section area.
+
+    The same force gives the same level at any reference area of the
+    coefficients: a coefficient on the user's S_ref is scaled to the
+    largest section area before the comparison with the levels.
+    """
+    from ventorum.core.trust import _PANEL3D_BODY_FORCE_LEVELS
+
+    warn, strong = _PANEL3D_BODY_FORCE_LEVELS
+    assert 0.0 < warn < strong
+    area = 0.5
+
+    def check(force, s_ref):
+        stats = {"body_only": True, "S_ref": s_ref,
+                 "body_meshes": [{"name": "Hull", "n_rings": 24, "n_circ": 24, "largest_section_area": area}]}
+        penalties, warnings_list, _ = panel3d_mesh_checks(stats, 0.0, force * area / s_ref, None, error_model=True)
+        return penalties["mesh_resolution"], [msg for msg in warnings_list if msg.startswith("Body pressure force")]
+
+    for s_ref in (0.5, 2.0, 8.0, 20.0):
+        assert check(0.9 * warn, s_ref) == (0.0, [])
+        penalty, warned = check(0.5 * (warn + strong), s_ref)
+        assert penalty == pytest.approx(0.20) and len(warned) == 1
+        assert "q times the largest body section area" in warned[0] and "--force-table" in warned[0]
+        penalty, warned = check(1.1 * strong, s_ref)
+        assert penalty == pytest.approx(0.40) and len(warned) == 1
+
+
+def _cone_cylinder_hull() -> SlenderBody:
+    """Return the pointed cone-cylinder-cone hull of the lattice tests (length 8.3 m, diameter 0.8 m)."""
+    return SlenderBody(name="Hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 0.8, 0.8, 0.0])
+
+
+def _hull_rating(s_ref: float, count: int):
+    """Return the trust score of the hull alone at alpha 4 deg with a body mesh of count x count."""
+    ac = Aircraft(name="H", surfaces=[], bodies=[_cone_cylinder_hull()], S_ref=s_ref, b_ref=0.8, c_ref=8.3,
+                  ref_point=np.array([1.0, 0.0, 0.0]))
+    settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=count, panel_body_n_circ=count)
+    return vt.analyze(ac, condition=_condition(), settings=settings)
+
+
+def test_solver_gives_the_body_section_scale_of_the_pressure_force_check():
+    """A blunt elliptic body alone gets the same force check at any reference area, also from the cached geometry."""
+    body = SlenderBody(name="Blunt", x=[0.0, 1.0, 6.0], width=[0.0, 1.6, 1.6], height=[0.0, 0.8, 0.8])
+    area = math.pi / 4.0 * 1.6 * 0.8   # largest section area [m^2]
+    texts = []
+    for s_ref in (area, 600.0, 0.5 * area):
+        ac = Aircraft(name="B", surfaces=[], bodies=[body], S_ref=s_ref, b_ref=1.6, c_ref=6.0,
+                      ref_point=np.array([3.0, 0.0, 0.0]))
+        res = vt.analyze(ac, condition=FlightCondition(V_inf=30.0, alpha=math.radians(4.0)),
+                         settings=SolverSettings(solver_type="panel3d"))
+        force = abs(res.totals.CDi_nearfield) * s_ref / area
+        assert force > _PANEL3D_BODY_FORCE_LEVELS[1]
+        texts += [m for m in res.totals.trust.warnings if m.startswith("Body pressure force check")]
+        assert f"{force:.4f}" in texts[-1]
+    assert len(texts) == 3 and len(set(texts)) == 1
+
+
+
+def test_body_pressure_force_rating_does_not_depend_on_the_reference_area():
+    """The pointed hull alone gets the same rating at S_ref 0.5, 2, 8 and 20 m^2 (same body, mesh and flow)."""
+    results = [_hull_rating(s_ref, 24) for s_ref in (math.pi / 4.0 * 0.64, 2.0, 8.0, 20.0)]
+    first = results[0].totals.trust
+    for result in results:
+        trust = result.totals.trust
+        assert trust.rating == first.rating
+        assert trust.score == pytest.approx(first.score, abs=1e-12)
+        assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
+        assert not any(msg.startswith("Body pressure force check") for msg in trust.warnings)
+
+
+def test_body_pressure_force_check_does_not_flip_the_hull_rating_with_the_mesh():
+    """The corner force of the pointed hull changes sign from 16 to 28 rings; the rating follows the body mesh rule.
+
+    The force on q times the largest section area stays below the warning
+    level at each count, so the rating comes from the graded body mesh
+    rule alone and does not fall with a finer mesh.
+    """
+    scores = []
+    for count in (16, 20, 24, 28):
+        result = _hull_rating(math.pi / 4.0 * 0.64, count)
+        trust = result.totals.trust
+        info = result.details["mesh_stats"]["body_meshes"][0]
+        assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0), count
+        assert trust.score == pytest.approx(1.0 - _graded_body_penalty(info["volume_error"], "linear"), abs=1e-12)
+        assert trust.rating in ("LOW", "MODERATE"), (count, trust.score)
+        scores.append(trust.score)
+    assert scores == sorted(scores)
+
+
+def _blunt_base_body() -> SlenderBody:
+    """Return the conical-nose body with a flat base disk (length 6 m, diameter 1 m)."""
+    return SlenderBody(name="BluntBase", x=[0.0, 1.0, 6.0], width=[0.0, 1.0, 1.0], height=[0.0, 1.0, 1.0])
+
+
+def _blunt_warnings(trust) -> list[str]:
+    """Return the blunt body end warnings of a trust score."""
+    return [msg for msg in trust.warnings if msg.startswith("Blunt body end")]
+
+
+def test_blunt_end_rule_warns_and_keeps_the_rating_at_low_or_below():
+    """A body mesh entry with a blunt end gets the warning and the penalty that alone gives LOW."""
+    from ventorum.core.trust import _PANEL3D_PENALTY_BODY_BLUNT_END
+
+    stats = {"body_meshes": [{"name": "Hull", "n_rings": 32, "n_circ": 32, "blunt_ends": ["tail"]}]}
+    penalties, warnings_list, recommendations = panel3d_mesh_checks(stats)
+    assert _PANEL3D_PENALTY_BODY_BLUNT_END > 1.0 - 0.65
+    assert penalties["body_blunt_end"] == pytest.approx(_PANEL3D_PENALTY_BODY_BLUNT_END)
+    blunt = [msg for msg in warnings_list if msg.startswith("Blunt body end")]
+    assert len(blunt) == 1
+    assert "'Hull'" in blunt[0] and "tail" in blunt[0]
+    assert "separates" in blunt[0] and "attached potential flow" in blunt[0]
+    assert "no base drag and no base lift" in blunt[0]
+    assert "about -0.1 for small bodies" in blunt[0] and "Hoerner" in blunt[0]
+    assert "at most LOW" in blunt[0] and "base-separation model" in blunt[0]
+    assert any("pointed or rounded end" in msg for msg in recommendations)
+    # The pressure force check reads the same base force: the two penalties do not add.
+    stats_force = dict(stats, body_only=True)
+    penalties, _, _ = panel3d_mesh_checks(stats_force, 0.0, -0.9, None, error_model=True)
+    assert penalties["mesh_resolution"] == pytest.approx(0.40)
+    assert penalties["body_blunt_end"] == pytest.approx(max(0.0, _PANEL3D_PENALTY_BODY_BLUNT_END - 0.40))
+    # A pointed body has no blunt end rule.
+    pointed = {"body_meshes": [{"name": "Spheroid", "n_rings": 32, "n_circ": 32, "blunt_ends": []}]}
+    penalties, warnings_list, _ = panel3d_mesh_checks(pointed)
+    assert "body_blunt_end" not in penalties
+    assert not any(msg.startswith("Blunt body end") for msg in warnings_list)
+
+
+def _blunt_nose_body() -> SlenderBody:
+    """Return the body with a flat nose disk and a conical tail (length 6 m, diameter 1 m)."""
+    return SlenderBody(name="BluntNose", x=[0.0, 5.0, 6.0], width=[1.0, 1.0, 0.0], height=[1.0, 1.0, 0.0])
+
+
+def test_blunt_end_warning_gives_a_flat_nose_its_own_text():
+    """A flat nose gets its own text; the base separation text with the Hoerner base pressure is for a base only."""
+    def warning(ends):
+        stats = {"body_meshes": [{"name": "Body", "n_rings": 32, "n_circ": 32, "blunt_ends": ends}]}
+        blunt = [msg for msg in panel3d_mesh_checks(stats)[1] if msg.startswith("Blunt body end")]
+        assert len(blunt) == 1
+        return blunt[0]
+
+    base_only = ("Hoerner", "base pressure coefficient", "-0.1", "no base drag", "base-separation model",
+                 "A real base separates")
+    nose_only = ("flat nose", "separates at the sharp rim", "reattaches on the body side", "separation bubble",
+                 "Sigurdson", "does not include")
+    nose = warning(["nose"])
+    assert "'Body' has a blunt nose" in nose and "at most LOW" in nose
+    assert all(phrase in nose for phrase in nose_only), nose
+    assert not any(phrase in nose for phrase in base_only), nose
+    tail = warning(["tail"])
+    assert all(phrase in tail for phrase in base_only), tail
+    assert not any(phrase in tail for phrase in nose_only[1:]), tail
+    both = warning(["nose", "tail"])
+    assert all(phrase in both for phrase in nose_only + base_only[:2]), both
+    # A flat-nose body alone gets the nose text from the solver.
+    ac = Aircraft(name="A", surfaces=[], bodies=[_blunt_nose_body()], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0,
+                  ref_point=np.array([3.0, 0.0, 0.0]))
+    trust = vt.analyze(ac, condition=_condition(), settings=_settings()).totals.trust
+    assert len(_blunt_warnings(trust)) == 1
+    assert "separates at the sharp rim" in _blunt_warnings(trust)[0]
+    assert "Hoerner" not in _blunt_warnings(trust)[0]
+    # A wing with a flat-nose body is refused with the nose reason, not the base reason.
+    with pytest.raises(InputError) as exc:
+        vt.analyze(_aircraft([_wing(z=1.5)], [_blunt_nose_body()]), condition=_condition(),
+                   settings=_settings(n_panels=8, n_chord=8))
+    assert "separates at the sharp rim" in str(exc.value)
+    assert "a real base separates" not in str(exc.value) and "no base drag" not in str(exc.value)
+
+
+@pytest.mark.parametrize(("name", "body", "ends"), [
+    ("blunt_base", _blunt_base_body(), ["tail"]),
+    ("blunt_nose", SlenderBody(name="BluntNose", x=[0.0, 5.0, 6.0], width=[1.0, 1.0, 0.0],
+                               height=[1.0, 1.0, 0.0]), ["nose"]),
+    ("cylinder", SlenderBody(name="Cylinder", x=[0.0, 6.0], width=[1.0, 1.0], height=[1.0, 1.0]),
+     ["nose", "tail"]),
+])
+def test_body_alone_with_a_blunt_end_is_rated_low_or_below(name, body, ends):
+    """A body alone with a blunt end (flat nose or base disk) is LOW or below and gets the warning."""
+    ac = Aircraft(name="A", surfaces=[], bodies=[body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0,
+                  ref_point=np.array([3.0, 0.0, 0.0]))
+    # 24 x 24: a body with two base disks of the default 32 x 32 mesh is above the 2000-panel cap.
+    settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=24, panel_body_n_circ=24)
+    result = vt.analyze(ac, condition=_condition(), settings=settings)
+    trust = result.totals.trust
+    assert result.details["mesh_stats"]["body_meshes"][0]["blunt_ends"] == ends
+    assert trust.rating in ("LOW", "UNRELIABLE")
+    assert trust.score <= 0.60 + 1e-12
+    assert len(_blunt_warnings(trust)) == 1
+    for end in ends:
+        assert end in _blunt_warnings(trust)[0]
+    combined = trust.factors.get("mesh_resolution", 0.0) + trust.factors["body_blunt_end"]
+    assert combined == pytest.approx(0.40)
+
+
+def test_wing_with_a_blunt_body_is_refused_and_pointed_body_has_no_blunt_rule():
+    """A wing with a blunt-end body is refused until a separation model of the end exists; a pointed body solves."""
+    for body, model in ((_blunt_base_body(), "base-separation model"),
+                        (_blunt_nose_body(), "separation model of a flat nose")):
+        with pytest.raises(InputError) as exc:
+            vt.analyze(_aircraft([_wing(z=1.5)], [body]), condition=_condition(),
+                       settings=_settings(n_panels=8, n_chord=8))
+        message = str(exc.value)
+        assert repr(body.name) in message and "blunt" in message
+        assert "lifting surface" in message and model in message
+        assert "pointed or rounded end" in message
+    pointed = vt.analyze(_aircraft([_wing(z=1.5)], [_body()]), condition=_condition(),
+                         settings=_settings(n_panels=8, n_chord=8))
+    assert pointed.details["mesh_stats"]["body_meshes"][0]["blunt_ends"] == []
+    assert "body_blunt_end" not in pointed.totals.trust.factors
+    assert _blunt_warnings(pointed.totals.trust) == []
+
+
+def test_pointed_body_default_mesh_keeps_high_rating_with_pressure_force_check():
+    """A pointed body with the default mesh stays HIGH with the restored drag check."""
+    result = vt.analyze(
+        _aircraft([], [_body()], **_body_references()),
+        condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d"),
+    )
+    trust = result.totals.trust
+    assert abs(result.totals.CDi_nearfield) < PANEL3D_DRAG_ABSOLUTE_FLOOR
+    assert trust.rating == "HIGH"
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert trust.score == pytest.approx(1.0 - _graded_body_penalty(info["volume_error"], "spheroid"), abs=1e-12)
+    assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
+    assert not any("closed body has no pressure force" in msg for msg in trust.warnings)
+
+
+def test_every_body_result_has_the_potential_flow_limits_note():
+    """A body alone and a body with a wing carry the potential-flow limits note."""
+    alone = vt.analyze(_aircraft([], [_body()], **_body_references()), condition=_condition(),
+                       settings=_settings())
+    both = vt.analyze(_aircraft([_wing(z=1.5)], [_body()]), condition=_condition(),
+                      settings=_settings())
+    for result in (alone, both):
+        notes = list(result.details["notes"]) + list(result.totals.trust.warnings)
+        text = " ".join(notes)
+        assert "no viscous cross-flow lift" in text
+        assert "Munk moment is usually larger than the moment of a real body" in text
+        assert "afterbody separation" in text
+        assert "blunt base separates in real flow" in text
+        assert "blunt base or a sharp edge gives a spurious force" in text
+        assert any("in this version" in msg for msg in notes)
+
+
+
+def _refused_body_cases() -> dict[str, SlenderBody]:
+    """Return the three bodies that the default body mesh refuses above the 2000-panel cap."""
+    return {
+        "spheroid20": SlenderBody(
+            name="F20", x=[0.0, 4.0, 8.0], width=[0.0, 0.4, 0.0], height=[0.0, 0.4, 0.0],
+            profile="spheroid",
+        ),
+        "double_cone": SlenderBody(
+            name="DC", x=[0.0, 3.0, 6.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0],
+        ),
+        "lattice_hull": SlenderBody(
+            name="Hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+            height=[0.0, 0.8, 0.8, 0.0],
+        ),
+    }
+
+
+def _body_aircraft(body: SlenderBody) -> Aircraft:
+    """Return a body-only aircraft with the reference values of its largest section."""
+    length = float(body.x[-1] - body.x[0])
+    s_ref = math.pi / 4.0 * float(np.max(body.width)) * float(np.max(body.height))
+    return Aircraft(name="A", surfaces=[], bodies=[body], S_ref=s_ref,
+                    b_ref=float(np.max(body.width)), c_ref=length,
+                    ref_point=np.array([body.x[0] + 0.5 * length, 0.0, 0.0]) + body.position)
+
+
+def test_body_mesh_resolution_setting_default_mesh_is_bit_identical():
+    """The default setting keeps the body mesh and loads bit-identical."""
+    ac = _aircraft([], [_body()], **_body_references())
+    default = vt.analyze(
+        ac, condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d", panel_cache=False),
+    )
+    explicit = vt.analyze(
+        ac, condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d", panel_cache=False,
+                                panel_body_n_rings=32, panel_body_n_circ=32),
+    )
+    np.testing.assert_array_equal(default.details["mesh"].nodes, explicit.details["mesh"].nodes)
+    np.testing.assert_array_equal(default.details["mesh"].panels, explicit.details["mesh"].panels)
+    assert default.totals.CL == explicit.totals.CL
+    assert default.totals.Cm == explicit.totals.Cm
+    assert default.totals.Cn == explicit.totals.Cn
+    info = default.details["mesh_stats"]["body_meshes"][0]
+    assert info["n_rings"] == 32 and info["n_circ"] == 32 and info["n_panels"] == 1280
+
+
+@pytest.mark.parametrize("case", ["spheroid20", "double_cone", "lattice_hull"])
+def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
+    """The three bodies that the default mesh refuses solve with a coarser explicit mesh."""
+    body = _refused_body_cases()[case]
+    ac = _body_aircraft(body)
+    with pytest.raises(InputError) as exc:
+        vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    message = str(exc.value)
+    assert "2000" in message
+    assert "panel_body_n_rings" in message and "panel_body_n_circ" in message
+    # The refused message gives an example setting and its full panel count.
+    numbers = [int(token) for token in re.findall(r"\d+", message)]
+    assert any(number <= 2000 and number > 100 for number in numbers)
+    result = vt.analyze(
+        ac, condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d", panel_body_n_rings=24, panel_body_n_circ=24),
+    )
+    assert result.converged
+    assert math.isfinite(result.totals.Cm)
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert info["n_rings"] == 24 and info["n_circ"] == 24
+    assert info["n_panels"] <= PANEL3D_BODY_PANEL_CAP
+    trust = result.totals.trust
+    from ventorum.core.trust import _PANEL3D_BODY_VOLUME_FACTOR
+
+    assert info["profile"] == body.profile
+    assert trust.factors["body_resolution"] == pytest.approx(
+        _graded_body_penalty(info["volume_error"], body.profile), abs=1e-12)
+    predicted = _PANEL3D_BODY_VOLUME_FACTOR[body.profile] * abs(info["volume_error"])
+    warned = any(msg.startswith("Body mesh error") for msg in trust.warnings)
+    assert warned == (predicted >= 0.02)
+    # The reference area is the largest section area, so the pressure drag coefficient is the
+    # force of the pressure force check (on q times the largest body section area).
+    from ventorum.core.trust import _PANEL3D_BODY_FORCE_LEVELS
+
+    warn_level, strong_level = _PANEL3D_BODY_FORCE_LEVELS
+    force = abs(result.totals.CDi_nearfield - result.totals.CDi)
+    expected = 0.40 if force > strong_level else (0.20 if force > warn_level else 0.0)
+    assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(expected)
+    force_warnings = [msg for msg in trust.warnings if msg.startswith("Body pressure force check")]
+    assert len(force_warnings) == (1 if expected > 0.0 else 0)
+    assert all("closed body without a wake has no pressure force in steady potential flow" in msg
+               for msg in force_warnings)
+    assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
+    advice = " ".join(trust.recommendations)
+    assert "Use the default body mesh counts" not in advice
+    if warned:
+        assert "panel_body_n_rings" in advice and "panel_body_n_circ" in advice
+        assert "2000" in advice
+
+
+def test_body_cap_refusal_message_gives_the_panel_count_it_would_need():
+    """The body cap message names the setting and a panel count of a mesh under the cap."""
+    body = SlenderBody(
+        name="F20", x=[0.0, 4.0, 8.0], width=[0.0, 0.4, 0.0], height=[0.0, 0.4, 0.0],
+        profile="spheroid",
+    )
+    with pytest.raises(InputError) as exc:
+        vt.analyze(_body_aircraft(body), condition=_condition(), settings=SolverSettings(solver_type="panel3d"))
+    message = str(exc.value)
+    # Read the example panel_body_n_rings and panel_body_n_circ from the message.
+    match = re.search(r"panel_body_n_rings=(\d+) and panel_body_n_circ=(\d+) gives (\d+) panels", message)
+    assert match is not None, message
+    rings, circ, panels = (int(value) for value in match.groups())
+    assert panels <= PANEL3D_BODY_PANEL_CAP
+    assert (rings, circ) != (32, 32)
+    # The example setting solves the body.
+    result = vt.analyze(
+        _body_aircraft(body), condition=_condition(),
+        settings=SolverSettings(solver_type="panel3d", panel_body_n_rings=rings, panel_body_n_circ=circ),
+    )
+    assert result.converged
+    assert result.details["mesh_stats"]["body_meshes"][0]["n_panels"] == panels
+
+
+def test_body_mesh_resolution_setting_is_in_the_geometry_cache_key():
+    """The solver cache separates body meshes with different resolution settings."""
+    ac = _aircraft([], [_body()], **_body_references())
+    default_settings = SolverSettings(solver_type="panel3d", panel_cache=True)
+    coarse_settings = SolverSettings(solver_type="panel3d", panel_cache=True,
+                                     panel_body_n_rings=16, panel_body_n_circ=16)
+    default = vt.analyze(ac, condition=_condition(), settings=default_settings)
+    coarse = vt.analyze(ac, condition=_condition(), settings=coarse_settings)
+    again = vt.analyze(ac, condition=_condition(), settings=default_settings)
+    replaced = vt.analyze(
+        ac, condition=_condition(),
+        settings=dataclasses.replace(default_settings, panel_body_n_rings=16, panel_body_n_circ=16),
+    )
+    assert default.details["mesh_stats"]["body_meshes"][0]["n_panels"] == 1280
+    assert coarse.details["mesh_stats"]["body_meshes"][0]["n_panels"] == 384
+    assert coarse.details["mesh"].panels.shape[0] != default.details["mesh"].panels.shape[0]
+    np.testing.assert_array_equal(default.details["mesh"].panels, again.details["mesh"].panels)
+    assert default.totals.Cm == again.totals.Cm
+    np.testing.assert_array_equal(coarse.details["mesh"].panels, replaced.details["mesh"].panels)
+    assert coarse.totals.Cm == replaced.totals.Cm
+    cloned = coarse_settings.clone()
+    assert cloned.panel_body_n_rings == 16 and cloned.panel_body_n_circ == 16
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("panel_body_n_rings", 0),
+    ("panel_body_n_rings", -1),
+    ("panel_body_n_rings", 1),
+    ("panel_body_n_rings", 2),
+    ("panel_body_n_rings", 3),
+    ("panel_body_n_circ", 2),
+    ("panel_body_n_circ", 8),
+    ("panel_body_n_circ", 12),
+    ("panel_body_n_circ", 14),
+    ("panel_body_n_circ", 15),
+])
+def test_body_mesh_resolution_setting_rejects_invalid_counts(field, value):
+    """Body mesh counts below 4 rings or 16 circumferential panels raise InputError with the setting name."""
+    ac = _aircraft([], [_body()], **_body_references())
+    settings = SolverSettings(solver_type="panel3d", **{field: value})
+    with pytest.raises(InputError, match=field) as exc:
+        vt.analyze(ac, condition=_condition(), settings=settings)
+    minimum = 4 if field == "panel_body_n_rings" else 16
+    assert f">= {minimum}" in str(exc.value)
+
+
+def test_body_mesh_resolution_setting_accepts_the_smallest_counts():
+    """The smallest accepted body mesh counts are 4 rings and 16 circumferential panels."""
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(),
+                        settings=SolverSettings(solver_type="panel3d", panel_body_n_rings=4, panel_body_n_circ=16))
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert info["n_rings"] == 4 and info["n_circ"] == 16
+
+
+def test_body_cap_refusal_hint_stays_above_the_smallest_counts():
+    """The cap refusal hint never proposes counts below 4 rings or 16 circumferential panels."""
+    ac = _aircraft([], [_body()], **_body_references())
+    settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=300, panel_body_n_circ=16)
+    with pytest.raises(InputError) as exc:
+        vt.analyze(ac, condition=_condition(), settings=settings)
+    match = re.search(r"panel_body_n_rings=(\d+) and panel_body_n_circ=(\d+) gives (\d+) panels",
+                      str(exc.value))
+    assert match is not None, str(exc.value)
+    rings, circ, panels = (int(value) for value in match.groups())
+    assert rings >= 4 and circ >= 16
+    assert panels <= PANEL3D_BODY_PANEL_CAP
+    result = vt.analyze(ac, condition=_condition(),
+                        settings=SolverSettings(solver_type="panel3d", panel_body_n_rings=rings,
+                                                panel_body_n_circ=circ))
+    assert result.details["mesh_stats"]["body_meshes"][0]["n_panels"] == panels
+
+
+def test_body_mesh_resolution_setting_rejects_an_odd_count_for_the_half_mesh():
+    """An odd circumferential count on the half body mesh raises InputError, not a bare ValueError."""
+    ac = _aircraft([], [_body()], **_body_references())
+    settings = SolverSettings(solver_type="panel3d", panel_body_n_circ=31)
+    with pytest.raises(InputError, match="panel_body_n_circ"):
+        vt.analyze(ac, condition=_condition(), settings=settings)
+    # The same odd count is valid on the full mesh (sideslip uses the full mesh).
+    full = vt.analyze(ac, condition=_condition(beta=math.radians(3.0)),
+                      settings=SolverSettings(solver_type="panel3d", panel_body_n_circ=31))
+    assert full.details["mesh"].half is False
+    assert full.details["mesh_stats"]["body_meshes"][0]["n_circ"] == 31
+
+
+# --------------------------------------------------------------------------
+# Small wing-body gap note
+# --------------------------------------------------------------------------
+
+def _gap_aircraft(gap: float) -> Aircraft:
+    """Return the rectangular NACA 0012 wing above the spheroid body at a nominal skin gap [m]."""
+    wing = LiftingSurface(
+        name="Wing",
+        semi_span=2.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, shape="0012")],
+        is_symmetric=True,
+        position=np.array([2.5, 0.0, 0.5 + 0.06 + gap]),
+    )
+    return Aircraft(name="GapCase", surfaces=[wing], bodies=[_body()])
+
+
+def test_body_alone_ground_effect_uses_the_largest_diameter_of_an_elliptic_body():
+    """The ground size of a body uses the larger of its width and height."""
+    body = SlenderBody(name="Elliptic", x=[0.0, 6.0], width=[1.5, 1.5], height=[0.6, 0.6])
+    ac = _aircraft(
+        [], [body], S_ref=math.pi / 4.0 * 1.5 * 0.6, b_ref=1.5, c_ref=6.0,
+        ref_point=np.array([3.0, 0.0, 0.0]),
+    )
+    # 24 x 24: the two base disks of the default 32 x 32 mesh are above the 2000-panel cap.
+    result = vt.analyze(ac, condition=_condition(alpha=0.0, h=0.5),
+                        settings=_settings(panel_body_n_rings=24, panel_body_n_circ=24))
+    assert result.details["h_min"] == pytest.approx(0.2, abs=1e-12)
+    trust = result.totals.trust
+    # h_min / D = 0.2 / 1.5 = 0.133; with the smaller height 0.6 the ratio
+    # would be 0.333 and the rule would not act.
+    assert trust.factors["ground_proximity"] == pytest.approx(0.20)
+    assert any("Strong ground effect (h_min/D=0.133" in msg for msg in trust.warnings)
+    # The body is an elliptic cylinder with two flat end disks: the blunt end
+    # rule keeps the rating at LOW or below.
+    assert result.details["mesh_stats"]["body_meshes"][0]["blunt_ends"] == ["nose", "tail"]
+    assert trust.factors["body_blunt_end"] == pytest.approx(0.40)
+    assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
+    assert trust.rating in ("LOW", "UNRELIABLE")
+
+
+def test_small_wing_body_gap_ratio_ignores_surface_surface_pairs():
+    """With a wing, a tail and a body, a closer wing-tail pair does not set the wing-body gap."""
+    body = _body()
+    wing = LiftingSurface(
+        name="Wing",
+        semi_span=2.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=1.0, shape="0012")],
+        is_symmetric=True,
+        position=np.array([2.5, 0.0, 1.16]),
+    )
+    tail = LiftingSurface(
+        name="Tail",
+        semi_span=0.8,
+        sections=[WingSection(y_frac=0.0, chord=0.5, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.5, shape="0012")],
+        is_symmetric=True,
+        position=np.array([2.5, 0.0, 1.31]),
+    )
+    ac = Aircraft(name="WingTailBody", surfaces=[wing, tail], bodies=[body])
+    result = vt.analyze(ac, condition=_condition(), settings=_settings(n_panels=8, n_chord=8))
+    from ventorum.panel3d.mesh import check_contact
+
+    stats = result.details["mesh_stats"]
+    report = check_contact(result.details["mesh"])
+    pairs = report["pair_min_gap_ratio"]
+    # The wing-tail pair is much closer than either surface-body pair.
+    assert min(pairs[(0, 1)], pairs[(1, 0)]) < 1.0
+    surface_body = [ratio for (a, b), ratio in pairs.items() if (a < 2 <= b) or (b < 2 <= a)]
+    assert surface_body
+    assert min(surface_body) > 1.0
+    assert stats["wing_body_gap_ratio"] == pytest.approx(min(surface_body), rel=1e-12)
+    assert not any(msg.startswith("Small wing-body gap") for msg in result.details["notes"])
+
+
+def test_body_gap_threshold_script_derives_the_threshold_from_the_measurement():
+    """The gap script derives the threshold from a stated spread criterion."""
+    from validation import panel3d_body_gap
+
+    rows = []
+    for ratio, change in ((0.2, -0.02), (0.942, -0.004), (1.5, -0.002)):
+        rows.append({
+            "gap": ratio,
+            "results": {
+                8: {"ratio": ratio, "CL": 1.0},
+                16: {"ratio": 2.0 * ratio, "CL": 1.0 + change},
+            },
+        })
+    derived = panel3d_body_gap.derive_threshold(rows, (8, 16))
+    assert derived == pytest.approx(1.0, abs=1e-12)
+    assert panel3d_body_gap.derive_threshold(
+        [{"gap": 0.1, "results": {8: {"ratio": 0.2, "CL": 1.0}, 16: {"ratio": 0.4, "CL": 0.9}}}],
+        (8, 16),
+    ) is None
+
+
+def test_body_gap_script_derives_the_body_cm_range_at_the_smallest_gaps():
+    """The gap script states the body Cm change of the smallest measured gaps as a whole-percent range."""
+    from validation import panel3d_body_gap
+
+    rows = []
+    for gap, change in ((0.02, -0.0986), (0.03, -0.0645), (0.06, -0.020), (0.5, 0.004)):
+        rows.append({
+            "gap": gap,
+            "results": {
+                8: {"ratio": 5.0 * gap, "CL": 1.0, "body_Cm": 0.08},
+                16: {"ratio": 8.0 * gap, "CL": 1.0, "body_Cm": 0.08 * (1.0 + change)},
+            },
+        })
+    assert panel3d_body_gap.SMALLEST_GAPS == 2
+    assert panel3d_body_gap.derive_body_cm_range(rows, (8, 16)) == (6, 10)
+    assert panel3d_body_gap.derive_body_cm_range(list(reversed(rows)), (8, 16)) == (6, 10)
+
+
+@pytest.mark.slow
+def test_body_gap_note_range_matches_the_measurement():
+    """The body Cm range of the small-gap note matches the measurement of the gap script."""
+    from validation import panel3d_body_gap
+
+    from ventorum.core import trust as trust_module
+
+    rows = panel3d_body_gap.measure(panel3d_body_gap.DEFAULT_LEVELS, panel3d_body_gap.DEFAULT_GAPS_M)
+    derived = panel3d_body_gap.derive_body_cm_range(rows, panel3d_body_gap.DEFAULT_LEVELS)
+    assert derived == tuple(trust_module._PANEL3D_BODY_GAP_CM_PERCENT)
+
+
+def test_small_wing_body_gap_note_says_the_result_depends_on_the_mesh():
+    """A clear wing-body gap below the threshold solves and gets a note without a penalty."""
+    from ventorum.core import trust as trust_module
+    from ventorum.panel3d.mesh import check_contact
+
+    threshold = float(trust_module._PANEL3D_BODY_GAP_RATIO)
+    settings = _settings(n_panels=8, n_chord=8, panel_cache=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        close = vt.analyze(_gap_aircraft(0.03), condition=_condition(), settings=settings)
+    # The trust note is not a Python runtime warning.
+    assert not any(str(w.message).startswith("Small wing-body gap") for w in caught)
+    close_notes = [msg for msg in close.details["notes"] if msg.startswith("Small wing-body gap")]
+    assert len(close_notes) == 1
+    note = close_notes[0]
+    assert "result depends on the mesh at this gap" in note
+    assert "body mesh" in note
+    # The note says that the body component loads change most, with the measured range.
+    lo, hi = trust_module._PANEL3D_BODY_GAP_CM_PERCENT
+    assert "body component loads change most" in note
+    assert f"body Cm changed by {lo} to {hi} %" in note
+    assert "validation/panel3d_body_gap.py" in note
+    assert note in close.totals.trust.warnings
+    ratio = float(close.details["mesh_stats"]["wing_body_gap_ratio"])
+    assert ratio < threshold
+    assert f"{ratio:.3g}" in note
+    # check_contact reports the surface-body gap ratio per component pair.
+    report = check_contact(close.details["mesh"])
+    pair = report["pair_min_gap_ratio"]
+    assert any(key == (0, 1) for key in pair)
+    assert min(pair.values()) == pytest.approx(ratio, rel=1e-12)
+
+    far = vt.analyze(_gap_aircraft(0.6), condition=_condition(), settings=settings)
+    far_ratio = float(far.details["mesh_stats"]["wing_body_gap_ratio"])
+    assert far_ratio > threshold
+    assert not any(msg.startswith("Small wing-body gap") for msg in far.details["notes"])
+    assert not any(msg.startswith("Small wing-body gap") for msg in far.totals.trust.warnings)
+    # The note changes no score, rating or factor.
+    assert close.totals.trust.score == far.totals.trust.score
+    assert close.totals.trust.rating == far.totals.trust.rating
+    assert close.totals.trust.factors == far.totals.trust.factors
+
+    body_only = vt.analyze(_aircraft([], [_body()], **_body_references()),
+                           condition=_condition(), settings=_settings())
+    assert not any(msg.startswith("Small wing-body gap") for msg in body_only.details["notes"])
+    assert "wing_body_gap_ratio" not in body_only.details["mesh_stats"]

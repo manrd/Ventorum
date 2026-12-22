@@ -115,10 +115,52 @@ for load in res_body.details["component_loads"]:
 
 The body mesh is built by `ventorum.panel3d.body_mesh.mesh_body` with the
 default counts (32 axial base intervals and 32 circumferential panels) and
-merged after the lifting-surface panels. A body-only aircraft is solved
-too; when `S_ref`, `b_ref` and `c_ref` are not set, they come from the
-body with the largest volume (its largest section area, largest width and
-length).
+merged after the lifting-surface panels. The solver reads the body mesh
+counts from `SolverSettings.panel_body_n_rings` (axial base intervals [-])
+and `SolverSettings.panel_body_n_circ` (circumferential panels of a full
+ring [-]). `None` (the default) keeps the default counts. Set smaller
+counts to solve a body whose default mesh is refused above the 2000-panel
+body cap: the refusal message names the setting and gives an example count
+with the full panel count it gives. Counts below a minimum are refused with
+`InputError`. The trust factor `body_resolution` grades each body mesh from
+the error of its enclosed volume against the exact body volume (see below).
+The tests in `tests/test_panel3d_body_mesh.py` check a spheroid of
+fineness 8: the default mesh keeps its Munk moment within 1 % of the exact
+Lamb value and its enclosed volume within 2 %, and the volume error falls
+over three meshes. `validation/panel3d_body_mesh.py` measures the spheroid
+range:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-mesh-default:start -->
+:end-before: <!-- body-mesh-default:end -->
+:::
+
+The body mesh penalty of the default mesh also acts on a wing with bodies:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-mesh-penalty:start -->
+:end-before: <!-- body-mesh-penalty:end -->
+:::
+
+The numbers of the body trust rules (minimum counts, volume factors, blunt
+end penalty, ground note, incidence limits and the body Cm change of the
+small-gap note) come from the code:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-trust-rules:start -->
+:end-before: <!-- body-trust-rules:end -->
+:::
+
+A body-only aircraft is solved too; when `S_ref`, `b_ref`
+and `c_ref` are not set, they come from the body with the largest volume
+(its largest section area, largest width and length).
+
+The small wing-body gap threshold comes from `validation/panel3d_body_gap.py`:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-gap-threshold:start -->
+:end-before: <!-- body-gap-threshold:end -->
+:::
 
 ### Bodies in the half mesh
 
@@ -135,25 +177,89 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   `force` [N], `moment` [N m] about the reference point in geometry axes
   and the pressure coefficients `CL`, `CD_pressure`, `CY`, `Cl`, `Cm`, `Cn`.
   The component loads add up to the totals.
-* A body carries pressure loads only and has no wake in this card, so the
+* A body carries pressure loads only and has no wake in this version, so the
   Trefftz induced drag `CDi` comes from the lifting-surface wake only. A
   body alone has `CDi = 0`. The result carries trust notes that state this
   and that body carry-over at a junction is not modelled.
+* Every result with bodies adds the potential-flow limits note: the panel
+  solve has no viscous cross-flow lift, its Munk moment is usually larger
+  than the moment of a real body (afterbody separation), and a blunt base
+  separates in real flow. A closed body without a wake has no pressure
+  force in steady potential flow, so a blunt base or sharp edge gives a
+  spurious force (Munk 1924; Multhopp 1942; Allen and Perkins 1951;
+  Jorgensen 1977; see [Slender bodies](../theory/bodies.md)).
 * One body mesh may have at most 2000 panels (the full body mesh). A
   configuration with bodies gets a trust warning above 8000 solved panels
   and is refused above the hard cap of 10000 solved panels with `InputError`.
-* A body mesh below the default counts (32 axial base intervals by 32
-  circumferential panels) gets the trust warning `Coarse body mesh` and
-  the penalty factor `body_resolution` (0.20). The default counts keep the
-  Munk moment error below 1 % for fineness 4 to 16.
+  A body mesh above 2000 panels is refused with `InputError`; the message
+  names `panel_body_n_rings` and `panel_body_n_circ` and gives an example
+  count that fits.
+* The trust factor `body_resolution` grades each body mesh: the predicted
+  Munk moment error is the volume factor of the body profile times the
+  error of the enclosed volume of the mesh, and the penalty follows the
+  error bands of the trust score. A predicted error of 2 % or more gives
+  the trust warning `Body mesh error` and the advice to raise the counts.
+  `validation/panel3d_body_mesh.py --volume-table` measures the factors. The
+  volume of a linear body (straight lines between stations) does not change
+  with the axial count, so its factor is larger.
+* A blunt end (a flat nose or base disk) is closed by a base disk with
+  rings clustered at the rim. The panel solve gives attached potential flow
+  there. At a base: no base drag and no base lift, while a real base
+  separates (base pressure coefficient about -0.1 for small bodies,
+  Hoerner). At a flat nose: a real flow separates at the sharp rim and
+  reattaches on the body side behind it (a separation bubble, Sigurdson
+  1986); the result includes the attached-flow pressure on the nose disk
+  and not the bubble or its drag. A blunt body alone is rated LOW or
+  below, with a warning that gives the text of each end type. A blunt body together with a
+  lifting surface is refused with `InputError`. Both are interim rules until
+  a base-separation model exists. To check the loads, solve the body with a
+  pointed or rounded end in place of each blunt end and compare.
+* A body alone in ground effect is at most MODERATE, with a note that the
+  ground suction force of the default body mesh was low on the measured
+  cases (`validation/panel3d_body_mesh.py --ground`). A wing with bodies in
+  ground effect gets the note without the cap.
+* A body at a large incidence (the angle between its axis and the free
+  stream) gets a warning: the panel solve has no viscous cross-flow force
+  (Allen and Perkins 1951). At larger incidences the rating is one band
+  lower, and then also at most LOW.
+* A body alone (no lifting surface) has no wing trust rules: the spanwise
+  count warning, the calibrated wing error model, the chordwise lift bias,
+  the Morino Kutta note, the Trefftz lateral comparison and the sideslip
+  penalty do not apply (the body incidence rule counts beta, so an
+  axisymmetric body gets the same rating in sideslip as at the same angle
+  of attack).
+  The near-field pressure drag and far-field induced drag comparison stays
+  as the body pressure force check: a closed body without a wake has no
+  pressure force in potential flow, and a blunt base or a sharp edge gives
+  a spurious force. The check measures the force on q times the largest
+  body section area, so the check does not depend on `S_ref`; its levels
+  are above the largest corner force of the pointed bodies that
+  `validation/panel3d_body_mesh.py --force-table` measures. Its rating
+  comes from the body rules: the body mesh
+  resolution (`body_resolution`), the pressure force check
+  (`mesh_resolution`), the blunt end rule (`body_blunt_end`), the ground and
+  incidence rules and the panel validity rules (`mesh_adequacy`). A body
+  alone at any wing setting that does not change its body mesh keeps the
+  same rating and notes.
+* A wing and a body clear of it stay released. When the smallest wing-body
+  gap is below the small-gap threshold of `ventorum.core.trust` in local
+  panel sizes (set from the mesh-pair spread measured by
+  `validation/panel3d_body_gap.py`), the result gets a trust
+  note (no penalty) that it depends on the mesh at this gap. The note also
+  says that the body component loads change most at small gaps. Refine the
+  wing and body meshes and compare.
 * The mesh error option `panel_estimate_mesh_error=True` includes the
-  bodies in every level and adds a note that the body mesh keeps its
-  default counts. A body-only configuration has no lifting-surface counts
-  to refine; it gets a note and no mesh convergence study.
+  bodies in every level with the counts of `panel_body_n_rings` and
+  `panel_body_n_circ` (the defaults when None) and adds a note that the
+  body mesh counts do not change. A body-only configuration has no
+  lifting-surface counts to refine; it gets a note and no mesh
+  convergence study.
 * In ground effect the body panels get the same images as the lifting
   surfaces, and the ground clearance of a body uses its exact skin with
   the pitched ground plane (`ventorum.bodies.clearance.probe_gap`).
-  `details["h_min"]` includes the body clearance. Contact with the ground
+  `details["h_min"]` includes the body clearance. For a body alone the
+  ground proximity rule compares the clearance with the largest body
+  diameter, not the body length (`h_min/D`). Contact with the ground
   raises `GroundStrikeError` with the body name. The GPU backend solves the
   body cases in float32 and float64, with parity to the CPU.
 
@@ -312,13 +418,14 @@ lift directions can differ between surfaces.
 
 Ventorum-3DP adds notes or warnings to `totals.trust` for specific aerodynamic and geometric edge cases:
 
-* **Far-field kernel**: the far-field kernel is a second-moment expansion about the panel centroid. With the default finite `far_ratio` (6) in ground effect, a trust note reports that it agreed with exact integration within about 0.03 % in lift and induced drag and about 0.035 % in the moment in the tested ground cases, also at fine spanwise meshes. In ground effect the largest differences are 0.0044 % in lift, 0.035 % in the moment and 0.0073 % in induced drag at h/c 0.2, and 0.029 %, 0.022 % and 0.031 % at h/c 0.1. With the default ratio in free air, the note appears when the spanwise panel count of the main surface exceeds 80 and quotes the tested free-air agreement (about 0.03 % in lift and induced drag and about 0.1 % in the moment). In the same cases, a finite `far_ratio` other than the default gets a note that names the active ratio and the default ratio and says that the default-ratio accuracy figures do not apply; the note quotes no default figures. An infinite ratio adds no note. For reference values, use exact integration: `far_ratio=np.inf` on the low-level `ventorum.panel3d.solver.PanelSolver`.
+* **Far-field kernel**: the far-field kernel is a second-moment expansion about the panel centroid. With the default finite `far_ratio` (6) in ground effect, a trust note reports that it agreed with exact integration within about 0.03 % in lift and induced drag and about 0.035 % in the moment in the tested ground cases, also at fine spanwise meshes. In ground effect the largest differences are 0.0044 % in lift, 0.035 % in the moment and 0.0073 % in induced drag at h/c 0.2, and 0.029 %, 0.022 % and 0.031 % at h/c 0.1. With the default ratio in free air, the note appears when the spanwise panel count of the main surface exceeds 80 and quotes the tested free-air agreement (about 0.03 % in lift and induced drag and about 0.1 % in the moment). In the same cases, a finite `far_ratio` other than the default gets a note that names the active ratio and the default ratio and says that the default-ratio accuracy figures do not apply; the note quotes no default figures. An infinite ratio adds no note. For reference values, use exact integration: `far_ratio=np.inf` on the low-level `ventorum.panel3d.solver.PanelSolver`. The far-field kernel note applies to lifting-surface results only: a body-alone result does not get it, because its figures are lifting-surface figures.
 * **Outer strip of closed tip**: in ground effect with a closed tip (`tip="flat"` or `"round"`), a trust note reports that outermost strip loads are not resolved due to the sharp-edge feature, though total $C_L$ and $C_m$ remain within normal mesh error.
 * **Dihedral root thickness scaling**: when station root-thickness scaling exceeds $1/\cos(75^\circ) \approx 3.86$ (from dihedral or fold-guard tilt with `scale_root_thickness=True`), the solver raises a `RuntimeWarning` and records a trust warning because root thickness scaling is not verified above 75 deg dihedral (lift can change by more than 10 %).
 * **Steep root, default scaling**: when the first panel row of a symmetric surface has a dihedral of 60 deg or more (`ventorum.panel3d.mesh.STEEP_ROOT_DIHEDRAL_DEG`), the trust score gets a note: the lift converges slowly with the spanwise panel count, so the result needs a spanwise convergence study. Solve with at least two values of `n_panels` and compare the lift.
 * **Steep root without the scaling**: with `panel_scale_root_thickness=False` and the same steep root, the pressure coefficient at the root is singular. The mesh builder raises a `RuntimeWarning`, and the trust score gets a warning and a penalty of 0.40 (`ventorum.core.trust.PANEL3D_PENALTY_STEEP_ROOT_UNSCALED`): the rating is LOW or lower. Use the default scaling.
 * **Adjacent deflected controls**: when two deflected controls of one surface share a side edge (for example a flap next to an aileron), the mesh closes that edge with side panels (gap closure) and the flap increment of CL does not converge with spanwise refinement. The trust score gets a note (no penalty). Compare two values of `n_panels`, and compare the increment with the vortex lattice.
-* **Chordwise bias**: every result gets a note with the probable low lift bias of the chordwise discretization, about $-(55 \text{ to } 85)/n_\text{chord}$ percent (see the next section).
+* **Chordwise bias**: every wing result gets a note with the probable low lift bias of the chordwise discretization, about $-(55 \text{ to } 85)/n_\text{chord}$ percent (see the next section). A body alone has no wing lift and gets no such note.
+* **Bodies**: every result with bodies gets the potential-flow limits note (no viscous cross-flow lift, Munk moment usually larger than that of a real body, blunt base separation, and the spurious force of a blunt base or sharp edge in potential flow). A body alone also gets the body mesh rules and the pressure force check instead of the wing rules. A wing-body gap below the small-gap threshold (see the body section above) gets a note that the result depends on the mesh at this gap.
 * **Dihedral break**: a dihedral break of more than 5 deg inside a surface (a gull wing) gets a note: the strip lift peak at the break grows with refinement, so use the integrated loads.
 * **Self-intersection**: with `panel_scale_root_thickness=False` the solver also counts the self-intersections of the mesh and refuses a surface that passes through itself or its mirror image. With the default scaling the solver skips this count to save time; call `ventorum.panel3d.mesh.check_mesh` on the mesh to run it.
 
@@ -423,23 +530,42 @@ profile drag estimate inaccurate.
 
 Ground effect. The strip source response and its wake carry the ground
 images of the steady panel path, with the same signs and true clearances.
-The strip layer sees the edge velocity of the ground solution. A ground
-strike is refused as in the steady solve. The trust notes of the steady
-ground solver apply (a ground term in the error model, the far-field kernel
-note and the outer-strip note). The image plane models a slip wall, not a
-floor boundary layer.
+The strip layer sees the edge velocity of the ground solution. A section
+plane parallel to the ground (for example a vertical fin) has no ground
+line in its plane and is accepted. The ground line sets the direction of
+the section wake in ground effect and the clearance of the swept
+normal-section start; a strip without it keeps the free-air wake
+direction. The wake direction changes only the reported wake coordinates
+of the strip, not the loads. A ground strike is refused as in the steady solve. The
+trust notes of the steady ground solver apply (a ground term in the error
+model, the far-field kernel note and the outer-strip note). The image plane
+models a slip wall, not a floor boundary layer.
 
-Body rates. The strip incidence and Reynolds number use the local onset
-at the strip quarter chord, which includes the rotation about the moment
-reference point (quasi-steady). In free air the section wake follows that
-onset when it turns away from the chord. In ground effect the wake keeps
-the free-stream direction of the steady wake, which does not depend on
-the rates. With zero rates the results are bit for bit the unrated ones.
+Body rates. The strip incidence uses the local onset at the strip
+quarter chord, which includes the rotation about the moment reference
+point (quasi-steady). The strip Reynolds number is the chord Reynolds
+number of `V_inf`; the edge speeds carry the local onset. The strip
+profile drag is estimated in the in-plane stream of the strip, and its
+force and moment follow the local onset (see the theory page). Without
+rates the same rule uses the free stream: the profile-drag force acts at
+the strip quarter chords along the free stream, and its moment enters
+`Cl`, `Cm` and `Cn`. The loads are thus continuous at zero rate. The
+pressure moments already hold part of the profile drag as form drag
+(about 12 % of `CDp` on an AR 4 NACA 0012 test wing at 4 deg), so the
+moments can count that part twice: up to about 6 to 12 % of the yaw
+damping `Cn_r` on that wing, and a similar part of `Cn` in sideslip. A
+result with body rates, in sideslip or of an asymmetric aircraft carries a
+note that states this (see the theory page). The body rates do not turn
+the reported section wake: it follows the body x axis in free air and the
+free stream in ground effect. With zero rates the results are bit
+for bit the unrated ones.
 
 Base drag. The base pressure loss of a blunt trailing edge (Hoerner 1965,
 as applied by Grasso 2014) is an internal option of V2,
 `solve_strip_ibl(..., base_drag=True)`. It is off by default and changes
-only the reported drag, not the solution. A sharp cut has no base loss.
+only the reported drag and the moment of the profile-drag force, not the
+solution. Like the wake drag, it is referred to the in-plane stream of the
+strip. A sharp cut has no base loss.
 `solve_viscous` does not expose it: the public panel mesh always closes an
 open trailing edge, so the option would do nothing for its users. It comes
 back when the open edge is exposed.
@@ -453,7 +579,9 @@ refinement step (the residual is reported in
 CPU: rough single-run timings on a shared machine (one solve per point, so
 the ratios are not reproducible) showed no GPU gain in float64 at 100, 360
 and 1360 panels, because the host strip work dominates; only the smallest
-float32 case was faster on the GPU. Use "gpu" only when the panel solves
+float32 case was faster on the GPU. An explicit global `gpu` device setting
+(`ventorum.gpu.set_device("gpu")`) runs the panel responses on the GPU, as
+the steady panel solve does. Use "gpu" only when the panel solves
 dominate on your case.
 
 This example uses a coarse span mesh. The speed sets the chord Reynolds
@@ -538,9 +666,11 @@ before a trip. The trip model omits the drag of the roughness itself.
   [coupling equations and limits](../theory/viscous_coupling.md#strip-displacement-feedback).
 
 `panel_backend="auto"` keeps the CPU for V2, because the strip layers and
-the field updates run on the host in float64. `panel_backend="gpu"` runs
-the panel source solves on the device. `details["dispatch"]["reason"]`
-states the device and why. Allow extra memory for a dense response matrix.
+the field updates run on the host in float64. An explicit global `gpu`
+device setting (`ventorum.gpu.set_device("gpu")`) runs the panel responses
+on the device, and `panel_backend="gpu"` does too.
+`details["dispatch"]["reason"]` states the device and why. Allow extra
+memory for a dense response matrix.
 Its row count and column count each equal the sum of the body and viscous
 wake panel counts.
 

@@ -14,6 +14,8 @@ The panel solver reads these fields of :class:`SolverSettings`:
 ``proportional_panels``, ``min_panels``, ``use_symmetry``,
 ``panel_kutta``, ``panel_backend``, ``panel_ground_solver``, ``panel_wake_length``,
 ``panel_chord_spacing`` (cosine by default),
+``panel_body_n_rings`` and ``panel_body_n_circ`` (body surface mesh counts
+[-], None keeps the body mesh defaults of 32 rings by 32 panels),
 ``panel_estimate_mesh_error``, ``panel_scale_root_thickness`` (True
 by default: the root section of a symmetric surface with dihedral keeps
 its thickness normal to the local surface; see
@@ -107,6 +109,9 @@ from ventorum.core.trust import (
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
     PANEL3D_ROOT_SCALE_WARNING,
     PANEL3D_TOTAL_PANEL_CAP,
+    _PANEL3D_BODY_GAP_NOTE,
+    _PANEL3D_BODY_GAP_RATIO,
+    _PANEL3D_BODY_POTENTIAL_FLOW_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_PREFIX,
     evaluate_aerodynamic_trust,
@@ -128,7 +133,7 @@ from ventorum.panel3d.images import (
     check_ground_clearance,
     ground_plane_parameters,
 )
-from ventorum.panel3d.body_mesh import _base_rings_from_mesh, mesh_body
+from ventorum.panel3d.body_mesh import _base_rings_from_mesh, _pointed_ends, mesh_body
 from ventorum.panel3d.mesh import (
     CONTACT_GAP_FRACTION,
     CONTROL_TRANSITION,
@@ -169,6 +174,7 @@ _TRUST_NOTES_NO_WARN = {
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
     PANEL3D_BODY_NO_WAKE_NOTE,
     PANEL3D_BODY_CARRYOVER_NOTE,
+    _PANEL3D_BODY_POTENTIAL_FLOW_NOTE,
 }
 
 #: Default chordwise panel count per surface [-]. A mesh-error study of the
@@ -201,7 +207,8 @@ _NODE_METADATA = ("node_station",)
 #: replaces one (for example a test that counts calls) never gets mesh data
 #: built with the original. Add each new helper of :func:`_build_geometry`.
 _GEOMETRY_HELPERS = (
-    "_build_geometry", "mesh_lifting_surface", "mesh_body", "_base_rings_from_mesh", "_check_mesh", "_surface_strip_maps", "_assign_strips",
+    "_build_geometry", "mesh_lifting_surface", "mesh_body", "_base_rings_from_mesh", "_pointed_ends", "_check_mesh",
+    "_surface_strip_maps", "_assign_strips",
     "_strip_metadata", "_combined_metadata", "_sorted_sections", "_surface_eta", "resolve_spacing",
     "surface_reference_line", "_AirfoilBlender", "airfoil_linear_properties", "_check_self_intersection",
     "_steep_root", "_active_controls", "_transition_edge_lists",
@@ -1183,6 +1190,49 @@ def _check_self_intersection(mesh_stats: dict, names: list[str]) -> None:
     )
 
 
+def _body_mesh_reduction(body, n_rings: int, n_circ: int, half: bool) -> tuple[int, int, int] | None:
+    """Return a reduced body mesh count under the body panel cap.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+    n_rings, n_circ : int
+        Current body mesh counts [-] (axial base intervals and
+        circumferential panels of a full ring).
+    half : bool
+        True for a half body mesh.
+
+    Returns
+    -------
+    tuple of (int, int, int) or None
+        Axial base intervals [-], circumferential panels of a full ring [-]
+        and full body mesh panels [-] of a coarser mesh that fits the cap,
+        or None when no count in the search fits.
+    """
+    from ventorum.panel3d import body_mesh as body_mesh_module
+
+    # The hint stays at or above the smallest counts that the settings accept.
+    min_rings = body_mesh_module.BODY_MIN_N_RINGS
+    min_circ = body_mesh_module.BODY_MIN_N_CIRC
+    for factor in (0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.6, 0.5, 0.4, 0.3):
+        rings = max(min_rings, int(round(n_rings * factor)))
+        circ = max(min_circ, int(round(n_circ * factor)))
+        if half:
+            circ = max(min_circ, circ - (circ % 2))
+        if rings == n_rings and circ == n_circ:
+            continue
+        try:
+            mesh = body_mesh_module.mesh_body(body, n_rings=rings, n_circ=circ, half=half)
+        except ValueError:
+            continue
+        panels = int(np.asarray(mesh.panels).shape[0])
+        full = 2 * panels if half else panels
+        if full <= PANEL3D_BODY_PANEL_CAP:
+            return rings, circ, full
+    return None
+
+
 def _build_geometry(
     ac: Aircraft,
     settings: SolverSettings,
@@ -1193,6 +1243,8 @@ def _build_geometry(
     scale_root_thickness: bool,
     *,
     check_memory: bool = True,
+    body_n_rings: int | None = None,
+    body_n_circ: int | None = None,
 ) -> CachedGeometry:
     """Build the panel mesh, the strip maps and the strip data, and check the mesh.
 
@@ -1222,6 +1274,10 @@ def _build_geometry(
         True (default) checks the memory of the growing mesh. The CPU retry
         after a short device memory sets it False: the solve checks the host
         memory once after its dispatch.
+    body_n_rings, body_n_circ : int or None, optional
+        Body surface mesh counts [-]: axial base intervals and
+        circumferential panels of a full ring. None (default) keeps the
+        default counts of :func:`ventorum.panel3d.body_mesh.mesh_body`.
 
     Returns
     -------
@@ -1389,27 +1445,80 @@ def _build_geometry(
         n_panels_total += int(np.asarray(sub.panels).shape[0])
 
     body_entries = []
+    from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS, BODY_N_CIRC, BODY_N_RINGS
+
+    if bodies and use_half and body_n_circ is not None and int(body_n_circ) % 2:
+        raise InputError(
+            f"panel_body_n_circ={int(body_n_circ)} must be even for a half body mesh "
+            "(use_symmetry with a symmetric body and flow). Use an even count, or "
+            "use_symmetry=False for the full mesh."
+        )
+
     for b_idx, body in enumerate(bodies):
-        sub = mesh_body(body, half=use_half)
+        body_kwargs = {}
+        if body_n_rings is not None:
+            body_kwargs["n_rings"] = int(body_n_rings)
+        if body_n_circ is not None:
+            body_kwargs["n_circ"] = int(body_n_circ)
+        sub = mesh_body(body, half=use_half, **body_kwargs)
         sub_panels = int(np.asarray(sub.panels).shape[0])
         full_panels = 2 * sub_panels if use_half else sub_panels
         if full_panels > PANEL3D_BODY_PANEL_CAP:
+            current_rings = BODY_N_RINGS if body_n_rings is None else int(body_n_rings)
+            current_circ = BODY_N_CIRC if body_n_circ is None else int(body_n_circ)
+            hint = _body_mesh_reduction(body, current_rings, current_circ, use_half)
+            if hint is None:
+                suggestion = (
+                    "Reduce panel_body_n_rings or panel_body_n_circ (at least "
+                    f"{BODY_MIN_N_RINGS} and {BODY_MIN_N_CIRC}) so that the body mesh has at most "
+                    f"{PANEL3D_BODY_PANEL_CAP} panels, or use fewer body stations (each station is a ring)."
+                )
+            else:
+                rings, circ, count = hint
+                suggestion = (
+                    "Reduce panel_body_n_rings or panel_body_n_circ: "
+                    f"panel_body_n_rings={rings} and panel_body_n_circ={circ} gives {count} panels."
+                )
             raise InputError(
                 f"Body {body.name!r} mesh has {full_panels} panels, above the body cap of "
-                f"{PANEL3D_BODY_PANEL_CAP} panels. Use fewer body stations or a coarser body mesh."
+                f"{PANEL3D_BODY_PANEL_CAP} panels. {suggestion}"
             )
         node_station = np.asarray(sub.node_station, dtype=np.int64)
-        base_count = int(np.sum(np.asarray(sub.kind) == "base"))
+        # Each end disk closes with one fan of triangles (one per circumferential panel);
+        # the base rings of a blunt end are quadrilaterals.
+        sub_panels_array = np.asarray(sub.panels)
+        base_count = int(np.sum((np.asarray(sub.kind) == "base")
+                                & (sub_panels_array[:, 2] == sub_panels_array[:, 3])))
         base_rings = _base_rings_from_mesh(body, sub)
         if base_rings is None:
             base_rings = int(np.unique(node_station).size)
-        body_entries.append({
+        nose_pointed, tail_pointed = _pointed_ends(body)
+        _, body_axes = body._frame()
+        info = {
             "name": body.name,
             "n_panels": int(full_panels),
             "n_panels_solved": sub_panels,
             "n_rings": int(base_rings),
             "n_circ": int(base_count if use_half else base_count // 2),
-        })
+            # Ends that the mesh closes with a flat disk at the end section.
+            "blunt_ends": [end for end, pointed in (("nose", nose_pointed), ("tail", tail_pointed))
+                           if not pointed],
+            # Unit vector of the body axis (nose to tail) in geometry axes [-].
+            "axis": [float(value) for value in body_axes[:, 0]],
+            # Largest section area [m^2]: the force scale of the pressure force check.
+            "largest_section_area": float(np.pi / 4.0 * (body.length / body.fineness()) ** 2),
+        }
+        if info["n_rings"] < BODY_N_RINGS or info["n_circ"] < BODY_N_CIRC:
+            try:
+                default_sub = mesh_body(body, half=use_half)
+            except (InputError, ValueError):
+                info["default_mesh_refused"] = True
+            else:
+                default_panels = int(np.asarray(default_sub.panels).shape[0])
+                default_full = 2 * default_panels if use_half else default_panels
+                if default_full > PANEL3D_BODY_PANEL_CAP:
+                    info["default_mesh_refused"] = True
+        body_entries.append(info)
         node_parts.append(np.asarray(sub.nodes, dtype=float))
         panel_parts.append(np.asarray(sub.panels, dtype=int) + n_nodes_total)
         kind_parts.append(np.asarray(sub.kind))
@@ -1439,13 +1548,23 @@ def _build_geometry(
     # 3. Check mesh quality
     if bodies:
         all_names = [surf.name for surf in ac.surfaces] + [body.name for body in bodies]
-        _refuse_body_surface_contact(mesh, ac)
+        contact_info = _refuse_body_surface_contact(mesh, ac)
         if len(ac.surfaces) > 1:
             _check_surface_contact(mesh, all_names)
         mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
         _check_self_intersection(mesh_stats, all_names)
+        # Enclosed volume of each body mesh against the exact body volume (the
+        # graded body mesh rule of the trust score). A half mesh holds half the volume.
+        component_volume = mesh_stats.get("component_volume", {})
+        for b_idx, (body, info) in enumerate(zip(bodies, body_entries)):
+            volume = float(component_volume.get(len(ac.surfaces) + b_idx, float("nan")))
+            info["profile"] = str(body.profile)
+            info["volume_error"] = (2.0 if use_half else 1.0) * volume / float(body.volume()) - 1.0
         mesh_stats["body_meshes"] = body_entries
         mesh_stats["n_panels_total"] = int(n_panels_total)
+        mesh_stats["body_only"] = not ac.surfaces
+        if ac.surfaces:
+            mesh_stats["wing_body_gap_ratio"] = float(contact_info["min_surface_body_gap_ratio"])
     else:
         _check_surface_contact(mesh, [surf.name for surf in ac.surfaces])
         mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
@@ -2460,6 +2579,35 @@ class PanelMethodSolver(BaseSolver):
             from ventorum.bodies import check_body_support
 
             check_body_support(ac, self.name)
+            if ac.surfaces:
+                # A blunt end has attached potential flow while a real flow
+                # separates there (at a base: no base drag and no base lift;
+                # at a flat nose: no separation bubble), and the end changes
+                # the configuration moment: refused with a wing until a
+                # separation model of the end exists (owner rule).
+                for body in ac.bodies:
+                    nose_pointed, tail_pointed = _pointed_ends(body)
+                    if not (nose_pointed and tail_pointed):
+                        ends = " and ".join(end for end, pointed in (("nose", nose_pointed), ("tail", tail_pointed))
+                                            if not pointed)
+                        reasons = []
+                        if not nose_pointed:
+                            reasons.append(
+                                "a separation model of a flat nose exists: attached potential flow does not "
+                                "separate at the sharp rim of a flat nose, while a real flow separates at the "
+                                "sharp rim and reattaches on the body side behind it"
+                            )
+                        if not tail_pointed:
+                            reasons.append(
+                                "a base-separation model exists: attached potential flow gives no base drag "
+                                "and no base lift, and a real base separates"
+                            )
+                        raise InputError(
+                            f"Body {body.name!r} has a blunt {ends} (a flat end disk). The 3D panel method "
+                            "refuses a body with a blunt end together with a lifting surface until "
+                            + "; and until ".join(reasons)
+                            + ". Use a pointed or rounded end, or solve the body alone."
+                        )
         _validate_solver_settings(settings, panel_surfaces=ac.surfaces)
         is_single = isinstance(condition, FlightCondition)
         cond_list: list[FlightCondition] = [condition] if is_single else list(condition)
@@ -2502,6 +2650,12 @@ class PanelMethodSolver(BaseSolver):
         kutta = _option(settings, "panel_kutta", "morino", _KUTTA_OPTIONS)
         ground_solver = _option(settings, "panel_ground_solver", "auto", ("auto", "direct", "krylov"))
         chord_spacing = _option(settings, "panel_chord_spacing", "cosine", _CHORD_SPACINGS)
+        body_n_rings = getattr(settings, "panel_body_n_rings", None)
+        body_n_circ = getattr(settings, "panel_body_n_circ", None)
+        if body_n_rings is not None:
+            body_n_rings = int(body_n_rings)
+        if body_n_circ is not None:
+            body_n_circ = int(body_n_circ)
         wake_length = getattr(settings, "panel_wake_length", None)
         if wake_length is not None:
             wake_length = float(wake_length)
@@ -2574,6 +2728,7 @@ class PanelMethodSolver(BaseSolver):
                 int(n_chord), chord_spacing, settings.n_panels, settings.spacing,
                 bool(getattr(settings, "proportional_panels", False)), getattr(settings, "min_panels", 8),
                 scale_root_thickness, use_half, _bodies_cache_key(ac.bodies),
+                body_n_rings, body_n_circ,
             )
             geom_key = panel_cache.geometry_key(ac, section_coords_by_surface, mesh_settings, _geometry_helpers())
             geometry = panel_cache.find_geometry(geom_key)
@@ -2581,7 +2736,7 @@ class PanelMethodSolver(BaseSolver):
             if geometry is None:
                 geometry = _build_geometry(
                     ac, settings, section_coords_by_surface, n_chord, chord_spacing, use_half, scale_root_thickness,
-                    check_memory=not _force_cpu,
+                    check_memory=not _force_cpu, body_n_rings=body_n_rings, body_n_circ=body_n_circ,
                 )
             mesh = geometry.mesh
             n_panels_total = geometry.n_panels
@@ -2593,6 +2748,10 @@ class PanelMethodSolver(BaseSolver):
                 for meta in geometry.geom_meta
             ]
             mesh_stats = copy.deepcopy(geometry.mesh_stats) if use_cache else geometry.mesh_stats
+            if body_only:
+                # The pressure force check of a body alone scales the coefficients
+                # from this reference area [m^2] to the largest body section area.
+                mesh_stats["S_ref"] = float(s_ref)
 
             # 4. Solve potential flow with PanelSolver
             ground_keys = {
@@ -2756,9 +2915,24 @@ class PanelMethodSolver(BaseSolver):
             component_names = [surf.name for surf in ac.surfaces] + [body.name for body in ac.bodies]
             component_kinds = ["surface"] * len(ac.surfaces) + ["body"] * len(ac.bodies)
             # Mesh convergence and local pressure limits give notes without a penalty.
-            convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
-            convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, section_coords_by_surface,
-                                                                    n_chord=int(n_chord)))
+            # A body-only configuration has no lifting surface to refine or bias.
+            if ac.surfaces:
+                convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
+                convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, section_coords_by_surface,
+                                                                        n_chord=int(n_chord)))
+            else:
+                convergence_notes = []
+            if has_bodies and ac.surfaces:
+                gap_ratio = mesh_stats.get("wing_body_gap_ratio")
+                if gap_ratio is not None and float(gap_ratio) < _PANEL3D_BODY_GAP_RATIO:
+                    convergence_notes.append(_PANEL3D_BODY_GAP_NOTE.format(
+                        ratio=float(gap_ratio), threshold=_PANEL3D_BODY_GAP_RATIO))
+            # In ground effect the size of a body is its largest diameter, not its length.
+            ground_reference = max_chord
+            if body_only:
+                ground_reference = max(
+                    max(float(np.max(body.width)), float(np.max(body.height))) for body in ac.bodies
+                )
             if ac.surfaces and solver.wake_length < _WARN_WAKE_SPANS * span:
                 convergence_notes.append(
                     f"The wake length ({solver.wake_length:g} m) is below {_WARN_WAKE_SPANS:g} spans "
@@ -2807,7 +2981,7 @@ class PanelMethodSolver(BaseSolver):
                     len(geometry.strip_maps[ac.main_surface_index()][0]) if geometry.strip_maps else 0
                 )
                 far_ratio_active = solver.far_ratio
-                if math.isfinite(far_ratio_active):
+                if math.isfinite(far_ratio_active) and ac.surfaces:
                     if gnd is not None or main_surf_n_span > 80:
                         if far_ratio_active == panel_default_far_ratio:
                             note = (PANEL3D_FAR_FIELD_GROUND_NOTE if gnd is not None
@@ -2817,17 +2991,18 @@ class PanelMethodSolver(BaseSolver):
                                 ratio=far_ratio_active, default=panel_default_far_ratio)
                         all_notes.append(note)
 
-                if gnd is not None and getattr(mesh, "tip", "flat") != "none":
+                if gnd is not None and ac.surfaces and getattr(mesh, "tip", "flat") != "none":
                     all_notes.append(PANEL3D_OUTER_STRIP_GROUND_NOTE)
 
                 if getattr(mesh, "root_scale_warning", False):
                     all_notes.append(PANEL3D_ROOT_SCALE_WARNING)
                 if has_bodies:
-                    for msg in (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE):
+                    for msg in (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE,
+                                _PANEL3D_BODY_POTENTIAL_FLOW_NOTE):
                         if msg not in all_notes:
                             all_notes.append(msg)
                 all_notes.extend(m for m in convergence_notes if m not in all_notes)
-                h_over_c = None if h_min is None else h_min / max_chord
+                h_over_c = None if h_min is None else h_min / ground_reference
 
                 # The chordwise count turns on the chordwise rule of the mesh
                 # checks and the ground rule "chordwise panels longer than the
@@ -2855,7 +3030,7 @@ class PanelMethodSolver(BaseSolver):
                     solver_type="panel3d",
                     h_over_c=h_over_c,
                     te_clearance=te_clearance,
-                    n_chord=int(n_chord),
+                    n_chord=None if body_only else int(n_chord),
                     notes=all_notes,
                     mesh_stats=mesh_stats,
                     CD_nearfield=totals.CDi_nearfield,

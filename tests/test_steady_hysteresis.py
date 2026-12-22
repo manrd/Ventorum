@@ -1449,3 +1449,20 @@ def test_2d_top_not_converged_down_pass_starts_from_highest_converged(monkeypatc
     # First pass: 0 then 2 deg; the first down solve is at 2 deg from the 0 deg state.
     assert calls[2][0] == pytest.approx(2.0)
     assert calls[2][1] is True
+
+
+def test_hysteresis_theory_page_states_the_non_physical_roots():
+    """The lifting-line chapter says that a loop or asymmetric root is not physical hysteresis.
+
+    The cited ICAS paper (Avoni et al. 2026, section 3.2) describes the
+    multiple roots and the non-physical asymmetric spanwise distributions of
+    lifting-line methods coupled directly to a non-monotonic section curve.
+    """
+    from pathlib import Path
+
+    page = Path(__file__).resolve().parents[1] / "docs" / "theory" / "numerical_lifting_line.md"
+    text = " ".join(page.read_text(encoding="utf-8").split())
+    assert "A loop shows that the model equations have more than one root" in text
+    assert "it is not a prediction of physical hysteresis" in text
+    assert "non-physical asymmetric spanwise distributions" in text
+    assert "not a prediction of one-sided physical stall" in text

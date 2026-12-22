@@ -38,14 +38,19 @@ and a closed body in uniform flow gives exactly zero lift.
 Closure of the ends
 -------------------
 A pointed end (zero width and height at the end station) is not closed by a
-pole fan. At a pole, every triangle of the fan has two corners at the same
-node and its edges shrink to zero, and the measured Morino system of such a
-mesh is singular. Instead a sequence of rings with geometric size fractions
+pole fan; this is a choice of this mesher. A pole fan whose panels have a
+positive area gives a regular panel system. Only a mesh with zero-area
+panels at the pole (a ring of zero radius fanned to the pole) makes the
+system singular. A sequence of rings with geometric size fractions
 (``_CAP_FRACTIONS``) follows the body shape toward the tip, and a flat disk
 of triangles closes the smallest ring. The disk is small enough for its
 stagnation pressure to match the exact tip value. A blunt end (positive
-section at the last station) is closed by a flat base disk at that station.
-All disks carry the kind "base".
+section at the end station) is closed by a flat base disk at that station
+with n_base rings at the radius fractions cos(pi i / (2 n_base)), clustered
+at the rim, and a fan of triangles at the centre. The surface gradient cuts
+the rim, so a single fan cannot carry a radial change of the doublet: its
+panels keep the stagnation pressure and give a false thrust of about q times
+the base area. All disks carry the kind "base".
 
 Half mesh
 ---------
@@ -75,15 +80,30 @@ from ventorum.bodies.geometry import SlenderBody, validate_body
 from ventorum.core.errors import InputError
 from ventorum.panel3d.mesh import PanelMesh
 
-__all__ = ["BODY_N_CIRC", "BODY_N_RINGS", "mesh_body"]
+__all__ = ["BODY_MIN_BASE_RINGS", "BODY_MIN_N_CIRC", "BODY_MIN_N_RINGS", "BODY_N_CIRC", "BODY_N_RINGS", "mesh_body"]
 
 #: Default circumferential panels of a full body ring [-]. Chosen by a
 #: convergence study of the Munk moment and the enclosed volume (see the
-#: theory page): 32 x 32 keeps the Munk error below 1 % of the exact Lamb
-#: value for fineness 4 to 16 with 1280 panels (body cap 2000).
+#: theory page): the 32 x 32 default mesh keeps the spheroid Munk moment
+#: error below 1 % of the exact Lamb value (validation/panel3d_body_mesh.py
+#: measures the fineness range; tests/test_panel3d_body_mesh.py checks a
+#: spheroid of fineness 8).
 BODY_N_CIRC = 32
 #: Default axial base intervals of the cosine station distribution [-].
 BODY_N_RINGS = 32
+#: Smallest body mesh counts [-] that the 3D panel solver accepts in its
+#: settings panel_body_n_rings and panel_body_n_circ. Below 16
+#: circumferential panels or 4 axial base intervals the measured spheroid
+#: Munk moment error leaves the band of the coarse mesh rule (above about 5 %
+#: at 12 panels or 3 intervals). mesh_body itself accepts smaller counts.
+BODY_MIN_N_RINGS = 4
+BODY_MIN_N_CIRC = 16
+#: Smallest number of radial base rings [-] of the flat disk at a blunt end.
+#: The disk has max(BODY_MIN_BASE_RINGS, n_rings // 2) rings at the radius
+#: fractions cos(pi i / (2 n_base)), clustered at the rim. A one-panel fan
+#: cannot carry a radial variation of the doublet, so its panels kept the
+#: stagnation pressure and gave a false thrust of about q times the base area.
+BODY_MIN_BASE_RINGS = 8
 #: Samples of the ellipse parameter for the equal-arc-length nodes [-].
 _ARC_SAMPLES = 2048
 #: Section size fractions of the rounded closure rings at a pointed end,
@@ -240,6 +260,46 @@ def _merge_near_stations(stations: np.ndarray, tolerance: float) -> np.ndarray:
     return np.asarray(keep, dtype=float)
 
 
+def _pointed_ends(body: SlenderBody) -> tuple[bool, bool]:
+    """Return True for each end (nose, tail) whose end section is a point.
+
+    An end with zero width and height is pointed: the mesh closes it with
+    closure rings and a tiny disk. An end with a positive width and height
+    is blunt: the mesh closes it with a flat base disk at the end station.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+
+    Returns
+    -------
+    tuple of (bool, bool)
+        Pointed flags of the nose (first station) and of the tail (last
+        station).
+
+    Raises
+    ------
+    InputError
+        If an end section has one zero semi-axis (it collapses to a line).
+    """
+    x0, x1 = float(body.x[0]), float(body.x[-1])
+    a_end, b_end, _ = _section_axes(body, np.array([x0, x1]))
+    pointed = []
+    for a, b in ((a_end[0], b_end[0]), (a_end[1], b_end[1])):
+        if a == 0.0 and b == 0.0:
+            pointed.append(True)
+        elif a == 0.0 or b == 0.0:
+            raise InputError(
+                f"Body {body.name!r}: the section at the end has one zero semi-axis "
+                "(it collapses to a line), so the ring is degenerate. Use a positive "
+                "width and height there, or a pointed end with both zero."
+            )
+        else:
+            pointed.append(False)
+    return pointed[0], pointed[1]
+
+
 def _axial_stations(body: SlenderBody, n_rings: int, spacing: str) -> tuple[np.ndarray, bool, bool]:
     """Return the ring stations [m] and the pointed flags of the two ends.
 
@@ -277,19 +337,7 @@ def _axial_stations(body: SlenderBody, n_rings: int, spacing: str) -> tuple[np.n
         np.concatenate([stations, stations_at[1:-1]]),
         _STATION_MERGE_REL * (x1 - x0),
     )
-    a_end, b_end, _ = _section_axes(body, np.array([x0, x1]))
-    pointed = []
-    for a, b in ((a_end[0], b_end[0]), (a_end[1], b_end[1])):
-        if a == 0.0 and b == 0.0:
-            pointed.append(True)
-        elif a == 0.0 or b == 0.0:
-            raise InputError(
-                f"Body {body.name!r}: the section at the end has one zero semi-axis "
-                "(it collapses to a line), so the ring is degenerate. Use a positive "
-                "width and height there, or a pointed end with both zero."
-            )
-        else:
-            pointed.append(False)
+    pointed = _pointed_ends(body)
     if pointed[0]:
         stations = stations[stations > x0]
     if pointed[1]:
@@ -416,6 +464,7 @@ def mesh_body(
     *,
     spacing: str = "cosine",
     half: bool = False,
+    n_base: int | None = None,
 ) -> PanelMesh:
     """Build a closed quadrilateral mesh of one slender body.
 
@@ -438,6 +487,10 @@ def mesh_body(
         True keeps only the right half (y >= 0), open on the plane y = 0.
         The body must be symmetric about that plane (position y zero, zero
         roll and yaw, no mirror).
+    n_base : int or None
+        Radial rings [-] of the flat disk at a blunt end, at least 2. None
+        (default) gives ``max(BODY_MIN_BASE_RINGS, n_rings // 2)``. A
+        pointed end does not use it.
 
     Returns
     -------
@@ -479,6 +532,9 @@ def mesh_body(
         )
     if half and n_circ % 2:
         raise ValueError(f"A half body mesh needs an even n_circ, got {n_circ}.")
+    n_base = max(BODY_MIN_BASE_RINGS, n_rings // 2) if n_base is None else int(n_base)
+    if n_base < 2:
+        raise ValueError(f"n_base must be at least 2, got {n_base}.")
 
     stations, nose_pointed, tail_pointed = _axial_stations(body, n_rings, spacing)
     a_sec, b_sec, z_sec = _section_axes(body, stations)
@@ -542,11 +598,59 @@ def mesh_body(
             panels.append([tri[0], tri[1], tri[2], tri[2]])
             kinds.append("base")
 
-    add_cap(0, downstream=False)
-    add_cap(stations.size - 1, downstream=True)
+    base_nodes: list[np.ndarray] = []
+    base_station: list[int] = []
 
-    nodes = np.concatenate([rings.reshape(-1, 3), np.asarray(centres, dtype=float).reshape(-1, 3)])
-    node_station = np.concatenate([node_station, np.asarray(centre_station, dtype=np.int64)])
+    def add_base(j: int, downstream: bool) -> None:
+        """Close the blunt end ring j with a flat disk of n_base rings clustered at the rim.
+
+        The inner ring i has the nodes of ring j scaled toward the section
+        centre by cos(pi i / (2 n_base)). Quadrilaterals join the rings, and
+        a fan of triangles closes the innermost ring. The corner order
+        gives the outward normal of add_cap.
+        """
+        centre_point = origin + stations[j] * axes[:, 0] + z_sec[j] * axes[:, 2]
+        fractions = np.cos(0.5 * math.pi * np.arange(1, n_base) / n_base)
+        first = int(stations.size * n_ring_nodes + 2 + sum(len(part) for part in base_nodes))
+        ring_points = rings[j]
+        for fraction in fractions:
+            base_nodes.append(centre_point + fraction * (ring_points - centre_point))
+            base_station.extend([j] * n_ring_nodes)
+
+        def ring_node(i: int, k: int) -> int:
+            """Index of node k of base ring i (0 is the end ring j)."""
+            if i == 0:
+                return node(j, k)
+            return first + (i - 1) * n_ring_nodes + (k % n_ring_nodes)
+
+        for i in range(n_base - 1):
+            for k in range(n_band):
+                outer_p, outer_q = ring_node(i, k), ring_node(i, k + 1)
+                inner_p, inner_q = ring_node(i + 1, k), ring_node(i + 1, k + 1)
+                if downstream:
+                    panels.append([inner_p, outer_p, outer_q, inner_q])
+                else:
+                    panels.append([inner_q, outer_q, outer_p, inner_p])
+                kinds.append("base")
+        centre = int(stations.size * n_ring_nodes + len(centres))
+        centres.append(centre_point)
+        centre_station.append(j)
+        for k in range(n_band):
+            p = ring_node(n_base - 1, k)
+            q = ring_node(n_base - 1, k + 1)
+            tri = [centre, p, q] if downstream else [centre, q, p]
+            panels.append([tri[0], tri[1], tri[2], tri[2]])
+            kinds.append("base")
+
+    # A pointed end keeps the small fan of its closure rings; a blunt end gets
+    # the radially resolved base disk.
+    (add_cap if nose_pointed else add_base)(0, downstream=False)
+    (add_cap if tail_pointed else add_base)(stations.size - 1, downstream=True)
+
+    nodes = np.concatenate([rings.reshape(-1, 3), np.asarray(centres, dtype=float).reshape(-1, 3)]
+                           + [part.reshape(-1, 3) for part in base_nodes])
+    node_station = np.concatenate([node_station, np.asarray(centre_station, dtype=np.int64),
+                                   np.asarray(base_station, dtype=np.int64)])
     panel_array = np.asarray(panels, dtype=np.int64).reshape(-1, 4)
     n_panels = panel_array.shape[0]
     return PanelMesh(
