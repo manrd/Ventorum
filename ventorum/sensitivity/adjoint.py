@@ -2656,9 +2656,12 @@ def gradients(
         freezes that dependence in this stage. With a nonzero bank angle the
         ground normal also rotates with beta, so ``"beta"`` is refused too; at
         zero bank ``"beta"`` stays available because the ground normal does not
-        depend on beta. The 3D panel solver is refused too. A vortex lattice with
-        ``fixed_control_points=True`` and a section lift slope other than
-        2 pi is refused.
+        depend on beta. The 3D panel solver is refused too. A vortex lattice
+        with ``fixed_control_points=True`` gives the gradient for every
+        section lift slope: the coupling and the reference copy keep the
+        fixed control points (three quarters of each panel) without the
+        section slope rows (the modified alpha method, see the theory page of
+        the V1 coupling).
     polars : object, optional
         Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
     decambering : str, optional

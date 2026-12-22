@@ -566,57 +566,54 @@ def test_height_varying_table_is_refused() -> None:
     assert np.isfinite(result.jacobian["CL"]["beta"])
 
 
-def test_fixed_control_points_with_other_slope_is_refused() -> None:
-    """A fixed-control-point VLM gradient with a section slope other than 2 pi is refused.
+@pytest.mark.parametrize("a0", [2.0 * np.pi * (1.0 + 1.0e-9), 5.5, 4.0],
+                         ids=["slope_2pi_plus_1e-9", "slope_5.5", "slope_4"])
+def test_fixed_control_points_give_a_gradient_for_every_section_slope(a0: float) -> None:
+    """A fixed-control-point VLM gradient is not refused for a section slope other than 2 pi.
 
-    The coupling assembles the raw influence matrix (control points at three
-    quarters of the panel), while the fixed-point reference model recomputes
-    the control points from the section slope (CLAF = a0 / (2 pi)). The two
-    matrices differ and the adjoint is wrong by about 10 percent. The call
-    refuses the case until the coupling formulation is decided.
+    The coupling keeps the fixed control points (three quarters of each
+    panel) and assembles no section slope rows, and the reference copy of
+    the gradient does the same. The gradient is then the derivative of the
+    production result for every section slope (see
+    test_fixed_control_points_match_central_differences).
     """
     settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
                            fixed_control_points=True)
     wing = make_wing()
     for section in wing.sections:
-        section.airfoil = LinearAirfoil(a0=5.5)
-    with pytest.raises(GradientScopeError, match="fixed_control_points"):
-        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
-                     outputs=("CL", "Cm", "CD"), wrt=("alpha",), coupling="v1",
-                     polars=make_slope_polar(), tol=1e-13)
+        section.airfoil = LinearAirfoil(a0=a0)
+    result = vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
+                          outputs=("CL", "Cm", "CD"), wrt=("alpha",), coupling="v1",
+                          polars=make_slope_polar(), tol=1e-13)
+    for name in ("CL", "Cm", "CD"):
+        assert np.isfinite(result.jacobian[name]["alpha"]), name
 
 
-def test_fixed_control_points_refusal_shows_small_deviation() -> None:
-    """The fixed-control-point refusal prints the small deviation from 2 pi."""
+def test_wing_section_slope_does_not_enter_the_fixed_point_coupling() -> None:
+    """With fixed control points the VLM coupling does not use the section slope a0 of the wing.
+
+    The coupling assembles the raw influence matrix at the fixed control
+    points, and the section relation of each strip comes from the same
+    points: a_sec is 2 pi on a clean strip. The section polar supplies the
+    lift law. So with the same polar, wing airfoils with a0 = 2 pi, 5.5 and 4
+    give the same result.
+    """
+    polar = make_slope_polar()
     settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
                            fixed_control_points=True)
-    wing = make_wing()
-    for section in wing.sections:
-        section.airfoil = LinearAirfoil(a0=2.0 * np.pi * (1.0 + 1.0e-9))
-    with pytest.raises(GradientScopeError, match="fixed_control_points") as info:
-        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
-                     outputs=("CL",), wrt=("alpha",), coupling="v1",
-                     polars=make_slope_polar(), tol=1e-13)
-    message = str(info.value)
-    assert "from 1 to 1" not in message
-    assert "a0/(2 pi) minus 1" in message
-    assert "1e-09" in message
-
-
-def test_fixed_control_points_refusal_states_single_deviation_as_a_value() -> None:
-    """One shared slope deviation is printed as one value, not as a range."""
-    settings = VLMSettings(solver_type="vlm", n_panels=12, n_chord=2,
-                           fixed_control_points=True)
-    wing = make_wing()
-    for section in wing.sections:
-        section.airfoil = LinearAirfoil(a0=2.0 * np.pi * (1.0 + 1.0e-9))
-    with pytest.raises(GradientScopeError, match="fixed_control_points") as info:
-        vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
-                     outputs=("CL",), wrt=("alpha",), coupling="v1",
-                     polars=make_slope_polar(), tol=1e-13)
-    message = str(info.value)
-    assert "a0/(2 pi) minus 1 is 1e-09" in message
-    assert "from 1e-09 to 1e-09" not in message
+    condition = FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    values = []
+    for a0 in (2.0 * np.pi, 5.5, 4.0):
+        wing = make_wing()
+        for section in wing.sections:
+            section.airfoil = LinearAirfoil(a0=a0)
+        state: dict = {}
+        result = solve_viscous(wing, condition, settings, polar, model="vlm", tol=1e-13,
+                               _state=state)
+        values.append(output_scalars(result))
+        assert np.allclose(state["a_sec"], 2.0 * np.pi, rtol=1e-12, atol=0.0), a0
+    assert values[1] == values[0]
+    assert values[2] == values[0]
 
 
 @pytest.mark.slow
@@ -738,23 +735,12 @@ def central_differences(wing: LiftingSurface, condition: FlightCondition, settin
     return out
 
 
-@pytest.fixture
-def bypass_fixed_point_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Skip the refusal of fixed control points with a section slope other than 2 pi.
-
-    The tests of the reference copy use it until the refusal is lifted.
-    """
-    from ventorum.sensitivity import viscous
-
-    monkeypatch.setattr(viscous, "_refuse_fixed_control_points", lambda lattice: None)
-
-
 @pytest.mark.slow
 @pytest.mark.parametrize("h", [None, FIXED_POINT_HEIGHT], ids=["free_air", "ground"])
 @pytest.mark.parametrize("a0", [TWO_PI, 5.5, 4.0], ids=["slope_2pi", "slope_5.5", "slope_4"])
 @pytest.mark.parametrize("kind", FIXED_POINT_KINDS)
 def test_fixed_control_points_match_central_differences(
-        kind: str, a0: float, h: float | None, bypass_fixed_point_refusal: None) -> None:
+        kind: str, a0: float, h: float | None) -> None:
     """The V1 gradients with fixed control points match central differences of solve_viscous.
 
     The coupling assembles the influence matrix of the fixed control points
@@ -780,8 +766,7 @@ def test_fixed_control_points_match_central_differences(
 
 
 @pytest.mark.slow
-def test_fixed_control_points_sideslip_matches_central_differences(
-        bypass_fixed_point_refusal: None) -> None:
+def test_fixed_control_points_sideslip_matches_central_differences() -> None:
     """A sideslip case with fixed control points and slope 5.5 matches central differences.
 
     The production solve is symmetric, and the sideslip input needs the full
@@ -805,7 +790,7 @@ def test_fixed_control_points_sideslip_matches_central_differences(
 @pytest.mark.parametrize("a0", [TWO_PI, 5.5], ids=["slope_2pi", "slope_5.5"])
 @pytest.mark.parametrize("kind", ["swept", "camber", "flap"])
 def test_reference_matrix_equals_the_coupling_matrix(
-        kind: str, a0: float, h: float | None, bypass_fixed_point_refusal: None) -> None:
+        kind: str, a0: float, h: float | None) -> None:
     """The reference copy of the V1 gradient assembles the production coupling matrix.
 
     The CPU coupling keeps the fixed control points and assembles no section
@@ -850,7 +835,7 @@ def _gpu_ids() -> list[str]:
 @pytest.mark.gpu
 @pytest.mark.parametrize("kind, a0, h", fixed_point_gpu_cases(), ids=_gpu_ids())
 def test_gpu_float64_fixed_control_points_match_central_differences(
-        kind: str, a0: float, h: float | None, bypass_fixed_point_refusal: None) -> None:
+        kind: str, a0: float, h: float | None) -> None:
     """On the GPU in float64 the V1 fixed-point gradients match central differences.
 
     The GPU coupling uses the raw influence kernels at the fixed control
@@ -888,7 +873,7 @@ def test_gpu_float64_fixed_control_points_match_central_differences(
 @pytest.mark.gpu
 @pytest.mark.parametrize("kind, a0, h", fixed_point_gpu_cases(), ids=_gpu_ids())
 def test_gpu_float32_fixed_control_points_pass_the_float32_gate(
-        kind: str, a0: float, h: float | None, bypass_fixed_point_refusal: None) -> None:
+        kind: str, a0: float, h: float | None) -> None:
     """A float32 GPU production solve gives the CPU float64 V1 gradient at the float32 gate.
 
     The gate is 1e-3 of the largest component of each output over the

@@ -342,11 +342,12 @@ decambering. The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
 lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
 coupling does not use the nonlinear section law). The 3D panel solver
 (`"panel3d"`) raises `GradientScopeError`: its coupling has no adjoint in this
-stage. A vortex lattice with `fixed_control_points=True` and a section lift
-slope other than 2 pi raises `GradientScopeError`: the coupling assembles the
-raw influence matrix, while the fixed-point reference model recomputes the
-control points from the section slope. With the default slope of 2 pi the
-gradient is available. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`,
+stage. A vortex lattice with `fixed_control_points=True` gives the gradient for
+every section lift slope: the coupling keeps the control points at three
+quarters of each panel without the section slope rows of the inviscid solve
+(the modified alpha method: the section polar supplies the lift law, see
+[Viscous alpha correction](../theory/viscous_alpha_correction.md)), and the
+gradient differentiates the same matrix. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`,
 `"phi"` and the body rates raise `GradientScopeError` with the reason in this
 stage.
 `decambering="two_variable"`, `"moment_only"` and `"fixed_lift"` are refused too.

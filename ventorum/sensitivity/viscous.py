@@ -23,6 +23,17 @@ relation and the right-hand-side column of the correction have a long
 analytic chain, so their derivatives are central differences of the
 production functions on the perturbed lattice with the same solver.
 
+The reference copy is built from the production lattice, so it has the
+control points of the coupling. With ``fixed_control_points=True`` the
+vortex-lattice coupling keeps the control points at three quarters of each
+panel and assembles the raw influence matrix, without the section slope rows
+of the inviscid fixed-point solve: a clean strip of the lattice has the
+section lift slope 2 pi, and the section polar supplies the lift law
+through the correction. This is
+the modified alpha method (Proulx-Cabana et al. 2022, section 2.7; Gallay
+and Laurendeau 2015). The reference copy then has no section slope rows
+either.
+
 References
 ----------
 * J. R. R. A. Martins and J. T. Hwang, "Review and unification of methods
@@ -30,6 +41,13 @@ References
   AIAA Journal 51(11), 2013, pp. 2582-2599.
 * J. R. R. A. Martins and A. Ning, "Engineering Design Optimization",
   Cambridge University Press, 2021, ch. 6.
+* V. Proulx-Cabana, M. T. Nguyen, S. Prothin, G. Michon and E. Laurendeau,
+  "A Hybrid Non-Linear Unsteady Vortex Lattice-Vortex Particle Method for
+  Rotor Blades Aerodynamic Simulations", Fluids 7(2), 81, 2022,
+  sections 2.1 and 2.7.
+* S. Gallay and E. Laurendeau, "Nonlinear Generalized Lifting-Line Coupling
+  Algorithms for Pre/Poststall Flows", AIAA Journal 53(7), 2015,
+  pp. 1784-1792.
 """
 
 from __future__ import annotations
@@ -190,41 +208,6 @@ def _varying_polar_axes(polars: Any) -> tuple[bool, bool]:
     return re_varies, height_varies
 
 
-def _refuse_fixed_control_points(lattice: Any) -> None:
-    """Refuse fixed control points with a section lift slope other than 2 pi.
-
-    The coupling assembles the raw influence matrix (``fixed_control_points``
-    False) even when the production lattice keeps the fixed points. For the
-    default section slope of 2 pi the fixed control points are the raw control
-    points and the reference model matches the production matrix. For another
-    slope the fixed-point reference model recomputes the control points from
-    the section slope (``CLAF = a0 / (2 pi)``), while the production matrix
-    keeps the fixed points: the two matrices differ and the adjoint would be
-    wrong. The call refuses this case until the coupling formulation is
-    decided.
-    """
-    if not getattr(lattice, "fixed_control_points", False):
-        return
-    a0 = np.asarray(lattice.a0, dtype=float)
-    ratio = a0 / (2.0 * np.pi)
-    if np.all(np.abs(ratio - 1.0) <= 1e-12):
-        return
-    low, high = float(np.min(ratio)), float(np.max(ratio))
-    low_dev, high_dev = low - 1.0, high - 1.0
-    if low_dev == high_dev:
-        deviation = f"the deviation a0/(2 pi) minus 1 is {low_dev:.6g}"
-    else:
-        deviation = (f"the deviation a0/(2 pi) minus 1 is from {low_dev:.6g} to "
-                     f"{high_dev:.6g}")
-    raise GradientScopeError(
-        "The V1 adjoint does not support fixed_control_points=True with a section lift slope "
-        f"other than 2 pi ({deviation}): the "
-        "coupling assembles the raw influence matrix "
-        "while the fixed-point reference model recomputes the control points from the section "
-        "slope, so the adjoint would not be the derivative of the production matrix. Use "
-        "fixed_control_points=False or a section slope of 2 pi.")
-
-
 def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ...]) -> None:
     """Refuse ground-plane inputs in ground effect with a height-reading polar.
 
@@ -376,7 +359,6 @@ def _prepare_viscous(
             "the coupling equations is not defined. Change the case (for example the angle of "
             "attack) or the settings (max_iter, tol).")
     lattice = state["lattice"]
-    _refuse_fixed_control_points(lattice)
     loads_lattice = state["loads_lattice"]
     production_symmetric = bool(result.symmetry_used)
     surfaces_symmetric = all(bool(sl.is_symmetric) for sl in lattice.surfaces)

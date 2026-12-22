@@ -239,12 +239,19 @@ The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
 lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
 coupling does not use the nonlinear section law). The 3D panel solver (`"panel3d"`)
 is refused with `GradientScopeError`: its coupling has no adjoint in this stage.
-A vortex lattice with `fixed_control_points=True` and a section lift slope other
-than 2 pi is refused with `GradientScopeError`: the coupling assembles the raw
-influence matrix, while the fixed-point reference model recomputes the control
-points from the section slope, so the adjoint would not be the derivative of the
-production matrix. With the default slope of 2 pi the two matrices agree and the
-gradient is available.
+The reference copy of the lattice is built from the production lattice of the
+coupling, so it has the same control points. With `fixed_control_points=True` the
+vortex-lattice coupling keeps the control points at three quarters of each panel
+and assembles the raw influence matrix, without the section slope rows of the
+inviscid fixed-point solve (the modified alpha method, see
+[Viscous alpha correction](viscous_alpha_correction.md)). The reference copy then
+has no section slope rows either, on the CPU and on the GPU, and the gradient is
+available for every section lift slope. A copy with the control-point shift
+`a0 / (2 pi)` or with the section slope rows would differentiate another matrix.
+`tests/test_viscous_gradients.py`
+checks the gradients against central differences of `solve_viscous` at 1e-8 for
+the section slopes 2 pi, 5.5 and 4 (rectangular, tapered, swept, cambered and
+flapped wings, in free air and in ground effect).
 The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`, `"phi"` and
 the body rates are refused with a reason in this stage (the message names `"phi"`
 without a specific reason). A polar table that varies with a
