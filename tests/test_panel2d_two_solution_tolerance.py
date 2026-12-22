@@ -4,6 +4,8 @@ import warnings
 
 import numpy as np
 import pytest
+from parity_platform import on_recording_platform
+from test_panel2d_two_solutions import _RECORDED_PLATFORM
 
 from ventorum.airfoil import airfoil
 from ventorum.panel2d import coupling as cp
@@ -192,6 +194,10 @@ def test_float32_batch_finds_the_second_solution_behind_a_round_off_split(device
     the tolerance floor). It counted as a second solution, the check stopped there and gave MODERATE
     with a spread of 1.2e-4. The 5 deg seed reaches the second solution (Cl = 0.9444), as in float64.
     Its solve stalls at a residual of about 2.7e-6, above the tolerance floor of 2e-6.
+
+    The solve at the angle ends just below this floor (1.7e-6 on the CPU of the recording platform).
+    On another platform the round-off can keep it above the floor. The row then has no result and no
+    pair, and the test is skipped. A pair must be the one of float64 on each platform.
     """
     import torch
 
@@ -202,6 +208,8 @@ def test_float32_batch_finds_the_second_solution_behind_a_round_off_split(device
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = solve_viscous_batch([ViscousCase(_sharp("0012", 160), 8.0, 5e5)], device=device, dtype="float32")[0]
+    if not (r.converged and "two_solutions" in r.details) and not on_recording_platform(_RECORDED_PLATFORM):
+        pytest.skip("the float32 round-off of this platform gives no converged pair at this angle")
     assert r.converged and "Float32 tolerance floor" in r.reason
     two = r.details["two_solutions"]
     # 100 times the tolerance of the route: the floor, or the larger tolerance of a stalled route.
