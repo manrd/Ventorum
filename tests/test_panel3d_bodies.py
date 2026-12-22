@@ -1039,6 +1039,37 @@ def test_body_incidence_uses_sideslip_and_body_pitch_and_lowers_a_moderate_or_lo
     assert _incidence_warnings(wing.totals.trust) == []
 
 
+@pytest.mark.parametrize("plane", ["alpha", "beta", "alpha_and_pitch"])
+@pytest.mark.parametrize(("limit_deg", "rating", "score"), [
+    (10.0, "HIGH", None), (15.0, "MODERATE", 0.65), (20.0, "LOW", 0.40),
+])
+def test_body_incidence_rules_act_at_exactly_their_limits(plane, limit_deg, rating, score):
+    """The incidence rules act at exactly 10, 15 and 20 deg, in alpha, in beta and with a body pitch.
+
+    The incidence comes from the arc cosine of the axis and free-stream
+    directions, so it has a round-off error (14.999999999999996 deg at
+    15 deg). The rules must still act at their limits.
+    """
+    body = _body()
+    condition = _condition(alpha=math.radians(limit_deg))
+    if plane == "beta":
+        condition = _condition(alpha=0.0, beta=math.radians(limit_deg))
+    elif plane == "alpha_and_pitch":
+        # 5 deg of alpha and the rest as body pitch (9.999999999999975 deg at the 10 deg limit).
+        body = _body(pitch=math.radians(limit_deg - 5.0))
+        condition = _condition(alpha=math.radians(5.0))
+    trust = vt.analyze(_aircraft([], [body], **_body_references()), condition=condition,
+                       settings=_settings()).totals.trust
+    warned = _incidence_warnings(trust)
+    assert len(warned) == 1 and f"{limit_deg:.1f} deg" in warned[0]
+    assert trust.rating == rating, trust.score
+    if score is None:
+        assert "body_incidence" not in trust.factors
+    else:
+        assert trust.score == pytest.approx(score, abs=1e-12)
+        assert trust.factors["body_incidence"] > 0.0
+
+
 @pytest.mark.parametrize("angle_deg", [6.0, 12.0, 16.0, 22.0])
 def test_body_alone_in_sideslip_rates_as_at_the_same_angle_of_attack(angle_deg):
     """A body alone gets the body incidence rule for its sideslip, not the wing sideslip penalty.

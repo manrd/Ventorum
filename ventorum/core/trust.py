@@ -345,6 +345,13 @@ _PANEL3D_BODY_GROUND_CAP_NOTE = " The rating of a body alone in ground effect is
 #: and Perkins 1951, NACA Report 1048). An owner rule, not calibrated.
 _PANEL3D_BODY_INCIDENCE_DEG = (10.0, 15.0, 20.0)
 
+#: Round-off allowance [deg] of the body incidence limits. The incidence is
+#: the arc cosine of the dot product of two unit vectors, so it has a
+#: round-off error of about 1e-14 deg (14.999999999999996 deg at 15 deg of
+#: alpha). An incidence within this allowance below a limit counts as at the
+#: limit; the allowance is far below the precision of any input angle.
+_PANEL3D_BODY_INCIDENCE_TOL_DEG = 1e-9
+
 #: Trust warning of a body at incidence [-]. The placeholder takes the bodies
 #: and their incidences.
 _PANEL3D_BODY_INCIDENCE_WARNING = (
@@ -5093,15 +5100,19 @@ def _evaluate_aerodynamic_trust_case(
         score = _pressure_kutta_note_score(score, penalties)
     # Body incidence (owner rule; no viscous cross-flow force, Allen and Perkins 1951).
     incidences = _body_incidences(mesh_stats, condition) if solver in ("panel3d", "3dp") else []
-    inclined = [(name, angle) for name, angle in incidences if angle >= _PANEL3D_BODY_INCIDENCE_DEG[0]]
+    inclined = []
+    if incidences:
+        # An incidence within the round-off allowance below a limit counts as at the limit.
+        warn_deg, lower_deg, low_deg = (limit - _PANEL3D_BODY_INCIDENCE_TOL_DEG for limit in _PANEL3D_BODY_INCIDENCE_DEG)
+        inclined = [(name, angle) for name, angle in incidences if angle >= warn_deg]
     if inclined:
         parts = ", ".join(f"body {name!r} is at {angle:.1f} deg" for name, angle in inclined)
         warnings.append(_PANEL3D_BODY_INCIDENCE_WARNING.format(parts=parts))
         largest = max(angle for _, angle in inclined)
         start = score
-        if largest >= _PANEL3D_BODY_INCIDENCE_DEG[1]:
+        if largest >= lower_deg:
             score = _lower_band_keep_order(score)
-        if largest >= _PANEL3D_BODY_INCIDENCE_DEG[2]:
+        if largest >= low_deg:
             score = min(score, RATING_SCORE_LOW)
         if score < start:
             penalties["body_incidence"] = start - score
