@@ -41,7 +41,13 @@ parity parts of the doublets. The full-mesh doublet vector is
 ``[sym + asym, sym - asym]``, so the two adjoint right-hand sides are the
 sum and the difference of the body and mirror parts of ``df/dmu``. When the
 production solve uses the full-mesh sub-solver for a lateral condition, the
-adjoint uses that sub-solver.
+adjoint uses that sub-solver. At a symmetric base condition, some lateral
+inputs need the full mesh only in their perturbed solves: p and r with a
+reference point off the symmetry plane (their onsets mix the two parities)
+and, in ground effect, beta (both wake sheets turn to the same side). For
+these inputs the adjoint keeps the half-mesh factors and adjoint vectors and
+takes the residual derivative ``X`` from the full-mesh assembly. It maps to
+the parity parts as ``(X_right + X_left) / 2`` and ``(X_right - X_left) / 2``.
 
 References
 ----------
@@ -847,6 +853,90 @@ def _panel_values(result: Any) -> dict[str, float]:
     }
 
 
+def _needs_full_mesh_residual(unit: PanelSolver, cfg: Any, name: str) -> bool:
+    """Return True if a lateral input needs the full-mesh residual derivative.
+
+    About a reference point off the symmetry plane, the roll and yaw unit
+    onsets are not antisymmetric: they also hold a uniform heave ``-p y_ref``
+    and a surge ``r y_ref`` [m/s], so they mix the two parities, in free air
+    and in ground effect. In ground effect a beta perturbation also turns
+    both wake sheets of a half mesh to the same side, not as a mirror pair.
+    The production solve uses the full-mesh sub-solver for these
+    conditions, so the adjoint differentiates that full-mesh system. The
+    other inputs keep the half-mesh path.
+    """
+    if not unit.mesh.half:
+        return False
+    if name in ("p", "r") and float(unit.ref_point[1]) != 0.0:
+        return True
+    return cfg.ground is not None and name == "beta"
+
+
+def _full_mesh_residual(
+    case: dict,
+    outs: tuple[str, ...],
+    ins: tuple[str, ...],
+    lambdas: dict[str, np.ndarray],
+) -> dict:
+    """Return the full-mesh adjoint residual terms for those inputs.
+
+    The half-mesh factors give the adjoint vectors of the symmetric and
+    antisymmetric parity states. The source sums of the lateral inputs (and
+    in ground effect the matrix and source-sum derivatives) are assembled on
+    the full mesh, where the wake and the onset columns have their
+    production geometry. The full residual maps to the parity states as
+    ``(X_right + X_left) / 2`` and ``(X_right - X_left) / 2``. In free air
+    the matrix does not depend on the condition, so the residual is
+    ``-R_full dc`` with the float64 host source sums ``R_full`` of the full
+    body (no difference and no stored source matrix).
+    """
+    from ventorum.panel3d.kernels import source_rhs
+
+    unit = case["unit"]
+    condition = case["condition"]
+    coeffs = case["coeffs"]
+    mu_full = case["mu_full"]
+    n_half = len(unit.centroids)
+    full_unit = unit._full_mesh_solver()
+    ground_deriv = {}
+    if case["cfg"].ground is None:
+        full_rhs = source_rhs(full_unit.centroids, full_unit.body_verts,
+                              full_unit._unit_sigma, far_ratio=full_unit.far_ratio)
+    else:
+        full_cfg = _config_of(full_unit, condition)
+        _, full_rhs = _ground_system(full_unit, full_cfg, "full")
+        for name in ins:
+            if name in _GROUND_INPUTS:
+                ground_deriv[name] = _ground_system_derivative(
+                    full_unit, condition, name, "full", full_cfg
+                )
+    residual = {}
+    for name in ins:
+        dc = _coeff_derivative(condition, name)
+        db = -full_rhs @ dc
+        if name in ground_deriv:
+            d_a, d_rhs, _ = ground_deriv[name]
+            db = db - d_rhs @ coeffs
+            db = db - d_a @ mu_full
+        residual[name] = (
+            0.5 * (db[:n_half] + db[n_half:]),
+            0.5 * (db[:n_half] - db[n_half:]),
+        )
+    values = {}
+    for name in ins:
+        x_sym, x_asym = residual[name]
+        out = {}
+        for k, o in enumerate(outs):
+            total = 0.0
+            if "sym" in lambdas:
+                total += float(lambdas["sym"][:, k] @ x_sym)
+            if "asym" in lambdas:
+                total += float(lambdas["asym"][:, k] @ x_asym)
+            out[o] = total
+        values[name] = out
+    return values
+
+
 def _adjoint(case: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> tuple[dict, dict, float]:
     """Run the adjoint solves and return (values, jacobian, forward mismatch)."""
     unit = case["unit"]
@@ -871,20 +961,29 @@ def _adjoint(case: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> tuple[d
         rhs = np.column_stack([state_partials[parity][:, k] for k in range(len(outs))])
         lambdas[parity] = transposed_lu_solve(cfg.systems[parity], rhs)
 
+    full_names = tuple(n for n in ins if _needs_full_mesh_residual(unit, cfg, n))
+    half_names = tuple(n for n in ins if n not in full_names)
+    full_values = (
+        _full_mesh_residual(case, outs, full_names, lambdas)
+        if full_names else {}
+    )
+
     # Source sums of the base condition per parity.
     base_rhs = {}
-    for parity in parities:
-        if cfg.ground is None:
-            base_rhs[parity] = _to_host(unit._body_system(parity)[1])
-        else:
-            _, rhs = _ground_system(unit, cfg, parity)
-            base_rhs[parity] = rhs
+    if half_names:
+        for parity in parities:
+            if cfg.ground is None:
+                base_rhs[parity] = _to_host(unit._body_system(parity)[1])
+            else:
+                _, rhs = _ground_system(unit, cfg, parity)
+                base_rhs[parity] = rhs
 
     jacobian: dict = {o: {} for o in outs}
     for name in ins:
         dc = _coeff_derivative(condition, name)
         ground_deriv = None
-        if cfg.ground is not None and name in _GROUND_INPUTS:
+        if (cfg.ground is not None and name in _GROUND_INPUTS
+                and name not in full_names):
             ground_deriv = {
                 parity: _ground_system_derivative(unit, condition, name, parity, cfg)
                 for parity in parities
@@ -892,17 +991,20 @@ def _adjoint(case: dict, outs: tuple[str, ...], ins: tuple[str, ...]) -> tuple[d
         direct = _direct_derivatives(case, outs, name)
         for o in outs:
             total = direct[o]
-            for parity in parities:
-                _, cols = unit._parity_sign_cols(parity)
-                c_p = coeffs[list(cols)]
-                dc_p = dc[list(cols)]
-                rhs_p = base_rhs[parity]
-                db = -rhs_p @ dc_p
-                if ground_deriv is not None:
-                    d_a, d_rhs, _ = ground_deriv[parity]
-                    db = db - d_rhs @ c_p
-                    db = db - d_a @ case["parts"][parity]
-                total += float(lambdas[parity][:, outs.index(o)] @ db)
+            if name in full_names:
+                total += full_values[name][o]
+            else:
+                for parity in parities:
+                    _, cols = unit._parity_sign_cols(parity)
+                    c_p = coeffs[list(cols)]
+                    dc_p = dc[list(cols)]
+                    rhs_p = base_rhs[parity]
+                    db = -rhs_p @ dc_p
+                    if ground_deriv is not None:
+                        d_a, d_rhs, _ = ground_deriv[parity]
+                        db = db - d_rhs @ c_p
+                        db = db - d_a @ case["parts"][parity]
+                    total += float(lambdas[parity][:, outs.index(o)] @ db)
             jacobian[o][name] = float(total)
 
     # Forward mismatch: the production result against the post-processing of

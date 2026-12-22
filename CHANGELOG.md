@@ -752,6 +752,28 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The adjoint gradients of the 3D panel solver on a half mesh give the
+  right lateral derivatives where the perturbed production solve needs
+  the full mesh: beta in ground effect, and the roll and yaw rates p and
+  r with a reference point off the symmetry plane, in free air and in
+  ground effect. Before, a beta step turned the two wake halves as a
+  mirror pair instead of to one side (on a wing and tail at h 0.7 m,
+  dCY/dbeta was 58 % too large and dCL/dbeta was 0.125 instead of zero),
+  and the rate onsets about an off-plane point lost their symmetric part
+  (on the same wing and tail in free air with the reference point at
+  y 0.2 m, dCL/dp was +1.1e-4 instead of -3.2e-2). The adjoint now takes
+  the residual derivative of these inputs from the full-mesh assembly and
+  keeps the half-mesh factors. The other derivatives do not change
+  (bit-identical).
+- With `panel_gust_froude_krylov=True` the 3D panel time march applies
+  the Froude-Krylov term to uniform gusts only: a spatially varying gust
+  field skips the term and gives the trust note. Before, a convected
+  sharp-edged gust got a spurious term when the backward difference of
+  the gust rate held the front (+103 N, 20 % of the lift, then -34 N on a
+  wing with the pivot at x = 3 m), and when the front crossed every body
+  sample inside one long time step (+5.7 N, then -2.9 N). The march now
+  checks the samples at every time level of the difference and inside
+  the steps between them. Uniform gusts keep their values (bit-identical).
 - The inviscid 2D solve checks the LU factors of its influence matrix
   for an invalid pivot before a factor is cached or used (free air and
   ground), and gives an error that names the matrix. A GPU
