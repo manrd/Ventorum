@@ -309,3 +309,22 @@ def test_gpu_reports_the_refused_state(model, precision):
         np.testing.assert_allclose(result.details["delta"], host.details["delta"], atol=1e-3)
         if not host.converged:
             _assert_refused(result)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_fixed_lift_mode_has_the_limit(model):
+    """The fixed-lift mode uses the solve of the one-variable mode, so it has the same limit."""
+    assert _solve(model, *BELOW[model], decambering="fixed_lift").converged
+    result = _solve(model, *INSIDE[model], decambering="fixed_lift")
+    _assert_refused(result)
+    default = _solve(model, *INSIDE[model])
+    np.testing.assert_array_equal(result.details["delta"], default.details["delta"])
+    assert result.residual_history == default.residual_history
+
+
+def test_moment_only_mode_has_no_correction_to_limit():
+    """The moment-only mode does not solve for a correction. The limit does not apply."""
+    result = _solve("panel3d", *OUTSIDE["panel3d"], decambering="moment_only")
+    assert result.converged
+    assert not np.any(result.details["delta"])
+    assert not any(note.startswith(NOT_CONVERGED) for note in result.details["notes"])

@@ -3996,7 +3996,8 @@ def solve_viscous(
         With ``"moment_only"`` and ``model="panel3d"``, keep the inviscid
         pressure solution. Apply only the quarter-chord moment increment
         at the inviscid effective angle [rad]. Skip the lift iteration
-        and the profile drag force. The Newton settings do not apply.
+        and the profile drag force. The Newton settings and the 90 deg
+        limit of the default mode do not apply.
         This is a published post-process that keeps the lift, not a
         better pitch prediction: no improvement against reference data
         is shown yet. A polar moment of zero counts as measured data, so
@@ -4006,7 +4007,8 @@ def solve_viscous(
         default one-variable coupling, including profile drag. Read
         the quarter-chord moment at the solved strip lift (Sivells
         and Neely 1947). Replace only the equivalent static 2D
-        couple. Use attached flow. The Newton settings apply.
+        couple. Use attached flow. The Newton settings and the 90 deg
+        limit of the default mode apply.
     max_iter : int
         Largest number of primary Newton iterations per condition in V1.
         Each of the two lifting-line restart methods has the same separate
