@@ -69,12 +69,7 @@ def test_tip_hold_and_gap_shares_use_width_and_lift(model):
     angle = d["alpha_eff"]
     held = angle < 0
     gap = (angle > np.radians(1.0)) & (angle < np.radians(2.0))
-    # In the lattice models the held tip strips need a correction above 90 deg:
-    # the state is refused, but the strip equations are solved.
-    refused = model != "panel3d"
-    assert result.converged != refused and result.residual_history[-1] < 1e-10
-    assert (np.abs(d["delta"]).max() >= np.pi / 2) == refused
-    assert held.any() and not held.all() and gap.any()
+    assert result.converged and held.any() and not held.all() and gap.any()
     np.testing.assert_array_equal(d["outside_table_strips"], held)
     np.testing.assert_array_equal(d["polar_gap_strips"], gap)
     half = np.diff(-np.cos(np.linspace(0, np.pi, len(angle) // 2 + 1)))
@@ -285,11 +280,7 @@ def test_unavailable_source_keeps_hold_and_rejects_other_errors():
     src = Fails()
     table = build_polar_table(src, "0012", [1e6, 3e6], np.arange(0., 11.), workers=1)
     result = _solve(table)
-    # The held tip strips need a correction above 90 deg: the state is refused,
-    # but the strip equations are solved.
-    assert not result.converged and result.residual_history[-1] < 1e-10
-    assert np.abs(result.details["delta"]).max() >= np.pi / 2
-    assert result.details["polar_coverage"]["held_span"] > 0
+    assert result.converged and result.details["polar_coverage"]["held_span"] > 0
     src.failure = "missing file"
     with pytest.raises(RuntimeError, match="missing file"):
         _solve(table)

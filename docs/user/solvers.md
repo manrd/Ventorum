@@ -345,11 +345,12 @@ carry an oscillation warning. Inspect its strip angles before you use it.
 (`result.details["delta"]` [rad]) of 90 deg or more. The strip equations
 then have a small residual, but such a turn is not physical: a strip
 needs a correction of about its own incidence to lose all its lift. This
-occurs mainly when strips read outside the polar table: past stall, and
-also at the tips of an attached wing when the table starts above the
-angles of the tip strips. The default mesh has narrow tip strips, so
-this is its usual result for such a table. Give a table that contains
-the angles of all strips (`result.details["alpha_eff"]` [rad]). The note
+occurs mainly when strips read outside the polar table past stall. An
+attached wing with a table that starts above the angles of the tip
+strips also needs such corrections at the tips. It keeps `converged`,
+because the lift of the wing changes little, but a note names the strips.
+Give a table that contains the angles of all strips
+(`result.details["alpha_eff"]` [rad]). The note of a refused state
 gives the largest correction and the number of strips. Do not use the
 loads. The state is not a branch and does not start the next angle of a
 sweep. The rule applies to the default and the fixed-lift modes of all

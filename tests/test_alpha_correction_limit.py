@@ -143,8 +143,54 @@ def _assert_refused(result) -> None:
 def test_the_limit_includes_90_deg_exactly(size, refused):
     """A correction of exactly 90 deg is refused in both directions."""
     state = {"converged": True}
-    assert alpha_correction._refuse_large_correction(state, np.array([0.1, size, 0.2])) is refused
+    inside = np.zeros(3, dtype=bool)
+    assert alpha_correction._refuse_large_correction(state, np.array([0.1, size, 0.2]), inside, inside) is refused
     assert state["converged"] is not refused
+
+
+@pytest.mark.parametrize(("converged", "post", "outside", "kept"), [
+    (True, [0, 0, 0, 0], [0, 0, 1, 1], True),    # two held tip strips, half of the strips inside
+    (True, [0, 0, 0, 0], [0, 1, 1, 1], False),   # the table does not describe most of the wing
+    (True, [1, 0, 0, 0], [0, 0, 0, 1], False),   # another strip is past the stall
+    (True, [0, 0, 0, 0], [0, 0, 1, 0], False),   # the large correction is on a strip inside its table
+    (False, [0, 0, 0, 0], [0, 0, 1, 1], False),  # the strip equations are not closed
+])
+def test_only_held_strips_of_an_attached_wing_are_an_exception(converged, post, outside, kept):
+    """The limit keeps a closed attached state whose large corrections are only on held strips."""
+    state = {"converged": converged}
+    delta = np.array([0.0, 0.1, 0.2, -3.0])
+    refused = alpha_correction._refuse_large_correction(state, delta, np.array(post, bool), np.array(outside, bool))
+    assert refused is not kept
+    assert ("short_table" in state) is kept and ("large_correction" in state) is not kept
+    assert state["converged"] is kept
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_attached_wing_with_a_short_table_keeps_its_result(monkeypatch, model):
+    """An attached wing with held tip strips stays converged and gets the advice to extend the table.
+
+    The table starts at 0 deg and the wing is at 4 deg. The narrow tip strips
+    of the cosine mesh read below the table and need a correction above
+    90 deg. A table that starts at -10 deg needs only a small correction.
+    """
+    def polar(start):
+        deg = np.arange(start, 13.0)
+        return _table(f"from {start:g} deg", deg, 5.5 * np.radians(deg + 3.0))
+
+    settings = {"n_panels": 20}
+    result = _solve(model, polar(0.0), 4.0, settings=settings)
+    held = result.details["outside_table_strips"]
+    assert _largest(result) > 90.0 and held.any() and not result.details["post_stall_strips"].any()
+    assert result.converged and result.totals.trust.rating == "UNRELIABLE"
+    advice = [note for note in result.details["notes"] if "does not contain their angle" in note]
+    assert len(advice) == 1 and advice[0] in result.totals.trust.warnings
+    assert advice[0].startswith(f"{np.count_nonzero(np.abs(result.details['delta']) >= 0.5 * np.pi)} of {held.size} ")
+    reference = _without_limit(monkeypatch, model, polar(0.0), 4.0, settings=settings)
+    assert reference.converged
+    _assert_same_solution(result, reference)
+    full_table = _solve(model, polar(-10.0), 4.0, settings=settings)
+    assert _largest(full_table) < 10.0
+    assert not any("does not contain their angle" in note for note in full_table.details["notes"])
 
 
 @pytest.mark.parametrize("cases", [OUTSIDE, INSIDE], ids=["outside the table", "inside the table"])

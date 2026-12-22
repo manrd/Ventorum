@@ -551,9 +551,10 @@ a minor version can change a public interface.
   mainly with polar reads outside the table, and the result had
   `converged=True`. A strip needs a correction of about its own incidence to
   lose all its lift, so the turn is not physical. The change applies to
-  post-stall states, and also to an attached wing whose tip strips read below
-  a table that is too short: give a table that contains the angles of all
-  strips. The note gives the largest correction and the number of strips. The
+  post-stall states and to a wing with most of its strips outside the table.
+  An attached wing whose tip strips read outside a table that is too short
+  keeps its result: a new note names these strips and says to give a table
+  that contains the angles of all strips. The note gives the largest correction and the number of strips. The
   result follows the rule of each solve that did not converge: the trust
   penalty, no branch search, no start for the next angle of a sweep or of a
   hysteresis pass, and no gradient. A solution of the branch search above the

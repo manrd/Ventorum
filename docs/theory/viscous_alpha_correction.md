@@ -291,15 +291,19 @@ Such a turn is not only a post-stall problem. The local lift of a wing
 goes to zero at the tip. When the table starts above the angle of the tip
 strips, these strips must hold the end lift of the table, and only a
 large correction can give it. The correction grows when the strips at the
-tip become narrower. Thus the rule can also refuse an attached wing at a
-small angle of attack. Give a table that contains the angles of all
-strips.
+tip become narrower. The lift of the complete wing changes little, so the
+rule keeps such a state when no strip is past a stall, every strip above
+the limit holds an end value, and at least half of the strips read inside
+their table. The result then has a note that names the held strips, and
+the trust score rates them (polar coverage). Give a table that contains
+the angles of all strips. The share of one half is a code setting.
 
 In the one-variable mode, a final state with
 
 $$\left|\delta_j\right|\ge\frac{\pi}{2}$$
 
-on one or more strips is reported as not converged. The note gives the
+on one or more strips is reported as not converged, except for the
+attached wing with a short table above. The note gives the
 largest absolute correction, the number of strips at or above 90 deg
 and the residual. The rule reads the final state only. It does not
 change the iteration or the loads, and a state below the limit does not

@@ -1081,10 +1081,7 @@ def test_ventorum2d_strip_polar_of_a_shape_at_chord_2_in_ground(monkeypatch):
         source = Recorder(cache=False)
         source.polars = []
         res = solve_viscous(make_rectangular_wing(shape=coords), cond, SolverSettings(), source, model="llt")
-        # The tip strips read below this short table. They need a correction above 90 deg,
-        # so the state is refused, but the strip equations are solved.
-        assert not res.converged and res.residual_history[-1] < 1e-6
-        assert np.abs(res.details["delta"]).max() >= np.pi / 2 and res.details["outside_table_strips"].any()
+        assert res.converged
         assert len(source.polars) == 1 and source.polars[0][0] is not None
         polars.append(source.polars[0])
     h_ref, ref = polars[0]
