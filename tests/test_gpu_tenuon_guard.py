@@ -225,6 +225,11 @@ def test_missing_operator_keyword_is_unavailable(tenuon_env, monkeypatch):
 def test_import_failure_is_unavailable_without_paths(tenuon_env, monkeypatch):
     """An import failure (for example a missing CUDA library) is unavailable, without the message paths."""
     monkeypatch.delitem(sys.modules, "tenuon", raising=False)
+    # The package is found, also on a machine without Tenuon: only its import fails.
+    real_find = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: importlib.machinery.ModuleSpec("tenuon", None) if name == "tenuon"
+                        else real_find(name, *a, **k))
 
     def broken(name, *args, **kwargs):
         raise ImportError("DLL load failed: C:\\private\\cuda.dll and /home/private/libcuda.so")
