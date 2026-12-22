@@ -1753,6 +1753,75 @@ def test_tenuon_panel2d_inviscid_dispatch_record(panel2d_backend_state, monkeypa
         assert getattr(out, name) == pytest.approx(getattr(ref, name), rel=2e-11, abs=1e-12)
 
 
+def _assert_same_numbers(new, ref, names) -> None:
+    """Assert that the named result fields are equal bit for bit."""
+    for name in names:
+        np.testing.assert_array_equal(np.asarray(getattr(new, name)), np.asarray(getattr(ref, name)), err_msg=name)
+
+
+def test_tenuon_panel2d_caches_keep_the_backend_of_each_entry(panel2d_backend_state, monkeypatch):
+    """With the 2D matrix caches on, a cached Tenuon entry keeps its record and the default never reuses it."""
+    _require_tenuon()
+    from collections import OrderedDict
+
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d import coupling
+    from ventorum.panel2d import solver as sv
+    from ventorum.panel2d.viscous import solve_viscous
+
+    ktn = panel2d_backend_state
+    assert sv._MATRIX_CACHE and coupling._FAST
+    monkeypatch.setattr(sv, "_matrices", OrderedDict())
+    monkeypatch.setattr(sv, "_matrix_counts", {"hits": 0, "builds": 0})
+    monkeypatch.setattr(coupling, "_free_air", OrderedDict())
+    af = airfoil("4412", n_points=101)
+    inviscid = ("Cl", "Cl_circulation", "Cm", "Cp", "gamma")
+    viscous = ("Cl", "Cd", "Cm")
+    kw = {"check_two_solutions": False, "check_input": False}
+
+    # Default references, computed with empty caches.
+    ktn.set_enabled(False)
+    ref_inv = sv.solve_inviscid(af, 4.0)
+    ref_vis = solve_viscous(af, 4.0, 1.0e6, **kw)
+    sv._matrices.clear()
+    coupling._free_air.clear()
+
+    # Tenuon: the second solve hits the cached Tenuon matrix and keeps the Tenuon record.
+    ktn.set_enabled(True)
+    first = sv.solve_inviscid(af, 4.0)
+    counts = dict(sv._matrix_counts)
+    second = sv.solve_inviscid(af, 4.0)
+    assert sv._matrix_counts == {"hits": counts["hits"] + 1, "builds": counts["builds"]}
+    assert first.details == {"dispatch": {"backend": "tenuon"}}
+    assert second.details == {"dispatch": {"backend": "tenuon"}}
+    _assert_same_numbers(second, first, inviscid)
+    tv = solve_viscous(af, 4.0, 1.0e6, **kw)
+    assert tv.details.get("dispatch") == {"backend": "tenuon"}
+    again = solve_viscous(af, 4.0, 1.0e6, **kw)
+    assert again.details.get("dispatch") == {"backend": "tenuon"}
+    _assert_same_numbers(again, tv, viscous)
+    n_free_air = len(coupling._free_air)
+    assert n_free_air >= 1
+
+    # Back to the default kernels: new entries, the default numbers bit for bit, no record.
+    ktn.set_enabled(False)
+    counts = dict(sv._matrix_counts)
+    d1 = sv.solve_inviscid(af, 4.0)
+    assert sv._matrix_counts["builds"] == counts["builds"] + 1
+    assert d1.details == {}
+    _assert_same_numbers(d1, ref_inv, inviscid)
+    dv = solve_viscous(af, 4.0, 1.0e6, **kw)
+    assert "dispatch" not in dv.details
+    _assert_same_numbers(dv, ref_vis, viscous)
+    assert len(coupling._free_air) == 2 * n_free_air
+    # A repeated default solve hits its own entry.
+    counts = dict(sv._matrix_counts)
+    d2 = sv.solve_inviscid(af, 4.0)
+    assert sv._matrix_counts == {"hits": counts["hits"] + 1, "builds": counts["builds"]}
+    assert d2.details == {}
+    _assert_same_numbers(d2, ref_inv, inviscid)
+
+
 def test_tenuon_panel2d_viscous_dispatch_record(panel2d_backend_state):
     """The viscous 2D panel result names the Tenuon backend only when its kernels ran."""
     _require_tenuon()

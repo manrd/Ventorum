@@ -41,6 +41,16 @@ def consume_tenuon_run() -> bool:
     return used
 
 
+def tenuon_run_count() -> int:
+    """Return the number of 2D panel Tenuon kernel calls in this thread since the last reset.
+
+    The matrix caches of the 2D panel solvers compare the count before and
+    after an assembly to find the backend that built a cache entry. The
+    count does not change the mark.
+    """
+    return int(getattr(_run_state, "count", 0))
+
+
 def is_enabled() -> bool:
     """Return True when Tenuon panel2d acceleration is active.
 
