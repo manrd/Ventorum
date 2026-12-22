@@ -273,6 +273,11 @@ a minor version can change a public interface.
   sharp edge). A wing-body gap below the measured small-gap threshold gets a
   trust note that the result depends on the mesh at this gap and that the body
   component loads change most, without a penalty.
+- `Panel2DResult` has a new optional `details` dict field (empty by default).
+  The 2D panel inviscid and viscous results record
+  `details["dispatch"] = {"backend": "tenuon"}` only when a 2D panel Tenuon
+  kernel ran in the solve; other results have no `dispatch` entry. The other
+  result fields do not change.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
@@ -581,6 +586,38 @@ a minor version can change a public interface.
   gives a higher score or narrower uncertainty bands than a lower flag on the
   same strips, also with reverse flow at the trailing edge. A blend of two
   polars keeps the flagged intervals of its inputs and does not widen them.
+- Without an active machine profile, the CPU and GPU Tenuon parity records
+  are stored in `tenuon_parity.json` in the Ventorum configuration folder
+  instead of memory only or a new minimal machine profile. A missing
+  configuration folder is created for this file only (never a machine
+  profile); a folder that cannot be created or refuses new files gives one
+  warning and keeps the record in memory. A failed check is
+  saved and reused until `ventorum-tune` runs again or the file is deleted;
+  the tuner always measures again and replaces the record. A tuner run that
+  saves the profile also removes the file entries that it measured again,
+  so an older file record does not apply again when the profile is ignored
+  or deleted. Results do not change.
+- Every CPU and GPU Tenuon parity record (in the machine profile and in
+  `tenuon_parity.json`) now holds the Ventorum version and the version
+  number of its parity check suite (`CHECK_SUITE_VERSION` in
+  `ventorum.utils.tenuon_parity` and in `ventorum.gpu.tenuon_parity`; it is
+  raised when a check changes). A Ventorum update or a changed check suite
+  makes saved ok and failed records stale, and records without these keys
+  (from an older Ventorum) are stale too: the next Tenuon selection runs
+  the parity check again, and a tuned `tenuon` entry needs a new
+  `ventorum-tune` run. Results do not change.
+- With `VENTORUM_DISABLE_AUTOTUNE=1`, a manual GPU Tenuon selection no
+  longer reads the GPU parity record of an existing machine profile file.
+  As for the CPU record and as the environment variable page says, the
+  profile is ignored: the GPU record comes from and goes to
+  `tenuon_parity.json`. The first GPU selection with autotuning disabled
+  thus runs the GPU parity check once (about 10 s) when the file has no
+  matching record.
+- The Tenuon parity records also hold the date of the check (UTC, key
+  `date`). A refusal from a saved failed record now gives this date, says
+  that no new check ran, names the place of the record (the file, the
+  machine profile or the memory of the process) and tells how to check
+  again.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,

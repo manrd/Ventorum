@@ -14,8 +14,10 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.gpu import tenuon_parity as gtp
 from ventorum.gpu import tenuon_support as ts
 from ventorum.hardware import profile as profile_mod
+from ventorum.utils.tenuon_parity_store import ventorum_version
 
 
 def _need_tenuon():
@@ -34,7 +36,8 @@ def tenuon_backend(monkeypatch):
     families = {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
     record = {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
               "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
-              "worst": {}, "families": families, "errors": []}
+              "worst": {}, "families": families, "errors": [],
+              "ventorum_version": ventorum_version(), "check_suite": gtp.CHECK_SUITE_VERSION}
     real = profile_mod.tuned_setting
 
     def fake(*keys, default=None):
@@ -101,7 +104,8 @@ def test_tuned_tenuon_choice_does_not_switch_panel2d_and_bodies(monkeypatch):
     families = {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
     record = {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
               "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
-              "worst": {}, "families": families, "errors": []}
+              "worst": {}, "families": families, "errors": [],
+              "ventorum_version": ventorum_version(), "check_suite": gtp.CHECK_SUITE_VERSION}
     real = profile_mod.tuned_setting
 
     def fake(*keys, default=None):
@@ -242,8 +246,10 @@ def test_tenuon_panel2d_solve_matches_numpy(tenuon_backend, monkeypatch, height)
 
     monkeypatch.setattr(tops, "laplace_2d_segment_stream_linear", count)
     ref = solve_inviscid(coords, alphas, height=height)
+    assert ref.details == {}
     out = solve_inviscid(coords, alphas, height=height, backend="torch", device="cuda", dtype=torch.float64)
     assert calls
+    assert out.details == {"dispatch": {"backend": "tenuon"}}
     np.testing.assert_allclose(out.Cl.cpu().numpy(), ref.Cl, rtol=0.0, atol=1.0e-10)
     np.testing.assert_allclose(out.Cm.cpu().numpy(), ref.Cm, rtol=0.0, atol=1.0e-10)
     np.testing.assert_allclose(out.Cp.cpu().numpy(), np.asarray(ref.Cp), rtol=0.0, atol=1.0e-10)

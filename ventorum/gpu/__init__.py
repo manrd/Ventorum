@@ -621,7 +621,8 @@ def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
     """Return (state, reason, record) of the Tenuon parity record of this machine.
 
     The states are ``"ok"`` (a valid ok record), ``"missing"`` (no record),
-    ``"stale"`` (another capability set or GPU), ``"failed"`` (a recorded
+    ``"stale"`` (another capability set, GPU, Ventorum version or check
+    suite, or a record without the last two keys), ``"failed"`` (a recorded
     failed parity check) and ``"unavailable"`` (Tenuon cannot run).
     """
     from ventorum.gpu import tenuon_support
@@ -631,30 +632,25 @@ def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
         return "unavailable", f"Tenuon cannot run: {reason}", None
     from ventorum.hardware import profile as prof
 
-    if prof.autotune_disabled():
-        # active_profile() is None when autotuning is disabled, but a manual
-        # Tenuon selection still uses the parity record of the profile file.
-        # Apply the schema and fingerprint checks of active_profile().
-        from ventorum.hardware.detector import get_machine_fingerprint
-
-        data = prof.read_profile()
-        record = None
-        if (isinstance(data, dict) and data.get("schema") in prof.ACCEPTED_SCHEMAS
-                and data.get("fingerprint") == get_machine_fingerprint()):
-            settings = data.get("settings")
-            gpu_node = settings.get("gpu") if isinstance(settings, dict) else None
-            record = gpu_node.get("tenuon") if isinstance(gpu_node, dict) else None
-    else:
-        record = prof.tuned_setting("gpu", "tenuon", default=None)
+    record = prof.tuned_setting("gpu", "tenuon", default=None)
     if not isinstance(record, dict):
-        return "missing", "Tenuon is not chosen: the machine profile has no Tenuon parity record.", None
+        from ventorum.gpu import tenuon_parity
+
+        record = tenuon_parity.record_from_parity_file()
+    if not isinstance(record, dict):
+        return ("missing", "Tenuon is not chosen: there is no Tenuon parity record of this machine and GPU "
+                "(in the machine profile or in tenuon_parity.json).", None)
     meta = tenuon_support.tenuon_metadata()
     if record.get("capabilities") != tenuon_support.tenuon_capabilities():
         return "stale", "Tenuon is not chosen: the parity record is for another Tenuon capability set.", record
     if record.get("gpu") != meta.get("gpu"):
         return "stale", "Tenuon is not chosen: the parity record is for another GPU.", record
-    from ventorum.gpu.tenuon_parity import FAMILIES
+    from ventorum.gpu.tenuon_parity import CHECK_SUITE_VERSION, FAMILIES
+    from ventorum.utils.tenuon_parity_store import ventorum_version
 
+    if record.get("ventorum_version") != ventorum_version() or record.get("check_suite") != CHECK_SUITE_VERSION:
+        return ("stale", "Tenuon is not chosen: the parity record is from another Ventorum version or "
+                "parity check suite.", record)
     families = record.get("families")
     if not isinstance(families, dict) or not all(families.get(name) is True for name in FAMILIES):
         return "failed", "Tenuon is not chosen: the parity check of this machine is incomplete or failed.", record
@@ -687,6 +683,20 @@ def _tenuon_failure_detail(record: dict | None) -> str:
     return ""
 
 
+def _tenuon_record_place() -> tuple[str, str]:
+    """Return (place of the GPU parity record, how to check again) for a refusal text."""
+    from ventorum.hardware import profile as prof
+    from ventorum.utils import tenuon_parity_store as store
+
+    if isinstance(prof.tuned_setting("gpu", "tenuon", default=None), dict):
+        return (f"in the machine profile {prof.profile_path()}",
+                "run ventorum-tune (it replaces the record in the machine profile)")
+    path = store.parity_file_path()
+    if path.is_file():
+        return f"in {path}", f"run ventorum-tune or delete {path}"
+    return "in the memory of this process", "start a new process or run ventorum-tune"
+
+
 def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict:
     """Run the fixed Tenuon parity check on the GPU and record its result in the machine profile.
 
@@ -699,7 +709,8 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
         PyTorch device of the cases. None uses the current CUDA device.
     record : bool, optional
         If True (default), write the parity record to ``settings.gpu.tenuon``
-        of the machine profile.
+        of the active machine profile, or to ``tenuon_parity.json`` in the
+        configuration folder when no profile is active.
 
     Returns
     -------
@@ -728,13 +739,21 @@ def _ensure_manual_tenuon_selection() -> None:
     if not ok:
         raise ValueError(f"The Tenuon kernels cannot run: {reason}")
     state, reason, record = _tenuon_record_state()
+    checked = False
     if state in ("missing", "stale"):
         check_tenuon_parity(record=True)
+        checked = True
         state, reason, record = _tenuon_record_state()
     if state != "ok":
         detail = _tenuon_failure_detail(record)
         if detail:
-            raise ValueError(f"The Tenuon parity check failed: {detail}")
+            place, how = _tenuon_record_place()
+            if checked:
+                raise ValueError(f"The Tenuon parity check failed: {detail}. The result is saved {place}; "
+                                 f"a later selection is refused without a new check. To check again, {how}.")
+            date = record.get("date") or "an unknown date"
+            raise ValueError(f"The Tenuon parity check failed on {date} (a saved record of this machine and GPU "
+                             f"{place}; no new check ran): {detail}. To check again, {how}.")
         raise ValueError(reason or "The Tenuon kernels cannot be used.")
 
 
@@ -743,10 +762,12 @@ def set_kernel_backend(name: str) -> None:
 
     Tenuon is an optional GPU kernel set. A manual ``"tenuon"`` selection
     (also through ``VENTORUM_GPU_KERNELS=tenuon``, which runs the check on
-    first use) runs the parity check once when the machine profile has no
-    valid parity record for the installed Tenuon capability set and this
-    GPU, records the result, and refuses with the measured errors when the
-    check fails.
+    first use) runs the parity check once when there is no valid parity
+    record for the installed Tenuon capability set and this GPU, records the
+    result in the active profile or in ``tenuon_parity.json``, and refuses
+    with the measured errors when the check fails. A matching failed record
+    is reused: the refusal then gives the date of the record, its place and
+    how to run the check again.
 
     Raises
     ------
@@ -1296,6 +1317,10 @@ def info() -> dict:
     from ventorum.hardware.profile import tuned_setting
 
     tenuon_record = tuned_setting("gpu", "tenuon", default=None)
+    if not isinstance(tenuon_record, dict) and tenuon_ok:
+        from ventorum.gpu.tenuon_parity import record_from_parity_file
+
+        tenuon_record = record_from_parity_file()
     out["tenuon"] = {
         "available": tenuon_ok,
         "reason": tenuon_reason,

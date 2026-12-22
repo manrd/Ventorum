@@ -71,12 +71,17 @@ def _describe_section(b) -> str:
 def _free_air_matrices(b, layout):
     """Return the inviscid matrix LU factorization and the airfoil source stream functions of a section in free air.
 
-    The values are computed once per section (node coordinates) and panel
-    layout and kept in a small cache; they are the same as a new
-    computation. An entry with an invalid LU factor is removed and an
-    error names the matrix.
+    The values are computed once per section (node coordinates), panel
+    layout and kernel backend (the CPU Tenuon kernels or the default
+    kernels, see :func:`ventorum.panel2d.solver._matrix_backend`) and kept
+    in a small cache; they are the same as a new computation with the same
+    backend. Values of one backend are never returned for the other one. A
+    hit of values that the Tenuon kernels computed marks a Tenuon kernel
+    run, so the dispatch record of the result names Tenuon. An entry with
+    an invalid LU factor is removed and an error names the matrix.
     """
-    key = (b.shape, b.tobytes(), sv._layout_key(layout))
+    backend = sv._matrix_backend(b)
+    key = (b.shape, b.tobytes(), sv._layout_key(layout), backend)
     if _FAST:
         with _free_air_lock:
             hit = _free_air.get(key)
@@ -87,7 +92,11 @@ def _free_air_matrices(b, layout):
                 except np.linalg.LinAlgError:
                     del _free_air[key]
                     raise
-                return hit
+        if hit is not None:
+            if backend == "tenuon":
+                _ktn._note_tenuon_run()
+            return hit
+    runs = _ktn.tenuon_run_count()
     A = sv._cached_system_matrix(b, layout) if _FAST else sv.system_matrix(b, layout, ground=False)
     lu = scipy.linalg.lu_factor(A)
     sv.check_lu_pivots(lu[0], lu[1], _describe_section(b), base=0)
@@ -95,6 +104,9 @@ def _free_air_matrices(b, layout):
     for a in (out[0][0], out[0][1], out[1]):
         a.setflags(write=False)
     if _FAST:
+        built = "tenuon" if _ktn.tenuon_run_count() > runs else "default"
+        # Keep the values under the backend that computed them.
+        key = key[:-1] + (built,)
         with _free_air_lock:
             _free_air[key] = out
             while len(_free_air) > _CACHE_SIZE:

@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""GPU tests of the Tenuon parity check and its machine profile record.
+"""GPU tests of the Tenuon parity check and its parity record file.
 
 These tests need a CUDA GPU and the Tenuon package built with CUDA and
 cuSOLVER. CI has no Tenuon, so they skip with the capability reason there.
@@ -24,11 +24,12 @@ def _requires_tenuon():
 
 @pytest.mark.gpu
 def test_tenuon_parity_check_passes_and_records(tmp_path, monkeypatch):
-    """Every fixed parity case of Tenuon passes, and the record of a temporary profile is accepted."""
+    """Every fixed parity case of Tenuon passes, and the record in a temporary folder is accepted."""
     _requires_tenuon()
     from ventorum.hardware import profile as prof
 
     monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
     prof.reset_profile_cache()
     try:
         report = gpu.check_tenuon_parity(record=True)
@@ -43,8 +44,12 @@ def test_tenuon_parity_check_passes_and_records(tmp_path, monkeypatch):
         assert set(report["tolerances"]) == {"float64", "float32", "float32_output"}
         assert report["version"] and report["gpu"]
         assert isinstance(report["capabilities"], dict) and report["capabilities"]["cuda_compiled"] is True
-        data = json.loads(prof.profile_path().read_text(encoding="utf-8"))
-        record = data["settings"]["gpu"]["tenuon"]
+        assert not prof.profile_path().exists()
+        assert prof.active_profile() is None
+        data = json.loads((tmp_path / "tenuon_parity.json").read_text(encoding="utf-8"))
+        entry = data["gpu"]
+        record = entry["record"]
+        assert entry["version"] == report["version"] and entry["gpu"] == report["gpu"]
         assert record["parity"] == "ok" and record["version"] == report["version"]
         assert record["capabilities"] == report["capabilities"]
         assert record["families"] == {name: True for name in report["families"]}

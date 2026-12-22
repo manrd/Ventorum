@@ -37,7 +37,7 @@ import contextlib
 import sys
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -119,6 +119,10 @@ class Panel2DResult:
         Node coordinates as solved [m] (rotated and placed in ground effect).
     circulation : float, np.ndarray, or torch.Tensor
         Circulation per body over the free-stream speed [m].
+    details : dict
+        Solver data. It holds ``{"dispatch": {"backend": "tenuon"}}`` when a
+        2D panel Tenuon kernel ran in this solve; otherwise it is an empty
+        dict.
     """
 
     alpha: float | np.ndarray | torch.Tensor
@@ -132,6 +136,7 @@ class Panel2DResult:
     gamma: np.ndarray | torch.Tensor | list
     coordinates: np.ndarray | torch.Tensor | list
     circulation: float | np.ndarray | torch.Tensor
+    details: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -978,13 +983,30 @@ def check_lu_pivots(factor, pivots, name: str, *, base: int | None = None) -> No
             "The matrix is singular or its factor is corrupt. Refactor the matrix or report it.")
 
 
+def _matrix_backend(nodes) -> str:
+    """Return the kernel backend of a new matrix assembly of numpy *nodes*: ``"tenuon"`` or ``"default"``.
+
+    The CPU Tenuon kernels assemble the matrices of one node array, shape
+    (N, 2), when the 2D panel Tenuon kernels are enabled (see
+    :func:`ventorum.panel2d.kernels_tenuon.is_enabled`). A batch of node
+    arrays and the default backend use the numpy kernels.
+    """
+    return "tenuon" if nodes.ndim == 2 and _ktn.is_enabled() else "default"
+
+
 def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     """Return :func:`system_matrix`, from a bounded cache for numpy float64 nodes.
 
     The key of a matrix is the exact bytes of its node coordinates, every
-    field of the layout and the ground setting: an edited node array or
-    another section misses, and a hit is the matrix of the same input bit
-    for bit. The cache keeps read-only copies and returns new arrays, so a
+    field of the layout, the ground setting and the kernel backend of the
+    assembly (:func:`_matrix_backend`): an edited node array, another
+    section or another backend misses, and a hit is the matrix of the same
+    input and backend bit for bit. A matrix of the CPU Tenuon kernels is
+    thus never returned for the default kernels, and the reverse. A hit of
+    a matrix that the Tenuon kernels assembled marks a Tenuon kernel run
+    (:mod:`ventorum.panel2d.kernels_tenuon`), so the dispatch record of the
+    result names Tenuon also when the matrix comes from the cache. The
+    cache keeps read-only copies and returns new arrays, so a
     caller can change a result without changing the cache. A batch of
     nodes, shape (..., N, 2), stores the matrix of each member (the matrix
     of a batch member is the matrix of that member alone, bit for bit), so
@@ -1016,7 +1038,8 @@ def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     lay = _layout_key(layout)
     batch = nodes.shape[:-2]
     members = nodes.reshape((-1,) + nodes.shape[-2:])
-    keys = [(ground, m.shape, m.tobytes(), lay) for m in members]
+    backend = _matrix_backend(nodes)
+    keys = [(ground, m.shape, m.tobytes(), lay, backend) for m in members]
     with _matrix_lock:
         found = [_matrices.get(k) for k in keys]
         hit = all(f is not None for f in found)
@@ -1027,8 +1050,15 @@ def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
         else:
             _matrix_counts["builds"] += len(keys)
     if hit:
+        if backend == "tenuon":
+            _ktn._note_tenuon_run()
         return np.stack(found).reshape(batch + found[0].shape)
+    runs = _ktn.tenuon_run_count()
     A = system_matrix(nodes, layout, ground=ground)
+    built = "tenuon" if _ktn.tenuon_run_count() > runs else "default"
+    if built != backend:
+        # Keep the matrix under the backend that assembled it.
+        keys = [k[:-1] + (built,) for k in keys]
     copies = [a.copy() for a in A.reshape((-1,) + A.shape[-2:])]
     with _matrix_lock:
         for k, a in zip(keys, copies):
@@ -1379,11 +1409,15 @@ def solve_inviscid(
         or ``x_ref`` and ``moment_ref`` differ. Also if a body does not have
         positive signed area in Selig order or has a zero-length panel.
     """
-    return _solve_inviscid(
+    _ktn.reset_tenuon_run()
+    result = _solve_inviscid(
         bodies, alpha_deg, height=height, height_reference=height_reference, pivot=pivot,
         sigma=sigma, x_ref=x_ref, chord_ref=chord_ref, moment_ref=moment_ref,
         backend=backend, device=device, dtype=dtype,
     )
+    if _ktn.consume_tenuon_run():
+        result.details["dispatch"] = {"backend": "tenuon"}
+    return result
 
 
 _LU_RUNTIME_ERROR_MARKERS = (

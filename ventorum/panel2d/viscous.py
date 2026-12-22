@@ -87,6 +87,7 @@ from ventorum.core.trust import (
     _grade_two_solutions,
 )
 from ventorum.panel2d import coupling as cp
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d import vii
 from ventorum.panel2d._conditioning import _sparse_mesh, _viscous_input
 from ventorum.panel2d.solver import (SHARP_TE_GAP, panel_layout, place_in_ground_effect, resolve_reference,
@@ -536,7 +537,9 @@ class ViscousResult:
         failed an acceptance test of the solver (so it is not a second
         solution and no note is added): its ``route``, ``reason``, Cl, Cd and
         Cm [-] and its work counters. See :data:`TWO_SOLUTION_TOL` and
-        :func:`_two_solution_check`.
+        :func:`_two_solution_check`. When a 2D panel Tenuon kernel ran in
+        the solve, each details dict also holds
+        ``"dispatch": {"backend": "tenuon"}``.
     transition_H_drop : tuple of float or list of tuple
         Largest drop of the shape factor H between two successive stations
         from the last laminar station to the trailing edge, on the upper
@@ -1151,6 +1154,7 @@ def solve_viscous(
         ``transition_H_drop`` and ``transition_ue_change`` give the values
         of each angle. Check Cd on a finer mesh.
     """
+    _ktn.reset_tenuon_run()
     _check_viscous_inputs(ncrit=ncrit, xtr=xtr, tol=tol, max_iter=max_iter)
     cp.check_wake_inputs(n_wake, wake_length)
     cp.check_flow_inputs(alpha_deg, height)
@@ -1271,7 +1275,13 @@ def solve_viscous(
     _warn_transition_resolution(rows, "solve_viscous")
     # The details of each angle: the near-wake diagnostic of a converged angle, and the continuation
     # or internal-mesh data when there is one. The two-solution entries ride in the same dicts.
-    extra = {"details": rows[0].get("details", {}) if is_scalar else [r.get("details", {}) for r in rows]}
+    if _ktn.consume_tenuon_run():
+        def _details(row):
+            return {**row.get("details", {}), "dispatch": {"backend": "tenuon"}}
+        details_value = _details(rows[0]) if is_scalar else [_details(r) for r in rows]
+    else:
+        details_value = rows[0].get("details", {}) if is_scalar else [r.get("details", {}) for r in rows]
+    extra = {"details": details_value}
     if is_scalar:
         r = rows[0]
         return ViscousResult(**{k: r[k] for k in _FIELDS}, **extra)
@@ -3348,6 +3358,7 @@ def solve_viscous_flapped(
         Loads, distributions, convergence status and work counters at the
         final deflection.
     """
+    _ktn.reset_tenuon_run()
     cp.check_wake_inputs(options.get("n_wake", 30), options.get("wake_length", 1.0))
     cp.check_flow_inputs(alpha_deg, options.get("height"))
     if not np.isfinite(mach) or abs(mach) > 1e-12:
@@ -3681,9 +3692,17 @@ def solve_viscous_flapped(
     if not check_two_solutions:
         _unchecked_two_solution_note(rows, target_shape.coords)
     _warn_transition_resolution(rows, "solve_viscous_flapped")
+    if _ktn.consume_tenuon_run():
+        def _details(row):
+            return {**row.get("details", {}), "dispatch": {"backend": "tenuon"}}
+        details_scalar = _details(rows[0])
+        details_list = [_details(r) for r in rows]
+    else:
+        details_scalar = rows[0].get("details", {})
+        details_list = [r.get("details", {}) for r in rows]
     if is_scalar:
         r = rows[0]
-        return ViscousResult(**{k: r[k] for k in _FIELDS}, details=r.get("details", {}))
+        return ViscousResult(**{k: r[k] for k in _FIELDS}, details=details_scalar)
     return ViscousResult(
         alpha=alphas,
         Cl=np.array([r["Cl"] for r in rows]),
@@ -3715,5 +3734,5 @@ def solve_viscous_flapped(
         edge_retry=np.array([r["edge_retry"] for r in rows], dtype=bool),
         trip_diagnostics=[r["trip_diagnostics"] for r in rows],
         load_suitability=[r["load_suitability"] for r in rows],
-        details=[r.get("details", {}) for r in rows],
+        details=details_list,
     )

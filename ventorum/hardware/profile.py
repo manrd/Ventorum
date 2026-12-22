@@ -21,8 +21,8 @@ from __future__ import annotations
 import json
 import os
 import platform
-import tempfile
 import threading
+import uuid
 import warnings
 from pathlib import Path
 from typing import Any
@@ -90,29 +90,77 @@ def autotune_disabled() -> bool:
     return os.environ.get("VENTORUM_DISABLE_AUTOTUNE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _remove_quietly(path: Path) -> None:
+    """Remove the file *path*; ignore an error."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write *text* to *path* through a new temporary file in the same folder and a rename.
+
+    The temporary file gets a unique name (the process id and a random UUID)
+    and is opened once with ``O_CREAT | O_EXCL``. An error of this open goes
+    to the caller at once, without a new try under another name. Thus a
+    folder in which the user cannot create files gives ``PermissionError``
+    at once. (The ``tempfile`` module tries other names after a refused name
+    on Windows while ``os.access`` says that the folder is writable, and
+    ``os.access`` does not read the folder ACL there. With ``TMP_MAX`` =
+    2**31 - 1 such a folder kept the write in that loop for days.) The
+    temporary file is removed when the write or the rename fails.
+
+    Parameters
+    ----------
+    path : Path
+        File to write.
+    text : str
+        Text to write, encoded as UTF-8.
+
+    Raises
+    ------
+    OSError
+        If the temporary file cannot be created or written, or the rename
+        fails (for example ``PermissionError`` in a folder that refuses new
+        files).
+    """
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        handle = open(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        _remove_quietly(tmp)
+        raise
+    try:
+        with handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
+
+
 def save_profile(profile: dict[str, Any], path: str | Path | None = None) -> Path:
-    """Write *profile* to the profile file and make it the active profile of this process."""
+    """Write *profile* to the profile file and make it the active profile of this process.
+
+    The write goes through a temporary file in the same folder and an atomic
+    rename (see :func:`_write_text_atomic`).
+
+    Raises
+    ------
+    OSError
+        If the folder or the file cannot be written, for example
+        ``PermissionError`` in a folder that refuses new files. The old
+        profile file then stays as it was.
+    """
     p = Path(path) if path is not None else profile_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(profile, indent=2, sort_keys=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=p.parent,
-        prefix=f"{p.stem}.",
-        suffix=".tmp",
-        delete=False,
-    ) as fh:
-        tmp_name = fh.name
-        fh.write(text)
-    try:
-        os.replace(tmp_name, p)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _write_text_atomic(p, text)
     reset_profile_cache()
     return p
 
@@ -134,6 +182,11 @@ def reset_profile_cache() -> None:
         _cached = None
         _cached_loaded = False
         _loaded_mtime_ns = None
+    import sys
+
+    store = sys.modules.get("ventorum.utils.tenuon_parity_store")
+    if store is not None:
+        store.reset_cache()
 
 
 def _profile_mtime_ns() -> int | None:
