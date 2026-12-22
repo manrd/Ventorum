@@ -380,12 +380,19 @@ result. The limit follows the precision of the production solve:
 
 The result notes always give the two values and the limit.
 
-The two values do not show an error in the section part of the adjoint. The equation
-`A g = rhs + B delta` holds for each correction `delta`, because the lattice solve
-contains the correction. So a wrong polar slope, a wrong lift response in the coupling
-Jacobian or a wrong derivative of `B` leaves both values at the round-off. The tests
-against central differences of `solve_viscous` cover these parts. A coupling that did not
-converge is refused before the check, and the forward check compares the loads.
+The two values show an error of the matrix or of the right-hand side only. They do not
+show an error in the section part of the adjoint. The equation `A g = rhs + B delta`
+holds for each correction `delta`, because the lattice solve contains the correction. So
+these errors leave both values at the round-off:
+
+* a wrong polar slope, or a wrong lift response in the coupling Jacobian;
+* a wrong derivative of `B`;
+* a state that does not satisfy the strip relation `r = 0`. A coupling that did not
+  converge is refused before the check. A large tolerance `tol` of the coupling is not
+  refused, and then the gradient is less accurate.
+
+The tests against central differences of `solve_viscous` cover these parts. For another
+case, use `check_gradients`.
 
 `validation/v1_backward_error.py` measures the two values on correct reference copies
 and on copies with a defect that the script makes on purpose. The two defects are the

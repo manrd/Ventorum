@@ -351,7 +351,8 @@ every section lift slope: the coupling keeps the control points at three
 quarters of each panel without the section slope rows of the inviscid solve
 (the modified alpha method: the section polar supplies the lift law, see
 [Viscous alpha correction](../theory/viscous_alpha_correction.md)), and the
-gradient differentiates the same matrix. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`,
+gradient differentiates the same matrix. So the section lift slope of the wing
+airfoils does not enter the coupling or its gradient. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`,
 `"phi"` and the body rates raise `GradientScopeError` with the reason in this
 stage.
 `decambering="two_variable"`, `"moment_only"` and `"fixed_lift"` are refused too.
@@ -444,7 +445,8 @@ or 2e-5 (float32 GPU production solve) that backward error raises
 `GradientScopeError`, and the notes give its value. The check tests the lattice
 system only: it does not show a wrong polar slope or another error in the
 section part of the adjoint, because each correction gives a solution of the
-lattice system. `check_gradients` tests the whole gradient. A float32 state above the
+lattice system. It also does not show a coupling with a large tolerance `tol`.
+`check_gradients` tests the whole gradient. A float32 state above the
 float32 round-off floor (1.9e-6) gets a note: repeat in float64
 (`ventorum.gpu.set_precision("float64")` or the CPU) for the strict check.
 The V1 path does not run the circulation checks below.

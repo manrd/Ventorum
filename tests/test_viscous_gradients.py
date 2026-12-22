@@ -2118,11 +2118,13 @@ def test_pages_say_what_the_backward_error_check_does_not_show() -> None:
     docs = Path(__file__).resolve().parents[1] / "docs"
     theory = (docs / "theory" / "gradients.md").read_text(encoding="utf-8")
     theory = " ".join(theory.split("### Backward-error check of the V1 state")[1].split("\n### ")[0].split())
-    assert "do not show an error in the section part of the adjoint" in theory
+    assert "They do not show an error in the section part of the adjoint" in theory
     assert "holds for each correction `delta`" in theory
+    assert "a state that does not satisfy the strip relation" in theory
     assert "1e-6 for a float64 solve" not in theory
     assert "round-off floor of a correct state follows the precision" not in theory
     user = " ".join((docs / "user" / "how_to_gradients.md").read_text(encoding="utf-8").split())
+    assert "So the section lift slope of the wing airfoils does not enter the coupling or its gradient." in user
     trust = user.split("## Trust")[1].split(" ## ")[0]
     assert "it does not show a wrong polar slope" in trust
     assert "`check_gradients` tests the whole gradient" in trust
