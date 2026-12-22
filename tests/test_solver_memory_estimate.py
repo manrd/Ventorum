@@ -487,11 +487,14 @@ def test_gpu_host_term_warning_text(monkeypatch):
         validation.check_solve_memory(n, "linear", device="gpu", dtype="float32")
         validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32")
     messages = [str(w.message) for w in _memory_warnings(caught)]
+    # The low-memory option lowers the CPU fallback case of the host term,
+    # so the default nonlinear host warning names it.
     expected = (
         f"The GPU nonlinear solve with {n} unknowns (host memory: {fixed} bytes of one-time GPU runtime buffers, "
         f"plus {cpu_case} bytes of one CPU dense case if the nonlinear solve hands a case to the CPU) "
         f"needs about {host} bytes of memory; the limit is {host - 1} bytes "
-        "(the physical memory of this machine). The solve continues and it may be slow because memory is short."
+        "(the physical memory of this machine). The solve continues and it may be slow because memory is short. "
+        "The option nonlinear_low_memory=True needs about 16 bytes per unknown squared and is slower."
     )
     assert messages == [expected]
 
@@ -520,6 +523,181 @@ def test_gpu_check_low_memory_changes_only_the_host_fallback_term(monkeypatch):
         validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32",
                                       low_memory=True)
     assert f"{low_cpu} bytes of one CPU dense case" in str(caught[0].message)
+
+
+#: The sentence of the memory warning that names the low-memory option.
+_LOW_MEMORY_HINT = ("The option nonlinear_low_memory=True needs about 16 bytes per unknown squared "
+                    "and is slower.")
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_gpu_device_warning_does_not_name_the_low_memory_option(monkeypatch, precision, low_memory):
+    """The option does not change the GPU device term, so the device warning does not name it.
+
+    The GPU nonlinear pipeline keeps its full tensors in device memory with
+    or without the option. A hint there would point to an option that does
+    not help.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n = 120
+    need = validation.dense_work_bytes(n, "nonlinear", itemsize=validation.GPU_PRECISION_ITEMSIZE[precision])
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, "nonlinear", device="gpu", dtype=precision, low_memory=low_memory)
+    messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages) == 1, messages
+    assert "device memory" in messages[0] and f"{need} bytes" in messages[0]
+    assert "nonlinear_low_memory" not in messages[0]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_gpu_host_warning_names_the_low_memory_option_for_the_default_nonlinear_case(monkeypatch, batch):
+    """The GPU host term names the option for the default nonlinear case only.
+
+    The host term holds one CPU dense case for a case that the GPU hands to
+    the CPU. The option lowers that case from the default count to the
+    low-memory count, so the default warning names the option; with the
+    option on, the warning does not name it again.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n = 120
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    default_cpu = validation.dense_work_bytes(n, "nonlinear", batch=batch)
+    low_cpu = validation.dense_work_bytes(n, "nonlinear", batch=batch, low_memory=True)
+    assert default_cpu > low_cpu
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**15)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + low_cpu - 1)
+    messages = {}
+    for low_memory in (False, True):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            validation.check_solve_memory(n, "nonlinear", device="gpu", dtype="float32", batch=batch,
+                                          low_memory=low_memory)
+        messages[low_memory] = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(messages[False]) == 1 and len(messages[True]) == 1, messages
+    assert f"{default_cpu} bytes of one CPU dense case" in messages[False][0]
+    assert messages[False][0].endswith(_LOW_MEMORY_HINT)
+    assert f"{low_cpu} bytes of one CPU dense case" in messages[True][0]
+    assert "nonlinear_low_memory" not in messages[True][0]
+
+
+@pytest.mark.parametrize("solver", ["vlm", "linear", "panel3d"])
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_warning_of_the_other_solvers_does_not_name_the_low_memory_option(monkeypatch, solver, low_memory,
+                                                                          batch):
+    """Only the nonlinear lifting line reads the option, so only its warning can name it.
+
+    The CPU dense warning and the GPU host warning of the other solvers do
+    not name the option, also when a caller passes ``low_memory=True``.
+    """
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n = 120
+    work = validation.dense_work_bytes(n, solver, batch=batch)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: work - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, solver, device="cpu", batch=batch, low_memory=low_memory)
+    cpu_messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(cpu_messages) == 1 and f"{work} bytes" in cpu_messages[0]
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**15)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: validation.GPU_HOST_FIXED_BYTES - 1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validation.check_solve_memory(n, solver, device="gpu", dtype="float32", batch=batch,
+                                      low_memory=low_memory)
+    host_messages = [str(w.message) for w in _memory_warnings(caught)]
+    assert len(host_messages) == 1 and "GPU runtime buffers" in host_messages[0]
+    for message in cpu_messages + host_messages:
+        assert "nonlinear_low_memory" not in message, message
+
+
+@pytest.mark.parametrize("solver", ["vlm", "linear"])
+def test_lattice_solve_warning_of_the_other_solvers_does_not_name_the_option(monkeypatch, solver):
+    """A real vlm or linear solve above the limit warns without the low-memory sentence."""
+    solve, n_unknowns, _ = _lattice_solve(solver, True, nonlinear_low_memory=True)
+    work = validation.dense_work_bytes(n_unknowns, solver)
+    result, warned = _run_patched(monkeypatch, work - 1, solve)
+    assert result.converged
+    assert warned and f"{work} bytes" in str(warned[0].message)
+    assert all("nonlinear_low_memory" not in str(w.message) for w in warned)
+
+
+def _auto_device_nonlinear_warnings(monkeypatch, low_memory: bool, device_free: int, host_limit: int) -> list:
+    """Solve the 24-unknown nonlinear case of the review under the auto device; return the memory warnings."""
+    wing = vt.LiftingSurface(name="Wing", semi_span=4.0, n_panels=24,
+                             sections=[vt.WingSection(0.0, 1.5), vt.WingSection(1.0, 0.8)])
+    condition = vt.FlightCondition(V_inf=40.0, alpha=np.radians(4.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=24, nonlinear_low_memory=low_memory)
+    monkeypatch.setattr(validation, "_free_device_memory", lambda: device_free)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: host_limit)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = vt.analyze(wing, condition=condition, settings=settings)
+    assert result.converged
+    return [str(w.message) for w in _memory_warnings(caught)]
+
+
+def _check_auto_device_hints(monkeypatch) -> None:
+    """Check the memory warnings of the 24-unknown case for both options and both short memories."""
+    big = 10**15
+    for low_memory in (False, True):
+        device_short = _auto_device_nonlinear_warnings(monkeypatch, low_memory, 1, big)
+        assert device_short, low_memory
+        for message in device_short:
+            assert "device memory" in message, message
+            assert "nonlinear_low_memory" not in message, message
+        host_short = _auto_device_nonlinear_warnings(monkeypatch, low_memory, big, 1)
+        assert host_short, low_memory
+        for message in host_short:
+            assert "GPU runtime buffers" in message, message
+            if low_memory:
+                assert "nonlinear_low_memory" not in message, message
+            else:
+                assert message.endswith(_LOW_MEMORY_HINT), message
+
+
+def test_auto_device_nonlinear_case_names_the_option_only_on_the_host_warning(monkeypatch):
+    """Under the auto device with a GPU, the hint is on the host warning, never on the device warning.
+
+    This is the 24-unknown case of the review: the device setting is
+    ``auto``, a GPU is present and the dispatch solves the small case on the
+    CPU. The memory checks then use the GPU branch (device term and host
+    term). The option lowers only the host term (its CPU fallback case), so
+    only the host warning of the default option names it. The GPU is
+    replaced here by the CPU path (the GPU batch returns no result), so the
+    test runs without a GPU; the gpu-marked test below runs the same case on
+    a real device.
+    """
+    from ventorum import gpu
+    from ventorum.solvers.lattice_base import LatticeSolver
+
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(LatticeSolver, "_gpu_batch",
+                        lambda self, *args, **kwargs: (None, "the test solves the case on the cpu"))
+    _check_auto_device_hints(monkeypatch)
+
+
+@pytest.mark.gpu
+def test_auto_device_nonlinear_case_on_a_gpu_names_the_option_only_on_the_host_warning(monkeypatch):
+    """The 24-unknown case of the review on a real GPU under the auto device setting."""
+    from ventorum import gpu
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    old = gpu.get_device()
+    gpu.set_device("auto")
+    try:
+        _check_auto_device_hints(monkeypatch)
+    finally:
+        gpu.set_device(old)
 
 
 def test_gpu_host_term_is_not_in_the_cpu_check(monkeypatch):

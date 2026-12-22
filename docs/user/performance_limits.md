@@ -562,7 +562,10 @@ peak, not from a fit:
   1.63 times at 500 to 4000 unknowns and 6.3 to 6.7 times on a post-stall
   case. Use it only when the host memory of the default solve is too large.
   When the default nonlinear estimate is above the memory limit, the warning
-  names the option and its cost.
+  names the option and its cost where the option lowers the estimate: the
+  host warning of a CPU solve and the host-term warning of a GPU solve (its
+  CPU fallback case). The device warning of a GPU solve does not name the
+  option, because the GPU nonlinear pipeline keeps its full tensors.
 - `panel3d`: the largest measured group is the Trefftz strip terms (about 3.5
   n-by-n arrays: the distance matrix, its denominator and the two returned
   arrays), next to the body system, its work copy (the LU factors), the wake

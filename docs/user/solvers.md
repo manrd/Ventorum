@@ -189,7 +189,9 @@ are bit-identical to the default results, but the path is slower: about 1.53
 to 1.63 times in wall time at 500 to 4000 unknowns and 6.3 to 6.7 times on a
 post-stall case (measured on a shared 12-core machine). Use it only when the
 default solve does not fit in host memory. The other solvers ignore the
-option, and the warning of the default path above the memory limit names it.
+option. The warning of the default path above the host memory limit names
+it (the GPU device warning does not, because the option does not change the
+GPU pipeline).
 
 ```python
 settings = vt.SolverSettings(solver_type="nonlinear", nonlinear_low_memory=True)

@@ -1033,11 +1033,14 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
     against the physical memory of the machine. The warning gives the
     estimate, the limit and the memory; the owner decided (decision of
     2026-12-19: warn and solve when memory is short) that the solve is not
-    refused. For the default nonlinear lifting-line estimate, the warning
-    adds one sentence that names the low-memory option. With *low_memory*
-    True the CPU dense estimate and the GPU host fallback term use the
-    low-memory nonlinear count; the GPU device term stays on the default
-    count because the GPU nonlinear pipeline is unchanged.
+    refused. With *low_memory* True the CPU dense estimate and the GPU host
+    fallback term use the low-memory nonlinear count; the GPU device term
+    stays on the default count because the GPU nonlinear pipeline is
+    unchanged. For the default nonlinear lifting-line estimate, the warning
+    adds one sentence that names the low-memory option only where the option
+    lowers the estimate: the dense warning of a host solve and the host-term
+    warning of a GPU solve (its CPU fallback case). The device warning of a
+    GPU solve does not name the option.
 
     Parameters
     ----------
@@ -1074,12 +1077,9 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
                  if (dense_low_memory and solver == "nonlinear") else table[solver])
         precision = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
         where = "device" if dev == "gpu" else "host"
-        hint = None
-        if solver == "nonlinear" and not low_memory:
-            hint = (
-                "The option nonlinear_low_memory=True needs about "
-                f"{8 * NONLINEAR_LOW_MEMORY_MATRICES} bytes per unknown squared and is slower."
-            )
+        # The option does not change the GPU device term, so the device
+        # warning does not name it.
+        hint = _low_memory_hint(solver, low_memory) if dev != "gpu" else None
         warn_memory_short(
             f"The {solver} solve with {int(n_unknowns)} unknowns "
             f"({count} dense {precision} arrays in {where} memory)",
@@ -1102,7 +1102,24 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
                 f"The GPU {solver} solve with {int(n_unknowns)} unknowns (host memory: "
                 f"{GPU_HOST_FIXED_BYTES} bytes of one-time GPU runtime buffers{fallback})"
             )
-            warn_memory_short(what, host, host_limit, "the physical memory of this machine")
+            # The option lowers the CPU fallback case of the host term.
+            warn_memory_short(what, host, host_limit, "the physical memory of this machine",
+                              hint=_low_memory_hint(solver, low_memory))
+
+
+def _low_memory_hint(solver: str, low_memory: bool) -> str | None:
+    """Return the warning sentence that names the low-memory option, or None.
+
+    The sentence is for the default nonlinear lifting-line estimate only:
+    the option changes only the nonlinear lifting line, and with the option
+    on there is nothing to suggest.
+    """
+    if solver != "nonlinear" or low_memory:
+        return None
+    return (
+        "The option nonlinear_low_memory=True needs about "
+        f"{8 * NONLINEAR_LOW_MEMORY_MATRICES} bytes per unknown squared and is slower."
+    )
 
 
 def _check_fourier_size(n_terms: int) -> None:
