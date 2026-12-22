@@ -89,7 +89,8 @@ def chunk_size(per_case_bytes: int, n_cases: int, default: int = DEFAULT_BATCH_B
     return max(1, min(n_cases, batch_cap_bytes(default) // per_case_bytes))
 
 
-def warn_memory_short(what: str, estimate_bytes: int, limit_bytes: int, limit_source: str) -> None:
+def warn_memory_short(what: str, estimate_bytes: int, limit_bytes: int, limit_source: str,
+                      *, hint: str | None = None) -> None:
     """Warn that *what* needs more memory than the machine should give it.
 
     The owner decided (decision of 2026-12-19: warn and solve when memory
@@ -106,11 +107,17 @@ def warn_memory_short(what: str, estimate_bytes: int, limit_bytes: int, limit_so
         Memory limit that the estimate exceeds [bytes].
     limit_source : str
         Plain words that say where the limit comes from, for the message.
+    hint : str or None, optional
+        One more sentence for the end of the warning, or None for no
+        sentence.
     """
-    warnings.warn(
+    message = (
         f"{what} needs about {int(estimate_bytes)} bytes of memory; the limit is {int(limit_bytes)} "
-        f"bytes ({limit_source}). The solve continues and it may be slow because memory is short.",
-        RuntimeWarning, stacklevel=3)
+        f"bytes ({limit_source}). The solve continues and it may be slow because memory is short."
+    )
+    if hint:
+        message = f"{message} {hint}"
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
 
 
 def _memory_error(what: str, estimate_bytes: int, limit_bytes: int | None) -> MemoryError:

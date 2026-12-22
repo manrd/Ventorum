@@ -909,6 +909,233 @@ def test_gpu_nonlinear_lifting_line_past_stall_follows_the_cpu_branch(gpu_device
 
 
 @pytest.mark.gpu
+def test_gpu_nonlinear_fallback_stall_18_deg_is_blockwise_and_equals_cpu(gpu_device, monkeypatch):
+    """The GPU fallback of the stalling polar at 18 deg uses the blockwise CPU solve.
+
+    The wing and the polar are the study case: tapered wing, root chord 2 m,
+    tip chord 1 m, twist -0.05 rad, polar stalling at 12 deg, alpha 18 deg,
+    symmetric, float32 GPU. The GPU hands the case to the CPU. The option
+    ``nonlinear_low_memory=True`` selects the blockwise CPU solve, and a small
+    block size makes the fallback use several blocks.
+    """
+    from ventorum.solvers import core
+    import ventorum.solvers.nonlinear as nonlinear
+
+    a_deg = np.linspace(-12.0, 30.0, 85)
+    a_rad = np.radians(a_deg)
+    a_s = np.radians(12.0)
+    slope = 2.0 * np.pi
+    cl = np.where(a_rad <= a_s, slope * a_rad, slope * a_s - 1.5 * (a_rad - a_s))
+    cd = np.where(a_rad <= a_s, 0.01 + 0.005 * a_rad**2,
+                  0.01 + 0.005 * a_s**2 + 0.4 * (a_rad - a_s))
+    polar = vt.TabulatedAirfoil(name="StallPolar12", alpha=a_rad, Cl_data=cl, Cd_data=cd, Re=1e6)
+    wing = vt.LiftingSurface(
+        name="BenchWing",
+        semi_span=5.0,
+        sections=[vt.WingSection(y_frac=0.0, chord=2.0, x_le=0.0, airfoil=polar),
+                  vt.WingSection(y_frac=1.0, chord=1.0, x_le=0.25, twist=-0.05, airfoil=polar)],
+    )
+    condition = vt.FlightCondition(V_inf=50.0, alpha=np.radians(18.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=32, use_symmetry=True,
+                                 nonlinear_low_memory=True)
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 7)
+    gpu.set_device("cpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ref = vt.analyze(wing, condition=condition, settings=settings)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("llt_velocity_tensors must not be called by the CPU fallback")
+
+    monkeypatch.setattr(core, "llt_velocity_tensors", forbidden)
+    if hasattr(nonlinear, "llt_velocity_tensors"):
+        monkeypatch.setattr(nonlinear, "llt_velocity_tensors", forbidden)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        new = vt.analyze(wing, condition=condition, settings=settings)
+    dispatch = new.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "solved again on the cpu" in dispatch["reason"]
+    np.testing.assert_array_equal(new.details["gamma"], ref.details["gamma"])
+    np.testing.assert_array_equal(new.spanwise[0].alpha_eff, ref.spanwise[0].alpha_eff)
+    assert new.converged == ref.converged
+    assert new.iterations == ref.iterations
+    assert new.residual_history == ref.residual_history
+    for name in ("CL", "CDi", "Cm", "CD_total"):
+        np.testing.assert_allclose(getattr(new.totals, name), getattr(ref.totals, name), rtol=1e-7, atol=1e-9)
+
+
+def _study_fallback_case():
+    """Return the wing and the condition of the study fallback case (stall polar at 18 deg)."""
+    a_rad = np.radians(np.linspace(-12.0, 30.0, 85))
+    a_s = np.radians(12.0)
+    cl = np.where(a_rad <= a_s, 2.0 * np.pi * a_rad, 2.0 * np.pi * a_s - 1.5 * (a_rad - a_s))
+    cd = np.where(a_rad <= a_s, 0.01 + 0.005 * a_rad**2, 0.01 + 0.005 * a_s**2 + 0.4 * (a_rad - a_s))
+    polar = vt.TabulatedAirfoil(name="StallPolar12", alpha=a_rad, Cl_data=cl, Cd_data=cd, Re=1e6)
+    wing = vt.LiftingSurface(
+        name="BenchWing",
+        semi_span=5.0,
+        sections=[vt.WingSection(y_frac=0.0, chord=2.0, x_le=0.0, airfoil=polar),
+                  vt.WingSection(y_frac=1.0, chord=1.0, x_le=0.25, twist=-0.05, airfoil=polar)],
+    )
+    return wing, vt.FlightCondition(V_inf=50.0, alpha=np.radians(18.0))
+
+
+@pytest.mark.gpu
+def test_gpu_nonlinear_fallback_default_option_uses_the_full_velocity_tensor(gpu_device, monkeypatch):
+    """The CPU fallback of the GPU nonlinear solve keeps the full-tensor path by default.
+
+    The blockwise path is an explicit opt-in, so the default option must not
+    build the blockwise influence. The case is the study fallback case,
+    which the GPU hands to the CPU.
+    """
+    from ventorum.solvers import core
+    import ventorum.solvers.nonlinear as nonlinear
+
+    wing, condition = _study_fallback_case()
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=32, use_symmetry=True)
+    assert settings.nonlinear_low_memory is False
+    calls = []
+    real = nonlinear.llt_velocity_tensors
+
+    def recording(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the default path must not build the blockwise influence")
+
+    monkeypatch.setattr(nonlinear, "llt_velocity_tensors", recording)
+    for module in (core, nonlinear):
+        monkeypatch.setattr(module, "_llt_velocity_blocks", forbidden)
+        monkeypatch.setattr(module, "_linear_llt_from_blocks", forbidden)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = vt.analyze(wing, condition=condition, settings=settings)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "solved again on the cpu" in dispatch["reason"]
+    assert calls, "the default CPU fallback must build the full velocity tensor"
+
+
+def _gpu_host_term_messages(caught) -> list[str]:
+    return [str(w.message) for w in caught if "GPU runtime buffers" in str(w.message)]
+
+
+def _record_gpu_groups(monkeypatch) -> list:
+    """Record the calls of the GPU group solve; return the list of the solver names."""
+    import ventorum.gpu.pipeline as pipeline_module
+
+    seen = []
+    real_group = pipeline_module._solve_group
+
+    def recording_group(*args, **kwargs):
+        seen.append(args[0].name)
+        return real_group(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "_solve_group", recording_group)
+    return seen
+
+
+@pytest.mark.gpu
+def test_gpu_pipeline_host_term_uses_the_low_memory_fallback_case(gpu_device, monkeypatch):
+    """The GPU pipeline passes the option to its host term: the CPU fallback case uses the low count.
+
+    The host limit is one byte below the GPU host term with the low-memory
+    CPU case, so every host-term warning of the solve (the lattice checks
+    and the check of the GPU pipeline) must give the low-memory case. The
+    size (128 unknowns) puts the low-memory estimate below the default one.
+    """
+    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.lattice_base import _unknown_count
+    from ventorum.utils import validation
+
+    wing, condition = _study_fallback_case()
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=128, use_symmetry=True,
+                                 nonlinear_low_memory=True)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        lattice = make_solver("nonlinear").build(aircraft, settings, condition, None, aircraft.moment_reference())
+    n = _unknown_count(lattice, condition, None, settings)
+    assert n == 128
+    low = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    assert validation.dense_work_bytes(n, "nonlinear") > low
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + low - 1)
+    seen = _record_gpu_groups(monkeypatch)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        vt.analyze(wing, condition=condition, settings=settings)
+    assert seen, "the GPU pipeline must run"
+    messages = _gpu_host_term_messages(caught)
+    assert len(messages) >= 3, messages
+    for message in messages:
+        assert f"plus {low} bytes of one CPU dense case" in message, message
+        assert "nonlinear_low_memory" not in message, message
+
+
+@pytest.mark.gpu
+def test_gpu_body_tail_in_ground_effect_host_term_counts_the_full_tensor(gpu_device, monkeypatch):
+    """A body with a washed tail in ground effect: the GPU host term counts the default CPU case.
+
+    The CPU fallback of such a case builds the full velocity tensor whatever
+    the option, so every host-term check (the lattice checks and the check
+    of the GPU pipeline) uses the default count with the option on, and the
+    warnings do not name the option.
+    """
+    from ventorum.aero.system import ground_plane_from_condition
+    from ventorum.bodies import SlenderBody
+    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.lattice_base import _unknown_count
+    from ventorum.utils import validation
+
+    polar = _polar(stall=True)
+    wing = vt.LiftingSurface(name="wing", semi_span=5.0, position=np.array([0.0, 0.0, 0.5]), n_panels=96,
+                             sections=[vt.WingSection(y_frac=y, chord=1.0, airfoil=polar) for y in (0, 1)])
+    tail = vt.LiftingSurface(name="tail", semi_span=1.7, position=np.array([4.0, 0.0, 0.9]), n_panels=32,
+                             sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=polar) for y in (0, 1)])
+    body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1], separation_x=4.5)
+    aircraft = vt.Aircraft(surfaces=[wing, tail], bodies=[body], ref_point=[0.5, 0.0, 0.0])
+    aircraft.compute_reference_values()
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.5)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=96, max_iterations=40,
+                                 nonlinear_low_memory=True)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    solver = make_solver("nonlinear")
+    rp = aircraft.moment_reference()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        lattice = solver.build(aircraft, settings, condition, None, rp)
+    assert lattice.geom_cache["body_model"].tail.any()
+    n = _unknown_count(lattice, condition, ground_plane_from_condition(lattice, condition, rp), settings)
+    default = validation.dense_work_bytes(n, "nonlinear")
+    assert default > validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + default - 1)
+    seen = _record_gpu_groups(monkeypatch)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        vt.analyze(aircraft, condition=condition, settings=settings)
+    assert seen, "the GPU pipeline must run"
+    messages = _gpu_host_term_messages(caught)
+    assert len(messages) >= 3, messages
+    for message in messages:
+        assert f"plus {default} bytes of one CPU dense case" in message, message
+        assert "nonlinear_low_memory" not in message, message
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("tail", [False, True])
 @pytest.mark.parametrize("h,beta", [(None, 0.0), (1.0, 0.0), (None, 0.05)])

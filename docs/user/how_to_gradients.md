@@ -301,9 +301,11 @@ with a clear message.
 
 `coupling="v1"` extends the gradients to the V1 viscous coupling
 ([Viscous alpha correction](../theory/viscous_alpha_correction.md)): pass the section
-polars with `polars`. The coupling solve is the implicit function; its small dense
-Jacobian and the existing lattice adjoint give the gradient, without finite
-differences of the coupling.
+polars with `polars`. A value of `polars`, or a value other than the default of
+`decambering`, `max_iter`, `tol` or `relaxation`, without `coupling="v1"` raises
+`ValueError`: the inviscid path would ignore it. The coupling solve is the implicit function; its
+small dense Jacobian and the existing lattice adjoint give the gradient, without
+finite differences of the coupling.
 
 ```python
 import numpy as np
@@ -338,7 +340,9 @@ print(f"dCL/dalpha = {vresult.jacobian['CL']['alpha']:.4f} per rad")
 
 The supported inputs are `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"` and
 `"reference"`, for the vortex lattice and the lifting line, with one-variable
-decambering. The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
+decambering. With body rates the correction column uses the local strip onset,
+so the `"reference"` gradient includes the rotation centre (the moment
+reference point). The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
 lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
 coupling does not use the nonlinear section law). The 3D panel solver
 (`"panel3d"`) raises `GradientScopeError`: its coupling has no adjoint in this
@@ -357,14 +361,21 @@ The OpenMDAO components of `ventorum.mdo` do not expose the coupling: call
 
 A polar table that varies with a requested input is refused with
 `GradientScopeError`: a table with more than one Reynolds number refuses
-`"V_inf"` and `"rho"` (the strip Reynolds number is `rho V c / mu`), and a table
+`"V_inf"` and `"rho"` (without body rates the strip Reynolds number is `rho V c / mu`), and a table
 with a height axis of more than one entry refuses `"h"`. A live polar source (a
 `SectionPolarSource` with a callable `polar`) runs at the strip Reynolds number,
 and at the strip height when it supports ground effect, so live polar sources
 are refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports
-ground effect. The read along those axes is not in the differentiated chain in
-this stage, so the gradient would miss it. In free air the other inputs stay
-available with such a table or source. In ground effect a height-reading polar
+ground effect. With body rates (`p`, `q` or `r` not zero) the strip Reynolds
+number uses the local onset speed `|V_inf d(alpha, beta) - Omega x (x_qc - x_ref)|`
+at the quarter-chord point `x_qc` of the strip, with the free-stream direction
+`d`, the angular velocity `Omega = (-p, q, -r)` in the geometry axes and the
+moment reference point `x_ref`. This speed depends on `alpha`, `beta` and `x_ref`. A polar table
+or live polar source that varies with the Reynolds number therefore also refuses
+`"alpha"`, `"beta"` and `"reference"` with `GradientScopeError` in that case.
+The read along those axes is not in the differentiated chain in this stage, so
+the gradient would miss it. Without body rates the other inputs stay available
+in free air with such a table or source. In ground effect a height-reading polar
 (a polar table with a height axis, or a ground-capable live polar source) also
 refuses `"alpha"` and `"reference"` with `GradientScopeError`: the ground-plane
 normal rotates with `alpha` and its offset moves with the reference point, so
@@ -397,6 +408,17 @@ the production solve. The forward-match limit is 1e-8 when the production solve 
 float64 and 1e-4 when it is float32; the result note names the precision and the
 device of the production solve. A float32 GPU gradient agrees with the CPU float64
 gradient at the float32 level.
+
+The production coupling solve keeps its precision, and the V1 gradient step runs in
+float64 for two reasons. An optimizer needs derivatives that agree with the function
+that it computes. A float32 step would add the float32 round-off of its solves,
+amplified by the condition of the lattice and coupling matrices. In float64 a check
+against central differences of the coupling solve reaches 1e-8 relative, so it finds
+small defects of the adjoint. The central differences of the section relation and of
+the correction column always run in NumPy float64 on the host, also when the
+production solve runs in float32 on the GPU. The script
+`validation/v1_gradient_cost.py` in the source repository measures the time of the
+float64 gradient step against the time of the production solve.
 
 `check_gradients` with `coupling="v1"` solves its finite differences in the
 production precision, so its default tolerance follows the production solve:

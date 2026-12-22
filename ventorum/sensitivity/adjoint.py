@@ -2573,6 +2573,48 @@ def _is_panel3d(settings: Any) -> bool:
     return resolve_solver_type(None if settings is None else settings.solver_type) == "panel3d"
 
 
+#: Defaults of the V1 coupling settings of :func:`gradients` and
+#: :func:`ventorum.sensitivity.check.check_gradients`. The inviscid path does not
+#: use these settings, so without a coupling a value other than its default
+#: raises ``ValueError``.
+_V1_SETTING_DEFAULTS = {"decambering": "one_variable", "max_iter": 50, "tol": 1e-6, "relaxation": 1.0}
+
+
+def _refuse_v1_keywords_without_coupling(**given: Any) -> None:
+    """Raise ValueError when a keyword of the V1 coupling is given without a coupling.
+
+    ``polars`` counts as given when it is not None. ``decambering``,
+    ``max_iter``, ``tol`` and ``relaxation`` count as given when they differ
+    from their defaults (``_V1_SETTING_DEFAULTS``). The inviscid path uses
+    none of them, so it would ignore them without a message.
+
+    Parameters
+    ----------
+    **given : object
+        The keywords ``polars``, ``decambering``, ``max_iter``, ``tol`` and
+        ``relaxation`` of the call, by name.
+
+    Raises
+    ------
+    ValueError
+        If one or more of these keywords is given. The message names each one.
+    """
+    names = [name for name, value in given.items()
+             if (value is not None if name == "polars" else value != _V1_SETTING_DEFAULTS[name])]
+    if not names:
+        return
+    listed = ", ".join(repr(name) for name in names)
+    if len(names) == 1:
+        raise ValueError(
+            f"The keyword {listed} is used only by the V1 viscous coupling "
+            "(coupling='v1'). It was given without a coupling and would be ignored. "
+            f"Set coupling='v1' or remove {listed}.")
+    raise ValueError(
+        f"The keywords {listed} are used only by the V1 viscous coupling "
+        "(coupling='v1'). They were given without a coupling and would be ignored. "
+        "Set coupling='v1' or remove them.")
+
+
 def gradients(
     geometry: Any,
     condition: Any,
@@ -2647,7 +2689,9 @@ def gradients(
         ``polars`` is required; ``"nodes"``, ``"planform"``, ``"sections"``,
         ``"controls"``, ``"mach"``, ``"phi"`` and the rates are refused in
         this stage. A polar table or a live polar source that varies with the
-        Reynolds number refuses ``"V_inf"`` and ``"rho"``; a height axis or a
+        Reynolds number refuses ``"V_inf"`` and ``"rho"``, and with body rates
+        also ``"alpha"``, ``"beta"`` and ``"reference"`` because the strip
+        Reynolds number uses the local onset speed; a height axis or a
         live polar source that supports ground effect refuses ``"h"``. In
         ground effect such a height-reading polar also refuses ``"alpha"`` and
         ``"reference"``: the ground-plane normal rotates with alpha and its
@@ -2656,20 +2700,28 @@ def gradients(
         freezes that dependence in this stage. With a nonzero bank angle the
         ground normal also rotates with beta, so ``"beta"`` is refused too; at
         zero bank ``"beta"`` stays available because the ground normal does not
-        depend on beta. The 3D panel solver is refused too. A vortex lattice
-        with ``fixed_control_points=True`` gives the gradient for every
-        section lift slope: the coupling and the reference copy keep the
-        fixed control points (three quarters of each panel) without the
+        depend on beta. With body rates the correction column uses the local
+        strip onset, so the ``"reference"`` gradient includes the rotation centre
+        (the moment reference point). The 3D panel solver is refused too. A
+        vortex lattice with ``fixed_control_points=True`` gives the gradient
+        for every section lift slope: the coupling and the reference copy keep
+        the fixed control points (three quarters of each panel) without the
         section slope rows (the modified alpha method, see the theory page of
         the V1 coupling).
     polars : object, optional
         Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
+        Used only with ``coupling='v1'``; a non-None value without a coupling raises
+        ``ValueError``.
     decambering : str, optional
         Decambering mode of the V1 coupling: ``"one_variable"`` (default).
         ``"two_variable"``, ``"moment_only"`` and ``"fixed_lift"`` are refused
-        in this stage.
+        in this stage. Used only with ``coupling='v1'``; another value without
+        a coupling raises ``ValueError``.
     max_iter, tol, relaxation : int, float, float, optional
-        Settings of the V1 coupling solve.
+        Settings of the V1 coupling solve: the iteration limit (default 50),
+        the tolerance (default 1e-6) and the relaxation factor (default 1.0).
+        Used only with ``coupling='v1'``; a value other than the default
+        without a coupling raises ``ValueError``.
 
     Returns
     -------
@@ -2680,8 +2732,9 @@ def gradients(
     Raises
     ------
     ValueError
-        For an unknown output or input name, a refused configuration, or a
-        non-finite input. With ``coupling="v1"`` also
+        For an unknown output or input name, a refused configuration, a
+        non-finite input, or a V1 coupling keyword given without a coupling.
+        With ``coupling="v1"`` also
         :class:`~ventorum.sensitivity.errors.GradientScopeError` (a
         ``ValueError``) when the production state does not solve the
         lattice system of the reference copy (the backward-error check of
@@ -2691,6 +2744,10 @@ def gradients(
         the tolerance: the gradient would not match the reported result.
     """
     outs, ins = _check_names(outputs, wrt)
+    if coupling is None:
+        _refuse_v1_keywords_without_coupling(
+            polars=polars, decambering=decambering, max_iter=max_iter, tol=tol,
+            relaxation=relaxation)
     if _is_panel3d(settings):
         # Stage B: the 3D panel adjoint of the flight-condition inputs. The
         # dispatch comes before the generic vector-output check: gradient_vjp

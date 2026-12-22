@@ -125,17 +125,45 @@ _CAMBER_GROUND_NOTE = (
 # note for the rule in use.
 LLT_SWEEP_WARNING_DEG = 2.5
 
-# Lifting line in ground effect: against the vortex lattice it under-predicts
-# the lift increment by 3 to 5 % of CL at h_min/c = 1 (rectangular wings,
-# AR 4 to 8, alpha 2 to 6 deg). Below h_min/c = 1 the solver is refused, and
-# below h_min/c = 2 a note warns that the lift increment is under-predicted.
+# Lifting line in ground effect: one horseshoe per strip keeps the section
+# lift at the quarter chord and does not follow the chordwise variation of the
+# image flow. Below h_min/c = 1 the solver is refused. Below h_min/c = 2 a
+# note says this and gives the measured difference of the lift increment from
+# the vortex lattice.
 LLT_GE_MIN_H_OVER_C = 1.0
 LLT_GE_WARN_H_OVER_C = 2.0
+
+#: Difference of the ground lift increment of the lifting lines from the
+#: vortex lattice [% of the free-air CL]: the largest magnitude of the linear
+#: solver and the largest excess of the nonlinear solver. The section lift of
+#: the nonlinear solver uses the free-stream speed, so it leaves out the lower
+#: streamwise speed that the ground images cause.
+#: validation/lifting_line_ground.py measures and checks the values.
+_LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 6.0}
 
 # Body rates: above this rotation speed on the geometry, as a fraction of
 # V_inf (a local helix angle of about 6 deg), the straight wake of the
 # quasi-steady model is a poor approximation and the result gets a note.
 LARGE_ROTATION_FRACTION = 0.1
+
+
+def _lifting_line_ground_note(solver: str, clearance: float) -> str:
+    """Return the ground effect note of a numerical lifting line.
+
+    *solver* is ``"linear"`` or ``"nonlinear"``. *clearance* is the smallest
+    clearance over the largest physical chord [-].
+    """
+    cases = "on unswept wings (AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2)"
+    claims = {
+        "linear": (" The inviscid lift increment of the linear solver agreed with the VLM within "
+                   f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT['linear']:g} % of CL {cases}."),
+        "nonlinear": (" The nonlinear solver over-predicts the lift increment compared with the VLM, by up to "
+                      f"about {_LLT_GE_LIFT_DIFFERENCE_PERCENT['nonlinear']:g} % of CL {cases}. The excess "
+                      "increases with CL and decreases with the height."),
+    }
+    return (f"Lifting line in ground effect at h_min/c = {clearance:.2f}: one horseshoe per strip keeps the section "
+            "lift at the quarter chord and does not follow the chordwise variation of the image flow. Use the VLM "
+            f"for the pitching moment near the ground.{claims.get(solver, '')}")
 
 
 def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
@@ -162,6 +190,38 @@ def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
 
     return _unknown_map(surface_lattice(lattice), condition, ground,
                         use_symmetry and bool(model.symmetric), store=False).n
+
+
+def _nonlinear_low_memory(settings: SolverSettings, solver_name: str) -> bool:
+    """Return True when the nonlinear lifting-line low-memory option is on.
+
+    Only the nonlinear lifting line reads ``settings.nonlinear_low_memory``;
+    the other solvers ignore the option.
+    """
+    return solver_name == "nonlinear" and bool(getattr(settings, "nonlinear_low_memory", False))
+
+
+def _full_tensor_case(lattice: VortexLattice, ground: GroundPlane | None) -> bool:
+    """Return True when the nonlinear solve of a case builds the full velocity tensor.
+
+    A body with a washed tail in ground effect assembles the surface
+    influence and the image system as one full velocity tensor
+    (:func:`ventorum.bodies.coupling.ground_circulation`), whatever
+    ``SolverSettings.nonlinear_low_memory``. The memory check then uses the
+    default estimate of the nonlinear lifting line, and the warning does
+    not name the low-memory option. *ground* is the ground plane of the case
+    (see :func:`_memory_ground`).
+    """
+    model = lattice.geom_cache.get("body_model")
+    return model is not None and ground is not None and bool(np.any(model.tail))
+
+
+def _full_tensor_batch(lattice: VortexLattice, conditions, grounds, ref_point) -> bool:
+    """Return True when a case of a batch builds the full velocity tensor (see :func:`_full_tensor_case`)."""
+    model = lattice.geom_cache.get("body_model")
+    if model is None or not np.any(model.tail):
+        return False
+    return any(_memory_ground(lattice, c, g, ref_point) is not None for c, g in zip(conditions, grounds))
 
 
 def _memory_ground(lattice: VortexLattice, condition: FlightCondition,
@@ -678,14 +738,25 @@ class LatticeSolver(BaseSolver):
         ))
         # The memory limit can be lower now than when the lattice was cached.
         # The ground plane is the one of the solve (condition.h with its bank).
-        check_solve_memory(
-            _unknown_count(lattice, condition, _memory_ground(lattice, condition, ground, ref_point),
-                           settings),
-            self.name)
+        low_memory = _nonlinear_low_memory(settings, self.name)
+        if not low_memory:
+            # Before the body binding, the path of a body in ground effect is
+            # not known: the warning then does not name the low-memory option.
+            memory_ground = _memory_ground(lattice, condition, ground, ref_point)
+            check_solve_memory(
+                _unknown_count(lattice, condition, memory_ground, settings), self.name,
+                full_tensor=self.name == "nonlinear" and bool(aircraft.bodies) and memory_ground is not None)
         if aircraft.bodies:
             from ventorum.bodies.lattice import bind_bodies
 
             bind_bodies(lattice, aircraft)
+        if low_memory:
+            # The bound body model tells if a washed tail in ground effect
+            # builds the full velocity tensor (see _full_tensor_case).
+            memory_ground = _memory_ground(lattice, condition, ground, ref_point)
+            check_solve_memory(
+                _unknown_count(lattice, condition, memory_ground, settings), self.name,
+                low_memory=True, full_tensor=_full_tensor_case(lattice, memory_ground))
         if ground is not None or condition.h is not None:
             # The ground clearance rule uses the base grid. A fitted hinge
             # row can make a chord panel longer than the gap allows.
@@ -742,12 +813,15 @@ class LatticeSolver(BaseSolver):
         surface forces; it is a diagnostic and is not reliable on swept wings.
         """
         validate_solver_settings(settings)
-        n_unknowns = _unknown_count(lattice, condition,
-                                    _memory_ground(lattice, condition, ground, ref_point), settings)
+        memory_ground = _memory_ground(lattice, condition, ground, ref_point)
+        n_unknowns = _unknown_count(lattice, condition, memory_ground, settings)
+        low_memory = _nonlinear_low_memory(settings, self.name)
+        full_tensor = self.name == "nonlinear" and _full_tensor_case(lattice, memory_ground)
         with _memory_query_scope():
-            check_solve_memory(n_unknowns, self.name)
+            check_solve_memory(n_unknowns, self.name, low_memory=low_memory, full_tensor=full_tensor)
             with solve_threads(lattice.n_panels), memory.allocation_guard(
-                    "dense lattice solve", dense_work_bytes(n_unknowns, self.name)):
+                    "dense lattice solve",
+                    dense_work_bytes(n_unknowns, self.name, low_memory=low_memory and not full_tensor)):
                 return self._solve_lattice(
                     lattice, condition, settings, S_ref, b_ref, c_ref,
                     ground=ground, ref_point=ref_point, gamma0=gamma0, main_surface=main_surface,
@@ -882,11 +956,7 @@ class LatticeSolver(BaseSolver):
                         for info in lattice.control_info)):
             notes.append(control_chord_note(lattice.n_chord))
         if hc is not None and hc < LLT_GE_WARN_H_OVER_C:
-            notes.append(
-                f"Lifting line in ground effect at h_min/c = {hc:.2f}: it under-predicts the "
-                "ground-effect lift increment compared with the VLM (about 1 to 5 % of CL at "
-                "h_min/c 1 to 2)."
-            )
+            notes.append(_lifting_line_ground_note(self.name, hc))
         # Without body rates there is no rotation velocity: do not stack the points.
         w_rot = rotation_velocity(condition, lattice.all_points(), ref_point) if has_rates(condition) else None
         if w_rot is not None:
@@ -1345,7 +1415,9 @@ class LatticeSolver(BaseSolver):
             check_solve_memory(
                 max(_unknown_count(lattice, c, _memory_ground(lattice, c, g, ref_point), settings)
                     for c, g in zip(conditions, explicit)),
-                self.name, batch=True)
+                self.name, batch=True, low_memory=_nonlinear_low_memory(settings, self.name),
+                full_tensor=self.name == "nonlinear" and _full_tensor_batch(lattice, conditions, explicit,
+                                                                            ref_point))
             gpu_reason = None
             if not _cpu_only:
                 gpu_results, gpu_reason = self._gpu_batch(
