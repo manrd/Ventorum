@@ -17,9 +17,14 @@ lowers the pressure on the lower surface. A sheet does not show this effect.
 At small clearance and low lift coefficient, the vortex lattice therefore
 gives a larger ground increment than the 3D panel method. The difference
 decreases when the lift coefficient increases. The control case is a wing
-with the NACA 0001 section, which is almost a sheet. Two-dimensional theory
-also gives less ground lift for a thicker section:
+with the NACA 0001 section, which is almost a sheet. Wind-tunnel tests of
+thick wings show a loss of lift very near the ground at low angle of attack
+(the first source below). Two-dimensional theory also gives less ground lift
+for a thicker section:
 
+* J. W. Paulson, Jr. and S. O. Kjelgaard, "An experimental and theoretical
+  investigation of thick wings at various sweep angles in and out of ground
+  effect", NASA TP-2068, 1982, https://ntrs.nasa.gov/citations/19830001746.
 * S. Tomotika, Z. Hasimoto and K. Urano, "The forces acting on an aerofoil
   of approximate Joukowski type in a stream bounded by a plane wall",
   Quarterly Journal of Mechanics and Applied Mathematics 4, 1951,

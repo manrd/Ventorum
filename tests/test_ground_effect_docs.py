@@ -34,6 +34,19 @@ def test_user_page_limits_the_thickness_statement():
         assert source in text
 
 
+def test_measured_lift_loss_has_its_source():
+    """The lift loss of a real wing cites the wind-tunnel report, also in the script and the module text."""
+    from ventorum.ground_effect import solver
+    from validation import panel3d_ground_spread as spread
+
+    text = _section("user/ground_effect.md", HEADING)
+    assert "A real wing can then have less lift than in free air (Paulson and Kjelgaard, 1982)." in text
+    references = _section("user/ground_effect.md", "## References")
+    assert "(https://ntrs.nasa.gov/citations/19830001746), NASA TP-2068, 1982" in references
+    for doc in (spread.__doc__, solver.__doc__):
+        assert "Kjelgaard" in doc and "NASA TP-2068" in " ".join(doc.split())
+
+
 def test_user_page_defines_both_heights():
     """The page says what the same chord line and the same minimum clearance mean."""
     text = _section("user/ground_effect.md", HEADING)

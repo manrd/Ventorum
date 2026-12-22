@@ -92,7 +92,8 @@ lattice and the viscous coupling with free-air section polars use the same
 sheet. Near the ground, section thickness adds speed in the gap and lowers the
 pressure on the lower surface. A sheet does not show this effect. At small
 clearance and low lift coefficient, the vortex lattice therefore gives too much
-ground lift gain for a thick section. The effect decreases when the lift
+ground lift gain for a thick section. A real wing can then have less lift than
+in free air (Paulson and Kjelgaard, 1982). The effect decreases when the lift
 coefficient increases. Two-dimensional theory also gives less ground lift for a
 thicker section (Tomotika, Hasimoto and Urano, 1951; Coulliette and Plotkin,
 1996).
@@ -128,5 +129,6 @@ the strip height. Its warning near the ground gives the limit of that method.
 
 ## References
 
+- J. W. Paulson, Jr. and S. O. Kjelgaard, [An experimental and theoretical investigation of thick wings at various sweep angles in and out of ground effect](https://ntrs.nasa.gov/citations/19830001746), NASA TP-2068, 1982.
 - S. Tomotika, Z. Hasimoto and K. Urano, [The forces acting on an aerofoil of approximate Joukowski type in a stream bounded by a plane wall](https://doi.org/10.1093/qjmam/4.3.289), *Quarterly Journal of Mechanics and Applied Mathematics* 4, 1951, pp. 289-307.
 - C. Coulliette and A. Plotkin, [Aerofoil ground effect revisited](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996, pp. 65-74.
