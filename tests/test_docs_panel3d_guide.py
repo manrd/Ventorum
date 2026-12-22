@@ -175,6 +175,14 @@ def test_body_gap_threshold_docs_do_not_name_the_private_constant() -> None:
         assert "_PANEL3D_BODY_GAP_RATIO" not in text, rel
 
 
+def test_body_alone_far_field_note_limit_is_documented() -> None:
+    """The pages state that the far-field kernel note applies to lifting-surface results only."""
+    docs = DOCS_DIR.parent
+    for rel in ("user/how_to_panel3d.md", "user/results.md", "theory/panel3d.md"):
+        text = (docs / rel).read_text(encoding="utf-8")
+        assert "body-alone result does not get" in text, rel
+
+
 def test_chordwise_bias_matches_the_trust_rule() -> None:
     """The two pages give the lift bias of the default mesh in percent."""
     from ventorum.core.trust import PANEL3D_CHORD_BIAS_COEFFICIENTS

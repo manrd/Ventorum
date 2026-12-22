@@ -936,7 +936,7 @@ $$\mathbf{x}' = \mathbf{x} - 2 (\mathbf{x} \cdot \hat{\mathbf{k}} - o) \hat{\mat
 
 The loop order of the reflected panel vertices is reversed to preserve an outward-pointing unit normal on the image body: $\hat{\mathbf{n}}' = \mathcal{R} \hat{\mathbf{n}}$.
 
-The default far-field kernel is a second-moment expansion about the panel centroid; in the tested cases it agreed with exact integration within about 0.03 % in lift and induced drag and about 0.1 % in the moment, in free air and in ground effect, also at fine spanwise meshes. In ground effect the largest differences are 0.0044 % in lift, 0.035 % in the moment and 0.0073 % in induced drag at h/c 0.2, and 0.029 %, 0.022 % and 0.031 % at h/c 0.1. Use `far_ratio=inf` for reference values.
+The default far-field kernel is a second-moment expansion about the panel centroid; in the tested cases it agreed with exact integration within about 0.03 % in lift and induced drag and about 0.1 % in the moment, in free air and in ground effect, also at fine spanwise meshes. In ground effect the largest differences are 0.0044 % in lift, 0.035 % in the moment and 0.0073 % in induced drag at h/c 0.2, and 0.029 %, 0.022 % and 0.031 % at h/c 0.1. Use `far_ratio=inf` for reference values. The trust note that quotes these figures is for lifting-surface results; its figures are lifting-surface figures, so a body-alone result does not get it.
 
 ### Boundary Condition and Mirror Signs
 
