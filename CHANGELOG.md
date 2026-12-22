@@ -230,6 +230,13 @@ a minor version can change a public interface.
   quiet-machine run, with explicit accuracy and timing limits.
 - The verification report prints a percentage that rounds to zero as
   "+0.000 %" on every platform.
+- The ground-effect page describes the effect of the section thickness near
+  the ground, with its sources. `validation/panel3d_ground_spread.py`
+  compares the ground lift gain of the vortex lattice and of the 3D panel
+  method at three lift coefficients and generates the table of the page. The
+  page also says that the measured lift of a thick wing lies between the two
+  inviscid solvers. The lifting-line page has a table of the lift increment
+  near the ground from `validation/lifting_line_ground.py`.
 
 ### Added
 
@@ -305,6 +312,24 @@ a minor version can change a public interface.
   result come from a 2D panel Tenuon kernel, also when the solve took a
   matrix from the cache that a Tenuon kernel assembled earlier; other
   results have no `dispatch` entry. The other result fields do not change.
+- `SolverSettings.nonlinear_low_memory` (default False) is an explicit
+  opt-in for the nonlinear lifting line on the CPU: the single solve, the
+  sweep, the batch, the chunked sweep and the CPU fallback of the GPU
+  nonlinear solve evaluate the velocity-tensor influence in blocks of
+  target rows and keep only the Jacobian and its LU copy (about 16 bytes per
+  unknown squared, against the 88 bytes per unknown squared of the default
+  estimate). The results are bit-identical (with the numpy reference
+  kernels: equal to round-off); the path is slower, because it
+  evaluates the kernel again in each pass over the blocks.
+  `validation/bench_nonlinear_low_memory.py` measures the cost on a machine.
+  The option is validated as a boolean and never chosen automatically; the
+  default path and its results do not change. Its memory estimate adds a
+  block term and a state term from the code, so it is an upper bound of the
+  peak of one case with the compiled kernels. A slender body with a washed tail in ground effect keeps
+  the full tensor, and its memory check uses the default estimate. The
+  memory warning of the default nonlinear estimate names the option on the
+  host warning and on the GPU host-term warning, not on the GPU device
+  warning. The agent tool schema does not accept the option yet.
 - Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
   of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
   solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
@@ -576,6 +601,13 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Below h/c 0.3 (before: only below h/c 0.1), the ground-proximity warning of
+  the vortex lattice says what a real thick section does there. At low lift
+  it gains less lift than the sheet of the lattice, or loses lift (Paulson
+  and Kjelgaard, NASA TP-2068, 1982). The viscous coupling with section polars at
+  the strip height gets its own text: the polars include 2D thickness and
+  viscous effects, and the three-dimensional viscous flow in the gap is not
+  modelled. Loads, trust scores and ratings do not change.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a
@@ -861,6 +893,13 @@ a minor version can change a public interface.
   sample inside one long time step (+5.7 N, then -2.9 N). The march now
   checks the samples at every time level of the difference and inside
   the steps between them. Uniform gusts keep their values (bit-identical).
+- The ground effect note of the lifting lines said that they under-predict
+  the lift increment compared with the vortex lattice. The measurement shows
+  that the linear solver agrees with the lattice and that the nonlinear
+  solver gives a larger increment. The note now gives the measured
+  difference of each solver. It also says that a lifting line keeps the
+  section lift at the quarter chord. Use the vortex lattice for the pitching
+  moment near the ground. Only the text changes.
 - The inviscid 2D solve checks the LU factors of its influence matrix
   for an invalid pivot before a factor is cached or used (free air and
   ground), and gives an error that names the matrix. A GPU

@@ -111,6 +111,15 @@ $$\alpha_{v,j} = \alpha_{e,j} + \delta_j.$$
 
 **Steep strips.** A 2D ground polar describes a section above a parallel ground. A strip whose span axis is steeper than 60 deg to the ground plane (`STEEP_STRIP_LIMIT_DEG`; a fin, a strongly bent tip) is not such a section: near 90 deg its section plane holds the ground normal and has no ground line. Such a strip therefore uses free-air section data in every coupling (vortex lattice, lifting line and thick surface): a polar source with ground support runs without the height, its section relation has no images, and the result gets a trust note with the number of these strips. A free-air polar for the surface in the polar dict is read as usual. A polar table with a height axis has no free-air data, so a steep strip that only has a ground table is refused with a `ValueError` that names the surface and its angle and asks for a free-air polar for it. The limit of 60 deg is a code setting, not a value from a source. Strips at 60 deg or less keep the ground relation above.
 
+**Warning near the ground.** A polar that holds the ground height includes the 2D thickness
+and viscous effects of the gap. Below $h_\text{min}/c_\text{max} = 0.3$ the ground-proximity
+warning of the vortex-lattice coupling then says: "The section polars include 2D thickness
+and viscous effects at the strip height. Three-dimensional viscous flow in the gap is not
+modelled." With free-air polars the coupling gives the warning of the vortex lattice (see
+[Section thickness near the ground](../user/ground_effect.md#section-thickness-near-the-ground)).
+When only some strips read a polar at their height, the warning says so. The text does not
+change the score.
+
 The ground plane of a condition is parallel to the free stream, so in the section frame it is tilted by the attitude of the strip. A polar with a height axis is a pitch curve: the section pitches about its quarter chord at a fixed height, with the onset parallel to the ground. The vortex-lattice section is linear in the angle (small angles) and keeps the image positions of the attitude. Its line therefore has the value of the section at its own attitude, but its slope is the slope at a fixed ground line, not the slope of the pitch curve. An identity polar from a converged flat-plate pitch curve thus leaves a small correction that is proportional to the downwash of the strip; it converges to a small value when the mesh is refined. The thick-surface coupling inverts the pitch curve itself (see "The thick section reference" below).
 
 ### Lift definitions in free air and ground effect

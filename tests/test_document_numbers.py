@@ -35,6 +35,8 @@ DOCS = ROOT / "docs"
     ("theory/trust_score", "body-trust-rules"),
     ("user/how_to_gpu", "tenuon-mixed-solve"),
     ("user/how_to_panel3d", "tenuon-mixed-solve"),
+    ("user/ground_effect", "ground-spread"),
+    ("theory/numerical_lifting_line", "lifting-line-ground"),
 ])
 def test_page_includes_the_measured_section(page, section):
     text = (DOCS / f"{page}.md").read_text(encoding="utf-8")
@@ -285,8 +287,6 @@ def test_the_tenuon_section_gives_a_power_of_ten_above_the_measured_difference(m
 
 
 @pytest.mark.parametrize("page,phrase", [
-    ("user/performance_limits", "finite-filament core"),
-    ("user/performance_limits", "ground cases used more Newton work"),
     ("theory/ventorum_3dp", "0.95 times the Cn floor"),
     ("theory/panel2d_viscous", "12 strongly flapped sections"),
     ("theory/panel2d_viscous", "152 ground-effect angles"),
@@ -296,6 +296,38 @@ def test_private_measurements_have_a_date(page, phrase):
     text = (DOCS / f"{page}.md").read_text(encoding="utf-8")
     record = text.split(phrase, 1)[1].split("\n## ", 1)[0]
     assert re.search(r"measured on \d{4}-\d{2}-\d{2}", record)
+
+
+#: Text patterns of measured times, speed ratios, memory peaks and round-off
+#: values typed by hand (owner rule: numbers in documents come from a script).
+_TYPED_MEASUREMENT = (
+    r"measured on \d{4}-\d{2}-\d{2}",
+    r"median of \d",
+    r"\d+(\.\d+)? ms\b",
+    r"\d+(\.\d+)? s (with|instead|against|and)\b",
+    r"\d+(\.\d+)? (to \d+(\.\d+)? )?times (in wall time|slower|faster|longer|on a)",
+    r"\d+ % (to \d+ % )?(longer|faster|slower)",
+    r"\d+(\.\d+)? MiB (with|without|per process|peak)",
+    r"(measured|host|tracked) (host )?(peak|slope) (is )?(about )?\d",
+    r"\d\.\d+e-\d+ relative",
+)
+
+
+@pytest.mark.parametrize("page", ["user/performance_limits", "user/solvers"])
+def test_user_pages_type_no_measured_numbers(page):
+    """The performance limits and solver pages give no measured number typed by hand.
+
+    The owner decided that a measured time, speed ratio, memory peak or
+    round-off value on these pages is produced by a script or removed. The
+    pages describe the cost from the code and name the script that measures
+    it (for example ``validation/bench_kernels.py`` and
+    ``validation/bench_nonlinear_low_memory.py``). Numbers that come from the
+    code (constants, array sizes, test tolerances) stay.
+    """
+    text = " ".join((DOCS / f"{page}.md").read_text(encoding="utf-8").split())
+    for pattern in _TYPED_MEASUREMENT:
+        match = re.search(pattern, text)
+        assert match is None, (pattern, text[max(0, match.start() - 80):match.end() + 40])
 
 
 @pytest.mark.slow

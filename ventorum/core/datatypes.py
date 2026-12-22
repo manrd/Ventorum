@@ -1906,6 +1906,35 @@ class SolverSettings:
         (:data:`ventorum.core.trust.CONDITION_NUMBER_WARNING`): about 10 of
         the 16 significant float64 digits of the circulation can be lost.
         Default False: the solve path and the results do not change.
+    nonlinear_low_memory : bool
+        If True, the nonlinear lifting line on the CPU uses the blockwise
+        form of the velocity-tensor influence (block size
+        ``_LLT_BLOCK_ROWS`` in ``ventorum.solvers.core``) for the single
+        solve, the sweep, the batch, the chunked sweep and the CPU fallback of
+        the GPU nonlinear solve. The default False path keeps the full
+        velocity tensor and its Newton temporaries: its memory estimate is 11
+        dense float64 matrices (88 bytes per unknown squared). The option True
+        path keeps the Jacobian and its LU copy: its estimate is 2 matrices
+        (16 bytes per unknown squared) plus a block term and a state term
+        that grow linearly with the unknown count (see
+        :func:`ventorum.utils.validation.dense_work_bytes`); the sum is an
+        upper bound of the peak of one case with the compiled kernels. The
+        option True path gives bit-identical results (with the numpy
+        reference kernels: equal to round-off), but it is slower: it evaluates the kernel again in each pass
+        over the blocks (the linear start, the Jacobian of each Newton
+        iteration and each batch of line-search trials), so its time grows
+        with the Newton iterations. ``validation/bench_nonlinear_low_memory.py``
+        measures the cost on a machine. Use it only when the host memory of
+        the default solve is too large. The other solvers ignore it.
+        A slender body with a washed tail in ground effect keeps the full
+        velocity tensor whatever the option
+        (:func:`ventorum.bodies.coupling.ground_circulation` assembles the
+        surface influence and the image system as one tensor): its memory
+        check uses the default estimate. The experimental relaxed wake
+        (:mod:`ventorum.solvers.relaxed_wake`) also keeps full tensors;
+        its memory check counts the wake arrays only, and it does not read
+        the option.
+        Default False: the fast path and its results do not change.
     """
 
     solver_type: Literal["auto", "vlm", "linear", "nonlinear", "fourier"] | str = "auto"
@@ -1932,6 +1961,7 @@ class SolverSettings:
     panel_ground_solver: str = "auto"
     panel_gust_froude_krylov: bool = False
     report_condition: bool = False
+    nonlinear_low_memory: bool = False
 
     def clone(self) -> SolverSettings:
         """Fast explicit clone.
@@ -1966,6 +1996,7 @@ class SolverSettings:
             panel_ground_solver=self.panel_ground_solver,
             panel_gust_froude_krylov=self.panel_gust_froude_krylov,
             report_condition=self.report_condition,
+            nonlinear_low_memory=self.nonlinear_low_memory,
         )
 
     def __copy__(self) -> SolverSettings:
