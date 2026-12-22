@@ -1133,7 +1133,8 @@ def solve_viscous(
         :func:`two_solution_check_allowed`); a looser tolerance refuses
         the check and notes that. False skips the check. In both cases the
         reason of each converged angle of a closed sharp edge then ends
-        with "not checked for a second converged solution". An open or
+        with "not checked for a second converged solution" (not where the
+        descending pass of ``hysteresis`` found one). An open or
         blunt edge is never checked and gets no note. The check adds work
         but does not change the returned loads.
     hysteresis : bool
@@ -1633,7 +1634,9 @@ def _unchecked_two_solution_note(rows, body, note: str = TWO_SOLUTION_UNCHECKED_
     Newton tolerance is not well below the comparison limit (see
     :func:`two_solution_check_allowed`). An open or blunt edge is never
     checked, so it gets no note. The note says that the loads were not
-    tested for a second solution.
+    tested for a second solution. A row with a two-solution record keeps
+    only that record: the descending pass of the hysteresis option found a
+    second solution there, so the note would contradict it.
 
     Parameters
     ----------
@@ -1649,6 +1652,8 @@ def _unchecked_two_solution_note(rows, body, note: str = TWO_SOLUTION_UNCHECKED_
         return
     for row in rows:
         if not row.get("converged") or TWO_SOLUTION_UNCHECKED_NOTE in row.get("reason", ""):
+            continue
+        if "two_solutions" in row.get("details", {}):
             continue
         row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
 

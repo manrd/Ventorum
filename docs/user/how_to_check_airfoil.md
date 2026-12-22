@@ -210,7 +210,9 @@ The reason of each converged angle of a closed sharp edge then ends with
 "not checked for a second converged solution". A Newton tolerance above
 `TWO_SOLUTION_TOL / 100` gives the same note with the reason that the
 tolerance is too large. An open or blunt edge is never checked and gets
-no note. The option does not change the loads.
+no note. With `hysteresis=True` the descending pass still runs. An angle
+where it finds a second solution keeps that record, and it gets no such
+note. The option does not change the loads.
 
 A polar sweep keeps the solution of the continuation from the neighbouring
 converged angle. The live 2D polar source keeps a flagged angle with that

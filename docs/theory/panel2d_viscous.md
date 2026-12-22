@@ -1173,7 +1173,10 @@ record when it is the same root; the pair note is then also on the down
 row reason. A new root is added to that record and gets one note on the
 up and down row reasons. When a new MODERATE pair is worse than the
 existing one, the record keeps the worst spread and limits as the
-uncertainty; a new UNRELIABLE pair sets the record UNRELIABLE. The angle
+uncertainty; a new UNRELIABLE pair sets the record UNRELIABLE. The
+descending pass also runs when the two-solution check is off or refused
+for its Newton tolerance. A row with such a pair then has the record and
+the hysteresis note only, not the note that the angle was not checked. The angle
 lists and entries are rounded to 12 decimal places to remove radian
 conversion noise. The
 two-solution check runs on the first pass only. The option needs two
