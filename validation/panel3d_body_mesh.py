@@ -89,6 +89,77 @@ def measure_spheroids(
     return rows
 
 
+def _solve_body(body: SlenderBody, n: int) -> tuple[float, int]:
+    """Return the pitching moment coefficient [-] and full panel count of one body mesh."""
+    length = float(body.x[-1] - body.x[0])
+    diameter = float(np.max(body.width))
+    s_ref = math.pi / 4.0 * diameter * diameter
+    mesh = mesh_body(body, n_rings=n, n_circ=n, half=True)
+    solver = PanelSolver(
+        mesh, S_ref=s_ref, b_ref=diameter, c_ref=length,
+        ref_point=np.array([body.x[0] + 0.5 * length, 0.0, 0.0]), backend="numba",
+    )
+    result = solver.solve(FlightCondition(
+        V_inf=V_INF_M_S, alpha=math.radians(ALPHA_DEG), rho=RHO_KG_M3,
+    ))
+    return float(result.Cm), 2 * int(mesh.panels.shape[0])
+
+
+def richardson(hs: tuple[float, ...], qs: tuple[float, ...]) -> tuple[float, float]:
+    """Return the Richardson value and observed order for three mesh spacings *hs* and values *qs*."""
+    (h1, h2, h3), (q1, q2, q3) = hs, qs
+    ratio = (q1 - q2) / (q2 - q3)
+
+    def residual(p: float) -> float:
+        return (h1**p - h2**p) / (h2**p - h3**p) - ratio
+
+    lo, hi = 0.2, 6.0
+    if residual(lo) * residual(hi) > 0.0:
+        return float("nan"), float("nan")
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if residual(lo) * residual(mid) <= 0.0:
+            hi = mid
+        else:
+            lo = mid
+    p = 0.5 * (lo + hi)
+    coefficient = (q1 - q3) / (h1**p - h3**p)
+    return q3 - coefficient * h3**p, p
+
+
+def measure_refused_cases() -> list[dict]:
+    """Return the Munk moment errors of the default-refused bodies against Richardson."""
+    cases = {
+        "double_cone": SlenderBody(
+            name="DC", x=[0.0, 3.0, 6.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0],
+        ),
+        "lattice_hull": SlenderBody(
+            name="Hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+            height=[0.0, 0.8, 0.8, 0.0],
+        ),
+    }
+    counts = (24, 28, 32, 40, 56)
+    rows = []
+    for name, body in cases.items():
+        values = {}
+        panels = {}
+        for n in counts:
+            values[n], panels[n] = _solve_body(body, n)
+        reference, order = richardson((1.0 / 32, 1.0 / 40, 1.0 / 56),
+                                      (values[32], values[40], values[56]))
+        for n in (24, 28):
+            rows.append({
+                "case": name,
+                "counts": n,
+                "panels": panels[n],
+                "cm": values[n],
+                "reference": reference,
+                "order": order,
+                "error": values[n] / reference - 1.0,
+            })
+    return rows
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the measurement and print the table."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -98,10 +169,22 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"Axial base intervals (default {BODY_N_RINGS}).")
     parser.add_argument("--circ", type=int, default=BODY_N_CIRC,
                         help=f"Circumferential panels (default {BODY_N_CIRC}).")
+    parser.add_argument("--refused-cases", action="store_true",
+                        help="Measure the default-refused bodies against Richardson (slow).")
     args = parser.parse_args(argv)
     warnings.simplefilter("ignore")
-    rows = measure_spheroids(tuple(args.fineness), int(args.rings), int(args.circ))
     print("ventorum:", vt.__file__)
+    if args.refused_cases:
+        rows = measure_refused_cases()
+        print("Default-refused bodies against Richardson (32, 40, 56):")
+        print()
+        print("| body | counts | panels | Cm [-] | Richardson Cm [-] | order | error [%] |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for row in rows:
+            print(f"| {row['case']} | {row['counts']} | {row['panels']} | {row['cm']:.7f} | "
+                  f"{row['reference']:.7f} | {row['order']:.2f} | {100.0 * row['error']:+.2f} |")
+        return 0
+    rows = measure_spheroids(tuple(args.fineness), int(args.rings), int(args.circ))
     print(f"Body mesh counts: {args.rings} rings x {args.circ} circumferential panels.")
     print()
     print("| fineness | panels | Cm [-] | exact Cm [-] | Munk error [%] | volume error [%] |")
