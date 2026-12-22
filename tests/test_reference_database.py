@@ -438,6 +438,50 @@ def test_template_parses():
     assert data["identity"]["id"] == "template_example"
 
 
+def _template_body_section():
+    """Part of the case template on slender bodies."""
+    text = (REPO / "validation" / "reference_template.md").read_text(encoding="utf-8")
+    assert text.count("\n## Slender bodies\n") == 1
+    return text.split("\n## Slender bodies\n")[1].split("\n## ")[0]
+
+
+def test_filled_template_is_a_case(tmp_path):
+    """A copy of the complete template loads: the text around the TOML block does not disturb the parser."""
+    text = (REPO / "validation" / "reference_template.md").read_text(encoding="utf-8")
+    (tmp_path / "template_example.md").write_text(text, encoding="utf-8")
+    case = load_case(tmp_path / "template_example.md")
+    assert case.synthetic is True and len(case.results) == 4
+
+
+def test_template_describes_every_field_of_a_body():
+    """The table gives each field of ``[[geometry.bodies]]`` with its unit."""
+    from ventorum.agent.schemas import BODY_PROPS
+
+    rows = [[cell.strip() for cell in line.split("|")[1:-1]]
+            for line in _template_body_section().splitlines() if line.startswith("| `")]
+    units = {row[0].strip("`"): row[1] for row in rows}
+    assert set(units) == set(BODY_PROPS) and len(rows) == len(units)
+    for name, unit in units.items():
+        assert unit == ("m" if name.endswith("_m") else "deg" if name.endswith("_deg") else "-"), name
+
+
+def test_template_example_of_a_body_loads(tmp_path):
+    """The example of the template gives a wing with a fuselage."""
+    (example,) = [part.split("```")[0] for part in _template_body_section().split("```text\n")[1:]]
+    body = _valid_toml("wing_body_synthetic")
+    start, end = body.index("[geometry]"), body.index("[conditions]")
+    path = tmp_path / "wing_body_synthetic.md"
+    path.write_text(f"# Case\n\n```toml\n{body[:start]}{example}\n{body[end:]}```\n", encoding="utf-8")
+    case = load_case(path)
+    assert [s.name for s in case.aircraft.surfaces] == ["wing"]
+    (fuselage,) = case.aircraft.bodies
+    data = tomllib.loads(example)["geometry"]["bodies"][0]
+    assert fuselage.name == data["name"] == "fuselage"
+    assert list(fuselage.x) == data["x_m"] and list(fuselage.width) == data["width_m"]
+    assert list(fuselage.height) == data["height_m"] and list(fuselage.position) == data["position_m"]
+    assert fuselage.pitch == pytest.approx(math.radians(data["pitch_deg"]))
+
+
 def test_geometry_with_several_surfaces_loads(tmp_path):
     """A geometry table with ``surfaces`` gives a multi-surface aircraft (format of the template)."""
     body = _valid_toml("wing_tail_synthetic")

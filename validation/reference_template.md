@@ -18,7 +18,9 @@ Rules:
   runner shows it in its own section and never counts it in the statistics.
 - `geometry` is the aircraft, in the structure that
   `build_aircraft_from_spec` reads: one surface object (as below), or an
-  object with `surfaces`. Lengths are in metres, angles in degrees.
+  object with `surfaces`. Lengths are in metres, angles in degrees. An
+  object with `surfaces` can also hold slender bodies (`bodies`): see
+  "Slender bodies" below.
 - `conditions`: `mach`, `reynolds`, `beta_deg` (degrees), `h_m` (optional
   height in metres), `corrections` (write `none stated` when the source
   states none).
@@ -71,6 +73,63 @@ Rules:
 - Take the values from a table when one exists. For a figure, record the
   digitizing tool and the estimated reading error.
 - The example values below are illustrative only (`synthetic = true`).
+
+## Slender bodies
+
+A geometry with `[[geometry.surfaces]]` can have slender bodies: a fuselage,
+a nacelle or a float. Write one `[[geometry.bodies]]` table for each body
+(at most 20). The body has elliptic sections. The local x axis runs from the
+nose to the tail, y points right and z points up.
+
+| Field | Unit | Meaning | Default |
+| --- | --- | --- | --- |
+| `name` | - | Name of the body. | `Body` |
+| `x_m` | m | Local stations from the nose to the tail, strictly increasing. | required |
+| `width_m` | m | Full width at each station. | required |
+| `height_m` | m | Full height at each station. | required |
+| `z_center_m` | m | Vertical offset of the section centre at each station. | 0 |
+| `position_m` | m | Origin of the local axes [x, y, z] in the geometry axes. | [0, 0, 0] |
+| `roll_deg` | deg | Roll, positive right side down. | 0 |
+| `pitch_deg` | deg | Pitch, positive nose up. | 0 |
+| `yaw_deg` | deg | Yaw, positive nose right. | 0 |
+| `mirror_y` | - | `true` reflects the body across the plane y = 0. | `false` |
+| `separation_x_m` | m | Last local station of the load integral. | tail |
+| `profile` | - | `linear` (the dimensions change linearly between the stations) or `spheroid`. | `linear` |
+
+`x_m`, `width_m`, `height_m` and `z_center_m` have the same number of
+values. A width and a height of 0 at the first and the last station close
+the body. A `spheroid` has three stations: a tip, the circular section at
+half the length, and a tip. The body turns about the origin of its local
+axes: first yaw, then pitch, then roll, each about the geometry axes.
+
+The reference values of the coefficients are `S_ref_m2` [m^2], `b_ref_m` [m]
+and `c_ref_m` [m] in `[geometry]`. Without them they come from the main
+wing. `ref_point_m` [m] is the moment reference point of the results without
+a `moment_point`.
+
+Example of a wing with a fuselage (illustrative values, not real data). It
+replaces the `[geometry]` table of the block below. This part has no `toml`
+info string, because a case file holds exactly one such block.
+
+```text
+[geometry]
+ref_point_m = [0.25, 0.0, 0.0]
+
+[[geometry.surfaces]]
+name = "wing"
+span_m = 6.0
+chord_m = 1.0
+
+[[geometry.bodies]]
+name = "fuselage"
+x_m = [0.0, 1.0, 3.0, 4.5]
+width_m = [0.0, 0.6, 0.6, 0.0]
+height_m = [0.0, 0.7, 0.7, 0.0]
+position_m = [-1.5, 0.0, 0.0]
+pitch_deg = 1.0
+```
+
+## The case
 
 ```toml
 [identity]
