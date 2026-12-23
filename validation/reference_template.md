@@ -26,7 +26,9 @@ Rules:
   a coordinate file or the coordinates as text. `airfoil` is a table with the
   section data, for example `alpha_L0_deg` and `cd0`. The solver `panel3d`
   reads only `shape`. Without it, this solver uses NACA 0012, and the report
-  names the surface. Give `shape` for each cambered surface.
+  names the surface. Give `shape` for each cambered surface. This solver has
+  no profile drag here, also with `cd0`: `CD` is `CDi`, and the report marks
+  the value.
 - `conditions`: `mach`, `reynolds`, `beta_deg` (degrees), `h_m` (optional
   height in metres), `corrections` (write `none stated` when the source
   states none).
@@ -153,9 +155,6 @@ pitch_deg = 1.0
 | `vlm`, `linear`, `nonlinear` | The total loads without the loads of the bodies. They include the lift that the wing carries over a body, and the wash of the bodies on an exposed tail. `CD` and `CDi` are the drag of the result, because a body adds no drag. | The slender-body loads of all bodies in the free stream (Munk moment with Multhopp's section weighting), without the upwash of the wing. In ground effect they include the first image. They have no `CD` and no `CDi`. |
 | `panel3d` | The surface pressure loads of all lifting surfaces in the presence of the bodies. No `CD` and no `CDi`: the near-field pressure drag of a part does not compare with the drag of the result. | The surface pressure loads of all bodies in the presence of the other parts. No `CD` and no `CDi`. A surface that touches a body is not supported. |
 | `fourier` | Not with bodies. | Not with bodies. |
-
-The drag of `panel3d` has no profile drag here, also when the case gives `cd0`:
-`CD` is `CDi`, and the report marks the value.
 
 Without bodies, `surfaces` is the total. The report shows a component that the
 solver does not give as "refused", with the reason. The 3D panel solver has
