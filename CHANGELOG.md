@@ -892,6 +892,13 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Ventorum-2D: a case setup outside a solver
+  (`ventorum.panel2d.viscous.prepare_case`) no longer changes the last bits
+  of a later free-air solve of the same section in the same process. The
+  setup factorized the inviscid matrix with all BLAS threads and left the
+  factors in the cache that the solvers use, and the solvers factorize on
+  one thread. The factorization of this cache now always uses one BLAS
+  thread. The results of the solvers do not change.
 - `validation/benchmark_suite.py` measures the Fourier solver again. The
   solver refused the benchmark wing, whose quarter-chord line is swept, and
   the script hid the error behind nan in each Fourier column. The Fourier
