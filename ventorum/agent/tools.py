@@ -6062,7 +6062,7 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
         choices per size class (``"kernels"``), the thread and batch settings
         (``"single"``, ``"batch"``) and the tuning time
         (``"tuning_seconds"``). When saved, ``"profile_path"`` gives only
-        the file name.
+        the file name. When the system refuses the file, the summary says so.
     """
     q = boolean(quick, "quick")
     s = boolean(save, "save")
@@ -6092,13 +6092,15 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
     settings = profile.get("settings", {})
     kernels = settings.get("kernels", {})
     seconds = profile.get("tuning_seconds")
+    saved = s and profile.get("saved", True)
+    refused = "" if saved or not s else " The system refused the profile file, so later solves do not use these settings."
     out: dict[str, Any] = {
         "status": "success",
         "executive_summary": (
             f"[Ventorum RESULT] Tuned this machine in {fmt(seconds, '.1f')} s "
-            f"(quick={q}, saved={s}): kernel backends per size class for "
+            f"(quick={q}, saved={saved}): kernel backends per size class for "
             f"{', '.join(sorted(kernels))}. Tuning changes the speed. With float32, the GPU results agree with "
-            "the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative."
+            f"the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative.{refused}"
         ),
         "kernels": kernels,
         "single": settings.get("single", {}),
@@ -6107,7 +6109,7 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
         "quick": bool(profile.get("quick", q)),
         "limits": profile.get("measurements", {}).get("limits", {"threads": cap, "no_gpu": cpu_only}),
     }
-    if s:
+    if saved:
         from ventorum.hardware.profile import profile_path
 
         out["profile_path"] = profile_path().name

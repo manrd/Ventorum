@@ -1935,7 +1935,9 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True, *
     -------
     dict
         The profile (schema, version, fingerprint, hardware, settings and
-        the raw measurements).
+        the raw measurements). When the system refuses the profile file, a
+        warning gives the reason and the dict also has the key ``"saved"``
+        with the value False.
 
     Raises
     ------
@@ -1994,8 +1996,13 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True, *
         profile = _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, par, vt, warnings, no_gpu)
     if save:
         path = prof.save_profile(profile)
-        _forget_replaced_parity_entries(profile)
-        say(f"Profile saved: {path} ({profile['tuning_seconds']} s)")
+        if path is None:
+            # Without the new profile, the older parity records of the files still apply.
+            profile["saved"] = False
+            say("The profile is not saved.")
+        else:
+            _forget_replaced_parity_entries(profile)
+            say(f"Profile saved: {path} ({profile['tuning_seconds']} s)")
     return profile
 
 

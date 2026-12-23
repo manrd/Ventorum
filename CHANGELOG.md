@@ -1255,6 +1255,17 @@ a minor version can change a public interface.
   valid. A former run with Tenuon stored its polars under this same key. If
   you ran the 2D solver with Tenuon before this change, clear the cache once:
   `ventorum.aero.polar_cache.PolarCache().clear()`.
+- Machine profile: when the system refuses the file (a folder that denies new
+  files, a full disk, a folder that cannot be made), the tuner now gives one
+  warning after one attempt and returns the measured profile with the entry
+  `saved` set to `False`. The former profile stays. `ventorum-tune` then ends
+  with exit code 1, and the agent tool says that the profile is not saved.
+  Before, the run lost its measurements: the writer tried new file names
+  practically without end on Windows, or gave an error.
+  `ventorum.hardware.profile.save_profile` returns `None` for a refused write.
+  The profile, the record file of the Tenuon parity checks and the disk cache
+  of the section polars now use one writer. Its temporary file has a shorter
+  name, so on Windows the path of the configuration folder can be longer.
 - Disk cache of the section polars: when an entry cannot be written (a
   folder that denies new files, a full disk) or when the cache folder cannot
   be made, the solve now gives a warning after one attempt and returns the
