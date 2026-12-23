@@ -7,6 +7,14 @@ GPU, the ``"auto"`` device would send large solves to the GPU pipelines
 float32 level. Every test therefore runs with the CPU device, except the
 tests marked ``gpu``, which select the device themselves.
 
+The tests also must not depend on their order. A process-wide setting that a
+test leaves changed (a forced kernel backend, the device, the precision, a
+cache limit) would change the code path of each later test. The fixture
+``_keep_process_settings`` compares these settings before and after each test.
+A test that leaves one changed fails, and the fixture restores the setting.
+The fixture ``_forget_probe_answers`` removes the answers of the machine
+checks that a test with a fake GPU or a fake package left in the process.
+
 The tests also must not depend on the tuner profile of the machine
 (:mod:`ventorum.hardware.profile`): the profile selects kernel backends,
 thread counts and GPU thresholds. For the full test session,
@@ -207,6 +215,69 @@ def _cpu_device_for_cpu_tests(request):
         yield
     finally:
         gpu.set_device(old)
+
+
+#: Process-wide settings of the package: module, variable and start value. Each one has a setter:
+#: ``set_kernel_backend`` (CPU and GPU), ``set_vjp_backend``, ``set_device``, ``set_precision``,
+#: ``set_cache_limit`` and ``set_enabled``. The start value stands for a module that is not loaded.
+_PROCESS_SETTINGS = (
+    ("ventorum.aero.vortex", "_kernel_backend", os.environ.get("VENTORUM_KERNEL", "auto").lower()),
+    ("ventorum.sensitivity.kernels", "_forced", None),
+    ("ventorum.gpu", "_device", "auto"),
+    ("ventorum.gpu", "_precision", "auto"),
+    ("ventorum.gpu", "_kernels", "auto"),
+    ("ventorum.gpu.memory", "_limit", None),
+    ("ventorum.panel2d.kernels_tenuon", "_ENABLED", None),
+)
+
+
+def _process_settings() -> list:
+    """Return the raw value of each process-wide setting, in the order of ``_PROCESS_SETTINGS``."""
+    return [getattr(sys.modules[module], name) if module in sys.modules else start
+            for module, name, start in _PROCESS_SETTINGS]
+
+
+@pytest.fixture(autouse=True)
+def _keep_process_settings(_cpu_device_for_cpu_tests):
+    """Fail a test that leaves a process-wide setting of the package changed, and restore the setting.
+
+    Save and restore the raw variable. ``vortex.get_kernel_backend()`` gives the resolved backend: to
+    set its result at the end of a test forces that backend for each later test.
+    """
+    before = _process_settings()
+    yield
+    changed = []
+    for (module, name, _), old, new in zip(_PROCESS_SETTINGS, before, _process_settings()):
+        if new != old:
+            setattr(sys.modules[module], name, old)
+            changed.append(f"{module}.{name} was {old!r} before the test and {new!r} after it")
+    if changed:
+        pytest.fail("The test left a process-wide setting changed: " + "; ".join(changed), pytrace=False)
+
+
+#: Kept answers of machine checks that follow from other checks: module, variable and start value. The
+#: package keeps each one for the life of the process, because a machine does not change.
+_PROBE_ANSWERS = (
+    ("ventorum.gpu.tenuon_support", "_tenuon_status", None),
+    ("ventorum.gpu.tenuon_support", "_tenuon_meta", {}),
+    ("ventorum.sensitivity.kernels", "_warp_state", None),
+)
+
+
+@pytest.fixture(autouse=True)
+def _forget_probe_answers():
+    """Put the kept answers of the machine checks back after each test.
+
+    A test that fakes the GPU, NVIDIA Warp or Tenuon can be the first one that asks such a check. The
+    answer of the fake machine then stayed in the process: the later tests skipped, or they used a
+    kernel set that this machine does not have. A later test asks the check again when it needs it.
+    """
+    before = [getattr(sys.modules[module], name) if module in sys.modules else start
+              for module, name, start in _PROBE_ANSWERS]
+    yield
+    for (module, name, _), old in zip(_PROBE_ANSWERS, before):
+        if module in sys.modules:
+            setattr(sys.modules[module], name, old)
 
 
 @pytest.fixture

@@ -7,7 +7,8 @@ import pytest
 
 import ventorum as vt
 import ventorum.agent.tools as agent_tools
-from ventorum.aero.vortex import get_kernel_backend, set_kernel_backend
+from ventorum.aero import vortex
+from ventorum.aero.vortex import set_kernel_backend
 from ventorum.core.errors import GroundStrikeError
 from ventorum.solvers.trimming import _automatic_ground_n_chord
 
@@ -15,7 +16,9 @@ from ventorum.solvers.trimming import _automatic_ground_n_chord
 @pytest.fixture(autouse=True)
 def numpy_backend():
     """Use the reference kernels for exact comparisons."""
-    old = get_kernel_backend()
+    # Save the raw setting ("auto" when not forced): get_kernel_backend() gives the
+    # resolved backend, and restoring that would force it for every later test.
+    old = vortex._kernel_backend
     set_kernel_backend("numpy")
     yield
     set_kernel_backend(old)
