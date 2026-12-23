@@ -272,6 +272,14 @@ a minor version can change a public interface.
   lowest rating of the solved cases for the vortex lattice, and `"UNRELIABLE"`
   for a lifting line. It is None (JSON null) without a margin. No coefficient
   and no other rating changes.
+- The lattice solvers give a mesh warning, which is also a trust note without
+  a penalty, when the strips of two joined surfaces differ in width by more
+  than a factor of 4 at their common edge. The automatic spacing makes such a
+  joint at each tip that joins another surface: with the default settings, a
+  rectangular wing in three parts has about 4 % less lift than the same wing
+  as one surface, and the trust score gave no note. The theory manual explains
+  the error, and the user manual says how to set the strips. Results do not
+  change.
 - The adjoint gradients of the V1 viscous coupling (`gradients` with
   `coupling="v1"`) also cover a vortex lattice with fixed control points
   (`VLMSettings(fixed_control_points=True)`), for each section lift slope.
