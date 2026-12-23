@@ -6,6 +6,8 @@ precision or a cache limit forced changes the code path of each later test in
 the process. Regression: one fixture restored the resolved kernel backend
 instead of the setting. Each later test file then ran with the forced Cython
 backend, and the tests of the batched sweep kernels failed in some file orders.
+In the same way, several test files left the resolved precision forced, and a
+tuner test failed after them.
 
 ``_forget_probe_answers``: a test with a fake machine must not leave the
 answer of a machine check. Regression: a test of a machine without a GPU left
@@ -35,12 +37,16 @@ from ventorum.gpu import memory, tenuon_support
 from ventorum.panel2d import kernels_tenuon
 from ventorum.sensitivity import kernels
 
+RESOLVED = {
+    "kernel_backend": lambda: vortex.set_kernel_backend(vortex.get_kernel_backend()),
+    "precision": lambda: gpu.set_precision(gpu.get_precision()),
+    "cache_limit": lambda: memory.set_cache_limit(memory.get_cache_limit()),
+}
 SETTERS = {
     "kernel_backend": lambda: vortex.set_kernel_backend("numpy"),
-    "resolved_backend": lambda: vortex.set_kernel_backend(vortex.get_kernel_backend()),
     "vjp_backend": lambda: kernels.set_vjp_backend("numpy"),
     "device": lambda: gpu.set_device("auto"),
-    "precision": lambda: gpu.set_precision("float32"),
+    "precision": lambda: gpu.set_precision("float64"),
     "gpu_kernels": lambda: setattr(gpu, "_kernels", "torch"),
     "cache_limit": lambda: memory.set_cache_limit(1024),
     "panel2d_tenuon": lambda: kernels_tenuon.set_enabled(False),
@@ -50,6 +56,12 @@ SETTERS = {
 @pytest.mark.parametrize("name", list(SETTERS))
 def test_leaves_a_setting_changed(name):
     SETTERS[name]()
+
+
+@pytest.mark.parametrize("name", list(RESOLVED))
+def test_leaves_the_resolved_value(name):
+    test_the_next_test_has_the_start_values()
+    RESOLVED[name]()
 
 
 def test_the_next_test_has_the_start_values():
@@ -94,11 +106,11 @@ def test_no_test_changes_the_start_of_the_next_one(tmp_path):
     proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rE", "-p", "no:cacheprovider", str(tmp_path)],
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300, check=False)
     out = proc.stdout + proc.stderr
-    assert "12 passed" in out and "8 errors" in out, out
+    assert "14 passed" in out and "7 errors" in out, out
     for name, change in (("vortex._kernel_backend", "'auto' before the test and 'numpy' after it"),
                          ("kernels._forced", "None before the test and 'numpy' after it"),
                          ("gpu._device", "'cpu' before the test and 'auto' after it"),
-                         ("gpu._precision", "'auto' before the test and 'float32' after it"),
+                         ("gpu._precision", "'auto' before the test and 'float64' after it"),
                          ("gpu._kernels", "'auto' before the test and 'torch' after it"),
                          ("memory._limit", "None before the test and 1024 after it"),
                          ("kernels_tenuon._ENABLED", "None before the test and False after it")):
