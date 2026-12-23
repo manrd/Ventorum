@@ -515,3 +515,103 @@ def test_gpu_analysis_of_a_wing_on_a_body_matches_the_cpu(half, precision, tol):
         np.testing.assert_allclose(_numbers(a), _numbers(b), rtol=0.0, atol=50.0 * tol)
         assert a.totals.CL == pytest.approx(b.totals.CL, abs=tol)
         assert a.totals.CDi == pytest.approx(b.totals.CDi, abs=tol)
+
+
+# --------------------------------------------------------------------------
+# Acceptance table of the analysis (validation/panel3d_wing_body.py --analysis)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["STRAIGHT", "CYLINDER", "SWEPT"])
+def test_acceptance_values_of_the_analysis_are_those_of_the_direct_solve(name, monkeypatch):
+    """The script takes the loads from the analysis on the same mesh, also when a body is above the panel cap."""
+    from validation import panel3d_wing_body as script
+    from ventorum.solvers import panel3d as factory
+
+    monkeypatch.setattr(factory, "PANEL3D_BODY_PANEL_CAP", 100)
+    shape, calls = getattr(script, name), []
+    analyze = script.analyze
+    monkeypatch.setattr(script, "analyze", lambda ac, **options: calls.append(len(ac.bodies)) or analyze(ac, **options))
+    row = script.measure(2, 0.2, shape=shape, analysis=True)
+    # Five angles of attack for the configuration and for the joined exposed wing.
+    assert sorted(calls) == [0] * 5 + [1] * 5
+    assert factory.PANEL3D_BODY_PANEL_CAP == 100 and row["n_body_alone"] > 100
+    direct = script.measure(2, 0.2, shape=shape)
+    assert row.pop("analysis") is True and direct.pop("analysis") is False
+    assert set(row) == set(direct)
+    for key, value in row.items():
+        if key in ("shape", "spacing", "edges"):
+            assert value == direct[key]
+        else:
+            np.testing.assert_allclose(value, direct[key], rtol=1e-8, atol=1e-11, err_msg=key)
+    # The strip sum of the script agrees with the Trefftz drag, also with a swept trailing edge.
+    assert max(abs(v) for v in row["strip_sum"]) < 1e-12
+
+
+def test_default_counts_of_the_script_are_those_of_a_default_analysis(monkeypatch):
+    """The mesh name "default" gives no panel count to the analysis, and the mesh is the one of the script."""
+    from validation import panel3d_wing_body as script
+
+    seen = []
+
+    def stop(aircraft, *, condition, settings):
+        seen.append(settings)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(script, "analyze", stop)
+    with pytest.raises(KeyboardInterrupt):
+        script.measure(script.DEFAULT, 0.2, shape=script.SWEPT, analysis=True)
+    default = SolverSettings(solver_type="panel3d")
+    for field in ("n_panels", "n_chord", "spacing", "chord_spacing", "panel_body_n_rings", "panel_body_n_circ"):
+        assert getattr(seen[0], field) == getattr(default, field)
+
+
+def _script_rows(script, **changes) -> list[dict]:
+    """Return made-up rows of the two shapes at levels 4 and 6 and of the swept wing at the default counts."""
+    from test_panel3d_junction import _made_up_row
+
+    rows = [_made_up_row(level, tau) | {"shape": shape.name, "analysis": True, "n_body_alone": 400 * level}
+            for shape in script.ANALYSIS_SHAPES.values() for level in (4, 6) for tau in (0.1, 1.0 / 6.0, 0.2)]
+    rows += [_made_up_row(4, tau) | {"shape": script.SWEPT.name, "analysis": True, "level": script.DEFAULT,
+                                     "n_body_alone": 1280} for tau in (0.1, 1.0 / 6.0, 0.2)]
+    for index, change in changes.items():
+        rows[int(index[1:])].update(change)
+    return rows
+
+
+def test_a_failure_of_one_shape_or_of_the_default_counts_fails_the_table_of_the_analysis(monkeypatch, tmp_path, capsys):
+    """The table marks the value above its limit, and the exit code is 1."""
+    import json
+
+    from validation import panel3d_wing_body as script
+
+    monkeypatch.setattr(script, "measure", None)
+    arguments = ["--analysis", "--levels", "4", "6", "--data"]
+    for number, (changes, text) in enumerate((
+        ({}, None),
+        # Row 7 is level 6 of the second shape, and row 14 is the default mesh at a ratio of 0.2.
+        ({"r7": {"jump_aft": 0.02}}, "| 0.5 % | 2 % (over) | 1.5 % | FAIL |"),
+        ({"r14": {"jump_aft": 0.02}}, "| 2.00 % | 2.00 % | +0.000 / +0.000 | FAIL |"),
+        ({"r14": {"near": [0.79] * 4}}, "| 2.00 % | 0.50 % | -0.210 / -0.210 | FAIL |"),
+    )):
+        file = tmp_path / f"{number}.json"
+        file.write_text(json.dumps(_script_rows(script, **changes)))
+        assert script.main([*arguments, str(file)]) == int(text is not None)
+        out = capsys.readouterr().out
+        assert ("Every measured check passes." in out) == (text is None)
+        assert out.count("FAIL") == int(text is not None) and (text is None or text in out)
+    assert "at the levels 4 and 6. " in out
+    assert "at level 6 of the straight wing on a spheroid and at level 6 of the straight wing on a cylinder" in out
+    # A default count has no check of the body moment: the range of the table is for a straight wing.
+    assert {c["item"] for c in script.default_checks(_script_rows(script)[-1])} == {"2a", "2b", "6a"}
+
+
+def test_table_of_the_analysis_refuses_an_incomplete_or_a_refused_case(capsys):
+    """The script writes the page only from the whole table, and it has no ratio that the analysis refuses."""
+    from validation import panel3d_wing_body as script
+
+    for arguments, text in ((["--write", "--levels", "3", "4"], "--write needs the default levels"),
+                            (["--write", "--taus", "0.1"], "--write needs the default levels"),
+                            (["--analysis", "--taus", "0.3"], "accepts the ratios 0.1, 1/6, 0.2 only")):
+        with pytest.raises(SystemExit):
+            script.main(arguments)
+        assert text in capsys.readouterr().err

@@ -4,6 +4,8 @@ Run from the repository root::
 
     python validation/panel3d_wing_body.py                     # acceptance table (levels 3, 4 and 6)
     python validation/panel3d_wing_body.py --levels 3 4 6 8    # with a finer level for the extrapolation
+    python validation/panel3d_wing_body.py --analysis          # the table through ventorum.analyze, on two bodies
+    python validation/panel3d_wing_body.py --write             # the same, and write the tables of the theory page
     python validation/panel3d_wing_body.py --growth-table      # effect of the ring grading of the body
     python validation/panel3d_wing_body.py --root-strip-table  # effect of the width of the root strip of the wing
 
@@ -15,6 +17,16 @@ chordwise panels per side and 3 k spanwise panels per exposed half wing, so
 every direction has the same refinement ratio. The table of the root strip also
 has a swept and tapered wing, and the panel counts of a default analysis (many
 spanwise panels beside a coarser body).
+
+The first table solves the mesh directly with ``PanelSolver``, also at the ratio
+0.3 that an analysis refuses. The option ``--analysis`` takes each load of the
+configuration and of the joined exposed wing from the result of
+``ventorum.analyze``. It has the ratios that the analysis accepts, a second body
+that is not symmetric fore and aft (a cylinder with an elliptic nose and a longer
+elliptic tail, with the wing ahead of the middle of the body), and a swept wing at
+the default panel counts. The caps of the analysis on the body panels and on all
+panels limit its time and memory. The script raises them for its own solves,
+because the finest level is above the body cap, and the table names these levels.
 
 References and checks
 ---------------------
@@ -45,7 +57,9 @@ References and checks
   Procedure for estimation and reporting of uncertainty due to discretization
   in CFD applications, Journal of Fluids Engineering 130, 078001.
 
-The script computes all numbers on each run; none are typed here. It returns
+The script computes all numbers on each run; none are typed here. With
+``--write`` it writes its tables to ``docs/_panel3d_wing_body.inc``. Do not type
+them into a document by hand. It returns
 exit code 1 when a check of the acceptance table fails. A check without data
 in the chosen levels and ratios gives "not measured".
 """
@@ -53,18 +67,22 @@ in the chosen levels and ratios gives "not measured".
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import math
 import sys
+from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 
 import numpy as np
 
+from ventorum import analyze
 from ventorum.airfoil import airfoil
 from ventorum.bodies import SlenderBody
 from ventorum.bodies.aerodynamics import interference_factors
-from ventorum.core.datatypes import FlightCondition, LiftingSurface, SolverSettings, WingSection
+from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
 from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS, mesh_body
 from ventorum.panel3d.junction import JUNCTION_RING_GROWTH, _build_wing_body, _mirror_wing_body
 from ventorum.panel3d.mesh import mesh_lifting_surface
@@ -76,7 +94,7 @@ from ventorum.panel3d.post import (
 )
 from ventorum.panel3d.solver import PanelSolver
 from ventorum.panel3d.wake import BODY_TRACE_POINTS
-from ventorum.solvers.panel3d import _DEFAULT_N_CHORD
+from ventorum.solvers import panel3d as factory
 
 LENGTH, RADIUS, C_REF = 8.0, 0.5, 1.0
 X_REF = 0.5 * LENGTH
@@ -84,6 +102,8 @@ S_REF = 6.0
 SPEED, DENSITY = 30.0, 1.225
 WAKE_LENGTH = 50.0
 TAUS = {"0.1": 0.1, "1/6": 1.0 / 6.0, "0.2": 0.2, "0.3": 0.3}
+#: Ratios of the table of the analysis: ``ventorum.analyze`` refuses a larger body.
+ANALYSIS_TAUS = ("0.1", "1/6", "0.2")
 ALPHAS = (0.0, 2.0, 4.0, 6.0, 8.0)
 #: Default levels: two working levels and one finer level for the convergence.
 LEVELS = (3, 4, 6)
@@ -91,6 +111,8 @@ LEVELS = (3, 4, 6)
 DEFAULT = "default"
 #: Leading edge [m] of the wing that gives the ring stations of the body alone in the check of its lift.
 X_LE_AHEAD = 2.0
+#: Include file of the theory page (written by --write).
+INCLUDE = Path(__file__).resolve().parents[1] / "docs" / "_panel3d_wing_body.inc"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -107,6 +129,9 @@ class Shape:
         Tip chord over the chord in the plane y = 0 [-].
     sweep : float
         Sweep of the leading edge [deg].
+    nose, tail : float
+        Lengths of the elliptic nose and of the elliptic tail of a cylinder
+        [m]. Zero for both gives a spheroid.
     """
 
     name: str
@@ -114,11 +139,19 @@ class Shape:
     chord: float = 1.0
     taper: float = 1.0
     sweep: float = 0.0
+    nose: float = 0.0
+    tail: float = 0.0
 
     def body(self) -> SlenderBody:
-        """Return the spheroid body [m]."""
-        return SlenderBody(name="Body", x=[0.0, 0.5 * LENGTH, LENGTH], width=[0.0, 2.0 * RADIUS, 0.0],
-                           height=[0.0, 2.0 * RADIUS, 0.0], profile="spheroid")
+        """Return the body, a spheroid or a cylinder with an elliptic nose and tail [m]."""
+        if self.nose == 0.0 and self.tail == 0.0:
+            return SlenderBody(name="Body", x=[0.0, 0.5 * LENGTH, LENGTH], width=[0.0, 2.0 * RADIUS, 0.0],
+                               height=[0.0, 2.0 * RADIUS, 0.0], profile="spheroid")
+        angle = 0.5 * np.pi * np.arange(25) / 24.0
+        end, radius = 1.0 - np.cos(angle), RADIUS * np.sin(angle)
+        diameter = 2.0 * np.concatenate([radius, radius[::-1]])
+        return SlenderBody(name="Body", x=np.concatenate([self.nose * end, LENGTH - self.tail * end[::-1]]),
+                           width=diameter, height=diameter, profile="linear")
 
     def wing(self, semi_span: float, inboard: float = 0.0) -> LiftingSurface:
         """Return the wing with its semi-span [m], or its part outboard of y = *inboard* [m] joined at y = 0."""
@@ -136,12 +169,17 @@ class Shape:
 
 STRAIGHT = Shape("straight wing", 3.5)
 SWEPT = Shape("swept wing", 3.0, taper=0.5, sweep=30.0)
+CYLINDER = Shape("straight wing on a cylinder", 3.0, nose=1.0, tail=3.0)
+#: Shapes of the whole acceptance table of the analysis. The range of the check 8b holds for a straight wing.
+ANALYSIS_SHAPES = {"straight wing on a spheroid": STRAIGHT, "straight wing on a cylinder": CYLINDER}
+#: Checks of the table that the default panel counts must pass on the swept wing.
+DEFAULT_CHECKS = ("2a", "2b", "6a")
 
 
 def counts(mesh: int | str) -> dict:
     """Return the panel counts of a mesh level, or those of a default analysis for the name ``DEFAULT`` [-]."""
     if mesh == DEFAULT:
-        return dict(n_rings=BODY_N_RINGS, n_circ=BODY_N_CIRC, n_chord=_DEFAULT_N_CHORD,
+        return dict(n_rings=BODY_N_RINGS, n_circ=BODY_N_CIRC, n_chord=factory._DEFAULT_N_CHORD,
                     n_span=SolverSettings().n_panels)
     return dict(n_rings=8 * mesh, n_circ=8 * mesh, n_chord=4 * mesh, n_span=3 * mesh)
 
@@ -226,7 +264,11 @@ def strip_sum(mesh, strength) -> tuple[float, float]:
     the sum of the strengths times the strip widths over the speed and the
     reference area.
     """
-    edge = np.unique(np.asarray(mesh.nodes)[np.unique(mesh.wake_edges[:, 2:]), 1])
+    nodes = np.asarray(mesh.nodes)[np.unique(mesh.wake_edges[:, 2:])]
+    nodes = nodes[np.argsort(nodes[:, 1])]
+    edge = nodes[:, 1]
+    # The length of a strip is that of its trailing edge, also with sweep.
+    shortest = np.linalg.norm(np.diff(nodes, axis=0), axis=1)
     width, gamma = np.diff(edge), np.asarray(strength, dtype=float)
     point, length, owner = edge[:-1] + np.asarray(mesh.wake_cp_frac) * width, width, np.arange(gamma.size)
     if mesh.cut_edges is not None:
@@ -236,7 +278,7 @@ def strip_sum(mesh, strength) -> tuple[float, float]:
         owner = np.append(np.zeros(x.size, dtype=int), owner)
     # The two halves have equal strength on the plane of symmetry: no vortex there.
     jump = np.append(gamma[1:], 0.0) - gamma
-    core = TREFFTZ_CORE_FRACTION * np.minimum(width, np.append(width[1:], np.inf))
+    core = TREFFTZ_CORE_FRACTION * np.minimum(shortest, np.append(shortest[1:], np.inf))
     right, left = point[:, None] - edge[1:], point[:, None] + edge[1:]
     wash = np.sum(jump * (right / (right**2 + core**2) - left / (left**2 + core**2)), axis=1) / (2.0 * np.pi)
     drag = 2.0 * float(np.sum(gamma[owner] * wash * length)) / (SPEED**2 * S_REF)
@@ -253,8 +295,58 @@ def balance_ratio(solver, result) -> float:
     return float(result.CD_pressure / (result.CDi_trefftz * math.cos(alpha) - (far - near) * math.sin(alpha)))
 
 
+@contextlib.contextmanager
+def _raised_panel_caps() -> Iterator[None]:
+    """Raise the two panel caps of the analysis inside the ``with`` block. They limit its time and memory."""
+    names = ("PANEL3D_BODY_PANEL_CAP", "PANEL3D_TOTAL_PANEL_CAP")
+    saved = {name: getattr(factory, name) for name in names}
+    try:
+        for name in names:
+            setattr(factory, name, 10**6)
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(factory, name, value)
+
+
+def _analysis_results(level: int | str, wing: LiftingSurface, bodies: list[SlenderBody], semi_span: float,
+                      spacing: str | None, wake_length: float, mesh) -> tuple[list, list]:
+    """Return the panel results and the component loads of ``ventorum.analyze`` at each angle of attack.
+
+    The lift, the pitching moment and the two drags of each panel result are
+    those of the totals of the analysis. The mesh name ``DEFAULT`` leaves
+    every panel count to the analysis.
+
+    Raises
+    ------
+    RuntimeError
+        If the mesh of the analysis is not *mesh*, the mesh of the other
+        checks of the table.
+    """
+    n = counts(level)
+    own = {} if level == DEFAULT else dict(n_panels=n["n_span"], n_chord=n["n_chord"], panel_body_n_rings=n["n_rings"],
+                                           panel_body_n_circ=n["n_circ"])
+    if spacing is not None:
+        own["spacing"] = spacing
+    settings = SolverSettings(solver_type="panel3d", panel_backend="numba", panel_wake_length=wake_length, **own)
+    aircraft = Aircraft(name="Configuration", surfaces=[wing], bodies=bodies, S_ref=S_REF, b_ref=2.0 * semi_span,
+                        c_ref=C_REF, ref_point=np.array([X_REF, 0.0, 0.0]))
+    results, loads = [], []
+    for condition in conditions():
+        with _raised_panel_caps():
+            result = analyze(aircraft, condition=condition, settings=settings)
+        nodes, totals = result.details["mesh"].nodes, result.totals
+        if nodes.shape != mesh.nodes.shape or not np.allclose(nodes, mesh.nodes, rtol=0.0, atol=1e-12):
+            raise RuntimeError("The analysis solves another mesh than the one of the structural checks.")
+        results.append(dataclasses.replace(result.details["panel_result"], CL=totals.CL, Cm=totals.Cm,
+                                           CDi_trefftz=totals.CDi, CD_pressure=totals.CDi_nearfield))
+        # A wing alone has no list of component loads.
+        loads.append(result.details.get("component_loads"))
+    return results, loads
+
+
 def measure(level: int | str, tau: float, *, shape: Shape = STRAIGHT, spacing: str | None = None,
-            growth: float = JUNCTION_RING_GROWTH, wake_length: float = WAKE_LENGTH) -> dict:
+            growth: float = JUNCTION_RING_GROWTH, wake_length: float = WAKE_LENGTH, analysis: bool = False) -> dict:
     """Solve the configuration, the joined exposed wing and the body alone on one mesh level.
 
     The joined wing has the automatic spanwise spacing of a wing alone. For a
@@ -274,6 +366,11 @@ def measure(level: int | str, tau: float, *, shape: Shape = STRAIGHT, spacing: s
         Largest ratio of two neighbour ring steps of the body [-].
     wake_length : float
         Wake length [m].
+    analysis : bool
+        True takes the results of the configuration and of the joined exposed
+        wing from ``ventorum.analyze``. It needs the ring growth
+        ``JUNCTION_RING_GROWTH``. The body alone, which has the ring stations
+        of the configuration, always has a direct solve.
 
     Returns
     -------
@@ -287,12 +384,18 @@ def measure(level: int | str, tau: float, *, shape: Shape = STRAIGHT, spacing: s
     half, info = _build_wing_body(shape.wing(semi), coords, shape.body(), n["n_chord"], n["n_span"], "cosine", spacing,
                                   n["n_rings"], n["n_circ"], "cosine", growth)
     conds = conditions()
+    names, kinds = ["Wing", "Body"], ["surface", "body"]
     solver = _solver(half, semi, wake_length)
-    results = solver.solve_conditions(conds)
     side = semi * float(info["eta_e"][0])
     joined = _solver(mesh_lifting_surface(shape.wing(semi, side), coords, n_chord=n["n_chord"], n_span=n["n_span"],
                                           half=True), semi - side, wake_length)
-    joined_results = joined.solve_conditions(conds)
+    if analysis:
+        results, loads = _analysis_results(level, shape.wing(semi), [shape.body()], semi, spacing, wake_length, half)
+        joined_results, _ = _analysis_results(level, shape.wing(semi, side), [], semi - side, None, wake_length,
+                                              joined.mesh)
+    else:
+        results, joined_results = solver.solve_conditions(conds), joined.solve_conditions(conds)
+        loads = [_component_loads(solver, r, names, kinds, X_REF) for r in results]
     alone = _solver(mesh_body(shape.body(), n_circ=n["n_circ"], half=True, _stations=info["stations"]), semi,
                     wake_length)
     alone_results = alone.solve_conditions(conds)
@@ -305,11 +408,13 @@ def measure(level: int | str, tau: float, *, shape: Shape = STRAIGHT, spacing: s
     cl = np.array([r.CL for r in results])
     cm = np.array([r.Cm for r in results])
     cl_joined = np.array([r.CL for r in joined_results])
-    names, kinds = ["Wing", "Body"], ["surface", "body"]
-    x_qc = shape.x_le + 0.25 * shape.chord
-    parts = [_component_loads(solver, r, names, kinds, x_qc) for r in results]
-    alone_cm = [_component_loads(alone, r, ["Body"], ["body"], x_qc)[0].Cm for r in alone_results]
     pressure = 0.5 * DENSITY * SPEED**2 * S_REF
+    body = [part[1] for part in loads]
+    # The moment of the body about the root quarter chord, less that of the body alone on the same ring stations.
+    arm = X_REF - (shape.x_le + 0.25 * shape.chord)
+    body_cm = [part.Cm - arm * part.force[2] / (pressure * C_REF)
+               for with_wing, r in zip(body, alone_results)
+               for part in (with_wing, _component_loads(alone, r, ["Body"], ["body"], X_REF)[0])]
     k_wing, k_body = interference_factors(tau)
     root = (half.strip == 0) & (half.component == 0)
     jump = side_line_jump(solver, results[ALPHAS.index(4.0)])
@@ -319,6 +424,7 @@ def measure(level: int | str, tau: float, *, shape: Shape = STRAIGHT, spacing: s
     lifting = slice(1, None)
     return {
         "level": level, "tau": tau, "shape": shape.name, "spacing": spacing or "automatic", "growth": growth,
+        "analysis": analysis, "n_body_alone": 2 * len(mesh_body(shape.body(), n["n_rings"], n["n_circ"], half=True).panels),
         "n_panels": 2 * len(half.panels), "root_strip": float((info["eta_e"][1] - info["eta_e"][0]) * semi),
         "root_strip_ratio": float((info["eta_e"][1] - info["eta_e"][0]) * semi / (2.0 * math.pi * side / n["n_circ"])),
         "n_body_panels": 2 * int(np.sum(half.component == 1)), "n_rings": len(info["stations"]),
@@ -338,17 +444,17 @@ def measure(level: int | str, tau: float, *, shape: Shape = STRAIGHT, spacing: s
         "deviation": float(np.max(np.abs(cl - slope * alpha)) / cl[4]),
         "pnk": k_wing + k_body,
         "pnk_error": [float(a / b / (k_wing + k_body) - 1.0) for a, b in zip(cl[lifting], cl_joined[lifting])],
-        "body_share": [float(p[1].CL / b / k_body) for p, b in zip(parts[1:], cl_joined[lifting])],
+        "body_share": [float(p.CL / b / k_body) for p, b in zip(body[1:], cl_joined[lifting])],
         "near": [float(r.CD_pressure / r.CDi_trefftz) for r in results[1:]],
         "near_joined": [float(r.CD_pressure / r.CDi_trefftz) for r in joined_results[1:]],
         "balance": [balance_ratio(solver, r) for r in results[1:]],
         "balance_joined": [balance_ratio(joined, r) for r in joined_results[1:]],
         "CDi": [float(r.CDi_trefftz) for r in results],
-        "body_axial": [float(p[1].force[0] / pressure / r.CDi_trefftz) for p, r in zip(parts[1:], results[1:])],
+        "body_axial": [float(p.force[0] / pressure / r.CDi_trefftz) for p, r in zip(body[1:], results[1:])],
         "strip_sum": [float(strip_sum(half, r.mu_w)[0] / r.CDi_trefftz - 1.0) for r in results[1:]],
         "CL_alpha": float(np.polyfit(alpha, cl, 1)[0]),
         "x_np": float(X_REF - C_REF * np.polyfit(cl, cm, 1)[0]),
-        "body_moment": float(np.polyfit(alpha, [p[1].Cm for p in parts], 1)[0] - np.polyfit(alpha, alone_cm, 1)[0]),
+        "body_moment": float(np.polyfit(alpha, body_cm[::2], 1)[0] - np.polyfit(alpha, body_cm[1::2], 1)[0]),
         "alone_CL": float(lift),
     }
 
@@ -486,10 +592,111 @@ def acceptance_table(rows: list[dict]) -> str:
     result = {True: "pass", False: "FAIL", None: "not measured"}
     for c in acceptance(rows):
         unit = f" {c['unit']}" if c["unit"] else ""
-        value = f"{c['value']:.3g}{unit}" if isinstance(c["value"], float) else f"{c['value']}{unit}"
-        lines.append(f"| {c['item']} | {c['check']} | {'-' if c['ok'] is None else value} | {c['limit']}{unit} | "
-                     f"{result[c['ok']]} |")
+        lines.append(f"| {c['item']} | {c['check']} | {_value_text(c)} | {c['limit']}{unit} | {result[c['ok']]} |")
     return "\n".join(lines)
+
+
+def _value_text(check: dict) -> str:
+    """Return the worst value of a check with its unit, or a dash without data."""
+    if check["ok"] is None:
+        return "-"
+    value = f"{check['value']:.3g}" if isinstance(check["value"], float) else str(check["value"])
+    return f"{value} {check['unit']}".rstrip()
+
+
+def analysis_table(groups: list[tuple[str, list[dict]]]) -> str:
+    """Return one acceptance table of several shapes as Markdown, with one column of worst values per shape.
+
+    *groups* holds the name and the rows of each shape. The result of a check
+    is "FAIL" when it fails for one shape, and a value above the limit has
+    the mark (over).
+    """
+    lines = [f"| # | Check | {' | '.join(name for name, _ in groups)} | Limit | Result |",
+             f"| --- | --- | {' | '.join('---:' for _ in groups)} | ---: | --- |"]
+    for checks in zip(*(acceptance(rows) for _, rows in groups)):
+        unit = f" {checks[0]['unit']}" if checks[0]["unit"] else ""
+        values = [_value_text(c) + (" (over)" if c["ok"] is False else "") for c in checks]
+        measured = [c["ok"] for c in checks if c["ok"] is not None]
+        result = "not measured" if not measured else "pass" if all(measured) else "FAIL"
+        lines.append(f"| {checks[0]['item']} | {checks[0]['check'].split(' (range')[0]} | {' | '.join(values)} "
+                     f"| {checks[0]['limit']}{unit} | {result} |")
+    return "\n".join(lines)
+
+
+def default_checks(row: dict) -> list[dict]:
+    """Return the checks ``DEFAULT_CHECKS`` of one case at the default counts, with the limits of the acceptance table.
+
+    The default body mesh is the one of level 4, and the default wing mesh is
+    finer than that of level 4.
+    """
+    return [c for c in acceptance([row | {"level": 4}]) if c["item"] in DEFAULT_CHECKS]
+
+
+def default_table(rows: list[dict]) -> str:
+    """Return the checks of the default counts as Markdown."""
+    at4, at8 = ALPHAS.index(4.0) - 1, ALPHAS.index(8.0) - 1
+    limits = {c["item"]: f"{c['limit']} {c['unit']}".strip() for c in default_checks(rows[0])}
+    lines = [
+        f"| Wing | r/s | Panels | Jump at the first panel, limit {limits['2a']} | Jump beyond one chord, limit "
+        f"{limits['2b']} | Near-field over Trefftz drag minus the joined wing at 4 / 8 deg, limit {limits['6a']} "
+        "| Result |", "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for r in rows:
+        gap = [r["near"][i] - r["near_joined"][i] for i in (at4, at8)]
+        ok = all(c["ok"] for c in default_checks(r))
+        lines.append(f"| {r['shape']} | {_name(r['tau'])} | {r['n_panels']} | {100 * r['jump_first']:.2f} % "
+                     f"| {100 * r['jump_aft']:.2f} % | {gap[0]:+.3f} / {gap[1]:+.3f} | {'pass' if ok else 'FAIL'} |")
+    return "\n".join(lines)
+
+
+def _group_rows(rows: list[dict]) -> tuple[list[tuple[str, list[dict]]], list[dict]]:
+    """Return the rows of each shape of the acceptance table of the analysis, and the rows of the default counts."""
+    groups = [(title, [r for r in rows if r["shape"] == shape.name and r["level"] != DEFAULT])
+              for title, shape in ANALYSIS_SHAPES.items()]
+    return groups, [r for r in rows if r["level"] == DEFAULT]
+
+
+def analysis_failures(rows: list[dict]) -> int:
+    """Return the number of failed checks of the analysis, over both shapes and the default counts [-]."""
+    groups, default = _group_rows(rows)
+    checks = [c for _, group in groups for c in acceptance(group)] + [c for r in default for c in default_checks(r)]
+    return sum(c["ok"] is False for c in checks)
+
+
+def _levels_text(levels) -> str:
+    """Return "level 6" or "levels 3, 4 and 6" for the levels."""
+    names = [str(level) for level in sorted(levels)]
+    return f"level {names[0]}" if len(names) == 1 else f"levels {', '.join(names[:-1])} and {names[-1]}"
+
+
+def _cap_text(rows: list[dict]) -> str:
+    """Return the sentences on the levels whose body mesh is above the body cap of the analysis."""
+    cap = factory.PANEL3D_BODY_PANEL_CAP
+    above = [(title, {r["level"] for r in group if r["n_body_alone"] > cap}) for title, group in _group_rows(rows)[0]]
+    parts = [f"{_levels_text(levels)} of the {title}" for title, levels in above if levels]
+    if not parts:
+        return ""
+    return (f" The body alone has more panels than the body cap of an analysis ({cap} panels) at "
+            f"{' and at '.join(parts)}. The script raises this cap for its own solves.")
+
+
+def include_text(rows: list[dict], day: str) -> str:
+    """Return the text of the include file of the theory page from the rows of the analysis."""
+    groups, default = _group_rows(rows)
+    levels = _levels_text({r["level"] for _, group in groups for r in group})
+    failed = analysis_failures(rows)
+    result = "Every measured check passes." if not failed else f"{failed} checks fail."
+    parts = {
+        "wing-body-acceptance": (
+            f"Measured on {day} with `ventorum.analyze` at the {levels}. {result}"
+            f"{_cap_text(rows)}\n\n{analysis_table(groups)}"),
+        "wing-body-default": default_table(default),
+        "wing-body-convergence": "\n\n".join(f"{name[0].upper()}{name[1:]}:\n\n{convergence_table(group)}"
+                                             for name, group in groups),
+    }
+    blocks = ["<!-- Generated by validation/panel3d_wing_body.py. -->"]
+    blocks += [f"<!-- {key}:start -->\n{body}\n<!-- {key}:end -->" for key, body in parts.items()]
+    return "\n\n".join(blocks) + "\n"
 
 
 def case_table(rows: list[dict]) -> str:
@@ -607,11 +814,33 @@ def _shift_lines(rows: list[dict]) -> list[str]:
     return lines
 
 
+def _solved(cases: list[tuple], analysis: bool, data: Path | None) -> list[dict]:
+    """Return the rows of the cases (shape, level, ratio name). Finished rows come from the JSON file *data*."""
+    rows = json.loads(data.read_text()) if data and data.exists() else []
+    found = {(r.get("analysis", False), r.get("shape", STRAIGHT.name), r["level"], round(r["tau"], 9)): r for r in rows}
+    out = []
+    for shape, level, name in cases:
+        key = (analysis, shape.name, level, round(TAUS[name], 9))
+        if key not in found:
+            found[key] = measure(level, TAUS[name], shape=shape, analysis=analysis)
+            rows.append(found[key])
+            print(f"{shape.name}, level {level}, r/s {name}: {rows[-1]['n_panels']} panels solved", file=sys.stderr,
+                  flush=True)
+            if data:
+                data.write_text(json.dumps(rows, indent=1))
+        out.append(found[key])
+    return out
+
+
 def main(argv=None) -> int:
     """Run the measurement, print the tables and return the exit code."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--levels", type=int, nargs="+", default=list(LEVELS), help="mesh levels k")
-    parser.add_argument("--taus", nargs="+", default=list(TAUS), choices=list(TAUS), help="body radius over semi-span")
+    parser.add_argument("--taus", nargs="+", choices=list(TAUS), help="body radius over semi-span")
+    parser.add_argument("--analysis", action="store_true",
+                        help="take the loads from ventorum.analyze, on two bodies and at the default counts")
+    parser.add_argument("--write", action="store_true",
+                        help="the same as --analysis, and write docs/_panel3d_wing_body.inc")
     parser.add_argument("--growth-table", action="store_true", help="measure the ring grading only")
     parser.add_argument("--root-strip-table", action="store_true", help="measure the root strip of the wing only")
     parser.add_argument("--data", type=Path, help="JSON file with finished cases: read, extended and written")
@@ -620,17 +849,22 @@ def main(argv=None) -> int:
         text, _ = growth_table() if args.growth_table else root_strip_table()
         print(text)
         return 0
-    rows = json.loads(args.data.read_text()) if args.data and args.data.exists() else []
-    done = {(r["level"], round(r["tau"], 9)) for r in rows}
-    for level in args.levels:
-        for name in args.taus:
-            if (level, round(TAUS[name], 9)) in done:
-                continue
-            rows.append(measure(level, TAUS[name]))
-            print(f"level {level}, r/s {name}: {rows[-1]['n_panels']} panels solved", file=sys.stderr, flush=True)
-            if args.data:
-                args.data.write_text(json.dumps(rows, indent=1))
-    chosen = [r for r in rows if r["level"] in args.levels and _name(r["tau"]) in args.taus]
+    if args.analysis or args.write:
+        taus = args.taus or list(ANALYSIS_TAUS)
+        if not set(taus) <= set(ANALYSIS_TAUS):
+            parser.error(f"ventorum.analyze accepts the ratios {', '.join(ANALYSIS_TAUS)} only.")
+        if args.write and (set(args.levels) != set(LEVELS) or set(taus) != set(ANALYSIS_TAUS)):
+            parser.error("--write needs the default levels and all ratios of the analysis.")
+        cases = [(shape, level, name) for shape in ANALYSIS_SHAPES.values() for level in args.levels for name in taus]
+        rows = _solved(cases + [(SWEPT, DEFAULT, name) for name in taus], True, args.data)
+        groups, default = _group_rows(rows)
+        for name, group in groups:
+            print(f"## {name}", case_table(group), additional_table(group), sep="\n\n", end="\n\n")
+        print(include_text(rows, date.today().isoformat()), "## default panel counts", case_table(default), sep="\n\n")
+        if args.write:
+            INCLUDE.write_text(include_text(rows, date.today().isoformat()), encoding="utf-8", newline="\n")
+        return int(analysis_failures(rows) > 0)
+    chosen = _solved([(STRAIGHT, level, name) for level in args.levels for name in args.taus or TAUS], False, args.data)
     print(case_table(chosen), convergence_table(chosen), acceptance_table(chosen), additional_table(chosen),
           sep="\n\n")
     return int(any(c["ok"] is False for c in acceptance(chosen)))
