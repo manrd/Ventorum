@@ -198,7 +198,7 @@ def test_only_held_strips_of_an_attached_wing_are_an_exception(converged, post, 
 @pytest.mark.parametrize(("outside", "width", "surfaces", "kept"), [
     ([0, 1, 1, 1], [6, 1, 2, 2], [slice(0, 4)], True),                 # three of four strips on 5/11 of the span
     ([0, 0, 0, 1], [1, 1, 1, 4], [slice(0, 4)], False),                # one of four strips on 4/7 of the span
-    ([0, 1, 1, 1, 1], [0.3, 0.1, 0.05, 0.05, 0.1], [slice(0, 5)], True),  # one half of the span, with round-off
+    ([0, 1, 1], [0.3, 0.1, 0.2], [slice(0, 3)], True),                 # one half of the span: 0.4999999999999999
     ([0, 0, 1, 1], [1, 1, 1, 1], [slice(0, 2), slice(2, 4)], False),   # all strips of the second surface
     ([1, 1, 1, 0, 0, 1], [1] * 6, [slice(0, 2), slice(2, 6)], True),   # the first surface has no strip above the limit
 ])
@@ -268,8 +268,8 @@ def test_the_verdict_for_a_short_table_does_not_depend_on_the_strip_count(model,
     (_cut(_flat_plate(), 4.0, 180.0), 8.0, False),      # the only zero of this table is in reverse flow
     (_cut(_flat_plate(), -180.0, -4.0), -8.0, False),
     (_cut(_flat_plate(), -180.0, -4.0), -30.0, True),
-    (_stalling(0.0), 20.0, True),                       # a constant lift past the maximum
-    (_stalling(0.0), 11.0, False),
+    (_plateau(20.0), 15.0, True),                       # a constant lift past the maximum
+    (_plateau(20.0), 7.0, False),
     (LinearAirfoil(), 70.0, False),                     # no table: the slope decides
 ])
 def test_a_strip_is_past_the_stall_when_the_lift_falls_before_its_angle(polar, angle, past):

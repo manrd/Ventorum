@@ -2865,7 +2865,7 @@ def _past_lift_peak(polars: Sequence[Any], alpha_v: np.ndarray, m: np.ndarray, a
             continue
         alpha, cl = table
         zero = float(alpha0[j])
-        # Go to the zero lift of the polar next to the section angle. A table without it starts or ends there.
+        # Start at the zero lift of the polar next to the section angle, or at the table end on that side.
         if np.interp(zero, alpha, cl) > 0.0:
             points = np.flatnonzero((alpha < zero) & (cl <= 0.0))
             start = alpha[points[-1]] if points.size else alpha[0]
