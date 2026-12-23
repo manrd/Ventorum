@@ -1652,8 +1652,8 @@ def _llt_section_slopes(
     in the lifting-line equations (method of images, Katz and Plotkin
     2001). Per unit circulation, the image gives the normal velocity ``K``
     [1/m] at the section point of the solver (the three-quarter chord or
-    the quarter chord). For a wing of infinite span, the equation of a
-    strip is ``(2 / (a0 c) - K) Gamma = V (alpha - alpha_L0)``, so the
+    the quarter chord). For an unswept wing of infinite span, the equation
+    of a strip is ``(2 / (a0 c) - K) Gamma = V (alpha - alpha_L0)``, so the
     slope is ``a0 / (1 - a0 c K / 2)`` and the zero-lift angle does not
     change. A polar that holds the ground height replaces this lift. It
     does not add to it.

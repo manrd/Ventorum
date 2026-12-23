@@ -2763,7 +2763,7 @@ def gradients(
         live polar source that supports ground effect refuses ``"h"``. In
         ground effect such a height-reading polar also refuses ``"alpha"`` and
         ``"reference"``: the ground-plane normal rotates with alpha and its
-        offset moves with the reference point, so the VLM strip section images
+        offset moves with the reference point, so the strip section images
         and the polar read height change with those inputs, and the adjoint
         freezes that dependence in this stage. With a nonzero bank angle the
         ground normal also rotates with beta, so ``"beta"`` is refused too; at

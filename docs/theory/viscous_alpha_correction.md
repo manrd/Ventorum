@@ -136,10 +136,10 @@ The lifting line has one bound vortex per strip, at the quarter chord. Its secti
 $x_P$ [m] behind the bound vortex: $x_P = c_j/2$ with `section_point="weissinger"` and $x_P = 0$ with
 `section_point="quarter_chord"` (see [](numerical_lifting_line.md)).
 
-**What the lifting line holds.** Take a wing of infinite span with the same circulation $\Gamma$ [m^2/s] on all strips.
-The trailing vortices then have no effect, and the bound vortex and its image are straight lines of infinite length. In
-free air, the velocity correction of the section point takes out the velocity of the bound vortex. Near the ground, the
-velocity of its image stays in the equation. The linear lifting line gives for each strip
+**What the lifting line holds.** Take an unswept wing of infinite span without sideslip, with the same circulation
+$\Gamma$ [m^2/s] on all strips. The trailing vortices then have no effect, and the bound vortex and its image are straight
+lines of infinite length. In free air, the velocity correction of the section point takes out the velocity of the bound
+vortex. Near the ground, the velocity of its image stays in the equation. The linear lifting line gives for each strip
 
 $$\left(\frac{2}{a_0 c_j} - K_j\right)\Gamma = V_\infty\left(\alpha - \alpha_{L0}\right).$$
 
@@ -162,14 +162,17 @@ velocity at the three-quarter chord gives the lift (E. Pistolesi, 1937, see [](v
 **What the polar adds.** A polar with the ground height holds the lift of the section with its own images. This is the
 lift of the same strip on the wing of infinite span. The polar must therefore replace the line
 $a_j(\alpha - \alpha_{L0})$. With the free-air slope $a_0$ in the section relation, the velocity $K_j\Gamma$ stays in the
-effective angle, and the polar adds the same effect again. The lift of a long wing near the ground is then too high by the
-factor $1 + 1/(16H^2)$ at small angles. With $a_j$, a strip of a very long wing has the lift of the polar at its geometric
-angle, for each polar and for both section points. The small-angle form of the linear equation is the only difference, as
-in free air. This condition extends the rule of Cayon et al. (2023) for free air (see [](numerical_lifting_line.md)) to
-the image: subtract the two-dimensional velocity that the polar already has.
+effective angle, and the polar adds the same effect again. The lift of a long, unswept wing near the ground is then too
+high by the factor $1 + 1/(16H^2)$ at small angles. With $a_j$, a strip of a very long, unswept wing has the lift of the
+polar at its geometric angle, for each polar and for both section points. The small-angle form of the linear equation is
+the only difference, as in free air. This condition extends the rule of Cayon et al. (2023) for free air (see
+[](numerical_lifting_line.md)) to the image: subtract the two-dimensional velocity that the polar already has.
 
 The rest of the image velocity stays in the effective angle. It comes from the finite length of the bound image and from
 the images of the trailing vortices. This is the 3D ground effect, and the polar does not hold it.
+
+On a swept wing the relation holds the image that the polar has, thus the 2D image. The effect of the sweep on the image
+stays in the effective angle, and the strip follows simple sweep theory.
 
 **Ideal ground polar.** The polar of a thin flat plate in inviscid flow has no viscous effect. The coupled result is then
 close to the inviscid result of the same model, but it is not the same. One vortex with its image and a plate with its
