@@ -37,7 +37,7 @@ def _tenuon_selected() -> bool:
     """Return True when the manual Tenuon kernel backend selection is active."""
     from ventorum.aero import vortex as _vortex
 
-    if _vortex._kernel_backend != "tenuon":
+    if _vortex._backend_setting() != "tenuon":
         return False
     from ventorum.utils import tenuon as _tp
 

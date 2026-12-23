@@ -185,6 +185,37 @@ def test_tuner_remeasures_and_returns_the_new_record(gpu_doubles, monkeypatch):
     assert meas["tenuon_record"]["parity"] == "ok"
 
 
+def test_tuner_uses_its_new_record_and_not_an_older_one_in_memory(config_dir, monkeypatch):
+    """An older failed check of this process does not keep Tenuon out of a tuner run whose check passes, and v.v."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = {"version": "0.7.0", "gpu": "Test GPU", "capabilities": _record()["capabilities"]}
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(gpu, "_status", (True, None))
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    monkeypatch.setattr(gpu, "tenuon_available", lambda: (True, None))
+    monkeypatch.setattr(gpu, "_kernels", "auto")
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    monkeypatch.setattr(gpu, "_precision", "auto")
+    monkeypatch.setattr(ts, "tenuon_metadata", lambda: dict(meta))
+    monkeypatch.setattr(ts, "tenuon_capabilities", lambda: dict(meta["capabilities"]))
+    seconds = {"warp": 1.0, "torch": 2.0, "tenuon": 0.5}
+    monkeypatch.setattr(tuner, "_time_warm", lambda fn, reps, warm=0.5: seconds[gpu.kernel_backend("lattice")])
+    for older, newer in ((False, True), (True, False)):
+        # A check of this process that was recorded before the tuner run (without a profile: the parity file and memory).
+        tenuon_parity.record_tenuon_parity(_report(older))
+        assert gpu._tenuon_record_state()[0] == ("ok" if older else "failed")
+        monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", lambda ok=newer, **kwargs: _report(ok))
+        choice, meas = tuner._measure_kernel_backend(True, [].append)
+        assert choice == {"float32": "warp", "float64": "tenuon" if newer else "warp"}
+        assert ("tenuon" in meas["seconds"]["float64"]) is newer
+        assert meas["tenuon_record"]["parity"] == ("ok" if newer else "failed")
+        # The record of the tuner run is the newest one of this process, also when the run saves no profile.
+        assert gpu._tenuon_record_state()[0] == ("ok" if newer else "failed")
+        assert (gpu._kernels, gpu._device, gpu._precision) == ("auto", "cpu", "auto")
+
+
 @pytest.mark.parametrize("error", [RuntimeError("CUDA error: out of memory"), ValueError("bad shape")])
 def test_tuner_tenuon_timing_error_skips_the_candidate(gpu_doubles, monkeypatch, error):
     """An error inside a Tenuon timing call drops Tenuon and keeps the incumbent backend."""
@@ -361,6 +392,187 @@ def test_tuner_stores_the_tenuon_record_in_the_profile(monkeypatch, tmp_path):
     prof.reset_profile_cache()
     assert prof.tuned_setting("gpu", "tenuon") == record
     prof.reset_profile_cache()
+
+
+@pytest.fixture
+def short_tuner(monkeypatch, config_dir):
+    """Run ``tune_machine`` without a measurement: the CPU steps, the GPU cost model and the timers are doubles.
+
+    The kernel choices, the parity records and the settings of the process are real. The dict ``seen`` holds the
+    kernel settings that the later GPU step and the solves of the CPU steps find.
+    """
+    import itertools
+    from types import SimpleNamespace
+
+    import ventorum as vt
+    from ventorum.aero import vortex
+    from ventorum.hardware import detector
+    from ventorum.utils import parallel as par
+    from ventorum.utils import tenuon_parity as cpu_parity
+
+    seen = {"gpu": [], "cpu": []}
+    monkeypatch.setattr(par, "cpu_cores", lambda: 1)
+    monkeypatch.setattr(par, "estimate_panels", lambda *args: 160)
+    monkeypatch.setattr(detector, "scan_hardware", lambda **kw: SimpleNamespace(
+        fingerprint="test-fingerprint", public_dict=lambda: {}))
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 2**32)
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=itertools.count().__next__))
+    monkeypatch.setattr(tuner, "_measure_plans", lambda *a, **kw: None)
+    monkeypatch.setattr(tuner, "_measure_batch_threads", lambda *a: (None, {}))
+    monkeypatch.setattr(tuner, "_measure_panel3d", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_measure_chunks", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_gpu_info", lambda: {})
+    monkeypatch.setattr(tuner, "_grad_available", lambda: False)
+    monkeypatch.setattr(tuner, "_torch_device", lambda: None)
+    monkeypatch.setattr(tuner, "_cython_threads", lambda: None)
+
+    def measure_kernels(*args, **kwargs):
+        return {kernel: "numpy" for kernel in vortex.KERNELS}, {"tenuon": tuner._tenuon_gate()["reason"]}
+
+    def solve(ac, alpha_deg, settings):
+        # A solve asks for the backend of each kernel, as the real solvers do.
+        seen["cpu"].append({vortex.kernel_backend_for(kernel) for kernel in vortex.KERNELS})
+        return alpha_deg
+
+    def measure_gpu(*args, **kwargs):
+        seen["gpu"].append({family: gpu.kernel_backend(family) for family in ("lattice", "panel3d")})
+        return {"available": True, "precision": gpu.get_precision()}, {}
+
+    monkeypatch.setattr(tuner, "_measure_kernels", measure_kernels)
+    monkeypatch.setattr(vt, "analyze", solve)
+    monkeypatch.setattr(vt, "analyze_sweep", lambda ac, alphas, settings, n_jobs: n_jobs)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: (fn(), 1.0)[1])
+    monkeypatch.setattr(tuner, "_measure_gpu", measure_gpu)
+    monkeypatch.setattr(gpu, "_status", (True, None))
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    for name, value in (("_device", "auto"), ("_precision", "auto"), ("_kernels", "auto")):
+        monkeypatch.setattr(gpu, name, value)
+    monkeypatch.setattr(vortex, "_kernel_backend", "auto")
+    seconds = {"warp": 1.0, "torch": 2.0, "tenuon": 0.5}
+    monkeypatch.setattr(tuner, "_time_warm", lambda fn, reps, warm=0.5: seconds[gpu.kernel_backend("lattice")])
+    cpu_parity.reset_cache()
+    tuner.reset_tenuon_gate()
+    yield seen
+    tuner.reset_tenuon_gate()
+    cpu_parity.reset_cache()
+
+
+@pytest.mark.parametrize("case", ["absent", "saved_failure", "check_fails", "check_cannot_run", "usable"])
+def test_tune_machine_runs_with_a_manual_gpu_tenuon_selection(short_tuner, monkeypatch, case):
+    """The refusal of a GPU Tenuon selection sends the user to the tuner, so it must run; no setting changes."""
+    from ventorum.gpu import tenuon_parity
+
+    meta = {"version": "0.7.0", "gpu": "Test GPU", "capabilities": _record()["capabilities"]}
+    available = (False, "Tenuon is not installed (optional package 'tenuon').") if case == "absent" else (True, None)
+    monkeypatch.setattr(gpu, "tenuon_available", lambda: available)
+    monkeypatch.setattr(ts, "tenuon_available", lambda: available)
+    monkeypatch.setattr(ts, "tenuon_metadata", lambda: dict(meta))
+    monkeypatch.setattr(ts, "tenuon_capabilities", lambda: dict(meta["capabilities"]))
+
+    def check(**kwargs):
+        if case == "check_cannot_run":
+            raise RuntimeError("Not enough free GPU memory for the Tenuon parity check: 0.10 GiB free.")
+        return _report(case != "check_fails")
+
+    monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", check)
+    if case == "saved_failure":
+        tenuon_parity.record_tenuon_parity(_report(False))
+    # The start value of VENTORUM_GPU_KERNELS=tenuon.
+    monkeypatch.setattr(gpu, "_kernels", "tenuon")
+    if case not in ("usable", "check_fails"):
+        with pytest.raises((ValueError, RuntimeError)):
+            gpu.kernel_backend("lattice")
+    data = tuner.tune_machine(quick=True, save=True, verbose=False)
+    tuned = {"float32": "warp", "float64": "tenuon" if case in ("saved_failure", "usable") else "warp"}
+    assert data["settings"]["gpu"]["kernels"] == tuned
+    assert prof.read_profile()["settings"]["gpu"]["kernels"] == tuned
+    # The later GPU steps run with the choice of the tuner at the default precision, not with the manual selection.
+    assert short_tuner["gpu"] == [{"lattice": "warp", "panel3d": "warp"}]
+    assert (gpu._kernels, gpu._precision, gpu._device) == ("tenuon", "auto", "auto")
+    if case in ("saved_failure", "usable"):
+        # The new record of the profile makes the selection usable, also in this process.
+        assert gpu.kernel_backend("lattice") == "tenuon"
+    else:
+        with pytest.raises((ValueError, RuntimeError)):
+            gpu.kernel_backend("lattice")
+
+
+def test_tune_machine_restores_the_settings_after_an_error(short_tuner, monkeypatch):
+    """An error or a keyboard interrupt in a step gives back the kernels, the precision and the device by assignment."""
+    from ventorum.aero import vortex
+
+    monkeypatch.setattr(gpu, "tenuon_available", lambda: (False, "Tenuon is not installed."))
+    monkeypatch.setattr(gpu, "_kernels", "tenuon")
+    monkeypatch.setattr(gpu, "_precision", "float64")
+    monkeypatch.setattr(vortex, "_kernel_backend", "tenuon")
+
+    def stopped(*args, **kwargs):
+        gpu.set_precision("float32")
+        assert gpu._kernels == vortex._kernel_backend == "auto"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tuner, "_measure_gpu", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        tuner.tune_machine(quick=True, save=True, verbose=False)
+    assert (gpu._kernels, gpu._precision, gpu._device) == ("tenuon", "float64", "auto")
+    assert vortex._kernel_backend == "tenuon"
+    assert prof.read_profile() is None
+
+
+def test_tune_machine_runs_with_a_refused_cpu_tenuon_selection(short_tuner, monkeypatch):
+    """VENTORUM_KERNEL=tenuon with a failed CPU parity check does not stop the tuner; the setting is the same after it."""
+    from ventorum.aero import vortex
+    from ventorum.utils import tenuon as probe
+    from ventorum.utils import tenuon_parity as cpu_parity
+
+    monkeypatch.setattr(probe, "_result", probe.ProbeResult(ok=True, version="0.7.0", backends=("cpu",), capability_key="build"))
+    monkeypatch.setattr(cpu_parity, "_CHECKS", {name: (lambda: 1.0) for name in cpu_parity._CHECKS})
+    monkeypatch.setattr(gpu, "tenuon_available", lambda: (False, "Tenuon is not installed."))
+    # The start value of VENTORUM_KERNEL=tenuon: its first use runs the check, which fails.
+    monkeypatch.setattr(vortex, "_kernel_backend", "tenuon")
+    with pytest.raises(ValueError, match="parity check failed"):
+        vortex.kernel_backend_for("tensor")
+    data = tuner.tune_machine(quick=True, save=True, verbose=False)
+    assert data["settings"]["tenuon"]["parity_ok"] is False
+    assert data["settings"]["kernels"]["small"] == {kernel: "numpy" for kernel in vortex.KERNELS}
+    # The solves of the thread steps ran with the kernel choices of the tuner.
+    assert short_tuner["cpu"] and all(backends == {"numpy"} for backends in short_tuner["cpu"])
+    assert vortex._kernel_backend == "tenuon"
+    with pytest.raises(ValueError, match="parity check failed.*in the machine profile"):
+        vortex.kernel_backend_for("tensor")
+
+
+def test_kernel_step_restores_a_setting_that_cannot_run(short_tuner, monkeypatch):
+    """The kernel step alone also gives back every setting: Tenuon that is refused and a Warp build that cannot run."""
+    from ventorum.gpu import tenuon_parity
+
+    capabilities = _record()["capabilities"]
+    monkeypatch.setattr(gpu, "tenuon_available", lambda: (True, None))
+    monkeypatch.setattr(ts, "tenuon_metadata", lambda: {"version": "0.7.0", "gpu": "Test GPU", "capabilities": capabilities})
+    monkeypatch.setattr(ts, "tenuon_capabilities", lambda: dict(capabilities))
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    for kernels, warp, ok in (("tenuon", True, False), ("warp", False, True)):
+        monkeypatch.setattr(gpu, "warp_available", lambda warp=warp: warp)
+        monkeypatch.setattr(gpu, "_check_warp", lambda warp=warp: (warp, None if warp else "NVIDIA Warp cannot run (test)."))
+        monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", lambda ok=ok, **kwargs: _report(ok))
+        monkeypatch.setattr(gpu, "_kernels", kernels)
+        choice, _ = tuner._measure_kernel_backend(True, [].append)
+        assert choice == {"float32": "warp" if warp else "torch", "float64": "tenuon" if ok else "warp"}
+        assert (gpu._kernels, gpu._precision, gpu._device) == (kernels, "float32", "auto")
+
+
+def test_tune_machine_with_a_gpu_request_and_no_gpu_saves_its_profile(short_tuner, monkeypatch):
+    """VENTORUM_DEVICE=gpu on a machine without a usable GPU: the run ends, saves and keeps the setting."""
+    monkeypatch.setattr(gpu, "_status", (False, "PyTorch finds no GPU (CUDA or ROCm)."))
+    monkeypatch.setattr(gpu, "tenuon_available", lambda: (False, "Tenuon is not installed."))
+    monkeypatch.setattr(tuner, "_measure_gpu", lambda *a, **kw: ({"available": False}, {}))
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    with pytest.raises(ValueError, match="cannot run"):
+        gpu.set_device("gpu")
+    data = tuner.tune_machine(quick=True, save=True, verbose=False)
+    assert data["settings"]["gpu"]["available"] is False
+    assert prof.read_profile() is not None and gpu._device == "gpu"
 
 
 def test_tuner_grad_vjp_tie_keeps_the_gpu_incumbent(monkeypatch):

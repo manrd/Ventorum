@@ -222,6 +222,11 @@ a minor version can change a public interface.
 
 ### Documentation
 
+- The statement about the float32 results of the GPU comes from a script now
+  (`validation/gpu_float32_difference.py`) and names the cases that it was
+  measured on. It replaces "1e-7 to 1e-6 for small lattices", which was not
+  exact. The other pages, the tuner and the agent tool give the tolerance of
+  the GPU tests and point to the statement in the GPU guide.
 - Explain how to set up the Windows compiler, including Visual Studio 2026 Build Tools.
 - Show how to check both compiled kernel modules in `ventorum.aero` after installation.
 - Document the main-wing root height, the ground-strike check without a bank search, the geometries that the 3D panel method refuses, its body-fixed free-air wake, the first-call compile time and the restart after a re-tune.
@@ -301,16 +306,18 @@ a minor version can change a public interface.
   machine. The tuner can choose Tenuon for the lattice kernels, the VJP
   kernels and the CPU kernels of the 3D panel solver; on the GPU only at
   float64, where its lattice and VJP kernels run. The GPU 3D panel path, the
-  2D panel kernels and the body kernels use Tenuon only after a manual
-  selection. A manual selection that cannot run refuses the GPU solves with
+  2D panel kernels, the body kernels and every dense LU on the GPU use Tenuon
+  only after a manual selection; a tuned Tenuon choice keeps the LU of
+  PyTorch. A manual selection that cannot run refuses the GPU solves with
   the reason; `gpu.info()` and the machine tool of the agents then give it in
   the key `kernels_reason`. Without Tenuon, or with Tenuon not selected, no
   result changes.
 - The dispatch records name Tenuon where it ran. In a GPU lattice solve,
-  `dense_solve` is `"tenuon"` when Tenuon `DenseLU` solved a system (the
-  Newton steps of the nonlinear lifting line and large float32 systems). In
-  a GPU 3D panel solve, `kernel_backend` is `"tenuon"`, and `solve` is
-  `"tenuon"` or, for float64 systems of 256 rows or more, `"tenuon_mixed"`: a
+  `dense_solve` is `"tenuon"` when Tenuon `DenseLU` solved a system (after a
+  manual selection: the Newton steps of the nonlinear lifting line and large
+  float32 systems), and `"torch"` with a tuned Tenuon choice. In a GPU 3D
+  panel solve, `kernel_backend` is `"tenuon"`, and `solve` is `"tenuon"` or,
+  for float64 systems of 256 rows or more, `"tenuon_mixed"`: a
   float32 factor with refinement in float64, with the keys
   `refinement_steps` and `refinement_fallback`. The device note of a GPU
   panel time march names the Tenuon dense solver. `bodies` is `"tenuon"` when
@@ -685,8 +692,9 @@ a minor version can change a public interface.
   profile applies to both precisions (`tenuon` to float64 only).
 - Every float64 case of the GPU Tenuon parity check has the tolerance 1e-12
   (it was 1e-11), and the check covers every Tenuon operator of the GPU
-  paths. The GPU check suite has version 2, so a GPU parity record of
-  version 1 is stale.
+  paths, also the float32 output of every matrix of the 3D panel path
+  (tolerance 2e-7). The GPU check suite has version 2, so a GPU parity record
+  of version 1 is stale.
 - Without an active machine profile, the CPU and GPU Tenuon parity records
   are stored in `tenuon_parity.json` in the Ventorum configuration folder
   instead of memory only or a new minimal machine profile. A missing
@@ -715,6 +723,21 @@ a minor version can change a public interface.
   `tenuon_parity.json`. The first GPU selection with autotuning disabled
   thus runs the GPU parity check once (about 10 s) when the file has no
   matching record.
+- The last Tenuon parity check of a process decides in that process, for the
+  CPU and for the GPU kernels. Before, a matching record of the machine
+  profile came before a newer record in memory: when the profile could not
+  be written, a failed new check did not stop Tenuon, and a passed one did
+  not clear a failed record. A write of one record no longer loses a newer
+  record of the other backend.
+- `ventorum.gpu.check_tenuon_parity(families=...)` with some families only
+  no longer replaces a complete parity record when it passes. Before, the
+  incomplete record counted as failed and refused Tenuon. A partial check
+  that fails is recorded and stops Tenuon.
+- The GPU Tenuon parity check runs on the GPU of the lattice pipelines
+  (`cuda:0`), and its record names this GPU, also when another CUDA device is
+  current in PyTorch. Before, it ran on the current device. A check on
+  another device (`device="cuda:1"`) gives a report and no record. The
+  report has the new key `device`.
 - The Tenuon parity records also hold the date of the check (UTC, key
   `date`). A refusal from a saved failed record now gives this date, says
   that no new check ran, names the place of the record (the file, the
@@ -958,6 +981,29 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- `ventorum-tune` runs also while a manual Tenuon selection is refused (the
+  setting or `VENTORUM_KERNEL=tenuon` or `VENTORUM_GPU_KERNELS=tenuon`, with
+  Tenuon absent or after a failed parity check). Before, the tuner stopped
+  with the refusal, whose text sends the user to the tuner. A manual Tenuon
+  selection does not apply during a tuner run. The kernel settings, the GPU
+  precision and the device are the same after the run as before it, also
+  after an error. With `VENTORUM_DEVICE=gpu` on a machine without a usable
+  GPU, the tuner no longer loses its profile at the end of the run.
+- On Windows, a process no longer misses the machine profile when another
+  process replaces the file in the same moment (a tuner run, or the write of
+  a Tenuon parity record). Windows refuses the read for a few milliseconds.
+  The process then used the built-in defaults until its end. The reader now
+  tries again for less than 0.1 s. The reader of `tenuon_parity.json` does the
+  same.
+- The first use of the CPU and GPU Tenuon kernels from parallel threads no
+  longer refuses one of them. While another thread imported PyTorch, the
+  capability probe of the CPU kernels could fail for the life of the process,
+  and a CPU solve on Tenuon could stop with an `AttributeError`. The Tenuon
+  calls now wait for the import, and threads share one probe. A Tenuon parity
+  check uses the numpy reference kernels in its own thread only. Before, it
+  set numpy for the whole process: a CPU solve of another thread ran on the
+  slower numpy kernels during a check, and numpy could stay selected after
+  it.
 - The V1 viscous coupling of a vortex lattice with fixed control points no
   longer refuses a wing airfoil table with a falling lift curve. The
   coupling takes the lift law from the section polar, not from the section

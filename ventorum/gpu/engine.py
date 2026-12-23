@@ -1046,8 +1046,8 @@ def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, ke
     The float64 LU (``torch.linalg.solve``) raises ``torch.linalg.LinAlgError``
     for a singular system. In the float32 LU, a case with a zero pivot
     (``info != 0``) or a non-finite solution gets the float64 LU, which
-    raises when the system is singular also in float64. With the Tenuon
-    kernel backend selected, the large float32 systems use the Tenuon
+    raises when the system is singular also in float64. After a manual
+    selection of the Tenuon kernels, the large float32 systems use the Tenuon
     ``DenseLU`` operator (:func:`_direct_tenuon`).
     """
     if MT.dtype == torch.float64 or (MT.shape[-1] <= DIRECT64_MAX_N
@@ -1380,7 +1380,9 @@ def newton_solve(JT: torch.Tensor, rhs: torch.Tensor, kern, refine: int | None =
     type). The default is two steps for a float64 Jacobian (the step of the
     given Jacobian to round-off) and none for a float32 Jacobian: its
     entries have float32 errors of the size of the error of the float32 LU,
-    so a refinement does not make the step more accurate.
+    so a refinement does not make the step more accurate. After a manual
+    selection of the Tenuon kernels, the Tenuon ``DenseLU`` operator gives
+    the factor of each case; a tuned Tenuon choice keeps the LU of PyTorch.
     """
     if refine is None:
         refine = 2 if JT.dtype == torch.float64 else 0

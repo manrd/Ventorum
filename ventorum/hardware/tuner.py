@@ -46,9 +46,9 @@ for independent Ventorum-2D viscous sequences (``panel2d_batch``). A quick
 run keeps the defaults for these steps.
 
 It also records the GPUs that it finds. Tuning changes the speed. With
-float32, relative differences can reach 1e-7 to 1e-6 for small lattices,
-up to about 2e-5 on larger lattices and sweeps (the parity tolerance of
-the GPU tests).
+float32, the GPU results agree with the float64 results of the CPU within the
+parity tolerance of the GPU tests, 2e-5 relative (the GPU guide gives the
+measured differences and their cases).
 
 The design (fingerprint, stored profile, safe defaults) follows the original
 Ventorum tuner (ventorum.legacy.hardware).
@@ -146,6 +146,34 @@ def _kernel_backend(name: str):
         yield
     finally:
         vortex._kernel_backend = old
+
+
+@contextlib.contextmanager
+def _own_kernel_settings():
+    """Run without a manual Tenuon selection, and give back the settings of the user at the end.
+
+    A manual Tenuon selection (``set_kernel_backend("tenuon")``,
+    ``ventorum.gpu.set_kernel_backend("tenuon")`` or the environment variables
+    ``VENTORUM_KERNEL`` and ``VENTORUM_GPU_KERNELS``) refuses every solve
+    while Tenuon cannot run or its last parity check failed, and the text of
+    the refusal sends the user to the tuner. The tuner checks Tenuon again
+    and applies each candidate itself, so it uses the automatic choice
+    instead. The kernel settings, the GPU precision and the device come back
+    by assignment, also after an error: a setter checks its value and can
+    refuse it.
+    """
+    from ventorum import gpu
+    from ventorum.aero import vortex
+
+    old = gpu._kernels, gpu._precision, gpu._device, vortex._kernel_backend
+    try:
+        if gpu._kernels == "tenuon":
+            gpu._kernels = "auto"
+        if vortex._kernel_backend == "tenuon":
+            vortex._kernel_backend = "auto"
+        yield
+    finally:
+        gpu._kernels, gpu._precision, gpu._device, vortex._kernel_backend = old
 
 
 _tenuon_gate_cache: dict[str, Any] | None = None
@@ -944,6 +972,7 @@ _KERNEL_BACKEND_CASES = [("vlm", 40, 4), ("linear", 160, None)]
 _KERNEL_BACKEND_SWEEP = 33
 
 
+@_own_kernel_settings()
 def _measure_kernel_backend(quick: bool, say) -> tuple[dict[str, str] | None, dict[str, Any]]:
     """Choose the kernel backend of the GPU pipelines for each precision; return the choices and the measurements.
 
@@ -989,6 +1018,8 @@ def _measure_kernel_backend(quick: bool, say) -> tuple[dict[str, str] | None, di
             tenuon_note = f"Tenuon parity check failed ({type(exc).__name__})."
             record = None
         if isinstance(record, dict):
+            # The record is newer than the one of an earlier check in this process.
+            tenuon_parity.remember_tenuon_parity(record)
             meta = tenuon_metadata()
             ok_record = (
                 record.get("capabilities") == tenuon_capabilities()
@@ -1065,7 +1096,9 @@ def _measure_kernel_backend(quick: bool, say) -> tuple[dict[str, str] | None, di
                         tenuon_note = f"Tenuon timing failed ({type(exc).__name__})."
                         continue
     finally:
-        gpu.set_kernel_backend(old_kernels)
+        # _own_kernel_settings gives back a value that the setter refuses now (a Warp build that cannot run).
+        with contextlib.suppress(ValueError):
+            gpu.set_kernel_backend(old_kernels)
         gpu.set_precision(old_prec)
         gpu.set_device(old_dev)
     choices: dict[str, str] = {}
@@ -1851,7 +1884,8 @@ def _load_limits(max_threads: int | None, no_gpu: bool):
     from ventorum.utils import parallel as par
 
     with contextlib.ExitStack() as stack:
-        stack.callback(gpu.set_device, gpu.get_device())
+        # By assignment: set_device("gpu") refuses a GPU that cannot run, and the profile would be lost.
+        stack.callback(setattr, gpu, "_device", gpu._device)
         gpu.set_device("cpu")
         if no_gpu:
             # The PyTorch vortex backend has its own device selector.
@@ -1914,7 +1948,11 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True, *
     The run sets the device (:func:`ventorum.gpu.set_device`), the
     precision and the active machine profile (candidate kernel and thread
     settings) for the whole process while it measures, and restores them
-    at the end. A solve in another thread of the same process during the
+    at the end. A manual Tenuon selection of the CPU or GPU kernels does not
+    apply during the run: the tuner uses the automatic choice, so it runs
+    also while the selection is refused (Tenuon cannot run, or its last
+    parity check failed). The selection is back after the run.
+    A solve in another thread of the same process during the
     run uses these settings: it can run on another device and with other
     kernels and threads. Do not start a tuning run while other solves run
     in the process (for example :func:`ventorum.run_parallel_instances`).
@@ -1949,7 +1987,7 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True, *
     settings: dict[str, Any] = {"single": {}, "batch": {}, "sweep": {}, "kernels": {}, "grad_vjp": {},
                                 "batch_threads": {}}
 
-    with _load_limits(max_threads, no_gpu), par.forced_single_threads(None):
+    with _own_kernel_settings(), _load_limits(max_threads, no_gpu), par.forced_single_threads(None):
         cores = par.cpu_cores()
         meas["limits"] = {"threads": cores, "no_gpu": no_gpu}
         say(f"Tuning with up to {cores} CPU threads" + (" (CPU only)" if no_gpu else ""))
@@ -1982,6 +2020,10 @@ def _forget_replaced_parity_entries(profile: dict[str, Any]) -> None:
         from ventorum.utils import tenuon_parity_store as store
 
         store.remove_entries(backends)
+    if "cpu" in backends:
+        from ventorum.utils import tenuon_parity
+
+        tenuon_parity.note_saved_in_profile()
 
 
 def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, par, vt, warnings, no_gpu) -> dict[str, Any]:

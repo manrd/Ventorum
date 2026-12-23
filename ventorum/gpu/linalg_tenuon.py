@@ -11,9 +11,10 @@ performance of 32 bit floating point arithmetic in obtaining 64 bit accuracy",
 Proc. SC 2006, and N. J. Higham, "Accuracy and Stability of Numerical
 Algorithms", 2nd ed., SIAM, 2002, chapter 12. This module gives the
 Fortran-order copy helper, a small stored-factor type and the factorize and
-solve functions that the GPU dense paths call when the Tenuon kernel backend is
-selected. Without Tenuon, or with another kernel backend, nothing here imports
-Tenuon.
+solve functions that the GPU dense paths call after a manual selection of the
+Tenuon kernel backend (see :func:`ready`). A tuned Tenuon choice keeps the LU
+of PyTorch. Without Tenuon, or with another kernel backend, nothing here
+imports Tenuon.
 """
 
 from __future__ import annotations
@@ -115,18 +116,21 @@ def is_factor(value) -> bool:
 def ready(tensor, family: str = "lattice") -> bool:
     """Return True when the Tenuon DenseLU wrapper serves *tensor* for the kernel *family*.
 
-    The tensor must be a CUDA tensor of float32 or float64, and the resolved
-    GPU kernel backend of *family* must be Tenuon (the 3D panel solves use
-    the family ``"panel3d"``, which a tuned Tenuon choice does not switch).
-    The check does not import Tenuon.
+    The tensor must be a CUDA tensor of float32 or float64, and the user must
+    have selected Tenuon by hand (``gpu.set_kernel_backend("tenuon")`` or
+    ``VENTORUM_GPU_KERNELS=tenuon``). A tuned Tenuon choice of the machine
+    profile gives False for every family: the tuner times the lattice
+    kernels, not these dense solves, so they keep the LU of PyTorch. The
+    check does not import Tenuon.
     """
     if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
         return False
     if tensor.dtype not in (torch.float32, torch.float64):
         return False
+    from ventorum import gpu
     from ventorum.gpu import tenuon_support
 
-    return tenuon_support.tenuon_selected(family)
+    return gpu.get_kernel_backend() == "tenuon" and tenuon_support.tenuon_selected(family)
 
 
 def _tenuon_stream(stream):

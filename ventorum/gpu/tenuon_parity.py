@@ -39,7 +39,8 @@ CASES = {
     "vjp": ("g_targets", "g_target_vec", "g_target_rc2", "g_seg_a", "g_seg_b", "g_end_a", "g_end_b", "g_ray_dir",
             "g_src_rc2", "g_weight", "gq", "gqn", "g_tg_rc2", "gp", "ggamma", "g_rc2", "gd", "masked_forward_matrix",
             "masked_forward_vector"),
-    "panel3d": ("B", "C", "source_rhs", "pair_C", "pair_R", "double_sets", "B_float32_output", "C_float32_output"),
+    "panel3d": ("B", "C", "source_rhs", "pair_C", "pair_R", "double_sets", "B_float32_output", "C_float32_output",
+                "pair_C_float32_output", "double_sets_float32_output"),
     "panel2d": ("stream1_float64", "stream2_float64", "velocity1_float64", "velocity2_float64", "stream1_float32",
                 "stream2_float32", "velocity1_float32", "velocity2_float32"),
     "bodies": ("line_velocity_float64", "line_velocity_float32"),
@@ -53,8 +54,9 @@ FAMILIES = tuple(CASES)
 #: tolerance or the list of families changes: saved ok and failed records of
 #: an older suite are then stale, and the next selection runs the check again.
 #: A test pins the families, the case names and the tolerances to the number.
-#: Version 2: the eval, masked-forward and double-sets cases, and the
-#: tolerance 1e-12 of every float64 case.
+#: Version 2: the eval, masked-forward and double-sets cases, the float32
+#: output of the pair and double-sets matrices, and the tolerance 1e-12 of
+#: every float64 case.
 CHECK_SUITE_VERSION = 2
 
 
@@ -362,8 +364,15 @@ def _check_panel3d(vt, ops, device) -> dict:
     }
     C_t32, B_t32 = ops.laplace_polygon_matrices(tg, geom, plane_limit="minus_normal", far_field_ratio=5.0,
                                                 far_field_mode="quadrupole", out_dtype="float32")
-    cases["B_float32_output"] = _case(B_t32.to(torch.float64).cpu().numpy(), B_ref, TOLERANCES["float32_output"])
-    cases["C_float32_output"] = _case(C_t32.to(torch.float64).cpu().numpy(), C_ref, TOLERANCES["float32_output"])
+    # The two ground-effect operators with the float32 output that a float32 panel solve asks for.
+    Cpair_t32, _ = ops.laplace_polygon_pair_system(tg, geom, geom_b, sign, s6g, far_field_ratio=5.0, out_dtype="float32")
+    Csets_t32 = ops.laplace_polygon_double_sets(
+        tg, [geom, geom_b], weights=[1.0, sign], plane_limit="minus_normal", far_field_ratio=5.0,
+        far_field_mode="quadrupole", out_dtype="float32", layout="row_major",
+        stream=torch.cuda.current_stream(device))
+    for name, got, ref in (("B", B_t32, B_ref), ("C", C_t32, C_ref), ("pair_C", Cpair_t32, Cpair_ref),
+                           ("double_sets", Csets_t32, Cpair_ref)):
+        cases[f"{name}_float32_output"] = _case(got.to(torch.float64).cpu().numpy(), ref, TOLERANCES["float32_output"])
     return _finish_family("panel3d", cases)
 
 
@@ -588,13 +597,19 @@ def _check_dense(vt, ops, device) -> dict:
 def check_tenuon_parity(families=None, device=None) -> dict:
     """Run the fixed parity cases of Tenuon on the GPU and return the report.
 
+    The numpy reference kernels of the check apply in the calling thread
+    only. The CPU solves of other threads keep their kernels during the
+    check. A solve that needs a Tenuon record that does not exist yet waits
+    for the check.
+
     Parameters
     ----------
     families : sequence of str or None, optional
         Kernel families to check (subset of :data:`FAMILIES`); None checks
         all families.
-    device : str or None, optional
-        PyTorch device of the cases. None uses the current CUDA device.
+    device : str, torch.device or None, optional
+        PyTorch device of the cases. None uses the GPU of the lattice
+        pipelines (``"cuda:0"``), also when another CUDA device is current.
 
     Returns
     -------
@@ -602,8 +617,9 @@ def check_tenuon_parity(families=None, device=None) -> dict:
         Report with ``ok`` (all cases pass), ``worst`` (largest error per
         family), ``families`` (per-case errors and tolerances), ``errors``
         (failed cases with their measured errors), ``tolerances``,
-        ``version``, ``gpu``, ``capabilities``, ``ventorum_version``,
-        ``check_suite``, ``date`` (UTC, ISO 8601) and ``seconds``.
+        ``version``, ``device`` and ``gpu`` (the device of the cases and its
+        GPU name), ``capabilities``, ``ventorum_version``, ``check_suite``,
+        ``date`` (UTC, ISO 8601) and ``seconds``.
 
     Raises
     ------
@@ -620,7 +636,10 @@ def check_tenuon_parity(families=None, device=None) -> dict:
         raise RuntimeError(f"Tenuon is not available: {reason}")
     import torch
 
-    if device is None:
+    # The operators get tensors of this device while the current CUDA device
+    # stays as it is, as in the lattice pipelines.
+    device = tenuon_support.lattice_device() if device is None else torch.device(device)
+    if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
     free, _total = torch.cuda.mem_get_info(device)
     if free < 0.5 * 1024 ** 3:
@@ -648,33 +667,29 @@ def check_tenuon_parity(families=None, device=None) -> dict:
     families_report: dict = {}
     worst: dict = {}
     errors: list[str] = []
-    # One check at a time: the check sets the CPU kernel backend of the process
-    # to the numpy reference and restores the value that it reads here.
-    with store.check_lock:
-        old_backend = getattr(V, "_kernel_backend", "auto")
-        try:
-            V.set_kernel_backend("numpy")
-            for name in selected:
-                try:
-                    family_report, family_errors = checks[name]()
-                except Exception as exc:  # noqa: BLE001 - a failed family is a failed parity check
-                    message = f"{name}: {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
-                    families_report[name] = {"ok": False, "worst": {}, "cases": {}, "error": message}
-                    worst[name] = {"case": "error", "rel": math.inf, "tolerance": 1.0, "ratio": math.inf}
-                    errors.append(message)
-                    continue
-                families_report[name] = family_report
-                worst[name] = family_report["worst"]
-                errors.extend(family_errors)
-        finally:
-            V.set_kernel_backend(old_backend)
+    # One check at a time. The numpy reference applies in this thread only: the
+    # CPU kernel setting of the process, and the solves of other threads, stay.
+    with store.check_lock, V._backend_in_this_thread("numpy"):
+        for name in selected:
+            try:
+                family_report, family_errors = checks[name]()
+            except Exception as exc:  # noqa: BLE001 - a failed family is a failed parity check
+                message = f"{name}: {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
+                families_report[name] = {"ok": False, "worst": {}, "cases": {}, "error": message}
+                worst[name] = {"case": "error", "rel": math.inf, "tolerance": 1.0, "ratio": math.inf}
+                errors.append(message)
+                continue
+            families_report[name] = family_report
+            worst[name] = family_report["worst"]
+            errors.extend(family_errors)
     ok = bool(errors == [] and all(rep["ok"] for rep in families_report.values()))
 
     return {
         "ok": ok,
         "parity": "ok" if ok else "failed",
         "version": meta.get("version"),
-        "gpu": meta.get("gpu"),
+        "device": str(device),
+        "gpu": tenuon_support.device_name(device),
         "capabilities": meta.get("capabilities"),
         "ventorum_version": store.ventorum_version(),
         "check_suite": CHECK_SUITE_VERSION,
@@ -721,24 +736,54 @@ def parity_record(report: dict) -> dict:
     }
 
 
-def record_from_parity_file() -> dict | None:
+def _store_entry(record: dict) -> dict:
+    """Return the entry of the parity *record* for :mod:`ventorum.utils.tenuon_parity_store`."""
+    from ventorum.utils import tenuon_parity_store as store
+
+    return {
+        "version": record.get("version"),
+        "capability_key": store.capability_key(record.get("capabilities")),
+        "fingerprint": store.machine_fingerprint(),
+        "gpu": record.get("gpu"),
+        "ventorum_version": record.get("ventorum_version"),
+        "check_suite": record.get("check_suite"),
+        "record": record,
+    }
+
+
+def remember_tenuon_parity(record: dict) -> None:
+    """Keep the parity *record* of a new check in the memory of this process, without a write.
+
+    A record in memory is newer than the profile that the process loaded, so
+    it is the one that applies. The tuner calls this after its own check: it
+    saves the record later, with the new profile.
+    """
+    from ventorum.utils import tenuon_parity_store as store
+
+    store.remember_entry("gpu", _store_entry(record))
+
+
+def record_from_parity_file(memory_only: bool = False) -> dict | None:
     """Return the stored GPU parity record from memory or ``tenuon_parity.json``, or None.
 
     The entry must match the Tenuon version, the capability key, the machine
     fingerprint, the GPU name, the Ventorum version and the check-suite
     version (:data:`CHECK_SUITE_VERSION`) of this process. A missing, stale
-    or unreadable file gives None.
+    or unreadable file gives None. With *memory_only* the file does not
+    count: the result is the record of the last check of this process, or None.
     """
     from ventorum.gpu import tenuon_support
     from ventorum.utils import tenuon_parity_store as store
 
+    if memory_only and not store.in_memory("gpu"):
+        return None
     capabilities = tenuon_support.tenuon_capabilities()
     if capabilities is None:
         return None
     meta = tenuon_support.tenuon_metadata()
     cap_key = store.capability_key(capabilities)
     return store.load_entry("gpu", meta.get("version"), cap_key, check_suite=CHECK_SUITE_VERSION,
-                            gpu=meta.get("gpu"))
+                            gpu=meta.get("gpu"), memory_only=memory_only)
 
 
 def record_tenuon_parity(report: dict) -> dict:
@@ -748,25 +793,31 @@ def record_tenuon_parity(report: dict) -> dict:
     (schema 4 and later) and the other keys of the profile stay. Without an
     active profile, the record goes to ``tenuon_parity.json`` in the
     configuration folder and no machine profile is created. In both cases the
-    record also stays in the memory of this process, so a write that fails
-    does not lose it. The record holds the parity result, the version, the
-    GPU name, the capability set, the Ventorum version, the check-suite
-    version, the tolerances, the worst errors, the family results, the errors
-    and the run time.
+    record also stays in the memory of this process, where it applies before
+    the record of the profile: a write that fails does not lose it, and an
+    older record that stays on the disk does not hide it. The record holds
+    the parity result, the version, the GPU name, the capability set, the
+    Ventorum version, the check-suite version, the tolerances, the worst
+    errors, the family results, the errors and the run time.
+
+    A partial check (some families only) that passes says nothing about the
+    other families. It is not stored: a complete record stays as it is, and
+    without one the next selection runs every family. A partial check that
+    fails is a failed check: it is stored and stops Tenuon. A check on
+    another GPU than the one of the lattice pipelines (``report["device"]``)
+    is not stored either: the record says whether these pipelines may use
+    Tenuon.
     """
+    from ventorum.gpu import tenuon_support
     from ventorum.hardware import profile as prof
     from ventorum.utils import tenuon_parity_store as store
 
     record = parity_record(report)
-    entry = {
-        "version": record.get("version"),
-        "capability_key": store.capability_key(record.get("capabilities")),
-        "fingerprint": store.machine_fingerprint(),
-        "gpu": record.get("gpu"),
-        "ventorum_version": record.get("ventorum_version"),
-        "check_suite": record.get("check_suite"),
-        "record": record,
-    }
+    if report.get("ok") and record["parity"] != "ok":
+        return record
+    if report.get("device") not in (None, str(tenuon_support.lattice_device())):
+        return record
+    entry = _store_entry(record)
     if prof.active_profile() is None:
         store.save_entry("gpu", entry)
         return record
@@ -787,7 +838,7 @@ def record_tenuon_parity(report: dict) -> dict:
     except OSError as exc:
         store.warn_write_failed(prof.profile_path(), exc)
     # Keep the record in memory also after a write that worked: this process
-    # loads the profile again, and it can miss the file or find an older
-    # record there while another process replaces the file.
+    # loads the profile again, and it can find an older record there when
+    # another process replaces the file.
     store.remember_entry("gpu", entry)
     return record

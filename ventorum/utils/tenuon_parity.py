@@ -10,6 +10,10 @@ fails. A failed record is stored and reused. A record is valid only for the
 same Tenuon version and capability set, the same list of checks, the same
 Ventorum version and the same version number of the check suite
 (:data:`CHECK_SUITE_VERSION`); a record without the last two keys is stale.
+
+The check selects the kernels of its reference and of its Tenuon runs in its
+own thread only. A solve of another thread keeps its kernels during a check;
+it waits only when it needs the result of the check itself.
 """
 
 from __future__ import annotations
@@ -79,12 +83,8 @@ def _check_vortex_tensor() -> float:
     tg_group, tg_rc2, use_tg = nb.pack_targets(P.shape[0], hs, tg)
     kin = nb.pack_kinks(hs)
     args = (np.ascontiguousarray(P, dtype=float), a, b, a_te, b_te, d, rc2, grp, sign, tg_group, tg_rc2, use_tg)
-    old = V._kernel_backend
-    try:
-        V._kernel_backend = "numpy"
+    with V._backend_in_this_thread("numpy"):
         ref = V.horseshoe_velocity_tensor(P, hs, tg)
-    finally:
-        V._kernel_backend = old
     tp.require()
     new = V._kernel_call("velocity_tensor_kernel", "tenuon", args, 0, kin)
     return _rel(new, ref)
@@ -102,12 +102,8 @@ def _check_vortex_influence() -> float:
         a, b, a_te, b_te, d, rc2, grp, sign, np.ascontiguousarray(hs.column, dtype=np.int64),
         6, tg_group, tg_rc2, use_tg,
     )
-    old = V._kernel_backend
-    try:
-        V._kernel_backend = "numpy"
+    with V._backend_in_this_thread("numpy"):
         ref = V.influence_matrix(P, N, hs, 6, tg)
-    finally:
-        V._kernel_backend = old
     tp.require()
     new = V._kernel_call("normal_influence_kernel", "tenuon", args, 0, kin)
     return _rel(new, ref)
@@ -125,12 +121,8 @@ def _check_vortex_induced() -> float:
         np.ascontiguousarray(P, dtype=float), a, b, a_te, b_te, d, rc2, grp, g_src,
         tg_group, tg_rc2, use_tg,
     )
-    old = V._kernel_backend
-    try:
-        V._kernel_backend = "numpy"
+    with V._backend_in_this_thread("numpy"):
         ref = V.induced_velocity(P, hs, gamma, tg)
-    finally:
-        V._kernel_backend = old
     tp.require()
     new = V._kernel_call("induced_velocity_kernel", "tenuon", args, 0, kin)
     return _rel(new, ref)
@@ -148,12 +140,8 @@ def _check_vortex_trefftz() -> float:
     rc = rng.uniform(0.01, 0.1, size=30)
     from ventorum.aero import vortex as V
     prep = V.trefftz_prepare(q.shape[0], p.shape[0], rc)
-    old = V._kernel_backend
-    try:
-        V._kernel_backend = "numpy"
+    with V._backend_in_this_thread("numpy"):
         ref = V.trefftz_normalwash(q, qn, p, g, d, rc)
-    finally:
-        V._kernel_backend = old
     tp.require()
     args = (
         np.ascontiguousarray(q, dtype=float), np.ascontiguousarray(qn, dtype=float),
@@ -352,9 +340,8 @@ def _check_panel2d() -> float:
     ground = False
     gamma = np.linspace(0.1, 0.5, len(nodes))
     v_inf = np.array([1.0, 0.0])
-    old = ktn._ENABLED
-    try:
-        ktn.set_enabled(False)
+    # In this thread only: the solves of other threads keep their kernels.
+    with ktn._enabled_in_this_thread(False):
         ref = {
             "vortex": sv.vortex_stream_matrix(nodes, layout, field=field, ground=ground),
             "body": sv.body_source_stream_matrix(nodes, layout, field=field, ground=ground),
@@ -362,7 +349,7 @@ def _check_panel2d() -> float:
             "vel": coupling._velocity_matrices(field, nodes, layout, wake, ground),
             "vortex_vel": coupling._vortex_velocity(field, nodes, layout, gamma, ground, v_inf),
         }
-        ktn.set_enabled(True)
+    with ktn._enabled_in_this_thread(True):
         new = {
             "vortex": sv.vortex_stream_matrix(nodes, layout, field=field, ground=ground),
             "body": sv.body_source_stream_matrix(nodes, layout, field=field, ground=ground),
@@ -370,8 +357,6 @@ def _check_panel2d() -> float:
             "vel": coupling._velocity_matrices(field, nodes, layout, wake, ground),
             "vortex_vel": coupling._vortex_velocity(field, nodes, layout, gamma, ground, v_inf),
         }
-    finally:
-        ktn.set_enabled(old)
     worst = 0.0
     for name in ("vortex", "body", "wake", "vortex_vel"):
         worst = max(worst, _rel(new[name], ref[name]))
@@ -394,8 +379,7 @@ def _check_panel2d() -> float:
     jac_ref = jac.copy()
     jd = jac_ref[:, :, 1::3]
     jac_ref[:, :, 1::3] = jd * dd_dx[:, None, :] + (ju + jd * dd_du[:, None, :]) @ mat_m
-    try:
-        ktn.set_enabled(False)
+    with ktn._enabled_in_this_thread(False):
         ref_steps = elim.reduce_stations_steps(jac, rhs, split, wall)
         ref_b2 = elim.reduce_right_side(
             jac, rhs * 0.5, split, wall, ref_steps[1], ref_steps[2], ref_steps[3], ref_steps[4]
@@ -403,7 +387,7 @@ def _check_panel2d() -> float:
         ref_rec = elim.recover(rhs, ref_steps[0], ref_steps[1], mass, ref_steps[2])
         ref_cs = elim.check_serial(jac, rhs, step)
         ref_cp = elim.check_parallel(jac, rhs, step)
-        ktn.set_enabled(True)
+    with ktn._enabled_in_this_thread(True):
         a, b, bad, piv, scale = elim.reduce_stations_steps(jac, rhs, split, wall)
         b2 = elim.reduce_right_side(jac, rhs * 0.5, split, wall, b, bad, piv, scale)
         rec = elim.recover(rhs, a, b, mass, bad)
@@ -411,8 +395,6 @@ def _check_panel2d() -> float:
         cp = elim.check_parallel(jac, rhs, step)
         jac_tn = jac.copy()
         ktn.newton_matrix_inplace(jac_tn, ju, dd_dx, dd_du, mat_m)
-    finally:
-        ktn.set_enabled(old)
     worst = max(
         worst,
         _rel(a, ref_steps[0]),
@@ -605,11 +587,29 @@ def profile_record_valid() -> bool:
     return _record_valid(settings.get("tenuon"))
 
 
+def _newer_failure(result: Any) -> dict[str, Any] | None:
+    """Return the failed record of the last check of this process when no file holds it, or None.
+
+    Such a record is newer than the records of the profile and of the parity
+    file. The tuner check gives it (:func:`remember`, also without a tuner
+    run that saves), and a write that fails. *result* is the capability probe
+    of the installed Tenuon.
+    """
+    if _last_failed is None or _last_failed_where != "memory":
+        return None
+    return _matching_failed(_last_failed, result)
+
+
 def tuned_tenuon_allowed() -> bool:
-    """Return True when a tuned profile entry may select Tenuon (capability and parity record match)."""
+    """Return True when a tuned profile entry may select Tenuon.
+
+    The capability probe must pass, the active profile must hold a valid
+    parity record, and no later check of this process may have failed.
+    """
     from ventorum.utils import tenuon as tp
 
-    return bool(tp.available() and profile_record_valid())
+    result = tp.probe()
+    return bool(result.ok and _newer_failure(result) is None and profile_record_valid())
 
 
 def run_parity_check() -> dict[str, Any]:
@@ -629,7 +629,7 @@ def run_parity_check() -> dict[str, Any]:
     start = time.perf_counter()
     max_rel: dict[str, float] = {}
     failed: dict[str, str] = {}
-    # One check at a time: the checks switch the kernel backend of the process.
+    # One check at a time: a thread that waits uses the new record.
     with _store.check_lock:
         for name in check_names():
             try:
@@ -849,6 +849,9 @@ def _saved_record(result: Any) -> dict[str, Any] | None:
 
     if _record_valid(_last_record):
         return _last_record  # type: ignore[return-value]
+    newer = _newer_failure(result)
+    if newer is not None:
+        raise ValueError(_saved_failure_message(newer, "memory"))
     prof = profile.active_profile()
     if prof is not None:
         settings = prof.get("settings") if isinstance(prof.get("settings"), dict) else {}
@@ -916,6 +919,13 @@ def remember(record: Any) -> bool:
         _last_failed_where = "memory"
         _last_record = None
     return False
+
+
+def note_saved_in_profile() -> None:
+    """Record that the active profile now holds the last record of this process (after a saved tuner run)."""
+    global _last_failed_where
+    if _last_failed is not None:
+        _last_failed_where = "profile"
 
 
 def reset_cache() -> None:

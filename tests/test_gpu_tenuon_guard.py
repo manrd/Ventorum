@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from ventorum import gpu
+from ventorum.aero import vortex  # keeps the settings lookup that it finds at its import: before a test replaces it
 from ventorum.gpu import tenuon_support as ts
 from ventorum.hardware import profile as profile_mod
 
@@ -343,6 +344,38 @@ def test_tuned_tenuon_choice_does_not_select_manual_only_families(tenuon_env, mo
     assert gpu.kernel_backend("panel3d") == "torch"
 
 
+def test_dense_solves_use_tenuon_only_after_a_manual_selection(tenuon_env, monkeypatch):
+    """A tuned Tenuon choice switches the lattice kernels and keeps the LU of PyTorch in every dense GPU solve."""
+    import torch
+
+    from ventorum.gpu import linalg_tenuon
+
+    class DeviceTensor(torch.Tensor):
+        """A tensor that says that it is on a CUDA device (no GPU is necessary)."""
+
+        is_cuda = True
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    tenuon_env["gpu"] = {"precision": "float64", "kernels": {"float32": "warp", "float64": "tenuon"},
+                         "tenuon": _valid_record(meta)}
+    matrices = [torch.eye(3, dtype=dtype).as_subclass(DeviceTensor) for dtype in (torch.float64, torch.float32)]
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    for matrix in matrices:
+        assert linalg_tenuon.ready(matrix) is False
+        assert linalg_tenuon.ready(matrix, "panel3d") is False
+    # A manual selection switches the dense solves on, in both precisions.
+    gpu.set_kernel_backend("tenuon")
+    for precision in ("float64", "float32"):
+        tenuon_env["gpu"]["precision"] = precision
+        for matrix in matrices:
+            assert linalg_tenuon.ready(matrix) is True
+            assert linalg_tenuon.ready(matrix, "panel3d") is True
+    assert linalg_tenuon.ready(torch.eye(3)) is False
+    gpu.set_kernel_backend("auto")
+    assert not any(linalg_tenuon.ready(matrix) for matrix in matrices)
+
+
 def test_ring_family_falls_back_to_torch_without_warp(tenuon_env, monkeypatch):
     """With Tenuon selected at float64 and no Warp, the ring family uses the PyTorch kernels."""
     meta = _capable(tenuon_env, monkeypatch)
@@ -447,6 +480,7 @@ def test_forced_vjp_tenuon_on_gpu_falls_back_with_a_warning(tenuon_env, monkeypa
 
     _capable(tenuon_env, monkeypatch)
     monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    monkeypatch.setattr(K, "_warp_state", None)  # An earlier test on a machine without CUDA can leave False here.
     monkeypatch.setattr(K, "_HAVE_TORCH", True)
     monkeypatch.setattr(K.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(K, "_forced", "tenuon")
@@ -1077,6 +1111,265 @@ def test_gpu_selection_with_a_stale_profile_record_uses_the_new_check(tenuon_env
         assert read()["settings"]["gpu"]["tenuon"] == record
 
 
+def _current_profile(meta, ok=True, record=None):
+    """Save a profile with a GPU Tenuon record of this version and a tuned float64 Tenuon choice; return the record."""
+    from ventorum.gpu import tenuon_parity
+
+    record = record or {**tenuon_parity.parity_record(_ok_report(meta, ok=ok)), "date": "2026-01-01T00:00:00Z"}
+    profile_mod.save_profile({"schema": profile_mod.SCHEMA_VERSION, "fingerprint": "test-fingerprint", "measurements": {},
+                              "settings": {"gpu": {"precision": "float64", "tenuon": record,
+                                                   "kernels": {"float32": "warp", "float64": "tenuon"}}}})
+    profile_mod.reset_profile_cache()
+    return record
+
+
+@pytest.fixture
+def profile_env(tenuon_env, monkeypatch):
+    """Use the real profile reader with a fake capable Tenuon build; return the capability data of the build."""
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(profile_mod, "tuned_setting", _REAL_TUNED_SETTING)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    return meta
+
+
+def _change_gpu_key(monkeypatch, key):
+    """Start a new process whose *key* differs from the one of the saved GPU records; return the new capability data."""
+    import ventorum
+    from ventorum.gpu import tenuon_parity
+
+    meta = ts.tenuon_metadata()
+    if key == "ventorum_version":
+        monkeypatch.setattr(ventorum, "__version__", ventorum.__version__ + ".post1")
+    elif key == "check_suite":
+        monkeypatch.setattr(tenuon_parity, "CHECK_SUITE_VERSION", tenuon_parity.CHECK_SUITE_VERSION + 1)
+    elif key == "gpu":
+        meta["gpu"] = "Another GPU"
+    else:
+        meta["capabilities"] = {**meta["capabilities"], "backends": ["cpu", "cuda", "rocm"]}
+    monkeypatch.setattr(ts, "_tenuon_meta", meta)
+    profile_mod.reset_profile_cache()
+    return meta
+
+
+@pytest.mark.parametrize("place", ["profile", "file"])
+@pytest.mark.parametrize("ok", [True, False])
+@pytest.mark.parametrize("key", ["ventorum_version", "check_suite", "gpu", "capabilities"])
+def test_a_gpu_record_with_another_key_is_stale(profile_env, monkeypatch, tmp_path, key, ok, place):
+    """Each key of a GPU record counts: a saved ok record selects nothing and a failed one refuses nothing."""
+    from ventorum.gpu import tenuon_parity
+
+    if place == "profile":
+        _current_profile(profile_env, ok=ok)
+    else:
+        tenuon_parity.record_tenuon_parity(_ok_report(profile_env, ok=ok))
+        profile_mod.reset_profile_cache()
+    assert gpu._tenuon_record_state()[0] == ("ok" if ok else "failed")
+    meta = _change_gpu_key(monkeypatch, key)
+    state, reason, _ = gpu._tenuon_record_state()
+    assert state == ("stale" if place == "profile" else "missing")
+    if place == "profile":
+        words = {"gpu": "another GPU", "capabilities": "capability set"}.get(key, "Ventorum version or parity check suite")
+        assert words in reason
+        # The tuned float64 Tenuon choice of the profile does not apply.
+        assert gpu.kernel_backend("lattice") == "warp"
+    checks = []
+
+    def check(families=None, device=None):
+        checks.append(families)
+        return _ok_report(meta)
+
+    monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", check)
+    gpu.set_kernel_backend("tenuon")
+    gpu.set_kernel_backend("tenuon")
+    assert checks == [None]
+    # A new process with the new key accepts the new record.
+    profile_mod.reset_profile_cache()
+    state, _, record = gpu._tenuon_record_state()
+    assert state == "ok" and record["gpu"] == meta["gpu"] and record["capabilities"] == meta["capabilities"]
+
+
+@pytest.mark.parametrize("key", ["ventorum_version", "check_suite", "gpu", "capabilities"])
+def test_a_stale_profile_record_does_not_hide_the_record_of_the_file(profile_env, monkeypatch, key):
+    """With another key, the record of the profile is stale: a matching record of ``tenuon_parity.json`` applies."""
+    from ventorum.gpu import tenuon_parity
+
+    old = _current_profile(profile_env, ok=False)
+    meta = _change_gpu_key(monkeypatch, key)
+    assert gpu._tenuon_record_state()[::2] == ("stale", old)
+    # A selection of a process that ignores the profile writes the file.
+    monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "1")
+    new = tenuon_parity.record_tenuon_parity(_ok_report(meta))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE")
+    profile_mod.reset_profile_cache()
+    assert profile_mod.active_profile()["settings"]["gpu"]["tenuon"] == old
+    assert gpu._tenuon_record_state() == ("ok", None, new)
+    assert gpu.kernel_backend("lattice") == "tenuon"
+
+
+def test_a_check_with_other_keys_gives_no_failure_text(profile_env, monkeypatch):
+    """The refusal gives the errors of a failed check only: a record with other keys stays stale and names the reason."""
+    from ventorum.gpu import tenuon_parity
+
+    meta = profile_env
+    _current_profile(meta, record={**_valid_record(meta), "gpu": "Another GPU", "parity": "failed",
+                                   "errors": ["lattice.normal_free: relative error 1.0e-3 > tolerance 1.0e-12"]})
+    monkeypatch.setattr(tenuon_parity, "check_tenuon_parity",
+                        lambda **kwargs: _ok_report({**meta, "gpu": "A third GPU"}, ok=False))
+    with pytest.raises(ValueError, match="another GPU") as refusal:
+        gpu.set_kernel_backend("tenuon")
+    assert "check failed" not in str(refusal.value) and "normal_free" not in str(refusal.value)
+
+
+@pytest.mark.parametrize("writable", [True, False])
+@pytest.mark.parametrize("passes", [True, False])
+def test_a_new_gpu_check_wins_over_the_record_of_the_profile(profile_env, monkeypatch, tmp_path, deny_file_creation,
+                                                             passes, writable):
+    """The last check decides: a failed one stops Tenuon and a passed one clears a failed record, also without a write."""
+    from ventorum.gpu import tenuon_parity
+
+    meta = profile_env
+    old = _current_profile(meta, ok=not passes)
+    if not writable:
+        deny_file_creation(tmp_path)
+    assert gpu._tenuon_record_state()[::2] == ("failed" if passes else "ok", old)
+    assert gpu.kernel_backend("lattice") == ("warp" if passes else "tenuon")
+    checks = []
+
+    def check(families=None, device=None):
+        checks.append(families)
+        return _ok_report(meta, ok=passes)
+
+    monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", check)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        report = gpu.check_tenuon_parity()
+    assert report["ok"] is passes
+    on_disk = profile_mod.read_profile()["settings"]["gpu"]["tenuon"]
+    assert (on_disk == old) is not writable
+    state, _, record = gpu._tenuon_record_state()
+    assert state == ("ok" if passes else "failed") and record != old
+    assert gpu.info()["tenuon"]["parity"] == record
+    # The tuned choice and a manual selection follow the new record, without one more check.
+    assert gpu.kernel_backend("lattice") == ("tenuon" if passes else "warp")
+    if passes:
+        gpu.set_kernel_backend("tenuon")
+        assert gpu.kernel_backend("lattice") == "tenuon"
+    else:
+        with pytest.raises(ValueError, match="no new check ran") as refusal:
+            gpu.set_kernel_backend("tenuon")
+        assert "lattice.normal_free" in str(refusal.value)
+        assert ("in the machine profile" if writable else "in the memory of this process") in str(refusal.value)
+    assert checks == [None]
+
+
+def _partial_check(monkeypatch, meta, checks, *, ok=True):
+    """Replace the GPU check by one that reports the families of the call; a partial check has the result *ok*."""
+    from ventorum.gpu import tenuon_parity
+
+    def check(families=None, device=None):
+        checks.append(families)
+        report = _ok_report(meta, ok=ok or families is None)
+        if families is not None:
+            report["families"] = {name: report["families"][name] for name in families}
+        return report
+
+    monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", check)
+
+
+@pytest.mark.parametrize("place", ["profile", "file", "memory"])
+@pytest.mark.parametrize("ok", [True, False])
+def test_a_partial_check_that_passes_keeps_the_complete_record(profile_env, monkeypatch, tmp_path, deny_file_creation,
+                                                               place, ok):
+    """``check_tenuon_parity(families=...)`` says nothing about the other families: it changes no complete record."""
+    from ventorum.gpu import tenuon_parity
+
+    meta = profile_env
+    if place == "profile":
+        old = _current_profile(meta, ok=ok)
+    else:
+        if place == "memory":
+            deny_file_creation(tmp_path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            old = tenuon_parity.record_tenuon_parity(_ok_report(meta, ok=ok))
+        if place == "file":
+            profile_mod.reset_profile_cache()
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    checks = []
+    _partial_check(monkeypatch, meta, checks)
+    report = gpu.check_tenuon_parity(families=("dense", "vjp"))
+    assert report["ok"] is True and set(report["families"]) == {"dense", "vjp"}
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert gpu._tenuon_record_state()[::2] == ("ok" if ok else "failed", old)
+    if ok:
+        gpu.set_kernel_backend("tenuon")
+    else:
+        with pytest.raises(ValueError, match="no new check ran"):
+            gpu.set_kernel_backend("tenuon")
+    assert checks == [("dense", "vjp")]
+
+
+def test_a_partial_check_that_passes_is_no_record(profile_env, monkeypatch, tmp_path):
+    """Without a complete record, a partial check that passes leaves none: the first selection runs every family."""
+    checks = []
+    _partial_check(monkeypatch, profile_env, checks)
+    gpu.check_tenuon_parity(families=("lattice",))
+    assert gpu._tenuon_record_state()[0] == "missing" and list(tmp_path.iterdir()) == []
+    gpu.set_kernel_backend("tenuon")
+    assert checks == [("lattice",), None] and gpu._tenuon_record_state()[0] == "ok"
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_partial_check_that_fails_stops_tenuon(profile_env, monkeypatch, saved):
+    """A failed family of a partial check is a failed check: it is recorded, also over a complete passed record."""
+    if saved:
+        _current_profile(profile_env, ok=True)
+    checks = []
+    _partial_check(monkeypatch, profile_env, checks, ok=False)
+    report = gpu.check_tenuon_parity(families=("lattice",))
+    assert report["ok"] is False
+    assert gpu._tenuon_record_state()[0] == "failed"
+    assert gpu.kernel_backend("lattice") == "warp"
+    with pytest.raises(ValueError, match="no new check ran.*lattice.normal_free"):
+        gpu.set_kernel_backend("tenuon")
+    assert checks == [("lattice",)]
+
+
+def test_a_write_of_another_record_keeps_the_newer_gpu_record(profile_env, monkeypatch):
+    """A failed GPU record that could not be saved stays when the CPU record or a profile is written after it."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.utils import tenuon_parity as cpu_parity
+
+    meta = profile_env
+    old = _current_profile(meta, ok=True)
+    real_replace, refused = os.replace, []
+
+    def replace_later(src, dst):
+        # Another process holds the file during the first write only.
+        if not refused:
+            refused.append(dst)
+            raise PermissionError("the file is in use")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace_later)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        tenuon_parity.record_tenuon_parity(_ok_report(meta, ok=False))
+    assert refused and gpu._tenuon_record_state()[0] == "failed"
+    cpu_record = {"parity_ok": True, "capability_key": "k", "version": "0.7.0", "checks": [], "failed": {}}
+    assert cpu_parity._save_active_profile(cpu_record) is True
+    saved = profile_mod.read_profile()["settings"]
+    assert saved["tenuon"]["parity_ok"] is True and saved["gpu"]["tenuon"] == old
+    assert gpu._tenuon_record_state()[0] == "failed"
+    assert gpu.kernel_backend("lattice") == "warp"
+    # A new process reads the profile.
+    profile_mod.reset_profile_cache()
+    assert gpu._tenuon_record_state()[0] == "ok"
+
+
 def test_gpu_selections_of_two_processes_at_the_same_time_are_accepted(tmp_path):
     """Two processes replace the stale record of one profile at the same moment: both select Tenuon.
 
@@ -1232,13 +1525,12 @@ def test_first_parity_check_runs_once_for_parallel_threads(tenuon_env, monkeypat
 
 
 def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monkeypatch):
-    """Two GPU checks in parallel threads restore the CPU kernel backend: a check sets numpy for its references."""
+    """Two GPU checks in parallel threads: each one uses numpy for its references, and the CPU setting never changes."""
     import threading
     import time
 
     import torch
 
-    from ventorum.aero import vortex
     from ventorum.gpu import tenuon_parity
 
     _capable(tenuon_env, monkeypatch)
@@ -1248,7 +1540,8 @@ def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monke
     inside = []
 
     def family(*args):
-        inside.append(vortex._kernel_backend)
+        # The references of the check are numpy; a solve of another thread finds the setting of the process.
+        inside.append((vortex.get_kernel_backend(), vortex._kernel_backend))
         time.sleep(0.03)
         return {"ok": True, "worst": {}, "cases": {}}, []
 
@@ -1267,8 +1560,80 @@ def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monke
     for thread in threads:
         thread.join(timeout=60.0)
     assert [report["ok"] for report in reports] == [True, True]
-    assert set(inside) == {"numpy"}
+    assert set(inside) == {("numpy", "auto")}
     assert vortex._kernel_backend == "auto"
+
+
+@pytest.fixture
+def two_gpus(profile_env, monkeypatch):
+    """Pretend that the machine has two GPUs and that the second one is the current CUDA device.
+
+    The list ``used`` gets the device of each family of a parity check and of its memory question.
+    """
+    import torch
+
+    from ventorum.gpu import tenuon_parity
+
+    names = {"cuda:0": "First GPU", "cuda:1": "Second GPU"}
+    used = []
+
+    def memory(device=None):
+        used.append(str(device))
+        return 4 * 1024 ** 3, 8 * 1024 ** 3
+
+    def family(*args):
+        used.append(str(args[-1]))
+        return {"ok": True, "worst": {}, "cases": {}}, []
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", memory)
+    monkeypatch.setattr(torch.cuda, "get_device_name",
+                        lambda device=None: names[f"cuda:{device}" if isinstance(device, int) else str(device or "cuda:1")])
+    for name in tenuon_parity.FAMILIES:
+        monkeypatch.setattr(tenuon_parity, f"_check_{name}", family)
+    monkeypatch.setattr(ts, "_tenuon_status", None)
+    monkeypatch.setattr(ts, "_tenuon_meta", {})
+    return used
+
+
+def test_the_parity_check_runs_on_the_gpu_of_the_lattice(two_gpus, monkeypatch):
+    """With another current CUDA device, the check, the key of the record and the lattice kernels use one device."""
+    from ventorum.gpu import engine
+
+    assert engine.DEVICE == "cuda:0" and ts.tenuon_metadata()["gpu"] == "First GPU"
+    gpu.set_kernel_backend("tenuon")
+    assert two_gpus and set(two_gpus) == {"cuda:0"}
+    record = gpu._tenuon_record()
+    assert record["parity"] == "ok" and record["gpu"] == "First GPU"
+    # The device of the lattice pipelines is the source: another one needs its own check.
+    two_gpus.clear()
+    monkeypatch.setattr(engine, "DEVICE", "cuda:1")
+    monkeypatch.setattr(ts, "_tenuon_status", None)
+    assert ts.tenuon_metadata()["gpu"] == "Second GPU"
+    assert gpu._tenuon_record_state()[0] in ("missing", "stale")
+    gpu.set_kernel_backend("tenuon")
+    assert set(two_gpus) == {"cuda:1"} and gpu._tenuon_record()["gpu"] == "Second GPU"
+
+
+@pytest.mark.parametrize("device", ["cuda:1", "cuda", "device"])
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_parity_check_on_another_gpu_is_no_record_of_the_lattice(two_gpus, monkeypatch, device, saved):
+    """The report of a check on the second GPU names that GPU; the record of the lattice GPU stays as it is."""
+    import torch
+
+    if saved:
+        gpu.check_tenuon_parity()
+    old = gpu._tenuon_record_state()
+    two_gpus.clear()
+    # "cuda" is the current device, here the second GPU.
+    report = gpu.check_tenuon_parity(device=torch.device("cuda", 1) if device == "device" else device)
+    assert set(two_gpus) == {"cuda:1"}
+    assert report["ok"] is True and (report["device"], report["gpu"]) == ("cuda:1", "Second GPU")
+    assert gpu._tenuon_record_state() == old and old[0] == ("ok" if saved else "missing")
+    # The device of the lattice by its name is recorded.
+    report = gpu.check_tenuon_parity(device="cuda:0")
+    assert (report["device"], report["gpu"]) == ("cuda:0", "First GPU")
+    assert gpu._tenuon_record_state()[0] == "ok"
 
 
 @pytest.mark.parametrize("module,note,reset,consume", [
@@ -1313,7 +1678,7 @@ _GPU_SUITES = {
                     "g_ray_dir", "g_src_rc2", "g_weight", "gq", "gqn", "g_tg_rc2", "gp", "ggamma", "g_rc2", "gd",
                     "masked_forward_matrix", "masked_forward_vector"),
             "panel3d": ("B", "C", "source_rhs", "pair_C", "pair_R", "double_sets", "B_float32_output",
-                        "C_float32_output"),
+                        "C_float32_output", "pair_C_float32_output", "double_sets_float32_output"),
             "panel2d": ("stream1_float64", "stream2_float64", "velocity1_float64", "velocity2_float64",
                         "stream1_float32", "stream2_float32", "velocity1_float32", "velocity2_float32"),
             "bodies": ("line_velocity_float64", "line_velocity_float32"),

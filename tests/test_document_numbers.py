@@ -40,6 +40,7 @@ DOCS = ROOT / "docs"
     ("theory/trust_score", "body-field-ground"),
     ("user/how_to_bodies", "wing-body-example"),
     ("user/how_to_gpu", "tenuon-mixed-solve"),
+    ("user/how_to_gpu", "float32-difference"),
     ("user/how_to_panel3d", "tenuon-mixed-solve"),
     ("user/ground_effect", "ground-spread"),
     ("theory/numerical_lifting_line", "lifting-line-ground"),
@@ -290,6 +291,67 @@ def test_the_tenuon_section_gives_a_power_of_ten_above_the_measured_difference(m
     monkeypatch.setattr(measurement, "measure", lambda: rows(1.0e-13, 4.0e-12, fallback=True))
     with pytest.raises(ValueError, match="fallback"):
         numbers._tenuon_mixed_solve("")
+
+
+def test_the_float32_section_keeps_the_stored_text_without_a_gpu(monkeypatch):
+    """The CPU run of the script cannot measure this section: it keeps the stored text and never writes a guess."""
+    from validation import document_numbers as numbers
+    from validation import gpu_float32_difference as measurement
+
+    stored = (DOCS / "_measured.inc").read_text(encoding="utf-8")
+    monkeypatch.setattr(measurement, "unavailable_reason", lambda: "no GPU")
+    monkeypatch.setattr(measurement, "measure", lambda: pytest.fail("measured without a GPU"))
+    text = numbers._float32_difference(stored)
+    assert f"<!-- float32-difference:start -->\n{text}\n<!-- float32-difference:end -->" in stored
+    with pytest.raises(ValueError, match="no GPU"):
+        numbers._float32_difference("no such section")
+
+
+def test_the_float32_section_gives_the_cases_and_a_bound_per_group(monkeypatch):
+    """The text names the meshes and the angles, and gives a power of ten above the largest difference of each group."""
+    from validation import document_numbers as numbers
+    from validation import gpu_float32_difference as measurement
+
+    def rows(small, large):
+        out = []
+        for group, value, panels, strips in (("small", small, 128, 32), ("large", large, 1280, 160)):
+            for solver, count in (("vlm", panels), ("linear", strips), ("nonlinear", strips)):
+                out.append({"group": group, "solver": solver, "height_m": None, "angles": 1, "panels": count,
+                            "CL": 0.1 * value, "CDi": 0.5 * value, "Cm": value if solver == "nonlinear" else 0.0})
+        return out
+
+    monkeypatch.setattr(measurement, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(measurement, "measure", lambda: rows(3.0e-8, 7.0e-7))
+    text = numbers._float32_difference("")
+    assert "less than 1e-7 relative on small lattices" in text and "less than 1e-5 relative on larger lattices" in text
+    for words in ("128 panels", "32 strips", "1280 panels", "160 strips", "4 deg", "8 angles from -2 to 12 deg"):
+        assert words in text, words
+    monkeypatch.setattr(measurement, "measure", lambda: rows(2.6e-8, 6.0e-7))
+    assert numbers._float32_difference("") == text
+
+
+@pytest.mark.gpu
+def test_the_float32_script_runs_and_supports_the_stored_statement():
+    """The measurement runs here, keeps the settings of the user and agrees with the stored bounds."""
+    from validation import gpu_float32_difference as measurement
+    from ventorum import gpu
+
+    reason = measurement.unavailable_reason()
+    if reason is not None:
+        pytest.skip(f"The GPU pipelines cannot run: {reason}")
+    old = gpu.get_device(), gpu._precision, gpu.get_kernel_backend()
+    rows = measurement.measure()
+    assert (gpu.get_device(), gpu._precision, gpu.get_kernel_backend()) == old
+    assert {(row["group"], row["solver"], row["height_m"]) for row in rows} == {
+        (group, solver, height) for group in ("small", "large") for solver in ("vlm", "linear", "nonlinear")
+        for height in (None, measurement.HEIGHT_M)}
+    stored = (DOCS / "_measured.inc").read_text(encoding="utf-8")
+    block = stored.split("<!-- float32-difference:start -->")[1].split("<!-- float32-difference:end -->")[0]
+    for group, place in (("small", "small lattices"), ("large", "larger lattices")):
+        worst = max(row[key] for row in rows if row["group"] == group for key in measurement.COEFFICIENTS)
+        # A float64 run in the place of the float32 run would give round-off.
+        assert 1.0e-10 < worst < float(re.search(rf"less than (\S+) relative on {place}", block).group(1))
+        assert worst < measurement.TEST_TOLERANCE
 
 
 @pytest.mark.parametrize("page,phrase", [

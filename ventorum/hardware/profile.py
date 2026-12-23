@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import threading
+import time
 import uuid
 import warnings
 from pathlib import Path
@@ -51,6 +52,13 @@ ACCEPTED_SCHEMAS = (2, 3, 4, SCHEMA_VERSION)
 SIZE_CLASSES = ("small", "medium", "large")
 SMALL_MAX_PANELS = 400
 MEDIUM_MAX_PANELS = 2000
+
+# Windows refuses the read of a file for a moment while another process
+# replaces it (PermissionError). Pauses [s] before the next tries of the read.
+# Other systems give the old or the new file: a refused read is a missing
+# permission there, and a new try cannot help.
+_RETRY_REFUSED_READS = os.name == "nt"
+_READ_PAUSES = (0.001, 0.002, 0.005, 0.01, 0.02, 0.04)
 
 _lock = threading.Lock()
 _cached: dict[str, Any] | None = None
@@ -163,27 +171,62 @@ def save_profile(profile: dict[str, Any], path: str | Path | None = None) -> Pat
     p.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(profile, indent=2, sort_keys=True)
     _write_text_atomic(p, text)
-    reset_profile_cache()
+    # The Tenuon parity records in the memory of this process stay: a write of
+    # one record must not lose a newer record of the other backend.
+    _forget_loaded_profile()
     return p
 
 
+def _read_text(path: Path) -> str:
+    """Return the text of the file *path*, also while another process replaces it.
+
+    Windows refuses a read in the moment of the replacement. The read is then
+    tried again after each pause of :data:`_READ_PAUSES` (less than 0.1 s
+    together).
+
+    Raises
+    ------
+    OSError
+        If the file does not exist or cannot be read, also after the last try.
+    """
+    for pause in _READ_PAUSES if _RETRY_REFUSED_READS else ():
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            time.sleep(pause)
+    return path.read_text(encoding="utf-8")
+
+
 def read_profile(path: str | Path | None = None) -> dict[str, Any] | None:
-    """Read the profile file. Return None if it does not exist or cannot be read."""
+    """Read the profile file. Return None if it does not exist or cannot be read.
+
+    A read that Windows refuses while another process replaces the file is
+    tried again for a short time.
+    """
     p = Path(path) if path is not None else profile_path()
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(_read_text(p))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def reset_profile_cache() -> None:
-    """Forget the profile that this process loaded (the next call reads the file again)."""
+def _forget_loaded_profile() -> None:
+    """Forget the loaded profile only (the next call reads the file again)."""
     global _cached, _cached_loaded, _loaded_mtime_ns
     with _lock:
         _cached = None
         _cached_loaded = False
         _loaded_mtime_ns = None
+
+
+def reset_profile_cache() -> None:
+    """Forget the profile that this process loaded (the next call reads the file again).
+
+    The records of :mod:`ventorum.utils.tenuon_parity_store` are forgotten
+    too, as in a new process.
+    """
+    _forget_loaded_profile()
     import sys
 
     store = sys.modules.get("ventorum.utils.tenuon_parity_store")

@@ -11,6 +11,10 @@ backend; the GPU entry also stores the GPU name. Thus a Ventorum update or a
 changed check suite makes a saved ok or failed record stale, and an entry
 without these keys (from an older Ventorum) is stale too.
 
+The memory of a process holds the record of its last check of each backend.
+This record is newer than the machine profile and the file that the process
+loaded, also when its write failed, so it is the first one that applies.
+
 The file is read once at the first Tenuon selection of a process. A missing,
 stale or unreadable file gives no record. The file is written atomically with
 a temporary file and a rename. If the configuration folder does not exist,
@@ -35,10 +39,10 @@ PARITY_FILENAME = "tenuon_parity.json"
 #: Schema number of the parity record file.
 SCHEMA = 1
 
-#: One Tenuon parity check (CPU or GPU) runs at a time in a process. A check
-#: sets the CPU kernel backend of the process to the numpy reference and
-#: restores the value that it read, so two overlapping checks could leave
-#: numpy selected. A thread that waits for the lock uses the new record.
+#: One Tenuon parity check (CPU or GPU) runs at a time in a process. A thread
+#: that waits for the lock uses the new record. A check uses the numpy
+#: reference kernels in its own thread only, so a solve of another thread that
+#: does not need the record runs on, with its own kernels.
 check_lock = threading.RLock()
 
 _lock = threading.Lock()
@@ -106,8 +110,11 @@ def machine_fingerprint() -> str:
 
 def _parse_file(path: Path) -> dict[str, Any]:
     """Return the content of the parity file *path* as it is on disk; an empty dict when unusable."""
+    from ventorum.hardware import profile
+
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        # As for the profile: a process that replaces the file must not hide its entries.
+        parsed = json.loads(profile._read_text(path))
     except (OSError, ValueError):
         parsed = None
     if isinstance(parsed, dict) and parsed.get("schema") == SCHEMA:
@@ -144,15 +151,22 @@ def _entry_matches(entry: Any, version: Any, cap_key: Any, fingerprint: str, gpu
     return True
 
 
+def in_memory(backend: str) -> bool:
+    """Return True when a check of this process left a parity record of *backend* in its memory."""
+    key = str(parity_file_path())
+    with _lock:
+        return backend in _memory.get(key, {})
+
+
 def load_entry(backend: str, version: Any, cap_key: Any, *, check_suite: int,
-               gpu: Any = None) -> dict[str, Any] | None:
+               gpu: Any = None, memory_only: bool = False) -> dict[str, Any] | None:
     """Return the matching parity record of *backend*, or None.
 
-    The in-memory entry of this process is checked first (a record of a failed
-    write). Then the parsed ``tenuon_parity.json`` is checked; the file is read
-    once per process. A missing, stale or unreadable file gives None. An entry
-    of another Ventorum version or check suite, or an entry without these
-    keys, is stale.
+    The in-memory entry of this process is checked first (the record of its
+    last check). Then the parsed ``tenuon_parity.json`` is checked; the file is
+    read once per process. A missing, stale or unreadable file gives None. An
+    entry of another Ventorum version or check suite, or an entry without
+    these keys, is stale.
 
     Parameters
     ----------
@@ -166,6 +180,9 @@ def load_entry(backend: str, version: Any, cap_key: Any, *, check_suite: int,
         Version number of the parity check suite of the backend.
     gpu : str or None, optional
         GPU name of the GPU entry. None for the CPU entry.
+    memory_only : bool, optional
+        If True, do not read the file: only the record of the last check of
+        this process counts. Default False.
 
     Returns
     -------
@@ -176,7 +193,7 @@ def load_entry(backend: str, version: Any, cap_key: Any, *, check_suite: int,
     key = str(path)
     with _lock:
         entry = _memory.get(key, {}).get(backend)
-        if entry is None:
+        if entry is None and not memory_only:
             data = _read_file_locked(key, path)
             entry = data.get(backend)
     if not isinstance(entry, dict):

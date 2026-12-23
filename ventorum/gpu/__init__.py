@@ -31,9 +31,9 @@ Selection
   vortex kernel backend follows ``VENTORUM_TORCH_DEVICE``.
 * :func:`set_precision` (or ``VENTORUM_GPU_PRECISION``): ``"float64"`` gives
   the results of the CPU solvers to round-off; ``"float32"`` is faster on
-  most GPUs. Relative differences are about 1e-7 to 1e-6 for small lattices,
-  up to about 2e-5 on larger lattices and sweeps (the parity tolerance of
-  the GPU tests). ``"auto"`` is the precision that the
+  most GPUs. Its results agree with the float64 results of the CPU within the
+  parity tolerance of the GPU tests, 2e-5 relative; the GPU guide gives the
+  measured differences and their cases. ``"auto"`` is the precision that the
   tuner stored in the machine profile (key ``"gpu"``, ``"precision"``: the
   precision of the tuning run), or ``"float32"`` when the profile has no
   valid value (see :func:`get_precision`).
@@ -54,8 +54,8 @@ that the tuner stored in the machine profile for the current precision
 (key ``"gpu"``, ``"kernels"``, one entry per precision) when it can run,
 else Warp when Warp has a CUDA device, else PyTorch. A tuned float32 entry
 never selects Tenuon, and a tuned Tenuon entry applies to the families of
-:data:`TUNED_TENUON_FAMILIES` only: the 3D panel method uses Tenuon only
-after a manual selection. A family that has no
+:data:`TUNED_TENUON_FAMILIES` only: the 3D panel method and the dense LU
+solves use Tenuon only after a manual selection. A family that has no
 kernels in the selected backend uses the other backend, and a family that
 has no kernels in a backend that can run stays on the CPU (see
 :data:`TORCH_FAMILIES` and :func:`has_kernels`).
@@ -121,8 +121,9 @@ TORCH_FAMILIES = frozenset({"lattice", "ring", "vjp", "panel3d"})
 # The kernel families that have Tenuon kernels (the ring family has none).
 TENUON_FAMILIES = frozenset({"lattice", "vjp", "panel3d"})
 # The families that a tuned Tenuon choice of the machine profile may switch.
-# The tuner times Tenuon for these families only. The panel3d family (and the
-# 2D panel and body paths) use Tenuon only after a manual selection.
+# The tuner times Tenuon for these families only. The panel3d family, the 2D
+# panel and body paths and the dense LU solves (ventorum.gpu.linalg_tenuon) use
+# Tenuon only after a manual selection.
 TUNED_TENUON_FAMILIES = frozenset({"lattice", "vjp"})
 # Kernel family of each solver family of use_gpu.
 _KERNEL_FAMILY = {"vlm": "lattice", "linear": "lattice", "nonlinear": "lattice", "panel3d": "panel3d"}
@@ -652,19 +653,23 @@ def _tenuon_record_current(record) -> bool:
 def _tenuon_record() -> dict | None:
     """Return the Tenuon GPU parity record that applies in this process, or None.
 
-    The record of the active machine profile applies when it has the keys of
-    this process (see :func:`_tenuon_record_current`). Without such a record,
-    a matching record in the memory of this process (kept after a profile
-    write that failed) or in ``tenuon_parity.json`` applies. If there is no
-    matching record, the stale record of the profile is returned.
+    The newest record applies. The record of the last check of this process
+    (in its memory) is newer than the profile that the process loaded, also
+    when the write of the profile failed. Then comes the record of the active
+    machine profile when it has the keys of this process (see
+    :func:`_tenuon_record_current`), and then a matching record in
+    ``tenuon_parity.json``. If there is no matching record, the stale record
+    of the profile is returned.
     """
+    from ventorum.gpu import tenuon_parity
     from ventorum.hardware import profile as prof
 
+    newest = tenuon_parity.record_from_parity_file(memory_only=True)
+    if newest is not None:
+        return newest
     record = prof.tuned_setting("gpu", "tenuon", default=None)
     if _tenuon_record_current(record):
         return record
-    from ventorum.gpu import tenuon_parity
-
     other = tenuon_parity.record_from_parity_file()
     if isinstance(other, dict):
         return other
@@ -748,9 +753,14 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
     ----------
     families : sequence of str or None, optional
         Kernel families to check (subset of :data:`ventorum.gpu.tenuon_parity.FAMILIES`);
-        None checks all families.
-    device : str or None, optional
-        PyTorch device of the cases. None uses the current CUDA device.
+        None checks all families. A partial check that passes is not
+        recorded: a complete record stays as it is. A partial check that
+        fails is recorded, and Tenuon stops.
+    device : str, torch.device or None, optional
+        PyTorch device of the cases. None uses the GPU of the lattice
+        pipelines (``"cuda:0"``), also when another CUDA device is current.
+        A check on another GPU is not recorded: the record belongs to the
+        GPU of the lattice pipelines, and its name is a key of the record.
     record : bool, optional
         If True (default), write the parity record to ``settings.gpu.tenuon``
         of the active machine profile, or to ``tenuon_parity.json`` in the
@@ -760,7 +770,8 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
     -------
     dict
         The parity report (``ok``, ``worst``, ``errors``, ``tolerances``,
-        ``version``, ``gpu``, ``capabilities`` and the case details).
+        ``version``, ``device``, ``gpu``, ``capabilities`` and the case
+        details).
     """
     from ventorum.gpu import tenuon_parity
 

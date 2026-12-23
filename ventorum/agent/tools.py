@@ -5984,9 +5984,9 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
     outside the work budget. Tuning blocks the agent server. A full run
     takes many minutes (more than ten on the reference machine). A quick
     run is shorter. Unset ``VENTORUM_DISABLE_AUTOTUNE`` before tuning.
-    Tuning changes the speed. With float32, relative differences are about
-    1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices
-    and sweeps (the parity tolerance of the GPU tests).
+    Tuning changes the speed. With float32, the GPU results agree with the
+    float64 results of the CPU within the parity tolerance of the GPU tests,
+    2e-5 relative.
 
     Parameters
     ----------
@@ -6043,9 +6043,8 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
         "executive_summary": (
             f"[Ventorum RESULT] Tuned this machine in {fmt(seconds, '.1f')} s "
             f"(quick={q}, saved={s}): kernel backends per size class for "
-            f"{', '.join(sorted(kernels))}. Tuning changes the speed. With float32, relative differences "
-            "are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps "
-            "(the parity tolerance of the GPU tests)."
+            f"{', '.join(sorted(kernels))}. Tuning changes the speed. With float32, the GPU results agree with "
+            "the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative."
         ),
         "kernels": kernels,
         "single": settings.get("single", {}),

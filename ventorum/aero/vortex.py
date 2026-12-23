@@ -182,6 +182,28 @@ _KERNEL_BACKENDS = ("auto", "numba", "numpy", "cython", "torch", "tenuon")
 _kernel_backend = os.environ.get("VENTORUM_KERNEL", "auto").lower()
 if _kernel_backend not in _KERNEL_BACKENDS:
     _kernel_backend = "auto"
+# Kernel backend of the calling thread only (see _backend_in_this_thread).
+_thread_backend = threading.local()
+
+
+@contextlib.contextmanager
+def _backend_in_this_thread(name: str):
+    """Use the kernel backend *name* in the calling thread; the setting of the process does not change.
+
+    The parity checks of Tenuon compute their numpy references with it, so
+    the solves of the other threads keep their kernels during a check.
+    """
+    old = getattr(_thread_backend, "name", None)
+    _thread_backend.name = name
+    try:
+        yield
+    finally:
+        _thread_backend.name = old
+
+
+def _backend_setting() -> str:
+    """Return the kernel backend setting that applies in the calling thread (``"auto"`` is not resolved)."""
+    return getattr(_thread_backend, "name", None) or _kernel_backend
 
 
 def _tenuon_manual_ready() -> bool:
@@ -222,15 +244,16 @@ def get_kernel_backend() -> str:
     With ``"auto"``, it returns the default of the platform (see
     :func:`_default_backend`), not the profile.
     """
-    if _kernel_backend == "numpy":
+    setting = _backend_setting()
+    if setting == "numpy":
         return "numpy"
-    if _kernel_backend == "cython" and _HAVE_CYTHON:
+    if setting == "cython" and _HAVE_CYTHON:
         return "cython"
-    if _kernel_backend == "torch" and _HAVE_TORCH:
+    if setting == "torch" and _HAVE_TORCH:
         return "torch"
-    if _kernel_backend == "tenuon" and _tenuon_manual_ready():
+    if setting == "tenuon" and _tenuon_manual_ready():
         return "tenuon"
-    if _kernel_backend == "numba" and _nb.HAVE_NUMBA:
+    if setting == "numba" and _nb.HAVE_NUMBA:
         return "numba"
     return _default_backend()
 
@@ -289,7 +312,7 @@ def kernel_backend_for(kernel: str, n_panels: int | None = None) -> str:
     """
     if kernel not in KERNELS:
         raise ValueError(f"Unknown kernel {kernel!r}; use one of {KERNELS}.")
-    if _kernel_backend != "auto":
+    if _backend_setting() != "auto":
         # A forced backend that is not available (for example VENTORUM_KERNEL=cython
         # without the compiled extension) falls back as in get_kernel_backend.
         return get_kernel_backend()
@@ -1766,7 +1789,7 @@ def _batch_kernel_ok(kernel: str, n: int) -> bool:
         return False
     backend = kernel_backend_for(kernel, n)
     if backend == "cython":
-        return _kernel_backend == "auto"
+        return _backend_setting() == "auto"
     return backend == "numba"
 
 
