@@ -10,12 +10,14 @@ the limit, to the bit.
 from __future__ import annotations
 
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.core import trust as trust_rules
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -25,7 +27,6 @@ from ventorum.core.datatypes import (
     TabulatedAirfoil,
     WingSection,
 )
-from ventorum.core.trust import NONCONVERGENCE_PENALTY
 from ventorum.viscous import alpha_correction
 from ventorum.viscous.alpha_correction import solve_viscous
 
@@ -153,7 +154,7 @@ def _assert_refused(result) -> None:
     # The rule of a solve that did not converge: a trust penalty, finite
     # loads of the last iterate and no branch verdict.
     assert notes[0] in result.totals.trust.warnings
-    assert result.totals.trust.factors["numerical"] >= NONCONVERGENCE_PENALTY
+    assert result.totals.trust.factors["numerical"] >= trust_rules.NONCONVERGENCE_PENALTY
     assert np.isfinite([result.totals.CL, result.totals.CD_total, result.totals.Cm]).all()
     assert result.details["non_unique"] is False
     assert "branches" not in result.details
@@ -396,6 +397,40 @@ def test_a_kept_state_names_the_held_strips_and_the_unusable_drag(monkeypatch, m
     assert f"a correction of up to {size.max():.1f} deg" in notes[0]
     assert "The induced drag and the total drag of this result are not usable." in notes[0]
     assert "Give a polar table that contains the angles of all strips." in notes[0]
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_a_kept_state_is_rated_unreliable(monkeypatch, model):
+    """The rating of a kept state is UNRELIABLE, also when the polar contains its lift maximum.
+
+    Regression: the held end values lower the score by 0.30 only. With a polar
+    that contains its stall, the rating was MODERATE or LOW.
+    """
+    case, settings = _short_table_case(monkeypatch, model)
+    result = _solve(*case, settings=settings)
+    reference = _without_limit(monkeypatch, *case, settings=settings)
+    assert result.converged and reference.converged
+    _assert_same_solution(result, reference)
+    trust, former = result.totals.trust, reference.totals.trust
+    assert former.rating in ("MODERATE", "LOW") and "short_polar_table" not in former.factors
+    assert trust.rating == "UNRELIABLE" and 0.0 < trust.score < trust_rules.RATING_SCORE_LOW
+    assert {name: value for name, value in trust.factors.items() if name != "short_polar_table"} == former.factors
+    # The uncertainty bands follow the score.
+    assert trust.uncertainty_CL > former.uncertainty_CL and trust.uncertainty_CDi > former.uncertainty_CDi
+    # The same state does not get a better score when it is refused.
+    monkeypatch.setattr(alpha_correction, "_SHORT_TABLE_INSIDE", 1.0)
+    refused = _solve(*case, settings=settings)
+    assert not refused.converged and refused.totals.trust.rating == "UNRELIABLE"
+    assert refused.totals.trust.score < trust.score
+
+
+def test_the_trust_page_gives_the_penalty_of_a_short_table():
+    """The table of the rules has the factor with the penalty of the code. The public trust entry does not take it."""
+    page = (Path(__file__).resolve().parents[1] / "docs" / "theory" / "trust_score.md").read_text(encoding="utf-8")
+    row, = [line for line in page.splitlines() if line.startswith("| `short_polar_table` |")]
+    assert f"The penalty is {trust_rules._SHORT_TABLE_PENALTY:.2f}." in row
+    with pytest.raises(TypeError):
+        trust_rules.evaluate_aerodynamic_trust(AR=8.0, short_table=True)
 
 
 @pytest.mark.parametrize("cases", [OUTSIDE, INSIDE], ids=["outside the table", "inside the table"])

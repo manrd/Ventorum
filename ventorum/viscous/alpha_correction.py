@@ -2893,8 +2893,8 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarra
     holds an end value, and each surface with a strip above the limit reads
     inside its table on at least ``_SHORT_TABLE_INSIDE`` of its span. The span
     does not depend on the mesh, and a surface inside its table does not
-    count for another surface. The polar coverage rule of the trust score
-    rates the held strips.
+    count for another surface. The trust score rates a kept state UNRELIABLE:
+    its induced drag and its total drag are not usable.
 
     Parameters
     ----------
@@ -3556,9 +3556,11 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
-        # The public trust entry does not take these three inputs. The height flags
+        # The public trust entry does not take these four inputs. The height flags
         # change only the text of the ground proximity warning.
         private_inputs = {}
+        if "short_table" in sol:
+            private_inputs["short_table"] = True
         if spike_strips:
             private_inputs["strip_spike_strips"] = spike_strips
         if np.any(uses_height):
@@ -5587,8 +5589,10 @@ class _PanelCoupling:
                                              "hard_lift": coverage.get("two_lift", 0.0),
                                              "flagged_reads": int(two_flags.sum()),
                                              "note": state["two_note"]}
-            # The public trust entry does not take these two inputs.
+            # The public trust entry does not take these three inputs.
             private_inputs = {}
+            if "short_table" in state:
+                private_inputs["short_table"] = True
             if np.any(uses_height):
                 private_inputs["uses_height"] = uses_height
             if thick_wing is not None:
