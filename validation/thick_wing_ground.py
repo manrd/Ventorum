@@ -263,9 +263,9 @@ def summary(data: dict) -> dict[str, float]:
 
     ``wings`` and ``n`` are the numbers of wings and of cases below the
     height limits of the rule. ``missed`` is the largest effect [%] without
-    the rule. ``negative`` and ``negative_high`` are the smallest effects [%]
-    at a negative lift, below and above the height limit of the vortex
-    lattice. ``early`` [%] is the part of the cases with the rule and a
+    the rule and ``missed_high`` the same above the height limit of the vortex
+    lattice. ``negative`` and ``negative_high`` are the smallest effects [%]
+    at a negative lift, below and above that limit. ``early`` [%] is the part of the cases with the rule and a
     positive lift whose effect is below :data:`LEVEL`. ``beyond`` [%] is the
     part of the cases with the rule whose effect is larger than the band
     ``uncertainty_CL`` of the trust score.
@@ -274,6 +274,7 @@ def summary(data: dict) -> dict[str, float]:
     share, lift, on, high = 100.0 * flat["share"], flat["CL"], flat["on"], flat["high"]
     early = share[on & (lift > 0.0)] < 100.0 * LEVEL
     return {"wings": len(data), "n": int(share.size), "missed": float(share[~on].max(initial=0.0)),
+            "missed_high": float(share[~on & high].max(initial=0.0)),
             "negative": float(share[(lift < 0.0) & ~high].min(initial=math.inf)),
             "negative_high": float(share[(lift < 0.0) & high].min(initial=math.inf)),
             "early": 100.0 * float(np.mean(early)), "beyond": 100.0 * float(np.mean(flat["beyond"][on]))}
@@ -343,7 +344,8 @@ def text(data: dict) -> str:
         f"The limit of the lift coefficient falls with the height. It is zero when the mean clearance is one mean "
         f"chord. At the heights of the table above h/c = {lattice:g}, the measured limit of the 3D panel method is "
         f"{ratio.min():.0f} % to {ratio.max():.0f} % of the limit of the rule. The rule thus starts at a higher lift "
-        "than necessary on thin wings with a low aspect ratio. At a negative lift the effect is at least "
+        "than necessary on thin wings with a low aspect ratio. On all wings of the check, the effect without the rule "
+        f"is at most {numbers['missed_high']:.1f} % of the lift at these heights. At a negative lift the effect is at least "
         f"{numbers['negative']:.1f} % of the lift below h/c = {lattice:g}, and at least "
         f"{numbers['negative_high']:.1f} % at the heights above it. At h/c = {GAPS[-1]:g} the effect is still "
         f"{100 * LEVEL:g} % of the lift at a lift coefficient of {min(last):.2f} to {max(last):.2f} on the wings of the "

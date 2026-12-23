@@ -179,6 +179,9 @@ def test_cases_leave_out_the_heights_above_the_rule():
     # Two lattice cases at h/c 0.2, and four panel cases at 0.2 and 0.6.
     assert study.summary(data)["n"] == 6 and flat["on"].all()
     assert flat["high"].tolist() == [False] * 4 + [True] * 2
+    # A result without the rule: an effect of 0.1 at a panel lift of 0.35.
+    data["wing"]["panel3d"]["on"] = np.array([[True, True], [True, False], [False, False]])
+    assert study.summary(data)["missed_high"] == pytest.approx(100.0 * 0.1 / 0.35)
 
 
 def test_table_gives_the_limit_of_the_solver_that_has_the_rule():
