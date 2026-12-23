@@ -26,7 +26,10 @@
   empty at this time. See `experimental/README.md` for the format and the
   candidate sources. `run_validation.py` runs the Markdown reference cases
   (`reference_template.md`): coefficients against alpha or CL, static
-  derivatives such as Cl_beta, and slopes against CL.
+  derivatives such as Cl_beta, and slopes against CL. A result can hold the
+  loads of all lifting surfaces or of all slender bodies of a configuration,
+  and a case can have bodies without a surface. `--solver` selects the solver:
+  a lattice solver (`vlm` is the default), `fourier` or `panel3d`.
 
 * **Body load in the field of a wing**: `python validation/body_field.py`
   compares the pitching moment that a wing causes on a slender body in the

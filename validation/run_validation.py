@@ -34,9 +34,13 @@ the solver does not give as "refused", with the reason.
 A geometry with bodies and no surface has two methods. ``panel3d`` solves the
 surface pressure of the bodies. The lattice solvers need a surface, so the
 runner uses the isolated slender-body loads of each body
-(``ventorum.bodies.isolated_loads``). These are for free air and have no
-drag: a result with a height or a drag is "refused". The report names the
-method.
+(``ventorum.bodies.isolated_loads``). These are for free air: a result with a
+height is "refused". A drag is "refused" with each solver. The report names
+the method.
+
+With ``panel3d`` the drag has no profile drag: ``CD`` is ``CDi`` and has this
+mark. This solver reads the section shape (``shape``) and not the section data
+(``airfoil``). The report names each surface without a shape.
 
 Synthetic cases are marked and are never counted in the summary statistics.
 Theory cases are shown in their own section "Theory cases (verification,
@@ -123,6 +127,9 @@ def refusal(case, result, solver):
     if kind == "fourier":
         return "the solver `fourier` does not support bodies"
     if kind == "panel3d":
+        if drag and bodies_alone:
+            return ("the solver `panel3d` gives no drag of a body alone: a body has no wake, and this solve has no "
+                    "profile drag")
         if drag and result.component != "total":
             return ("the solver `panel3d` gives only the near-field pressure drag of a component, "
                     "and this does not compare with the drag of the result")
@@ -255,7 +262,8 @@ def value_at_cl(case, result, aircraft, settings, cl_target, h_point):
     height is not > 0 are left out. A plain quantity is evaluated with the
     mesh of the sweep; a derivative uses one mesh for its own cases.
     Returns ``(alpha_deg, value, note)``. Raises ``NotReached`` when the
-    target is outside the CL range of the sweep (no extrapolation).
+    target is outside the CL range of the sweep (no extrapolation). When
+    ``panel3d`` refuses each angle, its error goes to the caller.
     """
     if h_point is None:
         grid = list(CL_SWEEP_ALPHA_DEG)
@@ -270,6 +278,9 @@ def value_at_cl(case, result, aircraft, settings, cl_target, h_point):
     alpha_deg, (cl_lo, cl_hi), sweep_settings = alpha_for_cl(
         aircraft, cl_target, case.beta_deg, make_sweep, settings, alpha_grid_deg=grid, solve=solve_case
     )
+    if grid and np.isnan(cl_lo) and resolve_solver_type(settings.solver_type) == "panel3d":
+        # The sweep leaves out an angle that the solver refuses. Here it refused all of them: show its error.
+        solve_case(aircraft.clone(), condition=make_sweep(grid[0], case.beta_deg), settings=sweep_settings)
     if alpha_deg is None:
         raise NotReached(
             f"{NOT_REACHED}: CL {cl_target:g} is outside the Ventorum CL range of the alpha sweep "
@@ -442,6 +453,9 @@ def case_section(case, solver, counted, heading="##"):
         parts += ["This is a synthetic case: it is shown but never counted in summary statistics.", ""]
     if not case.aircraft.surfaces and resolve_solver_type(solver) != "fourier":
         parts += [method_text(solver), ""]
+    shape = shape_text(case, solver)
+    if shape:
+        parts += [shape, ""]
     for result in case.results:
         moment = (
             f", moment point [{', '.join(f'{v:g}' for v in result.moment_point)}] m"
@@ -553,6 +567,15 @@ def method_text(solver):
     return f"Method: the geometry has bodies and no lifting surface. {text}"
 
 
+def shape_text(case, solver):
+    """Sentence of the report on the surfaces without a section shape (empty for a solver that does not need one)."""
+    names = [surface.name for surface in case.aircraft.surfaces if any(s.shape is None for s in surface.sections)]
+    if not names or resolve_solver_type(solver) != "panel3d":
+        return ""
+    return (f"Section shape: the case gives no `shape` for the surface{'s' if len(names) > 1 else ''} {', '.join(names)}. "
+            "The solver `panel3d` uses NACA 0012 there and does not read the section data of `airfoil`.")
+
+
 def component_text(case, result, solver):
     """Sentence of the report that says what the loads of a component hold."""
     if not case.aircraft.bodies:
@@ -611,7 +634,8 @@ def build_report(db_folder, cases, outside, errors, solver):
         f"Database: `{db_folder}`. Solver: `{solver}` ({N_PANELS} panels per semi-span). "
         f"Free-stream speed follows the case Mach number with {SPEED_OF_SOUND_M_S:g} m/s "
         f"for the speed of sound (15 C, ISA sea level); coefficients do not depend on it. "
-        "CD uses CD_total (with profile drag when the geometry gives cd0, else CDi).",
+        + ("CD is CDi: the solver `panel3d` has no profile drag here." if resolve_solver_type(solver) == "panel3d"
+           else "CD uses CD_total (with profile drag when the geometry gives cd0, else CDi)."),
         "",
     ]
     theory_cases = [case for case in cases if case.source_type == "theory"]

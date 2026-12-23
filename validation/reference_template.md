@@ -21,6 +21,12 @@ Rules:
   object with `surfaces`. Lengths are in metres, angles in degrees. An
   object with `surfaces` can also hold slender bodies (`bodies`), and
   `bodies` can stand alone: see "Slender bodies" below.
+- A surface, or each entry of its `sections`, can have `shape` and `airfoil`.
+  `shape` is the section geometry: a NACA designation (`"2412"`), the path of
+  a coordinate file or the coordinates as text. `airfoil` is a table with the
+  section data, for example `alpha_L0_deg` and `cd0`. The solver `panel3d`
+  reads only `shape`. Without it, this solver uses NACA 0012, and the report
+  names the surface. Give `shape` for each cambered surface.
 - `conditions`: `mach`, `reynolds`, `beta_deg` (degrees), `h_m` (optional
   height in metres), `corrections` (write `none stated` when the source
   states none).
@@ -148,6 +154,9 @@ pitch_deg = 1.0
 | `panel3d` | The surface pressure loads of all lifting surfaces in the presence of the bodies. No `CD` and no `CDi`: the near-field pressure drag of a part does not compare with the drag of the result. | The surface pressure loads of all bodies in the presence of the other parts. No `CD` and no `CDi`. A surface that touches a body is not supported. |
 | `fourier` | Not with bodies. | Not with bodies. |
 
+The drag of `panel3d` has no profile drag here, also when the case gives `cd0`:
+`CD` is `CDi`, and the report marks the value.
+
 Without bodies, `surfaces` is the total. The report shows a component that the
 solver does not give as "refused", with the reason. The 3D panel solver has
 limits for the gap between a surface and a body, for blunt ends and for the
@@ -162,12 +171,12 @@ with such a measurement.
 ## Bodies without a surface
 
 With `panel3d` the runner solves the surface pressure of the bodies, in free
-air or above the ground. A body has no wake, so `CD` and `CDi` are zero. The
-lattice solvers need a surface. With them the runner uses the sum of the
-isolated slender-body loads of the bodies (`ventorum.bodies.isolated_loads`).
-These loads are for free air and have no drag, so a result with a height,
-`CD` or `CDi` is refused. The `fourier` solver does not support bodies. The
-report names the method.
+air or above the ground. A body has no wake, and this solve has no profile
+drag, so a result with `CD` or `CDi` is refused. The lattice solvers need a
+surface. With them the runner uses the sum of the isolated slender-body loads
+of the bodies (`ventorum.bodies.isolated_loads`). These loads are for free air
+and have no drag, so a result with a height, `CD` or `CDi` is refused. The
+`fourier` solver does not support bodies. The report names the method.
 
 ## The case
 

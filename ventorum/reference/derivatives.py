@@ -148,10 +148,12 @@ def coefficient(totals: Any, name: str) -> tuple[float, str]:
     -------
     tuple
         ``(value, note)``. The note is ``"CDi (no profile drag)"`` when CD
-        falls back to CDi, else an empty string.
+        falls back to CDi, or when the total drag of the solver has no
+        profile drag (``CDp`` None, as in the 3D panel solver). Else it is an
+        empty string.
     """
     if name == "CD":
-        if totals.CD_total is not None:
+        if totals.CD_total is not None and getattr(totals, "CDp", 0.0) is not None:
             return float(totals.CD_total), ""
         return float(totals.CDi), "CDi (no profile drag)"
     return float(getattr(totals, name)), ""

@@ -266,8 +266,11 @@ a minor version can change a public interface.
   compares the component loads of the solver, accepts `--solver panel3d`, and
   uses the isolated slender-body loads for bodies alone with a lattice solver.
   The report names the method and what a component contains, and it refuses,
-  with the reason, what the solver does not give. The case template describes
-  every field of a body. Existing cases and their reports do not change.
+  with the reason, what the solver does not give. With `panel3d` it marks the
+  drag as induced drag, names each surface without a section shape (the solver
+  then uses NACA 0012) and gives the error of the solver when it refuses each
+  angle of a sweep. The case template describes every field of a body. Existing
+  cases and their reports do not change.
 - 3D panel body trust rules, body mesh counts and a small wing-body gap note.
   `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
   set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,

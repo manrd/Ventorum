@@ -260,6 +260,60 @@ def test_report_says_what_a_component_holds(tmp_path, runner):
     assert "Component `bodies`: the slender-body loads of all bodies" in bodies
 
 
+# -- The 3D panel solver in the report ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("solver", ["vlm", "panel3d"])
+def test_the_report_says_what_the_drag_of_the_panel_solver_is(tmp_path, runner, solver):
+    """The 3D panel solver has no profile drag here, also when the case gives ``cd0``.
+
+    Regression: the report said that CD has the profile drag, and the value had no mark.
+    """
+    wing = f'{WING}shape = "0012"\nairfoil = {{ cd0 = 0.009 }}\n'
+    case = _case(tmp_path, [wing], [_result("CD"), _result("CDi")])
+    (drag,), (induced,) = (runner.run_result(case, result, solver) for result in case.results)
+    text, _ = runner.build_report(tmp_path, [case], [], [], solver)
+    head = text.split("## component_case")[0]
+    if solver == "panel3d":
+        assert drag[3] == induced[3] > 0.0 and drag[6] == "CDi (no profile drag)"
+        assert "CD is CDi: the solver `panel3d` has no profile drag here." in head
+        assert "with profile drag when" not in head
+        assert f"| {drag[3]:.6f} (CDi (no profile drag)) |" in text
+    else:
+        assert drag[3] == pytest.approx(induced[3] + 0.009, abs=1e-12) and drag[6] == ""
+        assert "CD uses CD_total (with profile drag when the geometry gives cd0, else CDi)." in head
+
+
+def test_the_report_names_a_surface_without_a_section_shape(tmp_path, runner):
+    """The 3D panel solver then uses NACA 0012 and not the section data of the case, so the values can differ."""
+    cambered = WING + "airfoil = { alpha_L0_deg = -2.1 }\n"
+    case = _case(tmp_path, [cambered, TAIL + 'shape = "0010"\n'], [_result("CL")])
+    text, _ = runner.build_report(tmp_path, [case], [], [], "panel3d")
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("Section shape: ")]
+    assert "no `shape` for the surface wing." in line and "NACA 0012" in line and "`airfoil`" in line
+    assert "Section shape: " not in runner.build_report(tmp_path, [case], [], [], "vlm")[0]
+    case = _case(tmp_path, [cambered + 'shape = "2412"\n'], [_result("CL")])
+    assert "Section shape: " not in runner.build_report(tmp_path, [case], [], [], "panel3d")[0]
+
+
+def test_the_error_of_the_panel_solver_reaches_the_report(tmp_path, runner, monkeypatch):
+    """When the solver refuses each angle of the sweep, the report gives its reason.
+
+    Regression: a lift coefficient was "outside the range (nan to nan)".
+    """
+    case = _case(tmp_path, [WING, _body()], [_result("Cm", alpha=None, CL=[0.3]),
+                                             _result("Cm", alpha=None, slope_of="CL", CL_range=[0.0, 0.4])])
+
+    def refuse(*args, **kwargs):
+        raise ValueError("14240 solved panels, above the hard cap")
+
+    monkeypatch.setattr(vt, "analyze", refuse)
+    text, counted = runner.build_report(tmp_path, [case], [], [], "panel3d")
+    assert "Point at CL 0.3 failed: ValueError: 14240 solved panels, above the hard cap." in text
+    assert "Slope over CL 0 to 0.4 failed: ValueError: 14240 solved panels, above the hard cap." in text
+    assert "nan" not in text and counted["synthetic_points"] == 0
+
+
 # -- Bodies without a surface -----------------------------------------------------------------------
 
 REFERENCES = "S_ref_m2 = 2.0\nb_ref_m = 3.0\nc_ref_m = 0.8\n"
@@ -345,6 +399,8 @@ def test_bodies_alone_with_the_panel_solver(tmp_path, runner, h_m):
     ("vlm", "CL", "surfaces", None, False, "the geometry has no lifting surface"),
     ("panel3d", "CL", "surfaces", None, False, "the geometry has no lifting surface"),
     ("fourier", "CL", None, None, False, "the solver `fourier` does not support bodies"),
+    ("panel3d", "CD", None, None, False, "gives no drag of a body alone"),
+    ("panel3d", "CDi", "bodies", 1.0, False, "gives no drag of a body alone"),
 ])
 def test_result_that_the_method_of_a_body_alone_does_not_give_is_refused(tmp_path, runner, monkeypatch, solver, quantity,
                                                                          component, h_m, listed, reason):
