@@ -23,7 +23,8 @@ PANEL_TEXT = ("the 3D panel method overstates the lift loss from the section thi
               "here. The vortex lattice gives too much lift here. Run it too and take the lift between the two "
               "results.")
 FREE_POLAR_TEXT = " The free-air section polars do not correct this error."
-#: The coupling moves the lift towards zero, so it lowers the panel error at a negative lift only.
+#: Two effects of the boundary layer change the panel lift. At a positive lift they compete, so the note gives
+#: no direction there.
 COUPLED_TEXT = {-1: " The viscous coupling makes this error smaller. It does not remove it.",
                 1: " The viscous coupling does not remove this error."}
 LATTICE = ("vlm", "viscous_vlm")

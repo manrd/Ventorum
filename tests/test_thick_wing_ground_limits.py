@@ -75,27 +75,48 @@ def test_the_rule_does_not_stop_when_the_wing_goes_down(solver, wing):
     assert started >= 3
 
 
-@pytest.mark.parametrize("coupling", ["v1", "v2_strip_ibl"])
-def test_a_viscous_coupling_moves_the_panel_lift_towards_zero(coupling):
-    """The note says that the coupling lowers the panel error at a negative lift only."""
+@pytest.mark.parametrize("coupling, transition, shape, h_over_c, alpha_deg, panel_lift, change", [
+    ("v1", 1.0, "0012", 0.35, -1.0, -1, 1),
+    ("v1", 1.0, "0012", 0.35, 4.0, 1, -1),
+    ("v2_strip_ibl", 1.0, "0012", 0.35, -1.0, -1, 1),
+    ("v2_strip_ibl", 1.0, "0012", 0.35, 4.0, 1, -1),
+    # A boundary layer that is turbulent from the leading edge on: a small positive lift rises.
+    ("v2_strip_ibl", 0.05, "0018", 0.45, 0.8, 1, 1),
+    ("v2_strip_ibl", 0.05, "0012", 0.35, 0.8, 1, 1),
+    ("v2_strip_ibl", 0.05, "0018", 0.45, 4.0, 1, -1),
+])
+def test_change_of_the_panel_lift_by_a_viscous_coupling(coupling, transition, shape, h_over_c, alpha_deg, panel_lift,
+                                                        change):
+    """The sign of the change depends on the case, so the note gives no direction at a positive lift.
+
+    The boundary layer lowers the lift from the angle of attack, and it
+    weakens the suction of the thickness in the gap. At a negative angle both
+    effects raise the lift. At a small positive lift the second effect can be
+    the larger one. *transition* is the fixed transition point x/c [-] of both
+    sides: 1.0 is a free transition.
+    """
     from ventorum.viscous.alpha_correction import solve_viscous
 
-    section = vt.airfoil.airfoil("0012", closed_te=True)
-    aircraft = study.make_wing(ar=4.0, shape=section)
+    aircraft = study.make_wing(ar=4.0, shape=vt.airfoil.airfoil(shape, closed_te=True))
     settings = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=16, panel_backend="numba")
     # The slope [1/rad] is that of a viscous section, below the slope of the inviscid thick section.
     polar = vt.LinearAirfoil(a0=6.0, Cd0=0.008) if coupling == "v1" else None
-    for alpha_deg, sign in ((-1.0, -1), (4.0, 1)):
-        alpha = math.radians(alpha_deg)
-        condition = vt.FlightCondition(V_inf=30.0, alpha=alpha, h=0.35 + max(0.0, math.sin(alpha)))
+    alpha = math.radians(alpha_deg)
+    condition = vt.FlightCondition(V_inf=30.0, alpha=alpha, h=h_over_c + max(0.0, math.sin(alpha)))
+    with study._cpu_device():
         panel = vt.analyze(aircraft, condition, settings).totals.CL
-        with pytest.warns(RuntimeWarning) if coupling == "v2_strip_ibl" else study._cpu_device():
-            result = solve_viscous(aircraft, condition, settings, polar, model="panel3d", coupling=coupling)
-        assert result.converged
         lattice = vt.analyze(aircraft, condition, vt.SolverSettings(n_panels=8, n_chord=8)).totals.CL
-        assert np.sign(panel) == sign and abs(result.totals.CL) < abs(panel)
-        if sign < 0:
-            assert panel < result.totals.CL < lattice
+        result = solve_viscous(aircraft, condition, settings, polar, model="panel3d", coupling=coupling,
+                               xtr=(transition, transition))
+    coupled = result.totals.CL
+    assert result.converged and np.sign(panel) == panel_lift
+    assert np.sign(coupled - panel) == change and abs(coupled - panel) > 0.002
+    if change > 0:
+        # Towards the lattice result. The error does not go away.
+        assert panel < coupled < lattice
+    note, = [text for text in result.totals.trust.warnings if text.startswith(rule.LABEL)] or [None]
+    if note is not None:
+        assert note.endswith(rule.COUPLED_TEXTS[int(coupled > 0.0)])
 
 
 # --- the script -----------------------------------------------------------------------------------

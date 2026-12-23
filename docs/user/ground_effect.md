@@ -200,8 +200,19 @@ With a viscous coupling, the polars decide:
 - An unsteady run with section polars has the rating of its steady mean state
   without the coupling. The rule stays.
 
-A viscous coupling moves the lift of the 3D panel method towards zero. Its error
-is smaller at a negative lift, but the coupling does not remove it.
+A viscous coupling does not remove the error of the 3D panel method, and it has
+the same height limits and ratings. Two effects of the boundary layer change the
+lift. It lowers the lift from the angle of attack and the camber. It also weakens
+the suction of the thickness in the gap, which raises the lift. The sum depends on
+the case:
+
+- Without a positive lift from the angle of attack and the camber, both effects
+  raise the lift. The error is then smaller.
+- At a small positive lift the two effects compete. The lift can rise towards the
+  result of the vortex lattice. A boundary layer that is turbulent from the
+  leading edge on can do this. The lift can also fall.
+- At a higher lift the first effect is the larger one. The lift falls, away from
+  the result of the vortex lattice.
 
 The rule is a cap. It is not calibrated against measurements, and the loads do
 not change. The band `uncertainty_CL` of the trust score is a heuristic value. It

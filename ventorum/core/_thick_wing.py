@@ -85,9 +85,13 @@ PANEL_TEXT = (
 #: ground effect. Polars at the strip height hold the thickness effect, and
 #: the solver then does not give the wing data to the rule.
 FREE_POLAR_TEXT = " The free-air section polars do not correct this error."
-#: End of the panel note with a viscous coupling. The coupling moves the lift
-#: towards zero: up at a negative lift and down at a positive lift. The panel
-#: lift is too low, so the error falls in the first case only.
+#: End of the panel note with a viscous coupling, for a zero or negative lift
+#: and for a positive lift. Two effects of the boundary layer change the lift.
+#: It lowers the lift from the angle of attack and the camber, and it weakens
+#: the suction that the thickness causes in the gap, which raises the lift.
+#: Without a positive lift from the angle of attack and the camber, both raise
+#: the lift, so the error is smaller. Else they compete: a small lift can rise
+#: or fall, and a higher lift falls. The second text thus gives no direction.
 COUPLED_TEXTS = (
     " The viscous coupling makes this error smaller. It does not remove it.",
     " The viscous coupling does not remove this error.",
