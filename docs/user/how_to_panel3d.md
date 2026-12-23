@@ -684,6 +684,13 @@ Ventorum-3DP supports multiple execution backends via `panel_backend`:
 * `"numpy"`: pure NumPy reference CPU kernels.
 * `"gpu"`: GPU execution with the influence kernels of the selected GPU kernel backend (NVIDIA Warp, PyTorch or Tenuon, see [Run solves on the GPU](how_to_gpu)) and PyTorch or Tenuon DenseLU linear algebra.
 
+The GPU path uses the Tenuon kernels only after a manual selection (`gpu.set_kernel_backend("tenuon")` or `VENTORUM_GPU_KERNELS=tenuon`); a tuned Tenuon choice of the machine profile does not switch it. The dense solve then uses Tenuon `DenseLU`: a float64 GPU system with 256 rows or more uses the mixed-precision mode (a float32 factor with iterative refinement in float64), while smaller float64 systems and float32 systems use the plain Tenuon LU. `details["dispatch"]["backends"]["solve"]` names the dense solver that ran: `"tenuon_mixed"` with the keys `refinement_steps` (the largest refinement iteration count of the call) and `refinement_fallback` (true when Tenuon fell back to the float64 LU) in the same `backends` dict, `"tenuon"` for the plain Tenuon LU, or `"torch"` when Tenuon did not solve the system.
+
+:::{include} ../_measured.inc
+:start-after: <!-- tenuon-mixed-solve:start -->
+:end-before: <!-- tenuon-mixed-solve:end -->
+:::
+
 ```python
 from ventorum import gpu
 
@@ -710,7 +717,7 @@ if gpu.available():
 
 On the GPU, the influence matrices are assembled in `float64`, because the on-plane self terms need `float64` coordinates. The factorization, the solve and the post-processing then run in the solve precision (`float32` by default).
 
-In `float32` the solver also checks the unit solutions against the `float64` system. After the solve it multiplies the `float64` doublet matrices of the assembly by the solution, one block of rows at a time, and computes `||b - A64 x|| / ||b||` for each unit onset. `res_gpu.details["dispatch"]["float64_relative_residuals"]` gives these values, with the onset index as the key (0 to 5 for u, v, w, p, q, r). During the solve call the assembly keeps its `float64` blocks for this check when they fit in the device memory that the memory estimate leaves free (up to `8 N^2` bytes, at most 512 MiB); the solver gives this memory back before a memory check that does not fit and at the end of the call, so a cached solver holds none of it after the call. Then the check costs one matrix product per system. Otherwise it costs about one more pass of the doublet kernel per system and no more matrix memory. The dict is empty for a `float64` or CPU solve. A value above 1e-4 (or a value that is not finite) gives a trust warning (no penalty): the `float32` solution is then less accurate than normal. Normal values are 1e-7 to 2e-5. Check the mesh for thin or nearly coincident panels; a `float64` solve of the same case gives a reference.
+In `float32` the solver also checks the unit solutions against the `float64` system. After the solve it multiplies the `float64` doublet matrices of the assembly by the solution, one block of rows at a time, and computes `||b - A64 x|| / ||b||` for each unit onset. `res_gpu.details["dispatch"]["float64_relative_residuals"]` gives these values, with the onset index as the key (0 to 5 for u, v, w, p, q, r). During the solve call the assembly keeps its `float64` blocks for this check when they fit in the device memory that the memory estimate leaves free (up to `8 N^2` bytes, at most 512 MiB); the solver gives this memory back before a memory check that does not fit and at the end of the call, so a cached solver holds none of it after the call. Then the check costs one matrix product per system. Otherwise it costs about one more pass of the doublet kernel per system and no more matrix memory. The dict is empty for a `float64` or CPU solve. A value above 1e-4 (or a value that is not finite) gives a trust warning (no penalty): the `float32` solution is then less accurate than normal. Check the mesh for thin or nearly coincident panels; a `float64` solve of the same case gives a reference.
 
 The GPU device and the solve precision are global choices of `ventorum.gpu`. Read them with `gpu.get_device()` and `gpu.get_precision()` (after `from ventorum import gpu`), and set them with `gpu.set_device(...)` and `gpu.set_precision(...)` (for example `"float64"` when you compare with the CPU to round-off). See [Run solves on the GPU](how_to_gpu) for the device selection rules.
 

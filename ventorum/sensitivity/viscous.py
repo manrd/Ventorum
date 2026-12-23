@@ -75,6 +75,7 @@ from ventorum.sensitivity.adjoint import (
     GradientResult,
     _adjoint_use_symmetry,
     _airfoil_tables,
+    _backend_notes,
     _backward_error,
     _gradient_device,
     _pack_jacobian,
@@ -426,7 +427,7 @@ def _prepare_viscous(
         build_reference,
         make_input_tensors,
     )
-    from ventorum.sensitivity.kernels import METHODS, resolve
+    from ventorum.sensitivity.kernels import METHODS, _resolve
 
     if decambering in ("moment_only", "fixed_lift"):
         raise GradientScopeError(
@@ -575,14 +576,14 @@ def _prepare_viscous(
         base["Cd0"][i] = float(getattr(af, "Cd0", 0.0))
         base["Cm0"][i] = float(getattr(af, "Cm0", 0.0))
     t = make_input_tensors(ref_model, base, wrt, device, precision)
-    path, backend = resolve(method, device, int(lattice.n_panels))
+    path, backend, backend_note = _resolve(method, device, int(lattice.n_panels), precision)
     ref_model.b["vjp_backend"] = backend if path == "kernels" else None
     prep = {
         "aircraft": ac, "settings": st_ref, "condition": condition, "canonical": canonical,
         "result": result, "lattice": lattice, "model": ref_model, "base": base, "t": t,
         "device": device, "precision": precision, "precision_primal": precision_primal,
         "symmetric": symmetric, "production_symmetric": production_symmetric,
-        "axes": axes, "partials": f"{path}:{backend}", "reference_layout": layout,
+        "axes": axes, "partials": f"{path}:{backend}", "backend_note": backend_note, "reference_layout": layout,
         "forward_mismatch": 0.0, "n_solves": n_solves,
     }
     return prep, state
@@ -802,6 +803,7 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
         f"build(s) for the leaf differences, 1 transposed lattice solve with {len(outputs)} "
         f"right-hand side(s) and {len(outputs)} dense solve(s) of the {jac.shape[0]} x "
         f"{jac.shape[1]} coupling Jacobian.")
+    notes.extend(_backend_notes(prep))
     return jacobian, notes
 
 

@@ -33,6 +33,8 @@ DOCS = ROOT / "docs"
     ("user/how_to_panel3d", "body-trust-rules"),
     ("theory/panel3d", "body-trust-rules"),
     ("theory/trust_score", "body-trust-rules"),
+    ("user/how_to_gpu", "tenuon-mixed-solve"),
+    ("user/how_to_panel3d", "tenuon-mixed-solve"),
     ("user/ground_effect", "ground-spread"),
     ("theory/numerical_lifting_line", "lifting-line-ground"),
 ])
@@ -247,6 +249,43 @@ def test_check_detects_stale_results_without_writing(tmp_path, monkeypatch):
     assert measured.read_text() == "old"
 
 
+def test_the_tenuon_section_keeps_the_stored_text_without_a_cuda_tenuon_build(monkeypatch):
+    """The CPU run of the script cannot measure this section: it keeps the stored text and never writes a guess."""
+    from validation import document_numbers as numbers
+    from validation import panel3d_tenuon_solve as measurement
+
+    stored = (DOCS / "_measured.inc").read_text(encoding="utf-8")
+    monkeypatch.setattr(measurement, "unavailable_reason", lambda: "no CUDA build")
+    monkeypatch.setattr(measurement, "measure", lambda: pytest.fail("measured without a CUDA Tenuon build"))
+    text = numbers._tenuon_mixed_solve(stored)
+    assert f"<!-- tenuon-mixed-solve:start -->\n{text}\n<!-- tenuon-mixed-solve:end -->" in stored
+    with pytest.raises(ValueError, match="CUDA"):
+        numbers._tenuon_mixed_solve("no such section")
+
+
+def test_the_tenuon_section_gives_a_power_of_ten_above_the_measured_difference(monkeypatch):
+    """The section states a bound that the run-to-run changes of the GPU sums do not move."""
+    from validation import document_numbers as numbers
+    from validation import panel3d_tenuon_solve as measurement
+
+    def rows(free, ground, fallback=False):
+        return [{"height_m": h, "unknowns": 396, "solver": "tenuon_mixed", "refinement_steps": 2,
+                 "refinement_fallback": fallback, "CL": 0.1 * value, "CDi": 0.5 * value, "Cm": value}
+                for h, value in ((None, free), (0.5, ground))]
+
+    monkeypatch.setattr(measurement, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(measurement, "measure", lambda: rows(1.1e-13, 4.2e-12))
+    text = numbers._tenuon_mixed_solve("")
+    assert "396" in text and "1e-12 relative in free air" in text and "1e-11 relative in ground effect" in text
+    assert "2 refinement steps" in text and "validation/panel3d_tenuon_solve.py" in text
+    monkeypatch.setattr(measurement, "measure", lambda: rows(1.0e-13, 4.0e-12))
+    assert numbers._tenuon_mixed_solve("") == text
+    # A solve that fell back to the float64 LU does not measure the mixed mode.
+    monkeypatch.setattr(measurement, "measure", lambda: rows(1.0e-13, 4.0e-12, fallback=True))
+    with pytest.raises(ValueError, match="fallback"):
+        numbers._tenuon_mixed_solve("")
+
+
 @pytest.mark.parametrize("page,phrase", [
     ("theory/ventorum_3dp", "0.95 times the Cn floor"),
     ("theory/panel2d_viscous", "12 strongly flapped sections"),
@@ -272,6 +311,8 @@ _TYPED_MEASUREMENT = (
     r"median of \d",
     r"\d+(\.\d+)? ms\b",
     r"\d+(\.\d+)? s (with|instead|against|and)\b",
+    r"about \d+(\.\d+)? s\b",
+    r"[Vv]alues are (about )?\d(\.\d+)?e-\d+",
     r"\d+(\.\d+)? (to \d+(\.\d+)? )?times (in wall time|slower|faster|longer|on a)",
     r"\d+ % (to \d+ % )?(longer|faster|slower)",
     r"\d+(\.\d+)? MiB (with|without|per process|peak)",
@@ -280,9 +321,10 @@ _TYPED_MEASUREMENT = (
 )
 
 
-@pytest.mark.parametrize("page", ["user/performance_limits", "user/solvers"])
+@pytest.mark.parametrize("page", ["user/performance_limits", "user/solvers", "user/how_to_gpu", "user/how_to_panel3d",
+                                  "user/how_to_backends", "user/how_to_tune", "user/installation"])
 def test_user_pages_type_no_measured_numbers(page):
-    """The performance limits and solver pages give no measured number typed by hand.
+    """These user pages give no measured number typed by hand.
 
     The owner decided that a measured time, speed ratio, memory peak or
     round-off value on these pages is produced by a script or removed. The

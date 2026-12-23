@@ -58,6 +58,7 @@ import torch
 from ventorum.airfoil.geometry import AirfoilShape
 from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d import vii
 from ventorum.panel2d import viscous as vs
 from ventorum.utils import parallel as par
@@ -403,6 +404,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         angles. The fields ``transition_H_drop`` and
         ``transition_ue_change`` of each result give the values.
     """
+    _ktn.reset_tenuon_run()
     if backend != "torch":
         raise ValueError(f"backend '{backend}' is not supported; solve_viscous_batch runs on 'torch'.")
     if check_two_solutions is not None and not isinstance(check_two_solutions, (bool, np.bool_)):
@@ -480,6 +482,11 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
                 c = p["case"]
                 vs.restart_false_branches(p["rows"], p["states"], p["body"], c.Re, c.tol, c.max_iter, p["kw"], bk,
                                           rules=p["rules"], cache=p["cache"])
+    used_batch = _ktn.consume_tenuon_run()
+    for p in ordered:
+        for row in p["rows"].values():
+            if isinstance(row, dict) and row.pop("_tenuon_run", False):
+                used_batch = True
     out = [None] * len(parsed)
     for p in ordered:
         c = p["case"]
@@ -505,13 +512,16 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         for i in p["idx"]:
             r = p["rows"][float(parsed[i].alpha)]
             # A copy per case: two cases with the same sequence and angle must not share arrays.
-            out[i] = vs.ViscousResult(**{f: copy.deepcopy(r[f]) for f in vs._FIELDS},
-                                      details=copy.deepcopy(r.get("details", {})))
+            details = copy.deepcopy(r.get("details", {}))
+            if used_batch:
+                details["dispatch"] = {"backend": "tenuon"}
+            out[i] = vs.ViscousResult(**{f: copy.deepcopy(r[f]) for f in vs._FIELDS}, details=details)
     return ViscousBatchResult(out)
 
 
 def _cpu_sequence(plan):
     """Solve one sequence on the CPU. Release its states before the next sequence."""
+    _ktn.reset_tenuon_run()
     c = plan["case"]
     body, kw, rules = plan["body"], plan["kw"], plan["rules"]
     rows, states, cache = {}, {}, plan["cache"].copy()
@@ -526,6 +536,10 @@ def _cpu_sequence(plan):
                     first = state
     vs.restart_false_branches(rows, states, body, c.Re, c.tol, c.max_iter, kw, rules=rules,
                               cache=plan["cache"])
+    used = _ktn.consume_tenuon_run()
+    for row in rows.values():
+        if isinstance(row, dict):
+            row["_tenuon_run"] = used
     return rows
 
 

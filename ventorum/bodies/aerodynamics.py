@@ -28,8 +28,9 @@ from ventorum.utils.validation import (
 #: Largest number of (target, point) pairs in one chunk of :func:`line_velocity`.
 _PAIR_CHUNK = 200_000
 
-_line_tenuon_lock = threading.Lock()
-_line_tenuon_runs = 0
+# Tenuon calls of line_velocity since the last reset, per thread: a solve
+# calls it in its own thread, so the marks of parallel cases do not mix.
+_run_state = threading.local()
 
 
 def _tenuon_selected() -> bool:
@@ -46,26 +47,20 @@ def _tenuon_selected() -> bool:
 
 
 def _note_tenuon_run() -> None:
-    """Record that one :func:`line_velocity` call ran on the Tenuon kernel."""
-    global _line_tenuon_runs
-    with _line_tenuon_lock:
-        _line_tenuon_runs += 1
+    """Record that one :func:`line_velocity` call of this thread ran on the Tenuon kernel."""
+    _run_state.count = int(getattr(_run_state, "count", 0)) + 1
 
 
 def consume_tenuon_run() -> bool:
-    """Return True when a Tenuon ``line_velocity`` call ran since the last call, and reset the mark."""
-    global _line_tenuon_runs
-    with _line_tenuon_lock:
-        used = _line_tenuon_runs > 0
-        _line_tenuon_runs = 0
-        return used
+    """Return True when a Tenuon ``line_velocity`` call ran in this thread since the reset, and reset the mark."""
+    used = int(getattr(_run_state, "count", 0)) > 0
+    _run_state.count = 0
+    return used
 
 
 def reset_tenuon_run() -> None:
-    """Forget the Tenuon ``line_velocity`` marks of earlier solves."""
-    global _line_tenuon_runs
-    with _line_tenuon_lock:
-        _line_tenuon_runs = 0
+    """Forget the Tenuon ``line_velocity`` marks of earlier solves in this thread."""
+    _run_state.count = 0
 
 
 @dataclass(frozen=True, slots=True)

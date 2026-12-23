@@ -85,7 +85,13 @@ def test_quick_tuner_writes_schema_3_keys(config_dir, monkeypatch):
     monkeypatch.setattr(tuner_mod, "_QUICK_REPEATS", {"small": 1, "medium": 1})
     monkeypatch.setattr(tuner_mod, "_GPU_CASES", {True: {"vlm": [(6, 2)]}, False: {"vlm": [(6, 2)]}})
     p = tuner_mod.tune_machine(quick=True, verbose=False)
-    assert p["schema"] == prof.SCHEMA_VERSION == 4
+    assert p["schema"] == prof.SCHEMA_VERSION == 5
+    if p["settings"]["gpu"].get("available"):
+        # One GPU kernel choice per precision.
+        assert set(p["settings"]["gpu"]["kernels"]) == {"float32", "float64"}
+    else:
+        # A machine without a GPU has no GPU kernel choice.
+        assert "kernels" not in p["settings"]["gpu"]
     assert set(p["settings"]["batch_threads"]) <= {"vlm", "linear", "nonlinear"}
     for _family, cells in p["settings"]["batch_threads"].items():
         assert set(cells) <= {"small", "medium"}
@@ -183,3 +189,32 @@ def test_save_profile_uses_unique_temp_file_and_atomic_replace(config_dir, monke
         assert src != str(target.with_suffix(".tmp"))
     assert list(config_dir.glob("*.tmp")) == []
     assert prof.read_profile(target) == {"schema": 4, "settings": {"a": 2}}
+
+
+def test_save_profile_in_a_write_denied_folder_raises_at_once(config_dir, monkeypatch, deny_file_creation):
+    """A folder that refuses new files: save_profile opens one temporary file and raises PermissionError."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    target = config_dir / "machine_profile.json"
+    prof.save_profile({"schema": 4, "settings": {"a": 1}}, path=target)
+    before = target.read_bytes()
+    deny_file_creation(config_dir)
+    # On Windows tempfile retries a refused name up to TMP_MAX (2**31 - 1) times, because
+    # os.access does not read the folder ACL. The bound makes such a retry loop fail at once.
+    monkeypatch.setattr(tempfile, "TMP_MAX", 50)
+    opened: list[str] = []
+    real_open = os.open
+
+    def counting_open(path, flags, *args, **kwargs):
+        if Path(path).parent == config_dir:
+            opened.append(str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", counting_open)
+    with pytest.raises(PermissionError):
+        prof.save_profile({"schema": 4, "settings": {"a": 2}}, path=target)
+    assert len(opened) == 1, opened
+    assert target.read_bytes() == before
+    assert sorted(p.name for p in config_dir.iterdir()) == ["machine_profile.json"]

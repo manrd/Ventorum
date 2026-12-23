@@ -286,7 +286,8 @@ def test_cpu_only_skips_gpu_gradient_trials_even_when_available(monkeypatch):
     for no_gpu in (True, False):
         devices.clear()
         choice, times = tuner._measure_grad_vjp("small", None, None, 1, print, no_gpu=no_gpu)
-        assert devices == (["cpu"] if no_gpu else ["cpu", "cuda"])
+        # The GPU partials are built once per precision.
+        assert devices == (["cpu"] if no_gpu else ["cpu", "cuda", "cuda"])
         assert set(choice) == set(times) == ({"cpu"} if no_gpu else {"cpu", "gpu"})
 
 

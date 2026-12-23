@@ -31,6 +31,7 @@ References
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -68,7 +69,7 @@ CPU_KERNELS_FLOAT64_NOTE = (
 
 
 def _cpu_kernels_in_float64(partials: str) -> bool:
-    """Return True when *partials* names a CPU VJP kernel (it evaluates each pair in float64).
+    """Return True when *partials* of a float32 gradient names a CPU VJP kernel (it evaluates each pair in float64).
 
     Parameters
     ----------
@@ -76,7 +77,8 @@ def _cpu_kernels_in_float64(partials: str) -> bool:
         Path and backend of the partials, ``"<path>:<backend>"``.
     """
     path, _, backend = partials.partition(":")
-    return path == "kernels" and backend in ("numba", "cython", "numpy")
+    # Float32 partials name Tenuon only on the CPU: its GPU VJP kernels run in float64 only.
+    return path == "kernels" and backend in ("numba", "cython", "tenuon", "numpy")
 
 
 def _gradient_device(result: Any) -> str:
@@ -1531,8 +1533,12 @@ class GradientResult:
         Always ``"adjoint"``.
     partials : str
         Path and backend of the partial derivatives: ``"kernels:<backend>"``
-        (compiled VJP kernels: ``numba``, ``cython``, ``numpy`` or ``warp``)
-        or ``"reference:torch"`` (the PyTorch reference copy).
+        (compiled VJP kernels: ``numba``, ``cython``, ``tenuon`` or ``numpy``
+        on the CPU, ``warp``, ``torch_kernels`` or ``tenuon`` on the GPU) or
+        ``"reference:torch"`` (the PyTorch reference copy). It names the
+        kernels that ran: the Tenuon kernels of the GPU run in float64 only,
+        so a float32 gradient names ``warp`` or ``torch_kernels``, and a note
+        gives the reason.
     forward_mismatch : float
         Largest relative difference between the differentiated reference
         copy and the production result (see :func:`gradients`).
@@ -1610,7 +1616,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         validate_solver_settings,
     )
 
-    from ventorum.sensitivity.kernels import METHODS, resolve
+    from ventorum.sensitivity.kernels import METHODS, _resolve
 
     if "controls" in wrt and not control_names(geometry if not isinstance(geometry, LiftingSurface)
                                                else Aircraft(name="SingleWing", surfaces=[geometry])):
@@ -1669,7 +1675,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
                                   layout=layout)
     if any(w in RATE_INPUTS for w in wrt):
         model.b["rates"] = True
-    path, backend = resolve(method, device, int(lattice.n_panels))
+    path, backend, backend_note = _resolve(method, device, int(lattice.n_panels), precision)
     model.b["vjp_backend"] = backend if path == "kernels" else None
     gamma_panel = np.asarray(result.details["gamma"], dtype=float)
     col = np.asarray(model.b["panel_column_full"].cpu())
@@ -1684,7 +1690,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         "device": device, "precision": precision, "precision_primal": precision_primal,
         "symmetric": symmetric, "production_symmetric": production_symmetric,
         "g_unknown": g_unknown, "axes": axes, "partials": f"{path}:{backend}",
-        "reference_layout": layout,
+        "backend_note": backend_note, "reference_layout": layout,
     }
 
 
@@ -2422,6 +2428,18 @@ def _nonlinear_notes(model: TorchReference) -> list[str]:
     return notes
 
 
+def _backend_notes(prep: dict) -> list[str]:
+    """Return the notes of the VJP backend after a pass: other kernels than the selected Tenuon kernels ran."""
+    from ventorum.sensitivity.kernels import tenuon_leg_node_note
+
+    notes = [prep["backend_note"]] if prep.get("backend_note") else []
+    # The forward pass of the model sets the topology of the legs.
+    source_ids = prep["model"].b.get("_src_ids") or {}
+    if prep["partials"] == "kernels:tenuon" and prep["device"] == "cuda" and source_ids.get("kink") is not None:
+        notes.append(tenuon_leg_node_note())
+    return notes
+
+
 def _case_notes(prep: dict, ins: tuple[str, ...]) -> list[str]:
     """Return the notes of the configuration: controls, nonlinear lifting line, tables, node caveat."""
     model: TorchReference = prep["model"]
@@ -2821,6 +2839,7 @@ def gradients(
             "this tolerance by default for float32 gradients.")
         if _cpu_kernels_in_float64(prep["partials"]):
             notes.append(CPU_KERNELS_FLOAT64_NOTE)
+    notes.extend(_backend_notes(prep))
     return GradientResult(
         values=values, jacobian=jacobian, device=prep["device"],
         precision_primal=prep["precision_primal"], precision_gradient=prep["precision"],
@@ -2903,6 +2922,11 @@ def gradient_vjp(
     _, ins = _check_names(tuple(seeds), wrt)
     prep = _prepare_case(geometry, condition, settings, axes, ins, tuple(seeds), method)
     _check_seed_shapes(prep, seeds)
+    from ventorum.sensitivity.kernels import get_forced_backend
+
+    if prep["backend_note"] and get_forced_backend() == "tenuon":
+        # This function returns no notes: tell the user who forced Tenuon that other kernels run.
+        warnings.warn(prep["backend_note"], RuntimeWarning, stacklevel=2)
     import torch
 
     model: TorchReference = prep["model"]

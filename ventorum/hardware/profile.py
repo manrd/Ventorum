@@ -21,26 +21,31 @@ from __future__ import annotations
 import json
 import os
 import platform
-import tempfile
 import threading
+import uuid
 import warnings
 from pathlib import Path
 from typing import Any
 
 PROFILE_FILENAME = "machine_profile.json"
-SCHEMA_VERSION = 4
-ACCEPTED_SCHEMAS = (2, 3, SCHEMA_VERSION)
-# Schemas 2 and 3 still load. Schema 4 adds the GPU ``panel3d`` cost model,
-# per precision, and the optional ``gpu.tenuon`` parity record (the Tenuon
-# capability set, GPU name, tolerances, worst errors and family results of
-# the machine parity check; a missing, stale or failed record keeps Tenuon
-# unselected). Without that entry the panel method uses its fixed default
-# crossover. Schema 2 lacks the keys of schema 3 (the GPU
+SCHEMA_VERSION = 5
+ACCEPTED_SCHEMAS = (2, 3, 4, SCHEMA_VERSION)
+# Schemas 2, 3 and 4 still load. Schema 4 adds the GPU ``panel3d`` cost
+# model, per precision, and the optional ``gpu.tenuon`` parity record (the
+# Tenuon capability set, GPU name, tolerances, worst errors and family
+# results of the machine parity check; a missing, stale or failed record
+# keeps Tenuon unselected). Without that entry the panel method uses its
+# fixed default crossover. Schema 2 lacks the keys of schema 3 (the GPU
 # thresholds ``min_work`` and ``min_cases``, ``chunk_mib`` per path and
 # ``batch_threads`` per solver family and size class); readers use built-in
 # defaults for them. A schema-3 profile with the old flat ``batch_threads``
 # form (per size class, without the family) still loads; the reader ignores
-# that form and uses all cores.
+# that form and uses all cores. Schema 5 stores the GPU kernel backend
+# choice per precision (``settings.gpu.kernels.<precision>``) and the GPU
+# backend of the vector-Jacobian products per precision
+# (``settings.grad_vjp.<size class>.gpu.<precision>``). The scalar choice of
+# an older schema still loads: it applies to both precisions, and tenuon
+# applies to float64 only.
 
 # Case classes by the number of panels of the lattice.
 SIZE_CLASSES = ("small", "medium", "large")
@@ -87,29 +92,77 @@ def autotune_disabled() -> bool:
     return os.environ.get("VENTORUM_DISABLE_AUTOTUNE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _remove_quietly(path: Path) -> None:
+    """Remove the file *path*; ignore an error."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write *text* to *path* through a new temporary file in the same folder and a rename.
+
+    The temporary file gets a unique name (the process id and a random UUID)
+    and is opened once with ``O_CREAT | O_EXCL``. An error of this open goes
+    to the caller at once, without a new try under another name. Thus a
+    folder in which the user cannot create files gives ``PermissionError``
+    at once. (The ``tempfile`` module tries other names after a refused name
+    on Windows while ``os.access`` says that the folder is writable, and
+    ``os.access`` does not read the folder ACL there. With ``TMP_MAX`` =
+    2**31 - 1 such a folder kept the write in that loop for days.) The
+    temporary file is removed when the write or the rename fails.
+
+    Parameters
+    ----------
+    path : Path
+        File to write.
+    text : str
+        Text to write, encoded as UTF-8.
+
+    Raises
+    ------
+    OSError
+        If the temporary file cannot be created or written, or the rename
+        fails (for example ``PermissionError`` in a folder that refuses new
+        files).
+    """
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        handle = open(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        _remove_quietly(tmp)
+        raise
+    try:
+        with handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
+
+
 def save_profile(profile: dict[str, Any], path: str | Path | None = None) -> Path:
-    """Write *profile* to the profile file and make it the active profile of this process."""
+    """Write *profile* to the profile file and make it the active profile of this process.
+
+    The write goes through a temporary file in the same folder and an atomic
+    rename (see :func:`_write_text_atomic`).
+
+    Raises
+    ------
+    OSError
+        If the folder or the file cannot be written, for example
+        ``PermissionError`` in a folder that refuses new files. The old
+        profile file then stays as it was.
+    """
     p = Path(path) if path is not None else profile_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(profile, indent=2, sort_keys=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=p.parent,
-        prefix=f"{p.stem}.",
-        suffix=".tmp",
-        delete=False,
-    ) as fh:
-        tmp_name = fh.name
-        fh.write(text)
-    try:
-        os.replace(tmp_name, p)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _write_text_atomic(p, text)
     reset_profile_cache()
     return p
 
@@ -131,6 +184,11 @@ def reset_profile_cache() -> None:
         _cached = None
         _cached_loaded = False
         _loaded_mtime_ns = None
+    import sys
+
+    store = sys.modules.get("ventorum.utils.tenuon_parity_store")
+    if store is not None:
+        store.reset_cache()
 
 
 def _profile_mtime_ns() -> int | None:
@@ -180,6 +238,72 @@ def active_profile() -> dict[str, Any] | None:
             RuntimeWarning, stacklevel=2,
         )
     return data
+
+
+def _tuned_for_precision(precision: str, tuned: Any, names: tuple[str, ...]) -> str | None:
+    """Return the backend name for *precision* from the GPU profile entry *tuned*, or None.
+
+    *tuned* is a mapping from the precision to a name of *names* (schema 5),
+    or one name for both precisions (older schemas). The Tenuon GPU kernels
+    that the tuner can choose run in float64 only, so ``"tenuon"`` applies to
+    float64 only.
+    """
+    value = tuned.get(precision) if isinstance(tuned, dict) else tuned
+    if not isinstance(value, str) or value not in names:
+        return None
+    if value == "tenuon" and precision != "float64":
+        return None
+    return value
+
+
+def tuned_gpu_vjp(precision: str, tuned: Any) -> str | None:
+    """Return the tuned GPU backend of the vector-Jacobian products for *precision*, or None.
+
+    Schema 5 stores ``settings.grad_vjp.<size class>.gpu`` as a mapping from
+    the precision (``"float32"`` or ``"float64"``) to a backend name. One
+    name of an older profile still loads: it applies to both precisions, and
+    ``"tenuon"`` applies to float64 only.
+
+    Parameters
+    ----------
+    precision : str
+        Precision of the gradient partials (``"float32"`` or ``"float64"``).
+    tuned : Any
+        Value of ``settings.grad_vjp.<size class>.gpu`` of the machine profile.
+
+    Returns
+    -------
+    str or None
+        ``"warp"``, ``"torch_kernels"``, ``"tenuon"`` or ``"torch"`` (the
+        PyTorch reference copy), or None when there is no valid choice for
+        *precision*.
+    """
+    return _tuned_for_precision(precision, tuned, ("warp", "torch_kernels", "tenuon", "torch"))
+
+
+def tuned_gpu_kernels(precision: str, tuned: Any) -> str | None:
+    """Return the tuned GPU kernel backend for *precision* from the profile entry *tuned*, or None.
+
+    Schema 5 stores ``settings.gpu.kernels`` as a mapping from the precision
+    (``"float32"`` or ``"float64"``) to a backend name. A schema-4 scalar
+    entry still loads: ``"warp"`` and ``"torch"`` apply to both precisions,
+    and ``"tenuon"`` applies to float64 only. A float32 run never selects
+    Tenuon from the tuned profile entry.
+
+    Parameters
+    ----------
+    precision : str
+        GPU precision (``"float32"`` or ``"float64"``).
+    tuned : Any
+        Value of ``settings.gpu.kernels`` of the machine profile.
+
+    Returns
+    -------
+    str or None
+        ``"warp"``, ``"torch"`` or ``"tenuon"``, or None when there is no
+        valid choice for *precision*.
+    """
+    return _tuned_for_precision(precision, tuned, ("warp", "torch", "tenuon"))
 
 
 def tuned_setting(*keys: str, default: Any = None) -> Any:
