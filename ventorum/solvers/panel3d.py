@@ -114,9 +114,9 @@ from ventorum.core.trust import (
     _PANEL3D_BODY_POTENTIAL_FLOW_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_NOTE,
     _PANEL3D_FAR_FIELD_OTHER_PREFIX,
+    _panel3d_junction_notes,
     evaluate_aerodynamic_trust,
     panel3d_convergence_notes,
-    panel3d_junction_notes,
     panel3d_swept_nose_notes,
 )
 from ventorum.geometry.lattice import (
@@ -3233,7 +3233,7 @@ class PanelMethodSolver(BaseSolver):
                             **shared_stats["junction"],
                             **_junction_wake_load(solver.wake, p_res, float(s_ref), use_half),
                         }}
-                        junction_notes = panel3d_junction_notes(mesh_stats["junction"], float(cond.alpha))
+                        junction_notes = _panel3d_junction_notes(mesh_stats["junction"], float(cond.alpha))
                     separate = (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE) if junction is None else ()
                     for msg in (*separate, *junction_notes, _PANEL3D_BODY_POTENTIAL_FLOW_NOTE):
                         if msg not in all_notes:

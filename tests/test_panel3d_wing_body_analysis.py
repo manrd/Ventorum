@@ -321,7 +321,7 @@ def test_notes_of_a_junction_replace_the_notes_of_a_separate_body(recwarn):
     from ventorum.core import trust
 
     warnings = _analyze().totals.trust.warnings
-    assert trust.PANEL3D_JUNCTION_WAKE_NOTE in warnings and trust.PANEL3D_JUNCTION_LIFT_NOTE in warnings
+    assert trust._PANEL3D_JUNCTION_WAKE_NOTE in warnings and trust._PANEL3D_JUNCTION_LIFT_NOTE in warnings
     assert trust.PANEL3D_BODY_NO_WAKE_NOTE not in warnings and trust.PANEL3D_BODY_CARRYOVER_NOTE not in warnings
     assert trust._PANEL3D_BODY_POTENTIAL_FLOW_NOTE in warnings
     assert not any("outside the range" in w or "root strip of the wing is only" in w for w in warnings)
@@ -342,15 +342,15 @@ def test_notes_of_a_junction_replace_the_notes_of_a_separate_body(recwarn):
 ])
 def test_range_note_names_each_quantity_outside_the_range_of_the_checks(changes, alpha_deg, text):
     """At the ends of the range there is no note, and each value outside it is named with the range."""
-    from ventorum.core.trust import panel3d_junction_notes
+    from ventorum.core.trust import _panel3d_junction_notes
 
     junction = {"fineness": 8.0, "sweep_deg": (0.0, 0.0), "root_strip_ratio": 1.0} | changes
-    notes = [n for n in panel3d_junction_notes(junction, np.radians(alpha_deg)) if "outside the range" in n]
+    notes = [n for n in _panel3d_junction_notes(junction, np.radians(alpha_deg)) if "outside the range" in n]
     if text is None:
         assert notes == []
     else:
         assert len(notes) == 1 and text in notes[0]
-    assert panel3d_junction_notes(None, 1.0) == []
+    assert _panel3d_junction_notes(None, 1.0) == []
 
 
 def test_analysis_outside_the_range_of_the_checks_gets_the_note():

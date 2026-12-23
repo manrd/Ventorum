@@ -565,11 +565,11 @@ PANEL3D_BODY_CARRYOVER_NOTE = (
 #: CR-4023, section 3.5 (the wake line on the fuselage side); Pitts, Nielsen and
 #: Kaattari (1957), NACA Report 1307 (slender-body lift factors, without a
 #: change of the lift behind the largest span).
-PANEL3D_JUNCTION_WAKE_NOTE = (
+_PANEL3D_JUNCTION_WAKE_NOTE = (
     "The wake of the wing root lies along the body side to the tail and then on the body axis. The Trefftz "
     "induced drag of the configuration includes the width of the body with the strength of the root strip."
 )
-PANEL3D_JUNCTION_LIFT_NOTE = (
+_PANEL3D_JUNCTION_LIFT_NOTE = (
     "The wing and the body are one closed surface, so the lift that each one induces on the other is part of the "
     "solution. The slender-body factors of NACA Report 1307 are a lower reference for the lift of a body that "
     "closes behind the wing, and the part of the body in the lift is a diagnostic only. The body moment and the "
@@ -2183,7 +2183,7 @@ def panel3d_body_checks(
     return penalties, warnings, recommendations
 
 
-def panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
+def _panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
     """Return the notes of a 3D panel result with a wing on a body.
 
     Two notes replace the notes of a separate body. A third note names each
@@ -2210,7 +2210,7 @@ def panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
         return []
     from ventorum.panel3d.junction import JUNCTION_ROOT_STRIP_LIMIT
 
-    notes = [PANEL3D_JUNCTION_WAKE_NOTE, PANEL3D_JUNCTION_LIFT_NOTE]
+    notes = [_PANEL3D_JUNCTION_WAKE_NOTE, _PANEL3D_JUNCTION_LIFT_NOTE]
     parts = []
     low, high = _PANEL3D_JUNCTION_FINENESS
     fineness = float(junction["fineness"])
