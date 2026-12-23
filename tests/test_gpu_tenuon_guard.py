@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from ventorum import gpu
+from ventorum.aero import vortex  # keeps the settings lookup that it finds at its import: before a test replaces it
 from ventorum.gpu import tenuon_support as ts
 from ventorum.hardware import profile as profile_mod
 
@@ -1368,7 +1369,6 @@ def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monke
 
     import torch
 
-    from ventorum.aero import vortex
     from ventorum.gpu import tenuon_parity
 
     _capable(tenuon_env, monkeypatch)

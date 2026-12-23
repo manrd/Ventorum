@@ -900,6 +900,14 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- `ventorum-tune` runs also while a manual Tenuon selection is refused (the
+  setting or `VENTORUM_KERNEL=tenuon` or `VENTORUM_GPU_KERNELS=tenuon`, with
+  Tenuon absent or after a failed parity check). Before, the tuner stopped
+  with the refusal, whose text sends the user to the tuner. A manual Tenuon
+  selection does not apply during a tuner run. The kernel settings, the GPU
+  precision and the device are the same after the run as before it, also
+  after an error. With `VENTORUM_DEVICE=gpu` on a machine without a usable
+  GPU, the tuner no longer loses its profile at the end of the run.
 - The V1 viscous coupling of a vortex lattice with fixed control points no
   longer refuses a wing airfoil table with a falling lift curve. The
   coupling takes the lift law from the section polar, not from the section

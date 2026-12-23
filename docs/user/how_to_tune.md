@@ -11,6 +11,8 @@ ventorum-tune path       # prints the profile file path
 
 A full run takes many minutes (more than ten on the reference machine). Use `ventorum-tune --quick` for a shorter run. Tuning through `ventorum_tune_machine` blocks the agent server until the run ends. Unset `VENTORUM_DISABLE_AUTOTUNE` before you start. When this flag is active, the tuner refuses to run because it cannot apply candidate profiles.
 
+A manual Tenuon selection (`VENTORUM_KERNEL=tenuon`, `VENTORUM_GPU_KERNELS=tenuon` or the setters) does not apply during a tuner run. The tuner checks Tenuon again and applies each candidate itself, so it runs with the automatic kernel choice, also while the selection is refused (Tenuon cannot run, or its last parity check failed). After the run the kernel settings, the GPU precision and the device are the same as before it.
+
 ## Limit the load
 
 On a laptop with limited cooling, start with a small CPU budget. To keep a progress log, redirect the output. The tuner flushes each line.
