@@ -253,6 +253,7 @@ def test_a_mesh_study_does_not_mix_the_rule_with_a_named_spacing():
     assert len(keys) == 3
 
 
+@pytest.mark.slow
 def test_the_panel_method_keeps_the_strips_of_each_closed_surface():
     """Two closed surfaces with a small gap do not join: the strip metadata follow the panel mesh."""
     from ventorum.viscous.alpha_correction import _PanelCoupling
@@ -303,6 +304,7 @@ def test_loads_of_folded_joints_converge(case):
         assert errors[0] < 0.75 * errors[1] + 1e-3, name
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("solver", ["vlm", "linear"])
 @pytest.mark.parametrize("case", ["straight", "winglets with section heights", "five parts"])
 def test_the_span_gradients_follow_the_strips_of_the_joint(case, solver):
