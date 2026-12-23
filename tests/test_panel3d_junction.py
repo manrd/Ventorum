@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from test_panel3d_junction_mesh import _LEVELS, _coords, _edges, _loop, _mesh, _swept_wing, _wing
+from test_panel3d_junction_mesh import _LEVELS, _RADIUS, _coords, _edges, _loop, _mesh, _swept_wing, _wing
 
 from ventorum.core.errors import InputError, ValidityError
 from ventorum.panel3d.post import (
@@ -17,7 +17,7 @@ from ventorum.panel3d.post import (
     build_surface_gradient_operator,
 )
 from ventorum.panel3d.solver import PanelSolver
-from ventorum.panel3d.wake import build_wake
+from ventorum.panel3d.wake import BODY_TRACE_POINTS, build_wake
 
 
 def _solver(mesh, **changes) -> PanelSolver:
@@ -294,61 +294,150 @@ def test_root_wake_strip_is_closed_when_the_twist_starts_at_the_body_side():
 
 
 def test_wake_strips_next_to_the_root_strip_do_not_change():
-    """Only the root strips differ from the wake of a mesh without jump lines."""
+    """Only the root strips differ from the wake of a mesh without jump lines.
+
+    A root strip keeps the control point of the exposed root strip of the
+    wing, on its part between the body side and the outboard node.
+    """
     solver = _solver(_mesh(_swept_wing()), n_wake=2)
     mesh = solver.mesh
     plain = build_wake(mesh.nodes, solver.standardized_panels, mesh.wake_edges, solver.normals,
                        wake_length=solver.wake_length, n_wake=2, cp_frac=mesh.wake_cp_frac)
     root = {k for k, _ in _root_strips(solver)}
     for k in range(len(plain.wake_up)):
+        assert solver.wake.cp_frac[k] == plain.cp_frac[k]
         if k in root:
-            assert solver.wake.cp_frac[k] == 0.5
+            start = np.intersect1d(solver.wake.wake_edges[k, 2:], np.asarray(mesh.cut_edges)[:, 0])
+            np.testing.assert_array_equal(solver.wake.body_side[k], np.asarray(mesh.nodes)[int(start[0])])
             continue
+        assert np.all(np.isnan(solver.wake.body_side[k]))
         np.testing.assert_array_equal(np.asarray(solver.wake.panels)[solver.wake.strip_panel_indices[k]],
                                       np.asarray(plain.panels)[plain.strip_panel_indices[k]])
         np.testing.assert_array_equal(solver.wake.p_left[k], plain.p_left[k])
         np.testing.assert_array_equal(solver.wake.p_right[k], plain.p_right[k])
-        assert solver.wake.cp_frac[k] == plain.cp_frac[k]
+    assert plain.body_side is None
 
 
-def _strip_sum_drag(mesh, strength, speed: float, area: float) -> float:
-    """Return the induced drag coefficient [-] of a flat trace from a strip sum written for this test.
+def _strip_sum(mesh, strength, speed: float, area: float) -> tuple[float, float]:
+    """Return the induced drag coefficient [-] of a flat trace and the lateral moment of the drag over q S [m].
 
-    The trace comes from the trailing-edge nodes of the half mesh, not from
-    the wake of the solver: the root strip starts on the axis. The circulation
-    is constant on each strip and its jump at each node is one point vortex
-    with the core of the Trefftz model, a fixed part of the shortest strip
-    next to the node. The wash at the control point of each strip gives the
-    drag: the middle of the root strip and the stored fraction of the others.
+    This strip sum is written for this test. The trace comes from the
+    trailing-edge nodes of the half mesh, not from the wake of the solver:
+    the root strip starts on the axis. *strength* holds the strips of the
+    right half from the root to the tip, then those of the left half in the
+    same order. The circulation is constant on each strip and its jump at each
+    node is one point vortex with the core of the Trefftz model, a fixed part
+    of the shortest strip next to the node. The wash is taken at the control
+    point of each exposed strip, and at the Gauss points of the part of the
+    root strip that is inside the body.
     """
     side = np.unique(np.asarray(mesh.nodes)[np.unique(mesh.wake_edges[:, 2:]), 1])
-    right = np.append(0.0, side[1:])
-    node = np.append(-right[:0:-1], right)
-    width = np.diff(node)
-    gamma = np.append(np.asarray(strength)[::-1], strength)
-    # The two root strips meet on the axis with equal strength.
-    vortex = np.append(gamma, 0.0) - np.append(0.0, gamma)
-    core = TREFFTZ_CORE_FRACTION * np.minimum(np.append(width, np.inf), np.append(np.inf, width))
-    fraction = np.append(0.5, np.asarray(mesh.wake_cp_frac)[1:])
-    point = right[:-1] + fraction * np.diff(right)
-    point = np.append(-point[::-1], point)
-    distance = point[:, None] - node
-    wash = np.sum(vortex * distance / (2.0 * np.pi * (distance**2 + core**2)), axis=1)
-    return abs(float(np.sum(gamma * wash * width))) / (speed**2 * area)
+    n = side.size - 1
+    right, left = np.asarray(strength)[:n], np.asarray(strength)[n:]
+    x, w = np.polynomial.legendre.leggauss(BODY_TRACE_POINTS)
+    body, body_width = 0.5 * side[0] * (x + 1.0), 0.5 * side[0] * w
+    width = np.diff(side)
+    point = np.concatenate([body, side[:-1] + np.asarray(mesh.wake_cp_frac) * width])
+    length = np.concatenate([body_width, width])
+    gamma = np.concatenate([np.full(x.size, right[0]), right]), np.concatenate([np.full(x.size, left[0]), left])
+    node = np.concatenate([[0.0], side[1:], -side[1:]])
+    vortex = np.concatenate([[right[0] - left[0]], np.append(right[1:], 0.0) - right, left - np.append(left[1:], 0.0)])
+    beside = np.minimum(width, np.append(width[1:], np.inf))
+    core = TREFFTZ_CORE_FRACTION * np.concatenate([[body_width[0]], beside, beside])
+    drag = moment = 0.0
+    for sign, strengths in zip((1.0, -1.0), gamma):
+        distance = sign * point[:, None] - node
+        wash = np.sum(vortex * distance / (2.0 * np.pi * (distance**2 + core**2)), axis=1)
+        part = strengths * wash * length / (speed**2 * area)
+        drag += float(np.sum(part))
+        moment += float(np.sum(part * sign * point))
+    return drag, moment
+
+
+def _resolved_drag(y, gamma, side: float, semi_span: float, speed: float, area: float) -> float:
+    """Return the induced drag coefficient [-] of a smooth circulation from its Fourier series.
+
+    *y* [m] and *gamma* [m^2/s] are the control points and the strengths of
+    the strips of the right half. The circulation over sqrt(1 - (y/s)^2) is a
+    cubic spline through these values, and it is constant inside the body
+    side *side* [m] (0 for a wing alone). With Gamma = sum A_n sin(n theta)
+    the drag is pi/8 rho sum n A_n^2 (Glauert, The Elements of Aerofoil and
+    Airscrew Theory, 1926, chapter XI).
+    """
+    from scipy.interpolate import CubicSpline
+
+    shape = CubicSpline(y, gamma / np.sqrt(1.0 - (y / semi_span) ** 2), bc_type="natural")
+    n = 4000
+    theta = (np.arange(n) + 0.5) * np.pi / n
+    at = np.clip(np.abs(semi_span * np.cos(theta)), max(side, y[0] if side == 0.0 else 0.0), None)
+    value = shape(at) * np.sqrt(1.0 - (at / semi_span) ** 2)
+    order = np.arange(1, 1200, 2)
+    series = 2.0 / n * np.sin(np.outer(order, theta)) @ value
+    return float(np.pi / 4.0 * np.sum(order * series**2)) / (speed**2 * area)
+
+
+@pytest.mark.parametrize("tau", [0.1, 0.2])
+def test_trefftz_drag_of_a_junction_is_as_near_to_the_resolved_integral_as_that_of_the_wing_alone(tau):
+    """The far-field sum of a coarse mesh has the error of the joined exposed wing at the same strips.
+
+    One wash point for the whole root strip, from the axis to the first
+    outboard node, lost more than 1 % more of the induced drag.
+    """
+    from ventorum.panel3d.mesh import mesh_lifting_surface
+
+    k, semi = 3, _RADIUS / tau
+    mesh = _mesh(_wing(tau), half=True, k=k)
+    side = float(np.min(np.asarray(mesh.nodes)[mesh.wake_edges[:, 2:], 1]))
+    exposed = _wing(_RADIUS / (semi - side))
+    joined = mesh_lifting_surface(exposed, _coords(exposed), n_chord=_LEVELS[k]["n_chord"],
+                                  n_span=_LEVELS[k]["n_span"], half=True)
+    error = []
+    for case, inner, span in ((mesh, side, semi), (joined, 0.0, semi - side)):
+        result = _solver(case).solve(_condition(4.0))
+        node = np.unique(np.asarray(case.nodes)[np.unique(case.wake_edges[:, 2:]), 1])
+        y = node[:-1] + np.asarray(case.wake_cp_frac) * np.diff(node)
+        error.append(result.CDi_trefftz / _resolved_drag(y, np.abs(result.mu_w), inner, span, 30.0, 6.0) - 1.0)
+    assert -0.03 < error[1] < -0.015
+    assert error[0] == pytest.approx(error[1], abs=0.004)
+
+
+def test_far_field_sums_of_a_junction_use_both_parts_of_the_root_strips_in_asymmetric_flow():
+    """The drag and the yawing moment of made-up strip strengths equal the strip sum of this test file.
+
+    The strengths differ on the two sides, so one vortex stays on the axis.
+    """
+    from ventorum.panel3d.post import compute_trefftz_induced_drag, compute_trefftz_yawing_moment
+
+    solver = _solver(_mesh(_wing(0.2), k=3, half=True))
+    eta = np.linspace(0.0, 1.0, len(solver.wake.wake_up))
+    # Positive lift has a negative wake strength in the sign of the solver.
+    strength = -np.concatenate([3.0 * np.sqrt(1.0 - 0.95 * eta**2), 2.2 * np.sqrt(1.0 - 0.9 * eta)])
+    drag, moment = _strip_sum(solver.mesh, strength, 30.0, 6.0)
+    value = compute_trefftz_induced_drag(solver._full_wake, None, 30.0, 1.225, 6.0, wake_gamma=strength)
+    yaw = compute_trefftz_yawing_moment(solver._full_wake, None, _condition(3.0), 6.0, 6.0, wake_gamma=strength)
+    assert value == pytest.approx(drag, rel=1e-10) and drag > 0.0
+    assert yaw == pytest.approx(moment / 6.0, rel=1e-9) and abs(moment) > 1e-4
 
 
 @pytest.mark.parametrize("tau", [0.1, 0.3])
 def test_trefftz_trace_keeps_one_node_per_strip_end_and_matches_a_strip_sum(tau):
-    """The root strips end on the axis, neighbour strips share their node, and CDi equals a strip sum."""
+    """The root strips end on the axis, neighbour strips share their node, and CDi equals a strip sum.
+
+    The pressure Kutta condition gives its corrected strip strengths to the
+    same sum.
+    """
     solver = _solver(_mesh(_wing(tau), k=3, half=True))
     wake = solver._full_wake
     ends = np.concatenate([wake.p_left, wake.p_right])
     n_strips = len(wake.wake_up)
     assert len(np.unique(ends, axis=0)) == n_strips + 1
     assert np.count_nonzero(np.all(ends == [4.5, 0.0, 0.0], axis=1)) == 2
-    result = solver.solve(_condition(4.0))
-    assert result.CDi_trefftz > 0.0
-    assert result.CDi_trefftz == pytest.approx(_strip_sum_drag(solver.mesh, result.mu_w, 30.0, 6.0), rel=1e-10)
+    pressure = _solver(solver.mesh, kutta="pressure")
+    for result in (solver.solve(_condition(4.0)), pressure.solve(_condition(4.0))):
+        assert result.CDi_trefftz > 0.0
+        drag, moment = _strip_sum(solver.mesh, np.tile(result.mu_w, 2), 30.0, 6.0)
+        assert result.CDi_trefftz == pytest.approx(drag, rel=1e-10)
+        assert result.Cn_trefftz == 0.0 and abs(moment) < 1e-14
 
 
 @pytest.mark.parametrize("surface", [_wing(), _swept_wing()], ids=["rectangular", "swept"])

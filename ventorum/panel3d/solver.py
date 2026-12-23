@@ -160,6 +160,7 @@ from ventorum.panel3d.wake import (
     DEFAULT_WAKE_CHORDS,
     PanelWake,
     _released_wake,
+    _trace_strips,
     build_wake,
     check_wake_crossing,
     largest_streamwise_chord,
@@ -2604,9 +2605,11 @@ class PanelSolver:
         The arms depend on the reference point [m]. The configuration keeps
         a copy of the point that the arms belong to and computes the arms
         again when the point of the solver is not equal to that copy (an
-        edit in place or a new array).
+        edit in place or a new array). The strips are those of
+        :func:`ventorum.panel3d.wake._trace_strips`: the wake strips, with
+        the root strips of a wing on a body cut at the body side.
         """
-        wake = cfg.full_wake
+        wake, _ = _trace_strips(cfg.full_wake)
         if len(wake.wake_up) and cfg.trefftz_factors is None:
             cfg.trefftz_factors = _trefftz_factors(wake, cfg.wake_dir, cfg.ground)
         ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
@@ -2624,13 +2627,13 @@ class PanelSolver:
         of :func:`ventorum.panel3d.post._trefftz_drag_and_yaw` (speed in
         m/s, density in kg/m^3, S_ref in m^2).
         """
-        wake = cfg.full_wake
+        wake, owner = _trace_strips(cfg.full_wake)
         self._trefftz_geometry(cfg)
-        n_strips = len(wake.wake_up)
         if wake_gamma is None:
             gamma = mu_full[wake.wake_up] - mu_full[wake.wake_lo]
         else:
-            gamma = np.asarray(wake_gamma, dtype=float).reshape(n_strips)
+            gamma = np.asarray(wake_gamma, dtype=float).reshape(len(cfg.full_wake.wake_up))
+            gamma = gamma if owner is None else gamma[owner]
         v_inf, rho = float(condition.V_inf), float(condition.rho)
         _, speed, _, lift, drag = _condition_arrays([condition])
         if v_inf <= 1.0e-12 or self.S_ref <= 1.0e-12:
@@ -2752,7 +2755,7 @@ class PanelSolver:
         """
         _, speed, rho, lift, drag = _condition_arrays(conditions)
         n = len(self.centroids)
-        wake = cfg.full_wake
+        wake, _ = _trace_strips(cfg.full_wake)
         self._trefftz_geometry(cfg)
         if self.backend == "gpu":
             import torch

@@ -770,6 +770,8 @@ The inboard edge of the wake strip next to the body lies on the body panel edges
 
 The other strips go straight aft from the trailing edge. In the Trefftz plane the root strip starts on the axis, at the station of the other trailing-edge nodes, so each pair of neighbour strips keeps one common trace node (see [Far-Field Trefftz Plane Induced Drag](#far-field-trefftz-plane-induced-drag)). The solver refuses a wake that enters the body, for example of a body that grows behind the wing, and a wake that ends before the tail.
 
+In the Trefftz plane the root strip covers the root strip of the exposed wing and one half of the body. Its circulation is constant, but the normal wash is not. The far-field sums take the wash of the two parts separately: the part on the wing at the control point of the strip, as for each other strip, and the part inside the body at `BODY_TRACE_POINTS` Gauss points (in `ventorum.panel3d.wake`). No vortex lies in the part inside the body, so the wash is smooth there and a few points give its integral. With one point for the whole strip the induced drag of a coarse mesh was too low.
+
 ### Load on the rigid wake
 
 The vortex lines of the wake are parallel to $x$. The force on a vortex line is normal to it, so this wake has no force along $x$. But the flow closes in behind the widest part of the body and the straight wake does not follow it, so the cross flow loads the vortex lines along $z$. With the onset $(V \cos\alpha, 0, V \sin\alpha)$ and all strips along $x$ the momentum theorem gives the force along $x$ on the wing and the body [N],

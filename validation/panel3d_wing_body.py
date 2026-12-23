@@ -69,6 +69,7 @@ from ventorum.panel3d.post import (
     surface_gradient,
 )
 from ventorum.panel3d.solver import PanelSolver
+from ventorum.panel3d.wake import BODY_TRACE_POINTS
 
 LENGTH, RADIUS, CHORD, X_LE = 8.0, 0.5, 1.0, 3.5
 X_TE, X_QC, X_REF = X_LE + CHORD, X_LE + 0.25 * CHORD, 0.5 * LENGTH
@@ -176,25 +177,27 @@ def strip_sum(mesh, strength) -> tuple[float, float]:
     wake of the solver: the root strip of a wing on a body starts on the axis.
     The circulation is constant on each strip, and its jump at each node is one
     point vortex with the core of the Trefftz model (a fixed part of the
-    shortest strip next to the node). The wash is taken at the control point of
-    each strip: the middle of the root strip on a body, else the stored
-    fraction. The second value is the sum of the strengths times the strip
-    widths over the speed and the reference area.
+    shortest strip of the exposed wing next to the node). The wash is taken at
+    the stored control point of each strip of the exposed wing, and at Gauss
+    points of the part of the root strip inside the body. The second value is
+    the sum of the strengths times the strip widths over the speed and the
+    reference area.
     """
-    right = np.unique(np.asarray(mesh.nodes)[np.unique(mesh.wake_edges[:, 2:]), 1])
-    fraction = np.array(mesh.wake_cp_frac, dtype=float)
+    edge = np.unique(np.asarray(mesh.nodes)[np.unique(mesh.wake_edges[:, 2:]), 1])
+    width, gamma = np.diff(edge), np.asarray(strength, dtype=float)
+    point, length, owner = edge[:-1] + np.asarray(mesh.wake_cp_frac) * width, width, np.arange(gamma.size)
     if mesh.cut_edges is not None:
-        right[0], fraction[0] = 0.0, 0.5
-    node = np.append(-right[:0:-1], right)
-    width = np.diff(node)
-    gamma = np.append(np.asarray(strength)[::-1], strength)
-    vortex = np.append(gamma, 0.0) - np.append(0.0, gamma)
-    core = TREFFTZ_CORE_FRACTION * np.minimum(np.append(width, np.inf), np.append(np.inf, width))
-    point = right[:-1] + fraction * np.diff(right)
-    distance = np.append(-point[::-1], point)[:, None] - node
-    wash = np.sum(vortex * distance / (2.0 * np.pi * (distance**2 + core**2)), axis=1)
-    drag = abs(float(np.sum(gamma * wash * width))) / (SPEED**2 * S_REF)
-    return drag, float(np.sum(gamma * width)) / (SPEED * S_REF)
+        x, weight = np.polynomial.legendre.leggauss(BODY_TRACE_POINTS)
+        point = np.append(0.5 * edge[0] * (x + 1.0), point)
+        length = np.append(0.5 * edge[0] * weight, length)
+        owner = np.append(np.zeros(x.size, dtype=int), owner)
+    # The two halves have equal strength on the plane of symmetry: no vortex there.
+    jump = np.append(gamma[1:], 0.0) - gamma
+    core = TREFFTZ_CORE_FRACTION * np.minimum(width, np.append(width[1:], np.inf))
+    right, left = point[:, None] - edge[1:], point[:, None] + edge[1:]
+    wash = np.sum(jump * (right / (right**2 + core**2) - left / (left**2 + core**2)), axis=1) / (2.0 * np.pi)
+    drag = 2.0 * float(np.sum(gamma[owner] * wash * length)) / (SPEED**2 * S_REF)
+    return drag, 2.0 * float(np.sum(gamma[owner] * length)) / (SPEED * S_REF)
 
 
 def balance_ratio(solver, result) -> float:

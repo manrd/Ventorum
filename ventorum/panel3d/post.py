@@ -76,7 +76,7 @@ import scipy.spatial
 from ventorum.aero.system import freestream_direction, lift_direction
 from ventorum.core.datatypes import FlightCondition
 from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
-from ventorum.panel3d.wake import PanelWake
+from ventorum.panel3d.wake import PanelWake, _trace_strips
 
 __all__ = [
     "ComponentLoads",
@@ -2390,6 +2390,11 @@ def compute_trefftz_induced_drag(
     circulation and the same core radius as their source node) add their
     normal wash (method of images).
 
+    The root strip of a wing on a body has two parts: the control point of
+    the strip gives the wash of the part on the wing, and Gauss points give
+    the wash of the part inside the body
+    (:func:`ventorum.panel3d.wake._trace_strips`).
+
     Parameters
     ----------
     wake : PanelWake
@@ -2509,6 +2514,9 @@ def _trefftz_drag_and_yaw(
     n_strips = len(wake.wake_up)
     if n_strips == 0 or V_inf <= 1.0e-12 or S_ref <= 1.0e-12:
         return 0.0, (None if yaw is None else 0.0)
+    wake, owner = _trace_strips(wake)
+    if owner is not None and wake_gamma is not None:
+        wake_gamma = np.asarray(wake_gamma, dtype=float).reshape(n_strips)[owner]
     gamma_w, w_n, seg_len = _trefftz_strip_wash(wake, mu, wake_dir, ground, wake_gamma)
     # Induced drag: D_i = -0.5 * rho * sum(Gamma_s * w_n,s * l_s)
     strip = gamma_w * w_n * seg_len
