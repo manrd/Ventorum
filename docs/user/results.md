@@ -157,7 +157,7 @@ Each `bars.bars[name]` holds the production value, the interval `[value - k u_c,
 
 A `V_inf` or `rho` uncertainty is refused when the condition has a Mach number (`condition.mach`): the gradients are taken at the stated Mach number, so the change of the Mach number with the speed and the air temperature would be missing from the bars. Remove the uncertainty, or set `condition.mach=None` for the propagation. `ventorum.combine_error_bars(numerical, inputs)` combines a layer-1 result and a layer-2 result of the same case: the half-width is `sqrt(h_num^2 + h_input^2)`, centred on the fine-level value of layer 1, with status `"numerical_and_input"`.
 
-With a lifting line in ground effect, the share of an `h` uncertainty in the bar of `Cm` has the rating UNRELIABLE. The notes of the result and of the bar say so.
+With a lifting line in ground effect, the share of an `h` uncertainty in the bar of `Cm` has the rating UNRELIABLE. The notes of the result and of the bar say so, and `bars.summary()` gives the note below the table.
 
 The two layers can use different panel counts and spacings, including surface overrides. The physical surfaces, references, condition, axes and solver must agree. Non-finite input shares become `null` in JSON.
 

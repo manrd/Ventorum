@@ -3148,6 +3148,9 @@ def stepped_trust_note(info: dict) -> str:
     )
 
 
+#: First words of a note that rates single quantities of a result, and not the result.
+_QUANTITY_RATING_START = "Trust rating UNRELIABLE for"
+
 #: Quantities of the height stability that use the change of Cm with the height.
 _HEIGHT_QUANTITIES = "x_h, the Irodov margin and Cm_h (in the wind axes with sideslip also Cl_h)"
 
@@ -3180,11 +3183,20 @@ def _lifting_line_height_note(solver: str, quantities: str = _HEIGHT_QUANTITIES)
     if solver not in ("linear", "nonlinear"):
         return None
     return (
-        f"Trust rating UNRELIABLE for {quantities}: a lifting line keeps the lift of each section at its quarter "
+        f"{_QUANTITY_RATING_START} {quantities}: a lifting line keeps the lift of each section at its quarter "
         "chord. Near the ground, the lift of a wing moves aft. This shift is missing at every height, so the Irodov "
         "margin is usually too large (not on the safe side). A tail moves the height centre, but the shift on each "
         "surface is still missing. The ratings of CL and CDi do not change. Use the vortex lattice ('vlm')."
     )
+
+
+def _quantity_rating_notes(notes: Sequence[str]) -> list[str]:
+    """Return the notes that rate single quantities of a result UNRELIABLE.
+
+    A printed table shows the values without the notes of the result. It must
+    give these ratings, because a user can keep only the table.
+    """
+    return [str(note) for note in notes if str(note).startswith(_QUANTITY_RATING_START)]
 
 
 def _height_moment_names(axes: str, beta: float) -> tuple[str, ...]:

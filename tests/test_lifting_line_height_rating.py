@@ -41,8 +41,8 @@ def _condition(h=HEIGHTS[0], **kwargs):
     return vt.FlightCondition(V_inf=30.0, alpha=ALPHA, h=h, **kwargs)
 
 
-def _settings(solver):
-    return vt.SolverSettings(solver_type=solver, n_panels=8, n_chord=4 if solver == "vlm" else None)
+def _settings(solver, n_panels=8):
+    return vt.SolverSettings(solver_type=solver, n_panels=n_panels, n_chord=4 if solver == "vlm" else None)
 
 
 def _ratings(texts):
@@ -104,6 +104,42 @@ def test_derivative_matrix_has_the_rating_with_the_height_group(solver):
     static = vt.derivative_matrix(aircraft, condition, settings, groups=("static",))
     assert "h_over_c" not in static.columns
     assert _ratings(static.notes) == []
+
+
+def _without_notes(result):
+    """Return a copy of the result without its notes: its table holds the numbers only."""
+    return dataclasses.replace(result, notes=[])
+
+
+@pytest.mark.parametrize("solver", LINES)
+def test_printed_matrix_gives_the_rating(solver):
+    """A user can keep only the table, so the rating follows the last row of each table."""
+    aircraft, condition, settings = _aircraft(tail=True), _condition(HEIGHTS[1]), _settings(solver)
+    full = vt.derivative_matrix(aircraft, condition, settings, axes="all")
+    note, = _ratings(full.notes)
+    tables = [full.results[axes].as_table() for axes in ("body", "stability", "wind")]
+    for result, table in zip(full.results.values(), tables, strict=True):
+        assert table == f"{_without_notes(result).as_table()}\n\n{note}"
+    assert full.as_table() == "\n\n".join(tables)
+    one = vt.derivative_matrix(aircraft, condition, settings)
+    assert one.as_table() == tables[0]
+    # Without the height column there is no rating, and the table ends with its last row.
+    static = vt.derivative_matrix(aircraft, condition, settings, groups=("static",))
+    assert static.notes and static.as_table() == _without_notes(static).as_table()
+    assert static.as_table().splitlines()[-1].startswith("| Cn |")
+
+
+@pytest.mark.parametrize("axes", ("body", "all"))
+def test_printed_matrix_of_the_lattice_does_not_change(axes):
+    """The notes of the vortex lattice stay out of its table."""
+    matrix = vt.derivative_matrix(_aircraft(tail=True), _condition(), _settings("vlm"), axes=axes)
+    assert "h_over_c" in matrix.columns and matrix.notes
+    results = [matrix] if axes == "body" else list(matrix.results.values())
+    tables = [_without_notes(result).as_table() for result in results]
+    assert matrix.as_table() == "\n\n".join(tables)
+    for table in tables:
+        # The caption, an empty line, the header, the separator and six rows.
+        assert len(table.splitlines()) == 10 and table.splitlines()[-1].startswith("| Cn |")
 
 
 @pytest.mark.parametrize("solver", LINES)
@@ -249,6 +285,24 @@ def test_error_bar_of_the_lattice_has_no_rating():
     """The vortex lattice gets no rating."""
     bars = vt.input_error_bars(_aircraft(), _condition(), _settings("vlm"), uncertainties={"h": 0.05})
     assert _ratings(bars.notes) == [] and _ratings(bars.bars["Cm"].notes) == []
+
+
+@pytest.mark.parametrize("solver", ("vlm", *LINES))
+def test_printed_error_bars_give_the_rating(solver):
+    """The summary of a lifting line gives the rating below its last row; the text of the lattice does not change."""
+    aircraft, condition, settings = _aircraft(), _condition(HEIGHTS[1]), _settings(solver)
+    bars = vt.input_error_bars(aircraft, condition, settings, uncertainties={"alpha": 0.002, "h": 0.05})
+    numerical = vt.numerical_error_bars(aircraft, condition=condition, settings=_settings(solver, n_panels=16))
+    ratings = _ratings(bars.notes)
+    assert len(ratings) == (solver != "vlm")
+    for result in (bars, vt.combine_error_bars(numerical, bars)):
+        assert len(result.notes) > len(ratings)
+        assert result.summary() == "\n\n".join([_without_notes(result).summary(), *ratings])
+    # Without an uncertainty of the height there is no rating.
+    no_height = vt.input_error_bars(aircraft, condition, settings, uncertainties={"alpha": 0.002})
+    for result in (no_height, numerical):
+        assert result.notes and result.summary() == _without_notes(result).summary()
+        assert result.summary().splitlines()[-1].startswith("| Cn |")
 
 
 def _polar():

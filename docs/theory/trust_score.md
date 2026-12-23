@@ -337,10 +337,11 @@ viscous coupling of the lifting lines.
 
 | Result | Place of the rating |
 | --- | --- |
-| `height_derivatives`, `derivative_matrix` | `notes` |
+| `height_derivatives` | `notes` |
+| `derivative_matrix` | `notes`, and below each table of `as_table()` |
 | `GroundEffectSweepResult.compute_stability_derivatives` | `warnings` |
 | `plot_pitch_stability` | Title and legend |
-| `input_error_bars` with an uncertainty of `h` | `notes` of the result and of the bar of $C_m$ |
+| `input_error_bars` with an uncertainty of `h` | `notes` of the result and of the bar of $C_m$, and below the table of `summary()` |
 | `gradients` of $C_m$ with respect to `h` | `notes` |
 | `gradient_vjp` with a seed for $C_m$ and the input `h` | `RuntimeWarning` |
 | Agent tools | `trust_rating` and `trust_score` (0) of the Irodov rows, and the notes |
