@@ -8,13 +8,17 @@ points. This module gives them as PyTorch autograd functions whose forward
 pass and backward pass (the vector-Jacobian product, VJP) run in a compiled
 kernel backend:
 
-* ``"numba"``, ``"cython"`` and ``"numpy"`` on the CPU
-  (:mod:`ventorum.aero.vortex_vjp_numba`, :mod:`ventorum.aero.vortex_vjp_cython`
-  and the numpy reference :mod:`ventorum.aero.vortex_vjp`);
+* ``"numba"``, ``"cython"``, ``"tenuon"`` and ``"numpy"`` on the CPU
+  (:mod:`ventorum.aero.vortex_vjp_numba`, :mod:`ventorum.aero.vortex_vjp_cython`,
+  the optional :mod:`ventorum.aero.vortex_vjp_tenuon` and the numpy reference
+  :mod:`ventorum.aero.vortex_vjp`); Tenuon is never a default: it is used only
+  when forced or selected by the tuner after its parity record;
 * ``"warp"`` on a CUDA GPU (:mod:`ventorum.gpu.vjp_kernels`, NVIDIA Warp,
   float32 and float64);
 * ``"torch_kernels"`` on any PyTorch GPU, CUDA or ROCm
-  (:mod:`ventorum.gpu.vjp_kernels_torch`, float32 and float64).
+  (:mod:`ventorum.gpu.vjp_kernels_torch`, float32 and float64);
+* ``"tenuon"`` on a CUDA GPU (:mod:`ventorum.gpu.vjp_kernels_tenuon`, the
+  optional Tenuon kernel library, float64 only).
 
 The PyTorch reference copy (backend ``"torch"``, path ``"reference"``) stays
 the correctness reference: every backend agrees with it to round-off.
@@ -31,6 +35,7 @@ default compiled backend: Numba on the CPU; on the GPU the backend that
 from __future__ import annotations
 
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -46,9 +51,12 @@ except ImportError:  # pragma: no cover - torch is optional
     torch = None  # type: ignore[assignment]
     _HAVE_TORCH = False
 
-CPU_BACKENDS = ("numba", "cython", "numpy")
-GPU_BACKENDS = ("warp", "torch_kernels")
-BACKENDS = CPU_BACKENDS + GPU_BACKENDS + ("torch",)
+CPU_BACKENDS = ("numba", "cython", "tenuon", "numpy")
+#: Default preference order of :func:`default_backend`; Tenuon is never a default.
+DEFAULT_CPU_BACKENDS = ("numba", "cython", "numpy")
+TUNABLE_CPU_BACKENDS = CPU_BACKENDS
+GPU_BACKENDS = ("warp", "torch_kernels", "tenuon")
+BACKENDS = tuple(dict.fromkeys(CPU_BACKENDS + GPU_BACKENDS + ("torch",)))
 METHODS = ("auto", "kernels", "reference")
 
 _forced: str | None = None
@@ -57,10 +65,16 @@ _forced: str | None = None
 def set_vjp_backend(name: str | None) -> None:
     """Force the VJP backend of ``method="auto"`` and ``"kernels"``; None removes the force.
 
+    A manual ``"tenuon"`` choice needs the optional Tenuon package and a valid
+    parity record on this machine; without a record the parity check runs
+    once and is recorded, and a failed check raises ``ValueError`` with the
+    measured errors. The CPU and GPU Tenuon backends have separate parity
+    records.
+
     Parameters
     ----------
     name : str or None
-        One of ``"numba"``, ``"cython"``, ``"numpy"``, ``"warp"``,
+        One of ``"numba"``, ``"cython"``, ``"tenuon"``, ``"numpy"``, ``"warp"``,
         ``"torch_kernels"``, ``"torch"``, or None.
     """
     global _forced
@@ -70,6 +84,13 @@ def set_vjp_backend(name: str | None) -> None:
     key = str(name).lower()
     if key not in BACKENDS:
         raise ValueError(f"Unknown VJP backend {name!r}; use one of {BACKENDS} or None.")
+    if key == "tenuon":
+        from ventorum.utils import tenuon as _tp
+        from ventorum.utils import tenuon_parity as _tup
+
+        if not _tp.available():
+            raise ValueError("The tenuon VJP backend needs the tenuon package.")
+        _tup.ensure_parity()
     _forced = key
 
 
@@ -96,11 +117,17 @@ def available(backend: str, device: Any = "cpu") -> bool:
             return bool(nb.HAVE_NUMBA)
         if backend == "cython":
             return _cython() is not None
+        if backend == "tenuon":
+            from ventorum.utils import tenuon as _tp
+
+            return bool(_tp.available())
         return False
     if backend == "warp":
         return _warp_ok()
     if backend == "torch_kernels":
         return _torch_gpu_ok()
+    if backend == "tenuon":
+        return _tenuon_ok()
     return False
 
 
@@ -134,12 +161,28 @@ def _torch_gpu_ok() -> bool:
     return bool(_HAVE_TORCH and torch.cuda.is_available())
 
 
+def _tenuon_ok() -> bool:
+    """Return True when the Tenuon VJP kernels can run on this machine (available and parity recorded)."""
+    if not (_HAVE_TORCH and torch.cuda.is_available()):
+        return False
+    from ventorum import gpu
+
+    ok, _ = gpu.tenuon_available()
+    if not ok:
+        return False
+    ok, _, _ = gpu._tenuon_record_status()
+    return ok
+
+
 def default_backend(device: Any) -> str:
     """Return the built-in default VJP backend of *device*.
 
-    Numba on the CPU (else Cython, else numpy). On the GPU the kernels of
-    the backend that :func:`ventorum.gpu.kernel_backend` selects for the
-    ``"vjp"`` family: ``"warp"`` (NVIDIA Warp) or ``"torch_kernels"``;
+    Numba on the CPU (else Cython, else numpy). Tenuon is never the CPU
+    default: it is used only when forced or when the tuner selects it. On the
+    GPU the kernels of the backend that :func:`ventorum.gpu.kernel_backend`
+    selects for the ``"vjp"`` family: ``"warp"`` (NVIDIA Warp),
+    ``"torch_kernels"`` or ``"tenuon"`` (the optional Tenuon kernel library,
+    float64 only);
     without GPU kernels the PyTorch reference copy (``"torch"``).
     """
     if _device_key(device) == "gpu":
@@ -152,28 +195,91 @@ def default_backend(device: Any) -> str:
             return "warp"
         if kb == "torch" and _torch_gpu_ok():
             return "torch_kernels"
+        if kb == "tenuon" and _tenuon_ok():
+            return "tenuon"
         return "torch"
-    for b in CPU_BACKENDS:
+    for b in DEFAULT_CPU_BACKENDS:
         if available(b, "cpu"):
             return b
     return "numpy"
 
 
-def tuned_backend(device: Any, n_panels: int | None) -> str | None:
+def tuned_backend(device: Any, n_panels: int | None, precision: str | None = None) -> str | None:
     """Return the ``grad_vjp`` backend of the machine profile, or None.
 
     The profile entry is ``settings["grad_vjp"][size_class][device]`` with
-    the device ``"cpu"`` or ``"gpu"``. A profile without the entry (an
-    older profile) gives None.
+    the device ``"cpu"`` or ``"gpu"``. The CPU entry is one backend name. The
+    GPU entry holds one name per precision of the partials; an older profile
+    has one name for both precisions (see
+    :func:`ventorum.hardware.profile.tuned_gpu_vjp`). A profile without the
+    entry gives None.
+
+    Parameters
+    ----------
+    device : str
+        Torch device of the gradient computation.
+    n_panels : int or None
+        Panel count of the lattice (selects the size class of the profile).
+    precision : str or None, optional
+        Precision of the partials, ``"float32"`` or ``"float64"``. None
+        (default) takes the GPU precision setting. The CPU entry does not
+        use it.
     """
-    from ventorum.hardware.profile import size_class, tuned_setting
+    from ventorum.hardware.profile import size_class, tuned_gpu_vjp, tuned_setting
 
-    value = tuned_setting("grad_vjp", size_class(n_panels), _device_key(device), default=None)
-    return value if isinstance(value, str) else None
+    key = _device_key(device)
+    value = tuned_setting("grad_vjp", size_class(n_panels), key, default=None)
+    if key == "cpu":
+        return value if isinstance(value, str) else None
+    if precision is None:
+        from ventorum import gpu
+
+        precision = gpu.get_precision()
+    return tuned_gpu_vjp(precision, value)
 
 
-def resolve(method: str, device: Any, n_panels: int | None = None) -> tuple[str, str]:
+def _tenuon_gpu_reason() -> str:
+    """Return the reason why the GPU Tenuon VJP backend cannot run on this machine."""
+    if not (_HAVE_TORCH and torch.cuda.is_available()):
+        return "PyTorch finds no CUDA GPU."
+    from ventorum import gpu
+
+    ok, reason = gpu.tenuon_available()
+    if not ok:
+        return str(reason or "Tenuon is not available.")
+    state, state_reason, _ = gpu._tenuon_record_state()
+    if state != "ok":
+        return str(state_reason or "The GPU Tenuon parity record is not valid.")
+    return "Tenuon is not available on the GPU."
+
+
+#: Names of the GPU kernel sets in the notes of a gradient result.
+_GPU_KERNEL_NAMES = {"warp": "NVIDIA Warp", "torch_kernels": "PyTorch"}
+
+
+def _tenuon_fallback() -> str:
+    """Return the backend that the GPU Tenuon VJP wrappers use for the calls that Tenuon does not cover."""
+    from ventorum import gpu
+
+    return "warp" if gpu.warp_available() else "torch_kernels"
+
+
+def tenuon_leg_node_note() -> str:
+    """Return the note of a GPU Tenuon VJP run on a lattice with nodes on its chordwise legs."""
+    return ("Tenuon has no VJP kernels for chordwise legs with a node (at a hinge line or on a cambered section): "
+            f"the {_GPU_KERNEL_NAMES[_tenuon_fallback()]} kernels computed the system rows and the velocities at the "
+            "load points, and the Tenuon kernels computed the Trefftz-plane wash.")
+
+
+def resolve(method: str, device: Any, n_panels: int | None = None,
+            precision: str | None = None) -> tuple[str, str]:
     """Return (path, backend) of a gradient call.
+
+    A forced ``"tenuon"`` backend that cannot run on the GPU falls back to
+    the default GPU backend and gives one RuntimeWarning with the reason.
+    The Tenuon VJP kernels of the GPU run in float64 only. For float32
+    partials the result names the Warp or PyTorch kernels that run instead,
+    also when Tenuon is forced or is the selected GPU kernel backend.
 
     Parameters
     ----------
@@ -183,34 +289,71 @@ def resolve(method: str, device: Any, n_panels: int | None = None) -> tuple[str,
         Torch device of the gradient computation.
     n_panels : int or None
         Panel count of the lattice (selects the size class of the profile).
+    precision : str or None, optional
+        Precision of the partials, ``"float32"`` or ``"float64"``. None
+        (default) takes the GPU precision setting.
 
     Returns
     -------
     tuple of str
         ``("kernels", backend)`` or ``("reference", "torch")``.
     """
+    return _resolve(method, device, n_panels, precision)[:2]
+
+
+def _resolve(method: str, device: Any, n_panels: int | None = None,
+             precision: str | None = None) -> tuple[str, str, str | None]:
+    """Return (path, backend, note) of a gradient call (see :func:`resolve`).
+
+    The note gives the reason when other kernels than the selected Tenuon
+    kernels run, else None.
+    """
     if method not in METHODS:
         raise ValueError(f"Unknown gradient method {method!r}; use one of {list(METHODS)}.")
     if method == "reference":
-        return "reference", "torch"
-    forced = _forced if (_forced is not None and available(_forced, device)) else None
+        return "reference", "torch", None
+    dev_gpu = _device_key(device) == "gpu"
+    forced_ok = _forced is not None and available(_forced, device)
+    forced = _forced if forced_ok else None
     if method == "kernels":
         if forced is not None and forced != "torch":
-            return "kernels", forced
-        backend = default_backend(device)
-        if backend == "torch":
-            raise ValueError(f"No compiled VJP backend is available on the device {device!r}.")
-        return "kernels", backend
-    backend = forced
-    if backend is None:
-        tuned = tuned_backend(device, n_panels)
-        if tuned is not None and available(tuned, device):
-            backend = tuned
-    if backend is None:
-        backend = default_backend(device)
-    if backend == "torch":
-        return "reference", "torch"
-    return "kernels", backend
+            result = ("kernels", forced)
+        else:
+            backend = default_backend(device)
+            if backend == "torch":
+                raise ValueError(f"No compiled VJP backend is available on the device {device!r}.")
+            result = ("kernels", backend)
+    else:
+        backend = forced
+        if backend is None:
+            tuned = tuned_backend(device, n_panels, precision)
+            if tuned == "tenuon" and not dev_gpu:
+                from ventorum.utils import tenuon_parity as _tup
+
+                if not _tup.tuned_tenuon_allowed():
+                    tuned = None
+            if tuned is not None and available(tuned, device):
+                backend = tuned
+        if backend is None:
+            backend = default_backend(device)
+        result = ("reference", "torch") if backend == "torch" else ("kernels", backend)
+    note = None
+    if dev_gpu and result[1] == "tenuon":
+        if precision is None:
+            from ventorum import gpu
+
+            precision = gpu.get_precision()
+        if precision != "float64":
+            fallback = _tenuon_fallback()
+            note = (f"The Tenuon VJP kernels of the GPU run in float64 only. The partials of this gradient are {precision}, "
+                    f"so the {_GPU_KERNEL_NAMES[fallback]} kernels computed them ({fallback}). Select float64 with "
+                    "ventorum.gpu.set_precision to use Tenuon.")
+            result = (result[0], fallback)
+    if _forced == "tenuon" and dev_gpu and not forced_ok:
+        warnings.warn(
+            f"The forced VJP backend 'tenuon' cannot run on the GPU ({_tenuon_gpu_reason()}); "
+            f"the gradient uses {result[1]!r} instead.", RuntimeWarning, stacklevel=3)
+    return (*result, note)
 
 
 # --------------------------------------------------------------------------
@@ -360,6 +503,10 @@ def _cpu_impl(backend: str):  # type: ignore[no-untyped-def]
         return fwd, vjp, tfwd, tvjp
     if backend == "cython":
         return _cython_impl()
+    if backend == "tenuon":
+        from ventorum.aero import vortex_vjp_tenuon as tn
+
+        return tn.horseshoe_forward, tn.horseshoe_vjp, tn.trefftz_forward, tn.trefftz_vjp
     raise ValueError(f"Unknown CPU VJP backend {backend!r}.")
 
 
@@ -506,6 +653,21 @@ def _cython_impl():  # type: ignore[no-untyped-def]
     return fwd, vjp, tfwd, tvjp
 
 
+def _gpu_call(backend: str, tensor) -> bool:
+    """Return True when *backend* runs on the GPU for a call with *tensor*.
+
+    Tenuon names both a CPU kernel set and a GPU kernel set. The device of
+    the tensors selects the path; Warp and the PyTorch kernels run only on
+    the GPU.
+    """
+    if backend not in GPU_BACKENDS:
+        return False
+    if backend == "tenuon":
+        device = getattr(tensor, "device", None)
+        return device is not None and str(device).startswith("cuda")
+    return True
+
+
 def _gpu_impl(backend: str):  # type: ignore[no-untyped-def]
     if backend == "warp":
         from ventorum.gpu import vjp_kernels as m
@@ -515,6 +677,10 @@ def _gpu_impl(backend: str):  # type: ignore[no-untyped-def]
         from ventorum.gpu import vjp_kernels_torch as mt
 
         return mt
+    if backend == "tenuon":
+        from ventorum.gpu import vjp_kernels_tenuon as mu
+
+        return mu
     raise ValueError(f"Unknown GPU VJP backend {backend!r}.")
 
 
@@ -580,7 +746,7 @@ def _np_kink(topo, a_k, b_k, a_e=None, b_e=None):  # type: ignore[no-untyped-def
 def _hs_forward(backend, topo, mode, P, X, a, b, a_te, b_te, d, rc2_src, tg_rc2, s,
                 a_k=None, b_k=None, a_e=None, b_e=None):  # type: ignore[no-untyped-def]
     m = P.shape[0]
-    if backend in GPU_BACKENDS:
+    if _gpu_call(backend, P):
         impl = _gpu_impl(backend)
         return impl.horseshoe_forward(mode, P, X, a, b, a_te, b_te, d, rc2_src, tg_rc2, s, topo, a_k, b_k,
                                       a_e, b_e)
@@ -597,7 +763,7 @@ def _hs_forward(backend, topo, mode, P, X, a, b, a_te, b_te, d, rc2_src, tg_rc2,
 def _hs_vjp(backend, topo, P, X, a, b, a_te, b_te, d, rc2_src, tg_rc2, s, W,
             a_k=None, b_k=None, a_e=None, b_e=None):  # type: ignore[no-untyped-def]
     m = P.shape[0]
-    if backend in GPU_BACKENDS:
+    if _gpu_call(backend, P):
         impl = _gpu_impl(backend)
         return impl.horseshoe_vjp(P, X, a, b, a_te, b_te, d, rc2_src, tg_rc2, s, W, topo, a_k, b_k, a_e, b_e)
     _, vjp, _, _ = _cpu_impl(backend)
@@ -618,7 +784,7 @@ class _TrefftzFn(torch.autograd.Function if _HAVE_TORCH else object):  # type: i
         ctx.backend = backend
         ctx.groups = groups
         ctx.save_for_backward(q, qn, p, gamma, d, rc2, tg_rc2)
-        if backend in GPU_BACKENDS:
+        if _gpu_call(backend, q):
             return _gpu_impl(backend).trefftz_forward(q, qn, p, gamma, d, rc2, tg_rc2, groups)
         _, _, tfwd, _ = _cpu_impl(backend)
         sg, tg, use_tg = groups
@@ -630,7 +796,7 @@ class _TrefftzFn(torch.autograd.Function if _HAVE_TORCH else object):  # type: i
     def backward(ctx, gw):  # type: ignore[no-untyped-def]
         """Return the input gradients from one compiled VJP call."""
         q, qn, p, gamma, d, rc2, tg_rc2 = ctx.saved_tensors
-        if ctx.backend in GPU_BACKENDS:
+        if _gpu_call(ctx.backend, q):
             g = _gpu_impl(ctx.backend).trefftz_vjp(q, qn, p, gamma, d, rc2, tg_rc2, ctx.groups,
                                                    gw.contiguous())
         else:

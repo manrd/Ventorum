@@ -19,8 +19,12 @@ def _wing():
     return mesh_lifting_surface(wing, naca4("0012", closed_te=True), n_chord=6, n_span=3, half=True)
 
 
-def _response(solver, condition):
-    """Build the map in the steady evaluator and verify zero displacement."""
+def _response(solver, condition, refactorize=True):
+    """Build the map in the steady evaluator and verify zero displacement.
+
+    *refactorize* is True when the ordinary solve drops its factors, so the
+    evaluator needs one new factorization. The pressure Kutta keeps them.
+    """
     reference = solver.solve(condition)
     tangent = np.cross([0.0, 1.0, 0.0], solver.normals)
     tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-15)
@@ -38,7 +42,7 @@ def _response(solver, condition):
     count = solver.factorization_count
     solver._viscous_evaluator = evaluate
     actual, _ = solver.solve_conditions([condition, FlightCondition(V_inf=9.0, alpha=0.1)])
-    assert solver.factorization_count == count + 1
+    assert solver.factorization_count == count + (1 if refactorize else 0)
     for key in ("CL", "CD_pressure", "CDi_trefftz", "Cm", "CY", "Cl", "Cn", "mu", "sigma", "mu_w", "velocity", "cp"):
         np.testing.assert_allclose(getattr(actual, key), getattr(reference, key), rtol=1e-12, atol=1e-14)
     return operator, tangent, wake_s
@@ -56,13 +60,16 @@ def test_wall_and_wake_columns():
             panels.append([left + [a, 0, 0], left + [b, 0, 0], right + [b, 0, 0], right + [a, 0, 0]])
     points = np.mean(panels, axis=1)
     sources = np.concatenate([solver.body_verts, panels])
-    mu = np.linalg.solve(solver.A, -source_potential(solver.centroids, sources))
+    # The default far ratio of the 3D panel solver changed from 5 to 6 (the
+    # accuracy rule of the far-field card): the direct kernel calls below
+    # use the ratio of the solver whose matrix they check.
+    mu = np.linalg.solve(solver.A, -source_potential(solver.centroids, sources, far_ratio=solver.far_ratio))
     grad = surface_gradient(solver._grad_op, mu)
     body = -np.einsum("ijk,ij->ik", grad, tangent)
     gamma = mu[wake.wake_up] - mu[wake.wake_lo]
-    axial = source_velocity(points, sources)[:, :, 0]
-    axial += doublet_velocity(points, solver.body_verts)[:, :, 0] @ mu
-    axial += doublet_velocity(points, wake.panels)[:, :, 0] @ gamma
+    axial = source_velocity(points, sources, far_ratio=solver.far_ratio)[:, :, 0]
+    axial += doublet_velocity(points, solver.body_verts, far_ratio=solver.far_ratio)[:, :, 0] @ mu
+    axial += doublet_velocity(points, wake.panels, far_ratio=solver.far_ratio)[:, :, 0] @ gamma
     np.testing.assert_allclose(op.response, np.vstack([body, axial]), atol=1e-12, rtol=1e-12)
     # Displace one wall panel. A second strip must respond.
     assert abs(body[wake.wake_up[1], wake.wake_up[0]]) > 1e-8
@@ -96,3 +103,15 @@ def test_mirrored_transpiration():
     a, b = folded.result(condition, source), complete.result(condition, mirrored)
     np.testing.assert_allclose(a.cp, b.cp[:n], rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose([a.CL, a.Cm, a.CDi_trefftz], [b.CL, b.Cm, b.CDi_trefftz], rtol=1e-12, atol=1e-14)
+
+
+def test_pressure_kutta_zero_source():
+    """Zero transpiration gives the steady pressure Kutta result to round-off.
+
+    The half-mesh operator uses the symmetric wake response and the edge
+    fit of the steady solver. Its zero-source result must agree with the
+    ordinary pressure Kutta solve on the same mesh (checked inside
+    ``_response`` for the loads, doublets, wake strengths and Cp).
+    """
+    solver = PanelSolver(_wing(), kutta="pressure")
+    _response(solver, FlightCondition(V_inf=13.0, alpha=0.06), refactorize=False)

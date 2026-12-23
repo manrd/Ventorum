@@ -24,9 +24,13 @@ ventorum-tune show       # prints the stored profile and says if it matches this
 
 The tuner measures the kernel backend for each kernel function (tensor, influence, induced, trefftz), the best thread count for one case and the best split of the cores for batches. It checks small, medium and large cases. The quick run skips large cases. With a supported GPU, it also measures the cost model of the CPU and GPU paths (profile key `gpu`). It measures the VJP backend of the adjoint gradients (`grad_vjp`) and records the torch device (`torch_device`).
 
+## GPU kernel backend choice
+
+The GPU kernel backend (`gpu.kernels.<precision>`) is chosen from the three candidates NVIDIA Warp (when it can run), PyTorch and the optional Tenuon library, separately for float32 and float64. Tenuon is a candidate only at float64, and only when its capability probe and the machine parity check pass: the tuner runs the check on every run, and a failed check keeps Tenuon out of the timings and stores the failed record with its measured errors. Tenuon must beat the incumbent (Warp, or PyTorch where Warp cannot run) by more than 3 %; on a tie the incumbent stays. A float32 run never selects Tenuon from the tuned entry. The GPU step of the gradient kernels (`grad_vjp.<size class>.gpu.<precision>`) also times its candidates per precision with the same tie rule, and Tenuon only at float64. The GPU 3D panel, the 2D panel and the body paths and the dense LU solves are manual choices: they use Tenuon only after a manual kernel backend selection, not by the tuned choice, and stay off with the default backend. The tuner writes the parity record to `settings.gpu.tenuon` and its measurement to `measurements.gpu_tenuon_parity`.
+
 The tuner stores the profile in the user configuration folder. Run `ventorum-tune path` to see the path. Ventorum never starts the tuner before an ordinary analysis. Without a matching profile it uses built-in defaults.
 
-Tuning can change the device and the speed. With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests).
+Tuning can change the device and the speed. With float32, the GPU results agree with the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative; [Select the precision](how_to_gpu.md#select-the-precision) gives the measured differences and their cases.
 
 ## Kernel backend choice
 

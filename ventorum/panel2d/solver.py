@@ -33,10 +33,11 @@ reference chord of a flapped section).
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -44,8 +45,11 @@ import scipy.linalg
 
 from ventorum.airfoil.geometry import AirfoilShape, SectionReference, leading_edge_index
 from ventorum.panel2d import influence as _influence
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d.influence import (
     _is_tensor,
+    _tenuon_2d_ready,
+    _tenuon_segment_call,
     compute_panel_local_coordinates_numpy,
     compute_panel_local_coordinates_torch,
     image_source_stream_influence,
@@ -115,6 +119,11 @@ class Panel2DResult:
         Node coordinates as solved [m] (rotated and placed in ground effect).
     circulation : float, np.ndarray, or torch.Tensor
         Circulation per body over the free-stream speed [m].
+    details : dict
+        Solver data. It holds ``{"dispatch": {"backend": "tenuon"}}`` when
+        numbers of this result come from a 2D panel Tenuon kernel, also
+        when the solve took a matrix from the cache that a Tenuon kernel
+        assembled earlier; otherwise it is an empty dict.
     """
 
     alpha: float | np.ndarray | torch.Tensor
@@ -128,6 +137,7 @@ class Panel2DResult:
     gamma: np.ndarray | torch.Tensor | list
     coordinates: np.ndarray | torch.Tensor | list
     circulation: float | np.ndarray | torch.Tensor
+    details: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -664,20 +674,40 @@ def vortex_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bool = 
     if field_is_nodes:
         field = nodes
     ps, pe = panel_ends(nodes, layout)
-    xi, eta, L, _ = _local(xp, field, ps, pe)
-    eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
-    a1, a2 = linear_vortex_stream_influence(xi, eta, L)
-    if ground:
-        mxi, meta, mL, _ = _local(xp, field, _mirror(ps), _mirror(pe))
-        b1, b2 = linear_vortex_stream_influence(mxi, meta, mL)
-        a1 = a1 - b1
-        a2 = a2 - b2
+    use_tenuon_cpu = (
+        xp is np
+        and _ktn.is_enabled()
+        and isinstance(field, np.ndarray)
+        and isinstance(nodes, np.ndarray)
+        and field.ndim == 2
+        and nodes.ndim == 2
+    )
+    if use_tenuon_cpu:
+        a1, a2 = _ktn.vortex_stream_matrix_parts(field, ps, pe, bool(ground))
+        xi = eta = L = None
+    elif _tenuon_2d_ready(field, ps, pe):
+        a1, a2 = _tenuon_segment_call("stream", field, ps, pe, -1.0 if ground else 0.0)
+        if any(p >= 0 for p in layout.te_panel):
+            xi, eta, L, _ = _local(xp, field, ps, pe)
+            eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
+    else:
+        xi, eta, L, _ = _local(xp, field, ps, pe)
+        eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
+        a1, a2 = linear_vortex_stream_influence(xi, eta, L)
+        if ground:
+            mxi, meta, mL, _ = _local(xp, field, _mirror(ps), _mirror(pe))
+            b1, b2 = linear_vortex_stream_influence(mxi, meta, mL)
+            a1 = a1 - b1
+            a2 = a2 - b2
     out = panel_to_node(a1, a2, layout)
     if any(p >= 0 for p in layout.te_panel):
         if xp is np and layout.n_bodies == 1:
             # One body: the gap panel needs only its own column of the source matrix.
             src_cols = [_body_source_column(field, ps, pe, layout.te_panel[0], ground)]
         else:
+            if xi is None:
+                xi, eta, L, _ = _local(xp, field, ps, pe)
+                eta = xp.where(abs(eta) < 1e-12 * L, 0.0 * eta + 0.0, eta)
             src = _te_source_stream_matrix(xp, nodes, layout, field, xi, eta, L, ground,
                                            field_is_nodes=field_is_nodes)
             src_cols = [src[..., :, p] for p in layout.te_panel]
@@ -721,6 +751,15 @@ def body_source_stream_matrix(nodes, layout: PanelLayout, field=None, ground: bo
     if field_is_nodes:
         field = nodes
     ps, pe = panel_ends(nodes, layout)
+    if (
+        xp is np
+        and _ktn.is_enabled()
+        and isinstance(field, np.ndarray)
+        and isinstance(nodes, np.ndarray)
+        and field.ndim == 2
+        and nodes.ndim == 2
+    ):
+        return _ktn.body_source_stream_matrix(field, ps, pe, bool(ground))
     xi, eta, L, _ = _local(xp, field, ps, pe)
     out = source_panel_stream_influence(xi, eta, L)
     if ground:
@@ -781,6 +820,15 @@ def wake_source_stream_matrix(field, wake_nodes, ground: bool = False):
     xp = _xp(field)
     ps = wake_nodes[..., :-1, :]
     pe = wake_nodes[..., 1:, :]
+    if (
+        xp is np
+        and _ktn.is_enabled()
+        and isinstance(field, np.ndarray)
+        and isinstance(wake_nodes, np.ndarray)
+        and field.ndim == 2
+        and wake_nodes.ndim == 2
+    ):
+        return _ktn.wake_source_stream_matrix(field, ps, pe, bool(ground))
     xi, eta, L, _ = _local(xp, field, ps, pe)
     out = wake_source_stream_influence(xi, eta, L)
     if ground:
@@ -884,13 +932,82 @@ def _assembly_unchanged() -> bool:
             and all(ns.get(name) == value for ns, name, value in _ASSEMBLY_CONSTANTS))
 
 
+def check_lu_pivots(factor, pivots, name: str, *, base: int | None = None) -> None:
+    """Raise ``numpy.linalg.LinAlgError`` when an LU factorization is invalid, naming the matrix.
+
+    A valid LAPACK LU factorization has one pivot per row, each in the
+    index range of the caller, a finite factor and a nonzero diagonal of U.
+    A near-singular matrix can give a zero pivot; a corrupted or raced pivot
+    buffer can hold a value out of the range. The check does not change the
+    factor or the solve: it only refuses to use or cache an invalid one.
+
+    Parameters
+    ----------
+    factor : np.ndarray
+        LU factor, shape (..., n, n).
+    pivots : np.ndarray
+        Pivot indices of the factor, shape (..., n).
+    name : str
+        Name of the matrix in the error message.
+    base : int or None
+        Smallest valid pivot index of the factorization convention.
+        ``scipy.linalg.lu_factor`` returns 0-based indices (pass 0); torch
+        returns the LAPACK-style 1-based indices unchanged (pass 1). None
+        (default) reads the convention from the array: a pivot equal to n
+        can only be 1-based. A caller that knows its convention passes the
+        base, so a corrupt array cannot change the reading.
+    """
+    n = factor.shape[-1]
+    piv = np.asarray(pivots)
+    if base is None:
+        base = 1 if piv.size and piv.max() >= n else 0
+    diag = np.diagonal(factor, axis1=-2, axis2=-1)
+    bad_piv = piv.shape != factor.shape[:-1] or bool(np.any(piv < base)) or bool(np.any(piv > base + n - 1))
+    bad_diag = bool(np.any(diag == 0.0)) or not bool(np.all(np.isfinite(diag)))
+    if bad_piv or bad_diag:
+        which = "pivot index" if bad_piv else "zero or non-finite diagonal"
+        value = f"pivots in [{piv.min()}, {piv.max()}]" if piv.size else "an empty pivot array"
+        if bad_piv:
+            value += f" outside [{base}, {base + n - 1}]"
+        if bad_diag:
+            flat = diag.ravel()
+            k = int(np.flatnonzero(flat == 0.0)[0]) if np.any(flat == 0.0) else int(np.argmax(~np.isfinite(flat)))
+            index = np.unravel_index(k, diag.shape)
+            row = int(index[-1])
+            value += f", U[{row}, {row}] = {float(diag[index])!r}"
+            if diag.ndim > 1:
+                batch = tuple(int(v) for v in index[:-1])
+                label = str(batch[0]) if len(batch) == 1 else str(batch)
+                value += f" in matrix {label}"
+        raise np.linalg.LinAlgError(
+            f"The LU factorization of {name} is invalid ({which}: {value}). "
+            "The matrix is singular or its factor is corrupt. Refactor the matrix or report it.")
+
+
+def _matrix_backend(nodes) -> str:
+    """Return the kernel backend of a new matrix assembly of numpy *nodes*: ``"tenuon"`` or ``"default"``.
+
+    The CPU Tenuon kernels assemble the matrices of one node array, shape
+    (N, 2), when the 2D panel Tenuon kernels are enabled (see
+    :func:`ventorum.panel2d.kernels_tenuon.is_enabled`). A batch of node
+    arrays and the default backend use the numpy kernels.
+    """
+    return "tenuon" if nodes.ndim == 2 and _ktn.is_enabled() else "default"
+
+
 def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     """Return :func:`system_matrix`, from a bounded cache for numpy float64 nodes.
 
     The key of a matrix is the exact bytes of its node coordinates, every
-    field of the layout and the ground setting: an edited node array or
-    another section misses, and a hit is the matrix of the same input bit
-    for bit. The cache keeps read-only copies and returns new arrays, so a
+    field of the layout, the ground setting and the kernel backend of the
+    assembly (:func:`_matrix_backend`): an edited node array, another
+    section or another backend misses, and a hit is the matrix of the same
+    input and backend bit for bit. A matrix of the CPU Tenuon kernels is
+    thus never returned for the default kernels, and the reverse. A hit of
+    a matrix that the Tenuon kernels assembled marks a Tenuon kernel run
+    (:mod:`ventorum.panel2d.kernels_tenuon`), so the dispatch record of the
+    result names Tenuon also when the matrix comes from the cache. The
+    cache keeps read-only copies and returns new arrays, so a
     caller can change a result without changing the cache. A batch of
     nodes, shape (..., N, 2), stores the matrix of each member (the matrix
     of a batch member is the matrix of that member alone, bit for bit), so
@@ -922,7 +1039,8 @@ def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     lay = _layout_key(layout)
     batch = nodes.shape[:-2]
     members = nodes.reshape((-1,) + nodes.shape[-2:])
-    keys = [(ground, m.shape, m.tobytes(), lay) for m in members]
+    backend = _matrix_backend(nodes)
+    keys = [(ground, m.shape, m.tobytes(), lay, backend) for m in members]
     with _matrix_lock:
         found = [_matrices.get(k) for k in keys]
         hit = all(f is not None for f in found)
@@ -933,8 +1051,15 @@ def _cached_system_matrix(nodes, layout: PanelLayout, ground: bool = False):
         else:
             _matrix_counts["builds"] += len(keys)
     if hit:
+        if backend == "tenuon":
+            _ktn._note_tenuon_run()
         return np.stack(found).reshape(batch + found[0].shape)
+    runs = _ktn.tenuon_run_count()
     A = system_matrix(nodes, layout, ground=ground)
+    built = "tenuon" if _ktn.tenuon_run_count() > runs else "default"
+    if built != backend:
+        # Keep the matrix under the backend that assembled it.
+        keys = [k[:-1] + (built,) for k in keys]
     copies = [a.copy() for a in A.reshape((-1,) + A.shape[-2:])]
     with _matrix_lock:
         for k, a in zip(keys, copies):
@@ -1285,11 +1410,108 @@ def solve_inviscid(
         or ``x_ref`` and ``moment_ref`` differ. Also if a body does not have
         positive signed area in Selig order or has a zero-length panel.
     """
-    return _solve_inviscid(
+    _ktn.reset_tenuon_run()
+    result = _solve_inviscid(
         bodies, alpha_deg, height=height, height_reference=height_reference, pivot=pivot,
         sigma=sigma, x_ref=x_ref, chord_ref=chord_ref, moment_ref=moment_ref,
         backend=backend, device=device, dtype=dtype,
     )
+    if _ktn.consume_tenuon_run():
+        result.details["dispatch"] = {"backend": "tenuon"}
+    return result
+
+
+_LU_RUNTIME_ERROR_MARKERS = (
+    "pivots given to lu_solve",
+    "lu_factor",
+    "lu_solve",
+    "singular",
+    "diagonal element",
+)
+
+
+def _is_linear_algebra_runtime_error(exc: RuntimeError) -> bool:
+    """Return True when a torch ``RuntimeError`` reports a linear-algebra failure, not a device error.
+
+    The oneMKL LU solve and the torch LAPACK wrappers can raise a plain
+    ``RuntimeError`` beside ``torch.linalg.LinAlgError``. A device error,
+    such as a CUDA out-of-memory error, does not name a linear-algebra or
+    pivot failure. Its type must stay unchanged so that the callers can
+    fall back to host memory.
+
+    Parameters
+    ----------
+    exc : RuntimeError
+        Exception from a linear solve.
+
+    Returns
+    -------
+    bool
+        True when the message names a linear-algebra or pivot failure.
+    """
+    text = str(exc).lower()
+    return any(marker in text for marker in _LU_RUNTIME_ERROR_MARKERS)
+
+
+def _torch_checked_solve(A, rhs, name: str):
+    """Solve ``A X = rhs`` with torch under the one-thread CPU LU context.
+
+    A near-singular matrix can make the LU factorization of oneMKL return
+    an invalid pivot, and its ``lu_solve`` then raises an unclear error
+    ("Pivots given to lu_solve must all be greater or equal to 1"); torch
+    can also raise a linear-algebra error for a singular matrix. Such a
+    linear-algebra failure is turned into a ``numpy.linalg.LinAlgError``
+    that names the matrix; a diagnostic factorization states the invalid
+    pivot, the zero diagonal or its own linear-algebra error. Any other
+    runtime error, for example a CUDA out-of-memory error or another device
+    error, passes through unchanged so that the memory fallback of the
+    callers can see it. The method and the precision do not change, and a
+    solve with valid pivots keeps the bits of ``torch.linalg.solve``.
+
+    Parameters
+    ----------
+    A : torch.Tensor
+        Matrix, shape (..., n, n).
+    rhs : torch.Tensor
+        Right-hand side, shape (..., n) or (..., n, k).
+    name : str
+        Name of the matrix in the error message.
+
+    Returns
+    -------
+    torch.Tensor
+        Solution, the shape of ``rhs``.
+    """
+    import torch
+
+    from ventorum.utils.parallel import _panel2d_lu
+
+    def linear_solve_error(exc):
+        """Return the LinAlgError of a linear-algebra failure, with the diagnostic LU factorization."""
+        detail = ""
+        try:
+            factor, pivots = torch.linalg.lu_factor(A)
+        except RuntimeError as diag_exc:
+            if not isinstance(diag_exc, torch.linalg.LinAlgError) and not _is_linear_algebra_runtime_error(diag_exc):
+                raise
+            detail = f" Diagnostic LU factorization: {diag_exc}"
+        else:
+            try:
+                check_lu_pivots(factor.detach().cpu().numpy(), pivots.detach().cpu().numpy(), name, base=1)
+            except np.linalg.LinAlgError as bad:
+                detail = f" {bad}"
+        return np.linalg.LinAlgError(f"The linear solve of {name} failed ({exc}).{detail}")
+
+    ctx = _panel2d_lu() if A.device.type == "cpu" else contextlib.nullcontext()
+    with ctx:
+        try:
+            return torch.linalg.solve(A, rhs)
+        except torch.linalg.LinAlgError as exc:
+            raise linear_solve_error(exc) from exc
+        except RuntimeError as exc:
+            if not _is_linear_algebra_runtime_error(exc):
+                raise
+            raise linear_solve_error(exc) from exc
 
 
 def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot", pivot=None,
@@ -1359,9 +1581,11 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         rhs = full_rhs(rhs, layout, columns=True)
         if xp is np:
             lu = scipy.linalg.lu_factor(A)
+            check_lu_pivots(lu[0], lu[1], f"the free-air inviscid influence matrix ({nn + layout.n_bodies} nodes)",
+                            base=0)
             sol = scipy.linalg.lu_solve(lu, rhs)
         else:
-            sol = xp.linalg.solve(A, rhs)
+            sol = _torch_checked_solve(A, rhs, f"the free-air inviscid influence matrix ({nn + layout.n_bodies} nodes)")
         a_rad = np.radians(alphas)
         if xp is np:
             ca, sa = np.cos(a_rad), np.sin(a_rad)
@@ -1389,7 +1613,9 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
         if xp is np:
             sol = np.linalg.solve(A, rhs[..., None])[..., 0]
         else:
-            sol = xp.linalg.solve(A, rhs.unsqueeze(-1)).squeeze(-1)
+            sol = _torch_checked_solve(A, rhs.unsqueeze(-1),
+                                       f"the ground-effect inviscid influence matrix ({nn + layout.n_bodies} nodes)"
+                                       ).squeeze(-1)
         gamma = sol[:, :nn]
         if _lift_only:
             return _loads(xp, gamma, nodes, ref, layout, chord_ref, x_ref, None, True, lift_only=True)

@@ -206,6 +206,69 @@ def test_degenerate_joint_float32_gpu_gradient(dihedrals):
     np.testing.assert_allclose(grads[1], grads[0], rtol=1.e-3, atol=1.e-4)
 
 
+@pytest.mark.parametrize("dihedrals", [(0., 90., 180., -90.)])
+def test_degenerate_joint_float32_cpu_reference_reuses_production_nodes(monkeypatch, dihedrals):
+    """The float32 reference copy uses the production node values at the base point.
+
+    Emulation of another GPU's float32 rounding: the float32 planform port
+    evaluates sin(dihedral) of the 180 deg fin as sin(float32(pi)) =
+    -8.74e-8, so its tip z is negative while the production lattice has
+    +9.8e-17. The lifted branch angle then crosses the atan2 branch cut
+    (-pi against +pi); the stored whole turns are zero at a joint without a
+    mean direction, so the arithmetic mean of the branches turns the common
+    direction by 90 deg and the forward check fails (CL, CY, Cl; worst
+    0.00046, as on the L4 GPU). On the CPU the float32 port has the same
+    negative value on this machine; before the fix this call raised
+    RuntimeError. After the fix the reference node tensors are the
+    production lattice values at the base point and the float32 gradient
+    agrees with the float64 gradient. The test also captures the float32
+    input tensors of the gradient reference copy and asserts that every
+    node tensor equals the production nodes.
+    """
+    torch = pytest.importorskip("torch")
+    from ventorum.sensitivity import adjoint
+
+    captured = []
+    real_make = adjoint.make_input_tensors
+
+    def spy(model, base, wrt, device, precision, prep=None, planform_means_at=None):
+        tensors = real_make(model, base, wrt, device, precision, prep, planform_means_at)
+        if precision == "float32" and "planform" in wrt:
+            captured.append((prep, {key: value.detach().clone()
+                                    for key, value in tensors.items() if key.startswith("nodes:")}))
+        return tensors
+
+    monkeypatch.setattr(adjoint, "make_input_tensors", spy)
+    cond = vt.FlightCondition(V_inf=30., alpha=np.radians(6.), beta=np.radians(4.))
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="cosine")
+    outputs = ("CL", "CY")
+    old_device, old_precision = gpu.get_device(), gpu._precision
+    grads = []
+    try:
+        for dtype in ("float64", "float32"):
+            gpu.set_device("cpu")
+            gpu.set_precision(dtype)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                jac = vt.gradients(_fins(dihedrals), cond, st, wrt=("planform",), outputs=outputs).jacobian
+            grads.append([jac[o]["planform"][f"F{k}"]["dihedral"]
+                          for o in outputs for k in range(len(dihedrals))])
+    finally:
+        gpu.set_device(old_device)
+        gpu.set_precision(old_precision)
+    np.testing.assert_allclose(grads[1], grads[0], rtol=1.e-3, atol=1.e-4)
+    assert len(captured) == 1
+    prep, nodes = captured[0]
+    for surface in prep["lattice"].surfaces:
+        full_le = np.asarray(surface.edge_le_chord if surface.edge_le_chord is not None else surface.edge_le)
+        full_te = np.asarray(surface.edge_te_chord if surface.edge_te_chord is not None else surface.edge_te)
+        for tag, production in (("le", full_le), ("te", full_te)):
+            tensor = nodes[f"nodes:{surface.name}:{tag}"]
+            expected = torch.as_tensor(np.ascontiguousarray(production), dtype=tensor.dtype,
+                                       device=tensor.device)
+            assert torch.equal(tensor, expected), f"{surface.name} {tag}"
+
+
 def test_y_joint_has_no_degenerate_warning():
     """A wide Y joint has a clear mean direction and builds without the warning."""
     parts = _y_joint(100., -100.)

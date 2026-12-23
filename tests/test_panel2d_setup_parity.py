@@ -29,6 +29,7 @@ from collections import OrderedDict
 
 import numpy as np
 import pytest
+import scipy.linalg
 import torch
 
 from ventorum.airfoil.geometry import AirfoilShape
@@ -36,7 +37,7 @@ from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import influence as inf
 from ventorum.panel2d import solver as sv
 from ventorum.panel2d.solver import solve_inviscid
-from ventorum.panel2d.viscous import solve_viscous, solve_viscous_flapped
+from ventorum.panel2d.viscous import prepare_case, solve_viscous, solve_viscous_flapped
 
 ANGLES = [-4.0, 0.0, 4.0, 8.0]
 
@@ -121,6 +122,21 @@ def reference_assembly():
         mp.setattr(sv, "linear_vortex_stream_influence", _ref_linear_vortex_stream_influence)
         mp.setattr(inf, "_source_standard", _ref_source_standard)
         mp.setattr(sv, "vortex_stream_matrix", _ref_vortex_stream_matrix)
+        mp.setattr(cp, "_free_air", OrderedDict())
+        yield
+
+
+@contextlib.contextmanager
+def own_free_air_cache():
+    """Give the solves inside the context an empty free-air cache of their own.
+
+    The cache of the module can hold the LU factorization of the same section from an earlier test of
+    the process. A test that sets up a case outside the solver (for example with ``prepare_case``)
+    factorizes with several BLAS threads, and the last bits then differ from those of the solver,
+    which uses one thread. A solve that reads such an entry does not keep its bits. The reference
+    assembly already has its own cache.
+    """
+    with pytest.MonkeyPatch.context() as mp:
         mp.setattr(cp, "_free_air", OrderedDict())
         yield
 
@@ -316,13 +332,77 @@ VISCOUS_CASES = {
 }
 
 
+def _assert_case_equals_the_reference(case):
+    """Compare two production solves of a case (the second one reads the cache) with the reference."""
+    with reference_assembly():
+        ref = _viscous_values(VISCOUS_CASES[case]())
+    with own_free_air_cache():
+        _assert_identical(_viscous_values(VISCOUS_CASES[case]()), ref)
+        assert case == "ground" or cp._free_air
+        _assert_identical(_viscous_values(VISCOUS_CASES[case]()), ref)
+
+
 @pytest.mark.parametrize("case", sorted(VISCOUS_CASES))
 def test_viscous_solutions_equal_the_reference(case):
     """solve_viscous gives the former loads, distributions, transition and counters bit for bit."""
-    with reference_assembly():
-        ref = _viscous_values(VISCOUS_CASES[case]())
-    _assert_identical(_viscous_values(VISCOUS_CASES[case]()), ref)
-    _assert_identical(_viscous_values(VISCOUS_CASES[case]()), ref)
+    _assert_case_equals_the_reference(case)
+
+
+def test_the_parity_does_not_depend_on_an_earlier_test():
+    """An entry that another test left in the free-air cache does not reach the parity solves.
+
+    The parity test failed by 6.7e-16 in Cl when an earlier test of the same process had set up the
+    same section outside the one-thread BLAS context of the solver. The entry of this test differs by
+    1e-13 relative, so the result does not depend on the number of BLAS threads.
+    """
+    coords = np.asarray(AirfoilShape.naca("0012", n_points=161).coords, dtype=np.float64)
+    with own_free_air_cache():
+        cp._free_air_matrices(coords, sv.panel_layout([coords]))
+        key, (lu, psi) = next(iter(cp._free_air.items()))
+    other = ((lu[0] * (1.0 + 1e-13), lu[1]), psi)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cp, "_free_air", OrderedDict({key: other}))
+        changed = solve_viscous(coords, 4.0, 1e6)
+        assert cp._free_air[key] is other, "the solve must read the entry of this section"
+        _assert_case_equals_the_reference("single")
+        assert cp._free_air[key] is other
+    with own_free_air_cache():
+        assert changed.Cl != solve_viscous(coords, 4.0, 1e6).Cl
+
+
+def test_a_setup_outside_the_solver_keeps_the_bits_of_a_later_solve(monkeypatch):
+    """The free-air entry has the same bits from a setup outside the solver and from a solve.
+
+    Regression: ``prepare_case`` outside a solver factorized the matrix with all BLAS threads, and the
+    solvers factorize on one thread. The last bits of the two factors differ. The entry stays in the
+    cache of the process, so a later ``solve_viscous`` of the section gave another Cl (4e-15 here).
+    """
+    from ventorum.utils import parallel
+
+    ctl = parallel._blas_controller()
+    if ctl is None:
+        pytest.skip("threadpoolctl is not installed: the BLAS thread count cannot be set")
+    shape = AirfoilShape.naca("2412", n_points=161)
+    with own_free_air_cache():
+        fresh = _viscous_values(solve_viscous(shape, 4.0, 1e6))
+        (entry,) = cp._free_air.values()
+    threads = []
+    factor = scipy.linalg.lu_factor
+
+    def spy(matrix, *args, **kwargs):
+        threads.append(max(lib["num_threads"] for lib in ctl.info() if lib["user_api"] == "blas"))
+        return factor(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(scipy.linalg, "lu_factor", spy)
+    with own_free_air_cache(), ctl.limit(limits=4, user_api="blas"):
+        prepare_case(shape, 4.0, 1e6, ncrit=9.0, xtr=(1.0, 1.0), height=None, height_reference="pivot",
+                     wake_length=1.0, n_wake=30)
+        (outside,) = cp._free_air.values()
+        assert threads == [1]
+        _assert_identical([*outside[0], outside[1]], [*entry[0], entry[1]])
+        _assert_identical(_viscous_values(solve_viscous(shape, 4.0, 1e6)), fresh)
+        (after,) = cp._free_air.values()
+        assert after is outside, "the solve must read the entry of the setup"
 
 
 @pytest.mark.slow
@@ -337,7 +417,8 @@ def test_flapped_continuation_equals_the_reference():
 
     with reference_assembly():
         ref, ref_details = run()
-    new, new_details = run()
+    with own_free_air_cache():
+        new, new_details = run()
     _assert_identical(new, ref)
     assert new_details == ref_details
 
@@ -592,6 +673,188 @@ def test_cache_is_safe_with_threads(empty_cache):
     assert empty_cache["hits"] + empty_cache["builds"] == 48
 
 
+def test_free_air_cache_refuses_an_invalid_lu_factor(monkeypatch):
+    """A cached factor with an invalid pivot is not used: the entry is removed and the error names the matrix."""
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    coords = AirfoilShape.naca("0012", n_points=81).coords
+    layout = sv.panel_layout([coords])
+    lu, psi = cp._free_air_matrices(coords, layout)
+    key = next(iter(cp._free_air))
+    bad_pivots = lu[1].copy()
+    bad_pivots[3] = -1
+    cp._free_air[key] = ((lu[0], bad_pivots), psi)
+    with pytest.raises(np.linalg.LinAlgError, match=r"invalid \(pivot index"):
+        cp._free_air_matrices(coords, layout)
+    assert key not in cp._free_air
+    again, _ = cp._free_air_matrices(coords, layout)
+    _assert_identical(again[0], lu[0])
+    _assert_identical(again[1], lu[1])
+
+
+def test_free_air_cache_separates_layouts_with_the_same_nodes(monkeypatch):
+    """Two panel layouts with the same node bytes do not share a free-air cache entry."""
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    coords = AirfoilShape.naca("0012", n_points=21).coords.copy()
+    coords[0] = coords[0] + np.array([0.0, 0.002])  # trailing-edge gap above SHARP_TE_GAP
+    blunt = sv.panel_layout([coords])
+    assert blunt.sharp == [False]
+    sharp = dataclasses.replace(
+        blunt, sharp=[True], idx1=blunt.idx1[:-1], idx2=blunt.idx2[:-1],
+        panel_body=blunt.panel_body[:-1], te_panel=[-1], te_kv=[0.0], te_ks=[0.0])
+    lu_blunt, psi_blunt = cp._free_air_matrices(coords, blunt)
+    lu_sharp, psi_sharp = cp._free_air_matrices(coords, sharp)
+    assert len(cp._free_air) == 2
+    expected_blunt = scipy.linalg.lu_factor(sv.system_matrix(coords, blunt, ground=False))
+    expected_sharp = scipy.linalg.lu_factor(sv.system_matrix(coords, sharp, ground=False))
+    _assert_identical(lu_blunt[0], expected_blunt[0])
+    _assert_identical(lu_blunt[1], expected_blunt[1])
+    _assert_identical(lu_sharp[0], expected_sharp[0])
+    _assert_identical(lu_sharp[1], expected_sharp[1])
+    _assert_identical(psi_blunt, sv.body_source_stream_matrix(coords, blunt, ground=False))
+    _assert_identical(psi_sharp, sv.body_source_stream_matrix(coords, sharp, ground=False))
+    assert not np.array_equal(lu_blunt[0], lu_sharp[0])
+    # A hit for the first layout still returns the first layout's values.
+    lu_again, psi_again = cp._free_air_matrices(coords, blunt)
+    _assert_identical(lu_again[0], expected_blunt[0])
+    _assert_identical(lu_again[1], expected_blunt[1])
+    _assert_identical(psi_again, psi_blunt)
+
+
+def test_lu_pivot_check_accepts_a_valid_factor_and_refuses_a_zero_diagonal():
+    """The pivot check passes a LAPACK factor and names the row of a zero diagonal of U."""
+    A = np.array([[4.0, 3.0, 2.0], [3.0, 4.0, 3.0], [2.0, 3.0, 4.0]])
+    lu = scipy.linalg.lu_factor(A)
+    sv.check_lu_pivots(lu[0], lu[1], "the test matrix")
+    bad = lu[0].copy()
+    bad[1, 1] = 0.0
+    with pytest.raises(np.linalg.LinAlgError, match=r"zero or non-finite diagonal: .*U\[1, 1\] = 0.0"):
+        sv.check_lu_pivots(bad, lu[1], "the test matrix")
+
+
+def _corrupt_zero_based_pivots(real):
+    """Return a lu_factor wrapper that returns 0-based pivots with the first entry equal to n."""
+
+    def corrupt(a, *args, **kwargs):
+        lu, piv = real(a, *args, **kwargs)
+        n = lu.shape[-1]
+        bad = np.ones_like(piv)
+        bad[0] = n
+        return lu, bad
+
+    return corrupt
+
+
+def test_scipy_lu_paths_declare_the_zero_based_pivot_base(monkeypatch):
+    """A corrupt 0-based pivot array with an entry equal to n is refused on each scipy LU path."""
+    coords = AirfoilShape.naca("0012", n_points=81).coords
+    layout = sv.panel_layout([coords])
+    monkeypatch.setattr(scipy.linalg, "lu_factor", _corrupt_zero_based_pivots(scipy.linalg.lu_factor))
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        cp._free_air_matrices(coords, layout)
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        solve_inviscid(coords, [0.0], backend="numpy")
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        cp.build_coupling_system(coords, 2.0, height=1.0)
+
+
+def test_free_air_cache_hit_declares_the_zero_based_pivot_base(monkeypatch):
+    """A corrupt 0-based pivot array with an entry equal to n is refused on a cache hit and the entry is removed."""
+    coords = AirfoilShape.naca("0012", n_points=81).coords
+    layout = sv.panel_layout([coords])
+    monkeypatch.setattr(cp, "_free_air", OrderedDict())
+    lu, psi = cp._free_air_matrices(coords, layout)
+    key = next(iter(cp._free_air))
+    bad = np.ones_like(lu[1])
+    bad[0] = lu[0].shape[-1]
+    cp._free_air[key] = ((lu[0], bad), psi)
+    with pytest.raises(np.linalg.LinAlgError, match="pivot index"):
+        cp._free_air_matrices(coords, layout)
+    assert key not in cp._free_air
+
+
+def test_batched_lu_factor_error_names_the_matrix_and_row():
+    """The error of a batched factor reports the row inside the failing matrix, not a flat index."""
+    factor = np.broadcast_to(np.eye(4), (2, 4, 4)).copy()
+    factor[1, 2, 2] = 0.0
+    pivots = np.broadcast_to(np.arange(1, 5), (2, 4))
+    with pytest.raises(np.linalg.LinAlgError, match=r"U\[2, 2\] = 0\.0") as err:
+        sv.check_lu_pivots(factor, pivots, "the test batch", base=1)
+    msg = str(err.value)
+    assert "matrix 1" in msg and "U[6, 6]" not in msg
+
+
+def test_torch_checked_solve_keeps_the_bits_of_solve():
+    """A valid torch solve keeps the bits of torch.linalg.solve (the check is read only)."""
+    A = torch.tensor([[2.0, 1.0], [1.0, 3.0]], dtype=torch.float64)
+    rhs = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    assert torch.equal(sv._torch_checked_solve(A, rhs, "the test matrix"), torch.linalg.solve(A, rhs))
+
+
+def test_torch_checked_solve_names_an_invalid_pivot(monkeypatch):
+    """The oneMKL pivot error becomes a LinAlgError with the matrix name and the invalid pivot."""
+    A = torch.eye(4, dtype=torch.float64)
+    rhs = torch.ones(4, dtype=torch.float64)
+
+    def fail(a, b):
+        raise RuntimeError("Pivots given to lu_solve must all be greater or equal to 1")
+
+    monkeypatch.setattr(torch.linalg, "solve", fail)
+    monkeypatch.setattr(torch.linalg, "lu_factor",
+                        lambda a: (torch.eye(4, dtype=torch.float64), torch.tensor([1, 2, 0, 4])))
+    with pytest.raises(np.linalg.LinAlgError, match="free-air inviscid influence matrix") as err:
+        sv._torch_checked_solve(A, rhs, "the free-air inviscid influence matrix (5 nodes)")
+    assert "pivot index" in str(err.value) and "Pivots given to lu_solve" in str(err.value)
+
+
+def test_torch_checked_solve_lets_a_cuda_out_of_memory_pass_unchanged(monkeypatch):
+    """A CUDA out-of-memory error keeps its type: the memory fallback of the solvers must see it."""
+    A = torch.eye(4, dtype=torch.float64)
+    rhs = torch.ones(4, dtype=torch.float64)
+
+    def fail(a, b):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 1 GiB")
+
+    def no_diagnostic(a):
+        raise AssertionError("the diagnostic factorization must not run for a device error")
+
+    monkeypatch.setattr(torch.linalg, "solve", fail)
+    monkeypatch.setattr(torch.linalg, "lu_factor", no_diagnostic)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="CUDA out of memory") as err:
+        sv._torch_checked_solve(A, rhs, "the free-air inviscid influence matrix (5 nodes)")
+    assert type(err.value) is torch.cuda.OutOfMemoryError
+
+
+def test_torch_checked_solve_reports_a_singular_matrix_with_the_pivot_detail():
+    """A singular matrix gives a LinAlgError that names the matrix and the zero pivot of the diagnostic."""
+    A = torch.tensor([[1.0, 2.0], [2.0, 4.0]], dtype=torch.float64)
+    rhs = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    with pytest.raises(np.linalg.LinAlgError, match="the test matrix") as err:
+        sv._torch_checked_solve(A, rhs, "the test matrix")
+    msg = str(err.value)
+    assert "singular" in msg
+    assert "torch.linalg.lu_factor: U[2,2] is zero" in msg
+
+
+def test_inviscid_torch_path_keeps_the_lu_on_one_thread(monkeypatch):
+    """The inviscid torch solve runs under the one-thread LU context (the same rule as the batch)."""
+    seen = []
+    real = torch.linalg.solve
+
+    def spy(a, b):
+        seen.append(torch.get_num_threads())
+        return real(a, b)
+
+    monkeypatch.setattr(torch.linalg, "solve", spy)
+    old = torch.get_num_threads()
+    try:
+        torch.set_num_threads(max(2, old))
+        solve_inviscid(AirfoilShape.naca("0012", n_points=81), [0.0, 4.0], backend="torch", device="cpu")
+    finally:
+        torch.set_num_threads(old)
+    assert seen and set(seen) == {1}
+
+
 # ---------------------------------------------------------------------------
 # Lift-only probe and deflected shapes
 # ---------------------------------------------------------------------------
@@ -764,7 +1027,8 @@ def test_v1_live_polar_equals_the_former_assembly():
     with reference_assembly(), pytest.MonkeyPatch.context() as mp:
         mp.setattr(sv, "_MATRIX_CACHE", False)
         ref, ref_calls = _v1_live_polar_small()
-    new, new_calls = _v1_live_polar_small()
+    with own_free_air_cache():
+        new, new_calls = _v1_live_polar_small()
     assert new_calls == ref_calls
     assert new_calls["newton"] > 0
     _assert_identical(new, ref)
@@ -776,7 +1040,8 @@ def test_v1_live_polar_equals_the_former_assembly():
                            "that produced the pinned values.")
 def test_v1_live_polar_keeps_the_bits_of_the_base_tree():
     """The V1 coupling with live 2D polars gives the bits and the Newton work of the tree before the speed changes."""
-    values, calls = _v1_live_polar_small()
+    with own_free_air_cache():
+        values, calls = _v1_live_polar_small()
     totals = values["totals"]
     for name in ("CL", "Cm", "CD_total"):
         assert float(totals[name]).hex() == float.fromhex(V1_SMALL_PIN[name]).hex(), name

@@ -8,12 +8,13 @@ contracting tail. On a closed body the two forces cancel. Their separation
 gives a pitching or yawing moment. This is the Munk moment.
 
 `ventorum.bodies.isolated_loads` gives the contribution of **one body in
-free air**. The vortex lattice and both numerical lifting lines add the
-loads of each body in `Aircraft.bodies`. They use the Munk moment with
-Multhopp's elliptic-section weighting, without the wing-induced upwash
-and downwash on the body. They also apply body wash to separate tails
-clear of the body. In ground effect they include the first image of
-each body. See [how to add a body](../user/how_to_bodies.md).
+free air**. It is the Munk moment with Multhopp's elliptic-section
+weighting. The vortex lattice and both numerical lifting lines add this
+load for each body in `Aircraft.bodies`. They also add the
+[load of the body in the field of the lifting surfaces](#load-of-the-body-in-the-field-of-the-surfaces),
+and they apply body wash to separate tails clear of the body. In ground
+effect they include the first image of each body and the images of the
+vortices. See [how to add a body](../user/how_to_bodies.md).
 
 ## Geometry
 
@@ -114,11 +115,12 @@ does not predict it. Simpson integration on each interval is exact for
 the cubic momentum. A change in camber slope uses the slope on each side
 of the joint.
 
-### Uniform flow and the finite spheroid
+### Uniform flow and the finite length
 
 For a circular body with a pointed nose, constant incidence and zero
 rates, let $S_B$ be the area at the effective base and $\mathcal V_B$
-the volume ahead of it. With $Q=\rho V^2/2$ in N/m$^2$,
+the volume ahead of it. With $Q=\rho V^2/2$ in N/m$^2$, the slender
+limit is
 
 $$
 F_z=2Q S_B\alpha,\qquad
@@ -142,10 +144,28 @@ $$
 The factor vanishes for a sphere and tends to unity in the slender limit.
 Allen and Perkins (1951, equation 2) give the linear potential cross force
 per unit length. Jorgensen (1977, equation 2.1) includes the factor
-$k_2-k_1$ in this local force. For a spheroid, multiply both $\mathbf F$
-and $\mathbf M$ by this factor at every choice of the effective base.
-The complete geometry sets the fineness. The other profiles use the
-slender limit.
+$k_2-k_1$ in this local force. For every profile, multiply both
+$\mathbf F$ and $\mathbf M$ by the factor of the spheroid with the
+fineness $f$ of the body, at every choice of the effective base. The
+complete geometry sets the fineness.
+
+The factor is exact for a closed spheroid. For another closed body it is
+an estimate. The table gives the moment of round bodies in uniform flow
+divided by the slender limit. The 3D panel method has no slender-body
+assumption. The first body is a spheroid, so its difference is the mesh
+error of the panel method.
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-length-factor:start -->
+:end-before: <!-- body-length-factor:end -->
+:::
+
+An elliptic section changes the two added masses of a finite body by
+different amounts. The factor of the round body of equal area does not
+include this difference. For a body with an open end, the factor also
+decreases the force. This is the published form, but no test here compares
+it with a measurement. Below the fineness one the factor is negative: the
+moment of an oblate spheroid has the opposite sign.
 
 The output force and moment vectors use geometry axes. Project the force
 onto the [wind axes](conventions.md) to get lift and side force. Divide
@@ -201,6 +221,197 @@ aircraft. The tail check uses the same bands and the same joined-span
 estimate for the tail force. It puts the wing far above the tail to
 isolate the tail from the wing wake. Both checks require the exact
 circulation of the lifting surfaces without the body.
+
+### Load of the body in the field of the surfaces
+
+The vortices of the lifting surfaces give an upwash $w$ in m/s on the body
+axis, normal to the axis. Ahead of a wing with positive lift, the upwash
+increases the incidence of the nose. Behind the wing, the downwash
+decreases the incidence of the tail. The pressure field of the wing also
+acts on the volume of the body. `ventorum.bodies.induced` gives the load of
+these effects. `details["body_induced_loads"]` has one record per body.
+
+#### The two terms
+
+To first order in $w/V$, the load per unit length in N/m, up positive, is
+
+$$
+\frac{dF}{dx}=\rho V\left[(k_2-k_1)\frac{d(Sw)}{dx}
+               +(1+k_1)\,S\,\frac{dw}{dx}\right].
+$$
+
+The first term is the momentum of the added mass. With the slender factor
+one in place of $k_2-k_1$ it is equation (3.3) of Multhopp (1942). The
+second term is a buoyancy. The pressure gradient of the wing field
+accelerates the air normal to the axis by $V\,dw/dx$, and the body
+displaces the volume $S\,dx$. Multhopp does not have this term. $k_1$ and
+$k_2$ are Lamb's factors of the complete body. A body with elliptic
+sections uses the ellipsoid with its length, width and height: the factor
+for a stream along the height replaces $k_2$.
+
+Integration by parts removes the derivatives of $w$. For a closed body
+
+$$
+F=-\rho V\int w\,(1+k_1)\,S'\,dx,\qquad
+M(x_P)=\rho V\int w\left[(1+k_2)\,S+(1+k_1)(x-x_P)\,S'\right]dx .
+$$
+
+An open end or `separation_x` adds the end terms of this integration. A
+constant upwash gives no force and the couple
+$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. Lagally's theorem
+gives the same form, with the density $(1+k_1)S'$ of the sources and the
+density $(1+k_2)S$ of the doublets on the axis. So the form also holds for
+a vortex near the skin, where $w$ changes quickly along the body. Only the
+two densities are approximate for a body that is not a spheroid.
+
+#### The covered strips
+
+A wing that passes through a body has strips inside it. Their bound
+vortices cross the axis, and their field is singular there. But the flow
+outside the body does not depend on the path of a vortex line inside the
+body or on its skin. So cut each chordwise row of the lattice at the skin,
+and lead the covered part of its bound vortex around the section on the
+skin. For a round body and a row of circulation $\Gamma$ in m$^2$/s that
+leaves the skin at $(x_j,\pm y_j,z_j)$, with $R_j^2=y_j^2+z_j^2$, the
+wrapped vortex gives the regular field
+
+$$
+w_j(x)=-\frac{\Gamma\,y_j\,(x-x_j)}
+              {2\pi\left[(x-x_j)^2+R_j^2\right]^{3/2}} .
+$$
+
+The stream along the skin crosses the wrapped vortex. The Kutta and
+Joukowski force is normal to the skin,
+
+$$
+F_j=2\rho V\,\Gamma\,y_j\,\frac{1+k_1}{1+R'^2},
+$$
+
+and its line of action meets the axis at $x_j+R_jR'$. For an elliptic
+section the module integrates the same laws along the ellipse. The only
+length in this treatment is the local size of the section. There is no
+cutoff length and no fitted constant.
+
+#### The couple of a surface that crosses the body
+
+The covered strips of the lattice already carry the lift of the body (see
+[Carry-over lift](#carry-over-lift)). So a surface that crosses the body
+must not add a force. But the strips carry this lift at their bound
+vortices, near the quarter chord, and this gives the wrong moment. The
+result needs a couple. Let $M(x_P)$ be the moment of the model in the field
+of the exposed and the wrapped vortices, with the forces $F_j$. Let
+$M_c(x_P)$ be the moment of the lift of the covered strips. Then the
+lattice adds
+
+$$
+\Delta M=K\,M(x_P)-M_c(x_P),\qquad K=K_{W(B)}(t_P).
+$$
+
+$P$ is the point where the quarter-chord line of the surface leaves the
+skin. $t_P$ is the half width of the body section at $P$ divided by the
+semi-span of the surface. Joined surfaces are one surface: a wing with a
+break has the semi-span of the complete wing. The couple does not depend on
+the moment reference point. It is zero at zero circulation, and it is
+finite for a twisted wing at zero lift.
+
+The factor $K$ is necessary because the wing of the lattice receives no
+body wash. A wing beside a body is in the upwash of the body, so its
+circulation is higher. $K_{W(B)}$ is the published ratio of the lift of the
+exposed wing with the body to its lift alone. Here it scales the moment.
+This use is an approximation, not a derivation. The comparison below tests
+it.
+
+#### A surface that clears the body
+
+A T-tail or a canard above the body has no covered strips, and the lattice
+has no lift of the body for it. The body then gets the component of $F$ in
+the lift direction and the moment $M$, with $K=1$. This force is a part of
+$C_L$. It is not in the span loads or in the span efficiency.
+
+A fin or a pylon can hold such a surface and pass through the body. The
+covered strips of a vertical surface have no lateral width, so they do not
+carry the lift of the body. Thus a tail plane on a fin and a wing on a pylon
+clear the body, although the lattice joins them to a surface in the body.
+Here a surface is vertical if its inclination from the lateral direction of
+the body is 60 deg or more. At about this inclination, the force of the
+outer panels of a gull wing on the body changes from up (a wing beside the
+body) to down (a wing above the body). A fin in the plane of the body axis
+gives no upwash on the axis, so it adds no load.
+
+#### Ground effect and lateral flow
+
+With a ground plane, the upwash contains the field of the images of all
+vortices. Mirror each axis station in the plane, evaluate the field of the
+real vortices there, and mirror the velocity. The rays of the wake are
+parallel to the plane. The covered part of an image vortex stays straight:
+it is far from the axis.
+
+The model has the vertical part only. The side force, the rolling moment
+and the yawing moment of the bodies do not contain the field of the
+surfaces.
+
+#### Implementation
+
+Each term is linear in the circulation. So one row of coefficients per body
+gives the load of every case. In free air the wake rays run along the body
+axis, and the row depends on the geometry only. In ground effect it also
+depends on the plane. The geometry cache keeps the rows, so sweeps and
+batches do not calculate them again. The integrals use 60 cosine-spaced
+cells and one more cell edge at each joint of the body.
+
+Some vortices come close to the axis, where their field is singular. A
+straight leg of the lattice can run inside the body where the body becomes
+wider aft of the surface, or if the nose of the body is inside the chord. In
+the flow the body moves this vortex outward to its skin. If the body has an
+open end, a bound vortex can pass close behind the centre of the end, where
+the end terms use the upwash. These vortices have the section as a core: at
+the fraction $s<1$ of the section radius, the upwash has the factor $s^2$, as
+in a vortex with a constant vorticity. So the load is finite for each place
+of the surface, and it converges with the spanwise mesh.
+
+### Comparison with a panel model of the junction
+
+`validation/body_field.py` solves wing-body layouts with the vortex
+lattice. It compares the slope of the complete moment of the body, $KM$,
+with a panel model of the closed wing-body junction. The panel values are
+the pressure moment on the body with the wing minus the moment on the body
+alone. They come from three meshes and their Richardson extrapolation (two
+meshes in ground effect). The file `validation/body_field_panel.json` has
+the geometry of each layout, the panel values and the panel counts. The
+program that makes the panel mesh of the junction is not in this
+repository.
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-field:start -->
+:end-before: <!-- body-field:end -->
+:::
+
+The layouts of the first seven rows were used to choose the factor $K$. The
+random layouts, the elliptic sections and the surfaces near the tail had no
+part in this choice. On the random layouts the moment is too weak in the
+mean: these moments are nose down, and the mean error is positive.
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-field-ground:start -->
+:end-before: <!-- body-field-ground:end -->
+:::
+
+The 3D panel solver of the repository accepts a body that is clear of all
+surfaces. So the script also compares the load of a body below a plain wing
+and below a plain tail. The table gives the slopes in rad$^{-1}$ of the lift
+and the moment that the body has in the field of the surface:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-field-clear:start -->
+:end-before: <!-- body-field-clear:end -->
+:::
+
+The lift is negative: the upwash ahead of the surface acts on the growing
+sections of the nose, and the downwash behind it acts on the shrinking
+sections of the tail.
+
+The [trust notes](trust_score.md#slender-bodies-in-the-lattice-solvers)
+give the range of these layouts and name each value outside it.
 
 ### Body wash on the tail
 
@@ -389,14 +600,19 @@ the skin clears the plane at both ends of the search interval.
 
 Use slender bodies in steady incompressible potential flow with small
 local angles, small slopes and small rate velocities relative to $V$.
-Rates enter as a quasi-steady change of onset. The spheroid factor is
-exact for the complete body in uniform flow. Its use with rates or a
-prescribed separation station ahead of the tail is an approximation.
+Rates enter as a quasi-steady change of onset. The finite-length factor is
+exact for a complete spheroid in uniform flow. Its use for another
+profile, with rates, or with a prescribed separation station ahead of the
+tail is an approximation.
 The model excludes viscous cross-flow, base drag, a prediction of
-afterbody separation, direct body wash on the wing, wing wash on the
-body and interactions between bodies. Later stages will address Multhopp's wing-induced
-flow factor and the effect of wing downwash at the tail on the body
-cross-flow. The line field is singular on the axis. Treat
+afterbody separation, direct body wash on the wing and interactions
+between bodies. The field of the lifting surfaces acts on the vertical
+force and the pitching moment of the body only. The limits of this part are
+the range of the [comparison](#comparison-with-a-panel-model-of-the-junction): round bodies
+or sections near round, one body on the plane of symmetry, and a wing that
+passes through the body near its axis. The comparison has no wing of low
+aspect ratio. The panel model cannot give a value for a wing that only
+touches the body. The line field is singular on the axis. Treat
 values near the body surface with caution. A warning flags fineness
 below the smallest spheroid in the load checks or a ratio above the
 largest one in the carry-over check. The ratio uses the maximum width
@@ -416,18 +632,32 @@ estimate. It does not include a base wake.
 
 `ventorum.bodies.geometry` defines `SlenderBody` and checks the inputs.
 `ventorum.bodies.aerodynamics` computes the isolated loads and diagnostic
-velocities. `ventorum.bodies.lattice` supplies the tail flow and adds
-each body's loads. `ventorum.bodies.ground` evaluates the interaction.
+velocities. `ventorum.bodies.induced` gives the coefficients of the load in
+the field of the surfaces. `ventorum.bodies.lattice` supplies the tail flow
+and adds each body's loads. `ventorum.bodies.ground` evaluates the
+interaction with the ground.
 `tests/test_body_ground.py` checks the wall condition, the analytic
 spheroid source integral, the far-field suction and pitch moment,
 the force and moment up to separation, the finite cylinder image,
 the tail equations, the free-air drag limit and ground strikes.
 `tests/test_body_lattice.py` checks the free-air
 solutions, including the two carry-over bands and the finite line field.
+`tests/test_body_induced.py` checks the coefficients of the load in the
+field of the surfaces: the constant upwash, the field of the vortices and
+of their ground images against the reference kernels of the lattice, the
+wrapped vortex against closed forms, elliptic sections, the mesh, the
+symmetry, and values of a separate program.
 `ventorum.gpu.bodies` evaluates the same Munk momentum and the line field
 of Katz and Plotkin in PyTorch. The host selects the exposed surfaces
 and the quadrature intervals. The GPU computes the strengths and sums
-the transverse velocities for each flight condition. The lattice uses
+the transverse velocities for each flight condition. In ground effect the
+same code adds the image wash and the image loads of the first reflection,
+with the plane of each case as a tensor. A batch uses the plane of its nearest
+case for the host quadrature and the clearance check; the other cases are only
+over-refined. The host calculates the coefficients of the load in the field
+of the surfaces, and the GPU multiplies them with the circulation of each
+case. The body terms stay in float64;
+the lattice system uses the selected precision. The lattice uses
 this wash at the control and force points and at the strip stations for
 the local dynamic pressure and angle. The solver adds the isolated forces
 and moments after it computes the surface drag and span efficiency.
@@ -435,8 +665,17 @@ and moments after it computes the surface drag and span efficiency.
 The discrete adjoint differentiates the source and doublet field at
 the moving targets. The wash enters both the circulation residual and
 the surface loads. The isolated loads depend directly on the flight
-condition. The body stations, exposure tests and quadrature subdivision
-stay fixed during differentiation. The derivative applies while the
+condition. In ground effect the image terms also depend on the height,
+the attitude and the bank through the plane, and the adjoint keeps these
+derivatives, also those of the load in the field of the surfaces. The nodes
+of a surface move its vortices and its skin points, and so they change the
+coefficients of this load. The adjoint does not have this derivative. It
+refuses the node gradients of the outputs that contain the load: $C_m$,
+$C_L$ if a surface clears a body, and the rolling moment in wind axes with
+sideslip. The body stations, exposure tests and quadrature subdivision
+stay fixed during differentiation. The clearance is a validity check at
+the fixed geometry: it raises on a strike and has no derivative in a
+valid case. The derivative applies while the
 same surfaces receive wash. The wake core radii use the shared
 trailing-edge node rule of the load code, including the equal-width
 derivative at a shared node. `tests/test_body_tensors.py` compares the

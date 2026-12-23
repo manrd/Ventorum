@@ -42,7 +42,13 @@ def _median_time(fn, repeats: int) -> float:
 
 
 def _create_geometry(solver: str, n_panels: int) -> vt.LiftingSurface:
-    """Create a test geometry appropriate for the solver."""
+    """Create a test geometry appropriate for the solver.
+
+    The wing is tapered (chord 2 m to 1 m) with a straight leading edge, so
+    its quarter-chord line is swept. The Fourier solver needs a straight,
+    unswept quarter-chord line and refuses this wing. It gets the same
+    chords with the quarter-chord line on the y axis.
+    """
     is_nonlinear = solver == "nonlinear"
     if is_nonlinear:
         alpha_data = np.linspace(np.radians(-10), np.radians(20), 30)
@@ -52,14 +58,26 @@ def _create_geometry(solver: str, n_panels: int) -> vt.LiftingSurface:
     else:
         airfoil = vt.LinearAirfoil()
 
+    root, tip = 2.0, 1.0
+    unswept = solver == "fourier"
     return vt.LiftingSurface(
         name="BenchWing",
         semi_span=5.0,
         sections=[
-            vt.WingSection(y_frac=0.0, chord=2.0, airfoil=airfoil),
-            vt.WingSection(y_frac=1.0, chord=1.0, airfoil=airfoil),
+            vt.WingSection(y_frac=0.0, chord=root, x_le=-0.25 * root if unswept else None, airfoil=airfoil),
+            vt.WingSection(y_frac=1.0, chord=tip, x_le=-0.25 * tip if unswept else None, airfoil=airfoil),
         ],
     )
+
+
+def _error_text(exc: Exception) -> str:
+    """Return the type and the message of an error of a solver on one line."""
+    return " ".join(f"{type(exc).__name__}: {exc}".split())
+
+
+def _error_lines(res: dict[str, Any]) -> list[str]:
+    """Return one line per solver that gave no time, with the reason."""
+    return [f"{solver}: no time (nan). {reason}" for solver, reason in res["errors"].items()]
 
 
 def _create_sweep_geometry(solver: str) -> vt.LiftingSurface:
@@ -85,8 +103,13 @@ def benchmark_panel_scaling(
     n_repeats: int = 3,
     use_symmetry: bool | None = None,
 ) -> dict[str, Any]:
-    """Benchmark single-point solve time vs panel count for each solver."""
+    """Benchmark single-point solve time vs panel count for each solver.
+
+    A solver that raises an error gets the time nan. The key ``errors`` of
+    the result then gives its first error.
+    """
     results = {s: [] for s in solvers}
+    errors: dict[str, str] = {}
 
     for n in panel_counts:
         for solver in solvers:
@@ -95,8 +118,9 @@ def benchmark_panel_scaling(
             # Warm-up
             try:
                 vt.analyze(geom, alpha_deg=5.0, solver=solver, n_panels=n, use_symmetry=use_symmetry)
-            except Exception:
+            except Exception as exc:
                 results[solver].append(float("nan"))
+                errors.setdefault(solver, _error_text(exc))
                 continue
 
             t_ms = _median_time(
@@ -106,7 +130,7 @@ def benchmark_panel_scaling(
             ) * 1000.0
             results[solver].append(t_ms)
 
-    return {"panel_counts": list(panel_counts), "times_ms": results, "use_symmetry": use_symmetry}
+    return {"panel_counts": list(panel_counts), "times_ms": results, "errors": errors, "use_symmetry": use_symmetry}
 
 
 def benchmark_alpha_sweep(
@@ -116,9 +140,10 @@ def benchmark_alpha_sweep(
     n_repeats: int = 3,
     use_symmetry: bool | None = None,
 ) -> dict[str, Any]:
-    """Benchmark alpha sweep time for each solver."""
+    """Benchmark alpha sweep time for each solver (errors as in :func:`benchmark_panel_scaling`)."""
     alpha_array = np.linspace(alpha_range[0], alpha_range[1], alpha_range[2])
     results = {s: 0.0 for s in solvers}
+    errors: dict[str, str] = {}
 
     for solver in solvers:
         geom = _create_sweep_geometry(solver)
@@ -129,8 +154,9 @@ def benchmark_alpha_sweep(
                 geom, alpha_deg_range=np.array([0.0]),
                 solver=solver, n_panels=n_panels, use_symmetry=use_symmetry
             )
-        except Exception:
+        except Exception as exc:
             results[solver] = float("nan")
+            errors[solver] = _error_text(exc)
             continue
 
         t_ms = _median_time(
@@ -144,6 +170,7 @@ def benchmark_alpha_sweep(
         "alpha_points": alpha_range[2],
         "n_panels": n_panels,
         "times_ms": results,
+        "errors": errors,
         "use_symmetry": use_symmetry,
     }
 
@@ -296,6 +323,12 @@ def benchmark_symmetry(
     return {"records": records}
 
 
+def _result_device(result) -> tuple[str, str]:
+    """Return the (device, precision) of the dispatch record of *result*."""
+    dispatch = getattr(result, "details", {}).get("dispatch", {})
+    return str(dispatch.get("device", "unknown")), str(dispatch.get("precision", "unknown"))
+
+
 def benchmark_multi_instance(
     n_cases: int = 8,
     alphas_per_case: int = 15,
@@ -303,7 +336,65 @@ def benchmark_multi_instance(
     test_configs: list[tuple[int, int]] | None = None,
     n_repeats: int = 2,
 ) -> dict[str, Any]:
-    """Benchmark parallel execution across multiple independent instances."""
+    """Benchmark parallel execution across multiple independent instances.
+
+    The serial baselines and the concurrent configurations run on the CPU
+    in float64: the device setting is saved, set to ``"cpu"`` for the run
+    and restored at the end. With the automatic device and a GPU present,
+    the serial baseline in the main thread uses the GPU in float32 while
+    the concurrent instances in worker threads use the CPU in float64 (the
+    GPU dispatch refuses worker threads). The interference check would then
+    compare two devices. Each record reports the device and precision of
+    the serial baseline and of the concurrent run (from the dispatch record
+    of each result), and ``same_device`` is True when they agree.
+
+    Parameters
+    ----------
+    n_cases : int, default=8
+        Number of independent instances.
+    alphas_per_case : int, default=15
+        Number of angles of attack of each sweep.
+    n_panels : int, default=40
+        Spanwise panel count of each case.
+    test_configs : list of (int, int) or None, optional
+        Pairs of (concurrent instances, workers per instance). None uses
+        the default configurations that fit the machine.
+    n_repeats : int, default=2
+        Number of timed repeats per configuration.
+
+    Returns
+    -------
+    dict
+        Keys ``n_cases``, ``alphas_per_case``, ``total_solves``,
+        ``n_panels``, ``cpu_max``, ``records``, ``device`` (``"cpu"``),
+        ``precision`` (``"float64"``), ``device_forced`` (True when the
+        saved device setting was not already ``"cpu"``) and ``device_before``.
+    """
+    from ventorum import gpu as _gpu
+
+    previous = _gpu.get_device()
+    if previous != "cpu":
+        _gpu.set_device("cpu")
+    try:
+        result = _benchmark_multi_instance(n_cases, alphas_per_case, n_panels, test_configs, n_repeats)
+    finally:
+        if previous != "cpu":
+            _gpu.set_device(previous)
+    result["device"] = "cpu"
+    result["precision"] = "float64"
+    result["device_forced"] = previous != "cpu"
+    result["device_before"] = previous
+    return result
+
+
+def _benchmark_multi_instance(
+    n_cases: int = 8,
+    alphas_per_case: int = 15,
+    n_panels: int = 40,
+    test_configs: list[tuple[int, int]] | None = None,
+    n_repeats: int = 2,
+) -> dict[str, Any]:
+    """Run the multi-instance benchmark on the CPU (see :func:`benchmark_multi_instance`)."""
     cpu_max = cpu_cores()
     alphas = np.linspace(-2.0, 10.0, alphas_per_case)
 
@@ -352,6 +443,8 @@ def benchmark_multi_instance(
 
     # Step 1: Serial baselines
     serial_results_map = {}
+    serial_devices: set[str] = set()
+    serial_precisions: set[str] = set()
     baseline_instances = _create_cases()
     for inst in baseline_instances:
         inst.n_jobs = 1
@@ -360,6 +453,12 @@ def benchmark_multi_instance(
             (r.totals.CL, r.totals.CDi, r.totals.e, np.copy(r.spanwise[0].gamma))
             for r in inst.sweep_results
         ]
+        for r in inst.sweep_results:
+            device, precision = _result_device(r)
+            serial_devices.add(device)
+            serial_precisions.add(precision)
+    serial_device = ",".join(sorted(serial_devices)) or "unknown"
+    serial_precision = ",".join(sorted(serial_precisions)) or "unknown"
 
     # Default configs
     if test_configs is None:
@@ -379,6 +478,8 @@ def benchmark_multi_instance(
         active_workers = inst_c * w_per_inst
         run_times = []
         max_discrepancy = 0.0
+        run_devices: set[str] = set()
+        run_precisions: set[str] = set()
 
         for _ in range(n_repeats):
             cases = _create_cases()
@@ -392,6 +493,12 @@ def benchmark_multi_instance(
             )
             t1 = time.perf_counter()
             run_times.append(t1 - t0)
+
+            for c in cases:
+                for r in c.sweep_results:
+                    device, precision = _result_device(r)
+                    run_devices.add(device)
+                    run_precisions.add(precision)
 
             # Verify non-interference
             for c in cases:
@@ -412,7 +519,10 @@ def benchmark_multi_instance(
         solves_sec = total_solves / best_time_s if best_time_s > 0 else 0.0
         denom_workers = min(active_workers, cpu_max)
         efficiency = (speedup / max(1, denom_workers)) * 100.0
-        zero_interference = max_discrepancy < 1e-12  # zero interference means agreement to round-off
+        run_device = ",".join(sorted(run_devices)) or "unknown"
+        run_precision = ",".join(sorted(run_precisions)) or "unknown"
+        same_device = serial_device == run_device and serial_precision == run_precision
+        zero_interference = same_device and max_discrepancy < 1e-12  # agreement to round-off
 
         results_records.append({
             "concurrent_instances": inst_c,
@@ -422,6 +532,11 @@ def benchmark_multi_instance(
             "speedup": speedup,
             "efficiency": efficiency,
             "solves_per_sec": solves_sec,
+            "serial_device": serial_device,
+            "serial_precision": serial_precision,
+            "run_device": run_device,
+            "run_precision": run_precision,
+            "same_device": same_device,
             "max_discrepancy": max_discrepancy,
             "zero_interference_verified": zero_interference,
         })
@@ -450,7 +565,10 @@ def _print_panel_scaling(res: dict[str, Any]) -> None:
     for i, n in enumerate(panel_counts):
         row = f"{n:>10} | " + " | ".join(f"{res['times_ms'][s][i]:>14.2f}" for s in solvers)
         print(row)
-    print("=" * 65 + "\n")
+    print("=" * 65)
+    for line in _error_lines(res):
+        print(f" * {line}")
+    print()
 
 
 def _print_sweep_benchmark(res: dict[str, Any]) -> None:
@@ -464,7 +582,10 @@ def _print_sweep_benchmark(res: dict[str, Any]) -> None:
         t = res["times_ms"][solver]
         tpa = t / res["alpha_points"]
         print(f"{solver:>15} | {t:>15.2f} | {tpa:>19.2f}")
-    print("=" * 65 + "\n")
+    print("=" * 65)
+    for line in _error_lines(res):
+        print(f" * {line}")
+    print()
 
 
 def _print_ground_effect(res: dict[str, Any]) -> None:
@@ -533,6 +654,8 @@ def _print_multi_instance(res: dict[str, Any]) -> None:
     records = res["records"]
     print("\n" + "=" * 98)
     print(f" Multi-Instance Benchmark ({res['n_cases']} Cases, {res['total_solves']} Total Solves, CPUs={res['cpu_max']})")
+    print(f" Device: {res.get('device', 'unknown')} / {res.get('precision', 'unknown')} "
+          "(same device and precision for serial and concurrent runs)")
     print("=" * 98)
     header = f"{'Config (Inst x Workers)':<25} | {'Active W':>8} | {'Time (s)':>9} | {'Throughput':>12} | {'Speedup':>8} | {'Eff (%)':>8} | {'Max Diff':>10} | {'Interference':<10}"
     print(header)
@@ -579,6 +702,8 @@ def _write_markdown_report(
         row = [str(n)] + [f"{panel_res['times_ms'][s][i]:.2f}" for s in solvers]
         lines.append("| " + " | ".join(row) + " |")
     lines.append("")
+    for line in _error_lines(panel_res):
+        lines += [line, ""]
 
     # Alpha sweep
     lines.append("## Alpha Sweep")
@@ -591,6 +716,8 @@ def _write_markdown_report(
         tpa = t / sweep_res["alpha_points"]
         lines.append(f"| {solver} | {t:.2f} | {tpa:.2f} |")
     lines.append("")
+    for line in _error_lines(sweep_res):
+        lines += [line, ""]
 
     # Ground effect
     lines.append("## Ground Effect Overhead")
@@ -644,6 +771,9 @@ def _write_markdown_report(
 
     # Multi-instance
     lines.append("## Multi-Instance Parallel Execution")
+    lines.append("")
+    lines.append(f"Interference check device: {mi_res.get('device', 'unknown')} / "
+                 f"{mi_res.get('precision', 'unknown')} (same device and precision for serial and concurrent runs).")
     lines.append("")
     header = ["Config (Inst x Workers)", "Active W", "Time (s)", "Throughput", "Speedup", "Eff (%)", "Max Diff", "Interference"]
     lines.append("| " + " | ".join(header) + " |")

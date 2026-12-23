@@ -97,6 +97,7 @@ from ventorum.ibl2d import march as mr
 from ventorum.ibl2d import transition as tr
 from ventorum.ibl2d.dual import variables
 from ventorum.ibl2d.dual import variables as _SEED_VARIABLES
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d import viscous_numba as _vnb
 from ventorum.panel2d import _elimination
 from ventorum.panel2d.coupling import CouplingSystem
@@ -174,6 +175,12 @@ STALL_WINDOW = 12
 STALL_FACTOR = 0.5
 #: The stagnation stops apply only while the smallest residual is above this factor times tol [-].
 STALL_FLOOR = 1e3
+#: Floor of the Newton tolerance in float32 [-]: the round value above the largest converged
+#: float32 residual (1.995e-6, measured on the float32 2D workloads) and above the stall of the
+#: marginal case on an emulated older CPU (1.83e-6, which failed at tol 1e-6). A requested
+#: tolerance below it would make convergence depend on the host arithmetic, so the stop tests use
+#: it, and the result reason says so. Float64 keeps the requested tolerance.
+FLOAT32_TOL_FLOOR = 2e-6
 #: Growth of the residual over its smallest value at omega = 1 that stops a solve as divergent [-] (0: off).
 DIVERGENCE_FACTOR = 1e4
 #: Largest number of source matrices (one per stagnation structure) kept on a setup (see :func:`_source_matrix`).
@@ -1361,13 +1368,18 @@ def _residual_m(be: _Backend, lists: _Lists, X, ue_inv, D, re_b, S, drop_b, drop
     M = a_solve(D * coef[:, None, :])
     dd_dx = S + (1.0 - S) / safe
     dd_du = -(1.0 - S) * x2 / (safe * safe)
-    if _FAST and _vnb.HAVE_NUMBA and _host_float64(be):
+    Jm = None
+    if _FAST and _host_float64(be) and (_ktn.is_enabled() or _vnb.HAVE_NUMBA):
         # The same terms, with the product by M over the nonzero entries of each row only (see
         # ventorum.panel2d.viscous_numba.newton_matrix); J is changed in place and returned.
         h = [a.numpy() if be.torch else a for a in (J, Ju, dd_dx, dd_du, M)]
-        _vnb.newton_matrix(h[0], h[1], *(np.ascontiguousarray(a) for a in h[2:]))
-        Jm = J
-    else:
+        if _ktn.is_enabled() and h[0].flags.c_contiguous:
+            _ktn.newton_matrix_inplace(h[0], h[1], h[2], h[3], h[4])
+            Jm = J
+        elif _vnb.HAVE_NUMBA:
+            _vnb.newton_matrix(h[0], h[1], *(np.ascontiguousarray(a) for a in h[2:]))
+            Jm = J
+    if Jm is None:
         Jd = J[:, :, 1::3]
         Jm = J * 1.0
         Jm[:, :, 1::3] = Jd * dd_dx[:, None, :] + (Ju + Jd * dd_du[:, None, :]) @ M
@@ -2133,6 +2145,38 @@ def _memo_outputs(setup, st, ue, memo):
     return out
 
 
+def _is_float32(dtype) -> bool:
+    """Return True for a float32 array dtype of numpy or torch (the scalar type too)."""
+    if dtype is None:
+        return False
+    if dtype is np.float32:
+        return True
+    try:
+        return np.dtype(dtype) == np.dtype(np.float32)
+    except TypeError:
+        pass
+    try:
+        import torch
+    except ImportError:  # pragma: no cover - torch is a dependency
+        return False
+    return dtype is torch.float32
+
+
+def _tol_with_floor(tol, dtype):
+    """Return (effective tolerance, floor applied) of the Newton stop tests [-].
+
+    In float32 the residual of the coupled state cannot fall below its
+    round-off floor. A requested tolerance below :data:`FLOAT32_TOL_FLOOR`
+    would make convergence depend on the host arithmetic, so the stop tests
+    use the floor there, and the caller adds a note to the result reason.
+    Any other dtype (float64, None) keeps the requested tolerance.
+    """
+    tol = float(tol)
+    if _is_float32(dtype) and tol < FLOAT32_TOL_FLOOR:
+        return FLOAT32_TOL_FLOOR, True
+    return tol, False
+
+
 def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, dtype=None, verbose=False,
                  omega0=None, stall_window=STALL_WINDOW, stall_factor=STALL_FACTOR,
                  divergence_factor=DIVERGENCE_FACTOR, lm_trials=LM_RETRY_TRIALS, retry_window=False):
@@ -2146,13 +2190,18 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
         First estimates (changed in place).
     tol : float
         Limit on the largest absolute residual and the absolute changes in
-        Cl, Cd, Cm and both transition positions x/c [-].
+        Cl, Cd, Cm and both transition positions x/c [-]. In float32 the
+        limit is at least :data:`FLOAT32_TOL_FLOOR` (the measured round-off
+        floor of the float32 residual), and the result reason says when
+        the floor applies.
     max_iter : int
         Largest number of Newton iterations.
     xp : module
         numpy or torch.
     device, dtype : optional
-        Torch device and dtype.
+        Torch device and dtype. The dtype selects the float32 tolerance
+        floor on every backend: a numpy caller with ``np.float32`` gets
+        the floor too.
     verbose : bool
         Print the residual history.
     omega0 : list of float, optional
@@ -2220,12 +2269,17 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
     """
     if int(lm_trials) != lm_trials or lm_trials < 1:
         raise ValueError(f"lm_trials must be an integer >= 1, got {lm_trials}.")
-    controls = dict(tol=tol, xp=xp, device=device, dtype=dtype, verbose=verbose, stall_window=stall_window,
+    tol_eff, floor = _tol_with_floor(tol, dtype)
+    controls = dict(tol=tol_eff, xp=xp, device=device, dtype=dtype, verbose=verbose, stall_window=stall_window,
                     stall_factor=stall_factor, divergence_factor=divergence_factor, lm_trials=lm_trials)
     results = _newton_iterations(setups, states, max_iter=max_iter, omega0=omega0, retry_window=retry_window, **controls)
     for setup, res in zip(setups, results):
         if res.converged:
             _check_stations(setup, res, max_iter - res.iterations, controls)
+        if floor and "Float32 tolerance floor:" not in res.reason:
+            note = (f"Float32 tolerance floor: the requested tol = {tol:g} is below the measured float32 "
+                    f"residual floor {FLOAT32_TOL_FLOOR:g}; the stop tests use the floor")
+            res.reason += (" " if res.reason.endswith(".") else ". ") + note
     return results
 
 

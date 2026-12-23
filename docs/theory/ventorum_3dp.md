@@ -122,7 +122,7 @@ Transforming to global coordinates yields:
 
 ### Far-field multipole expansions
 
-A pair of a target and a panel uses the far-field formulas when the distance $r = \|\mathbf{x} - \mathbf{p}_c\|$ from the area centroid $\mathbf{p}_c$ of the panel exceeds `far_ratio` times the panel diameter $D = \max_{i < j} \|\mathbf{p}_i - \mathbf{p}_j\|$ (default `far_ratio = 5`). The far-field formulas are the Taylor (Cartesian multipole) expansion of $1/\|\mathbf{x} - \mathbf{y}\|$ about $\mathbf{p}_c$, integrated over the panel, up to the second moments of area (the derivation of the Cartesian multipole expansion is in Jackson 1999, section 4.1).
+A pair of a target and a panel uses the far-field formulas when the distance $r = \|\mathbf{x} - \mathbf{p}_c\|$ from the area centroid $\mathbf{p}_c$ of the panel exceeds `far_ratio` times the panel diameter $D = \max_{i < j} \|\mathbf{p}_i - \mathbf{p}_j\|$ (solver default `far_ratio = 6`; the kernel functions default to 5). The far-field formulas are the Taylor (Cartesian multipole) expansion of $1/\|\mathbf{x} - \mathbf{y}\|$ about $\mathbf{p}_c$, integrated over the panel, up to the second moments of area (the derivation of the Cartesian multipole expansion is in Jackson 1999, section 4.1).
 
 With $\mathbf{y} = \mathbf{p}_c + \mathbf{s}$ on the panel and $\mathbf{r} = \mathbf{x} - \mathbf{p}_c$:
 
@@ -163,6 +163,17 @@ For a parallelogram the third moments are zero (point symmetry about $\mathbf{p}
 Why the second moments are necessary: the switch distance is a fixed multiple of the panel diameter. On a refined mesh, more of the surface is in the far set of each target, and the far-set panels at a few diameters from the target carry a relative error that does not decrease with the panel size. The panels of a rectangular wing are parallelograms, so for them the area centroid alone changes nothing. With the point singularities alone, the lift of an aspect-ratio-6 rectangular wing moved away from the exact-integration value as the spanwise panel count grew, in free air and more in ground effect. With the second moments, `tests/test_panel3d_far_field.py` holds this difference below a small bound from 8 to 64 spanwise panels per semi-span.
 
 Setting `far_ratio = np.inf` disables the far-field formulas and computes exact integrals everywhere.
+
+Measured accuracy on the test set (AR 4, 8 and 16; NACA 0012 and 2412; 4 deg; free air and h/c 0.2 and 0.1; 20 to 160 spanwise panels; 40 chordwise panels). The values are the largest relative differences to exact integration ($\text{ratio} = \infty$) in %:
+
+| `far_ratio` | largest CL | largest Cm | largest CDi |
+| --- | --- | --- | --- |
+| 5 | 0.071 | 0.273 | 0.074 |
+| 6 (default) | 0.029 | 0.092 | 0.031 |
+| 7 | 0.011 | 0.036 | 0.012 |
+| 8 | 0.005 | 0.015 | 0.005 |
+
+Ratio 5 fails the 0.2 % rule in Cm (the free-air Cm of the AR 8 wing at 160 spanwise panels); 6, 7 and 8 meet it. At ratio 6 the differences by group are: free air 0.0017 % in CL, 0.0918 % in Cm and 0.0033 % in CDi; h/c 0.2 0.0044 %, 0.0347 % and 0.0073 %; h/c 0.1 0.0291 %, 0.0221 % and 0.0308 %. `tests/test_panel3d_far_field.py` holds the rule.
 
 ## Surface meshes and geometry
 
@@ -672,7 +683,7 @@ The chordwise Richardson value is then $R_c = f(n_{s,0}, \infty)$ and the spanwi
 ## Solver interface
 
 `PanelMethodSolver` connects Ventorum-3DP to the standard solver API (`solver="panel3d"`):
-- Inputs: `Aircraft`, `FlightCondition` (or sequences for sweeps), `SolverSettings`, and an optional `GroundPlane` (keyword `ground`) that replaces `condition.h`. The panel fields of `SolverSettings` are `panel_kutta`, `panel_backend`, `panel_ground_solver` (`"auto"` by default), `panel_wake_length`, `panel_chord_spacing` (cosine by default), `panel_estimate_mesh_error`, `panel_scale_root_thickness` (True by default; the root section of a symmetric surface with dihedral keeps its thickness normal to the local surface, see the panel solver theory page) and `panel_cache` (True by default; keeps the mesh and the factorized systems of the last solves); `n_chord` is the chordwise panel count per surface (at least 2, 40 when None).
+- Inputs: `Aircraft`, `FlightCondition` (or sequences for sweeps), `SolverSettings`, and an optional `GroundPlane` (keyword `ground`) that replaces `condition.h`. The panel fields of `SolverSettings` are `panel_kutta`, `panel_backend`, `panel_ground_solver` (`"auto"` by default), `panel_wake_length`, `panel_chord_spacing` (cosine by default), `panel_estimate_mesh_error`, `panel_scale_root_thickness` (True by default; the root section of a symmetric surface with dihedral keeps its thickness normal to the local surface, see the panel solver theory page) and `panel_cache` (True by default; keeps the mesh and the factorized systems of the last solves); `panel_gust_froude_krylov` (time march only, False by default; adds the Froude-Krylov load of a uniform gust); `n_chord` is the chordwise panel count per surface (at least 2, 40 when None).
 - Outputs: `SolverResult` containing `totals` (`IntegratedResult`), `spanwise` (`SpanwiseResult` strip loads, each panel assigned to the lattice strip whose station planes enclose its centroid, or by the strip index of the mesh builder), surface `cp` distribution, panel options (`details["panel"]`), trust score, and execution `dispatch` records with the counted factorizations.
 
 ### Krylov solve in ground effect
@@ -864,11 +875,64 @@ $$
 
 The velocities and source strength $\sigma$ are in m/s. The angular
 velocity $\boldsymbol\omega$ is in rad/s. The stepper treats a uniform
-gust as the opposite rigid translation in the onset. It omits the
-background pressure gradient and thus the Froude-Krylov force, also
-on a thick body. In free air the gust convects the wake with the same
-relative displacement as that translation. Over ground a vertical
-gust does not change the height of the body or the wake.
+gust as the opposite rigid translation in the onset. This gives the
+added-mass (diffraction) part. The default omits the force of the
+background pressure gradient, the Froude-Krylov force, also on a thick
+body. `SolverSettings.panel_gust_froude_krylov=True` adds it.
+
+Let the undisturbed gust have velocity $\mathbf v_g(t)$ [m/s] and
+acceleration $\mathbf a_g$ [m/s$^2$]. Let the body enclose the volume
+$\mathcal V$ [m$^3$] with centroid $\mathbf r_c$ [m], and let
+$\mathbf r_p$ be the reference point [m]. The unsteady Bernoulli
+equation of the background flow gives the pressure
+$p_b=-\rho\,\mathbf a_g\cdot(\mathbf r-\mathbf r_p)$ up to a constant.
+The integral over the body is
+
+$$
+\mathbf F_{\rm FK}=\rho\,\mathcal V\,\mathbf a_g,\qquad
+\mathbf M_{\rm FK}=(\mathbf r_c-\mathbf r_p)\times\mathbf F_{\rm FK}.
+$$
+
+The force is the density times the displaced volume times the gust
+acceleration, and it acts at the volume centroid. With
+$q=\tfrac12\rho V_\infty^2$ and the reference area $S$ [m$^2$] it gives
+$C_{L,\rm FK}=2\,(\mathcal V/S)\,({\rm d}w_g/{\rm d}t)/V_\infty^2
+=4k\,(\mathcal V/(S c))\,(w_0/V_\infty)$ for a harmonic vertical gust
+$w_g=w_0e^{i\omega t}$ and $k=\omega c/(2V_\infty)$. The term is 90 deg
+out of phase with the gust velocity. This is the Froude-Krylov and
+diffraction split of marine hydrodynamics: the pressure-gradient force on
+the displaced volume plus the added-mass force (J. N. Newman, *Marine
+Hydrodynamics*, 40th anniversary edition, MIT Press, 2018, chapter 4,
+section 4.17, equation (151)).
+
+The march gets the volume and the centroid from the closed surface mesh
+by the divergence theorem,
+$\mathcal V=\tfrac13\oint\mathbf r\cdot\mathbf n\,{\rm d}S$ and
+$\mathcal V\mathbf r_c=\tfrac14\oint\mathbf r\,(\mathbf r\cdot\mathbf n)\,{\rm d}S$.
+It takes $\mathbf a_g$ with the same second-order backward difference as
+the doublet rate: zero at the first sample, a backward difference at the
+second and the three-point formula later. The term is first order only
+for a gust that is uniform in space, because a frozen non-uniform gust
+has a second-order background acceleration. Thus the term applies to
+uniform gusts only; a spatially varying gust field skips the term. For a
+gust field the march checks whether its samples (the panel centroids and
+the pivot) agree (relative limit $10^{-12}$ of the speed) at every time
+level used by the backward difference and inside every step between
+those levels. Inside a step it evaluates the field at the samples of the
+current level at intermediate times, spaced so that the stream or the
+gust front (whichever is faster) moves less than the extent of the
+samples along the free stream between two evaluations. A front of a gust
+of this package thus cannot cross every sample inside one step unseen.
+The front speed of a gust function of the user is not known; the march
+then uses the stream speed. If the samples do not agree, the
+march gives a trust note and no term; this also excludes a convected
+gust front from the difference. In ground
+effect the integral stays over the real body, since the ground does not
+change the volume. A normal uniform gust still violates the ground
+boundary condition, as described below. In free air the gust convects
+the wake with the same relative displacement as that translation. Over
+ground a vertical gust does not change the height of the body or the
+wake.
 
 With fixed controls, the real body doublet matrix $C$, source operator
 $B$ and surface gradient are fixed. For rigid motion and uniform gusts the solver
@@ -1242,6 +1306,14 @@ the defect with the same factors. The original operator, right-hand
 side, residual and corrected doublets stay in float64. This limits
 the error that the time difference amplifies in the pressure.
 
+After a manual selection of the Tenuon GPU kernels, Tenuon `DenseLU`
+factors the systems of the march. A float64 body system of 256 rows or
+more then has a float32 factor and iterative refinement in float64 (see
+[the dense solve of the steady method](panel3d.md#accuracy-at-the-trailing-edge-and-on-the-gpu)).
+The residual check below uses the original float64 operator for these
+solutions too. A note of the result names this solver and its number of
+refinement steps.
+
 The check uses the largest relative Euclidean residual of the complete
 system $b-(C+DE)\mu$ over accepted samples. In ground effect the
 operators include their images. An indicial response uses both
@@ -1290,9 +1362,26 @@ The incidence-rate moment remains sensitive to this choice. At the
 default chordwise count, the error in $C_{m_{\dot\alpha}}$ against
 $-\pi/4$ is larger than the error in the Theodorsen function $C(k)$.
 With the tied step, both errors decrease monotonically as the chord
-count increases. `test_theodorsen_heave_and_quarter_chord_moment` and
+count increases. A chord refinement of that check gives about 30 % at 8
+panels, 13 % at the default 20, 6.7 % at 32 and 2.7 % at 48. A finer
+step at a fixed chord mesh does not reduce the moment error, because
+the time and chord errors have opposite signs. The trust note gives the
+interpolated error at the count in use and is not given from 48 panels.
+`test_theodorsen_heave_and_quarter_chord_moment` and
 `test_theodorsen_default_step_convergence` in
 `tests/test_panel3d_unsteady.py` measure these errors and print them.
+
+Three conditions of the march give notes and no penalty: a step that
+breaks the mesh tie, a short wake and a small clearance. The measured
+sizes are these. A step 4 times finer than the tie changes the early
+Wagner lift by about 2.6 % (a step 2 times coarser by 2.5 %), and it
+moves the moment error by about 7 points over an 8 times range with no
+single sign. The wake length changes no harmonic moment and changes the
+plunge transient by less than 1 %; it changes the steady reference by
+3.5 % below 10 chords only. The spread between methods of the steady
+ground increment grows to 16 to 24 % at $h/c=0.3$ and 30 % at 0.12. The
+`ground_proximity` cap of the trust score is the rule for that case.
+These measurements do not change a trust score.
 
 The public convergence test in `tests/test_panel3d_unsteady_convergence.py`
 also checks the Wagner response on a thin wing. The default is the
@@ -1460,4 +1549,6 @@ includes a span effect opposite in sign to the thickness effect.
 - W. R. Sears and B. O. Sparks, "On the Reaction of an Elastic Wing to Vertical Gusts", *Journal of the Aeronautical Sciences*, 1941.
 - R. L. Bisplinghoff, H. Ashley and R. L. Halfman, *Aeroelasticity*, 1955, chapter 5.
 - F. M. Hoblit, *Gust Loads on Aircraft: Concepts and Applications*, AIAA, 1988, chapter 2.
+- H. Lamb, *Hydrodynamics*, 6th ed., Cambridge University Press, 1932, articles on the kinetic energy of the fluid.
+- J. N. Newman, *Marine Hydrodynamics*, 40th anniversary edition, MIT Press, 2018, chapter 4, section 4.17, the force on a body in a nonuniform stream.
 - A. O. Nuhait and D. T. Mook, "[Numerical Simulation of Wings in Steady and Unsteady Ground Effects](https://doi.org/10.2514/3.45884)", *Journal of Aircraft*, 1989.

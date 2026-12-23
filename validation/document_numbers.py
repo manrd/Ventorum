@@ -4,12 +4,19 @@ Run ``python validation/document_numbers.py`` from the repository root.
 Add ``--check`` to report stale output without changing the files.
 The examples stop before plotting. The script runs no tuner, timing
 comparison or external solver.
+
+Two sections need a GPU: the agreement of the mixed-precision Tenuon solve
+(with a CUDA build of Tenuon) and the difference of the float32 results of the
+GPU. The script keeps the stored text of a section that the machine cannot
+measure.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import math
 import os
 import warnings
@@ -420,6 +427,283 @@ def relaxed_wake_sections() -> dict[str, str]:
     return {"relaxed-wake-flap": flap, "relaxed-wake-length": free_length, "relaxed-wake-clearance": clearance}
 
 
+def _body_mesh_sections() -> dict[str, str]:
+    """Return the measured default body mesh sentences [-]: the Munk error and the mesh penalty."""
+    from validation.panel3d_body_mesh import measure_spheroids
+
+    from ventorum.core.trust import panel3d_body_checks
+
+    rows = measure_spheroids()
+    f_lo = min(row["fineness"] for row in rows)
+    f_hi = max(row["fineness"] for row in rows)
+    errors = [row["error"] for row in rows]
+    # The body_resolution penalty of each default spheroid mesh, from the trust rule itself.
+    penalties = [
+        panel3d_body_checks({"body_meshes": [{
+            "name": "Spheroid", "n_rings": 32, "n_circ": 32, "profile": "spheroid",
+            "volume_error": row["volume_error"],
+        }]})[0]["body_resolution"]
+        for row in rows
+    ]
+    return {
+        "body-mesh-default": (
+            f"At the default 32 x 32 body mesh counts, the Munk moment error of spheroid bodies "
+            f"from fineness {f_lo:g} to {f_hi:g} ranges from {100.0 * min(errors):+.2f} % to "
+            f"{100.0 * max(errors):+.2f} % against the exact Lamb value "
+            "(validation/panel3d_body_mesh.py)."
+        ),
+        "body-mesh-penalty": (
+            f"The graded body mesh rule gives these default spheroid meshes the penalty "
+            f"{min(penalties):.3f} to {max(penalties):.3f} (factor `body_resolution`). The factor also "
+            "acts on a wing with bodies: it enters the sum of the cap penalties, so where the cap sets "
+            "the score (for example in ground effect, where the ground proximity penalty lowers the cap), "
+            "the penalty of a default spheroid fuselage lowers the score of a wing with bodies by up to "
+            "this value, and a rating near a band limit can drop one band. Where the calibrated error "
+            "model sets the score (usually in free air), the penalty does not change the score."
+        ),
+    }
+
+
+def _rounded_body(radius: float, nose: float, middle: float, tail: float, intervals: int = 12):
+    """Return a round body [m]: an elliptic nose, a cylinder of length *middle* and an elliptic tail."""
+    from ventorum.bodies import SlenderBody
+
+    angle = np.linspace(0.0, 0.5 * math.pi, intervals + 1)
+    x = np.concatenate((nose * (1.0 - np.cos(angle)), nose + middle + tail * np.sin(angle)))
+    size = 2.0 * radius * np.concatenate((np.sin(angle), np.cos(angle)))
+    size[-1] = 0.0
+    keep = np.append(True, np.diff(x) > 0.0)
+    return SlenderBody(x[keep], size[keep], size[keep])
+
+
+def _body_length_factor() -> str:
+    """Compare the finite-length factor [-] of the isolated body moment with the 3D panel method."""
+    from ventorum.bodies import isolated_loads, lamb_factor
+
+    condition = vt.FlightCondition(alpha=math.radians(2.0))
+    settings = vt.SolverSettings(solver_type="panel3d", panel_body_n_rings=16, panel_body_n_circ=32)
+    rows = ["| Nose, cylinder, tail [diameters] | Fineness | Panel method | Factor | Difference |",
+            "| --- | ---: | ---: | ---: | ---: |"]
+    for radius, *parts in ((0.5, 4.0, 0.0, 4.0), (0.5, 1.0, 4.0, 3.0), (0.9, 1.5, 3.5, 3.0), (0.9, 6.0, 0.0, 3.0),
+                           (0.5, 6.0, 0.0, 2.5)):
+        body = _rounded_body(radius, *parts)
+        factor = lamb_factor(body.fineness())
+        slender = isolated_loads(body, condition, 1.0, 1.0, 1.0).Cm / factor
+        aircraft = vt.Aircraft(surfaces=[], bodies=[body], S_ref=1.0, b_ref=1.0, c_ref=1.0)
+        panel = vt.analyze(aircraft, condition, settings).totals.Cm / slender
+        shape = ", ".join(f"{length / (2.0 * radius):.2f}" for length in parts)
+        rows.append(f"| {shape} | {body.fineness():.2f} | {panel:.3f} | {factor:.3f} | {100 * (factor / panel - 1):+.1f} % |")
+    return "\n".join(rows)
+
+
+def _body_field_sections() -> dict[str, str]:
+    """Return the comparison of the body load in the field of a wing with the panel model."""
+    from validation.body_field import compare, compare_clear, load_layouts, sections
+
+    return sections(compare(load_layouts()), compare_clear())
+
+
+def _wing_body_example() -> dict[str, str]:
+    """Return the printed loads of the wing-body example, without the notes of the result."""
+    path = ROOT / "examples" / "16_wing_body.py"
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    printed = io.StringIO()
+    with warnings.catch_warnings(), contextlib.redirect_stdout(printed):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        module.main()
+    loads = printed.getvalue().split("Notes:")[0].rstrip()
+    return {"wing-body-example": f"```text\n{loads}\n```"}
+
+
+def _body_gap_threshold() -> str:
+    """Return the small wing-body gap threshold sentence [-]."""
+    from ventorum.core import trust
+
+    threshold = float(trust._PANEL3D_BODY_GAP_RATIO)
+    return (
+        f"The small wing-body gap trust note applies below {threshold:.1f} local panel size(s) "
+        "(derived by validation/panel3d_body_gap.py from the measured mesh-pair spread)."
+    )
+
+
+def _body_trust_rules() -> str:
+    """Return the sentence of the body trust rule numbers [-] from the code constants."""
+    from ventorum.core import trust
+    from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS
+
+    factors = ", ".join(f"{profile} {value:.2f}" for profile, value in sorted(trust._PANEL3D_BODY_VOLUME_FACTOR.items()))
+    ground_lo, ground_hi = trust._PANEL3D_BODY_GROUND_BIAS_PERCENT
+    cm_lo, cm_hi = trust._PANEL3D_BODY_GAP_CM_PERCENT
+    warn, lower, low = trust._PANEL3D_BODY_INCIDENCE_DEG
+    force_warn, force_strong = trust._PANEL3D_BODY_FORCE_LEVELS
+    return (
+        f"The body mesh settings refuse fewer than {BODY_MIN_N_RINGS} axial base intervals "
+        f"(`panel_body_n_rings`) and fewer than {BODY_MIN_N_CIRC} circumferential panels "
+        "(`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the "
+        f"volume factor of the body profile ({factors}) times the error of the enclosed volume of "
+        "the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a "
+        "body alone measures the pressure drag on q times the largest body section area: it gives the "
+        f"warning penalty above {force_warn:g} and the strong penalty above {force_strong:g} "
+        "(validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
+        f"gets the penalty {trust._PANEL3D_PENALTY_BODY_BLUNT_END:.2f} (factor `body_blunt_end`). A body "
+        f"alone in ground effect gets at least the ground penalty {trust._PANEL3D_PENALTY_BODY_GROUND:.2f} "
+        f"and the note that the ground suction force of the default body mesh was {ground_lo} to "
+        f"{ground_hi} % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing "
+        "with bodies in ground effect gets the note only. A body "
+        f"at an incidence of {warn:.1f} deg or more gets a warning; from {lower:.1f} deg the rating "
+        f"is one band lower, and from {low:.1f} deg it is also at most LOW. At the smallest measured "
+        f"wing-body gaps the body Cm changed by {cm_lo} to {cm_hi} % between two wing meshes "
+        "(validation/panel3d_body_gap.py)."
+    )
+
+
+def _power_of_ten_above(value: float) -> str:
+    """Return the next power of ten above two times *value* [-], for example ``"1e-12"`` for 1.1e-13.
+
+    The factor two keeps the text the same when the measured value changes a
+    little from run to run.
+    """
+    return f"1e{math.ceil(math.log10(2.0 * value))}"
+
+
+def _stored_section(key: str, reason: str, stored: str | None) -> str:
+    """Return the text of the section *key* in *stored*, the content of the include file (None reads it).
+
+    *reason* says why this machine cannot measure the section.
+    """
+    if stored is None:
+        include = ROOT / "docs" / "_measured.inc"
+        stored = include.read_text(encoding="utf-8") if include.exists() else ""
+    start, end = f"<!-- {key}:start -->\n", f"\n<!-- {key}:end -->"
+    if stored.count(start) != 1 or stored.count(end) != 1:
+        raise ValueError(f"The include file has no stored {key} section. Run this script on a machine that can measure "
+                         f"it ({reason})")
+    return stored.split(start)[1].split(end)[0]
+
+
+def _float32_difference(stored: str | None = None) -> str:
+    """Return the statement about the float32 results of the GPU [-] with the cases that it comes from.
+
+    On a machine without a usable GPU, return the text of this section in
+    *stored*, the content of the include file (None reads it).
+    """
+    from validation import gpu_float32_difference as measurement
+
+    reason = measurement.unavailable_reason()
+    if reason is not None:
+        return _stored_section("float32-difference", reason, stored)
+    rows = measurement.measure()
+
+    def group(name: str) -> tuple[str, int, int]:
+        """Return the bound [-], the panels of the vortex lattice and the strips of the lifting lines of one group."""
+        own = [row for row in rows if row["group"] == name]
+        counts = {row["solver"]: row["panels"] for row in own}
+        return (_power_of_ten_above(max(row[key] for row in own for key in measurement.COEFFICIENTS)),
+                counts["vlm"], counts["linear"])
+
+    (small, small_panels, small_strips), (large, large_panels, large_strips) = group("small"), group("large")
+    (angle,), sweep = measurement.GROUPS["large"]["angles"]
+    return (
+        f"For a tapered wing with a tail, the float32 results of the GPU and the float64 results of the CPU differ in CL, CDi "
+        f"and Cm by less than {small} relative on small lattices ({small_panels} panels of the vortex lattice, {small_strips} "
+        f"strips of the linear and nonlinear lifting lines, one angle of {angle:g} deg) and by less than {large} relative on "
+        f"larger lattices ({large_panels} panels, {large_strips} strips, one angle and a sweep of {len(sweep)} angles from "
+        f"{sweep[0]:g} to {sweep[-1]:g} deg), in free air and in ground effect with the reference point at h = "
+        f"{measurement.HEIGHT_M:.1f} m. A difference is relative to the largest value of the coefficient in the case: a "
+        "coefficient near zero can differ more relative to its own value (measured with "
+        "`validation/gpu_float32_difference.py`; the exact values depend on the GPU)."
+    )
+
+
+def _tenuon_mixed_solve(stored: str | None = None) -> str:
+    """Return the agreement sentence [-] of the mixed-precision Tenuon solve.
+
+    On a machine without a CUDA build of Tenuon, return the text of this
+    section in *stored*, the content of the include file (None reads it).
+    """
+    from validation import panel3d_tenuon_solve as measurement
+
+    reason = measurement.unavailable_reason()
+    if reason is not None:
+        return _stored_section("tenuon-mixed-solve", reason, stored)
+    free, ground = measurement.measure()
+    if any(row["solver"] != "tenuon_mixed" or row["refinement_fallback"] for row in (free, ground)):
+        raise ValueError("The mixed-precision mode did not run, or its float64 LU fallback ran.")
+    bounds = [_power_of_ten_above(max(row["CL"], row["CDi"], row["Cm"])) for row in (free, ground)]
+    steps = max(row["refinement_steps"] for row in (free, ground))
+    return (
+        f"On the half mesh of a tapered NACA 0012 wing with {free['unknowns']} unknowns (alpha "
+        f"{measurement.ALPHA_DEG:g} deg, V_inf = {measurement.SPEED:g} m/s), the float64 mixed solve on the GPU and the CPU "
+        f"numpy reference differ in CL, CDi and Cm by less than {bounds[0]} relative in free air and by less than "
+        f"{bounds[1]} relative in ground effect at h = {ground['height_m']:.1f} m, with at most {steps} refinement steps "
+        "(measured with `validation/panel3d_tenuon_solve.py`; the exact values depend on the GPU)."
+    )
+
+
+def _load_ground_spread():
+    """Load the ground-spread measurement script from validation."""
+    path = ROOT / "validation" / "panel3d_ground_spread.py"
+    spec = importlib.util.spec_from_file_location("_panel3d_ground_spread", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def ground_spread_text(spread, data: dict, thin: dict) -> str:
+    """Return the table of the ground lift gain and its summary (Markdown).
+
+    *data* and *thin* are the measurements of the main section and of the
+    control section with almost no thickness (``measure`` of the script).
+    A measurement without the stated trend raises ``RuntimeError``.
+    """
+    spread.check_trend(data)
+    alphas = sorted(data)
+    low = spread.differences({alphas[0]: data[alphas[0]]})
+    high = spread.differences({alphas[-1]: data[alphas[-1]]})
+    n_panels, n_chord = spread.SUMMARY_MESH
+    return (
+        f"{spread.summary_table(data)}\n\n"
+        f"The wings are rectangular with a NACA {spread.SHAPE} section, on a {n_panels} x {n_chord} mesh "
+        "(spanwise panels per semi-span x chordwise panels). "
+        f"At {alphas[0]:g} deg the difference is between {min(low):+.0f} % and {max(low):+.0f} %. "
+        f"At {alphas[-1]:g} deg it is between {min(high):+.0f} % and {max(high):+.0f} %. "
+        f"With a NACA {spread.THIN_SHAPE} section the largest difference in the same cases is "
+        f"{max(map(abs, spread.differences(thin))):.0f} %. Thus the section thickness causes the difference "
+        "at low lift, under both height definitions."
+    )
+
+
+def _ground_spread() -> str:
+    """Measure the main and the control section and return the text of the manual."""
+    spread = _load_ground_spread()
+    data, thin = (spread.measure(spread.SUMMARY_MESH, spread.SUMMARY_GAPS, shape=shape)
+                  for shape in (spread.SHAPE, spread.THIN_SHAPE))
+    return ground_spread_text(spread, data, thin)
+
+
+def _lifting_line_ground() -> str:
+    """Return the ground lift difference of the lifting lines from the lattice (Markdown)."""
+    from validation import lifting_line_ground as measurement
+
+    def listed(values) -> str:
+        *first, last = (f"{value:g}" for value in values)
+        return f"{', '.join(first)} and {last}"
+
+    strips, panels = measurement.MESH
+    rows = measurement.measure()
+    centres = measurement.height_centres(rows, "vlm")
+    return (
+        f"{measurement.summary_table(rows)}\n\n"
+        f"The table gives the range over unswept wings at {listed(measurement.ALPHA_VALUES_DEG)} deg. The aspect "
+        f"ratios are {listed(measurement.AR_VALUES)}. The taper ratios are {listed(measurement.TAPER_VALUES)}. The "
+        f"mesh has {strips} strips per semi-span, with {panels} chordwise panels in the lattice. Between two of "
+        f"these heights, the height centre of the lattice is {min(centres):.0f} % to {max(centres):.0f} % of the "
+        "reference chord aft of the quarter chord."
+    )
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     return {
@@ -430,6 +714,16 @@ def measurements() -> dict[str, str]:
         "span-convergence": _span_convergence(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
+        "body-gap-threshold": _body_gap_threshold(),
+        **_body_mesh_sections(),
+        "body-trust-rules": _body_trust_rules(),
+        "body-length-factor": _body_length_factor(),
+        **_body_field_sections(),
+        **_wing_body_example(),
+        "tenuon-mixed-solve": _tenuon_mixed_solve(),
+        "float32-difference": _float32_difference(),
+        "ground-spread": _ground_spread(),
+        "lifting-line-ground": _lifting_line_ground(),
     }
 
 

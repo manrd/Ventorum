@@ -14,6 +14,7 @@ from ventorum.core.datatypes import (
     ControlSurface, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, TabulatedAirfoil, WingSection,
 )
 from ventorum.core.trust import FLOAT32_RESIDUAL_WARNING
+from ventorum.gpu.memory import DeviceMemoryShort
 from ventorum.panel3d import gpu as panel_gpu
 from ventorum.viscous.alpha_correction import REFINEMENT_FLOOR_LATTICE, REFINEMENT_FLOOR_PANEL, solve_viscous
 
@@ -53,6 +54,49 @@ def test_auto_cpu_reason(monkeypatch, model):
     dispatch = result.details["dispatch"]
     assert dispatch["device"] == "cpu" and dispatch["precision"] == "float64"
     assert "CUDA unavailable" in dispatch["reason"]
+
+
+def test_memory_fallback_note_without_a_gpu(monkeypatch):
+    """A device-memory fallback of the viscous lattice adds the result note with the device reason (CPU test).
+
+    The GPU preparation finds the device memory short (it raises, as its
+    device check does), so the test runs without a GPU. The note goes to the
+    notes and to the trust warnings. The coefficients, the trust score and
+    the rating are those of the CPU solve, which has no such note.
+    """
+    import sys
+    import types
+
+    from ventorum.gpu import memory
+
+    def prepare(*args, **kwargs):
+        raise DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+
+    fake = types.ModuleType("ventorum.gpu.viscous_lattice")
+    fake.prepare = prepare
+    monkeypatch.setitem(sys.modules, "ventorum.gpu.viscous_lattice", fake)
+    monkeypatch.setattr(gpu, "_device", "auto")
+
+    def use(*args, return_reason=False, **kwargs):
+        return (True, "the test sends the case to the GPU") if return_reason else True
+
+    real_use = gpu.use_gpu
+    monkeypatch.setattr(gpu, "use_gpu", use)
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        result = solve_viscous(*_case("vlm"), model="vlm")
+    reason = result.details["dispatch"]["reason"]
+    assert result.details["dispatch"]["device"] == "cpu" and reason.startswith("gpu: device memory short (")
+    note = memory.device_memory_note(reason)
+    assert result.details["notes"].count(note) == 1
+    assert result.totals.trust.warnings.count(note) == 1
+    monkeypatch.setattr(gpu, "use_gpu", real_use)
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    cpu = solve_viscous(*_case("vlm"), model="vlm")
+    assert cpu.details["dispatch"]["reason"] == gpu._REASON_DEVICE_CPU
+    assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in cpu.details["notes"])
+    assert result.totals.CL == cpu.totals.CL
+    np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+    assert (result.totals.trust.score, result.totals.trust.rating) == (cpu.totals.trust.score, cpu.totals.trust.rating)
 
 
 def test_auto_inside_cpu_worker(monkeypatch):
@@ -284,16 +328,62 @@ def test_nonlinear_lifting_line_reads_its_own_polars(cuda, precision):
     assert result.totals.CL == pytest.approx(cpu.totals.CL, rel=tol, abs=1e-14)
 
 
+def test_v2_memory_estimate_counts_the_source_response(monkeypatch):
+    """The V2 memory check adds the dense source response to the solve estimate."""
+    from types import SimpleNamespace
+
+    from ventorum.gpu import viscous_panel
+
+    class Fake:
+        centroids = np.zeros((100, 3))
+        _gpu_dtype = None
+        _gpu_device = "cpu"
+        wake = SimpleNamespace(wake_up=np.zeros(2))
+        budget = None
+
+        def _trim_factors(self, budget):
+            self.budget = budget
+
+    fake = Fake()
+    monkeypatch.setattr(viscous_panel.gpu, "required_bytes", lambda *a, **k: 0)
+    # 8 bytes * (100 * 160 + 100 * 160) = 256000 bytes with the source
+    # block (100 body panels and 2 wake strips of 30 panels), against
+    # 160000 bytes without it. 200000 separates the two.
+    monkeypatch.setattr(viscous_panel.gpu, "free_device_bytes", lambda device: 200_000)
+    # A short device memory is the error of the CPU fallback, not a refusal.
+    with pytest.raises(DeviceMemoryShort, match="MiB"):
+        viscous_panel.ViscousPanelSolver._check_gpu_memory(fake, False, False, 1, False)
+    monkeypatch.setattr(viscous_panel.gpu, "free_device_bytes", lambda device: 400_000)
+    viscous_panel.ViscousPanelSolver._check_gpu_memory(fake, False, False, 1, False)
+    assert fake.budget == (0, 256_000)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("model", ["vlm", "panel3d"])
-def test_memory_refusal_and_release(cuda, monkeypatch, model):
+def test_memory_fallback_and_release(cuda, monkeypatch, model):
+    """A short device memory falls back to the CPU with a warning; the GPU data are released after."""
     import torch
 
     args = _case(model)
     with monkeypatch.context() as patch:
         patch.setattr(panel_gpu, "free_device_bytes", lambda device: 1)
-        with pytest.raises(MemoryError, match="MiB"):
-            solve_viscous(*args, model=model)
+        with pytest.warns(RuntimeWarning, match="device memory"):
+            result = solve_viscous(*args, model=model)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "device memory short" in dispatch["reason"]
+    from ventorum.gpu import memory
+
+    # One note with the device reason, in the notes and the trust warnings.
+    reason = dispatch["reason"][dispatch["reason"].rfind("gpu: device memory short ("):]
+    note = memory.device_memory_note(reason)
+    assert [n for n in result.details["notes"] if n.startswith(memory.NOTE_DEVICE_MEMORY)] == [note]
+    assert [w for w in result.totals.trust.warnings if w.startswith(memory.NOTE_DEVICE_MEMORY)] == [note]
+    gpu.set_device("cpu")
+    cpu = solve_viscous(*args, model=model)
+    gpu.set_device("gpu")
+    field = "cp" if model == "panel3d" else "gamma"
+    np.testing.assert_array_equal(result.details[field], cpu.details[field])
     factors = []
     factor = torch.linalg.lu_factor
 
@@ -310,7 +400,6 @@ def test_memory_refusal_and_release(cuda, monkeypatch, model):
     assert gpu.memory.cache_bytes() == 0
     assert factors and all(ref() is None for ref in factors)
     repeated = solve_viscous(*args, model=model)
-    field = "cp" if model == "panel3d" else "gamma"
     np.testing.assert_array_equal(result.details[field], repeated.details[field])
 
 
@@ -376,3 +465,70 @@ def test_missed_lattice_refinement_caps_the_rating(cuda, monkeypatch, scale, rat
     assert trust.factors["float32_refinement"] == pytest.approx(reference.totals.trust.score - trust.score)
     assert any("refinement" in note and rating in note for note in trust.warnings)
     assert any("refinement" in note for note in result.details["notes"])
+
+
+@pytest.mark.gpu
+def test_v2_follows_the_global_gpu_device(cuda):
+    """An explicit global gpu device setting runs V2 on the GPU; auto keeps the CPU.
+
+    The default panel_backend is auto. With gpu.set_device("gpu") the V2
+    panel responses must run on the device, as the steady panel solve does.
+    With the global auto setting V2 keeps the CPU and its reason says auto.
+    """
+    wing = LiftingSurface(
+        name="Wing", semi_span=2.0,
+        sections=[WingSection(y, 1.0, shape="0012") for y in (0, 1)],
+    )
+    condition = FlightCondition(V_inf=1e6 * 1.789e-5, rho=1.0, alpha=np.radians(2.0))
+    settings = SolverSettings(n_panels=2, n_chord=10, spacing="uniform")
+    assert settings.panel_backend == "auto"
+    args = dict(model="panel3d", coupling="v2_strip_ibl")
+    device = solve_viscous(wing, condition, settings, None, **args)
+    assert device.converged, device.details["notes"]
+    dispatch = device.details["dispatch"]
+    assert dispatch["device"] == "gpu"
+    assert dispatch["precision"] == gpu.get_precision()
+    assert "device setting is gpu" in dispatch["reason"]
+    assert "host float64 strip layers" in dispatch["reason"]
+    gpu.set_device("auto")
+    cpu = solve_viscous(wing, condition, settings, None, **args)
+    assert cpu.converged, cpu.details["notes"]
+    dispatch = cpu.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "panel_backend setting is auto" in dispatch["reason"]
+    assert "host" in dispatch["reason"]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_v2_panel_responses_on_device(cuda, kutta, precision):
+    """The V2 panel responses run on the device and the strip layers on the host.
+
+    The strip layers are the same host code in both cases, so the loads
+    agree at the level of the refined device solve. The source response of
+    the device (float64 LU, or float32 LU with one float64 refinement step)
+    must reproduce the CPU float64 response.
+    """
+    wing = LiftingSurface(
+        name="Wing", semi_span=2.0,
+        sections=[WingSection(y, 1.0, shape="0012") for y in (0, 1)],
+    )
+    condition = FlightCondition(V_inf=30., alpha=np.radians(2.))
+    settings = SolverSettings(n_panels=2, n_chord=10, spacing="uniform", panel_kutta=kutta)
+    args = dict(model="panel3d", coupling="v2_strip_ibl")
+    gpu.set_device("cpu")
+    cpu = solve_viscous(wing, condition, settings, None, **args)
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    device = solve_viscous(wing, condition, replace(settings, panel_backend="GPU"), None, **args)
+    assert cpu.converged and device.converged, (cpu.details["notes"], device.details["notes"])
+    dispatch = device.details["dispatch"]
+    assert dispatch["device"] == "gpu" and dispatch["precision"] == precision
+    assert "host float64 strip layers" in dispatch["reason"]
+    if precision == "float32":
+        assert dispatch["refinement_residual"] <= REFINEMENT_FLOOR_PANEL
+    limit = 1e-9 if precision == "float64" else 1e-5
+    for key in ("CL", "CDi", "CDp", "Cm"):
+        assert getattr(device.totals, key) == pytest.approx(getattr(cpu.totals, key), rel=limit, abs=1e-12)
+    np.testing.assert_allclose(device.details["cp"], cpu.details["cp"], rtol=0, atol=limit * 10)

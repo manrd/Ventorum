@@ -87,6 +87,7 @@ from ventorum.core.errors import ValidityError
 from ventorum.hardware.profile import active_profile as _active_profile
 from ventorum.hardware.profile import size_class as _size_class
 from ventorum.hardware.profile import tuned_setting as _tuned_setting
+from ventorum.utils import tenuon as _tn_probe
 from ventorum.utils.parallel import _local as _parallel_local
 
 try:
@@ -125,6 +126,28 @@ def _torch():
         _th = mod
     return _th
 
+
+# Tenuon is optional and loads on its first use (see _tenuon).
+_tn = None
+
+
+def _tenuon():
+    """Return the module :mod:`ventorum.aero.vortex_tenuon`; import it on the first call.
+
+    Raises
+    ------
+    RuntimeError
+        If Tenuon is not installed or its capability probe fails.
+    """
+    global _tn
+    if _tn is None:
+        _tn_probe.require()
+        from ventorum.aero import vortex_tenuon as _mod
+
+        _tn = _mod
+    return _tn
+
+
 # How the Cython kernels use threads. With OpenMP, the kernel splits its
 # rows itself (num_threads). Without OpenMP (the default macOS build, see
 # setup.py), Ventorum splits the rows into blocks and runs one kernel call per
@@ -155,14 +178,46 @@ _CHUNK_BUDGET = 2_000_000
 # OpenMP threads), "torch" (PyTorch tensors on the CPU or on a CUDA GPU) or
 # "numpy" (the reference). "auto" selects the platform default or the machine
 # profile. The environment variable VENTORUM_KERNEL sets the start value.
-_KERNEL_BACKENDS = ("auto", "numba", "numpy", "cython", "torch")
+_KERNEL_BACKENDS = ("auto", "numba", "numpy", "cython", "torch", "tenuon")
 _kernel_backend = os.environ.get("VENTORUM_KERNEL", "auto").lower()
 if _kernel_backend not in _KERNEL_BACKENDS:
     _kernel_backend = "auto"
+# Kernel backend of the calling thread only (see _backend_in_this_thread).
+_thread_backend = threading.local()
+
+
+@contextlib.contextmanager
+def _backend_in_this_thread(name: str):
+    """Use the kernel backend *name* in the calling thread; the setting of the process does not change.
+
+    The parity checks of Tenuon compute their numpy references with it, so
+    the solves of the other threads keep their kernels during a check.
+    """
+    old = getattr(_thread_backend, "name", None)
+    _thread_backend.name = name
+    try:
+        yield
+    finally:
+        _thread_backend.name = old
+
+
+def _backend_setting() -> str:
+    """Return the kernel backend setting that applies in the calling thread (``"auto"`` is not resolved)."""
+    return getattr(_thread_backend, "name", None) or _kernel_backend
+
+
+def _tenuon_manual_ready() -> bool:
+    """Return True when a forced Tenuon selection is available and has a parity record."""
+    if not _tn_probe.available():
+        return False
+    from ventorum.utils import tenuon_parity as _tu_parity
+
+    _tu_parity.ensure_parity()
+    return True
 
 
 def set_kernel_backend(name: str) -> None:
-    """Select the vortex kernel backend: ``"auto"``, ``"numba"``, ``"numpy"``, ``"cython"`` or ``"torch"``."""
+    """Select the vortex kernel backend: ``"auto"``, ``"numba"``, ``"numpy"``, ``"cython"``, ``"torch"`` or ``"tenuon"``."""
     key = str(name).lower()
     if key not in _KERNEL_BACKENDS:
         raise ValueError(f"Unknown kernel backend {name!r}; use one of {_KERNEL_BACKENDS}.")
@@ -174,6 +229,10 @@ def set_kernel_backend(name: str) -> None:
         if not _HAVE_TORCH:
             raise ValueError("The torch kernel backend needs the torch package.")
         _torch()  # import it now, so that a broken installation fails here
+    if key == "tenuon":
+        if not _tn_probe.available():
+            raise ValueError("The tenuon kernel backend needs the tenuon package.")
+        _tenuon_manual_ready()  # runs the parity check once without a record
     global _kernel_backend
     _kernel_backend = key
 
@@ -185,13 +244,16 @@ def get_kernel_backend() -> str:
     With ``"auto"``, it returns the default of the platform (see
     :func:`_default_backend`), not the profile.
     """
-    if _kernel_backend == "numpy":
+    setting = _backend_setting()
+    if setting == "numpy":
         return "numpy"
-    if _kernel_backend == "cython" and _HAVE_CYTHON:
+    if setting == "cython" and _HAVE_CYTHON:
         return "cython"
-    if _kernel_backend == "torch" and _HAVE_TORCH:
+    if setting == "torch" and _HAVE_TORCH:
         return "torch"
-    if _kernel_backend == "numba" and _nb.HAVE_NUMBA:
+    if setting == "tenuon" and _tenuon_manual_ready():
+        return "tenuon"
+    if setting == "numba" and _nb.HAVE_NUMBA:
         return "numba"
     return _default_backend()
 
@@ -226,12 +288,14 @@ def _default_backend() -> str:
 
 
 def kernel_backend_for(kernel: str, n_panels: int | None = None) -> str:
-    """Return the backend ("numba", "cython", "torch" or "numpy") for one kernel call.
+    """Return the backend ("numba", "cython", "torch", "tenuon" or "numpy") for one kernel call.
 
     A forced backend (``set_kernel_backend``) applies to all kernels. With
     ``"auto"``, the machine profile gives the backend for the kernel and the
     size class. Without a profile, or when the profile names a backend that
-    is not available, the default of the platform is used.
+    is not available, the default of the platform is used. A tuned
+    ``"tenuon"`` entry is used only when the capability probe passes and the
+    active machine profile holds a valid Tenuon parity record.
 
     Parameters
     ----------
@@ -248,13 +312,19 @@ def kernel_backend_for(kernel: str, n_panels: int | None = None) -> str:
     """
     if kernel not in KERNELS:
         raise ValueError(f"Unknown kernel {kernel!r}; use one of {KERNELS}.")
-    if _kernel_backend != "auto":
+    if _backend_setting() != "auto":
         # A forced backend that is not available (for example VENTORUM_KERNEL=cython
         # without the compiled extension) falls back as in get_kernel_backend.
         return get_kernel_backend()
     hint = getattr(_parallel_local, "n_panels", None)
     cls = _size_class(hint if hint is not None else n_panels)
     backend = _tuned_setting("kernels", cls, kernel, default=None)
+    if backend == "tenuon":
+        from ventorum.utils import tenuon_parity as _tu_parity
+
+        if not _tu_parity.tuned_tenuon_allowed():
+            return _default_backend()
+        return "tenuon"
     if (backend not in ("numba", "cython", "torch", "numpy")
             or (backend == "cython" and not _HAVE_CYTHON)
             or (backend == "torch" and not _HAVE_TORCH)
@@ -282,7 +352,8 @@ def _kernel_backends_for(n_panels: int | None = None, batched=()) -> dict[str, s
     dict of str to str
         Each kernel name of ``KERNELS`` (``"tensor"``, ``"influence"``,
         ``"induced"``, ``"trefftz"``) mapped to its backend (``"numba"``,
-        ``"cython"``, ``"torch"``, ``"numpy"`` or ``"numba-batch"``).
+        ``"cython"``, ``"torch"``, ``"tenuon"``, ``"numpy"`` or
+        ``"numba-batch"``).
     """
     return {k: BATCH_BACKEND if k in batched else kernel_backend_for(k, n_panels) for k in KERNELS}
 
@@ -361,7 +432,7 @@ def _kernel_call(name: str, backend: str, args: tuple, parts: int, kin: tuple) -
     a_k, b_k, kink, a_e, b_e, nxt, chain = kin
     if backend == "cython" and ((kink and not _cy_has_kinks()) or (chain and not _cy_has_chains())):
         backend = "numba"
-    if backend in ("torch", "cython"):
+    if backend in ("torch", "tenuon", "cython"):
         kw = {}
         if kink:
             kw = {"a_kink": a_k, "b_kink": b_k}
@@ -369,6 +440,8 @@ def _kernel_call(name: str, backend: str, args: tuple, parts: int, kin: tuple) -
             kw.update(a_end=a_e, b_end=b_e, leg_next=nxt)
         if backend == "torch":
             return getattr(_torch(), name)(*args, parts, **kw)
+        if backend == "tenuon":
+            return getattr(_tenuon(), name)(*args, parts, **kw)
         return _cy_call(name, *args, parts, **kw)
     return getattr(_nb, name)(*args, parts, a_k, b_k, kink, a_e, b_e, nxt, chain)
 
@@ -1278,7 +1351,7 @@ def horseshoe_velocity_tensor(P: np.ndarray, hs: HorseshoeSet, targets: Targets 
     """
     m, n = P.shape[0], hs.n
     backend = kernel_backend_for("tensor", n)
-    if backend in ("numba", "cython", "torch"):
+    if backend in ("numba", "cython", "torch", "tenuon"):
         a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
         tg_group, tg_rc2, use_tg = _nb.pack_targets(m, hs, targets)
         Pc = np.ascontiguousarray(P, dtype=float)
@@ -1348,6 +1421,66 @@ def kernel_cache_scope(lattice):
         yield cache
     finally:
         lattice.kernel_cache = previous
+
+
+# Whether the current block may keep the induced-velocity tensor in the kernel
+# cache. The tensor is one matrix of the fixed legs per source and target
+# component, so it is large. It pays only when several cases use it.
+_tensor_cache_local = threading.local()
+
+
+@contextlib.contextmanager
+def _tensor_cache_policy(allow: bool):
+    """Allow or forbid the induced-velocity tensor cache for the block.
+
+    The tensor cache pays only when more than one case reads the same fixed
+    tensor (see :func:`_induced`). The loads batch of one case has no such
+    reuse, so it forbids the cache. The default (outside any block) is to
+    allow it. Nested blocks restore the value of the outer block.
+
+    Parameters
+    ----------
+    allow : bool
+        True keeps the tensor in the kernel cache, False drops it after its
+        one use.
+
+    Yields
+    ------
+    None
+    """
+    previous = getattr(_tensor_cache_local, "allow", True)
+    _tensor_cache_local.allow = bool(allow)
+    try:
+        yield
+    finally:
+        _tensor_cache_local.allow = previous
+
+
+def _tensor_cache_allowed() -> bool:
+    """Return True if the current block may keep the induced-velocity tensor in the kernel cache."""
+    return getattr(_tensor_cache_local, "allow", True)
+
+
+_CACHE_TAG = "kernel-backends"
+
+
+def _kernel_cache_tag(cache_key: object, n: int) -> object:
+    """Add the resolved kernel backends to a kernel cache key.
+
+    The cached matrices and tensors depend on the backend that computed
+    them. A caller can change the backend inside one cache scope, so the key
+    names the backend of each kernel and the Tenuon capability set when
+    Tenuon runs. An already tagged key is returned unchanged.
+    """
+    if cache_key is None:
+        return None
+    if isinstance(cache_key, tuple) and cache_key and cache_key[0] == _CACHE_TAG:
+        return cache_key
+    backends = tuple((k, kernel_backend_for(k, n)) for k in KERNELS)
+    build = None
+    if any(b == "tenuon" for _, b in backends):
+        build = _tn_probe.capability_key()
+    return (_CACHE_TAG, backends, build, cache_key)
 
 
 _WAKE_FOLD_MESSAGE = (
@@ -1498,7 +1631,8 @@ def _normal_matrix(
     """
     m, n = P.shape[0], hs.n
     backend = kernel_backend_for("influence", n)
-    if backend in ("numba", "cython", "torch"):
+    if backend in ("numba", "cython", "torch", "tenuon"):
+        cache_key = _kernel_cache_tag(cache_key, n)
         cached = cache is not None and cache_key is not None and m * n_unknowns * 8 <= _CACHE_LIMIT_BYTES
         if split and cached:
             halves = _halves(hs)
@@ -1655,7 +1789,7 @@ def _batch_kernel_ok(kernel: str, n: int) -> bool:
         return False
     backend = kernel_backend_for(kernel, n)
     if backend == "cython":
-        return _kernel_backend == "auto"
+        return _backend_setting() == "auto"
     return backend == "numba"
 
 
@@ -1786,8 +1920,10 @@ def _induced_batch(P, hs, gammas, wake_dirs, targets, cache, cache_key, fixed_on
     m, n = P.shape[0], hs.n
     K = gammas.shape[0]
     backend = kernel_backend_for("induced", n)
+    cache_key = _kernel_cache_tag(cache_key, n)
     Pc = np.ascontiguousarray(P, dtype=float)
-    if cache is not None and cache_key is not None and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES:
+    if (cache is not None and cache_key is not None and _tensor_cache_allowed()
+            and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES):
         T = cache.get(("T", cache_key))
         if T is None:
             a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
@@ -1826,6 +1962,7 @@ def _induced_parts_batch(P, hs, gammas, wake_dirs, targets, parts: int, cache=No
     the call gets one call of :func:`_induced_parts` per case.
     """
     K = gammas.shape[0]
+    cache_key = _kernel_cache_tag(cache_key, hs.n)
     grouped = _sweep_wake_pairs(hs, cache, ("T_wake", cache_key)) if parts == 2 else None
     if grouped is not None:
         rep, inverse = grouped
@@ -1879,6 +2016,7 @@ def _induced_parts(P, hs, gamma_unknowns, targets, parts: int, cache=None, cache
     circulation of its sources. A representative set has unique pairs, so
     the merged call takes the direct path.
     """
+    cache_key = _kernel_cache_tag(cache_key, hs.n)
     grouped = _sweep_wake_pairs(hs, cache, ("T_wake", cache_key)) if parts == 2 else None
     if grouped is not None:
         rep, inverse = grouped
@@ -1898,12 +2036,19 @@ def _induced_parts(P, hs, gamma_unknowns, targets, parts: int, cache=None, cache
 
 
 def _induced(P, hs, gamma_unknowns, targets, cache, cache_key, fixed_only: bool) -> np.ndarray | None:
-    """Body of :func:`induced_velocity`. With *fixed_only*, return only the cached part (None if there is none)."""
+    """Body of :func:`induced_velocity`. With *fixed_only*, return only the cached part (None if there is none).
+
+    The fixed-leg velocity tensor is kept in *cache* only when the current
+    block allows it (:func:`_tensor_cache_policy`): it pays only when more
+    than one case reads it.
+    """
     m, n = P.shape[0], hs.n
     backend = kernel_backend_for("induced", n)
-    if backend in ("numba", "cython", "torch"):
+    if backend in ("numba", "cython", "torch", "tenuon"):
+        cache_key = _kernel_cache_tag(cache_key, n)
         Pc = np.ascontiguousarray(P, dtype=float)
-        if cache is not None and cache_key is not None and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES:
+        if (cache is not None and cache_key is not None and _tensor_cache_allowed()
+                and m * n * 3 * 8 <= _CACHE_LIMIT_BYTES):
             T = cache.get(("T", cache_key))
             if T is None:
                 a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(hs)
@@ -2082,12 +2227,14 @@ def trefftz_normalwash_prepared(
     rc2_arr, src_group, tg_group, tg_rc2, use_tg = prep
     n = p.shape[0]
     backend = kernel_backend_for("trefftz", n)
-    if backend in ("numba", "cython", "torch"):
+    if backend in ("numba", "cython", "torch", "tenuon"):
         args = (np.ascontiguousarray(q, dtype=float), np.ascontiguousarray(q_normal, dtype=float),
                 np.ascontiguousarray(p, dtype=float), np.ascontiguousarray(gamma, dtype=float),
                 np.ascontiguousarray(d, dtype=float), rc2_arr, src_group, tg_group, tg_rc2, use_tg)
         if backend == "torch":
             return _torch().trefftz_normalwash_kernel(*args)
+        if backend == "tenuon":
+            return _tenuon().trefftz_normalwash_kernel(*args)
         if backend == "cython":
             return _cy_call("trefftz_normalwash_kernel", *args)
         return _nb.trefftz_normalwash_kernel(*args)

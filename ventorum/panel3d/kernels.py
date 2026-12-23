@@ -1611,11 +1611,13 @@ def influence_matrices_backend(
     backend: str = "numpy",
     device=None,
     dtype=None,
+    far_ratio: float = 5.0,
 ) -> tuple:
     """Compute aerodynamic influence matrices B and C with a chosen backend.
 
     The numpy backend is the reference. The numba backend runs the same
-    formulas in compiled code on the CPU. The warp backend runs them on a
+    formulas in compiled code on the CPU. The tenuon backend runs them in the
+    optional Tenuon C++ library on the CPU. The warp backend runs them on a
     CUDA GPU and returns PyTorch tensors on the device.
 
     Parameters
@@ -1625,14 +1627,18 @@ def influence_matrices_backend(
     panels : numpy.ndarray
         Panel corner coordinates with shape (M, 4, 3) in m.
     backend : str, default="numpy"
-        Kernel backend: ``"numpy"``, ``"numba"``, ``"warp"`` (NVIDIA Warp)
-        or ``"torch"`` (PyTorch, any GPU of PyTorch).
+        Kernel backend: ``"numpy"``, ``"numba"``, ``"tenuon"``, ``"warp"``
+        (NVIDIA Warp) or ``"torch"`` (PyTorch, any GPU of PyTorch).
     device : optional
         GPU device of the warp and torch backends (for example ``"cuda:0"``).
         None selects the current CUDA device. Other backends ignore it.
     dtype : optional
         Target dtype of the outputs. None keeps the dtype of the inputs
         (numpy and numba) or reads the inputs (warp, torch).
+    far_ratio : float, default=5.0
+        Distance-to-diameter ratio of the far-field transition, forwarded to
+        the chosen backend. The 3D panel solver defaults to 6.0 and passes
+        its value explicitly; ``numpy.inf`` uses exact integration.
 
     Returns
     -------
@@ -1646,20 +1652,29 @@ def influence_matrices_backend(
         if dtype is not None:
             collocation = np.asarray(collocation, dtype=dtype)
             panels = np.asarray(panels, dtype=dtype)
-        return influence_matrices(collocation, panels)
+        return influence_matrices(collocation, panels, far_ratio=far_ratio)
     if key == "numba":
         from ventorum.panel3d.kernels_numba import influence_matrices_numba
 
         if dtype is not None:
             collocation = np.asarray(collocation, dtype=dtype)
             panels = np.asarray(panels, dtype=dtype)
-        return influence_matrices_numba(collocation, panels)
+        return influence_matrices_numba(collocation, panels, far_ratio=far_ratio)
     if key == "warp":
         from ventorum.panel3d.kernels_warp import influence_matrices_warp
 
-        return influence_matrices_warp(collocation, panels, device=device, dtype=dtype)
+        return influence_matrices_warp(
+            collocation, panels, far_ratio=far_ratio, device=device, dtype=dtype)
     if key == "torch":
         from ventorum.panel3d.kernels_torch import influence_matrices_torch
 
-        return influence_matrices_torch(collocation, panels, device=device, dtype=dtype)
-    raise ValueError(f"Unknown panel backend {backend!r}; use 'numpy', 'numba', 'warp' or 'torch'.")
+        return influence_matrices_torch(
+            collocation, panels, far_ratio=far_ratio, device=device, dtype=dtype)
+    if key == "tenuon":
+        from ventorum.panel3d.kernels_tenuon import influence_matrices_tenuon
+
+        if dtype is not None:
+            collocation = np.asarray(collocation, dtype=dtype)
+            panels = np.asarray(panels, dtype=dtype)
+        return influence_matrices_tenuon(collocation, panels, far_ratio=far_ratio)
+    raise ValueError(f"Unknown panel backend {backend!r}; use 'numpy', 'numba', 'tenuon', 'warp' or 'torch'.")

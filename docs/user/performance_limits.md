@@ -160,19 +160,15 @@ case size. On a 12-core machine it selects Numba or Cython for the
 influence matrix at all the measured sizes, so the default path does not
 use the slower kernels.
 
-**Cost.** Measured on a 12-core Xeon E5 v3 (influence matrix of a
-rectangular wing, no kernel cache, median of 5): the numpy kernel takes 21 %
-to 32 % longer and the PyTorch CPU kernel 26 % to 34 % longer than with the
-core on the infinite line. The Numba and Cython kernels are 14 % to 21 %
-faster than before (fewer operations after the restructuring). The fixed
-timing workloads of `validation/perf_history.py` did not become slower.
-After the array-cost reduction of the numpy kernel (fewer temporaries,
-the outside law only where it is needed), measured with the same method
-(influence matrix, before and after alternating, two runs each, median of
-5 per run, in ms): 12.5 to 10.9 at 20x4, 177.1 to 142.2 at 80x4, 750.2 to
-585.8 at 80x8, 6560 to 4987 at 160x12, so 13 % to 24 % faster. The same
-change made the PyTorch CPU kernel slower at small sizes, so it was not
-applied there. The limit remains. The kernel costs were measured on 2026-10-14.
+**Cost.** The numpy kernel and the PyTorch CPU kernel take longer than with
+the core on the infinite line, because they compute and store the
+projection arrays for every segment and target. The Numba and Cython
+kernels do fewer operations than before the restructuring. The fixed timing
+workloads of `validation/perf_history.py` did not become slower. The numpy
+kernel stores fewer temporaries and applies the outside law only where it
+is needed; the same change made the PyTorch CPU kernel slower at small
+sizes, so it was not applied there. The limit remains. To measure the kernel
+times of each backend on a machine, run `python validation/bench_kernels.py`.
 
 **How to remove the limit.** Fuse the projection and the core factor into
 one pass of the numpy and PyTorch kernels (fewer temporary arrays), and
@@ -195,7 +191,7 @@ measured lattice (`min_cases`), stored since profile schema 3. The cost
 model decides whenever the panel count is known; the thresholds only decide
 when it is not known.
 
-The 3D panel method has a separate schema-4 entry,
+The 3D panel method has a separate profile entry,
 `settings.gpu.panel3d.<precision>`. A full tuner run measures cold Numba and
 GPU solves, checks each GPU winner again, and stores the per-size winners
 and the crossover panel count. The GPU must beat the CPU by more than 5 %.
@@ -206,15 +202,31 @@ this entry uses the fixed panel crossover in
 The fallback still cannot fit every GPU. The dispatch reason states whether
 the panel profile or the fixed default decided.
 
-A full tuner run on a machine with a usable GPU (and Numba) also measures the
-dense LU step of the 3D panel method on the CPU with SciPy and PyTorch at the
-panel workload sizes: the work copy, the factorization and the solve of the
-three symmetric unit onsets of a real panel system, with the default thread
-count and with 4 threads. This CPU step is part of the panel step, so a run
-without a usable GPU skips it and SciPy stays the default. The tuner writes
-PyTorch to `settings.gpu.panel3d.cpu_lu` (or `settings.panel3d.cpu_lu`) only
-if it is faster at the largest size with both thread counts; otherwise it
-writes SciPy. Without a profile entry, SciPy is the default.
+A full tuner run with Numba also measures the dense LU step of the 3D panel
+method on the CPU with SciPy and PyTorch at the panel workload sizes: the
+work copy, the factorization and the solve of the three symmetric unit
+onsets of a real panel system, with the default thread count and with 4
+threads. This CPU step needs no GPU. For the panel method, a run without a
+usable GPU or with `--no-gpu` measures only the CPU LU step: it writes the
+CPU LU choice, and the panel device keeps the fixed crossover above (no
+panel cost model). With a usable GPU the same run also measures the cold
+panel solves above. The tuner writes PyTorch to
+`settings.gpu.panel3d.cpu_lu` (or `settings.panel3d.cpu_lu`) only if it is
+faster at the largest size with both thread counts; otherwise it writes
+SciPy. Without a profile entry, SciPy is the default.
+On a machine without a GPU driver, and in a `--no-gpu` run, a panel solve
+needs PyTorch only for this LU, so a PyTorch LU brings the one-time PyTorch
+import into a process that does not use PyTorch for another reason. There
+the tuner measures that import once per run in a fresh Python process and
+adds it to each PyTorch time before the comparison (owner decision). The
+measurements record it
+(`measurements.panel3d.cpu_lu.torch_import_seconds`, with
+`torch_import_added` and `torch_import_reason`). When the import cannot be
+measured, the tuner writes SciPy. With a driver library the automatic device
+decision of a panel solve imports PyTorch anyway, also when PyTorch then finds
+no usable GPU (for example a CPU-only PyTorch build), so the tuner does not
+add the import. The same is true when the driver check does not run (on macOS,
+or with `VENTORUM_GPU_PROBE=0`).
 The PyTorch path uses `torch.linalg.lu_factor` and `torch.linalg.lu_solve`
 on CPU float64 tensors that share memory with the numpy work matrix where
 possible. The Krylov ground preconditioner and pressure Kutta support both
@@ -234,7 +246,7 @@ GPU would be faster. To see the crossovers on a machine, run
 
 **What happens.** The panel kernels use a tolerance to decide whether a target point lies on a panel plane. The half-width of the band is 32 times the machine epsilon of the input type times the panel scale. The scale is the distance from the origin to the centroid plus the panel diameter. In float32 the half-width is about 3.8e-6 of that scale. The default wake length is 50 times the largest chord. On a fine mesh, body points near the trailing edge can lie inside the band of a long wake panel. Their wake influence then becomes zero, which can remove most of the computed lift.
 
-**What Ventorum does now.** The numpy, Numba, Warp and PyTorch panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. Results of the solver do not change.
+**What Ventorum does now.** The numpy, Numba, Warp and PyTorch panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. The optional Tenuon panel kernels also assemble in float64 and can store their output in float32. Results of the solver do not change.
 
 **Cost.** The GPU assembly runs in float64, which consumer GPUs run at a fraction of their float32 rate.
 
@@ -242,13 +254,13 @@ GPU would be faster. To see the crossovers on a machine, run
 
 ## PL-8: Ventorum-2D ground cases used more Newton work since the relaxed start sweeps (removed)
 
-**What happens.** The viscous Ventorum-2D solver starts with relaxed quasi-simultaneous sweeps. With them the cold start at the zero-lift angle of the continuation path converges more often, and a continuation step can then stop before the cold start at the angle converges. In ground effect a solve then takes more Newton iterations: NACA 4412, 161 nodes, 4 deg, Re 1e6, h/c 0.5 takes 202 iterations against 85 before. Six heights of the h/c 0.3 to 3.0 grid use 273 to 360 iterations, above `WORK_BUDGET` (250). The continuation path has its own budgets, so these solves converge. The solutions do not change (Cl agrees to about 2e-9).
+**What happens.** The viscous Ventorum-2D solver starts with relaxed quasi-simultaneous sweeps. With them the cold start at the zero-lift angle of the continuation path converges more often, and a continuation step can then stop before the cold start at the angle converges. In ground effect a solve then took more Newton iterations: on the grid of NACA 4412 (161 nodes, 4 deg, Re 1e6, h/c 0.3 to 3.0) several heights used more iterations than `WORK_BUDGET` (250). The continuation path has its own budgets, so these solves converged, and their solutions did not change.
 
-**What Ventorum does now.** Before the continuation path, the solver makes one Newton solve at the angle from the quasi-simultaneous first estimate (the angle probe). When it converges, the path is skipped. On the grid of NACA 4412 (161 nodes, 4 deg, Re 1e6, h/c 0.3 to 3.0) every height now converges in 10 to 15 Newton iterations, inside `WORK_BUDGET`. The probe gives another converged solution of the same equations where the path converged before (Cl differs by up to 7e-6 on that grid). The test `test_ground_height_grid_work_budget` checks the budget again at h/c 1.9, 2.1 and 2.7.
+**What Ventorum does now.** Before the continuation path, the solver makes one Newton solve at the angle from the quasi-simultaneous first estimate (the angle probe). When it converges, the path is skipped. On the grid of NACA 4412 (161 nodes, 4 deg, Re 1e6, h/c 0.3 to 3.0) every height now converges inside `WORK_BUDGET`. The probe gives another converged solution of the same equations where the path converged before, so Cl can differ slightly on that grid. The test `test_ground_height_grid_work_budget` checks the budget again at h/c 1.9, 2.1 and 2.7.
 
-**Cost.** A failed probe adds about one stagnation window (12 to 50 Newton iterations) to an angle that then takes the continuation path, for example at 10 deg in ground effect. In the stop-rule sample of the theory manual the total work rises by 7 % (failed angles); the work of the converged angles falls by 17 %.
+**Cost.** A failed probe adds at least one stagnation window of Newton iterations (`STALL_WINDOW` in `ventorum.panel2d.vii`), and more while the residual still falls, to an angle that then takes the continuation path, for example at 10 deg in ground effect. In the stop-rule sample of the theory manual the total work rises, because a failed probe adds to a failed angle; the work of the converged angles falls.
 
-**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost. The iteration counts were measured on 2026-11-11. The solver now reuses the failed probe when the cold attempt has the same stopping test and enough iterations to reach it. A residual-window retry can still require a new solve.
+**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost. The solver now reuses the failed probe when the cold attempt has the same stopping test and enough iterations to reach it. A residual-window retry can still require a new solve.
 
 **Limits of the CPU speed-up.** At and below the low-Reynolds-number
 warning boundary, the solver retains the original full Newton LU and
@@ -331,16 +343,40 @@ be shown on ROCm and on CUDA before the port can replace the float64 product.
 
 **Cause.** Where NVIDIA Warp and the PyTorch kernels can both run, the
 tuner (`ventorum-tune`) times sweeps of the lattice pipelines with each
-backend and stores one choice, `gpu.kernels`. The choice applies to the
-four families with PyTorch kernels (lattice, ring, vjp and panel3d).
+backend and stores one choice per precision, `gpu.kernels.<precision>`. The
+optional Tenuon kernel set is a third candidate at float64 only, when its
+capability probe passes and the machine parity check passes. The choice
+applies to the lattice, ring, vjp and panel3d families; a Tenuon choice
+applies to the lattice and vjp families only.
 
-**What Ventorum does now.** The ring, vjp and panel3d families use the
-backend that the lattice sweeps select. `VENTORUM_GPU_KERNELS` sets the
-backend of all families for a process.
+**What Ventorum does now.** The ring, vjp and panel3d families follow the
+backend that the lattice sweeps select for the current precision. Tenuon
+must beat the incumbent (Warp, or PyTorch where Warp cannot run) by more
+than the 3 % tie margin; on a tie the incumbent stays. A float32 run never
+selects Tenuon from the tuned entry. Tenuon runs the float64 lattice steps it
+covers (influence, tensor, induced, trefftz) without leg chains. The loads
+and the Newton residual and trial kernels stay on Warp when it can run,
+else PyTorch. After a manual selection of Tenuon, the Newton step solves
+and the large float32 direct solves use Tenuon DenseLU; a tuned Tenuon
+choice keeps the LU of PyTorch, because the tuner does not time these
+solves. The batched preconditioner and the float64 and small direct solves
+always stay on PyTorch (`torch.linalg`).
+The 3D panel method uses Tenuon only after a manual selection, until the
+tuner times its GPU path with Tenuon. A float64 GPU system of 256 rows or
+more then uses the mixed-precision Tenuon DenseLU (a float32 factor with
+float64 refinement);
+the dispatch record names the dense solver that ran (`"tenuon_mixed"` with
+its refinement steps, `"tenuon"`, or `"torch"` without Tenuon).
+Tenuon has no ring kernels and its ROCm backend does not work yet; a batch
+is one Tenuon call per case and ground images are mirrored sources.
+`VENTORUM_GPU_KERNELS` sets the backend of all families for a process.
 
 **Cost.** On a GPU where the backends rank differently for another family
 (for example the 3D panel assembly), that family can run on the slower
-backend. Without Warp (AMD GPUs) there is no choice and no cost.
+backend. The 3D panel, the 2D panel and the body paths use Tenuon only after
+a manual kernel backend selection, not by the tuned choice, and are not
+timed with Tenuon. Without Warp and without a working Tenuon build (AMD GPUs today)
+there is no choice and no cost.
 
 **How to remove the limit.** Time each family with a case of its own and
 store one choice per family, with a test that the stored choice of each
@@ -431,11 +467,32 @@ read-only), so each kernel is compiled once.
 
 **Cost.** On a machine with a profile, the first sweep after an
 installation or an upgrade waits for the compilation. The results do not
-change: each case gets the same bits as one kernel call per case.
+change: each case agrees to round-off with one kernel call per case (the
+same bits with the Numba backend).
 
 **How to remove the limit.** Compile the batched kernels in `ventorum-tune`
 (and time them against the per-case kernels there, with a profile entry
 of their own), so that the first sweep does not compile them.
+
+## PL-22: The driver check can miss a driver library
+
+**Cause.** Before it imports PyTorch, Ventorum looks for the driver library of the GPU vendor (`ventorum.gpu._driver_library`). The names are the usual ones: `nvcuda.dll` and `amdhip64*.dll` on Windows; `libcuda.so*` and `libamdhip64.so*` on Linux, also in `/usr/lib/wsl/lib`, `/usr/local/nvidia/lib64` and `/opt/rocm/lib`. PyTorch can use a driver with another file name, or one that a container or a custom loader path provides without the usual soname. A library file that exists but cannot load (a missing dependency) also counts as absent.
+
+**What Ventorum does now.** It skips the PyTorch import only when it can load none of these libraries, and the reason says so: `No CUDA or ROCm driver library was found; PyTorch was not imported.` An explicit `VENTORUM_DEVICE=gpu` still imports PyTorch and reports what PyTorch finds. `VENTORUM_GPU_PROBE=0` turns the check off. On macOS the check does not run (MPS is not a GPU pipeline).
+
+**Cost.** With a driver that the check cannot load, the `"auto"` device keeps the solve on the CPU while the GPU could run it. The result is correct; only the time differs. The check saves the PyTorch import, whose time and host memory are large next to a small solve; `python -X importtime -c "import torch"` shows the import time on a machine. A CUDA toolkit stub library can load, so the check then imports PyTorch, which reports no GPU; the answer stays correct and only the saved import is lost.
+
+**How to remove the limit.** Set `VENTORUM_GPU_PROBE=0` on such a machine. A fuller fix would ask the operating system for the device (the driver files of `/proc/driver/nvidia`, or `nvidia-smi`), which needs a platform-specific reader and a test on each system.
+
+## PL-23: Tenuon is experimental and builds from source
+
+**Cause.** Tenuon is an optional CPU kernel library with no binary wheels yet. Installing the optional extra `tenuon>=0.7.0,<1.0` builds it from source on the host, and the build targets the host CPU features. The tuner cannot assume that Tenuon is faster or present on every machine.
+
+**What Ventorum does now.** Tenuon is optional and inert. Without Tenuon, or with Tenuon installed and not selected, every result and every test stays the same. A capability probe checks the required functions, keywords and smoke calls; the version string alone does not decide availability. The tuner may choose Tenuon for the lattice kernels, the VJP kernels and the 3D panel CPU kernels only after the parity check passes on the machine, and it requires Tenuon to beat the earlier backends by more than the 3 % tie window. The 2D panel and the bodies kernels are manual choices. All wrapped kernels run in float64.
+
+**Cost.** A user who wants Tenuon needs the build tools of the host. A source build takes time and can fail on a machine without a compatible compiler. On an unmeasured machine the tuner does not select Tenuon.
+
+**How to remove the limit.** Ship binary wheels for the supported platforms. Then the extra can lose its experimental note, and the tie order can change only by an owner decision.
 
 ## Ground-sweep solve
 
@@ -452,6 +509,461 @@ residual not computed. Anchors factorize the work matrix in place, with
 no extra copy or residual products. The Krylov solve still assembles
 the dense matrix for each configuration.
 
+## Work space of one solve
+
+Before a solve, the lattice and panel solvers compare the dense work space of
+the solve with the physical memory of the machine. When the work space is
+larger, Ventorum gives a `RuntimeWarning` with the estimate, the limit and the
+memory, and it solves the case (owner decision: warn and solve when memory is
+short; the solve can be slow, and the allocation can fail).
+
+The estimate is
+
+    bytes = 8 * n^2 * matrices
+
+with `n` the number of unknowns after symmetry [-] and `matrices` the number of
+dense float64 work arrays of `n` by `n` values that the solver holds at its
+peak. `8 * n^2` is the size of one such array [bytes]. With symmetry, `n` is
+the panel count after the fold of the symmetry plane: a case with sideslip, or
+with a roll or yaw rate, does not fold. The 3D panel method solves the panels
+of its mesh, which is a half mesh when the geometry and the flow are
+symmetric.
+
+| solver | matrices | bytes per n^2 |
+| --- | --- | --- |
+| vlm | 2 | 16 |
+| linear | 4 | 32 |
+| nonlinear | 11 | 88 |
+| panel3d | 4 | 32 |
+
+On the GPU path the dense arrays have the element size of the selected
+precision: 4 bytes in float32 and 8 bytes in float64 (`GPU_PRECISION_ITEMSIZE`
+in `ventorum.utils.validation`). The GPU device term of the estimate of the
+vortex lattice and the 3D panel method uses the counts of the table above:
+
+| solver | GPU float32 bytes per n^2 | GPU float64 bytes per n^2 |
+| --- | --- | --- |
+| vlm | 8 | 16 |
+| panel3d | 16 | 32 |
+
+The GPU lifting line (`linear` and `nonlinear`) holds more device arrays than
+its CPU count. A case has its velocity tensor, the system matrix and their
+copies in the dense solves. The nonlinear solve adds the chordwise
+projection, the Jacobian and its LU factors. The device lattice keeps the
+section polar tables. It also keeps its fixed velocity tensor with the normal
+part in the solve precision (two sets when the strips use section points). The
+device term therefore comes from measured device peaks (owner decision).
+
+**The measurement.** The script `validation/gpu_memory_peaks.py` runs each
+solve in a new process and reads the peak with
+`torch.cuda.max_memory_allocated`. It solves four cases with 2000 to 4000
+unknowns:
+
+- a tapered wing in free air;
+- a swept tapered wing in ground effect;
+- this swept wing with two section polars;
+- the tapered wing in ground effect with quarter-chord points.
+
+Each case runs with the Warp and with the PyTorch kernels. The PyTorch kernels
+compute their pair sums in chunks that shrink when less device memory is free.
+Their rows have the smallest chunk, so they give the memory that these kernels
+need when little memory is free. With more free memory they use more. In
+float32, and in the nonlinear solve, they need more than the Warp kernels,
+because they copy arrays of the size of the velocity tensor.
+
+The solve peak of a row is the device memory of a solve of a lattice without
+device data. It is the larger of two values. The first is the peak of the first
+solve. The second is the peak of a second solve plus the device lattice caches,
+which stay after a solve (column "caches"). The fixed tensors and the polar
+tables are parts of the caches and have their own columns. The script writes
+the records to `ventorum/utils/gpu_peak_records.py` and the tables below. Do not
+edit them by hand, run the script again.
+
+**The term of one case.** The device term has two parts
+(`ventorum.utils.validation.gpu_dense_work_bytes`):
+
+- The largest solve peak per unknown squared over the measured sizes and cases,
+  without the polar tables. A margin of 5 % (`GPU_LLT_PEAK_MARGIN`) is added,
+  and the value is rounded up to a whole byte. It is the value of the kernel
+  backend that runs the solve. The optional Tenuon kernels are not measured, so
+  they use the larger value. The peak per unknown squared falls with the size,
+  because the arrays of size n and the constant workspace matter less. The
+  value is thus an upper bound for the larger systems, where the check
+  matters.
+- The section polar tables of the lattice
+  (`ventorum.gpu.memory.polar_table_bytes`), which do not grow with the square
+  of the unknown count. They have one row per distinct section polar, with
+  8 bytes per table point and 128 bytes per interval. The linear solve has them
+  once and the nonlinear solve twice. A wing with one polar has one small row.
+  A wing with other polars at two sections has a blended polar on each strip
+  between them. Its tables have one row per strip, and they can be larger than
+  the margin.
+
+A lattice whose strips all use the quarter-chord points in the section
+equation needs less memory, so it has its own value. These are the lattices
+with `section_point="quarter_chord"`, and those with `"auto"` when no surface
+has a swept quarter-chord line (`ventorum.solvers.linear.LLTSettings`). With
+the PyTorch kernels this value is not below the value with section points less
+one set of fixed tensors. These kernels need more memory from the driver than
+the peak of their tensors shows.
+
+A lattice that the GPU solved before still holds its fixed velocity tensors
+and polar tables. The next solve does not allocate them again, so the check
+then counts only the rest of the term.
+
+**The term of a batch.** A sweep or another batch of the lifting line needs more
+device memory than one case. The check counts the cases that the GPU holds
+together: each further case adds the largest warm peak of the table below, with
+the same margin. The nonlinear GPU batch holds all its cases together, so its
+device memory grows with the number of cases. The linear GPU batch works in
+chunks of cases (`ventorum.gpu.engine.linear_chunks`), and the velocity tensors
+of a chunk live until those of the next chunk exist. For a linear chunk of four
+or more cases the count is on the safe side, because these cases share one
+factorisation. A batch that does not fit goes to the CPU as a whole, with the
+warning and the result note of the CPU fallback (see below). The text gives the
+number of cases. To keep a large sweep on the GPU, divide it into sweeps with
+fewer cases.
+
+**Near the limit.** The term counts the bytes of the tensors. A solve takes more
+memory from the driver, so the check is not exact when the free memory is only
+a little above the term:
+
+- The PyTorch allocator takes its memory in segments and cannot use all parts of
+  them. The margin covers this for the larger systems. A small system, a batch,
+  or a wing with many polar tables can pass the check and then run out of
+  memory.
+- The PyTorch kernels make large float64 copies, which often need a new segment.
+  With these kernels a repeated solve can pass the check, run out of memory,
+  release the GPU data and then solve on the GPU. Each such solve builds its
+  device data again, so it is slower. With more free memory this does not
+  occur. The Warp kernels make no such copies, and this range of the free memory
+  is much smaller for them.
+- The first GPU solve of a process also takes device memory outside the PyTorch
+  allocator: the CUDA linear-algebra libraries put their code and their buffers
+  there. The term does not count it. The last table below gives the measured
+  amount.
+
+After an out-of-memory error the path releases the GPU data and tries once more.
+After a second one the CPU solves the case, and the result says so. The results
+of both devices are correct in each of these cases.
+
+On Windows, a solve that needs more device memory than is free can run
+without an out-of-memory error, because the driver can move device memory to
+the system memory. The check before the solve is then the only guard.
+
+<!-- gpu-memory-peaks:start -->
+<!-- Generated by validation/gpu_memory_peaks.py from ventorum/utils/gpu_peak_records.py. Do not edit: run the script again. -->
+
+Measured on 2026-12-22 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, CUDA 12.4, NVIDIA Warp 1.17.0, Python 3.12.10). Bytes per unknown squared [B]; n is the number of unknowns after the symmetry fold. The solve peak is the larger of the first-solve peak and the warm peak plus the caches. The fixed tensors and the polar tables are parts of the caches. The two polars have 200 points each. The PyTorch rows use the smallest chunk of their pair sums.
+
+| solver | precision | kernels | case | n | first-solve peak | caches | fixed tensors | polar tables | warm peak | solve peak |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| linear | float32 | warp | tapered wing in free air | 2000 | 60.46 | 35.86 | 32.00 | 0.00 | 24.79 | 60.65 |
+| linear | float32 | warp | tapered wing in free air | 3000 | 57.73 | 33.76 | 32.00 | 0.00 | 24.10 | 57.86 |
+| linear | float32 | warp | tapered wing in free air | 4000 | 57.61 | 33.39 | 32.00 | 0.00 | 24.32 | 57.71 |
+| linear | float32 | warp | swept tapered wing in ground effect | 2000 | 60.58 | 35.88 | 32.00 | 0.00 | 24.91 | 60.79 |
+| linear | float32 | warp | swept tapered wing in ground effect | 3000 | 57.81 | 33.77 | 32.00 | 0.00 | 24.18 | 57.95 |
+| linear | float32 | warp | swept tapered wing in ground effect | 4000 | 57.67 | 33.39 | 32.00 | 0.00 | 24.38 | 57.78 |
+| linear | float32 | warp | swept tapered wing in ground effect, two polars | 2000 | 74.11 | 49.41 | 32.00 | 13.54 | 24.91 | 74.32 |
+| linear | float32 | warp | swept tapered wing in ground effect, two polars | 3000 | 66.83 | 42.79 | 32.00 | 9.02 | 24.18 | 66.97 |
+| linear | float32 | warp | swept tapered wing in ground effect, two polars | 4000 | 64.44 | 40.16 | 32.00 | 6.76 | 24.38 | 64.54 |
+| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 44.25 | 19.58 | 16.00 | 0.00 | 24.88 | 44.46 |
+| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 41.76 | 17.74 | 16.00 | 0.00 | 24.16 | 41.90 |
+| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 41.51 | 17.25 | 16.00 | 0.00 | 24.37 | 41.62 |
+| linear | float32 | torch | tapered wing in free air | 2000 | 76.08 | 35.86 | 32.00 | 0.00 | 40.41 | 76.27 |
+| linear | float32 | torch | tapered wing in free air | 3000 | 73.66 | 33.76 | 32.00 | 0.00 | 40.03 | 73.79 |
+| linear | float32 | torch | tapered wing in free air | 4000 | 73.43 | 33.39 | 32.00 | 0.00 | 40.14 | 73.53 |
+| linear | float32 | torch | swept tapered wing in ground effect | 2000 | 76.08 | 35.88 | 32.00 | 0.00 | 40.41 | 76.29 |
+| linear | float32 | torch | swept tapered wing in ground effect | 3000 | 73.66 | 33.77 | 32.00 | 0.00 | 40.03 | 73.80 |
+| linear | float32 | torch | swept tapered wing in ground effect | 4000 | 73.43 | 33.39 | 32.00 | 0.00 | 40.14 | 73.54 |
+| linear | float32 | torch | swept tapered wing in ground effect, two polars | 2000 | 89.61 | 49.41 | 32.00 | 13.54 | 40.41 | 89.82 |
+| linear | float32 | torch | swept tapered wing in ground effect, two polars | 3000 | 82.68 | 42.79 | 32.00 | 9.02 | 40.03 | 82.82 |
+| linear | float32 | torch | swept tapered wing in ground effect, two polars | 4000 | 80.20 | 40.16 | 32.00 | 6.76 | 40.14 | 80.30 |
+| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 59.78 | 19.58 | 16.00 | 0.00 | 40.41 | 59.99 |
+| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 57.63 | 17.74 | 16.00 | 0.00 | 40.03 | 57.77 |
+| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 57.29 | 17.25 | 16.00 | 0.00 | 40.14 | 57.39 |
+| linear | float64 | warp | tapered wing in free air | 2000 | 115.55 | 67.59 | 64.00 | 0.00 | 48.17 | 115.76 |
+| linear | float64 | warp | tapered wing in free air | 3000 | 113.66 | 65.76 | 64.00 | 0.00 | 48.03 | 113.80 |
+| linear | float64 | warp | tapered wing in free air | 4000 | 113.06 | 65.14 | 64.00 | 0.00 | 48.02 | 113.17 |
+| linear | float64 | warp | swept tapered wing in ground effect | 2000 | 115.55 | 67.62 | 64.00 | 0.00 | 48.17 | 115.79 |
+| linear | float64 | warp | swept tapered wing in ground effect | 3000 | 113.66 | 65.78 | 64.00 | 0.00 | 48.03 | 113.81 |
+| linear | float64 | warp | swept tapered wing in ground effect | 4000 | 113.06 | 65.16 | 64.00 | 0.00 | 48.02 | 113.18 |
+| linear | float64 | warp | swept tapered wing in ground effect, two polars | 2000 | 129.09 | 81.15 | 64.00 | 13.54 | 48.17 | 129.32 |
+| linear | float64 | warp | swept tapered wing in ground effect, two polars | 3000 | 122.68 | 74.80 | 64.00 | 9.02 | 48.03 | 122.83 |
+| linear | float64 | warp | swept tapered wing in ground effect, two polars | 4000 | 119.83 | 71.92 | 64.00 | 6.76 | 48.02 | 119.94 |
+| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 83.38 | 35.44 | 32.00 | 0.00 | 48.17 | 83.61 |
+| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 81.62 | 33.74 | 32.00 | 0.00 | 48.03 | 81.78 |
+| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 81.04 | 33.13 | 32.00 | 0.00 | 48.02 | 81.15 |
+| linear | float64 | torch | tapered wing in free air | 2000 | 115.55 | 67.59 | 64.00 | 0.00 | 48.17 | 115.76 |
+| linear | float64 | torch | tapered wing in free air | 3000 | 113.66 | 65.76 | 64.00 | 0.00 | 48.03 | 113.80 |
+| linear | float64 | torch | tapered wing in free air | 4000 | 113.06 | 65.14 | 64.00 | 0.00 | 48.02 | 113.17 |
+| linear | float64 | torch | swept tapered wing in ground effect | 2000 | 115.55 | 67.62 | 64.00 | 0.00 | 48.17 | 115.79 |
+| linear | float64 | torch | swept tapered wing in ground effect | 3000 | 113.66 | 65.78 | 64.00 | 0.00 | 48.03 | 113.81 |
+| linear | float64 | torch | swept tapered wing in ground effect | 4000 | 113.06 | 65.16 | 64.00 | 0.00 | 48.02 | 113.18 |
+| linear | float64 | torch | swept tapered wing in ground effect, two polars | 2000 | 129.09 | 81.15 | 64.00 | 13.54 | 48.17 | 129.32 |
+| linear | float64 | torch | swept tapered wing in ground effect, two polars | 3000 | 122.68 | 74.80 | 64.00 | 9.02 | 48.03 | 122.83 |
+| linear | float64 | torch | swept tapered wing in ground effect, two polars | 4000 | 119.83 | 71.92 | 64.00 | 6.76 | 48.02 | 119.94 |
+| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 83.38 | 35.44 | 32.00 | 0.00 | 48.17 | 83.61 |
+| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 81.62 | 33.74 | 32.00 | 0.00 | 48.03 | 81.78 |
+| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 81.04 | 33.13 | 32.00 | 0.00 | 48.02 | 81.15 |
+| nonlinear | float32 | warp | tapered wing in free air | 2000 | 72.53 | 35.88 | 32.00 | 0.01 | 36.84 | 72.72 |
+| nonlinear | float32 | warp | tapered wing in free air | 3000 | 69.74 | 33.78 | 32.00 | 0.00 | 36.09 | 69.87 |
+| nonlinear | float32 | warp | tapered wing in free air | 4000 | 69.68 | 33.40 | 32.00 | 0.00 | 36.38 | 69.77 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect | 2000 | 72.65 | 35.90 | 32.00 | 0.01 | 36.96 | 72.86 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect | 3000 | 69.82 | 33.79 | 32.00 | 0.00 | 36.17 | 69.96 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect | 4000 | 69.74 | 33.40 | 32.00 | 0.00 | 36.44 | 69.84 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 2000 | 99.72 | 62.97 | 32.00 | 27.07 | 36.96 | 99.93 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 3000 | 87.86 | 51.83 | 32.00 | 18.04 | 36.17 | 88.00 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 4000 | 83.26 | 46.93 | 32.00 | 13.53 | 36.44 | 83.37 |
+| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 48.60 | 19.61 | 16.00 | 0.01 | 29.20 | 48.81 |
+| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 45.86 | 17.76 | 16.00 | 0.00 | 28.24 | 46.00 |
+| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 45.65 | 17.26 | 16.00 | 0.00 | 28.49 | 45.76 |
+| nonlinear | float32 | torch | tapered wing in free air | 2000 | 96.56 | 35.82 | 32.00 | 0.01 | 60.93 | 96.75 |
+| nonlinear | float32 | torch | tapered wing in free air | 3000 | 93.68 | 33.78 | 32.00 | 0.00 | 60.04 | 93.81 |
+| nonlinear | float32 | torch | tapered wing in free air | 4000 | 93.52 | 33.34 | 32.00 | 0.00 | 60.27 | 93.61 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect | 2000 | 96.56 | 35.84 | 32.00 | 0.01 | 60.93 | 96.77 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect | 3000 | 93.68 | 33.79 | 32.00 | 0.00 | 60.04 | 93.82 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect | 4000 | 93.52 | 33.35 | 32.00 | 0.00 | 60.27 | 93.62 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 2000 | 123.52 | 62.91 | 32.00 | 27.07 | 60.81 | 123.73 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 3000 | 111.73 | 51.83 | 32.00 | 18.04 | 60.04 | 111.87 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 4000 | 107.04 | 46.87 | 32.00 | 13.53 | 60.27 | 107.15 |
+| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 72.52 | 19.61 | 16.00 | 0.01 | 53.12 | 72.73 |
+| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 69.73 | 17.76 | 16.00 | 0.00 | 52.11 | 69.87 |
+| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 69.55 | 17.26 | 16.00 | 0.00 | 52.39 | 69.66 |
+| nonlinear | float64 | warp | tapered wing in free air | 2000 | 139.68 | 67.62 | 64.00 | 0.01 | 72.28 | 139.89 |
+| nonlinear | float64 | warp | tapered wing in free air | 3000 | 137.67 | 65.78 | 64.00 | 0.00 | 72.03 | 137.81 |
+| nonlinear | float64 | warp | tapered wing in free air | 4000 | 137.07 | 65.15 | 64.00 | 0.00 | 72.02 | 137.17 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect | 2000 | 139.68 | 67.64 | 64.00 | 0.01 | 72.28 | 139.92 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect | 3000 | 137.67 | 65.80 | 64.00 | 0.00 | 72.03 | 137.82 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect | 4000 | 137.07 | 65.17 | 64.00 | 0.00 | 72.02 | 137.19 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 2000 | 166.76 | 94.71 | 64.00 | 27.07 | 72.28 | 166.99 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 3000 | 155.71 | 83.84 | 64.00 | 18.04 | 72.03 | 155.87 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 4000 | 150.60 | 78.69 | 64.00 | 13.53 | 72.02 | 150.71 |
+| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 91.53 | 35.47 | 32.00 | 0.01 | 56.30 | 91.76 |
+| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 89.72 | 33.76 | 32.00 | 0.00 | 56.12 | 89.88 |
+| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 89.11 | 33.14 | 32.00 | 0.00 | 56.09 | 89.23 |
+| nonlinear | float64 | torch | tapered wing in free air | 2000 | 140.48 | 67.62 | 64.00 | 0.01 | 104.52 | 172.14 |
+| nonlinear | float64 | torch | tapered wing in free air | 3000 | 137.97 | 65.78 | 64.00 | 0.00 | 104.12 | 169.89 |
+| nonlinear | float64 | torch | tapered wing in free air | 4000 | 137.30 | 65.15 | 64.00 | 0.00 | 104.08 | 169.24 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect | 2000 | 140.96 | 67.64 | 64.00 | 0.01 | 104.53 | 172.17 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect | 3000 | 138.14 | 65.80 | 64.00 | 0.00 | 104.12 | 169.91 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect | 4000 | 137.42 | 65.17 | 64.00 | 0.00 | 104.09 | 169.25 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 2000 | 168.03 | 94.71 | 64.00 | 27.07 | 104.53 | 199.24 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 3000 | 156.18 | 83.84 | 64.00 | 18.04 | 104.12 | 187.96 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 4000 | 150.95 | 78.69 | 64.00 | 13.53 | 104.09 | 182.78 |
+| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 139.76 | 35.47 | 32.00 | 0.01 | 104.53 | 140.00 |
+| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 137.72 | 33.76 | 32.00 | 0.00 | 104.12 | 137.88 |
+| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 137.11 | 33.14 | 32.00 | 0.00 | 104.09 | 137.23 |
+
+The largest values over the cases and sizes, without the polar tables, and the device term of the code. The section points are those of the section equations of the lattice. The code adds the polar tables of the lattice of each solve.
+
+| solver | precision | kernels | section points | largest solve peak | largest caches | largest warm peak | device term of the code |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| linear | float32 | torch | quarter chord | 59.99 | 19.58 | 40.41 | 65 |
+| linear | float32 | torch | three-quarter chord | 76.29 | 35.88 | 40.41 | 81 |
+| linear | float32 | warp | quarter chord | 44.46 | 19.58 | 24.88 | 47 |
+| linear | float32 | warp | three-quarter chord | 60.79 | 35.88 | 24.91 | 64 |
+| linear | float64 | torch | quarter chord | 83.61 | 35.44 | 48.17 | 90 |
+| linear | float64 | torch | three-quarter chord | 115.79 | 67.62 | 48.17 | 122 |
+| linear | float64 | warp | quarter chord | 83.61 | 35.44 | 48.17 | 88 |
+| linear | float64 | warp | three-quarter chord | 115.79 | 67.62 | 48.17 | 122 |
+| nonlinear | float32 | torch | quarter chord | 72.72 | 19.60 | 53.12 | 86 |
+| nonlinear | float32 | torch | three-quarter chord | 96.76 | 35.84 | 60.93 | 102 |
+| nonlinear | float32 | warp | quarter chord | 48.81 | 19.60 | 29.20 | 52 |
+| nonlinear | float32 | warp | three-quarter chord | 72.86 | 35.90 | 36.96 | 77 |
+| nonlinear | float64 | torch | quarter chord | 139.99 | 35.46 | 104.53 | 149 |
+| nonlinear | float64 | torch | three-quarter chord | 172.17 | 67.64 | 104.53 | 181 |
+| nonlinear | float64 | warp | quarter chord | 91.76 | 35.46 | 56.30 | 97 |
+| nonlinear | float64 | warp | three-quarter chord | 139.92 | 67.64 | 72.28 | 147 |
+
+These values leave out the device memory that the PyTorch allocator does not count. The next table gives this memory for the first solve of a new process (nonlinear, float32, 500 unknowns; the script takes the median over several processes).
+
+| kernels | device memory outside the PyTorch allocator [MiB] |
+| --- | --- |
+| warp | 50.0 |
+| torch | 52.0 |
+<!-- gpu-memory-peaks:end -->
+
+On the CPU, a single linear solve counts 4 arrays and the linear batch path
+counts 7 arrays per case (see below).
+
+The counts come from the code, from the arrays that are alive together at the
+peak, not from a fit:
+
+- `vlm`: the influence matrix and the LU copy of the dense solve.
+- `linear`: the velocity tensor `(n, n, 3)` (3 arrays) and the system matrix.
+  One single solve needs 4 arrays (the dense solve reuses the memory of the
+  assembly temporaries). The batch path needs 7 per case, because it stacks
+  the matrices and their LU copy; its count is in
+  `DENSE_WORK_MATRICES_BATCH` (`ventorum.utils.validation`). Each path uses
+  its own count: the single solve warns only when its real work space passes
+  the limit, and the batch warns with its own count of 7 per case. The
+  warning of either path is conservative when the work space is not larger
+  than the limit, and the solve continues (owner decision: warn and solve).
+- `nonlinear`: the default path uses the velocity tensor (3), the two
+  velocity contractions `vn` and `va` (2), the two Jacobian terms `dwxn` and
+  `dalpha` (2), the two products of the Jacobian and the Jacobian itself (3).
+  The code count is 10; one more matrix is a margin that keeps the estimate
+  an upper bound of the measured slope: 11 matrices, 88 bytes per unknown
+  squared. The slow test `test_estimate_is_at_least_the_measured_slope`
+  (`tests/test_solver_memory_estimate.py`) measures the slope of each count.
+  With `SolverSettings.nonlinear_low_memory=True` the solve works in blocks
+  of target rows (block size `_LLT_BLOCK_ROWS` in `ventorum.solvers.core`):
+  it evaluates a block of the velocity tensor, builds the Jacobian rows and
+  the state vectors block by block, and keeps the Jacobian and its LU copy.
+  A slender body with a washed tail in ground effect is the exception: its
+  ground solve (`ventorum.bodies.coupling.ground_circulation`) assembles the
+  surface influence and the image system as one full velocity tensor
+  whatever the option, so its memory check uses the default count of 11
+  matrices and its warning does not name the option. The experimental
+  relaxed wake (`ventorum.solvers.relaxed_wake`) also keeps full tensors;
+  its memory check counts the wake arrays only, and it does not read the
+  option.
+  The estimate is 8 (2 n^2 + 10 r n + 320 n) bytes for n unknowns and r
+  block rows (at most n), counted from the code: the Jacobian and its LU copy
+  (2 matrices, 16 bytes per unknown squared, `NONLINEAR_LOW_MEMORY_MATRICES`),
+  the arrays of one block (`NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS`: the block of
+  the velocity tensor and the work arrays of the Jacobian rows) and the arrays
+  of the size n (`NONLINEAR_LOW_MEMORY_STATE_VALUES`: the Newton and
+  line-search states, the strip data and the sources of the influence). The
+  sum is an upper bound of the peak of one case, because the block arrays and
+  the LU copy are not alive at the same time. Both estimates are for the
+  compiled kernels (Numba, Cython), which write the block directly. With the
+  numpy reference kernels the loads need more memory than the solve (the
+  Trefftz-plane kernel keeps full arrays of points by vortices), so the option
+  does not lower the peak. The PyTorch and Tenuon kernels build the tensor per
+  source of a block, so their peak can also be above the estimate. The tuner
+  selects the numpy kernels only where they are the fastest backend. The slow
+  test
+  `test_low_memory_estimate_is_an_upper_bound_of_the_measured_peak`
+  (`tests/test_nonlinear_block_memory.py`) checks it against the measured
+  peak at several sizes. The default path is the fast one: it evaluates the
+  kernel once per case. The low-memory path makes bit-identical results (with
+  the numpy reference kernels: equal to round-off), but it is slower: it evaluates the kernel again in each pass over the blocks
+  (the linear start, the first state and Jacobian, the Jacobian of each
+  further Newton iteration and each batch of up to four line-search trials).
+  A one-step solve needs three passes, and the time grows with the Newton
+  iterations, the line searches and the restarts.
+  `python validation/bench_nonlinear_low_memory.py` measures the cost on a
+  machine. Use it only when the host memory of the default solve is too large.
+  When the default nonlinear estimate is above the memory limit, the warning
+  names the option and its cost where the option lowers the estimate: the
+  host warning of a CPU solve and the host-term warning of a GPU solve (its
+  CPU fallback case). The device warning of a GPU solve does not name the
+  option, because the GPU nonlinear pipeline keeps its full tensors.
+- `panel3d`: the largest group at the peak is the Trefftz strip terms (the
+  distance matrix, its denominator and the two returned arrays), next to the
+  body system, its work copy (the LU factors), the wake strip matrix and the
+  ground image. A half mesh keeps one parity of the condition, or two body
+  systems when the flow has asymmetric columns. The slow slope test checks
+  that 4 is an upper bound of the measured slope.
+
+The work space grows with the square of the unknown count, so a mesh with
+twice the unknowns needs about four times the memory. The early check before a
+mesh is built counts the smallest work space that the geometry allows: the
+smallest per-solver count of dense matrices, with the symmetry fold when every
+surface is symmetric. So it never warns before a real solve would need the
+memory. The solve checks its real work space before it assembles.
+
+The estimate is for one case. A batch of several cases can peak higher than one
+case (the VLM batch stacks the matrices of its chunk), but the batch is bounded
+by the batch cap below, not by this estimate: the cap is the smallest of the
+tuned default and one eighth of the available memory (256 MiB for the lattice
+and lifting-line batches), so the stack of a batch does not grow with the
+number of cases. A batch and a sweep also hold the loads and the results of all
+their cases. This part grows with the number of cases and is not in the
+estimate.
+
+On a GPU solve the dense arrays live in the device memory. Their element size
+is the one of the selected precision: 4 bytes in float32 and 8 bytes in
+float64. The GPU path compares the device term with the free device memory
+after its dispatch decision and before it allocates. The checks before the GPU
+path, at the mesh build and at the start of a solve, compare only the host
+memory. With the `"auto"` setting they count the float64 arrays of a CPU solve,
+and they do not import PyTorch or ask the GPU. With the forced `"gpu"` setting
+they count the host term of a GPU solve (see below), and they do not read the
+device memory.
+
+When the free device memory is below the device term, the GPU path does not
+refuse the case. It gives one warning, and the CPU solves the case (owner
+decision: a case that needs more memory than is available is not refused).
+This holds for a GPU that the user forced too. It is the only warning about the
+device memory that the solve gives. A sweep or a batch of an inviscid solver is
+one solve. A function that makes several solves, for example a viscous sweep, a
+trim or a mesh study, gives one warning for each of them. This covers the
+lattice, lifting-line, viscous and 3D panel solves and the time marches.
+
+The lattice and lifting-line GPU path first releases the cached GPU data, reads
+the free device memory again and tries once more. Only a second short device
+memory sends the case to the CPU. Some cases are too large also without the
+cached data: their full need is above the free memory plus all live GPU tensors
+of the process. Such a case goes to the CPU at once, and the other cached
+lattices keep their GPU data. The cases of a batch that differ in their unknowns
+or in the ground presence form groups. Each group has its own check, with the
+free memory after the groups before it.
+
+The warning gives the estimate, the free device memory and the device. The
+dispatch record of a lattice, lifting-line, viscous or 3D panel result gives the
+same reason (`details["dispatch"]["reason"]`). A time march has no dispatch
+record, so its notes give the reason. The CPU result is the result of a CPU run
+of the same case.
+
+Each result of such a fallback also has a result note (owner decision). The note
+starts with `GPU device memory short`
+(`ventorum.gpu.memory.NOTE_DEVICE_MEMORY`) and gives the reason of the fallback.
+The reason is the estimate with the free device memory and the device, or the
+text of one GPU out-of-memory error. The places of the note are:
+
+- a solver result: `details["notes"]` and the warnings of the trust score. The
+  trust score, the rating and the coefficients do not change;
+- a time march: its notes, its trust notes and its trust warnings;
+- a relaxed-wake result (`PanelSolver.solve_relaxed`): its `notes`;
+- a result that combines several solves: its `notes`, once, with the text of the
+  first solve. When only a part of the solves fell back, the note says so. These
+  results are the derivatives (static, rate, height, control and dynamic) and
+  the derivative matrix, the gradients of the lattice solvers, the trim, the
+  mesh studies, and the numerical error bars.
+
+The lattice fallback after two GPU out-of-memory errors has its own note
+(`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`), and so do the harmonic and
+time-domain marches after two out-of-memory errors.
+
+The device term of the vortex lattice does not count the additional device
+caches of its path: the cached device lattice keeps its fixed velocity tensor
+in the solve precision, and the VLM path keeps a float64 fixed-points cache of
+72 bytes per unknown squared on a lattice without hinge nodes (three point
+sets: the force points and the two leg midpoints; about 275 MiB at 2,000
+unknowns, and at most 3,344 unknowns) and 120 bytes per unknown squared on
+a lattice with hinge nodes (five point sets; about 458 MiB at 2,000 unknowns,
+and at most 2,590 unknowns). While that cache is at most 768 MiB the VLM path
+builds it; above the limit it builds no cache
+(`ventorum.utils.validation.vlm_fixed_points_bytes`, with `point_sets` 3
+without hinge nodes and 5 with them).
+
+The GPU lattice paths (vlm, linear, nonlinear) and the 3D panel path also use
+host memory. The host term of a GPU solve is the constant
+`GPU_HOST_FIXED_BYTES` = 281 * 1024^2 bytes (281 MiB): the largest measured
+cold host peak of the one-time runtime buffers of PyTorch, CUDA, cuSOLVER and
+NVIDIA Warp in one process over the GPU cases, rounded up to the next MiB.
+The largest peak is a sweep case that imported matplotlib through
+`analyze_sweep`. A sweep that does not plot no longer imports matplotlib, so
+a process that does not plot stays below that peak. The constant stays an
+upper bound for every process, including a process that plots. A GPU
+nonlinear solve can hand an unsettled case to the CPU (see PL-2). The CPU then
+solves one case with dense float64 arrays, so the host term of the nonlinear
+solver adds one CPU dense case of host memory: the `nonlinear` row of the
+float64 table above. With `SolverSettings.nonlinear_low_memory=True` the CPU
+fallback case uses the low-memory estimate (2 matrices plus the block and
+state terms, see the `nonlinear` note above), while the GPU device term
+(the measured device peak) does not change with the option, because the GPU
+pipeline keeps its full tensors. A slender body with a washed tail in
+ground effect keeps the default count for its CPU fallback case, because that
+case builds the full velocity tensor whatever the option. The host term is compared with the physical memory (the
+total RAM) of the machine. When it is larger, Ventorum gives a
+`RuntimeWarning` with the host estimate, its parts and the limit, and the
+solve continues (warn and solve). The 3D panel path uses its own device
+estimate (`ventorum.panel3d.gpu`).
+
 ## Batch memory caps
 
 The lattice and lifting-line batch solvers keep the dense matrices of one
@@ -466,9 +978,14 @@ a chunk as in one stack. The lifting-line batch is bit-identical. The VLM
 batch is bit-identical in free air and agrees to round-off in ground
 effect, where the fixed part and the wake part of the matrix are added in a
 different order. A ground chunk of one case does not use the shared
-fixed-part kernel cache, so it also agrees only to round-off. The
-difference comes from the chunk size and not from the chunk loop: a direct
-batch call with several ground cases is bit-identical for every chunk size.
+fixed-part kernel cache, so it also agrees only to round-off. Thus the
+result of a ground sweep can change at round-off with the free memory of
+the machine. The test `test_cpu_batch_chunks_give_the_same_rows`
+(`tests/test_ground_sweep_speed.py`) checks that a ground sweep with one case
+per chunk gives the grid coefficients of one larger chunk to 1e-12 relative.
+The difference comes from the chunk size and not from the chunk loop: a
+direct batch call with several ground cases is bit-identical for every chunk
+size.
 
 Before a batch allocates, it estimates one case (matrix and factor). If one
 case needs more than half of the available memory, Ventorum gives a
@@ -478,6 +995,33 @@ when memory is short). The solve can be slow, and the allocation can fail.
 A failed allocation stops with a `MemoryError` that gives the estimate and
 the memory; Ventorum does not fall back to another method. A machine that
 cannot report its memory uses the default cap and no estimate check.
+
+## Kernel cache of a VLM sweep
+
+A free-air VLM sweep keeps the fixed parts of its kernels in one cache for all
+its angles (`ventorum.aero.vortex.kernel_cache_scope`): the fixed part of the
+influence matrix `A` (2 bytes per panel squared) and the fixed-leg velocity
+tensor `T` of the loads (36 bytes per panel squared, 77 MiB at 1500 panels). A
+parallel alpha sweep shares the same cache between its worker calls.
+
+A sweep of one angle has no reuse, so it does not keep `T`: the tensor is
+computed, read once and dropped (`ventorum.aero.vortex._tensor_cache_policy`).
+The `A` cache stays. Without `T` a one-angle sweep does not hold the 36 bytes
+per panel squared of the tensor and does not spend the time to fill a tensor
+that it reads only once. A sweep of more than one angle keeps `T`: each
+further angle reads it instead of evaluating the fixed legs again.
+`python validation/benchmark_suite.py` measures the sweep times on a
+machine.
+
+The results of a one-angle sweep change only at round-off: without the tensor
+the velocities are summed in another order. The totals that sum the surface
+forces can change in their last digits: `CDi_nearfield` always, `CY` and `Cn`
+when they are not zero by symmetry, and in some cases `Cl`, `Cm`, `CL` or `e`
+(for example on a tapered wing at a sideslip of 3 deg). `CDi` (Trefftz),
+`CDp`, `CD_total`, `CY_farfield`, `Cn_trefftz`, the circulation and the
+spanwise data stay bit-identical. A sweep of more than one angle keeps the
+tensor, so its results stay bit-identical.
+
 
 ## Panel factor storage and configuration limits
 

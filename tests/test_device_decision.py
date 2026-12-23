@@ -151,3 +151,42 @@ def test_cpu_decision_of_the_real_cost_model_without_torch():
                           capture_output=True, text=True, env=env, timeout=600)
     assert proc.returncode == 0, proc.stderr[-4000:]
     assert proc.stdout.strip().endswith("OK"), proc.stdout[-4000:]
+
+
+_SMALL_AUTO_SOLVE = r"""
+import sys
+
+import ventorum as vt
+from ventorum import gpu
+
+model = {
+    "n": [1, 10000],
+    "cpu": {"k": [1, 33], "t": [[1e-6, 3.3e-5], [1e-6, 3.3e-5]]},
+    "gpu": {"k": [1, 33], "t": [[1.0, 1.1], [1.0, 1.1]]},
+}
+gpu.cost_model = lambda family, **kwargs: model
+gpu._device = "auto"
+wing = vt.LiftingSurface(
+    semi_span=3.0,
+    sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)],
+    n_panels=6,
+)
+result = vt.analyze(wing, vt.FlightCondition(alpha=0.02), vt.SolverSettings(n_panels=6, n_chord=1))
+dispatch = result.details["dispatch"]
+assert dispatch["device"] == "cpu", dispatch
+reason = dispatch["reason"]
+assert "GPU availability not checked" in reason, reason
+assert "torch" not in sys.modules, "the small auto solve imported PyTorch"
+print("OK")
+"""
+
+
+@pytest.mark.slow
+def test_small_auto_solve_does_not_import_torch():
+    """A small auto solve kept on the CPU by the cost model imports no PyTorch, and its reason is true."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run([sys.executable, "-c", textwrap.dedent(_SMALL_AUTO_SOLVE)],
+                          capture_output=True, text=True, env=env, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    assert proc.stdout.strip().endswith("OK"), proc.stdout[-4000:]

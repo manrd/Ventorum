@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 import warnings
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -53,6 +53,11 @@ class RelaxedWakeResult:
         Infinite if the local velocity cannot define a downstream path.
     converged : bool
         True if both the wake and the selected Kutta condition closed.
+    notes : list of str
+        Notes of the solve. A solve that fell back to the CPU after a GPU
+        memory problem (:meth:`PanelSolver.solve_relaxed`) has the note of
+        :func:`ventorum.gpu.memory.device_memory_note` with the device
+        reason. Empty for the other solves.
     """
 
     result: PanelResult
@@ -61,6 +66,7 @@ class RelaxedWakeResult:
     iterations: int
     residual: float
     converged: bool
+    notes: list[str] = field(default_factory=list)
 
 
 def _sheet(solver, lines, edges, reverse):
@@ -158,6 +164,10 @@ def _velocity(solver, points, result, wake, ground):
         from ventorum.panel3d.kernels_numba import doublet_velocity_numba, source_velocity_numba
 
         source, doublet = source_velocity_numba, doublet_velocity_numba
+    elif solver.backend == "tenuon":
+        from ventorum.panel3d.kernels_tenuon import doublet_velocity_tenuon, source_velocity_tenuon
+
+        source, doublet = source_velocity_tenuon, doublet_velocity_tenuon
     body = solver._full_mesh.nodes[solver._standardized_full_panels]
     triangles = _wake_triangles(wake).panels
     copies = 2 if solver.mesh.half else 1

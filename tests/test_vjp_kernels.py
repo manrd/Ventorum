@@ -249,7 +249,7 @@ def _check_parity(case_id: str, backend: str, device: str, precision: str) -> No
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
-@pytest.mark.parametrize("backend", ["numpy", "numba", "cython"])
+@pytest.mark.parametrize("backend", ["numpy", "numba", "cython", "tenuon"])
 @pytest.mark.parametrize("case_id", _CASE_IDS)
 def test_vjp_parity(case_id: str, backend: str, precision: str) -> None:
     """Each CPU VJP backend equals the PyTorch reference VJP (products and all input gradients)."""
@@ -258,6 +258,15 @@ def test_vjp_parity(case_id: str, backend: str, precision: str) -> None:
         pytest.skip("float64 only (see _FLOAT64_ONLY)")
     if backend == "cython":
         pytest.importorskip("ventorum.aero.vortex_vjp_cython")
+    if backend == "tenuon":
+        from ventorum.utils import tenuon as tp
+
+        result = tp.probe()
+        if not result.ok:
+            pytest.skip(f"Tenuon is not available: {result.error or ', '.join(result.missing)}")
+        from ventorum.utils import tenuon_parity as tup
+
+        tup.ensure_parity()
     _check_parity(case_id, backend, "cpu", precision)
 
 
@@ -458,7 +467,11 @@ def test_trefftz_vjp_backends_agree() -> None:
     args = (q, qn, p, gamma, d, rc2, tgrc2, sg, tg, True)
     want_f = ref.trefftz_forward(*args)
     want_g = ref.trefftz_vjp(*args, gw)
-    backends = ["numba"] + (["cython"] if K.available("cython", "cpu") else [])
+    backends = (
+        ["numba"]
+        + (["cython"] if K.available("cython", "cpu") else [])
+        + (["tenuon"] if K.available("tenuon", "cpu") else [])
+    )
     for backend in backends:
         _, _, tfwd, tvjp = K._cpu_impl(backend)
         assert float(np.max(np.abs(tfwd(*args) - want_f))) <= 1e-12 * float(np.max(np.abs(want_f)))
@@ -582,13 +595,17 @@ def _determinism_inputs() -> tuple[tuple, tuple]:
     return horseshoe, trefftz
 
 
-@pytest.mark.parametrize("backend", ["numba", "cython"])
+@pytest.mark.parametrize("backend", ["numba", "cython", "tenuon"])
 def test_vjp_bitwise_equal_for_any_thread_count(backend: str) -> None:
     """Regression: the CPU VJP gives bitwise the same arrays with 1 and N kernel threads."""
     import numba
 
     if not K.available(backend, "cpu"):
         pytest.skip(f"The {backend} VJP backend is not available.")
+    if backend == "tenuon":
+        from ventorum.utils import tenuon_parity as tup
+
+        tup.ensure_parity()
     n_max = int(numba.config.NUMBA_NUM_THREADS)
     if n_max < 2:
         pytest.skip("Numba has only one thread on this machine.")
@@ -664,6 +681,40 @@ def test_profile_old_schema_loads(monkeypatch, tmp_path, _profile_cache) -> None
     assert K.resolve("auto", "cpu", 160) == ("kernels", K.default_backend("cpu"))
 
 
+def test_tuned_gpu_backend_is_per_precision(monkeypatch, tmp_path, _profile_cache) -> None:
+    """The GPU entry holds one backend per precision; one name of an older profile still loads."""
+    from ventorum import gpu
+
+    def write(entry):
+        _write_profile(monkeypatch, tmp_path, {"grad_vjp": {"small": {"cpu": "numba", "gpu": entry}}})
+
+    write({"float32": "torch_kernels", "float64": "tenuon"})
+    assert K.tuned_backend("cuda", 160, "float32") == "torch_kernels"
+    assert K.tuned_backend("cuda", 160, "float64") == "tenuon"
+    assert K.tuned_backend("cpu", 160, "float64") == "numba"
+    # Without a precision, the GPU precision setting selects the entry.
+    monkeypatch.setattr(gpu, "_precision", "float64")
+    assert K.tuned_backend("cuda", 160) == "tenuon"
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    assert K.tuned_backend("cuda", 160) == "torch_kernels"
+    # A profile without an entry for one precision gives the default there.
+    write({"float32": "warp"})
+    assert K.tuned_backend("cuda", 160, "float32") == "warp"
+    assert K.tuned_backend("cuda", 160, "float64") is None
+    # Tenuon runs in float64 only, also when a profile names it for float32.
+    write({"float32": "tenuon", "float64": "tenuon"})
+    assert K.tuned_backend("cuda", 160, "float32") is None
+    # An older profile has one name for both precisions; Tenuon applies to float64 only.
+    for name in ("warp", "torch_kernels", "torch"):
+        write(name)
+        assert K.tuned_backend("cuda", 160, "float32") == K.tuned_backend("cuda", 160, "float64") == name
+    write("tenuon")
+    assert K.tuned_backend("cuda", 160, "float32") is None
+    assert K.tuned_backend("cuda", 160, "float64") == "tenuon"
+    write(["warp"])
+    assert K.tuned_backend("cuda", 160, "float32") is None
+
+
 def test_default_backends() -> None:
     """Without a profile: Numba on the CPU; on the GPU the kernels of the selected GPU kernel backend."""
     from ventorum import gpu
@@ -674,6 +725,8 @@ def test_default_backends() -> None:
         expected = "warp"
     elif kb == "torch" and K.available("torch_kernels", "cuda"):
         expected = "torch_kernels"
+    elif kb == "tenuon" and K.available("tenuon", "cuda"):
+        expected = "tenuon"
     else:
         expected = "torch"
     assert K.default_backend("cuda") == expected
@@ -713,7 +766,7 @@ def test_quick_tuner_writes_grad_vjp(monkeypatch, tmp_path, _profile_cache) -> N
 @pytest.mark.slow
 @pytest.mark.gpu
 def test_full_grad_vjp_measures_gpu(monkeypatch) -> None:
-    """The full-mode gradient step times the GPU backends and chooses Warp or PyTorch."""
+    """The full-mode gradient step times the GPU backends per precision and chooses Warp or PyTorch."""
     pytest.importorskip("torch")
     from ventorum import gpu
     from ventorum.hardware import tuner
@@ -724,8 +777,10 @@ def test_full_grad_vjp_measures_gpu(monkeypatch) -> None:
     ac, st = tuner._wing(6, 2)
     choice, times = tuner._measure_grad_vjp("small", ac, st, 2, lambda _msg: None, quick=False)
     assert set(choice) == {"cpu", "gpu"}
-    assert choice["gpu"] in ("warp", "torch")
-    assert set(times["gpu"]) >= {"warp"}
+    assert set(choice["gpu"]) == set(times["gpu"]) == {"float32", "float64"}
+    for precision in ("float32", "float64"):
+        assert choice["gpu"][precision] in ("warp", "torch_kernels", "torch")
+        assert set(times["gpu"][precision]) >= {"warp", "torch_kernels"}
 
 
 def _collinear_targets(A: np.ndarray, B: np.ndarray, seed: int) -> np.ndarray:

@@ -34,6 +34,7 @@ The default remains `"one_variable"`.
 11. K. F. Stadlberger, [Modelling and Performance Aspects of Coanda Flap Systems](https://mediatum.ub.tum.de/?id=1307255), doctoral dissertation, Technical University of Munich, 2016, mediaTUM 1307255, Sec. 3.5.2 (finite-wing correction).
 12. E. O. Tuck, [Some accurate solutions of the lifting surface integral equation](https://doi.org/10.1017/S0334270000009097), *J. Austral. Math. Soc. Ser. B* 35, 1993, pp. 127-144, Secs. 1 and 5 (free-tip loading).
 13. F. Wu, A. Gopalarathnam and S. Kim, [Post-Stall Aerodynamic Modeling and Gain-Scheduled Control Design](https://ntrs.nasa.gov/citations/20050207439), AIAA 2005-6169, NASA NTRS 20050207439, pp. 2-3, Fig. 2 (trajectory residual and stall tags).
+14. V. Proulx-Cabana, M. T. Nguyen, S. Prothin, G. Michon and E. Laurendeau, [A Hybrid Non-Linear Unsteady Vortex Lattice-Vortex Particle Method for Rotor Blades Aerodynamic Simulations](https://doi.org/10.3390/fluids7020081), *Fluids* 7(2), 81, 2022, sections 2.1 and 2.7 (collocation points at three quarters of the panel chord; the modified alpha method).
 
 ## Section plane of a strip
 
@@ -111,7 +112,28 @@ $$\alpha_{v,j} = \alpha_{e,j} + \delta_j.$$
 
 **Steep strips.** A 2D ground polar describes a section above a parallel ground. A strip whose span axis is steeper than 60 deg to the ground plane (`STEEP_STRIP_LIMIT_DEG`; a fin, a strongly bent tip) is not such a section: near 90 deg its section plane holds the ground normal and has no ground line. Such a strip therefore uses free-air section data in every coupling (vortex lattice, lifting line and thick surface): a polar source with ground support runs without the height, its section relation has no images, and the result gets a trust note with the number of these strips. A free-air polar for the surface in the polar dict is read as usual. A polar table with a height axis has no free-air data, so a steep strip that only has a ground table is refused with a `ValueError` that names the surface and its angle and asks for a free-air polar for it. The limit of 60 deg is a code setting, not a value from a source. Strips at 60 deg or less keep the ground relation above.
 
+**Warning near the ground.** A polar that holds the ground height includes the 2D thickness
+and viscous effects of the gap. Below $h_\text{min}/c_\text{max} = 0.3$ the ground-proximity
+warning of the vortex-lattice coupling then says: "The section polars include 2D thickness
+and viscous effects at the strip height. Three-dimensional viscous flow in the gap is not
+modelled." With free-air polars the coupling gives the warning of the vortex lattice (see
+[Section thickness near the ground](../user/ground_effect.md#section-thickness-near-the-ground)).
+When only some strips read a polar at their height, the warning says so. The text does not
+change the score.
+
 The ground plane of a condition is parallel to the free stream, so in the section frame it is tilted by the attitude of the strip. A polar with a height axis is a pitch curve: the section pitches about its quarter chord at a fixed height, with the onset parallel to the ground. The vortex-lattice section is linear in the angle (small angles) and keeps the image positions of the attitude. Its line therefore has the value of the section at its own attitude, but its slope is the slope at a fixed ground line, not the slope of the pitch curve. An identity polar from a converged flat-plate pitch curve thus leaves a small correction that is proportional to the downwash of the strip; it converges to a small value when the mesh is refined. The thick-surface coupling inverts the pitch curve itself (see "The thick section reference" below).
+
+### Fixed control points of the vortex lattice
+
+The vortex-lattice option `fixed_control_points=True` keeps the control points at three quarters of each panel (see "Fixed control points and a specified section slope" in [](vortex_lattice.md)). The inviscid solve then adds the section slope rows: a change in strip incidence that gives each strip the section lift slope $a_0$ of its airfoil (Gallay and Laurendeau 2015, eqs. 22 and 23).
+
+The V1 coupling does not add these rows. It assembles the raw influence matrix at the fixed control points, on the CPU and on the GPU. The section relation of each strip comes from the same points, so a clean strip has $a_j = 2\pi$. The section polar supplies the lift law: the correction $\delta_j$ takes the difference between the lift of the lattice and the lift of the polar. This is the modified alpha method. Proulx-Cabana et al. (2022) put the collocation points at three quarters of the panel chord (section 2.1). In their section 2.7 the collocation points give the lattice the lift slope $2\pi$, the correction is a change of the onset angle, and they describe the method as the alpha method of van Dam as modified by Gallay (Gallay and Laurendeau 2015).
+
+Thus the section lift slope $a_0$ of the wing airfoils does not enter the vortex-lattice coupling with fixed control points. With the same polar, wing airfoils with $a_0 = 2\pi$, 5.5 and 4 give the same result (`test_wing_section_slope_does_not_enter_the_fixed_point_coupling` in `tests/test_viscous_gradients.py`). Without the option (the default), the lattice has the control-point shift of [](vortex_lattice.md), and the section relation of a strip comes from the shifted points.
+
+The adjoint gradients of the coupling ([](gradients.md)) build their reference copy from the same lattice: it has the same control points and no section slope rows.
+
+The section slope rows and the V1 section relation use two different 2D sections of a strip. The rows calibrate the slope $a_*$ of the isolated section that the strip points give when they are projected on the strip chord and normal at the span fraction of the control point ("Calibrate a strip" in [](vortex_lattice.md)). The V1 section relation uses the section of the strip in its section plane, scaled to the strip chord $c_j$ (above). On a rectangular flat strip both slopes are $2\pi$. On a tapered, swept or flapped strip $a_*$ differs from $2\pi$, while the V1 section relation of a flat strip gives $a_j = 2\pi$ to round-off. So the section slope rows are not zero at $a_0 = 2\pi$ on such strips (`test_section_slope_rows_and_the_v1_section_relation_use_two_strip_slopes` in `tests/test_viscous_gradients.py`). The V1 coupling does not add the rows, so this difference does not change its result. A coupling that adds the rows to the V1 matrix must use one of the two definitions for both.
 
 ### Lift definitions in free air and ground effect
 
@@ -604,6 +626,68 @@ line also saves the last clean correction from either a primary solve
 or a restart for the pass with stall tags. A clean correction passes
 the restart range and span checks below. A restart cannot change the
 start of a later primary solve.
+
+With `hysteresis=True` (default False; model `"vlm"` or `"llt"`), the
+call then makes one more pass: every condition again, in descending
+angle order, started from the result at the highest angle. If the top
+condition did not converge, the down branch starts from the highest
+converged lower condition and the entry records `start = "cold"`; else
+`start = "top"`. The returned results stay those of the first pass, in
+the input order. `details["hysteresis"]` of each result has the common
+schema of the three solvers: `branch`, `other` ($C_L$, $C_{D_i}$, $C_m$,
+convergence and angle [deg] of the other branch), `difference` (signed
+other minus this branch), `differ` (True when both branches converged
+and $|\Delta C_L|$ is above `tolerance`), `tolerance`
+(`BRANCH_CL_DIFFERENCE`, $10^{-3}$), `range_deg` (lowest and highest
+differing angle [deg], or None), `differing_deg` (the list of differing
+angles [deg]), `start` and `other_result` (the full other-branch
+result). A difference means that the steady solution depends on the
+direction of the sweep.
+
+The down branch is this sequence, not a strict adjacent continuation:
+the primary correction start changes only after a clean converged
+condition without restarts, so a condition can start from the last
+clean correction two angles away. The down pass also repeats the branch
+search of the condition. For negative angles the first pass already
+runs downward from 0 deg, so the descending pass does not explore a
+negative-stall loop; both passes use the same start rule there.
+
+With `hysteresis=True`, a differing pair sets the `post_stall_branch`
+cap (0.35) on both branches and adds the down root to
+`details["branches"]` when it is a new root. One record is kept for each
+root: the branch count note gives the full count and one consolidated
+note goes into `details["notes"]` and `totals.trust.warnings`. With one
+condition no descending pass runs; the result carries a note that says
+so. The option needs at least two conditions and costs one more solve
+per condition.
+
+With `SolverSettings.asymmetric_seed` in (0, 1) (public unit deg), the
+V1 lattice coupling starts from the correction
+$\delta_i \leftarrow \delta_i + s\,\operatorname{sign}(y_i)$ on all
+strips (`use_symmetry=False`). The offset is applied to every case of a
+seeded pass except the exact top start of the down branch when the top
+converged. Each result of a seeded pass reports
+`details["asymmetry"]` and a note that a seed selects a root and cannot
+prove that no asymmetric root exists. The default zero seed keeps the
+path and results unchanged. The panel model and V2 refuse the option.
+
+An asymmetric root found by a seed on a symmetric case is the same
+evidence as a hysteresis pair when the symmetric root of the same
+condition also converges. When a seeded result converged, its asymmetry
+measure is above the stated limit $10^{-3}$ and the unseeded (symmetric)
+root of the same condition also converges, V1 applies the post-stall
+branch rule: it sets the `post_stall_branch` cap (0.35) on the seeded
+root and the symmetric root, puts the symmetric root into
+`details["branches"]` when it is a new root, and writes one consolidated
+note with the full root count into `details["notes"]` and
+`totals.trust.warnings`. The limit $10^{-3}$ sits in the measured gap: a
+seeded start that decays to the symmetric root has an asymmetry below
+$10^{-6}$ (fold wing, 16 panels, 6 deg, seed 0.02), while the measured
+asymmetric roots with V1 are 0.019 to 0.56. The solver solves the
+unseeded start once for each condition when it is needed and reuses it
+for the other branch of a seeded sweep. One record and one note stay per
+root, also when a hysteresis pair already exists: the branch list has
+each distinct root once and the note gives the full count.
 
 ## Lifting-line restart past stall
 
@@ -1633,7 +1717,10 @@ condition. A measured zero moment remains valid. Thus a polar with
 of a cambered section. Use the correction
 only for attached flow. It cannot predict changes in separation or in
 the span load. The inviscid trust score does not quantify the error in
-the polar moment.
+the polar moment. The moment-only coupling records no two-solution
+strips, note or trust factor: its result keeps the inviscid trust
+assessment, so a section polar with a two-solution flag does not lower
+the trust of a moment-only result.
 
 An alternative by [J. C. Sivells and R. H. Neely (1947), NACA Report 865,
 Eqs. 18 and 19](https://ntrs.nasa.gov/api/citations/19930091938/downloads/19930091938.pdf#page=11)

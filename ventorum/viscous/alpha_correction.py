@@ -194,6 +194,7 @@ from ventorum.core.trust import (
     _sign_change_run,
     _evaluate_aerodynamic_trust_case,
     _strip_spike_note,
+    _apply_post_stall_branch_trust,
     cap_refinement_trust,
     _llt_sweep_notes,
     evaluate_aerodynamic_trust,
@@ -222,6 +223,7 @@ from ventorum.solvers.core import (
     _llt_strip_data,
     _unknown_map,
     assemble_vlm,
+    check_asymmetric_seed,
 )
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import (
@@ -255,6 +257,14 @@ SOURCE_ALPHAS_DEG = np.arange(-15.0, 25.0 + 1e-9, 0.5)
 #: times the default convergence tolerance of the strip Cl residual (1e-6),
 #: so two solutions of the same branch do not count as two branches.
 BRANCH_CL_DIFFERENCE = 1e-3
+
+#: Smallest asymmetry measure max|G - G_mirror| / max|G| [-] of a converged
+#: seeded result that counts as an asymmetric root for the post-stall branch
+#: rule. A seeded start can decay to the symmetric root (below 1e-6 on the
+#: fold wing, 16 panels, 6 deg, seed 0.02), while the measured asymmetric
+#: roots are 0.019 to 0.56 with the V1 lattice coupling. The limit 1e-3 sits
+#: in this gap.
+_ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 
 #: The branch search starts once with every strip this angle [deg] past
 #: the stall extremum of its polar (stalled start) and once with every
@@ -571,6 +581,7 @@ class _StripPolars:
         self.last_fallback = np.zeros(0, dtype=bool)
         self.last_steep = np.zeros(0, dtype=bool)
         self.last_components: list[list[Any]] = []
+        self.last_surface_names: list[str] = []
 
     def _force_polar(self, i, polar):
         """Keep the lift and drag laws when a moment coefficient is not finite."""
@@ -727,6 +738,89 @@ class _StripPolars:
                               sum(self._polar_counts.get(k, 1) for k, p in polars.items()
                                   if getattr(p, "has_gaps", False)))
 
+    def two_solution_flags(self, alpha_v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Flag reads [rad] whose PCHIP interpolation uses a two-solution flagged angle of a strip polar.
+
+        A strip reads the interval between the two nearest table angles of
+        each polar that it uses. The PCHIP value there uses the angles of the
+        stencil of that interval, from one angle below it to one angle above
+        it (see :meth:`TabulatedAirfoil.two_solution_rating_at`). A flag at
+        any of them makes the read depend on the start route of the 2D solve.
+
+        Parameters
+        ----------
+        alpha_v : np.ndarray
+            Angle [rad] at which each strip of the last :meth:`resolve`
+            call reads its polar.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            ``flagged`` (a flag of any level) and ``unreliable`` (a flag at
+            the UNRELIABLE level), one bool per strip.
+        """
+        n = len(alpha_v)
+        flagged = np.zeros(n, dtype=bool)
+        unreliable = np.zeros(n, dtype=bool)
+        for i, (parts, angle) in enumerate(zip(self.last_components, alpha_v)):
+            for p in parts:
+                rating = p.two_solution_rating_at(float(angle)) if isinstance(p, TabulatedAirfoil) else None
+                if rating is None:
+                    continue
+                flagged[i] = True
+                if rating == "UNRELIABLE":
+                    unreliable[i] = True
+        return flagged, unreliable
+
+    def two_solution_note(self, alpha_v: np.ndarray, full=None) -> str | None:
+        """Return the trust note of the strips whose read uses a two-solution flagged angle, or None.
+
+        The note names each section polar that a strip reads and its flagged
+        angles [deg], with their ratings.
+
+        Parameters
+        ----------
+        alpha_v : np.ndarray
+            Angle [rad] at which each strip of the last :meth:`resolve`
+            call reads its polar.
+        full : callable, optional
+            Expansion of a solved-strip array to all strips of the reported
+            lattice (the mirror of the symmetry). With it, the count of the
+            note uses the same strips as the details record
+            ``two_solution_strips`` of the coupling results. Without it, the
+            note counts the solved strips.
+
+        Returns
+        -------
+        str or None
+            The note, or None when no strip reads an interval whose PCHIP
+            interpolation uses a flagged angle.
+        """
+        flagged, unreliable = self.two_solution_flags(alpha_v)
+        if not np.any(flagged):
+            return None
+        flagged_all = flagged if full is None else np.asarray(full(flagged), dtype=bool)
+        lines = []
+        seen = set()
+        for parts in self.last_components:
+            for p in parts:
+                if id(p) in seen or not isinstance(p, TabulatedAirfoil):
+                    continue
+                ends = p.two_solution_angles()
+                if ends is None:
+                    continue
+                seen.add(id(p))
+                angles, ratings = ends
+                text = ", ".join(f"{np.degrees(a):g} deg ({r})" for a, r in zip(angles, ratings))
+                lines.append(f"{p.name.split(' Re=')[0]}: {text}")
+        level = ("the UNRELIABLE level" if unreliable.any() else "a lower level (one rating step)")
+        names = sorted({self.last_surface_names[i] for i in np.flatnonzero(flagged)
+                        if i < len(self.last_surface_names)})
+        where = f" (surfaces {', '.join(names)})" if names else ""
+        return (f"{int(flagged_all.sum())} of {len(flagged_all)} strips read a section polar interval whose PCHIP "
+                f"interpolation uses a two-solution flagged angle at {level}{where}: {'; '.join(lines)}. "
+                "The loads at a flagged angle depend on the start route of the 2D solve.")
+
     def extend(self, polars, alpha_v, *, circulation=False):
         """Extend live inputs at uncovered strip angles [rad]. Rebuild affected blends."""
         reads = {}
@@ -804,6 +898,7 @@ class _StripPolars:
         """
         self.check_keys(lattice)
         n = len(strips)
+        self.last_surface_names = [str(self.aircraft.surfaces[int(lattice.strip_surface[s])].name) for s in strips]
         self.last_fallback = np.zeros(n, dtype=bool)
         self.last_steep = np.zeros(n, dtype=bool)
         self.last_components = [[] for _ in range(n)]
@@ -1768,11 +1863,21 @@ def _device_response(lattice, solver, model, condition, ground, wd, ref_point, u
         work = pipeline.work_estimate(lattice, n_cases, in_ground)
         use, reason = gpu.use_gpu(work, solver.name, n_cases, n, return_reason=True)
     if use:
+        from ventorum.gpu.memory import DeviceMemoryShort
         from ventorum.gpu.viscous_lattice import prepare
 
         precision = gpu.get_precision()
         umap = _unknown_map(lattice, condition, ground, use_sym)
-        response = prepare(lattice, model, condition, ground, wd, ref_point, umap, precision, two_variable)
+        try:
+            response = prepare(lattice, model, condition, ground, wd, ref_point, umap, precision, two_variable)
+        except DeviceMemoryShort as exc:
+            # A short device memory is not a refusal (owner decision): the
+            # case goes to the CPU path with one warning.
+            from ventorum.gpu import memory as gpu_memory
+
+            reason = gpu_memory.warn_device_memory_fallback(exc, "The viscous lattice solve")
+            gpu.memory.trim()
+            return None, _cpu_dispatch(n, 1, reason, solver.name)
         if response is not None:
             return response, dict(device="gpu", precision=precision, reason=reason,
                                   backends=pipeline._backends(solver.name), profile=active_profile() is not None,
@@ -1780,6 +1885,18 @@ def _device_response(lattice, solver, model, condition, ground, wd, ref_point, u
         reason = "The GPU needs the same number of sources for each unknown."
         gpu.memory.trim()
     return None, _cpu_dispatch(n, 1, reason, solver.name)
+
+
+def _memory_fallback_note(result, reason) -> None:
+    """Add the note of a GPU memory fallback (see :func:`_device_response`) to a CPU *result*.
+
+    The note gives the device reason (owner decision), in the notes and the
+    trust warnings. Other CPU reasons add no note.
+    """
+    from ventorum.gpu import memory as gpu_memory
+
+    if gpu_memory.is_memory_fallback_reason(reason):
+        gpu_memory.add_device_memory_note([result], reason)
 
 
 #: Floors of the relative residual [-] after the float32 LU refinement with
@@ -2789,8 +2906,14 @@ def _solve_condition(
     previous: SolverResult | None = None,
     neighbour: SolverResult | None = None,
     fixed_lift: bool = False,
+    state: dict | None = None,
 ) -> SolverResult:
-    """Solve one condition with the alpha-correction coupling."""
+    """Solve one condition with the alpha-correction coupling.
+
+    When *state* is a dict, the function fills it with the converged coupling
+    state (see :func:`_fill_state`) after the solve. The solve path is the
+    same, so the result is bit-identical.
+    """
     t0 = time.perf_counter()
     S_ref, b_ref, c_ref = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
     V_inf = float(condition.V_inf)
@@ -2810,16 +2933,19 @@ def _solve_condition(
         )
         if response is not None:
             umap = response.umap
+            assembly_lattice = lattice
         elif model == "vlm":
             # Keep the fixed points. The viscous residual supplies its own
             # incidence correction, so it needs the raw influence matrix.
             raw = dataclasses.replace(lattice, fixed_control_points=False) if lattice.fixed_control_points else lattice
             A, rhs0, umap = assemble_vlm(raw, condition, ground, use_sym, wd, ref_point)
+            assembly_lattice = raw
         else:
             # The corrected normal matrix acts on the circulation. Keep
             # the streamwise section reference and the physical force
             # points below, also for a swept line (Cayon et al. 2023).
             A, rhs0, umap, _ = _assemble_llt_linear(lattice, condition, ground, use_sym, wd, ref_point)
+            assembly_lattice = lattice
         if response is None:
             lu, factorized = fact.get(A)
         strips = np.flatnonzero(lattice.strip_is_right) if umap.symmetric else np.arange(lattice.n_strips)
@@ -3214,9 +3340,15 @@ def _solve_condition(
             res_notes.append(sol["continuation_note"])
         held = full(sol_outside, dtype=bool)
         gap = full(resolver.gap_flags(sol["alpha_v"]), dtype=bool) & ~held
-        coverage = strip_coverage(lattice.width, loads.spanwise, held, gap)
+        two_flags, two_unreliable = resolver.two_solution_flags(sol["alpha_v"])
+        two_flags, two_unreliable = full(two_flags, dtype=bool), full(two_unreliable, dtype=bool)
+        two_note = resolver.two_solution_note(sol["alpha_v"], full)
+        coverage = strip_coverage(lattice.width, loads.spanwise, held, gap,
+                                  extra={"two": two_unreliable} if two_unreliable.any() else None)
         if np.any(held | gap):
             res_notes.append(polar_coverage_note(coverage))
+        if two_note is not None:
+            res_notes.append(two_note)
         polar = None
         if limits is not None:
             cl_strip = np.empty(lattice.n_strips)
@@ -3227,6 +3359,12 @@ def _solve_condition(
             polar = polar_stats(limits, cl_strip, ae_strip)
             if polar is not None:
                 polar["coverage"] = coverage
+        if polar is not None and two_note is not None:
+            # The trust rules read the flag from the polar record.
+            polar["two_solution"] = {"hard_span": coverage.get("two_span", 0.0),
+                                     "hard_lift": coverage.get("two_lift", 0.0),
+                                     "flagged_reads": int(two_flags.sum()),
+                                     "note": two_note}
         trust_inputs = dict(
             AR=lattice.geom_cache["main_aspect_ratio"],
             surfaces=None,
@@ -3258,8 +3396,15 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
+        # The public trust entry does not take these two inputs. The height flags
+        # change only the text of the ground proximity warning.
+        private_inputs = {}
         if spike_strips:
-            totals.trust = _evaluate_aerodynamic_trust_case(**trust_inputs, strip_spike_strips=spike_strips)
+            private_inputs["strip_spike_strips"] = spike_strips
+        if np.any(uses_height):
+            private_inputs["uses_height"] = uses_height
+        if private_inputs:
+            totals.trust = _evaluate_aerodynamic_trust_case(**trust_inputs, **private_inputs)
         else:
             totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
         flags = _strip_flag_names(sol_post, sol_outside)
@@ -3298,6 +3443,8 @@ def _solve_condition(
             "outside_table_strips": held,
             "polar_gap_strips": gap,
             "polar_coverage": coverage,
+            **({"two_solution_strips": two_flags, "two_solution_unreliable_strips": two_unreliable}
+               if two_flags.any() else {}),
             "polar_extended": extended,
             "strip_flags": list(full(flags, dtype=object)),
             "non_unique": non_unique,
@@ -3338,9 +3485,28 @@ def _solve_condition(
             )
         if fixed_lift:
             _lattice_fixed_lift(res, model, aircraft, lattice, full(uses_height, bool), polars, strips, resolver, full)
+        if response is None:
+            _memory_fallback_note(res, dispatch.get("reason"))
         return res
 
     result = make_result(primary, primary_loads, True)
+    if state is not None:
+        stalled, outside = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)
+        _fill_state(
+            state, model=model, two_variable=two_variable, result=result, sol=primary,
+            loads_lattice=loads_lattice, lattice=lattice, umap=umap, strips=strips, polars=polars,
+            use_circ=use_circ, n_ind=n_ind, D=D, base=base, a_sec=a_sec, alpha0=alpha0,
+            alpha0_ta=alpha0_ta, cl_offset=cl_offset, scale=scale, gamma0=gamma0, G=G,
+            mode2_shift=mode2_shift if two_variable else None,
+            cm_offset=cm_offset if two_variable else None,
+            d_alpha=d_alpha if two_variable else None,
+            section_moment=section_moment if two_variable else None,
+            post_stall=primary.get("restart_post", stalled), outside=outside,
+            gap=resolver.gap_flags(primary["alpha_v"]), extended=extended,
+            non_unique=non_unique, branches=branches, full=full,
+            B=B, lu=fact.lu, lu_matrix=fact.matrix, uses_height=uses_height,
+            assembly_lattice=assembly_lattice,
+        )
     if not primary["converged"]:
         warnings.warn(_not_converged_note(primary, max_iter, tol), RuntimeWarning, stacklevel=3)
     if non_unique:
@@ -3357,6 +3523,123 @@ def _solve_condition(
             warned.add(msg)
         warnings.warn(msg, RuntimeWarning, stacklevel=3)
     return result
+
+
+def _fill_state(
+    state: dict,
+    *,
+    model: str,
+    two_variable: bool,
+    result: SolverResult,
+    sol: dict,
+    loads_lattice: Any,
+    lattice: Any,
+    umap: Any,
+    strips: np.ndarray,
+    polars: list,
+    use_circ: np.ndarray,
+    n_ind: int,
+    D: np.ndarray,
+    base: np.ndarray,
+    a_sec: np.ndarray,
+    alpha0: np.ndarray,
+    alpha0_ta: np.ndarray,
+    cl_offset: np.ndarray,
+    scale: np.ndarray,
+    gamma0: np.ndarray,
+    G: np.ndarray,
+    mode2_shift: np.ndarray | None,
+    cm_offset: np.ndarray | None,
+    d_alpha: np.ndarray | None,
+    section_moment: np.ndarray | None,
+    post_stall: np.ndarray,
+    outside: np.ndarray,
+    gap: np.ndarray,
+    extended: list,
+    non_unique: bool,
+    branches: list,
+    full: Any,
+    B: np.ndarray,
+    lu: Any,
+    lu_matrix: np.ndarray | None,
+    uses_height: np.ndarray,
+    assembly_lattice: Any,
+) -> None:
+    """Fill *state* with the converged coupling state (private).
+
+    The gradient code reads it after :func:`solve_viscous`. Every array is a
+    copy or a new array of the solve, so a later change of the result does
+    not change the state. The state holds the strip data of the independent
+    strips, expanded to all strips with *full* where a field is per strip:
+    ``delta`` [rad], ``delta2`` [rad], ``m`` [1/rad] (the polar slope),
+    ``alpha_v`` [rad], the lift response ``D`` [-], ``base`` [-], ``a_sec``
+    [1/rad], ``alpha0`` [rad], the thin-airfoil zero-lift angle
+    ``alpha0_ta`` [rad], the offset ``cl_offset`` [-], the strip scale
+    [1/m], the inviscid circulation ``gamma0`` [m^2/s] and the response
+    ``G`` [m^2/s], the polars and the validity flags. ``B`` is the
+    right-hand-side change per unit correction [m/s], with the LU factors of
+    the system matrix (``lu``, ``lu_matrix``) when the CPU path made them.
+    ``two_solution`` and ``two_unreliable`` are the per-strip flags of the
+    section polar reads whose PCHIP interpolation uses a two-solution
+    flagged angle (any level, and the UNRELIABLE level), and ``two_rating``
+    is the worst rating there.
+    """
+    delta = np.asarray(sol["delta"], dtype=float)
+    n_strips = int(lattice.n_strips)
+    two_ratings = np.full(len(strips), None, dtype=object)
+    for i, (p, angle) in enumerate(zip(polars, sol["alpha_v"])):
+        if isinstance(p, TabulatedAirfoil):
+            two_ratings[i] = p.two_solution_rating_at(float(angle))
+    state.update({
+        "model": model,
+        "two_variable": bool(two_variable),
+        "converged": bool(result.converged),
+        "delta_ind": delta.copy(),
+        "delta": full(delta[:n_ind]),
+        "delta2": full(delta[n_ind:]) if two_variable else None,
+        "m": full(sol["m"]),
+        "alpha_v": full(sol["alpha_v"]),
+        "D": np.array(D, dtype=float),
+        "base": np.array(base, dtype=float),
+        "a_sec": full(a_sec),
+        "alpha0": full(alpha0),
+        "alpha0_ta": full(alpha0_ta),
+        "cl_offset": full(cl_offset),
+        "scale": full(np.broadcast_to(scale, n_ind)),
+        "gamma0": np.array(gamma0, dtype=float),
+        "G": np.array(G, dtype=float),
+        "strips": np.asarray(strips, dtype=int).copy(),
+        "polars": list(polars),
+        "use_circ": np.asarray(use_circ, dtype=bool).copy(),
+        "polar_extended": [dict(entry) for entry in extended],
+        "post_stall": full(post_stall, dtype=bool),
+        "outside": full(outside, dtype=bool),
+        "gap": full(gap, dtype=bool),
+        "two_solution": np.asarray(
+            result.details.get("two_solution_strips", np.zeros(n_strips)), dtype=bool).copy(),
+        "two_unreliable": np.asarray(
+            result.details.get("two_solution_unreliable_strips", np.zeros(n_strips)),
+            dtype=bool).copy(),
+        "two_rating": full(two_ratings, dtype=object),
+        "non_unique": bool(non_unique),
+        "n_branches": len(branches),
+        "loads_lattice": loads_lattice,
+        "lattice": lattice,
+        "umap": umap,
+        "loads": result.details.get("loads"),
+        "B": np.array(B, dtype=float),
+        "lu": lu,
+        "lu_matrix": None if lu_matrix is None else np.array(lu_matrix, dtype=float),
+        "uses_height": full(uses_height, dtype=bool),
+        "assembly_lattice": assembly_lattice,
+    })
+    if two_variable:
+        state.update(
+            mode2_shift=full(mode2_shift),
+            cm_offset=full(cm_offset),
+            d_alpha=np.array(d_alpha, dtype=float),
+            section_moment=np.array(section_moment, dtype=float),
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3609,6 +3892,8 @@ def solve_viscous(
     max_iter: int = 50,
     tol: float = 1e-6,
     relaxation: float = 1.0,
+    hysteresis: bool = False,
+    _state: dict | None = None,
 ) -> SolverResult | list[SolverResult]:
     """Solve the viscous-inviscid coupling of a lifting surface.
 
@@ -3644,11 +3929,14 @@ def solve_viscous(
         Use the polar correction by default. With experimental ``"v2_strip_ibl"``,
         solve the strip integral boundary layers on the thick panel mesh
         and update the wall and wake sources. Give None for ``polars``.
-        This option requires Morino Kutta, sharp sections and steady
-        incompressible free air. It refuses a quarter-chord segment with
-        sweep outside -5 to 20 deg. This threshold comes from a screen
-        at 2 deg only and is not an operating envelope. It uses the CPU
-        in float64.
+        Both panel Kutta conditions are accepted (Morino and pressure).
+        The flow must be steady and incompressible. It accepts ground
+        effect (``h``), body rates and a blunt section cut. It refuses a
+        quarter-chord segment with sweep outside -5 to 20 deg. This
+        threshold comes from a screen at 2 deg only and is not an
+        operating envelope. The panel responses use the selected device
+        (see ``panel_backend``); the strip layers stay on the host in
+        float64.
     ncrit : float
         Critical amplification exponent [-] for free transition in V2.
     xtr : tuple of float
@@ -3690,13 +3978,47 @@ def solve_viscous(
         applies to the layer residuals and the edge speed mismatch [-].
     relaxation : float
         Under-relaxation factor of the Newton step, in (0, 1]. Default 1.
-        In V2 this sets the initial and maximum source relaxation.
+        In V2 this sets the initial source relaxation. With the pressure
+        Kutta condition the Aitken update can raise it to 5 (see the theory
+        page of the viscous coupling).
+    hysteresis : bool
+        False (default): one pass over the conditions, as today. True: a
+        second pass solves every condition again, in descending angle
+        order, started from the result at the highest angle, or from the
+        highest converged lower result when the top did not converge, and
+        keeps it as the down branch. Only the V1 lattice coupling (model
+        ``"vlm"`` or ``"llt"``) supports it; the panel method and V2 raise
+        ValueError. The returned results stay those of the first pass, in
+        the input order. ``details["hysteresis"]`` of each result, up and
+        down, has the common schema: ``branch``, ``other`` (CL, CDi, Cm,
+        converged and alpha_deg of the other branch), signed
+        ``difference`` (other minus this branch), ``differ`` (True when both
+        branches converged and the absolute CL difference is above
+        ``tolerance`` = :data:`BRANCH_CL_DIFFERENCE`), ``range_deg``,
+        ``differing_deg`` (the list of differing angles [deg]),
+        ``start`` (``"top"`` or ``"cold"``) and ``other_result`` (the full
+        other-branch result). A differing pair sets ``post_stall_branch``
+        on both branches, adds the down root to ``details["branches"]`` when
+        new, keeps one record per root and puts the note into the trust
+        warnings. With one condition no descending pass runs and the result
+        carries a note. The option needs at least two conditions and costs
+        one more solve per condition. For negative angles the first pass
+        already runs downward from 0 deg, so the descending pass does not
+        explore a negative-stall loop. With a non-zero
+        ``SolverSettings.asymmetric_seed`` (public unit deg, range [0, 1))
+        the lattice coupling starts from
+        ``delta_i += s sign(y_i)`` on the full map and applies the offset
+        to every case of a seeded pass except the exact top start of the
+        down branch; each seeded result reports ``details["asymmetry"]``
+        and a note. The default zero seed leaves the results unchanged.
 
     Returns
     -------
     SolverResult or list of SolverResult
         One result per condition, in the input order. In V2 the pressure
-        sets lift and moment. The strip wake losses give ``totals.CDp``.
+        sets the lift, and the strip wake losses give ``totals.CDp``. The
+        moments hold the pressure part and the part of the strip
+        profile-drag force.
         See ``details["strip_ibl"]`` for the stations of each strip and
         ``details["CD_friction"]`` for the separate friction estimate [-].
         If V2 fails to converge, every wing load is NaN: CL, CDi, CY,
@@ -3783,6 +4105,14 @@ def solve_viscous(
     points as the steady lattice. The section polar sets the lift law.
     The steady linear incidence correction would count the slope twice.
 
+    The private keyword ``_state`` fills a dict with the converged coupling
+    state of one condition (the gradient code passes one condition and reads
+    it after the call, see :func:`_solve_condition`). A sequence of
+    conditions, hysteresis or a nonzero ``asymmetric_seed`` raises
+    ``ValueError``: the dict would hold the state of the last solved
+    condition, not of each result, or the state of a seeded branch that the
+    adjoint does not differentiate.
+
     For ``panel3d``, free-air conditions share the fixed panel wake and
     one body factorization. Strip lift comes from surface pressure. The
     section relation comes from a 2D Morino solve of the mesh section:
@@ -3841,6 +4171,16 @@ def solve_viscous(
         )
     if not 0.0 < float(relaxation) <= 1.0:
         raise ValueError(f"relaxation must lie in (0, 1], got {relaxation}.")
+    if not isinstance(hysteresis, (bool, np.bool_)):
+        raise TypeError(f"hysteresis must be True or False, got {hysteresis!r}.")
+    if hysteresis and (model_str == "panel3d" or coupling == "v2_strip_ibl"):
+        raise ValueError("hysteresis is available only for the V1 lattice coupling (model 'vlm' or 'llt').")
+    seed_value = check_asymmetric_seed(getattr(settings, "asymmetric_seed", 0.0))
+    if seed_value > 0.0 and (model_str == "panel3d" or coupling == "v2_strip_ibl"):
+        raise ValueError(
+            "asymmetric_seed is supported only by the nonlinear lifting line and the V1 lattice coupling "
+            "(model 'vlm' or 'llt')."
+        )
     if int(max_iter) < 0:
         raise ValueError(f"max_iter must not be negative, got {max_iter}.")
     if not float(tol) > 0.0:
@@ -3860,7 +4200,12 @@ def solve_viscous(
 
     from ventorum.utils.validation import validate_solver_settings
 
-    validate_solver_settings(settings)
+    if seed_value > 0.0:
+        probe = settings.clone()
+        probe.asymmetric_seed = 0.0
+        validate_solver_settings(probe)
+    else:
+        validate_solver_settings(settings)
 
     aircraft_obj = as_aircraft(aircraft)
     validate_aircraft(aircraft_obj)
@@ -3872,7 +4217,27 @@ def solve_viscous(
     cond_list = list(conditions) if is_seq else [conditions]
     if not cond_list:
         return []
+    if _state is not None and (len(cond_list) > 1 or hysteresis or seed_value > 0.0):
+        reasons = []
+        if len(cond_list) > 1:
+            reasons.append(f"{len(cond_list)} conditions")
+        if hysteresis:
+            reasons.append("hysteresis")
+        if seed_value > 0.0:
+            reasons.append("asymmetric_seed")
+        raise ValueError(
+            "The private _state hook holds the coupling state of one unseeded condition "
+            "without hysteresis. Got " + ", ".join(reasons) + ". Use one condition without "
+            "hysteresis and with asymmetric_seed=0 (the gradient code does).")
 
+    seed_on = seed_value > 0.0
+    seed_rad = float(np.radians(seed_value)) if seed_on else 0.0
+    if seed_on:
+        sym_settings = settings.clone()
+        sym_settings.asymmetric_seed = 0.0
+        settings = settings.clone()
+        settings.use_symmetry = False
+        settings.asymmetric_seed = 0.0
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
     resolver = _StripPolars(polars, aircraft_obj, coupled=True,
                             fixed_lift=decambering == "fixed_lift")
@@ -3883,22 +4248,58 @@ def solve_viscous(
     alphas = np.array([float(c.alpha) for c in cond_list])
     up = [int(i) for i in np.argsort(alphas, kind="stable") if alphas[i] >= 0.0]
     down = [int(i) for i in np.argsort(-alphas, kind="stable") if alphas[i] < 0.0]
+    seed_sign = None
+    seed_n = 0
+    seed_cache: dict[int, SolverResult] = {}
+    if seed_on:
+        seed_lattice = solver.build(aircraft_obj, settings, cond_list[0], None, rp)
+        seed_sign = np.where(seed_lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
+        seed_n = int(seed_lattice.n_strips)
 
-    def run(order: list[int], start: np.ndarray | None, neighbour=None) -> np.ndarray | None:
+    def report_seed(res: SolverResult, index: int) -> None:
+        measure = _report_seed_asymmetry(res, seed_value)
+        if not (res.converged and measure > _ASYMMETRIC_ROOT_LIMIT):
+            return
+        if index not in seed_cache:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                seed_cache[index] = _solve_condition(
+                    solver, model_str, aircraft_obj, cond_list[index], sym_settings, resolver,
+                    _Factorization(), rp, main_surface, None, int(max_iter), float(tol),
+                    float(relaxation), set(), decambering == "two_variable", len(cond_list),
+                    in_ground, None, None, decambering == "fixed_lift",
+                )
+        sym = seed_cache[index]
+        if sym is None or not sym.converged or _seed_asymmetry_measure(sym) > _ASYMMETRIC_ROOT_LIMIT:
+            return
+        _apply_seed_branch_rule(res, sym)
+
+    def run(order: list[int], start: np.ndarray | None, neighbour=None,
+            out: list | None = None, state: dict | None = None, *,
+            seed: bool = False, seed_first: bool = True) -> np.ndarray | None:
+        out = results if out is None else out
         delta = start
         previous = None
-        for i in order:
+        for k_pos, i in enumerate(order):
             # Keep the adjacent result for branch reporting, even if
             # only an older solution qualifies for a tagged start.
             if neighbour is not None and neighbour.converged and model_str == "llt" and _clean_restart_start(neighbour):
                 previous = neighbour
+            case_delta = delta
+            if seed and seed_on and (seed_first or k_pos > 0):
+                n = seed_n * (2 if decambering == "two_variable" else 1)
+                base = np.zeros(n) if delta is None else np.asarray(delta, dtype=float).copy()
+                base[:seed_n] += seed_rad * seed_sign
+                case_delta = base
             res = _solve_condition(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
-                main_surface, delta, int(max_iter), float(tol), float(relaxation), warned,
+                main_surface, case_delta, int(max_iter), float(tol), float(relaxation), warned,
                 decambering == "two_variable", len(cond_list), in_ground,
-                previous, neighbour, decambering == "fixed_lift",
+                previous, neighbour, decambering == "fixed_lift", state,
             )
-            results[i] = res
+            if seed_on:
+                report_seed(res, i)
+            out[i] = res
             neighbour = res
             # A restart must not change the root of a later condition
             # that converged from the last successful primary start.
@@ -3907,10 +4308,30 @@ def solve_viscous(
         return delta
 
     try:
-        first_up = run(up[:1], None) if up else None
+        first_up = run(up[:1], None, state=_state, seed=seed_on) if up else None
         first = results[up[0]] if up and results[up[0]].converged else None
-        run(up[1:], first_up, first)
-        run(down, first_up, first)
+        run(up[1:], first_up, first, state=_state, seed=seed_on)
+        run(down, first_up, first, state=_state, seed=seed_on)
+        if hysteresis and len(cond_list) > 1:
+            # Down branch: every condition again, from the highest angle
+            # downward, started from the result at the highest angle.
+            order_desc = [int(i) for i in np.argsort(-alphas, kind="stable")]
+            top_res = results[order_desc[0]]
+            top_converged = top_res is not None and top_res.converged
+            start_res = top_res
+            if not top_converged:
+                start_res = None
+                for i in order_desc:
+                    r = results[i]
+                    if r is not None and r.converged:
+                        start_res = r
+                        break
+            seeded = start_res is not None and start_res.converged
+            down_results: list = [None] * len(cond_list)
+            run(order_desc, _independent(start_res) if seeded else None,
+                start_res if seeded else None, out=down_results,
+                seed=seed_on, seed_first=not top_converged)
+            _attach_hysteresis(results, down_results, "top" if top_converged else "cold")
     finally:
         if fact.device_matrix is not None:
             from ventorum.gpu import memory
@@ -3920,6 +4341,18 @@ def solve_viscous(
     for res in results:
         for branch in res.details.get("branches", [res]):  # type: ignore[union-attr]
             branch.details["factorization_count"] = fact.count
+    if hysteresis and len(cond_list) == 1:
+        note = ("hysteresis: the option needs at least two conditions; with one condition "
+                "no descending pass is solved.")
+        for res in results:
+            if res is None:
+                continue
+            notes = res.details.setdefault("notes", [])
+            if note not in notes:
+                notes.append(note)
+            trust = getattr(res.totals, "trust", None)
+            if trust is not None and note not in trust.warnings:
+                trust.warnings.append(note)
     return results if is_seq else results[0]  # type: ignore[return-value]
 
 
@@ -3931,6 +4364,195 @@ def _independent(res: SolverResult) -> np.ndarray:
     if "delta2" in res.details:
         return np.r_[delta, res.details["delta2"][idx]]
     return delta
+
+
+def _hysteresis_clean_deg(angle_deg: float) -> float:
+    """Return an angle [deg] rounded to remove the radian conversion noise."""
+    return float(round(float(angle_deg), 12)) + 0.0
+
+
+def _seed_asymmetry_measure(res: SolverResult) -> float:
+    """Return max|G - G_mirror| / max|G| of a V1 result [-]."""
+    gamma = np.asarray(res.details["gamma"], dtype=float)
+    mirror = np.asarray(res.details["lattice"].panel_mirror, dtype=int)
+    ok = mirror >= 0
+    scale = float(np.max(np.abs(gamma))) if gamma.size else 0.0
+    return 0.0 if scale == 0.0 or not np.any(ok) else float(
+        np.max(np.abs(gamma[ok] - gamma[mirror[ok]])) / scale)
+
+
+def _report_seed_asymmetry(res: SolverResult, seed_deg: float) -> float:
+    """Record the asymmetry measure and the seed note on a V1 result; return the measure."""
+    measure = _seed_asymmetry_measure(res)
+    res.details["asymmetry"] = measure
+    note = (
+        f"Asymmetric seed s={seed_deg:g} deg: the start correction has a left-right part. The result asymmetry "
+        f"max|G - G_mirror| / max|G| is {measure:.3g}. A seed selects a root; it cannot prove that no "
+        "asymmetric root exists."
+    )
+    notes = res.details.setdefault("notes", [])
+    if note not in notes:
+        notes.append(note)
+    trust = getattr(res.totals, "trust", None)
+    if trust is not None and note not in trust.warnings:
+        trust.warnings.append(note)
+    return measure
+
+
+def _old_branch_note(text: str) -> bool:
+    """Return True for a branch evidence note that is consolidated on update."""
+    return text.startswith(("Non-unique post-stall solution:", "Hysteresis:"))
+
+
+def _branch_note_causes(note: str | None) -> list[str]:
+    """Return the cause clauses of a consolidated branch note."""
+    if not note:
+        return []
+    start = note.find("; ")
+    end = note.find(". The steady solution")
+    if start < 0 or end < 0 or end <= start:
+        return []
+    body = note[start + 2:end]
+    return [part.strip().rstrip(".") for part in body.split("; ") if part.strip()]
+
+
+def _set_branch_note(roots: list, note: str) -> None:
+    """Keep one consolidated branch note on every root result."""
+    for res in roots:
+        notes = [n for n in res.details.get("notes", []) if not _old_branch_note(n)]
+        notes.append(note)
+        res.details["notes"] = notes
+        trust = getattr(getattr(res, "totals", None), "trust", None)
+        if trust is not None:
+            trust.warnings[:] = [w for w in trust.warnings if not _old_branch_note(w)]
+            if note not in trust.warnings:
+                trust.warnings.append(note)
+
+
+def _apply_seed_branch_rule(res: SolverResult, symmetric: SolverResult) -> None:
+    """Add the symmetric root to the branch record and apply the V1 branch rule.
+
+    The seeded result *res* and the unseeded *symmetric* root of the same
+    condition are converged roots. Both go into ``details["branches"]`` when
+    the symmetric root is new, every root gets the ``post_stall_branch`` cap,
+    and one consolidated note with the full root count stays on every root.
+    """
+    tolerance = float(BRANCH_CL_DIFFERENCE)
+    roots: list = list(res.details.get("branches", [res]))
+    if not any(r is res for r in roots):
+        roots.insert(0, res)
+    old_note = next((n for n in res.details.get("notes", []) if _old_branch_note(n)), None)
+    causes = _branch_note_causes(old_note)
+    diff = {
+        "CL": float(res.totals.CL) - float(symmetric.totals.CL),
+        "CDi": float(res.totals.CDi) - float(symmetric.totals.CDi),
+        "Cm": float(res.totals.Cm) - float(symmetric.totals.Cm),
+    }
+    seed_cause = (
+        "Asymmetric seed: the seeded root and the symmetric root of the same condition both converged "
+        f"(dCL = {diff['CL']:+.3g}, dCDi = {diff['CDi']:+.3g}, dCm = {diff['Cm']:+.3g})"
+    )
+    if not any(cause.startswith("Asymmetric seed: the seeded root") for cause in causes):
+        causes.append(seed_cause)
+    if not any(abs(float(symmetric.totals.CL) - float(root.totals.CL)) <= tolerance for root in roots):
+        roots.append(symmetric)
+    for root in roots:
+        root.details["branches"] = roots
+        totals = root.totals
+        totals.trust = _apply_post_stall_branch_trust(
+            totals.trust, float(totals.CL), float(totals.CDi), totals.CD_total)
+    has_hysteresis = any(cause.startswith("Hysteresis:") for cause in causes)
+    note = (
+        f"Non-unique post-stall solution: {len(roots)} converged branches differ in CL by more than "
+        f"{tolerance:g}; {'; '.join(causes)}. The steady solution is not unique at this angle; see "
+        "details['branches']" + (" and details['hysteresis']." if has_hysteresis else ".")
+    )
+    _set_branch_note(roots, note)
+
+
+def _attach_hysteresis(up_results: list, down_results: list, start: str = "top") -> None:
+    """Add the down branch of a hysteresis pass to the results (in place).
+
+    Each result, up and down, gets ``details["hysteresis"]`` with the common
+    schema: ``branch``, ``other`` (the CL, CDi, Cm, convergence and angle
+    [deg] of the other branch), ``difference`` (signed other minus this
+    branch), ``differ``, ``tolerance``, ``range_deg`` (the lowest and highest
+    differing angle [deg], or None), ``differing_deg`` (the list of differing
+    angles [deg]), ``start`` (``"top"`` or ``"cold"``) and ``other_result``
+    (the full other-branch result). A differing pair adds the down root to
+    ``details["branches"]`` and applies ``post_stall_branch`` to both
+    branches; the trust warning gets one consolidated note. The public loads
+    do not change.
+
+    Parameters
+    ----------
+    up_results : list of SolverResult
+        Results of the first pass, in the input order.
+    down_results : list of SolverResult or None
+        Results of the descending pass, in the same order.
+    start : str, optional
+        ``"top"`` when the down branch started from the converged top
+        result, else ``"cold"``.
+    """
+    pairs = [(up, down) for up, down in zip(up_results, down_results)
+             if up is not None and down is not None]
+    tolerance = float(BRANCH_CL_DIFFERENCE)
+    angles = [_hysteresis_clean_deg(np.degrees(up.condition.alpha)) if up.condition is not None else float("nan")
+              for up, _ in pairs]
+    pair_data = []
+    for up, down in pairs:
+        diff = {
+            "CL": float(down.totals.CL) - float(up.totals.CL),
+            "CDi": float(down.totals.CDi) - float(up.totals.CDi),
+            "Cm": float(down.totals.Cm) - float(up.totals.Cm),
+        }
+        differ = bool(up.converged and down.converged and abs(diff["CL"]) > tolerance)
+        pair_data.append((diff, differ))
+    differing_angles = sorted({angles[j] for j in range(len(pairs)) if pair_data[j][1]})
+    range_deg = [differing_angles[0], differing_angles[-1]] if differing_angles else None
+
+    def _entry(branch: str, other: SolverResult, difference: dict, differs: bool, angle: float) -> dict:
+        return {
+            "branch": branch,
+            "other": {
+                "CL": float(other.totals.CL),
+                "CDi": float(other.totals.CDi),
+                "Cm": float(other.totals.Cm),
+                "converged": bool(other.converged),
+                "alpha_deg": angle,
+            },
+            "difference": {key: float(value) for key, value in difference.items()},
+            "differ": differs,
+            "tolerance": tolerance,
+            "range_deg": None if range_deg is None else list(range_deg),
+            "differing_deg": list(differing_angles),
+            "start": start,
+            "other_result": other,
+        }
+
+    for (up, down), angle, (diff, differ) in zip(pairs, angles, pair_data):
+        up.details["hysteresis"] = _entry("up", down, diff, differ, angle)
+        back = {key: -value for key, value in diff.items()}
+        down.details["hysteresis"] = _entry("down", up, back, differ, angle)
+        if differ:
+            roots: list = list(up.details.get("branches", [up]))
+            if not any(root is up for root in roots):
+                roots.insert(0, up)
+            if not any(abs(float(down.totals.CL) - float(q.totals.CL)) <= tolerance for q in roots):
+                roots.append(down)
+            for root in roots:
+                root.details["branches"] = roots
+                totals = root.totals
+                totals.trust = _apply_post_stall_branch_trust(
+                    totals.trust, float(totals.CL), float(totals.CDi), totals.CD_total)
+            note = (
+                f"Non-unique post-stall solution: {len(roots)} converged branches differ in CL by more than "
+                f"{tolerance:g}; Hysteresis: the descending pass found a different converged "
+                f"solution (dCL = {diff['CL']:+.3g}, dCDi = {diff['CDi']:+.3g}, dCm = {diff['Cm']:+.3g}). "
+                "The steady solution is not unique at this angle; see details['branches'] and "
+                "details['hysteresis']."
+            )
+            _set_branch_note(roots, note)
 
 
 def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
@@ -4519,6 +5141,8 @@ class _PanelCoupling:
                 state["invalid_cm"] = self.resolver.last_invalid_cm
             state["gap_note"] = self.resolver.gap_note(state["alpha_v"])
             state["gap"] = self.resolver.gap_flags(state["alpha_v"])
+            state["two_flags"], state["two_unreliable"] = self.resolver.two_solution_flags(state["alpha_v"])
+            state["two_note"] = self.resolver.two_solution_note(state["alpha_v"], self.full)
             state["extended"] = extended
             state.pop("jac")
             state.pop("dc")
@@ -4714,11 +5338,16 @@ class _PanelCoupling:
             res.residual_history = state["hist"].copy()
             held = self.full(stall_outside)
             gap = self.full(state["gap"]) & ~held
-            coverage = strip_coverage(self.width, res.spanwise, held, gap)
+            two_flags = np.asarray(self.full(state["two_flags"]), dtype=bool)
+            two_unreliable = np.asarray(self.full(state["two_unreliable"]), dtype=bool)
+            coverage = strip_coverage(self.width, res.spanwise, held, gap,
+                                      extra={"two": two_unreliable} if two_unreliable.any() else None)
             if np.any(held | gap):
                 res.details["notes"].append(polar_coverage_note(coverage))
             if state["gap_note"] is not None:
                 res.details["notes"].append(state["gap_note"])
+            if state["two_note"] is not None:
+                res.details["notes"].append(state["two_note"])
             if state["extended"]:
                 res.details["notes"].append(extension_note(state["extended"]))
             res.details.update(
@@ -4734,6 +5363,8 @@ class _PanelCoupling:
                 trailing_edge_pressure_jump=state["jump"].copy(),
                 post_stall=bool(np.any(stall_post)), post_stall_strips=self.full(stall_post),
                 outside_table_strips=held, polar_gap_strips=gap, polar_coverage=coverage,
+                **({"two_solution_strips": two_flags, "two_solution_unreliable_strips": two_unreliable}
+                   if two_flags.any() else {}),
                 polar_extended=state["extended"],
                 strip_flags=list(self.full(_strip_flag_names(stall_post, stall_outside))),
                 non_unique=bool(branches), branch_search_runs=branch_runs,
@@ -4755,6 +5386,12 @@ class _PanelCoupling:
             stats = polar_stats(limits, self.full(state["cl"]), av)
             if stats is not None:
                 stats["coverage"] = coverage
+                if state["two_note"] is not None:
+                    # The trust rules read the flag from the polar record.
+                    stats["two_solution"] = {"hard_span": coverage.get("two_span", 0.0),
+                                             "hard_lift": coverage.get("two_lift", 0.0),
+                                             "flagged_reads": int(two_flags.sum()),
+                                             "note": state["two_note"]}
             res.totals.trust = evaluate_aerodynamic_trust(
                 AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,
                 CL=res.totals.CL, CDi=res.totals.CDi, CD_total=res.totals.CD_total,

@@ -8,7 +8,11 @@ the ``"panel3d"`` family: the NVIDIA Warp kernels of
 :mod:`ventorum.panel3d.kernels_warp` (one thread per target-panel pair) or
 the PyTorch kernels of :mod:`ventorum.panel3d.kernels_torch` (blocks of
 target rows).
-The factorization uses ``torch.linalg.lu_factor`` on the device. Each
+The factorization uses ``torch.linalg.lu_factor`` on the device, or Tenuon
+``DenseLU`` after a manual selection of the Tenuon kernel backend (a tuned
+Tenuon choice does not switch the 3D panel method; float64 matrices of
+256 rows or more use the mixed-precision mode: a float32 factor refined in
+float64). Each
 ``lu_solve`` call solves all unit onset columns together. In float32,
 the solver reuses the factors for one correction with a float64 residual.
 The influence matrices are assembled in float64 (the on-plane self terms
@@ -26,8 +30,10 @@ inside the functions, so importing this module never loads them.
 The precision follows the Ventorum device and precision selection (see
 :mod:`ventorum.gpu`): ``dtype=None`` uses :func:`ventorum.gpu.get_precision`
 (float32 on consumer GPUs is accepted, no forced float64). The dense matrix
-must fit in the free device memory; otherwise the solve is refused with a
-clear error that reports the size (no silent fallback to the CPU).
+must fit in the free device memory; otherwise the check raises
+:class:`ventorum.gpu.memory.DeviceMemoryShort`, and the solve falls back to
+the CPU with one warning (the owner decided that a case that needs more
+memory than is available is not refused; see :mod:`ventorum.gpu.memory`).
 
 Published sources
 -----------------
@@ -53,6 +59,8 @@ Conventions
 from __future__ import annotations
 
 import numpy as np
+
+from ventorum.gpu.memory import DeviceMemoryShort
 
 __all__ = [
     "add_wake_influence",
@@ -86,10 +94,15 @@ def _kernel_module():
     """
     from ventorum import gpu
 
-    if gpu.kernel_backend("panel3d") == "torch":
+    selected = gpu.kernel_backend("panel3d")
+    if selected == "torch":
         from ventorum.panel3d import kernels_torch as mod
 
         return mod, "_torch"
+    if selected == "tenuon":
+        from ventorum.panel3d import kernels_tenuon as mod
+
+        return mod, "_tenuon"
     from ventorum.panel3d import kernels_warp as mod
 
     return mod, "_warp"
@@ -361,7 +374,11 @@ def free_device_bytes(device=None) -> int:
     """Return the device bytes that PyTorch can still use.
 
     The value is the free memory of the driver plus the memory that the
-    PyTorch caching allocator holds but does not use.
+    PyTorch caching allocator holds but does not use. One driver query
+    gives the free memory. When PyTorch has started CUDA and the caching
+    allocator is active, one nested statistics read gives the reserved and
+    allocated counters: the flat dictionaries of ``memory_reserved`` and
+    ``memory_allocated`` are not built.
 
     Parameters
     ----------
@@ -373,12 +390,42 @@ def free_device_bytes(device=None) -> int:
     int
         Usable device memory in bytes.
     """
+    import os
+
     import torch
 
     dev = resolve_device(device)
+    # Read the allocator state before mem_get_info, which can start CUDA.
+    caching = (torch.cuda.is_initialized()
+               and os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING", "").strip() in ("", "0"))
     free, _ = torch.cuda.mem_get_info(dev)
-    cached = int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev))
+    cached = 0
+    if caching:
+        stats = torch.cuda.memory_stats_as_nested_dict(dev)
+        reserved = int(stats.get("reserved_bytes", {}).get("all", {}).get("current", 0))
+        allocated = int(stats.get("allocated_bytes", {}).get("all", {}).get("current", 0))
+        cached = reserved - allocated
     return int(free) + max(cached, 0)
+
+
+def _largest_panels_that_fit(free: int, n_panels: int, dtype, **options) -> int:
+    """Return the largest panel count whose estimate fits *free* bytes [B].
+
+    The estimate grows with the square of the count, so the first guess
+    scales the count of the solve by ``sqrt(free / need)``. A few steps
+    correct the linear terms of the estimate. When *free* is above the
+    estimate of *n_panels*, the result is above *n_panels*: the caller uses
+    it only when the estimate does not fit (see :func:`check_device_memory`).
+    """
+    need = required_bytes(n_panels, dtype, **options)
+    if need <= 0:
+        return int(n_panels)
+    n = int(int(n_panels) * (max(int(free), 0) / need) ** 0.5)
+    while n > 0 and required_bytes(n, dtype, **options) > free:
+        n = int(n * 0.98)
+    while required_bytes(n + 1, dtype, **options) <= free:
+        n += 1
+    return n
 
 
 def check_device_memory(
@@ -392,7 +439,7 @@ def check_device_memory(
     body_cached: bool = False,
     assembly: str = "parts",
 ) -> None:
-    """Refuse the solve when the dense systems do not fit in free memory.
+    """Check that the dense systems fit in free memory; raise when they do not.
 
     Parameters
     ----------
@@ -417,9 +464,11 @@ def check_device_memory(
     ------
     RuntimeError
         If no CUDA GPU is available.
-    MemoryError
+    DeviceMemoryShort
         If the dense systems do not fit in the free device memory. The
-        message reports the required and the free size.
+        message reports the required size, the free size and the largest
+        system that fits. It is a ``MemoryError``: the caller falls back to
+        the CPU with one warning.
     """
     dev = resolve_device(device)
     need = required_bytes(
@@ -434,11 +483,13 @@ def check_device_memory(
     # The kept float64 matrices of the residuals give way to a new system.
     free = _usable_bytes(dev, need)
     if need > int(free):
-        raise MemoryError(
-            f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
-            f"the dense {int(n_panels)} x {int(n_panels)} system, but only "
-            f"{int(free) / 2**20:.1f} MiB is free on {dev}. Use a coarser "
-            "mesh or a GPU with more memory."
+        largest = _largest_panels_that_fit(int(free), n_panels, dtype, n_systems=n_systems, half=half,
+                                          ground=ground, body_cached=body_cached, assembly=assembly)
+        raise DeviceMemoryShort(
+            f"The gpu panel backend for the dense {int(n_panels)} x {int(n_panels)} system",
+            need, free, dev,
+            hint=(f"The largest system that fits is about {largest} x {largest} panels. "
+                  "Use a coarser mesh or a GPU with more memory."),
         )
 
 
@@ -484,11 +535,10 @@ def influence_matrices_device(
     need = 2 * n_targets * n_sources * item
     free = free_device_bytes(dev)
     if need > free:
-        raise MemoryError(
-            f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
-            f"the {n_targets} x {n_sources} influence matrices, but only "
-            f"{free / 2**20:.1f} MiB is free on {dev}. Use a coarser mesh "
-            "or a GPU with more memory."
+        raise DeviceMemoryShort(
+            f"The gpu panel backend influence matrices ({n_targets} x {n_sources})",
+            need, free, dev,
+            hint="Use a coarser mesh or a GPU with more memory.",
         )
     return influence_matrices_k(
         collocation, panels, far_ratio=far_ratio, device=dev, dtype=torch_dtype
@@ -545,11 +595,10 @@ def _check_pair_memory(dev, n_targets: int, n_sources: int, item: int, item_asse
     need += 8 * n_targets * N_ONSETS * (-(-n_sources // kmod.RHS_CHUNK))
     free = _usable_bytes(dev, need)
     if need > free:
-        raise MemoryError(
-            f"The gpu panel backend needs about {need / 2**20:.1f} MiB for "
-            f"the {n_targets} x {n_sources} pair matrix, but only "
-            f"{free / 2**20:.1f} MiB is free on {dev}. Use a coarser mesh "
-            "or a GPU with more memory."
+        raise DeviceMemoryShort(
+            f"The gpu panel backend pair matrix ({n_targets} x {n_sources})",
+            need, free, dev,
+            hint="Use a coarser mesh or a GPU with more memory.",
         )
 
 
@@ -722,10 +771,9 @@ def doublet_pair_matvec_device(
     need = min(kmod.BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * (n_targets + n_sources) * n_cols
     free = _usable_bytes(dev, need)
     if need > free:
-        raise MemoryError(
-            f"The gpu panel backend needs about {need / 2**20:.1f} MiB for the float64 "
-            f"residual of the {n_targets} x {n_sources} pair matrix, but only "
-            f"{free / 2**20:.1f} MiB is free on {dev}."
+        raise DeviceMemoryShort(
+            f"The gpu panel backend float64 residual of the {n_targets} x {n_sources} pair matrix",
+            need, free, dev,
         )
     return doublet_pair_matvec_k(points, panels_a, panels_b, sign, x, far_ratio=far_ratio, device=dev)
 
@@ -860,6 +908,15 @@ def _strip_sums(mat_cw, strip_panel_indices, n_sets: int) -> list:
 def lu_factor_device(mat_a):
     """Return the LU factors of A on the device.
 
+    After a manual selection of the Tenuon kernel backend, a CUDA float32 or
+    float64 matrix is factorized with the Tenuon ``DenseLU`` operator (a
+    :class:`ventorum.gpu.linalg_tenuon.TenuonFactor`; the caller's matrix is
+    not changed). For float64 matrices of
+    :data:`ventorum.gpu.linalg_tenuon.MIXED_MIN_SIZE` (256) rows or more the
+    operator uses the mixed-precision mode: a float32 factor and refinement in
+    float64. Float32 matrices and smaller float64 matrices use the plain
+    float64 or float32 LU. Otherwise the torch factors are returned.
+
     Parameters
     ----------
     mat_a : torch.Tensor
@@ -867,11 +924,15 @@ def lu_factor_device(mat_a):
 
     Returns
     -------
-    tuple
-        ``(LU, piv)`` of ``torch.linalg.lu_factor``.
+    tuple or ventorum.gpu.linalg_tenuon.TenuonFactor
+        ``(LU, piv)`` of ``torch.linalg.lu_factor``, or the Tenuon
+        factorization.
     """
     import torch
+    from ventorum.gpu import linalg_tenuon
 
+    if linalg_tenuon.ready(mat_a, "panel3d"):
+        return linalg_tenuon.factorize(mat_a, stream=torch.cuda.current_stream(mat_a.device))
     return torch.linalg.lu_factor(mat_a)
 
 
@@ -880,8 +941,8 @@ def lu_solve_device(lu_info, rhs):
 
     Parameters
     ----------
-    lu_info : tuple
-        ``(LU, piv)`` on the CUDA device.
+    lu_info : tuple or ventorum.gpu.linalg_tenuon.TenuonFactor
+        ``(LU, piv)`` on the CUDA device, or the Tenuon factorization.
     rhs : torch.Tensor
         Right-hand sides with shape (N, K) on the same device.
 
@@ -892,7 +953,10 @@ def lu_solve_device(lu_info, rhs):
         columns.
     """
     import torch
+    from ventorum.gpu import linalg_tenuon
 
+    if linalg_tenuon.is_factor(lu_info):
+        return linalg_tenuon.solve(lu_info, rhs, stream=torch.cuda.current_stream(lu_info.device))
     lu, piv = lu_info
     return torch.linalg.lu_solve(lu, piv, rhs)
 
@@ -910,9 +974,10 @@ def factorize_solve(mat_a, rhs):
     Returns
     -------
     tuple
-        (solution, (LU, piv)): the solution with shape (N, K) and the
-        factorization for reuse (for example pressure Kutta sensitivities).
-        One ``lu_solve`` call solves all K columns.
+        (solution, factors): the solution with shape (N, K) and the
+        factorization for reuse (for example pressure Kutta sensitivities):
+        ``(LU, piv)`` of :func:`lu_factor_device`, or its Tenuon
+        factorization. One ``lu_solve`` call solves all K columns.
     """
     lu_info = lu_factor_device(mat_a)
     return lu_solve_device(lu_info, rhs), lu_info

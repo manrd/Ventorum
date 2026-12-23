@@ -82,12 +82,15 @@ Backends
 * "numpy" (default): reference kernels and SciPy dense solves on the CPU.
 * "numba": compiled CPU kernels with the same formulas; SciPy solves.
 * "gpu": Warp kernel assembly on the CUDA device, ``torch.linalg``
-  factorization on the device, all unit onset right-hand sides together
-  in each ``lu_solve`` call, array post-processing on the device, results
-  returned as numpy. ``dtype=None`` follows the Ventorum precision
-  selection (float32 on consumer GPUs is accepted). Assembly runs in
-  float64; the matrices are kept, factorized and solved in the requested
-  dtype. A float32 solve uses the same factors for one correction.
+  factorization on the device (Tenuon ``DenseLU`` when that GPU kernel
+  backend is selected; float64 matrices of 256 rows or more use the
+  Tenuon mixed-precision mode, a float32 factor refined in float64), all
+  unit onset right-hand sides together in each ``lu_solve`` call, array
+  post-processing on the device, results returned as numpy. ``dtype=None``
+  follows the Ventorum precision selection (float32 on consumer GPUs is
+  accepted). Assembly runs in float64; the matrices are kept, factorized
+  and solved in the requested dtype. A float32 solve uses the same factors
+  for one correction.
   The residual and the update use float64. If the dense matrices do
   not fit in free device memory, the solver reports the size and stops.
   The gpu backend does no factorization on the CPU and keeps no
@@ -161,7 +164,7 @@ from ventorum.panel3d.wake import (
     largest_streamwise_chord,
 )
 
-__all__ = ["PanelResult", "PanelSolver"]
+__all__ = ["PanelResult", "PanelSolver", "transposed_lu_solve"]
 
 #: Unit onsets that are symmetric (u, w, q) and antisymmetric (v, p, r)
 #: about the y = 0 plane.
@@ -527,6 +530,64 @@ def _as_ground(ground) -> tuple[np.ndarray, float] | None:
     return k / k_norm, off
 
 
+def transposed_lu_solve(lu_info, rhs):
+    """Solve ``A^T x = rhs`` with stored LU factors of ``A`` (no new factorization).
+
+    Use the factors of :meth:`PanelSolver._factorize`: the SciPy factors of
+    the CPU path (``lu_solve`` with ``trans=1``) or the torch factors of the
+    torch LU path (CPU or device). For torch, the LU data gives ``A = P L U``;
+    two triangular solves and the inverse row permutation give
+    ``x = P U^{-T} L^{-T} rhs``. The result is float64 on the host.
+
+    Parameters
+    ----------
+    lu_info : tuple
+        The tuple returned by :meth:`PanelSolver._factorize`: SciPy
+        ``(lu, piv)`` arrays, or torch ``(lu, piv)`` tensors.
+    rhs : numpy.ndarray or torch.Tensor
+        Right-hand sides with shape (N,) or (N, K), in the dtype of the
+        factors (a numpy input is converted).
+
+    Returns
+    -------
+    numpy.ndarray
+        Solution with the shape of *rhs*, as float64 on the host.
+    """
+    if getattr(lu_info, "is_tenuon_factor", False):
+        raise RuntimeError(
+            "The Tenuon DenseLU factorization has no transposed solve; the panel adjoint needs the torch factors."
+        )
+    if isinstance(lu_info[0], np.ndarray):
+        return scipy.linalg.lu_solve(lu_info, rhs, trans=1)
+    import torch
+
+    lu, piv = lu_info
+    is_numpy = isinstance(rhs, np.ndarray)
+    if is_numpy:
+        is_1d = rhs.ndim == 1
+        b = torch.as_tensor(np.ascontiguousarray(rhs), dtype=lu.dtype, device=lu.device)
+    else:
+        is_1d = rhs.ndim == 1
+        b = rhs.to(device=lu.device, dtype=lu.dtype)
+    if is_1d:
+        b = b.unsqueeze(-1)
+    # A = P L U, so A^T = U^T L^T P^T: solve U^T y = b, L^T z = y, x = P z.
+    y = torch.linalg.solve_triangular(lu.mT, b, upper=False)
+    z = torch.linalg.solve_triangular(lu.mT, y, upper=True, unitriangular=True)
+    # P applies the row swaps of the pivots in order. Track the swaps on the
+    # identity indices on the host, then gather once on the device (the
+    # gather of the row permutation P is the inverse of that index list).
+    swaps = piv.detach().cpu().numpy().astype(np.int64) - 1
+    perm = np.arange(lu.shape[0], dtype=np.int64)
+    for i, j in enumerate(swaps):
+        if i != j:
+            perm[i], perm[j] = perm[j], perm[i]
+    index = torch.as_tensor(np.argsort(perm), dtype=torch.int64, device=lu.device)
+    x = z.index_select(0, index)
+    x = x.to(torch.float64).cpu().numpy()
+    return x.reshape(-1) if is_1d else x
+
+
 class PanelSolver:
     """Three-dimensional source-doublet potential flow panel solver.
 
@@ -547,8 +608,16 @@ class PanelSolver:
         :func:`ventorum.panel3d.wake.largest_streamwise_chord`).
     n_wake : int, default=1
         Number of panels along each wake strip.
-    far_ratio : float, default=5.0
+    far_ratio : float, default=6.0
         Distance-to-diameter ratio for point-singularity far-field transitions.
+        The accuracy rule (CL, Cm and CDi within 0.2 % of exact integration on
+        the spanwise refinement test set) is met at 6: the largest differences
+        on that set are 0.029 % in CL, 0.092 % in Cm and 0.031 % in CDi. In
+        ground effect they are 0.029 %, 0.022 % and 0.031 % at h/c 0.1 and
+        0.0044 %, 0.035 % and 0.0073 % at h/c 0.2; in free air 0.0017 %, 0.092 %
+        and 0.0033 %. At 5 the free-air Cm of an AR 8 wing at 160 spanwise
+        panels is 0.27 % off. The assembly at 6 costs 1.04 to 1.14 times the
+        assembly at 5 (1.14 to 1.27 at 8). ``np.inf`` uses exact integrals.
     S_ref : float or None, optional
         Reference area in m^2. If None, estimated from the mesh planform.
     b_ref : float or None, optional
@@ -561,8 +630,9 @@ class PanelSolver:
         Kutta condition option: "morino" (linear, default) or "pressure"
         (iterative, reconstructs the velocity if the edge is common).
     backend : str, default="numpy"
-        Kernel backend: "numpy" (reference), "numba" (compiled CPU) or
-        "gpu" (Warp assembly and torch solve on the CUDA device).
+        Kernel backend: "numpy" (reference), "numba" (compiled CPU),
+        "tenuon" (the optional Tenuon CPU library) or "gpu" (Warp assembly
+        and torch solve on the CUDA device).
     device : optional
         CUDA device of the "gpu" backend (for example ``"cuda:0"``).
         None selects the current CUDA device. Other backends ignore it.
@@ -593,7 +663,7 @@ class PanelSolver:
         *,
         wake_length: float | None = None,
         n_wake: int = 1,
-        far_ratio: float = 5.0,
+        far_ratio: float = 6.0,
         S_ref: float | None = None,
         b_ref: float | None = None,
         c_ref: float | None = None,
@@ -615,10 +685,18 @@ class PanelSolver:
         if kutta not in ("morino", "pressure"):
             raise ValueError(f"Unknown kutta option {kutta!r}; use 'morino' or 'pressure'.")
         key = str(backend).strip().lower()
-        if key not in ("numpy", "numba", "gpu"):
+        if key not in ("numpy", "numba", "tenuon", "gpu"):
             raise ValueError(
-                f"Unknown panel backend {backend!r}; use 'numpy', 'numba' or 'gpu'."
+                f"Unknown panel backend {backend!r}; use 'numpy', 'numba', 'tenuon' or 'gpu'."
             )
+        if key == "tenuon":
+            from ventorum.utils import tenuon as _tp
+
+            if not _tp.available():
+                raise RuntimeError("The tenuon panel backend needs the tenuon package.")
+            from ventorum.utils import tenuon_parity as _tup
+
+            _tup.ensure_parity()
         if int(n_wake) < 1:
             raise ValueError(f"n_wake must be at least 1, got {n_wake}.")
         if ground_solver not in ("auto", "direct", "krylov"):
@@ -642,6 +720,9 @@ class PanelSolver:
         self._dtype_arg = dtype
         self._own_factorizations = 0
         self._full_solver: PanelSolver | None = None
+        # Adjoint gradient calls keep the LU factors and use the direct
+        # ground solve (see ventorum.sensitivity.panel3d_adjoint).
+        self._keep_factors_adjoint = False
 
         # Standardize triangular panels on given mesh
         if _reuse_full_from is None:
@@ -784,6 +865,9 @@ class PanelSolver:
         self._viscous_solve_count = 0
         self._viscous_rhs_count = 0
         self._pressure_solve_count = 0
+        # Summary of the Tenuon dense solves of the current call, and the last one that served a solve.
+        self._tenuon_solves: dict[str, object] | None = None
+        self._tenuon_solve_last: dict[str, object] | None = None
         if self.backend == "gpu":
             import torch
 
@@ -818,6 +902,61 @@ class PanelSolver:
         sub = self._full_solver.factorization_count if self._full_solver is not None else 0
         return int(self._own_factorizations + sub)
 
+    def reset_dense_solve_record(self) -> None:
+        """Forget the Tenuon dense solves of the current solve call.
+
+        The last Tenuon dense solve that served the solver is kept for a call
+        that uses cached unit solutions without a new dense solve.
+        """
+        self._tenuon_solves = None
+        if self._full_solver is not None:
+            self._full_solver.reset_dense_solve_record()
+
+    def _record_tenuon_solve(self, factor) -> None:
+        """Add one Tenuon dense solve to the summary of the current call."""
+        info = {
+            "mixed": bool(getattr(factor, "mixed", False)),
+            "refinement_steps": int(getattr(factor, "last_refinement_iterations", 0)),
+            "refinement_fallback": bool(getattr(factor, "refinement_fallback", False)),
+        }
+        self._tenuon_solves = self._join_solves([self._tenuon_solves, info])
+        self._tenuon_solve_last = info
+
+    @staticmethod
+    def _join_solves(solves) -> dict[str, object] | None:
+        """Return one summary of Tenuon dense-solve summaries (None entries do not count), or None."""
+        solves = [solve for solve in solves if solve is not None]
+        if not solves:
+            return None
+        return {
+            "mixed": any(bool(solve["mixed"]) for solve in solves),
+            "refinement_steps": max(int(solve["refinement_steps"]) for solve in solves),
+            "refinement_fallback": any(bool(solve["refinement_fallback"]) for solve in solves),
+        }
+
+    def dense_solve_record(self) -> dict[str, object] | None:
+        """Return the Tenuon dense solve that ran, or None when no Tenuon dense solve served the solver.
+
+        Returns
+        -------
+        dict or None
+            ``solve`` is ``"tenuon_mixed"`` when a mixed-precision factorization
+            (float64, 256 rows or more) ran, else ``"tenuon"``. ``refinement_steps``
+            is the largest refinement iteration count [-] of the mixed solves
+            of the call and ``refinement_fallback`` is True when the float64
+            LU fallback ran. Includes the full-mesh solver of a half mesh.
+        """
+        solvers = [self] if self._full_solver is None else [self, self._full_solver]
+        ran = (self._join_solves([solver._tenuon_solves for solver in solvers])
+               or self._join_solves([solver._tenuon_solve_last for solver in solvers]))
+        if ran is None:
+            return None
+        return {
+            "solve": "tenuon_mixed" if ran["mixed"] else "tenuon",
+            "refinement_steps": ran["refinement_steps"],
+            "refinement_fallback": ran["refinement_fallback"],
+        }
+
     @property
     def _moment_points(self) -> np.ndarray:
         """Points of action of the full-mesh panel forces with shape (Np, 3) in m.
@@ -834,6 +973,9 @@ class PanelSolver:
         """Return bytes held by factors, viscous and pressure Kutta responses [bytes]."""
         host = device = 0
         for factors in cfg.systems.values():
+            if getattr(factors, "is_tenuon_factor", False):
+                device += int(factors.nbytes)
+                continue
             for array in factors or ():
                 if isinstance(array, np.ndarray):
                     host += int(array.nbytes)
@@ -1037,6 +1179,11 @@ class PanelSolver:
         if self.backend == "gpu":
             from ventorum.panel3d import gpu as gpu_mod
 
+            if self._keep_factors_adjoint:
+                # The transposed solve of the adjoint needs the torch factors.
+                import torch
+
+                return torch.linalg.lu_factor(mat_a)
             return gpu_mod.lu_factor_device(mat_a)
         if self.cpu_lu == "torch":
             import torch
@@ -1060,6 +1207,12 @@ class PanelSolver:
 
     def _lu_solve(self, lu_info, rhs):
         """Solve with stored LU factors (numpy or torch right-hand sides)."""
+        if getattr(lu_info, "is_tenuon_factor", False):
+            from ventorum.gpu import linalg_tenuon
+
+            solution = linalg_tenuon.solve_like(lu_info, rhs)
+            self._record_tenuon_solve(lu_info)
+            return solution
         if isinstance(lu_info[0], np.ndarray):
             # SciPy factors: the CPU path does not need torch.
             return scipy.linalg.lu_solve(lu_info, rhs)
@@ -1168,6 +1321,14 @@ class PanelSolver:
                 np.asarray(panels),
                 far_ratio=self.far_ratio,
             )
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import influence_matrices_tenuon
+
+            return influence_matrices_tenuon(
+                np.asarray(collocation),
+                np.asarray(panels),
+                far_ratio=self.far_ratio,
+            )
         return influence_matrices(
             collocation, panels, far_ratio=self.far_ratio
         )
@@ -1201,6 +1362,12 @@ class PanelSolver:
             from ventorum.panel3d.kernels_numba import pair_system_numba
 
             return pair_system_numba(
+                self.centroids, panels_a, panels_b, sign, sigma, far_ratio=self.far_ratio
+            )
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import pair_system_tenuon
+
+            return pair_system_tenuon(
                 self.centroids, panels_a, panels_b, sign, sigma, far_ratio=self.far_ratio
             )
         return pair_system(self.centroids, panels_a, panels_b, sign, sigma, far_ratio=self.far_ratio)
@@ -1322,6 +1489,15 @@ class PanelSolver:
                 None,
                 far_ratio=self.far_ratio,
             )
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import doublet_pair_matrix_tenuon
+
+            return doublet_pair_matrix_tenuon(
+                np.asarray(points),
+                np.asarray(panels),
+                None,
+                far_ratio=self.far_ratio,
+            )
         return doublet_potential(points, panels, far_ratio=self.far_ratio)
 
     def _strip_matrix(self, wake_panels: np.ndarray, wake: PanelWake) -> tuple:
@@ -1365,6 +1541,10 @@ class PanelSolver:
             from ventorum.panel3d.kernels_numba import copy_to_fortran_numba
 
             return copy_to_fortran_numba(mat)
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import copy_to_fortran_tenuon
+
+            return copy_to_fortran_tenuon(mat)
         return np.array(mat, order="F", copy=True)
 
     def _add(self, mat_a, mat_b):
@@ -1375,6 +1555,10 @@ class PanelSolver:
             from ventorum.panel3d.kernels_numba import add_to_fortran_numba
 
             return add_to_fortran_numba(mat_a, mat_b)
+        if self.backend == "tenuon":
+            from ventorum.panel3d.kernels_tenuon import add_to_fortran_tenuon
+
+            return add_to_fortran_tenuon(mat_a, mat_b)
         return np.add(mat_a, mat_b, order="F")
 
     def _check_gpu_memory(self, half: bool, ground: bool, n_systems: int, body_cached: bool) -> None:
@@ -1787,10 +1971,17 @@ class PanelSolver:
                 del self._gpu_strips[name]
 
     def _uses_ground_krylov(self, cfg: _Configuration) -> bool:
-        """Return whether this configuration can use CPU float64 GMRES."""
+        """Return whether this configuration can use CPU float64 GMRES.
+
+        A viscous evaluator (V2) needs the LU factors of every configuration:
+        it solves the unit systems again for each strip source. The shared
+        ground anchor drops them, so it is not used then. A gradient call
+        (the adjoint) keeps the factors too, and uses the direct LU.
+        """
         return (self.ground_solver in ("auto", "krylov") and cfg.ground is not None
                 and self.backend != "gpu" and self.kutta == "morino"
-                and self._viscous_strips is None)
+                and self._viscous_strips is None and self._viscous_evaluator is None
+                and not self._keep_factors_adjoint)
 
     def _ground_height(self, cfg: _Configuration) -> float:
         """Return the height [m] of the moment reference point above the ground of *cfg*.
@@ -2000,7 +2191,7 @@ class PanelSolver:
     def _ensure(self, cfg: _Configuration, parities: list[str]) -> None:
         """Solve missing unit systems, with an optional ground LU anchor."""
         if not self._uses_ground_krylov(cfg):
-            if self._viscous_strips is not None and cfg.ground is not None:
+            if (self._viscous_strips is not None or self._viscous_evaluator is not None) and cfg.ground is not None:
                 cfg.ground_solver_reason = "viscous coupling: one direct LU per configuration"
             self._ensure_direct(cfg, parities)
             return
@@ -2074,9 +2265,15 @@ class PanelSolver:
                 "Viscous panel coupling does not support asymmetric flow on a half mesh; use a full mesh."
             )
         # Transpiration needs arbitrary source columns after the unit onsets.
-        # CPU angle correction uses strip sums. The GPU has its own solve.
-        transpiration = self._viscous_evaluator is not None and self._viscous_strips is None and self.backend != "gpu"
-        keep_factors = self.kutta == "pressure" or cfg.ground_anchor or transpiration
+        # CPU angle correction uses strip sums. The GPU has its own solve,
+        # except for the V2 strip layers, which solve source columns there too.
+        transpiration = (
+            self._viscous_evaluator is not None
+            and self._viscous_strips is None
+            and (self.backend != "gpu" or getattr(self, "_v2_strip_layers", False))
+        )
+        keep_factors = (self.kutta == "pressure" or cfg.ground_anchor or transpiration
+                        or self._keep_factors_adjoint)
         missing = [p for p in parities if p not in cfg.systems
                    or (keep_factors and cfg.systems[p] is None)]
         if not missing:
@@ -2847,6 +3044,7 @@ class PanelSolver:
                 cpu_lu=self.cpu_lu,
                 _reuse_full_from=self,
             )
+            self._full_solver._keep_factors_adjoint = self._keep_factors_adjoint
         else:
             # Follow an edit of the reference point of this solver (its own
             # unit onsets and caches are reset by the next solve call).
@@ -2869,6 +3067,13 @@ class PanelSolver:
     def solve_relaxed(self, condition: FlightCondition, ground=None, *, tol: float = 1e-5, max_iter: int = 200):
         """Solve one condition with an experimental relaxed doublet wake.
 
+        On the GPU backend, a short device memory or a GPU out-of-memory
+        error warns once and solves the same case on the CPU: the owner
+        decided that a case that needs more memory than is available is not
+        refused. The result of that CPU solve has the note of
+        :func:`ventorum.gpu.memory.device_memory_note` with the device
+        reason in ``notes``.
+
         Parameters
         ----------
         condition : FlightCondition
@@ -2883,11 +3088,50 @@ class PanelSolver:
         Returns
         -------
         ventorum.panel3d.relaxation.RelaxedWakeResult
-            Last solved loads, full wake geometry [m] and convergence data.
+            Last solved loads, full wake geometry [m], convergence data and
+            notes.
         """
         from ventorum.panel3d.relaxation import solve_relaxed
 
-        return solve_relaxed(self, condition, ground, tol, max_iter)
+        try:
+            return solve_relaxed(self, condition, ground, tol, max_iter)
+        except Exception as exc:  # noqa: BLE001 - only the memory errors are caught
+            if self.backend != "gpu":
+                raise
+            from ventorum.gpu import memory
+            from ventorum.gpu.pipeline import is_out_of_memory
+
+            if isinstance(exc, memory.DeviceMemoryShort):
+                reason = memory.warn_device_memory_fallback(exc, "The relaxed-wake 3D panel solve")
+            elif is_out_of_memory(exc):
+                reason = memory.warn_out_of_memory_fallback(exc, "The relaxed-wake 3D panel solve")
+            else:
+                raise
+        state = solve_relaxed(self._cpu_solver(), condition, ground, tol, max_iter)
+        # The result note gives the device reason of the fallback (owner decision).
+        state.notes.append(memory.device_memory_note(reason))
+        return state
+
+    def _cpu_solver(self) -> PanelSolver:
+        """Return a solver of the same mesh and options on the automatic CPU backend."""
+        from ventorum.solvers.panel3d import _auto_cpu_backend
+
+        solver = PanelSolver(
+            self.mesh,
+            wake_length=self.wake_length,
+            n_wake=self.n_wake,
+            far_ratio=self.far_ratio,
+            S_ref=self.S_ref,
+            b_ref=self.b_ref,
+            c_ref=self.c_ref,
+            ref_point=self.ref_point,
+            kutta=self.kutta,
+            backend=_auto_cpu_backend()[0],
+            ground_solver=self.ground_solver,
+            cpu_lu=self.cpu_lu,
+        )
+        solver._keep_factors_adjoint = self._keep_factors_adjoint
+        return solver
 
     def solve(self, condition: FlightCondition, ground=None) -> PanelResult:
         """Solve potential flow for a given flight condition.

@@ -17,8 +17,11 @@ change a result. Two kinds of tests check this:
   ``PIN_RTOL`` of its scale. On the platform that wrote the file (the
   platform key in the file, see ``parity_platform``) the results are the
   same bits. On another platform the numbers have the tolerance of
-  ``_portable_limits``, and three workloads near a stall border are
-  checked by their structure, texts and totals only (see ``SENSITIVE``).
+  ``_portable_limits``. In three workloads near a stall border the angles
+  are split by their recorded stall flags: an attached angle keeps the
+  portable tolerance on totals, arrays and details; a near- or post-stall
+  angle is checked by its recorded state (see ``SENSITIVE`` and
+  ``_compare_workload``).
 * Unit parity. The changed functions give the same bits as the direct
   computation (one solve per strip, one cubic per interval, the general
   lookup), and their caches follow every change of an input.
@@ -56,41 +59,112 @@ PIN_ATOL = 1e-13
 
 PIN_FILE = Path(__file__).with_name("data") / "v1_speed_parity.json"
 
-#: Workloads whose solution sits near a stall border or restarts on a post-stall
-#: trajectory. Near the stall border the coupled solution is not unique to
-#: better than the stop of the Newton iteration (tolerance 1e-6, or 1e-10 in
-#: the post-stall sweep), and in a symmetric condition the stalling wing can
-#: take a slightly asymmetric state. A change of the last bits (another CPU,
-#: BLAS build or compiler) moves that state. Measured against the values of
-#: the recording platform, on the CI runners (Linux, Python 3.11 to 3.13, and
-#: Windows) and on this machine with an emulated older CPU (OpenBLAS core type
-#: Sandybridge or Prescott, Numba for a generic CPU):
+#: Workloads with a near- or post-stall angle. At such an angle the coupled
+#: solution is not unique to better than the stop of the Newton iteration
+#: (tolerance 1e-6, or 1e-10 in the post-stall sweep), and in a symmetric
+#: condition the stalling wing can take a slightly asymmetric state. A change
+#: of the last bits (another CPU, BLAS build or compiler) moves the iteration
+#: path or the root. The recorded flags of the pinned file classify each
+#: angle: an attached angle has no ``stall_proximity`` factor, no
+#: ``post_stall_branch`` factor and ``non_unique`` False; any of these flags
+#: marks a near- or post-stall angle. On another platform an attached angle
+#: keeps the portable limits on totals, arrays and details; a near- or
+#: post-stall angle is checked by its behaviour and its loads (see
+#: ``_compare_stalled_row``). The exact pins on the recording platform stay
+#: the check of the speed changes.
 #:
-#: * the outputs that are zero by symmetry (the loads of the fin, the lateral
-#:   totals Cl, Cn, CY, CY_farfield and Cn_trefftz) change sign; the lateral
-#:   totals stay below 2.2e-5 in magnitude;
-#: * the residual histories change length (33 or 34 entries, 40 or 45, 67 to
-#:   78) and the iteration counts in the notes change;
-#: * the near-stall drag terms move: the sum of the strip induced drag of the
-#:   wing of ``llt_flapped_fin_stall`` at 14 deg by 0.55 % (Windows), the
-#:   strip profile drag of ``vlm_polar_dict`` at 9 deg by 0.30 % and its total
-#:   CDp by 0.21 %, the decambering angles by 1.5 % (emulated CPU);
-#: * the totals CL, CD, CDi, CDp and Cm stay within 0.6 %.
-#:
-#: On another platform these workloads are therefore checked by their
-#: structure, their texts with the digits masked and their totals
-#: (``SENSITIVE_TOTALS_RTOL``, ``SENSITIVE_TOTALS_ATOL``); the arrays and the
-#: details are not compared. The bit pins on the recording platform stay the
-#: check of the speed changes.
+#: Measured on the emulated older host (OPENBLAS_CORETYPE=Sandybridge,
+#: NUMBA_CPU_NAME=generic) at 1, 2, 4 and 12 BLAS threads against the pinned
+#: record: all four thread counts gave the same records. Against the pinned
+#: record the behaviour flags and trust ratings stay the same, the residual
+#: histories change length (33 or 34 entries for vlm_polar_dict at 9 deg, 40
+#: or 45 and 67 to 78 for llt_post_stall_sweep), the iteration counts in the
+#: notes change (32 to 33, 44 to 39, 293 to 285), the decambering detail
+#: changes by 2.2 %, the outputs that are zero by symmetry change sign, the
+#: fin loads change size (up to 5.7 times their own summary), and the nonzero
+#: loads stay inside the bounds derived below.
 SENSITIVE = frozenset({"vlm_polar_dict", "llt_flapped_fin_stall", "llt_post_stall_sweep"})
 
-#: Relative tolerance of the totals of a workload in SENSITIVE on another platform [-].
-#: It is about 3.5 times the largest measured spread of a drag term (0.55 %).
-SENSITIVE_TOTALS_RTOL = 2e-2
+#: Relative tolerance of a load number at a near- or post-stall angle of a
+#: workload in SENSITIVE on another platform [-]. Measured against the pinned
+#: record on the emulated older host (OpenBLAS core type Sandybridge, Numba
+#: for a generic CPU) at 1, 2, 4 and 12 BLAS threads, the largest relative
+#: change is 2.118e-3 of a total (``totals.CDp`` of ``vlm_polar_dict`` at
+#: 9 deg) and 4.535e-3 of a load array summary (``spanwise[0].Cd_profile`` of
+#: ``vlm_polar_dict`` at 9 deg). ``_compare`` accepts ``rtol * scale + atol``
+#: for a scalar and ``2 * (rtol * scale + atol)`` for an array record. This
+#: value gives a margin of 1e-2 / 2.118e-3 = 4.7 times for a total and
+#: 2 * 1e-2 / 4.535e-3 = 4.4 times for an array: both in the 3 to 5 times
+#: band. The old totals bound was 2e-2; this bound is tighter.
+STALL_LOAD_RTOL = 1e-2
 
-#: Absolute floor of the totals of a workload in SENSITIVE on another platform [-].
-#: The lateral totals are zero by symmetry and reach 2.2e-5 in magnitude.
-SENSITIVE_TOTALS_ATOL = 1e-4
+#: Absolute floor of the totals at a near- or post-stall angle on another
+#: platform [-]. The lateral totals are zero by symmetry. Their largest
+#: measured change on the emulated host is 7.905e-6 (``totals.CY`` of
+#: ``llt_flapped_fin_stall`` at 14 deg); the CI runners measured at most
+#: 2.2e-5 (Linux and Windows runners). The wider CI spread sets the bound:
+#: 3 times 2.2e-5 is 6.6e-5 and 5 times 2.2e-5 is 1.1e-4. The floor 9.0e-5
+#: is 4.09 times the CI spread (11.4 times the emulated spread), inside the
+#: 3 to 5 times margin, and stays below the old totals floor of 1e-4. See
+#: the derivation in ``test_stall_bounds_come_from_the_measured_spread``.
+STALL_TOTALS_ATOL = 9.0e-5
+
+#: Absolute floors of the load array summaries at a near- or post-stall angle
+#: on another platform, by record field name [-]. A fin load in a stalled
+#: asymmetric state is near zero relative to its own scale and changes sign
+#: or size, so the relative bound alone does not hold. Each floor comes from
+#: the largest measured absolute change of the array summary entries on the
+#: emulated host. ``_compare`` accepts ``2 * (rtol * scale + atol)`` for an
+#: array record:
+#:
+#: * ``local_lift``: measured 0.5556 (``spanwise[1]`` of
+#:   ``llt_flapped_fin_stall`` at 14 deg); floor 1.0 accepts 2.0, a margin of
+#:   3.6 times;
+#: * ``gamma``: measured 0.01512 (same angle); floor 0.03 accepts 0.06, a
+#:   margin of 4.0 times;
+#: * ``alpha_eff`` and ``alpha_i``: measured 3.445e-3 (``spanwise[1]`` of
+#:   ``vlm_polar_dict`` at 9 deg); floor 0.007 accepts 0.014, a margin of
+#:   4.1 times;
+#: * ``Cl`` and ``Cl_freestream``: measured 1.549e-3
+#:   (``llt_flapped_fin_stall`` at 14 deg); floor 0.003 accepts 0.006, a
+#:   margin of 3.9 times;
+#: * ``Cd_i``: measured 7.562e-8 (``llt_flapped_fin_stall`` at 14 deg);
+#:   floor 1.5e-7 accepts 3.0e-7, a margin of 4.0 times.
+#:
+#: Other array fields use ``PORTABLE_ATOL`` (the round-off of a zero array).
+STALL_ARRAY_FLOORS = {
+    "local_lift": 1.0,
+    "gamma": 0.03,
+    "alpha_eff": 0.007,
+    "alpha_i": 0.007,
+    "Cl": 0.003,
+    "Cl_freestream": 0.003,
+    "Cd_i": 1.5e-7,
+}
+
+#: Measured largest changes on the emulated older host at 1, 2, 4 and 12 BLAS
+#: threads against the pinned record (the four thread counts gave the same
+#: records). The relative changes are the largest absolute difference of the
+#: summary entries of a record divided by the sum of absolute values of the
+#: expected array, or by the expected scalar; the absolute changes are in the
+#: units of the record entries. ``_MEASURED_TOTAL_ATOL_SPREAD`` is the
+#: exception: it is the largest change of the lateral totals on the CI runners,
+#: which is larger than the change on the emulated host (7.905e-6, ``totals.CY``
+#: of ``llt_flapped_fin_stall`` at 14 deg).
+#: ``test_stall_bounds_come_from_the_measured_spread`` checks that each bound
+#: keeps a margin of 3 to 5 times these values.
+_MEASURED_TOTAL_SPREAD = 2.118e-3      # totals.CDp, vlm_polar_dict at 9 deg
+_MEASURED_ARRAY_SPREAD = 4.535e-3      # spanwise[0].Cd_profile, vlm_polar_dict at 9 deg
+_MEASURED_TOTAL_ATOL_SPREAD = 2.2e-5  # lateral totals, CI runners; emulated host 7.905e-6
+_MEASURED_ARRAY_FLOOR_SPREAD = {
+    "local_lift": 0.5556,       # spanwise[1], llt_flapped_fin_stall at 14 deg
+    "gamma": 0.01512,           # spanwise[1], llt_flapped_fin_stall at 14 deg
+    "alpha_eff": 3.445e-3,      # spanwise[1], vlm_polar_dict at 9 deg
+    "alpha_i": 3.445e-3,        # spanwise[1], vlm_polar_dict at 9 deg
+    "Cl": 1.549e-3,             # spanwise[1], llt_flapped_fin_stall at 14 deg
+    "Cl_freestream": 1.549e-3,  # spanwise[1], llt_flapped_fin_stall at 14 deg
+    "Cd_i": 7.562e-8,           # spanwise[1], llt_flapped_fin_stall at 14 deg
+}
 
 #: Prefix of the record keys that hold the totals of a result.
 _TOTALS_PREFIX = "totals."
@@ -100,26 +174,77 @@ _TOTALS_PREFIX = "totals."
 #: 1e-12 beside circulations of 1e2.
 PORTABLE_ATOL = 1e-9
 
+#: Record keys of the flags that classify an angle of a workload in SENSITIVE.
+_STALL_PROXIMITY = "totals.trust.factors.stall_proximity"
+_POST_STALL_BRANCH = "totals.trust.factors.post_stall_branch"
+_NON_UNIQUE = "details.non_unique"
+
+#: Record keys whose values are the same at a near- or post-stall angle on
+#: another platform (the behaviour of the solve). A change of the iteration
+#: path can change the iteration counts and the residual histories, but the
+#: converged flag, the branch and post-stall flags and the trust rating stay.
+_STALL_BEHAVIOUR_KEYS = frozenset({
+    "converged",
+    "branches",
+    _POST_STALL_BRANCH,
+    _NON_UNIQUE,
+    "details.post_stall",
+    "details.post_stall_strips",
+    "details.branch_change",
+    "details.strip_flags",
+    "details.strip_spike",
+    "details.recovery_stall_tags",
+    "totals.trust.rating",
+    "branch1.converged",
+    "branch1.details.non_unique",
+    "branch1.details.post_stall",
+    "branch1.details.post_stall_strips",
+    "branch1.details.branch_change",
+    "branch1.details.strip_flags",
+    "branch1.details.strip_spike",
+    "branch1.details.recovery_stall_tags",
+    "branch1.totals.trust.rating",
+})
+
 #: Platform key of the pinned file, or None when the file has no key.
 _RECORDED_PLATFORM = json.loads(PIN_FILE.read_text(encoding="utf-8")).get("platform")
+
+
+def _near_or_past_stall(row: dict) -> bool:
+    """Return True when the recorded flags mark an angle near or past stall.
+
+    Parameters
+    ----------
+    row : dict
+        Record keys and values of one pinned result.
+
+    Returns
+    -------
+    bool
+        True when the trust factor ``stall_proximity`` is positive (the peak
+        section lift approaches or passes the polar stall lift), when the
+        trust factor ``post_stall_branch`` is positive (a post-stall solve
+        has more than one converged branch), or when the flag ``non_unique``
+        is True (more than one root). An attached angle has all three flags
+        zero or False.
+    """
+    return (float(row.get(_STALL_PROXIMITY, 0.0)) > 0.0
+            or float(row.get(_POST_STALL_BRANCH, 0.0)) > 0.0
+            or bool(row.get(_NON_UNIQUE, False)))
 
 
 def _portable_limits(name: str) -> tuple[float, float, bool]:
     """Return (relative tolerance, absolute floor, loose discrete values) for workload *name*.
 
     On the recording platform the limits are ``PIN_RTOL``, ``PIN_ATOL`` and
-    exact flags, counts and texts. On another platform the numbers of a
-    well-conditioned workload keep ``PIN_RTOL`` with the floor
-    ``PORTABLE_ATOL``. A workload in ``SENSITIVE`` gets the limits of its
-    totals (``SENSITIVE_TOTALS_RTOL``, ``SENSITIVE_TOTALS_ATOL``); its
-    integers and booleans are not compared, and its texts are compared with
-    the digits masked (the iteration counts in the notes change). See
-    ``_compare_workload`` for the entries that it does not compare.
+    exact flags, counts and texts. On another platform an attached angle of
+    any workload keeps ``PIN_RTOL`` with the floor ``PORTABLE_ATOL``. The
+    near- and post-stall angles of a workload in ``SENSITIVE`` use the
+    separate bounds of ``_compare_stalled_row``; *name* is kept for the
+    callers of the limits.
     """
     if on_recording_platform(_RECORDED_PLATFORM):
         return PIN_RTOL, PIN_ATOL, False
-    if name in SENSITIVE:
-        return SENSITIVE_TOTALS_RTOL, SENSITIVE_TOTALS_ATOL, True
     return PIN_RTOL, PORTABLE_ATOL, False
 
 
@@ -128,31 +253,84 @@ def _is_number_record(value) -> bool:
     return isinstance(value, float) or (isinstance(value, dict) and "f" in value)
 
 
+def _without_branch_prefix(key: str) -> str:
+    """Return *key* without a ``branchN.`` prefix."""
+    head, dot, rest = key.partition(".")
+    if dot and head.startswith("branch") and head[6:].isdigit():
+        return rest
+    return key
+
+
+def _is_load_key(key: str) -> bool:
+    """Return True for a load key: a total or a spanwise array, also of a branch."""
+    rest = _without_branch_prefix(key)
+    return rest.startswith(_TOTALS_PREFIX) or rest.startswith("spanwise")
+
+
+def _compare_stalled_row(got_row: list, want_row: list, keys: list, path: str) -> None:
+    """Compare one near- or post-stall angle on another platform.
+
+    A key in ``_STALL_BEHAVIOUR_KEYS`` must have the same value and type.
+    A load number (a total or a spanwise array, also of a branch) is compared
+    with ``STALL_LOAD_RTOL``, ``STALL_TOTALS_ATOL`` for a scalar total and
+    ``STALL_ARRAY_FLOORS`` for a spanwise array. A number that is not a load
+    (details, histories) is only checked for its kind. Other entries (texts,
+    other counts and flags) keep the loose limits: exact wording with the
+    digits masked, and the same type and size.
+    """
+    loose = (PIN_RTOL, PORTABLE_ATOL, True)
+    for key, got, want in zip(keys, got_row, want_row):
+        entry = f"{path}.{key}"
+        if key in _STALL_BEHAVIOUR_KEYS:
+            assert type(got) is type(want) and got == want, f"{entry}: {got!r} != {want!r}"
+            continue
+        if _is_number_record(want):
+            if not _is_load_key(key):
+                assert _is_number_record(got) and isinstance(got, float) == isinstance(want, float), entry
+                continue
+            if isinstance(want, float):
+                _compare(got, want, entry, (STALL_LOAD_RTOL, STALL_TOTALS_ATOL, False))
+            else:
+                field = key.rsplit(".", 1)[-1]
+                atol = STALL_ARRAY_FLOORS.get(field, PORTABLE_ATOL)
+                _compare(got, want, entry, (STALL_LOAD_RTOL, atol, False))
+            continue
+        _compare(got, want, entry, loose)
+
+
 def _compare_workload(actual: dict, expected: dict, name: str) -> None:
     """Compare the records of workload *name* with the limits of the platform.
 
-    On the recording platform, and for a well-conditioned workload, every
-    entry is compared with ``_portable_limits``. For a workload in
-    ``SENSITIVE`` on another platform, the keys, the number of results and
-    the kind of every entry must be the same; the totals have the limits of
-    ``_portable_limits``; the texts are compared with the digits masked; the
-    other numbers (arrays, details, histories) are not compared (see
-    ``SENSITIVE`` for the measured spread).
+    On the recording platform every entry of every workload is compared with
+    ``_portable_limits`` (``PIN_RTOL``, ``PIN_ATOL`` and exact flags, counts
+    and texts). On another platform a workload not in ``SENSITIVE`` uses the
+    portable limits (``PIN_RTOL``, ``PORTABLE_ATOL`` and exact flags, counts
+    and texts).
+
+    For a workload in ``SENSITIVE`` on another platform the keys and the
+    number of results must be the same. Each angle is classified from its
+    recorded flags (``_near_or_past_stall``):
+
+    * An attached angle is compared entry by entry with the portable limits:
+      totals, arrays and details, and exact flags, counts and texts.
+    * A near- or post-stall angle is compared with ``_compare_stalled_row``:
+      the behaviour flags and the trust rating are equal, the loads are
+      within the measured bounds, and the other numbers keep their kind.
     """
+    recording = on_recording_platform(_RECORDED_PLATFORM)
     limits = _portable_limits(name)
-    if not (limits[2] and name in SENSITIVE):
+    if recording or name not in SENSITIVE:
         _compare(actual, expected, name, limits)
         return
     assert actual["keys"] == expected["keys"], f"{name}: keys"
     assert len(actual["rows"]) == len(expected["rows"]), f"{name}: number of results"
+    keys = expected["keys"]
     for i, (got_row, want_row) in enumerate(zip(actual["rows"], expected["rows"])):
         assert len(got_row) == len(want_row), f"{name}.rows[{i}]: length"
-        for key, got, want in zip(expected["keys"], got_row, want_row):
-            path = f"{name}.rows[{i}].{key}"
-            if _is_number_record(want) and not key.startswith(_TOTALS_PREFIX):
-                assert _is_number_record(got) and isinstance(got, float) == isinstance(want, float), path
-                continue
-            _compare(got, want, path, limits)
+        if _near_or_past_stall(dict(zip(keys, want_row))):
+            _compare_stalled_row(got_row, want_row, keys, f"{name}.rows[{i}]")
+        else:
+            _compare(got_row, want_row, f"{name}.rows[{i}]", limits)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -481,9 +659,11 @@ def test_results_match_the_pinned_results(pinned, name):
 
     On the recording platform the flags, counts and texts are exact and the
     numbers have ``PIN_RTOL``. On another platform the numbers have the limits
-    of ``_portable_limits``; the three workloads of ``SENSITIVE`` near a stall
-    border are checked by their structure, texts and totals only, because
-    their state depends on the last bits (see ``_compare_workload``).
+    of ``_portable_limits``. In the three workloads of ``SENSITIVE`` each angle
+    is split by its recorded stall flags: an attached angle keeps the portable
+    limits on totals, arrays and details, and a near- or post-stall angle is
+    checked by its behaviour and load bounds, because its state depends on the
+    last bits (see ``_compare_workload`` and ``_compare_stalled_row``).
     """
     _compare_workload(_columns(_records(_solve(name))), pinned[name], name)
 
@@ -494,34 +674,117 @@ def _f(total, total_abs=None):
 
 
 def _sensitive_record(cdp=0.01769647152673619, cy=-8.655942130998702e-09, fin_gamma=1.4936e-04,
-                      history=33, note="converged in 39 iterations across all passes"):
-    """Return a small record in the form of ``_columns`` with values of ``vlm_polar_dict`` at 9 deg."""
-    keys = ["spanwise[1].gamma", "totals.CDp", "totals.CY", "residual_history", "converged", "note"]
-    row = [_f(fin_gamma, abs(fin_gamma) * 1.2), cdp, cy, {"f": [history, 0, 2.077, 2.077, 3.1]}, True, note]
+                      wing_cdp=0.30, fin_lift=0.003, history=33, delta=0.4, iterations=32,
+                      converged=False, branches=0, rating="UNRELIABLE", post_stall_branch=0.0,
+                      non_unique=False, post_stall=True, post_stall_strips="01", strip_flags=None,
+                      note="converged in 39 iterations across all passes"):
+    """Return a small near-stall record in the form of ``_columns`` with values of ``vlm_polar_dict`` at 9 deg."""
+    keys = ["spanwise[0].Cd_profile", "spanwise[1].gamma", "spanwise[1].local_lift",
+            "totals.CDp", "totals.CY", "residual_history", "details.delta", "iterations",
+            "converged", "branches", "note", _STALL_PROXIMITY, _POST_STALL_BRANCH, _NON_UNIQUE,
+            "details.post_stall", "details.post_stall_strips", "details.strip_flags", "totals.trust.rating"]
+    flags = {"s": [["attached", 1], ["post-stall, non-unique", 1]]} if strip_flags is None else strip_flags
+    row = [_f(wing_cdp, 0.34298375907233764), _f(fin_gamma, abs(fin_gamma) * 1.2),
+           _f(fin_lift, 0.006611454679872876), cdp, cy, {"f": [history, 0, 2.077, 2.077, 3.1]},
+           _f(delta, abs(delta) * 1.1), iterations, converged, branches, note,
+           0.5, post_stall_branch, non_unique, post_stall, {"b": post_stall_strips},
+           flags, rating]
     return {"keys": keys, "rows": [row]}
 
 
-def test_portable_limits_accept_the_platform_spread_and_refuse_a_real_change(monkeypatch):
-    """On another platform, the limits accept the measured spread and refuse a changed result.
+def _attached_record(total=0.6239007836909541, gamma=10.0, delta=0.4, stall_proximity=0.0,
+                     post_stall_branch=0.0, non_unique=False, converged=True,
+                     note="converged in 12 iterations across all passes"):
+    """Return a small attached record in the form of ``_columns``."""
+    keys = ["totals.CL", "spanwise[0].gamma", "details.delta", "converged", "note",
+            _STALL_PROXIMITY, _POST_STALL_BRANCH, _NON_UNIQUE]
+    row = [total, _f(gamma, abs(gamma) * 1.2), _f(delta, abs(delta) * 1.1), converged, note,
+           stall_proximity, post_stall_branch, non_unique]
+    return {"keys": keys, "rows": [row]}
 
-    The spread values are the ones of ``SENSITIVE``: on the CI runners and on
-    an emulated older CPU the fin circulation (zero by symmetry) changes sign,
-    the lateral totals reach 2.2e-5, the residual history changes length and
-    CDp moves by 0.21 %. A change of a total by 5 %, a changed key, a missing
-    result and a changed note text must fail.
+
+def test_sensitive_angles_are_classified_from_the_recorded_flags(pinned):
+    """The recorded flags split the angles of the three sensitive workloads into attached and stalled."""
+    expected = {"vlm_polar_dict": [False, True],
+                "llt_flapped_fin_stall": [False, True, True],
+                "llt_post_stall_sweep": [True] * 16}
+    for name, kinds in expected.items():
+        keys = pinned[name]["keys"]
+        rows = [dict(zip(keys, row)) for row in pinned[name]["rows"]]
+        assert [_near_or_past_stall(row) for row in rows] == kinds
+        for row, near in zip(rows, kinds):
+            flags = (row[_STALL_PROXIMITY], row[_POST_STALL_BRANCH], row[_NON_UNIQUE])
+            assert (float(flags[0]) > 0.0 or float(flags[1]) > 0.0 or bool(flags[2])) is near
+
+
+def test_attached_angles_use_the_strict_portable_limits(monkeypatch):
+    """On another platform an attached angle is compared at 1e-9 on totals, arrays and details.
+
+    A change smaller than the old 2 % totals bound (1 % on the total, the array
+    or the detail) must fail. A changed flag, count or digit in a text must
+    also fail.
+    """
+    monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", {"platform": "other"})
+    pinned = _attached_record()
+    _compare_workload(pinned, pinned, "vlm_polar_dict")
+    for change in (_attached_record(total=0.6239007836909541 * 1.01),
+                   _attached_record(gamma=10.0 * 1.000001),
+                   _attached_record(delta=0.4 * 1.01)):
+        with pytest.raises(AssertionError):
+            _compare_workload(change, pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):
+        _compare_workload(_attached_record(non_unique=True), pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):
+        _compare_workload(_attached_record(converged=False), pinned, "vlm_polar_dict")
+    with pytest.raises(AssertionError):
+        _compare_workload(_attached_record(note="converged in 13 iterations across all passes"),
+                          pinned, "vlm_polar_dict")
+
+
+def test_stall_limits_accept_the_measured_spread_and_refuse_a_real_change(monkeypatch):
+    """On another platform, a near-stall angle accepts the measured spread and refuses a real change.
+
+    The spread sample changes the total CDp by 0.21 %, the lateral total CY
+    to the CI value 2.2e-5, a wing load array by 0.44 %, a fin local lift by
+    the measured 0.56 of its summary, the fin circulation sign, the residual
+    history length, the iteration count, the digits of the note and the
+    decambering detail. All must pass. A change above a bound (1.6 % on a
+    total, 2.6 % on a wing array, a fin local lift above its floor), a
+    changed behaviour flag, a changed trust rating, a changed key, a missing
+    result, a changed note wording and an array that became a scalar must
+    fail.
     """
     monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", {"platform": "other"})
     pinned = _sensitive_record()
-    spread = _sensitive_record(cdp=0.01773395110356609, cy=2.2e-5, fin_gamma=-3.5688e-04, history=34)
+    spread = _sensitive_record(cdp=0.01773395110356609, cy=2.2e-5, fin_gamma=-3.5688e-04,
+                               wing_cdp=0.30 + 0.001, fin_lift=0.003 + 0.37, history=34,
+                               delta=0.4 * 1.022, iterations=33,
+                               note="converged in 44 iterations across all passes")
     _compare_workload(spread, pinned, "vlm_polar_dict")
-    with pytest.raises(AssertionError):    # the well-conditioned limits refuse that spread
+    with pytest.raises(AssertionError):    # the attached limits refuse that spread
         _compare_workload(spread, pinned, "vlm_linear_single")
-    with pytest.raises(AssertionError):    # a changed total fails also for a workload of SENSITIVE
-        _compare_workload(_sensitive_record(cdp=0.01769647152673619 * 1.05), pinned, "vlm_polar_dict")
-    with pytest.raises(AssertionError):    # a lateral total far above the measured spread fails
-        _compare_workload(_sensitive_record(cy=1e-3), pinned, "vlm_polar_dict")
+    # Load changes above the measured bounds fail (1.6 % is above the 1 % relative bound plus
+    # the 9e-5 absolute floor of the totals).
+    for change in (_sensitive_record(cdp=0.01769647152673619 * 1.016),
+                   _sensitive_record(cdp=0.01769647152673619 * 1.05),
+                   _sensitive_record(cy=1e-3),
+                   _sensitive_record(wing_cdp=0.30 + 0.006),
+                   _sensitive_record(fin_lift=0.003 + 2.0)):
+        with pytest.raises(AssertionError):
+            _compare_workload(change, pinned, "vlm_polar_dict")
+    # A changed converged flag, branch or post-stall flag, or trust rating fails.
+    for change in (_sensitive_record(converged=True),
+                   _sensitive_record(branches=1),
+                   _sensitive_record(non_unique=True),
+                   _sensitive_record(post_stall_branch=0.35),
+                   _sensitive_record(post_stall=False),
+                   _sensitive_record(post_stall_strips="10"),
+                   _sensitive_record(strip_flags={"s": [["attached", 2]]}),
+                   _sensitive_record(rating="LOW")):
+        with pytest.raises(AssertionError):
+            _compare_workload(change, pinned, "vlm_polar_dict")
     renamed = _sensitive_record()
-    renamed["keys"][1] = "totals.CDp_new"
+    renamed["keys"][3] = "totals.CDp_new"
     with pytest.raises(AssertionError):
         _compare_workload(renamed, pinned, "vlm_polar_dict")
     with pytest.raises(AssertionError):
@@ -533,23 +796,88 @@ def test_portable_limits_accept_the_platform_spread_and_refuse_a_real_change(mon
         changed_kind = _sensitive_record()
         changed_kind["rows"][0][0] = 0.0
         _compare_workload(changed_kind, pinned, "vlm_polar_dict")
-    # Integers, booleans and the digits of the texts are loose only for a workload of SENSITIVE.
-    note = "converged in 39 iterations across all passes"
-    _compare(note, note.replace("39", "44"), "note", _portable_limits("llt_post_stall_sweep"))
-    _compare(3, 4, "count", _portable_limits("llt_post_stall_sweep"))
+
+
+def test_stall_bounds_come_from_the_measured_spread():
+    """Each near- or post-stall bound keeps a margin of 3 to 5 times the measured spread.
+
+    The measured values ``_MEASURED_TOTAL_SPREAD``, ``_MEASURED_ARRAY_SPREAD``
+    and ``_MEASURED_ARRAY_FLOOR_SPREAD`` come from the emulated older host at
+    1, 2, 4 and 12 BLAS threads. ``_MEASURED_TOTAL_ATOL_SPREAD`` is the CI
+    spread of the lateral totals.
+    For the absolute floor of the totals the old bound recorded a larger CI
+    spread of 2.2e-5 for the same lateral totals (Linux and Windows runners;
+    the emulated host measured 7.905e-6). The larger spread sets the bound:
+    3 times 2.2e-5 is 6.6e-5 and 5 times 2.2e-5 is 1.1e-4. The floor
+    ``STALL_TOTALS_ATOL`` = 9.0e-5 gives 9.0e-5 / 2.2e-5 = 4.09 times the
+    CI spread and 9.0e-5 / 7.905e-6 = 11.4 times the emulated spread, so
+    the margin over the measured spread is inside the 3 to 5 times band.
+    ``_compare`` accepts ``rtol * scale + atol`` for a scalar and
+    ``2 * (rtol * scale + atol)`` for an array record. The CI runners should
+    confirm these bounds.
+    """
+    ci_totals_spread = 2.2e-5
+    emulated_totals_spread = 7.905e-6
+    assert _MEASURED_TOTAL_ATOL_SPREAD == ci_totals_spread
+    assert 3.0 <= STALL_TOTALS_ATOL / ci_totals_spread <= 5.0
+    assert 3.0 <= STALL_TOTALS_ATOL / emulated_totals_spread
+    assert 3.0 <= STALL_LOAD_RTOL / _MEASURED_TOTAL_SPREAD <= 5.0
+    assert 3.0 <= 2.0 * STALL_LOAD_RTOL / _MEASURED_ARRAY_SPREAD <= 5.0
+    assert 3.0 <= STALL_TOTALS_ATOL / _MEASURED_TOTAL_ATOL_SPREAD <= 5.0
+    assert set(STALL_ARRAY_FLOORS) == set(_MEASURED_ARRAY_FLOOR_SPREAD)
+    for field, measured in _MEASURED_ARRAY_FLOOR_SPREAD.items():
+        assert 3.0 <= 2.0 * STALL_ARRAY_FLOORS[field] / measured <= 5.0, field
+    # No bound is wider than the previous totals limits (2e-2 and 1e-4).
+    assert STALL_LOAD_RTOL <= 2e-2 and STALL_TOTALS_ATOL <= 1e-4
+    # The measured spread passes; a change above the bound fails.
+    scalar = 0.01769647152673619
+    limits = (STALL_LOAD_RTOL, STALL_TOTALS_ATOL, False)
+    _compare(scalar * (1.0 + _MEASURED_TOTAL_SPREAD), scalar, "total", limits)
     with pytest.raises(AssertionError):
-        _compare(note, note.replace("39", "44"), "note", _portable_limits("vlm_linear_single"))
+        _compare(scalar + 1.05 * (STALL_LOAD_RTOL * scalar + STALL_TOTALS_ATOL), scalar, "total", limits)
+    abs_sum = 0.34298375907233764
+    wing = {"f": [4, 0, 0.30, abs_sum, 0.45]}
+    delta = _MEASURED_ARRAY_SPREAD * abs_sum / 1.5
+    spread_wing = {"f": [4, 0, 0.30 + delta, abs_sum, 0.45 + 1.5 * delta]}
+    _compare(spread_wing, wing, "wing", (STALL_LOAD_RTOL, PORTABLE_ATOL, False))
+    over = (2.0 * STALL_LOAD_RTOL * abs_sum + 0.001) / 1.5
+    over_wing = {"f": [4, 0, 0.30 + over, abs_sum, 0.45 + 1.5 * over]}
     with pytest.raises(AssertionError):
-        _compare(note, "did not converge in 44 iterations across all passes", "note",
-                 _portable_limits("llt_post_stall_sweep"))
+        _compare(over_wing, wing, "wing", (STALL_LOAD_RTOL, PORTABLE_ATOL, False))
+    # A mutation of a bound (for example STALL_LOAD_RTOL to 2e-2) gives a
+    # margin outside the 3 to 5 times band and fails the assertions above.
 
 
 def test_recording_platform_keeps_the_exact_limits(monkeypatch):
-    """On the recording platform, the flags and counts are exact and the numbers have PIN_RTOL."""
+    """On the recording platform, the flags and counts are exact and the numbers have PIN_RTOL.
+
+    The sensitive workloads take the whole-record exact path on the recording
+    platform: a changed iteration count, residual-history length, note or
+    number fails there, while the same change passes the near-stall path off
+    the recording platform.
+    """
+    from parity_platform import on_recording_platform as real_on_recording_platform
+
+    monkeypatch.setattr("test_v1_speed_parity.on_recording_platform", real_on_recording_platform)
     monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", platform_key())
     assert _portable_limits("llt_post_stall_sweep") == (PIN_RTOL, PIN_ATOL, False)
+    assert _portable_limits("vlm_linear_single") == (PIN_RTOL, PIN_ATOL, False)
     with pytest.raises(AssertionError):
         _compare(3, 4, "count", _portable_limits("llt_post_stall_sweep"))
+    pinned = _sensitive_record()
+    _compare_workload(pinned, pinned, "vlm_polar_dict")
+    for change in (_sensitive_record(note="converged in 44 iterations across all passes"),
+                   _sensitive_record(history=34),
+                   _sensitive_record(iterations=33),
+                   _sensitive_record(cdp=0.01769647152673619 * (1.0 + 1e-6)),
+                   _sensitive_record(converged=True),
+                   _sensitive_record(rating="LOW")):
+        with pytest.raises(AssertionError):
+            _compare_workload(change, pinned, "vlm_polar_dict")
+    monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", {"platform": "other"})
+    spread = _sensitive_record(note="converged in 44 iterations across all passes",
+                               history=34, iterations=33)
+    _compare_workload(spread, pinned, "vlm_polar_dict")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

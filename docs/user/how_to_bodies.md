@@ -27,8 +27,10 @@ body = SlenderBody(
 aircraft = vt.Aircraft(surfaces=[wing, tail], bodies=[body],
                        ref_point=[0.5, 0.0, 0.0])
 result = vt.analyze(aircraft, alpha_deg=4.0, solver="vlm")
-for part, load in zip(aircraft.bodies, result.details["body_loads"]):
-    print(part.name, load.CL, load.CY, load.Cm, load.Cn)
+for part, alone, field in zip(aircraft.bodies, result.details["body_loads"],
+                              result.details["body_induced_loads"]):
+    print(part.name, alone.CL, alone.CY, alone.Cm, alone.Cn)
+    print(part.name, field.CL, field.Cm)
 print(result.totals.Cm, result.totals.trust.warnings)
 print(result.details["notes"])
 ```
@@ -67,15 +69,45 @@ with the body is stable. A coarse mesh can give the wrong sign.
 
 ## Read the loads
 
-Each `BodyLoads` entry gives the direct contribution in input order.
-Its `force` [N] and `moment` [N m] use geometry axes. The moment is about
-the solver reference point. The coefficients use the same axes and
-reference values as the totals. Positive `Cm` is nose up. Positive `Cn`
-is nose right. In free air a closed, straight body in uniform flow can have a moment
-with zero net lift and side force. A finite base can give both forces.
-The change in tail lift appears in the surface results.
-The solver uses the Munk moment with Multhopp's elliptic-section weighting,
-without the wing-induced upwash and downwash on the body.
+The totals contain two loads of each body. `result.details` has both, in
+input order:
+
+- `body_loads`: the body alone in the stream, with its ground image in
+  ground effect. The solver uses the Munk moment with Multhopp's
+  elliptic-section weighting and the finite-length factor of the body
+  fineness. In free air a closed, straight body in uniform flow can have a
+  moment with zero net lift and side force. A finite base can give both
+  forces.
+- `body_induced_loads`: the load of the body in the field of the lifting
+  surfaces. The upwash ahead of the wing and the downwash behind it change
+  the incidence of the nose and of the tail, and the pressure field of the
+  wing acts on the volume of the body. A surface that crosses the body
+  changes only `Cm`: its strips in the body already carry the lift of the
+  body. A surface that clears the body, such as a T-tail or a wing above the
+  body, also gives a force along the lift direction. This force is a part of
+  `CL`, and it is negative for a surface with positive lift above or below
+  the body. A fin or a pylon that holds the surface and passes through the
+  body does not change this.
+
+Each entry is a `BodyLoads` record. Its `force` [N] and `moment` [N m] use
+geometry axes. The moment is about the solver reference point. The
+coefficients use the same axes and reference values as the totals. Positive
+`Cm` is nose up. Positive `Cn` is nose right. The change in tail lift
+appears in the surface results.
+
+The load in the field of the surfaces is always on. It changes the neutral
+point, the trim and all derivatives of `Cm`, because all of them use the
+totals. `python examples/16_wing_body.py` prints both loads of a fuselage
+with a wing and a tail:
+
+:::{include} ../_measured.inc
+:start-after: <!-- wing-body-example:start -->
+:end-before: <!-- wing-body-example:end -->
+:::
+
+The [theory page](../theory/bodies.md#load-of-the-body-in-the-field-of-the-surfaces)
+gives the model and its comparison with a panel model of the wing-body
+junction.
 
 Use `analyze_sweep` for several angles. With `solve_batch`, first call
 the solver's `build` method with the aircraft. It takes a copy of the
@@ -108,8 +140,10 @@ case in `is_strike` and keeps the other cases. The lifting-line
 clearance limit also uses the smallest gap.
 
 The direct body load includes suction toward the ground and the
-change in moment. An exposed tail also receives the reflected body
-wash. Use `isolated_loads` only for the free-air contribution.
+change in moment. The load in the field of the surfaces includes the
+images of all vortices. An exposed tail also receives the reflected body
+wash. Use `isolated_loads` only for the free-air contribution of the body
+alone.
 The [image model](../theory/bodies.md#slender-bodies-above-a-plane)
 uses one reflection. It cannot resolve flow in a narrow gap. Check
 clearance and mesh convergence before you use the result.
@@ -130,28 +164,62 @@ including when it checks the final surface mesh.
 
 - Use small angles and slender bodies. Check the warnings for body
   fineness and the ratio of radius to wing semi-span.
+- The load in the field of the surfaces was compared with a panel model for
+  a limited range of layouts. `result.totals.trust.warnings` gives this
+  range, the error to expect, and each value of your case that is outside
+  it, such as a low aspect ratio of the wing
+  (see the [trust page](../theory/trust_score.md#slender-bodies-in-the-lattice-solvers)).
+  Near the ground, the moment can be too small for a body that is mostly
+  ahead of the wing.
+- When you move a wing up through the crown of the body, `CL` falls in one
+  step: the strips of a wing in the body carry the lift of the body, but a
+  wing above the body pushes the body down. This step is a part of the
+  model, not an error of the mesh. The
+  [comparison](../theory/bodies.md#comparison-with-a-panel-model-of-the-junction)
+  gives the size of the downward force.
+- The load in the field of the surfaces changes a little, and not steadily,
+  with the number of spanwise panels, because the skin of the body cuts the
+  strips at other places. So `numerical_error_bars` can give no interval for
+  `Cm`.
+- The side force, the rolling moment and the yawing moment of a body do not
+  contain the field of the surfaces.
 - The body is inviscid. The model does not predict afterbody separation,
   apply body wash to the wing or add an induced drag term for the body.
   The tail circulation can change the induced drag. Span efficiency
   `e` uses the lift of the surfaces only, including the effect of wash.
   Compute
   [parasite drag](../theory/parasite_drag.md) separately.
-- Fourier, 3D panel, viscous and unsteady analyses raise `ValidityError`
-  for aircraft with bodies. Agent tools report `invalid_method` for
-  this error.
-- The lattice solvers support bodies on the CPU and GPU in free air.
-  A body case in ground effect runs on the CPU. Check
-  `result.details["dispatch"]` for the selected device and precision.
-  The GPU computes the body loads and wash in double precision with
-  either lattice kernel backend. In `float32` the lattice system is
+- Fourier, viscous and unsteady analyses raise `ValidityError` for aircraft
+  with bodies. Agent tools report `invalid_method` for this error. The 3D
+  panel method accepts bodies alone and bodies clear of every lifting
+  surface and refuses a wing-body junction; see
+  [Slender bodies](how_to_panel3d.md#slender-bodies). That page gives the
+  body mesh count settings (`panel_body_n_rings` and `panel_body_n_circ`),
+  the body trust rules (graded body mesh, blunt end, ground effect and
+  incidence), the potential-flow limits note and the small wing-body gap
+  note.
+- The lattice solvers support bodies on the CPU and GPU in free air and in
+  ground effect. Check `result.details["dispatch"]` for the selected device
+  and precision. The GPU computes the body loads and wash, with their ground
+  image terms, in double precision with either lattice kernel backend.
+  In `float32` the lattice system is
   single precision. A lateral coefficient (`CY`, `Cl` or `Cn`) near a
   cancellation of large panel loads then has that round-off size.
   Compare it with a floor that scales with `CL`, or use `float64`.
 - Use `gradients`, `gradient_vjp` or `check_gradients` for flight inputs
-  and lifting-surface nodes. Keep the body geometry fixed. Check that
+  and lifting-surface nodes, also in ground effect: the adjoint includes
+  the derivatives of the body image terms. The flight inputs work for all
+  outputs. The input `"nodes"` does not work for the outputs that contain
+  the load of a body in the field of the surfaces: `"Cm"`, also `"CL"` if a
+  surface clears a body, and also `"Cl"` with `axes="wind"` in sideslip.
+  These calls raise `GradientScopeError`, and the message names the outputs
+  that work. Use central differences of the solver for the others. Keep the
+  body geometry fixed. Check that
   a small node displacement keeps the same surfaces clear of the body.
   A change in the set of exposed tails can cause a jump in the loads.
   Other gradient input groups raise `GradientScopeError`.
 
 Run `python examples/16_wing_body.py` to compare the same lifting
-surfaces with and without the fuselage.
+surfaces with and without the fuselage. Run
+`python validation/body_field.py` to compare the load in the field of the
+surfaces with the panel model.

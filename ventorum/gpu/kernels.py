@@ -791,29 +791,42 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
     # threads of one warp then have the same unknown j (the same sources: one
     # read for the warp) and consecutive points i (contiguous reads and
     # writes), and the residual kernel reads the matrix contiguously.
-    def make_tensor(MODE: int, images: bool = True):
+    def make_tensor(MODE: int, images: bool = True, fold: bool = False):
         f = (entries if images else free_entries)[MODE]
+        M = wp.array2d if fold else wp.array3d
 
         def tensor(src: Sources, pts: Points, cs: Cases, src_of: wp.array2d(dtype=wp.int32),
-                   fixed_vT: wp.array2d(dtype=vec), store_v: int, out_vT: wp.array3d(dtype=vec),
-                   out_nT: wp.array3d(dtype=T)):
+                   fixed_vT: wp.array2d(dtype=vec), store_v: int, out_vT: M(dtype=vec),
+                   out_nT: M(dtype=T)):
             # Velocity per unit circulation of unknown j at point i (case k), and
             # its component along pts.N[i]. MODE 2 adds the cached fixed part.
+            # With *fold* the arrays are 2-D (K n, n): row k n + j, the same
+            # memory as the 3-D (K, n, n) arrays, with no dimension stride
+            # above 2^31 bytes (Warp's array limit).
             k, j, i = wp.tid()
             acc = f(src, pts, cs, src_of, k, i, j)
             if wp.static(MODE == 2):
                 acc = fixed_vT[j, i] + acc
-            if store_v != 0:
-                out_vT[k, j, i] = acc
-            out_nT[k, j, i] = wp.dot(acc, pts.N[i])
+            if wp.static(fold):
+                if store_v != 0:
+                    out_vT[k * out_nT.shape[1] + j, i] = acc
+                out_nT[k * out_nT.shape[1] + j, i] = wp.dot(acc, pts.N[i])
+            else:
+                if store_v != 0:
+                    out_vT[k, j, i] = acc
+                out_nT[k, j, i] = wp.dot(acc, pts.N[i])
 
-        return wp.kernel(tensor, name=f"tensor_{precision}_{MODE}{suffix[images]}", module=module)
+        name = f"tensor_{precision}_{MODE}{suffix[images]}{'_fold' if fold else ''}"
+        return wp.kernel(tensor, name=name, module=module)
 
-    def make_normal(MODE: int, images: bool = True):
+    def make_normal(MODE: int, images: bool = True, fold: bool = False):
+        M = wp.array2d if fold else wp.array3d
+
         def normal(src: Sources, pts: Points, cs: Cases, src_of: wp.array2d(dtype=wp.int32),
-                   fixed_nT: wp.array2d(dtype=T), out_nT: wp.array3d(dtype=T)):
+                   fixed_nT: wp.array2d(dtype=T), out_nT: M(dtype=T)):
             # Normal-velocity influence of unknown j at point i (case k), source by
             # source (the same sum as `tensor`, projected on pts.N[i] per source).
+            # With *fold* out_nT is 2-D (K n, n), row k n + j (see make_tensor).
             k, j, i = wp.tid()
             n = pts.N[i]
             acc = T(0.0)
@@ -833,9 +846,13 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                         acc = acc - wp.dot(hs_img(src, pts, cs, k, i, s, core2(src, s, pts, i)), n)
             if wp.static(MODE == 2):
                 acc = fixed_nT[j, i] + acc
-            out_nT[k, j, i] = acc
+            if wp.static(fold):
+                out_nT[k * out_nT.shape[1] + j, i] = acc
+            else:
+                out_nT[k, j, i] = acc
 
-        return wp.kernel(normal, name=f"normal_{precision}_{MODE}{suffix[images]}", module=module)
+        name = f"normal_{precision}_{MODE}{suffix[images]}{'_fold' if fold else ''}"
+        return wp.kernel(normal, name=name, module=module)
 
     tensors = {mode: make_tensor(mode) for mode in (0, 1, 2)}
     normals = {mode: make_normal(mode) for mode in (0, 1, 2)}
@@ -868,47 +885,78 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
 
     induced, induced_free = make_induced(True), make_induced(False)
 
-    @wp.kernel(module=module)
-    def wake_table(src: Sources, pts: Points, cs: Cases, rep_panel: wp.array(dtype=wp.int32),
-                   img: int, out: wp.array3d(dtype=T)):
-        # Normal velocity at point i (case k) of the wake legs of wake group w
-        # per unit circulation (out[k, w, i]; img = 1: the ground image legs).
-        # The panels of a wake group (one strip, one core radius) share their
-        # wake legs, so the matrix needs them once per group, not per panel.
-        k, w, i = wp.tid()
-        s = rep_panel[w]
-        v = vec()
-        if img == 0:
-            v = hs_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
-        else:
-            v = hs_img_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
-        out[k, w, i] = wp.dot(v, pts.N[i])
+    def make_wake_table(fold: bool = False):
+        M = wp.array2d if fold else wp.array3d
 
-    def make_normal_from_table(images: bool):
+        def wake_table(src: Sources, pts: Points, cs: Cases, rep_panel: wp.array(dtype=wp.int32),
+                       img: int, out: M(dtype=T)):
+            # Normal velocity at point i (case k) of the wake legs of wake group w
+            # per unit circulation (out[k, w, i]; img = 1: the ground image legs).
+            # The panels of a wake group (one strip, one core radius) share their
+            # wake legs, so the matrix needs them once per group, not per panel.
+            # With *fold* out is 2-D (K nw, n), row k nw + w.
+            k, w, i = wp.tid()
+            s = rep_panel[w]
+            v = vec()
+            if img == 0:
+                v = hs_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
+            else:
+                v = hs_img_wake(src, pts, cs, k, i, s, core2(src, s, pts, i))
+            if wp.static(fold):
+                # The table has nw rows per case (one per wake group, the
+                # length of rep_panel), not n: case k starts at row k nw.
+                out[k * rep_panel.shape[0] + w, i] = wp.dot(v, pts.N[i])
+            else:
+                out[k, w, i] = wp.dot(v, pts.N[i])
+
+        name = f"wake_table_{precision}{'_fold' if fold else ''}"
+        return wp.kernel(wake_table, name=name, module=module)
+
+    def make_normal_from_table(images: bool, fold: bool = False):
+        M = wp.array2d if fold else wp.array3d
+
         def normal_from_table(src: Sources, pts: Points, cs: Cases, src_of: wp.array2d(dtype=wp.int32),
                               wgroup: wp.array(dtype=wp.int32), fixed_nT: wp.array2d(dtype=T),
-                              table: wp.array3d(dtype=T), table_img: wp.array3d(dtype=T),
-                              out_nT: wp.array3d(dtype=T)):
+                              table: M(dtype=T), table_img: M(dtype=T),
+                              out_nT: M(dtype=T)):
             # The influence matrix of mode 2 (transposed, out_nT[k, j, i]): the
             # cached fixed legs, the wake legs from the wake table, and the ground
             # images (their bound vortices and chordwise legs per panel, their wake
-            # legs from the image wake table).
+            # legs from the image wake table). With *fold* the matrices are 2-D
+            # (K n, n), row k n + j (the wake table: (K nw, n), row k nw + w).
             k, j, i = wp.tid()
             acc = T(0.0)
-            for q in range(src_of.shape[1]):
-                acc = acc + table[k, wgroup[src_of[j, q]], i]
-            if wp.static(images):
-                if cs.n_img != 0:
-                    n = pts.N[i]
-                    for q in range(src_of.shape[1]):
-                        s = src_of[j, q]
-                        acc = acc - (wp.dot(hs_img_fixed(src, pts, cs, k, i, s, core2(src, s, pts, i)), n)
-                                     + table_img[k, wgroup[s], i])
-            out_nT[k, j, i] = fixed_nT[j, i] + acc
+            if wp.static(fold):
+                # out_nT has n rows per case (it is square per case), the
+                # tables have nw rows per case: case k starts at row k nw.
+                nw = table.shape[0] // (out_nT.shape[0] // out_nT.shape[1])
+                for q in range(src_of.shape[1]):
+                    acc = acc + table[k * nw + wgroup[src_of[j, q]], i]
+                if wp.static(images):
+                    if cs.n_img != 0:
+                        n = pts.N[i]
+                        for q in range(src_of.shape[1]):
+                            s = src_of[j, q]
+                            acc = acc - (wp.dot(hs_img_fixed(src, pts, cs, k, i, s, core2(src, s, pts, i)), n)
+                                         + table_img[k * nw + wgroup[s], i])
+                out_nT[k * out_nT.shape[1] + j, i] = fixed_nT[j, i] + acc
+            else:
+                for q in range(src_of.shape[1]):
+                    acc = acc + table[k, wgroup[src_of[j, q]], i]
+                if wp.static(images):
+                    if cs.n_img != 0:
+                        n = pts.N[i]
+                        for q in range(src_of.shape[1]):
+                            s = src_of[j, q]
+                            acc = acc - (wp.dot(hs_img_fixed(src, pts, cs, k, i, s, core2(src, s, pts, i)), n)
+                                         + table_img[k, wgroup[s], i])
+                out_nT[k, j, i] = fixed_nT[j, i] + acc
 
-        return wp.kernel(normal_from_table, name=f"normal_from_table_{precision}{suffix[images]}", module=module)
+        name = f"normal_from_table_{precision}{suffix[images]}{'_fold' if fold else ''}"
+        return wp.kernel(normal_from_table, name=name, module=module)
 
     normal_from_table, normal_from_table_free = make_normal_from_table(True), make_normal_from_table(False)
+    wake_table = make_wake_table()
 
     @wp.kernel(module=module)
     def fixed_points(src: Sources, pts: Points, cs: Cases, cols: wp.array2d(dtype=wp.int32),
@@ -1175,21 +1223,37 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
             m = m + rr[k, l, i]
         merit[k, l] = wp.float64(0.5) * m
 
-    @wp.kernel(module=module)
-    def nl_jacobian(cases: wp.array(dtype=wp.int32), VtT: wp.array3d(dtype=vec), AnT: wp.array3d(dtype=T),
-                    VaT: wp.array3d(dtype=T), g: wp.array2d(dtype=wp.float64), wxn: wp.array2d(dtype=wp.float64),
-                    c_an: wp.array2d(dtype=wp.float64), c_va: wp.array2d(dtype=wp.float64),
-                    wvec: wp.array2d(dtype=wp.vec3d), JT: wp.array3d(dtype=T)):
-        # Transposed Jacobian of the case cases[c]: J[i, j] = 2 G_i (v_ij . w_i)
-        # - c_an[i] (v_ij . n_i) + c_va[i] (v_ij . a_i) + diag(2 |W x dl|) (the
-        # terms of solve_llt_nonlinear; c_an, c_va and w from nl_state).
-        c, j, i = wp.tid()
-        k = cases[c]
-        v = (T(wp.float64(2.0) * g[k, i]) * wp.dot(VtT[k, j, i], tvec(wvec[k, i])) - T(c_an[k, i]) * AnT[k, j, i]
-             + T(c_va[k, i]) * VaT[k, j, i])
-        if i == j:
-            v = v + T(wp.float64(2.0) * wxn[k, i])
-        JT[c, j, i] = v
+    def make_jacobian(fold: bool = False):
+        M = wp.array2d if fold else wp.array3d
+
+        def nl_jacobian(cases: wp.array(dtype=wp.int32), VtT: M(dtype=vec), AnT: M(dtype=T),
+                        VaT: M(dtype=T), g: wp.array2d(dtype=wp.float64), wxn: wp.array2d(dtype=wp.float64),
+                        c_an: wp.array2d(dtype=wp.float64), c_va: wp.array2d(dtype=wp.float64),
+                        wvec: wp.array2d(dtype=wp.vec3d), JT: M(dtype=T)):
+            # Transposed Jacobian of the case cases[c]: J[i, j] = 2 G_i (v_ij . w_i)
+            # - c_an[i] (v_ij . n_i) + c_va[i] (v_ij . a_i) + diag(2 |W x dl|) (the
+            # terms of solve_llt_nonlinear; c_an, c_va and w from nl_state).
+            # With *fold* the matrices are 2-D (K n, n), row k n + j (see make_tensor).
+            c, j, i = wp.tid()
+            k = cases[c]
+            if wp.static(fold):
+                v = (T(wp.float64(2.0) * g[k, i]) * wp.dot(VtT[k * VtT.shape[1] + j, i], tvec(wvec[k, i]))
+                     - T(c_an[k, i]) * AnT[k * AnT.shape[1] + j, i]
+                     + T(c_va[k, i]) * VaT[k * VaT.shape[1] + j, i])
+                if i == j:
+                    v = v + T(wp.float64(2.0) * wxn[k, i])
+                JT[c * JT.shape[1] + j, i] = v
+            else:
+                v = (T(wp.float64(2.0) * g[k, i]) * wp.dot(VtT[k, j, i], tvec(wvec[k, i]))
+                     - T(c_an[k, i]) * AnT[k, j, i] + T(c_va[k, i]) * VaT[k, j, i])
+                if i == j:
+                    v = v + T(wp.float64(2.0) * wxn[k, i])
+                JT[c, j, i] = v
+
+        name = f"nl_jacobian_{precision}{'_fold' if fold else ''}"
+        return wp.kernel(nl_jacobian, name=name, module=module)
+
+    nl_jacobian = make_jacobian()
 
     @wp.kernel(module=module)
     def loads_strip(G: wp.array2d(dtype=wp.float64), vmid: wp.array2d(dtype=wp.vec3d),
@@ -1551,48 +1615,80 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         out[k, 20] = mae * wp.float64(57.29577951308232)
         out[k, 21] = wp.float64(n_run)
 
-    @wp.kernel(module=module)
-    def residual(MT: wp.array3d(dtype=T), x: wp.array2d(dtype=wp.float64), b: wp.array2d(dtype=wp.float64),
-                 diag: wp.array2d(dtype=wp.float64), mode: int, out: wp.array2d(dtype=wp.float64)):
-        # r = b - A x for A = M (mode 0) or A = diag(diag) - M (mode 1), with a
-        # float64 accumulator (the entries of M are exact in their type). MT is
-        # the transpose of M (MT[k, j, i] = M[k, i, j]): the threads of one warp
-        # (consecutive i) then read consecutive memory.
-        k, i = wp.tid()
-        acc = wp.float64(0.0)
-        for j in range(MT.shape[1]):
-            acc = acc + wp.float64(MT[k, j, i]) * x[k, j]
-        if mode == 0:
-            out[k, i] = b[k, i] - acc
-        else:
-            out[k, i] = b[k, i] - (diag[k, i] * x[k, i] - acc)
+    def make_residual(fold: bool = False):
+        M = wp.array2d if fold else wp.array3d
 
-    @wp.kernel(module=module)
-    def contract2(VtT: wp.array3d(dtype=vec), g1: wp.array2d(dtype=wp.float64), g2: wp.array2d(dtype=wp.float64),
-                  out1: wp.array2d(dtype=wp.vec3d), out2: wp.array2d(dtype=wp.vec3d)):
-        # The contraction of contract for two vectors with one read of the tensor.
-        k, i = wp.tid()
-        a1 = wp.vec3d()
-        a2 = wp.vec3d()
-        for j in range(VtT.shape[1]):
-            v = VtT[k, j, i]
-            vd = wp.vec3d(wp.float64(v[0]), wp.float64(v[1]), wp.float64(v[2]))
-            a1 = a1 + vd * g1[k, j]
-            a2 = a2 + vd * g2[k, j]
-        out1[k, i] = a1
-        out2[k, i] = a2
+        def residual(MT: M(dtype=T), x: wp.array2d(dtype=wp.float64), b: wp.array2d(dtype=wp.float64),
+                     diag: wp.array2d(dtype=wp.float64), mode: int, out: wp.array2d(dtype=wp.float64)):
+            # r = b - A x for A = M (mode 0) or A = diag(diag) - M (mode 1), with a
+            # float64 accumulator (the entries of M are exact in their type). MT is
+            # the transpose of M (MT[k, j, i] = M[k, i, j]): the threads of one warp
+            # (consecutive i) then read consecutive memory. With *fold* MT is 2-D
+            # (K n, n), row k n + j (see make_tensor).
+            k, i = wp.tid()
+            acc = wp.float64(0.0)
+            for j in range(MT.shape[1]):
+                if wp.static(fold):
+                    acc = acc + wp.float64(MT[k * MT.shape[1] + j, i]) * x[k, j]
+                else:
+                    acc = acc + wp.float64(MT[k, j, i]) * x[k, j]
+            if mode == 0:
+                out[k, i] = b[k, i] - acc
+            else:
+                out[k, i] = b[k, i] - (diag[k, i] * x[k, i] - acc)
 
-    @wp.kernel(module=module)
-    def contract(VtT: wp.array3d(dtype=vec), g: wp.array2d(dtype=wp.float64), out: wp.array2d(dtype=wp.vec3d)):
-        # out[k, i] = sum_j Vt[k, i, j] g[k, j] with a float64 accumulator; VtT is
-        # the transposed tensor (VtT[k, j, i] = Vt[k, i, j]).
-        k, i = wp.tid()
-        acc = wp.vec3d()
-        for j in range(VtT.shape[1]):
-            v = VtT[k, j, i]
-            gj = g[k, j]
-            acc = acc + wp.vec3d(wp.float64(v[0]) * gj, wp.float64(v[1]) * gj, wp.float64(v[2]) * gj)
-        out[k, i] = acc
+        name = f"residual_{precision}{'_fold' if fold else ''}"
+        return wp.kernel(residual, name=name, module=module)
+
+    residual = make_residual()
+
+    def make_contract2(fold: bool = False):
+        M = wp.array2d if fold else wp.array3d
+
+        def contract2(VtT: M(dtype=vec), g1: wp.array2d(dtype=wp.float64), g2: wp.array2d(dtype=wp.float64),
+                      out1: wp.array2d(dtype=wp.vec3d), out2: wp.array2d(dtype=wp.vec3d)):
+            # The contraction of contract for two vectors with one read of the tensor.
+            # With *fold* VtT is 2-D (K n, n), row k n + j (see make_tensor).
+            k, i = wp.tid()
+            a1 = wp.vec3d()
+            a2 = wp.vec3d()
+            for j in range(VtT.shape[1]):
+                if wp.static(fold):
+                    v = VtT[k * VtT.shape[1] + j, i]
+                else:
+                    v = VtT[k, j, i]
+                vd = wp.vec3d(wp.float64(v[0]), wp.float64(v[1]), wp.float64(v[2]))
+                a1 = a1 + vd * g1[k, j]
+                a2 = a2 + vd * g2[k, j]
+            out1[k, i] = a1
+            out2[k, i] = a2
+
+        name = f"contract2_{precision}{'_fold' if fold else ''}"
+        return wp.kernel(contract2, name=name, module=module)
+
+    def make_contract(fold: bool = False):
+        M = wp.array2d if fold else wp.array3d
+
+        def contract(VtT: M(dtype=vec), g: wp.array2d(dtype=wp.float64), out: wp.array2d(dtype=wp.vec3d)):
+            # out[k, i] = sum_j Vt[k, i, j] g[k, j] with a float64 accumulator; VtT is
+            # the transposed tensor (VtT[k, j, i] = Vt[k, i, j]). With *fold* VtT is
+            # 2-D (K n, n), row k n + j (see make_tensor).
+            k, i = wp.tid()
+            acc = wp.vec3d()
+            for j in range(VtT.shape[1]):
+                if wp.static(fold):
+                    v = VtT[k * VtT.shape[1] + j, i]
+                else:
+                    v = VtT[k, j, i]
+                gj = g[k, j]
+                acc = acc + wp.vec3d(wp.float64(v[0]) * gj, wp.float64(v[1]) * gj, wp.float64(v[2]) * gj)
+            out[k, i] = acc
+
+        name = f"contract_{precision}{'_fold' if fold else ''}"
+        return wp.kernel(contract, name=name, module=module)
+
+    contract = make_contract()
+    contract2 = make_contract2()
 
     @wp.kernel(module=module)
     def trefftz(Qh: wp.array2d(dtype=wp.vec3f), Ql: wp.array2d(dtype=wp.vec3f), Q: wp.array2d(dtype=wp.vec3d),
@@ -1802,12 +1898,19 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         scale[k, i] = (spd * spd) * area[i]
         onset[k, i] = u
 
+    # The variants for arrays whose case stride passes 2^31 bytes: the batched
+    # matrices are 2-D (K n, n), so no dimension stride passes Warp's limit
+    # (see make_tensor). The results are the same as the 3-D variants.
+    fold = SimpleNamespace(tensors={2: make_tensor(2, fold=True)}, contract=make_contract(True),
+                           contract2=make_contract2(True), nl_jacobian=make_jacobian(True),
+                           residual=make_residual(True), normals={2: make_normal(2, fold=True)},
+                           wake_table=make_wake_table(True), normal_from_table=make_normal_from_table(True, True))
     ns = SimpleNamespace(T=T, vec=vec, precision=precision, Sources=Sources, Points=Points, Cases=Cases,
                          tensors=tensors, normals=normals, induced=induced, contract=contract, residual=residual,
                          fixed_points=fixed_points, induced_wakes=induced_wakes, induced_img_fixed=induced_img_fixed,
                          Polars=Polars, nl_state=nl_state, nl_trials=nl_trials, nl_jacobian=nl_jacobian,
                          nl_reduce=nl_reduce, nl_update=nl_update, contract2=contract2, nl_merit=nl_merit,
-                         wake_table=wake_table, normal_from_table=normal_from_table,
+                         wake_table=wake_table, normal_from_table=normal_from_table, fold=fold,
                          loads_strip=loads_strip, loads_strip_rates=loads_strip_rates, loads_totals=loads_totals,
                          trefftz=trefftz, case_te=case_te, case_points=case_points, trefftz_prep=trefftz_prep,
                          llt_rhs=llt_rhs, llt_rhs_rates=llt_rhs_rates)
@@ -1815,7 +1918,10 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
     # structs, and the kernels that have no code for the images. The wake
     # table keeps its kernel (its image branch is on an argument, and the
     # kernel without it is not faster).
+    fold_free = SimpleNamespace(**{**vars(fold), "tensors": {2: make_tensor(2, False, fold=True)},
+                                   "normals": {2: make_normal(2, False, fold=True)},
+                                   "normal_from_table": make_normal_from_table(False, True)})
     ns.free = SimpleNamespace(**{**vars(ns), "tensors": free_tensors, "normals": free_normals,
                                  "induced": induced_free, "induced_wakes": induced_wakes_free,
-                                 "normal_from_table": normal_from_table_free})
+                                 "normal_from_table": normal_from_table_free, "fold": fold_free})
     return ns

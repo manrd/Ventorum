@@ -613,6 +613,19 @@ class TorchReference:
         else:
             wd = d
 
+        # --- ground plane ----------------------------------------------------
+        h = t.get("h")
+        if h is None:
+            normal_g = None
+            offset = None
+        else:
+            phi = t["phi"]
+            k0 = torch.stack((-sa, torch.zeros_like(sa), ca))
+            v = d
+            k = k0 * torch.cos(phi) + torch.linalg.cross(v, k0) * torch.sin(phi)
+            normal_g = k / torch.clamp_min(torch.linalg.norm(k), 1e-300)
+            offset = (rp * normal_g).sum() - h
+
         # --- body rates: quasi-steady rotation about the reference point ------
         model = b.get("body_model")
         washed = model is not None and model.tail.any()
@@ -624,7 +637,9 @@ class TorchReference:
         if model is not None:
             from ventorum.gpu.bodies import BodyFlow
 
-            flow = BodyFlow(model, d[None], V[None], omega[None], t["ref_point"])
+            flow = BodyFlow(model, d[None], V[None], omega[None], t["ref_point"],
+                            normal=None if h is None else normal_g[None],
+                            offset=None if h is None else ((t["ref_point"] * normal_g).sum() - h)[None])
         if rated or washed:
             def _perturbation(pts: torch.Tensor, strips) -> torch.Tensor:
                 velocity = -torch.linalg.cross(omega.expand_as(pts), pts - rp)
@@ -678,13 +693,18 @@ class TorchReference:
         shift_strip = None
         cm_shift_strip = None
         cs = b.get("ctrl_section")
+        # Viscous coupling: the section polar already includes the flap, and
+        # the section angle comes from the coupling (t["viscous_alpha"]), so
+        # the polar reads take no further shift or flap moment.
+        viscous = "viscous_alpha" in t
         if cs is not None and inc is not None:
             inc_s = inc[cs["ctrl"]]
             aL0 = aL0.index_add(0, cs["strips"], -cs["tau_sign"] * inc_s)
-            cm0 = cm0.index_add(0, cs["strips"], cs["dcm_sign"] * inc_s)
-            zero = torch.zeros(n_s, dtype=self.dtype, device=self.device)
-            shift_strip = zero.index_add(0, cs["strips"], cs["tau_sign"] * inc_s)
-            cm_shift_strip = zero.index_add(0, cs["strips"], cs["dcm_sign"] * inc_s)
+            if not viscous:
+                cm0 = cm0.index_add(0, cs["strips"], cs["dcm_sign"] * inc_s)
+                zero = torch.zeros(n_s, dtype=self.dtype, device=self.device)
+                shift_strip = zero.index_add(0, cs["strips"], cs["tau_sign"] * inc_s)
+                cm_shift_strip = zero.index_add(0, cs["strips"], cs["dcm_sign"] * inc_s)
         normal_bc_strip = rod_rot(normal, span_yz, -aL0)
         if cd is not None:
             normal_bc_strip = torch.where(cd["strip_camber"][:, None], normal, normal_bc_strip)
@@ -904,19 +924,6 @@ class TorchReference:
         tgt_group_panel = b["tgt_group_panels"]
         tgt_group_unk = b["tgt_group_unknown"]
 
-        # --- ground plane ----------------------------------------------------
-        h = t.get("h")
-        if h is None:
-            normal_g = None
-            offset = None
-        else:
-            phi = t["phi"]
-            k0 = torch.stack((-sa, torch.zeros_like(sa), ca))
-            v = d
-            k = k0 * torch.cos(phi) + torch.linalg.cross(v, k0) * torch.sin(phi)
-            normal_g = k / torch.clamp_min(torch.linalg.norm(k), 1e-300)
-            offset = (rp * normal_g).sum() - h
-
         src_group = b["src_group"]
         col = b["column"]
         wd_e = wd.expand(n_p, 3)
@@ -1104,7 +1111,7 @@ class TorchReference:
                 A = self._normal_matrix(cp_u, n_bc_u, s_a, s_b, s_ate, s_bte, s_wd,
                                         rc2_src, s_group, s_sign, s_col, n_u,
                                         tg_group, tg_rc)
-            if b["fixed_control_points"]:
+            if b["section_rows"]:
                 from ventorum.aero.section_slope import correction_rows
 
                 # Differentiate the section solve even at zero feedback.
@@ -1337,7 +1344,10 @@ class TorchReference:
         nd = (normal * d).sum(-1)
         cd_ = (cdir * d).sum(-1)
         alpha_geom = torch.atan2(nd, cd_)
-        if alpha_u_nl is not None:
+        if "viscous_alpha" in t:
+            # Viscous coupling: the section angle of the coupling [rad].
+            alpha_eff = t["viscous_alpha"]
+        elif alpha_u_nl is not None:
             # Nonlinear lifting line: the section angle of the solve (one
             # panel per strip; a left strip of the fold takes its mirror).
             alpha_eff = alpha_u_nl[b["panel_column_full"]]
@@ -1389,11 +1399,16 @@ class TorchReference:
         f_near = f_panel.sum(0)
         f_prof_sum = f_prof.sum(0)
         f_total = f_near + f_prof_sum
+        lift_dir = torch.stack((-sa, torch.zeros_like(sa), ca))
         if model is not None:
             force, moment = flow.loads(rho[None])
             f_total = f_total + force[0].sum(0)
             m_geo = m_geo + moment[0].sum(0)
-        lift_dir = torch.stack((-sa, torch.zeros_like(sa), ca))
+            # The coefficients of this load have no derivative with the nodes:
+            # adjoint._refuse_body_nodes refuses these node gradients.
+            force, moment = flow.induced_loads(g_panel[None], rho[None], lift_dir[None])
+            f_total = f_total + force.sum() * lift_dir
+            m_geo = m_geo + torch.stack((torch.zeros_like(rho), moment.sum(), torch.zeros_like(rho)))
         side_dir = torch.linalg.cross(lift_dir, d)
         CL = (f_total * lift_dir).sum() / qS
         CY = (f_total * side_dir).sum() / qS

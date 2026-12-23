@@ -8,6 +8,7 @@ in the pitching moment integral. See the theory chapter on bodies.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -27,10 +28,48 @@ from ventorum.utils.validation import (
 #: Largest number of (target, point) pairs in one chunk of :func:`line_velocity`.
 _PAIR_CHUNK = 200_000
 
+# Tenuon calls of line_velocity since the last reset, per thread: a solve
+# calls it in its own thread, so the marks of parallel cases do not mix.
+_run_state = threading.local()
+
+
+def _tenuon_selected() -> bool:
+    """Return True when the manual Tenuon kernel backend selection is active."""
+    from ventorum.aero import vortex as _vortex
+
+    if _vortex._backend_setting() != "tenuon":
+        return False
+    from ventorum.utils import tenuon as _tp
+
+    if not _tp.available():
+        return False
+    return _vortex.get_kernel_backend() == "tenuon"
+
+
+def _note_tenuon_run() -> None:
+    """Record that one :func:`line_velocity` call of this thread ran on the Tenuon kernel."""
+    _run_state.count = int(getattr(_run_state, "count", 0)) + 1
+
+
+def consume_tenuon_run() -> bool:
+    """Return True when a Tenuon ``line_velocity`` call ran in this thread since the reset, and reset the mark."""
+    used = int(getattr(_run_state, "count", 0)) > 0
+    _run_state.count = 0
+    return used
+
+
+def reset_tenuon_run() -> None:
+    """Forget the Tenuon ``line_velocity`` marks of earlier solves in this thread."""
+    _run_state.count = 0
+
 
 @dataclass(frozen=True, slots=True)
 class BodyLoads:
-    """Isolated loads about the specified reference point.
+    """Loads of one body about the specified reference point.
+
+    :func:`isolated_loads` and ``SolverResult.details["body_loads"]`` give the
+    isolated body with its ground image. ``details["body_induced_loads"]``
+    gives the load in the field of the lifting surfaces.
 
     Attributes
     ----------
@@ -62,7 +101,12 @@ def lamb_factor(fineness: float) -> float:
     f = _finite_value("fineness", fineness)
     if f < 1:
         raise InputError("The fineness of a prolate spheroid must be at least one.")
-    axial, transverse, _ = ellipsoid_coefficients(f, 1.0, 1.0)
+    return _mass_difference(f)
+
+
+def _mass_difference(fineness: float) -> float:
+    """Return k2 - k1 [-] of a spheroid. It is negative below the fineness one (an oblate spheroid)."""
+    axial, transverse, _ = ellipsoid_coefficients(fineness, 1.0, 1.0)
     return transverse / (2 - transverse) - axial / (2 - axial)
 
 
@@ -76,13 +120,15 @@ def isolated_loads(
 ) -> BodyLoads:
     """Compute the isolated free-air loads by cross-flow momentum.
 
-    Use the Munk moment with Multhopp's elliptic-section weighting,
-    without the wing-induced upwash and downwash on the body.
+    Use the Munk moment with Multhopp's elliptic-section weighting.
+    The body is alone in the stream: :mod:`ventorum.bodies.induced` gives
+    the load in the field of the lifting surfaces.
     Integrate by parts to retain the exact endpoint terms at a blunt base.
-    For a spheroid, apply the finite-body factor to the potential
-    cross force at every station. See H. J. Allen and E. W. Perkins
-    (NACA Report 1048, equation 2) for the linear term and L. H. Jorgensen
-    (NASA TR R-474, equation 2.1) for the factor.
+    Apply the finite-body factor to the potential cross force at every
+    station: the apparent-mass difference of the spheroid with the fineness
+    of the complete body. See H. J. Allen and E. W. Perkins (NACA Report
+    1048, equation 2) for the linear term and L. H. Jorgensen (NASA
+    TR R-474, equation 2.1) for the factor.
 
     Parameters
     ----------
@@ -144,12 +190,11 @@ def isolated_loads(
     mean = (momentum[:, 0] + 4 * momentum[:, 1] + momentum[:, 2]) / 6
     dr = np.outer(dx, axes[:, 0]) + np.outer(dz, axes[:, 2])
     moment = np.cross(arms[-1], base) - np.cross(arms[0], nose) - np.cross(dr, mean).sum(axis=0)
-    if body.profile == "spheroid":
-        # The separation station limits the integral. The complete body
-        # sets the constant factor for both the force and its moment.
-        factor = lamb_factor(body.fineness())
-        force *= factor
-        moment *= factor
+    # The separation station limits the integral. The complete body
+    # sets the constant factor for both the force and its moment.
+    factor = _mass_difference(body.fineness())
+    force *= factor
+    moment *= factor
 
     return _body_loads(force, moment, condition, S_ref, b_ref, c_ref)
 
@@ -163,6 +208,19 @@ def _body_loads(force, moment, condition, S_ref, b_ref, c_ref):
         CY=float(force @ side_direction(condition.alpha, condition.beta) / scale),
         Cl=float(-moment[0] / (scale * b_ref)), Cm=float(moment[1] / (scale * c_ref)),
         Cn=float(-moment[2] / (scale * b_ref)),
+    )
+
+
+def _pitch_loads(lift, moment, condition, S_ref, c_ref):
+    """Return the record of a lift [N] and a pitching moment [N m] with aircraft area [m^2] and chord [m].
+
+    The force is along the lift direction. The side force, the rolling
+    moment and the yawing moment are exactly zero.
+    """
+    scale = 0.5 * condition.rho * condition.V_inf**2 * S_ref
+    return BodyLoads(
+        force=lift * lift_direction(condition.alpha), moment=np.array([0.0, moment, 0.0]),
+        CL=float(lift / scale), CY=0.0, Cl=0.0, Cm=float(moment / (scale * c_ref)), Cn=0.0,
     )
 
 
@@ -227,6 +285,28 @@ def line_velocity(
     # same order for every memory layout of the input, as in a loop over
     # the targets.
     targets = np.ascontiguousarray(targets)
+    if _tenuon_selected():
+        from ventorum.utils import tenuon as _tp
+
+        targets_c = np.ascontiguousarray(targets, dtype=np.float64)
+        if len(targets_c) == 0:
+            _note_tenuon_run()
+            return np.empty((0, 3), dtype=np.float64)
+        if len(points) == 0:
+            _note_tenuon_run()
+            return np.zeros_like(targets_c)
+        points_c = np.ascontiguousarray(points, dtype=np.float64)
+        sources_c = np.ascontiguousarray(sources, dtype=np.float64)
+        doublets_c = np.ascontiguousarray(doublets, dtype=np.float64)
+        velocity = np.empty((len(targets_c), 3), dtype=np.float64)
+        try:
+            _tp.core().laplace_line_singularity_eval_into(
+                targets_c, points_c, sources_c, doublets_c, velocity, None, 0,
+            )
+        except ValueError as exc:
+            raise InputError("A velocity target coincides with a line singularity.") from exc
+        _note_tenuon_run()
+        return velocity
     velocity = np.empty_like(targets)
     # One temporary of about _PAIR_CHUNK entries holds a target chunk.
     step = max(1, min(len(targets), _PAIR_CHUNK // max(1, len(points))))

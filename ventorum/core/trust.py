@@ -21,7 +21,8 @@ calibrated):
   outside the table (where the end values are used) lowers the score.
 * Sideslip above 5 deg in magnitude limits the score. The calibration
   excludes side force, roll, yaw and their derivatives, even at zero
-  sideslip. See :func:`_sideslip_outcome`.
+  sideslip. See :func:`_sideslip_outcome`. A 3D panel body alone has no
+  sideslip rule: the body incidence rule counts beta.
 * A wing of low aspect ratio at a high angle of attack can get vortex lift
   from its side edges or leading edges. Potential flow omits this lift.
   E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings
@@ -45,6 +46,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
+from types import MappingProxyType as _MappingProxyType
 
 from ventorum.core.constants import (
     A_SL,
@@ -60,11 +62,15 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from typing import Any
+
     from ventorum.aero.system import GroundPlane
     from ventorum.geometry.lattice import VortexLattice
     from ventorum.panel3d.mesh import PanelMesh
 
 from ventorum.core.datatypes import (
+    TRUST_RATING_ORDER,
     DiscretizedSurface,
     FlightCondition,
     LiftingSurface,
@@ -240,6 +246,239 @@ PANEL3D_N_CHORD_STRONG = 14
 PANEL3D_PENALTY_RESOLUTION_WARN = 0.20
 PANEL3D_PENALTY_RESOLUTION_STRONG = 0.40
 
+#: Body panel budget of the 3D panel method with slender bodies [-] and
+#: bodies per body [-]: one body mesh has at most 2000 panels (the full
+#: body mesh), a configuration above 8000 solved panels gets a trust
+#: warning, and a configuration above 10000 solved panels is refused. The
+#: body mesh defaults (32 rings by 32 circumferential panels) give 1280
+#: panels for the spheroid.
+PANEL3D_BODY_PANEL_CAP = 2000
+PANEL3D_TOTAL_PANEL_WARN = 8000
+PANEL3D_TOTAL_PANEL_CAP = 10000
+
+#: Penalty [-] of the factor ``body_resolution`` of the count rule: a body
+#: mesh entry without a volume error (a direct call of the mesh checks with
+#: hand-made statistics) below the default counts of
+#: :data:`ventorum.panel3d.body_mesh.BODY_N_RINGS` and
+#: :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC`. The same value as the
+#: warning level of the wing mesh resolution, a cap rule not calibrated. The
+#: 3D panel solver gives the volume error of each body mesh, so its results
+#: use the graded rule of ``_PANEL3D_BODY_VOLUME_FACTOR``.
+PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
+
+#: Volume factor [-] of the graded body mesh rule, by body profile
+#: (:attr:`ventorum.bodies.SlenderBody.profile`). The predicted Munk moment
+#: error of a body mesh is the factor of its profile times the absolute error
+#: of the enclosed volume of the mesh against the exact body volume, which
+#: the 3D panel solver computes for each body mesh. The penalty of the factor
+#: ``body_resolution`` is one minus :func:`error_score` of that predicted
+#: error (the largest over the bodies), so the rating follows the error bands
+#: of the trust score. validation/panel3d_body_mesh.py --volume-table measures
+#: the two errors on three spheroids (exact Lamb Munk moment) and on three
+#: linear bodies (a double cone, a cone-cylinder-cone hull and a pointed body
+#: with elliptic sections; Richardson value of the 40, 56 and 80 meshes) at
+#: counts from the refusal limits (4 rings, 16 circumferential panels) to
+#: 40 x 40. Each factor is the 90th percentile of the ratio of the Munk
+#: moment error to the volume error of its profile (the percentile of the
+#: factors k of the calibrated error model), rounded up to 0.05; the script
+#: checks these values. A linear body (straight lines between stations) has
+#: an exact axial shape, so its volume error does not change with the axial
+#: panel count, while its Munk moment error does: its factor is larger.
+_PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25})
+
+#: Warning and strong levels [-] of the pressure force check of a 3D panel
+#: result with a body alone. A closed body without a wake has no pressure
+#: force in steady potential flow (d'Alembert), so the check measures the
+#: near-field pressure drag (minus the far-field Trefftz induced drag, zero
+#: without a wake) on q times the largest section area of the bodies, not on
+#: the user's reference area. Above the first level the factor
+#: ``mesh_resolution`` gets the warning penalty, above the second the strong
+#: penalty. validation/panel3d_body_mesh.py --force-table measures the force
+#: of pointed bodies alone (three spheroids, and a double cone, a
+#: cone-cylinder-cone hull and a pointed body with elliptic sections, each at
+#: three section sizes) at counts from the refusal limits to 40 x 40 and at
+#: alpha 0, 4 and 8 deg. The corner force of a linear body (slope
+#: discontinuities at its inner stations) changes sign with the mesh. The
+#: warning level is the largest measured force, rounded up to 0.01, so the
+#: measured bodies get no penalty at the measured counts. Another count, or a
+#: body with a steeper nose or tail cone, can give a corner force above the
+#: level: the check then lowers the rating of a correct solution. The strong level is that value times the ratio of the
+#: two levels of the lifting-surface drag rule (``PANEL3D_DRAG_STRONG_REL`` /
+#: ``PANEL3D_DRAG_WARN_REL``). The script checks both values. A body with a
+#: blunt end keeps its own rule (``body_blunt_end``).
+_PANEL3D_BODY_FORCE_LEVELS = (0.07, 0.21)
+
+#: Penalty [-] of the factor ``body_blunt_end`` of a 3D panel result with a
+#: body alone that has a blunt end (an end with a positive section, which the
+#: body mesh closes with a flat nose or base disk; with a lifting surface the
+#: solver refuses such a body). The panel solve gives attached potential flow
+#: at the end, while real flow separates there, and the pressure force on the
+#: disk and at its edge is not physical: exact attached flow has a singular
+#: suction at the sharp rim that the base rings of the mesh resolve only
+#: slowly. An owner rule until a base-separation model exists (a cap rule,
+#: not calibrated): alone it gives the rating LOW. The near-field pressure drag check of the same result
+#: (factor ``mesh_resolution``) reads the same spurious base force, so the
+#: two penalties do not add: ``body_blunt_end`` is this value minus the
+#: ``mesh_resolution`` penalty, and at least 0.
+_PANEL3D_PENALTY_BODY_BLUNT_END = 0.40
+
+#: Text of the blunt body end warning for a base disk (a blunt tail) [-].
+#: The base pressure coefficient of a real separated base is from the
+#: empirical relation of Hoerner (1965), Fluid-Dynamic Drag, as given by
+#: Diebler and Smith (2002), NASA/TM-2002-210737. It applies to a base only.
+_PANEL3D_BODY_BLUNT_BASE_TEXT = (
+    "The panel solve gives attached potential flow at a base disk, so no base drag and no base lift. "
+    "A real base separates: its base pressure coefficient is about -0.1 for small bodies (Hoerner)."
+)
+
+#: Text of the blunt body end warning for a flat nose disk (a blunt nose)
+#: [-]. A real flow separates at the sharp rim of the flat face and
+#: reattaches on the body side behind it: L. W. Sigurdson (1986), The
+#: Structure and Control of a Turbulent Reattaching Flow, PhD thesis,
+#: California Institute of Technology, doi:10.7907/prfm-x404 (the
+#: separation bubble behind the sharp-edged blunt face of a circular
+#: cylinder in axial flow).
+_PANEL3D_BODY_FLAT_NOSE_TEXT = (
+    "The panel solve gives attached potential flow at a flat nose: the result includes the "
+    "attached-flow pressure on the nose disk (stagnation at its centre and suction toward its sharp "
+    "rim, which the mesh resolves only in part). A real flow separates at the sharp rim of a flat nose "
+    "and reattaches on the body side behind it (a separation bubble; Sigurdson 1986). The panel solve "
+    "has no separation model, so the result does not include this bubble, its pressure change on the "
+    "body side or its drag."
+)
+
+#: End of the blunt end warning for each set of blunt ends [-]: the model
+#: that the rating waits for.
+_PANEL3D_BODY_BLUNT_END_MODEL = _MappingProxyType({
+    ("tail",): "until a base-separation model exists",
+    ("nose",): "until a separation model of a flat nose exists",
+    ("nose", "tail"): "until separation models of a flat nose and of a base exist",
+})
+
+
+def _blunt_end_warning(parts: str, ends) -> str:
+    """Return the blunt body end warning [-] for the body names *parts* and the blunt *ends*.
+
+    A flat nose and a base disk get their own text: the base pressure of a
+    real separated base applies to a base only.
+    """
+    key = tuple(end for end in ("nose", "tail") if end in set(ends))
+    texts = [f"Blunt body end: {parts}."]
+    if "nose" in key:
+        texts.append(_PANEL3D_BODY_FLAT_NOSE_TEXT)
+    if "tail" in key:
+        texts.append(_PANEL3D_BODY_BLUNT_BASE_TEXT)
+    texts.append(
+        "The pressure force on the disk and at its sharp rim is not physical. The rating is at most LOW "
+        f"{_PANEL3D_BODY_BLUNT_END_MODEL[key]}."
+    )
+    return " ".join(texts)
+
+#: Smallest penalty [-] of the factor ``ground_proximity`` of a 3D panel
+#: result of a body alone in ground effect (owner rule: such a result is at
+#: most MODERATE; a wing with bodies in ground effect gets the ground note
+#: only). The value of the strong ground effect rule: alone it gives
+#: MODERATE. The rule takes the larger of this value and the ground
+#: proximity penalty of the clearance, so the two do not add.
+_PANEL3D_PENALTY_BODY_GROUND = 0.20
+
+#: Range [%] of the ground force error of the default body mesh: the lift
+#: (ground suction) of a spheroid alone in ground effect was this much low
+#: against a Richardson value on the measured cases. The floor of the
+#: smallest and the ceiling of the largest measured magnitude;
+#: validation/panel3d_body_mesh.py --ground measures and checks it.
+_PANEL3D_BODY_GROUND_BIAS_PERCENT = (3, 5)
+
+#: Trust note of a 3D panel result with a body in ground effect [-]. A body
+#: alone also gets ``_PANEL3D_BODY_GROUND_CAP_NOTE`` appended.
+_PANEL3D_BODY_GROUND_NOTE = (
+    "Body in ground effect: the panel suction force of a body near the ground was "
+    f"{_PANEL3D_BODY_GROUND_BIAS_PERCENT[0]} to {_PANEL3D_BODY_GROUND_BIAS_PERCENT[1]} % low with the "
+    "default body mesh on the measured cases (a spheroid alone against a Richardson value; "
+    "validation/panel3d_body_mesh.py --ground)."
+)
+
+#: End of the body ground note of a body alone in ground effect [-].
+_PANEL3D_BODY_GROUND_CAP_NOTE = " The rating of a body alone in ground effect is at most MODERATE."
+
+#: Ground proximity text of the thin-wing methods [-]. The sheet of the method
+#: has no section thickness. The effect of the thickness depends on the lift
+#: coefficient; docs/user/ground_effect.md gives its sources and its size.
+_THIN_WING_GROUND_LIMIT = (
+    "The ground model uses thin-wing theory without thickness or viscous effects in the gap. "
+    "At low lift, a real thick section gains less lift here, or loses lift."
+)
+
+#: Ground proximity text of the angle-of-attack coupling when every strip reads
+#: its section polar at its height above the ground [-].
+_GROUND_POLAR_LIMIT = (
+    "The section polars include 2D thickness and viscous effects at the strip height. "
+    "Three-dimensional viscous flow in the gap is not modelled."
+)
+
+#: The same text when only some of the strips read their polar at their height [-].
+_MIXED_GROUND_POLAR_LIMIT = (
+    "Some strips read their section polar at the strip height, with 2D thickness and viscous effects. "
+    "The other strips do not include these effects in the gap. At low lift, a real thick section "
+    "gains less lift there, or loses lift. Three-dimensional viscous flow in the gap is not modelled."
+)
+
+
+def _thin_wing_ground_limit(uses_height: Sequence[bool] | None) -> str:
+    """Return the ground proximity text of a thin-wing method.
+
+    *uses_height* has one flag [-] per strip of the angle-of-attack coupling:
+    True when the strip reads its section polar at its height above the
+    ground. None means a method without such polars.
+    """
+    flags = np.asarray(() if uses_height is None else uses_height, dtype=bool)
+    if not flags.any():
+        return _THIN_WING_GROUND_LIMIT
+    return _GROUND_POLAR_LIMIT if flags.all() else _MIXED_GROUND_POLAR_LIMIT
+
+
+#: Body incidence limits [deg] of a 3D panel result with bodies. The
+#: incidence of a body is the angle between its axis (nose to tail) and the
+#: free stream (alpha and beta with the body attitude). From the first limit
+#: the result gets a warning, from the second the rating is one band lower,
+#: and from the third it is also at most LOW. The panel solve has no viscous
+#: cross-flow force: a real inclined body gets a normal force from its
+#: separated cross flow that the potential-flow solve does not give (Allen
+#: and Perkins 1951, NACA Report 1048). An owner rule, not calibrated.
+_PANEL3D_BODY_INCIDENCE_DEG = (10.0, 15.0, 20.0)
+
+#: Round-off allowance [deg] of the body incidence limits. The incidence is
+#: the arc cosine of the dot product of two unit vectors, so it has a
+#: round-off error of about 1e-14 deg (14.999999999999996 deg at 15 deg of
+#: alpha). An incidence within this allowance below a limit counts as at the
+#: limit; the allowance is far below the precision of any input angle.
+_PANEL3D_BODY_INCIDENCE_TOL_DEG = 1e-9
+
+#: Trust warning of a body at incidence [-]. The placeholder takes the bodies
+#: and their incidences.
+_PANEL3D_BODY_INCIDENCE_WARNING = (
+    "Body at incidence: {parts} to the free stream (" + f"{_PANEL3D_BODY_INCIDENCE_DEG[0]:g}"
+    + " deg or more). The panel solve has no viscous cross-flow force: a real inclined body gets a "
+    "normal force from its separated cross flow that the potential-flow solve does not give (Allen "
+    "and Perkins (1951), NACA Report 1048). From " + f"{_PANEL3D_BODY_INCIDENCE_DEG[1]:g}"
+    + " deg the rating is one band lower; from " + f"{_PANEL3D_BODY_INCIDENCE_DEG[2]:g}"
+    + " deg it is also at most LOW."
+)
+
+#: Trust note of a 3D panel solve with bodies when the mesh-error study is
+#: requested [-].
+PANEL3D_BODY_MESH_NOTE = (
+    "The mesh error estimate refines the lifting-surface counts only; the body mesh counts do "
+    "not change (panel_body_n_rings, panel_body_n_circ)."
+)
+
+#: Trust note of a body-only 3D panel solve when the mesh-error study is
+#: requested [-].
+PANEL3D_BODY_ONLY_MESH_NOTE = (
+    "A body-only configuration has no lifting-surface mesh counts to refine, so no mesh error "
+    "estimate is computed."
+)
+
 #: Smallest chordwise panel count per surface [-] at which the near-field
 #: pressure drag (``CD_pressure``, ``CDi_nearfield``) of the 3D panel method
 #: is within 5 % of the Trefftz CDi of the same mesh. The surface gradient
@@ -281,21 +520,87 @@ _VLM_CAMBER_MIN_N_CHORD = 16
 #: Far-field kernel trust note in ground effect [-].
 PANEL3D_FAR_FIELD_GROUND_NOTE = (
     "The default far-field kernel (second-moment expansion about the panel centroid) agreed with "
-    "exact integration within about 0.01 % in lift, moment and induced drag in the tested ground "
-    "cases; use far_ratio=inf for reference values."
+    "exact integration within about 0.03 % in lift and induced drag and about 0.035 % in the "
+    "moment in the tested ground cases (h/c 0.2: 0.0044 % in lift, 0.035 % in the moment and "
+    "0.0073 % in induced drag; h/c 0.1: 0.029 %, 0.022 % and 0.031 %); use far_ratio=inf for "
+    "reference values."
 )
 
 #: Far-field kernel trust note in free air with fine spanwise refinement [-].
 PANEL3D_FAR_FIELD_FREE_AIR_NOTE = (
     "The default far-field kernel (second-moment expansion about the panel centroid) agreed with "
-    "exact integration within about 0.01 % in the tested free-air cases with more than 80 spanwise "
-    "panels; use far_ratio=inf for reference values."
+    "exact integration within about 0.03 % in lift and induced drag and about 0.1 % in the "
+    "moment in the tested free-air cases with more than 80 spanwise panels; use "
+    "far_ratio=inf for reference values."
+)
+
+#: Prefix and text of the far-field trust note for a non-default finite ratio [-].
+_PANEL3D_FAR_FIELD_OTHER_PREFIX = (
+    "The far-field kernel (second-moment expansion about the panel centroid) of this result uses "
+)
+_PANEL3D_FAR_FIELD_OTHER_NOTE = (
+    _PANEL3D_FAR_FIELD_OTHER_PREFIX
+    + "far_ratio={ratio:g}, not the solver default ratio {default:g}; the accuracy figures of the "
+    "default ratio do not apply to this value. Use far_ratio=inf for reference values."
 )
 
 #: Outer-strip section load trust note in ground effect [-].
 PANEL3D_OUTER_STRIP_GROUND_NOTE = (
     "In ground effect, the strip loads of the outermost strip of a closed tip are not "
     "resolved (sharp-edge feature); CL and Cm are not affected by more than the mesh error."
+)
+
+#: Trust note of a 3D panel solve with slender bodies: the bodies carry pressure loads only [-].
+PANEL3D_BODY_NO_WAKE_NOTE = (
+    "The body has no wake in this version: the Trefftz induced drag of the configuration is computed "
+    "from the lifting-surface wake only."
+)
+
+#: Trust note of a 3D panel solve with slender bodies: the body carry-over is not modelled [-].
+PANEL3D_BODY_CARRYOVER_NOTE = (
+    "Body carry-over at a junction is not modelled: a body in a 3D panel solve must be clear of "
+    "every lifting surface, and the panels of the body carry pressure loads only."
+)
+
+#: Trust note of every 3D panel result with bodies: limits of the potential-flow body model [-].
+#: Sources of the limits: Munk (1924), NACA Report 184 (Munk moment); Multhopp
+#: (1942), NACA TM 1036 (afterbody separation and the moment of a real body);
+#: Allen and Perkins (1951), NACA Report 1048 (viscous cross-flow lift);
+#: Jorgensen (1977), NASA TR R-474 (cross-flow and blunt-base limits). A
+#: closed body without a wake has no pressure force in steady potential flow
+#: (d'Alembert's paradox); a blunt base or a sharp edge gives a spurious
+#: force. See docs/theory/bodies.md.
+_PANEL3D_BODY_POTENTIAL_FLOW_NOTE = (
+    "The body loads use potential flow: the panel solve has no viscous cross-flow lift, the Munk "
+    "moment is usually larger than the moment of a real body (afterbody separation), and a blunt "
+    "base separates in real flow. A closed body without a wake has no pressure force in steady "
+    "potential flow (d'Alembert's paradox); a blunt base or a sharp edge gives a spurious force."
+)
+
+#: Threshold [-] of the small wing-body gap note in local panel sizes. Set from
+#: the mesh-pair spread measured by validation/panel3d_body_gap.py (the total
+#: lift coefficient change between two mesh levels against the gap). The
+#: criterion in the script is the smallest gap ratio of the coarser mesh level
+#: at which the measured spread is at most 0.5 %, rounded up to a whole local
+#: panel size; the script derives and checks this value.
+_PANEL3D_BODY_GAP_RATIO = 1.0
+
+#: Range [%] of the change of the body component Cm between the two mesh
+#: levels of validation/panel3d_body_gap.py at its smallest measured gaps:
+#: the floor of the smallest and the ceiling of the largest magnitude. The
+#: script derives and checks it. The rule of the note stays on the total
+#: lift (owner rule); the note states this range because the body component
+#: loads change most at small gaps.
+_PANEL3D_BODY_GAP_CM_PERCENT = (6, 10)
+
+#: Trust note of a 3D panel result with bodies when the wing-body gap is small [-].
+_PANEL3D_BODY_GAP_NOTE = (
+    "Small wing-body gap: the smallest wing-body gap is {ratio:.3g} local panel sizes "
+    "(below {threshold:g}). The result depends on the mesh at this gap: refine the wing "
+    "and body meshes and compare. The body component loads change most: at the smallest "
+    "measured gaps the body Cm changed by "
+    f"{_PANEL3D_BODY_GAP_CM_PERCENT[0]} to {_PANEL3D_BODY_GAP_CM_PERCENT[1]} % between two wing "
+    "meshes (validation/panel3d_body_gap.py)."
 )
 
 #: Dihedral root thickness scaling trust warning [-].
@@ -327,6 +632,18 @@ PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE = (
 
 #: Penalty for non-unique post-stall solution branches in viscous coupling.
 POST_STALL_BRANCH_PENALTY = 0.35
+#: Relative part of the graded two-solution limit of a coefficient [-]. Above
+#: ``max(_TWO_SOLUTION_RELATIVE_LIMIT * |value|, _TWO_SOLUTION_ABSOLUTE_LIMIT)``
+#: the two-solution evidence gives the trust rating UNRELIABLE; else one band lower.
+_TWO_SOLUTION_RELATIVE_LIMIT = 0.01
+#: Absolute floors of the graded two-solution limit of Cl, Cd and Cm [-]. Cl is
+#: the owner rule (0.01); Cd and Cm come from the matrix scan of branch pairs
+#: (largest branch differences 9.2e-2, 9.0e-4 and 2.0e-2; each floor is a tenth,
+#: the ratio of the Cl floor to its largest difference).
+_TWO_SOLUTION_ABSOLUTE_LIMIT = {"Cl": 0.01, "Cd": 1e-4, "Cm": 2e-3}
+#: Absolute floors of the same graded rule for the lattice coefficients [-] of
+#: CL, CDi and Cm. The values use the same coefficient floors as the 2D rule.
+_TWO_SOLUTION_LATTICE_ABSOLUTE_LIMIT = {"CL": 0.01, "CDi": 1e-4, "Cm": 2e-3}
 #: Cap penalty of a vortex lattice with fixed control points whose strip
 #: incidence feedback amplifies a mode by 2 to 10 in ground effect (see
 #: :mod:`ventorum.aero.section_slope`). The same size as the post-stall
@@ -1698,6 +2015,175 @@ def _percentile_name(percentile: float, quantity: str) -> str:
     return f"the {percentile:g}th percentile of the {quantity}"
 
 
+def panel3d_body_checks(
+    mesh_stats: dict | None,
+) -> tuple[dict[str, float], list[str], list[str]]:
+    """Return the body rules of the 3D panel method: penalties, warnings and recommendations.
+
+    The rules read the body entries of the mesh statistics of
+    :func:`ventorum.panel3d.mesh.check_mesh`:
+
+    * ``body_meshes``: one dict per body with ``name``, ``n_rings`` (axial
+      base intervals before the closure rings, the ``n_rings`` argument of
+      :func:`ventorum.panel3d.body_mesh.mesh_body`), ``n_circ``
+      (circumferential panels of a full ring) and ``n_panels`` (full body
+      mesh panels) [-], and from the 3D panel solver ``profile`` and
+      ``volume_error`` (enclosed volume of the mesh over the exact body
+      volume, minus one) [-]. The graded rule: the predicted Munk moment
+      error of a body mesh is the factor of its profile in
+      ``_PANEL3D_BODY_VOLUME_FACTOR`` times the absolute volume error,
+      and the penalty factor ``body_resolution`` is one minus
+      :func:`error_score` of the largest predicted error. A predicted error
+      in the MODERATE band or above (2 % or more) also gives a warning and a
+      recommendation. An entry without ``volume_error`` uses the count rule:
+      a body mesh below the default counts of
+      :data:`ventorum.panel3d.body_mesh.BODY_N_RINGS` and
+      :data:`ventorum.panel3d.body_mesh.BODY_N_CIRC` gets a warning and the
+      penalty :data:`PANEL3D_PENALTY_BODY_RESOLUTION`.
+    * ``blunt_ends`` of each entry: the ends ("nose", "tail") that the body
+      mesh closes with a flat disk. A body with a blunt end gets a warning
+      (a flat nose and a base disk each get their own text) and the penalty
+      factor ``body_blunt_end``
+      (``_PANEL3D_PENALTY_BODY_BLUNT_END``, an interim owner rule until a
+      base-separation model exists).
+    * ``n_panels_total``: solved panels of the configuration [-]. Above
+      :data:`PANEL3D_TOTAL_PANEL_WARN` (8000) the result gets a warning
+      without a penalty. The hard cap of :data:`PANEL3D_TOTAL_PANEL_CAP`
+      (10000) is refused by the solver before the solve.
+
+    Parameters
+    ----------
+    mesh_stats : dict or None
+        Mesh statistics. A dict without the body entries gives no rules.
+
+    Returns
+    -------
+    tuple of (dict, list of str, list of str)
+        Penalties by factor name, warnings and recommendations.
+    """
+    penalties: dict[str, float] = {}
+    warnings: list[str] = []
+    recommendations: list[str] = []
+    if not mesh_stats:
+        return penalties, warnings, recommendations
+    body_meshes = mesh_stats.get("body_meshes") or []
+    if body_meshes:
+        from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
+
+        def advice(entries) -> str:
+            """Return the body mesh advice: the default counts, or the cap when the default is refused."""
+            if any(bool(info.get("default_mesh_refused", False)) for info in entries):
+                return ("Raise panel_body_n_rings and panel_body_n_circ as far as the 2000-panel "
+                        "body cap allows (the default 32 x 32 mesh is refused for this body), and "
+                        "check the moment with a finer body mesh.")
+            return ("Use the default body mesh counts (panel_body_n_rings=32 and "
+                    "panel_body_n_circ=32, or n_rings and n_circ of mesh_body for a direct "
+                    "call) and check the moment with a finer body mesh.")
+
+        graded = [info for info in body_meshes if info.get("volume_error") is not None]
+        counted = [info for info in body_meshes if info.get("volume_error") is None]
+        if graded:
+            largest = max(_PANEL3D_BODY_VOLUME_FACTOR.values())
+            predicted = []
+            for info in graded:
+                factor = _PANEL3D_BODY_VOLUME_FACTOR.get(str(info.get("profile", "linear")), largest)
+                volume_error = float(info["volume_error"])
+                predicted.append((factor * abs(volume_error), factor, volume_error, info))
+            worst = max(item[0] for item in predicted)
+            penalties["body_resolution"] = 1.0 - error_score(worst)
+            large = [item for item in predicted if item[0] >= ERROR_BAND_HIGH]
+            if large:
+                parts = "; ".join(
+                    f"{str(info.get('name', 'Body'))!r} ({int(info.get('n_rings', BODY_N_RINGS))} x "
+                    f"{int(info.get('n_circ', BODY_N_CIRC))}): volume error {100.0 * volume_error:+.2f} %, "
+                    f"predicted Munk moment error about {100.0 * error:.1f} % (band {error_band(error)})"
+                    for error, factor, volume_error, info in large
+                )
+                warnings.append(
+                    f"Body mesh error: {parts}. The predicted error is the volume factor of the body "
+                    "profile times the error of the enclosed volume of the body mesh "
+                    "(validation/panel3d_body_mesh.py --volume-table)."
+                )
+                recommendations.append(advice([info for _, _, _, info in large]))
+        coarse = []
+        for info in counted:
+            n_rings = int(info.get("n_rings", BODY_N_RINGS))
+            n_circ = int(info.get("n_circ", BODY_N_CIRC))
+            if n_rings < BODY_N_RINGS or n_circ < BODY_N_CIRC:
+                coarse.append((str(info.get("name", "Body")), n_rings, n_circ, info))
+        if coarse:
+            parts = ", ".join(f"{name!r} ({rings} x {circ})" for name, rings, circ, _ in coarse)
+            warnings.append(
+                f"Coarse body mesh: body {parts} is below the default body mesh counts "
+                f"{BODY_N_RINGS} rings x {BODY_N_CIRC} circumferential panels. The default "
+                "counts keep the spheroid Munk moment error below 1 % "
+                "(validation/panel3d_body_mesh.py)."
+            )
+            recommendations.append(advice([info for _, _, _, info in coarse]))
+            penalties["body_resolution"] = max(
+                penalties.get("body_resolution", 0.0), PANEL3D_PENALTY_BODY_RESOLUTION)
+        blunt = [(str(info.get("name", "Body")), list(info.get("blunt_ends") or ())) for info in body_meshes]
+        blunt = [(name, ends) for name, ends in blunt if ends]
+        if blunt:
+            parts = "; ".join(f"body {name!r} has a blunt {' and a blunt '.join(ends)}" for name, ends in blunt)
+            warnings.append(_blunt_end_warning(parts, [end for _, ends in blunt for end in ends]))
+            recommendations.append(
+                "To check the loads, solve the body with a pointed or rounded end in place of each "
+                "blunt end and compare."
+            )
+            penalties["body_blunt_end"] = _PANEL3D_PENALTY_BODY_BLUNT_END
+        total = mesh_stats.get("n_panels_total")
+        if total is not None and int(total) > PANEL3D_TOTAL_PANEL_WARN:
+            warnings.append(
+                f"Large panel configuration with bodies: {int(total)} solved panels is above "
+                f"{PANEL3D_TOTAL_PANEL_WARN} panels. The dense factorization cost grows with the "
+                f"cube of the panel count; the hard cap is {PANEL3D_TOTAL_PANEL_CAP} panels."
+            )
+            recommendations.append("Reduce n_panels, n_chord or the number of body stations.")
+    return penalties, warnings, recommendations
+
+
+def _body_incidences(mesh_stats: dict | None, condition: FlightCondition | None) -> list[tuple[str, float]]:
+    """Return the name and the incidence [deg] of each body of the mesh statistics.
+
+    The incidence is the angle between the body axis (``axis`` of each
+    ``body_meshes`` entry, nose to tail, geometry axes) and the free-stream
+    direction of *condition* (:func:`ventorum.aero.system.freestream_direction`).
+    Entries without an axis and a missing condition give no value.
+    """
+    if not mesh_stats or condition is None:
+        return []
+    entries = [info for info in mesh_stats.get("body_meshes") or [] if info.get("axis") is not None]
+    if not entries:
+        return []
+    from ventorum.aero.system import freestream_direction
+
+    stream = freestream_direction(float(condition.alpha), float(getattr(condition, "beta", 0.0) or 0.0))
+    out = []
+    for info in entries:
+        axis = np.asarray(info["axis"], dtype=float)
+        cosine = float(np.dot(axis, stream) / max(float(np.linalg.norm(axis)), 1e-300))
+        out.append((str(info.get("name", "Body")), math.degrees(math.acos(min(1.0, max(-1.0, cosine))))))
+    return out
+
+
+def _body_force_scale(mesh_stats: dict) -> float:
+    """Return the ratio [-] of the reference area to the largest body section area.
+
+    A force coefficient on the reference area ``S_ref`` [m^2] of
+    *mesh_stats* times this ratio is the force on q times the largest
+    section area of the bodies (``largest_section_area`` [m^2] of the
+    ``body_meshes`` entries). Without these values the ratio is 1: the
+    coefficients are taken as on the largest section area.
+    """
+    areas = [float(info["largest_section_area"]) for info in mesh_stats.get("body_meshes") or []
+             if info.get("largest_section_area") is not None]
+    s_ref = mesh_stats.get("S_ref")
+    if not areas or s_ref is None or not (_is_finite(s_ref) and float(s_ref) > 0.0 and max(areas) > 0.0):
+        return 1.0
+    return float(s_ref) / max(areas)
+
+
 def panel3d_mesh_checks(
     mesh_stats: dict | None,
     CDi: float | None = None,
@@ -1728,7 +2214,17 @@ def panel3d_mesh_checks(
       induced drag, and the chordwise panel count when it is given. Each
       indicator gives a level: none, warning (probable error above 2 % in CL
       or 4 % in CDi) or strong warning (above 5 % in CL or 10 % in CDi). The
-      penalty is that of the worse level.
+      penalty is that of the worse level. When *mesh_stats* marks a
+      body-only case (``"body_only": True``), the drag comparison is the
+      pressure force check of a closed body: a closed body without a wake
+      has no pressure force in potential flow, and a blunt base or a
+      sharp edge gives a spurious force. The check measures the force on q
+      times the largest body section area (``largest_section_area`` [m^2]
+      of the ``body_meshes`` entries; the coefficients are on ``S_ref``
+      [m^2] of *mesh_stats*, and without these keys they are taken as on
+      the largest section area) and compares it with the levels
+      ``_PANEL3D_BODY_FORCE_LEVELS``, so the rating does not depend on the
+      reference area.
 
     Parameters
     ----------
@@ -1831,7 +2327,24 @@ def panel3d_mesh_checks(
         penalties["mesh_adequacy"] = mesh_pen
 
     levels: list[int] = []
-    if CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
+    body_only = bool(mesh_stats and mesh_stats.get("body_only"))
+    if (body_only and CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield)
+            and _is_finite(CDi)):
+        # A closed body alone: the pressure force on q times the largest body section area.
+        force = abs(float(CD_nearfield) - float(CDi)) * _body_force_scale(mesh_stats)
+        warn_level, strong_level = _PANEL3D_BODY_FORCE_LEVELS
+        level = 2 if force > strong_level else (1 if force > warn_level else 0)
+        if level:
+            warnings.append(
+                f"Body pressure force check: the magnitude of the near-field pressure drag of the body is {force:.4f} times "
+                f"q times the largest body section area, above the {('warning', 'strong')[level - 1]} "
+                f"level {(warn_level, strong_level)[level - 1]:g} (the levels are above the largest corner "
+                "force of the measured pointed bodies: validation/panel3d_body_mesh.py --force-table). A "
+                "closed body without a wake has no pressure force in steady potential flow (d'Alembert's "
+                "paradox); a blunt base or a sharp edge gives a spurious force."
+            )
+        levels.append(level)
+    elif CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
         drag_diff = abs(float(CD_nearfield) - float(CDi))
         drag_ref = max(abs(float(CDi)), 1e-4)
         rel = drag_diff / drag_ref
@@ -1865,12 +2378,143 @@ def panel3d_mesh_checks(
     if levels:
         worst = max(levels)
         penalties["mesh_resolution"] = (0.0, PANEL3D_PENALTY_RESOLUTION_WARN, PANEL3D_PENALTY_RESOLUTION_STRONG)[worst]
-        if worst:
+        if worst and body_only:
+            # A body has no chordwise panels: n_chord does not change its mesh.
+            recommendations.append(
+                "Refine the body mesh (panel_body_n_rings, panel_body_n_circ) and compare. A force that "
+                "does not decrease with the body mesh comes from a blunt end or a sharp edge."
+            )
+        elif worst:
             recommendations.append(
                 "Increase n_chord: the chordwise panel count controls most of the 3D panel mesh error. "
                 "Set panel_estimate_mesh_error=True for an error estimate of this mesh."
             )
+    body_penalties, body_warnings, body_recommendations = panel3d_body_checks(mesh_stats)
+    if "body_blunt_end" in body_penalties:
+        # The drag check above reads the same spurious end force: count it once.
+        body_penalties["body_blunt_end"] = max(
+            0.0, body_penalties["body_blunt_end"] - penalties.get("mesh_resolution", 0.0))
+    penalties.update(body_penalties)
+    warnings.extend(body_warnings)
+    recommendations.extend(body_recommendations)
     return penalties, warnings, recommendations
+
+
+#: Start of each trust note on the load of a slender body in the field of the
+#: lifting surfaces of a lattice solver (:mod:`ventorum.bodies.induced`) [-].
+#: The notes do not change the score.
+_BODY_FIELD_PREFIX = "Body load in the field of the surfaces"
+
+#: Ranges [-] in which this load was compared with a panel model of the closed
+#: junction (validation/body_field.py): the fineness of the body, the height
+#: over the width of its section, the aspect ratio of the surface, the half
+#: width over the semi-span of the surface at the junction, the height of the
+#: surface over the half height of the section, and the ground clearance over
+#: the chord at the junction.
+_BODY_FIELD_RANGES = _MappingProxyType({
+    "fineness": (4.4, 13.0), "section": (0.6, 1.5), "aspect": (4.0, 12.0), "radius": 0.30, "height": 0.7,
+    "clearance": 0.25})
+
+#: Limits [-] of two configurations at the edge of the acceptance. A wing with
+#: a nose at least twice as long as the tail, from the middle of the chord, at
+#: a radius ratio of at least 0.25. A body with more than 60 % of its length
+#: ahead of the wing at a ground clearance of at most 0.6 chords.
+_BODY_FIELD_LONG_NOSE = (2.0, 0.25)
+_BODY_FIELD_AHEAD = (0.60, 0.60)
+
+#: Trust note of every lattice result with a slender body [-].
+_BODY_FIELD_NOTE = (
+    f"{_BODY_FIELD_PREFIX}: two-term slender-body model without viscosity. It was compared with a panel model of "
+    "the closed junction for bodies of fineness 4.4 to 13, a wing aspect ratio of 4 to 12, a body radius of 0.1 to "
+    "0.3 semi-spans and a wing height up to 0.7 body radii. The error of the pitching moment slope can be 0.05 per "
+    "rad or 25 %, whichever is larger. "
+    "The lift of a body that a surface crosses stays the carry-over lift of the lattice."
+)
+
+#: Trust note of a lattice result with a surface that clears a slender body [-].
+_BODY_FIELD_CLEAR_NOTE = (
+    f"{_BODY_FIELD_PREFIX}: the load of a body from a surface that clears it was compared with the 3D panel method "
+    "only for plain wings and a plain tail at 1.3 to 3 body radii above the axis of a round body."
+)
+
+#: Trust note of a lattice result with slender bodies in an asymmetric flow [-].
+_BODY_FIELD_LATERAL_NOTE = (
+    f"{_BODY_FIELD_PREFIX}: the model has the vertical part only. The side force, the rolling moment and the yawing "
+    "moment of the bodies do not contain the field of the surfaces."
+)
+
+
+def _body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = False) -> list[str]:
+    """Return the trust notes on the load of slender bodies in the field of the lifting surfaces.
+
+    The notes give the range of the comparison with a panel model and name
+    each value outside it. They do not change the score.
+
+    Parameters
+    ----------
+    facts : sequence of mapping
+        One mapping per body: ``name``; ``fineness`` and ``section`` (height
+        over width) [-]; ``beside`` (not on the plane of symmetry, or with
+        roll or yaw), ``shared`` (another body on the same surface),
+        ``open_end`` (an open end or a separation station) and ``clears`` (a
+        surface clears the body) as bool; ``clearance`` [m] above the ground
+        or None; and ``junctions``, one mapping per surface that crosses the
+        body: ``surface`` (name), ``main`` (True for the main wing),
+        ``aspect`` (aspect ratio), ``radius`` and ``height`` [-], ``chord``
+        [m], ``nose`` and ``tail`` (lengths from the middle of the chord
+        [m]), ``ahead`` (part of the body length ahead of the quarter chord
+        [-]) and ``partial`` (an end of the body is inside the chord).
+    lateral : bool, optional
+        True with sideslip, a roll rate or a yaw rate.
+
+    Returns
+    -------
+    list of str
+        The notes. Each note starts with ``_BODY_FIELD_PREFIX``.
+    """
+    limits = _BODY_FIELD_RANGES
+    notes = [_BODY_FIELD_NOTE]
+    if any(body["clears"] for body in facts):
+        notes.append(_BODY_FIELD_CLEAR_NOTE)
+    if lateral:
+        notes.append(_BODY_FIELD_LATERAL_NOTE)
+    for body in facts:
+        name, clearance, items = body["name"], body["clearance"], []
+        for key, label in (("fineness", "fineness"), ("section", "section height / width")):
+            low, high = limits[key]
+            if not low * (1.0 - 1e-9) <= body[key] <= high * (1.0 + 1e-9):
+                items.append(f"{label} {body[key]:.3g} (checked {low:g} to {high:g})")
+        for junction in body["junctions"]:
+            surface = f"'{junction['surface']}'"
+            low, high = limits["aspect"]
+            if not low * (1.0 - 1e-9) <= junction["aspect"] <= high * (1.0 + 1e-9):
+                items.append(f"aspect ratio {junction['aspect']:.3g} at {surface} (checked {low:g} to {high:g})")
+            for key, label in (("radius", "body radius / semi-span"), ("height", "height / body radius")):
+                if junction[key] > limits[key] * (1.0 + 1e-9):
+                    items.append(f"{label} {junction[key]:.3g} at {surface} (checked up to {limits[key]:g})")
+            if junction["partial"]:
+                items.append(f"an end of the body inside the chord of {surface}")
+            elif junction["main"] and junction["radius"] >= _BODY_FIELD_LONG_NOSE[1] and (
+                    junction["nose"] >= _BODY_FIELD_LONG_NOSE[0] * junction["tail"]):
+                items.append(f"a long nose and a short tail at {surface} with a large body radius")
+            if clearance is None or not junction["main"]:
+                continue
+            gap = clearance / junction["chord"]
+            if gap < limits["clearance"]:
+                items.append(f"ground clearance {gap:.2g} chords (checked down to {limits['clearance']:g})")
+            if junction["ahead"] > _BODY_FIELD_AHEAD[0] and gap <= _BODY_FIELD_AHEAD[1]:
+                notes.append(
+                    f"{_BODY_FIELD_PREFIX}: [{name}] is mostly ahead of {surface} at a ground clearance of {gap:.2g} "
+                    "chords. There the pitching moment of this load can be about 40 % too small.")
+        for key, label in (("beside", "a body beside the plane of symmetry, with roll or with yaw"),
+                           ("shared", "more than one body on one surface"),
+                           ("open_end", "an open end or a separation station")):
+            if body[key]:
+                items.append(label)
+        if items:
+            notes.append(f"{_BODY_FIELD_PREFIX}: [{name}] is outside the comparison: {'; '.join(items)}.")
+    # Bodies with the same name can give the same note.
+    return list(dict.fromkeys(notes))
 
 
 #: Mesh-convergence notes and warnings.
@@ -2399,10 +3043,6 @@ def tip_edge_suction_note() -> str:
     )
 
 
-#: Order of the trust ratings, from the worst to the best.
-TRUST_RATING_ORDER = ("UNRELIABLE", "LOW", "MODERATE", "HIGH")
-
-
 def stepped_trust_minimum(results: Sequence, labels: Sequence[str]) -> dict | None:
     """Return the stepped case of a difference with the lowest trust, when it is lower than the base trust.
 
@@ -2735,7 +3375,7 @@ def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord
         The notes.
     """
     notes: list[str] = []
-    if n_chord is not None and int(n_chord) > 0:
+    if surfaces and n_chord is not None and int(n_chord) > 0:
         lo, hi = (c / int(n_chord) for c in PANEL3D_CHORD_BIAS_COEFFICIENTS)
         notes.append(
             f"Chordwise bias of the panel method: with {int(n_chord)} chordwise panels the lift is probably "
@@ -3303,18 +3943,197 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
 _ONSET_NAMES = ("u", "v", "w", "p", "q", "r")
 
 
+def _lower_rating_one_step(score, penalties, name):
+    """Lower a score by one rating band and record the change in *penalties* [name].
+
+    Use the lower limit of the next band on the existing score scale [-].
+    Keep an UNRELIABLE rating (the loop does nothing below the LOW limit).
+    """
+    for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
+                         (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
+        if score >= limit:
+            penalties[name] = score - lower
+            return lower
+    return score
+
+
+def _lower_band_keep_order(score: float) -> float:
+    """Return a score [-] one rating band lower that keeps the order of the scores.
+
+    A HIGH score goes to the lower limit of MODERATE and a MODERATE score to
+    the lower limit of LOW, as in :func:`_lower_rating_one_step`. A lower
+    score is multiplied by the ratio of the LOW and MODERATE limits: a LOW
+    score becomes UNRELIABLE, and an UNRELIABLE score stays UNRELIABLE. The
+    step is monotone: a higher score never gives a lower result. (The lower
+    limit of the next band would give 0 to every LOW score, below the
+    UNRELIABLE scores that the step keeps or lowers.) The body incidence
+    rule uses it, so its band step does not make the score rise with the
+    incidence.
+    """
+    if score >= RATING_SCORE_HIGH:
+        return RATING_SCORE_MODERATE
+    if score >= RATING_SCORE_MODERATE:
+        return RATING_SCORE_LOW
+    return score * (RATING_SCORE_LOW / RATING_SCORE_MODERATE)
+
+
+def _rating_from_score(score: float) -> str:
+    """Return the trust rating name of a score [-]."""
+    if score >= RATING_SCORE_HIGH:
+        return "HIGH"
+    if score >= RATING_SCORE_MODERATE:
+        return "MODERATE"
+    if score >= RATING_SCORE_LOW:
+        return "LOW"
+    return "UNRELIABLE"
+
+
+def _grade_two_solutions(primary: dict, other: dict, keys: tuple[str, ...],
+                        absolute_limits: dict[str, float],
+                        relative_limit: float = _TWO_SOLUTION_RELATIVE_LIMIT) -> dict:
+    """Return the graded comparison of two converged solutions.
+
+    One rule compares the two roots for the two-solution check, the 2D
+    hysteresis pair and the lifting-line hysteresis pair. For each key the
+    spread is ``|other - primary|`` and the limit is
+    ``max(relative_limit * |primary|, absolute_limits[key])``. A spread above
+    a limit gives the rating UNRELIABLE; a smaller spread gives MODERATE (one
+    rating band lower than HIGH) with the spread as the uncertainty.
+
+    Parameters
+    ----------
+    primary : dict
+        Coefficients of the primary solution, keys in *keys* [-].
+    other : dict
+        Coefficients of the other solution, keys in *keys* [-].
+    keys : tuple of str
+        Coefficient names to compare (for example ``("Cl", "Cd", "Cm")``).
+    absolute_limits : dict
+        Absolute floor of each key [-].
+    relative_limit : float, optional
+        Relative part of each limit [-]. Default
+        :data:`_TWO_SOLUTION_RELATIVE_LIMIT`.
+
+    Returns
+    -------
+    dict
+        ``spread`` and ``limits`` (dicts by key), ``unreliable`` (bool) and
+        ``rating`` (``"UNRELIABLE"`` or ``"MODERATE"``).
+    """
+    spread = {key: abs(float(other[key]) - float(primary[key])) for key in keys}
+    limits = {key: max(relative_limit * abs(float(primary[key])), absolute_limits[key]) for key in keys}
+    unreliable = any(spread[key] > limits[key] for key in keys)
+    return {
+        "spread": spread,
+        "limits": limits,
+        "unreliable": unreliable,
+        "rating": "UNRELIABLE" if unreliable else "MODERATE",
+    }
+
+
+def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+    """Apply the post-stall branch cap to an existing trust score.
+
+    Add the penalty :data:`POST_STALL_BRANCH_PENALTY` to the factors when it is
+    not present, and add its warning and recommendation. The new score is the
+    lower of the old error-model score and the new cap ``1 - sum(penalties)``
+    (the error model is not in the cap sum). The rating follows the score; a
+    lower existing rating is kept. A trust that already has a positive
+    ``post_stall_branch`` factor is returned unchanged.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the result (modified copy returned).
+    CL, CDi : float
+        Lift and induced-drag coefficients of the uncertainty bands [-].
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The capped trust.
+    """
+    if trust is None or float(trust.factors.get("post_stall_branch", 0.0)) > 0.0:
+        return trust
+    factors = dict(trust.factors)
+    factors["post_stall_branch"] = POST_STALL_BRANCH_PENALTY
+    model_score = 1.0 - float(factors.get("error_model", 0.0))
+    cap_pen = min(1.0, sum(value for name, value in factors.items() if name != "error_model"))
+    score = min(model_score, max(0.0, 1.0 - cap_pen))
+    rating = _rating_from_score(score)
+    if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
+        rating = trust.rating
+    warnings = list(trust.warnings)
+    message = ("Non-unique post-stall solution branches: section slope dCl/dalpha is at or below "
+               "zero and multiple solutions exist.")
+    if message not in warnings:
+        warnings.append(message)
+    recommendations = list(trust.recommendations)
+    rec = "Treat post-stall aerodynamic forces with caution; compare both solution branches."
+    if rec not in recommendations:
+        recommendations.append(rec)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    return dataclasses.replace(
+        trust, score=score, rating=rating, factors=factors,
+        uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
+        warnings=warnings, recommendations=recommendations,
+    )
+
+
+def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CDi: float,
+                             CD_total: float | None) -> TrustScore:
+    """Apply the graded two-solution rating to an existing trust score.
+
+    An UNRELIABLE comparison gives score 0 and the rating UNRELIABLE. A
+    comparison below the limits lowers the rating one band with
+    :func:`_lower_rating_one_step` and keeps the old rating when it was already
+    lower. The score change is recorded in the factor ``two_solution_pair``.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the result (modified copy returned).
+    comparison : dict
+        Result of :func:`_grade_two_solutions`.
+    CL, CDi : float
+        Lift and induced-drag coefficients of the uncertainty bands [-].
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The updated trust.
+    """
+    if trust is None:
+        return trust
+    factors = dict(trust.factors)
+    if comparison["unreliable"]:
+        score = 0.0
+        rating = "UNRELIABLE"
+        factors["two_solution_pair"] = float(trust.score)
+    else:
+        score = _lower_rating_one_step(float(trust.score), factors, "two_solution_pair")
+        rating = _rating_from_score(score)
+        if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
+            rating = trust.rating
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    return dataclasses.replace(
+        trust, score=score, rating=rating, factors=factors,
+        uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
+        warnings=list(trust.warnings), recommendations=list(trust.recommendations),
+    )
+
+
 def _pressure_kutta_note_score(score, penalties):
     """Lower the rating one band for reverse flow from a panel solve.
 
     Use the lower limit of the next band on the existing score scale [-].
     Keep an UNRELIABLE rating. Count the warning once per condition.
     """
-    for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
-                         (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
-        if score >= limit:
-            penalties["pressure_kutta_reverse_flow"] = score - lower
-            return lower
-    return score
+    return _lower_rating_one_step(score, penalties, "pressure_kutta_reverse_flow")
 
 
 def morino_kutta_note(kutta_residual: float | None = None) -> str:
@@ -3768,7 +4587,13 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
         if mach_key not in mach_cache:
             mach_cache[mach_key] = _compressibility_outcome(condition, local_speed)
         hc = case.get("h_over_c")
-        model = model_for(
+        mesh_stats = case.get("mesh_stats")
+        body_only = (
+            bool(mesh_stats and mesh_stats.get("body_only"))
+            and case.get("solver_type") is not None
+            and str(case.get("solver_type")).lower() in ("panel3d", "3dp")
+        )
+        model = None if body_only else model_for(
             solver, case["AR"], _model_sweep(solver, sweep_deg, case.get("notes")), taper, case.get("n_chord"),
             case.get("n_panels", 80) if case.get("n_span") is None else case["n_span"],
             None if hc is None or not _is_finite(hc) else float(hc), control_values,
@@ -4089,9 +4914,22 @@ def _evaluate_aerodynamic_trust_case(
     local_speed_max: float | None = None,
     section_feedback_margin: float | None = None,
     strip_spike_strips: Sequence[int] | None = None,
+    uses_height: Sequence[bool] | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
-    """Evaluate one case with optional values from the batch preparation."""
+    """Evaluate one case with optional values from the batch preparation.
+
+    The angle-of-attack coupling gives two inputs that the public entry does
+    not take: *strip_spike_strips* (the strip indices of a strip spike) and
+    *uses_height* (one flag [-] per strip: the section polar is read at the
+    height of the strip). The second one selects only the text of the ground
+    proximity warning.
+    """
+    body_only = (
+        bool(mesh_stats and mesh_stats.get("body_only"))
+        and solver_type is not None
+        and str(solver_type).lower() in ("panel3d", "3dp")
+    )
     # Non-finite result guard: any total coefficient that is not a finite
     # number makes the result UNRELIABLE.
     bad_totals: list[str] = []
@@ -4228,6 +5066,20 @@ def _evaluate_aerodynamic_trust_case(
         range_pen = 0.30 * min(1.0, max(coverage["gap_span"], coverage["gap_lift"]))
     penalties["polar_range"] = range_pen
 
+    # 3b2. Two converged solutions at a closed sharp edge of a section polar -----------------
+    # Any strip that reads a flagged interval lowers the rating one band (see the
+    # composite score below). An UNRELIABLE-level read also adds the strength of a
+    # gap read of the rule above: the fraction of span or of absolute lift that
+    # reads a load which depends on the start route of its source. The polar
+    # entry is set by the viscous coupling (see _StripPolars.two_solution_note).
+    two = None if polar is None else polar.get("two_solution")
+    if two is not None:
+        two_pen = 0.30 * min(1.0, max(float(two.get("hard_span", 0.0)), float(two.get("hard_lift", 0.0))))
+        if two_pen > 0.0:
+            penalties["polar_two_solution"] = two_pen
+        if two.get("note"):
+            warnings.append(str(two["note"]))
+
     # A model point can be inside the table and outside the source data.
     # Fourier reads drag and moment at zero lift, not at the strip angle.
     if polar is not None and "completion_mask" in polar and solver != "fourier":
@@ -4242,7 +5094,7 @@ def _evaluate_aerodynamic_trust_case(
 
     # 3c. Vortex lift of low-aspect-ratio wings (vortex lattice) ---------------------
     side_pen = 0.0
-    if (not is_llt and condition is not None and 0.0 < AR < LOW_AR_SIDE_EDGE_AR
+    if (not is_llt and not body_only and condition is not None and 0.0 < AR < LOW_AR_SIDE_EDGE_AR
             and abs(np.degrees(condition.alpha)) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
         side_pen = 0.25
         # Sweep changes the message only.
@@ -4268,51 +5120,64 @@ def _evaluate_aerodynamic_trust_case(
 
     # 5. Ground proximity (stated in h/c): thickness and viscous effects (a cap) ----------
     # The discretization error of the gap is in the error model of the vortex lattice.
+    # A 3D panel result of a body alone in ground effect is at most MODERATE: the measured
+    # ground suction force of the default body mesh is low (owner rule). A wing with
+    # bodies in ground effect gets the ground note without the cap.
     ground_pen = 0.0
+    body_in_ground = (
+        h_over_c is not None and solver in ("panel3d", "3dp")
+        and bool(mesh_stats and mesh_stats.get("body_meshes"))
+    )
     if h_over_c is not None:
         hc = float(h_over_c)
+        size_label = "h_min/D" if body_only else "h_min/c_max"
         if hc < 0.1:
             ground_pen = 0.45
-            proximity = f"Extreme ground proximity (h_min/c_max={hc:.3f} < 0.1)."
+            proximity = f"Extreme ground proximity ({size_label}={hc:.3f} < 0.1)."
         elif hc < 0.3:
             ground_pen = 0.20
-            proximity = f"Strong ground effect (h_min/c_max={hc:.3f} < 0.3)."
+            proximity = f"Strong ground effect ({size_label}={hc:.3f} < 0.3)."
         if ground_pen:
             panel = solver in ("panel3d", "3dp")
             if panel:
                 limit = ("The 3D panel method includes section thickness. It does not model viscous flow "
                          "in the gap. Check the loads with a finer mesh near the ground.")
+                if hc < 0.1:
+                    limit += " Viscous effects in the gap, which this method does not model, can change the loads here."
             else:
-                limit = "The ground model uses thin-wing theory without thickness or viscous effects in the gap."
-            if hc < 0.1:
-                limit += (" Viscous effects in the gap, which this method does not model, can change the loads here."
-                          if panel else " Real thick sections can lose lift here.")
+                limit = _thin_wing_ground_limit(uses_height)
             warnings.append(f"{proximity} {limit}")
-        if (hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
+        if (not body_only and hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
             warnings.append(
                 "At high incidence near the ground, the predicted change in Cm with height can have "
                 "the wrong sign. Check measured pitch trends before you use this result for stability "
                 "analysis (Fink and Lastinger, 1961)."
             )
-        if not is_llt and n_chord is not None and n_chord > 0 and (max_chord_over_c / n_chord) > hc:
+        if (not body_only and not is_llt and n_chord is not None and n_chord > 0
+                and (max_chord_over_c / n_chord) > hc):
             warnings.append(
                 f"Chordwise panels ({n_chord} on the largest chord) are longer "
                 f"than the ground gap (h_min/c_max={hc:.3f})."
             )
             recommendations.append("Increase n_chord so that c/n_chord < h_min.")
+    if body_in_ground and body_only:
+        ground_pen = max(ground_pen, _PANEL3D_PENALTY_BODY_GROUND)
+        warnings.append(_PANEL3D_BODY_GROUND_NOTE + _PANEL3D_BODY_GROUND_CAP_NOTE)
+    elif body_in_ground:
+        warnings.append(_PANEL3D_BODY_GROUND_NOTE)
     penalties["ground_proximity"] = ground_pen
 
     # 5b. Trailing-edge ground clearance (Trefftz CDi far-wake height dependence)
     limits = []
-    if te_clearance is not None and _is_finite(te_clearance) and float(te_clearance) <= _CDI_TE_CLEARANCE:
+    if not body_only and te_clearance is not None and _is_finite(te_clearance) and float(te_clearance) <= _CDI_TE_CLEARANCE:
         warnings.append(
             f"Small trailing-edge clearance (h_te/c={float(te_clearance):.3f} <= {_CDI_TE_CLEARANCE:g}): "
             "Trefftz CDi (and drag-derived outputs) depends on the height of the far wake."
         )
         if float(te_clearance) <= _DRAG_CLEARANCE_LIMIT:
             limits.append(f"local trailing-edge gap h_te/c={float(te_clearance):.3f}")
-    if h_over_c is not None and _is_finite(h_over_c) and hc <= _DRAG_CLEARANCE_LIMIT:
+    if not body_only and h_over_c is not None and _is_finite(h_over_c) and hc <= _DRAG_CLEARANCE_LIMIT:
         limits.append(f"minimum ground clearance h_min/c_max={hc:.3f}")
     if limits:
         warnings.append(
@@ -4351,7 +5216,7 @@ def _evaluate_aerodynamic_trust_case(
     if not converged:
         warnings.append(NONCONVERGENCE_WARNING)
         recommendations.append(NONCONVERGENCE_RECOMMENDATION)
-    if n_panels < 8:
+    if n_panels < 8 and not body_only:
         # A warning only: the error model has the spanwise count.
         warnings.append(f"Coarse spanwise mesh (n_panels={n_panels} < 8).")
     if spanwise_list or spanwise_stats is not None:
@@ -4412,18 +5277,24 @@ def _evaluate_aerodynamic_trust_case(
     warnings.extend(float32_residual_warnings(float32_residuals))
 
     # 6d. Morino Kutta condition of the 3D panel method (a note only, no penalty) ---------------
-    if solver in ("panel3d", "3dp") and kutta is not None and str(kutta).lower() == "morino":
+    if solver in ("panel3d", "3dp") and not body_only and kutta is not None and str(kutta).lower() == "morino":
         warnings.append(morino_kutta_note(kutta_residual))
 
     # 7. Near-field and far-field lateral values (a warning only, no penalty) -------------------
     beta = getattr(condition, "beta", None)
-    warnings.extend(near_far_lateral_warnings(
-        CY, CY_farfield, Cn_stability, Cn_trefftz, beta=beta,
-    ))
+    if not body_only:
+        warnings.extend(near_far_lateral_warnings(
+            CY, CY_farfield, Cn_stability, Cn_trefftz, beta=beta,
+        ))
 
     # 8. 3D panel method: mesh adequacy and discretization-error indicators -------------------
     if solver in ("panel3d", "3dp"):
-        p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(mesh_stats, CDi, CD_nearfield, n_chord, error_model=True)
+        if body_only:
+            p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(
+                mesh_stats, CDi, CD_nearfield, None, error_model=True,
+            )
+        else:
+            p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(mesh_stats, CDi, CD_nearfield, n_chord, error_model=True)
         penalties.update(p3_pen)
         warnings.extend(p3_warn)
         recommendations.extend(r for r in p3_rec if r not in recommendations)
@@ -4448,7 +5319,10 @@ def _evaluate_aerodynamic_trust_case(
             warnings.append(feedback_warning(float(section_feedback_margin)))
 
     # The sideslip limit also applies when both lateral loads are below the comparison floors.
-    if beta is not None and beta != 0.0 and _is_finite(beta) and solver != "fourier":
+    # A body alone has no wing sideslip rule: the body incidence rule below rates the angle
+    # between its axis and the free stream, with alpha, beta and the body attitude, so an
+    # axisymmetric body gets the same rating in sideslip as at the same angle of attack.
+    if beta is not None and beta != 0.0 and _is_finite(beta) and solver != "fourier" and not body_only:
         ground = h_over_c is not None or getattr(condition, "h", None) is not None
         penalties["sideslip"], message = _sideslip_outcome(float(beta), solver, ground)
         warnings.append(message)
@@ -4456,7 +5330,11 @@ def _evaluate_aerodynamic_trust_case(
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))
     cap_score = max(0.0, 1.0 - cap_penalty)
-    model = (_error_model_outcome(
+    # The same cap without the UNRELIABLE-level two-solution penalty: the cap of a
+    # lower-level flag on the same strips (see the composite score below).
+    cap_score_two_soft = max(0.0, 1.0 - min(1.0, sum(
+        value for key, value in penalties.items() if key != "polar_two_solution")))
+    model = None if body_only else (_error_model_outcome(
         solver, AR, _model_sweep(solver, sweep_deg, notes), taper, n_chord,
         n_panels if n_span is None else n_span,
         None if h_over_c is None or not _is_finite(h_over_c) else float(h_over_c),
@@ -4480,8 +5358,45 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
+    soft_score = score  # the score without the UNRELIABLE-level penalty
+    if two is not None and (int(two.get("flagged_reads", two.get("soft_reads", 0))) > 0
+                            or float(two.get("hard_span", 0.0)) > 0.0
+                            or float(two.get("hard_lift", 0.0)) > 0.0):
+        # Any strip that reads a flagged interval lowers the rating one band. The
+        # UNRELIABLE-level penalty can take a LOW score below the LOW limit, where
+        # the one-band drop keeps it, while a lower-level flag on the same strips
+        # drops to 0. Drop the score with and without that penalty and keep the
+        # smaller result, so that a worse flag never gives a higher score (and
+        # never narrower uncertainty bands). The reverse-flow drop below has the
+        # same effect, so it also runs on both scores. The field records the
+        # score change.
+        soft_score = _lower_rating_one_step(min(model_score, cap_score_two_soft), {}, "two_solution_rating")
+        lowered = min(_lower_rating_one_step(score, {}, "two_solution_rating"), soft_score)
+        if lowered < score:
+            penalties["two_solution_rating"] = score - lowered
+        score = lowered
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)
+        soft_score = _pressure_kutta_note_score(soft_score, {})
+    score = min(score, soft_score)
+    # Body incidence (owner rule; no viscous cross-flow force, Allen and Perkins 1951).
+    incidences = _body_incidences(mesh_stats, condition) if solver in ("panel3d", "3dp") else []
+    inclined = []
+    if incidences:
+        # An incidence within the round-off allowance below a limit counts as at the limit.
+        warn_deg, lower_deg, low_deg = (limit - _PANEL3D_BODY_INCIDENCE_TOL_DEG for limit in _PANEL3D_BODY_INCIDENCE_DEG)
+        inclined = [(name, angle) for name, angle in incidences if angle >= warn_deg]
+    if inclined:
+        parts = ", ".join(f"body {name!r} is at {angle:.1f} deg" for name, angle in inclined)
+        warnings.append(_PANEL3D_BODY_INCIDENCE_WARNING.format(parts=parts))
+        largest = max(angle for _, angle in inclined)
+        start = score
+        if largest >= lower_deg:
+            score = _lower_band_keep_order(score)
+        if largest >= low_deg:
+            score = min(score, RATING_SCORE_LOW)
+        if score < start:
+            penalties["body_incidence"] = start - score
     if score >= RATING_SCORE_HIGH:
         rating = "HIGH"
     elif score >= RATING_SCORE_MODERATE:

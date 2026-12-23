@@ -39,9 +39,10 @@ device) and the rare Levenberg-Marquardt fallback steps.
 
 Precision: float64 gives the results of the sequential solver. float32 is
 allowed on the device; the residual of the equations then stops near the
-float32 round-off level, and a case that does not reach the tolerance is
-reported with ``converged=False`` and its reached residual (there is no
-switch to float64).
+float32 round-off level, and the tolerance gets a floor at that level (see
+:data:`ventorum.panel2d.vii.FLOAT32_TOL_FLOOR`): a case that does not reach
+the tolerance is reported with ``converged=False`` and its reached residual
+(there is no switch to float64).
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -57,6 +58,7 @@ import torch
 from ventorum.airfoil.geometry import AirfoilShape
 from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d import vii
 from ventorum.panel2d import viscous as vs
 from ventorum.utils import parallel as par
@@ -96,6 +98,10 @@ class ViscousCase:
         Positive limit on the largest absolute residual and the absolute
         changes in Cl, Cd, Cm and both transition positions x/c [-].
         The upper limit is :data:`ventorum.panel2d.viscous.MAX_TOL` (1e-3).
+        In float32 the stop tests use at least
+        :data:`ventorum.panel2d.vii.FLOAT32_TOL_FLOOR` (the measured
+        round-off floor of the float32 residual), and the result reason
+        says when the floor applies.
     wake_length : float
         Wake length over the reference chord [-]. The warning limit
         uses the section chord.
@@ -134,6 +140,14 @@ class ViscousCase:
         True adds the base drag of a blunt trailing edge to ``Cd`` and
         ``Cd_pressure``; False (default) reports the uncorrected values.
         See :func:`ventorum.panel2d.viscous.solve_viscous`.
+    check_two_solutions : bool
+        True (default) runs the two-solution check at each converged angle
+        of a closed sharp trailing edge. False skips it and the reason of
+        each converged angle of such an edge ends with "not checked for a
+        second converged solution". See
+        :func:`ventorum.panel2d.viscous.solve_viscous`. In float32 the
+        comparison limit is larger than in float64 (see
+        :func:`ventorum.panel2d.viscous.two_solution_tolerance`).
     """
 
     coordinates: np.ndarray
@@ -157,6 +171,7 @@ class ViscousCase:
     height_reference: str = "pivot"
     check_input: bool = True
     base_drag: bool = False
+    check_two_solutions: bool = True
 
 
 class ViscousBatchResult(list):
@@ -277,6 +292,8 @@ def _case(c) -> ViscousCase:
         raise ValueError(f"height_reference must be 'pivot' or 'trailing_edge', got {out.height_reference!r}.")
     if not isinstance(out.check_input, (bool, np.bool_)):
         raise TypeError(f"check_input must be True or False, got {out.check_input!r}.")
+    if not isinstance(out.check_two_solutions, (bool, np.bool_)):
+        raise TypeError(f"check_two_solutions must be True or False, got {out.check_two_solutions!r}.")
     vs.check_base_drag(out.base_drag)
     _reference(out)
     _rules(out)
@@ -336,7 +353,8 @@ def _seq_key(c: ViscousCase, reference=None):
     return (coords.tobytes(), coords.shape, float(c.Re), c.height, float(c.ncrit), xtr, float(c.wake_length),
             int(c.n_wake), int(c.max_iter), float(c.tol), int(c.stall_window), float(c.stall_factor),
             float(c.divergence_factor), int(c.work_budget), int(c.lm_trials), chord, moment, pivot,
-            c.height_reference, _reference_key(c), bool(c.check_input), bool(c.base_drag))
+            c.height_reference, _reference_key(c), bool(c.check_input), bool(c.base_drag),
+            bool(c.check_two_solutions))
 
 
 def _resolve_key(c: ViscousCase):
@@ -349,7 +367,8 @@ def _resolve_key(c: ViscousCase):
     return (id(c.coordinates), c.chord_ref, repr(c.moment_ref))
 
 
-def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=None) -> ViscousBatchResult:
+def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=None,
+                        check_two_solutions: bool | None = None) -> ViscousBatchResult:
     """Solve many viscous cases with batched Newton iterations (CPU or CUDA).
 
     Parameters
@@ -364,6 +383,12 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         CPU.
     dtype : torch.dtype, numpy dtype or str, optional
         float64 (default) or float32.
+    check_two_solutions : bool or None, optional
+        None (default) keeps the value of each case (``ViscousCase``
+        field). True or False sets the two-solution check of every case:
+        with False, a closed sharp edge gets no check and the reason of
+        each converged angle says that it was not checked. See
+        :func:`ventorum.panel2d.viscous.solve_viscous`.
 
     Returns
     -------
@@ -379,12 +404,17 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         angles. The fields ``transition_H_drop`` and
         ``transition_ue_change`` of each result give the values.
     """
+    _ktn.reset_tenuon_run()
     if backend != "torch":
         raise ValueError(f"backend '{backend}' is not supported; solve_viscous_batch runs on 'torch'.")
+    if check_two_solutions is not None and not isinstance(check_two_solutions, (bool, np.bool_)):
+        raise TypeError(f"check_two_solutions must be None, True or False, got {check_two_solutions!r}.")
     dev, dt = _resolve(device, dtype)
     parsed = [_case(c) for c in cases]
     if not parsed:
         return ViscousBatchResult([])
+    if check_two_solutions is not None:
+        parsed = [replace(c, check_two_solutions=bool(check_two_solutions)) for c in parsed]
     bk = {"xp": torch, "device": dev, "dtype": dt}
     if dev.type == "cpu" and dt == torch.float64 and vii._FAST:
         # On the CPU in float64 the batch runs on numpy arrays: the same code and the same arithmetic
@@ -413,7 +443,8 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
                   reference=reference, base_drag=bool(c0.base_drag))
         plans.append({"idx": idx, "up": up, "dn": dn, "kw": kw, "body": body, "case": c0, "prev": None,
                       "first": None, "rows": {}, "states": {}, "rules": _rules(c0),
-                      "cache": {"smoothed": input_note is not None, "refine_edge": c0.check_input and c0.height is None},
+                      "cache": {"smoothed": input_note is not None, "refine_edge": c0.check_input and c0.height is None,
+                                "detect_two_solutions": bool(c0.check_two_solutions)},
                       "input_note": input_note})
     ordered = plans
     if bk["xp"] is np:
@@ -450,7 +481,12 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
                 # Flagged angles: a warm start from the next angle closer to 0 deg without a sawtooth (sequential rule).
                 c = p["case"]
                 vs.restart_false_branches(p["rows"], p["states"], p["body"], c.Re, c.tol, c.max_iter, p["kw"], bk,
-                                          rules=p["rules"])
+                                          rules=p["rules"], cache=p["cache"])
+    used_batch = _ktn.consume_tenuon_run()
+    for p in ordered:
+        for row in p["rows"].values():
+            if isinstance(row, dict) and row.pop("_tenuon_run", False):
+                used_batch = True
     out = [None] * len(parsed)
     for p in ordered:
         c = p["case"]
@@ -461,6 +497,12 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         vs._warn_low_re(p["rows"].values(), c.Re, "solve_viscous_batch")
         vs.warn_wake_sawtooth(p["rows"].values(), "solve_viscous_batch")
         vs.warn_transition_rule(p["rows"].values(), "solve_viscous_batch")
+        vs.warn_two_solutions(p["rows"].values(), "solve_viscous_batch")
+        if not c.check_two_solutions:
+            vs._unchecked_two_solution_note(p["rows"].values(), p["body"])
+        elif not vs.two_solution_check_allowed(c.tol):
+            vs._unchecked_two_solution_note(p["rows"].values(), p["body"],
+                                            vs.TWO_SOLUTION_TOLERANCE_NOTE)
         vs._warn_transition_resolution(p["rows"].values(), "solve_viscous_batch")
         for a in dict.fromkeys(float(parsed[i].alpha) for i in p["idx"]):
             r = p["rows"][a]
@@ -470,13 +512,16 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         for i in p["idx"]:
             r = p["rows"][float(parsed[i].alpha)]
             # A copy per case: two cases with the same sequence and angle must not share arrays.
-            out[i] = vs.ViscousResult(**{f: copy.deepcopy(r[f]) for f in vs._FIELDS},
-                                      details=copy.deepcopy(r.get("details", {})))
+            details = copy.deepcopy(r.get("details", {}))
+            if used_batch:
+                details["dispatch"] = {"backend": "tenuon"}
+            out[i] = vs.ViscousResult(**{f: copy.deepcopy(r[f]) for f in vs._FIELDS}, details=details)
     return ViscousBatchResult(out)
 
 
 def _cpu_sequence(plan):
     """Solve one sequence on the CPU. Release its states before the next sequence."""
+    _ktn.reset_tenuon_run()
     c = plan["case"]
     body, kw, rules = plan["body"], plan["kw"], plan["rules"]
     rows, states, cache = {}, {}, plan["cache"].copy()
@@ -489,7 +534,12 @@ def _cpu_sequence(plan):
                 prev = states[a] = state
                 if first is None:
                     first = state
-    vs.restart_false_branches(rows, states, body, c.Re, c.tol, c.max_iter, kw, rules=rules)
+    vs.restart_false_branches(rows, states, body, c.Re, c.tol, c.max_iter, kw, rules=rules,
+                              cache=plan["cache"])
+    used = _ktn.consume_tenuon_run()
+    for row in rows.values():
+        if isinstance(row, dict):
+            row["_tenuon_run"] = used
     return rows
 
 

@@ -1330,6 +1330,11 @@ def dynamic_derivatives(
             notes.append(note)
         if trust is not None and note not in trust.warnings:
             trust.warnings.append(note)
+    # The steady solve of the mean state has its own GPU path, and its own fallback to the CPU.
+    from ventorum.gpu.memory import combined_memory_notes
+
+    notes.extend(note for note in combined_memory_notes([base.details.get("notes", ()), resp.notes])
+                 if note not in notes)
 
     return DynamicDerivativesResult(
         k=k_req.copy(),

@@ -220,6 +220,15 @@ def _pchip_cache(af: TabulatedAirfoil) -> _PchipCache:
     return cache
 
 
+#: Order of the trust ratings, from the worst to the best (see :class:`TrustScore`).
+TRUST_RATING_ORDER = ("UNRELIABLE", "LOW", "MODERATE", "HIGH")
+
+
+def _rating_rank(rating: str) -> int:
+    """Return the position of a trust rating in :data:`TRUST_RATING_ORDER` (0 is the worst)."""
+    return TRUST_RATING_ORDER.index(rating)
+
+
 @dataclass(slots=True)
 class TabulatedAirfoil:
     """Nonlinear aerodynamic model from polar-data tables.
@@ -265,6 +274,16 @@ class TabulatedAirfoil:
         strictly inside a bridged interval gives a RuntimeWarning, once
         per polar. None (default) or no True value means no known gap
         (for example a polar file written before the mask existed).
+    two_solution_rating : np.ndarray | None
+        Trust rating of the two-solution flag at each angle (optional):
+        one entry per angle of the table, in the order of the given
+        angles, None where the angle has no flag. The values are the trust
+        rating names of :class:`TrustScore` ("UNRELIABLE" for a large
+        spread of the two solutions, a lower rating for a small one; see
+        :func:`ventorum.panel2d.viscous.two_solution_limits`). The table
+        sorts and merges it with the angles (a repeated angle keeps the
+        worst rating). The loads at a flagged angle depend on the start
+        route of the source. See :meth:`two_solution_rating_at`.
     """
 
     name: str = "Tabulated Airfoil"
@@ -275,12 +294,14 @@ class TabulatedAirfoil:
     Re: float | None = None
     Cl_circulation_data: np.ndarray | None = None
     gap_mask: np.ndarray | None = None
+    two_solution_rating: np.ndarray | None = None
     _gap_warned: bool = field(default=False, init=False, repr=False)
     _cached_a0: float | None = field(default=None, init=False, repr=False)
     _cached_alpha_L0: float | None = field(default=None, init=False, repr=False)
     _interp: dict | None = field(default=None, init=False, repr=False)
     _prepared_arrays: tuple | None = field(default=None, init=False, repr=False)
     _prepared_circulation: np.ndarray | None = field(default=None, init=False, repr=False)
+    _prepared_two_solution: np.ndarray | None = field(default=None, init=False, repr=False)
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
@@ -293,6 +314,7 @@ class TabulatedAirfoil:
             object.__setattr__(self, "_cached_alpha_L0", None)
             object.__setattr__(self, "_prepared_arrays", None)
             object.__setattr__(self, "_prepared_circulation", None)
+            object.__setattr__(self, "_prepared_two_solution", None)
 
     def __post_init__(self) -> None:
         # Initialisation does not prepare arrays; they are prepared on first use.
@@ -311,6 +333,8 @@ class TabulatedAirfoil:
             Re=self.Re,
             Cl_circulation_data=_copy_table(self.Cl_circulation_data),
             gap_mask=None if self.gap_mask is None else np.array(self.gap_mask, dtype=bool),
+            two_solution_rating=(None if self.two_solution_rating is None
+                                 else np.array(self.two_solution_rating, dtype=object)),
         )
         inst._cached_a0 = self._cached_a0
         inst._cached_alpha_L0 = self._cached_alpha_L0
@@ -355,11 +379,26 @@ class TabulatedAirfoil:
                     f"TabulatedAirfoil {self.name!r}: {key} has {arr.size} values, alpha has {n}."
                 )
             arrs[key] = arr
+        ratings = None
+        if self.two_solution_rating is not None:
+            ratings = np.atleast_1d(np.asarray(self.two_solution_rating, dtype=object))
+            if ratings.size != n:
+                raise ValueError(
+                    f"TabulatedAirfoil {self.name!r}: two_solution_rating has {ratings.size} values, alpha has {n}."
+                )
+            for value in ratings:
+                if value is not None and value not in TRUST_RATING_ORDER:
+                    raise ValueError(
+                        f"TabulatedAirfoil {self.name!r}: two_solution_rating value {value!r} is not one of "
+                        f"{TRUST_RATING_ORDER}."
+                    )
 
         if n > 1:
             order = np.argsort(a, kind="stable")
             a = a[order]
             arrs = {k: (None if v is None else v[order]) for k, v in arrs.items()}
+            if ratings is not None:
+                ratings = ratings[order]
             uniq, inverse, counts = np.unique(a, return_inverse=True, return_counts=True)
             if uniq.size < n:
                 warnings.warn(
@@ -372,11 +411,21 @@ class TabulatedAirfoil:
                     k: (None if v is None else np.bincount(inverse, weights=v) / counts)
                     for k, v in arrs.items()
                 }
+                if ratings is not None:
+                    # The loads of a repeated angle are averaged: keep the worst rating.
+                    worst = np.full(uniq.size, None, dtype=object)
+                    for value, slot in zip(ratings, inverse):
+                        if value is None:
+                            continue
+                        if worst[slot] is None or _rating_rank(value) < _rating_rank(worst[slot]):
+                            worst[slot] = value
+                    ratings = worst
 
         cl = arrs["Cl_data"]
         cd = arrs["Cd_data"]
         cm = arrs["Cm_data"]
         self._prepared_circulation = arrs["Cl_circulation_data"]
+        self._prepared_two_solution = ratings
         self._prepared_arrays = (a, cl, cd, cm)
         return self._prepared_arrays
 
@@ -443,6 +492,87 @@ class TabulatedAirfoil:
             safe = np.clip(idx, 0, max(mask.size - 1, 0))
             out = valid & (a > table[safe]) & mask[safe]
         return out if np.ndim(alpha) else bool(out)
+
+    def two_solution_rating_at(self, alpha: float | np.ndarray) -> str | None:
+        """Return the worst two-solution rating of the PCHIP stencil that holds *alpha* [rad].
+
+        The shape-preserving cubic (PCHIP) slope at knot k uses the values
+        at knots k-1, k and k+1. Its cubic on the interval [a_k, a_{k+1}]
+        thus uses the values at knots k-1, k, k+1 and k+2. A flagged point
+        flags every interval whose PCHIP interpolation uses it.
+
+        The table clamps a lookup outside its range to the end value, so
+        only the nearest end knot counts there. A read exactly at a knot
+        uses the interval above it (knots k-1 to k+2, not the interval
+        below). None when the polar has no two-solution flag in the stencil.
+
+        Parameters
+        ----------
+        alpha : float or np.ndarray
+            Angle of attack [rad].
+
+        Returns
+        -------
+        str or None
+            The worst rating (see :data:`TRUST_RATING_ORDER`) of the knots
+            of the PCHIP stencil of *alpha*, or None.
+        """
+        a = self._prepare_arrays()[0]
+        ratings = self._prepared_two_solution
+        if ratings is None or a.size == 0:
+            return None
+        n = a.size
+        if np.ndim(alpha) == 0:
+            k = int(np.searchsorted(a, float(alpha), side="right")) - 1
+            if k < 0:
+                return ratings[0]
+            if k >= n - 1:
+                return ratings[n - 1]
+            best = None
+            for e in range(max(k - 1, 0), min(k + 3, n)):
+                value = ratings[e]
+                if value is not None and (best is None or _rating_rank(value) < _rating_rank(best)):
+                    best = value
+            return best
+        x = np.asarray(alpha, dtype=float)
+        j = np.searchsorted(a, x, side="right") - 1
+        out = np.full(x.shape, None, dtype=object)
+        for flat in range(x.size):
+            k = int(j.flat[flat])
+            if k < 0:
+                values = (ratings[0],)
+            elif k >= n - 1:
+                values = (ratings[n - 1],)
+            else:
+                values = (ratings[e] for e in range(max(k - 1, 0), min(k + 3, n)))
+            best = None
+            for value in values:
+                if value is not None and (best is None or _rating_rank(value) < _rating_rank(best)):
+                    best = value
+            out.flat[flat] = best
+        return out
+
+    def two_solution_angles(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return the flagged angles of the table and their ratings.
+
+        Returns
+        -------
+        tuple of numpy.ndarray or None
+            The angles [rad] with a two-solution flag and their trust
+            ratings, in table order. None when no angle is flagged.
+        """
+        ratings = self._prepared_two_solution
+        if ratings is None:
+            # Prepare the table (sort and merge) before reading the ratings.
+            self._prepare_arrays()
+            ratings = self._prepared_two_solution
+        if ratings is None:
+            return None
+        index = np.flatnonzero(np.array([r is not None for r in ratings], dtype=bool))
+        if index.size == 0:
+            return None
+        table = self._prepare_arrays()[0]
+        return table[index], np.asarray([ratings[k] for k in index], dtype=object)
 
     def _check_gap(self, alpha) -> None:
         """Warn once per polar when a lookup is inside a bridged interval."""
@@ -571,7 +701,8 @@ class TabulatedAirfoil:
 
 
 # Fields of TabulatedAirfoil whose change clears the cached interpolation.
-_TABLE_FIELDS = frozenset({"alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"})
+_TABLE_FIELDS = frozenset({"alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data",
+                          "two_solution_rating"})
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1681,7 +1812,7 @@ class SolverSettings:
         Backend of the 3D panel solver: ``"auto"`` (default: the device
         and precision selection of :mod:`ventorum.gpu`, the Numba kernels
         on the CPU, or the numpy kernels when Numba is not installed),
-        ``"numpy"``, ``"numba"`` or ``"gpu"``. The other
+        ``"numpy"``, ``"numba"``, ``"tenuon"`` or ``"gpu"``. The other
         solvers ignore it.
     panel_wake_length : float or None
         Wake length of the 3D panel solver [m]. None (default) gives 50
@@ -1690,6 +1821,23 @@ class SolverSettings:
         Chordwise panel distribution of the 3D panel solver: ``"cosine"``
         (default) or ``"uniform"``. The other solvers use
         ``chord_spacing``.
+    panel_body_n_rings : int or None
+        Axial base intervals of the body surface mesh [-] of the 3D panel
+        solver (the ``n_rings`` argument of
+        :func:`ventorum.panel3d.body_mesh.mesh_body`). None (default) keeps
+        the default count of 32 intervals; the count must be at least 4.
+        The trust factor ``body_resolution`` grades each body mesh from the
+        error of its enclosed volume. A body mesh above the 2000-panel body
+        cap is refused; the message gives a setting that fits. The other
+        solvers ignore it.
+    panel_body_n_circ : int or None
+        Circumferential panels of a full body ring [-] of the 3D panel
+        solver (the ``n_circ`` argument of
+        :func:`ventorum.panel3d.body_mesh.mesh_body`). None (default) keeps
+        the default count of 32 panels; the count must be at least 16. A
+        half body mesh needs an even count. The trust factor
+        ``body_resolution`` grades each body mesh from the error of its
+        enclosed volume. The other solvers ignore it.
     panel_estimate_mesh_error : bool
         If True, the 3D panel solver runs a mesh convergence study for each
         condition and adds the error estimate of the given mesh to the
@@ -1717,6 +1865,26 @@ class SolverSettings:
         (default), ``"direct"`` or ``"krylov"``. Auto reuses an anchor
         LU with GMRES for CPU ground configurations with Morino Kutta.
         Free air, GPU backends and pressure Kutta use the direct solve.
+    panel_gust_froude_krylov : bool
+        If True, the 3D panel time march adds the Froude-Krylov load of a
+        uniform gust, ``rho V dw/dt`` [N] at the volume centroid of the body
+        (with its moment). False (default) omits it, so the results do not
+        change. It applies to uniform gusts only; a spatially varying gust
+        field skips the term and adds a trust note. The volume integral
+        uses the closed mesh of the current pose (the mean mesh when no
+        control moves).
+        The other solvers ignore it.
+    asymmetric_seed : float
+        Left-right part of the start state of a seeded solve, in [0, 1)
+        (default 0, off). For the nonlinear lifting line it is the relative
+        part of the start circulation, dimensionless: each panel gets
+        ``G (1 + s sign(y))`` with ``sign(y) = +1`` at ``y >= 0`` and ``-1``
+        at ``y < 0``. For the V1 lattice coupling it is an absolute
+        antisymmetric offset of the start correction angle in degrees:
+        ``delta_i += s sign(y_i)``. A non-zero seed turns the symmetry fold
+        off. It is supported only by the nonlinear lifting line and the V1
+        lattice coupling; :func:`ventorum.utils.validation.validate_solver_settings`
+        raises ValueError for a non-zero seed with a solver without support.
     report_condition : bool
         If True, the direct CPU solves of the vortex lattice and of the
         linear lifting line factorise the system matrix with
@@ -1738,6 +1906,35 @@ class SolverSettings:
         (:data:`ventorum.core.trust.CONDITION_NUMBER_WARNING`): about 10 of
         the 16 significant float64 digits of the circulation can be lost.
         Default False: the solve path and the results do not change.
+    nonlinear_low_memory : bool
+        If True, the nonlinear lifting line on the CPU uses the blockwise
+        form of the velocity-tensor influence (block size
+        ``_LLT_BLOCK_ROWS`` in ``ventorum.solvers.core``) for the single
+        solve, the sweep, the batch, the chunked sweep and the CPU fallback of
+        the GPU nonlinear solve. The default False path keeps the full
+        velocity tensor and its Newton temporaries: its memory estimate is 11
+        dense float64 matrices (88 bytes per unknown squared). The option True
+        path keeps the Jacobian and its LU copy: its estimate is 2 matrices
+        (16 bytes per unknown squared) plus a block term and a state term
+        that grow linearly with the unknown count (see
+        :func:`ventorum.utils.validation.dense_work_bytes`); the sum is an
+        upper bound of the peak of one case with the compiled kernels. The
+        option True path gives bit-identical results (with the numpy
+        reference kernels: equal to round-off), but it is slower: it evaluates the kernel again in each pass
+        over the blocks (the linear start, the Jacobian of each Newton
+        iteration and each batch of line-search trials), so its time grows
+        with the Newton iterations. ``validation/bench_nonlinear_low_memory.py``
+        measures the cost on a machine. Use it only when the host memory of
+        the default solve is too large. The other solvers ignore it.
+        A slender body with a washed tail in ground effect keeps the full
+        velocity tensor whatever the option
+        (:func:`ventorum.bodies.coupling.ground_circulation` assembles the
+        surface influence and the image system as one tensor): its memory
+        check uses the default estimate. The experimental relaxed wake
+        (:mod:`ventorum.solvers.relaxed_wake`) also keeps full tensors;
+        its memory check counts the wake arrays only, and it does not read
+        the option.
+        Default False: the fast path and its results do not change.
     """
 
     solver_type: Literal["auto", "vlm", "linear", "nonlinear", "fourier"] | str = "auto"
@@ -1748,6 +1945,7 @@ class SolverSettings:
     proportional_panels: bool = False
     min_panels: int = 8
     use_symmetry: bool = True  # Toggle symmetry plane on Y=0 (default True)
+    asymmetric_seed: float = 0.0
     n_chord: int | None = None
     chord_spacing: str = "uniform"
     wake_alignment: str = "freestream"
@@ -1755,11 +1953,15 @@ class SolverSettings:
     panel_backend: str = "auto"
     panel_wake_length: float | None = None
     panel_chord_spacing: str = "cosine"
+    panel_body_n_rings: int | None = None
+    panel_body_n_circ: int | None = None
     panel_estimate_mesh_error: bool = False
     panel_scale_root_thickness: bool = True
     panel_cache: bool = True
     panel_ground_solver: str = "auto"
+    panel_gust_froude_krylov: bool = False
     report_condition: bool = False
+    nonlinear_low_memory: bool = False
 
     def clone(self) -> SolverSettings:
         """Fast explicit clone.
@@ -1781,15 +1983,20 @@ class SolverSettings:
             proportional_panels=self.proportional_panels,
             min_panels=self.min_panels,
             use_symmetry=self.use_symmetry,
+            asymmetric_seed=self.asymmetric_seed,
             panel_kutta=self.panel_kutta,
             panel_backend=self.panel_backend,
             panel_wake_length=self.panel_wake_length,
             panel_chord_spacing=self.panel_chord_spacing,
+            panel_body_n_rings=self.panel_body_n_rings,
+            panel_body_n_circ=self.panel_body_n_circ,
             panel_estimate_mesh_error=self.panel_estimate_mesh_error,
             panel_scale_root_thickness=self.panel_scale_root_thickness,
             panel_cache=self.panel_cache,
             panel_ground_solver=self.panel_ground_solver,
+            panel_gust_froude_krylov=self.panel_gust_froude_krylov,
             report_condition=self.report_condition,
+            nonlinear_low_memory=self.nonlinear_low_memory,
         )
 
     def __copy__(self) -> SolverSettings:
@@ -2464,15 +2671,17 @@ def _airfoil_to_dict(af: AirfoilType) -> dict:
         "Re": af.Re,
         "Cl_circulation": _table_to_json(af.Cl_circulation_data),
         "gap_mask": None if af.gap_mask is None else np.asarray(af.gap_mask, dtype=bool).tolist(),
+        "two_solution_rating": (None if af.two_solution_rating is None
+                                else [None if v is None else str(v) for v in af.two_solution_rating]),
     }
 
 
 def _airfoil_from_dict(d: dict) -> AirfoilType:
     """Deserialise an airfoil from a plain dict.
 
-    A file written before the keys ``"Cl_circulation"`` and ``"gap_mask"``
-    existed gives a polar without circulation lift data and without a gap
-    mask.
+    A file written before the keys ``"Cl_circulation"``, ``"gap_mask"`` and
+    ``"two_solution_rating"`` existed gives a polar without circulation lift
+    data, without a gap mask and without two-solution flags.
     """
     if d["type"] == "linear":
         return LinearAirfoil(
@@ -2486,6 +2695,7 @@ def _airfoil_from_dict(d: dict) -> AirfoilType:
                       ("Cm", "Cm_data"), ("Cl_circulation", "Cl_circulation_data")):
         _reject_boolean_numbers(d.get(key), f"airfoil: {name}")
     gap = d.get("gap_mask")
+    rating = d.get("two_solution_rating")
     return TabulatedAirfoil(
         name=d.get("name", ""),
         alpha=_table_from_json(d["alpha"]),
@@ -2495,6 +2705,7 @@ def _airfoil_from_dict(d: dict) -> AirfoilType:
         Re=d.get("Re"),
         Cl_circulation_data=_table_from_json(d.get("Cl_circulation")),
         gap_mask=None if gap is None else np.asarray(gap, dtype=bool),
+        two_solution_rating=None if rating is None else np.asarray(rating, dtype=object),
     )
 
 

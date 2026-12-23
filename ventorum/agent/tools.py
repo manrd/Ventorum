@@ -42,6 +42,7 @@ from ventorum.agent.response import (
     result_device_precision,
     rnd,
     row_warnings,
+    ROW_WARNINGS_CAP,
     sectional_payload,
     settings_payload,
     spanwise_payload,
@@ -178,12 +179,12 @@ def _check_method(ac: Aircraft, solver: str | None, wake_alignment: str, in_grou
 
     The Fourier solver has no ground effect: :class:`ValidityError`
     (``invalid_method``). The body-axis wake is not allowed in ground effect:
-    :class:`InputError` (``invalid_input``), as the schema says.
+    :class:`InputError` (``invalid_input``), as the schema says. Slender
+    bodies are accepted in ground effect by the lattice solvers, as in the
+    Python API; the other solvers refuse them in their own checks.
     """
     if not in_ground:
         return
-    if ac.bodies:
-        raise ValidityError("The lattice solvers support slender bodies only in free air.")
     if resolve_solver_type(solver) == "fourier":
         raise ValidityError("The Fourier solver has no ground effect. Use solver='vlm'.")
     if wake_alignment == "body":
@@ -605,12 +606,15 @@ def _condition_max(rows: list[dict[str, Any]], axis: str) -> dict[str, Any]:
     return {"condition_number_max": None, key: None, "condition_number_reason": " ".join(reasons)}
 
 
-def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onset: bool = False) -> int:
+def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onset: bool = False,
+                  condition: FlightCondition | None = None) -> int:
     """Count assembly, body momentum samples and refined line pairs for one mesh.
 
     The full mesh bounds the targets of a symmetry fold. Include all
     points of exposed strips. Removing interior points can only reduce
     the number of targets and the number of interval splits.
+    A ground condition adds the image line pairs of the body wash and the
+    pairs of the image loads.
     """
     work = panels * panels
     if not ac.bodies or panels > MAX_TOTAL_PANELS:
@@ -627,8 +631,18 @@ def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onse
                             n_chord=chord, chord_spacing=sett.chord_spacing)
     bind_bodies(lattice, ac)
     model = lattice.geom_cache["body_model"]
+    ground = None
+    if condition is not None and condition.h is not None:
+        from ventorum.aero.system import ground_plane_from_condition
+
+        ground = ground_plane_from_condition(lattice, condition, ac.moment_reference())
     work += 3 * sum(len(body.x) - 1 for body in model.bodies)
     if not model.tail.any():
+        if ground is not None:
+            for body in model.bodies:
+                centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
+                stations, _, _ = _quadrature(body, None, centres, ground)
+                work += len(stations) * len(stations)  # The image loads
         return work
 
     strips = lattice.panel_strip
@@ -649,21 +663,37 @@ def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onse
         origin, axes = body._frame()
         centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
         for points, count in targets:
-            stations, _, _ = _quadrature(body, (points - origin) @ axes, centres)
+            stations, _, _ = _quadrature(body, (points - origin) @ axes, centres, ground)
             work += count * len(points) * len(stations)
+            if ground is not None:
+                # The image field at the same targets uses the same stations
+                # (a reflection keeps the distances).
+                work += count * len(points) * len(stations)
+        if ground is not None:
+            # The image loads differentiate the image field at the stations
+            # ahead of the separation station against all image stations.
+            stations, _, _ = _quadrature(body, None, centres, ground)
+            work += len(stations) * len(stations)
     return work
 
 
 def _body_summary(ac: Aircraft, result: Any) -> dict[str, Any]:
-    """Return the isolated forces [N], moments [N m] and coefficients in input order."""
+    """Return the forces [N], moments [N m] and coefficients of the bodies in input order.
+
+    ``body_loads`` has the isolated bodies with their ground images.
+    ``body_induced_loads`` has the loads in the field of the surfaces.
+    """
     if not ac.bodies or result is None:
         return {}
-    rows = [
-        {"name": body.name, "force_N": load.force.tolist(), "moment_N_m": load.moment.tolist(),
-         "CL": load.CL, "CY": load.CY, "Cl": load.Cl, "Cm": load.Cm, "Cn": load.Cn}
-        for body, load in zip(ac.bodies, result.details["body_loads"], strict=True)
-    ]
-    return {"body_loads": rows, "body_wash": result.details["lattice"].geom_cache["body_model"].wash_note}
+    summary = {
+        key: [
+            {"name": body.name, "force_N": load.force.tolist(), "moment_N_m": load.moment.tolist(),
+             "CL": load.CL, "CY": load.CY, "Cl": load.Cl, "Cm": load.Cm, "Cn": load.Cn}
+            for body, load in zip(ac.bodies, result.details[key], strict=True)
+        ]
+        for key in ("body_loads", "body_induced_loads")
+    }
+    return {**summary, "body_wash": result.details["lattice"].geom_cache["body_model"].wash_note}
 
 
 def _check_call_work(estimate: int, hint: str) -> None:
@@ -740,11 +770,11 @@ def wing_analysis(
     fc = make_flight_condition(c)
     sett, fit = _fit_span(ac, sett, settings,
                           lambda s: _planned_panels(ac, s, fc, cap=False),
-                          lambda s: _lattice_work(ac, _planned_panels(ac, s, fc), s))
+                          lambda s: _lattice_work(ac, _planned_panels(ac, s, fc), s, condition=fc))
     strips = _check_mesh(ac, sett)
 
     _check_call_work(
-        _lattice_work(ac, _planned_panels(ac, sett, fc), sett),
+        _lattice_work(ac, _planned_panels(ac, sett, fc), sett, condition=fc),
         "fewer panels (smaller n_panels or n_chord)")
     case_sett = _case_settings(ac, sett, strips, fc)
     res = vt.analyze(ac, fc, case_sett)
@@ -844,8 +874,22 @@ def _check_panel_work(estimate: float, n_configs: int, n_panels: int, detail: st
         )
 
 
+def _panel_body_half_supported(body) -> bool:
+    """Return True when the plane of symmetry of a body is y = 0."""
+    return (
+        float(body.position[1]) == 0.0
+        and float(body.roll) == 0.0
+        and float(body.yaw) == 0.0
+        and not bool(body.mirror_y)
+    )
+
+
 def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> tuple[int, int]:
     """Return the half-mesh and the solved panel counts of a 3D panel mesh, without solving.
+
+    The body panels of ``ac.bodies`` (the default body mesh of
+    :func:`ventorum.panel3d.body_mesh.mesh_body`) are included in both
+    counts.
 
     Parameters
     ----------
@@ -863,25 +907,64 @@ def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> t
     tuple of int
         (half-mesh panels, solved panels) [-]. The solver folds the
         symmetry (solves the half mesh) only when every surface is
-        symmetric and the sideslip is zero.
+        symmetric, every body has the plane of symmetry y = 0 and the
+        sideslip is zero.
     """
+    from ventorum.panel3d.body_mesh import mesh_body
+
     total_half_panels = sum(
         (2 * int(s.n_panels if s.n_panels is not None else n_span) + 1) * int(n_chord)
         for s in ac.surfaces
     )
+    bodies = list(getattr(ac, "bodies", []) or ())
+    body_half = 0
+    body_full = 0
+    for body in bodies:
+        full_count = int(np.asarray(mesh_body(body, half=False).panels).shape[0])
+        body_full += full_count
+        body_half += full_count // 2 if _panel_body_half_supported(body) else full_count
     is_symmetric_mesh = (
         all(s.is_symmetric for s in ac.surfaces)
         and abs(float(beta_deg)) <= 1e-12
+        and all(_panel_body_half_supported(body) for body in bodies)
     )
     if is_symmetric_mesh:
+        total_half_panels += body_half
         return total_half_panels, total_half_panels
+    total_half_panels += body_half
     solved_panels = sum(
         (2 * (2 * int(s.n_panels if s.n_panels is not None else n_span) + 1) * int(n_chord))
         if s.is_symmetric
         else ((2 * int(s.n_panels if s.n_panels is not None else n_span) + 2) * int(n_chord))
         for s in ac.surfaces
     )
+    solved_panels += body_full
     return total_half_panels, solved_panels
+
+
+def _panel_component_loads_payload(result: Any) -> list[dict[str, Any]] | None:
+    """Return the per-component loads of a 3D panel result as JSON-safe rows."""
+    details = getattr(result, "details", None)
+    loads = details.get("component_loads") if isinstance(details, dict) else None
+    if loads is None:
+        return None
+    rows: list[dict[str, Any]] = []
+    for load in loads:
+        rows.append({
+            "name": str(load.name),
+            "kind": str(load.kind),
+            "component": int(load.component),
+            "n_panels": int(load.n_panels),
+            "force_N": [rnd(float(v)) for v in np.asarray(load.force, dtype=float).reshape(3)],
+            "moment_Nm": [rnd(float(v)) for v in np.asarray(load.moment, dtype=float).reshape(3)],
+            "CL": rnd(load.CL),
+            "CD_pressure": rnd(load.CD_pressure),
+            "CY": rnd(load.CY),
+            "Cl": rnd(load.Cl),
+            "Cm": rnd(load.Cm),
+            "Cn": rnd(load.Cn),
+        })
+    return rows
 
 
 def _panel_ignored_airfoil_note(wing: Any, aircraft: Any, ac: Aircraft) -> str | None:
@@ -973,6 +1056,8 @@ def panel_analysis(
         One surface specification.
     aircraft : dict or None
         Several surfaces with reference values and moment reference point.
+        A body alone is given with an empty or omitted ``surfaces`` list
+        and ``bodies``.
     flight_condition : dict or None
         Free-stream flight condition (speed, angles, density, optional ground height).
     n_chord : int or None
@@ -991,7 +1076,7 @@ def panel_analysis(
         Include the solved mesh. Its ``nodes_m`` are coordinates [m] in
         geometry axes. Its ``panels`` are zero-based node indices in Cp order.
     """
-    ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
+    ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft, allow_bodies_only=True)
     for surf in ac.surfaces:
         if getattr(surf, "controls", None):
             raise InputError(
@@ -1055,7 +1140,7 @@ def panel_analysis(
     est_ops = n_configs * (float(solved_panels) ** 3 / 3.0)
     _check_panel_work(est_ops, n_configs, solved_panels)
 
-    backend = string(sett_dict.get("panel_backend", "auto"), "settings.panel_backend", ["auto", "numpy", "numba", "gpu"])
+    backend = string(sett_dict.get("panel_backend", "auto"), "settings.panel_backend", ["auto", "numpy", "numba", "tenuon", "gpu"])
     ground_solver = string(sett_dict.get("panel_ground_solver", "auto"), "settings.panel_ground_solver", ["auto", "direct", "krylov"])
     cache = boolean(sett_dict["panel_cache"], "settings.panel_cache") if "panel_cache" in sett_dict else True
 
@@ -1155,6 +1240,9 @@ def panel_analysis(
         },
         "axes": ax,
     }
+    component_loads = _panel_component_loads_payload(res)
+    if component_loads is not None:
+        out["component_loads"] = component_loads
     if include_mesh:
         mesh = res.details["mesh"]
         nodes = [[rnd(coord, 6) for coord in point] for point in np.asarray(mesh.nodes)]
@@ -1234,6 +1322,7 @@ def polar_sweep(
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
     axes: str = "body",
+    hysteresis: bool = False,
 ) -> dict[str, Any]:
     """Sweep of the angle of attack with the lift slope and the maximum L/D.
 
@@ -1263,6 +1352,13 @@ def polar_sweep(
     that is singular). ``polar_summary`` then gives
     ``condition_number_max`` and ``condition_number_alpha_deg_at_max``
     at every detail level.
+
+    With ``hysteresis`` true the sweep is the nonlinear lifting-line
+    hysteresis sweep: the rows are the up branch and each result carries
+    the down branch, which can lower the trust rating. Each row gives
+    ``hysteresis`` with ``other_CL``, ``differ`` and ``differing_deg``; the
+    row ``warnings`` keeps the ``Hysteresis`` label when the branches
+    differ. Only solver ``"nonlinear"`` supports the option.
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     missing = [k for k, v in (("alpha_start_deg", alpha_start_deg), ("alpha_end_deg", alpha_end_deg),
@@ -1274,6 +1370,7 @@ def polar_sweep(
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
     ax = parse_axes(axes)
+    hysteresis = boolean(hysteresis, "hysteresis")
     a0 = number(alpha_start_deg, "alpha_start_deg", minimum=-30, maximum=30)
     a1 = number(alpha_end_deg, "alpha_end_deg", minimum=-30, maximum=30)
     da = number(alpha_step_deg, "alpha_step_deg", minimum=MIN_ALPHA_STEP_DEG, maximum=30)
@@ -1284,6 +1381,8 @@ def polar_sweep(
         raise InputError(f"The sweep has {n} angles; the limit is {MAX_POLAR_POINTS}. Use a larger step.")
     alphas = [round(a0 + k * da, 10) for k in range(n)]
     _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
+    if hysteresis and resolve_solver_type(sett.solver_type) != "nonlinear":
+        raise InputError("hysteresis is available only for the nonlinear lifting line (solver='nonlinear').")
 
     def _sweep_work(s: SolverSettings) -> int:
         if c["h_m"] is not None:
@@ -1291,7 +1390,9 @@ def polar_sweep(
             # n_chord over the angles, capped (see _common_settings).
             pinned, _ = _common_settings(ac, s, _strip_count(ac, s),
                                          [make_flight_condition(c, alpha_deg=a) for a in alphas])
-            return len(alphas) * (_planned_panels(ac, pinned) ** 2)
+            return len(alphas) * _lattice_work(
+                ac, _planned_panels(ac, pinned), pinned,
+                condition=make_flight_condition(c, alpha_deg=alphas[0]))
         # Out of ground effect the automatic n_chord does not change with the
         # angle, but it depends on the controls: resolve it with a condition.
         panels = _planned_panels(ac, s, make_flight_condition(c, alpha_deg=alphas[0]))
@@ -1324,7 +1425,23 @@ def polar_sweep(
             return a, None, exc, s
 
     in_ground = c["h_m"] is not None
-    if in_ground:
+    if hysteresis:
+        if in_ground:
+            fixed, was_capped = _common_settings(ac, sett, strips,
+                                                 [make_flight_condition(c, alpha_deg=a) for a in alphas])
+            if was_capped:
+                capped.append(fixed)
+            use_sett = fixed
+        else:
+            use_sett = sett
+        from ventorum.solvers.factory import make_solver
+
+        solver_inst = make_solver(resolve_solver_type(use_sett.solver_type))
+        cond0 = make_flight_condition(c, alpha_deg=alphas[0])
+        results = solver_inst.solve_sweep(ac.clone(), cond0, use_sett, np.radians(np.asarray(alphas, dtype=float)),
+                                          hysteresis=True)
+        outputs = [(a, r, None, use_sett) for a, r in zip(alphas, results)]
+    elif in_ground:
         # One mesh for all angles: the largest automatic chordwise count over
         # the angles (the angle with the smallest gap to the ground), reduced
         # to the mesh limit if needed. An angle that strikes the ground gives
@@ -1363,7 +1480,17 @@ def polar_sweep(
                                   ax, b_ref=b_ref, c_ref=c_ref)
         device, precision = result_device_precision(res)
         tr = res.totals.trust
-        labels, n_more = row_warnings(list(tr.warnings)) if tr else ([], 0)
+        trust_warnings = list(tr.warnings) if tr else []
+        labels, n_more = row_warnings(trust_warnings) if tr else ([], 0)
+        if hysteresis and tr:
+            # Keep the branch-pair note label within the row cap.
+            all_labels = list(dict.fromkeys(warning_label(w) for w in trust_warnings))
+            priority = list(dict.fromkeys(
+                warning_label(w) for w in trust_warnings
+                if w.startswith(("Hysteresis:", "Two converged solutions:"))))
+            if priority:
+                labels = list(dict.fromkeys([*priority, *labels]))[:ROW_WARNINGS_CAP]
+                n_more = max(0, len(all_labels) - len(labels))
         row: dict[str, Any] = {
             "alpha_deg": a, "CL": m["CL"], "CDi": m["CDi"], "CD": m["CD"],
             **_body_summary(ac, res),
@@ -1373,6 +1500,14 @@ def polar_sweep(
             "drag_rating": tr.drag_rating if tr else None,
             "warnings": labels,
             "status": "ok", "device": device, "precision": precision}
+        if hysteresis:
+            entry = res.details.get("hysteresis")
+            if entry is not None:
+                row["hysteresis"] = {
+                    "other_CL": rnd(float(entry["other"]["CL"])),
+                    "differ": bool(entry["differ"]),
+                    "differing_deg": [float(v) for v in entry["differing_deg"]],
+                }
         if n_more:
             row["warnings_not_shown"] = n_more
         if in_ground:
@@ -2114,7 +2249,8 @@ def stability_derivatives(
             ac, s, _strip_count(ac, s),
             [make_flight_condition(c, alpha_deg=aa, beta_deg=bb) for aa, bb in cases.values()])
         return ((5 + (HEIGHT_DERIVATIVE_SOLVES if in_ground else 0))
-                * _lattice_work(ac, _planned_panels(ac, s_case, make_flight_condition(c)), s_case))
+                * _lattice_work(ac, _planned_panels(ac, s_case, make_flight_condition(c)), s_case,
+                                 condition=make_flight_condition(c)))
 
     sett, fit = _fit_span(
         ac, sett, settings,
@@ -2432,7 +2568,7 @@ def batch_evaluate(
             total = 0
             for _, _, ac_i in fixed_geoms:
                 try:
-                    total += _lattice_work(ac_i, _planned_panels(ac_i, sett, fc), sett)
+                    total += _lattice_work(ac_i, _planned_panels(ac_i, sett, fc), sett, condition=fc)
                 except Exception:  # noqa: BLE001 - the candidate fails later with its own error
                     pass
             return total
@@ -2441,7 +2577,8 @@ def batch_evaluate(
         s_auto, fit = _fit_span(
             auto_geoms[0][2], sett, settings,
             lambda s: max(_planned_panels(g[2], s, fc, cap=False) for g in auto_geoms),
-            lambda s: _w_fixed + sum(_lattice_work(g[2], _planned_panels(g[2], s, fc), s) for g in auto_geoms))
+            lambda s: _w_fixed + sum(_lattice_work(g[2], _planned_panels(g[2], s, fc), s, condition=fc)
+                                     for g in auto_geoms))
     built: list[tuple[int, str, Any, int, SolverSettings]] = []
     for i, name, ac_i in geoms:
         s_i = s_auto if _span_is_automatic(ac_i, settings) else sett
@@ -2460,7 +2597,7 @@ def batch_evaluate(
 
     if built:
         _check_call_work(
-            sum(_lattice_work(ac_i, _planned_panels(ac_i, s_i, fc), s_i) for _, _, ac_i, _, s_i in built),
+            sum(_lattice_work(ac_i, _planned_panels(ac_i, s_i, fc), s_i, condition=fc) for _, _, ac_i, _, s_i in built),
             "fewer candidates or fewer panels (smaller n_panels or n_chord)")
     outputs = []
     if built:
@@ -2669,7 +2806,8 @@ def mesh_convergence(
                 "smaller panel_counts, or fewer surface n_panels.")
         for spacing in (("auto",) if _n_level == ref_n else schemes):
             _lvl_sett.spacing = spacing
-            _level_work += _lattice_work(_lvl_ac, _n_level_panels, _lvl_sett, extra_onset=True)
+            _level_work += _lattice_work(_lvl_ac, _n_level_panels, _lvl_sett, extra_onset=True,
+                                         condition=make_flight_condition(c))
     if alphas:
         _match = any(abs(float(a) - float(c["alpha_deg"])) < 1e-9 for a in alphas)
         _solves_per_level = len(alphas) if _match else len(alphas) + 1
@@ -2960,7 +3098,8 @@ def trim(
     def _trim_work(s: SolverSettings) -> int:
         # The passes depend only on an automatic n_chord, not on the spanwise count.
         n_here = _trim_planned_panels(ac, s, fc)
-        return _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, s, fc)) * _lattice_work(ac, n_here, s)
+        return (_trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, s, fc))
+                * _lattice_work(ac, n_here, s, condition=fc))
 
     sett, fit = _fit_span(ac, sett, settings, lambda s: _trim_planned_panels(ac, s, fc), _trim_work)
     strips = _check_mesh(ac, sett)
@@ -2970,7 +3109,8 @@ def trim(
         raise InputError(f"A trim pass can use {n_panels} panels; the limit is {MAX_TOTAL_PANELS}. "
                          "Use fewer spanwise panels or an explicit n_chord.")
     _check_call_work(
-        _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, case_sett, fc)) * _lattice_work(ac, n_panels, case_sett),
+        _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, case_sett, fc))
+        * _lattice_work(ac, n_panels, case_sett, condition=fc),
         "fewer panels (smaller n_panels or n_chord) or a smaller max_iterations")
     tr = vt.trim(ac, fc, case_sett, CL_target=cl_t, pitch_control=pitch, roll_control=roll,
                  yaw_control=yaw, alpha_bounds_deg=(lo, hi), max_iterations=max_iter)
@@ -3207,14 +3347,14 @@ def error_bars(
             s_level = s_case.clone()
             s_level.n_panels = int(n_level)
             n_here = _planned_panels(ac, s_level, fc)
-            total += _lattice_work(ac, n_here, s_level)
+            total += _lattice_work(ac, n_here, s_level, condition=fc)
         if parsed_unc is not None:
             # Input layer: one production solve on the fine level, then the
             # gradients: the adjoint (a forward and an adjoint solve) or central
             # differences (two solves per flow input). The larger count is used.
             n_fine = _planned_panels(ac, s_case, fc)
             n_flow = sum(1 for k in parsed_unc if k != "sections")
-            total += (1 + 2 * max(1, n_flow)) * _lattice_work(ac, n_fine, s_case)
+            total += (1 + 2 * max(1, n_flow)) * _lattice_work(ac, n_fine, s_case, condition=fc)
         return total
 
     # The spanwise count is the fine level: it stays at or above the smallest fine level.
@@ -3374,7 +3514,7 @@ def _panel_error_bars(
                   minimum=4, maximum=400)
           if "n_panels" in sett_dict else 80)
     backend = string(sett_dict.get("panel_backend", "auto"), "panel_settings.panel_backend",
-                     ["auto", "numpy", "numba", "gpu"])
+                     ["auto", "numpy", "numba", "tenuon", "gpu"])
     ground_solver = string(sett_dict.get("panel_ground_solver", "auto"), "panel_settings.panel_ground_solver",
                            ["auto", "direct", "krylov"])
     cache = boolean(sett_dict["panel_cache"], "panel_settings.panel_cache") if "panel_cache" in sett_dict else True
@@ -3469,7 +3609,9 @@ def _panel_error_bars(
         spec = _interval_format(low, high)
         lines.append(f"{name}={fmt(value, spec)} [{fmt(low, spec)}, {fmt(high, spec)}] ({est.state})")
 
-    notes = [PANEL_BAR_NOTE] + list(report.notes[:1])
+    from ventorum.gpu.memory import is_memory_note
+
+    notes = [PANEL_BAR_NOTE] + list(report.notes[:1]) + [note for note in report.notes[1:] if is_memory_note(note)]
     airfoil_note = _panel_ignored_airfoil_note(wing, aircraft, ac)
     if airfoil_note is not None:
         notes.append(airfoil_note)
@@ -3621,7 +3763,7 @@ def derivative_matrix(
         if s_case is None:
             s_case, _ = _dm_settings(s)
         panels = _planned_panels(ac, s_case, fc)
-        base_work = _lattice_work(ac, panels, s_case, extra_onset=True)
+        base_work = _lattice_work(ac, panels, s_case, extra_onset=True, condition=fc)
         if not ac.bodies or not ctrl_list:
             return n_solves * base_work
         from ventorum.solvers.control_derivatives import _deflections, _difference_plan, _shifted
@@ -3630,7 +3772,7 @@ def derivative_matrix(
         for name in ctrl_list:
             _, steps = _difference_plan(_deflections(ac, name), math.radians(1.0), 1.0, name)
             for step in steps:
-                total += _lattice_work(_shifted(ac, name, step), panels, s_case)
+                total += _lattice_work(_shifted(ac, name, step), panels, s_case, condition=fc)
         return total
 
     sett, fit = _fit_span(ac, sett, settings, _dm_panels, _dm_work)
@@ -5769,7 +5911,9 @@ def machine_capabilities() -> dict[str, Any]:
     ``"valid"``, ``"other machine"``, ``"old schema"`` or ``"disabled"``.
     The profile status describes the loaded state. The advice identifies a
     newer file. The hardware scan can find a GPU that the pipelines cannot
-    use. See ``gpu_pipeline.available`` and ``gpu_pipeline.reason``.
+    use. See ``gpu_pipeline.available`` and ``gpu_pipeline.reason``. The key
+    ``gpu_pipeline.kernels_reason`` is there only when the selected GPU
+    kernels cannot run: GPU solves are then refused.
 
     Returns
     -------
@@ -5800,6 +5944,8 @@ def machine_capabilities() -> dict[str, Any]:
     profile, advice = _profile_status(hw.fingerprint)
     gpu_txt = hw.gpu_name if hw.gpu_available else "no GPU"
     pipeline_txt = "available"
+    if gpu_pipeline.get("kernels_reason"):
+        pipeline_txt = f"refuses GPU solves with the selected kernels. {gpu_pipeline['kernels_reason']}"
     if not gpu_pipeline["available"]:
         pipeline_txt = f"unavailable. {gpu_pipeline['reason']}"
         if hw.gpu_available:
@@ -5838,9 +5984,9 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
     outside the work budget. Tuning blocks the agent server. A full run
     takes many minutes (more than ten on the reference machine). A quick
     run is shorter. Unset ``VENTORUM_DISABLE_AUTOTUNE`` before tuning.
-    Tuning changes the speed. With float32, relative differences are about
-    1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices
-    and sweeps (the parity tolerance of the GPU tests).
+    Tuning changes the speed. With float32, the GPU results agree with the
+    float64 results of the CPU within the parity tolerance of the GPU tests,
+    2e-5 relative.
 
     Parameters
     ----------
@@ -5897,9 +6043,8 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
         "executive_summary": (
             f"[Ventorum RESULT] Tuned this machine in {fmt(seconds, '.1f')} s "
             f"(quick={q}, saved={s}): kernel backends per size class for "
-            f"{', '.join(sorted(kernels))}. Tuning changes the speed. With float32, relative differences "
-            "are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps "
-            "(the parity tolerance of the GPU tests)."
+            f"{', '.join(sorted(kernels))}. Tuning changes the speed. With float32, the GPU results agree with "
+            "the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative."
         ),
         "kernels": kernels,
         "single": settings.get("single", {}),
@@ -5926,6 +6071,10 @@ _AIRFOIL_WAKE_PANELS = 30
 #: Convergence tolerance of the Ventorum-2D solves of the polar tool [-]
 #: (fixed: not a tool input).
 AIRFOIL_V2D_TOL = 1e-4
+#: Convergence tolerance [-] of these solves at a closed sharp trailing edge when the
+#: two-solution check is on. The check runs only when the tolerance is well below its
+#: comparison limit (see :func:`ventorum.panel2d.viscous.two_solution_check_allowed`).
+AIRFOIL_V2D_CHECK_TOL = 1e-6
 
 
 def _prop_number(value: Any, name: str, props: dict[str, dict[str, Any]]) -> float:
@@ -6165,8 +6314,25 @@ def _polar_angles(
 
 def _check_airfoil_work(
     n_solves: int, max_iter: int, n_panels: int, *, source: str = "ventorum2d", steps: int = 0,
+    sharp: bool = False, passes: int = 1,
 ) -> None:
-    """Check the work at the requested angles, then include the longest continuation path."""
+    """Check the work at the requested angles, then include the longest continuation path.
+
+    ``sharp`` (a closed sharp trailing edge with the two-solution check on)
+    adds the work allowance of the check and of the opened-edge solve,
+    which run at every converged angle of such an edge. Together they run
+    with a total work limit of
+    :func:`ventorum.panel2d.viscous.two_solution_work_limit`
+    (two times the work budget plus the warm-path allowance). A
+    false-branch restart replaces a flagged row and runs the check again
+    with a new limit, so the estimate reserves two such limits per angle.
+    The reserved allowance is an upper bound for their work.
+
+    ``passes`` is the number of passes over the angles: 2 with the
+    hysteresis option, else 1. The descending pass solves each angle once
+    more, with the same budgets of the angle and of its continuation path.
+    The restart and the check run in the first pass only.
+    """
     if source == "xfoil":
         per_angle = max_iter * n_panels**2
         limit = MAX_CALL_WORK
@@ -6176,13 +6342,23 @@ def _check_airfoil_work(
 
         # Each warm path can visit both halves at every subdivision.
         warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * max_iter
-        # The false-branch restart has its own angle budget.
-        iterations = viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)
+        one_pass = viscous.WORK_BUDGET
         if steps:
             # Each of the two wake weights can require a cold start (three
             # initial states) and a separate budget for each path step.
             cold = min(3 * max_iter, viscous.COLD_START_BUDGET)
-            iterations += 2 * (cold + steps * min(warm, viscous.STEP_BUDGET))
+            one_pass += 2 * (cold + steps * min(warm, viscous.STEP_BUDGET))
+        # The false-branch restart has its own angle budget.
+        iterations = passes * one_pass + min(warm, viscous.WORK_BUDGET)
+        if sharp:
+            # The two-solution check and the minimally opened section that it
+            # solves after a flag run with a total work limit of
+            # two_solution_work_limit; the check long-path cap is inside that
+            # limit. A false-branch restart replaces a flagged row and checks
+            # the replacement row again with a new limit. The worst case is a
+            # flag and a restart at every angle, so reserve two limits.
+            iterations += 2 * viscous.two_solution_work_limit(
+                max_iter, viscous.StopRules(work_budget=viscous.WORK_BUDGET))
         # Three unknowns at every section node and every wake node.
         size = 3 * (n_panels + 1 + _AIRFOIL_WAKE_PANELS + 1)
         per_angle = iterations * (1 + vii.LM_TRIALS) * _lu_work(size)
@@ -6278,11 +6454,32 @@ def _polar_solver_notes(result, angles, converged) -> list[str]:
             # A validity note can contain several clauses. Keep the full
             # note, including the instruction about use of the loads.
             for part in reason.split("; "):
-                if part.startswith(("near-wake sawtooth:", "transition rule:", "Forced transition at ", "chord Re = ")):
+                if part.startswith(("near-wake sawtooth:", "transition rule:", "two converged solutions",
+                                    "not checked for a second converged solution",
+                                    "not fully checked for a second converged solution", "hysteresis:",
+                                    "Forced transition at ", "chord Re = ")):
                     text = reason[reason.index(part):].rstrip(".")
                     notes.append(f"{label}: {text}.")
                     break
     return list(dict.fromkeys(notes))
+
+
+def _higher_lift_solution(details, index: int) -> dict[str, Any] | None:
+    """Return the second solution of a flagged angle when it has the higher lift, else None.
+
+    *details* is the ``details`` of the polar result and *index* the angle.
+    The magnitude of ``Cl`` decides, so the rule also works at negative lift.
+    The choice is an engineering rule, not a proof:
+    neither the residual nor the wake checks select one of the two solutions
+    at a closed sharp trailing edge.
+    """
+    row = details[index] if isinstance(details, (list, tuple)) and index < len(details) else details
+    pair = row.get("two_solutions") if isinstance(row, dict) else None
+    if not pair:
+        return None
+    others = [s for s in (pair.get("other"), *pair.get("others", ())) if s and np.isfinite(s["Cl"])]
+    best = max([pair["primary"], *others], key=lambda s: abs(float(s["Cl"])))
+    return None if best is pair["primary"] else best
 
 
 @_tool
@@ -6304,6 +6501,8 @@ def airfoil_polar(
     chord_ref: float | None = None,
     moment_ref: list[float] | None = None,
     base_drag: bool = False,
+    check_two_solutions: bool = True,
+    hysteresis: bool = False,
 ) -> dict[str, Any]:
     """Lift, drag and pitching moment polar of an airfoil section.
 
@@ -6352,6 +6551,22 @@ def airfoil_polar(
         Add the base pressure loss of a blunt trailing edge to ``Cd`` [-].
         Transfer this force to ``moment_ref`` for ``Cm`` [-]. Default False.
         Only with ``source="ventorum2d"``.
+    check_two_solutions : bool, optional
+        Check each converged angle of a closed sharp trailing edge for a
+        second converged solution. Default True. The check needs a small
+        Newton tolerance: the tool then solves such a section at
+        ``tol = 1e-6``. Every other section, and a closed sharp edge with
+        the check off, keeps ``tol = 1e-4``. ``options.tol`` gives the
+        value used. A second solution gives a note in ``warnings``, and the
+        tool then gives the values of the solution with the higher lift
+        (magnitude of ``Cl``); with ``hysteresis`` it keeps the first pass. False
+        saves the work of the check, and ``warnings`` then says that the
+        angle was not checked. The loads with and without the check can
+        differ in the last digit, or follow different solutions of a
+        flagged pair. Only with ``source="ventorum2d"``.
+    hysteresis : bool, optional
+        Run the descending hysteresis pass and report the down branch in each
+        result. Default False. Only with ``source="ventorum2d"``.
 
     Returns
     -------
@@ -6360,12 +6575,16 @@ def airfoil_polar(
         ``transition_positions``, ``converged``, ``source``, ``chord_ref``
         and ``moment_ref`` (the values used; null for XFOIL),
         ``options`` and ``warnings``.
-        Ventorum-2D reports ``options.base_drag`` and uses one section
-        chord for the wake. The transition positions are fractions of
-        the section chord before flap deflection.
+        With ``hysteresis=True`` it also gives ``hysteresis``: one entry per
+        angle with ``other_Cl``, ``other_Cd``, ``other_Cm``, ``differ``,
+        ``differing_deg`` and ``start`` (or null for an angle without an
+        entry). Ventorum-2D reports ``options.base_drag`` and uses one
+        section chord for the wake. The transition positions are fractions
+        of the section chord before flap deflection.
     """
     from ventorum.aero.polar_cache import PolarCache
     from ventorum.aero.polar_source import XfoilPolarSource
+    from ventorum.panel2d.solver import panel_layout
     from ventorum.panel2d.viscous import _UnitChordTransition, solve_viscous
     from ventorum.utils.parallel import blas_single_thread
 
@@ -6388,12 +6607,28 @@ def airfoil_polar(
     chord_in = None if chord_ref is None else _prop_number(chord_ref, "chord_ref", props)
     moment_in = _parse_moment_ref(moment_ref, props)
     base_drag = boolean(base_drag, "base_drag")
+    check_two_solutions = boolean(check_two_solutions, "check_two_solutions")
+    hysteresis = boolean(hysteresis, "hysteresis")
 
     n_solves = len(alphas)  # one flap and one height per call
-    _check_airfoil_work(n_solves, iters, n_pan, source=src_name)
     shape = _parse_section(section).normalized()
+    solved = None
+    hyst_entries: list[Any] | None = None
+    if src_name != "xfoil":
+        solved = shape.repanel(n_panels=n_pan)
+        # The flapped shape holds the reference geometry of the section before the deflection.
+        if flap_tup is not None:
+            solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
+    # The two-solution check runs at each converged angle of a closed sharp edge. It needs the
+    # smaller tolerance, so the estimate reserves its work only when the solve uses that tolerance.
+    sharp = solved is not None and check_two_solutions and bool(panel_layout([solved.coords]).sharp[0])
+    tol = AIRFOIL_V2D_CHECK_TOL if sharp else AIRFOIL_V2D_TOL
+    passes = 2 if hysteresis and n_solves > 1 else 1
+    _check_airfoil_work(n_solves, iters, n_pan, source=src_name, sharp=sharp, passes=passes)
 
     if src_name == "xfoil":
+        if hysteresis:
+            raise ValidityError("hysteresis applies to source='ventorum2d' only.")
         if base_drag:
             raise ValidityError("base_drag applies to source='ventorum2d' only.")
         if h_val is not None:
@@ -6433,15 +6668,11 @@ def airfoil_polar(
         ref_out: dict[str, Any] = {"chord_ref": None, "moment_ref": None}
     else:
         chord_used, moment_used, ref_out = _reference_payload(shape, chord_in, moment_in)
-        solved = shape.repanel(n_panels=n_pan)
-        # The flapped shape holds the reference geometry of the section before the deflection.
-        if flap_tup is not None:
-            solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
         # The work estimate also solves a dense system for the zero-lift angle.
         with blas_single_thread():
             steps = _airfoil_path_steps(solved, alphas, chord_used, moment_used, h_val)
             if steps:
-                _check_airfoil_work(n_solves, iters, n_pan, steps=steps)
+                _check_airfoil_work(n_solves, iters, n_pan, steps=steps, sharp=sharp, passes=passes)
             res = solve_viscous(
                 solved,
                 np.asarray(alphas, dtype=float),
@@ -6455,8 +6686,10 @@ def airfoil_polar(
                 xtr=_UnitChordTransition(xtr_top_val, xtr_bottom_val),
                 height=h_val,
                 max_iter=iters,
-                tol=AIRFOIL_V2D_TOL,
+                tol=tol,
                 base_drag=base_drag,
+                check_two_solutions=check_two_solutions,
+                hysteresis=hysteresis,
                 backend="numpy",
             )
         res_alpha = np.atleast_1d(np.asarray(res.alpha, dtype=float))
@@ -6476,21 +6709,57 @@ def airfoil_polar(
         for i, ok in zip(idx, conv):
             pair = res_xtr[i] if (ok and i < len(res_xtr)) else None
             xtr_out.append(None if pair is None else [rnd(pair[0], 5), rnd(pair[1], 5)])
+        higher: list[str] = []
+        if not hysteresis:
+            # With hysteresis the caller asks for the two branches as they are.
+            for j, (i, ok) in enumerate(zip(idx, conv)):
+                best = _higher_lift_solution(getattr(res, "details", None), i) if ok else None
+                if best is None:
+                    continue
+                cl_out[j], cd_out[j] = rnd(best["Cl"], 6), rnd(best["Cd"], 7)
+                cm_out[j] = rnd(best["Cm"], 6)
+                xtr_out[j] = [rnd(value, 5) for value in best["transition_positions"]]
+                higher.append(f"{alphas[j]:g}")
         opts_out = {
             "n_panels": n_pan,
             "ncrit": ncrit_val,
             "xtr_top": xtr_top_val,
             "xtr_bottom": xtr_bottom_val,
             "max_iter": iters,
-            "tol": AIRFOIL_V2D_TOL,
+            "tol": tol,
             "base_drag": base_drag,
+            "check_two_solutions": check_two_solutions,
         }
+        if hysteresis:
+            opts_out["hysteresis"] = True
+            hyst_entries = [None] * len(alphas)
+            details = res.details if isinstance(res.details, (list, tuple)) else [res.details] * len(alphas)
+            for j, (i, ok) in enumerate(zip(idx, conv)):
+                if i is None or not ok or i >= len(details) or not isinstance(details[i], dict):
+                    continue
+                entry = details[i].get("hysteresis")
+                if entry is None:
+                    continue
+                hyst_entries[j] = {
+                    "other_Cl": rnd(float(entry["other"]["Cl"]), 6),
+                    "other_Cd": rnd(float(entry["other"]["Cd"]), 7),
+                    "other_Cm": rnd(float(entry["other"]["Cm"]), 6),
+                    "differ": bool(entry["differ"]),
+                    "differing_deg": [float(v) for v in entry["differing_deg"]],
+                    "start": str(entry["start"]),
+                }
         warns = _polar_solver_notes(res, res_alpha, res_conv)
+        if higher:
+            warns.append(
+                f"airfoil_polar: at alpha = {', '.join(higher)} deg the check found two converged solutions. The values "
+                "are those of the solution with the higher lift, which the note of the angle lists as the second "
+                "solution; solve_viscous keeps the first. The choice is a provisional rule. Where the rating in the "
+                "note is UNRELIABLE, confirm the loads with a second method.")
 
     n_unconv = sum(1 for c in conv if not c)
     if n_unconv:
         warns.append(f"{n_unconv} of {len(alphas)} angles did not converge; their values are null.")
-    return {
+    payload = {
         "status": "success",
         "source": src_name,
         "alpha_deg": alphas,
@@ -6506,3 +6775,6 @@ def airfoil_polar(
         "options": opts_out,
         "warnings": warns,
     }
+    if hysteresis:
+        payload["hysteresis"] = hyst_entries
+    return payload

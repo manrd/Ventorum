@@ -168,6 +168,146 @@ def test_march_parity(cuda, precision, case, monkeypatch):
         assert np.any(result.subiterations > 1)
 
 
+def test_froude_krylov_parity(cuda):
+    """The Froude-Krylov load of a uniform gust agrees on the CPU and the GPU."""
+    gpu.set_precision("float64")
+    ac, cond = _wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03)
+
+    def gust(points, t):
+        return np.broadcast_to(np.array([0.0, 0.0, 0.3 * t]), points.shape)
+
+    def run(backend):
+        settings = _settings(backend)
+        settings.panel_gust_froude_krylov = True
+        return vt.time_response(ac, cond, settings, n_steps=6, gust=gust, store="strengths")
+
+    cpu = run("numpy")
+    result = run("auto")
+    assert (result.device, result.precision) == ("gpu", "float64")
+    for note in result.trust_notes:
+        assert "float32 LU refinement" not in note
+    for key in (*_COEFFS, "strip_cl", "cp"):
+        _roundoff(getattr(result, key), getattr(cpu, key), scale_floor=1.0)
+
+
+def test_froude_krylov_float32_parity(cuda):
+    """The Froude-Krylov increment agrees with the CPU march in float32."""
+    gpu.set_precision("float32")
+    ac, cond = _wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03)
+
+    def gust(points, t):
+        return np.broadcast_to(np.array([0.0, 0.0, 0.3 * t]), points.shape)
+
+    def run(backend, fk):
+        settings = _settings(backend)
+        settings.panel_gust_froude_krylov = fk
+        return vt.time_response(ac, cond, settings, n_steps=6, gust=gust, store="strengths")
+
+    cpu = {fk: run("numpy", fk) for fk in (False, True)}
+    result = {fk: run("auto", fk) for fk in (False, True)}
+    assert (result[True].device, result[True].precision) == ("gpu", "float32")
+    assert not any("float32 LU refinement" in s for s in result[True].trust_notes)
+    for key in (*_COEFFS, "strip_cl"):
+        expected = getattr(cpu[True], key) - getattr(cpu[False], key)
+        actual = getattr(result[True], key) - getattr(result[False], key)
+        scale = max(1.0, np.max(np.abs(expected)))
+        # The documented float32 parity tolerance is about 2e-5.
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5 * scale, err_msg=key)
+
+
+def test_froude_krylov_trial_restore(cuda):
+    """A rejected trial must not advance the gust acceleration history on the GPU."""
+    from ventorum.gpu.panel_march import GPUPanelStepper
+
+    ac, cond = _wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.04)
+    kw = dict(backend="gpu", precision="float64", n_steps=5,
+              uniform_gust=lambda t: np.array([0.0, 0.0, 0.2 + 0.5 * t]))
+
+    def make():
+        settings = _settings("auto")
+        settings.panel_gust_froude_krylov = True
+        return GPUPanelStepper.from_aircraft(ac, cond, settings, **kw)
+
+    march, reference = make(), make()
+    for _ in range(4):
+        target = reference.advance()
+        saved = march.save_state()
+        march.advance(z=0.02, pitch=0.01)
+        march.restore_state(saved)
+        actual = march.advance()
+        for key in _COEFFS:
+            _roundoff(getattr(actual, key), getattr(target, key), scale_floor=1.0)
+    for stepper in (march, reference):
+        stepper.release_gpu(force=True)
+
+
+def _convected_case(ref_x):
+    """Return the wing, condition and sharp-edged gust of the convected Froude-Krylov tests."""
+    ac = _wing(section="0012", n_span=4)
+    ac.ref_point = np.array([ref_x, 0.0, 0.0])
+    ac.compute_reference_values()
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(2.0))
+    return ac, cond, vt.sharp_edged(amplitude=1.0, direction="vertical", x_front=-0.5)
+
+
+@pytest.mark.parametrize("ref_x, dt, n_steps", [(3.0, None, 24), (0.25, 0.1, 4)])
+def test_froude_krylov_convected_gust_parity(cuda, ref_x, dt, n_steps):
+    """The CUDA march shifts the uniformity flags of a convected gust as the CPU march does.
+
+    A sharp-edged front passes the samples (with dt = 0.1 s inside one
+    step). The term is skipped at the same samples on both devices, so the
+    loads equal the march without the term. If the flags do not shift, the
+    term is applied after the front (+103 N at the pivot x = 3 m).
+    """
+    gpu.set_precision("float64")
+    ac, cond, gust = _convected_case(ref_x)
+    kw = {} if dt is None else {"dt": dt}
+
+    def run(backend, fk):
+        settings = _settings(backend)
+        settings.panel_gust_froude_krylov = fk
+        return vt.time_response(ac, cond, settings, n_steps=n_steps, gust=gust, **kw)
+
+    cpu = run("numpy", True)
+    result = run("auto", True)
+    off = run("auto", False)
+    assert (result.device, result.precision) == ("gpu", "float64")
+    assert any("Froude-Krylov" in note and "non-uniform" in note for note in result.trust_notes)
+    for key in (*_COEFFS, "strip_cl"):
+        _roundoff(getattr(result, key), getattr(cpu, key), scale_floor=1.0)
+        _roundoff(getattr(result, key), getattr(off, key), scale_floor=1.0)
+
+
+@pytest.mark.parametrize("ref_x, dt", [(3.0, None), (0.25, 0.1)])
+def test_froude_krylov_convected_trial_restore(cuda, ref_x, dt):
+    """A rejected trial must not shift the uniformity flags of a convected gust on the GPU."""
+    from ventorum.gpu.panel_march import GPUPanelStepper
+
+    ac, cond, gust = _convected_case(ref_x)
+    n = 26 if dt is None else 5
+    kw = dict(backend="gpu", precision="float64", n_steps=n + 1, gust=gust)
+    if dt is not None:
+        kw["dt"] = dt
+
+    def make():
+        settings = _settings("auto")
+        settings.panel_gust_froude_krylov = True
+        return GPUPanelStepper.from_aircraft(ac, cond, settings, **kw)
+
+    march, reference = make(), make()
+    for _ in range(n):
+        target = reference.advance()
+        saved = march.save_state()
+        march.advance(z=0.02, pitch=0.01)
+        march.restore_state(saved)
+        actual = march.advance()
+        for key in _COEFFS:
+            _roundoff(getattr(actual, key), getattr(target, key), scale_floor=1.0)
+    assert march.fk_skipped and reference.fk_skipped
+    for stepper in (march, reference):
+        stepper.release_gpu(force=True)
+
+
 @pytest.mark.parametrize("kutta", ["morino", "pressure"])
 def test_device_trials_and_release(cuda, kutta):
     """A rejected trial and a device release must leave the accepted wake intact."""
@@ -253,10 +393,26 @@ def test_pressure_march(cuda, precision, section, start, monkeypatch):
         _roundoff(getattr(result, key), getattr(expected, key), scale_floor=1.0)
 
 
-def test_device_memory_refusal(cuda, monkeypatch):
+def _memory_notes(result):
+    """Return the number of device-memory notes; check that the notes, trust notes and trust warnings agree."""
+    from ventorum.gpu import memory
+
+    notes = [n for n in result.notes if n.startswith(memory.NOTE_DEVICE_MEMORY)]
+    assert [n for n in result.trust_notes if n.startswith(memory.NOTE_DEVICE_MEMORY)] == notes
+    assert [w for w in result.trust.warnings if w.startswith(memory.NOTE_DEVICE_MEMORY)] == notes
+    for note in notes:
+        assert "gpu: device memory short (The CUDA panel march for the system and wake" in note
+    return len(notes)
+
+
+def test_device_memory_fallback(cuda, monkeypatch):
+    """A short device memory falls back to the CPU with a warning (owner decision)."""
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda *args: 1)
-    with pytest.raises(MemoryError, match="MiB"):
-        vt.time_response(_wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03), _settings(), n_steps=3)
+    with pytest.warns(RuntimeWarning, match="device memory"):
+        result = vt.time_response(_wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03),
+                                  _settings(), n_steps=3)
+    assert (result.device, result.precision) == ("cpu", "float64")
+    assert _memory_notes(result) == 1
 
 
 def test_body_without_wake(cuda):
@@ -421,8 +577,12 @@ def test_auto_device_memory_fallback(cuda, monkeypatch, case):
     assert not any("ran on the GPU" in note for note in result.notes)
     reference = run(ac, cond, _settings("numba"), **kw)
     _roundoff(result.CL, reference.CL)
-    with pytest.raises(MemoryError, match="MiB"):
-        run(ac, cond, _settings("gpu"), **kw)
+    with pytest.warns(RuntimeWarning, match="device memory"):
+        forced = run(ac, cond, _settings("gpu"), **kw)
+    assert (forced.device, forced.precision) == ("cpu", "float64")
+    np.testing.assert_array_equal(forced.CL, reference.CL)
+    # The fallback note is there once, also for the two histories of an indicial pair.
+    assert [_memory_notes(r) for r in (result, forced, reference)] == [1, 1, 0]
 
 
 def test_indicial_mean_memory_fallback(cuda, monkeypatch):
@@ -450,6 +610,8 @@ def test_indicial_mean_memory_fallback(cuda, monkeypatch):
     assert r.device == "cpu" and any("MiB" in s for s in r.notes)
     ref = vt.indicial_response(ac, cond, _settings("numba"), **kw)
     np.testing.assert_array_equal(r.CL, ref.CL)
+    # The first history runs again on the CPU because of the second one: one note.
+    assert [_memory_notes(r), _memory_notes(ref)] == [1, 0]
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])

@@ -82,7 +82,12 @@ If the system and wake exceed the available device memory, automatic
 selection uses the CPU and records the reason. An explicit GPU request
 raises `MemoryError` in this case. Use a coarser mesh or fewer steps.
 
-Use `ventorum.gpu.set_precision` to select the LU precision. With float32
+Use `ventorum.gpu.set_precision` to select the LU precision. After a manual
+selection of the Tenuon GPU kernels (see [Run solves on the GPU](how_to_gpu)),
+Tenuon `DenseLU` factorizes the systems of the march. In float64 it uses the
+mixed-precision mode for systems of 256 rows or more: a float32 factor with
+iterative refinement in float64. The note on the device of the march names
+this solver and gives its largest number of refinement steps. With float32
 factors, the solver corrects the solution with float64 residuals before
 it computes the pressure. A residual above the tested limit reduces the
 maximum trust rating. See the [CUDA panel march](../theory/ventorum_3dp.md#cuda-panel-march).
@@ -115,6 +120,24 @@ skin above the ground give trust notes. Check both before you use a load
 history. See the [panel convergence checks](../theory/ventorum_3dp.md#resolution-and-checks)
 for the known error in the incidence-rate pitching moment.
 
+`SolverSettings.panel_gust_froude_krylov` (default False) adds the
+Froude-Krylov load of a uniform gust on the body to the integrated loads of
+the panel march: `rho V dw/dt` [N] at the volume centroid, with its moment.
+The default keeps the previous results. The term applies to uniform gusts
+only; a spatially varying gust field skips the term and gives a trust note.
+A gust field counts as uniform when its samples on the body agree at every
+time level of the backward difference and inside every step between those
+levels. When a step is longer than the time that the stream or the gust
+front (whichever is faster) needs to cross the samples, the march also
+evaluates the field inside the step, so a gust front that crosses the body
+inside one step also skips the term. The front speed of your own gust
+function is not known: there the march uses the stream speed. The
+volume and centroid come from the closed mesh of the current pose (the
+mean mesh when no control moves). The term depends only on the gust
+acceleration, not on the body motion: the panel solve carries the relative
+motion. See
+[the body system and wake](../theory/ventorum_3dp.md#body-system-and-wake).
+
 Panel `CD` is the near-field pressure drag. With `store="strengths"`, the
 last valid sample gives `cp` [-], `sigma_body` [m/s], `mu_body` and
 `mu_wake` [m^2/s], and `wake_corners` [m]. Wake rows start at the trailing
@@ -142,6 +165,7 @@ res_shear = vt.time_response(aircraft, cond_ge, settings, n_steps=48, gust=vt.wi
 - `direction` accepts `"vertical"` (`lift_direction(alpha)` in free air or `ground.normal` in ground effect; positive upward), `"head"` (along the mean free stream `d_0`; positive adds airspeed), `"side"` (towards the right wingtip), or a unit 3-vector in geometry axes.
 - `wind_shear` models horizontal winds (`"head"`, `"side"`, or a unit 3-vector) whose speed depends on height above the ground (`ground.height`). In free air, height is the coordinate along `lift_direction(alpha)` from the geometry origin [m], which equals `z` only at `alpha = 0`. Use `linear_shear(u0, du_dz, z_ref=0.0)`, `logarithmic_shear(u_ref, z_ref, z0)` (Stull 1988), or any user callable `profile(height) -> speed` [m/s] with an optional `time_factor(t)`.
 - You can also pass any custom callable `gust(points, t) -> velocities` directly.
+- With the panel march, the Froude-Krylov term is opt-in: `panel_gust_froude_krylov=True` adds it for uniform gusts only. A spatially varying gust field (for example a convected front or a 1-cosine gust) skips the term and gives a trust note.
 
 ## Input rates, wake memory and load limits
 

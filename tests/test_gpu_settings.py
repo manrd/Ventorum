@@ -38,6 +38,8 @@ def test_unavailable_reason_omits_import_paths(monkeypatch, package):
 
     monkeypatch.setattr(gpu, "_status", None if package == "torch" else (True, None))
     monkeypatch.setattr(gpu, "_warp_status", None)
+    # The driver check must not decide here: this test is about the import path of the reason.
+    monkeypatch.setattr(gpu, "_driver_library", lambda: "test-driver", raising=False)
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
     monkeypatch.setattr(builtins, "__import__", broken_import)
     if package == "torch":
@@ -218,14 +220,17 @@ def test_tuner_kernel_backend_step(monkeypatch):
     say = []
     monkeypatch.setattr(gpu_mod, "available", lambda: False)
     monkeypatch.setattr(gpu_mod, "unavailable_reason", lambda: "no GPU (test)")
+    monkeypatch.setattr(gpu_mod, "tenuon_available", lambda: (False, "Tenuon is not available (test)."))
     assert tuner._measure_kernel_backend(True, say.append)[0] is None
 
     monkeypatch.setattr(gpu_mod, "available", lambda: True)
     monkeypatch.setattr(gpu_mod, "warp_available", lambda: False)
+    monkeypatch.setattr(gpu_mod, "_check_warp", lambda: (False, "NVIDIA Warp cannot run on this GPU (test)."))
     choice, meas = tuner._measure_kernel_backend(True, say.append)
-    assert choice == "torch" and "not measured" in meas["reason"]
+    assert choice == {"float32": "torch", "float64": "torch"} and "not measured" in meas["reason"]
+    assert "NVIDIA Warp cannot run on this GPU (test)." in meas["reason"]
 
-    # Both backends can run: the smaller sum of the times wins; Warp wins a tie.
+    # Both backends can run: the smaller sum of the times wins per precision; Warp wins a tie.
     times = {"warp": 1.0, "torch": 2.0}
     state = {"kb": "auto", "dev": "cpu"}
     monkeypatch.setattr(gpu_mod, "warp_available", lambda: True)
@@ -235,9 +240,49 @@ def test_tuner_kernel_backend_step(monkeypatch):
     monkeypatch.setattr(gpu_mod, "set_kernel_backend", lambda k: state.__setitem__("kb", k))
     monkeypatch.setattr(tuner, "_time_warm", lambda fn, reps, warm=0.5: times[state["kb"]])
     choice, meas = tuner._measure_kernel_backend(True, say.append)
-    assert choice == "warp" and set(meas["seconds"]) == {"warp", "torch"}
+    assert choice == {"float32": "warp", "float64": "warp"}
+    assert set(meas["seconds"]["float32"]) == {"warp", "torch"}
+    assert set(meas["seconds"]["float64"]) == {"warp", "torch"}
     assert state == {"kb": "auto", "dev": "cpu"}
     times = {"warp": 2.0, "torch": 1.0}
-    assert tuner._measure_kernel_backend(True, say.append)[0] == "torch"
+    assert tuner._measure_kernel_backend(True, say.append)[0] == {"float32": "torch", "float64": "torch"}
     times = {"warp": 1.02, "torch": 1.0}
-    assert tuner._measure_kernel_backend(True, say.append)[0] == "warp"
+    assert tuner._measure_kernel_backend(True, say.append)[0] == {"float32": "warp", "float64": "warp"}
+
+
+def test_tuner_saves_a_profile_without_warp(tmp_path, monkeypatch):
+    """The tuner writes a profile that names the PyTorch kernels when Warp cannot run."""
+    import json
+
+    from ventorum.hardware import detector
+    from ventorum.hardware import profile as prof
+    from ventorum.hardware import tuner
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    prof.reset_profile_cache()
+    try:
+        monkeypatch.setattr(detector, "_detect_gpu_capabilities", lambda *args, **kwargs: {
+            "available": True, "name": "Test GPU", "count": 1, "vram_gb": 8.0,
+            "cuda_version": None, "compute_capability": None})
+        monkeypatch.setattr(gpu, "available", lambda: True)
+        monkeypatch.setattr(gpu, "warp_available", lambda: False)
+        monkeypatch.setattr(gpu, "tenuon_available", lambda: (False, "Tenuon is not available (test)."))
+        monkeypatch.setattr(gpu, "_check_warp",
+                            lambda: (False, "NVIDIA Warp cannot run on this GPU (test)."))
+
+        def steps(quick, say, hw, cores, classes, meas, settings, t_start, profile_mod, par, vt_mod,
+                  warnings, no_gpu):
+            choice, record = tuner._measure_kernel_backend(quick, say)
+            meas["gpu_kernels"] = record
+            settings["gpu"] = {"kernels": choice}
+            return tuner._make_profile(profile_mod, settings, meas, hw, quick, 0.0, vt_mod)
+
+        monkeypatch.setattr(tuner, "_tune_steps", steps)
+        tuner.tune_machine(quick=True, save=True, verbose=False)
+        data = json.loads((tmp_path / prof.PROFILE_FILENAME).read_text())
+        assert data["settings"]["gpu"]["kernels"] == {"float32": "torch", "float64": "torch"}
+        assert "not measured" in data["measurements"]["gpu_kernels"]["reason"]
+        assert prof.active_profile() is not None
+    finally:
+        prof.reset_profile_cache()

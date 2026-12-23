@@ -29,21 +29,147 @@ from ventorum import gpu
 CONTINUATION_SAME_ROOT = 1.0e-3
 
 
-def work_estimate(lattice, n_cases: int, in_ground: bool) -> float:
+def work_estimate(lattice, n_cases: int, in_ground: bool, body_work: float = 0.0) -> float:
     """Return the horseshoe evaluations of the system of a batch (the measure of the ``"auto"`` device).
 
     The system of one case has one evaluation per pair of control point and
     panel (twice in ground effect, with the images). A symmetric case
     evaluates half of the control points, but the loads add about as much
-    work again, so the full count is used.
+    work again, so the full count is used. *body_work* adds the body pair
+    evaluations of a ground-effect batch (see :func:`body_work_estimate`).
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the solve.
+    n_cases : int
+        Number of cases of the batch.
+    in_ground : bool
+        True if a case of the batch is in ground effect.
+    body_work : float, optional
+        Body pair evaluations to add (default 0, no bodies).
+
+    Returns
+    -------
+    float
+        Work estimate (dimensionless count).
     """
     n_p = int(lattice.n_panels)
-    return float(n_cases) * n_p * n_p * (2.0 if in_ground else 1.0)
+    return float(n_cases) * n_p * n_p * (2.0 if in_ground else 1.0) + float(body_work)
+
+
+def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None, grounds=None) -> int:
+    """Return the body pair evaluations of a batch in ground effect.
+
+    The targets and the station count follow the work estimate of the agent
+    tools (see :func:`ventorum.agent.tools._lattice_work`): the control and
+    force points of the exposed strips, the strip stations and the trailing
+    legs (VLM). Each target set costs its target count times its station
+    count at the real field, and again at the image field (a reflection keeps
+    the distances). The image loads differentiate the image field at the
+    stations ahead of the separation station against all image stations.
+
+    Only the in-ground conditions count, so the free-air body decisions keep
+    their scale. The plane of the nearest case sets the station count of the
+    batch: it has the most stations (see
+    :meth:`ventorum.gpu.bodies.BodyFlow._host_plane`). The body momentum
+    samples are counted too.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The solver lattice with its body model (``geom_cache["body_model"]``).
+    conditions : sequence of FlightCondition
+        The cases of the batch.
+    solver_name : str
+        Canonical solver name (``"vlm"``, ``"linear"`` or ``"nonlinear"``).
+    ref_point : array-like or None, optional
+        Moment reference point [m] of the ground plane.
+    grounds : sequence of GroundPlane or None, optional
+        Explicit ground plane of each case, as in
+        :func:`solve_batch`: a plane replaces ``condition.h`` and None uses
+        the plane of ``condition.h``. None (default) uses ``condition.h``
+        for every case.
+
+    Returns
+    -------
+    int
+        Number of body pair evaluations (dimensionless count), 0 without
+        bodies or without a case in ground effect.
+    """
+    model = getattr(lattice, "geom_cache", {}).get("body_model")
+    if model is None or not model.bodies or solver_name not in ("vlm", "linear", "nonlinear"):
+        return 0
+    from ventorum.aero.system import ground_plane_from_condition
+
+    explicit = [None] * len(conditions) if grounds is None else list(grounds)
+    planes = []
+    for condition, plane in zip(conditions, explicit):
+        if plane is None:
+            plane = ground_plane_from_condition(lattice, condition, ref_point)
+        if plane is not None:
+            planes.append(plane)
+    if not planes:
+        return 0
+    from ventorum.aero.loads import leg_segments
+    from ventorum.bodies.lattice import _quadrature
+
+    # The nearest case has the most stations and the smallest clearance.
+    ground = min(planes, key=lambda g: min(float(np.min(g.normal @ body.centers().T - g.offset))
+                                          for body in model.bodies))
+    strips = lattice.panel_strip
+    mask = model.tail[strips]
+    half_chord = 0.5 * lattice.chord[:, None] * lattice.chord_dir
+    control = lattice.cp if solver_name == "vlm" else lattice.cp + half_chord[strips]
+    targets = [control[mask], lattice.force_points[mask], lattice.qc_mid[model.tail],
+               (lattice.qc_mid + half_chord)[model.tail]]
+    if solver_name == "vlm":
+        start, end = leg_segments(lattice)
+        legs = 0.5 * (start + end)
+        targets.append(legs[np.tile(mask, len(legs) // len(mask))])
+    work = 0
+    for body in model.bodies:
+        origin, axes = body._frame()
+        centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
+        wash = 0
+        for points in targets:
+            stations, _, _ = _quadrature(body, (points - origin) @ axes, centres, ground)
+            wash += len(points) * len(stations)
+        stations, _, _ = _quadrature(body, None, centres, ground)
+        work += 2 * wash + len(stations) * len(stations) + 3 * (len(body.x) - 1)
+    return len(planes) * int(work)
 
 
 #: Reason of the CPU path when the condition estimate is asked for with the automatic device.
 REASON_REPORT_CONDITION = ("auto: settings.report_condition asks for the condition estimate, which only the "
                            "CPU solve gives")
+
+
+def _dispatch_reason(base: str) -> str:
+    """Return the GPU dispatch reason *base*, with the Warp reason appended when Warp cannot run."""
+    if gpu.warp_available():
+        return base
+    reason = gpu._check_warp()[1]
+    if reason and reason not in base:
+        return f"{base}; {reason}"
+    return base
+
+
+def _case_unknown_map(lattice, condition, ground, use_symmetry):
+    """Return the unknown map of a case, with the symmetry decision of the CPU coupling.
+
+    The body model keeps its image plane out of the surface assembly (see
+    :mod:`ventorum.bodies.coupling`), so the map of a body case uses the
+    lifting surfaces alone. An asymmetric body turns the symmetry off.
+    """
+    from ventorum.solvers.core import _unknown_map
+
+    model = lattice.geom_cache.get("body_model")
+    if model is None:
+        return _unknown_map(lattice, condition, ground, use_symmetry)
+    from ventorum.bodies.coupling import surface_lattice
+
+    return _unknown_map(surface_lattice(lattice), condition, ground, bool(use_symmetry) and model.symmetric)
 
 
 def report_condition_on_cpu(solver_name: str, settings) -> bool:
@@ -104,30 +230,35 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     Notes
     -----
     GPU memory: after a GPU solve, :func:`ventorum.gpu.memory.trim` applies
-    the byte limit of the GPU data of the cached lattices. When the GPU
-    solve raises an out-of-memory error (:func:`is_out_of_memory`), the
-    GPU data of all cached lattices and of *lattice* are released
-    (:func:`ventorum.gpu.memory.release`) and the solve runs once more. A
-    second out-of-memory error gives one RuntimeWarning, and the function
-    returns None with the reason :data:`REASON_OUT_OF_MEMORY`: the caller
-    solves the cases on the CPU, gives that reason in the dispatch record
-    of each result (``details["dispatch"]["reason"]``) and adds
-    :data:`NOTE_OUT_OF_MEMORY` (:func:`add_out_of_memory_note`). Other
-    errors are not caught. The CPU results have the bits of a CPU solve.
+    the byte limit of the GPU data of the cached lattices. Each group of
+    cases (one unknown map, ground presence and symmetry) has its own device
+    check with the free memory of that time. A memory problem is an
+    out-of-memory error of the GPU (:func:`is_out_of_memory`) or a short
+    device memory at the device check of a group
+    (:class:`ventorum.gpu.memory.DeviceMemoryShort`). After the first
+    problem, the GPU data of all cached lattices and of *lattice* are
+    released (:func:`ventorum.gpu.memory.release`) and the solve runs once
+    more. A short device memory that a release cannot help
+    (:func:`ventorum.gpu.memory.release_can_help`) gets no release and no
+    second try, so the other lattices keep their GPU data.
+
+    The last problem gives one RuntimeWarning, and the function returns None
+    with the reason: the caller solves the cases on the CPU, gives the
+    reason in the dispatch record of each result
+    (``details["dispatch"]["reason"]``) and adds a note. The reasons are
+    :data:`REASON_OUT_OF_MEMORY` after two out-of-memory errors (the note is
+    :data:`NOTE_OUT_OF_MEMORY`, :func:`add_out_of_memory_note`), the reason
+    of :func:`ventorum.gpu.memory.device_memory_reason` when the last
+    problem is a short device memory, and the reason of
+    :func:`ventorum.gpu.memory.warn_out_of_memory_fallback` for one
+    out-of-memory error after a short device memory (the note of both is
+    :func:`ventorum.gpu.memory.device_memory_note`). Other errors are not
+    caught. The CPU results have the bits of a CPU solve.
     """
     if gpu.get_device() == "cpu":
         return (None, gpu._REASON_DEVICE_CPU) if return_reason else None
     if solver.name not in ("linear", "nonlinear", "vlm"):
         return (None, f"solver '{solver.name}' is not supported on GPU") if return_reason else None
-    body_model = getattr(lattice, "geom_cache", {}).get("body_model")
-    if body_model is not None and (
-        getattr(body_model, "ground", None) is not None
-        or any(getattr(c, "h", None) is not None for c in conditions)
-        or (grounds is not None and any(g is not None for g in grounds))
-    ):
-        # The GPU body terms cover free air only. Keep the image plane and
-        # the body wash of a ground case together on the CPU path.
-        return (None, "Slender bodies in ground effect require the CPU lattice solver.") if return_reason else None
     from ventorum.utils.parallel import _local as _par_local
 
     if gpu.get_device() == "auto" and getattr(_par_local, "worker_threads", None) is not None:
@@ -136,73 +267,111 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         return (None, "called inside a CPU worker thread") if return_reason else None
     if gpu.get_device() == "auto" and report_condition_on_cpu(solver.name, settings):
         return (None, REASON_REPORT_CONDITION) if return_reason else None
-    in_ground = any(c.h is not None for c in conditions) or (grounds is not None and any(g is not None for g in grounds))
-    work = work_estimate(lattice, len(conditions), in_ground)
+    K = len(conditions)
+    explicit = [None] * K if grounds is None else list(grounds)
+    in_ground = any(c.h is not None for c in conditions) or any(g is not None for g in explicit)
+    body_work = body_work_estimate(lattice, conditions, solver.name, ref_point, grounds=explicit)
+    work = work_estimate(lattice, len(conditions), in_ground, body_work)
     use_gpu_dec, use_gpu_reason = gpu.use_gpu(work, solver.name, len(conditions),
-                                              lattice.n_panels, return_reason=True)
+                                              lattice.n_panels, return_reason=True, body_work=body_work)
     if not use_gpu_dec:
         if "body_model" in getattr(lattice, "geom_cache", {}):
             use_gpu_reason += ". The CPU solves the lifting surfaces and slender bodies together."
         return (None, use_gpu_reason) if return_reason else None
     from ventorum.aero.system import is_symmetric_condition
-    from ventorum.solvers.core import _unknown_map
     from ventorum.gpu import memory
+    from ventorum.gpu.memory import DeviceMemoryShort
+    from ventorum.utils.validation import _forget_free_device_memory
 
     if solver.name in ("linear", "nonlinear"):
         from ventorum.solvers.linear import _section_lattice
 
         lattice = _section_lattice(lattice, settings)
 
-    # One more try after an out-of-memory error of the GPU, with the GPU data
-    # of the cached lattices released (see ventorum.gpu.memory). A second
-    # error sends the cases to the CPU path. The loop is in this function,
-    # so the warnings of the solve keep their stack levels.
+    # One more try after a memory problem of the GPU, with the GPU data of the
+    # cached lattices released (see ventorum.gpu.memory). A second problem
+    # sends the cases to the CPU path. The loop is in this function, so the
+    # warnings of the solve keep their stack levels.
     message = ""
-    for _attempt in range(2):
+    short = None
+    n_errors = 0
+    for attempt in range(2):
         try:
             precision = gpu.get_precision()
-            K = len(conditions)
             use_sym = getattr(settings, "use_symmetry", True)
-            explicit = [None] * K if grounds is None else list(grounds)
             setups = [solver._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
             # Groups of cases with the same unknown map, ground presence and symmetry:
             # each group is one GPU batch. Cases with different Mach numbers or
-            # different free-stream directions form separate groups.
+            # different free-stream directions form separate groups. The map is
+            # identified by its content (the unknown count and symmetry flag),
+            # because a body lattice gets a new map object on every call.
             groups: dict[tuple, list[int]] = {}
             for k, (c, st) in enumerate(zip(conditions, setups)):
-                umap = _unknown_map(lattice, c, st[0], use_sym)
+                umap = _case_unknown_map(lattice, c, st[0], use_sym)
                 has_mach = getattr(c, "mach", None) is not None and c.mach > 0.0
                 mach_key = (float(c.mach), float(c.alpha), float(c.beta)) if has_mach else None
-                key = (id(umap), st[0] is not None, is_symmetric_condition(c, st[0]), mach_key)
+                key = (int(umap.n), bool(umap.symmetric), st[0] is not None,
+                       is_symmetric_condition(c, st[0]), mach_key)
                 groups.setdefault(key, []).append(k)
             if len(groups) > 1 and continuation and solver.name == "nonlinear":
                 return (None, "continuation needs the cases in order: the CPU path") if return_reason else None
             solved = []
+            from ventorum.gpu import bodies as gpu_bodies
+            from ventorum.gpu import linalg_tenuon
+
             for idx in groups.values():
+                gpu_bodies.reset_tenuon_line_run()
+                linalg_tenuon.reset_solve_run()
                 sub, group_reason = _solve_group(solver, lattice, [conditions[k] for k in idx], [setups[k] for k in idx], settings,
                                                  S_ref, b_ref, c_ref, ref_point, continuation, gamma0, precision, use_sym)
                 if sub is None:
                     return (None, group_reason) if return_reason else None
-                solved.append((idx, sub))
+                solved.append((idx, sub, gpu_bodies.consume_tenuon_line_run(), linalg_tenuon.consume_solve_run()))
+                # The device data of this group stay on the GPU: the check of
+                # the next group must read the free memory again.
+                _forget_free_device_memory()
             share = (time.perf_counter() - t0) / K
             out: list = [None] * K
-            reason = use_gpu_reason if gpu.get_device() == "auto" else "device setting is gpu"
-            for idx, (arrays, infos, umap, cpu_cases) in solved:
+            reason = _dispatch_reason(use_gpu_reason if gpu.get_device() == "auto" else "device setting is gpu")
+            for idx, (arrays, infos, umap, cpu_cases), bodies_tenuon, dense_tenuon in solved:
                 res = _results(solver, lattice, [conditions[k] for k in idx], arrays, [setups[k] for k in idx], umap, b_ref,
                                c_ref, main_surface, t0, share, precision, infos=infos, ref_point=ref_point, S_ref=S_ref,
-                               dispatch_reason=reason, cpu_cases=cpu_cases)
+                               dispatch_reason=reason, cpu_cases=cpu_cases, bodies_tenuon=bodies_tenuon,
+                               dense_tenuon=dense_tenuon)
                 for k, r in zip(idx, res):
                     out[k] = r
             memory.trim()
             return (out, reason) if return_reason else out
+        except DeviceMemoryShort as exc:
+            # A short device memory is not a refusal (owner decision):
+            # release the GPU data and try once more; then solve on the CPU.
+            # Drop the traceback: it can hold device tensors.
+            short = exc.with_traceback(None)
         except Exception as exc:  # noqa: BLE001 - only the out-of-memory errors are caught
             if not is_out_of_memory(exc):
                 raise
+            short = None
+            n_errors += 1
             message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
         # Outside the except block: the traceback (and the tensors of its
         # frames) is free before the GPU data are released.
+        if attempt == 1 or (short is not None and not memory.release_can_help(short)):
+            break
         memory.drop(lattice)
         memory.release()
+    if short is not None:
+        # The check comes before the allocations of a group, so only the data
+        # of the groups before it are on the GPU: the cache limit applies.
+        memory.trim()
+        reason = memory.warn_device_memory_fallback(short, "The GPU lattice solve")
+        return (None, reason) if return_reason else None
+    # The failed solve left device data of its lattice, which the CPU does not
+    # use. The other lattices keep their data.
+    if memory.drop(lattice):
+        memory._empty_pool()
+    if n_errors == 1:
+        reason = memory.warn_out_of_memory_fallback(MemoryError(message), "The GPU lattice solve")
+        return (None, reason) if return_reason else None
     warnings.warn(f"The GPU ran out of memory twice ({message}). The cases are solved on the CPU; the "
                   "results give the reason in details['dispatch']['reason'].", RuntimeWarning, stacklevel=4)
     return (None, REASON_OUT_OF_MEMORY) if return_reason else None
@@ -247,7 +416,9 @@ def is_out_of_memory(exc: BaseException) -> bool:
     Returns
     -------
     bool
-        True for ``torch.OutOfMemoryError``, and for a RuntimeError or a
+        True for ``torch.OutOfMemoryError``, for
+        :class:`ventorum.gpu.memory.DeviceMemoryShort` (the dense work space
+        does not fit in the free device memory), and for a RuntimeError or a
         MemoryError whose message says "out of memory" or "ALLOC_FAILED".
     """
     torch = sys.modules.get("torch")
@@ -255,6 +426,10 @@ def is_out_of_memory(exc: BaseException) -> bool:
         oom = getattr(torch, "OutOfMemoryError", None) or getattr(torch.cuda, "OutOfMemoryError", None)
         if oom is not None and isinstance(exc, oom):
             return True
+    from ventorum.gpu.memory import DeviceMemoryShort
+
+    if isinstance(exc, DeviceMemoryShort):
+        return True
     if isinstance(exc, (RuntimeError, MemoryError)):
         text = str(exc).lower()
         return "out of memory" in text or "alloc_failed" in text
@@ -279,12 +454,29 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     """
     from ventorum.aero.system import is_symmetric_condition
     from ventorum.gpu import engine
-    from ventorum.solvers.core import _unknown_map
-
     K = len(conditions)
     grounds = [st[0] for st in setups]
     wds = np.array([st[3] for st in setups], dtype=float).reshape(K, 3)
-    umap = _unknown_map(lattice, conditions[0], grounds[0], use_sym)
+    umap = _case_unknown_map(lattice, conditions[0], grounds[0], use_sym)
+    # The dense matrices live in device memory: check the device memory with
+    # the element size of the selected precision, not the host memory with
+    # float64 (the host check is not the right limit for a GPU solve). A
+    # short device memory raises DeviceMemoryShort: solve_batch releases the
+    # GPU data, tries once more, and then solves the case on the CPU with the
+    # device reason. The host term still warns and continues. The device term
+    # of the lifting line counts the cases that the GPU holds together.
+    from ventorum.utils.validation import check_solve_memory
+
+    low_memory = solver.name == "nonlinear" and bool(getattr(settings, "nonlinear_low_memory", False))
+    # A body with a washed tail in ground effect builds the full tensor on the
+    # CPU fallback whatever the option (see ventorum.bodies.coupling.ground_circulation).
+    full_tensor = False
+    if solver.name == "nonlinear":
+        from ventorum.solvers.lattice_base import _full_tensor_case
+
+        full_tensor = any(_full_tensor_case(lattice, g) for g in grounds)
+    check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision, batch=K > 1, raise_short=True,
+                       lattice=lattice, low_memory=low_memory, full_tensor=full_tensor, cases=K)
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)
@@ -308,7 +500,10 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
         from ventorum.gpu.bodies import BodyFlow
 
         rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
-        flow = BodyFlow(model, Dfs, V, bd["omega"], engine._f64(rp))
+        ground = grounds[0] is not None
+        flow = BodyFlow(model.for_lattice(lattice), Dfs, V, bd["omega"], engine._f64(rp),
+                        normal=bd["GK"] if ground else None, offset=bd["GO"] if ground else None,
+                        planes=grounds if ground else None)
         if model.tail.any():
             up = umap.unknown_panels
             strips = lattice.panel_strip[up]
@@ -489,6 +684,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
             records = {why: _cpu_dispatch(lattice.n_panels, 1, why)
                        for why in {_REASON_NL_NOT_CONVERGED if not conv_h[k] else _REASON_NL_NOT_SETTLED
                                    for k in redo}}
+            model = lattice.geom_cache.get("body_model")
             for k in redo:
                 cpu_cases[int(k)] = records[_REASON_NL_NOT_CONVERGED if not conv_h[k] else _REASON_NL_NOT_SETTLED]
                 g_prev = None
@@ -496,11 +692,35 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                     g_prev = np.asarray(gamma0, dtype=float)
                 elif continuation and k > 0 and infos[k - 1].converged:
                     g_prev = G[k - 1].cpu().numpy()
-                gk, ak, info = solver.solve_circulation(lattice, conditions[k], settings, grounds[k], wds[k],
-                                                        gamma0=g_prev, ref_point=ref_point)
+                ground = grounds[k]
+                case = lattice
+                if model is not None and ground is not None:
+                    from ventorum.bodies.coupling import case_lattice, ground_circulation
+
+                    # The body coupling of the CPU single-case path.
+                    case = case_lattice(lattice, ground)
+                    gk, ak, info = ground_circulation(
+                        solver, case, conditions[k], settings, ground, wds[k], g_prev, ref_point)
+                else:
+                    gk, ak, info = solver.solve_circulation(lattice, conditions[k], settings, ground, wds[k],
+                                                            gamma0=g_prev, ref_point=ref_point)
+                v_control = info.v_control
+                if v_control is None:
+                    # ground_circulation clears v_control on a washed tail:
+                    # find the force velocity with the image plane, as the
+                    # CPU loads do from gamma.
+                    from ventorum.bodies.coupling import surface_lattice
+                    from ventorum.solvers.core import _llt_force_velocity, _unknown_map
+
+                    surface = surface_lattice(case)
+                    sym = (getattr(settings, "use_symmetry", True)
+                           and case.geom_cache["body_model"].symmetric)
+                    umap_k = _unknown_map(surface, conditions[k], ground, sym)
+                    v_control = _llt_force_velocity(
+                        surface, umap_k, wds[k], ground, gk[umap_k.panel_column])
                 G[k] = engine._f64(gk)
                 alpha_full[k] = engine._f64(ak)
-                vp[k] = engine._f64(info.v_control)
+                vp[k] = engine._f64(v_control)
                 info.v_control = None
                 infos[k] = info
     return G, vp, alpha_full, infos, cpu_cases
@@ -514,10 +734,18 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
 # the vortex lattice, engine.vlm_load_velocities), "newton" (Newton
 # iterations of the nonlinear lifting line, engine.llt_nonlinear),
 # "trefftz" (Trefftz plane, engine.trefftz) and "loads" (engine.loads). The
-# dense solves (engine.batched_solve, engine.newton_solve) use the PyTorch
-# linear algebra (torch.linalg) on the GPU. The value "warp" is the kernel
-# backend: the dispatch record gives "torch" in its place when the PyTorch
-# kernels run (see ventorum.gpu.kernel_backend).
+# dense solves use the PyTorch linear algebra (torch.linalg) on the GPU,
+# except after a manual selection of Tenuon: the Newton step solves
+# (engine.newton_solve) and the large float32 direct solves
+# (engine._direct_tenuon) then use Tenuon DenseLU; the batched preconditioner
+# (engine.batched_solve) and the float64 and small direct solves stay on
+# torch. A tuned Tenuon choice keeps every dense solve on torch. The value
+# "warp" is the kernel backend placeholder: the dispatch record gives the
+# backend of each step as it ran (see ventorum.gpu.engine.step_backend):
+# "tenuon" for the float64 lattice steps it covers, else "warp" or "torch".
+# The loads and newton entries name the backend that ran. "dense_solve" is
+# "torch" here; the record of a group gives "tenuon" when Tenuon DenseLU
+# solved a system of the group (see _results).
 GPU_BACKENDS = {
     "vlm": {"influence": "warp", "induced": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
     "linear": {"tensor": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
@@ -526,18 +754,18 @@ GPU_BACKENDS = {
 
 
 
-def _backends(name: str) -> dict:
+def _backends(name: str, precision: str | None = None, chains: bool = False) -> dict:
     """Return the kernel backends of the solver *name* (GPU_BACKENDS, with the selected lattice kernel backend)."""
     from ventorum.gpu import engine
 
-    kern = engine.backend()
-    return {step: (kern if value == "warp" else value) for step, value in GPU_BACKENDS[name].items()}
+    return {step: (engine.step_backend(step, precision, chains=chains) if value == "warp" else value)
+            for step, value in GPU_BACKENDS[name].items()}
 
 
 def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_ref: float, c_ref: float,
              main_surface: int, t0: float, share: float, precision: str, infos: list | None = None,
              ref_point=None, S_ref: float | None = None, dispatch_reason: str = "device setting is gpu",
-             cpu_cases: dict | None = None) -> list:
+             cpu_cases: dict | None = None, bodies_tenuon: bool = False, dense_tenuon: bool = False) -> list:
     """Return the result objects of a GPU batch (the loads objects and the CPU result builder).
 
     The far-field lateral diagnostics (``CY_farfield``, ``Cn_trefftz``) are
@@ -552,6 +780,10 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
     case gets that record and no ``details["device"]`` and
     ``details["precision"]`` (the convention of a CPU result: device cpu,
     float64; its loads are computed on the GPU in float64).
+    *bodies_tenuon* and *dense_tenuon* are True when the Tenuon body line
+    kernel and the Tenuon ``DenseLU`` ran for the group; the ``backends`` of
+    the record then name ``"tenuon"`` for ``"bodies"`` and
+    ``"dense_solve"``.
     """
     from ventorum.aero.loads import loads_result, strip_onset_speed, trefftz_lateral_batch
     from ventorum.aero.system import has_rates
@@ -564,19 +796,22 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
     dispatch = {
         "device": "gpu",
         "precision": precision,
-        "backends": _backends(solver.name),
+        "backends": _backends(solver.name, precision, chains=getattr(lattice, "leg_next", None) is not None),
         "threads": None,
         "workers": None,
         "plan_source": None,
         "profile": prof is not None,
         "reason": dispatch_reason,
     }
+    if dense_tenuon:
+        dispatch["backends"]["dense_solve"] = "tenuon"
     totals = arrays["totals"].tolist()
     if "body_loads" in arrays:
-        from ventorum.bodies.aerodynamics import BodyLoads
+        from ventorum.bodies.aerodynamics import BodyLoads, _pitch_loads
 
-        dispatch["backends"]["bodies"] = "torch"
+        dispatch["backends"]["bodies"] = "tenuon" if bodies_tenuon else "torch"
         body_rows = arrays["body_loads"].reshape(len(conditions), -1, 11)
+        induced_rows = arrays["body_induced_loads"].reshape(len(conditions), -1, 2).tolist()
     span = arrays["span"]
     gammas = arrays["gamma"]
     K = len(conditions)
@@ -624,6 +859,9 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
         if "body_loads" in arrays:
             ld.extras["body_loads"] = [
                 BodyLoads(row[:3].copy(), row[3:6].copy(), *row[6:].tolist()) for row in body_rows[k]
+            ]
+            ld.extras["body_induced_loads"] = [
+                _pitch_loads(force, moment, cond, S_ref, c_ref) for force, moment in induced_rows[k]
             ]
         info = (infos[k] if infos is not None
                 else direct_solve_info(None, converged=finite[k], symmetric=umap.symmetric))

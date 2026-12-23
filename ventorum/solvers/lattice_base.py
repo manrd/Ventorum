@@ -25,7 +25,7 @@ import numpy as np
 
 from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
-from ventorum.aero.vortex import _batch_kernel_record, kernel_cache_scope
+from ventorum.aero.vortex import _batch_kernel_record, _tensor_cache_policy, kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
     check_ground_clearance,
@@ -43,6 +43,7 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
+    _BODY_FIELD_PREFIX,
     _VLM_CAMBER_MIN_N_CHORD,
     _CAMBER_JOINT_NOTE,
     _CAMBER_MISMATCH_NOTE,
@@ -78,11 +79,13 @@ from ventorum.solvers.base import BaseSolver
 from ventorum.utils import memory
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
-    _check_dense_matrix_size,
+    _memory_query_scope,
     check_alpha_sweep_values,
     check_flight_condition_values,
+    check_solve_memory,
     checked_conditions,
     condition_is_checked,
+    dense_work_bytes,
     validate_aircraft,
     validate_flight_condition,
     validate_solver_settings,
@@ -123,17 +126,116 @@ _CAMBER_GROUND_NOTE = (
 # note for the rule in use.
 LLT_SWEEP_WARNING_DEG = 2.5
 
-# Lifting line in ground effect: against the vortex lattice it under-predicts
-# the lift increment by 3 to 5 % of CL at h_min/c = 1 (rectangular wings,
-# AR 4 to 8, alpha 2 to 6 deg). Below h_min/c = 1 the solver is refused, and
-# below h_min/c = 2 a note warns that the lift increment is under-predicted.
+# Lifting line in ground effect: one horseshoe per strip keeps the section
+# lift at the quarter chord and does not follow the chordwise variation of the
+# image flow. Below h_min/c = 1 the solver is refused. Below h_min/c = 2 a
+# note says this and gives the measured difference of the lift increment from
+# the vortex lattice.
 LLT_GE_MIN_H_OVER_C = 1.0
 LLT_GE_WARN_H_OVER_C = 2.0
+
+#: Difference of the ground lift increment of the lifting lines from the
+#: vortex lattice [% of the free-air CL]: the largest magnitude of the linear
+#: solver and the largest excess of the nonlinear solver. The section lift of
+#: the nonlinear solver uses the free-stream speed, so it leaves out the lower
+#: streamwise speed that the ground images cause.
+#: validation/lifting_line_ground.py measures and checks the values.
+_LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 6.0}
 
 # Body rates: above this rotation speed on the geometry, as a fraction of
 # V_inf (a local helix angle of about 6 deg), the straight wake of the
 # quasi-steady model is a poor approximation and the result gets a note.
 LARGE_ROTATION_FRACTION = 0.1
+
+
+def _lifting_line_ground_note(solver: str, clearance: float) -> str:
+    """Return the ground effect note of a numerical lifting line.
+
+    *solver* is ``"linear"`` or ``"nonlinear"``. *clearance* is the smallest
+    clearance over the largest physical chord [-].
+    """
+    cases = "on unswept wings (AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2)"
+    claims = {
+        "linear": (" The inviscid lift increment of the linear solver agreed with the VLM within "
+                   f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT['linear']:g} % of CL {cases}."),
+        "nonlinear": (" The nonlinear solver over-predicts the lift increment compared with the VLM, by up to "
+                      f"about {_LLT_GE_LIFT_DIFFERENCE_PERCENT['nonlinear']:g} % of CL {cases}. The excess "
+                      "increases with CL and decreases with the height."),
+    }
+    return (f"Lifting line in ground effect at h_min/c = {clearance:.2f}: one horseshoe per strip keeps the section "
+            "lift at the quarter chord and does not follow the chordwise variation of the image flow. Use the VLM "
+            f"for the pitching moment near the ground.{claims.get(solver, '')}")
+
+
+def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
+                   ground: GroundPlane | None, settings: SolverSettings) -> int:
+    """Return the number of unknowns of one case after symmetry [-], for the memory check.
+
+    The count is the one of the solve. A slender body changes the onset, not
+    the unknowns: the map is the one of the lifting surfaces alone (see
+    :func:`ventorum.bodies.coupling.case_lattice`), and the symmetry of the
+    body limits the fold. A body in ground effect is bound to the case plane
+    there, so the check must not refuse it.
+
+    The estimate reads an existing cached map but stores no new one
+    (``store=False``): a check must not add records to the stored history of
+    the lattice.
+    """
+    from ventorum.solvers.core import _unknown_map
+
+    use_symmetry = bool(getattr(settings, "use_symmetry", True))
+    model = lattice.geom_cache.get("body_model")
+    if model is None:
+        return _unknown_map(lattice, condition, ground, use_symmetry, store=False).n
+    from ventorum.bodies.coupling import surface_lattice
+
+    return _unknown_map(surface_lattice(lattice), condition, ground,
+                        use_symmetry and bool(model.symmetric), store=False).n
+
+
+def _nonlinear_low_memory(settings: SolverSettings, solver_name: str) -> bool:
+    """Return True when the nonlinear lifting-line low-memory option is on.
+
+    Only the nonlinear lifting line reads ``settings.nonlinear_low_memory``;
+    the other solvers ignore the option.
+    """
+    return solver_name == "nonlinear" and bool(getattr(settings, "nonlinear_low_memory", False))
+
+
+def _full_tensor_case(lattice: VortexLattice, ground: GroundPlane | None) -> bool:
+    """Return True when the nonlinear solve of a case builds the full velocity tensor.
+
+    A body with a washed tail in ground effect assembles the surface
+    influence and the image system as one full velocity tensor
+    (:func:`ventorum.bodies.coupling.ground_circulation`), whatever
+    ``SolverSettings.nonlinear_low_memory``. The memory check then uses the
+    default estimate of the nonlinear lifting line, and the warning does
+    not name the low-memory option. *ground* is the ground plane of the case
+    (see :func:`_memory_ground`).
+    """
+    model = lattice.geom_cache.get("body_model")
+    return model is not None and ground is not None and bool(np.any(model.tail))
+
+
+def _full_tensor_batch(lattice: VortexLattice, conditions, grounds, ref_point) -> bool:
+    """Return True when a case of a batch builds the full velocity tensor (see :func:`_full_tensor_case`)."""
+    model = lattice.geom_cache.get("body_model")
+    if model is None or not np.any(model.tail):
+        return False
+    return any(_memory_ground(lattice, c, g, ref_point) is not None for c, g in zip(conditions, grounds))
+
+
+def _memory_ground(lattice: VortexLattice, condition: FlightCondition,
+                   ground: GroundPlane | None, ref_point: np.ndarray | None) -> GroundPlane | None:
+    """Return the ground plane of the memory check, as the solve derives it.
+
+    ``condition.h`` builds the plane of the case (with its bank angle
+    ``phi``), so the check folds the symmetry only when the solve does. A
+    banked ground plane has no symmetry plane.
+    """
+    if ground is not None or condition.h is None:
+        return ground
+    return ground_plane_from_condition(lattice, condition, ref_point)
 
 
 def _ground_chord(lattice: VortexLattice) -> float:
@@ -307,17 +409,28 @@ def ground_probe_lattice(
 
 
 def _out_of_memory_note(results: list, reason: str | None) -> list:
-    """Add the out-of-memory note to CPU results when the GPU ran out of memory twice (*reason*)."""
-    if reason is None or "out of memory" not in reason:
+    """Add the memory note to CPU results after a GPU memory fallback (*reason*).
+
+    Two GPU out-of-memory errors give :data:`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`.
+    A short device memory at the device check of the GPU path, and one GPU
+    out-of-memory error after it, give the note of
+    :func:`ventorum.gpu.memory.device_memory_note` with the device reason.
+    Other reasons add no note.
+    """
+    if reason is None or ("out of memory" not in reason and "device memory short" not in reason):
         return results
+    from ventorum.gpu import memory as gpu_memory
     from ventorum.gpu import pipeline
 
     if reason == pipeline.REASON_OUT_OF_MEMORY:
         pipeline.add_out_of_memory_note(results)
+    elif gpu_memory.is_memory_fallback_reason(reason):
+        gpu_memory.add_device_memory_note(results, reason)
     return results
 
 
-def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None, batched=()) -> dict:
+def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | None = None, batched=(),
+                  bodies: bool = False) -> dict:
     """Return the dispatch record of a CPU solve, for all cases of one batch.
 
     Call it inside :func:`ventorum.utils.parallel.solve_threads`, so that the
@@ -353,10 +466,16 @@ def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | N
 
     prof = active_profile()
     workers, threads, plan_source = _dispatch_plan(n_panels, batch, family)
+    backends = _kernel_backends_for(n_panels, batched)
+    if bodies:
+        from ventorum.bodies import aerodynamics as _body_aero
+
+        if _body_aero.consume_tenuon_run():
+            backends["bodies"] = "tenuon"
     return {
         "device": "cpu",
         "precision": "float64",
-        "backends": _kernel_backends_for(n_panels, batched),
+        "backends": backends,
         "threads": threads,
         "workers": workers,
         "plan_source": plan_source,
@@ -629,11 +748,28 @@ class LatticeSolver(BaseSolver):
             n_chord=n_chord, chord_spacing=chord_spacing,
         ))
         # The memory limit can be lower now than when the lattice was cached.
-        _check_dense_matrix_size(lattice.n_panels)
+        # The ground plane is the one of the solve (condition.h with its bank).
+        # The GPU path checks the device memory itself (host_only).
+        low_memory = _nonlinear_low_memory(settings, self.name)
+        if not low_memory:
+            # Before the body binding, the path of a body in ground effect is
+            # not known: the warning then does not name the low-memory option.
+            memory_ground = _memory_ground(lattice, condition, ground, ref_point)
+            check_solve_memory(
+                _unknown_count(lattice, condition, memory_ground, settings), self.name,
+                full_tensor=self.name == "nonlinear" and bool(aircraft.bodies) and memory_ground is not None,
+                host_only=True)
         if aircraft.bodies:
             from ventorum.bodies.lattice import bind_bodies
 
             bind_bodies(lattice, aircraft)
+        if low_memory:
+            # The bound body model tells if a washed tail in ground effect
+            # builds the full velocity tensor (see _full_tensor_case).
+            memory_ground = _memory_ground(lattice, condition, ground, ref_point)
+            check_solve_memory(
+                _unknown_count(lattice, condition, memory_ground, settings), self.name,
+                low_memory=True, full_tensor=_full_tensor_case(lattice, memory_ground), host_only=True)
         if ground is not None or condition.h is not None:
             # The ground clearance rule uses the base grid. A fitted hinge
             # row can make a chord panel longer than the gap allows.
@@ -690,13 +826,20 @@ class LatticeSolver(BaseSolver):
         surface forces; it is a diagnostic and is not reliable on swept wings.
         """
         validate_solver_settings(settings)
-        _check_dense_matrix_size(lattice.n_panels)
-        with solve_threads(lattice.n_panels), memory.allocation_guard(
-                "dense lattice solve", 8 * lattice.n_panels**2):
-            return self._solve_lattice(
-                lattice, condition, settings, S_ref, b_ref, c_ref,
-                ground=ground, ref_point=ref_point, gamma0=gamma0, main_surface=main_surface,
-            )
+        memory_ground = _memory_ground(lattice, condition, ground, ref_point)
+        n_unknowns = _unknown_count(lattice, condition, memory_ground, settings)
+        low_memory = _nonlinear_low_memory(settings, self.name)
+        full_tensor = self.name == "nonlinear" and _full_tensor_case(lattice, memory_ground)
+        with _memory_query_scope():
+            check_solve_memory(n_unknowns, self.name, low_memory=low_memory, full_tensor=full_tensor,
+                               host_only=True)
+            with solve_threads(lattice.n_panels), memory.allocation_guard(
+                    "dense lattice solve",
+                    dense_work_bytes(n_unknowns, self.name, low_memory=low_memory and not full_tensor)):
+                return self._solve_lattice(
+                    lattice, condition, settings, S_ref, b_ref, c_ref,
+                    ground=ground, ref_point=ref_point, gamma0=gamma0, main_surface=main_surface,
+                )
 
     def _solve_lattice(
         self,
@@ -729,6 +872,10 @@ class LatticeSolver(BaseSolver):
         """Solve one checked CPU case with its own image plane and body onset."""
         ground, h_min, notes, wd = setup
         model = lattice.geom_cache.get("body_model")
+        if model is not None:
+            from ventorum.bodies import aerodynamics as _body_aero
+
+            _body_aero.reset_tenuon_run()
         case = lattice
         if model is not None and ground is not None:
             from ventorum.bodies.coupling import case_lattice, ground_circulation
@@ -749,7 +896,8 @@ class LatticeSolver(BaseSolver):
         res = self._case_result(
             lattice, condition, loads, info, gamma, ground, h_min, notes, wd,
             b_ref, c_ref, main_surface, t0, ref_point=ref_point,
-            dispatch=_cpu_dispatch(lattice.n_panels, 1, gpu_reason),
+            dispatch=_cpu_dispatch(lattice.n_panels, 1, gpu_reason,
+                                    bodies="body_model" in lattice.geom_cache),
         )
         return _out_of_memory_note(_report_condition([res], [info], settings), gpu_reason)[0]
 
@@ -807,6 +955,7 @@ class LatticeSolver(BaseSolver):
         notes: list[str] = list(lattice.join_warnings)
         if model is not None:
             notes.extend(model.warnings)
+            notes.extend(model.field_notes(condition, ground))
         # The mesh warnings (build_lattice issues them, and the lattice cache
         # again on a cached lattice) are notes of the trust score too.
         notes += [m for m in getattr(lattice, "mesh_warnings", ()) if m not in notes]
@@ -822,11 +971,7 @@ class LatticeSolver(BaseSolver):
                         for info in lattice.control_info)):
             notes.append(control_chord_note(lattice.n_chord))
         if hc is not None and hc < LLT_GE_WARN_H_OVER_C:
-            notes.append(
-                f"Lifting line in ground effect at h_min/c = {hc:.2f}: it under-predicts the "
-                "ground-effect lift increment compared with the VLM (about 1 to 5 % of CL at "
-                "h_min/c 1 to 2)."
-            )
+            notes.append(_lifting_line_ground_note(self.name, hc))
         # Without body rates there is no rotation velocity: do not stack the points.
         w_rot = rotation_velocity(condition, lattice.all_points(), ref_point) if has_rates(condition) else None
         if w_rot is not None:
@@ -1037,7 +1182,8 @@ class LatticeSolver(BaseSolver):
             c_ref=float(c_ref),
         )
         if dispatch is None:
-            dispatch = _cpu_dispatch(lattice.n_panels, 1, None)
+            dispatch = _cpu_dispatch(lattice.n_panels, 1, None,
+                                     bodies="body_model" in lattice.geom_cache)
         # Kept for advanced use (plots, diagnostics, ground-effect post-processing).
         res.details = {
             "lattice": lattice,
@@ -1052,7 +1198,9 @@ class LatticeSolver(BaseSolver):
             "dispatch": {**dispatch, "backends": dict(dispatch["backends"])},
         }
         if "body_loads" in loads.extras:
-            res.details["body_loads"] = loads.extras["body_loads"]
+            for key in ("body_loads", "body_induced_loads"):
+                if key in loads.extras:
+                    res.details[key] = loads.extras[key]
             # Report the selection separately from the trust warnings.
             res.details["notes"] = [*notes, lattice.geom_cache["body_model"].wash_note]
         if margin is not None:
@@ -1060,7 +1208,7 @@ class LatticeSolver(BaseSolver):
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
             if (msg in (_CAMBER_GROUND_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, _WAKE_FOLD_NOTE)
-                    or msg in quiet or msg.startswith(_WAKE_CORE_PREFIX)):
+                    or msg in quiet or msg.startswith((_WAKE_CORE_PREFIX, _BODY_FIELD_PREFIX))):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.
@@ -1126,15 +1274,16 @@ class LatticeSolver(BaseSolver):
         geo = lattice_cache.geometry_info(fp, aircraft)
         aircraft.compute_reference_values(auto=geo["auto_ref"])
         rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
-        lattice = self.build(aircraft, settings, condition, ground, rp, fingerprint=fp)
-        # This entry point or analyze already checked the condition.
-        # Share that check with case setup and loads as in a sweep.
-        with checked_conditions((condition,)):
-            return self.solve_lattice(
-                lattice, condition, settings,
-                aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
-                ground=ground, ref_point=rp, main_surface=geo["main"],
-            )
+        with _memory_query_scope():
+            lattice = self.build(aircraft, settings, condition, ground, rp, fingerprint=fp)
+            # This entry point or analyze already checked the condition.
+            # Share that check with case setup and loads as in a sweep.
+            with checked_conditions((condition,)):
+                return self.solve_lattice(
+                    lattice, condition, settings,
+                    aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                    ground=ground, ref_point=rp, main_surface=geo["main"],
+                )
 
     def solve_sweep(
         self,
@@ -1170,7 +1319,7 @@ class LatticeSolver(BaseSolver):
         conds = [dataclasses.replace(condition, alpha=float(a)) for a in alphas]
         check_alpha_sweep_values(condition, alphas)
         # The cases are checked: the solve does not check them again for each case.
-        with checked_conditions(conds):
+        with checked_conditions(conds), _memory_query_scope():
             return self._solve_sweep_checked(aircraft, condition, settings, conds, ref_point)
 
     def _solve_sweep_checked(
@@ -1198,8 +1347,11 @@ class LatticeSolver(BaseSolver):
             # angle of attack: their influence is computed once (kernel cache).
             # The sweep owns the kernel cache: the results keep the lattice,
             # but not the cache (see ventorum.aero.vortex.kernel_cache_scope).
+            # The loads velocity tensor of the cache pays only when more than
+            # one case reads it, so a sweep of one angle does not keep it
+            # (ventorum.aero.vortex._tensor_cache_policy).
             lattice = self.build(aircraft, settings, condition, None, rp)
-            with kernel_cache_scope(lattice):
+            with kernel_cache_scope(lattice), _tensor_cache_policy(len(conds) > 1):
                 return self.solve_batch(lattice, conds, settings, S, b, c, ref_point=rp, main_surface=main)
         # In ground effect the automatic chordwise count depends on the
         # attitude. All angles use the count of the angle with the smallest
@@ -1272,61 +1424,76 @@ class LatticeSolver(BaseSolver):
         validate_solver_settings(settings)
         if not conditions:
             return []
-        _check_dense_matrix_size(lattice.n_panels)
-        gpu_reason = None
-        if not _cpu_only:
-            gpu_results, gpu_reason = self._gpu_batch(
-                lattice, conditions, settings, S_ref, b_ref, c_ref, ref_point,
-                main_surface, continuation, t0, grounds=grounds, return_reason=True,
-            )
-            if gpu_results is not None:
-                return _report_condition(gpu_results, None, settings)
-        else:
-            gpu_reason = _cpu_reason or "caller requested cpu only"
-        explicit = [None] * len(conditions) if grounds is None else list(grounds)
-        with solve_threads(lattice.n_panels, batch=len(conditions), family=self.name):
-            setups = [self._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
-            grounds = [st[0] for st in setups]
-            model = lattice.geom_cache.get("body_model")
-            if model is not None and (model.ground is not None or any(g is not None for g in grounds)):
-                # The same condition can occur with different explicit planes.
-                # Bind the image for both the circulation and the force points.
-                results = []
-                previous = None
-                for condition, setup in zip(conditions, setups):
-                    case = self._solve_prepared(lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
-                                                previous, main_surface, setup, time.perf_counter(), gpu_reason)
-                    results.append(case)
-                    previous = case.details["gamma"] if continuation and case.converged else None
-                return results
-            wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
-            # The record names the kernels that ran as one batched Numba call.
-            with _batch_lattice(self.collocation, lattice, grounds) as work, _batch_kernel_record() as batched:
-                with memory.allocation_guard("dense lattice batch", 8 * lattice.n_panels**2 * len(conditions)):
-                    sols = self.solve_circulation_batch(work, conditions, settings, grounds, wds, continuation,
-                                                        ref_point=ref_point)
-                gammas = np.array([g for g, _, _ in sols], dtype=float)
-                alpha_effs = None if any(a is None for _, a, _ in sols) else np.array([a for _, a, _ in sols])
-                vcs = [getattr(info, "v_control", None) for _, _, info in sols]
-                loads = compute_loads_batch(
-                    work, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
-                    alpha_eff_strips=alpha_effs, wake_dirs=wds,
-                    v_controls=None if any(v is None for v in vcs) else np.array(vcs),
+        with _memory_query_scope():
+            explicit = [None] * len(conditions) if grounds is None else list(grounds)
+            # The largest unknown count of the cases (a case with sideslip, rates
+            # or a banked ground plane does not fold the symmetry). The ground
+            # plane is the one of the solve (condition.h with its bank).
+            check_solve_memory(
+                max(_unknown_count(lattice, c, _memory_ground(lattice, c, g, ref_point), settings)
+                    for c, g in zip(conditions, explicit)),
+                self.name, batch=True, low_memory=_nonlinear_low_memory(settings, self.name),
+                full_tensor=self.name == "nonlinear" and _full_tensor_batch(lattice, conditions, explicit,
+                                                                            ref_point),
+                host_only=True)
+            gpu_reason = None
+            if not _cpu_only:
+                gpu_results, gpu_reason = self._gpu_batch(
+                    lattice, conditions, settings, S_ref, b_ref, c_ref, ref_point,
+                    main_surface, continuation, t0, grounds=grounds, return_reason=True,
                 )
-            dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched)
-            share = (time.perf_counter() - t0) / len(conditions)
-            stats = _batch_spanwise_stats(lattice, loads)
-            trust_batch = _TrustBatch(self)
-            results = [
-                trust_batch._case_result(
-                    lattice, cond, ld, info, g, st[0], st[1], st[2], st[3], b_ref, c_ref, main_surface,
-                    t0, execution_time=share, spanwise_stats=sw_stats, ref_point=ref_point, dispatch=dispatch,
-                )
-                for cond, ld, (g, _, info), st, sw_stats in zip(conditions, loads, sols, setups, stats)
-            ]
-            trust_batch.finish(results)
-            return _out_of_memory_note(_report_condition(results, [info for _, _, info in sols], settings),
-                                       gpu_reason)
+                if gpu_results is not None:
+                    return _report_condition(gpu_results, None, settings)
+            else:
+                gpu_reason = _cpu_reason or "caller requested cpu only"
+            with solve_threads(lattice.n_panels, batch=len(conditions), family=self.name):
+                setups = [self._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
+                grounds = [st[0] for st in setups]
+                model = lattice.geom_cache.get("body_model")
+                if model is not None:
+                    from ventorum.bodies import aerodynamics as _body_aero
+
+                    _body_aero.reset_tenuon_run()
+                if model is not None and (model.ground is not None or any(g is not None for g in grounds)):
+                    # The same condition can occur with different explicit planes.
+                    # Bind the image for both the circulation and the force points.
+                    results = []
+                    previous = None
+                    for condition, setup in zip(conditions, setups):
+                        case = self._solve_prepared(lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
+                                                    previous, main_surface, setup, time.perf_counter(), gpu_reason)
+                        results.append(case)
+                        previous = case.details["gamma"] if continuation and case.converged else None
+                    return results
+                wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
+                # The record names the kernels that ran as one batched Numba call.
+                with _batch_lattice(self.collocation, lattice, grounds) as work, _batch_kernel_record() as batched:
+                    with memory.allocation_guard("dense lattice batch", 8 * lattice.n_panels**2 * len(conditions)):
+                        sols = self.solve_circulation_batch(work, conditions, settings, grounds, wds, continuation,
+                                                            ref_point=ref_point)
+                    gammas = np.array([g for g, _, _ in sols], dtype=float)
+                    alpha_effs = None if any(a is None for _, a, _ in sols) else np.array([a for _, a, _ in sols])
+                    vcs = [getattr(info, "v_control", None) for _, _, info in sols]
+                    loads = compute_loads_batch(
+                        work, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
+                        alpha_eff_strips=alpha_effs, wake_dirs=wds,
+                        v_controls=None if any(v is None for v in vcs) else np.array(vcs),
+                    )
+                dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched,
+                                         bodies="body_model" in lattice.geom_cache)
+                share = (time.perf_counter() - t0) / len(conditions)
+                stats = _batch_spanwise_stats(lattice, loads)
+                trust_batch = _TrustBatch(self)
+                results = [
+                    trust_batch._case_result(
+                        lattice, cond, ld, info, g, st[0], st[1], st[2], st[3], b_ref, c_ref, main_surface,
+                        t0, execution_time=share, spanwise_stats=sw_stats, ref_point=ref_point, dispatch=dispatch,
+                    )
+                    for cond, ld, (g, _, info), st, sw_stats in zip(conditions, loads, sols, setups, stats)
+                ]
+                trust_batch.finish(results)
+                return _out_of_memory_note(_report_condition(results, [info for _, _, info in sols], settings),
+                                           gpu_reason)
 
     def _gpu_batch(
         self,

@@ -3,8 +3,9 @@
 `ventorum.gradients` gives exact gradients of the solver outputs with respect to the
 lattice nodes, the flow variables, the section properties, the reference values, the
 control deflections and the body rates, for the vortex lattice and the linear and
-nonlinear lifting lines, with linear or tabulated airfoils. One production solve and
-one adjoint computation give all gradients, without finite differences.
+nonlinear lifting lines, with linear or tabulated airfoils. The 3D panel solver gives
+the gradients with respect to the flight-condition inputs (see below). One production
+solve and one adjoint computation give all gradients, without finite differences.
 
 A plain `import ventorum as vt` leaves PyTorch unloaded. Access to
 `vt.gradients`, `vt.gradient_vjp`, `vt.check_gradients` or `vt.GradientResult`
@@ -36,7 +37,8 @@ print(f"CL = {result.values['CL']:.4f}, dCL/dalpha = {result.jacobian['CL']['alp
 ```
 
 The call runs a base production solve and then one adjoint system per output
-(`n_adjoint`). Neutral-control joins can need more production solves.
+(`n_adjoint`; the 3D panel path solves all outputs of a parity in one transposed
+solve). Neutral-control joins can need more production solves.
 `n_solves` counts these production solves; it does not count reference-system solves.
 Surface names must be unique because the input and result dictionaries use them as keys.
 The mesh topology is fixed: spanwise stations, chordwise count and
@@ -238,7 +240,216 @@ do not depend on the step from 1e-8 m to 1e-3 m (`tests/test_core_node_gradients
 A result note states the remaining limits of the lifting-line model when the lifting
 line returns node or planform gradients.
 
+## 3D panel solver
+
+With `solver_type="panel3d"` (or `"3dp"`), `vt.gradients` gives the gradients of the
+panel outputs with respect to the flight-condition inputs `"alpha"`, `"beta"`,
+`"V_inf"`, `"rho"`, `"h"` (ground effect), `"p"`, `"q"` and `"r"`. The outputs are
+`"CL"`, `"CY"`, `"CDi"`, `"CD"`, `"Cl"`, `"Cm"` and `"Cn"`; `"CD"` is the Trefftz
+induced drag (the panel result has no profile drag), and the moments are in body axes
+only.
+
+```python
+import numpy as np
+import ventorum as vt
+
+p3wing = vt.LiftingSurface(
+    name="Wing",
+    semi_span=3.0,
+    sections=[
+        vt.WingSection(y_frac=0.0, chord=1.0),
+        vt.WingSection(y_frac=1.0, chord=1.0),
+    ],
+)
+p3aircraft = vt.Aircraft(surfaces=[p3wing])
+p3condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+p3settings = vt.SolverSettings(solver_type="panel3d", n_panels=8, n_chord=8)
+
+p3result = vt.gradients(
+    p3aircraft, p3condition, p3settings,
+    outputs=("CL", "CDi", "Cm"),
+    wrt=("alpha", "q"),
+)
+print(f"dCL/dalpha = {p3result.jacobian['CL']['alpha']:.4f} per rad")
+print(f"dCm/dq = {p3result.jacobian['Cm']['q']:.4f} per rad/s")
+```
+
+The adjoint reuses the LU factors of the production solve: one transposed solve per
+parity, with all requested outputs as its columns. Read the notes of the result:
+
+* The near/far choice of the far-field switch is frozen at the base geometry in the
+  assembly differences; a note gives the smallest relative distance of a pair from its
+  switch. In ground effect the note also warns when this distance is below ten assembly
+  steps (0.0001): central differences of the production solve can then cross the switch
+  and disagree with the gradient. In free air the system matrix does not depend on the
+  condition, so no pair can cross the switch; the note gives the margin only and adds no
+  warning.
+* In ground effect the gradient call uses the direct LU (not Krylov), and the
+  derivatives of the system with respect to `alpha`, `beta` and `h` are central
+  differences of the float64 assembly, because the ground plane turns with the attitude.
+* A half mesh solves the symmetric and, when needed, the antisymmetric system; a
+  lateral input or output needs the antisymmetric system also at a symmetric condition.
+* On the GPU in float32, the gradient gate is 1e-3 relative (as `check_gradients` uses).
+* The panel coefficients do not depend on `rho`: every `d/drho` is zero to round-off,
+  and the note says so.
+
+The later stages (geometry inputs, the pressure Kutta condition, the viscous
+couplings, vector outputs, a `method` other than `"auto"`) raise `GradientScopeError`
+with a clear message.
+
+## Viscous coupling gradients
+
+`coupling="v1"` extends the gradients to the V1 viscous coupling
+([Viscous alpha correction](../theory/viscous_alpha_correction.md)): pass the section
+polars with `polars`. A value of `polars`, or a value other than the default of
+`decambering`, `max_iter`, `tol` or `relaxation`, without `coupling="v1"` raises
+`ValueError`: the inviscid path would ignore it. The coupling solve is the implicit function; its
+small dense Jacobian and the existing lattice adjoint give the gradient, without
+finite differences of the coupling.
+
+```python
+import numpy as np
+import ventorum as vt
+
+vwing = vt.LiftingSurface(
+    name="Wing",
+    semi_span=4.0,
+    sections=[
+        vt.WingSection(y_frac=0.0, chord=1.0),
+        vt.WingSection(y_frac=1.0, chord=1.0),
+    ],
+)
+alpha = np.radians(np.linspace(-10.0, 25.0, 141))
+stall = np.radians(10.0)
+cl = np.where(alpha <= stall, 2 * np.pi * alpha, 2 * np.pi * stall - 1.5 * (alpha - stall))
+cd = np.where(alpha <= stall, 0.01 + 0.005 * alpha**2,
+              0.01 + 0.005 * stall**2 + 0.4 * (alpha - stall))
+polar = vt.TabulatedAirfoil(name="StallingPolar", alpha=alpha, Cl_data=cl, Cd_data=cd, Re=1e6)
+vcondition = vt.FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+vsettings = vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=2)
+
+vresult = vt.gradients(
+    vwing, vcondition, vsettings,
+    outputs=("CL", "CD", "Cm"),
+    wrt=("alpha",),
+    coupling="v1",
+    polars=polar,
+)
+print(f"dCL/dalpha = {vresult.jacobian['CL']['alpha']:.4f} per rad")
+```
+
+The supported inputs are `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"` and
+`"reference"`, for the vortex lattice and the lifting line, with one-variable
+decambering. With body rates the correction column uses the local strip onset,
+so the `"reference"` gradient includes the rotation centre (the moment
+reference point). The solver types map as in `solve_viscous`: `"vlm"` uses the vortex
+lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
+coupling does not use the nonlinear section law). The 3D panel solver
+(`"panel3d"`) raises `GradientScopeError`: its coupling has no adjoint in this
+stage. A vortex lattice with `fixed_control_points=True` gives the gradient for
+every section lift slope: the coupling keeps the control points at three
+quarters of each panel without the section slope rows of the inviscid solve
+(the modified alpha method: the section polar supplies the lift law, see
+[Viscous alpha correction](../theory/viscous_alpha_correction.md)), and the
+gradient differentiates the same matrix. So the section lift slope of the wing
+airfoils does not enter the coupling or its gradient. The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`,
+`"phi"` and the body rates raise `GradientScopeError` with the reason in this
+stage.
+`decambering="two_variable"`, `"moment_only"` and `"fixed_lift"` are refused too.
+Vector outputs (`gradient_vjp`) are not available for the coupling in this stage.
+The OpenMDAO components of `ventorum.mdo` do not expose the coupling: call
+`ventorum.gradients` directly for the V1 gradients.
+
+A polar table that varies with a requested input is refused with
+`GradientScopeError`: a table with more than one Reynolds number refuses
+`"V_inf"` and `"rho"` (without body rates the strip Reynolds number is `rho V c / mu`), and a table
+with a height axis of more than one entry refuses `"h"`. A live polar source (a
+`SectionPolarSource` with a callable `polar`) runs at the strip Reynolds number,
+and at the strip height when it supports ground effect, so live polar sources
+are refused for `"V_inf"` and `"rho"`, and for `"h"` when the source supports
+ground effect. With body rates (`p`, `q` or `r` not zero) the strip Reynolds
+number uses the local onset speed `|V_inf d(alpha, beta) - Omega x (x_qc - x_ref)|`
+at the quarter-chord point `x_qc` of the strip, with the free-stream direction
+`d`, the angular velocity `Omega = (-p, q, -r)` in the geometry axes and the
+moment reference point `x_ref`. This speed depends on `alpha`, `beta` and `x_ref`. A polar table
+or live polar source that varies with the Reynolds number therefore also refuses
+`"alpha"`, `"beta"` and `"reference"` with `GradientScopeError` in that case.
+The read along those axes is not in the differentiated chain in this stage, so
+the gradient would miss it. Without body rates the other inputs stay available
+in free air with such a table or source. In ground effect a height-reading polar
+(a polar table with a height axis, or a ground-capable live polar source) also
+refuses `"alpha"` and `"reference"` with `GradientScopeError`: the ground-plane
+normal rotates with `alpha` and its offset moves with the reference point, so
+the VLM strip section images and the polar read height of the vortex lattice
+and the lifting line change with those inputs, and that dependence is frozen in
+this stage. `"beta"` stays available at zero bank only: with a nonzero bank the
+ground normal rotates with `beta` and `"beta"` is refused too.
+
+The gradient functions differentiate the unseeded converged state: a nonzero
+`SolverSettings.asymmetric_seed` raises `GradientScopeError` (also for the inviscid
+gradients). A seeded solve selects a start state and can converge to another
+solution branch, so its derivative is not defined by the unseeded adjoint. Set
+`asymmetric_seed` to 0. The hysteresis option is not a keyword of `gradients`,
+`gradient_vjp` or `check_gradients`; the private state hook of `solve_viscous`
+refuses hysteresis and a nonzero seed with `ValueError`.
+
+The call refuses a coupling that did not converge, a converged state at a fold of
+the decambering loop (a singular Jacobian), and a strip that reads a polar interval
+with an UNRELIABLE two-solution flag (the derivative is not defined there). Read the
+notes: they record the post-stall strips (the branch may not be unique), the strips
+at a table end (one-sided gradient), bridged polar gaps, extended live polars, more
+than one converged branch, two-solution flagged intervals of a lower level, an
+ill-conditioned Jacobian and the frozen polar selection. `check_gradients` takes the
+same keywords; use a tight coupling `tol` (for example 1e-12) so that the finite
+differences are not noisy.
+
+The production coupling solve can run in float32 on the GPU (`ventorum.gpu`
+device and precision settings). The V1 adjoint runs in float64 on the device of
+the production solve. The forward-match limit is 1e-8 when the production solve is
+float64 and 1e-4 when it is float32; the result note names the precision and the
+device of the production solve. A float32 GPU gradient agrees with the CPU float64
+gradient at the float32 level.
+
+The production coupling solve keeps its precision, and the V1 gradient step runs in
+float64 for two reasons. An optimizer needs derivatives that agree with the function
+that it computes. A float32 step would add the float32 round-off of its solves,
+amplified by the condition of the lattice and coupling matrices. In float64 a check
+against central differences of the coupling solve reaches 1e-8 relative, so it finds
+small defects of the adjoint. The central differences of the section relation and of
+the correction column always run in NumPy float64 on the host, also when the
+production solve runs in float32 on the GPU. The script
+`validation/v1_gradient_cost.py` in the source repository measures the time of the
+float64 gradient step against the time of the production solve.
+
+`check_gradients` with `coupling="v1"` solves its finite differences in the
+production precision, so its default tolerance follows the production solve:
+`rtol=1e-6` for a float64 production solve and `rtol=1e-2` (`RTOL_V1_FLOAT32`) for
+a float32 production solve. The finite differences of a float32 coupling solve have
+a reference error bound of up to about 5e-4 relative to the output, above the
+0.1 * rtol = 1e-4 relative comparison threshold of the 1e-3 float32 gradient
+tolerance, so 1e-3 would skip every component. The result gives the tolerance
+in use in `check["rtol"]`.
+
 ## Trust
+
+This section describes the inviscid gradients. The V1 viscous coupling
+gradients use their own checks: the V1 path checks the forward output
+difference (limit 1e-8 in float64 and 1e-4 in float32), the conditioning of
+the coupling Jacobian (a singular Jacobian is refused and an ill-conditioned
+one gives a note) and the backward error of its production state in the
+lattice system of the reference copy. The check also uses the response of the
+production solve to one equal correction of all strips. So it also shows a wrong
+matrix where the circulation is zero (a wing at zero lift, or a fin at zero
+sideslip). Above 1e-6 (float64 production solve)
+or 2e-5 (float32 GPU production solve) that backward error raises
+`GradientScopeError`, and the notes give its value. The check tests the lattice
+system only: it does not show a wrong polar slope or another error in the
+section part of the adjoint, because each correction gives a solution of the
+lattice system. It also does not show a coupling with a large tolerance `tol`.
+`check_gradients` tests the whole gradient. A float32 state above the
+float32 round-off floor (1.9e-6) gets a note: repeat in float64
+(`ventorum.gpu.set_precision("float64")` or the CPU) for the strict check.
+The V1 path does not run the circulation checks below.
 
 The reference copy also gives the output values. `forward_mismatch` reports the largest
 relative difference to the production result. Above 1e-10 (when the gradients and the
@@ -285,8 +496,22 @@ rows, load points, Trefftz points) are made:
 * `"auto"` (the default): the backend that `set_vjp_backend` forces, else the choice of
   the machine profile (`ventorum-tune` measures it per case size and device), else the
   default backend: Numba (then Cython, then numpy) on the CPU; on the GPU the kernels of
-  the selected GPU kernel backend (`"warp"`, NVIDIA Warp, or `"torch_kernels"`, PyTorch,
-  any GPU of PyTorch; see [Run solves on the GPU](how_to_gpu)).
+  the selected GPU kernel backend (`"warp"`, NVIDIA Warp, `"torch_kernels"`, PyTorch,
+  any GPU of PyTorch, or `"tenuon"`, the optional Tenuon GPU kernels; see
+  [Run solves on the GPU](how_to_gpu)).
+  `set_vjp_backend("tenuon")` selects the optional Tenuon kernels of the device; Tenuon is
+  never a default, and a tuned or manual Tenuon choice needs a valid parity record on the
+  machine. The CPU and GPU Tenuon backends have separate parity records (see
+  [Force a kernel backend](how_to_backends)). If the forced `"tenuon"` backend cannot run on
+  the GPU (no valid GPU parity record), a GPU gradient call falls back to the GPU default
+  (`"warp"` or `"torch_kernels"`) and gives a `RuntimeWarning` with the reason.
+  The Tenuon VJP kernels of the GPU run in float64 only. With the float32 setting (the
+  default), a gradient with a Tenuon choice runs the Warp or PyTorch kernels:
+  `result.partials` names them, and a note in `result.notes` gives the reason
+  (`gradient_vjp` returns no notes, so it gives a `RuntimeWarning` when you forced Tenuon).
+  Select float64 with `ventorum.gpu.set_precision("float64")` to use Tenuon. On a lattice
+  with nodes on its chordwise legs (a hinge line or a cambered section), Tenuon computes
+  the Trefftz-plane wash only, and a note names the kernels of the other products.
 * `"kernels"`: the compiled vector-Jacobian-product kernels of the device (a
   `ValueError` when the device has none).
 * `"reference"`: the PyTorch reference copy (slower; the correctness reference).
@@ -324,9 +549,11 @@ Ground effect and the lifting lines refuse `mach > 0`. The gradients with
 
 The Fourier solver is refused with `GradientScopeError` (a `ValueError`): it is a
 closed form, and central differences of the production solve are the method there.
-The 3D panel solver is refused with `GradientScopeError` before its solve: the adjoint
-covers only the lattice solvers. The input `"h"` needs a height in the condition
-(ground effect); in free air it is refused with `GradientScopeError`.
+The 3D panel solver is refused with `GradientScopeError` before its solve for the
+inputs and outputs of the later stages: geometry inputs, reference values, `"phi"`,
+`"mach"`, the profile drag `"CDp"` and the vector outputs. `gradient_vjp` is refused for
+the 3D panel solver. The input `"h"` needs a height in the condition (ground effect);
+in free air it is refused with `GradientScopeError`.
 Ground effect is supported: `h` is the height of the moment reference point, and the
 ground plane and its images follow the inputs. With body rates the ground images stay
 mirror images of the vortices, as in the production solve.

@@ -43,10 +43,11 @@ def test_panel_limit_counts_built_mesh(monkeypatch, direct, half):
 
     n = len(solve().details["mesh"].panels)
     assert n > (2 * wing.n_panels + 1) * st.n_chord * (1 if half else 2)
-    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * n**2)
+    work = validation.dense_work_bytes(n, "panel3d")
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: work)
     assert solve().converged
-    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * n**2 - 1)
-    with pytest.warns(RuntimeWarning, match=f"{n} panels.*bytes"):
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: work - 1)
+    with pytest.warns(RuntimeWarning, match=f"{n} unknowns.*bytes"):
         assert solve().converged
 
 
@@ -65,7 +66,7 @@ def test_panel_limit_before_large_mesh(monkeypatch):
         warnings.simplefilter("always")
 
         def checked_mesh(*a, **k):
-            assert any("panels" in str(w.message) for w in caught), "late size check"
+            assert any("unknowns" in str(w.message) for w in caught), "late size check"
             return real(*a, **k)
 
         monkeypatch.setattr(panel3d, "mesh_lifting_surface", checked_mesh)
@@ -79,8 +80,9 @@ def test_panel_limit_includes_both_sides_and_tip(monkeypatch):
     short): the warning names the complete mesh, and the solve continues.
     """
     st = vt.SolverSettings(solver_type="3dp", n_panels=8, n_chord=6)
-    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (17 * 6)**2 - 1)
-    with pytest.warns(RuntimeWarning, match=f"{17 * 6} panels.*bytes"):
+    monkeypatch.setattr(validation, "_dense_matrix_limit",
+                        lambda: validation.dense_work_bytes(17 * 6, "panel3d") - 1)
+    with pytest.warns(RuntimeWarning, match=f"{17 * 6} unknowns.*bytes"):
         assert vt.analyze(_wing(), vt.FlightCondition(), st).converged
 
 
@@ -196,13 +198,14 @@ def test_free_air_lattice_uses_default_count(monkeypatch, shape, count):
     for sec in wing.sections:
         sec.shape = shape
     st = vt.SolverSettings(solver_type="lattice", n_panels=8)
-    limit = 8 * (2 * st.n_panels * count)**2
+    # The symmetric case folds the panels: the solve has half of them.
+    limit = validation.dense_work_bytes(st.n_panels * count, "vlm")
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: limit)
     result = vt.analyze(wing, vt.FlightCondition(alpha=0.05), st)
     assert np.isfinite(result.totals.CL)
     assert result.details["lattice"].n_chord == count
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: limit - 1)
-    with pytest.warns(RuntimeWarning, match="panels.*bytes"):
+    with pytest.warns(RuntimeWarning, match=f"{st.n_panels * count} unknowns.*bytes"):
         result = vt.analyze(wing, vt.FlightCondition(alpha=0.05), st)
     assert np.isfinite(result.totals.CL)
     assert result.details["lattice"].n_chord == count
@@ -220,19 +223,26 @@ def test_automatic_ground_count_checks_the_real_lattice(monkeypatch, cached, sha
     MAX_AUTO_N_CHORD) passed the settings check and nothing checked the
     real lattice before the dense influence matrix was assembled.
     """
+    from ventorum.solvers.core import _unknown_map
+
     st = vt.SolverSettings(solver_type="vlm", n_panels=8)
     condition = vt.FlightCondition(alpha=0.05, h=h)
+    free = vt.FlightCondition(alpha=0.05)
     wing = _wing()
     for sec in wing.sections:
         sec.shape = shape
+    free_lattice = vt.analyze(wing, free, st).details["lattice"]
     lattice = vt.analyze(wing, condition, st).details["lattice"]
     n_real = lattice.n_panels
     assert lattice.n_chord > DEFAULT_N_CHORD
     assert lattice.n_chord > floor
+    n_unknowns = _unknown_map(lattice, condition, None, True).n
     if not cached:
         lattice_cache.clear()
-    # The budget fits the free-air count only.
-    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (2 * st.n_panels * floor) ** 2)
-    with pytest.warns(RuntimeWarning, match=f"{n_real} panels.*bytes"):
+    # The budget fits the free-air solve only.
+    n_free = _unknown_map(free_lattice, free, None, True).n
+    monkeypatch.setattr(validation, "_dense_matrix_limit",
+                        lambda: validation.dense_work_bytes(n_free, "vlm"))
+    with pytest.warns(RuntimeWarning, match=f"{n_unknowns} unknowns.*bytes"):
         vt.analyze(wing, condition, st)
     assert any(lat.n_panels == n_real for lat in lattice_cache.entries())

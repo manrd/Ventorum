@@ -4,7 +4,10 @@ This chapter gives the discrete adjoint method of `ventorum.gradients`: exact gr
 of the solver outputs with respect to the lattice nodes, the flow variables, the section
 properties, the reference values, the control deflections and the body rates, for the
 vortex-lattice method and the linear and nonlinear numerical lifting lines, with linear
-or tabulated airfoils.
+or tabulated airfoils. For the 3D panel solver it gives the gradients with respect to the
+flight-condition inputs (`alpha`, `beta`, `V_inf`, `rho`, `p`, `q`, `r` and the ground
+height `h`), with the Morino Kutta condition and a fixed geometry (see "3D panel solver"
+below).
 
 ## Model in one paragraph
 
@@ -191,6 +194,231 @@ lift from the table at the section angle of the solve. When the polar gives
 `Cl_circulation_data`, the residual uses the cubic for circulation lift and the
 Newton Jacobian uses its derivative. Otherwise both use the cubic for `Cl_data`.
 
+### Viscous coupling (V1)
+
+The V1 coupling ([Viscous alpha correction](viscous_alpha_correction.md)) adds the
+decambering correction `delta` to the lattice. The strip residual is
+
+```text
+r_i = cl_inv_i - Cl_v_i(alpha_v_i) + cl_offset_i
+cl_inv = S A^-1 (rhs + B delta) scale,   alpha_v = alpha0 + cl_inv / a_sec + delta
+```
+
+with `S` the strip sums, `B` the right-hand-side change per unit correction, `scale`
+the strip factor `2 / (V c)`, `Cl_v` the section polar and `a_sec`, `alpha0`,
+`cl_offset` the section relation of the coupling. Write `J = dr/ddelta` for the
+Jacobian of the coupling Newton step, `J2 = dR2/ddelta = -diag(m)` for its section
+part (the polar slope `m`) and `r_g = dr/dg`. At the converged `delta*` the
+implicit-function theorem gives
+
+```text
+d f / d x = df/dx|delta - lambda . dr/dx,   J^T lambda = (df/ddelta)^T.
+```
+
+The derivative at fixed correction is the adjoint of the coupled system
+`R1 = A g - rhs - B delta` and `r(delta, g, x) = 0`. Its block adjoint solves
+
+```text
+(J2 + r_g A^-1 B)^T lambda_2 = (df/ddelta)^T + (A^-1 B)^T (df/dg)^T
+A^T lambda_1 = (df/dg)^T - r_g^T lambda_2
+```
+
+with one transposed lattice solve and one dense solve of the small `J` (the
+number of independent strips, or twice it with two variables). The matrix
+`J = J2 + r_g A^-1 B` is the Jacobian of the production Newton step, so a converged
+state gives it directly. The lattice part of the derivative is the differentiable reference copy
+of the lattice; the section relation and the correction column `B` are
+differentiated by central differences of the production functions on the
+perturbed lattice (a few lattice builds, no extra coupling solve). With body
+rates the correction column uses the local onset of each strip,
+`U(x_qc) = V_inf d(alpha, beta) - Omega x (x_qc - x_ref)` at its quarter-chord
+point `x_qc` (`Omega = (-p, q, -r)` and `x_ref` as in "Body rates" above), so its
+central differences also cover the rotation centre `x_ref` (the `"reference"`
+input).
+
+The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
+`"reference"` of the vortex lattice and the lifting line. Decambering is
+`"one_variable"` only in this stage: `"two_variable"`, `"moment_only"` and
+`"fixed_lift"` are refused with `GradientScopeError`. The solver types map as in
+`solve_viscous`: `"vlm"` uses the vortex
+lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
+coupling does not use the nonlinear section law). The 3D panel solver (`"panel3d"`)
+is refused with `GradientScopeError`: its coupling has no adjoint in this stage.
+The reference copy of the lattice is built from the production lattice of the
+coupling, so it has the same control points. With `fixed_control_points=True` the
+vortex-lattice coupling keeps the control points at three quarters of each panel
+and assembles the raw influence matrix, without the section slope rows of the
+inviscid fixed-point solve (the modified alpha method, see
+[Viscous alpha correction](viscous_alpha_correction.md)). The reference copy then
+has no section slope rows either, on the CPU and on the GPU, and the gradient is
+available for every section lift slope. A copy with the control-point shift
+`a0 / (2 pi)` or with the section slope rows would differentiate another matrix;
+the backward-error check of the V1 state (below) refuses such a copy for a float64 and
+for a float32 production solve.
+`tests/test_viscous_gradients.py`
+checks the gradients against central differences of `solve_viscous` at 1e-8 for
+the section slopes 2 pi, 5.5 and 4 (rectangular, tapered, swept, cambered and
+flapped wings, in free air and in ground effect).
+The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`, `"phi"` and
+the body rates are refused with a reason in this stage (the message names `"phi"`
+without a specific reason). A polar table that varies with a
+requested input is refused with `GradientScopeError`: a table with more than one
+Reynolds number refuses `"V_inf"` and `"rho"` (without body rates the strip
+Reynolds number is `rho V c / mu`), and a table with a height axis of more than
+one entry refuses `"h"`. A live polar source (a `SectionPolarSource` with a
+callable `polar`) runs at the strip Reynolds number, and at the strip height
+when it supports ground effect, so its polar also changes with those inputs:
+live polar sources are refused for `"V_inf"` and `"rho"`, and for `"h"` when the
+source supports ground effect. With body rates (`p`, `q` or `r` not zero) the
+strip Reynolds number uses the local onset speed
+`|U(x_qc)| = |V_inf d(alpha, beta) - Omega x (x_qc - x_ref)|`, which depends on
+`alpha`, `beta` and the moment reference point `x_ref`. A polar table or live polar source that varies
+with the Reynolds number therefore also refuses `"alpha"`, `"beta"` and
+`"reference"` with `GradientScopeError` in that case; without body rates those
+three inputs stay available in free air. The read along those axes is not in
+the differentiated chain in this stage, so the gradient would miss it. In ground
+effect a height-reading polar
+(a polar table with a height axis, or a ground-capable live polar source) also
+refuses `"alpha"` and `"reference"` with `GradientScopeError` for the vortex
+lattice and the lifting line: the ground-plane normal rotates with `alpha` and
+its offset moves with the reference point, so the VLM strip section images and
+the polar read height of both models change with those inputs, and the adjoint
+freezes that dependence in this stage. `"beta"` stays available at zero bank
+only: with a nonzero bank the ground normal rotates with `beta` and `"beta"` is
+refused too. A
+non-converged state is refused. Each gradient carries a validity record in its
+notes: post-stall strips (the branch may not be unique), the table ends
+(one-sided), bridged polar gaps, extended live polars, more than one converged
+branch, two-solution flagged polar intervals (a strip at the UNRELIABLE level is
+refused: its derivative is not defined), an ill-conditioned `J`, and the frozen
+polar selection. The adjoint differentiates the unseeded converged state: a
+nonzero `asymmetric_seed` is refused with `GradientScopeError` for the inviscid
+and V1 gradients. Hysteresis is not an option of the gradient functions, and the
+coupling state hook of `solve_viscous` refuses hysteresis and a nonzero seed with
+`ValueError`.
+
+### GPU and precision behaviour of the V1 adjoint
+
+The production coupling solve can run in float32 on the GPU pipelines (the device
+and precision selection of `ventorum.gpu`). The V1 adjoint runs in float64 on the
+device of the production solve. The forward-match limit follows the precision of
+the production solve: 1e-8 when the production solve is float64 and 1e-4 when it
+is float32. A float32 production solve differs from the float64 reference copy
+by the float32 round-off, so the float64 limit would raise a false `RuntimeError`.
+The result note gives the precision and the device of the production solve. The
+float32 GPU gradient agrees with the CPU float64 gradient at the float32 level.
+
+The production coupling solve keeps its precision, and the gradient step runs in
+float64 for two reasons:
+
+* An optimizer needs derivatives that agree with the function that it computes. A
+  float32 step would add the float32 round-off of its solves, amplified by the
+  condition of the lattice and coupling matrices.
+* In float64 a check against central differences of the coupling solve reaches 1e-8
+  relative (the tests of the V1 gradients use this limit), so it finds small defects
+  of the adjoint.
+
+The central differences of the section relation and of the correction column `B`
+always run in NumPy float64 on the host, also when the production solve runs in
+float32 on the GPU.
+
+`validation/v1_gradient_cost.py` measures the time of the float64 gradient step
+against the time of the production solve.
+
+`check_gradients` solves its finite differences in the production precision. For
+the V1 coupling the default tolerance follows that precision: 1e-6 for a float64
+production solve and 1e-2 for a float32 one (`RTOL_V1_FLOAT32`). The Richardson
+error bound of a float32 coupling solve reached 2.2e-3 on CL 4.56 for a 160 x 2
+vortex lattice (about 5e-4 relative), above the 0.1 * rtol = 1e-4 relative
+comparison threshold of the 1e-3 float32 gradient tolerance, so 1e-3 would skip
+every component. The 1e-2 tolerance
+compares the gradients at the float32 level.
+
+### Backward-error check of the V1 state
+
+The forward check of the V1 path compares the loads of the reference copy with the
+production result. These loads come from the production circulation, so the
+comparison cannot see a wrong matrix of the reference copy. The V1 path therefore
+also checks that the production state solves the lattice part `R1 = 0` of the
+coupled system of the reference copy. With the production circulation `g`, the
+converged corrections `delta` and the correction column `B`, it computes the
+componentwise backward error (Oettli and Prager 1964; Higham 2002, theorem 7.3)
+
+```text
+omega = max_i |A g - rhs - B delta|_i / (|A| |g| + f)_i
+f_i   = max(|rhs + B delta|_i, sum_k |t_ik| + sum_j |B_ij| |delta_j|)
+```
+
+with the magnitude of the onset terms `t_ik` of each row before they cancel (as in the
+backward-error check of the inviscid gradients below) and of the correction terms.
+An error of column `j` of `A` has the factor `g_j` in this value. So the state does not
+show a wrong column whose circulation is zero (a wing at zero lift, or a fin at zero
+sideslip), but the gradient uses that column. The check therefore takes the same
+measure for the response of the production solve to one equal correction of all strips.
+This correction loads all strips. With the production response `Y` (the change of `g`
+per unit correction of each strip, thus `A Y = B`) and a vector `e` of ones:
+
+```text
+omega_e = max_i |A Y e - B e|_i / (|A| |Y e| + |B e|)_i
+```
+
+The larger of the two values must be below the limit. The check does not use the
+columns of `A Y = B` one by one: very near the ground the float32 round-off of a single
+column is larger than a small defect.
+
+The check runs in float64, the precision of the V1 adjoint. Above its limit the call
+raises `GradientScopeError`: the gradient would not be the derivative of the reported
+result. The limit follows the precision of the production solve:
+
+* A float64 solve (CPU or GPU) has the limit 1e-6 of the float64 check of the inviscid
+  gradients. A correct state is at the float64 round-off, far below this limit.
+* A float32 solve (GPU) has the limit 2e-5. This solve refines its solution with float64
+  residuals. So the round-off floor of a correct state is the relative error of one
+  float32 matrix entry whose terms do not cancel, 32 `u` = 1.9e-6 (`u = 2^-24`). Above
+  this floor the result has a note that gives the value and recommends the strict check
+  in float64.
+
+The result notes always give the two values and the limit.
+
+The two values show an error of the matrix or of the right-hand side only. They do not
+show an error in the section part of the adjoint. The equation `A g = rhs + B delta`
+holds for each correction `delta`, because the lattice solve contains the correction. So
+these errors leave both values at the round-off:
+
+* a wrong polar slope, or a wrong lift response in the coupling Jacobian;
+* a wrong derivative of `B`;
+* a state that does not satisfy the strip relation `r = 0`. A coupling that did not
+  converge is refused before the check. A large tolerance `tol` of the coupling is not
+  refused, and then the gradient is less accurate.
+
+The tests against central differences of `solve_viscous` cover these parts. For another
+case, use `check_gradients`.
+
+`validation/v1_backward_error.py` measures the two values on correct reference copies
+and on copies with a defect that the script makes on purpose. The two defects are the
+control-point shift `a0 / (2 pi)` on a lattice with fixed control points, and the section
+slope rows. The last column gives the largest relative difference of the gradient. For a
+correct copy it is the difference from the gradient of the CPU in float64. For a defect it
+is the difference from the gradient of the correct copy.
+
+:::{include} ../_v1_backward_error.inc
+:start-after: <!-- v1-backward-error-table:start -->
+:end-before: <!-- v1-backward-error-table:end -->
+:::
+
+A correct state is at the round-off of its production solve, also past the stall. Very
+near the ground the influence of the wing and the influence of its image almost cancel in
+the matrix. The float32 error of an entry is then large relative to the entry, and a
+correct float32 state is above the float32 floor. The two limits come from the table:
+
+:::{include} ../_v1_backward_error.inc
+:start-after: <!-- v1-backward-error-limits:start -->
+:end-before: <!-- v1-backward-error-limits:end -->
+:::
+
+The check uses the componentwise form, because the bound of the float32 entries holds
+for each row. The norm-wise ratio `|R1| / |rhs + B delta|` has no such bound.
+
 ### Lifting-line node gradients
 
 The quarter-chord points of a lifting line can lie on the extended lines of
@@ -363,6 +591,87 @@ kernel path the system rows of the lifting line take the normal component per so
 (the reference copy contracts the velocity tensor of each unknown with the normals); the
 results are equal to round-off.
 
+### 3D panel solver (flight-condition inputs)
+
+The 3D panel solve is a dense linear system `A mu = b` for the body doublets `mu`
+[m^2/s] ([3D panel method](panel3d.md); Hess and Smith 1967, Morino and Kuo 1974). The
+matrix `A` holds the body influence, the mirror influence on a half mesh, the ground
+image influence and the wake strips folded on the trailing-edge columns. The
+right-hand side is `b = -B sigma`, with the source strengths `sigma = -n . V_onset`
+[- or m] of the six unit onsets (u, v, w, p, q, r). One factorization per configuration
+and parity serves all conditions (unit-onset superposition), so the adjoint reuses the
+same LU factors:
+
+```text
+A^T lambda_j = (df_j/dmu)^T
+df_j/dx = partial f_j/partial x|mu + lambda_j^T (db/dx - dA/dx mu)
+```
+
+The outputs are the near-field coefficients CL, CY, Cl, Cm and Cn (pressure
+integration over the panels, `ventorum.panel3d.post.integrate_forces_and_moments`) and
+the Trefftz induced drag CDi. Their doublet gradients are analytic. For the near-field
+outputs, `dCp/dmu = 2 (V_surf . G) / V_inf^2` with `G` the sparse surface gradient
+operator (`V_surf = V_onset,tangential - G mu`), and the force and moment integration is
+linear in `Cp`. For CDi, the strip terms are `D'_s = -0.5 rho Gamma_s w_n,s l_s`, with
+the circulation `Gamma_s = mu_up - mu_lo`, so the derivative needs both `K Gamma` and
+`K^T Gamma` (`K` the wash matrix: it is not symmetric because each strip has its own
+length and evaluation point; `tests/test_panel3d_adjoint.py` checks the transpose
+product against an explicit matrix).
+
+The panel coefficients do not depend on the density `rho`: the force integration
+scales with `rho V_inf^2` and the coefficient divides by the same dynamic pressure
+(only `Cp` enters). Every `d/drho` is therefore zero to round-off, and the result note
+says so.
+
+In free air the geometry does not move with the condition: `dA/dx = 0` and
+`db/dx = -B sigma_unit dcoeffs/dx`, with the analytic derivative of the onset for
+alpha, beta, V_inf and the rates. In ground effect the ground plane is normal to the
+lift direction turned by the bank angle and the wake direction is the free stream
+projected on it, so `A`, `B sigma` and the Trefftz factors change with alpha, beta and
+h. Their derivatives are central differences of the assembly in float64 (the panel
+kernels and the mesh do not change with the condition), assembled on the host for
+every backend so that the precision of the production solve does not enter the
+differences. The relative step is 1e-5: the truncation error falls as the square of
+the step, while the round-off of a difference of float64 entries grows as eps / step
+(and the LU solve of the adjoint amplifies it), so a smaller step is less accurate,
+not more. The far-field switch is a non-smooth choice between the exact and the
+far formula: a pair that crosses it inside the step would difference two formulas.
+The near/far choice of every pair (body, mirror, ground images, wake strip panels and
+their images) is therefore frozen at the base geometry on both sides of the
+difference, and the derivative is the one of the selected smooth branch. The result
+notes report the smallest relative distance of a pair from its switch, and warn when
+it is below ten assembly steps: there a central difference of the production solve
+can cross the switch and disagree with the gradient.
+
+On a half mesh the symmetric (u, w, q) and antisymmetric (v, p, r) systems solve the
+two parity parts of the doublets. The full-mesh vector is `[sym + asym, sym - asym]`,
+so the two adjoint right-hand sides are the sum and the difference of the body and
+mirror parts of `df/dmu`. A lateral input or output needs the antisymmetric system,
+also when the base condition is symmetric (the production solve does not need it then,
+and the gradient call assembles it). When the production solve of a lateral condition
+uses the full-mesh sub-solver, the adjoint uses that sub-solver. At a symmetric base
+condition some lateral inputs need the full mesh only in their perturbed solves, so
+their residual derivative comes from the full-mesh assembly: `p` and `r` with a
+reference point off the symmetry plane, in free air and in ground effect (about such
+a point the roll and yaw unit onsets also hold a uniform heave `-p y_ref` and a surge
+`r y_ref` [m/s], so they mix the two parities), and `beta` in ground effect (a beta
+step turns both wake sheets to the same side, not as a mirror pair). The half-mesh
+factors and adjoint vectors give the two parity parts, and the full-mesh residual
+derivative `X` maps to them as `(X_right + X_left) / 2` and `(X_right - X_left) / 2`.
+This is exact: with `T = [[I, I], [I, -I]]` the full matrix of a symmetric
+configuration is `A_full = T diag(A_sym, A_asym) T / 2`, so no other factorization is
+necessary. In free air the matrix does not depend on the condition and
+`X = -R_full dc`, with the float64 host source sums `R_full` of the full body. In
+ground effect `X` also holds the differences of the full-mesh matrix and source sums.
+The other inputs keep the half-mesh path. The transposed solve
+`A^T x = b` reuses the factors: `lu_solve(trans=1)` for the SciPy factors; for the torch
+factors, two triangular solves with the LU data and the inverse row permutation
+(`A = P L U`, so `A^T = U^T L^T P^T`), on the CPU and on the device.
+
+The gradient call uses the direct LU in ground effect (no Krylov: the adjoint of GMRES
+is not GMRES) and keeps the factors of the solve. A solve without gradients is
+unchanged.
+
 ## Assumptions
 
 * The mesh topology is fixed: spanwise stations, chordwise count and chordwise
@@ -445,9 +754,10 @@ results are equal to round-off.
 ## Envelope
 
 The functions raise `GradientScopeError` (a `ValueError`) for the Fourier solver (a
-closed form: central differences are the method there), for the 3D panel solver (it has
-no vortex lattice; the refusal comes before the solve), for the input `"h"` when the
-condition has no height, for a nonlinear lifting-line
+closed form: central differences are the method there), for the 3D panel solver with
+an input or output outside its stage (the geometry inputs, the reference values, phi,
+mach, the profile drag and the vector outputs; the refusal comes before the solve),
+for the input `"h"` when the condition has no height, for a nonlinear lifting-line
 solve that did not converge, for the planform input with tabulated airfoils, and for the
 section input (`"sections"`) when a surface has a tabulated airfoil (some of `a0`,
 `alpha_L0`, `Cd0` and `Cm0` do not enter the result on a tabulated strip, so their
@@ -462,6 +772,14 @@ camber line carries it. The compressibility correction
 lifting lines refuse it, and the `"mach"` input needs a Mach number in the condition. In
 ground effect `h` is the height of the moment reference point, and the ground plane and
 its images follow the inputs; a ground strike raises as in `analyze`.
+
+The forward check and the backward-error check below describe the inviscid gradients.
+The V1 viscous coupling path has its own checks: the forward output difference (limits
+1e-8 in float64 and 1e-4 in float32; see "GPU and precision behaviour of the V1
+adjoint" above), the conditioning of the coupling Jacobian (a reciprocal condition
+number below 1e-12 is refused and below 1e-8 gives a note) and the componentwise
+backward error of its production state in the lattice system of the reference copy
+(see "Backward-error check of the V1 state" above).
 
 The forward check runs at every call: the differentiated reference copy also gives the
 output values. Above 1e-10 relative difference (when the gradients and the production
@@ -576,6 +894,13 @@ line the limit is at least 100 times the solver `tolerance`, as above.
 * `ventorum/aero/vortex_vjp.py` (numpy reference of the VJP), `vortex_vjp_numba.py`,
   `vortex_vjp_cython.pyx` and `ventorum/gpu/vjp_kernels.py` (Warp, float32 and
   float64): the forward and VJP kernels.
+* `ventorum/sensitivity/panel3d_adjoint.py`: the 3D panel adjoint of the flight-condition
+  inputs (state partials of the near-field loads and of the Trefftz drag, the parity
+  mapping, the onset derivatives, the ground assembly differences, the far-field margin
+  of the validity record).
+* `ventorum/panel3d/solver.py`: `transposed_lu_solve` (SciPy and torch factors, CPU and
+  device) and the factor retention of a gradient call (`_keep_factors_adjoint`, which
+  also forces the direct ground LU).
 * `ventorum/sensitivity/check.py`: `check_gradients` with the Richardson reference
   (central differences with steps h and h/2, error estimate |FD(h) - FD(h/2)| / 3). The
   control inputs use the base step 1e-4 rad of the deflection change; the rates use
@@ -597,8 +922,10 @@ device and the size class, else the default backend of the device: Numba (then C
 then numpy) on the CPU, Warp on the GPU, and the PyTorch reference copy on a GPU without
 Warp. `method="kernels"` takes the forced or the default compiled backend and raises
 `ValueError` when the device has no compiled backend. `method="reference"` takes the
-PyTorch reference copy. `GradientResult.partials` names the path and the backend (for example
-`"kernels:numba"` or `"reference:torch"`); `GradientResult.method` stays `"adjoint"`.
+PyTorch reference copy. `GradientResult.partials` names the path and the backend that ran (for
+example `"kernels:numba"` or `"reference:torch"`); `GradientResult.method` stays `"adjoint"`.
+The optional Tenuon kernels of the GPU run in float64 only: float32 partials with a Tenuon
+choice run on Warp or the PyTorch kernels, and a note gives the reason.
 
 Device and precision: the gradients run on the device of the production solve (the
 device selection of `ventorum.gpu`). The gradient partials and the adjoint solve use the
@@ -683,6 +1010,24 @@ smaller finite-difference step.
   spacing rule on a swept cranked wing, the break-count limit, a break exactly on
   a mesh edge (the span-fraction gradient against central differences), mirror
   pairs with automatic and explicit reference values, and unordered sections.
+* `tests/test_panel3d_adjoint.py`: the transposed solve against a dense solve for the
+  SciPy and torch factors (and the dot-product identity), the Trefftz wash transpose
+  against an explicit matrix, `check_gradients` of the panel solver in free air (full and
+  half mesh), in ground effect at two heights, on a wing and tail, lateral ground
+  gradients on a half mesh against full-mesh central differences (also with an
+  off-plane reference point) and their symmetry zeros, free-air `p` and `r` gradients
+  on a half mesh with an off-plane reference point against full-mesh central
+  differences (1e-8 relative), parity pins of the ground
+  longitudinal and free-air gradients (1e-12 relative; 3e-7 relative for the ground
+  alpha and h derivatives, which hold the round-off of the assembly difference, and
+  1e-11 for the free-air alpha and beta derivatives, which hold the round-off of a load
+  difference; the test gives the derivation of both bounds), the refusals, the unchanged plain solve (factors
+  still dropped), the forced direct ground LU, and the GPU float32 path against the CPU
+  float64 gradients (1e-5 per component). The bounds 1e-8 of the lateral ground test,
+  1e-10 of its symmetry zeros and 1e-5 of the GPU tests hold for the test wings, not in
+  general: the ground derivatives with respect to alpha, beta and h hold the error of
+  the assembly difference (relative step 1e-5, see the method above), and the
+  documented float32 gate is 1e-3.
 * `tests/test_vjp_kernels.py`: each VJP backend (numpy, Numba, Cython, Warp) against
   the PyTorch reference VJP for the products and all input gradients (1e-12 float64,
   1e-5 float32), the thread paths, the backend selection and the machine profile.
@@ -702,6 +1047,10 @@ smaller finite-difference step.
   University Press, 2021, ch. 6.
 * J. Katz and A. Plotkin, "Low-Speed Aerodynamics", 2nd ed., Cambridge University
   Press, 2001.
+* J. L. Hess and A. M. O. Smith, "Calculation of potential flow about arbitrary bodies",
+  Progress in Aerospace Sciences 8, 1967, pp. 1-138.
+* L. Morino and C. C. Kuo, "Subsonic potential aerodynamics for complex
+  configurations: a general theory", AIAA Journal 12(2), 1974, pp. 191-197.
 * A. Griewank and A. Walther, "Evaluating Derivatives: Principles and Techniques of
   Algorithmic Differentiation", 2nd ed., SIAM, 2008.
 * W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's classic

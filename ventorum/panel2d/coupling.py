@@ -29,6 +29,7 @@ J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., 2001.
 from __future__ import annotations
 
 import threading
+import hashlib
 import operator
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ from dataclasses import dataclass
 import numpy as np
 import scipy.linalg
 
+from ventorum.panel2d import kernels_tenuon as _ktn
 from ventorum.panel2d import solver as sv
 from ventorum.panel2d import viscous_numba as _vnb
 from ventorum.panel2d.influence import (
@@ -43,6 +45,7 @@ from ventorum.panel2d.influence import (
     linear_vortex_velocity_influence,
     source_panel_velocity_influence,
 )
+from ventorum.utils.parallel import blas_single_thread
 
 __all__ = ["CouplingSystem", "build_coupling_system", "wake_spacing", "WakeGroundError"]
 
@@ -60,24 +63,58 @@ _free_air: OrderedDict = OrderedDict()
 _free_air_lock = threading.Lock()
 
 
+def _describe_section(b) -> str:
+    """Return a short name of the section of a cache key (node count and a digest of the coordinates)."""
+    digest = hashlib.sha1(np.ascontiguousarray(b).tobytes()).hexdigest()[:12]
+    return f"the free-air inviscid influence matrix of the section with {b.shape[0]} nodes (digest {digest})"
+
+
 def _free_air_matrices(b, layout):
     """Return the inviscid matrix LU factorization and the airfoil source stream functions of a section in free air.
 
-    The values are computed once per section (node coordinates) and kept
-    in a small cache; they are the same as a new computation.
+    The values are computed once per section (node coordinates), panel
+    layout and kernel backend (the CPU Tenuon kernels or the default
+    kernels, see :func:`ventorum.panel2d.solver._matrix_backend`) and kept
+    in a small cache; they are the same as a new computation with the same
+    backend. Values of one backend are never returned for the other one. A
+    hit of values that the Tenuon kernels computed marks a Tenuon kernel
+    run, so the dispatch record of the result names Tenuon. An entry with
+    an invalid LU factor is removed and an error names the matrix.
+
+    The cache is for the whole process, and the last bits of an LU
+    factorization depend on the number of BLAS threads. The factorization
+    therefore runs on one BLAS thread, as in the solvers. A setup outside a
+    solver (:func:`ventorum.panel2d.viscous.prepare_case`) then leaves the
+    same entry, and a later solve keeps its bits.
     """
-    key = (b.shape, b.tobytes())
+    backend = sv._matrix_backend(b)
+    key = (b.shape, b.tobytes(), sv._layout_key(layout), backend)
     if _FAST:
         with _free_air_lock:
             hit = _free_air.get(key)
             if hit is not None:
                 _free_air.move_to_end(key)
-                return hit
+                try:
+                    sv.check_lu_pivots(hit[0][0], hit[0][1], _describe_section(b), base=0)
+                except np.linalg.LinAlgError:
+                    del _free_air[key]
+                    raise
+        if hit is not None:
+            if backend == "tenuon":
+                _ktn._note_tenuon_run()
+            return hit
+    runs = _ktn.tenuon_run_count()
     A = sv._cached_system_matrix(b, layout) if _FAST else sv.system_matrix(b, layout, ground=False)
-    out = (scipy.linalg.lu_factor(A), sv.body_source_stream_matrix(b, layout, ground=False))
+    with blas_single_thread():
+        lu = scipy.linalg.lu_factor(A)
+    sv.check_lu_pivots(lu[0], lu[1], _describe_section(b), base=0)
+    out = (lu, sv.body_source_stream_matrix(b, layout, ground=False))
     for a in (out[0][0], out[0][1], out[1]):
         a.setflags(write=False)
     if _FAST:
+        built = "tenuon" if _ktn.tenuon_run_count() > runs else "default"
+        # Keep the values under the backend that computed them.
+        key = key[:-1] + (built,)
         with _free_air_lock:
             _free_air[key] = out
             while len(_free_air) > _CACHE_SIZE:
@@ -265,30 +302,35 @@ def _velocity_matrices(field, nodes, layout, wake_nodes, ground):
     ps, pe = sv.panel_ends(nodes, layout)
     wps, wpe = wake_nodes[:-1], wake_nodes[1:]
 
-    def panel_vel(p_s, p_e, vortex):
-        xi, eta, L, _ = compute_panel_local_coordinates_numpy(field, p_s, p_e)
-        d = p_e - p_s
-        ln = np.hypot(d[:, 0], d[:, 1])
-        tx = (d[:, 0] / ln)[None, :]
-        ty = (d[:, 1] / ln)[None, :]
-        if vortex:
-            u1, v1, u2, v2 = linear_vortex_velocity_influence(xi, eta, L)
-            g1 = np.stack([u1 * tx - v1 * ty, u1 * ty + v1 * tx], 1)
-            g2 = np.stack([u2 * tx - v2 * ty, u2 * ty + v2 * tx], 1)
-            return g1, g2
-        u, v = source_panel_velocity_influence(xi, eta, L)
-        return np.stack([u * tx - v * ty, u * ty + v * tx], 1)
+    if _ktn.is_enabled() and isinstance(field, np.ndarray) and field.ndim == 2:
+        g1, g2, vs_body, vs_wake = _ktn.velocity_matrices_parts(
+            field, ps, pe, wps, wpe, bool(ground)
+        )
+    else:
+        def panel_vel(p_s, p_e, vortex):
+            xi, eta, L, _ = compute_panel_local_coordinates_numpy(field, p_s, p_e)
+            d = p_e - p_s
+            ln = np.hypot(d[:, 0], d[:, 1])
+            tx = (d[:, 0] / ln)[None, :]
+            ty = (d[:, 1] / ln)[None, :]
+            if vortex:
+                u1, v1, u2, v2 = linear_vortex_velocity_influence(xi, eta, L)
+                g1_l = np.stack([u1 * tx - v1 * ty, u1 * ty + v1 * tx], 1)
+                g2_l = np.stack([u2 * tx - v2 * ty, u2 * ty + v2 * tx], 1)
+                return g1_l, g2_l
+            u, v = source_panel_velocity_influence(xi, eta, L)
+            return np.stack([u * tx - v * ty, u * ty + v * tx], 1)
 
-    g1, g2 = panel_vel(ps, pe, True)
-    vs_body = panel_vel(ps, pe, False)
-    vs_wake = panel_vel(wps, wpe, False)
-    if ground:
-        mps, mpe = sv._mirror(ps), sv._mirror(pe)
-        h1, h2 = panel_vel(mps, mpe, True)
-        g1 = g1 - h1
-        g2 = g2 - h2
-        vs_body = vs_body + panel_vel(mps, mpe, False)
-        vs_wake = vs_wake + panel_vel(sv._mirror(wps), sv._mirror(wpe), False)
+        g1, g2 = panel_vel(ps, pe, True)
+        vs_body = panel_vel(ps, pe, False)
+        vs_wake = panel_vel(wps, wpe, False)
+        if ground:
+            mps, mpe = sv._mirror(ps), sv._mirror(pe)
+            h1, h2 = panel_vel(mps, mpe, True)
+            g1 = g1 - h1
+            g2 = g2 - h2
+            vs_body = vs_body + panel_vel(mps, mpe, False)
+            vs_wake = vs_wake + panel_vel(sv._mirror(wps), sv._mirror(wpe), False)
     vg = sv.panel_to_node(g1, g2, layout)
     for b, p in enumerate(layout.te_panel):
         if p >= 0:
@@ -301,6 +343,8 @@ def _velocity_matrices(field, nodes, layout, wake_nodes, ground):
 
 def _vortex_velocity(points, nodes, layout, gamma, ground, v_inf):
     """Return the inviscid velocity at points (free stream plus the gamma sheets)."""
+    if _ktn.is_enabled() and len(layout.node_ranges) == 1:
+        return _ktn.vortex_velocity(points, nodes, layout, gamma, bool(ground), v_inf)
     if _FAST and _vnb.HAVE_NUMBA and len(layout.node_ranges) == 1:
         blunt = layout.te_panel[0] >= 0
         out = [_vnb.sheet_velocity(float(p[0]), float(p[1]), nodes, gamma, float(layout.te_kv[0]),
@@ -415,6 +459,8 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
         else:
             A = sv.system_matrix(nodes, layout, ground=ground)
         lu = scipy.linalg.lu_factor(A)
+        sv.check_lu_pivots(lu[0], lu[1], f"the ground-effect inviscid influence matrix ({len(nodes)} nodes)",
+                           base=0)
         psi_body = None
     else:
         lu, psi_body = _free_air_matrices(nodes, layout)

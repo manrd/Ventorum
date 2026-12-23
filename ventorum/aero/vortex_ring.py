@@ -48,9 +48,28 @@ import numpy as np
 from ventorum.aero import vortex as _vortex
 from ventorum.aero import vortex_ring_numba as _nb
 from ventorum.aero.vortex import ray_velocity, segment_velocity
+from ventorum.utils import tenuon as _tn_probe
 
 # Target number of float64 entries per temporary array in a numpy row chunk.
 _CHUNK_BUDGET = 2_000_000
+
+
+def _ring_tenuon():
+    """Return the vortex-ring Tenuon wrapper module; import it on the first call."""
+    _tn_probe.require()
+    from ventorum.aero import vortex_ring_tenuon as _mod
+
+    return _mod
+
+
+def _ring_tenuon_ready() -> bool:
+    """Run the manual Tenuon parity gate once and return True when it passes."""
+    if not _tn_probe.available():
+        return False
+    from ventorum.utils import tenuon_parity as _tu_parity
+
+    _tu_parity.ensure_parity()
+    return True
 
 
 class _PreparedRingCore:
@@ -64,7 +83,13 @@ class _PreparedRingCore:
 
     def __init__(self, rc: np.ndarray | float, m: int, n: int, *, backend: str | None) -> None:
         self.rc = rc
-        self.packed = _nb.pack_rc2(rc, m, n) if _ring_backend(backend) == "numba" else None
+        chosen = _ring_backend(backend)
+        if chosen == "numba":
+            self.packed = _nb.pack_rc2(rc, m, n)
+        elif chosen == "tenuon":
+            self.packed = _ring_tenuon().pack_rc2(rc, m, n)
+        else:
+            self.packed = None
 
     def numpy_radii(self, n: int) -> np.ndarray | float:
         """Expand internal strip radii [m] to *n* ring columns for NumPy."""
@@ -75,22 +100,35 @@ class _PreparedRingCore:
 
 
 def _ring_backend(backend: str | None = None) -> str:
-    """Return ``"numba"`` or ``"numpy"`` for the ring kernels.
+    """Return ``"tenuon"``, ``"numba"`` or ``"numpy"`` for the ring kernels.
 
-    When *backend* is None, follow :data:`ventorum.aero.vortex._kernel_backend`:
-    use ``"numpy"`` when numpy is forced, and ``"numba"`` whenever Numba is
-    available otherwise.
+    When *backend* is None, follow the setting of :func:`ventorum.aero.vortex.set_kernel_backend`:
+    use ``"tenuon"`` when Tenuon is selected (forced kernel backend) and has a
+    valid parity record, ``"numpy"`` when numpy is forced, and ``"numba"``
+    whenever Numba is available otherwise. Tenuon also runs when an explicit
+    backend names it, after the manual parity gate.
     """
     if backend is not None:
         key = str(backend).lower()
-        if key not in ("auto", "numba", "numpy"):
-            raise ValueError(f"Unknown ring kernel backend {backend!r}; use 'auto', 'numba' or 'numpy'.")
+        if key not in ("auto", "tenuon", "numba", "numpy"):
+            raise ValueError(
+                f"Unknown ring kernel backend {backend!r}; use 'auto', 'tenuon', 'numba' or 'numpy'."
+            )
+        if key == "tenuon":
+            if not _tn_probe.available():
+                raise ValueError("The Tenuon ring kernel backend needs the tenuon package.")
+            if not _ring_tenuon_ready():
+                raise ValueError("The Tenuon ring kernel backend needs a valid parity record.")
+            return "tenuon"
         if key == "numba" and not _nb.HAVE_NUMBA:
             raise ValueError("The Numba ring kernel backend needs the numba package.")
         if key == "numpy":
             return "numpy"
         return "numba" if _nb.HAVE_NUMBA else "numpy"
-    if _vortex._kernel_backend == "numpy":
+    setting = _vortex._backend_setting()
+    if setting == "tenuon" and _vortex.get_kernel_backend() == "tenuon":
+        return "tenuon"
+    if setting == "numpy":
         return "numpy"
     return "numba" if _nb.HAVE_NUMBA else "numpy"
 
@@ -239,7 +277,7 @@ def ring_velocity(
         Number of active intermediate nodes per ring side edge, shape
         ``(N, 2)`` int64.
     backend : str or None, optional
-        Kernel backend (``"auto"``, ``"numba"`` or ``"numpy"``). None follows
+        Kernel backend (``"auto"``, ``"tenuon"``, ``"numba"`` or ``"numpy"``). None follows
         :mod:`ventorum.aero.vortex`.
 
     Returns
@@ -259,6 +297,20 @@ def ring_velocity(
     chosen = _ring_backend(backend)
     if m == 0 or n == 0:
         return np.empty((m, n, 3), dtype=np.float64)
+
+    if chosen == "tenuon":
+        wtn = _ring_tenuon()
+        if isinstance(rc, _PreparedRingCore):
+            if rc.packed is None:
+                rc.packed = wtn.pack_rc2(rc.rc, m, n)
+            rc2, _ = rc.packed
+        else:
+            rc2, _ = wtn.pack_rc2(rc, m, n)
+        return wtn.ring_velocity_tenuon(
+            P_arr, c_arr, rc2,
+            side_nodes=sn if has_poly else None,
+            side_counts=sc if has_poly else None,
+        )
 
     if chosen == "numba":
         if isinstance(rc, _PreparedRingCore):
@@ -335,7 +387,7 @@ def _ring_velocity_sum(
     side_counts : numpy.ndarray or None, optional
         Active node counts [-], shape ``(N, 2)``.
     backend : str or None, optional
-        ``"auto"``, ``"numba"`` or ``"numpy"``. None follows the active backend.
+        ``"auto"``, ``"tenuon"``, ``"numba"`` or ``"numpy"``. None follows the active backend.
 
     Returns
     -------
@@ -356,6 +408,20 @@ def _ring_velocity_sum(
     chosen = _ring_backend(backend)
     if m == 0 or n == 0:
         return np.zeros((m, 3), dtype=np.float64)
+
+    if chosen == "tenuon":
+        wtn = _ring_tenuon()
+        if isinstance(rc, _PreparedRingCore):
+            if rc.packed is None:
+                rc.packed = wtn.pack_rc2(rc.rc, m, n)
+            rc2, _ = rc.packed
+        else:
+            rc2, _ = wtn.pack_rc2(rc, m, n)
+        return wtn.ring_velocity_sum_tenuon(
+            P_arr, c_arr, g_arr, rc2,
+            side_nodes=sn if has_poly else None,
+            side_counts=sc if has_poly else None,
+        )
 
     if chosen == "numba":
         if isinstance(rc, _PreparedRingCore):
@@ -422,7 +488,7 @@ def ring_normal_influence(
         Number of active intermediate nodes per ring side edge, shape
         ``(N, 2)`` int64.
     backend : str or None, optional
-        Kernel backend (``"auto"``, ``"numba"`` or ``"numpy"``). None follows
+        Kernel backend (``"auto"``, ``"tenuon"``, ``"numba"`` or ``"numpy"``). None follows
         :mod:`ventorum.aero.vortex`.
 
     Returns
@@ -444,6 +510,20 @@ def ring_normal_influence(
     chosen = _ring_backend(backend)
     if m == 0 or n == 0:
         return np.empty((m, n), dtype=np.float64)
+
+    if chosen == "tenuon":
+        wtn = _ring_tenuon()
+        if isinstance(rc, _PreparedRingCore):
+            if rc.packed is None:
+                rc.packed = wtn.pack_rc2(rc.rc, m, n)
+            rc2, _ = rc.packed
+        else:
+            rc2, _ = wtn.pack_rc2(rc, m, n)
+        return wtn.ring_normal_influence_tenuon(
+            P_arr, n_arr, c_arr, rc2,
+            side_nodes=sn if has_poly else None,
+            side_counts=sc if has_poly else None,
+        )
 
     if chosen == "numba":
         if isinstance(rc, _PreparedRingCore):
@@ -495,6 +575,43 @@ def ring_normal_influence(
     return out
 
 
+def _steady_wake_velocity_numpy(P_arr, tl, tr, wd, rc):
+    """Return steady-wake velocity [m/s per m^2/s] by the numpy reference."""
+    m, n = P_arr.shape[0], tl.shape[0]
+    out = np.empty((m, n, 3), dtype=np.float64)
+    step = _chunk_rows(m, n)
+    for i0 in range(0, m, step):
+        i1 = min(m, i0 + step)
+        Pc = P_arr[i0:i1]
+        rc_c = _slice_rc(rc, i0, i1)
+        v = segment_velocity(Pc, tl, tr, rc_c)
+        v += ray_velocity(Pc, tr, wd, rc_c)
+        v -= ray_velocity(Pc, tl, wd, rc_c)
+        out[i0:i1] = v
+    return out
+
+
+def _steady_wake_normal_influence_numpy(P_arr, n_arr, tl, tr, wd, rc):
+    """Return steady-wake normal influence [1/m] by the numpy reference."""
+    m, n = P_arr.shape[0], tl.shape[0]
+    out = np.empty((m, n), dtype=np.float64)
+    step = _chunk_rows(m, n)
+    for i0 in range(0, m, step):
+        i1 = min(m, i0 + step)
+        Pc = P_arr[i0:i1]
+        nc = n_arr[i0:i1, None, :]
+        rc_c = _slice_rc(rc, i0, i1)
+        v = segment_velocity(Pc, tl, tr, rc_c)
+        v += ray_velocity(Pc, tr, wd, rc_c)
+        v -= ray_velocity(Pc, tl, wd, rc_c)
+        out[i0:i1] = (
+            v[..., 0] * nc[..., 0]
+            + v[..., 1] * nc[..., 1]
+            + v[..., 2] * nc[..., 2]
+        )
+    return out
+
+
 def steady_wake_velocity(
     P: np.ndarray,
     te_left: np.ndarray,
@@ -523,7 +640,7 @@ def steady_wake_velocity(
     rc : numpy.ndarray or float
         Core radius [m], scalar, shape ``(N_s,)`` or shape ``(M, N_s)``.
     backend : str or None, optional
-        Kernel backend (``"auto"``, ``"numba"`` or ``"numpy"``). None follows
+        Kernel backend (``"auto"``, ``"tenuon"``, ``"numba"`` or ``"numpy"``). None follows
         :mod:`ventorum.aero.vortex`.
 
     Returns
@@ -545,6 +662,21 @@ def steady_wake_velocity(
     if m == 0 or n == 0:
         return np.empty((m, n, 3), dtype=np.float64)
 
+    if chosen == "tenuon":
+        wtn = _ring_tenuon()
+        rc2, rc_is_2d = wtn.pack_rc2(rc, m, n)
+        if not rc_is_2d:
+            return wtn.steady_wake_velocity_tenuon(P_arr, tl, tr, wd, rc2)
+        # Numba fallback for 2-D per-target core radii (Tenuon steady-wake
+        # operators accept only scalar or 1-D rc2).
+        if _nb.HAVE_NUMBA:
+            rc2_nb, nb_2d = _nb.pack_rc2(rc, m, n)
+            return _nb.steady_wake_velocity_kernel(
+                np.ascontiguousarray(P_arr), np.ascontiguousarray(tl),
+                np.ascontiguousarray(tr), wd, rc2_nb, nb_2d,
+            )
+        return _steady_wake_velocity_numpy(P_arr, tl, tr, wd, rc)
+
     if chosen == "numba":
         rc2, rc_is_2d = _nb.pack_rc2(rc, m, n)
         return _nb.steady_wake_velocity_kernel(
@@ -556,17 +688,7 @@ def steady_wake_velocity(
             rc_is_2d,
         )
 
-    out = np.empty((m, n, 3), dtype=np.float64)
-    step = _chunk_rows(m, n)
-    for i0 in range(0, m, step):
-        i1 = min(m, i0 + step)
-        Pc = P_arr[i0:i1]
-        rc_c = _slice_rc(rc, i0, i1)
-        v = segment_velocity(Pc, tl, tr, rc_c)
-        v += ray_velocity(Pc, tr, wd, rc_c)
-        v -= ray_velocity(Pc, tl, wd, rc_c)
-        out[i0:i1] = v
-    return out
+    return _steady_wake_velocity_numpy(P_arr, tl, tr, wd, rc)
 
 
 def steady_wake_normal_influence(
@@ -594,7 +716,7 @@ def steady_wake_normal_influence(
     rc : numpy.ndarray or float
         Core radius [m], scalar, shape ``(N_s,)`` or shape ``(M, N_s)``.
     backend : str or None, optional
-        Kernel backend (``"auto"``, ``"numba"`` or ``"numpy"``). None follows
+        Kernel backend (``"auto"``, ``"tenuon"``, ``"numba"`` or ``"numpy"``). None follows
         :mod:`ventorum.aero.vortex`.
 
     Returns
@@ -618,6 +740,20 @@ def steady_wake_normal_influence(
     if m == 0 or n == 0:
         return np.empty((m, n), dtype=np.float64)
 
+    if chosen == "tenuon":
+        wtn = _ring_tenuon()
+        rc2, rc_is_2d = wtn.pack_rc2(rc, m, n)
+        if not rc_is_2d:
+            return wtn.steady_wake_normal_influence_tenuon(P_arr, n_arr, tl, tr, wd, rc2)
+        # Numba fallback for 2-D per-target core radii (see steady_wake_velocity).
+        if _nb.HAVE_NUMBA:
+            rc2_nb, nb_2d = _nb.pack_rc2(rc, m, n)
+            return _nb.steady_wake_normal_influence_kernel(
+                np.ascontiguousarray(P_arr), np.ascontiguousarray(n_arr),
+                np.ascontiguousarray(tl), np.ascontiguousarray(tr), wd, rc2_nb, nb_2d,
+            )
+        return _steady_wake_normal_influence_numpy(P_arr, n_arr, tl, tr, wd, rc)
+
     if chosen == "numba":
         rc2, rc_is_2d = _nb.pack_rc2(rc, m, n)
         return _nb.steady_wake_normal_influence_kernel(
@@ -630,19 +766,4 @@ def steady_wake_normal_influence(
             rc_is_2d,
         )
 
-    out = np.empty((m, n), dtype=np.float64)
-    step = _chunk_rows(m, n)
-    for i0 in range(0, m, step):
-        i1 = min(m, i0 + step)
-        Pc = P_arr[i0:i1]
-        nc = n_arr[i0:i1, None, :]
-        rc_c = _slice_rc(rc, i0, i1)
-        v = segment_velocity(Pc, tl, tr, rc_c)
-        v += ray_velocity(Pc, tr, wd, rc_c)
-        v -= ray_velocity(Pc, tl, wd, rc_c)
-        out[i0:i1] = (
-            v[..., 0] * nc[..., 0]
-            + v[..., 1] * nc[..., 1]
-            + v[..., 2] * nc[..., 2]
-        )
-    return out
+    return _steady_wake_normal_influence_numpy(P_arr, n_arr, tl, tr, wd, rc)

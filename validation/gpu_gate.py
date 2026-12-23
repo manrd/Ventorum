@@ -7,7 +7,7 @@ python validation/gpu_gate.py <log.md> [--float64] [--example-timeout SECONDS]
 [--pytest-timeout SECONDS] [--allow-no-gpu] [--dry-run]
 
 The steps run in this order: an environment check
-(``ventorum.gpu.available()``), all GPU tests (``python -m pytest -q -rs -m
+(``ventorum.gpu.available()``), all GPU tests (``python -m pytest -q -rsfE -m
 gpu``, with a timeout of 3600 s unless ``--pytest-timeout`` says
 otherwise), and every ``examples/[0-9]*.py`` with ``VENTORUM_DEVICE=gpu``.
 With ``--float64`` the examples run a second time with
@@ -17,7 +17,7 @@ With ``--float64`` the examples run a second time with
 A skipped GPU test is not a pass: a test that skips did not run on the
 GPU. When the pytest step exits with code 0 but reports skipped tests,
 its result is "skip", the log lists the skip reasons, and the gate is not
-complete GPU evidence.
+complete GPU evidence. When GPU tests fail, the log lists them by name.
 
 Exit codes: 0 when every step passes, 1 when a step fails or times out,
 2 when there is no GPU and ``--allow-no-gpu`` is not given, 3 when no step
@@ -74,7 +74,10 @@ EXIT_SKIPPED = 3
 #: Count of skipped tests in the pytest summary line.
 SKIPPED_RE = re.compile(r"\b(\d+) skipped\b")
 
-#: Most skip reasons kept in the log.
+#: The pytest summary line, such as "1 failed, 4 passed in 9.1s". A library can print more text after it.
+SUMMARY_RE = re.compile(r"\b\d+ (passed|failed|skipped|errors?)\b.* in \d")
+
+#: Most skip reasons, and most failed tests, kept in the log.
 SKIP_REASONS_MAX = 50
 
 #: Testing only: "1" forces the no-GPU path (see the module docstring).
@@ -111,6 +114,8 @@ class StepResult:
     skipped: int = 0
     #: Skip reasons as pytest prints them with ``-rs``.
     skip_reasons: list[str] = field(default_factory=list)
+    #: Failed tests as pytest prints them with ``-rfE``.
+    failed_tests: list[str] = field(default_factory=list)
 
 
 def list_examples() -> list[str]:
@@ -128,7 +133,7 @@ def build_plan(
     plan = [
         Step(
             name="pytest -m gpu",
-            argv=[sys.executable, "-m", "pytest", "-q", "-rs", "-m", "gpu"],
+            argv=[sys.executable, "-m", "pytest", "-q", "-rsfE", "-m", "gpu"],
             env={"MPLBACKEND": "Agg"},
             timeout=pytest_timeout,
             counts_skips=True,
@@ -188,7 +193,7 @@ def count_skips(text: str) -> tuple[int, list[str]]:
     Parameters
     ----------
     text : str
-        Standard output of ``pytest -q -rs``.
+        Standard output of ``pytest -q -rsfE``.
 
     Returns
     -------
@@ -203,6 +208,12 @@ def count_skips(text: str) -> tuple[int, list[str]]:
             skipped = int(match.group(1))
     reasons = [_last_line(line) for line in text.splitlines() if line.strip().startswith("SKIPPED")]
     return skipped, reasons[:SKIP_REASONS_MAX]
+
+
+def failed_tests(text: str) -> list[str]:
+    """Return the "FAILED" and "ERROR" lines of the short test summary of pytest, cleaned for the log."""
+    lines = [_last_line(line) for line in text.splitlines() if line.startswith(("FAILED ", "ERROR "))]
+    return lines[:SKIP_REASONS_MAX]
 
 
 def run_step(step: Step) -> StepResult:
@@ -228,12 +239,14 @@ def run_step(step: Step) -> StepResult:
     seconds = time.perf_counter() - start
     status = "pass" if proc.returncode == 0 else "fail"
     output = proc.stdout if proc.stdout and proc.stdout.strip() else proc.stderr
-    skipped, reasons = (0, [])
+    skipped, reasons, failed = (0, [], [])
     if step.counts_skips:
         skipped, reasons = count_skips(proc.stdout or "")
+        failed = failed_tests(proc.stdout or "")
         if status == "pass" and skipped > 0:
             status = "skip"
-    return StepResult(step.name, status, seconds, _last_line(output or "-"), skipped, reasons)
+        output = next((line for line in reversed((output or "").splitlines()) if SUMMARY_RE.search(line)), output)
+    return StepResult(step.name, status, seconds, _last_line(output or "-"), skipped, reasons, failed)
 
 
 def _package_version(distribution: str, module: str) -> str:
@@ -403,6 +416,8 @@ def render_log(results: list[StepResult], notices: list[str]) -> str:
         lines.append(f"| {result.name} | {result.status} | {result.seconds:.1f} | {result.last_line} |")
     lines.append("")
     for result in results:
+        if result.failed_tests:
+            lines += [f"Failed tests in step '{result.name}':", *(f"- {test}" for test in result.failed_tests), ""]
         if result.status != "skip" and result.skipped == 0:
             continue
         lines.append(

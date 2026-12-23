@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.core.datatypes import TRUST_RATING_ORDER, TabulatedAirfoil
 from ventorum.utils.validation import _finite_value, _validate_polar_data
 
 
@@ -188,7 +188,8 @@ class CompletedPolar(TabulatedAirfoil):
 
     def clone(self) -> CompletedPolar:
         """Copy both the coefficients and the point labels."""
-        fields = ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data", "gap_mask", "completion_model")
+        fields = ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data", "gap_mask", "completion_model",
+                  "two_solution_rating")
         return replace(self, **{key: np.copy(getattr(self, key)) for key in fields if getattr(self, key) is not None})
 
     def _compute_linear_fit(self) -> None:
@@ -317,10 +318,16 @@ def complete_post_stall(
         return None if values is None else np.concatenate((left[i][::-1], values, right[i]))
 
     gaps = None if polar.gap_mask is None else np.pad(polar.gap_mask, (len(left[0]), len(right[0])))
+    ratings = polar._prepared_two_solution
+    if ratings is not None:
+        # The added model points carry no two-solution flag.
+        ratings = np.concatenate((np.full(len(left[0]), None, dtype=object), ratings,
+                                  np.full(len(right[0]), None, dtype=object)))
     return CompletedPolar(
         name=polar.name, Re=polar.Re, alpha=extend(0, alpha), Cl_data=extend(1, cl),
         Cd_data=extend(2, cd), Cm_data=extend(3, cm), Cl_circulation_data=extend(4, polar._prepared_circulation),
         gap_mask=gaps, completion_model=extend(5, np.full(len(alpha), "")),
+        two_solution_rating=ratings,
         completion_source=(f"{polar.name}, Kirchhoff (Thwaites 1960, Leishman and Beddoes 1989), "
                            f"Viterna and Corrigan 1982, Rayleigh 1876, AR={ar:g}, "
                            f"Cd_max={maximum:g}, blend={blend_deg:g} deg"),
@@ -356,7 +363,17 @@ def blend_tabulated(
         inside one interval of each input polar. Its gap mask
         (:attr:`ventorum.core.datatypes.TabulatedAirfoil.gap_mask`) marks it
         when an input polar with a weight above 0 bridges a gap there. The
-        mask is None when no interval is marked.
+        mask is None when no interval is marked. Its two-solution rating
+        (:attr:`ventorum.core.datatypes.TabulatedAirfoil.two_solution_rating`)
+        at a grid point is the worst rating of the input polars that have a
+        weight above 0 there (None when neither has one), so a polar with a
+        zero weight does not mark the blend. At a grid point that is a knot
+        of an input polar, that input gives the rating of the knot itself.
+        At a grid point inside an interval of an input polar, that input
+        gives the worst rating of its PCHIP stencil there
+        (:meth:`ventorum.core.datatypes.TabulatedAirfoil.two_solution_rating_at`),
+        because the blend value there uses those knots. A read of the blend
+        thus widens a flag once, as a direct read of an input does.
     """
     _finite_value("weight [-]", weight)
     if not 0.0 <= weight <= 1.0:
@@ -408,6 +425,32 @@ def blend_tabulated(
             if wk > 0.0 and getattr(af, "has_gaps", False):
                 bridged |= np.atleast_1d(af.in_gap(mid))
 
+    # The same rule for the two-solution rating: a grid point keeps the worst
+    # rating of the input polars that have a weight there. At a grid point that
+    # is a knot of an input, the input value uses that knot only, so the input
+    # gives the rating of that knot. At a grid point inside an interval of an
+    # input, the PCHIP value uses the knots of the stencil there, so the input
+    # gives the worst rating of that stencil. A read of the blend thus widens a
+    # flag once, as a direct read of the input does.
+    ratings = np.full(alpha_common.size, None, dtype=object)
+    if alpha_common.size:
+        for af, wk, knots in ((af1, 1.0 - w, alpha1), (af2, w, alpha2)):
+            if wk <= 0.0 or af.two_solution_rating is None:
+                continue
+            at = np.atleast_1d(af.two_solution_rating_at(alpha_common))
+            flagged = af.two_solution_angles()
+            own = {} if flagged is None else dict(zip(flagged[0].tolist(), flagged[1].tolist()))
+            on_knot = np.isin(alpha_common, knots)
+            for i, value in enumerate(at):
+                if on_knot[i]:
+                    value = own.get(float(alpha_common[i]))
+                if value is None:
+                    continue
+                if ratings[i] is None or (TRUST_RATING_ORDER.index(value)
+                                         < TRUST_RATING_ORDER.index(ratings[i])):
+                    ratings[i] = value
+    rating = ratings if any(value is not None for value in ratings) else None
+
     result = TabulatedAirfoil(
         name=f"blend({af1.name},{af2.name},w={w:.2f})",
         alpha=alpha_common,
@@ -417,6 +460,7 @@ def blend_tabulated(
         Re=re_val,
         Cl_circulation_data=cl_circ,
         gap_mask=bridged if bool(np.any(bridged)) else None,
+        two_solution_rating=rating,
     )
     inputs = [af for af, wk in ((af1, 1 - w), (af2, w)) if wk > 0 and isinstance(af, CompletedPolar)]
     if not inputs:
@@ -433,5 +477,7 @@ def blend_tabulated(
         Cm_data=result.Cm_data, Re=result.Re, Cl_circulation_data=result.Cl_circulation_data,
         gap_mask=result.gap_mask, completion_model=np.where(marked, "post-stall blend", ""),
         completion_source=" + ".join(af.completion_source for af in inputs),
+        two_solution_rating=(None if result.two_solution_rating is None
+                             else np.array(result.two_solution_rating, dtype=object)),
     )
 

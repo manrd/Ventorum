@@ -31,6 +31,7 @@ References
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -68,7 +69,7 @@ CPU_KERNELS_FLOAT64_NOTE = (
 
 
 def _cpu_kernels_in_float64(partials: str) -> bool:
-    """Return True when *partials* names a CPU VJP kernel (it evaluates each pair in float64).
+    """Return True when *partials* of a float32 gradient names a CPU VJP kernel (it evaluates each pair in float64).
 
     Parameters
     ----------
@@ -76,7 +77,8 @@ def _cpu_kernels_in_float64(partials: str) -> bool:
         Path and backend of the partials, ``"<path>:<backend>"``.
     """
     path, _, backend = partials.partition(":")
-    return path == "kernels" and backend in ("numba", "cython", "numpy")
+    # Float32 partials name Tenuon only on the CPU: its GPU VJP kernels run in float64 only.
+    return path == "kernels" and backend in ("numba", "cython", "tenuon", "numpy")
 
 
 def _gradient_device(result: Any) -> str:
@@ -152,6 +154,24 @@ def _check_names(outputs: Any, wrt: Any) -> tuple[tuple[str, ...], tuple[str, ..
     return outs, ins
 
 
+def _refuse_asymmetric_seed(settings: Any) -> None:
+    """Raise GradientScopeError when settings carry a nonzero asymmetric seed.
+
+    A seeded solve starts from an asymmetric state and can converge to
+    another solution branch. The adjoint differentiates the unseeded
+    converged state, so it refuses a nonzero ``asymmetric_seed``.
+    """
+    seed = getattr(settings, "asymmetric_seed", 0.0)
+    if seed is None:
+        return
+    if float(seed) != 0.0:
+        raise GradientScopeError(
+            "Adjoint gradients do not support a nonzero asymmetric_seed. A seeded solve "
+            "selects a start state and can converge to another solution branch, while the "
+            "adjoint differentiates the unseeded converged state. Set asymmetric_seed to 0, "
+            "or use differences of the production solve on the seeded state.")
+
+
 def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str,
                           wrt: tuple[str, ...] = ()) -> None:
     """Raise GradientScopeError for configurations that the adjoint gradients do not cover.
@@ -178,11 +198,13 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
     :class:`ventorum.geometry.controls.ControlJoinField`) follows the
     planform, and the gradient chain keeps it fixed. At zero deflection the
     join does not move a point, so the planform input stays available.
+    With slender bodies, only the flight-condition inputs and the nodes are
+    available. :func:`_refuse_body_nodes` also refuses the node gradients of
+    the outputs that contain the load of the bodies in the field of the
+    surfaces.
     """
     from ventorum.core.datatypes import TabulatedAirfoil
 
-    if ac.bodies and condition.h is not None:
-        raise GradientScopeError("Adjoint gradients with slender bodies require free air.")
     if ac.bodies and any(key not in (*SCALAR_INPUTS, "nodes") for key in wrt):
         raise GradientScopeError(
             "Adjoint gradients with slender bodies support flight conditions and lifting-surface nodes only.")
@@ -212,11 +234,16 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
         raise GradientScopeError(
             "The Fourier solver has no adjoint gradients (closed form): use central differences "
             "of the production solve, or solver_type 'vlm', 'linear' or 'nonlinear'.")
+    if canonical == "panel3d":
+        raise GradientScopeError(
+            "The 3D panel solver has no vector-Jacobian product (gradient_vjp): its adjoint "
+            "covers the scalar outputs of gradients() only. Use ventorum.gradients for "
+            "CL, CY, CDi, CD, Cl, Cm and Cn, or solver_type 'vlm', 'linear' or 'nonlinear'.")
     if canonical not in ("vlm", "linear", "nonlinear"):
         raise GradientScopeError(
             f"Solver '{canonical}' has no adjoint gradients: the adjoint covers the lattice solvers "
-            "only. The 3D panel solver has no vortex lattice. Use central differences of the "
-            "production solve, or solver_type 'vlm', 'linear' or 'nonlinear'.")
+            "only. Use central differences of the production solve, or solver_type 'vlm', "
+            "'linear' or 'nonlinear'.")
     if "h" in wrt and getattr(condition, "h", None) is None:
         raise GradientScopeError(
             "Input 'h' needs a height in the flight condition (FlightCondition h [m], ground "
@@ -264,6 +291,35 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
                         "linear airfoils (the planform chain interpolates their linear section "
                         "properties). Use wrt='nodes' or 'sections' for tabulated airfoils.")
 
+
+
+def _refuse_body_nodes(lattice: Any, beta: float, wrt: tuple[str, ...], outputs: tuple[str, ...], axes: str) -> None:
+    """Raise GradientScopeError for a node derivative of the load that a surface induces on a body.
+
+    The nodes move the vortices and their skin points, so the coefficients
+    of this load change (:mod:`ventorum.bodies.induced`). The adjoint keeps
+    them fixed: it has no derivative of the coefficients with the nodes. The
+    load is a part of ``Cm``. It is also a part of ``CL`` if a surface
+    clears a body, and of the rolling moment in wind axes with sideslip
+    *beta* [rad]. All other outputs keep their node gradients.
+    """
+    model = lattice.geom_cache.get("body_model")
+    if model is None or "nodes" not in wrt:
+        return
+    parts = ["Cm"]
+    if any(outer.clears.any() for outer in model.field.outer):
+        parts.append("CL")
+    if axes == "wind" and beta != 0.0:
+        parts.append("Cl")
+    refused = [name for name in outputs if name in parts]
+    if refused:
+        available = [name for name in ALL_OUTPUTS if name not in parts]
+        raise GradientScopeError(
+            f"The gradients of {refused} with respect to the surface nodes are not available with slender bodies. "
+            "These outputs contain the load of each body in the field of the lifting surfaces, and the adjoint "
+            f"has no derivative of this load with the nodes. The input 'nodes' works for the outputs {available}. "
+            "The flight-condition inputs work for all outputs. Use separate calls for the two input groups, or "
+            "central differences of the production solve.")
 
 
 def _uses_mean_line(surf) -> bool:
@@ -632,6 +688,66 @@ def _tip_camber_factors_torch(tr: Any, p: dict, lines: list) -> Any:
     return 1.0 - strength * (1.0 - local)
 
 
+def _reference_branch_turns(camber_frames: list, folds: list, device: str, dtype: Any) -> list:
+    """Return copies of *folds* whose branch turns keep the production angle representation.
+
+    The production build stores the whole turns of the branches and lifts each
+    branch angle in float64. The reference copy lifts the angles again in its
+    own precision: at a joint without a mean direction a branch angle exactly
+    at pi can lift to -pi in float32 (sin(float32(pi)) is negative), which
+    moves the arithmetic mean of the branches and turns the common direction
+    by 90 degrees. Compute the reference lift at the base point in the
+    reference precision and add the whole turns that give each branch the
+    production angle. The turns are constants, so the derivative is the
+    derivative of the branch angle.
+    """
+    if not any("branches" in f for f in folds):
+        return folds
+    import torch
+
+    def _u_numpy(frame: dict) -> np.ndarray:
+        le = np.asarray(frame["le"], dtype=float)
+        te = np.asarray(frame["te"], dtype=float)
+        q = le + 0.25 * (te - le)
+        dq = q[1:] - q[:-1]
+        wi = np.linalg.norm(dq, axis=1)
+        return dq / np.where(wi > 0.0, wi, 1.0)[:, None]
+
+    def _u_torch(frame: dict) -> Any:
+        le = torch.tensor(np.ascontiguousarray(frame["le"]), dtype=dtype, device=device)
+        te = torch.tensor(np.ascontiguousarray(frame["te"]), dtype=dtype, device=device)
+        q = le + 0.25 * (te - le)
+        dq = q[1:] - q[:-1]
+        wi = torch.linalg.norm(dq, dim=-1)
+        return dq / torch.where(wi > 0.0, wi, 1.0 + 0.0 * wi)[:, None]
+
+    prod_u = [_u_numpy(frame) for frame in camber_frames]
+    ref_u = [_u_torch(frame) for frame in camber_frames]
+    out = []
+    for fold in folds:
+        if "branches" not in fold:
+            out.append(fold)
+            continue
+        branches = fold["branches"]
+        a_prod = [float(np.arctan2(prod_u[s][j, 2], prod_u[s][j, 1])) for s, j in branches]
+        first_p = a_prod[0]
+        lifted_p = [float(np.arctan2(np.sin(a - first_p), np.cos(a - first_p))) for a in a_prod]
+        with torch.no_grad():
+            a_ref = [torch.atan2(ref_u[s][j, 2], ref_u[s][j, 1]) for s, j in branches]
+            first_r_t = a_ref[0]
+            lifted_r = [torch.atan2(torch.sin(a - first_r_t), torch.cos(a - first_r_t)).detach().cpu().item()
+                        for a in a_ref]
+            first_r = float(first_r_t.detach().cpu())
+        turns = tuple(
+            int(round((first_p + lp + 2.0 * math.pi * kp - first_r - lr) / (2.0 * math.pi)))
+            for lp, lr, kp in zip(lifted_p, lifted_r, fold["branch_turns"])
+        )
+        copy_fold = dict(fold)
+        copy_fold["branch_turns"] = turns
+        out.append(copy_fold)
+    return out
+
+
 def _camber_matrices(
     lattice: Any,
     xi: np.ndarray,
@@ -750,7 +866,7 @@ def _camber_matrices(
     def _moving_fold(fold: dict) -> dict:
         """Differentiate the profile peaks [chord units] at a fold or junction."""
         if planform is None:
-            return fold
+            return dict(fold)
         # Keep the choice of common profile. Its peak on the lattice
         # sets the turn length. A through section moves with the planform.
         members = []
@@ -914,7 +1030,10 @@ def _camber_matrices(
         "W_hfar1": W_hfar1,
         "z_c": torch.as_tensor(z_c, dtype=dtype, device=device),
         "z_target": z_target,
-        "folds": [_moving_fold(f) for frame in camber_frames for f in frame["folds"]],
+        "folds": _reference_branch_turns(
+            camber_frames,
+            [_moving_fold(f) for frame in camber_frames for f in frame["folds"]],
+            device, dtype),
         "slope": torch.as_tensor(slope, dtype=dtype, device=device),
         "strip_camber": torch.as_tensor(strip_camber, dtype=torch.bool, device=device),
         "camber_panel_mask": torch.as_tensor(camber_panel_mask, dtype=torch.bool, device=device),
@@ -954,10 +1073,9 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
         The layout. Treat its arrays as read-only.
     """
     from ventorum.aero.loads import LEG_FREE, leg_force_rules
-    from ventorum.aero.system import make_unknown_map, panel_targets
+    from ventorum.aero.system import make_unknown_map
     from ventorum.geometry.lattice import _wake_nodes
 
-    n_p = int(lattice.n_panels)
     panel_strip = np.asarray(lattice.panel_strip, dtype=np.int64)
     collocation = str(lattice.collocation)
     use_sym = bool(symmetric)
@@ -979,8 +1097,10 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
         "strip_of_unknown": strip_of_unknown,
         "strip_groups": strip_groups,
         "src_group": strip_groups[panel_strip],
-        "tg_u_group": np.asarray(panel_targets(lattice, unknown_panels).group, dtype=np.int64),
-        "tg_p_group": np.asarray(panel_targets(lattice, np.arange(n_p)).group, dtype=np.int64),
+        # The core group of a target is the group of its strip, as in
+        # ventorum.aero.system.panel_targets.
+        "tg_u_group": strip_groups[strip_of_unknown],
+        "tg_p_group": strip_groups[panel_strip],
         "xi": _recover_xi(lattice, aircraft),
     }
     # Per-surface defining edges and global strip edge indices.
@@ -1060,6 +1180,7 @@ def build_reference(
     accum: str = "sequential",
     local_origin: bool = False,
     layout: dict | None = None,
+    section_rows: bool | None = None,
 ) -> tuple[TorchReference, dict]:
     """Build the torch reference model and the base input values.
 
@@ -1074,6 +1195,16 @@ def build_reference(
     layout, or None, makes a new one. A layout is a snapshot of these
     objects: do not use it after an edit of one of them (the gradient
     functions make it and use it in one call).
+
+    The control points of the reference copy follow the rule of the
+    lattice: the fixed control points (three quarters of each panel) when
+    ``lattice.fixed_control_points`` is True, else the control-point shift
+    ``CLAF = a0 / (2 pi)``. *section_rows* sets whether the vortex-lattice
+    system also has the section slope rows of the fixed control points
+    (:mod:`ventorum.aero.section_slope`). None (the default) adds them when
+    the lattice has fixed control points, as the inviscid solve does. The
+    V1 coupling assembles the raw influence matrix at the fixed control
+    points, without these rows, so its gradient passes False.
     """
     import torch
 
@@ -1115,7 +1246,10 @@ def build_reference(
         "device": torch.device(device),
         "dtype": dtype,
         "collocation": collocation,
+        # The control-point rule of the lattice and, separately, the section
+        # slope rows of the system (see the docstring).
         "fixed_control_points": lattice.fixed_control_points,
+        "section_rows": bool(lattice.fixed_control_points if section_rows is None else section_rows),
         "axes": axes,
         "n_strips": n_s,
         "n_panels": n_p,
@@ -1345,17 +1479,19 @@ def _attach_planform(model: TorchReference, t: dict, prep: dict, wrt: tuple[str,
         nn = pt.nodes[name]
 
         def _atm(arr: np.ndarray) -> torch.Tensor:
-            return torch.as_tensor(np.ascontiguousarray(arr), dtype=dtype, device=dev)
+            return torch.tensor(np.ascontiguousarray(arr), dtype=dtype, device=dev)
 
         n_e = int(base_le.shape[0])
         if nn["le"].shape[0] != n_e:
             raise RuntimeError(
                 f"[{name}] the planform port gives {nn['le'].shape[0]} edges, "
                 f"the lattice has {n_e}.")
-        d_le = _atm(base_le - tr.undef["le"])
-        d_te = _atm(base_te - tr.undef["te"])
-        t[f"nodes:{name}:le"] = nn["le"] + d_le
-        t[f"nodes:{name}:te"] = nn["te"] + d_te
+        # The value at the base point is the production lattice node exactly,
+        # including tiny components at a joint branch cut that the float32
+        # port can round to the opposite sign. The detached difference is zero
+        # in value and carries the derivative of the port.
+        t[f"nodes:{name}:le"] = _atm(base_le) + (nn["le"] - nn["le"].detach())
+        t[f"nodes:{name}:te"] = _atm(base_te) + (nn["te"] - nn["te"].detach())
     per = {}
     for prop in ("a0", "alpha_L0", "Cd0", "Cm0"):
         per[prop] = PF.full_strip_tensor(geom, {n: pt.strips[n][prop] for n in geom.order})
@@ -1430,8 +1566,12 @@ class GradientResult:
         Always ``"adjoint"``.
     partials : str
         Path and backend of the partial derivatives: ``"kernels:<backend>"``
-        (compiled VJP kernels: ``numba``, ``cython``, ``numpy`` or ``warp``)
-        or ``"reference:torch"`` (the PyTorch reference copy).
+        (compiled VJP kernels: ``numba``, ``cython``, ``tenuon`` or ``numpy``
+        on the CPU, ``warp``, ``torch_kernels`` or ``tenuon`` on the GPU) or
+        ``"reference:torch"`` (the PyTorch reference copy). It names the
+        kernels that ran: the Tenuon kernels of the GPU run in float64 only,
+        so a float32 gradient names ``warp`` or ``torch_kernels``, and a note
+        gives the reason.
     forward_mismatch : float
         Largest relative difference between the differentiated reference
         copy and the production result (see :func:`gradients`).
@@ -1439,7 +1579,9 @@ class GradientResult:
         Number of production solves: the base solve and any neutral-control
         join branch solves. Reference-system solves are not included.
     n_adjoint : int
-        Number of adjoint solves (one per output).
+        Number of adjoint solves. The lattice path solves one system per
+        output. The 3D panel path solves one transposed system per parity,
+        with all outputs of the parity as its columns.
     symmetric : bool
         True when the folded symmetric system was used.
     notes : list[str]
@@ -1507,7 +1649,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         validate_solver_settings,
     )
 
-    from ventorum.sensitivity.kernels import METHODS, resolve
+    from ventorum.sensitivity.kernels import METHODS, _resolve
 
     if "controls" in wrt and not control_names(geometry if not isinstance(geometry, LiftingSurface)
                                                else Aircraft(name="SingleWing", surfaces=[geometry])):
@@ -1524,6 +1666,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
     ac = Aircraft(name="SingleWing", surfaces=[geometry]) if isinstance(geometry, LiftingSurface) else geometry
     ac = ac.clone()
     st = canonical_settings(settings.clone() if settings is not None else _SolverSettings())
+    _refuse_asymmetric_seed(st)
     validate_flight_condition(condition)
     validate_solver_settings(st)
     canonical = resolve_solver_type(st.solver_type)
@@ -1550,6 +1693,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
             "is not defined. Change the case (for example a smaller angle of attack) or the "
             "settings (max_iterations).")
     lattice = result.details["lattice"]
+    _refuse_body_nodes(lattice, float(condition.beta), wrt, outputs, axes)
     production_symmetric = bool(result.symmetry_used)
     surfaces_symmetric = all(bool(sl.is_symmetric) for sl in lattice.surfaces)
     controls_symmetric = all(bool(c.symmetric) for s in ac.surfaces for c in getattr(s, "controls", []))
@@ -1565,7 +1709,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
                                   layout=layout)
     if any(w in RATE_INPUTS for w in wrt):
         model.b["rates"] = True
-    path, backend = resolve(method, device, int(lattice.n_panels))
+    path, backend, backend_note = _resolve(method, device, int(lattice.n_panels), precision)
     model.b["vjp_backend"] = backend if path == "kernels" else None
     gamma_panel = np.asarray(result.details["gamma"], dtype=float)
     col = np.asarray(model.b["panel_column_full"].cpu())
@@ -1580,7 +1724,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         "device": device, "precision": precision, "precision_primal": precision_primal,
         "symmetric": symmetric, "production_symmetric": production_symmetric,
         "g_unknown": g_unknown, "axes": axes, "partials": f"{path}:{backend}",
-        "reference_layout": layout,
+        "backend_note": backend_note, "reference_layout": layout,
     }
 
 
@@ -2318,6 +2462,18 @@ def _nonlinear_notes(model: TorchReference) -> list[str]:
     return notes
 
 
+def _backend_notes(prep: dict) -> list[str]:
+    """Return the notes of the VJP backend after a pass: other kernels than the selected Tenuon kernels ran."""
+    from ventorum.sensitivity.kernels import tenuon_leg_node_note
+
+    notes = [prep["backend_note"]] if prep.get("backend_note") else []
+    # The forward pass of the model sets the topology of the legs.
+    source_ids = prep["model"].b.get("_src_ids") or {}
+    if prep["partials"] == "kernels:tenuon" and prep["device"] == "cuda" and source_ids.get("kink") is not None:
+        notes.append(tenuon_leg_node_note())
+    return notes
+
+
 def _case_notes(prep: dict, ins: tuple[str, ...]) -> list[str]:
     """Return the notes of the configuration: controls, nonlinear lifting line, tables, node caveat."""
     model: TorchReference = prep["model"]
@@ -2452,6 +2608,66 @@ def _pack_jacobian(model: TorchReference, t: dict, gmap: dict, wrt: tuple[str, .
     return j
 
 
+def _is_panel3d(settings: Any) -> bool:
+    """Return True when the settings select the 3D panel solver.
+
+    Parameters
+    ----------
+    settings : SolverSettings or None
+        Solver settings (None is the default, the vortex lattice).
+
+    Returns
+    -------
+    bool
+        True for solver_type ``"panel3d"`` (or ``"3dp"``).
+    """
+    from ventorum.solvers.factory import resolve_solver_type
+
+    return resolve_solver_type(None if settings is None else settings.solver_type) == "panel3d"
+
+
+#: Defaults of the V1 coupling settings of :func:`gradients` and
+#: :func:`ventorum.sensitivity.check.check_gradients`. The inviscid path does not
+#: use these settings, so without a coupling a value other than its default
+#: raises ``ValueError``.
+_V1_SETTING_DEFAULTS = {"decambering": "one_variable", "max_iter": 50, "tol": 1e-6, "relaxation": 1.0}
+
+
+def _refuse_v1_keywords_without_coupling(**given: Any) -> None:
+    """Raise ValueError when a keyword of the V1 coupling is given without a coupling.
+
+    ``polars`` counts as given when it is not None. ``decambering``,
+    ``max_iter``, ``tol`` and ``relaxation`` count as given when they differ
+    from their defaults (``_V1_SETTING_DEFAULTS``). The inviscid path uses
+    none of them, so it would ignore them without a message.
+
+    Parameters
+    ----------
+    **given : object
+        The keywords ``polars``, ``decambering``, ``max_iter``, ``tol`` and
+        ``relaxation`` of the call, by name.
+
+    Raises
+    ------
+    ValueError
+        If one or more of these keywords is given. The message names each one.
+    """
+    names = [name for name, value in given.items()
+             if (value is not None if name == "polars" else value != _V1_SETTING_DEFAULTS[name])]
+    if not names:
+        return
+    listed = ", ".join(repr(name) for name in names)
+    if len(names) == 1:
+        raise ValueError(
+            f"The keyword {listed} is used only by the V1 viscous coupling "
+            "(coupling='v1'). It was given without a coupling and would be ignored. "
+            f"Set coupling='v1' or remove {listed}.")
+    raise ValueError(
+        f"The keywords {listed} are used only by the V1 viscous coupling "
+        "(coupling='v1'). They were given without a coupling and would be ignored. "
+        "Set coupling='v1' or remove them.")
+
+
 def gradients(
     geometry: Any,
     condition: Any,
@@ -2461,6 +2677,12 @@ def gradients(
     wrt: tuple[str, ...] = ("alpha", "nodes"),
     axes: str = "body",
     method: str = "auto",
+    coupling: str | None = None,
+    polars: Any = None,
+    decambering: str = "one_variable",
+    max_iter: int = 50,
+    tol: float = 1e-6,
+    relaxation: float = 1.0,
 ) -> GradientResult:
     """Compute exact gradients of scalar solver outputs by the discrete adjoint.
 
@@ -2471,11 +2693,17 @@ def gradients(
     condition : FlightCondition
         Flight condition. Angles in rad, height in m.
     settings : SolverSettings or None
-        Solver settings: ``"vlm"``, ``"linear"`` or ``"nonlinear"``, with
-        linear or tabulated airfoils, control deflections and body rates.
-        The Fourier solver and the 3D panel solver are refused
-        (``GradientScopeError``), and so is a nonlinear solve that did not
-        converge.
+        Solver settings: ``"vlm"``, ``"linear"``, ``"nonlinear"`` or
+        ``"panel3d"``, with linear or tabulated airfoils, control deflections
+        and body rates. The 3D panel solver gives the gradients with respect
+        to the flight-condition inputs only (Morino Kutta, fixed geometry; see
+        :mod:`ventorum.sensitivity.panel3d_adjoint`). The Fourier solver is
+        refused (``GradientScopeError``), and so is a nonlinear solve that
+        did not converge.
+        A nonzero ``asymmetric_seed`` is refused
+        (``GradientScopeError``): the adjoint differentiates the unseeded
+        converged state. Hysteresis is not an option of the gradient
+        functions.
     outputs : tuple of str
         Scalar outputs from ``"CL", "CY", "CDi", "CDp", "CD", "Cl", "Cm", "Cn"``.
         Vector outputs go through :func:`gradient_vjp`.
@@ -2483,6 +2711,10 @@ def gradients(
         Inputs from ``"nodes", "alpha", "beta", "V_inf", "rho", "h", "phi",
         "sections", "reference", "planform", "controls", "p", "q", "r", "mach"``.
         Derivatives with node inputs are taken at a fixed shared-hinge topology.
+        With slender bodies, the flight-condition inputs work for all outputs,
+        and ``"nodes"`` for the outputs without the load of the bodies in the
+        field of the surfaces: not for ``"Cm"``, and not for ``"CL"`` if a
+        surface clears a body (``GradientScopeError``).
         Lengths in m, angles in rad, rates in rad/s, ``y_frac``
         dimensionless, Mach number in [-] per unit Mach. ``"planform"`` gives per surface the semi-span [m],
         sweep_le, dihedral and incidence [rad], position [m] and per-section
@@ -2505,6 +2737,48 @@ def gradients(
         (the compiled vector-Jacobian-product kernels) or ``"reference"``
         (the PyTorch reference copy). All paths give the same gradients to
         round-off.
+    coupling : str or None, optional
+        Viscous coupling of the solve: None (default, inviscid), ``"v1"``
+        (the alpha-correction coupling, see
+        :func:`ventorum.viscous.alpha_correction.solve_viscous`) or
+        ``"v2_strip_ibl"`` (refused: no adjoint yet). With ``"v1"`` the
+        inputs are ``"alpha", "beta", "V_inf", "rho", "h", "reference"`` and
+        ``polars`` is required; ``"nodes"``, ``"planform"``, ``"sections"``,
+        ``"controls"``, ``"mach"``, ``"phi"`` and the rates are refused in
+        this stage. A polar table or a live polar source that varies with the
+        Reynolds number refuses ``"V_inf"`` and ``"rho"``, and with body rates
+        also ``"alpha"``, ``"beta"`` and ``"reference"`` because the strip
+        Reynolds number uses the local onset speed; a height axis or a
+        live polar source that supports ground effect refuses ``"h"``. In
+        ground effect such a height-reading polar also refuses ``"alpha"`` and
+        ``"reference"``: the ground-plane normal rotates with alpha and its
+        offset moves with the reference point, so the VLM strip section images
+        and the polar read height change with those inputs, and the adjoint
+        freezes that dependence in this stage. With a nonzero bank angle the
+        ground normal also rotates with beta, so ``"beta"`` is refused too; at
+        zero bank ``"beta"`` stays available because the ground normal does not
+        depend on beta. With body rates the correction column uses the local
+        strip onset, so the ``"reference"`` gradient includes the rotation centre
+        (the moment reference point). The 3D panel solver is refused too. A
+        vortex lattice with ``fixed_control_points=True`` gives the gradient
+        for every section lift slope: the coupling and the reference copy keep
+        the fixed control points (three quarters of each panel) without the
+        section slope rows (the modified alpha method, see the theory page of
+        the V1 coupling).
+    polars : object, optional
+        Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
+        Used only with ``coupling='v1'``; a non-None value without a coupling raises
+        ``ValueError``.
+    decambering : str, optional
+        Decambering mode of the V1 coupling: ``"one_variable"`` (default).
+        ``"two_variable"``, ``"moment_only"`` and ``"fixed_lift"`` are refused
+        in this stage. Used only with ``coupling='v1'``; another value without
+        a coupling raises ``ValueError``.
+    max_iter, tol, relaxation : int, float, float, optional
+        Settings of the V1 coupling solve: the iteration limit (default 50),
+        the tolerance (default 1e-6) and the relaxation factor (default 1.0).
+        Used only with ``coupling='v1'``; a value other than the default
+        without a coupling raises ``ValueError``.
 
     Returns
     -------
@@ -2515,17 +2789,58 @@ def gradients(
     Raises
     ------
     ValueError
-        For an unknown output or input name, a refused configuration, or a
-        non-finite input.
+        For an unknown output or input name, a refused configuration, a
+        non-finite input, or a V1 coupling keyword given without a coupling.
+        With ``coupling="v1"`` also
+        :class:`~ventorum.sensitivity.errors.GradientScopeError` (a
+        ``ValueError``) when the production state does not solve the
+        lattice system of the reference copy (the backward-error check of
+        the V1 state).
     RuntimeError
         When the reference copy differs from the production result above
         the tolerance: the gradient would not match the reported result.
     """
     outs, ins = _check_names(outputs, wrt)
+    if coupling is None:
+        _refuse_v1_keywords_without_coupling(
+            polars=polars, decambering=decambering, max_iter=max_iter, tol=tol,
+            relaxation=relaxation)
+    if _is_panel3d(settings):
+        # Stage B: the 3D panel adjoint of the flight-condition inputs. The
+        # dispatch comes before the generic vector-output check: gradient_vjp
+        # refuses the panel solver, so the panel message must name the covered
+        # outputs instead of recommending it.
+        if coupling is not None:
+            raise GradientScopeError(
+                "The 3D panel solver has no adjoint of a viscous coupling in this "
+                f"stage (coupling={coupling!r}): use the vortex lattice or the "
+                "lifting line for the coupling gradients.")
+        if method != "auto":
+            raise GradientScopeError(
+                f"The 3D panel adjoint has one path of the partial derivatives; "
+                f"method={method!r} is not available for it. Use method='auto'.")
+        from ventorum.sensitivity.panel3d_adjoint import gradients_panel3d
+
+        return gradients_panel3d(
+            geometry, condition, settings, outputs=outs, wrt=ins, axes=axes,
+        )
     for o in outs:
         if o in VECTOR_OUTPUTS:
             raise ValueError(
                 f"Output {o!r} is a vector output; use gradient_vjp with seeds.")
+    if coupling is not None:
+        if polars is None:
+            raise ValueError("The V1 coupling needs the section polars ('polars').")
+        if coupling != "v1":
+            raise GradientScopeError(
+                f"The viscous adjoint of coupling {coupling!r} is not available yet; "
+                "only 'v1' is (see the notes of the gradient documentation).")
+        from ventorum.sensitivity.viscous import viscous_gradients
+
+        return viscous_gradients(
+            geometry, condition, settings, polars=polars, outputs=outs, wrt=ins, axes=axes,
+            method=method, decambering=decambering, max_iter=max_iter, tol=tol,
+            relaxation=relaxation)
     prep = _prepare_case(geometry, condition, settings, axes, ins, outs, method)
 
     def _make(outputs: dict) -> list:
@@ -2562,6 +2877,10 @@ def gradients(
             "this tolerance by default for float32 gradients.")
         if _cpu_kernels_in_float64(prep["partials"]):
             notes.append(CPU_KERNELS_FLOAT64_NOTE)
+    notes.extend(_backend_notes(prep))
+    from ventorum.gpu.memory import combined_memory_notes
+
+    notes.extend(combined_memory_notes([prep["result"].details.get("notes", ())]))
     return GradientResult(
         values=values, jacobian=jacobian, device=prep["device"],
         precision_primal=prep["precision_primal"], precision_gradient=prep["precision"],
@@ -2644,6 +2963,11 @@ def gradient_vjp(
     _, ins = _check_names(tuple(seeds), wrt)
     prep = _prepare_case(geometry, condition, settings, axes, ins, tuple(seeds), method)
     _check_seed_shapes(prep, seeds)
+    from ventorum.sensitivity.kernels import get_forced_backend
+
+    if prep["backend_note"] and get_forced_backend() == "tenuon":
+        # This function returns no notes: tell the user who forced Tenuon that other kernels run.
+        warnings.warn(prep["backend_note"], RuntimeWarning, stacklevel=2)
     import torch
 
     model: TorchReference = prep["model"]

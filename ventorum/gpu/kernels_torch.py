@@ -447,6 +447,11 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             K, n, m = int(dim[0]), int(dim[1]), int(dim[2])
             if K == 0 or n == 0 or m == 0:
                 return
+            if out_nT.dim() == 2:
+                # The folded case axis: (K n, n), row k n + j (see the Warp make_tensor).
+                out_nT = out_nT.reshape(K, n, m)
+                if store_v:
+                    out_vT = out_vT.reshape(K, n, m, 3)
             src_device[0] = src.A.device
             Q = int(src_of.shape[1])
             budget = pair_budget(src.A.device)
@@ -510,6 +515,8 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
         # Normal velocity at point i (case k) of the wake legs of wake group w
         # per unit circulation (out[k, w, i]; img 1: the ground image legs).
         K, nw, m = int(dim[0]), int(dim[1]), int(dim[2])
+        if out.dim() == 2:
+            out = out.reshape(K, nw, m)  # the folded case axis (see the Warp make_tensor)
         src_device[0] = src.A.device
         S_all = rep_panel.long()
         budget = pair_budget(src.A.device)
@@ -528,6 +535,11 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
         # the wake legs from the wake table, and the ground images (their
         # fixed legs per panel, their wake legs from the image wake table).
         K, n, m = int(dim[0]), int(dim[1]), int(dim[2])
+        if out_nT.dim() == 2:
+            # The folded case axis: (K n, n) and (K nw, n), row k n + j (see the Warp make_tensor).
+            out_nT = out_nT.reshape(K, n, m)
+            table = table.reshape(K, -1, m)
+            table_img = table_img.reshape(K, -1, m)
         src_device[0] = src.A.device
         Q = int(src_of.shape[1])
         wg = wgroup.long()
@@ -730,9 +742,16 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     @_torch_kernel
     def nl_jacobian(dim, cases, VtT, AnT, VaT, g, wxn, c_an, c_va, wvec, JT):
         # Transposed Jacobian of the case cases[c] (see the Warp kernel nl_jacobian).
+        # Folded matrices are 2-D (K n, n), row k n + j (see the Warp make_tensor).
         m, n = int(dim[0]), int(dim[1])
         if m == 0:
             return
+        if VtT.dim() == 3:
+            VtT = VtT.reshape(-1, n, n, 3)
+        if AnT.dim() == 2:
+            AnT = AnT.reshape(-1, n, n)
+            VaT = VaT.reshape(-1, n, n)
+            JT = JT.reshape(-1, n, n)
         with torch.no_grad():
             per = max(1, BLOCK_BYTES // max(1, n * n * 3 * VtT.element_size()))
             for c0 in range(0, m, per):
@@ -959,8 +978,11 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     @_torch_kernel
     def residual(dim, MT, x, b, diag, mode, out):
         # r = b - A x for A = M (mode 0) or A = diag(diag) - M (mode 1), with a
-        # float64 accumulator; MT is the transpose of M.
+        # float64 accumulator; MT is the transpose of M. A folded MT is 2-D
+        # (K n, n), row k n + j (see the Warp kernel make_tensor).
         K, n = int(dim[0]), int(dim[1])
+        if MT.dim() == 2:
+            MT = MT.reshape(K, n, n)
         with torch.no_grad():
             per = max(1, BLOCK_BYTES // max(1, n * n * 8))
             for k0 in range(0, K, per):
@@ -974,7 +996,10 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     @_torch_kernel
     def contract(dim, VtT, g, out):
         # out[k, i] = sum_j Vt[k, i, j] g[k, j] with a float64 accumulator.
+        # A folded VtT is 2-D (K n, n, 3), row k n + j (see the Warp kernel).
         K, n = int(dim[0]), int(dim[1])
+        if VtT.dim() == 3:
+            VtT = VtT.reshape(K, n, n, 3)
         with torch.no_grad():
             per = max(1, BLOCK_BYTES // max(1, VtT.shape[1] * n * 3 * 8))
             for k0 in range(0, K, per):
@@ -985,6 +1010,8 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     def contract2(dim, VtT, g1, g2, out1, out2):
         # The contraction of contract for two vectors.
         K, n = int(dim[0]), int(dim[1])
+        if VtT.dim() == 3:
+            VtT = VtT.reshape(K, n, n, 3)
         with torch.no_grad():
             per = max(1, BLOCK_BYTES // max(1, VtT.shape[1] * n * 3 * 8))
             for k0 in range(0, K, per):
@@ -1085,8 +1112,13 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             onset.copy_(u)
 
     vec = VEC3D if precision == "float64" else VEC3F
+    # The folded variants: the kernels accept the 2-D (K n, n) matrices and
+    # reshape them (the case axis fold of ventorum.gpu.engine).
+    fold = SimpleNamespace(tensors={2: tensors[2]}, contract=contract, contract2=contract2,
+                           nl_jacobian=nl_jacobian, residual=residual, normals={2: normals[2]},
+                           wake_table=wake_table, normal_from_table=normal_from_table)
     return SimpleNamespace(T=precision, vec=vec, precision=precision, backend="torch", torch_dtype=T,
-                           Sources=Sources, Points=Points, Cases=Cases, Polars=Polars,
+                           Sources=Sources, Points=Points, Cases=Cases, Polars=Polars, fold=fold,
                            tensors=tensors, normals=normals, induced=induced, contract=contract, residual=residual,
                            fixed_points=fixed_points, induced_wakes=induced_wakes, induced_img_fixed=induced_img_fixed,
                            nl_state=nl_state, nl_trials=nl_trials, nl_jacobian=nl_jacobian,

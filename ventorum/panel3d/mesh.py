@@ -235,6 +235,7 @@ __all__ = [
     "PanelMesh",
     "check_contact",
     "check_mesh",
+    "combine_panel_meshes",
     "combine_wake_cp_frac",
     "mesh_aircraft",
     "mesh_lifting_surface",
@@ -356,8 +357,9 @@ class PanelMesh:
         Component index of each panel, shape (Np,).
     kind : numpy.ndarray
         Panel kind codes, shape (Np,): "surface", "tip", "base" (blunt
-        trailing edge) or "side" (flat side closure at the span edge of a
-        deflected control surface).
+        trailing edge or flat body end), "side" (flat side closure at the
+        span edge of a deflected control surface) or "body" (lateral
+        surface of a slender body).
     wake_edges : numpy.ndarray
         Wake shedding edges, shape (Nw, 4): upper trailing-edge panel index,
         lower trailing-edge panel index, node a, node b. Nodes a and b span
@@ -2694,10 +2696,18 @@ def mesh_aircraft(
 ) -> PanelMesh:
     """Build one panel mesh for all surfaces of an aircraft.
 
+    The lifting surfaces come first, in the order of ``aircraft.surfaces``,
+    and the bodies follow, in the order of ``aircraft.bodies``. A body is
+    meshed with :func:`ventorum.panel3d.body_mesh.mesh_body` and the default
+    body counts. With bodies and no lifting surfaces the result is the body
+    mesh (or the combined mesh of the bodies): a body alone is a released
+    case. A lifting surface that touches or enters a body is refused: the
+    wing-body junction is not part of this builder.
+
     Parameters
     ----------
     aircraft : Aircraft
-        Aircraft with the lifting surfaces.
+        Aircraft with the lifting surfaces and the optional slender bodies.
     section_coords_by_surface : dict or list
         Dict from surface name (or index) to the section coordinates of
         :func:`mesh_lifting_surface`, or a list in surface order.
@@ -2712,23 +2722,37 @@ def mesh_aircraft(
     Returns
     -------
     PanelMesh
-        Combined mesh with one component index per surface. Strip indices
-        are offset so that they are unique over the mesh; node stations
-        stay per component.
+        Combined mesh with one component index per surface or body. Strip
+        indices are offset so that they are unique over the mesh, and the
+        body panels have strip index -1; node stations stay per component.
 
     Raises
     ------
     InputError
-        If any surface has non-zero node displacements [m], or if a
-        half mesh includes a surface without symmetry.
+        If any surface has non-zero node displacements [m], if a half mesh
+        includes a surface without symmetry or a body that is not symmetric
+        about y = 0, or if a lifting surface touches or enters a body.
+    ValueError
+        If the aircraft has neither surfaces nor bodies.
     """
     surfs = list(aircraft.surfaces)
+    bodies = list(getattr(aircraft, "bodies", []) or [])
     for s in surfs:
         _check_no_node_displacements(s)
     if kw.get("half", False) and any(not s.is_symmetric for s in surfs):
         from ventorum.core.errors import InputError
 
         raise InputError("A half aircraft mesh needs every surface to be symmetric.")
+    if not surfs:
+        if not bodies:
+            raise ValueError("mesh_aircraft needs at least one surface or body.")
+        from ventorum.panel3d.body_mesh import mesh_body
+
+        half = bool(kw.get("half", False))
+        body_meshes = [mesh_body(body, half=half) for body in bodies]
+        combined = body_meshes[0] if len(body_meshes) == 1 else combine_panel_meshes(body_meshes)
+        _refuse_body_surface_contact(combined, aircraft)
+        return combined
     if isinstance(section_coords_by_surface, dict):
         coord_list = []
         for i, s in enumerate(surfs):
@@ -2782,7 +2806,7 @@ def mesh_aircraft(
         half_all = half_all and bool(sub.half)
         root_scale_all = root_scale_all or bool(getattr(sub, "root_scale_warning", False))
     wake_cp_all = combine_wake_cp_frac(sub_meshes)
-    return PanelMesh(
+    wing_mesh = PanelMesh(
         nodes=np.vstack(node_parts),
         panels=np.vstack(panel_parts),
         component=np.concatenate(comp_parts),
@@ -2797,6 +2821,193 @@ def mesh_aircraft(
         root_scale_warning=bool(root_scale_all),
         wake_cp_frac=wake_cp_all,
     )
+    if not bodies:
+        return wing_mesh
+    from ventorum.panel3d.body_mesh import mesh_body
+
+    half = bool(kw.get("half", False))
+    body_meshes = [mesh_body(body, half=half) for body in bodies]
+    combined = combine_panel_meshes([wing_mesh] + body_meshes)
+    _refuse_body_surface_contact(combined, aircraft)
+    return combined
+
+
+def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> dict:
+    """Raise InputError when a lifting surface touches a body or two bodies touch.
+
+    The components of *mesh* are the surfaces of the aircraft first and the
+    bodies after them. Two components are in contact when a panel of one is
+    inside the other or closer than ``CONTACT_GAP_FRACTION`` local panel
+    sizes (see :func:`check_contact`). Both contacts are refused for the
+    same reason: a joined or intersecting closed surface pair makes the
+    influence matrix nearly singular.
+
+    Parameters
+    ----------
+    mesh : PanelMesh
+        Combined mesh of the surfaces and the bodies.
+    aircraft : Aircraft
+        Aircraft that gives the names of the components.
+
+    Returns
+    -------
+    dict
+        The contact report of :func:`check_contact`, with the key
+        ``min_surface_body_gap_ratio``: the smallest gap over the local panel
+        size [-] between a lifting surface and a body (inf when there is no
+        such pair).
+
+    Raises
+    ------
+    InputError
+        For the first contacting surface-body pair or body-body pair, with
+        both names.
+    """
+    from ventorum.core.errors import InputError
+
+    info = check_contact(mesh)
+    n_surf = len(aircraft.surfaces)
+    surface_body = [
+        float(ratio)
+        for (first, second), ratio in info.get("pair_min_gap_ratio", {}).items()
+        if (first < n_surf <= second) or (second < n_surf <= first)
+    ]
+    info["min_surface_body_gap_ratio"] = min(surface_body) if surface_body else float("inf")
+    for first, second, count, gap, ratio in info["contact_pairs"]:
+        if first < n_surf <= second:
+            surf = aircraft.surfaces[first]
+            body = aircraft.bodies[second - n_surf]
+            raise InputError(
+                f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
+                f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
+                f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
+                "The wing-body junction is not supported yet; move the surface away from the body."
+            )
+        if second < n_surf <= first:
+            surf = aircraft.surfaces[second]
+            body = aircraft.bodies[first - n_surf]
+            raise InputError(
+                f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
+                f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
+                f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
+                "The wing-body junction is not supported yet; move the surface away from the body."
+            )
+        if first >= n_surf and second >= n_surf:
+            body_a = aircraft.bodies[first - n_surf]
+            body_b = aircraft.bodies[second - n_surf]
+            raise InputError(
+                f"Body {body_a.name!r} and body {body_b.name!r} touch or intersect: {count} panel(s) "
+                f"of {body_a.name!r} are inside {body_b.name!r} or closer than the contact gap "
+                f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
+                "Two closed bodies in contact make the influence matrix nearly singular; move the "
+                "bodies apart."
+            )
+    return info
+
+
+def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
+    """Combine closed component meshes into one panel mesh.
+
+    Each input mesh keeps its nodes, panels and per-panel metadata in the
+    same order. The component indices, the strip indices, the wake panel
+    indices and the wake node indices are offset, so every input mesh keeps
+    its own components and strips. A strip index of -1 stays -1. All input
+    meshes must agree on ``half``: a mix of a half mesh and a full mesh would
+    leave open root edges on a mesh flagged as full, so it is refused.
+
+    Parameters
+    ----------
+    meshes : sequence of PanelMesh
+        Meshes to combine, in output order. Each one has at least one panel.
+
+    Returns
+    -------
+    PanelMesh
+        Combined mesh with the union of the components, panels and wake
+        edges. The wake control-point fractions are the union of the input
+        fractions (see :func:`combine_wake_cp_frac`).
+
+    Raises
+    ------
+    ValueError
+        If the sequence is empty, or if the input meshes do not agree on
+        ``half``.
+    """
+    meshes = list(meshes)
+    if not meshes:
+        raise ValueError("combine_panel_meshes needs at least one mesh.")
+    half_values = {bool(m.half) for m in meshes}
+    if len(half_values) > 1:
+        raise ValueError(
+            "combine_panel_meshes needs meshes that all agree on half: "
+            f"got half values {sorted(half_values)}."
+        )
+    node_parts = []
+    panel_parts = []
+    comp_parts = []
+    kind_parts = []
+    wake_parts = []
+    strip_parts = []
+    chord_parts = []
+    side_parts = []
+    station_parts = []
+    n_nodes = 0
+    n_panels = 0
+    n_strips = 0
+    n_comps = 0
+    half_all = True
+    root_scale_all = False
+    for m in meshes:
+        panels = np.asarray(m.panels, dtype=np.int64).reshape(-1, 4)
+        nodes = np.asarray(m.nodes, dtype=float).reshape(-1, 3)
+        node_parts.append(nodes)
+        panel_parts.append(panels + n_nodes)
+        comp = np.asarray(m.component, dtype=np.int64).reshape(-1)
+        comp_parts.append(comp + n_comps)
+        n_comps += int(np.max(comp)) + 1 if comp.size else 0
+        kind_parts.append(np.asarray(m.kind))
+        w = np.asarray(m.wake_edges, dtype=np.int64).reshape(-1, 4).copy()
+        if w.size:
+            w[:, 0:2] += n_panels
+            w[:, 2:4] += n_nodes
+        wake_parts.append(w)
+        st = np.full(panels.shape[0], -1, dtype=np.int64) if m.strip is None else np.asarray(m.strip, dtype=np.int64)
+        strip_parts.append(np.where(st >= 0, st + n_strips, -1))
+        n_strips += int(np.max(st)) + 1 if np.any(st >= 0) else 0
+        chord_parts.append(
+            np.full(panels.shape[0], -1, dtype=np.int64)
+            if m.chord_index is None else np.asarray(m.chord_index, dtype=np.int64)
+        )
+        side_parts.append(
+            np.zeros(panels.shape[0], dtype=np.int64)
+            if m.side is None else np.asarray(m.side, dtype=np.int64)
+        )
+        station_parts.append(
+            np.zeros(nodes.shape[0], dtype=np.int64)
+            if m.node_station is None else np.asarray(m.node_station, dtype=np.int64)
+        )
+        half_all = half_all and bool(m.half)
+        root_scale_all = root_scale_all or bool(getattr(m, "root_scale_warning", False))
+        n_nodes += int(nodes.shape[0])
+        n_panels += int(panels.shape[0])
+    wake = np.vstack(wake_parts).reshape(-1, 4) if wake_parts else np.empty((0, 4), dtype=np.int64)
+    tip = "none" if any(str(getattr(m, "tip", "flat")) == "none" for m in meshes) else "flat"
+    return PanelMesh(
+        nodes=np.vstack(node_parts),
+        panels=np.vstack(panel_parts),
+        component=np.concatenate(comp_parts),
+        kind=np.concatenate(kind_parts),
+        wake_edges=wake,
+        half=bool(half_all),
+        tip=tip,
+        strip=np.concatenate(strip_parts),
+        chord_index=np.concatenate(chord_parts),
+        side=np.concatenate(side_parts),
+        node_station=np.concatenate(station_parts),
+        root_scale_warning=bool(root_scale_all),
+        wake_cp_frac=combine_wake_cp_frac(meshes),
+    )
+
 
 
 def _panel_geometry(p: np.ndarray) -> tuple[float, np.ndarray, float, float, float, bool]:
@@ -4020,6 +4231,9 @@ def check_contact(mesh: PanelMesh, gap_fraction: float | None = None, n_near: in
         component (inf with one component).
         min_gap_ratio : smallest gap over the local panel size [-] (inf
         with one component).
+        pair_min_gap_ratio : dict that maps each ordered pair of component
+        indices (a, b) to the smallest gap over the local panel size [-]
+        from a panel of a to the surface of b.
     """
     from scipy.spatial import cKDTree
 
@@ -4030,7 +4244,10 @@ def check_contact(mesh: PanelMesh, gap_fraction: float | None = None, n_near: in
     comp_raw = np.asarray(mesh.component).reshape(-1)
     comp_of = comp_raw.astype(np.int64) if comp_raw.shape[0] == n_p else np.zeros(n_p, dtype=np.int64)
     comp_ids = sorted({int(c) for c in comp_of})
-    result = {"n_contact_panels": 0, "contact_pairs": [], "min_gap": float("inf"), "min_gap_ratio": float("inf")}
+    result = {
+        "n_contact_panels": 0, "contact_pairs": [], "min_gap": float("inf"),
+        "min_gap_ratio": float("inf"), "pair_min_gap_ratio": {},
+    }
     if len(comp_ids) < 2:
         return result
     half = bool(mesh.half)
@@ -4087,6 +4304,7 @@ def check_contact(mesh: PanelMesh, gap_fraction: float | None = None, n_near: in
                     hit |= np.any(np.isin(panels[da["idx"]], da["node_ids"][node_in]), axis=1)
             result["min_gap"] = min(result["min_gap"], float(np.min(gap)))
             result["min_gap_ratio"] = min(result["min_gap_ratio"], float(np.min(ratio)))
+            result["pair_min_gap_ratio"][(int(a), int(b))] = float(np.min(ratio))
             if np.any(hit):
                 flagged[da["idx"][hit]] = True
                 result["contact_pairs"].append(

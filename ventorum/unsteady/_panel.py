@@ -60,6 +60,24 @@ from ventorum.utils.validation import (
 _COEFFS = ("CL", "CD", "CY", "Cl", "Cm", "Cn")
 _LATERAL = frozenset(("roll", "yaw", "y"))
 
+# Measured error [-] of Cm_alpha_dot against the Theodorsen value -pi/4 for
+# a NACA 0004 wing of aspect ratio 40 in heave at k = 0.5027, with the tied
+# step dt = c / (n V). A chord refinement study gives these values; a finer
+# step at a fixed chord mesh does not reduce this error. Pair each count
+# with its error and interpolate for the count in use.
+_CM_ALPHA_DOT_ERROR = (
+    (8, 0.303), (12, 0.215), (16, 0.163), (20, 0.128), (24, 0.103),
+    (32, 0.067), (40, 0.0435), (48, 0.0266), (64, 0.0042),
+)
+# Above this count the error is below 3 % and the note is not given.
+_CM_ALPHA_DOT_NOTE_LIMIT = 48
+
+
+def _cm_alpha_dot_error(n_chord):
+    """Return the measured Cm_alpha_dot error [-] at *n_chord* panels."""
+    counts, errors = np.array(_CM_ALPHA_DOT_ERROR, dtype=float).T
+    return float(np.interp(n_chord, counts, errors))
+
 
 def panel_n_chord(settings, resolution):
     """Scale the nominal chord count [-] before any mesh allocation."""
@@ -163,8 +181,8 @@ def prepare_panel(geometry, condition, settings, *, resolution=1.0, controls=(),
         raise InputError("Use Morino or pressure Kutta for the unsteady panel method.")
     if sett.panel_chord_spacing not in ("uniform", "cosine"):
         raise InputError("Use panel_chord_spacing='uniform' or 'cosine'.")
-    if sett.panel_backend not in ("auto", "gpu", "numba", "numpy"):
-        raise InputError("Use panel_backend='auto', 'numpy', 'numba' or 'gpu'.")
+    if sett.panel_backend not in ("auto", "gpu", "numba", "numpy", "tenuon"):
+        raise InputError("Use panel_backend='auto', 'numpy', 'numba', 'tenuon' or 'gpu'.")
     _check_incompressible_mach(condition)
     validate_flight_condition(condition)
     if condition.mach:
@@ -266,22 +284,26 @@ class _PanelMarch:
             )
 
         if self.device == "gpu":
-            from ventorum import gpu
-            from ventorum.gpu.panel_march import GPUPanelStepper, _MarchMemoryError
+            from ventorum.gpu import memory as gpu_memory
+            from ventorum.gpu.memory import DeviceMemoryShort
+            from ventorum.gpu.panel_march import GPUPanelStepper
 
             try:
                 self.core = build(GPUPanelStepper, precision=self.precision, n_steps=self.n_steps)
-            except _MarchMemoryError as exc:
-                if settings.panel_backend != "auto" or gpu.get_device() != "auto":
-                    raise
-                self.dispatch = _auto_cpu_backend()[0], "cpu", "float64", f"GPU memory check failed. {exc}"
+            except DeviceMemoryShort as exc:
+                # A short device memory is not a refusal (owner decision):
+                # fall back to the CPU with one warning, also for a GPU that
+                # the user forced.
+                reason = gpu_memory.warn_device_memory_fallback(exc, "The source-doublet march")
+                self.dispatch = _auto_cpu_backend()[0], "cpu", "float64", reason
                 self.backend, self.device, self.precision, _ = self.dispatch
         if self.device == "cpu":
             self.core = build(_PanelStepper)
         # Record the final device after the memory check.
         reason = " ".join(self.dispatch[3].split()).replace(".;", ";").rstrip(".")
-        self.notes.insert(0, f"The source-doublet march ran on the {self.device.upper()} in {self.precision} "
-                             f"({self.backend}). Device choice: {reason}.")
+        self._execution_note = (f"The source-doublet march ran on the {self.device.upper()} in {self.precision} "
+                                f"({self.backend}). Device choice: {reason}.")
+        self.notes.insert(0, self._execution_note)
         self.gust_fn = self.core._field
         if self.initial_wake == "steady":
             self.initial_wake_length = self.core.solver.wake_length
@@ -314,11 +336,26 @@ class _PanelMarch:
         state, self.last = saved
         self.core.restore_state(state)
 
+    def _name_dense_solver(self):
+        """Add the Tenuon dense solver that ran to the note on the device; PyTorch factors add nothing."""
+        ran = self.core.solver.dense_solve_record()
+        if ran is None:
+            return
+        text = " Tenuon DenseLU solved the dense systems"
+        if ran["solve"] == "tenuon_mixed":
+            steps = ran["refinement_steps"]
+            text += (f" in mixed precision (a float32 factor with at most {steps} refinement step{'' if steps == 1 else 's'} "
+                     "in float64 for 256 rows or more")
+            text += "; the float64 LU fallback ran)" if ran["refinement_fallback"] else ")"
+        self.notes[0] = f"{self._execution_note}{text}."
+
     def advance(self, *, dd_step=None, rate_step=None, **pose):
         """Record onset speed [m/s] and clearance [m] for the current trial."""
         i = self.core.step
         self.core._field = self.gust_fn
         self.last = loads = self.core.advance(controls=dd_step, controls_dot=rate_step, **pose)
+        if self.device == "gpu":
+            self._name_dense_solver()
         self.local_mach[i] = loads.peak_onset_speed / self._sound
         if self.plan.settings.panel_kutta == "pressure":
             # A retry writes the same sample. Contact excludes that sample.
@@ -346,11 +383,30 @@ class _PanelMarch:
 
     def trust(self, base, n_steps, mean=None):
         """Check the actual accepted history, including a possible early stop."""
+        from ventorum.gpu import memory as gpu_memory
+
         trust = copy.deepcopy(base.totals.trust)
-        notes = [
-            "Known limit: in the Theodorsen check, the default chordwise count does not fully resolve "
-            "the incidence-rate pitching moment Cm_alpha_dot. Refine the chord mesh and time step together.",
-        ]
+        notes = []
+        for march in (self, mean):
+            # A march on the CPU after a GPU memory fallback (its own, or the
+            # one of the other history of an indicial pair) gives the note
+            # with the device reason (owner decision).
+            reason = None if march is None else march.dispatch[3]
+            if gpu_memory.is_memory_fallback_reason(reason):
+                note = gpu_memory.device_memory_note(reason)
+                if note not in notes:
+                    notes.append(note)
+        if self.n_chord < _CM_ALPHA_DOT_NOTE_LIMIT:
+            error = _cm_alpha_dot_error(self.n_chord)
+            # Below the first measured count the error is larger than the held value.
+            more = " or more" if self.n_chord < _CM_ALPHA_DOT_ERROR[0][0] else ""
+            # The table was measured with the tied step.
+            tied = "with the tied step, " if math.isclose(self.dt, self.dt_default, rel_tol=1e-12) else ""
+            notes.append(
+                f"Known limit: {tied}the incidence-rate pitching moment Cm_alpha_dot is "
+                f"about {100 * error:.2g} %{more} from the Theodorsen value -pi/4 at n_chord = {self.n_chord}. "
+                "It converges with joint chord and time refinement: a finer step alone does not help."
+            )
         kutta_failed = False
         if self.plan.settings.panel_kutta == "pressure":
             accepted = slice(None, n_steps + 1)
@@ -396,6 +452,9 @@ class _PanelMarch:
         if gap < max(0.3, 1 / self.n_chord) * chord:
             notes.append(f"Minimum panel clearance was {gap:.5g} m ({gap / chord:.4g} of the largest chord). "
                          "Check gap resolution and viscous effects.")
+        if getattr(self.core, "fk_skipped", False):
+            notes.append("The Froude-Krylov term is not applied to a non-uniform gust. "
+                         "It is first order only for a gust that is uniform in space.")
         if self.precision == "float32":
             from ventorum.gpu.panel_march import REFINEMENT_FLOOR
 

@@ -7,6 +7,14 @@ GPU, the ``"auto"`` device would send large solves to the GPU pipelines
 float32 level. Every test therefore runs with the CPU device, except the
 tests marked ``gpu``, which select the device themselves.
 
+The tests also must not depend on their order. A process-wide setting that a
+test leaves changed (a forced kernel backend, the device, the precision, a
+cache limit) would change the code path of each later test. The fixture
+``_keep_process_settings`` puts these settings back after each test, and a test
+that leaves one changed fails.
+The fixture ``_forget_probe_answers`` removes the answers of the machine
+checks that a test with a fake GPU or a fake package left in the process.
+
 The tests also must not depend on the tuner profile of the machine
 (:mod:`ventorum.hardware.profile`): the profile selects kernel backends,
 thread counts and GPU thresholds. For the full test session,
@@ -23,7 +31,10 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -111,7 +122,89 @@ def machine_profile(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _cpu_device_for_cpu_tests(request):
+def _forget_session_tenuon_parity_records(request):
+    """Remove the Tenuon parity record file of the session folder after each test.
+
+    A manual Tenuon selection without an active profile writes
+    ``tenuon_parity.json`` into the configuration folder, and the store of
+    the records keeps the parsed file in memory. Without this cleanup a
+    later test (and its subprocesses) would reuse the record of an earlier
+    test, so its result would depend on the test order. The in-process
+    record of ``ventorum.utils.tenuon_parity`` stays, as before the parity
+    file existed, so the Tenuon tests do not run the check once per test.
+    """
+    yield
+    folder = getattr(request.config, "_ventorum_no_profile_dir", None)
+    if folder is not None:
+        try:
+            (Path(folder) / "tenuon_parity.json").unlink()
+        except FileNotFoundError:
+            pass
+    store = sys.modules.get("ventorum.utils.tenuon_parity_store")
+    if store is not None:
+        store.reset_cache()
+
+
+def _windows_user_sid() -> str | None:
+    """Return the security identifier of the current Windows user from ``whoami``, or None."""
+    try:
+        out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True,
+                             timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    fields = [field.strip().strip('"') for field in out.stdout.strip().split(",")]
+    sid = fields[-1] if fields else ""
+    return sid if sid.startswith("S-") else None
+
+
+@pytest.fixture
+def deny_file_creation():
+    """Return a function that makes a folder refuse new files for this user (a real ACL or mode).
+
+    Windows: an ``icacls`` deny entry of the rights to add a file and to add
+    a subfolder (``WD``, ``AD``) for the current user, as in a folder that an
+    administrator made read-only. ``os.access`` does not read the ACL, so the
+    folder still looks writable to it. POSIX: mode 0o500. The function skips
+    the test with the reason when the folder still accepts a new file (for
+    example for the root user). At the end of the test the fixture removes
+    the deny entry or restores the mode.
+    """
+    undo = []
+
+    def deny(folder):
+        folder = Path(folder)
+        if os.name == "nt":
+            sid = _windows_user_sid()
+            if sid is None:
+                pytest.skip("whoami gives no user SID: a write-denied folder cannot be made here")
+            who = f"*{sid}"
+            res = subprocess.run(["icacls", str(folder), "/deny", f"{who}:(WD,AD)"], capture_output=True,
+                                 text=True, timeout=60, check=False)
+            if res.returncode != 0:
+                pytest.skip(f"icacls cannot set a deny entry: {res.stdout.strip()} {res.stderr.strip()}")
+            undo.append(lambda: subprocess.run(["icacls", str(folder), "/remove:d", who], capture_output=True,
+                                               text=True, timeout=60, check=False))
+        else:
+            mode = folder.stat().st_mode & 0o777
+            folder.chmod(0o500)
+            undo.append(lambda: folder.chmod(mode))
+        probe = folder / "write_probe.tmp"
+        try:
+            fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        except PermissionError:
+            return folder
+        os.close(fd)
+        probe.unlink()
+        pytest.skip("this user can still create files in the folder (for example the root user)")
+
+    yield deny
+    for step in reversed(undo):
+        step()
+
+
+@pytest.fixture(autouse=True)
+def _cpu_device_for_cpu_tests(request, _keep_process_settings):
+    """Run each test without the ``gpu`` marker on the CPU, and put the device back after it."""
     from ventorum import gpu
 
     if request.node.get_closest_marker("gpu") is not None:
@@ -123,6 +216,75 @@ def _cpu_device_for_cpu_tests(request):
         yield
     finally:
         gpu.set_device(old)
+
+
+#: Process-wide settings of the package: module, variable, start value, and the getter that resolves
+#: the setting (or None). Each one has a setter: ``set_kernel_backend`` (CPU and GPU),
+#: ``set_vjp_backend``, ``set_device``, ``set_precision``, ``set_cache_limit`` and ``set_enabled``.
+#: The start value stands for a module that is not loaded.
+_PROCESS_SETTINGS = (
+    ("ventorum.aero.vortex", "_kernel_backend", os.environ.get("VENTORUM_KERNEL", "auto").lower(), "get_kernel_backend"),
+    ("ventorum.sensitivity.kernels", "_forced", None, None),
+    ("ventorum.gpu", "_device", "auto", None),
+    ("ventorum.gpu", "_precision", "auto", "get_precision"),
+    ("ventorum.gpu", "_kernels", "auto", None),
+    ("ventorum.gpu.memory", "_limit", None, "get_cache_limit"),
+    ("ventorum.panel2d.kernels_tenuon", "_ENABLED", None, None),
+)
+
+
+def _process_settings() -> list:
+    """Return the raw value of each process-wide setting, in the order of ``_PROCESS_SETTINGS``."""
+    return [getattr(sys.modules[module], name) if module in sys.modules else start
+            for module, name, start, _ in _PROCESS_SETTINGS]
+
+
+@pytest.fixture(autouse=True)
+def _keep_process_settings():
+    """Restore the process-wide settings of the package after each test, and fail a test that left one changed.
+
+    A test without the ``gpu`` marker can change the device: ``_cpu_device_for_cpu_tests`` puts it back.
+
+    Three getters resolve the setting: with ``"auto"``, ``vortex.get_kernel_backend()`` gives the backend
+    of the platform and ``gpu.get_precision()`` the precision. A test that saves such a result and sets
+    it at its end forces that value for each later test. The fixture puts ``"auto"`` back and accepts
+    the test. It fails a test that leaves another value.
+    """
+    before = _process_settings()
+    yield
+    changed = []
+    for (module, name, _, getter), old, new in zip(_PROCESS_SETTINGS, before, _process_settings()):
+        if new != old:
+            setattr(sys.modules[module], name, old)
+            if getter is None or new != getattr(sys.modules[module], getter)():
+                changed.append(f"{module}.{name} was {old!r} before the test and {new!r} after it")
+    if changed:
+        pytest.fail("The test left a process-wide setting changed: " + "; ".join(changed), pytrace=False)
+
+
+#: Kept answers of machine checks that follow from other checks: module, variable and start value. The
+#: package keeps each one for the life of the process, because a machine does not change.
+_PROBE_ANSWERS = (
+    ("ventorum.gpu.tenuon_support", "_tenuon_status", None),
+    ("ventorum.gpu.tenuon_support", "_tenuon_meta", {}),
+    ("ventorum.sensitivity.kernels", "_warp_state", None),
+)
+
+
+@pytest.fixture(autouse=True)
+def _forget_probe_answers():
+    """Put the kept answers of the machine checks back after each test.
+
+    A test that fakes the GPU, NVIDIA Warp or Tenuon can be the first one that asks such a check. The
+    answer of the fake machine then stayed in the process: the later tests skipped, or they used a
+    kernel set that this machine does not have. A later test asks the check again when it needs it.
+    """
+    before = [getattr(sys.modules[module], name) if module in sys.modules else start
+              for module, name, start in _PROBE_ANSWERS]
+    yield
+    for (module, name, _), old in zip(_PROBE_ANSWERS, before):
+        if module in sys.modules:
+            setattr(sys.modules[module], name, old)
 
 
 @pytest.fixture

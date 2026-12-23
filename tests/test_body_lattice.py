@@ -114,11 +114,17 @@ def test_loads_and_reference_point(method):
         np.testing.assert_array_equal(load.force, isolated.force)
         np.testing.assert_array_equal(load.moment, isolated.moment)
     assert loads[0].CL > 0 and loads[0].CY < 0
+    # The wing crosses both bodies. Its field gives each body a pitching
+    # couple and nothing else, so the totals have this part too.
+    induced = result.details["body_induced_loads"]
+    assert len(induced) == len(bodies) and all(load.Cm != 0 for load in induced)
+    assert all(load.CL == load.CY == load.Cl == load.Cn == 0 and not load.force.any() for load in induced)
+    parts = [*loads, *induced]
     for key in ("CL", "CY", "Cm", "Cn"):
         delta = getattr(result.totals, key) - getattr(clean.totals, key)
-        assert delta == pytest.approx(sum(getattr(b, key) for b in loads), rel=1e-12, abs=1e-14)
+        assert delta == pytest.approx(sum(getattr(b, key) for b in parts), rel=1e-12, abs=1e-14)
     for key, attr in (("force_total_body", "force"), ("moment_total_geometry_axes", "moment")):
-        expected = clean.details["loads"].extras[key] + sum(getattr(b, attr) for b in loads)
+        expected = clean.details["loads"].extras[key] + sum(getattr(b, attr) for b in parts)
         np.testing.assert_allclose(result.details["loads"].extras[key], expected, rtol=1e-12, atol=1e-14)
     assert np.array_equal(result.details["gamma"], clean.details["gamma"])
     assert result.totals.CDi == clean.totals.CDi
@@ -141,11 +147,15 @@ def test_munk_spheroid(method):
     fc = vt.FlightCondition(alpha=0.05, beta=0.03)
     ac = vt.Aircraft(bodies=[body])
     clean = vt.analyze(vt.Aircraft(), fc, st).totals
-    totals = vt.analyze(ac, fc, st).totals
+    result = vt.analyze(ac, fc, st)
+    totals = result.totals
+    # Subtract the couple of the body in the field of the wing: the Munk
+    # moment is the load of the isolated body.
+    induced, = result.details["body_induced_loads"]
     axial, transverse, _ = prolate_spheroid_coefficients(a, r)
     factor = transverse / (2 - transverse) - axial / (2 - axial)
     slope = 2 * factor * (4 * np.pi * a * r**2 / 3) / ac.S_ref
-    assert totals.Cm - clean.Cm == pytest.approx(slope * fc.alpha / ac.c_ref, rel=1e-12, abs=1e-14)
+    assert totals.Cm - induced.Cm - clean.Cm == pytest.approx(slope * fc.alpha / ac.c_ref, rel=1e-12, abs=1e-14)
     assert totals.Cn - clean.Cn == pytest.approx(-slope * fc.beta / ac.b_ref, rel=1e-12, abs=1e-14)
     assert totals.CL == clean.CL and totals.CY == clean.CY
 
@@ -250,7 +260,11 @@ def test_tail_carry_over(method, span, band):
         radius = tau * span
         ac = vt.Aircraft(surfaces=[wing, tail], bodies=[_body(radius)])
         result = vt.analyze(ac, fc, st)
-        assert result.totals.CL == clean.totals.CL
+        # The far wing clears the body and gives it a small force. The tail
+        # crosses the body and gives it no force.
+        induced, = result.details["body_induced_loads"]
+        assert 0 < abs(induced.CL) < 1e-4 * clean.totals.CL
+        assert result.totals.CL == clean.totals.CL + induced.CL
         np.testing.assert_array_equal(result.details["gamma"], clean.details["gamma"])
         assert "Body wash on no surfaces." in result.details["notes"]
         joined = vt.Aircraft(surfaces=[wing, replace(tail, semi_span=span - radius)])
@@ -380,13 +394,35 @@ def test_validity_and_trust():
         assert any(label in note for note in result.totals.trust.warnings)
 
 
-def test_no_body_gradients_in_ground_effect():
+def test_body_gradients_in_ground_effect():
+    """A body in ground effect has adjoint gradients that match differences.
+
+    The behaviour changed with the GPU and adjoint support of bodies in
+    ground effect (this test: the adjoint): the adjoint supports a body in
+    ground effect now, where it raised GradientScopeError before.
+    """
     pytest.importorskip("torch")
     ac = vt.Aircraft(bodies=[_body()])
-    for fn in (vt.gradients, vt.check_gradients, vt.gradient_vjp):
-        kwargs = {"seeds": {"CL": 1.}} if fn is vt.gradient_vjp else {"outputs": ("CL",)}
-        with pytest.raises(vt.GradientScopeError, match="bodies"):
-            fn(ac, vt.FlightCondition(alpha=0.05, h=6.), _settings("vlm"), wrt=("alpha",), **kwargs)
+    fc = vt.FlightCondition(alpha=0.05, h=6.)
+    st = _settings("vlm")
+    grad = vt.gradients(ac, fc, st, wrt=("alpha",), outputs=("CL",))
+    value = grad.jacobian["CL"]["alpha"]
+    assert np.isfinite(value) and value > 0.
+    step = np.radians(0.05)
+    plus = vt.analyze(ac, replace(fc, alpha=fc.alpha + step), st)
+    minus = vt.analyze(ac, replace(fc, alpha=fc.alpha - step), st)
+    expected = (plus.totals.CL - minus.totals.CL) / (2 * step)
+    # The adjoint gradient is float32. Central differences of the production
+    # solve at a step of 0.05 deg agree with it to 1.16e-7 relative (2.5e-8 at
+    # 0.02 deg; the truncation error falls with the square of the step). The
+    # tolerance rel=1e-5 is about 86 times that measured difference.
+    assert value == pytest.approx(expected, rel=1e-5)
+    checked = vt.check_gradients(ac, fc, st, outputs=("CL",), wrt=("alpha",))
+    assert checked["pass"] and checked["compared"] >= 1
+    vjp = vt.gradient_vjp(ac, fc, st, wrt=("alpha",), seeds={"CL": 1.})
+    # The reverse-mode VJP must also match the independent central difference,
+    # not only the forward adjoint value.
+    assert vjp["alpha"] == pytest.approx(expected, rel=1e-5)
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -507,6 +543,9 @@ def test_matrix_and_strip_onset():
     np.testing.assert_array_equal(vt.assemble_system_matrix(ac, fc, st), expected)
     with pytest.raises(ValidityError, match="free air"):
         assemble_llt_linear(lattice, replace(fc, h=8.))
-    for method in ("fourier", "panel3d"):
-        with pytest.raises(ValidityError, match="bodies"):
+    # The Fourier solver refuses every body. The 3D panel solver accepts a
+    # body clear of the surfaces, and refuses this one because the wing
+    # touches the body (the wing-body junction is not modelled yet).
+    for method, message in (("fourier", "bodies"), ("panel3d", "junction")):
+        with pytest.raises(ValidityError, match=message):
             vt.assemble_system_matrix(ac, fc, vt.SolverSettings(solver_type=method))

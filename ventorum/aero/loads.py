@@ -625,6 +625,16 @@ LEG_KINK_BLEND_RAD = float(np.radians(1.0))
 #: Fold angles [rad] below this value are round-off of the geometry
 #: definition, not a kink.
 LEG_KINK_ROUNDOFF_RAD = 1e-9
+#: Number of candidate leg pairs that :func:`_leg_force_rules_geometric`
+#: processes together [-] (the join measure). The join measure holds several
+#: transient arrays of one value per candidate pair; their peak is about
+#: 255 bytes per pair for the full pair array. Row blocks of 8192 pairs
+#: bound these arrays to a few MiB and keep the vector operations large
+#: enough for low Python overhead: at 12,000 panels the tracemalloc peak of
+#: the first call falls from 41.5 to 10.3 MiB (linear lattice) and from
+#: 31.6 to 10.2 MiB (VLM lattice). The leg groups and the rule arrays do not
+#: change: each pair gets the same scalar operations in the same order.
+LEG_RULE_PAIR_BLOCK = 8192
 
 #: Leg kinds of :func:`leg_force_rules`.
 LEG_FREE, LEG_SHARED, LEG_KINK = 0, 1, 2
@@ -887,35 +897,48 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
         tree = cKDTree(mid[idx])
         pq = tree.query_pairs(float(np.max(tol_join[idx])), output_type="ndarray")
         if pq.size:
-            i = idx[pq[:, 0]]
-            j = idx[pq[:, 1]]
-            keep = (strip[i] != strip[j]) & (group[i] == group[j])
-            i, j = i[keep], j[keep]
-            # The join measure: end points near the other line, and along it
-            # near the other end points (all candidate pairs at once).
-            t = np.where(surf[i] == surf[j],
-                         JOIN_TOL_CHORD_FRACTION * np.maximum(chord[i], chord[j]),
-                         np.minimum(tol_join[i], tol_join[j]))
-            ui = seg[i] / length[i][:, None]
-            uj = seg[j] / length[j][:, None]
+            matched_i: list[np.ndarray] = []
+            matched_j: list[np.ndarray] = []
 
             def perp(p: np.ndarray, o: np.ndarray, u: np.ndarray) -> np.ndarray:
                 d = p - o
                 along = np.einsum("ij,ij->i", d, u)
                 return np.linalg.norm(d - along[:, None] * u, axis=1)
 
-            gap = np.maximum.reduce([perp(start[j], start[i], ui), perp(end[j], start[i], ui),
-                                     perp(start[i], start[j], uj), perp(end[i], start[j], uj)])
-            s0 = np.einsum("ij,ij->i", start[j] - start[i], ui)
-            s1 = np.einsum("ij,ij->i", end[j] - start[i], ui)
-            li = length[i]
-            match = (gap < t) & (((np.abs(s0) < t) & (np.abs(s1 - li) < t))
-                                 | ((np.abs(s1) < t) & (np.abs(s0 - li) < t)))
-            if np.any(match):
+            # The join measure: end points near the other line, and along it
+            # near the other end points. Each row block gives the same
+            # per-pair result; the block bounds the transient pair arrays
+            # (see LEG_RULE_PAIR_BLOCK).
+            for b0 in range(0, pq.shape[0], LEG_RULE_PAIR_BLOCK):
+                block = pq[b0:b0 + LEG_RULE_PAIR_BLOCK]
+                i = idx[block[:, 0]]
+                j = idx[block[:, 1]]
+                keep = (strip[i] != strip[j]) & (group[i] == group[j])
+                i, j = i[keep], j[keep]
+                if i.size == 0:
+                    continue
+                t = np.where(surf[i] == surf[j],
+                             JOIN_TOL_CHORD_FRACTION * np.maximum(chord[i], chord[j]),
+                             np.minimum(tol_join[i], tol_join[j]))
+                ui = seg[i] / length[i][:, None]
+                uj = seg[j] / length[j][:, None]
+                gap = np.maximum.reduce([perp(start[j], start[i], ui), perp(end[j], start[i], ui),
+                                         perp(start[i], start[j], uj), perp(end[i], start[j], uj)])
+                s0 = np.einsum("ij,ij->i", start[j] - start[i], ui)
+                s1 = np.einsum("ij,ij->i", end[j] - start[i], ui)
+                li = length[i]
+                match = (gap < t) & (((np.abs(s0) < t) & (np.abs(s1 - li) < t))
+                                     | ((np.abs(s1) < t) & (np.abs(s0 - li) < t)))
+                if np.any(match):
+                    matched_i.append(i[match])
+                    matched_j.append(j[match])
+            if matched_i:
                 from scipy.sparse import coo_matrix
                 from scipy.sparse.csgraph import connected_components
 
-                graph = coo_matrix((np.ones(int(np.sum(match))), (i[match], j[match])), shape=(n_legs, n_legs))
+                i_match = np.concatenate(matched_i)
+                j_match = np.concatenate(matched_j)
+                graph = coo_matrix((np.ones(i_match.size), (i_match, j_match)), shape=(n_legs, n_legs))
                 _, label = connected_components(graph, directed=False)
                 # The root of each group is its smallest leg index.
                 first = np.full(int(label.max()) + 1, n_legs, dtype=np.int64)
@@ -1233,9 +1256,12 @@ def compute_loads_batch(
     Vd = V[:, None, None] * D[:, None, :]
     rated = [k for k in range(K) if has_rates(conditions[k])]
     model = lattice.geom_cache.get("body_model")
-    # The same condition can have different planes in one batch. Use
-    # each plane for both the surface onset and the direct body loads.
-    models = [model.for_ground(g) for g in grounds] if model is not None else None
+    models = None
+    if model is not None:
+        # The same condition can have different planes in one batch. Use
+        # each plane for both the surface onset and the direct body loads.
+        model = model.for_lattice(lattice)
+        models = [model.for_ground(g) for g in grounds]
     wash = models if model is not None and model.tail.any() else None
     local = range(K) if wash is not None else rated
     U_mid = Vd if not local else _onset_at(conditions, rated, Vd, mid, rp, wash, lattice.panel_strip)
@@ -1398,7 +1424,7 @@ def compute_loads_batch(
             CY_farfield=float(CY_ff[k]), Cn_trefftz=float(Cn_tr[k]),
         ))
         if models is not None:
-            models[k].add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp)
+            models[k].add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp, G[k])
     return out
 
 
@@ -1608,7 +1634,8 @@ def _load_points(lattice: VortexLattice, eval_panels: np.ndarray, points: list[n
     more than one group, or no repeated point, *repeat* is None.
     """
     P = np.vstack([pk[eval_panels] for pk in points])
-    tgt = panel_targets(lattice, np.tile(eval_panels, len(points)))
+    # The loads use velocities only, not the section slope rows.
+    tgt = panel_targets(lattice, np.tile(eval_panels, len(points)), section_rows=False)
     if np.unique(tgt.group).size > 1 or np.unique(_core_group_of(lattice)).size > 1:
         return P, tgt, None
     P_u, first, inverse = np.unique(P, axis=0, return_index=True, return_inverse=True)

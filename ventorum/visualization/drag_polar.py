@@ -4,10 +4,9 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import TYPE_CHECKING
 
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.figure import Figure
 
 from ventorum.core.datatypes import (
     Aircraft,
@@ -15,6 +14,10 @@ from ventorum.core.datatypes import (
     SolverResult,
     SolverSettings,
 )
+
+if TYPE_CHECKING:
+    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
 
 
 def alpha_sweep(
@@ -25,6 +28,7 @@ def alpha_sweep(
     n_jobs: int | str = "auto",
     backend: str = "auto",
     progress: bool = False,
+    hysteresis: bool = False,
 ) -> list[SolverResult]:
     """Run the solver over a range of angles of attack.
 
@@ -50,6 +54,11 @@ def alpha_sweep(
         Pool type (threads share the lattice).
     progress : bool
         If True, prints a progress bar to the terminal.
+    hysteresis : bool
+        If True, run the nonlinear lifting-line hysteresis sweep and report
+        the down branch in ``details["hysteresis"]`` of each result. Only the
+        nonlinear lifting line supports it; another solver raises ValueError.
+        Default False.
 
     Returns
     -------
@@ -64,6 +73,8 @@ def alpha_sweep(
         :func:`ventorum.utils.validation.check_flight_condition_values`, for
         example a zero or negative ``V_inf``). The check gives no warnings:
         :func:`ventorum.analyze_sweep` gives them once.
+    TypeError
+        *hysteresis* is not a boolean.
     """
     from ventorum.aero.vortex import kernel_cache_scope
     from ventorum.hardware.profile import size_class
@@ -71,6 +82,8 @@ def alpha_sweep(
     from ventorum.solvers.lattice_base import LatticeSolver
     from ventorum.utils.parallel import case_executor, plan_parallel
 
+    if not isinstance(hysteresis, (bool, np.bool_)):
+        raise TypeError(f"hysteresis must be True or False, got {hysteresis!r}.")
     if alpha_range is None:
         alpha_range = np.radians(np.arange(-2, 13, 1.0))
     alpha_range = np.asarray(alpha_range, dtype=float)
@@ -86,6 +99,8 @@ def alpha_sweep(
     settings = canonical_settings(settings)
     canonical = resolve_solver_type(settings.solver_type)
     solver = make_solver(canonical)
+    if hysteresis and solver.name != "nonlinear":
+        raise ValueError("hysteresis is available only for the nonlinear lifting line (solver='nonlinear').")
 
     pb = None
     if progress:
@@ -96,7 +111,7 @@ def alpha_sweep(
     # faster than a pool of workers, and each angle gets the same result as
     # a single solve.
     serial = (b == "serial" or not isinstance(solver, LatticeSolver) or condition.h is not None
-              or getattr(solver, "collocation", "vlm") == "llt")
+              or getattr(solver, "collocation", "vlm") == "llt" or bool(hysteresis))
     if not serial:
         # One lattice for all angles; the plan depends on its size.
         from ventorum.utils.validation import validate_aircraft
@@ -118,7 +133,10 @@ def alpha_sweep(
             serial = gpu.get_device() != "cpu" and gpu.use_gpu(work_estimate(lattice, len(alpha_range), False), "vlm",
                                                                 len(alpha_range), lattice.n_panels)
     if serial:
-        results = solver.solve_sweep(aircraft, condition, settings, alpha_range)
+        if hysteresis:
+            results = solver.solve_sweep(aircraft, condition, settings, alpha_range, hysteresis=True)
+        else:
+            results = solver.solve_sweep(aircraft, condition, settings, alpha_range)
         if pb:
             pb.update(len(alpha_range))
             pb.finish("Sweep complete")
@@ -179,6 +197,8 @@ def plot_drag_polar(
         raise ValueError("results must contain at least one SolverResult.")
     for result in results:
         _check_type("results item", result, SolverResult)
+
+    import matplotlib.pyplot as plt
 
     if ax is None:
         fig, ax = plt.subplots(figsize=(8, 6))
@@ -262,6 +282,8 @@ def plot_cl_vs_alpha(
     -------
     Figure
     """
+    import matplotlib.pyplot as plt
+
     CLs = [r.totals.CL for r in results]
     alphas_deg = sweep_alphas_deg(results, alpha_range)
 
@@ -325,6 +347,8 @@ def plot_sweep_summary(
         raise ValueError("results must contain at least one SolverResult.")
     for result in results:
         _check_type("results item", result, SolverResult)
+
+    import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
     plot_cl_vs_alpha(results, alpha_range, ax=axes[0])

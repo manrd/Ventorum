@@ -62,6 +62,16 @@ _NOISE_FACTOR = 6.0
 RTOL_FLOAT64 = 1e-6
 RTOL_FLOAT32 = 1e-3
 
+# Default relative tolerance of check_gradients for the V1 coupling when the
+# production coupling solve (and so the finite differences) runs in float32.
+# The V1 adjoint runs in float64, but the finite differences solve the
+# coupling in the production precision, whose round-off sets the error bound
+# of the reference. On the GPU in float32 the measured bound reaches 2.2e-3
+# for CL 4.56 (5e-4 relative) on a 160 x 2 vortex lattice, above the
+# 0.1 * RTOL_FLOAT32 threshold of the comparison. 1e-2 compares the gradients
+# at the float32 level without skipping every component.
+RTOL_V1_FLOAT32 = 1e-2
+
 
 def _production_scalars(geometry: Any, condition: Any, settings: Any, axes: str) -> dict[str, float]:
     """Return the scalar outputs of one production solve in *axes*."""
@@ -259,6 +269,12 @@ def check_gradients(
     seed: int = 0,
     method: str = "auto",
     node_step: float | None = None,
+    coupling: str | None = None,
+    polars: Any = None,
+    decambering: str = "one_variable",
+    max_iter: int = 50,
+    tol: float = 1e-6,
+    relaxation: float = 1.0,
 ) -> dict:
     """Check adjoint gradients against Richardson finite differences.
 
@@ -272,7 +288,9 @@ def check_gradients(
         Solver settings. For the nonlinear lifting line, the check limits
         the Newton tolerance on the section lift coefficient to 1e-12.
         The adjoint and the finite differences use the same limit.
-        The check does not change the caller's settings.
+        The check does not change the caller's settings. A nonzero
+        ``asymmetric_seed`` is refused with ``GradientScopeError``; the
+        check has no hysteresis option.
     outputs : tuple of str
         Scalar outputs to check.
     wrt : tuple of str
@@ -303,8 +321,17 @@ def check_gradients(
         (1e-3) for float32 gradients (the default precision). A float32
         gradient cannot meet 1e-6: the reference copy holds the geometry in
         float32, and the rounding of the coordinates alone changes the
-        gradients by up to about 1e-4 (see ``RTOL_FLOAT32``). The tolerance
-        in use is in the ``"rtol"`` item of the result.
+        gradients by up to about 1e-4 (see ``RTOL_FLOAT32``). For the V1
+        coupling (``coupling="v1"``) the default follows the precision of
+        the production coupling solve, whose finite differences give the
+        reference: ``RTOL_FLOAT64`` (1e-6) for a float64 production solve
+        and ``RTOL_V1_FLOAT32`` (1e-2) for a float32 production solve
+        (the GPU in float32). The finite differences of a float32 coupling
+        solve have a reference error bound of up to about 5e-4 relative to
+        the output, above the 0.1 * rtol = 1e-4 relative comparison threshold
+        of the 1e-3 float32 gradient tolerance, so that tolerance would skip
+        every component. The tolerance in use is in the ``"rtol"`` item of the
+        result.
     seed : int
         Seed of the random node directions.
     method : str
@@ -313,6 +340,27 @@ def check_gradients(
     node_step : float or None, optional
         Finite-difference step for node directions [m]. If None (default),
         1e-3 of the smallest core radius of the lattice is used.
+    coupling : str or None, optional
+        Viscous coupling of the gradient and the finite differences: None
+        (default, inviscid) or ``"v1"`` (see
+        :func:`ventorum.sensitivity.gradients`). The finite differences then
+        solve the coupling (:func:`ventorum.viscous.alpha_correction.solve_viscous`)
+        with the same settings in the production precision. *polars* is
+        required. With a float32 production solve the default *rtol* is
+        ``RTOL_V1_FLOAT32`` (1e-2): the reference error bound of up to about
+        5e-4 relative is above the 0.1 * rtol = 1e-4 relative comparison
+        threshold of the 1e-3 float32 gradient tolerance.
+    polars : object, optional
+        Section polars of the V1 coupling.
+    decambering : str, optional
+        Decambering mode of the V1 coupling.
+    max_iter, tol, relaxation : int, float, float, optional
+        Settings of the V1 coupling solve. Use a tight *tol* (for example
+        1e-12): the finite differences of a loosely converged solve are noisy.
+        *tol* is not the tolerance of the comparison (that is *rtol*). Without
+        a coupling, *polars* and a value other than the default of
+        *decambering*, *max_iter*, *tol* or *relaxation* raise ``ValueError``
+        (see :func:`ventorum.sensitivity.gradients`).
 
     Returns
     -------
@@ -374,7 +422,10 @@ def check_gradients(
     (each scalar input, ``"sections"``, ``"reference"``, ``"nodes"``) has
     no compared component: such a group is not verified. With a float32
     production solve (the GPU in float32) the differences do not resolve
-    the node directions, and the check reports that group.
+    the node directions, and the check reports that group. For the V1
+    coupling the default tolerance follows the precision of the production
+    coupling solve, which sets the precision of the finite differences:
+    ``RTOL_FLOAT64`` for float64 and ``RTOL_V1_FLOAT32`` (1e-2) for float32.
 
     With an automatic chordwise count (``settings.n_chord`` None), all
     finite-difference evaluations of the vortex lattice use the count of the
@@ -384,13 +435,14 @@ def check_gradients(
     """
     import ventorum as vt
     from ventorum.core.datatypes import Aircraft, LiftingSurface, SolverSettings
-    from ventorum.sensitivity.adjoint import _check_names, gradients
+    from ventorum.sensitivity.adjoint import _check_names, _refuse_asymmetric_seed, gradients
     from ventorum.sensitivity.errors import GradientScopeError
     from ventorum.solvers.factory import resolve_solver_type
     from ventorum.utils.validation import validate_solver_settings
 
     outs, ins = _check_names(outputs, wrt)
     st = settings.clone() if settings is not None else SolverSettings()
+    _refuse_asymmetric_seed(st)
     validate_solver_settings(st)
     canonical = resolve_solver_type(st.solver_type)
     mach = getattr(condition, "mach", None)
@@ -410,12 +462,31 @@ def check_gradients(
         st.tolerance = min(st.tolerance, 1e-12)
     ac = Aircraft(name="SingleWing", surfaces=[geometry]) if isinstance(geometry, LiftingSurface) else geometry
     axes = "body"
-    grad_res = gradients(ac, condition, st, outputs=outs, wrt=ins, axes=axes, method=method)
+
+    def _production(ac_: Any, condition_: Any, st_: Any) -> Any:
+        """Solve the production problem (inviscid or the viscous coupling)."""
+        if coupling is None:
+            return vt.analyze(ac_.clone(), condition_, st_.clone())
+        from ventorum.viscous.alpha_correction import solve_viscous
+
+        model = "vlm" if canonical == "vlm" else "llt"
+        return solve_viscous(ac_.clone(), condition_, st_.clone(), polars, model=model,
+                             decambering=decambering, max_iter=max_iter, tol=tol,
+                             relaxation=relaxation)
+
+    grad_res = gradients(ac, condition, st, outputs=outs, wrt=ins, axes=axes, method=method,
+                         coupling=coupling, polars=polars, decambering=decambering,
+                         max_iter=max_iter, tol=tol, relaxation=relaxation)
     jac = grad_res.jacobian
-    if rtol is None:
-        rtol = RTOL_FLOAT64 if grad_res.precision_gradient == "float64" else RTOL_FLOAT32
-    base_res = vt.analyze(ac.clone(), condition, st.clone())
+    base_res = _production(ac, condition, st)
     prec = str(base_res.details.get("precision", "float64"))
+    if rtol is None:
+        if coupling is None:
+            rtol = RTOL_FLOAT64 if grad_res.precision_gradient == "float64" else RTOL_FLOAT32
+        else:
+            # The V1 adjoint is float64, but the finite differences solve the
+            # coupling in the production precision.
+            rtol = RTOL_FLOAT64 if prec == "float64" else RTOL_V1_FLOAT32
     eps = float(np.finfo(np.float32 if prec == "float32" else np.float64).eps)
     rng = np.random.default_rng(seed)
     details: dict[str, Any] = {}
@@ -440,7 +511,7 @@ def check_gradients(
     def _evaluate(geometry_pert: Any, condition_pert: Any, input_name: str, step: float) -> dict[str, float]:
         # One production solve per evaluation. The topology check uses the
         # lattice of that solve (before, the lattice was built a second time).
-        res = vt.analyze(geometry_pert.clone(), condition_pert, st.clone())
+        res = _production(geometry_pert, condition_pert, st)
         if base_topo is not None:
             pert_lat = res.details.get("lattice")
             pert_topo = shared_hinge_topology(pert_lat)

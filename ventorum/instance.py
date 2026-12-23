@@ -247,6 +247,7 @@ class Ventorum:
         backend: str | None = None,
         progress: bool = False,
         use_symmetry: bool | None = None,
+        hysteresis: bool = False,
     ) -> list[SolverResult]:
         """Execute an angle-of-attack sweep with the shared parallel planner.
 
@@ -264,6 +265,8 @@ class Ventorum:
             Whether to display terminal progress for this instance.
         use_symmetry : bool or None
             Override symmetry plane usage for this sweep.
+        hysteresis : bool
+            Run the nonlinear lifting-line hysteresis sweep. Default False.
 
         Raises
         ------
@@ -308,6 +311,7 @@ class Ventorum:
         from ventorum import _check_sweep_conditions
 
         _check_sweep_conditions(cond, alpha_rad)
+        _check_boolean("hysteresis", hysteresis)
         results = alpha_sweep(
             self.aircraft,
             condition=cond,
@@ -316,6 +320,7 @@ class Ventorum:
             n_jobs=workers,
             backend=b_end,
             progress=progress,
+            hysteresis=bool(hysteresis),
         )
 
         with self._lock:
@@ -660,7 +665,12 @@ def run_parallel_instances(
         run_cases(_execute_instance, instances, None, max_workers)
 
     if tracker:
-        tracker.finish("All instances executed.")
+        failed = [inst for inst in instances if inst.status == "failed"]
+        if failed:
+            details = "; ".join(f"{inst.name}: {inst.error}" for inst in failed)
+            tracker.finish(f"Failed {len(failed)} of {total_instances} instances: {details}")
+        else:
+            tracker.finish("All instances executed.")
 
     return list(instances)
 

@@ -193,6 +193,388 @@ def test_cost_model_ignores_a_bad_profile_entry(monkeypatch):
         assert (gpu.cost_model("linear") is not None) == ok
 
 
+# ----------------------------------------------------------------------------- body work
+def _body_aircraft():
+    """Return a wing + tail + hull aircraft with reference values."""
+    from ventorum.bodies import SlenderBody
+
+    tail = vt.LiftingSurface(name="tail", semi_span=1.7, position=np.array([4., 0., 0.9]),
+                             sections=[vt.WingSection(y_frac=y, chord=0.7) for y in (0, 1)])
+    body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1],
+                       separation_x=4.5)
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(name="wing", semi_span=5.0, position=np.array([0., 0., 0.5])),
+                               tail], bodies=[body], ref_point=[0.5, 0.0, 0.0])
+    ac.compute_reference_values()
+    return ac
+
+
+def test_work_estimate_counts_the_body_ground_work():
+    """The body-ground pairs add to the work estimate; free air and a wing-only case keep it."""
+    from ventorum.gpu import pipeline
+
+    ac = _body_aircraft()
+    fc = vt.FlightCondition(alpha=np.radians(3.0), h=2.5)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=20, n_chord=2)
+    solver = vt.VortexLatticeSolver()
+    lattice = solver.build(ac, st, fc)
+    pairs = pipeline.body_work_estimate(lattice, [fc], "vlm", ac.moment_reference())
+    assert pairs > 0
+    n = lattice.n_panels
+    assert pipeline.work_estimate(lattice, 1, True, pairs) == pytest.approx(2.0 * n * n + pairs)
+    # A batch of two cases counts both.
+    assert pipeline.body_work_estimate(lattice, [fc, fc], "vlm", ac.moment_reference()) == pytest.approx(2 * pairs)
+    # Free air: no image work, so no body work in the decision.
+    free = vt.FlightCondition(alpha=np.radians(3.0))
+    assert pipeline.body_work_estimate(lattice, [free], "vlm", ac.moment_reference()) == 0
+    assert pipeline.work_estimate(lattice, 1, False, 0.0) == float(n * n)
+    # Wing only: no body work.
+    bare = solver.build(vt.Aircraft(surfaces=ac.surfaces, ref_point=ac.ref_point), st, fc)
+    assert pipeline.body_work_estimate(bare, [fc], "vlm", None) == 0
+
+
+def test_body_ground_work_reaches_all_public_device_decisions(monkeypatch):
+    """The body work reaches the device decision of every public ground-effect entry point.
+
+    The explicit ground plane of analyze_ground_effect and of the sweep, and
+    the condition height of vt.analyze, must give the same device decision
+    and body work. Before the fix the explicit-plane entry points passed no
+    body work to the decision.
+    """
+    from ventorum.aero.system import make_ground_plane
+    from ventorum.ground_effect import GroundEffectSweep, analyze_ground_effect
+    from ventorum.gpu import pipeline
+
+    ac = _body_aircraft()
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=2)
+    rp = ac.moment_reference()
+    alpha = np.radians(4.0)
+    cond_h = vt.FlightCondition(V_inf=30.0, alpha=alpha, h=2.5)
+    cond_free = vt.FlightCondition(V_inf=30.0, alpha=alpha)
+    solver = vt.VortexLatticeSolver()
+    lattice = solver.build(ac, st, cond_h)
+    plane = make_ground_plane(lattice, 2.5, alpha, 0.0, 0.0, ref_point=rp, height_ref="ref")
+    pairs = pipeline.body_work_estimate(lattice, [cond_h], "vlm", rp)
+    assert pairs > 0
+    assert pipeline.body_work_estimate(lattice, [cond_free], "vlm", rp, grounds=[plane]) == pairs
+    assert pipeline.body_work_estimate(lattice, [cond_h], "vlm", rp, grounds=[None]) == pairs
+
+    old_dev = gpu.get_device()
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "has_kernels", lambda family: True)
+    monkeypatch.setattr(gpu, "cost_model", lambda family: None)
+    real_use_gpu = gpu.use_gpu
+    calls = []
+
+    def spy(work, family="vlm", n_cases=1, n_panels=None, return_reason=False, *, body_work=0.0):
+        use, reason = real_use_gpu(work, family, n_cases, n_panels, return_reason=True, body_work=body_work)
+        calls.append((use, reason, work, body_work))
+        return (False, "test: the solve stays on the CPU") if return_reason else False
+
+    monkeypatch.setattr(gpu, "use_gpu", spy)
+    try:
+        gpu.set_device("auto")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            vt.analyze(ac, cond_h, st)
+            analyze_ground_effect(ac, 2.5, alpha_deg=4.0, V_inf=30.0, settings=st)
+            GroundEffectSweep(ac, settings=st, backend="serial").run_sweep(
+                heights=[2.5], alphas_deg=[4.0], V_inf=30.0, compute_strike_limit=False, progress=False,
+            )
+    finally:
+        gpu.set_device(old_dev)
+    assert len(calls) == 3
+    assert all(c[3] == pairs for c in calls), calls
+    assert all(c[2] == calls[0][2] for c in calls), calls
+    assert all(c[:2] == calls[0][:2] for c in calls), calls
+    assert "body" in calls[0][1] and f"{pairs} pairs" in calls[0][1]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("method", ["vlm", "linear", "nonlinear"])
+def test_body_gpu_batch_is_one_group(gpu_device, monkeypatch, method):
+    """A body batch with the same map is one GPU group, not arbitrary split groups.
+
+    The surface view of a body lattice was a new temporary object on every
+    call, so the unknown map was new and the group key (the map identity)
+    split the batch.
+    """
+    from ventorum.gpu import pipeline
+    from ventorum.solvers.factory import make_solver
+
+    ac = _body_aircraft()
+    st = vt.SolverSettings(solver_type=method, n_panels=5, n_chord=1, tolerance=1e-11, max_iterations=40)
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=0.05 + 0.02 * k) for k in range(3)]
+    solver = make_solver(method)
+    lattice = solver.build(ac, st, conditions[0], None, ac.moment_reference())
+    sizes = []
+    real = pipeline._solve_group
+
+    def spy(solver_, lattice_, conditions_, *args, **kwargs):
+        sizes.append(len(conditions_))
+        return real(solver_, lattice_, conditions_, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_solve_group", spy)
+    gpu.set_device("gpu")
+    gpu.set_precision("float64")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        results = solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                     ref_point=ac.moment_reference(), continuation=False)
+    assert sizes == [3]
+    assert all(r.details.get("device") == "gpu" for r in results)
+
+
+def _assert_body_batch_matches_single(actual, ref, tol):
+    """Compare a grouped body batch result with the single-case result at round-off *tol*."""
+    assert actual.details.get("device") == "gpu" and ref.details.get("device") == "gpu"
+    assert actual.converged == ref.converged
+    gamma_ref = np.asarray(ref.details["gamma"], dtype=float)
+    np.testing.assert_allclose(actual.details["gamma"], gamma_ref, rtol=0.0,
+                               atol=tol * np.max(np.abs(gamma_ref)))
+    cl_scale = max(abs(float(ref.totals.CL)), 1e-3)
+    for name in ("CL", "CY", "CDi", "CDp", "CD_total", "Cl", "Cm", "Cn", "CDi_nearfield", "e"):
+        a, b = getattr(actual.totals, name), getattr(ref.totals, name)
+        if a is None and b is None:
+            continue
+        assert a is not None and b is not None, name
+        scale = max(abs(float(b)), 1e-3 if name in ("CDi", "CDp", "CD_total") else cl_scale)
+        assert abs(float(a) - float(b)) <= tol * scale, (name, a, b, tol * scale)
+    loads_a, loads_b = actual.details["loads"], ref.details["loads"]
+    for key in ("alpha_eff", "strip_force"):
+        a = getattr(loads_a, key, None)
+        b = getattr(loads_b, key, None)
+        if a is None and b is None:
+            continue
+        assert a is not None and b is not None, key
+        b_arr = np.asarray(b, dtype=float)
+        bound = tol * max(float(np.max(np.abs(b_arr))), 1e-12)
+        assert float(np.max(np.abs(np.asarray(a, dtype=float) - b_arr))) <= bound, key
+    for key in ("force_total_body", "moment_total_geometry_axes"):
+        ea, eb = loads_a.extras or {}, loads_b.extras or {}
+        if key not in ea and key not in eb:
+            continue
+        assert key in ea and key in eb, key
+        b_arr = np.asarray(eb[key], dtype=float)
+        bound = tol * max(float(np.max(np.abs(b_arr))), 1e-12)
+        assert float(np.max(np.abs(np.asarray(ea[key], dtype=float) - b_arr))) <= bound, key
+    bodies_a = actual.details.get("body_loads") or []
+    bodies_b = ref.details.get("body_loads") or []
+    assert len(bodies_a) == len(bodies_b)
+    for ba, bb in zip(bodies_a, bodies_b, strict=True):
+        for key in ("force", "moment"):
+            b_arr = np.asarray(getattr(bb, key), dtype=float)
+            bound = tol * max(float(np.max(np.abs(b_arr))), 1e-12)
+            assert float(np.max(np.abs(np.asarray(getattr(ba, key), dtype=float) - b_arr))) <= bound, key
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("method", ["vlm", "linear", "nonlinear"])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("h", [None, 2.5])
+def test_body_gpu_k2_group_parity_with_single_cases(gpu_device, monkeypatch, method, precision, h):
+    """A grouped K = 2 body GPU batch agrees with the K = 1 solves to round-off.
+
+    The grouping fix makes the two cases of a body batch one GPU group
+    instead of two single-case groups. The batched solve and the single-case
+    solve factor the same matrix with a different summation order, so the
+    results differ by round-off only. The round-off tolerance [-]: the body
+    system has n_u = 10 unknowns and condition estimate kappa =
+    np.linalg.cond(assemble_system_matrix(...)), about 28 to 29 here. A
+    backward-stable solve has relative error up to about n_u * eps * kappa;
+    the panel loads add about n_panels * eps (20 panels, negligible against
+    kappa). With the safety factor 8: tol = 8 * n_u * eps * kappa =
+    5.2e-13 for float64 and 2.8e-4 for float32. The small systems (n_u <=
+    DIRECT64_MAX_N = 512) solve the linear system with the float64 LU
+    (_system64) also in the float32 setting, so the measured float32
+    differences are the same float64 round-off; the float32 bound also
+    covers a float32 batched Newton step of another GPU. Measured
+    differences on the GTX 1660 SUPER (torch): relative to the field
+    maximum strip_force 8.6e-17, componentwise up to 1.3e-13 on a small
+    strip-force component (1.8e-15 N absolute) and 5.4e-15 on a 0.016 N
+    component; gamma 4.2e-16 relative; alpha_eff 3.5e-15 relative;
+    nonzero totals up to 6 ulp (1.1e-15 relative); symmetry zeros up to
+    2.6e-19 absolute.
+    """
+    from ventorum.bodies import SlenderBody
+    from ventorum.gpu import engine, pipeline
+    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.lattice_base import assemble_system_matrix
+
+    wing = vt.LiftingSurface(
+        name="wing", semi_span=5.0, position=np.array([0.0, 0.0, 0.5]),
+        sections=[vt.WingSection(y_frac=y, chord=1.0, airfoil=vt.LinearAirfoil(Cd0=0.008, Cm0=-0.04))
+                  for y in (0, 1)])
+    tail = vt.LiftingSurface(
+        name="tail", semi_span=1.7, position=np.array([4.0, 0.0, 0.9]),
+        sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=vt.LinearAirfoil(Cd0=0.008, Cm0=-0.04))
+                  for y in (0, 1)])
+    body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1],
+                       separation_x=4.5)
+    ac = vt.Aircraft(surfaces=[wing, tail], bodies=[body], ref_point=[0.5, 0.0, 0.0])
+    ac.compute_reference_values()
+    st = vt.SolverSettings(solver_type=method, n_panels=5, n_chord=1, tolerance=1e-11,
+                           max_iterations=40,
+                           wake_alignment="freestream" if h is not None else "body")
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=alpha, h=h) for alpha in (0.05, 0.07)]
+    matrices = [assemble_system_matrix(ac, c, st) for c in conditions]
+    n_unknowns = int(matrices[0].shape[0])
+    assert all(m.shape == (n_unknowns, n_unknowns) for m in matrices)
+    assert n_unknowns <= engine.DIRECT64_MAX_N
+    kappa = max(float(np.linalg.cond(m)) for m in matrices)
+    eps = float(np.finfo(np.float64).eps if precision == "float64" else np.finfo(np.float32).eps)
+    tol = 8.0 * n_unknowns * eps * kappa
+
+    solver = make_solver(method)
+    lattice = solver.build(ac, st, conditions[0], None, ac.moment_reference())
+    sizes = []
+    real = pipeline._solve_group
+
+    def spy(solver_, lattice_, conditions_, *args, **kwargs):
+        sizes.append(len(conditions_))
+        return real(solver_, lattice_, conditions_, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_solve_group", spy)
+    old_backend = gpu.get_kernel_backend()
+    try:
+        gpu.set_kernel_backend("torch")
+        gpu.set_precision(precision)
+        gpu.set_device("gpu")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            single = [solver.solve_batch(lattice, [c], st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                         ref_point=ac.moment_reference(),
+                                         continuation=False)[0] for c in conditions]
+            sizes_single = list(sizes)
+            sizes.clear()
+            paired = solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                        ref_point=ac.moment_reference(),
+                                        continuation=False)
+    finally:
+        gpu.set_kernel_backend(old_backend)
+    assert sizes_single == [1, 1]
+    assert sizes == [2]
+    for got, ref in zip(paired, single, strict=True):
+        _assert_body_batch_matches_single(got, ref, tol)
+
+
+@pytest.mark.gpu
+def test_nonlinear_body_sweep_with_continuation_runs_on_the_gpu(gpu_device, monkeypatch):
+    """A nonlinear body sweep with continuation keeps all cases in one GPU group."""
+    from ventorum.gpu import pipeline
+
+    ac = _body_aircraft()
+    st = vt.SolverSettings(solver_type="nonlinear", n_panels=5, n_chord=1, tolerance=1e-11, max_iterations=40)
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=0.05 + 0.02 * k) for k in range(5)]
+    solver = vt.NonlinearLLTSolver()
+    lattice = solver.build(ac, st, conditions[0], None, ac.moment_reference())
+    sizes = []
+    real = pipeline._solve_group
+
+    def spy(solver_, lattice_, conditions_, *args, **kwargs):
+        sizes.append(len(conditions_))
+        return real(solver_, lattice_, conditions_, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_solve_group", spy)
+    gpu.set_device("gpu")
+    gpu.set_precision("float64")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        results = solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                     ref_point=ac.moment_reference(), continuation=True)
+    assert sizes == [5]
+    assert all(r.details.get("device") == "gpu" for r in results)
+    assert all("solved again on the cpu" not in r.details["dispatch"]["reason"] for r in results)
+
+
+def test_body_sweep_prepares_cases_once(monkeypatch):
+    """A body sweep that decides CPU reuses the cases prepared for the body-work gate."""
+    from ventorum.ground_effect import GroundEffectSweep
+    from ventorum.ground_effect import sweep as sweep_mod
+
+    ac = _body_aircraft()
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=2)
+    old_dev = gpu.get_device()
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "has_kernels", lambda family: True)
+    monkeypatch.setattr(gpu, "cost_model", lambda family: None)
+    calls = []
+    real = sweep_mod._prepare_sweep_cases
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sweep_mod, "_prepare_sweep_cases", spy)
+    try:
+        gpu.set_device("auto")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = GroundEffectSweep(ac, settings=st, backend="serial").run_sweep(
+                heights=[2.5], alphas_deg=[4.0], V_inf=30.0, compute_strike_limit=False, progress=False,
+            )
+    finally:
+        gpu.set_device(old_dev)
+    assert not res.is_strike.any()
+    assert len(calls) == 1
+
+
+def test_body_ground_crossover_without_a_cost_model(monkeypatch):
+    """A body case without a cost model uses the measured panel crossover, not min_work alone."""
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "cost_model", lambda family: None)
+    old = gpu.get_device()
+    try:
+        gpu.set_device("auto")
+        work = gpu.min_work("vlm") * 10.0  # The work rule alone would take the GPU.
+        below = gpu.BODY_GROUND_CROSSOVER - 1
+        use, reason = gpu.use_gpu(work, "vlm", 1, below, return_reason=True, body_work=1.0e5)
+        assert use is False
+        assert "body" in reason and "100000 pairs" in reason and f"crossover {gpu.BODY_GROUND_CROSSOVER}" in reason
+        use, reason = gpu.use_gpu(work, "vlm", 1, gpu.BODY_GROUND_CROSSOVER, return_reason=True, body_work=1.0e5)
+        assert use is True
+        assert "body" in reason
+        # A batch of min_cases keeps the GPU (measured faster).
+        use, reason = gpu.use_gpu(work, "vlm", gpu.min_cases("vlm"), below, return_reason=True, body_work=1.0e5)
+        assert use is True
+        # Without body work the present rule and its text stay.
+        assert gpu.use_gpu(work, "vlm", 1, below, return_reason=True) == (
+            True, f"auto: work {work:.0f} >= min_work {gpu.min_work('vlm'):.0f}")
+    finally:
+        gpu.set_device(old)
+
+
+def test_body_ground_cost_model_adds_the_body_time(monkeypatch):
+    """The cost model path adds the measured body time to both estimates and names it."""
+    model = _model()
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(gpu, "cost_model", lambda family: model)
+    old = gpu.get_device()
+    try:
+        gpu.set_device("auto")
+        # 100 panels, one case: CPU 1 ms, GPU 10 ms. Without a body: the CPU.
+        assert gpu.use_gpu(0.0, "vlm", 1, 100, return_reason=True) == (
+            False, "auto: GPU cost model 10.0 ms >= CPU 1.0 ms; GPU availability not checked")
+        # 400 panels: the GPU wins the lattice (10 ms against 16 ms), but the
+        # body adds more to the GPU estimate, so the CPU wins.
+        b_cpu, b_gpu = gpu._body_seconds(1.0e5)
+        l_cpu, l_gpu = gpu.estimate_time(model, "cpu", 400, 1), gpu.estimate_time(model, "gpu", 400, 1)
+        assert l_gpu < l_cpu
+        use, reason = gpu.use_gpu(0.0, "vlm", 1, 400, return_reason=True, body_work=1.0e5)
+        assert use is False
+        assert reason == (f"auto: GPU cost model {l_gpu * 1e3:.1f} ms + body {b_gpu * 1e3:.1f} ms "
+                          f"(100000 pairs) >= CPU cost model {l_cpu * 1e3:.1f} ms + body {b_cpu * 1e3:.1f} ms; "
+                          "GPU availability not checked")
+        # 1000 panels: CPU 100 ms, GPU 10 ms: the GPU stays with the body.
+        use, reason = gpu.use_gpu(0.0, "vlm", 1, 1000, return_reason=True, body_work=1.0e5)
+        assert use is True
+        assert "body" in reason and "100000 pairs" in reason
+    finally:
+        gpu.set_device(old)
+
+
 # ----------------------------------------------------------------------------- GPU parity
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
@@ -219,6 +601,278 @@ def test_gpu_nonlinear_lifting_line_equals_cpu(gpu_device, precision, tail, h, b
     new = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "gpu", precision, h=h, beta=beta)
     _assert_close(ref, new, max(TOL[precision], 1e-8))
     assert [r.iterations for r in ref] == [r.iterations for r in new] or precision == "float32"
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_gpu_nonlinear_folded_case_axis_equals_cpu(gpu_device, monkeypatch):
+    """With the case stride limit forced, every batched matrix takes the folded (2-D) path.
+
+    The limit is lowered to one byte, so all matrices of the batch are passed
+    as 2-D (K n, n) arrays. The results must equal the CPU results: the fold
+    changes the layout only.
+    """
+    from ventorum.gpu import engine
+
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 1)
+    ac = _aircraft(False, _polar())
+    st = vt.SolverSettings(solver_type="nonlinear", n_panels=20, spacing="cosine", tolerance=1e-9)
+    alphas = np.radians(np.linspace(-2.0, 8.0, 5))
+    ref = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "cpu")
+    new = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "gpu", "float64")
+    _assert_close(ref, new, 1e-8)
+
+
+# ------------------------------------------------------------------ fold decision
+def _unknown_count(solver, ac, st):
+    """Return the number of unknowns of the GPU batch of *solver* for this aircraft and settings."""
+    from ventorum.aero.system import make_unknown_map
+
+    lattice = solver.build(ac, st, vt.FlightCondition(V_inf=25.0))
+    return make_unknown_map(lattice, st.use_symmetry).n
+
+
+def _record_launches(monkeypatch):
+    """Record the kernels that the engine launches, and return the list."""
+    from ventorum.gpu import engine
+
+    launched = []
+    real = engine.launch
+
+    def record(kernel, dim, inputs):
+        launched.append(kernel)
+        return real(kernel, dim, inputs)
+
+    monkeypatch.setattr(engine, "launch", record)
+    return launched
+
+
+def _fold_kernels(k):
+    """Return the ids of the folded kernels of the lattice kernels *k*."""
+    out = set()
+    for ns in (k.fold, getattr(k, "free", k).fold):
+        for name in ("contract", "contract2", "nl_jacobian", "residual", "wake_table", "normal_from_table"):
+            out.add(id(getattr(ns, name)))
+        for name in ("tensors", "normals"):
+            out.update(id(x) for x in getattr(ns, name).values())
+    return out
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("K", [1, 2])
+def test_gpu_fold_decision_uses_one_case_stride(gpu_device, monkeypatch, K):
+    """A batch folds only when the case stride of one case passes the limit.
+
+    The limit is one byte above the case stride of the vec3d velocity tensor,
+    so no array passes it, whatever the number of cases. A rule that
+    multiplies the stride by the number of cases folds at K = 2, which changes
+    the path without need.
+    """
+    from ventorum.gpu import engine
+
+    ac = _aircraft(False, _polar())
+    st = vt.SolverSettings(solver_type="nonlinear", n_panels=20, spacing="cosine", tolerance=1e-9)
+    n = _unknown_count(vt.NonlinearLLTSolver(), ac, st)
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 24 * n * n + 1)
+    launched = _record_launches(monkeypatch)
+    _sweep(vt.NonlinearLLTSolver(), ac, st, np.radians([2.0, 4.0][:K]), "gpu", "float64")
+    assert not (_fold_kernels(engine.kernels("float64")) & {id(x) for x in launched})
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("kind,elem", [("nonlinear", 24), ("linear", 24), ("vlm", 8)])
+@pytest.mark.parametrize("K", [1, 2])
+def test_gpu_call_sites_select_the_folded_kernels(gpu_device, monkeypatch, kind, elem, K):
+    """Each GPU path launches a folded kernel when the stride of one case passes the limit.
+
+    The limit is patched below the case stride of the largest array of the
+    path: the vec3d velocity tensor of the lifting lines (24 bytes per entry)
+    or the float64 matrix of the VLM (8). A call site that keeps the 3-D
+    kernel fails this test, and so does a vec3d call site that passes the
+    scalar element size (8): the limit is above it.
+    """
+    from ventorum.gpu import engine
+
+    solver = {"nonlinear": vt.NonlinearLLTSolver, "linear": vt.LinearLLTSolver,
+              "vlm": vt.VortexLatticeSolver}[kind]()
+    ac = _aircraft(False, _polar())
+    st = vt.SolverSettings(solver_type=kind, n_panels=20, spacing="cosine", tolerance=1e-9)
+    n = _unknown_count(solver, ac, st)
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", (16 if elem == 24 else 4) * n * n)
+    launched = _record_launches(monkeypatch)
+    _sweep(solver, ac, st, np.radians([2.0, 4.0][:K]), "gpu", "float64")
+    k = engine.kernels("float64")
+    namespaces = (k.fold, getattr(k, "free", k).fold)
+    if kind == "nonlinear":
+        wanted = {id(k.fold.nl_jacobian), id(k.fold.contract2)}   # launched only by llt_nonlinear
+    elif kind == "linear":
+        wanted = {id(k.fold.contract)}                            # launched only by llt_linear
+    else:
+        wanted = {id(ns.normals[2]) for ns in namespaces} | {id(ns.wake_table) for ns in namespaces} | {
+            id(ns.normal_from_table) for ns in namespaces}
+    assert wanted & {id(x) for x in launched}
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["linear", "nonlinear", "vlm"])
+def test_gpu_single_case_fold_is_bit_identical(gpu_device, monkeypatch, kind):
+    """With one case, the folded path gives bit-identical results (it changes only the shape)."""
+    from ventorum.gpu import engine
+
+    solver = {"nonlinear": vt.NonlinearLLTSolver, "linear": vt.LinearLLTSolver,
+              "vlm": vt.VortexLatticeSolver}[kind]()
+    ac = _aircraft(False, _polar())
+    st = vt.SolverSettings(solver_type=kind, n_panels=20, n_chord=1 if kind == "vlm" else None,
+                           spacing="cosine", tolerance=1e-9)
+    alphas = np.radians([3.0])
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 2 ** 62)
+    ref = _sweep(solver, ac, st, alphas, "gpu", "float64")
+    monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 1)
+    new = _sweep(solver, ac, st, alphas, "gpu", "float64")
+    for r, s in zip(ref, new):
+        assert np.array_equal(r.details["gamma"], s.details["gamma"])
+        for a, b in zip(r.spanwise, s.spanwise):
+            assert np.array_equal(a.Cl, b.Cl)
+            assert np.array_equal(a.alpha_eff, b.alpha_eff)
+        assert r.totals.CL == s.totals.CL
+        assert r.totals.Cm == s.totals.Cm
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("h", [None, 2.5])
+@pytest.mark.parametrize("n_chord,K,precision,tol", [
+    (4, 4, "float64", 1e-10),
+    (2, 2, "float64", 1e-10),
+    (4, 4, "float32", TOL["float32"]),
+    (2, 2, "float32", TOL["float32"]),
+])
+def test_gpu_folded_vlm_wake_table_matches_the_cpu(gpu_device, monkeypatch, backend, h, n_chord, K,
+                                                    precision, tol):
+    """The folded VLM wake table gives the CPU result for every case of a batch.
+
+    With four chordwise panels the VLM matrix uses the wake table, which has
+    nw rows per case (one per wake group), not n. A folded kernel that offsets
+    case k by k n rows reads and writes the rows of another case: the later
+    cases of a batch then get wrong values (11.6 % in CL was measured) or an
+    illegal memory access. The fold is forced with a small case-stride limit,
+    and four cases make the wrong offset reach past the first case. The K = 2
+    case with two chordwise panels covers n == nw, where an offset error does
+    not show in the row count; both precisions cover the float32 fold.
+    """
+    from ventorum.gpu import engine
+
+    solver = vt.VortexLatticeSolver()
+    ac = _aircraft(False)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=n_chord, spacing="cosine")
+    alphas = np.radians([3.0, 4.0, 5.0, 6.0][:K])
+    ref = _sweep(solver, ac, st, alphas, "cpu", "float64", h=h)
+    old = gpu._kernels
+    gpu.set_kernel_backend(backend)
+    try:
+        monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 1)
+        new = _sweep(solver, ac, st, alphas, "gpu", precision, h=h)
+    finally:
+        gpu.set_kernel_backend(old)
+    assert all(r.details["device"] == "gpu" for r in new)
+    _assert_close(ref, new, tol)
+
+
+def test_fold_cases_folds_a_case_stride_of_exactly_2_31_bytes():
+    """A case stride of 2^31 bytes or more is folded; the largest stride below it is not.
+
+    The Warp kernels fail at a case stride of exactly 2^31 bytes (measured:
+    an illegal memory access; 2^31 - 4096 bytes was correct). A float64
+    matrix with n = 16384 has a case stride of 2^31 bytes and must fold;
+    n = 16383 (2^31 - 262136 bytes) must not. Element sizes 4 and 1 cover
+    the other boundaries.
+    """
+    from ventorum.gpu import engine
+
+    assert engine.MAX_CASE_STRIDE == 2**31 - 1
+    assert engine.fold_cases(16384, 8) is True     # 2^31 bytes (float64)
+    assert engine.fold_cases(16383, 8) is False    # 2^31 - 262136 bytes
+    assert engine.fold_cases(46341, 1) is True     # 2^31 + 4633 bytes
+    assert engine.fold_cases(46340, 1) is False    # 2^31 - 88048 bytes
+    assert engine.fold_cases(23171, 4) is True     # 2^31 + 97316 bytes (float32)
+    assert engine.fold_cases(23170, 4) is False    # 2^31 - 88048 bytes
+    assert engine.fold_cases(16384, 4) is False    # 2^30 bytes
+    assert engine.fold_cases(8192, 8) is False     # 2^29 bytes
+
+
+def test_fold_decision_uses_the_vector_element_size():
+    """The case stride of a vec3d view is n^2 * 24 bytes, not the scalar 8.
+
+    n = 9,462 with 2 cases is the smallest measured size where the case stride
+    passes 2^31 bytes and the 3-D path of the branch gave an illegal memory
+    access. A meta tensor has the real shape and strides without an
+    allocation.
+    """
+    torch = pytest.importorskip("torch")
+    from ventorum.gpu import engine, kernels_torch
+
+    n = 9462
+    Vt = torch.empty((2, n, n, 3), dtype=torch.float64, device="meta")
+    assert Vt.element_size() == 8
+    types = [kernels_torch.TYPES.vec3d]
+    try:
+        import warp as wp
+    except ImportError:
+        pass
+    else:
+        types.append(wp.vec3d)
+    for dtype in types:
+        assert engine.elem_bytes(Vt, dtype) == 24
+        assert engine.fold_cases(n, engine.elem_bytes(Vt, dtype))
+    assert engine.elem_bytes(Vt, kernels_torch.TYPES.float64) == 8
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_gpu_case_stride_above_2_31_gives_correct_values():
+    """A vec3d tensor with a case stride above 2^31 bytes gives correct contractions.
+
+    The smallest size above the limit that fits a 6 GB card: two cases of
+    9,462 rows (4.3 GB). Without the fold, the case stride wrapped: the
+    launch gave an illegal memory access (or wrong values).
+    """
+    torch = pytest.importorskip("torch")
+    warp = pytest.importorskip("warp")
+    from ventorum.gpu import engine
+    from ventorum.gpu.kernels import kernels
+
+    if not gpu.warp_available():
+        pytest.skip("the probe is a Warp kernel")
+    _need_gpu()
+    torch.cuda.empty_cache()
+    free, _ = torch.cuda.mem_get_info()
+    n, K = 9462, 2
+    need = K * n * n * 3 * 8 + 384 * 1024 ** 2
+    if free < need:
+        pytest.skip(f"the probe needs {need / 2**30:.1f} GiB of the GPU; {free / 2**30:.1f} GiB are free")
+    old_backend = gpu.get_kernel_backend()
+    gpu.set_kernel_backend("warp")
+    assert engine.fold_cases(n, 24)
+    k = kernels("float64")
+    dev = "cuda:0"
+    gen = torch.Generator(device=dev).manual_seed(0)
+    Vt = torch.empty((K, n, n, 3), dtype=torch.float64, device=dev).uniform_(-1.0, 1.0, generator=gen)
+    g = torch.empty((K, n), dtype=torch.float64, device=dev).uniform_(-1.0, 1.0, generator=gen)
+    out = torch.zeros((K, n, 3), dtype=torch.float64, device=dev)
+    engine.launch(k.fold.contract, (K, n),
+                  [engine.view_fold(Vt, warp.vec3d, True), engine.view(g, warp.float64),
+                   engine.view(out, warp.vec3d)])
+    warp.synchronize_device(dev)
+    i = n - 1
+    for kk in range(K):
+        ref = Vt[kk, :, i, :].cpu().numpy().T @ g[kk].cpu().numpy()
+        got = out[kk, i].cpu().numpy()
+        assert np.max(np.abs(got - ref)) <= 1e-12 * max(1e-300, np.max(np.abs(ref)))
+    del Vt, g, out
+    torch.cuda.empty_cache()
+    gpu.set_kernel_backend(old_backend)
 
 
 @pytest.mark.gpu
@@ -274,6 +928,233 @@ def test_gpu_nonlinear_lifting_line_past_stall_follows_the_cpu_branch(gpu_device
     b = np.array([r.totals.CL for r in new])
     assert np.max(np.abs(a - b)) <= 1e-5 * np.max(np.abs(a))
     assert [r.converged for r in ref] == [r.converged for r in new]
+
+
+@pytest.mark.gpu
+def test_gpu_nonlinear_fallback_stall_18_deg_is_blockwise_and_equals_cpu(gpu_device, monkeypatch):
+    """The GPU fallback of the stalling polar at 18 deg uses the blockwise CPU solve.
+
+    The wing and the polar are the study case: tapered wing, root chord 2 m,
+    tip chord 1 m, twist -0.05 rad, polar stalling at 12 deg, alpha 18 deg,
+    symmetric, float32 GPU. The GPU hands the case to the CPU. The option
+    ``nonlinear_low_memory=True`` selects the blockwise CPU solve, and a small
+    block size makes the fallback use several blocks.
+    """
+    from ventorum.solvers import core
+    import ventorum.solvers.nonlinear as nonlinear
+
+    a_deg = np.linspace(-12.0, 30.0, 85)
+    a_rad = np.radians(a_deg)
+    a_s = np.radians(12.0)
+    slope = 2.0 * np.pi
+    cl = np.where(a_rad <= a_s, slope * a_rad, slope * a_s - 1.5 * (a_rad - a_s))
+    cd = np.where(a_rad <= a_s, 0.01 + 0.005 * a_rad**2,
+                  0.01 + 0.005 * a_s**2 + 0.4 * (a_rad - a_s))
+    polar = vt.TabulatedAirfoil(name="StallPolar12", alpha=a_rad, Cl_data=cl, Cd_data=cd, Re=1e6)
+    wing = vt.LiftingSurface(
+        name="BenchWing",
+        semi_span=5.0,
+        sections=[vt.WingSection(y_frac=0.0, chord=2.0, x_le=0.0, airfoil=polar),
+                  vt.WingSection(y_frac=1.0, chord=1.0, x_le=0.25, twist=-0.05, airfoil=polar)],
+    )
+    condition = vt.FlightCondition(V_inf=50.0, alpha=np.radians(18.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=32, use_symmetry=True,
+                                 nonlinear_low_memory=True)
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 7)
+    gpu.set_device("cpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ref = vt.analyze(wing, condition=condition, settings=settings)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("llt_velocity_tensors must not be called by the CPU fallback")
+
+    monkeypatch.setattr(core, "llt_velocity_tensors", forbidden)
+    if hasattr(nonlinear, "llt_velocity_tensors"):
+        monkeypatch.setattr(nonlinear, "llt_velocity_tensors", forbidden)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        new = vt.analyze(wing, condition=condition, settings=settings)
+    dispatch = new.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "solved again on the cpu" in dispatch["reason"]
+    np.testing.assert_array_equal(new.details["gamma"], ref.details["gamma"])
+    np.testing.assert_array_equal(new.spanwise[0].alpha_eff, ref.spanwise[0].alpha_eff)
+    assert new.converged == ref.converged
+    assert new.iterations == ref.iterations
+    assert new.residual_history == ref.residual_history
+    for name in ("CL", "CDi", "Cm", "CD_total"):
+        np.testing.assert_allclose(getattr(new.totals, name), getattr(ref.totals, name), rtol=1e-7, atol=1e-9)
+
+
+def _study_fallback_case():
+    """Return the wing and the condition of the study fallback case (stall polar at 18 deg)."""
+    a_rad = np.radians(np.linspace(-12.0, 30.0, 85))
+    a_s = np.radians(12.0)
+    cl = np.where(a_rad <= a_s, 2.0 * np.pi * a_rad, 2.0 * np.pi * a_s - 1.5 * (a_rad - a_s))
+    cd = np.where(a_rad <= a_s, 0.01 + 0.005 * a_rad**2, 0.01 + 0.005 * a_s**2 + 0.4 * (a_rad - a_s))
+    polar = vt.TabulatedAirfoil(name="StallPolar12", alpha=a_rad, Cl_data=cl, Cd_data=cd, Re=1e6)
+    wing = vt.LiftingSurface(
+        name="BenchWing",
+        semi_span=5.0,
+        sections=[vt.WingSection(y_frac=0.0, chord=2.0, x_le=0.0, airfoil=polar),
+                  vt.WingSection(y_frac=1.0, chord=1.0, x_le=0.25, twist=-0.05, airfoil=polar)],
+    )
+    return wing, vt.FlightCondition(V_inf=50.0, alpha=np.radians(18.0))
+
+
+@pytest.mark.gpu
+def test_gpu_nonlinear_fallback_default_option_uses_the_full_velocity_tensor(gpu_device, monkeypatch):
+    """The CPU fallback of the GPU nonlinear solve keeps the full-tensor path by default.
+
+    The blockwise path is an explicit opt-in, so the default option must not
+    build the blockwise influence. The case is the study fallback case,
+    which the GPU hands to the CPU.
+    """
+    from ventorum.solvers import core
+    import ventorum.solvers.nonlinear as nonlinear
+
+    wing, condition = _study_fallback_case()
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=32, use_symmetry=True)
+    assert settings.nonlinear_low_memory is False
+    calls = []
+    real = nonlinear.llt_velocity_tensors
+
+    def recording(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the default path must not build the blockwise influence")
+
+    monkeypatch.setattr(nonlinear, "llt_velocity_tensors", recording)
+    for module in (core, nonlinear):
+        monkeypatch.setattr(module, "_llt_velocity_blocks", forbidden)
+        monkeypatch.setattr(module, "_linear_llt_from_blocks", forbidden)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = vt.analyze(wing, condition=condition, settings=settings)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu"
+    assert "solved again on the cpu" in dispatch["reason"]
+    assert calls, "the default CPU fallback must build the full velocity tensor"
+
+
+def _gpu_host_term_messages(caught) -> list[str]:
+    return [str(w.message) for w in caught if "GPU runtime buffers" in str(w.message)]
+
+
+def _record_gpu_groups(monkeypatch) -> list:
+    """Record the calls of the GPU group solve; return the list of the solver names."""
+    import ventorum.gpu.pipeline as pipeline_module
+
+    seen = []
+    real_group = pipeline_module._solve_group
+
+    def recording_group(*args, **kwargs):
+        seen.append(args[0].name)
+        return real_group(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "_solve_group", recording_group)
+    return seen
+
+
+@pytest.mark.gpu
+def test_gpu_pipeline_host_term_uses_the_low_memory_fallback_case(gpu_device, monkeypatch):
+    """The GPU pipeline passes the option to its host term: the CPU fallback case uses the low count.
+
+    The host limit is one byte below the GPU host term with the low-memory
+    CPU case, so every host-term warning of the solve (the lattice checks
+    and the check of the GPU pipeline) must give the low-memory case. The
+    size (128 unknowns) puts the low-memory estimate below the default one.
+    """
+    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.lattice_base import _unknown_count
+    from ventorum.utils import validation
+
+    wing, condition = _study_fallback_case()
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=128, use_symmetry=True,
+                                 nonlinear_low_memory=True)
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        lattice = make_solver("nonlinear").build(aircraft, settings, condition, None, aircraft.moment_reference())
+    n = _unknown_count(lattice, condition, None, settings)
+    assert n == 128
+    low = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    assert validation.dense_work_bytes(n, "nonlinear") > low
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + low - 1)
+    seen = _record_gpu_groups(monkeypatch)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        vt.analyze(wing, condition=condition, settings=settings)
+    assert seen, "the GPU pipeline must run"
+    messages = _gpu_host_term_messages(caught)
+    assert len(messages) >= 3, messages
+    for message in messages:
+        assert f"plus {low} bytes of one CPU dense case" in message, message
+        assert "nonlinear_low_memory" not in message, message
+
+
+@pytest.mark.gpu
+def test_gpu_body_tail_in_ground_effect_host_term_counts_the_full_tensor(gpu_device, monkeypatch):
+    """A body with a washed tail in ground effect: the GPU host term counts the default CPU case.
+
+    The CPU fallback of such a case builds the full velocity tensor whatever
+    the option, so every host-term check (the lattice checks and the check
+    of the GPU pipeline) uses the default count with the option on, and the
+    warnings do not name the option.
+    """
+    from ventorum.aero.system import ground_plane_from_condition
+    from ventorum.bodies import SlenderBody
+    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.lattice_base import _unknown_count
+    from ventorum.utils import validation
+
+    polar = _polar(stall=True)
+    wing = vt.LiftingSurface(name="wing", semi_span=5.0, position=np.array([0.0, 0.0, 0.5]), n_panels=96,
+                             sections=[vt.WingSection(y_frac=y, chord=1.0, airfoil=polar) for y in (0, 1)])
+    tail = vt.LiftingSurface(name="tail", semi_span=1.7, position=np.array([4.0, 0.0, 0.9]), n_panels=32,
+                             sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=polar) for y in (0, 1)])
+    body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1], separation_x=4.5)
+    aircraft = vt.Aircraft(surfaces=[wing, tail], bodies=[body], ref_point=[0.5, 0.0, 0.0])
+    aircraft.compute_reference_values()
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.5)
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=96, max_iterations=40,
+                                 nonlinear_low_memory=True)
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    solver = make_solver("nonlinear")
+    rp = aircraft.moment_reference()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        lattice = solver.build(aircraft, settings, condition, None, rp)
+    assert lattice.geom_cache["body_model"].tail.any()
+    n = _unknown_count(lattice, condition, ground_plane_from_condition(lattice, condition, rp), settings)
+    default = validation.dense_work_bytes(n, "nonlinear")
+    assert default > validation.dense_work_bytes(n, "nonlinear", low_memory=True)
+    fixed = validation.GPU_HOST_FIXED_BYTES
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: fixed + default - 1)
+    seen = _record_gpu_groups(monkeypatch)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        vt.analyze(aircraft, condition=condition, settings=settings)
+    assert seen, "the GPU pipeline must run"
+    messages = _gpu_host_term_messages(caught)
+    assert len(messages) >= 3, messages
+    for message in messages:
+        assert f"plus {default} bytes of one CPU dense case" in message, message
+        assert "nonlinear_low_memory" not in message, message
 
 
 @pytest.mark.gpu

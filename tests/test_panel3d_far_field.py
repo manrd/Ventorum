@@ -194,7 +194,7 @@ _CL_DRIFT_BOUND = 1e-4
 
 @pytest.mark.parametrize("h", [None, 0.5], ids=["free_air", "ground_h0.5"])
 def test_wing_lift_far_field_matches_exact_coarse(h):
-    """With the default far_ratio, CL agrees with exact integration (16 spanwise panels)."""
+    """With far_ratio = 5, CL agrees with exact integration (16 spanwise panels)."""
     cl_far = _wing_cl(16, h, 5.0)
     cl_exact = _wing_cl(16, h, np.inf)
     assert abs(cl_far / cl_exact - 1.0) < _CL_DRIFT_BOUND
@@ -203,7 +203,7 @@ def test_wing_lift_far_field_matches_exact_coarse(h):
 @pytest.mark.slow
 @pytest.mark.parametrize("h", [None, 0.5], ids=["free_air", "ground_h0.5"])
 def test_wing_lift_far_field_does_not_drift_with_spanwise_refinement(h):
-    """CL with the default far_ratio stays near exact integration from 8 to 64 spanwise panels."""
+    """CL with far_ratio = 5 stays near exact integration from 8 to 64 spanwise panels."""
     for n_span in (8, 16, 32, 64):
         cl_far = _wing_cl(n_span, h, 5.0)
         cl_exact = _wing_cl(n_span, h, np.inf)
@@ -234,7 +234,7 @@ def _rel(a, b) -> float:
     return float(np.max(np.abs(a - np.asarray(b))) / np.max(np.abs(a)))
 
 
-@pytest.mark.parametrize("far_ratio", [1.0, 5.0])
+@pytest.mark.parametrize("far_ratio", [1.0, 5.0, 8.0])
 def test_numba_far_field_parity(far_ratio):
     """The Numba kernels agree with the numpy reference to round-off with many far pairs."""
     kn = pytest.importorskip("ventorum.panel3d.kernels_numba")
@@ -258,6 +258,31 @@ def test_numba_far_field_parity(far_ratio):
                   kn.doublet_pair_matrix_numba(pts, pans, mirror, 1.0, far_ratio=far_ratio)))
     for ref, got in pairs:
         assert _rel(ref, got) < 1e-12
+
+
+@pytest.mark.parametrize("backend", ["numpy", "numba",
+                                    pytest.param("warp", marks=pytest.mark.gpu),
+                                    pytest.param("torch", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("far_ratio", [5.0, 8.0])
+def test_influence_matrices_backend_forwards_the_far_ratio(backend, far_ratio):
+    """The backend selector gives the kernel result at the requested far ratio."""
+    if backend == "numba":
+        kn = pytest.importorskip("ventorum.panel3d.kernels_numba")
+        if not kn.HAVE_NUMBA:
+            pytest.skip("Numba is not installed.")
+    if backend in ("warp", "torch"):
+        _need_kernels(backend)
+    pans, _, pts, _ = _random_panels()
+    ref_b, ref_c = K.influence_matrices(pts, pans, far_ratio=far_ratio)
+    got_b, got_c = K.influence_matrices_backend(pts, pans, backend=backend, far_ratio=far_ratio)
+    if backend in ("warp", "torch"):
+        got_b, got_c = got_b.cpu().numpy(), got_c.cpu().numpy()
+    assert _rel(ref_b, got_b) < 1e-12
+    assert _rel(ref_c, got_c) < 1e-12
+    # The two ratios must give different matrices, so the check above proves
+    # that the selector forwards the ratio and does not use the kernel default.
+    other_b, _ = K.influence_matrices(pts, pans, far_ratio=8.0 if far_ratio == 5.0 else 5.0)
+    assert not np.array_equal(ref_b, other_b)
 
 
 def _need_cuda():
@@ -300,7 +325,7 @@ def _need_kernels(kb: str):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("kb", ["warp", "torch"])
-@pytest.mark.parametrize("far_ratio", [1.0, 5.0])
+@pytest.mark.parametrize("far_ratio", [1.0, 5.0, 8.0])
 def test_warp_far_field_parity(kb: str, far_ratio):
     """The Warp (GPU) kernels agree with the numpy reference to round-off with many far pairs."""
     _, kw = _need_kernels(kb)
@@ -389,3 +414,96 @@ def test_infinite_far_ratio_has_no_far_pair():
     assert not K._far_mask(pts, geom, np.inf).any()
     np.testing.assert_array_equal(K.doublet_potential(pts, pans, far_ratio=np.inf),
                                   K.doublet_potential(pts, pans, far_ratio=1e300))
+
+
+# ---------------------------------------------------------------------------
+# Accuracy rule of the default far-field switch
+# ---------------------------------------------------------------------------
+
+#: Largest relative difference to exact integration allowed of CL, Cm and CDi
+#: with the default far-field switch [-].
+_FAR_ACCURACY_RULE = 2e-3
+
+
+def _wing_coefficients(h: float | None, far_ratio: float | None, ar: int = 8, shape: str = "0012",
+                        n_span: int = 16, n_chord: int = 24, spacing: str = "cosine") -> np.ndarray:
+    """Return (CL, Cm, CDi_trefftz) of a rectangular wing at 4 deg.
+
+    None for *far_ratio* uses the solver default. A ground height *h* in m
+    uses the ground plane of the condition. *ar* is the aspect ratio and
+    *shape* the NACA section of the wing [-]. The spanwise spacing defaults to
+    cosine, as in the card test set.
+    """
+    wing = vt.LiftingSurface(
+        name="w",
+        semi_span=0.5 * ar,
+        sections=[vt.WingSection(y_frac=e, chord=1.0, shape=shape) for e in (0.0, 1.0)],
+    )
+    mesh = mesh_lifting_surface(
+        wing, airfoil(shape).coords, n_chord=n_chord, n_span=n_span, half=True, spacing=spacing)
+    extra = {} if far_ratio is None else {"far_ratio": far_ratio}
+    solver = PanelSolver(mesh, S_ref=float(ar), b_ref=float(ar), c_ref=1.0,
+                         ref_point=np.array([0.25, 0.0, 0.0]), backend="numba", **extra)
+    res = solver.solve(vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=h))
+    return np.array([res.CL, res.Cm, res.CDi_trefftz])
+
+
+@pytest.mark.parametrize("h", [None, 0.2, 0.1], ids=["free_air", "ground_h0.2", "ground_h0.1"])
+def test_default_far_ratio_meets_the_accuracy_rule(h):
+    """The default switch keeps CL, Cm and CDi within 0.2 % of exact integration."""
+    got = _wing_coefficients(h, None)
+    exact = _wing_coefficients(h, np.inf)
+    assert np.all(np.abs(exact) > 1e-4), exact
+    np.testing.assert_allclose(got, exact, rtol=_FAR_ACCURACY_RULE, atol=0.0)
+
+
+def test_default_far_ratio_is_six():
+    """The solver default of the far-field ratio is 6: the accuracy rule needs it.
+
+    The small case of the fast accuracy test stays within the rule at 5 too,
+    so this pin is what fails when the default goes back to 5.
+    """
+    wing = vt.LiftingSurface(
+        name="w", semi_span=4.0,
+        sections=[vt.WingSection(y_frac=e, chord=1.0, shape="0012") for e in (0.0, 1.0)],
+    )
+    mesh = mesh_lifting_surface(wing, airfoil("0012").coords, n_chord=8, n_span=6, half=True)
+    assert PanelSolver(mesh).far_ratio == 6.0
+
+
+#: CL, Cm and CDi of the AR 8 NACA 0012 wing (ns 16, nc 24) with an explicit
+#: far_ratio = 5, stored before the solver default changed. An explicit ratio
+#: must keep its results.
+_STORED_FAR5 = {
+    None: (0.33946884352835793, 0.0012074977078241995, 0.004940011072645598),
+    0.2: (0.43417911367291445, 0.011354939556121367, 0.0018231444116383973),
+}
+
+
+@pytest.mark.parametrize("h", [None, 0.2], ids=["free_air", "ground_h0.2"])
+def test_explicit_far_ratio_five_results_unchanged(h):
+    """An explicit far_ratio = 5 keeps the results it had as the default."""
+    # The stored values were taken with the auto spacing of the mesh builder;
+    # the accuracy tests use cosine. This pin checks the ratio, not the mesh.
+    np.testing.assert_allclose(_wing_coefficients(h, 5.0, spacing="auto"), _STORED_FAR5[h], rtol=1e-9)
+
+
+@pytest.mark.slow
+def test_full_test_set_meets_the_accuracy_rule():
+    """Every mesh of the test set keeps CL, Cm and CDi within 0.2 % of exact integration.
+
+    Test set: AR 4, 8 and 16 rectangular wings, NACA 0012 and 2412, 4 deg,
+    free air and h/c 0.2 and 0.1, ns 20, 40, 80 and 160 with cosine spacing,
+    40 chordwise panels (n_chord=40). It takes tens of minutes.
+    """
+    bad = []
+    for ar in (4, 8, 16):
+        for shape in ("0012", "2412"):
+            for h in (None, 0.2, 0.1):
+                for ns in (20, 40, 80, 160):
+                    got = _wing_coefficients(h, None, ar, shape, ns, 40)
+                    exact = _wing_coefficients(h, np.inf, ar, shape, ns, 40)
+                    rel = np.abs(got / exact - 1.0)
+                    if not np.all(rel < _FAR_ACCURACY_RULE):
+                        bad.append(((ar, shape, h, ns), rel))
+    assert not bad, bad

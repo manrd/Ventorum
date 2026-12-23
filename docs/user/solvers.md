@@ -172,6 +172,112 @@ limit the rating within these ranges. Compare with `solver="vlm"` for
 strong sweep, low aspect ratio or a crank. Prefer the vortex lattice for
 winglets or chordwise loads.
 
+### Low-memory nonlinear solve
+
+The default nonlinear lifting line on the CPU is the fast path: it keeps the
+full velocity tensor and its Newton temporaries. Its memory estimate is 11
+dense matrices, 88 bytes per unknown squared (the velocity tensor of shape
+(n, n, 3) and the Newton arrays, counted from the code). When that host
+memory is too large for the machine, set
+`SolverSettings.nonlinear_low_memory=True`. The single solve, the sweep, the
+batch, the chunked sweep and the CPU fallback of the GPU nonlinear solve then
+evaluate the influence in blocks of target rows (`_LLT_BLOCK_ROWS` in
+`ventorum.solvers.core`) and keep only the Jacobian and its LU copy. One case
+keeps the full velocity tensor whatever the option: a slender body with a
+washed tail in ground effect (`ventorum.bodies.coupling.ground_circulation`
+assembles the surface influence and the image system as one tensor). Its
+memory check uses the default estimate, and its warning does not name the
+option. The experimental relaxed wake (`ventorum.solvers.relaxed_wake`) also
+keeps full tensors; it has its own interface, its memory check counts the
+wake arrays only, and it does not read the option.
+
+The estimate of the option is about 16 bytes per unknown squared (the
+Jacobian and its LU copy, from their array shapes) plus terms that grow
+linearly with the unknown count (one block of the velocity tensor and the
+state arrays); the sum is an upper bound of the peak of one case with the
+compiled kernels (see the memory section of the performance limits page).
+The results are bit-identical to the default results (with the numpy
+reference kernels: equal to round-off), but the path is slower. The default path evaluates the
+kernel once per case and keeps the tensor. The blockwise path evaluates the
+kernel again in each pass over the blocks: one pass for the linear start,
+one for the first state and Jacobian, and in each Newton iteration one for
+the Jacobian (after the first iteration) and one for each batch of up to
+four line-search trials. A solve that converges in one Newton step needs
+three passes. The time grows with the Newton iterations, the line searches
+and the restarts, so a post-stall solve needs many passes. To measure the
+cost on a machine, run `python validation/bench_nonlinear_low_memory.py`.
+Use the option only when the default solve does not fit in host memory. The
+other solvers ignore the option. The warning of the default path above the
+host memory limit names it (the GPU device warning does not, because the
+option does not change the GPU pipeline).
+
+```python
+settings = vt.SolverSettings(solver_type="nonlinear", nonlinear_low_memory=True)
+```
+
+### Multiple solutions near stall
+
+Past the maximum lift the steady equations can have more than one
+solution, and the start state selects the one you get. Two options make
+that explicit: a hysteresis sweep and an asymmetric seed. All are off by
+default, so default results do not change.
+
+```python
+import numpy as np
+import ventorum as vt
+
+# A wing whose section stalls and loses lift.
+deg = np.array([-10., 0., 8., 12., 14., 16., 20., 30.])
+cl = np.array([-0.8, 0.0, 0.9, 1.2, 0.7, 0.6, 0.7, 1.0])
+polar = vt.TabulatedAirfoil(alpha=np.radians(deg), Cl_data=cl, Cd_data=0.01 + 0.02 * cl**2)
+wing = vt.LiftingSurface(semi_span=4.0, sections=[
+    vt.WingSection(y_frac=0.0, chord=1.0, airfoil=polar),
+    vt.WingSection(y_frac=1.0, chord=1.0, airfoil=polar),
+])
+aircraft = vt.Aircraft(surfaces=[wing])
+settings = vt.SolverSettings(solver_type="nonlinear", n_panels=16)
+
+# Both branches of a sweep: the up branch is returned, the down branch is in details.
+results = vt.analyze_sweep(aircraft, np.arange(6.0, 19.0), V_inf=30.0, settings=settings,
+                           hysteresis=True)
+for r in results:
+    h = r.details["hysteresis"]
+    if h["differ"]:
+        print(h["range_deg"], h["differing_deg"])
+        break
+
+# One solve with a left-right start (the seed is a settings field).
+seeded = settings.clone()
+seeded.asymmetric_seed = 0.1
+stalled = vt.analyze(aircraft, alpha_deg=14.0, V_inf=30.0, settings=seeded)
+print(stalled.symmetry_used, stalled.details["asymmetry"])
+
+# V1 coupling: the same schema; the seed is an absolute offset in degrees.
+from ventorum.viscous.alpha_correction import solve_viscous
+conditions = [vt.FlightCondition(V_inf=30.0, alpha=np.radians(a)) for a in (10., 12., 14., 16.)]
+result = solve_viscous(aircraft, conditions, settings, polar, model="llt", hysteresis=True)
+print([r.details["hysteresis"]["differ"] for r in result])
+seeded_v1 = settings.clone()
+seeded_v1.asymmetric_seed = 0.1
+one = solve_viscous(aircraft, conditions[3], seeded_v1, polar, model="llt")
+print(one.details["asymmetry"])
+```
+
+`solve_sweep(..., hysteresis=True)` and `analyze_sweep(..., hysteresis=True)`
+return the up branch as a list in the input order. Each result has
+`details["hysteresis"]` with `branch`, `other` (the other branch's CL,
+CDi or Cd, Cm, convergence and angle), `difference` (signed other minus
+this branch), `differ`, `tolerance`, `range_deg`, `differing_deg`,
+`start` and the full `other_result`. A differing pair lowers the trust
+rating on both branches and adds its note to the trust warnings. A loop
+means the answer depends on the sweep direction. The asymmetric seed is a
+start state, not a physical asymmetry: use it to ask whether an asymmetric
+stall state exists. It selects a root and cannot prove that no asymmetric
+root exists. Its range is [0, 1); it is relative for the nonlinear lifting
+line and an absolute angle in degrees for the V1 coupling. See
+[Multiple solutions, hysteresis and asymmetric seeds](../theory/numerical_lifting_line.md#multiple-solutions-hysteresis-and-asymmetric-seeds)
+and the [2D solver notes](../theory/panel2d_viscous.md#the-hysteresis-option).
+
 ## Old names
 
 | Old name | Canonical name | Status |
@@ -325,12 +431,14 @@ Input validation refuses leading-edge sweep with magnitude at or above
 
 The size checks use the physical memory of the machine as the limit
 (`MAX_DENSE_MATRIX_BYTES = 16 * 1024**3` bytes when the memory is unknown).
-For lattice and panel solvers the limit applies to one dense float64 influence
-matrix. Other solver arrays need additional memory. When the estimate is
-above the limit, Ventorum gives a `RuntimeWarning` and continues the solve
-(owner decision: warn and solve when memory is short). The solve can be
-slow, and the allocation can fail. A failed allocation gives a `MemoryError`
-with the estimate and the memory.
+For lattice and panel solvers the limit applies to the dense work space of
+one solve: the unknown count after symmetry times the dense float64 work
+arrays that the solver holds at its peak (see
+[Work space of one solve](performance_limits.md#work-space-of-one-solve)).
+When the estimate is above the limit, Ventorum gives a `RuntimeWarning` and
+continues the solve (owner decision: warn and solve when memory is short).
+The solve can be slow, and the allocation can fail. A failed allocation gives
+a `MemoryError` with the estimate and the memory.
 
 - The lattice solver checks the sum of the panel counts before it builds
   the mesh. Each surface uses its own spanwise count if given. Otherwise
@@ -375,7 +483,7 @@ reference geometry. It checks the contents of a section file on each read.
 - Ventorum-2D reports surface pressure lift as `Cl` at all heights. Use this field for both terms of a ground-effect increment. `Cl_circulation` gives the separate circulation lift.
 - For viscous sections, check convergence at each angle. Below a chord Reynolds number of 1e5 the solver gives a warning. A trip at the leading edge can prevent convergence. See the [measured range](../theory/ventorum_2d.md#convergence-by-chord-reynolds-number).
 - The 2D viscous section solver (Ventorum-2D) has a known difference against XFOIL 6.99 at Re 1e6 for NACA 0012: more drag at small angles and less lift at 4 to 5 deg than the test limits allow. At Re 3e6 it is inside the limits. The [theory chapter](../theory/panel2d_viscous.md) gives the comparison with XFOIL.
-- Ventorum-2D in float32 (`solve_viscous_batch(..., dtype="float32")`): at the default tolerance 1e-6, only part of the angles converge, because the tolerance is near the float32 round-off of the residual. The converged angles agree with float64 (the parity tests require 1e-4 on Cl and Cm and 1e-3 relative on Cd). Use float64 (the default) for a full polar.
+- Ventorum-2D in float32 (`solve_viscous_batch(..., dtype="float32")`): at the default tolerance 1e-6, only part of the angles converge, because the tolerance is near the float32 round-off of the residual. The converged angles agree with float64 (the parity tests require 1e-4 on Cl and Cm and 1e-3 relative on Cd). At a closed sharp trailing edge a float32 sweep can follow the other solution branch and report no two-solution flag. Use float64 (the default, and the precision of the V1 polars) for a full polar or a closed sharp edge.
 - Thin lifting surfaces, except in the 3D panel method. In the other solvers, thickness enters only through the section polars.
 - Compressibility: only the vortex lattice has a correction (Prandtl-Glauert in the form of Goethert, in free air, with `FlightCondition.mach`). The lifting lines, the Fourier solver and the 3D panel method refuse `mach > 0`.
 - The standard lattice solve omits leading-edge and side-edge vortex lift, wake roll-up and a fuselage. The [experimental relaxed wake](#inspect-an-experimental-relaxed-wake) is a separate steady calculation. Only the vortex-ring solvers model unsteady flow (`dynamic_derivatives`, `time_response`, `indicial_response`, `free_flight`). They use a prescribed wake.

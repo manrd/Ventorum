@@ -155,6 +155,43 @@ def test_panel3d_guide_numbers_match_the_code() -> None:
     assert f"default: {SolverSettings().n_panels})" in text
 
 
+def test_panel3d_guide_states_the_nominal_gap_and_true_skin_distance() -> None:
+    """The gap paragraph calls the threshold a nominal offset and gives the true skin distance."""
+    text = GUIDE_PATH.read_text(encoding="utf-8")
+    section = text.split("* **Joined surfaces.**")[1].split("* **A surface in another")[0]
+    flat = " ".join(section.lower().split())
+    assert "skin gap" not in flat
+    assert "nominal vertical offset" in flat
+    assert "8.75 mm" in flat
+    assert "13.1 mm" in flat
+    assert "true smallest skin-to-skin distance" in flat
+
+
+def test_body_gap_threshold_docs_do_not_name_the_private_constant() -> None:
+    """The public body pages describe the small-gap threshold without its private name."""
+    docs = DOCS_DIR.parent
+    for rel in ("user/how_to_panel3d.md", "theory/panel3d.md", "theory/trust_score.md"):
+        text = (docs / rel).read_text(encoding="utf-8")
+        assert "_PANEL3D_BODY_GAP_RATIO" not in text, rel
+
+
+def test_body_alone_far_field_note_limit_is_documented() -> None:
+    """The pages state that the far-field kernel note applies to lifting-surface results only."""
+    docs = DOCS_DIR.parent
+    for rel in ("user/how_to_panel3d.md", "user/results.md", "theory/panel3d.md"):
+        text = (docs / rel).read_text(encoding="utf-8")
+        assert "body-alone result does not get" in text, rel
+
+
+def test_body_mesh_docs_state_the_checked_fineness_and_the_measured_range() -> None:
+    """The pages state the fineness that the tests check and include the measured range."""
+    docs = DOCS_DIR.parent
+    for rel in ("user/how_to_panel3d.md", "theory/panel3d.md", "theory/trust_score.md"):
+        text = (docs / rel).read_text(encoding="utf-8")
+        assert "fineness 4 to 16" not in text, rel
+        assert "fineness 8" in text, rel
+
+
 def test_chordwise_bias_matches_the_trust_rule() -> None:
     """The two pages give the lift bias of the default mesh in percent."""
     from ventorum.core.trust import PANEL3D_CHORD_BIAS_COEFFICIENTS
@@ -163,3 +200,29 @@ def test_chordwise_bias_matches_the_trust_rule() -> None:
     lo, hi = (c / _DEFAULT_N_CHORD for c in PANEL3D_CHORD_BIAS_COEFFICIENTS)
     for path in (GUIDE_PATH, DOCS_DIR.parent / "theory" / "ventorum_3dp.md"):
         assert f"{lo:.1f} to {hi:.1f} % low" in path.read_text(encoding="utf-8")
+
+
+def _flat_text(text: str) -> str:
+    """Return the text with each run of white space as one space."""
+    return " ".join(text.split())
+
+
+_BODY_RULE_PHRASES = (
+    "until a base-separation model exists",
+    "body_blunt_end",
+    "at most MODERATE",
+    "Allen and Perkins 1951",
+    "body-trust-rules",
+    "Body mesh error",
+    "no base drag and no base lift",
+    "without the cap",
+)
+
+
+def test_body_trust_rule_docs_state_the_owner_rules() -> None:
+    """The pages state the graded mesh, blunt end, ground and incidence rules of bodies."""
+    docs = DOCS_DIR.parent
+    for rel in ("user/how_to_panel3d.md", "theory/panel3d.md", "theory/trust_score.md"):
+        text = _flat_text((docs / rel).read_text(encoding="utf-8"))
+        for phrase in _BODY_RULE_PHRASES:
+            assert phrase in text, (rel, phrase)

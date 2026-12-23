@@ -92,6 +92,12 @@ def main():
         show_progress=True,
     )
     t_parallel = time.perf_counter() - t0
+    failed = [inst for inst in completed if inst.status != "completed"]
+    if failed:
+        for inst in failed:
+            print(f"Failed instance [{inst.name}]: status={inst.status}, error={inst.error}")
+        names = ", ".join(f"{inst.name} ({inst.status})" for inst in failed)
+        raise SystemExit(f"Example 8 stopped: {len(failed)} failed instance(s): {names}")
     total_solves = len(instances) * len(alphas_deg)
 
     print(f"\nExecution Finished in {t_parallel:.2f}s ({total_solves} aerodynamic points, {total_solves / t_parallel:.1f} solves/s)")

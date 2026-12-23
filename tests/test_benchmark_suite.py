@@ -10,6 +10,7 @@ import pytest
 
 import ventorum as vt
 from ventorum.instance import Ventorum, run_parallel_instances
+from validation import benchmark_suite as suite
 from validation.benchmark_suite import (
     benchmark_panel_scaling,
     benchmark_alpha_sweep,
@@ -108,6 +109,50 @@ def test_alpha_sweep_returns_valid_times():
         assert t > 0.0
 
 
+def test_each_default_solver_has_times():
+    """The panel and sweep benchmarks give a time, not nan, for each of their default solvers.
+
+    Regression: the Fourier solver refused the benchmark wing, whose quarter-chord line is swept. The
+    benchmark hid the error, so each Fourier column of the report was nan.
+    """
+    solvers = {"vlm", "linear", "nonlinear", "fourier"}
+    panel = benchmark_panel_scaling(panel_counts=(10, 20), n_repeats=1)
+    assert set(panel["times_ms"]) == solvers
+    for solver, times in panel["times_ms"].items():
+        assert len(times) == 2, solver
+        assert all(np.isfinite(t) and t > 0.0 for t in times), solver
+    assert panel["errors"] == {}
+
+    sweep = benchmark_alpha_sweep(alpha_range=(-2.0, 6.0, 5), n_panels=10, n_repeats=1)
+    assert set(sweep["times_ms"]) == solvers
+    for solver, t in sweep["times_ms"].items():
+        assert np.isfinite(t) and t > 0.0, solver
+    assert sweep["errors"] == {}
+
+
+def test_a_solver_without_times_gives_its_reason(monkeypatch, capsys, tmp_path):
+    """A solver that refuses the benchmark wing gives nan, and the tables and the report give the reason."""
+    create = suite._create_geometry
+    monkeypatch.setattr(suite, "_create_geometry", lambda solver, n_panels: create("vlm", n_panels))
+    panel = benchmark_panel_scaling(panel_counts=(10,), solvers=("linear", "fourier"), n_repeats=1)
+    sweep = benchmark_alpha_sweep(alpha_range=(0.0, 2.0, 2), solvers=("linear", "fourier"), n_panels=10, n_repeats=1)
+    assert np.isfinite(panel["times_ms"]["linear"][0]) and np.isnan(panel["times_ms"]["fourier"][0])
+    assert np.isfinite(sweep["times_ms"]["linear"]) and np.isnan(sweep["times_ms"]["fourier"])
+    for res in (panel, sweep):
+        assert list(res["errors"]) == ["fourier"]
+        assert "ValidityError" in res["errors"]["fourier"] and "quarter-chord line sweeps" in res["errors"]["fourier"]
+
+    suite._print_panel_scaling(panel)
+    assert "fourier: no time (nan). ValidityError" in capsys.readouterr().out
+    suite._print_sweep_benchmark(sweep)
+    assert "fourier: no time (nan). ValidityError" in capsys.readouterr().out
+    report = tmp_path / "report.md"
+    empty = {"panel_counts": [], "times_ms": {"free_air": [], "ground_effect": []}}
+    threads = {k: [] for k in ("workers", "times_ms", "time_per_alpha_ms", "speedup", "efficiency")}
+    suite._write_markdown_report(panel, sweep, empty, {**threads, "cpu_max": 1}, {"records": []}, {"records": []}, report)
+    assert report.read_text(encoding="utf-8").count("fourier: no time (nan). ValidityError") == 2
+
+
 def test_ground_effect_returns_valid_times():
     """Ground effect benchmark returns finite positive times."""
     res = benchmark_ground_effect(panel_counts=(10, 20), n_repeats=1)
@@ -192,6 +237,65 @@ def test_multi_instance_zero_interference():
         assert r["max_discrepancy"] < 1e-12, (
             f"Discrepancy {r['max_discrepancy']:.2e} exceeds 1e-12 tolerance"
         )
+
+
+def test_multi_instance_benchmark_uses_one_device(monkeypatch):
+    """The serial baseline and concurrent runs report the same device and precision."""
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "_device", "auto")
+    res = benchmark_multi_instance(
+        n_cases=2,
+        alphas_per_case=4,
+        n_panels=40,
+        test_configs=[(1, 1), (2, 1)],
+        n_repeats=1,
+    )
+    assert res["device"] == "cpu"
+    assert res["precision"] == "float64"
+    assert gpu.get_device() == "auto"
+    assert len(res["records"]) == 2
+    for r in res["records"]:
+        assert r["serial_device"] == "cpu"
+        assert r["run_device"] == "cpu"
+        assert r["serial_precision"] == "float64"
+        assert r["run_precision"] == "float64"
+        assert r["same_device"] is True
+        assert r["zero_interference_verified"], r["max_discrepancy"]
+        assert r["max_discrepancy"] < 1e-12
+
+
+def test_multi_instance_check_catches_a_patched_result(monkeypatch):
+    """A changed concurrent result fails the check with a nonzero discrepancy."""
+    from ventorum import gpu
+    from ventorum.instance import Ventorum
+
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    real_run = Ventorum.run
+    calls = {"n": 0}
+
+    def patched(self, progress=False):
+        out = real_run(self, progress=progress)
+        calls["n"] += 1
+        if calls["n"] > 2:
+            # The two serial baseline runs come first; change a concurrent one.
+            out[0].totals.CL += 1e-4
+        return out
+
+    monkeypatch.setattr(Ventorum, "run", patched)
+    res = benchmark_multi_instance(
+        n_cases=2,
+        alphas_per_case=3,
+        n_panels=10,
+        test_configs=[(2, 1)],
+        n_repeats=1,
+    )
+    assert res["device"] == "cpu"
+    rec = res["records"][0]
+    assert rec["serial_device"] == "cpu" and rec["run_device"] == "cpu"
+    assert rec["same_device"] is True
+    assert rec["zero_interference_verified"] is False
+    assert rec["max_discrepancy"] > 5e-5
 
 
 def test_multi_instance_detailed_verification():

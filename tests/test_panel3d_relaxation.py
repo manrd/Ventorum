@@ -495,6 +495,73 @@ def test_no_edges_and_invalid_controls():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("kind", ["device", "torch"])
+def test_relaxed_wake_falls_back_to_the_cpu_on_gpu_memory(monkeypatch, kind):
+    """A short device memory or a GPU out-of-memory error retries the relaxed wake on the CPU."""
+    torch = pytest.importorskip("torch")
+    from ventorum import gpu
+    from ventorum.gpu import memory
+    from ventorum.solvers.panel3d import _auto_cpu_backend
+
+    if not torch.cuda.is_available() or not gpu.has_kernels("panel3d"):
+        pytest.skip("CUDA panel kernels are unavailable.")
+    real = PanelSolver._ensure_direct
+
+    def short(self, cfg, parities):
+        if self.backend == "gpu":
+            if kind == "device":
+                raise memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB.")
+        return real(self, cfg, parities)
+
+    monkeypatch.setattr(PanelSolver, "_ensure_direct", short)
+    solver = _solver(backend="gpu", dtype="float64")
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU") as caught:
+        state = solver.solve_relaxed(_condition(), max_iter=1)
+    cpu = _solver(backend=_auto_cpu_backend()[0]).solve_relaxed(_condition(), max_iter=1)
+    np.testing.assert_array_equal(state.result.cp, cpu.result.cp)
+    np.testing.assert_array_equal(state.result.mu, cpu.result.mu)
+    # One note with the device reason of the fallback; a CPU run has none.
+    assert len(state.notes) == 1 and state.notes[0].startswith(memory.NOTE_DEVICE_MEMORY)
+    reason = "gpu: device memory short (" if kind == "device" else "gpu: out of memory ("
+    assert reason in state.notes[0]
+    assert any("falls back to the CPU" in str(w.message) for w in caught)
+    assert cpu.notes == []
+
+
+def test_relaxed_wake_memory_fallback_adds_the_note(monkeypatch):
+    """A device-memory fallback of the relaxed wake adds the note with the device reason (CPU test).
+
+    The relaxed solve of a GPU solver finds the device memory short (it
+    raises, as the GPU device checks do). The solver is a CPU solver marked
+    as a GPU solver, so the test runs without a GPU. The CPU retry gives the
+    note in ``notes`` and the loads of a CPU run, which has no notes.
+    """
+    from ventorum.gpu import memory
+    from ventorum.panel3d import relaxation
+    from ventorum.solvers.panel3d import _auto_cpu_backend
+
+    real = relaxation.solve_relaxed
+
+    def short_on_gpu(solver, *args):
+        if solver.backend == "gpu":
+            raise memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+        return real(solver, *args)
+
+    monkeypatch.setattr(relaxation, "solve_relaxed", short_on_gpu)
+    solver = _solver(backend=_auto_cpu_backend()[0])
+    solver.backend = "gpu"
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        state = solver.solve_relaxed(_condition(), max_iter=1)
+    reason = memory.device_memory_reason(memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0"))
+    assert state.notes == [memory.device_memory_note(reason)]
+    cpu = _solver(backend=_auto_cpu_backend()[0]).solve_relaxed(_condition(), max_iter=1)
+    assert cpu.notes == []
+    np.testing.assert_array_equal(state.result.cp, cpu.result.cp)
+    np.testing.assert_array_equal(state.result.mu, cpu.result.mu)
+
+
+@pytest.mark.gpu
 @pytest.mark.slow
 @pytest.mark.parametrize("dtype,kutta", [("float64", "pressure"), ("float32", "morino")])
 def test_gpu_ground_wake(dtype, kutta):

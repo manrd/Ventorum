@@ -243,6 +243,31 @@ def test_skipped_tests_make_the_gate_incomplete(tmp_path, fake_gpu):
     assert "- SKIPPED [3] tests/test_gpu_pipeline.py:30: no warp" in text
 
 
+def test_the_log_names_the_failed_tests(tmp_path, fake_gpu, monkeypatch):
+    """The log gives each failed test, and the summary line also when a library prints text after it."""
+    mod = _load()
+    name = "tests/test_gpu_memory.py::test_release[float64]"
+    output = (f"F.E\n=== short test summary info ===\nFAILED {name} - assert 1 == 2\nERROR tests/test_x.py::test_y\n"
+              "1 failed, 1 passed, 1 error, 9 deselected in 4.20s (0:00:04)\n=====\n   WARNING from a library\n=====\n")
+
+    def _run(argv, cwd, env, **kwargs):
+        return subprocess.CompletedProcess(argv, 1, stdout=output, stderr="")
+
+    def _runner(step):
+        if step.counts_skips:
+            with monkeypatch.context() as patch:
+                patch.setattr(mod.subprocess, "run", _run)
+                return mod.run_step(step)
+        return _passing(step)
+
+    log = tmp_path / "gpu_gate.md"
+    assert mod.main([str(log)], runner=_runner) == 1
+    text = log.read_text(encoding="utf-8")
+    assert "Failed tests in step 'pytest -m gpu':" in text
+    assert f"- FAILED {name} - assert 1 == 2" in text and "- ERROR tests/test_x.py::test_y" in text
+    assert "| 1 failed, 1 passed, 1 error, 9 deselected in 4.20s (0:00:04) |" in text
+
+
 def test_failure_wins_over_skips(tmp_path, fake_gpu):
     mod = _load()
 

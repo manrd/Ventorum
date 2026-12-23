@@ -231,7 +231,7 @@ def test_flapped_failed_angle_work_stays_in_both_sweep_directions(monkeypatch):
         row.update(converged=True, Cl=0.5, Cd=0.01, Cm=-0.1, iterations=result.iterations)
         return row
 
-    def finish(body, alpha, re, prev, tol, max_iter, kw, *, rules):
+    def finish(body, alpha, re, prev, tol, max_iter, kw, *, rules, cache=None):
         setup = prepare(body, alpha)
         ctl = viscous._AngleWork(alpha, rules)
         result = viscous._solve_one(setup, object(), tol, max_iter, 1.0, ctl=ctl)
@@ -252,3 +252,38 @@ def test_flapped_failed_angle_work_stays_in_both_sweep_directions(monkeypatch):
     np.testing.assert_array_equal(result.newton_iterations, 2 * result.newton_solves)
     np.testing.assert_array_equal(result.linear_solves, 3 * result.newton_solves)
     np.testing.assert_array_equal(result.Cl, [0.5, 0.5, 0.5])
+
+
+def test_flapped_array_result_keeps_the_row_details(monkeypatch):
+    """The array branch of solve_viscous_flapped keeps the details of each row."""
+    shape = airfoil("2412").repanel(n_panels=40)
+
+    def prepare(body, alpha, *args, **kwargs):
+        return SimpleNamespace(n_st=1, sys=SimpleNamespace(alpha=alpha, nodes=shape.coords, wake_nodes=None))
+
+    def newton(*args, **kwargs):
+        return [viscous.vii.NewtonResult(object(), None, True, 2, 0.0, "test solve", 3, "converged")]
+
+    def row_from_result(setup, result, alpha):
+        row = viscous._failed_row(alpha, shape.coords, "test result")
+        row.update(converged=True, Cl=0.5, Cd=0.01, Cm=-0.1, iterations=result.iterations)
+        return row
+
+    def finish(body, alpha, re, prev, tol, max_iter, kw, *, rules, cache=None):
+        setup = prepare(body, alpha)
+        ctl = viscous._AngleWork(alpha, rules)
+        result = viscous._solve_one(setup, object(), tol, max_iter, 1.0, ctl=ctl)
+        row = row_from_result(setup, result, alpha)
+        row.update(ctl.counters())
+        row["converged"] = prev is None
+        row["details"] = {"marker": alpha}
+        return row, (setup, result.state)
+
+    monkeypatch.setattr(viscous, "prepare_case", prepare)
+    monkeypatch.setattr(viscous, "warm_state", lambda *args, **kwargs: object())
+    monkeypatch.setattr(viscous, "finish_angle", finish)
+    monkeypatch.setattr(viscous, "row_from_result", row_from_result)
+    monkeypatch.setattr(viscous.vii, "newton_solve", newton)
+    monkeypatch.setattr(viscous, "restart_false_branches", lambda *args, **kwargs: None)
+    result = viscous.solve_viscous_flapped(shape, [0.0, 4.0, -4.0], 1e6, x_hinge=0.7, deflection_deg=0.0)
+    assert [d["marker"] for d in result.details] == [0.0, 4.0, -4.0]

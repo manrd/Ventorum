@@ -28,11 +28,38 @@
   (`reference_template.md`): coefficients against alpha or CL, static
   derivatives such as Cl_beta, and slopes against CL.
 
+* **Body load in the field of a wing**: `python validation/body_field.py`
+  compares the pitching moment that a wing causes on a slender body in the
+  vortex lattice with a panel model of the closed wing-body junction. The
+  panel values and the geometry of the layouts are in
+  `body_field_panel.json`. For a wing or a tail above the body, the script
+  runs the 3D panel solver. `--cases` prints one row per layout. `--db FOLDER`
+  also compares the aerodynamic centre of measured wing-body cases in the
+  format of `reference_template.md`; the repository has no such case.
+
 * **Speed history**: `python validation/perf_history.py --history PATH`
   appends one timing record per run to a history file outside the
   repository, `--report PATH` prints the trend table, and
   `--compare TREE_A TREE_B` times two source trees side by side,
   alternating (see `docs/design/performance_architecture.md`).
+
+* **Low-memory nonlinear lifting line**:
+  `python validation/bench_nonlinear_low_memory.py` solves an attached case
+  and a post-stall case with the default option and with
+  `SolverSettings.nonlinear_low_memory=True`, and prints the Newton
+  iterations, the kernel passes of the blockwise solve and the wall time of
+  each path. `--no-timing` counts the passes only; `--memory` adds the
+  tracemalloc host peak of each path.
+
+* **Backward error of the V1 state**:
+  `python validation/v1_backward_error.py` measures the two values of the
+  backward-error check of the V1 gradients, on correct reference copies
+  and on copies with a defect made on purpose (see `docs/theory/gradients.md`).
+  `--write` writes the table and the text on the two limits of that page to
+  `docs/_v1_backward_error.inc`. It needs an NVIDIA GPU, because the table
+  has float32 values. The script stops with an error when a limit of the
+  code does not separate the correct states from the defects. `--groups`
+  and `--configs` select a part of the cases.
 
 * **GPU gate**: `python validation/gpu_gate.py <log.md>` runs all GPU
   tests and all examples on an NVIDIA GPU and writes a short Markdown
@@ -40,6 +67,17 @@
   pytest step has a timeout of 3600 s (`--pytest-timeout SECONDS`). A
   skipped GPU test is not a pass: the log lists the skip reasons, ends with
   "GPU gate: INCOMPLETE" and the exit code is 3.
+
+* **GPU memory peaks**: `python validation/gpu_memory_peaks.py` measures the
+  device memory of the GPU lifting-line solves on an NVIDIA GPU. It writes
+  `ventorum/utils/gpu_peak_records.py`, which the device memory check reads,
+  and the tables of `docs/user/performance_limits.md`. Run it again after a
+  change of the device arrays of these solves. The run stops when the section
+  polar tables on the GPU do not have the size that the code counts. The run
+  also measures the device memory of a first solve that the PyTorch allocator
+  does not count. The guide gives this value, and the check does not use it.
+  `--check` measures and compares, and changes no file. The PyTorch rows use
+  the smallest chunk of their pair sums, so they take most of the time.
 
 The references are in `ventorum/reference/analytic.py` (with citations) and
 the loader with the provenance check is in

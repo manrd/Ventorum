@@ -23,7 +23,7 @@ def test_independent_cases_and_sweeps_have_separate_winners(monkeypatch):
     monkeypatch.setattr(tuner, "_measure_batch_threads", lambda *a: (None, {}))
     monkeypatch.setattr(tuner, "_measure_kernel_backend", lambda *a: (None, {}))
     for name in ("_measure_gpu", "_measure_panel3d", "_measure_chunks"):
-        monkeypatch.setattr(tuner, name, lambda *a: ({}, {}))
+        monkeypatch.setattr(tuner, name, lambda *a, **kw: ({}, {}))
     monkeypatch.setattr(tuner, "_gpu_info", lambda: {})
     monkeypatch.setattr(tuner, "_grad_available", lambda: False)
     monkeypatch.setattr(tuner, "_torch_device", lambda: None)

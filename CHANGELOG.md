@@ -10,6 +10,21 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Without a machine profile, the device choice no longer imports PyTorch
+  on a machine that has no CUDA or ROCm driver library: a first solve
+  there takes about 2 s and 100 MiB instead of about 5.5 s and 440 MiB.
+  A machine with a driver, `VENTORUM_DEVICE=gpu` and `set_device("gpu")`
+  keep the PyTorch answer; `VENTORUM_GPU_PROBE=0` turns the check off.
+  Results do not change.
+- A free-air VLM sweep of one angle no longer keeps the induced-velocity
+  tensor of the loads in its kernel cache: at 2000 panels the peak tracked
+  allocation falls from about 285 MiB to about 33 MiB (measuring machine),
+  and the peak working set from about 424 MiB to about 164 MiB. A sweep of
+  more than one angle keeps the tensor. The results of a one-angle sweep
+  change only at round-off: `CDi_nearfield`, `CY` and `Cn` (when they are
+  not zero by symmetry) can change in the last digits, and in some cases
+  `Cl`, `Cm`, `CL` or `e`; the largest measured change is 4.1e-14 relative.
+  `CDi` (Trefftz), the circulation and the spanwise data stay bit-identical.
 - The linear lifting-line batch solves its cases in chunks under a memory
   cap, and it fills the panel velocities per chunk. At 1000 unknowns and
   33 angles its peak allocation falls about four times. The batch caps of
@@ -207,6 +222,11 @@ a minor version can change a public interface.
 
 ### Documentation
 
+- The statement about the float32 results of the GPU comes from a script now
+  (`validation/gpu_float32_difference.py`) and names the cases that it was
+  measured on. It replaces "1e-7 to 1e-6 for small lattices", which was not
+  exact. The other pages, the tuner and the agent tool give the tolerance of
+  the GPU tests and point to the statement in the GPU guide.
 - Explain how to set up the Windows compiler, including Visual Studio 2026 Build Tools.
 - Show how to check both compiled kernel modules in `ventorum.aero` after installation.
 - Document the main-wing root height, the ground-strike check without a bank search, the geometries that the 3D panel method refuses, its body-fixed free-air wake, the first-call compile time and the restart after a re-tune.
@@ -215,9 +235,220 @@ a minor version can change a public interface.
   quiet-machine run, with explicit accuracy and timing limits.
 - The verification report prints a percentage that rounds to zero as
   "+0.000 %" on every platform.
+- The ground-effect page describes the effect of the section thickness near
+  the ground, with its sources. `validation/panel3d_ground_spread.py`
+  compares the ground lift gain of the vortex lattice and of the 3D panel
+  method at three lift coefficients and generates the table of the page. The
+  page also says that the measured lift of a thick wing lies between the two
+  inviscid solvers. The lifting-line page has a table of the lift increment
+  near the ground from `validation/lifting_line_ground.py`.
 
 ### Added
 
+- The adjoint gradients of the V1 viscous coupling (`gradients` with
+  `coupling="v1"`) also cover a vortex lattice with fixed control points
+  (`VLMSettings(fixed_control_points=True)`), for each section lift slope.
+  Their reference copy has the matrix of the coupling on the CPU and on the
+  GPU: the fixed control points without the section slope rows of the
+  inviscid solve. Each V1 gradient call checks that the production state,
+  and its response to one equal correction of all strips, solve the lattice
+  system of this copy (componentwise backward error). Above 1e-6 for a
+  float64 production solve, or 2e-5 for a float32 one, the call raises
+  `GradientScopeError`. The notes of the result give the two values.
+  `validation/v1_backward_error.py` measures them.
+- 3D panel body trust rules, body mesh counts and a small wing-body gap note.
+  `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
+  set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
+  whose loads stay bit-identical. Counts below 4 rings or 16 circumferential
+  panels are refused with `InputError`. The 2000-panel body cap stays, and its
+  refusal message names both settings and gives an example count that fits,
+  never below the minimum. A body-only 3D panel result gets the body mesh
+  resolution rule, the panel validity rule and the closed-body pressure force
+  check (a closed body without a wake has no pressure force in steady
+  potential flow; a blunt base or a sharp edge gives a spurious force; the
+  check measures the force on q times the largest body section area, so it
+  does not depend on `S_ref`, with levels above the corner force of
+  pointed bodies that `validation/panel3d_body_mesh.py --force-table`
+  measures; the check advises the body mesh settings) instead of the wing
+  rules, so its rating does not depend on wing settings that do not change its
+  body mesh. The body mesh rule (`body_resolution`) is graded from the error
+  of the enclosed volume of each body mesh, with a volume factor per body
+  profile that `validation/panel3d_body_mesh.py --volume-table` measures
+  against the Munk moment error; the default spheroid mesh is rated HIGH with
+  a score below 1. A body alone with a blunt end gets a warning (attached
+  potential flow; at a base: no base drag and no base lift, and a real base
+  separates; at a flat nose: a real flow separates at the sharp rim and
+  reattaches on the body side) and the factor `body_blunt_end`, so it is rated
+  LOW or below (an interim rule until a base-separation model exists; a blunt
+  body with a lifting surface is refused, see "Changed"). A body alone in
+  ground effect is at most MODERATE, with a note of the measured ground
+  suction error of the default body mesh. A body at an incidence of 10 deg or
+  more gets a warning (no viscous cross-flow force, Allen and Perkins 1951);
+  from 15 deg the rating is one band lower and from 20 deg also at most LOW
+  (factor `body_incidence`; the band step does not make the score rise with
+  the incidence). A
+  body alone gets no wing sideslip penalty: the incidence rule counts beta, so
+  an axisymmetric body gets the same rating in sideslip as at the same angle
+  of attack. In ground effect the ground proximity rule of a body uses its
+  largest diameter. Every result with bodies adds a potential-flow limits note
+  (no viscous cross-flow lift, Munk moment usually larger than the moment of a
+  real body, blunt base separation, and the spurious force of a blunt base or
+  sharp edge). A wing-body gap below the measured small-gap threshold gets a
+  trust note that the result depends on the mesh at this gap and that the body
+  component loads change most, without a penalty.
+- Optional kernels of the Tenuon library for the CPU and the GPU (extra
+  `tenuon`, experimental): lattice, vortex-ring, adjoint (VJP), 2D panel, 3D
+  panel and body kernels, and the dense LU on the GPU. Tenuon is never a
+  default. A manual selection (`set_kernel_backend("tenuon")`,
+  `ventorum.gpu.set_kernel_backend("tenuon")` or the environment variables
+  `VENTORUM_KERNEL` and `VENTORUM_GPU_KERNELS`) and a choice of the tuner
+  both need a passed parity check against the numpy reference kernels on the
+  machine. The tuner can choose Tenuon for the lattice kernels, the VJP
+  kernels and the CPU kernels of the 3D panel solver; on the GPU only at
+  float64, where its lattice and VJP kernels run. The GPU 3D panel path, the
+  2D panel kernels, the body kernels and every dense LU on the GPU use Tenuon
+  only after a manual selection; a tuned Tenuon choice keeps the LU of
+  PyTorch. A manual selection that cannot run refuses the GPU solves with
+  the reason; `gpu.info()` and the machine tool of the agents then give it in
+  the key `kernels_reason`. Without Tenuon, or with Tenuon not selected, no
+  result changes.
+- The dispatch records name Tenuon where it ran. In a GPU lattice solve,
+  `dense_solve` is `"tenuon"` when Tenuon `DenseLU` solved a system (after a
+  manual selection: the Newton steps of the nonlinear lifting line and large
+  float32 systems), and `"torch"` with a tuned Tenuon choice. In a GPU 3D
+  panel solve, `kernel_backend` is `"tenuon"`, and `solve` is `"tenuon"` or,
+  for float64 systems of 256 rows or more, `"tenuon_mixed"`: a
+  float32 factor with refinement in float64, with the keys
+  `refinement_steps` and `refinement_fallback`. The device note of a GPU
+  panel time march names the Tenuon dense solver. `bodies` is `"tenuon"` when
+  the Tenuon body kernel ran. `GradientResult.partials` names the kernels
+  that computed the partials: a float32 GPU gradient with a Tenuon choice
+  runs the Warp or PyTorch kernels, and a note gives the reason.
+- `Panel2DResult` has a new optional `details` dict field (empty by default).
+  The 2D panel inviscid and viscous results record
+  `details["dispatch"] = {"backend": "tenuon"}` only when numbers of the
+  result come from a 2D panel Tenuon kernel, also when the solve took a
+  matrix from the cache that a Tenuon kernel assembled earlier; other
+  results have no `dispatch` entry. The other result fields do not change.
+- `SolverSettings.nonlinear_low_memory` (default False) is an explicit
+  opt-in for the nonlinear lifting line on the CPU: the single solve, the
+  sweep, the batch, the chunked sweep and the CPU fallback of the GPU
+  nonlinear solve evaluate the velocity-tensor influence in blocks of
+  target rows and keep only the Jacobian and its LU copy (about 16 bytes per
+  unknown squared, against the 88 bytes per unknown squared of the default
+  estimate). The results are bit-identical (with the numpy reference
+  kernels: equal to round-off); the path is slower, because it
+  evaluates the kernel again in each pass over the blocks.
+  `validation/bench_nonlinear_low_memory.py` measures the cost on a machine.
+  The option is validated as a boolean and never chosen automatically; the
+  default path and its results do not change. Its memory estimate adds a
+  block term and a state term from the code, so it is an upper bound of the
+  peak of one case with the compiled kernels. A slender body with a washed tail in ground effect keeps
+  the full tensor, and its memory check uses the default estimate. The
+  memory warning of the default nonlinear estimate names the option on the
+  host warning and on the GPU host-term warning, not on the GPU device
+  warning. The agent tool schema does not accept the option yet.
+- A result note says when a solve ran on the CPU because the GPU had too
+  little memory. It gives the memory estimate, the free memory and the
+  device, or the out-of-memory error. It is in `details["notes"]` and in
+  the trust warnings of a solver result, and in the notes of a time march.
+  The derivatives (static, rate, height, control and dynamic) and the
+  derivative matrix, the gradients of the lattice solvers, the trim, the
+  mesh studies and the numerical error bars have it once in their notes.
+  `RelaxedWakeResult`, the result of `PanelSolver.solve_relaxed`, has the
+  new field `notes` for it. Coefficients, trust scores and ratings do not
+  change.
+- Steady stall hysteresis and asymmetric seeds are options: `hysteresis=True`
+  of `analyze_sweep`, the nonlinear `solve_sweep`, the V1 and 2D viscous
+  solvers and the agent polar tools, and `SolverSettings.asymmetric_seed` in
+  [0, 1) (relative for the nonlinear lifting line, an absolute offset in
+  degrees for the V1 coupling). The three solvers return the up branch in
+  input order with one `details["hysteresis"]` schema (`branch`, `other`,
+  signed `difference`, `differ`, `tolerance`, `range_deg`, `differing_deg`,
+  `start`, `other_result`); the trust rating follows the solver's existing
+  rule for a second root, the note goes into the trust warnings, and one
+  record per root is kept. The down branch uses the selected device and the
+  up branch is a continuation pass in ground effect; the asymmetric seed
+  reports `details["asymmetry"]` and a note. Defaults leave every result
+  bit-identical.
+- Slender bodies in the 3D panel solver under the release rule: a body alone
+  and bodies clear of every lifting surface are solved with the default
+  `mesh_body` mesh merged after the lifting-surface panels, in free air and
+  in ground effect; a wing-body junction is refused by `check_body_support`
+  with a clear message, and two contacting bodies are refused by the mesh
+  builder. The totals include the body pressure loads, `details["component_loads"]`
+  gives the force [N], the moment [N m] and the coefficients of each surface
+  and body, and trust notes report that a body has no wake in the Trefftz
+  induced drag and that body carry-over at a junction is not modelled. A
+  centreline body with a symmetric flow uses the half mesh; other body cases
+  use the full mesh. The body mesh has a cap of 2000 panels, a trust warning
+  above 8000 solved panels and a hard cap of 10000 solved panels; a body mesh
+  below the default counts gets the `body_resolution` trust warning and
+  penalty; the mesh error estimate includes the bodies (with a note, and no
+  study for a body-only case); the exact body ground clearance is checked
+  with `probe_gap`; the GPU backend agrees with the CPU in float32 and
+  float64; and the 3D panel agent tool accepts bodies and counts their panels
+  in the mesh and work estimates. Cases without a body do not change, bit
+  for bit.
+- Slender bodies in ground effect now run on the GPU path of the lattice
+  solvers (the ground image wash and the image loads of the bodies), give
+  adjoint gradients (`gradients`, `gradient_vjp`, `check_gradients`, and
+  the input error bars of the height), and are accepted by the agent
+  tools. Before, the GPU fell back to the CPU, the gradients were refused
+  and the agent tools refused the case although the Python API solved it.
+  The GPU results agree with the CPU to round-off in float64. The
+  automatic device choice counts the body work in ground effect: a body
+  case below 480 panels in float64 stays on the CPU, and the float32 cost
+  model adds the body time of each device. CPU results do not change.
+- `SolverSettings.panel_gust_froude_krylov` (default False) adds the
+  Froude-Krylov force of a uniform gust to the 3D panel time march: the
+  pressure-gradient force rho V dw/dt on the closed mesh of the current
+  pose, with its moment about the reference point (J. N. Newman, Marine
+  Hydrodynamics, 2018, section 4.17). It is about 1.4, 4.2 and 8.8 % of
+  the unsteady lift of a wing of 4, 12 and 24 % thickness at a reduced
+  frequency of 0.5. A non-uniform gust gets no term and a trust note. The
+  agent time-response tools accept the setting. With the setting off,
+  results do not change.
+- The V2 strip boundary layer of the 3D panel method (`solve_viscous`
+  with the strip layers) now works in ground effect (the strip response
+  carries the ground images of the body and wake sources, and the strip
+  wake follows the free stream), with body rates (the rotation onset
+  reaches each strip section), and with several conditions at one height
+  (an alpha or bank sweep). A blunt trailing edge and its base drag are
+  supported on the internal strip path; the public panel mesh closes the
+  trailing edge, so the option is not public yet. Free-air results with
+  a sharp edge and no rates do not change.
+- The V2 strip boundary layer of the 3D panel method accepts the pressure
+  Kutta condition: the trailing-edge pressure equality joins the coupled
+  strip solution, and the outer convergence test includes its residual.
+  The panel source responses of V2 also run on the selected device, with
+  the strip layers, the field assembly and the Kutta Newton on the host
+  in float64; the automatic device choice keeps the CPU because the host
+  strip work dominates. The V2 results with the Morino condition do not
+  change.
+- The 2D coupled viscous solve checks a closed sharp trailing edge for a
+  second converged solution (`check_two_solutions`, default True, on
+  every 2D entry point, the live polar source and the agent airfoil
+  tool). When a second start converges to other loads, the result keeps
+  the primary loads and gets a two-solution rating: UNRELIABLE when the
+  spread is above max(1 % of the value, 0.01) for Cl, 1e-4 for Cd or
+  2e-3 for Cm, else MODERATE with the spread as an uncertainty. The
+  details give both solutions, the work of the check and, for
+  information only, the result of a minimally opened trailing edge. A
+  flagged angle stays in the live polar with its rating, and the V1
+  coupling lowers the trust of the strips that read it and names them in
+  a warning. A polar blend keeps the worst rating of its inputs. Loads of
+  an angle without a flag do not change.
+- `gradients()` gives adjoint gradients of the 3D panel solver for the
+  flight-condition inputs (alpha, beta, V_inf, rho, p, q, r, and h in
+  ground effect) and the outputs CL, CY, CDi (Trefftz), Cl, Cm and Cn, on
+  the CPU and the GPU. The adjoint uses the factors of the production
+  solve; in ground effect the derivative of the system for alpha, beta
+  and h comes from central differences of the float64 assembly with the
+  far-field mask frozen at the base geometry, and a note warns when a
+  panel pair is near its far-field switch. `gradient_vjp`, geometry
+  inputs and the pressure Kutta condition are refused with a clear
+  message. Results of a solve without gradients do not change.
 - Ventorum-2D: a converged viscous result has `details["near_wake"]`: the
   A4 measure of the near-wake source oscillation and of theta and ue, and
   the first ten values of each trace. It is a mesh-review aid only; it does
@@ -398,16 +629,228 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Two-solution check of a closed sharp trailing edge in the 2D viscous
+  solver: the check tries start angles from 1 to 4 deg below the angle, and
+  it compares float32 solves with a larger limit. A check that stops before
+  its last route says so in the reason of the angle and in
+  `details["two_solution_check"]`. The work estimate counts the check. Flags
+  can appear at more angles. The loads of `solve_viscous` do not change.
+- The agent airfoil tool solves a closed sharp trailing edge at the
+  tolerance 1e-6, so that the check runs there. It gives the solution with
+  the higher lift of a flagged pair and names both in its warnings. With
+  `hysteresis=true` it keeps the first pass. The rule is provisional.
+- Below h/c 0.3 (before: only below h/c 0.1), the ground-proximity warning of
+  the vortex lattice says what a real thick section does there. At low lift
+  it gains less lift than the sheet of the lattice, or loses lift (Paulson
+  and Kjelgaard, NASA TP-2068, 1982). The viscous coupling with section polars at
+  the strip height gets its own text: the polars include 2D thickness and
+  viscous effects, and the three-dimensional viscous flow in the gap is not
+  modelled. Loads, trust scores and ratings do not change.
+- The 3D panel solver closes a blunt body end with a radially resolved base
+  disk: rings clustered at the rim, at least 8, half the axial count by
+  default. The former fan of triangles kept the stagnation pressure and gave a
+  false thrust of about q times the base area. The loads of a body with a
+  blunt end change; the loads of a body with pointed ends do not change.
+- A 3D panel configuration of a lifting surface with a blunt body (a body
+  with a flat nose or a base disk) is now refused with `InputError`. Before,
+  the solver accepted it, and a wing over a blunt-base body was rated LOW.
+  Attached potential flow gives no base drag and no base lift at a base and
+  does not separate at the sharp rim of a flat nose, while a real flow
+  separates there, and the blunt end changes the moment of the
+  configuration. The refusal is an interim rule until a separation model of
+  the blunt end exists. Use a pointed or rounded end, or solve the body
+  alone (a blunt body alone is rated LOW or below).
+- The graded body mesh penalty (`body_resolution`, see "Added") also acts
+  on a 3D panel result of a wing with bodies: it enters the sum of the cap
+  penalties, as the former count rule did. With the default body mesh the
+  former rule gave no penalty; the graded rule gives about 0.1 (0.096 to
+  0.111 for a spheroid of fineness 2 to 40). Where the cap sets the score,
+  a wing + body score is therefore lower by up to this value, and a rating
+  near a band limit drops one band. Example: a rectangular wing with a
+  spheroid fuselage in ground effect (12 spanwise and 64 chordwise panels,
+  h 1.6 m) was MODERATE 0.7319 and is MODERATE 0.6890. Where the
+  calibrated error model sets the score (the same case in free air), the
+  score does not change. The loads do not change.
+- V2 strip coupling: one rule for the profile drag with and without body
+  rates. The profile-drag force of each strip acts at its quarter chord along
+  the local onset, and its moment enters `Cl`, `Cm` and `Cn`. Without rates
+  this changes `Cm`, and in sideslip, with dihedral or with a fin also `Cl`,
+  `Cn` and `CDp`; with rates it adds the profile-drag force and moment. The
+  base drag uses the local stream of the strip. A note states that part of
+  the form drag can be counted twice in the moments. The reported section
+  wake follows the wake of the panel solver also with body rates.
+- Trust rule of polars with two converged solutions: an UNRELIABLE flag never
+  gives a higher score or narrower uncertainty bands than a lower flag on the
+  same strips, also with reverse flow at the trailing edge. A blend of two
+  polars keeps the flagged intervals of its inputs and does not widen them.
+- The machine profile has schema 5; profiles of schema 2, 3 and 4 still
+  load. The tuner times the GPU kernel backends separately for float32 and
+  float64 and stores one choice per precision in
+  `settings.gpu.kernels.<precision>`. It does the same for the GPU kernels
+  of the adjoint gradients (VJP) in
+  `settings.grad_vjp.<size class>.gpu.<precision>`. One name of an older
+  profile applies to both precisions (`tenuon` to float64 only).
+- Every float64 case of the GPU Tenuon parity check has the tolerance 1e-12
+  (it was 1e-11), and the check covers every Tenuon operator of the GPU
+  paths, also the float32 output of every matrix of the 3D panel path
+  (tolerance 2e-7). The GPU check suite has version 2, so a GPU parity record
+  of version 1 is stale.
+- Without an active machine profile, the CPU and GPU Tenuon parity records
+  are stored in `tenuon_parity.json` in the Ventorum configuration folder
+  instead of memory only or a new minimal machine profile. A missing
+  configuration folder is created for this file only (never a machine
+  profile); a folder that cannot be created or refuses new files gives one
+  warning and keeps the record in memory. A failed check is
+  saved and reused until `ventorum-tune` runs again or the file is deleted;
+  the tuner always measures again and replaces the record. A tuner run that
+  saves the profile also removes the file entries that it measured again,
+  so an older file record does not apply again when the profile is ignored
+  or deleted. Results do not change.
+- Every CPU and GPU Tenuon parity record (in the machine profile and in
+  `tenuon_parity.json`) now holds the Ventorum version and the version
+  number of its parity check suite (`CHECK_SUITE_VERSION` in
+  `ventorum.utils.tenuon_parity` and in `ventorum.gpu.tenuon_parity`; it is
+  raised when a check changes). A Ventorum update or a changed check suite
+  makes saved ok and failed records stale, and records without these keys
+  (from an older Ventorum) are stale too: the next Tenuon selection runs
+  the parity check again, and a tuned `tenuon` entry needs a new
+  `ventorum-tune` run or one manual Tenuon selection that passes the check.
+  Results do not change.
+- With `VENTORUM_DISABLE_AUTOTUNE=1`, a manual GPU Tenuon selection no
+  longer reads the GPU parity record of an existing machine profile file.
+  As for the CPU record and as the environment variable page says, the
+  profile is ignored: the GPU record comes from and goes to
+  `tenuon_parity.json`. The first GPU selection with autotuning disabled
+  thus runs the GPU parity check once (about 10 s) when the file has no
+  matching record.
+- The last Tenuon parity check of a process decides in that process, for the
+  CPU and for the GPU kernels. Before, a matching record of the machine
+  profile came before a newer record in memory: when the profile could not
+  be written, a failed new check did not stop Tenuon, and a passed one did
+  not clear a failed record. A write of one record no longer loses a newer
+  record of the other backend.
+- `ventorum.gpu.check_tenuon_parity(families=...)` with some families only
+  no longer replaces a complete parity record when it passes. Before, the
+  incomplete record counted as failed and refused Tenuon. A partial check
+  that fails is recorded and stops Tenuon.
+- The GPU Tenuon parity check runs on the GPU of the lattice pipelines
+  (`cuda:0`), and its record names this GPU, also when another CUDA device is
+  current in PyTorch. Before, it ran on the current device. A check on
+  another device (`device="cuda:1"`) gives a report and no record. The
+  report has the new key `device`.
+- The Tenuon parity records also hold the date of the check (UTC, key
+  `date`). A refusal from a saved failed record now gives this date, says
+  that no new check ran, names the place of the record (the file, the
+  machine profile or the memory of the process) and tells how to check
+  again.
+- The matrix caches of the 2D panel solver and of the viscous coupling now
+  use the kernel backend that computed an entry as a key. Before, a solve
+  with the default kernels after a Tenuon solve of the same section in the
+  same process could take the Tenuon matrix. It now gives the default
+  numbers bit for bit, and a repeated Tenuon solve gives the numbers of a
+  new Tenuon computation. Default results without a Tenuon selection in the
+  process do not change.
+- With the CPU Tenuon kernels selected, a viscous 2D solve in ground effect
+  changes at round-off: the coupling now assembles its matrix with the
+  Tenuon kernels. Before, it took from the cache the matrix that the
+  zero-lift probe had assembled with the default kernels.
+- The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
+  or on CUDA, and a float32 caller of `newton_solve`) now stops at a
+  tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,
+  above the measured converged float32 residual of the test workloads),
+  and the result reason states the floor when it applies. A smaller
+  requested tolerance made the convergence of a float32 case depend on
+  the host CPU arithmetic. More float32 cases converge (62 workload
+  cases: 45 instead of 33 on the CPU and 47 instead of 40 on CUDA, none
+  lost), and the loads of cases that converged before change by at most
+  3e-7 in Cl. Float64 results do not change.
+- The memory warning of a solve uses the dense work space that the solver
+  really builds, on the unknown count after the symmetry fold: about 2,
+  4, 11 and 4 float64 n-by-n matrices for `vlm`, `linear`, `nonlinear`
+  and `panel3d`, and 7 per case for the linear batch path (see the user
+  guide, "Work space of one solve"). The
+  early check before the lattice exists uses the smallest work space that
+  the geometry allows, so a symmetric case no longer gets a warning at
+  half the memory it needs, and the nonlinear solver gets its warning
+  before its real peak. A nonlinear sweep builds its velocity tensors in
+  chunks under the batch cap: at 256 angles of 1000 strips the peak falls
+  from about 6 GB to about 0.5 GB. Results do not change.
+- The 3D panel time march gives the expected error of Cm_alpha_dot at the
+  chordwise panel count in use (from a chord refinement study: about 30 %
+  at 8 panels, 10 % at 24, below 3 % from 48) instead of a qualitative
+  note, below 48 chordwise panels. Loads and trust scores do not change.
+- The GPU path of the lattice and lifting-line solvers compares its memory
+  estimate with the free device memory before it allocates. When the memory
+  is too short, the path releases the cached GPU data and tries once more.
+  Then the CPU solves the case with one warning, and the dispatch record
+  gives the reason. A case that cannot fit also without the cached data goes
+  to the CPU at once. A forced GPU follows the same rule. Before, only an
+  out-of-memory error of the GPU started this fallback. The results are
+  those of a CPU solve.
+- The device memory estimate of the GPU lifting line comes from measured
+  device peaks with a margin of 5 % (`validation/gpu_memory_peaks.py`). It
+  has a value for each solver, precision, kernel backend and kind of section
+  points. It counts the data that stay on the GPU between two solves, the
+  section polar tables, and each case that a batch holds together. A large
+  sweep that does not fit goes to the CPU as a whole, and its results say
+  so. The estimates of the CPU solves do not change.
+- The tuner adds the one-time PyTorch import to the time of the PyTorch LU
+  of the 3D panel solver when the import has no other use: on a machine
+  without a GPU driver and in a `--no-gpu` run. It measures the import in a
+  new process and records it in the profile. PyTorch then wins only when it
+  saves more time than its import costs.
 - A case that needs more memory than the machine has is no longer refused.
   The dense-matrix and Fourier set-up guards, the relaxed-wake array check
   and the new one-case check of the lattice and lifting-line sweeps give a
   `RuntimeWarning` with the memory estimate and the limit, and the solve
   continues (it can be slow because memory is short). If the allocation
   itself fails, the `MemoryError` names the estimate and the memory.
+- The default far-field ratio of the 3D panel solver is 6 (it was 5). On
+  the 72-case accuracy set (AR 4, 8, 16; NACA 0012 and 2412; free air and
+  h/c 0.2, 0.1; 20 to 160 spanwise panels) the largest difference against
+  exact integration is 0.03 % in CL and CDi and 0.09 % in Cm (ratio 5:
+  0.07 % and 0.27 %). The assembly takes 1.04 to 1.14 times as long. The
+  trust notes state the measured agreement. `far_ratio` stays a public
+  setting, and `far_ratio=inf` gives exact integration.
 - The experimental relaxed wake of the lattice solvers now reports `converged=False`, with a warning, when the peak face leakage is above 25 % of the flight speed (`FACE_LEAKAGE_LIMIT`). The wake geometry and loads do not change. The study numbers in the relaxed-wake documentation now come from `validation/document_numbers.py`, and the documentation states the low-clearance limit.
 - The separation trust penalty of the experimental strip boundary-layer coupling applies only to separation that does not reattach before the trailing edge; closed laminar bubbles give a note.
 - Define `__all__` on `ventorum`, `ventorum.solvers` and `ventorum.agent` and export the documented top-level names; keep generated Cython C sources in source distributions while omitting them from binary wheels; document the CPU-only PyTorch wheel installation route.
 - Tests for the moment of thin cambered wings in the 3D panel method, and the envelope numbers of the 3D panel theory page generated by the document number script.
+- The vortex lattice and both numerical lifting lines add the load of each
+  slender body in the field of the lifting surfaces. Before, a body had the
+  moment of the isolated body only, without the upwash ahead of the wing,
+  the downwash behind it and the pressure field of the wing. The model has
+  two terms (added-mass momentum and buoyancy) and no fitted constant; the
+  covered part of a wing goes around the body on its skin
+  (`docs/theory/bodies.md`). A surface that crosses a body changes only
+  `Cm`: the lift, the side force, the drag, the span loads, the circulation
+  and the lateral moments keep every bit. A surface that clears a body, such
+  as a T-tail, also gives the body a force along the lift direction, so `CL`
+  changes too. This is also true if the surface is on a fin or a pylon that
+  passes through the body.
+  The neutral point, the trim, the ground sweeps and all derivatives of `Cm`
+  of an aircraft with bodies change. The load is always on and has no
+  setting. `details["body_induced_loads"]` has one record per body, and the
+  agent tools give it as `body_induced_loads`; `body_loads` keeps its
+  content. Single, sweep and batch solves, the GPU path, ground effect (with
+  the images of all vortices) and the gradients with the flight inputs
+  include the load. The gradients with the surface nodes refuse `Cm`, also
+  `CL` if a surface clears a body, and also `Cl` in wind axes with sideslip;
+  the other outputs keep their node gradients. New trust notes give the
+  range of the comparison with a panel model
+  (`validation/body_field.py`); the score does not change. Aircraft without
+  bodies, bodies alone and the 3D panel solver keep their results.
+- The isolated loads of a slender body in the lattice solvers and in
+  `isolated_loads` use the finite-length factor `k2 - k1` at the fineness of
+  the body for every profile. Before, only `profile="spheroid"` had this
+  factor, and the linear profile used the slender limit (factor one). The
+  moment of a closed body with the linear profile, and also the force of a
+  body with an open end or a separation station, are multiplied by the
+  factor: 0.778 at fineness 4, 0.872 at 6, 0.915 at 8 and 0.940 at 10. The
+  3D panel method confirms the factor for closed round bodies that are not
+  spheroids (table in `docs/theory/bodies.md`). The GPU path and the
+  gradients follow. Bodies with `profile="spheroid"`, the body wash, the
+  ground image terms and the 3D panel solver do not change.
 - Hinge moments of controls on surfaces clear of a slender body, such as a T-tail elevator, include the body wash, as the solve does.
 - The document number check builds the yaw span table from one panel setup per mesh, and the README benchmark uses quarter-chord points in its classical lifting-line cases, as the verification does.
 - The 2D viscous Newton iteration reuses evaluated closure terms and needs about half the Python calls per polar, with bit-identical results.
@@ -538,6 +981,110 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- `ventorum-tune` runs also while a manual Tenuon selection is refused (the
+  setting or `VENTORUM_KERNEL=tenuon` or `VENTORUM_GPU_KERNELS=tenuon`, with
+  Tenuon absent or after a failed parity check). Before, the tuner stopped
+  with the refusal, whose text sends the user to the tuner. A manual Tenuon
+  selection does not apply during a tuner run. The kernel settings, the GPU
+  precision and the device are the same after the run as before it, also
+  after an error. With `VENTORUM_DEVICE=gpu` on a machine without a usable
+  GPU, the tuner no longer loses its profile at the end of the run.
+- On Windows, a process no longer misses the machine profile when another
+  process replaces the file in the same moment (a tuner run, or the write of
+  a Tenuon parity record). Windows refuses the read for a few milliseconds.
+  The process then used the built-in defaults until its end. The reader now
+  tries again for less than 0.1 s. The reader of `tenuon_parity.json` does the
+  same.
+- The first use of the CPU and GPU Tenuon kernels from parallel threads no
+  longer refuses one of them. While another thread imported PyTorch, the
+  capability probe of the CPU kernels could fail for the life of the process,
+  and a CPU solve on Tenuon could stop with an `AttributeError`. The Tenuon
+  calls now wait for the import, and threads share one probe. A Tenuon parity
+  check uses the numpy reference kernels in its own thread only. Before, it
+  set numpy for the whole process: a CPU solve of another thread ran on the
+  slower numpy kernels during a check, and numpy could stay selected after
+  it.
+- Ventorum-2D: a case setup outside a solver
+  (`ventorum.panel2d.viscous.prepare_case`) no longer changes the last bits
+  of a later free-air solve of the same section in the same process. The
+  setup factorized the inviscid matrix with all BLAS threads and left the
+  factors in the cache that the solvers use, and the solvers factorize on
+  one thread. The factorization of this cache now always uses one BLAS
+  thread. The results of the solvers do not change.
+- `validation/benchmark_suite.py` measures the Fourier solver again. The
+  solver refused the benchmark wing, whose quarter-chord line is swept, and
+  the script hid the error behind nan in each Fourier column. The Fourier
+  solver now gets a wing with the same chords and an unswept quarter-chord
+  line, and a solver that gives no time gets a line with its error.
+- The record and compare modes of `validation/perf_history.py` say that
+  `ventorum` cannot be imported when neither the tree under test nor the
+  Python installation has the package. Before, the child process stopped
+  with a traceback before it reached its import check.
+- The V1 viscous coupling of a vortex lattice with fixed control points no
+  longer refuses a wing airfoil table with a falling lift curve. The
+  coupling takes the lift law from the section polar, not from the section
+  lift slope of the wing airfoil. The loads still computed the section slope
+  rows of the inviscid solve, which need a positive slope, and did not use
+  them. The change applies to the solve on the CPU and on the GPU, to the
+  hinge moments of its result and to its adjoint gradients. The inviscid solve
+  uses the rows and still refuses such a table. All other results are
+  bit-identical.
+- The adjoint gradients of the 3D panel solver on a half mesh give the
+  right lateral derivatives where the perturbed production solve needs
+  the full mesh: beta in ground effect, and the roll and yaw rates p and
+  r with a reference point off the symmetry plane, in free air and in
+  ground effect. Before, a beta step turned the two wake halves as a
+  mirror pair instead of to one side (on a wing and tail at h 0.7 m,
+  dCY/dbeta was 58 % too large and dCL/dbeta was 0.125 instead of zero),
+  and the rate onsets about an off-plane point lost their symmetric part
+  (on the same wing and tail in free air with the reference point at
+  y 0.2 m, dCL/dp was +1.1e-4 instead of -3.2e-2). The adjoint now takes
+  the residual derivative of these inputs from the full-mesh assembly and
+  keeps the half-mesh factors. The other derivatives do not change
+  (bit-identical).
+- With `panel_gust_froude_krylov=True` the 3D panel time march applies
+  the Froude-Krylov term to uniform gusts only: a spatially varying gust
+  field skips the term and gives the trust note. Before, a convected
+  sharp-edged gust got a spurious term when the backward difference of
+  the gust rate held the front (+103 N, 20 % of the lift, then -34 N on a
+  wing with the pivot at x = 3 m), and when the front crossed every body
+  sample inside one long time step (+5.7 N, then -2.9 N). The march now
+  checks the samples at every time level of the difference and inside
+  the steps between them. Uniform gusts keep their values (bit-identical).
+- The ground effect note of the lifting lines said that they under-predict
+  the lift increment compared with the vortex lattice. The measurement shows
+  that the linear solver agrees with the lattice and that the nonlinear
+  solver gives a larger increment. The note now gives the measured
+  difference of each solver. It also says that a lifting line keeps the
+  section lift at the quarter chord. Use the vortex lattice for the pitching
+  moment near the ground. Only the text changes.
+- The inviscid 2D solve checks the LU factors of its influence matrix
+  for an invalid pivot before a factor is cached or used (free air and
+  ground), and gives an error that names the matrix. A GPU
+  out-of-memory error of the PyTorch solve keeps its type, so the memory
+  fallback of the solvers sees it.
+- Large GPU lattice and lifting-line solves no longer fail with "an
+  illegal memory access" or give wrong values: Warp stores the byte
+  stride of an array dimension as a 32-bit integer, and one case of the
+  velocity tensor (n x n vectors of three float64) passes 2^31 bytes at
+  about 9,461 unknowns (13,378 in float32). Such matrices are now passed
+  to the kernels in two-dimensional form, also when the stride is exactly
+  2^31 bytes (a float64 matrix of 16,384 unknowns). Results below the limit
+  do not change.
+- When the PyTorch build has no kernel for the compute capability of the
+  GPU, Ventorum names the capability and the architecture list of the
+  build and solves on the CPU (`auto`), or `set_device("gpu")` raises a
+  clear error.
+- NVIDIA Warp is used only when its build can run on the GPU. The CUDA 13
+  build of PyPI needs sm_75 or higher, so on a Pascal or Volta GPU (below
+  sm_75) the Warp kernels are now unavailable, with a reason that names the
+  GPU, the Warp build and the CUDA 12 wheel to install; the GPU pipelines
+  use the PyTorch kernels, and the tuner skips Warp and still saves a
+  profile. On a GPU where Warp runs, the choice and the results do not
+  change.
+- The tuner measures the CPU LU of the 3D panel solver also on a machine
+  without a usable GPU and in a `--no-gpu` run, and writes the `cpu_lu`
+  choice to the machine profile. Before, that step was skipped.
 - Ventorum-2D: a closed sharp NACA 4412 at 200 panels (2 deg, Re 1e6) now
   converges. The first estimate of the angle probe kept a state with a
   negative edge velocity behind the wake join after its six relaxed
