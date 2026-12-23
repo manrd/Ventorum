@@ -717,6 +717,11 @@ a minor version can change a public interface.
   no longer replaces a complete parity record when it passes. Before, the
   incomplete record counted as failed and refused Tenuon. A partial check
   that fails is recorded and stops Tenuon.
+- The GPU Tenuon parity check runs on the GPU of the lattice pipelines
+  (`cuda:0`), and its record names this GPU, also when another CUDA device is
+  current in PyTorch. Before, it ran on the current device. A check on
+  another device (`device="cuda:1"`) gives a report and no record. The
+  report has the new key `device`.
 - The Tenuon parity records also hold the date of the check (UTC, key
   `date`). A refusal from a saved failed record now gives this date, says
   that no new check ran, names the place of the record (the file, the

@@ -125,6 +125,30 @@ def _missing_api(ops) -> list[str]:
     return missing
 
 
+def lattice_device():
+    """Return the CUDA device of the lattice pipelines (:data:`ventorum.gpu.engine.DEVICE`) as a torch device.
+
+    The parity check runs on this device, and its GPU name is a key of the
+    parity record. With more than one GPU it can differ from the current
+    CUDA device of PyTorch.
+    """
+    import torch
+
+    from ventorum.gpu import engine
+
+    return torch.device(engine.DEVICE)
+
+
+def device_name(device) -> str | None:
+    """Return the GPU name of the CUDA *device*, or None when PyTorch cannot give it."""
+    try:
+        import torch
+
+        return str(torch.cuda.get_device_name(device))
+    except Exception:  # noqa: BLE001 - no device name
+        return None
+
+
 def _probe() -> tuple[bool, str | None, dict]:
     """Probe Tenuon once; return (available, reason, metadata)."""
     from ventorum import gpu
@@ -174,12 +198,7 @@ def _probe() -> tuple[bool, str | None, dict]:
             "rocsolver_compiled": rocsolver_compiled,
         },
     }
-    try:
-        import torch
-
-        meta["gpu"] = str(torch.cuda.get_device_name(0))
-    except Exception:  # noqa: BLE001 - no device name
-        meta["gpu"] = None
+    meta["gpu"] = device_name(lattice_device())
     parsed = _parse_version(version)
     if parsed is None or parsed < TENUON_MIN or parsed >= TENUON_MAX:
         return False, (f"Tenuon version {version!r} is outside the supported range "
@@ -227,7 +246,10 @@ def tenuon_available() -> tuple[bool, str | None]:
 
 
 def tenuon_metadata() -> dict:
-    """Return the capability data of the probe (version, backends, compiled flags, GPU, capabilities)."""
+    """Return the capability data of the probe (version, backends, compiled flags, GPU, capabilities).
+
+    ``"gpu"`` is the name of the GPU of the lattice pipelines (see :func:`lattice_device`).
+    """
     tenuon_available()
     return dict(_tenuon_meta)
 

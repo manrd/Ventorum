@@ -1563,6 +1563,78 @@ def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monke
     assert vortex._kernel_backend == "auto"
 
 
+@pytest.fixture
+def two_gpus(profile_env, monkeypatch):
+    """Pretend that the machine has two GPUs and that the second one is the current CUDA device.
+
+    The list ``used`` gets the device of each family of a parity check and of its memory question.
+    """
+    import torch
+
+    from ventorum.gpu import tenuon_parity
+
+    names = {"cuda:0": "First GPU", "cuda:1": "Second GPU"}
+    used = []
+
+    def memory(device=None):
+        used.append(str(device))
+        return 4 * 1024 ** 3, 8 * 1024 ** 3
+
+    def family(*args):
+        used.append(str(args[-1]))
+        return {"ok": True, "worst": {}, "cases": {}}, []
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", memory)
+    monkeypatch.setattr(torch.cuda, "get_device_name",
+                        lambda device=None: names[f"cuda:{device}" if isinstance(device, int) else str(device or "cuda:1")])
+    for name in tenuon_parity.FAMILIES:
+        monkeypatch.setattr(tenuon_parity, f"_check_{name}", family)
+    monkeypatch.setattr(ts, "_tenuon_status", None)
+    monkeypatch.setattr(ts, "_tenuon_meta", {})
+    return used
+
+
+def test_the_parity_check_runs_on_the_gpu_of_the_lattice(two_gpus, monkeypatch):
+    """With another current CUDA device, the check, the key of the record and the lattice kernels use one device."""
+    from ventorum.gpu import engine
+
+    assert engine.DEVICE == "cuda:0" and ts.tenuon_metadata()["gpu"] == "First GPU"
+    gpu.set_kernel_backend("tenuon")
+    assert two_gpus and set(two_gpus) == {"cuda:0"}
+    record = gpu._tenuon_record()
+    assert record["parity"] == "ok" and record["gpu"] == "First GPU"
+    # The device of the lattice pipelines is the source: another one needs its own check.
+    two_gpus.clear()
+    monkeypatch.setattr(engine, "DEVICE", "cuda:1")
+    monkeypatch.setattr(ts, "_tenuon_status", None)
+    assert ts.tenuon_metadata()["gpu"] == "Second GPU"
+    assert gpu._tenuon_record_state()[0] in ("missing", "stale")
+    gpu.set_kernel_backend("tenuon")
+    assert set(two_gpus) == {"cuda:1"} and gpu._tenuon_record()["gpu"] == "Second GPU"
+
+
+@pytest.mark.parametrize("device", ["cuda:1", "cuda", "device"])
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_parity_check_on_another_gpu_is_no_record_of_the_lattice(two_gpus, monkeypatch, device, saved):
+    """The report of a check on the second GPU names that GPU; the record of the lattice GPU stays as it is."""
+    import torch
+
+    if saved:
+        gpu.check_tenuon_parity()
+    old = gpu._tenuon_record_state()
+    two_gpus.clear()
+    # "cuda" is the current device, here the second GPU.
+    report = gpu.check_tenuon_parity(device=torch.device("cuda", 1) if device == "device" else device)
+    assert set(two_gpus) == {"cuda:1"}
+    assert report["ok"] is True and (report["device"], report["gpu"]) == ("cuda:1", "Second GPU")
+    assert gpu._tenuon_record_state() == old and old[0] == ("ok" if saved else "missing")
+    # The device of the lattice by its name is recorded.
+    report = gpu.check_tenuon_parity(device="cuda:0")
+    assert (report["device"], report["gpu"]) == ("cuda:0", "First GPU")
+    assert gpu._tenuon_record_state()[0] == "ok"
+
+
 @pytest.mark.parametrize("module,note,reset,consume", [
     ("ventorum.gpu.bodies", "_note_tenuon_line_run", "reset_tenuon_line_run", "consume_tenuon_line_run"),
     ("ventorum.bodies.aerodynamics", "_note_tenuon_run", "reset_tenuon_run", "consume_tenuon_run"),

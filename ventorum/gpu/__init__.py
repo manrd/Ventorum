@@ -743,8 +743,11 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
         None checks all families. A partial check that passes is not
         recorded: a complete record stays as it is. A partial check that
         fails is recorded, and Tenuon stops.
-    device : str or None, optional
-        PyTorch device of the cases. None uses the current CUDA device.
+    device : str, torch.device or None, optional
+        PyTorch device of the cases. None uses the GPU of the lattice
+        pipelines (``"cuda:0"``), also when another CUDA device is current.
+        A check on another GPU is not recorded: the record belongs to the
+        GPU of the lattice pipelines, and its name is a key of the record.
     record : bool, optional
         If True (default), write the parity record to ``settings.gpu.tenuon``
         of the active machine profile, or to ``tenuon_parity.json`` in the
@@ -754,7 +757,8 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
     -------
     dict
         The parity report (``ok``, ``worst``, ``errors``, ``tolerances``,
-        ``version``, ``gpu``, ``capabilities`` and the case details).
+        ``version``, ``device``, ``gpu``, ``capabilities`` and the case
+        details).
     """
     from ventorum.gpu import tenuon_parity
 

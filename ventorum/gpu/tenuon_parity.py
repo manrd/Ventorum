@@ -598,8 +598,9 @@ def check_tenuon_parity(families=None, device=None) -> dict:
     families : sequence of str or None, optional
         Kernel families to check (subset of :data:`FAMILIES`); None checks
         all families.
-    device : str or None, optional
-        PyTorch device of the cases. None uses the current CUDA device.
+    device : str, torch.device or None, optional
+        PyTorch device of the cases. None uses the GPU of the lattice
+        pipelines (``"cuda:0"``), also when another CUDA device is current.
 
     Returns
     -------
@@ -607,8 +608,9 @@ def check_tenuon_parity(families=None, device=None) -> dict:
         Report with ``ok`` (all cases pass), ``worst`` (largest error per
         family), ``families`` (per-case errors and tolerances), ``errors``
         (failed cases with their measured errors), ``tolerances``,
-        ``version``, ``gpu``, ``capabilities``, ``ventorum_version``,
-        ``check_suite``, ``date`` (UTC, ISO 8601) and ``seconds``.
+        ``version``, ``device`` and ``gpu`` (the device of the cases and its
+        GPU name), ``capabilities``, ``ventorum_version``, ``check_suite``,
+        ``date`` (UTC, ISO 8601) and ``seconds``.
 
     Raises
     ------
@@ -625,7 +627,10 @@ def check_tenuon_parity(families=None, device=None) -> dict:
         raise RuntimeError(f"Tenuon is not available: {reason}")
     import torch
 
-    if device is None:
+    # The operators get tensors of this device while the current CUDA device
+    # stays as it is, as in the lattice pipelines.
+    device = tenuon_support.lattice_device() if device is None else torch.device(device)
+    if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
     free, _total = torch.cuda.mem_get_info(device)
     if free < 0.5 * 1024 ** 3:
@@ -674,7 +679,8 @@ def check_tenuon_parity(families=None, device=None) -> dict:
         "ok": ok,
         "parity": "ok" if ok else "failed",
         "version": meta.get("version"),
-        "gpu": meta.get("gpu"),
+        "device": str(device),
+        "gpu": tenuon_support.device_name(device),
         "capabilities": meta.get("capabilities"),
         "ventorum_version": store.ventorum_version(),
         "check_suite": CHECK_SUITE_VERSION,
@@ -788,13 +794,19 @@ def record_tenuon_parity(report: dict) -> dict:
     A partial check (some families only) that passes says nothing about the
     other families. It is not stored: a complete record stays as it is, and
     without one the next selection runs every family. A partial check that
-    fails is a failed check: it is stored and stops Tenuon.
+    fails is a failed check: it is stored and stops Tenuon. A check on
+    another GPU than the one of the lattice pipelines (``report["device"]``)
+    is not stored either: the record says whether these pipelines may use
+    Tenuon.
     """
+    from ventorum.gpu import tenuon_support
     from ventorum.hardware import profile as prof
     from ventorum.utils import tenuon_parity_store as store
 
     record = parity_record(report)
     if report.get("ok") and record["parity"] != "ok":
+        return record
+    if report.get("device") not in (None, str(tenuon_support.lattice_device())):
         return record
     entry = _store_entry(record)
     if prof.active_profile() is None:
