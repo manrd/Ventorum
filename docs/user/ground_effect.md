@@ -146,6 +146,12 @@ free-air polar, the wing model gives the ground effect alone. For the equations
 and the measured lift increments, see
 [Section of the lifting line in ground effect](../theory/viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect).
 
+Use a polar of a ground height only with a coupling. When the sections of a wing
+have such a polar (for example from `PolarTable.at(..., h_over_c=...)`), the
+nonlinear lifting line counts the 2D ground effect twice and gives no warning.
+The vortex lattice and the linear lifting line have the same error, because they
+take the lift slope from the polar.
+
 ### Rating of a thick wing at low lift
 
 The trust score has a rule for this case. It applies to the vortex lattice and

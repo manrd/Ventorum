@@ -246,6 +246,9 @@ a minor version can change a public interface.
   the measured lift coefficients at which the section thickness changes the
   lift by 5 %. `validation/thick_wing_ground.py` measures them with the vortex
   lattice and the 3D panel method.
+- The ground-effect page says that a section polar of a ground height needs a
+  viscous coupling. Without a coupling, the numerical lifting lines and the
+  vortex lattice count the 2D ground effect twice.
 
 ### Added
 
