@@ -368,6 +368,13 @@ of the section plane yet. The two solvers therefore do not agree in sideslip. Fo
 in sideslip, use the vortex lattice, or the nonlinear solver with a linear section for the
 lift.
 
+In free air without sideslip, the relation is not always nearer to the vortex lattice than
+that of Phillips and Snyder. On a flat wing with little or no sweep, one vortex per chord
+gives a small lift deficit. The error of the former relation partly hid it at a high angle
+of attack, so the lift of such a wing is now a little further from the lattice. On a wing
+with a large sweep, the lift is nearer. The check `former` of `validation/nonlinear_line_speed.py` measures the
+change of the lift.
+
 ## References
 
 - W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's classic lifting-line theory", *Journal of Aircraft* 37(4), 2000, pp. 662-670.

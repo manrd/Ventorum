@@ -703,7 +703,10 @@ a minor version can change a public interface.
   gives the tables. The results of this solver change:
   - In free air without sideslip, CL and CDi change a little. The change
     increases with the angle of attack, the sweep and the camber. It is larger
-    on a swept wing with dihedral.
+    on a swept wing with dihedral. On a wing with a large sweep, CL is nearer
+    to that of the vortex lattice. On a flat wing with little or no sweep at a
+    high angle of attack, CL is a little further from it: the former error
+    partly hid the lift deficit of one vortex per chord.
   - In sideslip, the lift changes, and the rolling moment of a swept wing
     changes strongly.
   - Near the ground, the lift increment is smaller. The Irodov margin of a wing
