@@ -356,11 +356,11 @@ def test_the_report_lists_each_trust_note_of_a_case_once(tmp_path, runner):
     assert max(expected.values()) == 6 and min(expected.values()) < 6
     lines = _trust_notes(runner.build_report(tmp_path, [case], [], [], "vlm")[0])
     assert len(lines) == len(expected)
-    for note, count in expected.items():
-        (line,) = [ln for ln in lines if ln.startswith(f"- {note}")]
-        assert line.endswith(f"({count} of 6 solves)")
+    # The order is the one of the solves. A value of round-off size in a note depends on the machine.
+    for line, (note, count) in zip(lines, expected.items()):
         first = next(n for res in solves for n in res.totals.trust.warnings if n.startswith(note))
-        assert line == f"- {first} ({count} of 6 solves)"
+        assert line.endswith(f"({count} of 6 solves)")
+        assert runner.NUMBER.sub("#", line) == runner.NUMBER.sub("#", f"- {first} ({count} of 6 solves)")
 
 
 def test_the_trust_notes_keep_the_order_of_the_solver(runner):
