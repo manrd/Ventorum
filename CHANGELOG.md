@@ -816,6 +816,14 @@ a minor version can change a public interface.
   UNRELIABLE (new factor `short_polar_table`). A new note names these strips,
   says that the induced drag and the total drag are not usable, and says to
   extend the table past the zero-lift angle.
+- The two-variable mode of the V1 coupling (`decambering="two_variable"`) has
+  the same limit. A final state with a turn of 90 deg or more on a strip is
+  reported as not converged. The turn is the largest change of angle on the
+  chord: the absolute `delta` plus one half of the absolute `delta2`. Before,
+  such a state had a note only and `converged=True`. The exception for a polar
+  table that is too short, its note and its UNRELIABLE rating also apply. The
+  iteration does not change, and a state below 90 deg on all strips is
+  bit-identical.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a

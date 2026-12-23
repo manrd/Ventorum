@@ -398,7 +398,10 @@ occurs mainly when strips read outside the polar table past stall. The
 note of such a state gives the largest correction and the number of
 strips. Do not use the loads. The state is not a branch and does not start
 the next angle of a sweep. The rule applies to the default and the
-fixed-lift modes of all three models. See the [limit of the
+fixed-lift modes of all three models. It also applies to the two-variable
+mode of the vortex lattice. There, the correction is the largest turn on the
+chord: the absolute `delta` plus one half of the absolute `delta2`. See the
+[limit of the
 correction](../theory/viscous_alpha_correction.md#limit-of-the-correction).
 
 An attached wing with a table that starts above the angles of the tip
