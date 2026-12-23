@@ -611,6 +611,17 @@ _PANEL3D_JUNCTION_WAKE_NOTE = (
     "induced drag of the configuration includes the width of the body with the strength of the root strip. The "
     "cross flow of the body loads this wake, so CD_pressure converges to a value below CDi."
 )
+#: The first note above a ground plane, and the note on the height derivatives [-].
+_PANEL3D_JUNCTION_GROUND_WAKE_NOTE = (
+    "The wake of the wing root lies along the body side to the tail and leaves the tail parallel to the ground. The "
+    "Trefftz induced drag of the configuration includes the width of the body with the strength of the root strip. "
+    "When the ground is parallel to the free stream, this wake has no drag and CD_pressure converges to CDi."
+)
+_PANEL3D_JUNCTION_HEIGHT_NOTE = (
+    "The moment of the body changes with the height. The height derivative of Cm and the height centre of a wing on a "
+    "body converge more slowly with the mesh than the lift and the neutral point: near the ground, compare them on two "
+    "meshes."
+)
 _PANEL3D_JUNCTION_LIFT_NOTE = (
     "The wing and the body are one closed surface, so the lift that each one induces on the other is part of the "
     "solution. The slender-body factors of NACA Report 1307 are a lower reference for the lift of a body that "
@@ -629,6 +640,11 @@ _PANEL3D_JUNCTION_LIFT_NOTE = (
 _PANEL3D_JUNCTION_FINENESS = (4.0, 14.0)
 _PANEL3D_JUNCTION_SWEEP_DEG = (-20.0, 45.0)
 _PANEL3D_JUNCTION_ALPHA_DEG = 8.0
+#: The same for a ground plane: smallest clearance of the wing and the body over
+#: the largest chord [-], and largest angle [deg] of an explicit plane to the
+#: free stream. The cases are those of validation/panel3d_wing_body_ground.py.
+_PANEL3D_JUNCTION_CLEARANCE = 0.15
+_PANEL3D_JUNCTION_PLANE_DEG = 8.0
 
 #: Trust note of a wing on a body outside the range of the checks [-]. The
 #: placeholder takes the quantities outside the range.
@@ -2226,23 +2242,30 @@ def panel3d_body_checks(
     return penalties, warnings, recommendations
 
 
-def _panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
+def _panel3d_junction_notes(junction: dict | None, alpha: float, h_over_c: float | None = None) -> list[str]:
     """Return the notes of a 3D panel result with a wing on a body.
 
     Two notes replace the notes of a separate body. A third note names each
     quantity outside the range of the checks (``_PANEL3D_JUNCTION_FINENESS``,
-    ``_PANEL3D_JUNCTION_SWEEP_DEG``, ``_PANEL3D_JUNCTION_ALPHA_DEG``), and a
-    fourth one a root strip that is too narrow for the body panels. No note
-    has a penalty.
+    ``_PANEL3D_JUNCTION_SWEEP_DEG``, ``_PANEL3D_JUNCTION_ALPHA_DEG``, and in
+    ground effect ``_PANEL3D_JUNCTION_CLEARANCE`` and
+    ``_PANEL3D_JUNCTION_PLANE_DEG``), and a fourth one a root strip that is too
+    narrow for the body panels. In ground effect the note on the wake is
+    another one, and there is a note on the height derivatives. No note has a
+    penalty.
 
     Parameters
     ----------
     junction : dict or None
         Entry ``junction`` of the mesh statistics: ``fineness`` [-],
-        ``sweep_deg`` (smallest and largest value [deg]) and
-        ``root_strip_ratio`` [-]. None gives no notes.
+        ``sweep_deg`` (smallest and largest value [deg]),
+        ``root_strip_ratio`` [-], and in ground effect ``wake_angle_deg``, the
+        angle [deg] from the wake to the free stream. None gives no notes.
     alpha : float
         Angle of attack [rad].
+    h_over_c : float or None, optional
+        Smallest clearance of the wing and the body over the largest chord [-].
+        None is free air.
 
     Returns
     -------
@@ -2253,7 +2276,10 @@ def _panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
         return []
     from ventorum.panel3d.junction import JUNCTION_ROOT_STRIP_LIMIT
 
-    notes = [_PANEL3D_JUNCTION_WAKE_NOTE, _PANEL3D_JUNCTION_LIFT_NOTE]
+    if h_over_c is None:
+        notes = [_PANEL3D_JUNCTION_WAKE_NOTE, _PANEL3D_JUNCTION_LIFT_NOTE]
+    else:
+        notes = [_PANEL3D_JUNCTION_GROUND_WAKE_NOTE, _PANEL3D_JUNCTION_LIFT_NOTE, _PANEL3D_JUNCTION_HEIGHT_NOTE]
     parts = []
     low, high = _PANEL3D_JUNCTION_FINENESS
     fineness = float(junction["fineness"])
@@ -2267,6 +2293,12 @@ def _panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
     angle = math.degrees(float(alpha))
     if abs(angle) > _PANEL3D_JUNCTION_ALPHA_DEG + 1e-6:
         parts.append(f"angle of attack {angle:.3g} deg (checked up to {_PANEL3D_JUNCTION_ALPHA_DEG:g} deg)")
+    if h_over_c is not None and float(h_over_c) < _PANEL3D_JUNCTION_CLEARANCE * (1.0 - 1e-9):
+        parts.append(f"smallest clearance {float(h_over_c):.3g} chords (checked from {_PANEL3D_JUNCTION_CLEARANCE:g})")
+    tilt = abs(float(junction.get("wake_angle_deg", 0.0)))
+    if tilt > _PANEL3D_JUNCTION_PLANE_DEG + 1e-6:
+        parts.append(f"ground plane at {tilt:.3g} deg to the free stream (checked up to "
+                     f"{_PANEL3D_JUNCTION_PLANE_DEG:g} deg)")
     if parts:
         notes.append(_PANEL3D_JUNCTION_RANGE_NOTE.format(parts="; ".join(parts)))
     ratio = float(junction["root_strip_ratio"])
@@ -2482,8 +2514,10 @@ def panel3d_mesh_checks(
         levels.append(level)
     elif CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
         near, wake_text = float(CD_nearfield), ""
-        wake_drag = ((mesh_stats or {}).get("junction") or {}).get("CD_wake")
-        if wake_drag is not None:
+        load = (mesh_stats or {}).get("junction") or {}
+        wake_drag = load.get("CD_wake")
+        # A wake along the free stream (ground effect) has no drag to name.
+        if wake_drag is not None and (wake_drag != 0.0 or load.get("CZ_wake") is not None):
             near += float(wake_drag)
             wake_text = f", with {float(wake_drag):+.4f} for the load on the wake along the body"
         drag_diff = abs(near - float(CDi))

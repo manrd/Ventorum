@@ -429,9 +429,9 @@ def _junction_refusal(analysis: str):
 
     return ValidityError(
         f"{analysis} is not checked for a wing-body junction in the 3D panel method (a mesh with the wake of the "
-        "wing root along the body), so this case is refused. Use the steady inviscid solve in free air without "
-        "sideslip, body rates and deflected controls, use the vortex lattice (solver_type='vlm'), or move the "
-        "surface away from the body."
+        "wing root along the body), so this case is refused. Use the steady inviscid solve in free air or above level "
+        "ground, without bank, sideslip, body rates and deflected controls, use the vortex lattice "
+        "(solver_type='vlm'), or move the surface away from the body."
     )
 
 

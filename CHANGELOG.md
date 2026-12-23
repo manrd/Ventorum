@@ -658,13 +658,19 @@ a minor version can change a public interface.
   root wake follows the side of the body to its tail and then runs along the free
   stream, as the other strips. Bank, sideslip, body rates and a plane that is not
   below the aircraft are refused, and a body or a wing that touches the ground
-  gives advice. `vt.analyze` still refuses ground effect for a wing on a body:
-  `validation/panel3d_wing_body_ground.py` measures the loads, and the height
-  centre changes too much between two mesh levels for the smallest body near the
-  ground. Results in free air and results of wings and bodies alone do not change.
+  gives advice. Results in free air and results of wings and bodies alone do not
+  change.
+- `vt.analyze` with the 3D panel solver solves one mid wing on one body of
+  revolution above level ground, with the shapes that it accepts in free air. The
+  clearance ratio and the thick-wing rule of the trust score use the smallest
+  clearance of the wing and the body. The result has trust notes on the wake, on
+  the height derivatives and on the range of the checks. The agent tools accept the
+  height. `validation/panel3d_wing_body_ground.py` measures the loads: all checks are
+  inside their limits except the change of the height centre with the mesh, for a
+  small body near the ground.
 - `vt.analyze` with the 3D panel solver solves one mid wing that crosses one
   body of revolution, up to a body radius of 0.2 of the semi-span
-  (`JUNCTION_RATIO_LIMIT`), in free air without sideslip and body rates. The
+  (`JUNCTION_RATIO_LIMIT`), without sideslip and body rates. The
   result has the loads of the wing and of the body, the strips of the exposed
   wing and its own trust notes, and the drag comparison of the trust score
   includes the load on the wake along the body. Each other contact of a surface
