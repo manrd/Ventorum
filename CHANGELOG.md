@@ -908,6 +908,15 @@ a minor version can change a public interface.
   precision and the device are the same after the run as before it, also
   after an error. With `VENTORUM_DEVICE=gpu` on a machine without a usable
   GPU, the tuner no longer loses its profile at the end of the run.
+- The first use of the CPU and GPU Tenuon kernels from parallel threads no
+  longer refuses one of them. While another thread imported PyTorch, the
+  capability probe of the CPU kernels could fail for the life of the process,
+  and a CPU solve on Tenuon could stop with an `AttributeError`. The Tenuon
+  calls now wait for the import, and threads share one probe. A Tenuon parity
+  check uses the numpy reference kernels in its own thread only. Before, it
+  set numpy for the whole process: a CPU solve of another thread ran on the
+  slower numpy kernels during a check, and numpy could stay selected after
+  it.
 - The V1 viscous coupling of a vortex lattice with fixed control points no
   longer refuses a wing airfoil table with a falling lift curve. The
   coupling takes the lift law from the section polar, not from the section

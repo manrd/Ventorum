@@ -12,6 +12,11 @@ the Ventorum wrappers call, and it runs small smoke calls on the private
 The version string alone never decides availability: builds with the same
 version can differ in their operators and in their CPU or GPU backends.
 
+Each operator of ``tenuon.ops`` reads ``torch.Tensor`` when ``sys.modules`` has
+the name ``torch``. While another thread imports PyTorch (some seconds at its
+first use in a process), the module is there without this name, and every
+operator call would fail. :func:`ops` therefore waits for such an import.
+
 Public API
 ----------
 probe(refresh=False) -> ProbeResult
@@ -27,7 +32,7 @@ require() -> None
 load() -> Any
     Import and return the ``tenuon`` module; raise ``RuntimeError`` if unavailable.
 ops() -> Any
-    Return ``tenuon.ops`` or None.
+    Return the operators of ``tenuon.ops``, safe next to an import of PyTorch, or None.
 core() -> Any
     Return ``tenuon._tenuon`` or None.
 """
@@ -38,6 +43,8 @@ import hashlib
 import importlib
 import inspect
 import json
+import sys
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -155,8 +162,61 @@ class ProbeResult:
     capability_key: str = ""
 
 
+#: One capability probe runs at a time: threads that need the first one share its result.
+_probe_lock = threading.RLock()
 _result: ProbeResult | None = None
 _module: Any = None
+
+
+def _wait_for_torch() -> None:
+    """Wait until an import of PyTorch that another thread started is complete.
+
+    The import system waits here as for every second import of a module. It
+    returns at once when the import is complete.
+    """
+    if sys.modules.get("torch") is None:
+        return
+    try:
+        importlib.import_module("torch")
+    except Exception:  # noqa: BLE001 - the error belongs to the thread that imports PyTorch
+        pass
+
+
+class _OpsBeforeTorch:
+    """The operators of ``tenuon.ops`` for a process that has not imported PyTorch.
+
+    Another thread can start the import of PyTorch between the lookup of an
+    operator and its call. The operator then raises ``AttributeError`` at its
+    start, before it computes (see the module docstring). The call waits for
+    the import and runs again.
+    """
+
+    def __init__(self, module: Any) -> None:
+        self._module = module
+
+    def __getattr__(self, name: str) -> Any:
+        operator = getattr(self._module, name)
+        if not callable(operator):
+            return operator
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return operator(*args, **kwargs)
+            except AttributeError:
+                if sys.modules.get("torch") is None:
+                    raise
+            _wait_for_torch()
+            return operator(*args, **kwargs)
+
+        return call
+
+
+def _safe_ops(module: Any) -> Any:
+    """Return the operators of *module* (``tenuon.ops``) for calls next to an import of PyTorch in another thread."""
+    if sys.modules.get("torch") is None:
+        return _OpsBeforeTorch(module)
+    _wait_for_torch()
+    return module
 
 
 def _import_tenuon() -> Any:
@@ -305,9 +365,18 @@ def probe(refresh: bool = False) -> ProbeResult:
         The capability result. It never raises: an import error or a failed
         smoke call is reported in ``missing`` or ``error``.
     """
-    global _result, _module
     if _result is not None and not refresh:
         return _result
+    with _probe_lock:
+        # Another thread can have run the probe while this thread waited.
+        if _result is not None and not refresh:
+            return _result
+        return _run_probe()
+
+
+def _run_probe() -> ProbeResult:
+    """Run the capability probe and keep its result (the caller holds the lock)."""
+    global _result, _module
     missing: list[str] = []
     error: str | None = None
     version: str | None = None
@@ -348,7 +417,7 @@ def probe(refresh: bool = False) -> ProbeResult:
                 if not callable(fn):
                     missing.append(f"tenuon._tenuon.{name}: missing")
             if not any(m.startswith("tenuon._tenuon.") for m in missing) and ops_mod is not None:
-                failed = _smoke_core(core_mod, ops_mod)
+                failed = _smoke_core(core_mod, _safe_ops(ops_mod))
                 missing.extend(f"tenuon._tenuon.{item}" for item in failed)
     ok = mod is not None and not missing and error is None
     _module = mod if ok else None
@@ -396,11 +465,16 @@ def load() -> Any:
 
 
 def ops() -> Any:
-    """Return ``tenuon.ops``, or None when Tenuon is not available."""
+    """Return the operators of ``tenuon.ops``, or None when Tenuon is not available.
+
+    The calls are safe while another thread imports PyTorch (see the module
+    docstring): they wait for the end of the import. Take the operators again
+    for each kernel call; do not keep them.
+    """
     result = probe()
     if not result.ok or _module is None:
         return None
-    return _module.ops
+    return _safe_ops(_module.ops)
 
 
 def core() -> Any:

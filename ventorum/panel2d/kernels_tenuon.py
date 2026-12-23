@@ -7,6 +7,7 @@ and floating-point accuracy of the NumPy/Numba reference implementations.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 
 import numpy as np
@@ -58,11 +59,14 @@ def is_enabled() -> bool:
     Tenuon is used only after ``set_kernel_backend("tenuon")`` (or the
     environment variable) passed the capability probe and parity gate.
     """
-    if _ENABLED is not None:
-        return bool(_ENABLED) and _tp.available()
+    forced = getattr(_run_state, "enabled", None)
+    if forced is None:
+        forced = _ENABLED
+    if forced is not None:
+        return bool(forced) and _tp.available()
     from ventorum.aero import vortex as _vortex
 
-    if _vortex._kernel_backend != "tenuon":
+    if _vortex._backend_setting() != "tenuon":
         return False
     if not _tp.available():
         return False
@@ -76,6 +80,17 @@ def set_enabled(enabled: bool | None) -> None:
         _ENABLED = None
         return
     _ENABLED = bool(enabled) and _tp.available()
+
+
+@contextlib.contextmanager
+def _enabled_in_this_thread(enabled: bool):
+    """Enable or disable the Tenuon panel2d kernels in the calling thread only (for the parity check)."""
+    old = getattr(_run_state, "enabled", None)
+    _run_state.enabled = bool(enabled)
+    try:
+        yield
+    finally:
+        _run_state.enabled = old
 
 
 def _require_tenuon() -> None:

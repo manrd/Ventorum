@@ -102,7 +102,7 @@ class _PreparedRingCore:
 def _ring_backend(backend: str | None = None) -> str:
     """Return ``"tenuon"``, ``"numba"`` or ``"numpy"`` for the ring kernels.
 
-    When *backend* is None, follow :data:`ventorum.aero.vortex._kernel_backend`:
+    When *backend* is None, follow the setting of :func:`ventorum.aero.vortex.set_kernel_backend`:
     use ``"tenuon"`` when Tenuon is selected (forced kernel backend) and has a
     valid parity record, ``"numpy"`` when numpy is forced, and ``"numba"``
     whenever Numba is available otherwise. Tenuon also runs when an explicit
@@ -125,9 +125,10 @@ def _ring_backend(backend: str | None = None) -> str:
         if key == "numpy":
             return "numpy"
         return "numba" if _nb.HAVE_NUMBA else "numpy"
-    if _vortex._kernel_backend == "tenuon" and _vortex.get_kernel_backend() == "tenuon":
+    setting = _vortex._backend_setting()
+    if setting == "tenuon" and _vortex.get_kernel_backend() == "tenuon":
         return "tenuon"
-    if _vortex._kernel_backend == "numpy":
+    if setting == "numpy":
         return "numpy"
     return "numba" if _nb.HAVE_NUMBA else "numpy"
 

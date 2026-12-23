@@ -588,6 +588,11 @@ def _check_dense(vt, ops, device) -> dict:
 def check_tenuon_parity(families=None, device=None) -> dict:
     """Run the fixed parity cases of Tenuon on the GPU and return the report.
 
+    The numpy reference kernels of the check apply in the calling thread
+    only. The CPU solves of other threads keep their kernels during the
+    check. A solve that needs a Tenuon record that does not exist yet waits
+    for the check.
+
     Parameters
     ----------
     families : sequence of str or None, optional
@@ -648,26 +653,21 @@ def check_tenuon_parity(families=None, device=None) -> dict:
     families_report: dict = {}
     worst: dict = {}
     errors: list[str] = []
-    # One check at a time: the check sets the CPU kernel backend of the process
-    # to the numpy reference and restores the value that it reads here.
-    with store.check_lock:
-        old_backend = getattr(V, "_kernel_backend", "auto")
-        try:
-            V.set_kernel_backend("numpy")
-            for name in selected:
-                try:
-                    family_report, family_errors = checks[name]()
-                except Exception as exc:  # noqa: BLE001 - a failed family is a failed parity check
-                    message = f"{name}: {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
-                    families_report[name] = {"ok": False, "worst": {}, "cases": {}, "error": message}
-                    worst[name] = {"case": "error", "rel": math.inf, "tolerance": 1.0, "ratio": math.inf}
-                    errors.append(message)
-                    continue
-                families_report[name] = family_report
-                worst[name] = family_report["worst"]
-                errors.extend(family_errors)
-        finally:
-            V.set_kernel_backend(old_backend)
+    # One check at a time. The numpy reference applies in this thread only: the
+    # CPU kernel setting of the process, and the solves of other threads, stay.
+    with store.check_lock, V._backend_in_this_thread("numpy"):
+        for name in selected:
+            try:
+                family_report, family_errors = checks[name]()
+            except Exception as exc:  # noqa: BLE001 - a failed family is a failed parity check
+                message = f"{name}: {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
+                families_report[name] = {"ok": False, "worst": {}, "cases": {}, "error": message}
+                worst[name] = {"case": "error", "rel": math.inf, "tolerance": 1.0, "ratio": math.inf}
+                errors.append(message)
+                continue
+            families_report[name] = family_report
+            worst[name] = family_report["worst"]
+            errors.extend(family_errors)
     ok = bool(errors == [] and all(rep["ok"] for rep in families_report.values()))
 
     return {

@@ -1363,7 +1363,7 @@ def test_first_parity_check_runs_once_for_parallel_threads(tenuon_env, monkeypat
 
 
 def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monkeypatch):
-    """Two GPU checks in parallel threads restore the CPU kernel backend: a check sets numpy for its references."""
+    """Two GPU checks in parallel threads: each one uses numpy for its references, and the CPU setting never changes."""
     import threading
     import time
 
@@ -1378,7 +1378,8 @@ def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monke
     inside = []
 
     def family(*args):
-        inside.append(vortex._kernel_backend)
+        # The references of the check are numpy; a solve of another thread finds the setting of the process.
+        inside.append((vortex.get_kernel_backend(), vortex._kernel_backend))
         time.sleep(0.03)
         return {"ok": True, "worst": {}, "cases": {}}, []
 
@@ -1397,7 +1398,7 @@ def test_overlapping_parity_checks_keep_the_cpu_kernel_backend(tenuon_env, monke
     for thread in threads:
         thread.join(timeout=60.0)
     assert [report["ok"] for report in reports] == [True, True]
-    assert set(inside) == {"numpy"}
+    assert set(inside) == {("numpy", "auto")}
     assert vortex._kernel_backend == "auto"
 
 

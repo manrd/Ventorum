@@ -1279,6 +1279,309 @@ def test_parallel_first_tenuon_selections_run_one_parity_check(tmp_path, monkeyp
         tup.reset_cache()
 
 
+@pytest.fixture
+def slow_torch(tmp_path, monkeypatch):
+    """Replace PyTorch by a module that needs a moment to import and gets its ``Tensor`` at the end of the import."""
+    folder = tmp_path / "slow_torch"
+    folder.mkdir()
+    (folder / "torch.py").write_text("import time\n\ntime.sleep(0.5)\n\n\nclass Tensor:\n    pass\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(folder))
+    # At the end monkeypatch gives back the real module, or removes the name when it was not there.
+    monkeypatch.setitem(sys.modules, "torch", None)
+    del sys.modules["torch"]
+
+
+def _operator():
+    """Read ``torch.Tensor`` first when ``sys.modules`` has PyTorch, as each operator of ``tenuon.ops`` does."""
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        assert torch.Tensor is not None
+    return 1
+
+
+def _fake_tenuon(**ops):
+    """Return a fake Tenuon module with the operators *ops*."""
+    return SimpleNamespace(__version__="0.7.0", ops=SimpleNamespace(**ops), _tenuon=SimpleNamespace(),
+                           available_backends=lambda: ["cpu"])
+
+
+def test_cpu_tenuon_operators_wait_for_an_import_of_pytorch(slow_torch, monkeypatch):
+    """An import of PyTorch in another thread does not break the Tenuon calls of a CPU solve, at any moment."""
+    import importlib
+    import threading
+    import time
+
+    module = _fake_tenuon(operator=_operator)
+    monkeypatch.setattr(tp, "_result", tp.ProbeResult(ok=True, version="0.7.0"))
+    monkeypatch.setattr(tp, "_module", module)
+    importer = threading.Thread(target=importlib.import_module, args=("torch",))
+    calls = 0
+    end = time.monotonic() + 30.0
+    while time.monotonic() < end:
+        # The solve calls the operators before, during and after the import.
+        assert tp.ops().operator() == 1
+        calls += 1
+        if calls == 50:
+            importer.start()
+        if calls > 50 and not importer.is_alive():
+            break
+    importer.join(timeout=30.0)
+    assert not importer.is_alive() and calls > 50
+    # With PyTorch complete, the operators are those of Tenuon, without a wrapper.
+    assert tp.ops() is module.ops
+
+
+def test_a_tenuon_call_runs_again_when_the_import_of_pytorch_starts_during_it(slow_torch, monkeypatch):
+    """The import can start after the wrapper has taken the operator: the call then waits and runs again."""
+    import importlib
+    import threading
+    import time
+
+    importer = threading.Thread(target=importlib.import_module, args=("torch",))
+    calls = []
+
+    def late(value):
+        calls.append(value)
+        if len(calls) == 1:
+            importer.start()
+            while "torch" not in sys.modules:
+                time.sleep(0.001)
+        return _operator() + value
+
+    def broken():
+        calls.append("broken")
+        return SimpleNamespace().missing
+
+    monkeypatch.setattr(tp, "_result", tp.ProbeResult(ok=True, version="0.7.0"))
+    monkeypatch.setattr(tp, "_module", _fake_tenuon(late=late, broken=broken, number=3))
+    ops = tp.ops()
+    assert ops.number == 3
+    # An error of the operator itself goes to the caller at once.
+    with pytest.raises(AttributeError, match="missing"):
+        ops.broken()
+    assert calls == ["broken"]
+    calls.clear()
+    assert ops.late(value=2) == 3
+    assert calls == [2, 2]
+    importer.join(timeout=30.0)
+
+
+def test_parallel_first_probes_run_once_next_to_an_import_of_pytorch(slow_torch, fresh_probe, monkeypatch):
+    """Threads that need the first capability probe share one probe, also while another thread imports PyTorch."""
+    import importlib
+    import threading
+    import time
+
+    imports = []
+
+    def import_tenuon():
+        imports.append(1)
+        time.sleep(0.05)
+        return _fake_tenuon(operator=_operator)
+
+    def smoke(core, ops):
+        try:
+            ops.operator()
+        except AttributeError as exc:
+            return [f"operator: {exc}"]
+        return []
+
+    monkeypatch.setattr(tp, "_import_tenuon", import_tenuon)
+    monkeypatch.setattr(tp, "_smoke_core", smoke)
+    monkeypatch.setattr(tp, "REQUIRED_OPS", {})
+    monkeypatch.setattr(tp, "REQUIRED_CORE", ())
+    start = threading.Barrier(5)
+    results = []
+
+    def probe():
+        start.wait(timeout=30.0)
+        results.append(tp.probe())
+
+    def import_torch():
+        start.wait(timeout=30.0)
+        importlib.import_module("torch")
+
+    threads = [threading.Thread(target=probe) for _ in range(4)] + [threading.Thread(target=import_torch)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60.0)
+    assert len(results) == 4 and all(result.ok for result in results), [result.missing for result in results]
+    assert all(result is results[0] for result in results) and imports == [1]
+
+
+def test_reference_backend_of_a_check_applies_in_its_thread_only(restore_kernel_backend, monkeypatch):
+    """A parity check uses the numpy kernels in its own thread; the setting of the process and other threads stay."""
+    import threading
+
+    from ventorum.aero import vortex_ring as ring
+    from ventorum.bodies import aerodynamics as bodies
+    from ventorum.panel2d import kernels_tenuon as ktn
+
+    monkeypatch.setattr(tp, "_result", tp.ProbeResult(ok=True, version="0.7.0"))
+    monkeypatch.setattr(tup, "ensure_parity", lambda: {"parity_ok": True})
+    monkeypatch.setattr(ktn, "_ENABLED", None)
+    V._kernel_backend = "tenuon"
+
+    def state():
+        return (V.get_kernel_backend(), {V.kernel_backend_for(kernel) for kernel in V.KERNELS}, ring._ring_backend(),
+                bodies._tenuon_selected(), ktn.is_enabled())
+
+    def other():
+        out = []
+        thread = threading.Thread(target=lambda: out.append(state()))
+        thread.start()
+        thread.join(timeout=30.0)
+        return out[0]
+
+    selected = ("tenuon", {"tenuon"}, "tenuon", True, True)
+    assert state() == other() == selected
+    with V._backend_in_this_thread("numpy"):
+        assert state() == ("numpy", {"numpy"}, "numpy", False, False)
+        assert other() == selected and V._kernel_backend == "tenuon"
+        with ktn._enabled_in_this_thread(True):
+            assert ktn.is_enabled() is True
+        assert ktn.is_enabled() is False
+    with ktn._enabled_in_this_thread(False):
+        assert ktn.is_enabled() is False and other() == selected
+    with pytest.raises(RuntimeError, match="stop"):
+        with V._backend_in_this_thread("numpy"):
+            raise RuntimeError("stop")
+    assert state() == selected
+
+
+def test_cpu_parity_check_changes_no_kernel_of_other_threads(fresh_probe, restore_kernel_backend, monkeypatch):
+    """While the CPU check computes, a solve of another thread finds the kernels that it finds without the check."""
+    _require_tenuon()
+    import threading
+
+    from ventorum.panel2d import _elimination as elim
+    from ventorum.panel2d import kernels_tenuon as ktn
+    from ventorum.panel2d import solver as panel2d
+
+    V._kernel_backend = "auto"
+    monkeypatch.setattr(ktn, "_ENABLED", None)
+    seen, own = [], []
+
+    def look():
+        seen.append((V._kernel_backend, V.get_kernel_backend(), V.kernel_backend_for("tensor"), ktn.is_enabled()))
+
+    def watched(real):
+        def call(*args, **kwargs):
+            thread = threading.Thread(target=look)
+            thread.start()
+            thread.join(timeout=30.0)
+            own.append((V.get_kernel_backend(), ktn.is_enabled()))
+            return real(*args, **kwargs)
+
+        return call
+
+    look()
+    for module, name in ((V, "horseshoe_velocity_tensor"), (V, "influence_matrix"), (V, "induced_velocity"),
+                         (V, "trefftz_normalwash"), (panel2d, "vortex_stream_matrix"), (elim, "reduce_stations_steps")):
+        monkeypatch.setattr(module, name, watched(getattr(module, name)))
+    record = tup.run_parity_check()
+    assert record["parity_ok"], record["failed"]
+    assert len(own) >= 8 and {backend for backend, _ in own} >= {"numpy"} and {on for _, on in own} == {True, False}
+    assert set(seen) == {seen[0]} and seen[0][0] == "auto"
+
+
+_THREADS_SCRIPT = """
+import importlib, json, math, sys, threading, warnings
+
+warnings.simplefilter("ignore")
+import ventorum as vt
+from ventorum import gpu
+from ventorum.aero import vortex as V
+
+mode = sys.argv[1]
+ac = vt.Aircraft(surfaces=[vt.LiftingSurface(name="w", semi_span=3.0)])
+settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=2)
+condition = vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0))
+gpu.set_precision("float64")
+
+
+def solve():
+    dispatch = vt.analyze(ac.clone(), condition, settings).details["dispatch"]
+    return [dispatch["device"], dispatch["backends"]["influence"]]
+
+
+def solve_during_the_import():
+    kernels = set()
+    while importer.is_alive():
+        kernels.add(tuple(solve()))
+    return sorted(kernels)
+
+
+errors, results = [], []
+
+
+def run(job):
+    try:
+        gate.wait(timeout=60.0)
+        results.append(job())
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+
+
+importer = threading.Thread(target=importlib.import_module, args=("torch",))
+if mode == "both":
+    jobs = [solve, V.get_kernel_backend, lambda: gpu.kernel_backend("lattice"), solve, lambda: gpu.kernel_backend("vjp"), solve]
+else:
+    gpu.set_device("cpu")
+    solve()  # The capability probe, before the import of PyTorch.
+    assert "torch" not in sys.modules
+    jobs = [solve_during_the_import] * 2
+gate = threading.Barrier(len(jobs))
+threads = [threading.Thread(target=run, args=(job,)) for job in jobs]
+if mode != "both":
+    importer.start()
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join(timeout=200.0)
+print("RESULT", json.dumps({"errors": errors, "results": results, "setting": V._kernel_backend}))
+"""
+
+
+def _run_threads_script(mode, folder, env):
+    out = subprocess.run([sys.executable, "-c", _THREADS_SCRIPT, mode], capture_output=True, text=True, timeout=300, env={
+        **os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]), "VENTORUM_CONFIG_DIR": str(folder), **env})
+    lines = [line for line in out.stdout.splitlines() if line.startswith("RESULT ")]
+    assert out.returncode == 0 and lines, out.stderr[-3000:]
+    return json.loads(lines[0][len("RESULT "):])
+
+
+@pytest.mark.slow
+def test_tenuon_solves_run_while_another_thread_imports_pytorch(tmp_path):
+    """A new process with a saved record: the CPU solves on Tenuon do not fail while PyTorch is imported elsewhere."""
+    _require_tenuon()
+    from ventorum.utils import tenuon_parity_store as store
+
+    record = {**_ok_record_probe(), "date": store.utc_date()}
+    entry = {**{key: record[key] for key in ("version", "capability_key", "ventorum_version", "check_suite")},
+             "fingerprint": store.machine_fingerprint(), "record": record}
+    (tmp_path / "tenuon_parity.json").write_text(json.dumps({"schema": 1, "cpu": entry}), encoding="utf-8")
+    out = _run_threads_script("import", tmp_path, {"VENTORUM_KERNEL": "tenuon"})
+    assert out == {"errors": [], "results": [[["cpu", "tenuon"]]] * 2, "setting": "tenuon"}
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_first_use_of_both_tenuon_selections_from_parallel_threads(tmp_path):
+    """Both start values name Tenuon and several threads use them first: no refusal, and the CPU keeps its setting."""
+    _require_tenuon()
+    from ventorum import gpu
+
+    if not gpu.available() or not gpu.tenuon_available()[0]:
+        pytest.skip(f"The GPU Tenuon kernels cannot run: {gpu.unavailable_reason() or gpu.tenuon_available()[1]}")
+    out = _run_threads_script("both", tmp_path, {"VENTORUM_KERNEL": "tenuon", "VENTORUM_GPU_KERNELS": "tenuon"})
+    assert out["errors"] == [] and out["setting"] == "tenuon"
+    assert sorted(map(str, out["results"])) == sorted(map(str, [["cpu", "tenuon"]] * 3 + ["tenuon"] * 3))
+    data = json.loads((tmp_path / "tenuon_parity.json").read_text(encoding="utf-8"))
+    assert data["cpu"]["record"]["parity_ok"] is True and data["gpu"]["record"]["parity"] == "ok"
+
+
 def test_tenuon_parity_file_records_follow_the_ventorum_version_and_check_suite(tmp_path, monkeypatch):
     """A Ventorum update, a new check suite or an entry without these keys makes a saved record stale."""
     _require_tenuon()

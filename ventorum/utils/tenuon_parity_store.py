@@ -39,10 +39,10 @@ PARITY_FILENAME = "tenuon_parity.json"
 #: Schema number of the parity record file.
 SCHEMA = 1
 
-#: One Tenuon parity check (CPU or GPU) runs at a time in a process. A check
-#: sets the CPU kernel backend of the process to the numpy reference and
-#: restores the value that it read, so two overlapping checks could leave
-#: numpy selected. A thread that waits for the lock uses the new record.
+#: One Tenuon parity check (CPU or GPU) runs at a time in a process. A thread
+#: that waits for the lock uses the new record. A check uses the numpy
+#: reference kernels in its own thread only, so a solve of another thread that
+#: does not need the record runs on, with its own kernels.
 check_lock = threading.RLock()
 
 _lock = threading.Lock()
