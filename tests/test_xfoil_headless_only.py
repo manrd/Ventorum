@@ -5,9 +5,10 @@ Ventorum runs XFOIL headless only (no plot window, no console window). The
 rules are in :func:`ventorum.aero.xfoil_runner._start_xfoil`, and the tests
 of ``tests/test_xfoil_runner.py`` check every run path at run time. This
 test reads the source of the package and checks that no other code can
-start a process: the only process starts are the headless XFOIL start and
-the hardware queries of :mod:`ventorum.hardware.detector`, which do not
-start XFOIL. A new process start through these modules anywhere else fails
+start a process: the only process starts are the headless XFOIL start, the
+hardware queries of :mod:`ventorum.hardware.detector`, and the Python process
+in which the tuner measures the import of PyTorch. The last two do not start
+XFOIL. A new process start through these modules anywhere else fails
 this test, also with an import alias, so a later change cannot start XFOIL
 in another way by mistake.
 """
@@ -33,6 +34,7 @@ _ASYNCIO_CALLS = frozenset({"create_subprocess_exec", "create_subprocess_shell"}
 _ALLOWED = {
     ("aero/xfoil_runner.py", "_start_xfoil"),
     ("hardware/detector.py", None),
+    ("hardware/tuner.py", "_torch_import_seconds"),
 }
 
 
@@ -79,7 +81,7 @@ def _process_starts(tree: ast.AST) -> list[tuple[int, str, str | None]]:
 
 
 def test_only_the_headless_xfoil_start_and_the_hardware_queries_start_processes():
-    """Every process start of the package is the headless XFOIL start or a hardware query."""
+    """Every process start of the package is the headless XFOIL start, a hardware query or the import measurement."""
     found = []
     for path in sorted(PACKAGE.rglob("*.py")):
         rel = path.relative_to(PACKAGE).as_posix()
@@ -102,6 +104,28 @@ def test_the_hardware_queries_do_not_start_xfoil():
     """The hardware detector starts only its system queries, never XFOIL."""
     source = (PACKAGE / "hardware" / "detector.py").read_text(encoding="utf-8").lower()
     assert "xfoil" not in source
+
+
+def test_the_import_measurement_of_the_tuner_starts_only_this_python(monkeypatch):
+    """The tuner has one process start: this Python interpreter with a fixed program that imports PyTorch."""
+    import subprocess
+    import sys
+
+    from ventorum.hardware import tuner
+
+    tree = ast.parse((PACKAGE / "hardware" / "tuner.py").read_text(encoding="utf-8"))
+    assert [(text, function) for _, text, function in _process_starts(tree)] == [
+        ("subprocess.run", "_torch_import_seconds")]
+    commands = []
+
+    def _run(argv, **kwargs):
+        commands.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="1.5\n", stderr="")
+
+    monkeypatch.setattr(tuner.subprocess, "run", _run)
+    assert tuner._torch_import_seconds() == 1.5
+    assert commands == [[sys.executable, "-c", tuner._TORCH_IMPORT_PROGRAM]]
+    assert "xfoil" not in tuner._TORCH_IMPORT_PROGRAM.lower()
 
 
 def test_the_guard_finds_a_process_start():
