@@ -310,3 +310,115 @@ def test_cached_geometry_follows_an_edit_of_the_body():
     third = _analyze(thin)
     assert not third.details["dispatch"]["cached_solver"]
     assert third.details["mesh_stats"]["junction"]["radius_ratio"] == pytest.approx(0.4 / 3.0)
+
+
+# --------------------------------------------------------------------------
+# Trust notes and the drag rule
+# --------------------------------------------------------------------------
+
+def test_notes_of_a_junction_replace_the_notes_of_a_separate_body(recwarn):
+    """The result says how the wake and the carry-over are modelled. The notes give no Python warning."""
+    from ventorum.core import trust
+
+    warnings = _analyze().totals.trust.warnings
+    assert trust.PANEL3D_JUNCTION_WAKE_NOTE in warnings and trust.PANEL3D_JUNCTION_LIFT_NOTE in warnings
+    assert trust.PANEL3D_BODY_NO_WAKE_NOTE not in warnings and trust.PANEL3D_BODY_CARRYOVER_NOTE not in warnings
+    assert trust._PANEL3D_BODY_POTENTIAL_FLOW_NOTE in warnings
+    assert not any("outside the range" in w or "root strip of the wing is only" in w for w in warnings)
+    assert not [w for w in recwarn if "body" in str(w.message)]
+
+
+@pytest.mark.parametrize(("changes", "alpha_deg", "text"), [
+    ({}, 8.0, None),
+    ({}, -8.0, None),
+    ({"fineness": 4.0, "sweep_deg": (-20.0, 45.0)}, 0.0, None),
+    ({"fineness": 14.0}, 0.0, None),
+    ({}, 8.1, "angle of attack 8.1 deg (checked up to 8 deg)"),
+    ({}, -9.0, "angle of attack -9 deg (checked up to 8 deg)"),
+    ({"fineness": 3.9}, 0.0, "body fineness 3.9 (checked from 4 to 14)"),
+    ({"fineness": 14.2}, 0.0, "body fineness 14.2 (checked from 4 to 14)"),
+    ({"sweep_deg": (-21.0, 5.0)}, 0.0, "leading-edge sweep -21 deg (checked from -20 to 45 deg)"),
+    ({"sweep_deg": (10.0, 46.0)}, 0.0, "leading-edge sweep 46 deg (checked from -20 to 45 deg)"),
+])
+def test_range_note_names_each_quantity_outside_the_range_of_the_checks(changes, alpha_deg, text):
+    """At the ends of the range there is no note, and each value outside it is named with the range."""
+    from ventorum.core.trust import panel3d_junction_notes
+
+    junction = {"fineness": 8.0, "sweep_deg": (0.0, 0.0), "root_strip_ratio": 1.0} | changes
+    notes = [n for n in panel3d_junction_notes(junction, np.radians(alpha_deg)) if "outside the range" in n]
+    if text is None:
+        assert notes == []
+    else:
+        assert len(notes) == 1 and text in notes[0]
+    assert panel3d_junction_notes(None, 1.0) == []
+
+
+def test_analysis_outside_the_range_of_the_checks_gets_the_note():
+    """The angle of attack belongs to each result of a sweep, and the shape to all of them. The score has no penalty."""
+    inside, outside = vt.alpha_sweep(_aircraft(), _condition(), _settings(), np.radians([8.0, 8.5]))
+    assert not any("outside the range" in w for w in inside.totals.trust.warnings)
+    note, = [w for w in outside.totals.trust.warnings if "outside the range" in w]
+    assert "angle of attack 8.5 deg" in note and "fineness" not in note and "sweep" not in note
+    assert outside.totals.trust.score == pytest.approx(inside.totals.trust.score, abs=0.01)
+
+
+def test_narrow_root_strip_of_a_given_spacing_gets_a_note():
+    """The automatic spacing keeps the root strip wide enough. A cosine spacing of the caller does not."""
+    surface = _highly_swept_wing(1.0 / 6.0)
+    counts = dict(n_panels=30, n_chord=6)
+    assert not any("root strip" in w for w in _analyze(_aircraft([surface]), **counts).totals.trust.warnings
+                   if "is only" in w)
+    given = _analyze(_aircraft([surface]), spacing="cosine", **counts)
+    note, = [w for w in given.totals.trust.warnings if "root strip of the wing is only" in w]
+    ratio = given.details["mesh_stats"]["junction"]["root_strip_ratio"]
+    assert ratio < 0.25 and f"{ratio:.2g} times" in note and "panel_body_n_circ" in note
+
+
+def test_load_on_the_wake_brings_the_surface_drag_to_the_trefftz_drag():
+    """The part of the Trefftz drag on the wake follows from the momentum theorem and closes most of the difference.
+
+    The ratio with this part is the balance of the validation script, which
+    takes the far-field force from its own strip sum.
+    """
+    from validation import panel3d_wing_body as script
+
+    surface = script.STRAIGHT.wing(2.5)
+    body = script.STRAIGHT.body()
+    aircraft = Aircraft(name="A", surfaces=[surface], bodies=[body], S_ref=script.S_REF, b_ref=5.0, c_ref=1.0)
+    result = _analyze(aircraft, _condition(8.0), n_panels=16, n_chord=24, panel_body_n_rings=32, panel_body_n_circ=32)
+    totals, load = result.totals, result.details["mesh_stats"]["junction"]
+    plain = totals.CDi_nearfield / totals.CDi
+    with_wake = (totals.CDi_nearfield + load["CD_wake"]) / totals.CDi
+    assert plain < 0.92 and abs(with_wake - 1.0) < 0.35 * abs(plain - 1.0)
+    assert load["CZ_wake"] > 0.02 * load["CZ_surface"] > 0.0
+    mesh = result.details["mesh"]
+    solver = PanelSolver(mesh, S_ref=script.S_REF, b_ref=5.0, c_ref=1.0, backend="numba", wake_length=script.WAKE_LENGTH)
+    direct = solver.solve(_condition(8.0))
+    assert totals.CDi_nearfield / (totals.CDi - load["CD_wake"]) == pytest.approx(
+        script.balance_ratio(solver, direct), rel=1e-9)
+    # Without lift there is no load on the wake.
+    zero = _analyze(aircraft, _condition(0.0)).details["mesh_stats"]["junction"]
+    assert abs(zero["CD_wake"]) < 1e-12 and abs(zero["CZ_wake"]) < 1e-9
+
+
+def test_drag_rule_of_the_trust_score_counts_the_load_on_the_wake():
+    """A fine mesh whose surface drag is 18 % below the Trefftz drag keeps its score when the wake has the rest."""
+    from ventorum.core.trust import panel3d_mesh_checks
+
+    stats = {"junction": {"CD_wake": 0.0010}}
+    penalties, warnings, _ = panel3d_mesh_checks(stats, 0.0060, 0.0049)
+    assert penalties["mesh_resolution"] == 0.0 and not any("differ by" in w for w in warnings)
+    # The same drags without a junction, and a junction whose wake has a small part only.
+    for other, text in ((None, "Near-field pressure drag (0.0049) and"),
+                        ({"junction": {"CD_wake": 0.0001}}, "Near-field pressure drag (0.0050, with +0.0001 for the load on")):
+        penalties, warnings, _ = panel3d_mesh_checks(other, 0.0060, 0.0049)
+        assert penalties["mesh_resolution"] > 0.0 and any(text in w for w in warnings)
+
+
+def test_results_of_a_sweep_have_their_own_wake_load():
+    """The load on the wake belongs to each condition: the results of one call do not share it."""
+    results = vt.alpha_sweep(_aircraft(), _condition(), _settings(), np.radians([2.0, 6.0]))
+    low, high = (r.details["mesh_stats"]["junction"]["CZ_wake"] for r in results)
+    assert high == pytest.approx(3.0 * low, rel=0.02)
+    single = _analyze(condition=_condition(6.0)).details["mesh_stats"]["junction"]["CZ_wake"]
+    assert high == pytest.approx(single, rel=1e-10)

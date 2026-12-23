@@ -116,6 +116,7 @@ from ventorum.core.trust import (
     _PANEL3D_FAR_FIELD_OTHER_PREFIX,
     evaluate_aerodynamic_trust,
     panel3d_convergence_notes,
+    panel3d_junction_notes,
     panel3d_swept_nose_notes,
 )
 from ventorum.geometry.lattice import (
@@ -135,7 +136,13 @@ from ventorum.panel3d.images import (
     ground_plane_parameters,
 )
 from ventorum.panel3d.body_mesh import _base_rings_from_mesh, _pointed_ends, mesh_body
-from ventorum.panel3d.junction import JUNCTION_RING_GROWTH, _build_wing_body, _junction_data, _mirror_wing_body
+from ventorum.panel3d.junction import (
+    JUNCTION_RING_GROWTH,
+    _build_wing_body,
+    _junction_data,
+    _junction_wake_load,
+    _mirror_wing_body,
+)
 from ventorum.panel3d.mesh import (
     CONTACT_GAP_FRACTION,
     CONTROL_TRANSITION,
@@ -3161,6 +3168,7 @@ class PanelMethodSolver(BaseSolver):
                     f"Use a wake of at least {_WARN_WAKE_SPANS * span:g} m."
                 )
 
+            shared_stats = mesh_stats
             for case_index, (cond, gnd, p_res) in enumerate(zip(cond_list, grounds, panel_results)):
 
                 # Ground clearance (a ground strike raises in the solve)
@@ -3218,9 +3226,16 @@ class PanelMethodSolver(BaseSolver):
                 if getattr(mesh, "root_scale_warning", False):
                     all_notes.append(PANEL3D_ROOT_SCALE_WARNING)
                 if has_bodies:
-                    # The first two notes are for bodies clear of the wing.
+                    junction_notes = []
+                    if junction is not None:
+                        # The load on the wake depends on the condition: each result has its own statistics.
+                        mesh_stats = {**shared_stats, "junction": {
+                            **shared_stats["junction"],
+                            **_junction_wake_load(solver.wake, p_res, float(s_ref), use_half),
+                        }}
+                        junction_notes = panel3d_junction_notes(mesh_stats["junction"], float(cond.alpha))
                     separate = (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE) if junction is None else ()
-                    for msg in (*separate, _PANEL3D_BODY_POTENTIAL_FLOW_NOTE):
+                    for msg in (*separate, *junction_notes, _PANEL3D_BODY_POTENTIAL_FLOW_NOTE):
                         if msg not in all_notes:
                             all_notes.append(msg)
                 all_notes.extend(m for m in convergence_notes if m not in all_notes)
@@ -3352,6 +3367,7 @@ class PanelMethodSolver(BaseSolver):
                     if msg == p_res.trust_note and not (p_res.reverse_flow_strips or p_res.kutta_error):
                         continue
                     if (msg in _TRUST_NOTES_NO_WARN or msg in convergence_notes
+                            or (junction is not None and msg in junction_notes)
                             or msg.startswith(_PANEL3D_FAR_FIELD_OTHER_PREFIX)):
                         continue
                     if msg == PANEL3D_ROOT_SCALE_WARNING:

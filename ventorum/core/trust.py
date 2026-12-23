@@ -559,6 +559,49 @@ PANEL3D_BODY_CARRYOVER_NOTE = (
     "every lifting surface, and the panels of the body carry pressure loads only."
 )
 
+#: Trust notes of a 3D panel result with a wing on a body, in one closed mesh
+#: (:mod:`ventorum.panel3d.junction`) [-]. They take the place of the two notes
+#: above, which are for a body clear of the wing. Sources: Maskew (1987), NASA
+#: CR-4023, section 3.5 (the wake line on the fuselage side); Pitts, Nielsen and
+#: Kaattari (1957), NACA Report 1307 (slender-body lift factors, without a
+#: change of the lift behind the largest span).
+PANEL3D_JUNCTION_WAKE_NOTE = (
+    "The wake of the wing root lies along the body side to the tail and then on the body axis. The Trefftz "
+    "induced drag of the configuration includes the width of the body with the strength of the root strip."
+)
+PANEL3D_JUNCTION_LIFT_NOTE = (
+    "The wing and the body are one closed surface, so the lift that each one induces on the other is part of the "
+    "solution. The slender-body factors of NACA Report 1307 are a lower reference for the lift of a body that "
+    "closes behind the wing, and the part of the body in the lift is a diagnostic only. The body moment and the "
+    "neutral point converge more slowly with the mesh than the lift. The model has no boundary layer: it has no "
+    "corner flow at the junction and no separation of the afterbody."
+)
+
+#: Range of the shapes and angles that the checks of a wing on a body cover in
+#: the 3D panel solver (the shapes of validation/panel3d_wing_body.py, and random
+#: shapes between these ends): fineness [-] of the body (length over largest
+#: diameter), sweep [deg] of the leading edge of the exposed wing, and largest
+#: magnitude of the angle of attack [deg]. A result outside this range gets a note
+#: without a penalty, because its loads are not checked.
+_PANEL3D_JUNCTION_FINENESS = (4.0, 14.0)
+_PANEL3D_JUNCTION_SWEEP_DEG = (-20.0, 45.0)
+_PANEL3D_JUNCTION_ALPHA_DEG = 8.0
+
+#: Trust note of a wing on a body outside the range of the checks [-]. The
+#: placeholder takes the quantities outside the range.
+_PANEL3D_JUNCTION_RANGE_NOTE = (
+    "This wing on a body is outside the range of the checks of the wing-body mesh: {parts}. The loads are not "
+    "checked there. Compare with a finer mesh and with another method."
+)
+
+#: Trust note of a wing on a body with a narrow root strip [-] (a spacing rule
+#: that the caller gives, or very many spanwise panels).
+_PANEL3D_JUNCTION_STRIP_NOTE = (
+    "The root strip of the wing is only {ratio:.2g} times as wide as the body panel beside it (below {limit:g}). The "
+    "lift is then too low and the neutral point too far forward. Use the automatic spanwise spacing, fewer "
+    "spanwise panels, or more panels around the body (panel_body_n_circ)."
+)
+
 #: Trust note of every 3D panel result with bodies: limits of the potential-flow body model [-].
 #: Sources of the limits: Munk (1924), NACA Report 184 (Munk moment); Multhopp
 #: (1942), NACA TM 1036 (afterbody separation and the moment of a real body);
@@ -2140,6 +2183,55 @@ def panel3d_body_checks(
     return penalties, warnings, recommendations
 
 
+def panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
+    """Return the notes of a 3D panel result with a wing on a body.
+
+    Two notes replace the notes of a separate body. A third note names each
+    quantity outside the range of the checks (``_PANEL3D_JUNCTION_FINENESS``,
+    ``_PANEL3D_JUNCTION_SWEEP_DEG``, ``_PANEL3D_JUNCTION_ALPHA_DEG``), and a
+    fourth one a root strip that is too narrow for the body panels. No note
+    has a penalty.
+
+    Parameters
+    ----------
+    junction : dict or None
+        Entry ``junction`` of the mesh statistics: ``fineness`` [-],
+        ``sweep_deg`` (smallest and largest value [deg]) and
+        ``root_strip_ratio`` [-]. None gives no notes.
+    alpha : float
+        Angle of attack [rad].
+
+    Returns
+    -------
+    list of str
+        The notes.
+    """
+    if not junction:
+        return []
+    from ventorum.panel3d.junction import JUNCTION_ROOT_STRIP_LIMIT
+
+    notes = [PANEL3D_JUNCTION_WAKE_NOTE, PANEL3D_JUNCTION_LIFT_NOTE]
+    parts = []
+    low, high = _PANEL3D_JUNCTION_FINENESS
+    fineness = float(junction["fineness"])
+    if not low * (1.0 - 1e-9) <= fineness <= high * (1.0 + 1e-9):
+        parts.append(f"body fineness {fineness:.3g} (checked from {low:g} to {high:g})")
+    low, high = _PANEL3D_JUNCTION_SWEEP_DEG
+    smallest, largest = (float(v) for v in junction["sweep_deg"])
+    if smallest < low - 1e-6 or largest > high + 1e-6:
+        outside = smallest if smallest < low - 1e-6 else largest
+        parts.append(f"leading-edge sweep {outside:.3g} deg (checked from {low:g} to {high:g} deg)")
+    angle = math.degrees(float(alpha))
+    if abs(angle) > _PANEL3D_JUNCTION_ALPHA_DEG + 1e-6:
+        parts.append(f"angle of attack {angle:.3g} deg (checked up to {_PANEL3D_JUNCTION_ALPHA_DEG:g} deg)")
+    if parts:
+        notes.append(_PANEL3D_JUNCTION_RANGE_NOTE.format(parts="; ".join(parts)))
+    ratio = float(junction["root_strip_ratio"])
+    if ratio < JUNCTION_ROOT_STRIP_LIMIT * (1.0 - 1e-9):
+        notes.append(_PANEL3D_JUNCTION_STRIP_NOTE.format(ratio=ratio, limit=JUNCTION_ROOT_STRIP_LIMIT))
+    return notes
+
+
 def _body_incidences(mesh_stats: dict | None, condition: FlightCondition | None) -> list[tuple[str, float]]:
     """Return the name and the incidence [deg] of each body of the mesh statistics.
 
@@ -2221,7 +2313,11 @@ def panel3d_mesh_checks(
       [m^2] of *mesh_stats*, and without these keys they are taken as on
       the largest section area) and compares it with the levels
       ``_PANEL3D_BODY_FORCE_LEVELS``, so the rating does not depend on the
-      reference area.
+      reference area. For a wing on a body the drag comparison includes the
+      load on the rigid wake (``CD_wake`` of the entry ``junction``): the
+      cross flow of a body that closes behind the wing loads the wake, so the
+      surface pressures alone give less drag than the Trefftz plane, also on
+      a fine mesh.
 
     Parameters
     ----------
@@ -2342,7 +2438,12 @@ def panel3d_mesh_checks(
             )
         levels.append(level)
     elif CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
-        drag_diff = abs(float(CD_nearfield) - float(CDi))
+        near, wake_text = float(CD_nearfield), ""
+        wake_drag = ((mesh_stats or {}).get("junction") or {}).get("CD_wake")
+        if wake_drag is not None:
+            near += float(wake_drag)
+            wake_text = f", with {float(wake_drag):+.4f} for the load on the wake along the body"
+        drag_diff = abs(near - float(CDi))
         drag_ref = max(abs(float(CDi)), 1e-4)
         rel = drag_diff / drag_ref
         level = 0
@@ -2354,7 +2455,7 @@ def panel3d_mesh_checks(
         if level:
             limit = PANEL3D_DRAG_STRONG_REL if level == 2 else PANEL3D_DRAG_WARN_REL
             warnings.append(
-                f"Near-field pressure drag ({float(CD_nearfield):.4f}) and far-field Trefftz induced drag "
+                f"Near-field pressure drag ({near:.4f}{wake_text}) and far-field Trefftz induced drag "
                 f"({float(CDi):.4f}) differ by {drag_diff:.4f} (relative difference {rel:.1%}, above "
                 f"{limit:.0%}): {_RESOLUTION_TEXT[level]}"
             )

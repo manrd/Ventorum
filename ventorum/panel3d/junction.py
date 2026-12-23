@@ -788,6 +788,48 @@ def _junction_data(surface, body: SlenderBody, data: dict) -> dict:
     }
 
 
+def _junction_wake_load(wake, result, S_ref: float, half: bool) -> dict:
+    """Return the load on the rigid wake of a wing on a body, from the normal force in the Trefftz plane.
+
+    The vortex lines of the wake are parallel to x, so the wake has no force
+    along x. The cross flow of a body that closes behind the wing loads it
+    along z. With ``CZ_far = 2 cos(alpha) sum(Gamma dy) / (V S)``, the normal
+    force of all strips, the momentum theorem gives the drag of the surface
+    pressures, ``CD = CDi cos(alpha) - (CZ_far - CZ_surface) sin(alpha)`` (see
+    the section Load on the rigid wake of docs/theory/panel3d.md).
+
+    Parameters
+    ----------
+    wake : PanelWake
+        Wake of the solved mesh.
+    result : PanelResult
+        Result of one condition in symmetric free-air flow.
+    S_ref : float
+        Reference area [m^2].
+    half : bool
+        True when the solved mesh is the right half.
+
+    Returns
+    -------
+    dict
+        ``CZ_surface`` and ``CZ_wake`` (normal force coefficients of the
+        surfaces and of the wake [-]) and ``CD_wake``, the part of the Trefftz
+        drag [-] that the surface pressures do not have:
+        ``CD_wake = CZ_wake sin(alpha) + CDi (1 - cos(alpha))``.
+    """
+    alpha, speed = float(result.condition.alpha), float(result.condition.V_inf)
+    width = np.abs(wake.p_right[:, 1] - wake.p_left[:, 1])
+    # Positive lift has a negative wake strength in the sign of the solver.
+    strength = -float(np.sum(np.asarray(result.mu_w) * width)) * (2.0 if half else 1.0)
+    far = 2.0 * math.cos(alpha) * strength / (speed * S_ref)
+    near = float(result.CL) * math.cos(alpha) + float(result.CD_pressure) * math.sin(alpha)
+    return {
+        "CZ_surface": near,
+        "CZ_wake": far - near,
+        "CD_wake": (far - near) * math.sin(alpha) + float(result.CDi_trefftz) * (1.0 - math.cos(alpha)),
+    }
+
+
 def _mirror_wing_body(half: PanelMesh) -> PanelMesh:
     """Return the full wing-body mesh of a half mesh, with the ring number of each body node on both sides."""
     full = reconstruct_full_mesh(half)
