@@ -690,13 +690,13 @@ def test_v2_trust_receives_ground_clearance_and_local_speed(monkeypatch):
     from ventorum.viscous import strip_ibl
 
     captured = {}
-    original = strip_ibl.trust.evaluate_aerodynamic_trust
+    original = strip_ibl.trust._evaluate_aerodynamic_trust_case
 
     def capture(**kwargs):
         captured.update(kwargs)
         return original(**kwargs)
 
-    monkeypatch.setattr(strip_ibl.trust, "evaluate_aerodynamic_trust", capture)
+    monkeypatch.setattr(strip_ibl.trust, "_evaluate_aerodynamic_trust_case", capture)
     flow = replace(FLOW, h=0.5, q=0.01)
     grid = replace(GRID, n_panels=2, n_chord=10)
     result = _solve(_wing(ar=4), flow=flow, settings=grid)

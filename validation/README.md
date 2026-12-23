@@ -26,7 +26,10 @@
   empty at this time. See `experimental/README.md` for the format and the
   candidate sources. `run_validation.py` runs the Markdown reference cases
   (`reference_template.md`): coefficients against alpha or CL, static
-  derivatives such as Cl_beta, and slopes against CL.
+  derivatives such as Cl_beta, and slopes against CL. A result can hold the
+  loads of all lifting surfaces or of all slender bodies of a configuration,
+  and a case can have bodies without a surface. `--solver` selects the solver:
+  a lattice solver (`vlm` is the default), `fourier` or `panel3d`.
 
 * **Body load in the field of a wing**: `python validation/body_field.py`
   compares the pitching moment that a wing causes on a slender body in the
@@ -36,6 +39,12 @@
   runs the 3D panel solver. `--cases` prints one row per layout. `--db FOLDER`
   also compares the aerodynamic centre of measured wing-body cases in the
   format of `reference_template.md`; the repository has no such case.
+
+* **Bodies with an open end**: `python validation/open_end.py` compares the
+  isolated loads of round bodies with an open end, or with a separation
+  station, with a boundary solution of the potential flow. The solution has
+  sources on the skin and no slender-body assumption. A long cylinder behind
+  the end is the model of the dead water.
 
 * **Speed history**: `python validation/perf_history.py --history PATH`
   appends one timing record per run to a history file outside the
@@ -60,6 +69,15 @@
   has float32 values. The script stops with an error when a limit of the
   code does not separate the correct states from the defects. `--groups`
   and `--configs` select a part of the cases.
+
+* **Wing on a body in the 3D panel solver**:
+  `python validation/panel3d_wing_body.py --analysis` measures the
+  acceptance table of the wing-body mesh through `ventorum.analyze`, on two
+  bodies and at the default panel counts (see `docs/theory/panel3d.md`).
+  `--write` also writes the tables of that page to
+  `docs/_panel3d_wing_body.inc`. Without an option the script solves the
+  mesh directly, also with a body that an analysis refuses. The exit code
+  is 1 when a check of the table fails.
 
 * **GPU gate**: `python validation/gpu_gate.py <log.md>` runs all GPU
   tests and all examples on an NVIDIA GPU and writes a short Markdown

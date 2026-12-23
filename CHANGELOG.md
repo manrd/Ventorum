@@ -242,6 +242,13 @@ a minor version can change a public interface.
   page also says that the measured lift of a thick wing lies between the two
   inviscid solvers. The lifting-line page has a table of the lift increment
   near the ground from `validation/lifting_line_ground.py`.
+- The ground-effect page gives the rating rule of a thick wing at low lift and
+  the measured lift coefficients at which the section thickness changes the
+  lift by 5 %. `validation/thick_wing_ground.py` measures them with the vortex
+  lattice and the 3D panel method.
+- The ground-effect page says that a section polar of a ground height needs a
+  viscous coupling. Without a coupling, the numerical lifting lines and the
+  vortex lattice count the 2D ground effect twice.
 
 ### Added
 
@@ -256,6 +263,17 @@ a minor version can change a public interface.
   float64 production solve, or 2e-5 for a float32 one, the call raises
   `GradientScopeError`. The notes of the result give the two values.
   `validation/v1_backward_error.py` measures them.
+- Reference cases: a result can hold the loads of a part of the
+  configuration (`component = "surfaces"` or `"bodies"`), and a geometry can
+  have slender bodies without a lifting surface. The validation runner
+  compares the component loads of the solver, accepts `--solver panel3d`, and
+  uses the isolated slender-body loads for bodies alone with a lattice solver.
+  The report names the method and what a component contains, and it refuses,
+  with the reason, what the solver does not give. With `panel3d` it marks the
+  drag as induced drag, names each surface without a section shape (the solver
+  then uses NACA 0012) and gives the error of the solver when it refuses each
+  angle of a sweep. The case template describes every field of a body. Existing
+  cases and their reports do not change.
 - 3D panel body trust rules, body mesh counts and a small wing-body gap note.
   `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
   set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
@@ -626,9 +644,62 @@ a minor version can change a public interface.
   drag for a gap thinner than the boundary layer. The default is off,
   because the term made the drag agreement worse on the studied sets.
   Default results do not change, so the solver revision stays the same.
+- Add a closed wing-body mesh for `PanelSolver`
+  (`ventorum.panel3d.junction.mesh_wing_body`): one mid wing on one body of
+  revolution with pointed ends, in free air. The wing root nodes are body
+  nodes, the surface gradient ends at the line where the root wake lies
+  against the body side (`PanelMesh.cut_edges`), and the root wake follows
+  the body to its tail. The automatic spanwise spacing limits how narrow the
+  root strip can be beside the body panels (`JUNCTION_ROOT_STRIP_LIMIT`). The
+  relaxed wake, ground effect, sideslip, body rates, the unsteady march and the
+  viscous couplings refuse this mesh. `validation/panel3d_wing_body.py`
+  measures the mesh. Other results do not change.
+- `vt.analyze` with the 3D panel solver solves one mid wing that crosses one
+  body of revolution, up to a body radius of 0.2 of the semi-span
+  (`JUNCTION_RATIO_LIMIT`), in free air without sideslip and body rates. The
+  result has the loads of the wing and of the body, the strips of the exposed
+  wing and its own trust notes, and the drag comparison of the trust score
+  includes the load on the wake along the body. Each other contact of a surface
+  and a body is refused with its reasons and with advice. The agent tools
+  accept the same aircraft. `validation/panel3d_wing_body.py --analysis`
+  measures the acceptance table through the analysis, on two bodies.
 
 ### Changed
 
+- The linear and nonlinear lifting lines rate their height derivative of `Cm`,
+  their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
+  with and without a tail and under the viscous coupling. These solvers keep the
+  lift of each section at its quarter chord, so the aft shift of the lift near
+  the ground is missing. The margin of a flat, unswept wing alone is zero or a
+  very small number, where the vortex lattice gives a negative margin, so the
+  result was on the unsafe side without a note above h_min/c 2. The note is in
+  the results of `height_derivatives`, `derivative_matrix`,
+  `compute_stability_derivatives`, `input_error_bars` and `gradients`, below the
+  printed tables of the derivative matrix (`as_table()`) and of the error bars
+  (`summary()`), in the plot of the pitch stability and in the agent tools;
+  `gradient_vjp` gives a `RuntimeWarning`. In `ventorum_ground_effect`, each
+  Irodov row of a lifting line has `trust_rating` `"UNRELIABLE"` and
+  `trust_score` 0. No coefficient, margin or rating of CL and CDi changes, and
+  the vortex-lattice results do not change.
+- The trust score lowers the rating of a thick main wing near the ground at low
+  lift. The rule applies to the vortex lattice and to the 3D panel method:
+  steady solves, sweeps, batches, GPU solves, unsteady runs and the viscous
+  coupling. The rating of the vortex lattice is at most MODERATE below
+  h_min/c_max 0.45 and at most LOW below 0.3. The rating of the 3D panel
+  method, also with a viscous coupling, is at most MODERATE below 0.7 and
+  UNRELIABLE below 0.3. The mean thickness ratio must be 0.06 or more. The
+  lift coefficient must be below a limit that depends on the height, the
+  thickness, the aspect ratio and the sweep. The new factor is
+  `thick_wing_ground`. A note says that the lattice gives too much lift, or
+  that the panel method gives too little, and advises to take the lift between
+  the two results (Kjelgaard and Paulson, NASA TM-80199, 1981; Paulson and
+  Kjelgaard, NASA TP-2068, 1982). Section polars at the strip height on the
+  main wing stop the rule. Loads do not change.
+- The ground-proximity warning of the 3D panel method says that the viscous
+  coupling adds 2D viscous effects at the strip height, with section polars at
+  that height (V1) or with strip boundary layers (V2). Before, it said that the
+  method does not model viscous flow in the gap. Three-dimensional viscous flow
+  in the gap stays outside the model.
 - Two-solution check of a closed sharp trailing edge in the 2D viscous
   solver: the check tries start angles from 1 to 4 deg below the angle, and
   it compares float32 solves with a larger limit. A check that stops before
@@ -646,6 +717,40 @@ a minor version can change a public interface.
   the strip height gets its own text: the polars include 2D thickness and
   viscous effects, and the three-dimensional viscous flow in the gap is not
   modelled. Loads, trust scores and ratings do not change.
+- The viscous coupling of the lifting line (`solve_viscous(..., model="llt")`)
+  with section polars at the ground height counts the 2D ground effect once.
+  Before, the image of the bound vortex gave this effect in the wing model,
+  and the polar gave it again. The section relation of a strip with such a
+  polar now holds the bound vortex and its image, as in the vortex-lattice
+  coupling. The results change near the ground for polar tables with a height
+  axis and for sources with ground support. Example with an ideal flat-plate
+  polar (AR 8, 4 deg, h_min/c 1): the lift increment is 10.28 % of the
+  free-air CL (before: 13.97 %), and the inviscid lifting line gives 10.46 %.
+  The gradient with respect to the height (`coupling="v1"`) uses the same
+  relation. Free-air polars, free-air conditions and the vortex-lattice
+  coupling give the same results, to the last bit.
+- V1 viscous coupling (one-variable and fixed-lift modes of the vortex
+  lattice, the lifting line and the 3D panel solver): a final state with an
+  angle correction of 90 deg or more on a strip is now reported as not
+  converged. Before, a solve could close the strip equations with such a turn,
+  mainly with polar reads outside the table, and the result had
+  `converged=True`. A strip needs a correction of about its own incidence to
+  lose all its lift, so the turn is not physical. The change applies to
+  post-stall states and to a wing with more than one half of its span outside
+  the table. The note gives the largest correction and the number of strips.
+  The result follows the rule of each solve that did not converge: the trust
+  penalty, no branch search, no start for the next angle of a sweep or of a
+  hysteresis pass, and no gradient. A solution of the branch search above the
+  limit is no longer a branch, so `non_unique`, `branches` and the trust of a
+  post-stall result can change. The iteration does not change: the loads of
+  one condition stay the same, and a state below 90 deg on all strips is
+  bit-identical. In a sweep, the angle after a refused state starts from the
+  last converged state, so its result can change.
+  An attached wing whose tip strips read outside a table that is too short
+  keeps its result and `converged=True`. The trust score now rates it
+  UNRELIABLE (new factor `short_polar_table`). A new note names these strips,
+  says that the induced drag and the total drag are not usable, and says to
+  extend the table past the zero-lift angle.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a
@@ -844,13 +949,30 @@ a minor version can change a public interface.
   `isolated_loads` use the finite-length factor `k2 - k1` at the fineness of
   the body for every profile. Before, only `profile="spheroid"` had this
   factor, and the linear profile used the slender limit (factor one). The
-  moment of a closed body with the linear profile, and also the force of a
-  body with an open end or a separation station, are multiplied by the
+  moment of a closed body with the linear profile is multiplied by the
   factor: 0.778 at fineness 4, 0.872 at 6, 0.915 at 8 and 0.940 at 10. The
   3D panel method confirms the factor for closed round bodies that are not
   spheroids (table in `docs/theory/bodies.md`). The GPU path and the
-  gradients follow. Bodies with `profile="spheroid"`, the body wash, the
-  ground image terms and the 3D panel solver do not change.
+  gradients follow. Closed bodies with `profile="spheroid"`, the body wash,
+  the ground image terms and the 3D panel solver do not change.
+- The isolated force of a slender body with an open end, or with
+  `separation_x`, has no finite-length factor: it is the slender-body force
+  of the section at this station. The factor `k2 - k1` acts on the moment
+  about the middle of the body, and the moment of the force goes to the
+  reference point. This changes the moment of each body with an open end or
+  a separation station, and the force of `profile="spheroid"` with
+  `separation_x`. Single, sweep and batch solves, the GPU path, body rates,
+  ground effect and the gradients use this rule. A closed body without
+  `separation_x` keeps every digit, and the load of a body in the field of
+  the lifting surfaces keeps its factors.
+- The isolated moment of a slender body with elliptic sections uses the
+  exact factors of the ellipsoid with the length, the largest width and the
+  largest height of the body, in pitch and in yaw. The load in the field of
+  the lifting surfaces already used this ellipsoid. Before, both moments had
+  the factor of the round body with the same section area. A round body
+  keeps every digit. The square of the local width still sets the moment in
+  pitch, and the square of the local height the moment in yaw. A table in
+  `docs/theory/bodies.md` compares the factors with the 3D panel method.
 - Hinge moments of controls on surfaces clear of a slender body, such as a T-tail elevator, include the body wash, as the solve does.
 - The document number check builds the yaw span table from one panel setup per mesh, and the README benchmark uses quarter-chord points in its classical lifting-line cases, as the verification does.
 - The 2D viscous Newton iteration reuses evaluated closure terms and needs about half the Python calls per polar, with bit-identical results.
@@ -1029,6 +1151,27 @@ a minor version can change a public interface.
   hinge moments of its result and to its adjoint gradients. The inviscid solve
   uses the rows and still refuses such a table. All other results are
   bit-identical.
+- Disk cache of the Ventorum-2D section polars: the key now holds the name
+  and the capability key of the kernel backend when the 2D solver uses the
+  optional Tenuon kernels. Before, a run after a switch of the kernels or
+  after an update of Tenuon could read the polar of the other kernels, which
+  differs in round-off, so the run did not repeat bit for bit. The source does
+  not store a polar when the kernels changed during its solve. The key of the
+  default kernels does not change: the cache files of the default kernels stay
+  valid. A former run with Tenuon stored its polars under this same key. If
+  you ran the 2D solver with Tenuon before this change, clear the cache once:
+  `ventorum.aero.polar_cache.PolarCache().clear()`.
+- Disk cache of the section polars: when an entry cannot be written (a
+  folder that denies new files, a full disk) or when the cache folder cannot
+  be made, the solve now gives a warning after one attempt and returns the
+  polar. Before, the error ended the run. A process gives the warning once for
+  each folder and kind of failure. On Windows the writer took the refused
+  write for a name that exists and tried again, practically without end. The
+  name of the temporary file is now shorter than the name of the entry. Thus a
+  long folder path that can hold the entry can also hold the temporary file.
+  `PolarCache.clear` also removes the temporary files of stopped writes.
+- `load_database` ignores a `README.md` in the folder of the reference cases
+  (upper or lower case). Before, this file stopped the load of all cases.
 - The adjoint gradients of the 3D panel solver on a half mesh give the
   right lateral derivatives where the perturbed production solve needs
   the full mesh: beta in ground effect, and the roll and yaw rates p and
@@ -1055,7 +1198,8 @@ a minor version can change a public interface.
   the lift increment compared with the vortex lattice. The measurement shows
   that the linear solver agrees with the lattice and that the nonlinear
   solver gives a larger increment. The note now gives the measured
-  difference of each solver. It also says that a lifting line keeps the
+  difference of each solver for sections without camber. With camber, the
+  difference can be larger. The note also says that a lifting line keeps the
   section lift at the quarter chord. Use the vortex lattice for the pitching
   moment near the ground. Only the text changes.
 - The inviscid 2D solve checks the LU factors of its influence matrix

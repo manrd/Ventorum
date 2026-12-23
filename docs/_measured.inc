@@ -88,6 +88,30 @@ The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_r
 | 6.00, 0.00, 2.50 | 8.50 | 0.913 | 0.923 | +1.1 % |
 <!-- body-length-factor:end -->
 
+<!-- body-section-factor:start -->
+| Height at the nose and at the tail [widths] | Pitch, panel method | Pitch, factor | Difference | Yaw, panel method | Yaw, factor | Difference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.6, 0.6 | 0.927 | 0.947 | +2.1 % | 0.910 | 0.930 | +2.2 % |
+| 1.6, 1.6 | 0.825 | 0.858 | +4.0 % | 0.860 | 0.890 | +3.4 % |
+| 1, 0.4 | 0.951 | 0.915 | -3.7 % | 0.834 | 0.915 | +9.7 % |
+| 0.4, 1 | 0.879 | 0.915 | +4.1 % | 0.918 | 0.915 | -0.3 % |
+<!-- body-section-factor:end -->
+
+<!-- body-open-end:start -->
+| Body, lengths in diameters | Fineness | $k_2-k_1$ | Lift / slender limit | Moment, boundary solution [1/rad] | Moment, `isolated_loads` [1/rad] | Difference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| closed spheroid | 8.0 | 0.915 | no lift | +1.221 | +1.221 | +0.0 % |
+| cone nose 3 | 3.0 | 0.682 | 0.850 | -0.279 | -0.227 | -18.4 % |
+| ogive nose 2.5, cylinder 1.5 | 4.0 | 0.778 | 0.982 | +0.302 | +0.330 | +9.2 % |
+| ogive nose 2.5, cylinder 3.5 | 6.0 | 0.872 | 0.994 | +0.522 | +0.537 | +2.9 % |
+| elliptic nose 1, cylinder 5 | 6.0 | 0.872 | 0.996 | +0.742 | +0.775 | +4.5 % |
+| elliptic nose 1.5, cylinder 8.5 | 10.0 | 0.940 | 0.998 | +0.821 | +0.846 | +3.0 % |
+| ogive nose 2, cylinder 4, conical tail 2 to 0.6 D | 8.0 | 0.915 | 1.103 | +1.085 | +1.133 | +4.5 % |
+| elliptic nose 1.5, cylinder 3.5, conical tail 2 to 0.5 D | 7.0 | 0.897 | 1.134 | +1.178 | +1.228 | +4.3 % |
+| elliptic nose 1, cylinder 4, pointed tail 3, separation at 60 % | 8.0 | 0.915 | 0.993 | +0.806 | +0.839 | +4.1 % |
+| elliptic nose 1, cylinder 4, pointed tail 3, separation at 80 % | 8.0 | 0.915 | 1.153 | +1.025 | +1.106 | +7.9 % |
+<!-- body-open-end:end -->
+
 <!-- body-field:start -->
 | Layouts | Number | Inside the limit | Rms error [1/rad] | Mean error [1/rad] | Largest error / limit |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -127,8 +151,8 @@ For a body with more than 60 % of its length ahead of the quarter chord and a cl
 ```text
 Configuration       CL         CY         Cm         Cn        CDi
 Wing and tail    0.29939    0.00016   -0.03584    0.00002    0.00576
-With fuselage    0.28695    0.00015   -0.01258   -0.00120    0.00530
-Fuselage alone gives Cm = 0.00780 and Cn = -0.00122.
+With fuselage    0.28695    0.00015   -0.01262   -0.00121    0.00530
+Fuselage alone gives Cm = 0.00775 and Cn = -0.00122.
 The field of the wing and tail gives the fuselage Cm = -0.00472 and CL = 0.00003.
 Change in local lift at the right tail tip strip = -0.6633 N/m.
 ```
@@ -141,6 +165,17 @@ On the half mesh of a tapered NACA 0012 wing with 396 unknowns (alpha 4 deg, V_i
 <!-- float32-difference:start -->
 For a tapered wing with a tail, the float32 results of the GPU and the float64 results of the CPU differ in CL, CDi and Cm by less than 1e-6 relative on small lattices (128 panels of the vortex lattice, 32 strips of the linear and nonlinear lifting lines, one angle of 4 deg) and by less than 1e-6 relative on larger lattices (1280 panels, 160 strips, one angle and a sweep of 8 angles from -2 to 12 deg), in free air and in ground effect with the reference point at h = 2.0 m. A difference is relative to the largest value of the coefficient in the case: a coefficient near zero can differ more relative to its own value (measured with `validation/gpu_float32_difference.py`; the exact values depend on the GPU).
 <!-- float32-difference:end -->
+
+<!-- v1-line-ground-polar:start -->
+| h_min/c | Lattice | Lattice, coupled | Line, 3/4 chord | Line, 3/4 chord, coupled | Line, 1/4 chord | Line, 1/4 chord, coupled |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.15 | 10.30 | 10.46 | 10.28 | 5.50 | 10.42 |
+| 1.25 | 7.83 | 7.96 | 7.97 | 7.96 | 4.89 | 8.14 |
+| 1.5 | 6.30 | 6.41 | 6.38 | 6.43 | 4.32 | 6.62 |
+| 2 | 4.40 | 4.48 | 4.44 | 4.50 | 3.39 | 4.70 |
+
+The table is for a rectangular wing of aspect ratio 8 at 4 deg. All models have 12 strips per semi-span, and the lattice has 8 chordwise panels. The lifting line has its section point at the three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios 4, 8 and 16 at 2, 4 and 8 deg. The coupled minus the inviscid increment is -0.12 % to +0.56 % for the lattice and -0.40 % to +0.39 % for the lifting line with the section point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within 1.06 % of the coupled lattice.
+<!-- v1-line-ground-polar:end -->
 
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
@@ -161,6 +196,32 @@ For a tapered wing with a tail, the float32 results of the GPU and the float64 r
 The wings are rectangular with a NACA 0012 section, on a 32 x 32 mesh (spanwise panels per semi-span x chordwise panels). At 2 deg the difference is between -222 % and -87 %. At 8 deg it is between -5 % and +5 %. With a NACA 0001 section the largest difference in the same cases is 8 %. Thus the section thickness causes the difference at low lift, under both height definitions.
 <!-- ground-spread:end -->
 
+<!-- thick-wing-rule:start -->
+- Height: the clearance ratio h_min/c_max is below the limits of the solver.
+  - Vortex lattice: below 0.45 the rating is at most MODERATE (penalty 0.20). Below 0.3 it is at most LOW (penalty 0.40).
+  - 3D panel method: below 0.7 the rating is at most MODERATE (penalty 0.20). Below 0.3 it is UNRELIABLE (penalty 0.65).
+- Thickness: the mean streamwise t/c of the main wing is 0.06 or more. The chord is the weight of the mean over the span.
+- Lift: the lift coefficient $C_L$ is below the limit $1.6\,\cos^2\Lambda\,\frac{AR}{AR + 2}\,\sqrt{t/c}\,\ln(\bar c/\bar h)$. A zero or a negative lift is also a low lift.
+<!-- thick-wing-rule:end -->
+
+<!-- thick-wing-limits:start -->
+| Aspect ratio | t/c | h/c = 0.12 | h/c = 0.2 | h/c = 0.3 | h/c = 0.44 | h/c = 0.6 | h/c = 0.69 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 0.06 | 0.36, 0.35 (0.42) | 0.26, 0.26 (0.32) | 0.17, 0.17 (0.24) | 0.10, 0.10 (0.16) | 0.05, 0.05 (0.11) | 0.04, 0.04 (0.08) |
+| 2 | 0.12 | 0.49, 0.49 (0.59) | 0.39, 0.38 (0.45) | 0.28, 0.28 (0.33) | 0.18, 0.18 (0.23) | 0.11, 0.11 (0.16) | 0.08, 0.08 (0.12) |
+| 2 | 0.18 | 0.59, 0.58 (0.72) | 0.48, 0.47 (0.55) | 0.37, 0.36 (0.41) | 0.25, 0.25 (0.28) | 0.16, 0.16 (0.20) | 0.12, 0.12 (0.16) |
+| 6 | 0.06 | 0.63, 0.62 (0.62) | 0.47, 0.46 (0.47) | 0.33, 0.32 (0.35) | 0.19, 0.19 (0.24) | 0.11, 0.11 (0.16) | 0.08, 0.08 (0.12) |
+| 6 | 0.12 | 0.80, 0.79 (0.88) | 0.64, 0.63 (0.67) | 0.47, 0.47 (0.50) | 0.31, 0.31 (0.34) | 0.19, 0.19 (0.24) | 0.15, 0.15 (0.18) |
+| 6 | 0.18 | 0.92, 0.92 (1.08) | 0.76, 0.76 (0.82) | 0.58, 0.59 (0.61) | 0.40, 0.41 (0.42) | 0.26, 0.27 (0.31) | 0.21, 0.21 (0.24) |
+| 10 | 0.06 | 0.72, 0.70 (0.69) | 0.54, 0.53 (0.53) | 0.38, 0.37 (0.39) | 0.23, 0.23 (0.27) | 0.13, 0.13 (0.18) | 0.10, 0.10 (0.13) |
+| 10 | 0.12 | 0.89, 0.88 (0.98) | 0.71, 0.71 (0.74) | 0.54, 0.53 (0.56) | 0.36, 0.36 (0.38) | 0.22, 0.22 (0.26) | 0.17, 0.17 (0.20) |
+| 10 | 0.18 | 1.02, 1.02 (1.20) | 0.84, 0.85 (0.91) | 0.65, 0.66 (0.68) | 0.46, 0.46 (0.46) | 0.30, 0.31 (0.34) | 0.24, 0.24 (0.26) |
+
+Each cell gives the measured limits of the vortex lattice and of the 3D panel method. The limit of the rule is in parentheses. Above h/c = 0.45 it is the limit of the 3D panel method, because the rule of the vortex lattice stops there. The rule was checked on 22 wings: the wings of the table and wings with sweep, taper, dihedral, twist, camber and flaps. There are 2420 cases of both solvers below their height limits. Without the rule, the thickness effect is at most 6.4 % of the lift. Of the cases with the rule and a positive lift, 11 % have an effect below 5 %. In 63 % of the cases with the rule, the effect is larger than the band `uncertainty_CL` of the result.
+
+The limit of the lift coefficient falls with the height. It is zero when the mean clearance is one mean chord. At the heights of the table above h/c = 0.45, the measured limit of the 3D panel method is 49 % to 93 % of the limit of the rule. The rule thus starts at a higher lift than necessary on thin wings with a low aspect ratio. On all wings of the check, the effect without the rule is at most 5.6 % of the lift at these heights. At a negative lift the effect is at least 5.0 % of the lift below h/c = 0.45, and at least 2.4 % at the heights above it. At h/c = 0.8 the effect is still 5 % of the lift at a lift coefficient of 0.03 to 0.19 on the wings of the table. No rule applies at h/c = 0.7 or more.
+<!-- thick-wing-limits:end -->
+
 <!-- lifting-line-ground:start -->
 | h_min/c | Linear solver [% of CL] | Nonlinear solver [% of CL] |
 | ---: | ---: | ---: |
@@ -169,5 +230,21 @@ The wings are rectangular with a NACA 0012 section, on a 32 x 32 mesh (spanwise 
 | 1.5 | -0.11 to +0.12 | +0.07 to +3.58 |
 | 2 | -0.08 to +0.07 | +0.04 to +2.45 |
 
-The table gives the range over unswept wings at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
+The table gives the range over unswept wings without camber at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
 <!-- lifting-line-ground:end -->
+
+<!-- lifting-line-irodov:start -->
+| Wing | h_min/c | Vortex lattice | Linear solver | Nonlinear solver |
+| --- | ---: | ---: | ---: | ---: |
+| Straight wing | 1.2 | -0.093 | 0.000 | 0.000 |
+| Straight wing | 1.6 | -0.076 | 0.000 | 0.000 |
+| Straight wing | 2.5 | -0.050 | 0.000 | 0.000 |
+| Swept wing | 1.2 | -0.040 | 0.031 | 0.033 |
+| Swept wing | 1.6 | -0.010 | 0.038 | 0.040 |
+| Swept wing | 2.5 | 0.013 | 0.034 | 0.035 |
+| Straight wing with a tail | 1.2 | -0.726 | -0.636 | -0.487 |
+| Straight wing with a tail | 1.6 | -0.800 | -0.737 | -0.583 |
+| Straight wing with a tail | 2.5 | -0.806 | -0.768 | -0.632 |
+
+The table gives the margin at 4 deg about the root quarter chord. The wings have a chord of 1 m, no taper and an aspect ratio of 8. The swept wing has 30 deg of sweep. The tail has a chord of 0.6 m and an aspect ratio of 4, 4 m aft of the wing and in its plane. The mesh has 16 strips per semi-span, with 8 chordwise panels in the lattice. In these cases, the margin of a lifting line is 0.02 to 0.24 larger than the margin of the lattice.
+<!-- lifting-line-irodov:end -->

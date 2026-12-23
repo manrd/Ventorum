@@ -10,6 +10,7 @@ from ventorum.reference.analytic import (  # noqa: F401
     wing_sections_elliptic,
 )
 from ventorum.reference.database import (  # noqa: F401
+    COMPONENTS,
     GRADES,
     MACH_LIMIT,
     MOMENT_QUANTITIES,

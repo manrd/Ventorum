@@ -266,6 +266,10 @@ def plot_pitch_stability(
 ) -> plt.Figure:
     """Plot pitching moment Cm vs alpha and neutral point / Aerodynamic Center migration.
 
+    For a lifting line, the curve of the height centre and the panel of the
+    Irodov margin say UNRELIABLE (see
+    :func:`ventorum.core.trust._lifting_line_height_note`).
+
     Parameters
     ----------
     sweep_result : GroundEffectSweepResult
@@ -303,11 +307,13 @@ def plot_pitch_stability(
 
     # 2. Pitch and height aerodynamic centres (aft of the reference point) vs h/c
     derivs = _slice_derivatives(sweep_result, phi_idx=p0_idx)
+    unreliable = sweep_result._height_rating() is not None
+    height_label = f"$x_h / c$ (height{', UNRELIABLE' if unreliable else ''})"
     c = sweep_result.c_ref if sweep_result.c_ref > 0 else 1.0
     a_mid = len(alphas) // 2
     if "x_alpha" in derivs and "x_h" in derivs:
         axs[1].plot(h_over_c, derivs["x_alpha"][:, a_mid] / c, "s-", color="#1f77b4", linewidth=2.0, label="$x_\\alpha / c$ (pitch)")
-        axs[1].plot(h_over_c, derivs["x_h"][:, a_mid] / c, "o-", color="#d62728", linewidth=2.0, label="$x_h / c$ (height)")
+        axs[1].plot(h_over_c, derivs["x_h"][:, a_mid] / c, "o-", color="#d62728", linewidth=2.0, label=height_label)
         axs[1].legend()
     elif "x_ac" in derivs:
         axs[1].plot(h_over_c, derivs["x_ac"] / c, "s-", color="#1f77b4", linewidth=2.0, label="$x_\\alpha / c$ (pitch)")
@@ -323,7 +329,8 @@ def plot_pitch_stability(
         axs[2].axhline(0.0, color="black", linestyle="--", linewidth=0.8)
         axs[2].set_xlabel("$h / c$ (Height / Mean Chord)")
         axs[2].set_ylabel("$(x_\\alpha - x_h) / c$")
-        axs[2].set_title("Irodov margin (check trim and pitch separately)")
+        axs[2].set_title("Irodov margin: UNRELIABLE (lifting line, use the VLM)" if unreliable
+                         else "Irodov margin (check trim and pitch separately)")
         axs[2].grid(True)
 
     if save_path:

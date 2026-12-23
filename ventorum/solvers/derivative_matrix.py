@@ -31,7 +31,7 @@ from ventorum.core.axes import (
 )
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverResult, SolverSettings
 from ventorum.core.errors import GroundStrikeError
-from ventorum.core.trust import TRUST_RATING_ORDER, near_far_lateral_warnings
+from ventorum.core.trust import TRUST_RATING_ORDER, _quantity_rating_notes, near_far_lateral_warnings
 from ventorum.solvers.control_derivatives import control_derivatives
 from ventorum.solvers.height_derivatives import height_derivatives
 from ventorum.solvers.rate_derivatives import rate_axes_transform, rate_derivatives
@@ -327,7 +327,11 @@ class DerivativeMatrixResult:
         }
 
     def as_table(self) -> str:
-        """Return a Markdown table of the matrix with row and column labels and axes in the caption."""
+        """Return a Markdown table of the matrix with row and column labels and axes in the caption.
+
+        Each note that rates a quantity UNRELIABLE follows the last row. An
+        example is the height derivative of Cm of a lifting line.
+        """
         header = ["Coefficient"] + list(self.columns)
         sep = ["---"] * len(header)
         lines = [
@@ -342,6 +346,8 @@ class DerivativeMatrixResult:
                 for j in range(len(self.columns))
             ]
             lines.append("| " + " | ".join([row_name] + vals) + " |")
+        for note in _quantity_rating_notes(self.notes):
+            lines += ["", note]
         return "\n".join(lines)
 
 
@@ -453,7 +459,11 @@ class DerivativeMatrixAllDict(dict):
         return out
 
     def as_table(self) -> str:
-        """Return Markdown tables for body, stability and wind axes."""
+        """Return Markdown tables for body, stability and wind axes.
+
+        Each table gives its notes with the rating UNRELIABLE (see
+        :meth:`DerivativeMatrixResult.as_table`).
+        """
         parts = []
         for name in ("body", "stability", "wind"):
             res = self.results[name]

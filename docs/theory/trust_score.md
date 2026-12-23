@@ -9,7 +9,7 @@
 Every result carries a trust score from 0 to 1 and a rating (HIGH, MODERATE, LOW, UNRELIABLE), with the warnings and recommendations that caused it. Two parts give the score:
 
 1. The calibrated error model. For the lifting line, the vortex lattice and the 3D panel method, a fitted model predicts the error $E$ of the result from the geometry and the mesh. The score is a function of $k E$, a probable upper bound of the error (see below). The rating is the error band of $k E$: HIGH below 2 %, MODERATE below 5 %, LOW below 15 %, UNRELIABLE at 15 % and above.
-2. The envelope rules. Each rule adds a penalty when the case is near or outside a limit of the method that the error model does not cover (stall, Mach number, side edges, polar range, convergence, non-finite results, saw-tooth, strip spike, thickness and viscous effects near the ground, panel validity, post-stall branches). The rules come from the envelopes in the chapters of this manual. Their penalties give a cap score $1 - \min(1, \sum \text{penalties})$. These rules are caps: they can lower the rating, but they cannot raise it. They are not calibrated.
+2. The envelope rules. Each rule adds a penalty when the case is near or outside a limit of the method that the error model does not cover (stall, Mach number, side edges, polar range, convergence, non-finite results, saw-tooth, strip spike, thickness and viscous effects near the ground, thick wings near the ground at low lift, panel validity, post-stall branches). The rules come from the envelopes in the chapters of this manual. Their penalties give a cap score $1 - \min(1, \sum \text{penalties})$. These rules are caps: they can lower the rating, but they cannot raise it. They are not calibrated.
 
 The score is the smaller of the two, $\min(\text{score}(kE),\ 1 - \min(1, \sum \text{penalties}))$, and the rating follows from fixed bands of the score (HIGH from 0.85, MODERATE from 0.65, LOW from 0.40). A result of another solver has only the envelope rules.
 
@@ -126,12 +126,14 @@ still set the reported aspect ratio and the coefficient references.
 | `sideslip` | steady methods that support sideslip | The magnitude of sideslip limits the score. The calibration excludes lateral loads. | [Sideslip](#sideslip) |
 | `stall_proximity` | all | Cap: linear sections have no stall. With tabulated polars, each polar gives its own lift limit and stall angle. The fixed limits apply only to strips without a polar stall limit for their lift sign | [Numerical lifting line](numerical_lifting_line.md) |
 | `polar_range` | tabulated polars | An effective angle lies outside the table. Table lookups use the end values. The Fourier solver extrapolates its fitted lift law. Any held end value gives the full penalty 0.30. In the viscous coupling, reads inside failed intervals alone give 0.30 times the larger of their fractions of span and absolute lift. | [Numerical lifting line](numerical_lifting_line.md), [Viscous coupling](viscous_alpha_correction.md#coverage-of-the-section-angles) |
+| `short_polar_table` | viscous coupling by angle-of-attack correction (lattice solvers and 3D panel method) | Cap: a section polar table is too short. Tip strips hold an end value of the table and need a correction of 90 deg or more, but the coupling keeps the result. Its induced drag and its total drag are not usable. The penalty is 0.35. The held end values also give the 0.30 of `polar_range`, so the rating is UNRELIABLE (owner rule). A note names the strips and says to extend the table | [Limit of the correction](viscous_alpha_correction.md#limit-of-the-correction) |
 | `polar_completion` | tabulated polars with post-stall completion | A strip reads a model value of `complete_post_stall`: a blend shaped by the Kirchhoff relation into the Viterna and Corrigan branch, past the input data. The penalty is 0.30 times the larger of the fractions of span and absolute lift on such reads. It replaces `polar_range` inside the completed table (to 90 deg); a hold beyond 90 deg also gives `polar_range`. The Fourier solver is exempt: it reads drag and moment at zero lift. | [Viscous coupling](viscous_alpha_correction.md#optional-post-stall-completion) |
 | `polar_two_solution` | viscous coupling by angle-of-attack correction | A strip reads a section polar interval whose PCHIP interpolation uses a point flagged with two converged solutions at the UNRELIABLE level (the source found two solutions at a closed sharp trailing edge and their spread is above the graded limits, see [Ventorum-2D](panel2d_viscous.md)). The penalty is 0.30 times the larger of the fractions of span and absolute lift on such reads: the strength of a gap read of `polar_range`. The read also gets `two_solution_rating` | [Viscous alpha correction](viscous_alpha_correction.md) |
 | `two_solution_rating` | viscous coupling by angle-of-attack correction | A strip reads a section polar interval whose PCHIP interpolation uses a point flagged with two converged solutions at any level. The rating is lowered one band and the score goes to the lower limit of that band (as the reverse-flow cap of the pressure Kutta condition). The field records the score change. An UNRELIABLE-level read gets this drop and `polar_two_solution` on top. That penalty can take a LOW score below the LOW limit, where the drop keeps a score. The drop thus also runs on the score without that penalty, and the smaller score stays. So the rating, the score and the uncertainty bands of an UNRELIABLE-level read are never better than those of a lower-level read of the same strips | [Ventorum-2D](panel2d_viscous.md) |
 | `side_edge_vortex` | vortex lattice | For $0 < AR < 2$ and $\lvert\alpha\rvert > 10$ deg, the penalty is 0.25 at any sweep. Potential flow omits side-edge vortex lift (Lamar 1974) and leading-edge vortex lift on highly swept wings (Polhamus 1966). Above 55 deg of sweep only the warning text changes. | [Vortex-lattice method](vortex_lattice.md) |
 | `compressibility` | all | Cap: the methods are incompressible. The penalty starts above 0.3. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
 | `ground_proximity` | all in ground effect | The cap uses minimum clearance over the largest physical chord $h_\text{min}/c_\text{max}$ (penalty 0.20 below 0.3, 0.45 below 0.1); for a body-alone 3D panel case the reference size is the largest body diameter $D$ ($h_\text{min}/D$). A body alone in ground effect (3D panel method) is at most MODERATE (owner rule): the penalty is at least the strong ground effect value, and a note gives the measured ground suction error of the default body mesh. A wing with bodies in ground effect gets that note without the cap. The 3D panel method includes section thickness. Thin-wing methods omit it. Neither ground model resolves viscous flow in the gap. Chordwise panels longer than the gap give a separate warning without a penalty. The ground term of the error model rates them for the vortex lattice. | [Ground effect](ground_effect.md) |
+| `thick_wing_ground` | vortex lattice and 3D panel method in ground effect, also in unsteady runs and with a viscous coupling | Cap: a thick main wing near the ground at low lift. The vortex lattice gives too much lift, and the 3D panel method gives too little. Each solver has its own height limits and penalties. The larger of this penalty and the `ground_proximity` penalty counts, and this factor is the rest above that penalty. The result gets a note with the direction of the error. The rule does not apply when section polars at the strip height cover the main wing | [Thick wing near the ground](#thick-wing-near-the-ground) |
 | `numerical` | all | The convergence penalty applies once if the solve fails or the numerical lifting line has a mesh limit (see above). A saw-tooth in the spanwise circulation adds the penalty 0.40. A strip spike in the converged primary post-stall root of the viscous lifting line adds a separate penalty 0.40. The two penalties are independent numerical indicators and add if both rules apply. A coarse spanwise mesh (fewer than 8 panels) gives a warning without a penalty. | [Saw-tooth rule](#saw-tooth-rule), [Strip-spike rule](#strip-spike-rule-viscous-lifting-line) |
 | `mesh_adequacy` | 3D panel method | Cap: panel validity: skewed panels (the median panel), warped panels, a mesh that is not watertight, folded (non-convex) panels, a surface that intersects itself or its mirror image. Elongated panels give a warning without a penalty | [Ventorum-3DP](panel3d.md) |
 | `mesh_resolution` | 3D panel method with a lifting surface, or a body alone (pressure force check) | Cap: the near-field and far-field drag differ. For a body alone a closed body without a wake has no pressure force in potential flow (d'Alembert); a blunt base or a sharp edge gives a spurious force. The body check measures the force on q times the largest body section area, so it does not depend on `S_ref`; its levels are above the largest corner force of the pointed bodies of `validation/panel3d_body_mesh.py --force-table` (the numbers of the body rules are below the table) | [Ventorum-3DP](panel3d.md) |
@@ -183,13 +185,60 @@ text of the warning depends on the method:
   the model has no thickness and no viscous effects in the gap. At low lift, a
   real thick section gains less lift here, or loses lift.
   [Section thickness near the ground](../user/ground_effect.md#section-thickness-near-the-ground)
-  gives the reason, the sources and the measured size of this effect.
+  gives the reason, the sources and the measured size of this effect. The
+  sentence about low lift stays away when the result has the note of the next
+  section.
 - Viscous coupling of the vortex lattice with section polars at the strip
   height: the polars include 2D thickness and viscous effects. The model has no
   three-dimensional viscous flow in the gap. When only some strips read a polar
   at their height, the text names both parts.
 - 3D panel method: the method includes the section thickness. It does not model
   viscous flow in the gap.
+- Viscous coupling of the 3D panel method with section polars at the strip
+  height (V1) or with strip boundary layers (V2): the coupling adds 2D viscous
+  effects at the strip height. The model has no three-dimensional viscous flow
+  in the gap. With free-air section polars the text is that of the 3D panel
+  method.
+
+### Thick wing near the ground
+
+Section thickness lowers the lift of a wing near the ground. The vortex lattice
+misses this effect, and the inviscid 3D panel method overstates it. In a
+wind-tunnel test of thick wings the measured lift is between the two results.
+The rule `thick_wing_ground` lowers the rating of both solvers when these
+conditions apply:
+
+:::{include} ../_measured.inc
+:start-after: <!-- thick-wing-rule:start -->
+:end-before: <!-- thick-wing-rule:end -->
+:::
+
+$C_L$ is the lift coefficient on the projected area of the main wing, $\Lambda$
+its mean quarter-chord sweep, $\bar c$ its mean chord and $\bar h$ the mean over
+its span of the smallest clearance. The
+[user page](../user/ground_effect.md#rating-of-a-thick-wing-at-low-lift) defines
+each value. It also gives the measured limits and the sources of the test.
+
+The height limits and the ratings are owner rules, with one set for each solver.
+A viscous coupling of the 3D panel method follows the set of that method. The
+limit of the lift coefficient is a fit, not a theory.
+`validation/thick_wing_ground.py` measures the lift coefficient at which the
+ground lift gains of the two solvers differ by 5 % of the lift. One formula
+describes wings of different thickness, aspect ratio, sweep, taper, twist,
+dihedral, camber and flap angle, up to the height limit of the 3D panel method.
+Two of its factors have a simple meaning:
+
+- $AR/(AR + 2)$ is the lift slope of an elliptic wing in the Lanchester–Prandtl
+  lifting-line theory divided by the section slope $2\pi$.
+- $\cos^2\Lambda$ is the ratio of the dynamic pressures normal to the
+  quarter-chord line and in the free stream. The normal component alone sets the
+  pressures of a long swept wing
+  ([Jones, 1947](https://ntrs.nasa.gov/citations/19930091936)).
+
+The clearance ratio falls when the wing goes down, and the limit of the lift
+coefficient rises. The sum of the two ground penalties thus never falls when the
+wing goes down, and it never rises when the lift coefficient rises. The code is
+in `ventorum/core/_thick_wing.py`.
 
 ## Sideslip
 
@@ -275,6 +324,35 @@ The limit is a conservative use rule. The gap scale follows
 K. V. Rozhdestvensky, *Aerodynamics of a Lifting System in Extreme Ground
 Effect* (2000), chapters 2 to 4 (chapter range to be checked). Neither threshold guarantees accuracy
 at larger gaps.
+
+## Height stability of the lifting lines
+
+The linear and nonlinear lifting lines keep the lift of each section at its
+quarter chord. The aft shift of the lift near the ground is missing (see
+[Lifting lines: the missing shift of the lift](ground_effect.md#lifting-lines-the-missing-shift-of-the-lift)).
+Each result of these solvers in ground effect that gives the height derivative
+of $C_m$, the height centre $x_h$ or the Irodov margin has a note. The note
+starts with "Trust rating UNRELIABLE for" and names the quantities. The rule
+does not depend on the height. It applies also to a wing with a tail and to the
+viscous coupling of the lifting lines.
+
+| Result | Place of the rating |
+| --- | --- |
+| `height_derivatives` | `notes` |
+| `derivative_matrix` | `notes`, and below each table of `as_table()` |
+| `GroundEffectSweepResult.compute_stability_derivatives` | `warnings` |
+| `plot_pitch_stability` | Title and legend |
+| `input_error_bars` with an uncertainty of `h` | `notes` of the result and of the bar of $C_m$, and below the table of `summary()` |
+| `gradients` of $C_m$ with respect to `h` | `notes` |
+| `gradient_vjp` with a seed for $C_m$ and the input `h` | `RuntimeWarning` |
+| Agent tools | `trust_rating` and `trust_score` (0) of the Irodov rows, and the notes |
+
+In the wind axes with sideslip, $C_l$ also holds a part of the pitching moment.
+The note then names $C_l$ too.
+
+The rule changes no coefficient. The trust score, the rating and the bands of
+$C_L$ and $C_{D_i}$ do not use it, because the height centre does not enter them.
+`ventorum.core.trust._lifting_line_height_note` gives the text.
 
 ## Saw-tooth rule
 

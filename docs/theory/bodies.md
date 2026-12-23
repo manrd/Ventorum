@@ -127,9 +127,9 @@ F_z=2Q S_B\alpha,\qquad
 M_y=2Q\alpha\left[\mathcal V_B-(x_B-x_{\rm ref})S_B\right].
 $$
 
-A cone has $\mathcal V_B=S_B L/3$. Its centre of pressure is $2L/3$
-aft of the apex. A closed body has $S_B=0$, so the moment is independent
-of the reference point in uniform flow.
+A cone has $\mathcal V_B=S_B L/3$. In this limit its centre of pressure is
+$2L/3$ aft of the apex. A closed body has $S_B=0$, so the moment is
+independent of the reference point in uniform flow.
 
 For a complete prolate spheroid use Lamb's axial and transverse integrals
 $\alpha_0,\beta_0$. Define $k_1=\alpha_0/(2-\alpha_0)$ and
@@ -142,12 +142,8 @@ C_{n_\beta}=-\frac{2(k_2-k_1)\mathcal V}{S_{\rm ref}b_{\rm ref}} .
 $$
 
 The factor vanishes for a sphere and tends to unity in the slender limit.
-Allen and Perkins (1951, equation 2) give the linear potential cross force
-per unit length. Jorgensen (1977, equation 2.1) includes the factor
-$k_2-k_1$ in this local force. For every profile, multiply both
-$\mathbf F$ and $\mathbf M$ by the factor of the spheroid with the
-fineness $f$ of the body, at every choice of the effective base. The
-complete geometry sets the fineness.
+A round body of any profile uses the factor of the spheroid with the
+fineness $f$ of the complete body.
 
 The factor is exact for a closed spheroid. For another closed body it is
 an estimate. The table gives the moment of round bodies in uniform flow
@@ -160,12 +156,95 @@ error of the panel method.
 :end-before: <!-- body-length-factor:end -->
 :::
 
-An elliptic section changes the two added masses of a finite body by
-different amounts. The factor of the round body of equal area does not
-include this difference. For a body with an open end, the factor also
-decreases the force. This is the published form, but no test here compares
-it with a measurement. Below the fineness one the factor is negative: the
-moment of an oblate spheroid has the opposite sign.
+Below the fineness one the factor is negative: the moment of an oblate
+spheroid has the opposite sign.
+
+#### Elliptic sections
+
+An ellipsoid with the semi-axes $L/2$, $a$ and $b$ has the transverse
+factor $k_y$ for a stream along its width and $k_z$ for a stream along its
+height (Lamb, article 114). Its couple in pitch is
+$2Q\alpha(k_z-k_1)\mathcal V$. The slender couple is
+$2Q\alpha\int A_z\,dx=2Q\alpha\,(a/b)\,\mathcal V$. The ratio of the two is
+the factor of the couple in pitch. The same ratio gives the factor in yaw:
+
+$$
+\kappa_z=(k_z-k_1)\,\frac ba,\qquad
+\kappa_y=(k_y-k_1)\,\frac ab .
+$$
+
+A body with elliptic sections uses the ellipsoid with its length, its
+largest width and its largest height. The slender couple keeps the square
+of the local width in pitch and of the local height in yaw. So the moment
+is exact for a closed ellipsoid. It also has the correct slender limit when
+the shape of the section changes along the body. Both factors of a round
+body are $k_2-k_1$.
+
+The table compares the factors with the 3D panel method, as above. The
+bodies are eight widths long, with an elliptic nose and an elliptic tail of
+two widths each. The height changes from the nose to the tail:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-section-factor:start -->
+:end-before: <!-- body-section-factor:end -->
+:::
+
+### Open ends
+
+At an open end the flow leaves the body at the rim, and dead water with a
+constant pressure is behind the end. So the end face gives no transverse
+force and no moment. `separation_x` sets the same condition at a station
+ahead of the tail. The force $\mathbf F$ is the flux of transverse momentum
+at this station. Far from the nose the cross flow at the station is the
+two-dimensional flow about the section, also if the body is not slender. So
+the force has the slender limit, without a factor.
+
+The finite length changes the couple. Let $\mathbf r_m$ be the arm from the
+reference point to the centre of the section at half the length of the
+complete body. Let $\mathbf M_m$ be the slender moment about this point.
+Multiply its component about the local $y$ axis by $\kappa_z$ and the two
+other components by $\kappa_y$. With this product $\mathbf M_m'$, the moment
+about the reference point is
+
+$$
+\mathbf M=\mathbf M_m'+\mathbf r_m\times\mathbf F .
+$$
+
+A closed body has no force, so this point has no effect there. For a body
+with an open end, the middle of the body is a choice. It has no derivation:
+the comparison below tests it. The same rule holds for an end that is an
+edge, such as a flat tail with a width and no height. Its force is that of a
+slender wing with this trailing edge (Jones 1946).
+
+A first station with a size is an open end too: the force is the flux at the
+end minus the flux at this station. That is not the flow about a solid
+front face, which has no transverse momentum ahead of the body. So start a
+body with a pointed nose.
+
+Allen and Perkins (1951, equation 2) give the linear potential cross force
+per unit length. Jorgensen (1977, equation 2.1) writes this force with the
+factor $k_2-k_1$, and then takes the value one.
+
+`validation/open_end.py` compares this rule with a boundary solution for
+round bodies, which has no slender-body assumption. The solution has sources
+on the skin (Hess and Martin 1974, the base method). A long cylinder with the
+section of the end is the model of the dead water. The table gives the lift
+of the solution divided by the slender limit $2QS_B\alpha$. The moments are
+the slopes of the moment coefficient about the middle of the body, with the
+largest section area and the length of the body. The first row is a closed
+spheroid, so its difference is the error of the solution.
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-open-end:start -->
+:end-before: <!-- body-open-end:end -->
+:::
+
+The lift is nearer to the slender limit than to $k_2-k_1$ times this limit
+for each body. It is close to the slender limit if a cylinder is ahead of the
+end. A tail that becomes thinner toward the end gives more lift. A cone with
+its base as the end gives less lift, and its moment has the largest error.
+
+### Coefficients
 
 The output force and moment vectors use geometry axes. Project the force
 onto the [wind axes](conventions.md) to get lift and side force. Divide
@@ -257,9 +336,14 @@ M(x_P)=\rho V\int w\left[(1+k_2)\,S+(1+k_1)(x-x_P)\,S'\right]dx .
 $$
 
 An open end or `separation_x` adds the end terms of this integration. A
-constant upwash gives no force and the couple
-$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. Lagally's theorem
-gives the same form, with the density $(1+k_1)S'$ of the sources and the
+constant upwash gives a closed body no force and the couple
+$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. If the shape of the
+section changes along the body, $\kappa_z A_z$ replaces $(k_2-k_1)S$ in the
+first term and in the moment: the square of the local width sets the added
+mass, as for the isolated body. There is one difference from the isolated
+load. At an open end this load keeps the factor $k_2-k_1$ on the force in a
+constant upwash, and the [isolated load](#open-ends) has the factor one.
+Lagally's theorem gives the same form, with the density $(1+k_1)S'$ of the sources and the
 density $(1+k_2)S$ of the doublets on the axis. So the form also holds for
 a vortex near the skin, where $w$ changes quickly along the body. Only the
 two densities are approximate for a body that is not a spheroid.
@@ -368,6 +452,20 @@ the end terms use the upwash. These vortices have the section as a core: at
 the fraction $s<1$ of the section radius, the upwash has the factor $s^2$, as
 in a vortex with a constant vorticity. So the load is finite for each place
 of the surface, and it converges with the spanwise mesh.
+
+A swept row can leave the body through the face of an open end. Let $s<1$ be
+the distance of this point from the centre of the end, divided by the radius
+of the section in this direction. A vortex on the face can go out to the rim
+and then around the section, or straight to the plane of the body axis. The
+part $s^2$ takes the first path, and the part $1-s^2$ the second one. The
+vortex on the face has the force of the stream $(1+k_1)V$, because the
+covered strip has its lift there. If the point $P$ is on the face, $K$ uses
+the half width of the section times $s$. So the load has no step when a row
+moves from the skin over the rim to the centre of the face, and then behind
+the end. Two steps stay. One is at the place where the quarter-chord line
+touches the rim from outside: $P$ then moves from the plane of the body axis
+to the rim. The other one is at the place where the complete surface leaves
+the body. The body then gets a force, as for each surface that clears it.
 
 ### Comparison with a panel model of the junction
 
@@ -600,10 +698,12 @@ the skin clears the plane at both ends of the search interval.
 
 Use slender bodies in steady incompressible potential flow with small
 local angles, small slopes and small rate velocities relative to $V$.
-Rates enter as a quasi-steady change of onset. The finite-length factor is
-exact for a complete spheroid in uniform flow. Its use for another
-profile, with rates, or with a prescribed separation station ahead of the
-tail is an approximation.
+Rates enter as a quasi-steady change of onset. The finite-length factors are
+exact for a complete ellipsoid in uniform flow. Their use for another
+profile, with rates, or for a body with an open end or a separation
+station is an approximation. The force at an open end needs a body behind
+the nose: directly behind a short nose, the slender limit gives too much
+lift.
 The model excludes viscous cross-flow, base drag, a prediction of
 afterbody separation, direct body wash on the wing and interactions
 between bodies. The field of the lifting surfaces acts on the vertical
@@ -695,10 +795,12 @@ loads = [
 
 `tests/test_bodies.py` checks the geometry, copies, JSON, clearance and
 body-free results. `tests/test_slender_body.py` compares the loads with
-the closed forms, including the independent spheroid coefficients in
-`ventorum.reference.analytic3d`. It also checks the factor limits, the
-cylinder upwash and wall images. These tests check the equations. They
-do not establish accuracy against experiments.
+the closed forms, including the ellipsoid coefficients in
+`ventorum.reference.analytic3d`. It also checks the factor limits, the open
+ends, elliptic sections against the 3D panel method, the cylinder upwash
+and wall images. `tests/test_open_end_validation.py` checks the boundary
+solution of the open ends. These tests check the equations. They do not
+establish accuracy against experiments.
 
 ## References
 
@@ -709,6 +811,7 @@ do not establish accuracy against experiments.
 - J. R. Spreiter (1950). *The Aerodynamic Forces on Slender Plane- and Cruciform-Wing and Body Combinations*. [NACA Report 962](https://ntrs.nasa.gov/citations/19930092025).
 - H. J. Allen and E. W. Perkins (1951). *A Study of Effects of Viscosity on Flow Over Slender Inclined Bodies of Revolution*. [NACA Report 1048](https://ntrs.nasa.gov/citations/19930090962).
 - L. H. Jorgensen (1977). *Prediction of Static Aerodynamic Characteristics for Slender Bodies Alone and with Lifting Surfaces to Very High Angles of Attack*. [NASA TR R-474](https://ntrs.nasa.gov/api/citations/19770026166/downloads/19770026166.pdf#page=16).
+- J. L. Hess and R. P. Martin (1974). *Improved Solution for Potential Flow about Arbitrary Axisymmetric Bodies by the Use of a Higher-Order Surface Source Method. Part 1: Theory and Results*. [NASA CR-134694](https://ntrs.nasa.gov/citations/19740025678).
 - W. C. Pitts, J. N. Nielsen and G. E. Kaattari (1957). *Lift and Center of Pressure of Wing-Body-Tail Combinations at Subsonic, Transonic, and Supersonic Speeds*. [NACA Report 1307](https://ntrs.nasa.gov/citations/19930091008).
 - J. N. Newman (1965). *The Force and Moment on a Slender Body of Revolution Moving Near a Wall*. DTMB Report 2127.
 - R. M. Fortson III (1974). [*Interaction Forces Between Ships*](https://upload.wikimedia.org/wikipedia/commons/0/07/Interaction_forces_between_ships._%28IA_interactionforce00fort%29.pdf). MIT, sections 2.1 and 2.2. Includes the equations of W. E. Cummins (1953).

@@ -85,6 +85,11 @@ direction = vt.gradient_vjp(
 print(f"d(sum of strip forces)/dalpha = {direction['alpha']}")
 ```
 
+With a lifting line in ground effect, the derivative of `"Cm"` with respect to `"h"`
+has the rating UNRELIABLE, because the solver does not model the shift of the lift
+with the height. `gradients` states the rating in `notes`, and `gradient_vjp` gives a
+`RuntimeWarning`. Use the vortex lattice for this derivative.
+
 ## Planform parameters
 
 `wrt="planform"` gives gradients with respect to the planform parameters of
@@ -380,7 +385,7 @@ in free air with such a table or source. In ground effect a height-reading polar
 (a polar table with a height axis, or a ground-capable live polar source) also
 refuses `"alpha"` and `"reference"` with `GradientScopeError`: the ground-plane
 normal rotates with `alpha` and its offset moves with the reference point, so
-the VLM strip section images and the polar read height of the vortex lattice
+the strip section images and the polar read height of the vortex lattice
 and the lifting line change with those inputs, and that dependence is frozen in
 this stage. `"beta"` stays available at zero bank only: with a nonzero bank the
 ground normal rotates with `beta` and `"beta"` is refused too.
@@ -393,12 +398,23 @@ solution branch, so its derivative is not defined by the unseeded adjoint. Set
 `gradient_vjp` or `check_gradients`; the private state hook of `solve_viscous`
 refuses hysteresis and a nonzero seed with `ValueError`.
 
-The call refuses a coupling that did not converge, a converged state at a fold of
+The call refuses a coupling that did not converge (also a state that the coupling
+refuses for a correction of 90 deg or more on a strip), a converged state at a fold of
 the decambering loop (a singular Jacobian), and a strip that reads a polar interval
-with an UNRELIABLE two-solution flag (the derivative is not defined there). Read the
-notes: they record the post-stall strips (the branch may not be unique), the strips
-at a table end (one-sided gradient), bridged polar gaps, extended live polars, more
-than one converged branch, two-solution flagged intervals of a lower level, an
+with an UNRELIABLE two-solution flag (the derivative is not defined there).
+
+An attached wing with a polar table that is too short keeps its result with the
+rating UNRELIABLE (see the [limit of the
+correction](../theory/viscous_alpha_correction.md#limit-of-the-correction)), and the
+call returns its gradients. They are the derivatives of that result, not of the wing
+with a complete table. The lift of a strip at the table end does not change with its
+angle, so the lift slope of the wing is too small. Do not use the derivatives of the
+induced drag and of the total drag. Give a polar table that contains the angles of all
+strips.
+
+Read the notes: they record the post-stall strips (the branch may not be unique), the
+strips at a table end (one-sided gradient), bridged polar gaps, extended live polars,
+more than one converged branch, two-solution flagged intervals of a lower level, an
 ill-conditioned Jacobian and the frozen polar selection. `check_gradients` takes the
 same keywords; use a tight coupling `tol` (for example 1e-12) so that the finite
 differences are not noisy.

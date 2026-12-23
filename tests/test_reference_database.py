@@ -15,6 +15,7 @@ from ventorum.reference.database import (
     ReferenceCase,
     ReferenceError,
     load_case,
+    load_database,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -300,6 +301,23 @@ def _runner_module():
     return module
 
 
+@pytest.mark.parametrize("name", ["README.md", "readme.md", "ReadMe.md", "README.MD"])
+def test_load_database_ignores_the_readme(tmp_path, name):
+    """Regression: a README in the folder stopped the load of all cases."""
+    write_elliptic_synthetic(tmp_path / "elliptic_synthetic.md")
+    (tmp_path / name).write_text("# Cases of this folder\n\nText without a case.\n", encoding="utf-8")
+    assert [case.id for case in load_database(tmp_path)] == ["elliptic_synthetic"]
+
+
+@pytest.mark.parametrize("name", ["notes.md", "README_old.md", "my_readme.md"])
+def test_load_database_refuses_another_file_without_a_case(tmp_path, name):
+    """Only the README is ignored. Another Markdown file without a case still gives its error."""
+    write_elliptic_synthetic(tmp_path / "elliptic_synthetic.md")
+    (tmp_path / name).write_text("# Notes\n\nText without a case.\n", encoding="utf-8")
+    with pytest.raises(ReferenceError, match=f"{name}: the file must hold exactly one fenced code block"):
+        load_database(tmp_path)
+
+
 def test_height_list_is_read(tmp_path):
     """A result with a h_m list loads, and the list is on the result."""
     path = _write_height_case(tmp_path / "height_list.md", "height_list", [0.0, 4.0], h_list=[1.5, 2.0])
@@ -436,6 +454,50 @@ def test_template_parses():
     block = template.read_text(encoding="utf-8").split("```toml")[1].split("```")[0]
     data = tomllib.loads(block)
     assert data["identity"]["id"] == "template_example"
+
+
+def _template_body_section():
+    """Part of the case template on slender bodies."""
+    text = (REPO / "validation" / "reference_template.md").read_text(encoding="utf-8")
+    assert text.count("\n## Slender bodies\n") == 1
+    return text.split("\n## Slender bodies\n")[1].split("\n## ")[0]
+
+
+def test_filled_template_is_a_case(tmp_path):
+    """A copy of the complete template loads: the text around the TOML block does not disturb the parser."""
+    text = (REPO / "validation" / "reference_template.md").read_text(encoding="utf-8")
+    (tmp_path / "template_example.md").write_text(text, encoding="utf-8")
+    case = load_case(tmp_path / "template_example.md")
+    assert case.synthetic is True and len(case.results) == 4
+
+
+def test_template_describes_every_field_of_a_body():
+    """The table gives each field of ``[[geometry.bodies]]`` with its unit."""
+    from ventorum.agent.schemas import BODY_PROPS
+
+    rows = [[cell.strip() for cell in line.split("|")[1:-1]]
+            for line in _template_body_section().splitlines() if line.startswith("| `")]
+    units = {row[0].strip("`"): row[1] for row in rows}
+    assert set(units) == set(BODY_PROPS) and len(rows) == len(units)
+    for name, unit in units.items():
+        assert unit == ("m" if name.endswith("_m") else "deg" if name.endswith("_deg") else "-"), name
+
+
+def test_template_example_of_a_body_loads(tmp_path):
+    """The example of the template gives a wing with a fuselage."""
+    (example,) = [part.split("```")[0] for part in _template_body_section().split("```text\n")[1:]]
+    body = _valid_toml("wing_body_synthetic")
+    start, end = body.index("[geometry]"), body.index("[conditions]")
+    path = tmp_path / "wing_body_synthetic.md"
+    path.write_text(f"# Case\n\n```toml\n{body[:start]}{example}\n{body[end:]}```\n", encoding="utf-8")
+    case = load_case(path)
+    assert [s.name for s in case.aircraft.surfaces] == ["wing"]
+    (fuselage,) = case.aircraft.bodies
+    data = tomllib.loads(example)["geometry"]["bodies"][0]
+    assert fuselage.name == data["name"] == "fuselage"
+    assert list(fuselage.x) == data["x_m"] and list(fuselage.width) == data["width_m"]
+    assert list(fuselage.height) == data["height_m"] and list(fuselage.position) == data["position_m"]
+    assert fuselage.pitch == pytest.approx(math.radians(data["pitch_deg"]))
 
 
 def test_geometry_with_several_surfaces_loads(tmp_path):

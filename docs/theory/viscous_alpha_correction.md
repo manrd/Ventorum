@@ -68,7 +68,7 @@ the compressible inviscid result, even at zero correction. See
 Each strip of the lattice behaves like a 2D section of the lattice model in its section plane, $C_l = a_j (\alpha_e - \alpha_{0,j})$:
 
 - **Vortex-lattice method.** The chordwise bound vortices, the control points and the boundary normals of the strip form a 2D discrete-vortex section (thin-airfoil theory with small angles; Katz and Plotkin 2001). The normals give the panel angles $\theta_k$, which hold the camber (the zero-lift turn of the normals) and the flap (the turn of the panels behind the hinge). Two right-hand sides with one factorization, a unit angle and the panel angles, give the circulations $\Gamma_\alpha$ and $\Gamma_\theta$. Then $a_j = 2 \sum \Gamma_\alpha / c_j$ and $\alpha_{0,j} = -\sum \Gamma_\theta / \sum \Gamma_\alpha$. For a clean thin strip this gives $a_j = 2\pi$ and $\alpha_{0,j} = 0$ to round-off.
-- **Linear lifting line.** The section relation is the strip airfoil of the lattice: its $a_0$ and $\alpha_{L0}$. On a strip with a deflected control, $\alpha_{L0}$ already has the Glauert flap shift.
+- **Linear lifting line.** The section relation is the strip airfoil of the lattice: its $a_0$ and $\alpha_{L0}$. On a strip with a deflected control, $\alpha_{L0}$ already has the Glauert flap shift. When the polar holds the ground height, the image of the bound vortex changes the slope (see "Section of the lifting line in ground effect" below).
 
 Take the section at the span fraction $f$ of the control points $P_f$.
 Interpolate each bound point $Q_f$ between its two ends before the flap
@@ -108,7 +108,7 @@ $$\alpha_{v,j} = \alpha_{e,j} + \delta_j.$$
 
 **Flaps are counted once.** The lattice gives the inviscid flap effect in $C_{l,\text{inv}}$, and $\alpha_{0,j}$ (from the lattice itself) takes it out of the effective angle. The polar of a strip with a deflected control is the flapped polar (a table at the flap deflection, a source with the flap of the control, or a single polar with the Glauert shift). With polars that follow thin-airfoil theory (slope $2\pi$, Glauert flap shift), the lifting-line result equals the inviscid result.
 
-**Ground effect.** When the polar of a strip holds the ground height (a table with a height axis, or a source with ground support), the 2D section of a vortex-lattice strip also has its image vortices in the ground, so the 2D ground effect is not counted twice. The images are in the ground line of the section plane: the plane cuts the ground in a line, and a point at the height $h$ above the ground has the distance $h/\cos\Gamma_g$ from that line in the section plane, where $\Gamma_g$ is the angle of the span axis $\mathbf{e}_j$ from the ground plane (the dihedral of the strip relative to the ground). Its image is at $2h/\cos\Gamma_g$, on the other side of the line. The thick-surface coupling uses the same ground line (see "The thick section reference" below). The 3D mirror image would be at only $2h\cos\Gamma_g$ in the section plane, the image of a strip at the height $h\cos^2\Gamma_g$. When the span axis lies in the ground plane, the two images are the same. A section plane that holds the ground normal has no ground line, and the coupling refuses it with a `ValueError`. A free-air polar is read with the free-air section relation. Every coupling (vortex lattice, lifting line and thick surface) reads the ground polar of a strip at the same section-plane distance: $h/(c_j\cos\Gamma_g)$, with $h$ the height of the quarter-chord point above the ground (normal to the ground). The section relation and the polar then see the same ground distance. A planar strip ($\cos\Gamma_g = 1$) reads at $h/c_j$ with no arithmetic change. `details["strip_h_over_c"]` keeps the vertical height $h/c_j$. A check on a NACA 2412 wing (AR 8, dihedral 20 deg, $\alpha$ = 4 deg, $h/c$ = 0.5 and 0.25, Ventorum-2D ground polars) moved the vortex-lattice CL towards the CL of the thick-surface coupling at two meshes of each model; the change was smaller than the mesh error of the thick-surface result. The lifting line has no chordwise extent: its section relation has no 2D ground effect, and the polar gives it.
+**Ground effect.** When the polar of a strip holds the ground height (a table with a height axis, or a source with ground support), the 2D section of a vortex-lattice or lifting-line strip also has its image vortices in the ground, so the 2D ground effect is not counted twice. The images are in the ground line of the section plane: the plane cuts the ground in a line, and a point at the height $h$ above the ground has the distance $h/\cos\Gamma_g$ from that line in the section plane, where $\Gamma_g$ is the angle of the span axis $\mathbf{e}_j$ from the ground plane (the dihedral of the strip relative to the ground). Its image is at $2h/\cos\Gamma_g$, on the other side of the line. The thick-surface coupling uses the same ground line (see "The thick section reference" below). The 3D mirror image would be at only $2h\cos\Gamma_g$ in the section plane, the image of a strip at the height $h\cos^2\Gamma_g$. When the span axis lies in the ground plane, the two images are the same. A section plane that holds the ground normal has no ground line, and the coupling refuses it with a `ValueError`. A free-air polar is read with the free-air section relation. Every coupling (vortex lattice, lifting line and thick surface) reads the ground polar of a strip at the same section-plane distance: $h/(c_j\cos\Gamma_g)$, with $h$ the height of the quarter-chord point above the ground (normal to the ground). The section relation and the polar then see the same ground distance. A planar strip ($\cos\Gamma_g = 1$) reads at $h/c_j$ with no arithmetic change. `details["strip_h_over_c"]` keeps the vertical height $h/c_j$. A check on a NACA 2412 wing (AR 8, dihedral 20 deg, $\alpha$ = 4 deg, $h/c$ = 0.5 and 0.25, Ventorum-2D ground polars) moved the vortex-lattice CL towards the CL of the thick-surface coupling at two meshes of each model; the change was smaller than the mesh error of the thick-surface result.
 
 **Steep strips.** A 2D ground polar describes a section above a parallel ground. A strip whose span axis is steeper than 60 deg to the ground plane (`STEEP_STRIP_LIMIT_DEG`; a fin, a strongly bent tip) is not such a section: near 90 deg its section plane holds the ground normal and has no ground line. Such a strip therefore uses free-air section data in every coupling (vortex lattice, lifting line and thick surface): a polar source with ground support runs without the height, its section relation has no images, and the result gets a trust note with the number of these strips. A free-air polar for the surface in the polar dict is read as usual. A polar table with a height axis has no free-air data, so a steep strip that only has a ground table is refused with a `ValueError` that names the surface and its angle and asks for a free-air polar for it. The limit of 60 deg is a code setting, not a value from a source. Strips at 60 deg or less keep the ground relation above.
 
@@ -118,10 +118,85 @@ warning of the vortex-lattice coupling then says: "The section polars include 2D
 and viscous effects at the strip height. Three-dimensional viscous flow in the gap is not
 modelled." With free-air polars the coupling gives the warning of the vortex lattice (see
 [Section thickness near the ground](../user/ground_effect.md#section-thickness-near-the-ground)).
-When only some strips read a polar at their height, the warning says so. The text does not
-change the score.
+When only some strips read a polar at their height, the warning says so.
+The thick-surface coupling with these polars says: "The viscous coupling adds 2D viscous
+effects at the strip height. Three-dimensional viscous flow in the gap is not modelled." The
+text does not change the score.
+
+A thick main wing at low lift gets a lower rating near the ground. The rule does not apply
+when polars at the strip height cover the main wing: they hold the 2D thickness and viscous
+effects of the gap. With free-air polars the rule applies in both couplings (see
+[Thick wing near the ground](trust_score.md#thick-wing-near-the-ground)).
 
 The ground plane of a condition is parallel to the free stream, so in the section frame it is tilted by the attitude of the strip. A polar with a height axis is a pitch curve: the section pitches about its quarter chord at a fixed height, with the onset parallel to the ground. The vortex-lattice section is linear in the angle (small angles) and keeps the image positions of the attitude. Its line therefore has the value of the section at its own attitude, but its slope is the slope at a fixed ground line, not the slope of the pitch curve. An identity polar from a converged flat-plate pitch curve thus leaves a small correction that is proportional to the downwash of the strip; it converges to a small value when the mesh is refined. The thick-surface coupling inverts the pitch curve itself (see "The thick section reference" below).
+
+### Section of the lifting line in ground effect
+
+The lifting line has one bound vortex per strip, at the quarter chord. Its section point $P_j$ is at the distance
+$x_P$ [m] behind the bound vortex: $x_P = c_j/2$ with `section_point="weissinger"` and $x_P = 0$ with
+`section_point="quarter_chord"` (see [](numerical_lifting_line.md)).
+
+**What the lifting line holds.** Take an unswept wing of infinite span without sideslip, with the same circulation
+$\Gamma$ [m^2/s] on all strips. The trailing vortices then have no effect, and the bound vortex and its image are straight
+lines of infinite length. In free air, the velocity correction of the section point takes out the velocity of the bound
+vortex. Near the ground, the velocity of its image stays in the equation. The linear lifting line gives for each strip
+
+$$\left(\frac{2}{a_0 c_j} - K_j\right)\Gamma = V_\infty\left(\alpha - \alpha_{L0}\right).$$
+
+$K_j$ [1/m] is the velocity of the image vortex at $P_j$ along the strip normal, per unit circulation. The image is at the
+distance $2 h_s$ [m] from the bound vortex, normal to the ground line of the section plane, with
+$h_s = h/\cos\Gamma_g$. The strip has the angle $\theta_j$ [rad] from the ground line, positive for nose up. The
+Biot-Savart law gives
+
+$$K_j = \frac{r_x}{2\pi\,(r_x^2 + r_z^2)}, \qquad r_x = x_P - 2 h_s \sin\theta_j, \qquad r_z = 2 h_s \cos\theta_j .$$
+
+The section of the strip is thus $C_l = a_j(\alpha - \alpha_{L0})$ with the slope
+
+$$a_j = \frac{a_0}{1 - \tfrac12\, a_0\, c_j K_j},$$
+
+and the zero-lift angle does not change. Let $H = h_s/c_j$. With the section point at the three-quarter chord and
+$\theta_j = 0$, $c_j K_j = 1/(\pi(1 + 16H^2))$. For $a_0 = 2\pi$ the slope is then $2\pi\,(1 + 1/(16H^2))$. A thin flat
+plate near the ground has the same first term: far from the image, its upwash changes linearly along the chord, and the
+velocity at the three-quarter chord gives the lift (E. Pistolesi, 1937, see [](vortex_lattice.md)).
+
+**What the polar adds.** A polar with the ground height holds the lift of the section with its own images. This is the
+lift of the same strip on the wing of infinite span. The polar must therefore replace the line
+$a_j(\alpha - \alpha_{L0})$. With the free-air slope $a_0$ in the section relation, the velocity $K_j\Gamma$ stays in the
+effective angle, and the polar adds the same effect again. The lift of a long, unswept wing near the ground is then too
+high by the factor $1 + 1/(16H^2)$ at small angles. With $a_j$, a strip of a very long, unswept wing has the lift of the
+polar at its geometric angle, for each polar and for both section points. The small-angle form of the linear equation is
+the only difference, as in free air. This condition extends the rule of Cayon et al. (2023) for free air (see
+[](numerical_lifting_line.md)) to the image: subtract the two-dimensional velocity that the polar already has.
+
+The rest of the image velocity stays in the effective angle. It comes from the finite length of the bound image and from
+the images of the trailing vortices. This is the 3D ground effect, and the polar does not hold it.
+
+On a swept wing the relation holds the image that the polar has, thus the 2D image. The effect of the sweep on the image
+stays in the effective angle, and the strip follows simple sweep theory.
+
+**Ideal ground polar.** The polar of a thin flat plate in inviscid flow has no viscous effect. The coupled result is then
+close to the inviscid result of the same model, but it is not the same. One vortex with its image and a plate with its
+images have a different lift in the terms of order $1/H^4$ and in the terms of the attitude. The section relation has the
+attitude of the strip, but the plate of the polar pitches with the section angle. An exact identity needs the pitch curve of
+the plate as the section relation, as in the thick-surface coupling. A very long wing would then not have the lift of the
+polar at its geometric angle.
+
+**Section point at the quarter chord.** Here $K_j = -\sin\theta_j/(4\pi h_s)$. The image gives no upwash at the bound
+vortex. It only decreases the streamwise speed. The inviscid lifting line with this section point thus has no 2D upwash of
+the ground, and the polar supplies it. The coupled lift near the ground is therefore higher than the inviscid lift of this
+line, and nearer to the lift of the coupled lattice.
+
+**Flap.** The lifting line puts the lift of a flap at the quarter chord. Its equations hold no ground factor $\kappa_j$ of
+the flap shift. The polar supplies this factor, so it is counted once, and $\alpha_{0,\text{TA},j} = \alpha_{0,j}$ as in
+free air.
+
+The script `validation/v1_line_ground_polar.py` couples the vortex lattice and the lifting line with the ideal ground
+polar. The table gives the lift increment near the ground in per cent of the free-air CL of the same inviscid model.
+
+:::{include} ../_measured.inc
+:start-after: <!-- v1-line-ground-polar:start -->
+:end-before: <!-- v1-line-ground-polar:end -->
+:::
 
 ### Fixed control points of the vortex lattice
 
@@ -291,6 +366,76 @@ $$J = \frac{\partial \mathbf{r}}{\partial \boldsymbol{\delta}} = -\left(I - M \o
 The Newton step $\omega J^{-1}(-\mathbf{r})$ has the under-relaxation factor $\omega \in (0, 1]$ (input `relaxation`, default 1) and a backtracking line search on $\frac{1}{2}\|\mathbf{r}\|_2^2$. When no Newton step lowers the residual, a damped fixed-point step $\boldsymbol{\delta} + \omega' (D^{-1}\mathbf{r})$ is tried. The iteration stops when $\max_j |r_j|$ is below `tol` (default $10^{-6}$) or after `max_iter` iterations (default 50).
 
 The Reynolds number of strip $j$ is $Re_j = \rho V_\infty c_j / \mu$, with the density $\rho$ [kg/m^3] and the speed $V_\infty$ [m/s] of the flight condition and the dynamic viscosity $\mu$ = `MU_SL`, the single ISA sea-level constant of the package (`ventorum.aero.parasite`, ISO 2533). The flight condition has no viscosity field.
+
+### Limit of the correction
+
+A small residual does not make a state physical. The correction turns
+the in-plane onset of strip $j$ by $-\delta_j$ to first order. When no
+strip of a planar wing carries lift, the onset normal to each strip is
+zero:
+
+$$V_\infty\left(\sin\alpha-\delta_j\cos\alpha\right)=0,
+\qquad \delta_j=\tan\alpha.$$
+
+At small angles this is the incidence of the strip. A strip thus needs
+a correction of about its own incidence to lose all its lift. The
+iteration can also close the strip equations with a much larger turn.
+Outside its table a polar holds its end value, so a strip can have the
+same target lift at any angle. Inside a table from $-180$ to $180$ deg,
+the same lift occurs at more than one angle.
+
+In the one-variable mode, a final state with
+
+$$\left|\delta_j\right|\ge\frac{\pi}{2}$$
+
+on one or more strips is reported as not converged, except for an
+attached wing with a polar table that is too short (see below). The note
+gives the largest absolute correction, the number of strips at or above
+90 deg and the residual. The rule reads the final state only. It does not
+change the iteration or the loads, and a state below the limit does not
+change. The result follows the
+[policy of a coupling that does not converge](#post-stall-branches-and-honesty):
+no branch search, no start for the next angle of a sweep and no
+gradient. A solution of the branch search above the limit is not a
+branch.
+
+The limit of 90 deg is a code setting, not a value from a source. It is
+also a limit of the linear turn: $\tan\alpha=\pi/2$ at
+$\alpha=57.5$ deg. Above this incidence the rule also refuses a state
+in which the strips only lose their lift, because the first-order turn
+does not describe a strip at these angles.
+
+The `"fixed_lift"` mode uses the same solve, so it has the same limit.
+The `"moment_only"` mode has no correction. The two-variable mode has a
+different rule for a large turn (see its limits below).
+
+**Exception: a polar table that is too short.** Such a turn is not only a
+post-stall problem. The local lift of a wing goes to zero at the tip. When
+the table starts above the angle of the tip strips, these strips must hold
+the end lift of the table, and only a large correction can give it. The
+correction grows when the strips at the tip become narrower. The rule keeps
+such a state when three conditions hold.
+
+- No strip is past a stall. A strip is past a stall when the lift curve of
+  its polar does not rise all the way from the zero-lift angle to the angle
+  of the strip. The slope at the strip is not sufficient, because the lift of
+  a stalled section rises again at higher angles.
+- Every strip above the limit holds an end value of its table.
+- Each surface with a strip above the limit reads inside its table on at
+  least one half of its span. A strip counts with its width, because a mesh
+  can have many narrow strips at the tips. A tail inside its table does not
+  count for the wing. The share of one half is a code setting.
+
+The result keeps `converged`. Its trust rating is UNRELIABLE (the factor
+`short_polar_table` of the [trust score](trust_score.md#rules)), and a note
+names the held strips. The held lift ends in a strong tip vortex, which can
+multiply the induced drag. The induced drag and the total drag of such a
+result are thus not usable. In the vortex lattice and the lifting line, the
+lift of the complete wing changes little when the held part of the span is
+small. In the 3D panel model the lift can change much more, also when the
+corrections stay below 90 deg and the limit does not apply. Give a table that
+contains the angles of all strips. The lift goes to zero at a tip, so the
+table must contain the zero-lift angle of the section.
 
 ## Two-variable decambering
 
@@ -464,7 +609,10 @@ nonlinear vortex lift on a swept wing.
 
 Ventorum checks the maximum absolute change of angle on the chord,
 $|\delta_1|+|\delta_2|/2$ [rad]. A turn of at least 90 deg gives a
-trust warning. If a trial leaves the principal range of signed angles
+trust warning. The one-variable mode reports such a state as
+[not converged](#limit-of-the-correction), except for an attached wing with
+a polar table that is too short.
+If a trial leaves the principal range of signed angles
 ($-\pi$ to $\pi$), the solver limits this trial and all later trials of
 this solve to the forward half-plane. On each strip that exceeds 90 deg,
 it scales both modes by the same factor to reach 90 deg. This numerical
@@ -1005,6 +1153,10 @@ residual. The result has the following data.
 - one `RuntimeWarning` and a note in `details["notes"]` that give the iteration count, the largest strip residual and the tolerance;
 - the trust penalty of a solver that did not converge (`evaluate_aerodynamic_trust` with `converged=False`), with its warning in the trust report;
 - no branch search and no branch verdict.
+
+A one-variable state that the [limit of the correction](#limit-of-the-correction)
+refuses has the same data. Its residual is below the tolerance, and its
+warning and note also give the largest correction and the number of strips.
 
 The thick-surface coupling first tries the stalled and the attached starts within the remaining iterations when a strip of the last iterate is post-stall; if one of them converges, it is the result. In a sweep, a condition that did not converge does not give the start of the next condition. This is the policy of all V1 couplings (vortex lattice, lifting line and thick surface): use such a result only with its warning.
 

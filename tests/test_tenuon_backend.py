@@ -2967,6 +2967,29 @@ def test_tenuon_panel2d_default_off_and_dag_cache(panel2d_backend_state, monkeyp
     ktn._DAG_CACHE.clear()
 
 
+@pytest.mark.slow
+def test_tenuon_panel2d_polars_have_their_own_cache_entry(panel2d_backend_state, tmp_path):
+    """After a switch of the 2D kernels, the polar cache gives back the polar of the selected kernels, bit for bit."""
+    _require_tenuon()
+    from ventorum.aero.polar_cache import PolarCache
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+
+    ktn = panel2d_backend_state
+    cache = PolarCache(tmp_path)
+    fresh = {}
+    for repeat in (False, True):
+        for enabled in (False, True):
+            ktn.set_enabled(enabled)
+            assert ktn.is_enabled() is enabled
+            polar = Ventorum2DPolarSource(cache=cache, n_panels=80).polar("naca 2412", 1e6, [0.0, 2.0, 4.0])
+            assert len(polar.alpha) == 3
+            if not repeat:
+                fresh[enabled] = polar
+            for name in ("Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
+                np.testing.assert_array_equal(getattr(polar, name), getattr(fresh[enabled], name))
+        assert len(list(tmp_path.glob("*.json"))) == 2
+
+
 def test_tenuon_bodies_line_velocity_parity_and_edges(fresh_probe, restore_kernel_backend, monkeypatch):
     """Body line velocity equals the direct loop; layouts, coincident points and empties work."""
     _require_tenuon()

@@ -34,6 +34,7 @@ from ventorum.aero.system import (
     rotation_velocity,
     wake_direction,
 )
+from ventorum.core import _thick_wing
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -50,6 +51,7 @@ from ventorum.core.trust import (
     _WAKE_CORE_PREFIX,
     _WAKE_FOLD_NOTE,
     _evaluate_aerodynamic_trust_batch,
+    _evaluate_aerodynamic_trust_case,
     _wake_core_warning,
     body_rate_note,
     _camber_chord_note,
@@ -138,7 +140,9 @@ LLT_GE_WARN_H_OVER_C = 2.0
 #: vortex lattice [% of the free-air CL]: the largest magnitude of the linear
 #: solver and the largest excess of the nonlinear solver. The section lift of
 #: the nonlinear solver uses the free-stream speed, so it leaves out the lower
-#: streamwise speed that the ground images cause.
+#: streamwise speed that the ground images cause. The values hold for sections
+#: without camber. With camber, the linear solver leaves out the lower speed
+#: in the term of the zero-lift angle, and both differences can be larger.
 #: validation/lifting_line_ground.py measures and checks the values.
 _LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 6.0}
 
@@ -154,13 +158,14 @@ def _lifting_line_ground_note(solver: str, clearance: float) -> str:
     *solver* is ``"linear"`` or ``"nonlinear"``. *clearance* is the smallest
     clearance over the largest physical chord [-].
     """
-    cases = "on unswept wings (AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2)"
+    cases = "on unswept wings without camber (AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2)"
+    limit = " With camber, the difference can be larger."
     claims = {
         "linear": (" The inviscid lift increment of the linear solver agreed with the VLM within "
-                   f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT['linear']:g} % of CL {cases}."),
+                   f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT['linear']:g} % of CL {cases}.{limit}"),
         "nonlinear": (" The nonlinear solver over-predicts the lift increment compared with the VLM, by up to "
                       f"about {_LLT_GE_LIFT_DIFFERENCE_PERCENT['nonlinear']:g} % of CL {cases}. The excess "
-                      "increases with CL and decreases with the height."),
+                      f"increases with CL and decreases with the height.{limit}"),
     }
     return (f"Lifting line in ground effect at h_min/c = {clearance:.2f}: one horseshoe per strip keeps the section "
             "lift at the quarter chord and does not follow the chordwise variation of the image flow. Use the VLM "
@@ -241,6 +246,33 @@ def _memory_ground(lattice: VortexLattice, condition: FlightCondition,
 def _ground_chord(lattice: VortexLattice) -> float:
     """Return the largest physical chord [m], including the root and tip."""
     return max(float(np.max(surface.edge_chord)) for surface in lattice.surfaces)
+
+
+def _thick_wing_input(
+    lattice: VortexLattice,
+    ground: GroundPlane | None,
+    h_over_c: float | None,
+    totals,
+    b_ref: float,
+    uses_height: np.ndarray | None = None,
+) -> dict | None:
+    """Return the trust input ``thick_wing`` of one vortex-lattice case, or None.
+
+    See :mod:`ventorum.core._thick_wing`. *h_over_c* [-] is the clearance
+    ratio of the trust score, *totals* the integrated result and *b_ref* its
+    reference span [m]. *uses_height* has one flag [-] per strip of a viscous
+    coupling: True when the section polar holds the height above the ground.
+    """
+    wing = lattice.geom_cache.get("thick_main_wing")
+    if wing is None or ground is None or h_over_c is None or not h_over_c < _thick_wing.HEIGHTS["vlm"][0]:
+        return None
+    on = _thick_wing.on_main_wing(wing, lattice.strip_surface)
+    lowest = ground.height(lattice.le_left)
+    for points in (lattice.le_right, lattice.te_left, lattice.te_right):
+        lowest = np.minimum(lowest, ground.height(points))
+    width = lattice.width[on]
+    share = 1.0 if uses_height is None else float(np.average(~uses_height[on], weights=lattice.area[on]))
+    return _thick_wing.case(wing, float(lowest[on] @ width / np.sum(width)), totals.CL, b_ref**2 / totals.AR, share)
 
 
 def _has_control(aircraft: Aircraft) -> bool:
@@ -1164,8 +1196,14 @@ class LatticeSolver(BaseSolver):
                              if has_rates(condition) else None),
             **cst["error_inputs"],
         )
+        evaluate = evaluate_aerodynamic_trust
+        thick = _thick_wing_input(lattice, ground, h_over_c, totals, b_ref) if self.collocation == "vlm" else None
+        if thick is not None:
+            # The public trust entry does not take this input.
+            trust_inputs["thick_wing"] = thick
+            evaluate = _evaluate_aerodynamic_trust_case
         if _trust_inputs is None:
-            totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
+            totals.trust = evaluate(**trust_inputs)
         else:
             _trust_inputs[id(totals)] = trust_inputs
         res = SolverResult(

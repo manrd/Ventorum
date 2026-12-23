@@ -406,14 +406,51 @@ def _surface_sample_points(surface) -> np.ndarray:
     return np.vstack([nodes, mids.reshape(-1, 3)])
 
 
-def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
+def _touching_pairs(aircraft: Aircraft) -> list[tuple[int, int]]:
+    """Return the index pairs of the lifting surfaces and bodies that touch or intersect.
+
+    The test uses skin points of a coarse mesh of the surface, with the
+    outward margin ``_JUNCTION_SKIN_TOLERANCE`` of the body sections.
+
+    Parameters
+    ----------
+    aircraft : Aircraft
+        Geometry with lifting surfaces and bodies.
+
+    Returns
+    -------
+    list of tuple of int
+        (surface index, body index) of each touching pair, in the order of
+        the surfaces, then of the bodies.
+    """
+    for body in aircraft.bodies:
+        validate_body(body)
+    pairs = []
+    body_boxes = [_body_bounds(body) for body in aircraft.bodies]
+    for i, surface in enumerate(aircraft.surfaces if aircraft.bodies else ()):
+        surface_box = _surface_bounds(surface)
+        points = None
+        for j, (body, (body_lo, body_hi)) in enumerate(zip(aircraft.bodies, body_boxes)):
+            if surface_box is not None and _bounds_disjoint(surface_box[0], surface_box[1], body_lo, body_hi):
+                continue
+            if points is None:
+                points = _surface_sample_points(surface)
+            section_size = max(float(np.max(body.width)), float(np.max(body.height)))
+            skin_margin = _JUNCTION_SKIN_TOLERANCE * section_size
+            if bool(np.any(_inside_body_points(body, points, tolerance=skin_margin))):
+                pairs.append((i, j))
+    return pairs
+
+
+def check_body_support(aircraft: Aircraft, solver_type: str) -> tuple[int, int] | None:
     """Raise ValidityError for unsupported slender-body cases of a solver.
 
     The Fourier solver refuses every body. The 3D panel solver accepts a
-    body alone and a body that is clear of every lifting surface. A lifting
-    surface that touches or enters a body (a wing-body junction) is refused
-    with the names of the body and the surface: the junction is not released
-    until the junction and body-wake research passes its carry-over check.
+    body alone, a body that is clear of every lifting surface, and one mid
+    wing that crosses one body of revolution inside the envelope of
+    :func:`ventorum.panel3d.junction.check_junction`. Each other lifting
+    surface that touches or enters a body is refused with the names of the
+    body and the surface.
 
     Parameters
     ----------
@@ -422,37 +459,29 @@ def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
     solver_type : str
         Solver name or alias (see :func:`ventorum.solvers.factory.resolve_solver_type`).
 
+    Returns
+    -------
+    tuple of int or None
+        Indices of the lifting surface and of the body that form a wing-body
+        junction in a 3D panel solve, else None.
+
     Raises
     ------
     ValidityError
-        For a body in a Fourier solve, or for a wing-body junction in a 3D
-        panel solve. The message names the solver or both components.
+        For a body in a Fourier solve, or for a wing-body junction outside
+        the envelope of the 3D panel solve. The message names the solver or
+        both components, and gives the reasons.
     """
     if not aircraft.bodies:
-        return
+        return None
     canonical = resolve_solver_type(solver_type)
     if canonical == "fourier":
         raise ValidityError(f"The {solver_type} solver does not support slender bodies.")
     if canonical != "panel3d":
-        return
-    for body in aircraft.bodies:
-        validate_body(body)
-    body_boxes = [_body_bounds(body) for body in aircraft.bodies]
-    for surface in aircraft.surfaces:
-        surface_box = _surface_bounds(surface)
-        points = None
-        for body, (body_lo, body_hi) in zip(aircraft.bodies, body_boxes):
-            if surface_box is not None and _bounds_disjoint(surface_box[0], surface_box[1], body_lo, body_hi):
-                continue
-            if points is None:
-                points = _surface_sample_points(surface)
-            section_size = max(float(np.max(body.width)), float(np.max(body.height)))
-            skin_margin = _JUNCTION_SKIN_TOLERANCE * section_size
-            if bool(np.any(_inside_body_points(body, points, tolerance=skin_margin))):
-                raise ValidityError(
-                    f"Body {body.name!r} and surface {surface.name!r} touch or intersect: "
-                    "the wing-body junction is not supported yet. Move the surface away from the body."
-                )
+        return None
+    from ventorum.panel3d.junction import check_junction
+
+    return check_junction(aircraft)
 
 
 def _clearance_sections(body):

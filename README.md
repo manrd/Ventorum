@@ -31,7 +31,7 @@ Ventorum is a Python package for wings and aircraft in low-speed flow, in free a
 | Analysis | Capabilities and limits | Guide |
 | --- | --- | --- |
 | **Steady wings and aircraft** | **Ventorum-VLM** for sweep, dihedral, twist and multiple surfaces. **Ventorum-LLT** for linear and nonlinear lifting line, with a Fourier option and separate validity limits. `auto` selects VLM. | [Solvers](docs/user/solvers.md) |
-| **Thickness and surface pressure** | Ventorum-3DP: source and doublet panels, section shapes, controls and ground images. Inviscid; check mesh convergence. Closed-body meshes are available through the low-level panel API. | [3D panels](docs/user/how_to_panel3d.md) |
+| **Thickness and surface pressure** | Ventorum-3DP: source and doublet panels, section shapes, controls and ground images. Inviscid; check mesh convergence. Bodies alone, clear of the wing, or one mid wing on one body of revolution. | [3D panels](docs/user/how_to_panel3d.md) |
 | **Viscous airfoil sections** | Ventorum-2D: panel flow, integral boundary layers, transition, flaps and polar generation. Check convergence and validity notes; this is not a 3D viscous-flow solver. | [2D method](docs/theory/ventorum_2d.md) |
 | **Ground effect** | Height, angle and bank sweeps; ground-strike checks; pitch-height stability and the Irodov margin. Flat, rigid ground. | [Ground effect](docs/user/how_to_ground_effect.md) |
 | **Stability and control** | Static, control, rate and height derivatives; a labelled derivative matrix; trim. | [Matrix](docs/user/derivative_matrix.md) · [Trim](docs/user/how_to_trim.md) |

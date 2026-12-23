@@ -25,7 +25,13 @@ from ventorum.geometry.lattice import _sorted_sections, _surface_eta, resolve_sp
 from ventorum.panel3d._moving_controls import _ControlRig, _move_geometry, _proposed_geometry, _rig_aircraft
 from ventorum.panel3d.images import check_ground_clearance, mirror_panels_y, mirror_points_y, reflect_panels_plane
 from ventorum.panel3d.kutta import TOLERANCE, _unsteady_pressure
-from ventorum.panel3d.mesh import CONTROL_TRANSITION, PanelMesh, _active_controls, _transition_edge_lists
+from ventorum.panel3d.mesh import (
+    CONTROL_TRANSITION,
+    PanelMesh,
+    _active_controls,
+    _refuse_jump_lines,
+    _transition_edge_lists,
+)
 from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
 from ventorum.panel3d.solver import PanelSolver
 from ventorum.solvers.panel3d import _build_geometry, _has_antisymmetric_control
@@ -283,6 +289,7 @@ class _PanelStepper:
         rig: _ControlRig | None = None,
         froude_krylov: bool = False,
     ) -> None:
+        _refuse_jump_lines(solver.mesh, "The unsteady march")
         if solver.backend not in self._backends or solver.n_wake != 1:
             raise InputError("Use a compatible mesh with one starting panel per strip.")
         if condition.h is not None and ground is None:

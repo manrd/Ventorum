@@ -1364,16 +1364,18 @@ _PANEL_AIRCRAFT_SCHEMA = {
         "bodies": {
             **AIRCRAFT_PROPS["bodies"],
             "description": "Slender bodies for the 3D panel method in free air or above flat ground. A body "
-                           "alone (with an empty surfaces list) or clear of every lifting surface is solved; "
-                           "a body that touches or enters a lifting surface is refused as a wing-body "
-                           "junction. The body panels count in the mesh and work estimates and in the "
-                           "reported component loads.",
+                           "alone (with an empty surfaces list) or clear of every lifting surface is solved. "
+                           "In free air without sideslip, one symmetric mid wing that crosses one body of "
+                           "revolution with pointed ends (a wing-body junction) is solved too, up to a body "
+                           "radius of 0.2 of the semi-span; each other body that touches or enters a lifting "
+                           "surface is refused with the reasons. The body panels count in the mesh and work "
+                           "estimates and in the reported component loads.",
         },
     },
     "additionalProperties": False,
     "description": "Give exactly one of 'wing' (one surface) or 'aircraft' (several surfaces, with 'surfaces'). "
                    "Several lifting surfaces with reference values and a moment reference point, with optional "
-                   "slender bodies clear of every lifting surface. For the 3D panel method, aircraft.surfaces "
+                   "slender bodies (see 'bodies'). For the 3D panel method, aircraft.surfaces "
                    "may be an empty list (or omitted) when aircraft.bodies is not empty; an aircraft with "
                    "neither surfaces nor bodies is refused.",
 }
@@ -1388,8 +1390,9 @@ _ERROR_BARS_AIRCRAFT_SCHEMA = {
             "description": "Slender bodies for steady lattice solves in free air or above flat ground. "
                            "Use equal station counts for all arrays and at least one section with "
                            "positive width and height. With method 'panel3d', slender bodies are "
-                           "accepted under the 3D panel release rule (a body alone or clear of every "
-                           "lifting surface; a junction is refused), and the body panels of the default "
+                           "accepted under the 3D panel release rule (clear of every lifting surface, or in "
+                           "free air without sideslip one mid wing that crosses one body of revolution, up to "
+                           "a body radius of 0.2 of the semi-span), and the body panels of the default "
                            "body mesh are counted per mesh in the study's solved panel counts, mesh "
                            "limit and work estimate.",
         },
@@ -1993,7 +1996,10 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "drag_rating_lowest for the aerodynamic rows and the lowest overall rating "
                        "including the Irodov cases. Each Irodov row gives trust_score, trust_rating "
                        "and stepped_trust_min (null when no stepped case has lower trust than its base); "
-                       "irodov.notes names each lower-trust step. Two heights closer than "
+                       "irodov.notes names each lower-trust step. The solvers 'linear' and 'nonlinear' do "
+                       "not model the shift of the lift with the height: their Irodov rows are rated "
+                       "UNRELIABLE, and the summary does not include this rating. Use 'vlm' for the margin. "
+                       "Two heights closer than "
                        "1e-6 * c_ref are refused. Fourier solver and wake_alignment 'body' are not allowed.",
         "parameters": {
             "type": "object",
@@ -2034,7 +2040,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "in ground effect at constant height, and the tool also computes the Irodov "
                        "height-pitch margin (irodov, 9 more solves): near the ground the pitch verdict is "
                        "the Irodov margin, because the static margin alone is not the static stability "
-                       "criterion. Every detail level gives the trust rating and the warnings.",
+                       "criterion. The solvers 'linear' and 'nonlinear' do not model the shift of the lift "
+                       "with the height: their Irodov margin is rated UNRELIABLE. Use 'vlm' for it. "
+                       "Every detail level gives the trust rating and the warnings.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -2337,7 +2345,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "Check trust.drag_rating for CDi, CD and L/D. Ground effect "
                        "is supported through flight_condition.h_m. Slender bodies are accepted in "
                        "aircraft.bodies alone or clear of every lifting surface; give aircraft.surfaces as an "
-                       "empty list (or omit it) for a body alone. A wing-body junction is refused, and an "
+                       "empty list (or omit it) for a body alone. In free air without sideslip, one mid wing "
+                       "that crosses one body of revolution (a wing-body junction) is solved up to a body "
+                       "radius of 0.2 of the semi-span; each other contact is refused with the reasons. An "
                        "aircraft with neither surfaces nor bodies is refused. The body panels count in the "
                        "N^3 / 3 work estimate and the mesh limit, and component_loads gives the force, the "
                        "moment and the coefficients of each surface and body. Factorization work is N^3 / 3 operations "

@@ -45,6 +45,7 @@ from ventorum.core.datatypes import (
     SolverResult,
     SolverSettings,
 )
+from ventorum.core.trust import _quantity_rating_notes
 
 #: Method of a monotonic numerical layer.
 METHOD = "GCI, Roache (1998); observed order, Celik et al. (2008)"
@@ -388,7 +389,11 @@ class ErrorBarResult:
         }
 
     def summary(self) -> str:
-        """Return a short Markdown table with name, value, low, high, state."""
+        """Return a short Markdown table with name, value, low, high, state.
+
+        Each note that rates a quantity UNRELIABLE follows the last row. An
+        example is the share of the height in the Cm bar of a lifting line.
+        """
         lines = [
             "| name | value | low | high | state |",
             "| --- | --- | --- | --- | --- |",
@@ -403,6 +408,8 @@ class ErrorBarResult:
             lines.append(
                 f"| {bar.name} | {bar.value:{spec}} | {low} | {high} | {bar.state} |"
             )
+        for note in _quantity_rating_notes(self.notes):
+            lines += ["", note]
         return "\n".join(lines)
 
 

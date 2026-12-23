@@ -496,6 +496,39 @@ def _body_length_factor() -> str:
     return "\n".join(rows)
 
 
+def _body_section_factor() -> str:
+    """Compare the factors [-] of the isolated body moments of elliptic sections with the 3D panel method."""
+    from ventorum.bodies import isolated_loads
+
+    angle = math.radians(1.0)
+    settings = vt.SolverSettings(solver_type="panel3d", panel_body_n_rings=12, panel_body_n_circ=32)
+    rows = ["| Height at the nose and at the tail [widths] | Pitch, panel method | Pitch, factor | Difference "
+            "| Yaw, panel method | Yaw, factor | Difference |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for nose, tail in ((0.6, 0.6), (1.6, 1.6), (1.0, 0.4), (0.4, 1.0)):
+        body = _rounded_body(0.5, 2.0, 4.0, 2.0, intervals=8)
+        body.height = body.width * np.interp(body.x, [2.0, 6.0], [nose, tail])
+        aircraft = vt.Aircraft(surfaces=[], bodies=[body], S_ref=1.0, b_ref=1.0, c_ref=1.0)
+        cells = []
+        for size, name, condition in ((body.width, "Cm", vt.FlightCondition(alpha=angle)),
+                                      (body.height, "Cn", vt.FlightCondition(alpha=0.0, beta=angle))):
+            # The slender limit is pi/2 times the integral of the square of a piecewise linear width or height.
+            square = np.diff(body.x) @ (size[1:]**2 + size[1:] * size[:-1] + size[:-1]**2) / 3.0
+            slender = 0.5 * math.pi * square * angle
+            panel = abs(getattr(vt.analyze(aircraft, condition, settings).totals, name)) / slender
+            factor = abs(getattr(isolated_loads(body, condition, 1.0, 1.0, 1.0), name)) / slender
+            cells.append(f"{panel:.3f} | {factor:.3f} | {100 * (factor / panel - 1):+.1f} %")
+        rows.append(f"| {nose:g}, {tail:g} | {' | '.join(cells)} |")
+    return "\n".join(rows)
+
+
+def _body_open_end() -> str:
+    """Compare the isolated loads of round bodies with an open end with the boundary solution."""
+    from validation.open_end import compare, table
+
+    return table(compare())
+
+
 def _body_field_sections() -> dict[str, str]:
     """Return the comparison of the body load in the field of a wing with the panel model."""
     from validation.body_field import compare, compare_clear, load_layouts, sections
@@ -683,6 +716,33 @@ def _ground_spread() -> str:
     return ground_spread_text(spread, data, thin)
 
 
+def _thick_wing_rule() -> str:
+    """Return the conditions of the thick-wing ground rule from its constants (Markdown)."""
+    from ventorum.core import _thick_wing as rule
+    from ventorum.core.trust import _rating_from_score
+
+    heights = []
+    for name, solver in (("Vortex lattice", "vlm"), ("3D panel method", "panel3d")):
+        high, low = rule.HEIGHTS[solver]
+        first, second = (f"{rating if rating == 'UNRELIABLE' else f'at most {rating}'} (penalty {penalty:.2f})"
+                         for penalty in rule.PENALTIES[solver] for rating in [_rating_from_score(1.0 - penalty)])
+        heights.append(f"  - {name}: below {high:g} the rating is {first}. Below {low:g} it is {second}.\n")
+    return (
+        "- Height: the clearance ratio h_min/c_max is below the limits of the solver.\n" + "".join(heights) +
+        f"- Thickness: the mean streamwise t/c of the main wing is {rule.MIN_THICKNESS:g} or more. The chord is the "
+        "weight of the mean over the span.\n"
+        f"- Lift: the lift coefficient $C_L$ is below the limit ${rule.LIFT_FACTOR:g}\\,\\cos^2\\Lambda\\,"
+        "\\frac{AR}{AR + 2}\\,\\sqrt{t/c}\\,\\ln(\\bar c/\\bar h)$. A zero or a negative lift is also a low lift."
+    )
+
+
+def _thick_wing_limits() -> str:
+    """Return the measured lift limits of the thick-wing ground rule (Markdown)."""
+    from validation import thick_wing_ground as measurement
+
+    return measurement.text(measurement.measure())
+
+
 def _lifting_line_ground() -> str:
     """Return the ground lift difference of the lifting lines from the lattice (Markdown)."""
     from validation import lifting_line_ground as measurement
@@ -696,11 +756,65 @@ def _lifting_line_ground() -> str:
     centres = measurement.height_centres(rows, "vlm")
     return (
         f"{measurement.summary_table(rows)}\n\n"
-        f"The table gives the range over unswept wings at {listed(measurement.ALPHA_VALUES_DEG)} deg. The aspect "
-        f"ratios are {listed(measurement.AR_VALUES)}. The taper ratios are {listed(measurement.TAPER_VALUES)}. The "
-        f"mesh has {strips} strips per semi-span, with {panels} chordwise panels in the lattice. Between two of "
-        f"these heights, the height centre of the lattice is {min(centres):.0f} % to {max(centres):.0f} % of the "
-        "reference chord aft of the quarter chord."
+        f"The table gives the range over unswept wings without camber at {listed(measurement.ALPHA_VALUES_DEG)} deg. "
+        f"The aspect ratios are {listed(measurement.AR_VALUES)}. The taper ratios are "
+        f"{listed(measurement.TAPER_VALUES)}. The mesh has {strips} strips per semi-span, with {panels} chordwise "
+        "panels in the lattice. Between two of these heights, the height centre of the lattice is "
+        f"{min(centres):.0f} % to {max(centres):.0f} % of the reference chord aft of the quarter chord."
+    )
+
+
+def _v1_line_ground_polar() -> str:
+    """Return the lift increments of the coupled models with an ideal ground polar (Markdown)."""
+    from validation import v1_line_ground_polar as measurement
+
+    def listed(values) -> str:
+        *first, last = (f"{value:g}" for value in values)
+        return f"{', '.join(first)} and {last}"
+
+    def limits(model: str) -> str:
+        errors = measurement.identity_errors(rows, model)
+        return f"{min(errors):+.2f} % to {max(errors):+.2f} %"
+
+    rows = measurement.measure()
+    ar, alpha_deg = measurement.TABLE_CASE
+    strips, panels = measurement.MESH
+    apart = max(abs(row["quarter_chord_line"][1] - row["lattice"][1]) for row in rows)
+    return (
+        f"{measurement.summary_table(measurement.table_rows(rows))}\n\n"
+        f"The table is for a rectangular wing of aspect ratio {ar:g} at {alpha_deg:g} deg. All models have {strips} strips "
+        f"per semi-span, and the lattice has {panels} chordwise panels. The lifting line has its section point at the "
+        "three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios "
+        f"{listed(measurement.AR_VALUES)} at {listed(measurement.ALPHA_VALUES_DEG)} deg. The coupled minus the inviscid "
+        f"increment is {limits('lattice')} for the lattice and {limits('line')} for the lifting line with the section "
+        "point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within "
+        f"{apart:.2f} % of the coupled lattice."
+    )
+
+
+def _lifting_line_irodov() -> str:
+    """Return the Irodov margins of the lattice and of the lifting lines (Markdown).
+
+    A lifting line with a margin that is not larger than that of the lattice
+    raises ``RuntimeError``: the text of the manual is then not correct.
+    """
+    from validation import lifting_line_ground as measurement
+
+    rows = measurement.irodov_margins()
+    low, high = measurement.margin_excess(rows)
+    if low <= 0.0:
+        raise RuntimeError(f"The margin of a lifting line is not larger than that of the lattice: {low:+.3f}.")
+    strips, panels = measurement.MARGIN_MESH
+    sweep = max(sweep_deg for _, sweep_deg, _ in measurement.MARGIN_WINGS)
+    tail = max(distance or 0.0 for *_, distance in measurement.MARGIN_WINGS)
+    return (
+        f"{measurement.margin_table(rows)}\n\n"
+        f"The table gives the margin at {measurement.MARGIN_ALPHA_DEG:g} deg about the root quarter chord. The wings "
+        f"have a chord of 1 m, no taper and an aspect ratio of {measurement.MARGIN_AR:g}. The swept wing has "
+        f"{sweep:g} deg of sweep. The tail has a chord of {measurement.TAIL_CHORD:g} m and an aspect ratio of "
+        f"{measurement.TAIL_AR:g}, {tail:g} m aft of the wing and in its plane. The mesh has {strips} strips per "
+        f"semi-span, with {panels} chordwise panels in the lattice. In these cases, the margin of a lifting line is "
+        f"{low:.2f} to {high:.2f} larger than the margin of the lattice."
     )
 
 
@@ -718,12 +832,18 @@ def measurements() -> dict[str, str]:
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
         "body-length-factor": _body_length_factor(),
+        "body-section-factor": _body_section_factor(),
+        "body-open-end": _body_open_end(),
         **_body_field_sections(),
         **_wing_body_example(),
         "tenuon-mixed-solve": _tenuon_mixed_solve(),
         "float32-difference": _float32_difference(),
+        "v1-line-ground-polar": _v1_line_ground_polar(),
         "ground-spread": _ground_spread(),
+        "thick-wing-rule": _thick_wing_rule(),
+        "thick-wing-limits": _thick_wing_limits(),
         "lifting-line-ground": _lifting_line_ground(),
+        "lifting-line-irodov": _lifting_line_irodov(),
     }
 
 

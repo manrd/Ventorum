@@ -32,6 +32,11 @@ Cases
   constant angle of attack, in reference chords aft of the quarter chord. A
   lifting line keeps the section lift at the quarter chord, so its ``x_h`` is
   zero. The lattice moves the lift aft near the ground.
+* Irodov margin: ``(x_alpha - x_h) / c`` of ``ventorum.height_derivatives``
+  for a straight wing, a swept wing and a straight wing with a tail. The
+  missing shift of the lift makes the margin of the lifting lines larger in
+  these cases. With the tail, the too large lift increment of the nonlinear
+  solver near the ground makes its margin larger again.
 * Mesh: the same strips per semi-span for all solvers, and chordwise panels
   for the lattice only. The lifting lines use the default section points.
 * Device: the CPU. The script restores the device setting.
@@ -66,6 +71,14 @@ GAP_RATIOS = (lattice_base.LLT_GE_MIN_H_OVER_C, 1.25, 1.5, lattice_base.LLT_GE_W
 SOLVERS = ("linear", "nonlinear")
 #: Strips per semi-span of all solvers and chordwise panels of the lattice [-].
 MESH = (32, 8)
+#: Wings of the Irodov margin: name, quarter-chord sweep [deg] and distance of the tail [m] (None is no tail).
+MARGIN_WINGS = (("Straight wing", 0.0, None), ("Swept wing", 30.0, None), ("Straight wing with a tail", 0.0, 4.0))
+#: Smallest clearance over the root chord [-] of the Irodov margin, below and above the note of the lifting lines.
+MARGIN_GAPS = (1.2, 1.6, 2.5)
+#: Aspect ratio [-], angle of attack [deg] and mesh of the Irodov margin.
+MARGIN_AR, MARGIN_ALPHA_DEG, MARGIN_MESH = 8.0, 4.0, (16, 8)
+#: Aspect ratio [-] and chord [m] of the tail.
+TAIL_AR, TAIL_CHORD = 4.0, 0.6
 #: Free-stream speed [m/s].
 V_INF = 30.0
 #: Round-off margin of the height [-], so that the lowest height is not refused.
@@ -183,6 +196,77 @@ def height_centres(rows: list[dict], solver: str) -> list[float]:
             for low, high in pairs if all(low[key] == high[key] for key in ("ar", "taper", "alpha_deg"))]
 
 
+def irodov_margins(wings: tuple = MARGIN_WINGS, gaps: tuple[float, ...] = MARGIN_GAPS,
+                   mesh: tuple[int, int] = MARGIN_MESH) -> list[dict]:
+    """Return the Irodov margin of the three solvers, one row per wing and height.
+
+    Parameters
+    ----------
+    wings : tuple, optional
+        Entries (name, quarter-chord sweep [deg], distance of the tail [m]
+        or None). The wing has the aspect ratio ``MARGIN_AR`` and a chord of
+        1 m. The tail is in the plane of the wing.
+    gaps : tuple of float, optional
+        Smallest clearance over the root chord [-].
+    mesh : tuple of (int, int), optional
+        Strips per semi-span and chordwise panels of the lattice [-].
+
+    Returns
+    -------
+    list of dict
+        ``name`` and ``gap`` give the case. ``vlm``, ``linear`` and
+        ``nonlinear`` are the margins [-] about the root quarter chord.
+    """
+    def surface(name, ar, chord, x_qc, sweep_deg=0.0):
+        semi_span = 0.5 * ar * chord
+        tip = x_qc + semi_span * math.tan(math.radians(sweep_deg))
+        return vt.LiftingSurface(name=name, semi_span=semi_span, sections=[
+            vt.WingSection(eta, chord, x_le=x - 0.25 * chord) for eta, x in ((0.0, x_qc), (1.0, tip))])
+
+    alpha = math.radians(MARGIN_ALPHA_DEG)
+    n_panels, n_chord = mesh
+    rows = []
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for (name, sweep_deg, tail), gap in itertools.product(wings, gaps):
+                surfaces = [surface("wing", MARGIN_AR, 1.0, 0.0, sweep_deg)]
+                aft = surfaces[0].sections[-1].x_le + 1.0
+                if tail is not None:
+                    surfaces.append(surface("tail", TAIL_AR, TAIL_CHORD, tail))
+                    aft = tail + 0.75 * TAIL_CHORD
+                # The lowest point is the most aft trailing edge.
+                condition = vt.FlightCondition(V_inf=V_INF, alpha=alpha, h=gap + aft * math.sin(alpha))
+                row = {"name": name, "gap": float(gap)}
+                for solver in ("vlm", *SOLVERS):
+                    settings = vt.SolverSettings(solver_type=solver, n_panels=n_panels,
+                                                 n_chord=n_chord if solver == "vlm" else None)
+                    result = vt.height_derivatives(vt.Aircraft(surfaces=surfaces), condition, settings)
+                    if not math.isclose(result.h_min_m, gap, rel_tol=0.0, abs_tol=1.0e-9):
+                        raise RuntimeError(f"Height mismatch for {name}: expected {gap!r} m, got {result.h_min_m!r} m.")
+                    row[solver] = float(result.irodov["margin"])
+                rows.append(row)
+    finally:
+        vt.gpu.set_device(previous)
+    return rows
+
+
+def margin_excess(rows: list[dict]) -> tuple[float, float]:
+    """Return the smallest and the largest margin of a lifting line minus that of the lattice [-]."""
+    values = [row[solver] - row["vlm"] for row in rows for solver in SOLVERS]
+    return min(values), max(values)
+
+
+def margin_table(rows: list[dict]) -> str:
+    """Return the Irodov margins as a Markdown table."""
+    lines = ["| Wing | h_min/c | Vortex lattice | Linear solver | Nonlinear solver |", "| --- | ---: | ---: | ---: | ---: |"]
+    lines += [f"| {row['name']} | {row['gap']:g} | " + " | ".join(
+        f"{round(row[solver], 3) + 0.0:.3f}" for solver in ("vlm", *SOLVERS)) + " |" for row in rows]
+    return "\n".join(lines)
+
+
 def stated_values(rows: list[dict]) -> dict[str, float]:
     """Return the values [% of CL] for the notes of the two lifting lines.
 
@@ -221,6 +305,10 @@ def main() -> int:
     print("Height centre aft of the quarter chord [% of the reference chord]: " + ", ".join(
         f"{name} {min(values) + 0.0:.1f} to {max(values) + 0.0:.1f}"
         for name, values in ((name, height_centres(rows, name)) for name in ("vlm", *SOLVERS))) + ".")
+    print()
+    print("Irodov margin (x_alpha - x_h) / c:")
+    print(margin_table(irodov_margins()))
+    print()
     stated, measured = lattice_base._LLT_GE_LIFT_DIFFERENCE_PERCENT, stated_values(rows)
     print(f"Values of the notes [% of CL]: {stated}. Measured: {measured}.")
     return int(stated != measured)

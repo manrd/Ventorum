@@ -75,23 +75,27 @@ def _condition(gap, alpha_deg=4.0):
     return vt.FlightCondition(V_inf=30.0, alpha=alpha, h=gap + math.sin(alpha))
 
 
-def _wing():
-    """Return a rectangular NACA 0012 wing of aspect ratio 8 with a chord of 1 m."""
+def _wing(shape="0012"):
+    """Return a rectangular wing of aspect ratio 8 with a chord of 1 m and a NACA section."""
     aircraft = vt.Aircraft(surfaces=[vt.LiftingSurface(
-        semi_span=4.0, sections=[vt.WingSection(y, 1.0, shape="0012") for y in (0.0, 1.0)])])
+        semi_span=4.0, sections=[vt.WingSection(y, 1.0, shape=shape) for y in (0.0, 1.0)])])
     aircraft.compute_reference_values()
     return aircraft
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
 def test_solved_lattice_carries_the_sentence(device):
-    """A single solve and a batch of heights give the sentence below h/c 0.3 only."""
+    """A single solve and a batch of heights give the sentence below h/c 0.3 only.
+
+    The wing is thin. A thick wing at this lift gets the note of
+    tests/test_thick_wing_ground_trust.py instead of the sentence.
+    """
     if device == "gpu" and not vt.gpu.available():
         pytest.skip(vt.gpu.unavailable_reason())
     settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=16)
     gaps = (0.08, 0.2, 0.29, 0.31)
     conditions = [_condition(gap) for gap in gaps]
-    aircraft, solver = _wing(), make_solver("vlm")
+    aircraft, solver = _wing("0004"), make_solver("vlm")
     previous = vt.gpu.get_device()
     vt.gpu.set_device(device)
     try:
@@ -222,3 +226,79 @@ def test_ground_polars_change_only_the_text(monkeypatch):
     changed = [(a, b) for a, b in zip(trust.warnings, plain.warnings, strict=True) if a != b]
     (new, old), = changed
     assert new.replace(GROUND_POLAR_LIMIT, f"{THIN_LIMIT} {THICK_SENTENCE}") == old
+
+
+PANEL_FREE_LIMIT = ("The 3D panel method includes section thickness. It does not model viscous flow in the gap. "
+                    "Check the loads with a finer mesh near the ground.")
+PANEL_COUPLED_LIMIT = ("The 3D panel method includes section thickness. The viscous coupling adds 2D viscous effects "
+                       "at the strip height. Three-dimensional viscous flow in the gap is not modelled. Check the "
+                       "loads with a finer mesh near the ground.")
+PANEL_MIXED_LIMIT = ("The 3D panel method includes section thickness. Some strips read their section polar at the "
+                     "strip height, with 2D viscous effects. The other strips do not include these effects in the "
+                     "gap. Three-dimensional viscous flow in the gap is not modelled. Check the loads with a finer "
+                     "mesh near the ground.")
+EXTREME_TAIL = " Viscous effects in the gap, which this method does not model, can change the loads here."
+
+
+def _coupled_panels(polars, gap, shape, tail=True, **options):
+    """Solve a wing, or a wing and a higher tail, with the 3D panel coupling at one chord-line height [-]."""
+    alpha = math.radians(3.0)
+    parts = (("Wing", 3.0, 1.0, (0.0, 0.0, 0.0)), ("Tail", 1.0, 0.5, (3.0, 0.0, 0.5)))
+    aircraft = vt.Aircraft(surfaces=[
+        vt.LiftingSurface(name=name, semi_span=span, position=np.array(place),
+                          sections=[vt.WingSection(y, chord, shape=shape) for y in (0.0, 1.0)])
+        for name, span, chord, place in parts[: 2 if tail else 1]])
+    aircraft.compute_reference_values()
+    condition = vt.FlightCondition(V_inf=30.0, alpha=alpha, h=gap + math.sin(alpha))
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=16, panel_backend="numba")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        result = alpha_correction.solve_viscous(aircraft, condition, settings, polars, model="panel3d", **options)
+    assert result.converged
+    return result
+
+
+@pytest.mark.parametrize("gap, head", [(0.09, "Extreme ground proximity"), (0.2, "Strong ground effect")])
+@pytest.mark.parametrize("case, limit, tail", [
+    ("free air", PANEL_FREE_LIMIT, EXTREME_TAIL),
+    ("ground", PANEL_COUPLED_LIMIT, ""),
+    ("ground on the wing only", PANEL_MIXED_LIMIT, ""),
+], ids=["free_air", "ground", "mixed"])
+def test_panel_coupling_text_follows_the_height_of_the_polars(case, limit, tail, gap, head):
+    """Polars at the strip height add the 2D viscous effects of the gap. The text must not deny them."""
+    free, ground = _polar_table(), _polar_table(HEIGHTS)
+    polars = {"free air": free, "ground": ground,
+              "ground on the wing only": {"Wing": ground, "Tail": free}}[case]
+    result = _coupled_panels(polars, gap, "0004")
+    note, = _proximity_notes(result.totals.trust)
+    assert note.startswith(f"{head} (h_min/c_max={result.details['h_min']:.3f} < ")
+    assert note.endswith(f"). {limit}{tail if head.startswith('Extreme') else ''}")
+    assert ("does not model viscous flow in the gap" in note) == (case == "free air")
+
+
+def test_strip_layers_on_the_panels_have_the_coupled_text():
+    """The strip boundary layers see the edge velocity of the ground solution."""
+    shape = vt.airfoil.airfoil("0012", closed_te=True)
+    result = _coupled_panels(None, 0.25, shape, tail=False, coupling="v2_strip_ibl")
+    note, = _proximity_notes(result.totals.trust)
+    assert note.endswith(f"). {PANEL_COUPLED_LIMIT}")
+
+
+def test_panel_ground_polars_change_only_the_text(monkeypatch):
+    """The flags of the polar height leave the score and the other parts of the trust unchanged."""
+    calls = []
+    case = alpha_correction._evaluate_aerodynamic_trust_case
+
+    def record(**kwargs):
+        calls.append(kwargs)
+        return case(**kwargs)
+
+    monkeypatch.setattr(alpha_correction, "_evaluate_aerodynamic_trust_case", record)
+    trust = _coupled_panels(_polar_table(HEIGHTS), 0.2, "0004").totals.trust
+    inputs, = calls
+    assert np.all(inputs.pop("uses_height"))
+    plain = evaluate_aerodynamic_trust(**inputs)
+    changed = [(a, b) for a, b in zip(trust.warnings, plain.warnings, strict=True) if a != b]
+    (new, old), = changed
+    assert new.replace(PANEL_COUPLED_LIMIT, PANEL_FREE_LIMIT) == old
+    assert {**trust.to_dict(), "warnings": None} == {**plain.to_dict(), "warnings": None}

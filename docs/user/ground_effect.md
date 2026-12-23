@@ -11,7 +11,7 @@ print(res.CL, res.CDi, res.Cl, res.h_min_over_c)
 - Read `res.totals` for the same integrated results as `res.solver_result.totals`. This read-only property gives `Cl` and `Cn` in body axes. The fields `res.Cl` and `res.Cn` use stability axes.
 - Contact with the ground raises `GroundStrikeError`. The lifting-line solvers raise `ValidityError` below h_min/c = 1. Both are subclasses of `ValueError`.
 - The validity check and the trust score divide the smallest clearance by the largest physical chord. The result stores this ratio in `h_min_over_c`. The ratio `h_over_c` uses the specified height and the reference chord. A change to the reference chord does not change the clearance limit.
-- `GroundEffectSweep` runs grids of heights, angles of attack and bank angles. It uses one chordwise mesh for all cases. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c`. Set `ref_point` to the centre of gravity. Check `warnings` when the height step exceeds 0.1 of the smallest clearance (see `h_step_over_clearance`).
+- `GroundEffectSweep` runs grids of heights, angles of attack and bank angles. It uses one chordwise mesh for all cases. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c`. Set `ref_point` to the centre of gravity. Check `warnings` when the height step exceeds 0.1 of the smallest clearance (see `h_step_over_clearance`). With a lifting line, `warnings` rates `Cm_h`, `x_h` and the margin UNRELIABLE: use the vortex lattice (see [Lifting lines: the missing shift of the lift](../theory/ground_effect.md#lifting-lines-the-missing-shift-of-the-lift)).
 
 The `note` summarises the grid at the bank angle nearest zero. That angle
 can be nonzero. The counts can include different points for each sign.
@@ -82,8 +82,10 @@ is not a measured contact angle.
 For a thin lattice, thickness-induced suction and three-dimensional viscous
 flow are not resolved. Small gaps reduce trust. Use the
 [3D panel method](how_to_panel3d.md) to include section thickness, and read
-its separate convergence and validity notes. For the thin-wing bank
-derivative, `Cl_phi < 0` is restoring.
+its separate convergence and validity notes. At low lift, a thick wing needs
+the results of both solvers (see
+[Rating of a thick wing at low lift](#rating-of-a-thick-wing-at-low-lift)). For
+the thin-wing bank derivative, `Cl_phi < 0` is restoring.
 
 ## Section thickness near the ground
 
@@ -99,9 +101,12 @@ thicker section (Tomotika, Hasimoto and Urano, 1951; Coulliette and Plotkin,
 1996).
 
 Below h_min/c_max = 0.3 the warning of the vortex lattice says: "At low lift, a
-real thick section gains less lift here, or loses lift." The lifting lines do
-not reach this clearance. The linear and nonlinear solvers refuse a height below
-h_min/c = 1, and the Fourier solver has no ground effect.
+real thick section gains less lift here, or loses lift." When the wing is thick
+and its lift is low, a note with the values of the case replaces this sentence,
+and the rating is lower (see
+[Rating of a thick wing at low lift](#rating-of-a-thick-wing-at-low-lift)). The
+lifting lines do not reach this clearance. The linear and nonlinear solvers
+refuse a height below h_min/c = 1, and the Fourier solver has no ground effect.
 
 The script `validation/panel3d_ground_spread.py` compares the vortex lattice
 with the 3D panel method, which includes the section thickness. The ground lift
@@ -133,6 +138,101 @@ include them.
 To add the 2D thickness and viscous effects of the gap to the lattice, use the
 [viscous coupling](../theory/viscous_alpha_correction.md) with section polars at
 the strip height. Its warning near the ground gives the limit of that method.
+
+The coupling with the lifting line (`solve_viscous(..., model="llt")`) also reads
+such polars, from h_min/c = 1. Each coupling counts the 2D ground effect once:
+the polar replaces the 2D ground effect that the wing model already has. With a
+free-air polar, the wing model gives the ground effect alone. For the equations
+and the measured lift increments, see
+[Section of the lifting line in ground effect](../theory/viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect).
+
+Use a polar of a ground height only with a coupling. When the sections of a wing
+have such a polar (for example from `PolarTable.at(..., h_over_c=...)`), the
+nonlinear lifting line counts the 2D ground effect twice and gives no warning.
+The vortex lattice and the linear lifting line have the same error, because they
+take the lift slope from the polar.
+
+### Rating of a thick wing at low lift
+
+The trust score has a rule for this case. It applies to the vortex lattice and
+to the 3D panel method: steady solves, sweeps, batches, unsteady runs and GPU
+solves. The rule of the 3D panel method starts at a larger height, and its rating
+very near the ground is lower. The result gets the note "Thick wing near the
+ground at low lift". The note tells you if the lift is too high or too low. Then
+do these steps:
+
+1. Solve the case with the other solver too. Use the same geometry, angle of
+   attack and height.
+2. Take the lift between the two results.
+
+The rule needs these three conditions:
+
+:::{include} ../_measured.inc
+:start-after: <!-- thick-wing-rule:start -->
+:end-before: <!-- thick-wing-rule:end -->
+:::
+
+Definitions of the values:
+
+- h_min is the smallest clearance of the configuration: of the lattice sheet, of
+  the skin of the 3D panel mesh, or of a body. c_max is the largest physical
+  chord. This is the ratio of the ground proximity rule.
+- $C_L$ is the lift of the result on the projected area of the main wing. A
+  user value of `S_ref` does not change the rule. The note calls it "wing CL".
+- $AR$ is the aspect ratio of the main wing and $\Lambda$ its mean
+  quarter-chord sweep.
+- $\bar c$ is the mean chord of the main wing. $\bar h$ is the mean over its
+  span of the smallest clearance of each strip.
+- The thickness comes from the section shape or from a NACA designation in the
+  name of the section airfoil. The 3D panel method uses NACA 0012 for a section
+  without a shape. The rule does not apply to a lattice wing whose thickness is
+  not known. The general warning stays.
+
+A low tail or a body can set h_min while the wing is higher. The mean clearance
+of the main wing then gives a smaller limit. The limit is zero when $\bar h$ is
+$\bar c$ or more, so the rule does not apply to a high wing with a part near the
+ground. A low wing tip in a banked attitude also sets h_min but not the limit.
+
+The table gives the lift coefficient at which the effect of the thickness is 5 %
+of the lift. The script `validation/thick_wing_ground.py` measures it. The effect
+is the ground lift gain of the lattice minus the gain of the 3D panel method, at
+the same position above the ground. The difference of the two solvers in free air
+is thus not a part of it.
+
+:::{include} ../_measured.inc
+:start-after: <!-- thick-wing-limits:start -->
+:end-before: <!-- thick-wing-limits:end -->
+:::
+
+With a viscous coupling, the polars decide:
+
+- Section polars at the strip height hold the 2D thickness and viscous effects of
+  the gap. The rule does not apply when they cover the main wing. The ground
+  warning gives the limits of the coupling.
+- Free-air section polars do not hold these effects. The rule stays.
+- The strip boundary layers on the 3D panels (V2) are at the height of the wing,
+  but the pressure comes from the panel solve. The rule stays.
+- An unsteady run with section polars has the rating of its steady mean state
+  without the coupling. The rule stays.
+
+A viscous coupling does not remove the error of the 3D panel method, and it has
+the same height limits and ratings. Two effects of the boundary layer change the
+lift. It lowers the lift from the angle of attack and the camber. It also weakens
+the suction of the thickness in the gap, which raises the lift. The sum depends on
+the case:
+
+- Without a positive lift from the angle of attack and the camber, both effects
+  raise the lift. The error is then smaller.
+- At a small positive lift the two effects compete. The lift can rise towards the
+  result of the vortex lattice. A boundary layer that is turbulent from the
+  leading edge on can do this. The lift can also fall.
+- At a higher lift the first effect is the larger one. The lift falls, away from
+  the result of the vortex lattice.
+
+The rule is a cap. It is not calibrated against measurements, and the loads do
+not change. The band `uncertainty_CL` of the trust score is a heuristic value. It
+is usually smaller than the effect of the thickness. The difference between the
+lifts of the two solvers is a better measure of the error.
 
 ## References
 

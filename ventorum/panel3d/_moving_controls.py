@@ -229,7 +229,7 @@ def _update_gradient(solver, moved):
     wake[:, :2] = np.searchsorted(ids, wake[:, :2])
     local = build_surface_gradient_operator(
         mesh.nodes, panels[ids], geom.centroid[ids], geom.normal[ids], geom.area[ids],
-        wake, kinds=mesh.kind[ids],
+        wake, kinds=mesh.kind[ids], cut_edges=mesh.cut_edges,
     ).tocoo()
     # A weight can become zero or appear for the first time at neutral.
     # Replace complete rows, including their sparse column indices.
@@ -262,9 +262,11 @@ def _move_geometry(solver, mesh, full, geom):
     solver._grad_op = _update_gradient(solver, np.tile(moved, 2) if mesh.half else moved)
     solver.wake = solver._build_wake(
         mesh.nodes, solver.standardized_panels, mesh.wake_edges, solver.normals, mesh.wake_cp_frac, None,
+        mesh.cut_edges,
     )
     solver._full_wake = solver._build_wake(
         full.nodes, solver._standardized_full_panels, full.wake_edges, geom.normal, full.wake_cp_frac, None,
+        full.cut_edges,
     ) if mesh.half else solver.wake
     # Unit onsets for p, q, r have the signs of the AVL body axes.
     solver._v_unit[3:] = np.cross(np.diag([1., -1., 1.])[:, None], solver.centroids - solver.ref_point)

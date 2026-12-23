@@ -889,7 +889,9 @@ def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> t
 
     The body panels of ``ac.bodies`` (the default body mesh of
     :func:`ventorum.panel3d.body_mesh.mesh_body`) are included in both
-    counts.
+    counts. A wing on a body has one closed mesh with its own rings at the
+    root chord (:mod:`ventorum.panel3d.junction`), and its count comes from
+    that mesh.
 
     Parameters
     ----------
@@ -909,9 +911,23 @@ def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> t
         symmetry (solves the half mesh) only when every surface is
         symmetric, every body has the plane of symmetry y = 0 and the
         sideslip is zero.
+
+    Raises
+    ------
+    InputError
+        If a surface touches a body outside the envelope of
+        :func:`ventorum.panel3d.junction.check_junction`.
     """
+    from ventorum.bodies import check_body_support
     from ventorum.panel3d.body_mesh import mesh_body
 
+    if ac.surfaces and check_body_support(ac, "panel3d") is not None:
+        from ventorum.panel3d.junction import _half_panel_count
+
+        surface = ac.surfaces[0]
+        half = _half_panel_count(surface, ac.bodies[0], int(n_chord),
+                                 int(surface.n_panels if surface.n_panels is not None else n_span))
+        return half, half if abs(float(beta_deg)) <= 1e-12 else 2 * half
     total_half_panels = sum(
         (2 * int(s.n_panels if s.n_panels is not None else n_span) + 1) * int(n_chord)
         for s in ac.surfaces
@@ -1656,6 +1672,11 @@ _IRODOV_DEFINITION = (
     "reference point is the centre of gravity.")
 
 
+#: Rating of the height centre and the Irodov margin of a lifting line in the texts of the tools
+#: (see :func:`ventorum.core.trust._lifting_line_height_note`).
+_LINE_MARGIN_RATING = "UNRELIABLE for a lifting line: use solver 'vlm'"
+
+
 def _irodov_verdict(margin: float | None, error: str | None = None) -> str:
     """Return the verdict text of an Irodov margin."""
     if margin is None:
@@ -1694,15 +1715,24 @@ def _irodov_state(ac: Aircraft, condition: FlightCondition, settings: SolverSett
 
 
 def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest):
-    """Irodov height-pitch margins at the valid heights. Return (payload, summary text).
+    """Irodov height-pitch margins at the valid heights. Return (payload, summary text, case trust).
+
+    The case trust has one entry per solved height with the lowest trust of
+    its solved cases. The Irodov rows have the same trust, but the rows of a
+    lifting line are UNRELIABLE (see
+    :func:`ventorum.core.trust._lifting_line_height_note`).
 
     The derivatives at each height come from :func:`ventorum.height_derivatives`
     (local central differences with a small step, same mesh), not from the
     height grid of the call. With *only_lowest*, only the lowest valid height
     is computed (the work budget does not allow all heights).
     """
+    from ventorum.core.trust import _lifting_line_height_note
+
     a_rad, b_rad, p_rad = (float(np.radians(v)) for v in (alpha, beta, phi))
     targets = ok[:1] if only_lowest else list(ok)
+    height_note = _lifting_line_height_note(ok[0][1].solver_type, "x_h, irodov_margin and Cm_h of the Irodov rows")
+    cases: list[dict[str, Any]] = []
 
     def one(item):
         h, res = item
@@ -1723,9 +1753,14 @@ def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest)
         if hd is not None:
             info = stepped_trust_payload(hd.stepped_trust_min)
             trust = hd.base.totals.trust
-            row.update(trust_score=rnd(info["score"] if info is not None else trust.score, 3),
-                       trust_rating=info["rating"] if info is not None else trust.rating,
-                       stepped_trust_min=info)
+            case = {"h_m": h, "trust_score": rnd(info["score"] if info is not None else trust.score, 3),
+                    "trust_rating": info["rating"] if info is not None else trust.rating}
+            cases.append(case)
+            if height_note is None:
+                row.update(case)
+            else:
+                row.update(trust_score=0.0, trust_rating="UNRELIABLE")
+            row.update(stepped_trust_min=info)
         iro = hd.irodov if hd is not None else {}
         xa, xh, mg = iro.get("x_alpha_m"), iro.get("x_h_m"), iro.get("margin")
         row.update(x_alpha_m=rnd(xa, 5), x_h_m=rnd(xh, 5),
@@ -1749,6 +1784,8 @@ def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest)
         f"The Irodov cases use the bank angle ({phi:g} deg) and the sideslip ({beta:g} deg) of the rows. "
         "pivot_h_m is the height of the pivot above the ground in the row state.",
     ]
+    if height_note is not None and cases:
+        notes.append(f"{height_note} The trust of the aerodynamic rows and of the summary does not include this rating.")
     if only_lowest:
         notes.append("The work budget does not allow the Irodov cases at every height: the margin is computed "
                      "only at the lowest valid height. Give fewer heights or fewer panels for all heights.")
@@ -1773,12 +1810,13 @@ def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest)
                                "computed_at": "lowest valid height" if only_lowest else "every valid height"}
     txt = ""
     if head is not None:
-        txt = f" Irodov margin at h={head['h_m']:g} m: {head['irodov_margin']:+.3f} ({head['verdict']})."
+        rating = "" if height_note is None else f", {_LINE_MARGIN_RATING}"
+        txt = f" Irodov margin at h={head['h_m']:g} m: {head['irodov_margin']:+.3f} ({head['verdict']}){rating}."
         if len(verdicts) > 1:
             txt += " The Irodov verdict changes with height (see irodov.rows)."
     elif irows:
         txt = " Irodov margin: not available (see irodov.rows)."
-    return payload, txt
+    return payload, txt, cases
 
 
 @_tool
@@ -2017,12 +2055,12 @@ def ground_effect(
                "See 'rows' for each height.")
         return error_payload(etype, msg, rows=rows)
 
-    irodov, irodov_txt = _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl,
-                                 irodov_lowest_only)
+    irodov, irodov_txt, irodov_cases = _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl,
+                                               irodov_lowest_only)
     h_low, r_low = ok[0]
     low_row = next(r for r in rows if r["h_m"] == h_low)
     ok_rows = [r for r in rows if r["status"] == "ok"]
-    rated = [r for r in ok_rows + irodov["rows"] if r.get("trust_rating") in _RATING_ORDER]
+    rated = [r for r in ok_rows + irodov_cases if r.get("trust_rating") in _RATING_ORDER]
     lowest = min(rated, key=lambda r: (_RATING_ORDER[r["trust_rating"]], r["trust_score"])) if rated else None
     summary = {
         "n_heights": len(heights), "n_ok": len(ok), "n_ground_strike": n_strike, "n_refused": n_refused,
@@ -2276,11 +2314,14 @@ def stability_derivatives(
 
     res = dict(run_cases(run, list(cases.items()), _plan_panels(ac, case_sett, make_flight_condition(c)), "auto"))
 
+    from ventorum.core.trust import _lifting_line_height_note
+
     # In ground effect the static margin alone is not the static stability
     # criterion: compute the Irodov height-pitch margin of the same state,
     # with the CG as the pivot and the same chordwise mesh.
     hd = None
     irodov: dict[str, Any] | None = None
+    height_note: str | None = None
     if in_ground:
         s_ir = case_sett.clone()
         used = _used_n_chord(res["base"])
@@ -2300,6 +2341,13 @@ def stability_derivatives(
                     "differences of height_derivatives (alpha +/- 0.5 deg at constant height of the CG, h "
                     "+/- 5 % of the smallest clearance at constant attitude), same chordwise mesh.",
         }
+        if hd is not None:
+            height_note = _lifting_line_height_note(res["base"].solver_type, "x_h, irodov_margin and the pitch verdict")
+        if height_note is not None:
+            irodov["note"] += f" {height_note}"
+    # The rating of a lifting line after a sentence, in brackets and after the verdict.
+    rated_sentence, rated_brackets, rated_verdict = ("", "", "") if height_note is None else (
+        f". The Irodov margin is {_LINE_MARGIN_RATING}", f" ({_LINE_MARGIN_RATING})", f", {_LINE_MARGIN_RATING}")
 
     t = {k: r.totals for k, r in res.items()}
     da, db = np.radians(2 * d_a), np.radians(2 * d_b)
@@ -2365,7 +2413,7 @@ def stability_derivatives(
             word = "statically stable" if mg > 0 else "statically UNSTABLE"
             pitch = (f"{word} in height and pitch (ground effect): Irodov margin {mg:+.4f} (stable needs "
                      f"> 0); {sm_part}. Near the ground the static margin alone is not the static stability "
-                     "criterion")
+                     f"criterion{rated_sentence}")
     elif sm is None:
         pitch = "not available (CL_alpha is near zero)"
     elif sm > 0:
@@ -2399,6 +2447,8 @@ def stability_derivatives(
                      "near the ground the lift also changes with height, so the pitch verdict uses the Irodov "
                      "height-pitch margin (see irodov). Use the ventorum_ground_effect tool for several "
                      "heights.")
+    if height_note is not None:
+        notes.append(height_note)
 
     from ventorum.core.trust import TRUST_RATING_ORDER, stepped_trust_minimum, stepped_trust_note
 
@@ -2428,7 +2478,7 @@ def stability_derivatives(
                      "not the static stability criterion near the ground.")
     else:
         pitch_txt = (f"Pitch in ground effect: {pitch.split(' (')[0]}, Irodov margin "
-                     f"{irodov['irodov_margin']:+.3f}; the static margin alone is not the static stability "
+                     f"{irodov['irodov_margin']:+.3f}{rated_brackets}; the static margin alone is not the static stability "
                      "criterion near the ground.")
     xnp_txt = f"{x_np:.4f} m" if x_np is not None else "n/a"
     h_txt = "" if c["h_m"] is None else f", h={c['h_m']:g} m"
@@ -2467,7 +2517,8 @@ def stability_derivatives(
     }
     if irodov is not None:
         out["irodov"] = irodov
-        out["stability_assessment"]["height_pitch_irodov"] = irodov["verdict"]
+        out["stability_assessment"]["height_pitch_irodov"] = (
+            irodov["verdict"] + (rated_verdict if irodov["irodov_margin"] is not None else ""))
     if ax == "all":
         out["derivatives_by_axes"] = by_axes
     if dl == "summary":

@@ -266,6 +266,11 @@ revision identifies such a table. It keeps the original values.
 An aircraft JSON file does not record the solver revision of a
 `TabulatedAirfoil`. Check the origin of these polars before use.
 The polar cache checks the solver revision automatically.
+It also keeps the polars of the optional Tenuon kernels apart from the
+polars of the default kernels, because the two agree to round-off only.
+Each Tenuon version has its own polars. Before this rule, a run with Tenuon
+stored its polars as those of the default kernels. If you ran the 2D solver
+with Tenuon at that time, clear the cache once with `PolarCache().clear()`.
 
 Both sources translate section points to put the leading edge at the origin
 and scale them to unit chord. They keep the angle of the section axes.

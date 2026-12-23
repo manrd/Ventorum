@@ -281,7 +281,7 @@ effect a height-reading polar
 (a polar table with a height axis, or a ground-capable live polar source) also
 refuses `"alpha"` and `"reference"` with `GradientScopeError` for the vortex
 lattice and the lifting line: the ground-plane normal rotates with `alpha` and
-its offset moves with the reference point, so the VLM strip section images and
+its offset moves with the reference point, so the strip section images and
 the polar read height of both models change with those inputs, and the adjoint
 freezes that dependence in this stage. `"beta"` stays available at zero bank
 only: with a nonzero bank the ground normal rotates with `beta` and `"beta"` is
@@ -771,7 +771,9 @@ camber line carries it. The compressibility correction
 (`mach > 0`) is supported for the vortex lattice in free air; ground effect and the
 lifting lines refuse it, and the `"mach"` input needs a Mach number in the condition. In
 ground effect `h` is the height of the moment reference point, and the ground plane and
-its images follow the inputs; a ground strike raises as in `analyze`.
+its images follow the inputs; a ground strike raises as in `analyze`. The derivative
+of `"Cm"` with respect to `"h"` of a lifting line has the rating UNRELIABLE (see
+[Height stability of the lifting lines](trust_score.md#height-stability-of-the-lifting-lines)).
 
 The forward check and the backward-error check below describe the inviscid gradients.
 The V1 viscous coupling path has its own checks: the forward output difference (limits

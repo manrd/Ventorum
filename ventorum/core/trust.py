@@ -48,6 +48,7 @@ import functools
 import math
 from types import MappingProxyType as _MappingProxyType
 
+from ventorum.core import _thick_wing
 from ventorum.core.constants import (
     A_SL,
     MACH_LIMIT_INCOMPRESSIBLE,
@@ -156,6 +157,15 @@ _SAW_TOOTH_PENALTY = 0.40
 #: is the same as :data:`_SAW_TOOTH_PENALTY`. These two numerical indicators
 #: are independent and their penalties add. A code setting, not calibrated.
 _STRIP_SPIKE_PENALTY = _SAW_TOOTH_PENALTY
+
+#: Cap penalty [-] of a viscous coupling whose section polar table is too short:
+#: tip strips hold an end value and need a correction of 90 deg or more (see
+#: :func:`ventorum.viscous.alpha_correction._refuse_large_correction`). These
+#: strips also get the penalty 0.30 of a held end value (``polar_range``). The
+#: score is thus at most 0.35 and the rating is UNRELIABLE (owner rule). The
+#: value is below :data:`NONCONVERGENCE_PENALTY`: the same state does not get a
+#: better score when the coupling refuses it. A code setting, not calibrated.
+_SHORT_TABLE_PENALTY = 0.35
 
 #: Thresholds of the low-aspect-ratio vortex-lift rule (vortex lattice).
 LOW_AR_SIDE_EDGE_AR = 2.0
@@ -424,17 +434,45 @@ _MIXED_GROUND_POLAR_LIMIT = (
 )
 
 
-def _thin_wing_ground_limit(uses_height: Sequence[bool] | None) -> str:
+def _thin_wing_ground_limit(uses_height: Sequence[bool] | None, thick_note: bool = False) -> str:
     """Return the ground proximity text of a thin-wing method.
 
     *uses_height* has one flag [-] per strip of the angle-of-attack coupling:
     True when the strip reads its section polar at its height above the
-    ground. None means a method without such polars.
+    ground. None means a method without such polars. *thick_note* is True
+    when the result has the note of the thick-wing ground rule. That note
+    gives the effect of the thickness at low lift, so this text does not.
     """
     flags = np.asarray(() if uses_height is None else uses_height, dtype=bool)
-    if not flags.any():
-        return _THIN_WING_GROUND_LIMIT
-    return _GROUND_POLAR_LIMIT if flags.all() else _MIXED_GROUND_POLAR_LIMIT
+    text = _THIN_WING_GROUND_LIMIT
+    if flags.any():
+        text = _GROUND_POLAR_LIMIT if flags.all() else _MIXED_GROUND_POLAR_LIMIT
+    if thick_note:
+        head, _, tail = text.partition(" At low lift, ")
+        text = head + tail.partition("or loses lift.")[2]
+    return text
+
+
+def _panel_ground_limit(uses_height: Sequence[bool] | None, extreme: bool, thick_note: bool) -> str:
+    """Return the ground proximity text of the 3D panel method.
+
+    *uses_height* has one flag [-] per strip of a viscous coupling: True when
+    the section polar or the boundary layer of the strip is at its height
+    above the ground. None means a solve without such strips. *extreme* is
+    True below h/c 0.1. *thick_note* is True when the result has the note of
+    the thick-wing ground rule, which gives the effect of the missing gap flow.
+    """
+    flags = np.asarray(() if uses_height is None else uses_height, dtype=bool)
+    model = "It does not model viscous flow in the gap."
+    if flags.any():
+        strips = ("The viscous coupling adds 2D viscous effects at the strip height." if flags.all() else
+                  "Some strips read their section polar at the strip height, with 2D viscous effects. "
+                  "The other strips do not include these effects in the gap.")
+        model = f"{strips} Three-dimensional viscous flow in the gap is not modelled."
+    text = f"The 3D panel method includes section thickness. {model} Check the loads with a finer mesh near the ground."
+    if extreme and not thick_note and not flags.any():
+        text += " Viscous effects in the gap, which this method does not model, can change the loads here."
+    return text
 
 
 #: Body incidence limits [deg] of a 3D panel result with bodies. The
@@ -556,10 +594,55 @@ PANEL3D_BODY_NO_WAKE_NOTE = (
     "from the lifting-surface wake only."
 )
 
-#: Trust note of a 3D panel solve with slender bodies: the body carry-over is not modelled [-].
+#: Trust note of a 3D panel solve with slender bodies clear of the wing: no carry-over at a junction [-].
 PANEL3D_BODY_CARRYOVER_NOTE = (
-    "Body carry-over at a junction is not modelled: a body in a 3D panel solve must be clear of "
-    "every lifting surface, and the panels of the body carry pressure loads only."
+    "Each body is clear of every lifting surface, so the result has no carry-over at a junction. The panels "
+    "of the body carry pressure loads only."
+)
+
+#: Trust notes of a 3D panel result with a wing on a body, in one closed mesh
+#: (:mod:`ventorum.panel3d.junction`) [-]. They take the place of the two notes
+#: above, which are for a body clear of the wing. Sources: Maskew (1987), NASA
+#: CR-4023, section 3.5 (the wake line on the fuselage side); Pitts, Nielsen and
+#: Kaattari (1957), NACA Report 1307 (slender-body lift factors, without a
+#: change of the lift behind the largest span).
+_PANEL3D_JUNCTION_WAKE_NOTE = (
+    "The wake of the wing root lies along the body side to the tail and then on the body axis. The Trefftz "
+    "induced drag of the configuration includes the width of the body with the strength of the root strip. The "
+    "cross flow of the body loads this wake, so CD_pressure converges to a value below CDi."
+)
+_PANEL3D_JUNCTION_LIFT_NOTE = (
+    "The wing and the body are one closed surface, so the lift that each one induces on the other is part of the "
+    "solution. The slender-body factors of NACA Report 1307 are a lower reference for the lift of a body that "
+    "closes behind the wing, and the part of the body in the lift is a diagnostic only. The body moment and the "
+    "neutral point converge more slowly with the mesh than the lift. The model has no boundary layer: it has no "
+    "corner flow at the junction and no separation of the afterbody."
+)
+
+#: Range of the shapes and angles that the checks of a wing on a body cover in
+#: the 3D panel solver: fineness [-] of the body (length over largest diameter),
+#: sweep [deg] of the leading edge of the exposed wing, and largest magnitude of
+#: the angle of attack [deg]. The shapes of validation/panel3d_wing_body.py are
+#: inside this range, and tests/test_panel3d_wing_body_analysis.py solves its
+#: ends. A result outside this range gets a note without a penalty, because its
+#: loads are not checked.
+_PANEL3D_JUNCTION_FINENESS = (4.0, 14.0)
+_PANEL3D_JUNCTION_SWEEP_DEG = (-20.0, 45.0)
+_PANEL3D_JUNCTION_ALPHA_DEG = 8.0
+
+#: Trust note of a wing on a body outside the range of the checks [-]. The
+#: placeholder takes the quantities outside the range.
+_PANEL3D_JUNCTION_RANGE_NOTE = (
+    "This wing on a body is outside the range of the checks of the wing-body mesh: {parts}. The loads are not "
+    "checked there. Compare with a finer mesh and with another method."
+)
+
+#: Trust note of a wing on a body with a narrow root strip [-] (a spacing rule
+#: that the caller gives, or very many spanwise panels).
+_PANEL3D_JUNCTION_STRIP_NOTE = (
+    "The root strip of the wing is only {ratio:.2g} times as wide as the body panel beside it (below {limit:g}). The "
+    "lift is then too low and the neutral point too far forward. Use the automatic spanwise spacing, fewer "
+    "spanwise panels, or more panels around the body (panel_body_n_circ)."
 )
 
 #: Trust note of every 3D panel result with bodies: limits of the potential-flow body model [-].
@@ -2143,6 +2226,55 @@ def panel3d_body_checks(
     return penalties, warnings, recommendations
 
 
+def _panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
+    """Return the notes of a 3D panel result with a wing on a body.
+
+    Two notes replace the notes of a separate body. A third note names each
+    quantity outside the range of the checks (``_PANEL3D_JUNCTION_FINENESS``,
+    ``_PANEL3D_JUNCTION_SWEEP_DEG``, ``_PANEL3D_JUNCTION_ALPHA_DEG``), and a
+    fourth one a root strip that is too narrow for the body panels. No note
+    has a penalty.
+
+    Parameters
+    ----------
+    junction : dict or None
+        Entry ``junction`` of the mesh statistics: ``fineness`` [-],
+        ``sweep_deg`` (smallest and largest value [deg]) and
+        ``root_strip_ratio`` [-]. None gives no notes.
+    alpha : float
+        Angle of attack [rad].
+
+    Returns
+    -------
+    list of str
+        The notes.
+    """
+    if not junction:
+        return []
+    from ventorum.panel3d.junction import JUNCTION_ROOT_STRIP_LIMIT
+
+    notes = [_PANEL3D_JUNCTION_WAKE_NOTE, _PANEL3D_JUNCTION_LIFT_NOTE]
+    parts = []
+    low, high = _PANEL3D_JUNCTION_FINENESS
+    fineness = float(junction["fineness"])
+    if not low * (1.0 - 1e-9) <= fineness <= high * (1.0 + 1e-9):
+        parts.append(f"body fineness {fineness:.3g} (checked from {low:g} to {high:g})")
+    low, high = _PANEL3D_JUNCTION_SWEEP_DEG
+    smallest, largest = (float(v) for v in junction["sweep_deg"])
+    if smallest < low - 1e-6 or largest > high + 1e-6:
+        outside = smallest if smallest < low - 1e-6 else largest
+        parts.append(f"leading-edge sweep {outside:.3g} deg (checked from {low:g} to {high:g} deg)")
+    angle = math.degrees(float(alpha))
+    if abs(angle) > _PANEL3D_JUNCTION_ALPHA_DEG + 1e-6:
+        parts.append(f"angle of attack {angle:.3g} deg (checked up to {_PANEL3D_JUNCTION_ALPHA_DEG:g} deg)")
+    if parts:
+        notes.append(_PANEL3D_JUNCTION_RANGE_NOTE.format(parts="; ".join(parts)))
+    ratio = float(junction["root_strip_ratio"])
+    if ratio < JUNCTION_ROOT_STRIP_LIMIT * (1.0 - 1e-9):
+        notes.append(_PANEL3D_JUNCTION_STRIP_NOTE.format(ratio=ratio, limit=JUNCTION_ROOT_STRIP_LIMIT))
+    return notes
+
+
 def _body_incidences(mesh_stats: dict | None, condition: FlightCondition | None) -> list[tuple[str, float]]:
     """Return the name and the incidence [deg] of each body of the mesh statistics.
 
@@ -2224,7 +2356,11 @@ def panel3d_mesh_checks(
       [m^2] of *mesh_stats*, and without these keys they are taken as on
       the largest section area) and compares it with the levels
       ``_PANEL3D_BODY_FORCE_LEVELS``, so the rating does not depend on the
-      reference area.
+      reference area. For a wing on a body the drag comparison includes the
+      load on the rigid wake (``CD_wake`` of the entry ``junction``): the
+      cross flow of a body that closes behind the wing loads the wake, so the
+      surface pressures alone give less drag than the Trefftz plane, also on
+      a fine mesh.
 
     Parameters
     ----------
@@ -2345,7 +2481,12 @@ def panel3d_mesh_checks(
             )
         levels.append(level)
     elif CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
-        drag_diff = abs(float(CD_nearfield) - float(CDi))
+        near, wake_text = float(CD_nearfield), ""
+        wake_drag = ((mesh_stats or {}).get("junction") or {}).get("CD_wake")
+        if wake_drag is not None:
+            near += float(wake_drag)
+            wake_text = f", with {float(wake_drag):+.4f} for the load on the wake along the body"
+        drag_diff = abs(near - float(CDi))
         drag_ref = max(abs(float(CDi)), 1e-4)
         rel = drag_diff / drag_ref
         level = 0
@@ -2357,7 +2498,7 @@ def panel3d_mesh_checks(
         if level:
             limit = PANEL3D_DRAG_STRONG_REL if level == 2 else PANEL3D_DRAG_WARN_REL
             warnings.append(
-                f"Near-field pressure drag ({float(CD_nearfield):.4f}) and far-field Trefftz induced drag "
+                f"Near-field pressure drag ({near:.4f}{wake_text}) and far-field Trefftz induced drag "
                 f"({float(CDi):.4f}) differ by {drag_diff:.4f} (relative difference {rel:.1%}, above "
                 f"{limit:.0%}): {_RESOLUTION_TEXT[level]}"
             )
@@ -3117,6 +3258,76 @@ def stepped_trust_note(info: dict) -> str:
         "The reported trust is that of the base case. The derivatives that use this case have the lower trust; "
         "see stepped_trust_min."
     )
+
+
+#: First words of a note that rates single quantities of a result, and not the result.
+_QUANTITY_RATING_START = "Trust rating UNRELIABLE for"
+
+#: Quantities of the height stability that use the change of Cm with the height.
+_HEIGHT_QUANTITIES = "x_h, the Irodov margin and Cm_h (in the wind axes with sideslip also Cl_h)"
+
+
+def _lifting_line_height_note(solver: str, quantities: str = _HEIGHT_QUANTITIES) -> str | None:
+    """Return the rating of the height stability of a numerical lifting line.
+
+    A numerical lifting line keeps the lift of each section at its quarter
+    chord (W. F. Phillips and D. O. Snyder, Journal of Aircraft 37(4), 2000,
+    pp. 662-670). Near the ground, the lift of a wing moves aft. The change
+    of the moment with the height does not include this shift, so each
+    result that uses this change is unreliable. The rule applies at every
+    height, and also to a wing with a tail: the tail moves the height
+    centre, but the shift of the lift on each surface is still missing. The
+    trust of the loads does not use the rule.
+
+    Parameters
+    ----------
+    solver : str
+        Canonical solver name.
+    quantities : str, optional
+        Names of the quantities of the result to which the rating applies.
+
+    Returns
+    -------
+    str or None
+        The note with the rating and its reason. None when *solver* is not a
+        numerical lifting line.
+    """
+    if solver not in ("linear", "nonlinear"):
+        return None
+    return (
+        f"{_QUANTITY_RATING_START} {quantities}: a lifting line keeps the lift of each section at its quarter "
+        "chord. Near the ground, the lift of a wing moves aft. This shift is missing at every height, so the Irodov "
+        "margin is usually too large (not on the safe side). A tail moves the height centre, but the shift on each "
+        "surface is still missing. The ratings of CL and CDi do not change. Use the vortex lattice ('vlm')."
+    )
+
+
+def _quantity_rating_notes(notes: Sequence[str]) -> list[str]:
+    """Return the notes that rate single quantities of a result UNRELIABLE.
+
+    A printed table shows the values without the notes of the result. It must
+    give these ratings, because a user can keep only the table.
+    """
+    return [str(note) for note in notes if str(note).startswith(_QUANTITY_RATING_START)]
+
+
+def _height_moment_names(axes: str, beta: float) -> tuple[str, ...]:
+    """Return the moment coefficients that hold the body-axis Cm.
+
+    Parameters
+    ----------
+    axes : str
+        Axes of the moments: ``"body"``, ``"stability"`` or ``"wind"``.
+    beta : float
+        Sideslip angle [rad].
+
+    Returns
+    -------
+    tuple of str
+        ``("Cm",)``, or ``("Cl", "Cm")`` in the wind axes with sideslip,
+        where the turn about the z axis mixes the two.
+    """
+    return ("Cl", "Cm") if axes == "wind" and beta != 0.0 else ("Cm",)
 
 
 def fourier_convergence_notes(surface: LiftingSurface | None, AR: float, n_terms: int) -> list[str]:
@@ -4915,15 +5126,21 @@ def _evaluate_aerodynamic_trust_case(
     section_feedback_margin: float | None = None,
     strip_spike_strips: Sequence[int] | None = None,
     uses_height: Sequence[bool] | None = None,
+    thick_wing: dict | None = None,
+    short_table: bool = False,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation.
 
-    The angle-of-attack coupling gives two inputs that the public entry does
-    not take: *strip_spike_strips* (the strip indices of a strip spike) and
-    *uses_height* (one flag [-] per strip: the section polar is read at the
-    height of the strip). The second one selects only the text of the ground
-    proximity warning.
+    The solvers give four inputs that the public entry does not take. The
+    viscous coupling gives *strip_spike_strips* (the strip indices of a strip
+    spike) and *uses_height* (one flag [-] per strip: the section polar or the
+    boundary layer is at the height of the strip). The second one selects only
+    the text of the ground proximity warning. *thick_wing* is the result of
+    :func:`ventorum.core._thick_wing.case` for a thick main wing near the
+    ground (:mod:`ventorum.core._thick_wing` gives the rule). *short_table* is
+    True for a viscous coupling whose held tip strips need a correction of 90 deg
+    or more, because the polar table is too short.
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
@@ -5065,6 +5282,9 @@ def _evaluate_aerodynamic_trust_case(
     elif coverage is not None:
         range_pen = 0.30 * min(1.0, max(coverage["gap_span"], coverage["gap_lift"]))
     penalties["polar_range"] = range_pen
+    if short_table:
+        # Together with the held end values above, this gives UNRELIABLE.
+        penalties["short_polar_table"] = _SHORT_TABLE_PENALTY
 
     # 3b2. Two converged solutions at a closed sharp edge of a section polar -----------------
     # Any strip that reads a flagged interval lowers the rating one band (see the
@@ -5128,6 +5348,7 @@ def _evaluate_aerodynamic_trust_case(
         h_over_c is not None and solver in ("panel3d", "3dp")
         and bool(mesh_stats and mesh_stats.get("body_meshes"))
     )
+    thick = _thick_wing.outcome(solver_type, h_over_c, thick_wing)
     if h_over_c is not None:
         hc = float(h_over_c)
         size_label = "h_min/D" if body_only else "h_min/c_max"
@@ -5138,14 +5359,8 @@ def _evaluate_aerodynamic_trust_case(
             ground_pen = 0.20
             proximity = f"Strong ground effect ({size_label}={hc:.3f} < 0.3)."
         if ground_pen:
-            panel = solver in ("panel3d", "3dp")
-            if panel:
-                limit = ("The 3D panel method includes section thickness. It does not model viscous flow "
-                         "in the gap. Check the loads with a finer mesh near the ground.")
-                if hc < 0.1:
-                    limit += " Viscous effects in the gap, which this method does not model, can change the loads here."
-            else:
-                limit = _thin_wing_ground_limit(uses_height)
+            limit = (_panel_ground_limit(uses_height, hc < 0.1, thick is not None) if solver in ("panel3d", "3dp")
+                     else _thin_wing_ground_limit(uses_height, thick is not None))
             warnings.append(f"{proximity} {limit}")
         if (not body_only and hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
@@ -5167,6 +5382,10 @@ def _evaluate_aerodynamic_trust_case(
     elif body_in_ground:
         warnings.append(_PANEL3D_BODY_GROUND_NOTE)
     penalties["ground_proximity"] = ground_pen
+    if thick is not None:
+        # The larger of the two ground penalties counts. This factor is its rest above the first one.
+        penalties["thick_wing_ground"] = max(0.0, thick[0] - ground_pen)
+        warnings.append(thick[1])
 
     # 5b. Trailing-edge ground clearance (Trefftz CDi far-wake height dependence)
     limits = []

@@ -34,6 +34,8 @@ DOCS = ROOT / "docs"
     ("theory/panel3d", "body-trust-rules"),
     ("theory/trust_score", "body-trust-rules"),
     ("theory/bodies", "body-length-factor"),
+    ("theory/bodies", "body-section-factor"),
+    ("theory/bodies", "body-open-end"),
     ("theory/bodies", "body-field"),
     ("theory/bodies", "body-field-ground"),
     ("theory/bodies", "body-field-clear"),
@@ -42,8 +44,13 @@ DOCS = ROOT / "docs"
     ("user/how_to_gpu", "tenuon-mixed-solve"),
     ("user/how_to_gpu", "float32-difference"),
     ("user/how_to_panel3d", "tenuon-mixed-solve"),
+    ("theory/viscous_alpha_correction", "v1-line-ground-polar"),
     ("user/ground_effect", "ground-spread"),
+    ("user/ground_effect", "thick-wing-rule"),
+    ("user/ground_effect", "thick-wing-limits"),
+    ("theory/trust_score", "thick-wing-rule"),
     ("theory/numerical_lifting_line", "lifting-line-ground"),
+    ("theory/ground_effect", "lifting-line-irodov"),
 ])
 def test_page_includes_the_measured_section(page, section):
     text = (DOCS / f"{page}.md").read_text(encoding="utf-8")

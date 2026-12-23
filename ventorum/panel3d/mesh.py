@@ -392,6 +392,15 @@ class PanelMesh:
         Control-point span fraction along ``na -> nb`` of each wake edge
         with shape (Nw_strips,) [-]. None for user-built meshes without
         spacing data, which fall back to 0.5 during Trefftz evaluation.
+    cut_edges : numpy.ndarray or None
+        Jump lines of the surface doublet, shape (Nc, 2): node a and node b
+        of each panel edge where a wake sheet lies against the surface, with
+        node b downstream of node a. The doublet jumps across these edges
+        (Maskew 1987, NASA CR-4023, sections 3.1.3 and 3.4), so the surface
+        gradient does not use values across them. A line starts at the
+        trailing-edge node of a wake edge. The mesh of a wing with a body
+        (:mod:`ventorum.panel3d.junction`) has one line on each side of the
+        body. None for a mesh without jump lines.
     """
 
     nodes: np.ndarray
@@ -407,6 +416,43 @@ class PanelMesh:
     node_station: np.ndarray | None = None
     root_scale_warning: bool = False
     wake_cp_frac: np.ndarray | None = None
+    cut_edges: np.ndarray | None = None
+
+
+def _junction_refusal(analysis: str):
+    """Return the refusal of a wing-body junction in an analysis that is not checked for it.
+
+    *analysis* is the name of the analysis at the start of the message, for
+    example "The relaxed wake".
+    """
+    from ventorum.core.errors import ValidityError
+
+    return ValidityError(
+        f"{analysis} is not checked for a wing-body junction in the 3D panel method (a mesh with the wake of the "
+        "wing root along the body), so this case is refused. Use the steady inviscid solve in free air without "
+        "sideslip, body rates and deflected controls, use the vortex lattice (solver_type='vlm'), or move the "
+        "surface away from the body."
+    )
+
+
+def _refuse_jump_lines(mesh: PanelMesh, analysis: str) -> None:
+    """Refuse a wing-body mesh in an analysis that is not checked for its jump lines.
+
+    Parameters
+    ----------
+    mesh : PanelMesh
+        Mesh of the analysis.
+    analysis : str
+        Name of the analysis at the start of the message, for example "The
+        relaxed wake".
+
+    Raises
+    ------
+    ValidityError
+        If the mesh has jump lines (``cut_edges``).
+    """
+    if mesh.cut_edges is not None:
+        raise _junction_refusal(analysis)
 
 
 def _target_x(n_chord: int, chord_spacing: str) -> np.ndarray:
@@ -2392,6 +2438,7 @@ def mesh_lifting_surface(
     control_edge: str = "transition",
     control_transition: float = CONTROL_TRANSITION,
     fold_guard: bool = True,
+    _stations: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> PanelMesh:
     """Build a closed quadrilateral mesh of one thick lifting surface.
 
@@ -2507,6 +2554,10 @@ def mesh_lifting_surface(
     notes). Only symmetric surfaces with a nonzero dihedral of the first
     panel row change; a one-sided surface, for example a vertical fin, has
     its root section normal to its span axis and does not change.
+
+    The private argument *_stations* gives the span fractions [-] of the
+    station edges and of the strip control points in place of the spacing
+    rule. The wing-body mesh uses it for the exposed part of a wing.
     """
     surf = surface
     _check_no_node_displacements(surf)
@@ -2545,7 +2596,7 @@ def mesh_lifting_surface(
         xt_new_c = _union_xt(xt_base_c, active)
         spacing_rule = surf.spacing if surf.spacing is not None else spacing
         spacing_c = resolve_spacing(spacing_rule, surf, "vlm")
-        eta_base_c, mids_base_c = _surface_eta(surf, n_span_eff, spacing_c)
+        eta_base_c, mids_base_c = _surface_eta(surf, n_span_eff, spacing_c) if _stations is None else _stations
         return _mesh_with_controls(
             surf, coord_sorted_c, fr_c, chords_c, twists_c, xt_new_c, eta_base_c, mids_base_c, active, tip, half,
             scale_root_thickness=bool(scale_root_thickness),
@@ -2578,7 +2629,7 @@ def mesh_lifting_surface(
 
     spacing_rule = surf.spacing if surf.spacing is not None else spacing
     spacing_resolved = resolve_spacing(spacing_rule, surf, "vlm")
-    eta_e, eta_mids = _surface_eta(surf, n_span_eff, spacing_resolved)
+    eta_e, eta_mids = _surface_eta(surf, n_span_eff, spacing_resolved) if _stations is None else _stations
     eta_e = np.asarray(eta_e, dtype=float)
     eta_mids = np.asarray(eta_mids, dtype=float)
     ns = len(eta_e)
@@ -2701,8 +2752,9 @@ def mesh_aircraft(
     meshed with :func:`ventorum.panel3d.body_mesh.mesh_body` and the default
     body counts. With bodies and no lifting surfaces the result is the body
     mesh (or the combined mesh of the bodies): a body alone is a released
-    case. A lifting surface that touches or enters a body is refused: the
-    wing-body junction is not part of this builder.
+    case. A lifting surface that touches or enters a body is refused: one
+    mid wing on one body of revolution has its own builder
+    (:func:`ventorum.panel3d.junction.mesh_wing_body`).
 
     Parameters
     ----------
@@ -2881,7 +2933,8 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> dict:
                 f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
                 f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
                 f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
-                "The wing-body junction is not supported yet; move the surface away from the body."
+                "Each component is a separate closed surface here: move the surface away from the body. One mid wing "
+                "that crosses one body of revolution has its own mesh (ventorum.panel3d.junction.mesh_wing_body)."
             )
         if second < n_surf <= first:
             surf = aircraft.surfaces[second]
@@ -2890,7 +2943,8 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> dict:
                 f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
                 f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
                 f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
-                "The wing-body junction is not supported yet; move the surface away from the body."
+                "Each component is a separate closed surface here: move the surface away from the body. One mid wing "
+                "that crosses one body of revolution has its own mesh (ventorum.panel3d.junction.mesh_wing_body)."
             )
         if first >= n_surf and second >= n_surf:
             body_a = aircraft.bodies[first - n_surf]
@@ -2923,9 +2977,9 @@ def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
     Returns
     -------
     PanelMesh
-        Combined mesh with the union of the components, panels and wake
-        edges. The wake control-point fractions are the union of the input
-        fractions (see :func:`combine_wake_cp_frac`).
+        Combined mesh with the union of the components, panels, wake
+        edges and cut edges. The wake control-point fractions are the union
+        of the input fractions (see :func:`combine_wake_cp_frac`).
 
     Raises
     ------
@@ -2951,6 +3005,7 @@ def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
     chord_parts = []
     side_parts = []
     station_parts = []
+    cut_parts = []
     n_nodes = 0
     n_panels = 0
     n_strips = 0
@@ -2986,6 +3041,8 @@ def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
             np.zeros(nodes.shape[0], dtype=np.int64)
             if m.node_station is None else np.asarray(m.node_station, dtype=np.int64)
         )
+        if m.cut_edges is not None:
+            cut_parts.append(np.asarray(m.cut_edges, dtype=np.int64).reshape(-1, 2) + n_nodes)
         half_all = half_all and bool(m.half)
         root_scale_all = root_scale_all or bool(getattr(m, "root_scale_warning", False))
         n_nodes += int(nodes.shape[0])
@@ -3006,6 +3063,7 @@ def combine_panel_meshes(meshes: Sequence[PanelMesh]) -> PanelMesh:
         node_station=np.concatenate(station_parts),
         root_scale_warning=bool(root_scale_all),
         wake_cp_frac=combine_wake_cp_frac(meshes),
+        cut_edges=np.vstack(cut_parts) if cut_parts else None,
     )
 
 
