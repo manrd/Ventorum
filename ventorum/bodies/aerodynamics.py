@@ -65,7 +65,11 @@ def reset_tenuon_run() -> None:
 
 @dataclass(frozen=True, slots=True)
 class BodyLoads:
-    """Isolated loads about the specified reference point.
+    """Loads of one body about the specified reference point.
+
+    :func:`isolated_loads` and ``SolverResult.details["body_loads"]`` give the
+    isolated body with its ground image. ``details["body_induced_loads"]``
+    gives the load in the field of the lifting surfaces.
 
     Attributes
     ----------
@@ -97,7 +101,12 @@ def lamb_factor(fineness: float) -> float:
     f = _finite_value("fineness", fineness)
     if f < 1:
         raise InputError("The fineness of a prolate spheroid must be at least one.")
-    axial, transverse, _ = ellipsoid_coefficients(f, 1.0, 1.0)
+    return _mass_difference(f)
+
+
+def _mass_difference(fineness: float) -> float:
+    """Return k2 - k1 [-] of a spheroid. It is negative below the fineness one (an oblate spheroid)."""
+    axial, transverse, _ = ellipsoid_coefficients(fineness, 1.0, 1.0)
     return transverse / (2 - transverse) - axial / (2 - axial)
 
 
@@ -111,13 +120,15 @@ def isolated_loads(
 ) -> BodyLoads:
     """Compute the isolated free-air loads by cross-flow momentum.
 
-    Use the Munk moment with Multhopp's elliptic-section weighting,
-    without the wing-induced upwash and downwash on the body.
+    Use the Munk moment with Multhopp's elliptic-section weighting.
+    The body is alone in the stream: :mod:`ventorum.bodies.induced` gives
+    the load in the field of the lifting surfaces.
     Integrate by parts to retain the exact endpoint terms at a blunt base.
-    For a spheroid, apply the finite-body factor to the potential
-    cross force at every station. See H. J. Allen and E. W. Perkins
-    (NACA Report 1048, equation 2) for the linear term and L. H. Jorgensen
-    (NASA TR R-474, equation 2.1) for the factor.
+    Apply the finite-body factor to the potential cross force at every
+    station: the apparent-mass difference of the spheroid with the fineness
+    of the complete body. See H. J. Allen and E. W. Perkins (NACA Report
+    1048, equation 2) for the linear term and L. H. Jorgensen (NASA
+    TR R-474, equation 2.1) for the factor.
 
     Parameters
     ----------
@@ -179,12 +190,11 @@ def isolated_loads(
     mean = (momentum[:, 0] + 4 * momentum[:, 1] + momentum[:, 2]) / 6
     dr = np.outer(dx, axes[:, 0]) + np.outer(dz, axes[:, 2])
     moment = np.cross(arms[-1], base) - np.cross(arms[0], nose) - np.cross(dr, mean).sum(axis=0)
-    if body.profile == "spheroid":
-        # The separation station limits the integral. The complete body
-        # sets the constant factor for both the force and its moment.
-        factor = lamb_factor(body.fineness())
-        force *= factor
-        moment *= factor
+    # The separation station limits the integral. The complete body
+    # sets the constant factor for both the force and its moment.
+    factor = _mass_difference(body.fineness())
+    force *= factor
+    moment *= factor
 
     return _body_loads(force, moment, condition, S_ref, b_ref, c_ref)
 
@@ -198,6 +208,19 @@ def _body_loads(force, moment, condition, S_ref, b_ref, c_ref):
         CY=float(force @ side_direction(condition.alpha, condition.beta) / scale),
         Cl=float(-moment[0] / (scale * b_ref)), Cm=float(moment[1] / (scale * c_ref)),
         Cn=float(-moment[2] / (scale * b_ref)),
+    )
+
+
+def _pitch_loads(lift, moment, condition, S_ref, c_ref):
+    """Return the record of a lift [N] and a pitching moment [N m] with aircraft area [m^2] and chord [m].
+
+    The force is along the lift direction. The side force, the rolling
+    moment and the yawing moment are exactly zero.
+    """
+    scale = 0.5 * condition.rho * condition.V_inf**2 * S_ref
+    return BodyLoads(
+        force=lift * lift_direction(condition.alpha), moment=np.array([0.0, moment, 0.0]),
+        CL=float(lift / scale), CY=0.0, Cl=0.0, Cm=float(moment / (scale * c_ref)), Cn=0.0,
     )
 
 

@@ -315,8 +315,13 @@ def test_surface_selection_and_load_sum(method):
     np.testing.assert_array_equal(result.details["gamma"], clean.details["gamma"])
     assert "Body wash on no surfaces." in result.details["notes"]
     load, = result.details["body_loads"]
-    for key in ("CL", "CY", "Cl", "Cm", "Cn"):
+    # Both surfaces cross the body: their field, with its ground image, adds
+    # a pitching couple only.
+    induced, = result.details["body_induced_loads"]
+    for key in ("CL", "CY", "Cl", "Cn"):
         assert getattr(result.totals, key) == getattr(clean.totals, key) + getattr(load, key)
+        assert getattr(induced, key) == 0
+    assert induced.Cm != 0 and result.totals.Cm == clean.totals.Cm + load.Cm + induced.Cm
     assert result.totals.CDi == clean.totals.CDi
 
 

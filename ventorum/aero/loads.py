@@ -1256,9 +1256,12 @@ def compute_loads_batch(
     Vd = V[:, None, None] * D[:, None, :]
     rated = [k for k in range(K) if has_rates(conditions[k])]
     model = lattice.geom_cache.get("body_model")
-    # The same condition can have different planes in one batch. Use
-    # each plane for both the surface onset and the direct body loads.
-    models = [model.for_ground(g) for g in grounds] if model is not None else None
+    models = None
+    if model is not None:
+        # The same condition can have different planes in one batch. Use
+        # each plane for both the surface onset and the direct body loads.
+        model = model.for_lattice(lattice)
+        models = [model.for_ground(g) for g in grounds]
     wash = models if model is not None and model.tail.any() else None
     local = range(K) if wash is not None else rated
     U_mid = Vd if not local else _onset_at(conditions, rated, Vd, mid, rp, wash, lattice.panel_strip)
@@ -1421,7 +1424,7 @@ def compute_loads_batch(
             CY_farfield=float(CY_ff[k]), Cn_trefftz=float(Cn_tr[k]),
         ))
         if models is not None:
-            models[k].add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp)
+            models[k].add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp, G[k])
     return out
 
 

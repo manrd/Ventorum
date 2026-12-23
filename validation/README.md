@@ -28,6 +28,15 @@
   (`reference_template.md`): coefficients against alpha or CL, static
   derivatives such as Cl_beta, and slopes against CL.
 
+* **Body load in the field of a wing**: `python validation/body_field.py`
+  compares the pitching moment that a wing causes on a slender body in the
+  vortex lattice with a panel model of the closed wing-body junction. The
+  panel values and the geometry of the layouts are in
+  `body_field_panel.json`. For a wing or a tail above the body, the script
+  runs the 3D panel solver. `--cases` prints one row per layout. `--db FOLDER`
+  also compares the aerodynamic centre of measured wing-body cases in the
+  format of `reference_template.md`; the repository has no such case.
+
 * **Speed history**: `python validation/perf_history.py --history PATH`
   appends one timing record per run to a history file outside the
   repository, `--report PATH` prints the trend table, and

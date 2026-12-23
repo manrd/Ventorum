@@ -2155,7 +2155,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         The section slope is ``a0 / pg_beta`` and the ``Cm0`` of a linear
         airfoil scales by ``1 / pg_beta``, as in the CPU loads.
     body_flow : BodyFlow or None
-        Free-air body loads and tail wash [m/s] for the group.
+        Body loads and tail wash [m/s] for the group.
     polar_token : tuple or None
         The result of :func:`check_polars` of this solve. When it is for
         ``lattice.airfoils`` (the same list object), the airfoils are not
@@ -2334,7 +2334,16 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         tot[:, [0, 8, 5, 6, 7]] += coefficients.sum(1)
         tot[:, 12:15] += force.sum(1)
         tot[:, 15:18] += moment.sum(1)
-        extra = {**(extra or {}), "body_loads": torch.cat((force, moment, coefficients), dim=-1)}
+        # The load of the bodies in the field of the surfaces. Without a clear
+        # surface it is a pitching moment only.
+        induced, pitch = body_flow.induced_loads(G, rho, lift)
+        tot[:, 6] += (pitch / (scale * c_ref)).sum(1)
+        tot[:, 16] += pitch.sum(1)
+        if body_flow.has_clear_surface:
+            tot[:, 0] += (induced / scale).sum(1)
+            tot[:, 12:15] += induced.sum(1)[:, None] * lift
+        extra = {**(extra or {}), "body_loads": torch.cat((force, moment, coefficients), dim=-1),
+                 "body_induced_loads": torch.stack((induced, pitch), dim=-1)}
     parts = [tot, span.reshape(K, -1), sforce.reshape(K, -1), w_n]
     names = [("tot", 22), ("span", 8 * n_s), ("strip_force", 3 * n_s), ("w_n", n_s)]
     for name, t in (extra or {}).items():

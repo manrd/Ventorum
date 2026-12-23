@@ -31,7 +31,7 @@ The values of the model parameters come from the code (the API reference shows t
 | [Vortex-lattice method](vortex_lattice.md) | Bent horseshoe vortices on chordwise panels and deformed geometry | V. M. Falkner (1943); Katz and Plotkin (2001); M. Drela (2014) |
 | [Compressibility](compressibility.md) | Prandtl-Glauert rule and Goethert transformation for subsonic flow | B. H. Goethert (1946); M. Drela (2014); J. Katz and A. Plotkin (2001) |
 | [Forces and moments](forces_and_moments.md) | Kutta-Joukowski near-field forces, Trefftz-plane induced drag, section data, static derivatives | Katz and Plotkin (2001); Drela (2014); E. Trefftz (1921) |
-| [Slender bodies](bodies.md) | Elliptic sections, added mass, isolated lift and moments | M. M. Munk (1924), H. Lamb (1932), H. Multhopp (1942), J. R. Spreiter (1950) |
+| [Slender bodies](bodies.md) | Elliptic sections, added mass, isolated lift and moments, load in the field of the lifting surfaces | M. M. Munk (1924), H. Lamb (1932), H. Multhopp (1942), J. R. Spreiter (1950), W. C. Pitts, J. N. Nielsen and G. E. Kaattari (1957) |
 | [Ground effect](ground_effect.md) | Method of images over flat ground, height and bank derivatives (one state or a sweep), Irodov criterion | C. Wieselsberger (1921); K. V. Rozhdestvensky (2000, 2006); R. D. Irodov (1970) |
 | [Adjoint gradients](gradients.md) | Discrete adjoint gradients of the vortex lattice and the linear and nonlinear lifting lines | J. R. R. A. Martins and J. T. Hwang (2013); J. R. R. A. Martins and A. Ning (2021) |
 | [Control surfaces](control_surfaces.md) | Thin-airfoil flap theory, panel deflection and section modification, hinge moments, control derivatives | H. Glauert (1926); Katz and Plotkin (2001); Etkin and Reid (1996) |

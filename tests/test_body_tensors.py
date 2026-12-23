@@ -62,6 +62,17 @@ def _close(actual, expected, tol):
     np.testing.assert_allclose(actual, expected, rtol=0, atol=scale)
 
 
+def _close_induced(actual, expected, tol):
+    """Check the loads of the bodies in the field of the surfaces: all of them on one scale per kind."""
+    records = [result.details["body_induced_loads"] for result in (actual, expected)]
+    assert len(records[0]) == len(records[1]) == len(actual.details["body_loads"])
+    for key in ("force", "moment", *_OUTPUTS[:-1]):
+        a, b = (np.array([getattr(load, key) for load in loads]) for loads in records)
+        _close(a, b, tol)
+    for load in records[0]:
+        assert load.CY == load.Cl == load.Cn == 0.0 and load.force[1] == 0.0 and not load.moment[[0, 2]].any()
+
+
 def _close_totals(actual, expected, precision, tol):
     """Check each scalar total with its own relative tolerance and floor."""
     lateral = max(1e-14, _FLOAT32_UNIT_ROUNDOFF * abs(expected.CL))
@@ -107,6 +118,7 @@ def test_body_gpu_batch(settings, method, backend, precision, tol):
             for key in ("local_lift", "Cl", "alpha_i", "Cm_section"):
                 _close(getattr(a, key), getattr(b, key), tol)
         _close_totals(actual.totals, ref.totals, precision, tol)
+        _close_induced(actual, ref, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)
@@ -149,6 +161,7 @@ def test_body_ground_gpu_batch(settings, method, backend, precision, tol):
         _close(actual.details["gamma"], ref.details["gamma"], tol)
         for key in ("force_total_body", "moment_total_geometry_axes"):
             _close(actual.details["loads"].extras[key], ref.details["loads"].extras[key], tol)
+        _close_induced(actual, ref, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)
@@ -181,6 +194,7 @@ def test_body_ground_nonlinear_gpu_converged_matches_cpu(settings, backend, prec
         assert actual.details["device"] == "gpu" and actual.details["precision"] == precision
         _close(actual.details["gamma"], ref.details["gamma"], tol)
         _close_totals(actual.totals, ref.totals, precision, tol)
+        _close_induced(actual, ref, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)
@@ -221,6 +235,7 @@ def test_body_ground_nonlinear_gpu_redo_matches_cpu(settings, backend, precision
         assert "solved again on the cpu" in actual.details["dispatch"]["reason"]
         _close(actual.details["gamma"], ref.details["gamma"], tol)
         _close_totals(actual.totals, ref.totals, precision, tol)
+        _close_induced(actual, ref, tol)
         for a, b in zip(actual.details["body_loads"], ref.details["body_loads"], strict=True):
             _close(a.force, b.force, 1e-12)
             _close(a.moment, b.moment, 1e-12)
@@ -254,6 +269,46 @@ def test_body_ground_field_matches_cpu():
         img_f, img_m = image_loads(body, fc, ref_point, ground)
         _close(force[0, i].numpy(), free.force + img_f, 1e-12)
         _close(moment[0, i].numpy(), free.moment + img_m, 1e-12)
+
+
+@pytest.mark.parametrize("ground", [False, True])
+def test_induced_loads_match_the_host(ground):
+    """The tensor form of the load in the field of the surfaces matches the CPU model.
+
+    The coefficients come from the host, or from the tensors of the ground
+    plane (the path of the adjoint). The case has a surface that crosses each
+    body and a tail that clears both, with leg chains and hinge nodes.
+    """
+    torch = pytest.importorskip("torch")
+    from ventorum.aero.system import freestream_direction, ground_plane_from_condition, rotation_vector
+    from ventorum.core.datatypes import ControlSurface
+    from ventorum.gpu.bodies import BodyFlow
+
+    ac, fc, st = _ground_case("vlm")
+    for section in ac.surfaces[0].sections:
+        section.shape = "2412"
+    ac.surfaces[1].controls = [ControlSurface(name="flap", eta_start=0.2, eta_end=0.7, hinge_x_c=0.7, deflection=0.1)]
+    ac.compute_reference_values()
+    lattice = make_solver("vlm").build(ac, replace(st, n_chord=3), fc)
+    assert lattice.leg_next.any()
+    ref_point = ac.moment_reference()
+    plane = ground_plane_from_condition(lattice, fc, ref_point) if ground else None
+    model = lattice.geom_cache["body_model"].for_ground(plane)
+    assert model.field.crosses[:, 0].all() and not model.field.crosses[:, 1].any()
+    gamma = np.random.default_rng(5).normal(size=lattice.n_panels)
+    expected = model.induced_loads(gamma, fc, ac.S_ref, ac.c_ref, ref_point)
+    lift = [-np.sin(fc.alpha), 0.0, np.cos(fc.alpha)]
+    for planes in (None, [plane]) if ground else (None,):
+        flow = BodyFlow(model, torch.tensor(freestream_direction(fc.alpha, fc.beta))[None],
+                        torch.tensor([fc.V_inf], dtype=torch.float64), torch.tensor(rotation_vector(fc))[None],
+                        torch.tensor(ref_point), planes=planes)
+        force, moment = flow.induced_loads(torch.tensor(gamma)[None], torch.tensor([fc.rho], dtype=torch.float64),
+                                           torch.tensor(lift, dtype=torch.float64)[None])
+        assert flow.has_clear_surface
+        for k, load in enumerate(expected):
+            assert load.CL != 0.0 and load.Cm != 0.0
+            assert float(force[0, k]) == pytest.approx(load.force @ lift, rel=1e-11)
+            assert float(moment[0, k]) == pytest.approx(load.moment[1], rel=1e-11)
 
 
 def test_image_field_chunks_with_the_pair_budget(monkeypatch):
@@ -300,6 +355,19 @@ def test_body_ground_loads_chunk_with_the_pair_budget(monkeypatch):
     assert torch.equal(actual[1], expected[1])
 
 
+#: Outputs without the load of the bodies in the field of the surfaces, for a
+#: case with a surface that clears a body. The other outputs refuse the nodes.
+_NODE_OUTPUTS = ("CY", "Cl", "Cn", "CDi")
+
+
+def _check_both_groups(ac, fc, st, flight):
+    """Check the flight inputs of all outputs and the nodes of the outputs that allow them."""
+    for outputs, wrt in ((_OUTPUTS, flight), (_NODE_OUTPUTS, ("nodes",))):
+        check = vt.check_gradients(ac, fc, st, outputs=outputs, wrt=wrt, rtol=1e-6, n_directions=2)
+        assert check["pass"], check["reasons"]
+        assert all(check["groups"][key]["compared"] > 0 for key in wrt), check["groups"]
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("h,beta", [(1.6, 0.0), (2.5, 0.035)])
 def test_body_ground_gradients(settings, h, beta):
@@ -307,10 +375,7 @@ def test_body_ground_gradients(settings, h, beta):
     pytest.importorskip("torch")
     ac, fc, st = _ground_case("vlm")
     fc = replace(fc, h=h, beta=beta)
-    wrt = ("alpha", "beta", "h", "V_inf", "rho", "p", "q", "r", "nodes")
-    check = vt.check_gradients(ac, fc, st, outputs=_OUTPUTS, wrt=wrt, rtol=1e-6, n_directions=2)
-    assert check["pass"], check["reasons"]
-    assert all(check["groups"][key]["compared"] > 0 for key in wrt), check["groups"]
+    _check_both_groups(ac, fc, st, ("alpha", "beta", "h", "V_inf", "rho", "p", "q", "r"))
 
 
 def test_body_flow_normal_without_offset_raises():
@@ -337,12 +402,13 @@ def _same_body_results(actual, expected):
     for a, b in zip(actual.spanwise, expected.spanwise, strict=True):
         for key in ("local_lift", "Cl", "alpha_i", "Cm_section"):
             assert np.array_equal(getattr(a, key), getattr(b, key)), key
-    loads = (actual.details.get("body_loads"), expected.details.get("body_loads"))
-    assert (loads[0] is None) == (loads[1] is None)
-    for a, b in zip(*(load or () for load in loads), strict=True):
-        assert np.array_equal(a.force, b.force) and np.array_equal(a.moment, b.moment)
-        for key in _OUTPUTS[:-1]:
-            assert getattr(a, key) == getattr(b, key), key
+    for name in ("body_loads", "body_induced_loads"):
+        loads = (actual.details.get(name), expected.details.get(name))
+        assert (loads[0] is None) == (loads[1] is None)
+        for a, b in zip(*(load or () for load in loads), strict=True):
+            assert np.array_equal(a.force, b.force) and np.array_equal(a.moment, b.moment)
+            for key in _OUTPUTS[:-1]:
+                assert getattr(a, key) == getattr(b, key), key
 
 
 @pytest.mark.gpu
@@ -411,10 +477,53 @@ def test_body_total_checks_are_per_quantity():
 def test_body_gradients(settings, method):
     pytest.importorskip("torch")
     ac, fc, st = _case(method)
-    wrt = ("alpha", "beta", "V_inf", "rho", "p", "q", "r", "nodes")
-    check = vt.check_gradients(ac, fc, st, outputs=_OUTPUTS, wrt=wrt, rtol=1e-6, n_directions=2)
+    _check_both_groups(ac, fc, st, ("alpha", "beta", "V_inf", "rho", "p", "q", "r"))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("method", _METHODS)
+@pytest.mark.parametrize("height", [None, 3.0])
+def test_crossing_surfaces_keep_the_lift_node_gradients(settings, method, height):
+    """The couple of a surface that crosses a body is in Cm only, so CL keeps its node gradients."""
+    pytest.importorskip("torch")
+    ac, fc, st = _case(method)
+    ac.surfaces[1] = replace(ac.surfaces[1], position=np.array([4., 0., 0.05]), dihedral=0.)
+    ac.bodies = ac.bodies[:1]
+    if height is not None:
+        fc, st = replace(fc, h=height, phi=0.03), replace(st, wake_alignment="freestream")
+    check = vt.check_gradients(ac, fc, st, outputs=("CL", *_NODE_OUTPUTS), wrt=("nodes",), rtol=1e-6, n_directions=2)
     assert check["pass"], check["reasons"]
-    assert all(check["groups"][key]["compared"] > 0 for key in wrt), check["groups"]
+    assert all(check["details"][f"{key}:nodes.dir{i}"]["compared"] for key in ("CL", "CDi") for i in range(2))
+    flight = ("alpha", "beta", "q") if height is None else ("alpha", "beta", "q", "h", "phi")
+    check = vt.check_gradients(ac, fc, st, outputs=("CL", "Cm"), wrt=flight, rtol=1e-6)
+    assert check["pass"], check["reasons"]
+    assert all(check["groups"][key]["compared"] == 2 for key in flight), check["groups"]
+
+
+def test_node_gradients_of_the_new_load_are_refused(settings):
+    """The error names the outputs and the inputs that work. The vector-Jacobian product has the same limit."""
+    pytest.importorskip("torch")
+    clear, fc, st = _case("vlm")
+    crossing = clear.clone()
+    crossing.surfaces[1] = replace(clear.surfaces[1], position=np.array([4., 0., 0.05]), dihedral=0.)
+    crossing.bodies = crossing.bodies[:1]
+    for ac, outputs, refused, allowed in (
+            (clear, ("CL", "CDi", "Cm"), "['CL', 'Cm']", "['CY', 'CDi', 'CDp', 'CD', 'Cl', 'Cn', "),
+            (crossing, ("CL", "CDi", "Cm"), "['Cm']", "['CL', 'CY', 'CDi', 'CDp', 'CD', 'Cl', 'Cn', ")):
+        with pytest.raises(vt.GradientScopeError) as error:
+            vt.gradients(ac, fc, st, outputs=outputs, wrt=("alpha", "nodes"))
+        text = str(error.value)
+        assert f"The gradients of {refused} with respect to the surface nodes" in text
+        assert f"'nodes' works for the outputs {allowed}'strip_force', 'section_cl']" in text
+        assert "flight-condition inputs work for all outputs" in text
+        with pytest.raises(vt.GradientScopeError, match="not available with slender bodies"):
+            vt.gradient_vjp(ac, fc, st, seeds={"Cm": 1.}, wrt=("nodes",))
+    # In wind axes with sideslip, the rolling moment contains the pitching moment.
+    vt.gradients(crossing, fc, st, outputs=("Cl",), wrt=("nodes",))
+    vt.gradients(crossing, replace(fc, beta=0.), st, outputs=("Cl",), wrt=("nodes",), axes="wind")
+    with pytest.raises(vt.GradientScopeError, match="Cl"):
+        vt.gradients(crossing, fc, st, outputs=("Cl",), wrt=("nodes",), axes="wind")
+    vt.gradients(crossing, fc, st, outputs=("Cm", "Cl"), wrt=("alpha",), axes="wind")
 
 
 def test_body_reference_and_vjp(settings):
@@ -434,7 +543,8 @@ def test_body_free_gradients(settings):
     ac, fc, st = _case("linear")
     inputs = dict(outputs=("CL", "Cm"), wrt=("alpha", "nodes"))
     first = vt.gradients(vt.Aircraft(surfaces=ac.surfaces), fc, st, **inputs)
-    vt.gradients(ac, fc, st, **inputs)
+    # With bodies, the nodes are not an input of CL and Cm in this case.
+    vt.gradients(ac, fc, st, **{**inputs, "outputs": _NODE_OUTPUTS})
     second = vt.gradients(vt.Aircraft(surfaces=ac.surfaces, bodies=[]), fc, st, **inputs)
     assert first.to_dict() == second.to_dict()
 
@@ -459,7 +569,8 @@ def test_body_drag_node_gradients(settings, warm):
     if warm:
         vt.analyze(replace(ac, bodies=[]), fc, st)
     result = vt.analyze(ac, fc, st)
-    inputs = dict(outputs=("CDi", "Cm"), wrt=("alpha", "nodes"))
+    # Cm has no node gradient with bodies, so the second output is Cn.
+    inputs = dict(outputs=("CDi", "Cn"), wrt=("alpha", "nodes"))
     grad = vt.gradients(ac, fc, st, **inputs)
     assert grad.values["CDi"] == result.totals.CDi
     vjp = vt.gradient_vjp(ac, fc, st, seeds={"CD": 1., "CDp": -1.}, wrt=inputs["wrt"], method="reference")
@@ -569,22 +680,22 @@ def test_body_cuda_adjoint(settings, warm):
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     ac, fc, st = _case("vlm")
-    args = dict(outputs=_OUTPUTS, wrt=("alpha", "beta", "nodes"))
-    gpu.set_device("cpu")
-    lattice_cache.clear()
-    if warm:
-        vt.analyze(replace(ac, bodies=[]), fc, st)
-    cpu = vt.gradients(ac, fc, st, **args)
-    gpu.set_device("gpu")
-    lattice_cache.clear()
-    if warm:
-        vt.analyze(replace(ac, bodies=[]), fc, st)
-    actual = vt.gradients(ac, fc, st, **args)
-    assert actual.device == "cuda"
+
+    def solve(device):
+        gpu.set_device(device)
+        lattice_cache.clear()
+        if warm:
+            vt.analyze(replace(ac, bodies=[]), fc, st)
+        return [vt.gradients(ac, fc, st, outputs=outputs, wrt=wrt)
+                for outputs, wrt in ((_OUTPUTS, ("alpha", "beta")), (_NODE_OUTPUTS, ("nodes",)))]
+
+    cpu, actual = solve("cpu"), solve("gpu")
+    assert all(result.device == "cuda" for result in actual)
     for out in _OUTPUTS:
         for key in ("alpha", "beta"):
-            _close(actual.jacobian[out][key], cpu.jacobian[out][key], 1e-12)
+            _close(actual[0].jacobian[out][key], cpu[0].jacobian[out][key], 1e-12)
+    for out in _NODE_OUTPUTS:
         for surface in ac.surfaces:
             for edge in ("le", "te"):
-                _close(actual.jacobian[out]["nodes"][surface.name][edge],
-                       cpu.jacobian[out]["nodes"][surface.name][edge], 1e-12)
+                _close(actual[1].jacobian[out]["nodes"][surface.name][edge],
+                       cpu[1].jacobian[out]["nodes"][surface.name][edge], 1e-12)

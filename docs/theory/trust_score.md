@@ -335,6 +335,42 @@ Bodies. A body-only 3D panel case (no lifting surface) skips the wing rules and 
 :end-before: <!-- body-gap-threshold:end -->
 :::
 
+## Slender bodies in the lattice solvers
+
+Each result of a lattice solver with slender bodies has trust notes on the
+[load of a body in the field of the lifting surfaces](bodies.md#load-of-the-body-in-the-field-of-the-surfaces)
+(`ventorum.core.trust._body_field_notes`). The notes do not change the score.
+The solver does not issue them as run-time warnings.
+
+The first note gives the model (two terms, without viscosity), the range of
+the comparison with the panel model and the accepted error of the moment
+slope. More notes come only when they apply:
+
+| Note | Condition |
+| --- | --- |
+| Outside the comparison, with the value and the range | The fineness, the height over the width of the section, the aspect ratio of the surface with its joined surfaces, the half width over the semi-span of the surface, or the height of the surface over the half height of the section is outside the range of the layouts. |
+| Outside the comparison, with the reason | The body is beside the plane of symmetry, or it has roll or yaw. More than one body is on one surface. The body has an open end or a separation station. An end of the body is inside the chord of a surface. A wide body has a nose that is at least twice as long as its tail. |
+| Ground clearance | The clearance of the body is below the smallest value of the layouts in ground effect. |
+| Body mostly ahead of the wing near the ground | The moment can be too small. The comparison gives this error. |
+| Surface that clears a body | The comparison has only plain wings and a plain tail above a round body. The note gives the range of the height. |
+| Vertical part only | With sideslip, a roll rate or a yaw rate: the side force, the rolling moment and the yawing moment of the bodies do not contain the field of the surfaces. |
+
+A fin in the plane of the body axis gives no load on the body, so no note
+names it.
+
+`validation/body_field.py` measures the errors of all layouts, and
+`tests/test_body_field_validation.py` checks that each limit is inside the
+range of the layouts.
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-field-ground:start -->
+:end-before: <!-- body-field-ground:end -->
+:::
+
+The older warnings for a fineness below 4 and for a ratio of the radius to
+the semi-span above 0.3 stay run-time warnings. They also hold for the
+isolated loads and for the carry-over lift.
+
 ## Unsteady vortex-ring dynamic derivatives
 
 `ventorum.dynamic_derivatives` keeps the steady trust score and rating of the mean state (`base.totals.trust`), and applies four unsteady diagnostic rules (`ventorum.unsteady.derivatives`). None of these rules changes the steady score or rating: the chordwise-count rule and the wake-step rule add a warning to `trust.warnings` and `trust_notes`, and the other two add notes to `trust_notes`.

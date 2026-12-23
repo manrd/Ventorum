@@ -1399,11 +1399,16 @@ class TorchReference:
         f_near = f_panel.sum(0)
         f_prof_sum = f_prof.sum(0)
         f_total = f_near + f_prof_sum
+        lift_dir = torch.stack((-sa, torch.zeros_like(sa), ca))
         if model is not None:
             force, moment = flow.loads(rho[None])
             f_total = f_total + force[0].sum(0)
             m_geo = m_geo + moment[0].sum(0)
-        lift_dir = torch.stack((-sa, torch.zeros_like(sa), ca))
+            # The coefficients of this load have no derivative with the nodes:
+            # adjoint._refuse_body_nodes refuses these node gradients.
+            force, moment = flow.induced_loads(g_panel[None], rho[None], lift_dir[None])
+            f_total = f_total + force.sum() * lift_dir
+            m_geo = m_geo + torch.stack((torch.zeros_like(rho), moment.sum(), torch.zeros_like(rho)))
         side_dir = torch.linalg.cross(lift_dir, d)
         CL = (f_total * lift_dir).sum() / qS
         CY = (f_total * side_dir).sum() / qS

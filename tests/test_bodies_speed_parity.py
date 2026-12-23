@@ -374,9 +374,11 @@ def test_body_gradient_is_unchanged():
     condition = vt.FlightCondition(V_inf=35.0, alpha=np.radians(4.0))
     settings = vt.SolverSettings(solver_type="vlm", n_panels=16, n_chord=4)
 
+    # The tail clears the body, so CL and Cm contain the load of the body in
+    # the field of the surfaces. The nodes are not an input of these outputs.
     def run():
-        return vt.gradients(aircraft, condition, settings, wrt=("alpha", "nodes"),
-                            outputs=("CL", "Cm"))
+        return [vt.gradients(aircraft, condition, settings, wrt=("alpha",), outputs=("CL", "Cm")),
+                vt.gradients(aircraft, condition, settings, wrt=("alpha", "nodes"), outputs=("CY", "CDi"))]
 
     direct = _digest(run())
     with _direct_paths():

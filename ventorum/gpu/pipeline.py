@@ -501,8 +501,9 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
 
         rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
         ground = grounds[0] is not None
-        flow = BodyFlow(model, Dfs, V, bd["omega"], engine._f64(rp),
-                        normal=bd["GK"] if ground else None, offset=bd["GO"] if ground else None)
+        flow = BodyFlow(model.for_lattice(lattice), Dfs, V, bd["omega"], engine._f64(rp),
+                        normal=bd["GK"] if ground else None, offset=bd["GO"] if ground else None,
+                        planes=grounds if ground else None)
         if model.tail.any():
             up = umap.unknown_panels
             strips = lattice.panel_strip[up]
@@ -805,10 +806,11 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
         dispatch["backends"]["dense_solve"] = "tenuon"
     totals = arrays["totals"].tolist()
     if "body_loads" in arrays:
-        from ventorum.bodies.aerodynamics import BodyLoads
+        from ventorum.bodies.aerodynamics import BodyLoads, _pitch_loads
 
         dispatch["backends"]["bodies"] = "tenuon" if bodies_tenuon else "torch"
         body_rows = arrays["body_loads"].reshape(len(conditions), -1, 11)
+        induced_rows = arrays["body_induced_loads"].reshape(len(conditions), -1, 2).tolist()
     span = arrays["span"]
     gammas = arrays["gamma"]
     K = len(conditions)
@@ -856,6 +858,9 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
         if "body_loads" in arrays:
             ld.extras["body_loads"] = [
                 BodyLoads(row[:3].copy(), row[3:6].copy(), *row[6:].tolist()) for row in body_rows[k]
+            ]
+            ld.extras["body_induced_loads"] = [
+                _pitch_loads(force, moment, cond, S_ref, c_ref) for force, moment in induced_rows[k]
             ]
         info = (infos[k] if infos is not None
                 else direct_solve_info(None, converged=finite[k], symmetric=umap.symmetric))

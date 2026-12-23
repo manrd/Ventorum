@@ -8,6 +8,11 @@ area. For the ground image use the steady Lagally force and moment
 of Newman (2018, equations 128 to 130). See the theory chapter on bodies.
 The host selects the intervals and exposed points. The tensor operations
 retain the derivatives of the flow and of each moving target.
+
+The load of a body in the field of the lifting surfaces is a product of
+the circulation and of coefficients from the host (see
+:mod:`ventorum.bodies.induced`). Only the adjoint evaluates the image part
+of these coefficients here, because the ground plane is then an input.
 """
 
 from __future__ import annotations
@@ -19,7 +24,8 @@ import numpy as np
 import torch
 
 from ventorum.aero.system import GroundPlane
-from ventorum.bodies.aerodynamics import lamb_factor
+from ventorum.bodies.aerodynamics import _mass_difference
+from ventorum.bodies.induced import OuterVortices, pitch_plane, straight_closure
 from ventorum.bodies.lattice import _quadrature
 from ventorum.gpu.kernels_torch import BLOCK_BYTES, PAIR_BYTES, pair_budget
 
@@ -160,6 +166,78 @@ def _image_field(targets, directions, images, sources, doublets):
     return torch.cat(velocities, dim=0), torch.cat(gradients, dim=0)
 
 
+def _segment_sums(points, up, weights, start, end):
+    """Return the weighted sums over the stations of the wash of unit segments, shape (n, 2).
+
+    The Biot-Savart law of :func:`ventorum.bodies.induced._wash_sums`, with
+    the derivatives of the stations [m] and of the direction *up* [-].
+    """
+    line = (end - start)[:, None]
+    first = points[None] - start[:, None]
+    second = first - line
+    cross = torch.linalg.cross(line.expand_as(first), first)
+    n1, n2 = torch.linalg.vector_norm(first, dim=-1), torch.linalg.vector_norm(second, dim=-1)
+    both, dot = n1 * n2, (first * second).sum(-1)
+    ahead = dot > 0
+    top = (n1 + n2) * torch.where(ahead, torch.ones_like(dot), both - dot)
+    low = both * torch.where(ahead, both + dot, cross.square().sum(-1))
+    return ((cross @ up) * top / low) @ weights / (4 * math.pi)
+
+
+def _ray_sums(points, up, weights, start, direction):
+    """Return the weighted sums over the stations of the wash of unit rays along *direction*, shape (n, 2)."""
+    arm = points[None] - start[:, None]
+    cross = torch.linalg.cross(direction.expand_as(arm), arm)
+    norm, along = torch.linalg.vector_norm(arm, dim=-1), arm @ direction
+    ahead = along > 0
+    top = torch.where(ahead, norm + along, torch.ones_like(along))
+    low = norm * torch.where(ahead, cross.square().sum(-1), norm - along)
+    return ((cross @ up) * top / low) @ weights / (4 * math.pi)
+
+
+def _image_rows(outer: OuterVortices, normal, offset):
+    """Return the image coefficients of the force [m] and of the moment [m^2], shape (n,) each.
+
+    The equations of :func:`ventorum.bodies.induced.image_rows`, with the
+    derivatives of the ground plane. *normal* [-] and *offset* [m] are
+    tensors in geometry axes.
+    """
+    tensor = normal.new_tensor
+
+    def fixed(values):
+        # Copy the array: the arrays of a cached lattice are read-only.
+        return torch.as_tensor(np.array(values), device=normal.device)
+
+    origin, axes = outer.body._frame()
+    offset = offset - tensor(origin) @ normal
+    normal = normal @ tensor(axes)
+    stations, weights, up = tensor(outer.points), tensor(outer.weights), tensor(outer.up)
+    points = stations - 2 * (stations @ normal - offset)[:, None] * normal
+    up = up - 2 * (up @ normal) * normal
+    wake = tensor([1., 0., 0.]) - normal[0] * normal
+    wake = wake / torch.linalg.vector_norm(wake)
+    sums = _segment_sums(points, up, weights, tensor(outer.start), tensor(outer.end))
+    rays = _ray_sums(points, up, weights, tensor(outer.wake), wake).reshape(2, -1, 2)
+    n, parts = len(outer.whole), len(outer.gain)
+    legs = sums[parts:parts + 2 * n].index_add(0, fixed(outer.bent), sums[parts + 2 * n:]).reshape(2, n, 2)
+    if outer.chain is not None:
+        from ventorum.sensitivity.reference import _chain_suffix
+
+        legs = legs + _chain_suffix(legs, fixed(outer.chain))
+    strip, on_left, on_right, whole = (fixed(value) for value in (outer.strip, outer.left, outer.right, outer.whole))
+    left, right = legs[0] - rays[0, strip], legs[1] + rays[1, strip]
+    kept = whole.index_fill(0, on_left, True)
+    closure = _segment_sums(points, up, weights, *(tensor(end) for end in straight_closure(outer)))
+    main = sums[:n] + kept[:, None] * left + whole[:, None] * right
+    main = main.index_add(0, on_left, closure[:len(on_left)])
+    total = torch.cat((main, sums[n:parts] + right[on_right] + closure[len(on_left):]))
+    force, moment = -total[:, 0], total[:, 1]
+    couple = tensor(outer.gain) * (moment + tensor(outer.station) * force)
+    couple = couple[:n].index_add(0, on_right, couple[n:])
+    clears = fixed(outer.clears)
+    return torch.where(clears, force[:n], 0.), torch.where(clears, moment[:n], couple)
+
+
 class BodyFlow:
     """Evaluate a batch with fixed bodies and a fixed set of exposed strips.
 
@@ -180,9 +258,13 @@ class BodyFlow:
         None uses ``model.ground`` (the CPU case plane), else free air.
     offset : torch.Tensor or None, optional
         Ground plane offset [m], shape (cases,) or (1,).
+    planes : sequence of GroundPlane or None, optional
+        The planes of the cases on the host. With them, the coefficients of
+        :meth:`induced_loads` come from the host. Without them, they come
+        from the tensors, with the derivatives of the plane.
     """
 
-    def __init__(self, model, direction, speed, omega, ref, normal=None, offset=None):
+    def __init__(self, model, direction, speed, omega, ref, normal=None, offset=None, planes=None):
         self.model = model
         self.direction = direction
         self.speed = speed
@@ -201,6 +283,7 @@ class BodyFlow:
                 normal, offset = normal.expand(cases, 3), offset.expand(cases)
         self.normal = normal
         self.offset = offset
+        self.planes = planes
         self.frames = []
         for body in model.bodies:
             origin, axes = body._frame()
@@ -255,7 +338,7 @@ class BodyFlow:
             moment = (torch.linalg.cross(arms[-1].expand_as(base), base)
                       - torch.linalg.cross(arms[0].expand_as(nose), nose)
                       - torch.linalg.cross(dr.expand_as(mean), mean).sum(1))
-            factor = lamb_factor(body.fineness()) if body.profile == "spheroid" else 1.
+            factor = _mass_difference(body.fineness())
             force = factor * (base - nose)
             moment = factor * moment
             if self.normal is not None:
@@ -263,6 +346,54 @@ class BodyFlow:
                 force, moment = force + image_force, moment + image_moment
             forces.append(force)
             moments.append(moment)
+        return torch.stack(forces, dim=1), torch.stack(moments, dim=1)
+
+    @property
+    def has_clear_surface(self) -> bool:
+        """True if a lifting surface clears a body, so that the body gets a force from its field."""
+        return any(outer.clears.any() for outer in self.model.field.outer)
+
+    def _rows(self) -> list:
+        """Return per body the coefficients of the force [m] and of the moment [m^2], shape (cases or 1, n) each."""
+        tensor, field = self.speed.new_tensor, self.model.field
+        planes = [None] if self.normal is None else self.planes
+        if planes is not None:
+            cases = [field.rows(plane) for plane in planes]
+            return [tuple(tensor(np.stack([getattr(rows[k], name) for rows in cases])) for name in ("force", "moment"))
+                    for k in range(len(self.model.bodies))]
+        rows = []
+        for outer, direct in zip(field.outer, field.rows(None), strict=True):
+            force, moment = zip(*(_image_rows(outer, n, d) for n, d in zip(self.normal, self.offset, strict=True)))
+            rows.append((tensor(direct.force) + torch.stack(force), tensor(direct.moment) + torch.stack(moment)))
+        return rows
+
+    def induced_loads(self, gamma, rho, lift):
+        """Return the lift [N] and the pitching moment [N m] of each body in the field of the surfaces.
+
+        Parameters
+        ----------
+        gamma : torch.Tensor
+            Circulation of the panels [m^2/s], shape (cases, n).
+        rho : torch.Tensor
+            Density [kg/m^3], shape (cases,).
+        lift : torch.Tensor
+            Lift direction in geometry axes [-], shape (cases, 3).
+
+        Returns
+        -------
+        force, moment : torch.Tensor
+            Force along the lift direction [N] and moment about the
+            geometry y axis [N m] at the reference point, shape (cases, bodies).
+        """
+        momentum = rho * self.speed
+        forces, moments = [], []
+        for body, (force_row, moment_row) in zip(self.model.bodies, self._rows(), strict=True):
+            up, turn, _ = pitch_plane(body, np.zeros(3))
+            origin, axes = body._frame()
+            arm = (self.ref - self.speed.new_tensor(origin)) @ self.speed.new_tensor(axes[:, 0])
+            normal = momentum * (force_row * gamma).sum(-1)
+            forces.append(normal * (lift @ self.speed.new_tensor(up)))
+            moments.append(turn * (momentum * (moment_row * gamma).sum(-1) + arm * normal))
         return torch.stack(forces, dim=1), torch.stack(moments, dim=1)
 
     def _image_loads(self, body, origin, axes, frame, angles, centres, rho):

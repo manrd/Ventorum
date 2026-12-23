@@ -53,7 +53,11 @@ body count and station count match those on surfaces and sections.
 Optional keys are `name`, `position_m`, `roll_deg`, `pitch_deg`, `yaw_deg`,
 `mirror_y`, `separation_x_m` and `profile` (`linear` or `spheroid`).
 
-`body_loads` gives the isolated loads in input order. Each row gives
+`body_loads` gives the isolated loads in input order, with the ground
+image in ground effect. `body_induced_loads` gives the load of each body in
+the field of the lifting surfaces, with the same keys. Its side force,
+rolling moment and yawing moment are zero, and its lift is zero if each
+surface crosses the body. The totals contain both. Each row gives
 `force_N` and `moment_N_m` in geometry axes, `CL` and `CY` in wind axes,
 and `Cl`, `Cm` and `Cn` in body axes for every choice of `axes`.
 `body_wash` names the surfaces that receive wash. Sweeps and batches

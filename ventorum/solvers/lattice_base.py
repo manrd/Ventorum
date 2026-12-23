@@ -43,6 +43,7 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
+    _BODY_FIELD_PREFIX,
     _VLM_CAMBER_MIN_N_CHORD,
     _CAMBER_JOINT_NOTE,
     _CAMBER_MISMATCH_NOTE,
@@ -954,6 +955,7 @@ class LatticeSolver(BaseSolver):
         notes: list[str] = list(lattice.join_warnings)
         if model is not None:
             notes.extend(model.warnings)
+            notes.extend(model.field_notes(condition, ground))
         # The mesh warnings (build_lattice issues them, and the lattice cache
         # again on a cached lattice) are notes of the trust score too.
         notes += [m for m in getattr(lattice, "mesh_warnings", ()) if m not in notes]
@@ -1196,7 +1198,9 @@ class LatticeSolver(BaseSolver):
             "dispatch": {**dispatch, "backends": dict(dispatch["backends"])},
         }
         if "body_loads" in loads.extras:
-            res.details["body_loads"] = loads.extras["body_loads"]
+            for key in ("body_loads", "body_induced_loads"):
+                if key in loads.extras:
+                    res.details[key] = loads.extras[key]
             # Report the selection separately from the trust warnings.
             res.details["notes"] = [*notes, lattice.geom_cache["body_model"].wash_note]
         if margin is not None:
@@ -1204,7 +1208,7 @@ class LatticeSolver(BaseSolver):
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
             if (msg in (_CAMBER_GROUND_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, _WAKE_FOLD_NOTE)
-                    or msg in quiet or msg.startswith(_WAKE_CORE_PREFIX)):
+                    or msg in quiet or msg.startswith((_WAKE_CORE_PREFIX, _BODY_FIELD_PREFIX))):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.
