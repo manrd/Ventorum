@@ -42,7 +42,13 @@ def _median_time(fn, repeats: int) -> float:
 
 
 def _create_geometry(solver: str, n_panels: int) -> vt.LiftingSurface:
-    """Create a test geometry appropriate for the solver."""
+    """Create a test geometry appropriate for the solver.
+
+    The wing is tapered (chord 2 m to 1 m) with a straight leading edge, so
+    its quarter-chord line is swept. The Fourier solver needs a straight,
+    unswept quarter-chord line and refuses this wing. It gets the same
+    chords with the quarter-chord line on the y axis.
+    """
     is_nonlinear = solver == "nonlinear"
     if is_nonlinear:
         alpha_data = np.linspace(np.radians(-10), np.radians(20), 30)
@@ -52,14 +58,26 @@ def _create_geometry(solver: str, n_panels: int) -> vt.LiftingSurface:
     else:
         airfoil = vt.LinearAirfoil()
 
+    root, tip = 2.0, 1.0
+    unswept = solver == "fourier"
     return vt.LiftingSurface(
         name="BenchWing",
         semi_span=5.0,
         sections=[
-            vt.WingSection(y_frac=0.0, chord=2.0, airfoil=airfoil),
-            vt.WingSection(y_frac=1.0, chord=1.0, airfoil=airfoil),
+            vt.WingSection(y_frac=0.0, chord=root, x_le=-0.25 * root if unswept else None, airfoil=airfoil),
+            vt.WingSection(y_frac=1.0, chord=tip, x_le=-0.25 * tip if unswept else None, airfoil=airfoil),
         ],
     )
+
+
+def _error_text(exc: Exception) -> str:
+    """Return the type and the message of an error of a solver on one line."""
+    return " ".join(f"{type(exc).__name__}: {exc}".split())
+
+
+def _error_lines(res: dict[str, Any]) -> list[str]:
+    """Return one line per solver that gave no time, with the reason."""
+    return [f"{solver}: no time (nan). {reason}" for solver, reason in res["errors"].items()]
 
 
 def _create_sweep_geometry(solver: str) -> vt.LiftingSurface:
@@ -85,8 +103,13 @@ def benchmark_panel_scaling(
     n_repeats: int = 3,
     use_symmetry: bool | None = None,
 ) -> dict[str, Any]:
-    """Benchmark single-point solve time vs panel count for each solver."""
+    """Benchmark single-point solve time vs panel count for each solver.
+
+    A solver that raises an error gets the time nan. The key ``errors`` of
+    the result then gives its first error.
+    """
     results = {s: [] for s in solvers}
+    errors: dict[str, str] = {}
 
     for n in panel_counts:
         for solver in solvers:
@@ -95,8 +118,9 @@ def benchmark_panel_scaling(
             # Warm-up
             try:
                 vt.analyze(geom, alpha_deg=5.0, solver=solver, n_panels=n, use_symmetry=use_symmetry)
-            except Exception:
+            except Exception as exc:
                 results[solver].append(float("nan"))
+                errors.setdefault(solver, _error_text(exc))
                 continue
 
             t_ms = _median_time(
@@ -106,7 +130,7 @@ def benchmark_panel_scaling(
             ) * 1000.0
             results[solver].append(t_ms)
 
-    return {"panel_counts": list(panel_counts), "times_ms": results, "use_symmetry": use_symmetry}
+    return {"panel_counts": list(panel_counts), "times_ms": results, "errors": errors, "use_symmetry": use_symmetry}
 
 
 def benchmark_alpha_sweep(
@@ -116,9 +140,10 @@ def benchmark_alpha_sweep(
     n_repeats: int = 3,
     use_symmetry: bool | None = None,
 ) -> dict[str, Any]:
-    """Benchmark alpha sweep time for each solver."""
+    """Benchmark alpha sweep time for each solver (errors as in :func:`benchmark_panel_scaling`)."""
     alpha_array = np.linspace(alpha_range[0], alpha_range[1], alpha_range[2])
     results = {s: 0.0 for s in solvers}
+    errors: dict[str, str] = {}
 
     for solver in solvers:
         geom = _create_sweep_geometry(solver)
@@ -129,8 +154,9 @@ def benchmark_alpha_sweep(
                 geom, alpha_deg_range=np.array([0.0]),
                 solver=solver, n_panels=n_panels, use_symmetry=use_symmetry
             )
-        except Exception:
+        except Exception as exc:
             results[solver] = float("nan")
+            errors[solver] = _error_text(exc)
             continue
 
         t_ms = _median_time(
@@ -144,6 +170,7 @@ def benchmark_alpha_sweep(
         "alpha_points": alpha_range[2],
         "n_panels": n_panels,
         "times_ms": results,
+        "errors": errors,
         "use_symmetry": use_symmetry,
     }
 
@@ -538,7 +565,10 @@ def _print_panel_scaling(res: dict[str, Any]) -> None:
     for i, n in enumerate(panel_counts):
         row = f"{n:>10} | " + " | ".join(f"{res['times_ms'][s][i]:>14.2f}" for s in solvers)
         print(row)
-    print("=" * 65 + "\n")
+    print("=" * 65)
+    for line in _error_lines(res):
+        print(f" * {line}")
+    print()
 
 
 def _print_sweep_benchmark(res: dict[str, Any]) -> None:
@@ -552,7 +582,10 @@ def _print_sweep_benchmark(res: dict[str, Any]) -> None:
         t = res["times_ms"][solver]
         tpa = t / res["alpha_points"]
         print(f"{solver:>15} | {t:>15.2f} | {tpa:>19.2f}")
-    print("=" * 65 + "\n")
+    print("=" * 65)
+    for line in _error_lines(res):
+        print(f" * {line}")
+    print()
 
 
 def _print_ground_effect(res: dict[str, Any]) -> None:
@@ -669,6 +702,8 @@ def _write_markdown_report(
         row = [str(n)] + [f"{panel_res['times_ms'][s][i]:.2f}" for s in solvers]
         lines.append("| " + " | ".join(row) + " |")
     lines.append("")
+    for line in _error_lines(panel_res):
+        lines += [line, ""]
 
     # Alpha sweep
     lines.append("## Alpha Sweep")
@@ -681,6 +716,8 @@ def _write_markdown_report(
         tpa = t / sweep_res["alpha_points"]
         lines.append(f"| {solver} | {t:.2f} | {tpa:.2f} |")
     lines.append("")
+    for line in _error_lines(sweep_res):
+        lines += [line, ""]
 
     # Ground effect
     lines.append("## Ground Effect Overhead")

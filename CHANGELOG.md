@@ -892,6 +892,11 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- `validation/benchmark_suite.py` measures the Fourier solver again. The
+  solver refused the benchmark wing, whose quarter-chord line is swept, and
+  the script hid the error behind nan in each Fourier column. The Fourier
+  solver now gets a wing with the same chords and an unswept quarter-chord
+  line, and a solver that gives no time gets a line with its error.
 - The record and compare modes of `validation/perf_history.py` say that
   `ventorum` cannot be imported when neither the tree under test nor the
   Python installation has the package. Before, the child process stopped
