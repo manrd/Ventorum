@@ -456,7 +456,7 @@ def _aircraft(surfaces=None, bodies=None) -> Aircraft:
 
 def test_check_junction_accepts_the_envelope_and_a_clear_body():
     """The check returns the pair for a mid wing through a body, and None for a clear body."""
-    for surface in (_wing(0.1), _wing(0.3), _swept_wing()):
+    for surface in (_wing(0.1), _wing(0.2), _swept_wing()):
         assert check_junction(_aircraft([surface])) == (0, 0)
     assert check_junction(_aircraft([_wing(position=np.array([3.5, 0.0, 2.0]))])) is None
     assert check_junction(Aircraft(name="A", surfaces=[], bodies=[_body()])) is None

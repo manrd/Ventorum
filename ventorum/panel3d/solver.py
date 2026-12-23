@@ -136,7 +136,7 @@ from ventorum.panel3d.kutta import (
     solve_pressure_kutta,
     strip_influence_matrix,
 )
-from ventorum.panel3d.mesh import PanelMesh, _refuse_jump_lines
+from ventorum.panel3d.mesh import PanelMesh, _junction_refusal
 from ventorum.panel3d.post import (
     _condition_arrays,
     _force_coefficients_batch,
@@ -530,6 +530,26 @@ def _as_ground(ground) -> tuple[np.ndarray, float] | None:
     # plane; a unit normal (to round-off) keeps its offset bit for bit.
     off = float(offset) if abs(k_norm - 1.0) <= 1e-12 else float(offset) / k_norm
     return k / k_norm, off
+
+
+def _check_junction_condition(condition: FlightCondition, in_ground: bool) -> None:
+    """Refuse a flight condition for which the loads of a wing-body mesh are not checked.
+
+    The checks of the junction are for symmetric flow in free air. In ground
+    effect the wake follows the free stream, and the path of the root wake
+    along a body is checked for the body-axis wake only.
+
+    Raises
+    ------
+    ValidityError
+        In ground effect, with sideslip or with a body rate.
+    """
+    if in_ground:
+        raise _junction_refusal("Ground effect")
+    if float(condition.beta) != 0.0:
+        raise _junction_refusal("Sideslip")
+    if has_rates(condition):
+        raise _junction_refusal("A body rate")
 
 
 def transposed_lu_solve(lu_info, rhs):
@@ -1683,11 +1703,10 @@ class PanelSolver:
     def _config_key(self, condition: FlightCondition, ground) -> tuple:
         """Return the configuration key and its data for one condition."""
         gp = self._ground_of(condition, ground)
+        if self.mesh.cut_edges is not None:
+            _check_junction_condition(condition, gp is not None)
         if gp is None:
             return ("free",), None, None
-        # In ground effect the wake follows the free stream. The path of the
-        # root wake along a body is checked for the body-axis wake only.
-        _refuse_jump_lines(self.mesh, "Ground effect")
         normal, offset = gp
         wake_dir = self._ground_wake_dir(condition, normal)
         key = (

@@ -442,14 +442,15 @@ def _touching_pairs(aircraft: Aircraft) -> list[tuple[int, int]]:
     return pairs
 
 
-def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
+def check_body_support(aircraft: Aircraft, solver_type: str) -> tuple[int, int] | None:
     """Raise ValidityError for unsupported slender-body cases of a solver.
 
     The Fourier solver refuses every body. The 3D panel solver accepts a
-    body alone and a body that is clear of every lifting surface. A lifting
-    surface that touches or enters a body (a wing-body junction) is refused
-    with the names of the body and the surface: the junction is not released
-    until the junction and body-wake research passes its carry-over check.
+    body alone, a body that is clear of every lifting surface, and one mid
+    wing that crosses one body of revolution inside the envelope of
+    :func:`ventorum.panel3d.junction.check_junction`. Each other lifting
+    surface that touches or enters a body is refused with the names of the
+    body and the surface.
 
     Parameters
     ----------
@@ -458,24 +459,29 @@ def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
     solver_type : str
         Solver name or alias (see :func:`ventorum.solvers.factory.resolve_solver_type`).
 
+    Returns
+    -------
+    tuple of int or None
+        Indices of the lifting surface and of the body that form a wing-body
+        junction in a 3D panel solve, else None.
+
     Raises
     ------
     ValidityError
-        For a body in a Fourier solve, or for a wing-body junction in a 3D
-        panel solve. The message names the solver or both components.
+        For a body in a Fourier solve, or for a wing-body junction outside
+        the envelope of the 3D panel solve. The message names the solver or
+        both components, and gives the reasons.
     """
     if not aircraft.bodies:
-        return
+        return None
     canonical = resolve_solver_type(solver_type)
     if canonical == "fourier":
         raise ValidityError(f"The {solver_type} solver does not support slender bodies.")
     if canonical != "panel3d":
-        return
-    for i, j in _touching_pairs(aircraft)[:1]:
-        raise ValidityError(
-            f"Body {aircraft.bodies[j].name!r} and surface {aircraft.surfaces[i].name!r} touch or intersect: "
-            "the wing-body junction is not supported yet. Move the surface away from the body."
-        )
+        return None
+    from ventorum.panel3d.junction import check_junction
+
+    return check_junction(aircraft)
 
 
 def _clearance_sections(body):

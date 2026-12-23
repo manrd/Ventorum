@@ -601,13 +601,16 @@ def test_gpu_solve_of_a_junction_matches_the_cpu(surface, half, precision, tol):
 
 
 @pytest.mark.gpu
-def test_gpu_single_condition_and_sideslip_of_a_junction_match_the_cpu():
-    """One condition and a condition with sideslip on the full mesh agree with the CPU in float64."""
+def test_gpu_single_condition_of_a_junction_matches_the_cpu():
+    """One condition on the full mesh agrees with the CPU in float64, and the GPU refuses the same flows."""
     mesh = _mesh()
-    for condition in (_condition(4.0), _condition(3.0, beta=0.05), _condition(2.0, q=0.2)):
-        a, b = _gpu_solver(mesh, "float64").solve(condition), _solver(mesh).solve(condition)
-        for name in ("CL", "CY", "Cl", "Cm", "Cn", "CDi_trefftz", "CD_pressure"):
-            assert getattr(a, name) == pytest.approx(getattr(b, name), abs=1e-9)
+    device = _gpu_solver(mesh, "float64")
+    a, b = device.solve(_condition(4.0)), _solver(mesh).solve(_condition(4.0))
+    for name in ("CL", "CY", "Cl", "Cm", "Cn", "CDi_trefftz", "CD_pressure"):
+        assert getattr(a, name) == pytest.approx(getattr(b, name), abs=1e-9)
+    for changes in (dict(beta=0.05), dict(q=0.2)):
+        with pytest.raises(ValidityError, match="not checked for a wing-body junction"):
+            device.solve(_condition(3.0, **changes))
 
 
 # --------------------------------------------------------------------------

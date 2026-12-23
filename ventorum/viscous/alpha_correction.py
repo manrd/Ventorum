@@ -4134,7 +4134,9 @@ def solve_viscous(
     a free-air polar for its surface in the polar dict.
     """
     if isinstance(aircraft, Aircraft) and aircraft.bodies:
-        raise ValidityError("The viscous solver does not support slender bodies.")
+        raise ValidityError(
+            "The viscous solver does not support slender bodies. Use the inviscid analysis (analyze), or remove the bodies."
+        )
     if coupling == "v2_strip_ibl":
         warnings.warn("The V2 strip boundary-layer coupling is experimental. Check convergence and trust.",
                       RuntimeWarning, stacklevel=2)

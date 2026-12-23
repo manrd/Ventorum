@@ -121,6 +121,7 @@ from ventorum.core.trust import (
 from ventorum.geometry.lattice import (
     _AirfoilBlender,
     _sorted_sections,
+    _surface_count,
     _surface_eta,
     airfoil_linear_properties,
     resolve_spacing,
@@ -134,6 +135,7 @@ from ventorum.panel3d.images import (
     ground_plane_parameters,
 )
 from ventorum.panel3d.body_mesh import _base_rings_from_mesh, _pointed_ends, mesh_body
+from ventorum.panel3d.junction import JUNCTION_RING_GROWTH, _build_wing_body, _junction_data, _mirror_wing_body
 from ventorum.panel3d.mesh import (
     CONTACT_GAP_FRACTION,
     CONTROL_TRANSITION,
@@ -141,6 +143,7 @@ from ventorum.panel3d.mesh import (
     _active_controls,
     _check_mesh,
     _check_no_node_displacements,
+    _junction_refusal,
     _refuse_body_surface_contact,
     _steep_root,
     _transition_edge_lists,
@@ -152,7 +155,7 @@ from ventorum.panel3d import cache as panel_cache
 from ventorum.panel3d import solver as panel_solver_module
 from ventorum.panel3d.cache import CachedGeometry
 from ventorum.panel3d.post import _condition_arrays, integrate_component_loads
-from ventorum.panel3d.solver import PanelResult, PanelSolver
+from ventorum.panel3d.solver import PanelResult, PanelSolver, _check_junction_condition
 from ventorum.solvers.base import BaseSolver
 from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
 from ventorum.utils.validation import (
@@ -211,7 +214,8 @@ _GEOMETRY_HELPERS = (
     "_surface_strip_maps", "_assign_strips",
     "_strip_metadata", "_combined_metadata", "_sorted_sections", "_surface_eta", "resolve_spacing",
     "surface_reference_line", "_AirfoilBlender", "airfoil_linear_properties", "_check_self_intersection",
-    "_steep_root", "_active_controls", "_transition_edge_lists",
+    "_steep_root", "_active_controls", "_transition_edge_lists", "_strip_data", "_body_mesh_entry",
+    "_build_junction_geometry", "_build_wing_body", "_mirror_wing_body",
 )
 
 
@@ -1190,7 +1194,8 @@ def _check_self_intersection(mesh_stats: dict, names: list[str]) -> None:
     )
 
 
-def _body_mesh_reduction(body, n_rings: int, n_circ: int, half: bool) -> tuple[int, int, int] | None:
+def _body_mesh_reduction(body, n_rings: int, n_circ: int, half: bool,
+                         circ_step: int | None = None) -> tuple[int, int, int] | None:
     """Return a reduced body mesh count under the body panel cap.
 
     Parameters
@@ -1202,6 +1207,9 @@ def _body_mesh_reduction(body, n_rings: int, n_circ: int, half: bool) -> tuple[i
         circumferential panels of a full ring).
     half : bool
         True for a half body mesh.
+    circ_step : int or None, optional
+        The circumferential count is a multiple of this number [-]. None uses
+        2 for a half mesh and 1 for a full mesh.
 
     Returns
     -------
@@ -1215,11 +1223,11 @@ def _body_mesh_reduction(body, n_rings: int, n_circ: int, half: bool) -> tuple[i
     # The hint stays at or above the smallest counts that the settings accept.
     min_rings = body_mesh_module.BODY_MIN_N_RINGS
     min_circ = body_mesh_module.BODY_MIN_N_CIRC
+    step = circ_step if circ_step is not None else (2 if half else 1)
     for factor in (0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.6, 0.5, 0.4, 0.3):
         rings = max(min_rings, int(round(n_rings * factor)))
         circ = max(min_circ, int(round(n_circ * factor)))
-        if half:
-            circ = max(min_circ, circ - (circ % 2))
+        circ = max(min_circ, circ - (circ % step))
         if rings == n_rings and circ == n_circ:
             continue
         try:
@@ -1231,6 +1239,326 @@ def _body_mesh_reduction(body, n_rings: int, n_circ: int, half: bool) -> tuple[i
         if full <= PANEL3D_BODY_PANEL_CAP:
             return rings, circ, full
     return None
+
+
+def _strip_data(surf: LiftingSurface, eta_e: np.ndarray, eta_mid: np.ndarray, root_pair: bool) -> dict:
+    """Return the data of the strips of one surface for the strip loads.
+
+    Parameters
+    ----------
+    surf : LiftingSurface
+        Surface definition.
+    eta_e, eta_mid : numpy.ndarray
+        Span fractions [-] of the strip edges, shape (n + 1,), and of the
+        strip control points, shape (n,).
+    root_pair : bool
+        True when the root is one half of a pair on the plane y = 0 (see
+        :func:`ventorum.geometry.lattice.root_axis_pairs`).
+
+    Returns
+    -------
+    dict
+        Name and symmetry of the surface, and per strip the positions [m],
+        chords [m], widths [m], areas [m^2], lift slopes [1/rad], zero-lift
+        angles [rad], and unit chord directions and normals [-].
+    """
+    x_ref, y_ref, z_ref = surface_reference_line(surf, eta_mid)
+    offset = np.asarray(surf.position, dtype=float).reshape(3)
+    pos_mid = np.column_stack([x_ref, y_ref, z_ref]) + offset
+    # A mirror_y surface is the mirror image (y -> -y) of its geometry,
+    # position included (as its mesh): its strips lie at y < 0.
+    mirrored = bool(getattr(surf, "mirror_y", False)) and not bool(surf.is_symmetric)
+    if mirrored:
+        pos_mid[:, 1] = -pos_mid[:, 1]
+
+    fr = np.array([float(s.y_frac) for s in _sorted_sections(surf)])
+    chords_def = np.array([float(s.chord) for s in _sorted_sections(surf)])
+    strip_chords = np.interp(eta_mid, fr, chords_def)
+    x_e, y_e, z_e = surface_reference_line(surf, eta_e)
+    pos_e = np.column_stack([x_e, y_e, z_e]) + offset
+    dl = pos_e[1:] - pos_e[:-1]
+    strip_width = np.sqrt(dl[:, 1] ** 2 + dl[:, 2] ** 2)
+    edge_ch = np.interp(eta_e, fr, chords_def)
+    strip_area = 0.5 * (edge_ch[:-1] + edge_ch[1:]) * strip_width
+
+    # The skin has extra stations at the sides of a deflected control.
+    active = _active_controls(surf)
+    if active:
+        stations, _, _ = _transition_edge_lists(
+            surf, eta_e, active, lambda e, f=fr, c=chords_def: float(np.interp(e, f, c)), CONTROL_TRANSITION,
+        )
+        edge_ch = np.interp(stations, fr, chords_def)
+
+    # Linear airfoil properties for alpha_eff
+    blender = _AirfoilBlender(_sorted_sections(surf))
+    afs = [blender.at(float(e)) for e in eta_mid]
+    props = [airfoil_linear_properties(af) for af in afs]
+    a0 = np.array([p[0] for p in props], dtype=float)
+    alpha_L0 = np.array([p[1] for p in props], dtype=float)
+
+    edges = surface_edge_geometry(surf, eta_e, root_pair)
+    cdir = edges["chord_dir"][:-1] + edges["chord_dir"][1:]
+    cdir /= np.linalg.norm(cdir, axis=1)[:, None]
+    span = np.diff(edges["qc"], axis=0)
+    if np.all(span[:, 2] == 0.0):
+        # On a planar wing each section lies at constant y. Sweep
+        # moves the quarter chord but does not turn the pitch axis.
+        span[:, 0] = 0.0
+    normal = np.cross(cdir, span)
+    normal /= np.linalg.norm(normal, axis=1)[:, None]
+    qc_mid = 0.5 * (edges["qc"][:-1] + edges["qc"][1:])
+    if mirrored:
+        mirror = np.array([1.0, -1.0, 1.0])
+        cdir, normal, qc_mid = cdir * mirror, normal * mirror, qc_mid * mirror
+
+    return {
+        "name": surf.name,
+        "is_symmetric": bool(surf.is_symmetric),
+        "mirror_y": mirrored,
+        "pos_mid": pos_mid,
+        "chord": strip_chords,
+        "edge_chord": edge_ch,
+        "width": strip_width,
+        "area": strip_area,
+        "a0": a0,
+        "alpha_L0": alpha_L0,
+        "chord_dir": cdir,
+        "normal": normal,
+        "qc_mid": qc_mid,
+    }
+
+
+def _body_mesh_entry(body, body_n_rings: int | None, body_n_circ: int | None, use_half: bool,
+                     circ_step: int | None = None) -> tuple[PanelMesh, dict]:
+    """Return the mesh of one body alone and its entry of the mesh statistics.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+    body_n_rings, body_n_circ : int or None
+        Body surface mesh counts [-]. None keeps the default counts.
+    use_half : bool
+        True for a half body mesh.
+    circ_step : int or None, optional
+        The panel count around the body of a suggested mesh is a multiple of
+        this number [-]. None uses 2 for a half mesh and 1 for a full mesh.
+
+    Returns
+    -------
+    tuple of (PanelMesh, dict)
+        Body mesh and its entry (names, counts [-], axis [-] and largest
+        section area [m^2]).
+
+    Raises
+    ------
+    InputError
+        If the full body mesh has more panels than the body cap. The message
+        gives smaller counts.
+    """
+    from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS, BODY_N_CIRC, BODY_N_RINGS
+
+    body_kwargs = {}
+    if body_n_rings is not None:
+        body_kwargs["n_rings"] = int(body_n_rings)
+    if body_n_circ is not None:
+        body_kwargs["n_circ"] = int(body_n_circ)
+    sub = mesh_body(body, half=use_half, **body_kwargs)
+    sub_panels = int(np.asarray(sub.panels).shape[0])
+    full_panels = 2 * sub_panels if use_half else sub_panels
+    if full_panels > PANEL3D_BODY_PANEL_CAP:
+        current_rings = BODY_N_RINGS if body_n_rings is None else int(body_n_rings)
+        current_circ = BODY_N_CIRC if body_n_circ is None else int(body_n_circ)
+        hint = _body_mesh_reduction(body, current_rings, current_circ, use_half, circ_step)
+        if hint is None:
+            suggestion = (
+                "Reduce panel_body_n_rings or panel_body_n_circ (at least "
+                f"{BODY_MIN_N_RINGS} and {BODY_MIN_N_CIRC}) so that the body mesh has at most "
+                f"{PANEL3D_BODY_PANEL_CAP} panels, or use fewer body stations (each station is a ring)."
+            )
+        else:
+            rings, circ, count = hint
+            suggestion = (
+                "Reduce panel_body_n_rings or panel_body_n_circ: "
+                f"panel_body_n_rings={rings} and panel_body_n_circ={circ} gives {count} panels."
+            )
+        raise InputError(
+            f"Body {body.name!r} mesh has {full_panels} panels, above the body cap of "
+            f"{PANEL3D_BODY_PANEL_CAP} panels. {suggestion}"
+        )
+    node_station = np.asarray(sub.node_station, dtype=np.int64)
+    # Each end disk closes with one fan of triangles (one per circumferential panel);
+    # the base rings of a blunt end are quadrilaterals.
+    sub_panels_array = np.asarray(sub.panels)
+    base_count = int(np.sum((np.asarray(sub.kind) == "base")
+                            & (sub_panels_array[:, 2] == sub_panels_array[:, 3])))
+    base_rings = _base_rings_from_mesh(body, sub)
+    if base_rings is None:
+        base_rings = int(np.unique(node_station).size)
+    nose_pointed, tail_pointed = _pointed_ends(body)
+    _, body_axes = body._frame()
+    info = {
+        "name": body.name,
+        "n_panels": int(full_panels),
+        "n_panels_solved": sub_panels,
+        "n_rings": int(base_rings),
+        "n_circ": int(base_count if use_half else base_count // 2),
+        # Ends that the mesh closes with a flat disk at the end section.
+        "blunt_ends": [end for end, pointed in (("nose", nose_pointed), ("tail", tail_pointed))
+                       if not pointed],
+        # Unit vector of the body axis (nose to tail) in geometry axes [-].
+        "axis": [float(value) for value in body_axes[:, 0]],
+        # Largest section area [m^2]: the force scale of the pressure force check.
+        "largest_section_area": float(np.pi / 4.0 * (body.length / body.fineness()) ** 2),
+    }
+    if info["n_rings"] < BODY_N_RINGS or info["n_circ"] < BODY_N_CIRC:
+        try:
+            default_sub = mesh_body(body, half=use_half)
+        except (InputError, ValueError):
+            info["default_mesh_refused"] = True
+        else:
+            default_panels = int(np.asarray(default_sub.panels).shape[0])
+            default_full = 2 * default_panels if use_half else default_panels
+            if default_full > PANEL3D_BODY_PANEL_CAP:
+                info["default_mesh_refused"] = True
+    return sub, info
+
+
+def _junction_count_hint(n_solved: int, n_chord: int, n_span: int, n_circ: int, use_half: bool) -> str:
+    """Return the advice for a wing-body mesh above the total panel cap.
+
+    The body has a ring at each chord station of the root section, so the
+    chordwise count sets a part of the body panels too.
+
+    Parameters
+    ----------
+    n_solved : int
+        Solved panels of the mesh [-].
+    n_chord, n_span, n_circ : int
+        Chordwise panels per side, spanwise panels per exposed half wing and
+        panels around the body [-].
+    use_half : bool
+        True for a half mesh.
+
+    Returns
+    -------
+    str
+        One or two sentences with counts that fit the cap.
+    """
+    if not use_half and n_solved // 2 <= PANEL3D_TOTAL_PANEL_CAP:
+        return f"Use use_symmetry=True: the half mesh of this symmetric case has {n_solved // 2} solved panels."
+    halves = 1 if use_half else 2
+
+    def wing_part(chordwise: int, spanwise: int) -> int:
+        """Return the panels of the wing and of the body beside the root chord."""
+        return halves * chordwise * (2 * spanwise + 1 + n_circ // 2)
+
+    rest = n_solved - wing_part(n_chord, n_span)
+    for factor in (0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.6, 0.5, 0.4, 0.3):
+        chordwise, spanwise = max(2, int(n_chord * factor)), max(1, int(n_span * factor))
+        count = rest + wing_part(chordwise, spanwise)
+        if count <= PANEL3D_TOTAL_PANEL_CAP:
+            return (
+                f"Reduce n_panels and n_chord together, for example n_panels={spanwise} and n_chord={chordwise} "
+                f"(about {count} solved panels). A smaller n_chord also removes body panels beside the root chord."
+            )
+    return "Reduce n_panels, n_chord, panel_body_n_rings and panel_body_n_circ."
+
+
+def _build_junction_geometry(
+    ac: Aircraft,
+    settings: SolverSettings,
+    section_coords: list[np.ndarray],
+    n_chord: int,
+    chord_spacing: str,
+    use_half: bool,
+    scale_root_thickness: bool,
+    *,
+    check_memory: bool,
+    body_n_rings: int | None,
+    body_n_circ: int | None,
+) -> CachedGeometry:
+    """Build the closed mesh of one wing that crosses one body, and the strip data of its exposed part.
+
+    The wing is component 0 and the body is component 1, as in a mesh of
+    separate components. The strips are those of the exposed wing: the first
+    strip starts at the body side. The body panel cap counts the body alone
+    at the same counts, because the rings at the root chord depend on the
+    wing mesh. The total cap counts all solved panels.
+
+    Parameters
+    ----------
+    ac : Aircraft
+        Case geometry with one lifting surface and one body (see
+        :func:`ventorum.panel3d.junction.check_junction`).
+    section_coords : list of numpy.ndarray
+        Unit-chord coordinates of each section of the wing [-].
+
+    The other parameters are those of :func:`_build_geometry`.
+
+    Returns
+    -------
+    CachedGeometry
+        As :func:`_build_geometry`. The mesh statistics also have the entry
+        ``junction`` with the data of the junction (see
+        :func:`ventorum.panel3d.junction._junction_data`).
+
+    Raises
+    ------
+    InputError
+        If the mesher refuses the geometry or a count, or above a panel cap.
+        The message of a cap gives smaller counts.
+    """
+    from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
+
+    surf, body = ac.surfaces[0], ac.bodies[0]
+    n_span = _surface_count(surf, settings, float(surf.semi_span))
+    n_rings = BODY_N_RINGS if body_n_rings is None else int(body_n_rings)
+    n_circ = BODY_N_CIRC if body_n_circ is None else int(body_n_circ)
+    if check_memory:
+        check_solve_memory((1 if use_half else 2) * (2 * n_span + 1) * n_chord, "panel3d")
+    half, data = _build_wing_body(
+        surf, section_coords, body, n_chord, n_span, chord_spacing, settings.spacing, n_rings, n_circ, "cosine",
+        JUNCTION_RING_GROWTH,
+    )
+    _, info = _body_mesh_entry(body, n_rings, n_circ, use_half, circ_step=4)
+    mesh = half if use_half else _mirror_wing_body(half)
+    n_solved = int(len(mesh.panels))
+    if n_solved > PANEL3D_TOTAL_PANEL_CAP:
+        raise InputError(
+            f"The mesh of surface {surf.name!r} on body {body.name!r} has {n_solved} solved panels, above the hard "
+            f"cap of {PANEL3D_TOTAL_PANEL_CAP} panels. {_junction_count_hint(n_solved, n_chord, n_span, n_circ, use_half)}"
+        )
+
+    # The panels of the wing in the combined mesh, and their strips.
+    component = np.asarray(mesh.component)
+    wing = np.flatnonzero(component == 0)
+    sub = dataclasses.replace(
+        mesh, panels=mesh.panels[wing], component=component[wing], kind=np.asarray(mesh.kind)[wing],
+        strip=mesh.strip[wing], chord_index=mesh.chord_index[wing], side=mesh.side[wing],
+    )
+    right, left = _surface_strip_maps(sub, surf, n_span, data["eta_e"], 0, use_half)
+    strip_map = ([wing[ids].tolist() for ids in right],
+                 None if left is None else [wing[ids].tolist() for ids in left])
+
+    n_body = int(np.sum(component == 1))
+    info.update(
+        n_panels_alone=info["n_panels"], n_panels=2 * n_body if use_half else n_body, n_panels_solved=n_body,
+        profile=str(body.profile), volume_error=float(data["body_volume"]) / float(body.volume()) - 1.0,
+    )
+    mesh_stats = _check_mesh(mesh, self_intersections=not scale_root_thickness)
+    _check_self_intersection(mesh_stats, [surf.name, body.name])
+    mesh_stats.update(
+        body_meshes=[info], n_panels_total=n_solved, body_only=False, junction=_junction_data(surf, body, data),
+        root_scale_warning=False, steep_root_dihedral=False, scale_root_thickness=bool(scale_root_thickness),
+    )
+    return CachedGeometry(
+        mesh=mesh,
+        strip_maps=[strip_map],
+        geom_meta=[_strip_data(surf, data["eta_e"], data["eta_mid"], root_axis_pairs(ac)[0])],
+        n_panels=n_solved,
+        mesh_stats=mesh_stats,
+    )
 
 
 def _build_geometry(
@@ -1245,6 +1573,7 @@ def _build_geometry(
     check_memory: bool = True,
     body_n_rings: int | None = None,
     body_n_circ: int | None = None,
+    junction: tuple[int, int] | None = None,
 ) -> CachedGeometry:
     """Build the panel mesh, the strip maps and the strip data, and check the mesh.
 
@@ -1278,6 +1607,11 @@ def _build_geometry(
         Body surface mesh counts [-]: axial base intervals and
         circumferential panels of a full ring. None (default) keeps the
         default counts of :func:`ventorum.panel3d.body_mesh.mesh_body`.
+    junction : tuple of int or None, optional
+        The surface and the body of a wing-body junction (the value of
+        :func:`ventorum.bodies.check_body_support`): the wing and the body
+        then get one closed mesh. None (default) meshes each component as its
+        own closed surface.
 
     Returns
     -------
@@ -1307,6 +1641,11 @@ def _build_geometry(
     ``scale_root_thickness``. The trust score reads them (see
     :func:`ventorum.core.trust.panel3d_mesh_checks`).
     """
+    if junction is not None:
+        return _build_junction_geometry(
+            ac, settings, section_coords_by_surface[0], n_chord, chord_spacing, use_half, scale_root_thickness,
+            check_memory=check_memory, body_n_rings=body_n_rings, body_n_circ=body_n_circ,
+        )
     # 2. Build panel mesh and track strip-to-panel associations
     bodies = list(getattr(ac, "bodies", []) or ())
     node_parts = []
@@ -1355,7 +1694,6 @@ def _build_geometry(
             scale_root_thickness=scale_root_thickness,
         )
 
-        fr = np.array([float(s.y_frac) for s in _sorted_sections(surf)])
         spacing = resolve_spacing(surf.spacing if surf.spacing is not None else settings.spacing, surf, "vlm")
         eta_e, eta_mid = _surface_eta(surf, n_span, spacing)
         eta_e = np.asarray(eta_e, dtype=float)
@@ -1366,70 +1704,8 @@ def _build_geometry(
             _surface_strip_maps(sub, surf, int(n_span), eta_e, n_panels_total, use_half)
         )
 
-        # Store geometry stations and properties for strip integration
-        x_ref, y_ref, z_ref = surface_reference_line(surf, eta_mid)
-        offset = np.asarray(surf.position, dtype=float).reshape(3)
-        pos_mid = np.column_stack([x_ref, y_ref, z_ref]) + offset
-        # A mirror_y surface is the mirror image (y -> -y) of its geometry,
-        # position included (as its mesh): its strips lie at y < 0.
-        mirrored = bool(getattr(surf, "mirror_y", False)) and not bool(surf.is_symmetric)
-        if mirrored:
-            pos_mid[:, 1] = -pos_mid[:, 1]
-
-        chords_def = np.array([float(s.chord) for s in _sorted_sections(surf)])
-        strip_chords = np.interp(eta_mid, fr, chords_def)
-        x_e, y_e, z_e = surface_reference_line(surf, eta_e)
-        pos_e = np.column_stack([x_e, y_e, z_e]) + offset
-        dl = pos_e[1:] - pos_e[:-1]
-        strip_width = np.sqrt(dl[:, 1] ** 2 + dl[:, 2] ** 2)
-        edge_ch = np.interp(eta_e, fr, chords_def)
-        strip_area = 0.5 * (edge_ch[:-1] + edge_ch[1:]) * strip_width
-
-        # The skin has extra stations at the sides of a deflected control.
-        active = _active_controls(surf)
-        if active:
-            stations, _, _ = _transition_edge_lists(
-                surf, eta_e, active, lambda e, f=fr, c=chords_def: float(np.interp(e, f, c)), CONTROL_TRANSITION,
-            )
-            edge_ch = np.interp(stations, fr, chords_def)
-
-        # Linear airfoil properties for alpha_eff
-        blender = _AirfoilBlender(_sorted_sections(surf))
-        afs = [blender.at(float(e)) for e in eta_mid]
-        props = [airfoil_linear_properties(af) for af in afs]
-        a0 = np.array([p[0] for p in props], dtype=float)
-        alpha_L0 = np.array([p[1] for p in props], dtype=float)
-
-        edges = surface_edge_geometry(surf, eta_e, root_pairs[s_idx])
-        cdir = edges["chord_dir"][:-1] + edges["chord_dir"][1:]
-        cdir /= np.linalg.norm(cdir, axis=1)[:, None]
-        span = np.diff(edges["qc"], axis=0)
-        if np.all(span[:, 2] == 0.0):
-            # On a planar wing each section lies at constant y. Sweep
-            # moves the quarter chord but does not turn the pitch axis.
-            span[:, 0] = 0.0
-        normal = np.cross(cdir, span)
-        normal /= np.linalg.norm(normal, axis=1)[:, None]
-        qc_mid = 0.5 * (edges["qc"][:-1] + edges["qc"][1:])
-        if mirrored:
-            mirror = np.array([1.0, -1.0, 1.0])
-            cdir, normal, qc_mid = cdir * mirror, normal * mirror, qc_mid * mirror
-
-        surface_geom_meta.append({
-            "name": surf.name,
-            "is_symmetric": bool(surf.is_symmetric),
-            "mirror_y": mirrored,
-            "pos_mid": pos_mid,
-            "chord": strip_chords,
-            "edge_chord": edge_ch,
-            "width": strip_width,
-            "area": strip_area,
-            "a0": a0,
-            "alpha_L0": alpha_L0,
-            "chord_dir": cdir,
-            "normal": normal,
-            "qc_mid": qc_mid,
-        })
+        # Geometry stations and properties for strip integration
+        surface_geom_meta.append(_strip_data(surf, eta_e, eta_mid, root_pairs[s_idx]))
 
         sub_meshes.append(sub)
         node_parts.append(np.asarray(sub.nodes, dtype=float))
@@ -1445,8 +1721,6 @@ def _build_geometry(
         n_panels_total += int(np.asarray(sub.panels).shape[0])
 
     body_entries = []
-    from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS, BODY_N_CIRC, BODY_N_RINGS
-
     if bodies and use_half and body_n_circ is not None and int(body_n_circ) % 2:
         raise InputError(
             f"panel_body_n_circ={int(body_n_circ)} must be even for a half body mesh "
@@ -1455,69 +1729,8 @@ def _build_geometry(
         )
 
     for b_idx, body in enumerate(bodies):
-        body_kwargs = {}
-        if body_n_rings is not None:
-            body_kwargs["n_rings"] = int(body_n_rings)
-        if body_n_circ is not None:
-            body_kwargs["n_circ"] = int(body_n_circ)
-        sub = mesh_body(body, half=use_half, **body_kwargs)
-        sub_panels = int(np.asarray(sub.panels).shape[0])
-        full_panels = 2 * sub_panels if use_half else sub_panels
-        if full_panels > PANEL3D_BODY_PANEL_CAP:
-            current_rings = BODY_N_RINGS if body_n_rings is None else int(body_n_rings)
-            current_circ = BODY_N_CIRC if body_n_circ is None else int(body_n_circ)
-            hint = _body_mesh_reduction(body, current_rings, current_circ, use_half)
-            if hint is None:
-                suggestion = (
-                    "Reduce panel_body_n_rings or panel_body_n_circ (at least "
-                    f"{BODY_MIN_N_RINGS} and {BODY_MIN_N_CIRC}) so that the body mesh has at most "
-                    f"{PANEL3D_BODY_PANEL_CAP} panels, or use fewer body stations (each station is a ring)."
-                )
-            else:
-                rings, circ, count = hint
-                suggestion = (
-                    "Reduce panel_body_n_rings or panel_body_n_circ: "
-                    f"panel_body_n_rings={rings} and panel_body_n_circ={circ} gives {count} panels."
-                )
-            raise InputError(
-                f"Body {body.name!r} mesh has {full_panels} panels, above the body cap of "
-                f"{PANEL3D_BODY_PANEL_CAP} panels. {suggestion}"
-            )
-        node_station = np.asarray(sub.node_station, dtype=np.int64)
-        # Each end disk closes with one fan of triangles (one per circumferential panel);
-        # the base rings of a blunt end are quadrilaterals.
-        sub_panels_array = np.asarray(sub.panels)
-        base_count = int(np.sum((np.asarray(sub.kind) == "base")
-                                & (sub_panels_array[:, 2] == sub_panels_array[:, 3])))
-        base_rings = _base_rings_from_mesh(body, sub)
-        if base_rings is None:
-            base_rings = int(np.unique(node_station).size)
-        nose_pointed, tail_pointed = _pointed_ends(body)
-        _, body_axes = body._frame()
-        info = {
-            "name": body.name,
-            "n_panels": int(full_panels),
-            "n_panels_solved": sub_panels,
-            "n_rings": int(base_rings),
-            "n_circ": int(base_count if use_half else base_count // 2),
-            # Ends that the mesh closes with a flat disk at the end section.
-            "blunt_ends": [end for end, pointed in (("nose", nose_pointed), ("tail", tail_pointed))
-                           if not pointed],
-            # Unit vector of the body axis (nose to tail) in geometry axes [-].
-            "axis": [float(value) for value in body_axes[:, 0]],
-            # Largest section area [m^2]: the force scale of the pressure force check.
-            "largest_section_area": float(np.pi / 4.0 * (body.length / body.fineness()) ** 2),
-        }
-        if info["n_rings"] < BODY_N_RINGS or info["n_circ"] < BODY_N_CIRC:
-            try:
-                default_sub = mesh_body(body, half=use_half)
-            except (InputError, ValueError):
-                info["default_mesh_refused"] = True
-            else:
-                default_panels = int(np.asarray(default_sub.panels).shape[0])
-                default_full = 2 * default_panels if use_half else default_panels
-                if default_full > PANEL3D_BODY_PANEL_CAP:
-                    info["default_mesh_refused"] = True
+        sub, info = _body_mesh_entry(body, body_n_rings, body_n_circ, use_half)
+        sub_panels = int(info["n_panels_solved"])
         body_entries.append(info)
         node_parts.append(np.asarray(sub.nodes, dtype=float))
         panel_parts.append(np.asarray(sub.panels, dtype=int) + n_nodes_total)
@@ -2575,10 +2788,11 @@ class PanelMethodSolver(BaseSolver):
                 validate_body(body)
         else:
             validate_aircraft(ac)
+        junction = None
         if has_bodies:
             from ventorum.bodies import check_body_support
 
-            check_body_support(ac, self.name)
+            junction = check_body_support(ac, self.name)
             if ac.surfaces:
                 # A blunt end has attached potential flow while a real flow
                 # separates there (at a base: no base drag and no base lift;
@@ -2618,6 +2832,12 @@ class PanelMethodSolver(BaseSolver):
                 "The 3D panel method does not support compressibility (mach > 0): it has no "
                 "Prandtl-Glauert correction. Use solver='vlm' for a compressible case, or mach=None."
             )
+        if junction is not None:
+            # Refuse before the mesh. PanelSolver refuses the same conditions.
+            if getattr(self, "_viscous_coupling", None) is not None:
+                raise _junction_refusal("The viscous coupling")
+            for cond in cond_list:
+                _check_junction_condition(cond, ground is not None or cond.h is not None)
 
         for surf in ac.surfaces:
             check_symmetric_root_on_plane(surf)
@@ -2737,6 +2957,7 @@ class PanelMethodSolver(BaseSolver):
                 geometry = _build_geometry(
                     ac, settings, section_coords_by_surface, n_chord, chord_spacing, use_half, scale_root_thickness,
                     check_memory=not _force_cpu, body_n_rings=body_n_rings, body_n_circ=body_n_circ,
+                    junction=junction,
                 )
             mesh = geometry.mesh
             n_panels_total = geometry.n_panels
@@ -2997,8 +3218,9 @@ class PanelMethodSolver(BaseSolver):
                 if getattr(mesh, "root_scale_warning", False):
                     all_notes.append(PANEL3D_ROOT_SCALE_WARNING)
                 if has_bodies:
-                    for msg in (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE,
-                                _PANEL3D_BODY_POTENTIAL_FLOW_NOTE):
+                    # The first two notes are for bodies clear of the wing.
+                    separate = (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE) if junction is None else ()
+                    for msg in (*separate, _PANEL3D_BODY_POTENTIAL_FLOW_NOTE):
                         if msg not in all_notes:
                             all_notes.append(msg)
                 all_notes.extend(m for m in convergence_notes if m not in all_notes)

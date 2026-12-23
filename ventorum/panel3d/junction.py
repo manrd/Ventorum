@@ -18,8 +18,10 @@ twist, root dihedral or deflected control. The chord line of the root lies on
 the body axis plane, so the trailing-edge node of the root is on the side
 meridian of the body (within about 1e-5 chord for a cambered section, whose
 closed trailing edge the wing mesher puts that near to the chord line). Every
-other contact of a lifting surface and a body is
-refused with its reasons.
+other contact of a lifting surface and a body is refused with its reasons. An
+analysis also needs a body radius of at most ``JUNCTION_RATIO_LIMIT`` times the
+semi-span. This limit is not in the mesher, so that the validation script can
+measure larger bodies.
 
 Junction curve
 --------------
@@ -105,7 +107,19 @@ from ventorum.panel3d.mesh import (
     mesh_lifting_surface,
 )
 
-__all__ = ["JUNCTION_RING_GROWTH", "JUNCTION_ROOT_STRIP_LIMIT", "check_junction", "mesh_wing_body"]
+__all__ = [
+    "JUNCTION_RATIO_LIMIT",
+    "JUNCTION_RING_GROWTH",
+    "JUNCTION_ROOT_STRIP_LIMIT",
+    "check_junction",
+    "mesh_wing_body",
+]
+
+#: Largest ratio [-] of the largest body radius to the semi-span of the wing
+#: that :func:`check_junction` accepts. All checks of
+#: validation/panel3d_wing_body.py pass at the measured ratios up to this value,
+#: and two of them fail at 0.3.
+JUNCTION_RATIO_LIMIT = 0.2
 
 #: Largest ratio [-] of two neighbour ring steps of the body next to the root
 #: chord. A smaller ratio gives more rings. validation/panel3d_wing_body.py
@@ -366,9 +380,16 @@ def _refusal(surface, body: SlenderBody, reasons: list[str]) -> _JunctionScopeEr
     return _JunctionScopeError(
         f"Body {body.name!r} and surface {surface.name!r} touch or intersect, and this wing-body junction is "
         f"outside the envelope of the 3D panel method: {'; '.join(reasons)}. The envelope is one body of "
-        "revolution with pointed ends and one symmetric mid wing without root twist and root dihedral. Change "
-        "the geometry, or move the surface away from the body."
+        "revolution with pointed ends and one symmetric mid wing without root twist and root dihedral, with a body "
+        f"radius of at most {JUNCTION_RATIO_LIMIT:g} of the semi-span. Change the geometry, move the surface away "
+        "from the body, or use the vortex lattice (solver_type='vlm'), which has a slender-body model."
     )
+
+
+def _radius_ratio(surface, body: SlenderBody) -> float:
+    """Return the largest body radius over the distance of the wing tip from the plane y = 0 [-]."""
+    tip = abs(float(surface_reference_line(surface, np.ones(1))[1][0]))
+    return 0.5 * max(float(np.max(body.width)), float(np.max(body.height))) / tip
 
 
 def check_junction(aircraft) -> tuple[int, int] | None:
@@ -388,9 +409,10 @@ def check_junction(aircraft) -> tuple[int, int] | None:
     Raises
     ------
     InputError
-        If a lifting surface touches or enters a body outside the envelope.
-        The message names the two components and gives each reason. The error
-        is also a ``ValidityError``.
+        If a lifting surface touches or enters a body outside the envelope,
+        or if the largest body radius is more than ``JUNCTION_RATIO_LIMIT``
+        times the semi-span of the wing. The message names the two components
+        and gives each reason. The error is also a ``ValidityError``.
     """
     pairs = _touching_pairs(aircraft)
     if not pairs:
@@ -406,6 +428,12 @@ def check_junction(aircraft) -> tuple[int, int] | None:
         reasons.append(f"a junction needs exactly one body (the aircraft has {len(aircraft.bodies)})")
     coords = [np.asarray(airfoil("0012" if sec.shape is None else sec.shape).coords) for sec in surface.sections]
     reasons.extend(_geometry_reasons(surface, coords, body))
+    ratio = _radius_ratio(surface, body)
+    if ratio > JUNCTION_RATIO_LIMIT * (1.0 + 1e-9):
+        reasons.append(
+            f"the largest body radius must be at most {JUNCTION_RATIO_LIMIT:g} of the semi-span of the wing (it is "
+            f"{ratio:.3g})"
+        )
     if reasons:
         raise _refusal(surface, body, reasons)
     return i, j
@@ -527,6 +555,17 @@ def _exposed_stations(surface, eta_root: float, n_span: int, spacing: str | None
     return edges, eta_root + scale * np.asarray(mids, dtype=float)
 
 
+def _closed_volume(points: np.ndarray, centre: np.ndarray) -> float:
+    """Return the volume [m^3] inside panels with the corners *points* [m], shape (Np, 4, 3), about *centre* [m].
+
+    Each panel gives two tetrahedra. The panels can be open on a plane that
+    holds *centre*: that plane adds no volume.
+    """
+    p = points - centre
+    triple = np.einsum("ij,ij->i", p[:, 0], np.cross(p[:, 1], p[:, 2]) + np.cross(p[:, 2], p[:, 3]))
+    return float(np.sum(triple)) / 6.0
+
+
 def _root_nodes(wing: PanelMesh) -> tuple[np.ndarray, np.ndarray]:
     """Return the upper and lower root node indices of a half wing, from the leading to the trailing edge."""
     out = []
@@ -559,8 +598,11 @@ def _build_wing_body(
     tuple
         Half mesh, and a dict with ``eta_e`` and ``eta_mid`` (span fractions
         of the strip edges and control points of the exposed wing [-]),
-        ``n_wing`` (panels of the half wing [-]) and ``stations`` (local ring
-        stations of the body [m]).
+        ``n_wing`` (panels of the half wing [-]), ``stations`` (local ring
+        stations of the body [m]), ``root_strip_ratio`` (width of the root
+        strip over the width of the body panel beside it [-]) and
+        ``body_volume`` (volume [m^3] of the full body mesh with the root
+        section closed by flat panels between its upper and lower nodes).
     """
     n_chord, n_circ = int(n_chord), int(n_circ)
     if n_chord < 2:
@@ -700,7 +742,50 @@ def _build_wing_body(
         wake_cp_frac=wing.wake_cp_frac,
         cut_edges=np.column_stack([line[:-1], line[1:]]).astype(np.int64),
     )
-    return mesh, {"eta_e": eta_e, "eta_mid": eta_mid, "n_wing": n_wing, "stations": np.asarray(rings, dtype=float)}
+    # The right half of the body with a cover of the root section (outward, towards the tip).
+    cover = np.column_stack([root_up[:-1], root_up[1:], root_lo[1:], root_lo[:-1]])
+    middle = np.array([origin + 0.5 * float(body.x[0] + body.x[-1]), 0.0, z_axis])
+    return mesh, {
+        "eta_e": eta_e, "eta_mid": eta_mid, "n_wing": n_wing, "stations": np.asarray(rings, dtype=float),
+        "root_strip_ratio": float(eta_e[1] - eta_e[0]) * float(surface.semi_span) / body_panel,
+        "body_volume": 2.0 * _closed_volume(mesh.nodes[np.concatenate([body_panels, cover])], middle),
+    }
+
+
+def _junction_data(surface, body: SlenderBody, data: dict) -> dict:
+    """Return the data of a junction for the mesh statistics of a result.
+
+    Parameters
+    ----------
+    surface : LiftingSurface
+        Wing of the junction.
+    body : SlenderBody
+        Body of the junction.
+    data : dict
+        Construction data of :func:`_build_wing_body`.
+
+    Returns
+    -------
+    dict
+        ``surface`` and ``body`` (names), ``radius_ratio`` (largest body
+        radius over the semi-span [-]), ``fineness`` (length over the largest
+        diameter of the body [-]), ``sweep_deg`` (smallest and largest sweep
+        of the leading edge of the exposed wing [deg]) and
+        ``root_strip_ratio`` (width of the root strip over the width of the
+        body panel beside it [-]).
+    """
+    root = float(data["eta_e"][0])
+    eta = np.array([root, *sorted(float(s.y_frac) for s in surface.sections if float(s.y_frac) > root)])
+    x_le, y, z = surface_reference_line(surface, eta)
+    sweep = np.degrees(np.arctan2(np.diff(x_le), np.hypot(np.diff(y), np.diff(z))))
+    return {
+        "surface": surface.name,
+        "body": body.name,
+        "radius_ratio": _radius_ratio(surface, body),
+        "fineness": float(body.fineness()),
+        "sweep_deg": (float(np.min(sweep)), float(np.max(sweep))),
+        "root_strip_ratio": float(data["root_strip_ratio"]),
+    }
 
 
 def _mirror_wing_body(half: PanelMesh) -> PanelMesh:

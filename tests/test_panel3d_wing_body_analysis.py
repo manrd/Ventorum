@@ -1,0 +1,312 @@
+"""Tests of a wing on a body in the analysis with the 3D panel solver.
+
+``vt.analyze`` builds the closed wing-body mesh for one mid wing that crosses
+one body of revolution, up to a body radius of 0.2 of the semi-span. The mesh and
+the solver are tested in test_panel3d_junction_mesh.py and
+test_panel3d_junction.py.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+
+import numpy as np
+import pytest
+from test_panel3d_junction_mesh import _RADIUS, _body, _coords, _highly_swept_wing, _swept_wing, _wing
+
+import ventorum as vt
+from ventorum.core.datatypes import Aircraft, ControlSurface, FlightCondition, SolverSettings
+from ventorum.core.errors import InputError, ValidityError
+from ventorum.panel3d.junction import check_junction, mesh_wing_body
+from ventorum.panel3d.solver import PanelSolver
+from ventorum.viscous.alpha_correction import solve_viscous
+
+
+def _aircraft(surfaces=None, bodies=None, **changes) -> Aircraft:
+    """Return one straight wing on a spheroid with a body radius of 1/6 of the semi-span."""
+    return Aircraft(name="A", surfaces=[_wing()] if surfaces is None else surfaces,
+                    bodies=[_body()] if bodies is None else bodies, **changes)
+
+
+def _settings(**changes) -> SolverSettings:
+    """Return the settings of a coarse mesh: 6 strips per half wing, 8 chordwise panels, a 16 x 16 body."""
+    values = dict(solver_type="panel3d", n_panels=6, n_chord=8, panel_body_n_rings=16, panel_body_n_circ=16,
+                  panel_backend="numba")
+    values.update(changes)
+    return SolverSettings(**values)
+
+
+def _condition(alpha_deg: float = 4.0, **changes) -> FlightCondition:
+    """Return a flight condition at 30 m/s."""
+    return FlightCondition(V_inf=30.0, alpha=np.radians(alpha_deg), rho=1.225, **changes)
+
+
+def _analyze(aircraft=None, condition=None, **changes):
+    """Return the result of one analysis."""
+    return vt.analyze(_aircraft() if aircraft is None else aircraft,
+                      condition=_condition() if condition is None else condition, settings=_settings(**changes))
+
+
+# --------------------------------------------------------------------------
+# The mesh, the loads and the strips of the analysis
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("surface", [_wing(0.2), _swept_wing()], ids=["straight", "swept"])
+def test_analysis_gives_the_loads_of_the_direct_panel_solve(surface):
+    """The analysis solves the mesh of mesh_wing_body with the reference values of the aircraft."""
+    aircraft = _aircraft([surface])
+    result = _analyze(aircraft)
+    mesh = mesh_wing_body(surface, _coords(surface), _body(), n_chord=8, n_span=6, n_rings=16, n_circ=16, half=True)
+    np.testing.assert_array_equal(result.details["mesh"].nodes, mesh.nodes)
+    np.testing.assert_array_equal(result.details["mesh"].cut_edges, mesh.cut_edges)
+    solved = aircraft.clone()
+    solved.compute_reference_values()
+    direct = PanelSolver(mesh, S_ref=solved.S_ref, b_ref=solved.b_ref, c_ref=solved.c_ref, backend="numba",
+                         ref_point=solved.moment_reference()).solve(_condition())
+    totals = result.totals
+    for value, reference in ((totals.CL, direct.CL), (totals.Cm, direct.Cm), (totals.CDi, direct.CDi_trefftz),
+                             (totals.CDi_nearfield, direct.CD_pressure)):
+        assert value == pytest.approx(reference, rel=1e-11)
+    assert totals.CL > 0.2 and result.symmetry_used and result.converged
+
+
+def test_full_mesh_gives_the_half_mesh_loads_and_strips():
+    """The analysis without the symmetry plane solves the full mesh and gives the same loads and strip loads."""
+    half, full = _analyze(), _analyze(use_symmetry=False)
+    assert full.details["mesh"].half is False and half.details["mesh"].half is True
+    assert len(full.details["mesh"].panels) == 2 * len(half.details["mesh"].panels)
+    for name in ("CL", "Cm", "CDi", "CDi_nearfield"):
+        assert getattr(full.totals, name) == pytest.approx(getattr(half.totals, name), rel=1e-9)
+    for name in ("y", "chord", "Cl", "Cd_i", "Cm_section", "local_lift", "alpha_eff"):
+        np.testing.assert_allclose(getattr(full.spanwise[0], name), getattr(half.spanwise[0], name), atol=1e-9)
+    for a, b in zip(full.details["component_loads"], half.details["component_loads"]):
+        np.testing.assert_allclose(a.force, b.force, atol=1e-7)
+
+
+def test_component_loads_and_strip_loads_add_up():
+    """The wing and the body have their own loads, and the strips of the exposed wing carry the wing lift."""
+    result = _analyze()
+    wing, body = result.details["component_loads"]
+    assert (wing.name, wing.kind, body.name, body.kind) == ("Wing", "surface", "Fuselage", "body")
+    assert wing.CL + body.CL == pytest.approx(result.totals.CL, rel=1e-12)
+    assert wing.Cm + body.Cm == pytest.approx(result.totals.Cm, rel=1e-11)
+    # The body carries a part of the lift that the wing alone would have inside it.
+    assert 0.1 < body.CL / wing.CL < 0.5
+    spanwise = result.spanwise[0]
+    side = 0.49 * 2.0 * _RADIUS
+    assert spanwise.y.size == 12 and np.min(np.abs(spanwise.y)) > side
+    edges = np.concatenate([[_RADIUS], np.asarray(result.details["mesh"].nodes)[
+        np.unique(result.details["mesh"].wake_edges[:, 2:]), 1]])
+    assert np.max(np.abs(spanwise.y)) < np.max(edges)
+    # local_lift [N/m] times the strip width [m] over q S.
+    width = np.diff(np.unique(np.round(edges[1:], 12)))
+    lift = float(np.sum(spanwise.local_lift[6:] * width)) * 2.0 / (0.5 * 1.225 * 30.0**2 * 6.0)
+    assert lift == pytest.approx(wing.CL, rel=5e-3)
+
+
+def test_wing_body_mesh_statistics_describe_the_junction_and_the_closed_body():
+    """The statistics hold the shape of the junction, the panels of the body and the volume of the closed body."""
+    result = _analyze(_aircraft([_highly_swept_wing(1.0 / 6.0)]), n_panels=40)
+    stats = result.details["mesh_stats"]
+    junction = stats["junction"]
+    assert (junction["surface"], junction["body"]) == ("Wing", "Fuselage")
+    assert junction["radius_ratio"] == pytest.approx(1.0 / 6.0, rel=1e-12)
+    assert junction["fineness"] == pytest.approx(8.0, rel=1e-12)
+    np.testing.assert_allclose(junction["sweep_deg"], (45.0, 45.0), atol=1e-9)
+    strips = np.sort(np.asarray(result.details["mesh"].nodes)[
+        np.unique(result.details["mesh"].wake_edges[:, 2:]), 1])
+    assert junction["root_strip_ratio"] == pytest.approx((strips[1] - strips[0]) / (np.pi / 16.0), rel=0.05)
+    info = stats["body_meshes"][0]
+    assert info["blunt_ends"] == [] and info["n_circ"] == 16 and info["n_rings"] == 16
+    assert info["n_panels_solved"] == int(np.sum(result.details["mesh"].component == 1))
+    # Without the cover of the root section the volume of the body would be wrong by several per cent.
+    alone = vt.analyze(_aircraft([], S_ref=1.0, b_ref=1.0, c_ref=8.0), condition=_condition(), settings=_settings())
+    reference = alone.details["mesh_stats"]["body_meshes"][0]["volume_error"]
+    assert -0.035 < info["volume_error"] < 0.0
+    assert info["volume_error"] == pytest.approx(reference, abs=0.004)
+    assert stats["watertight"] and stats["valid_panels"]
+
+
+# --------------------------------------------------------------------------
+# The envelope and the refusals
+# --------------------------------------------------------------------------
+
+_REFUSED_AIRCRAFT = {
+    "large body": (lambda: _aircraft([_wing(0.21)]), "at most 0.2 of the semi-span.*it is 0.21"),
+    "tail": (lambda: _aircraft([_wing(), _wing(name="Tail", semi_span=1.0, position=np.array([7.0, 0.0, 2.0]))]),
+             "exactly one lifting surface"),
+    "second body": (lambda: _aircraft(None, [_body(), _body(name="Pod", position=np.array([0.0, 0.0, 5.0]))]),
+                    "exactly one body"),
+    "deflected control": (lambda: _aircraft([_wing(controls=[
+        ControlSurface(name="flap", eta_start=0.5, eta_end=0.9, deflection=0.1)])]), "no deflected control"),
+    "high wing": (lambda: _aircraft([_wing(position=np.array([3.5, 0.0, 0.2]))]), "mid wing"),
+    "blunt body": (lambda: _aircraft(None, [_body(profile="linear", width=[0.0, 1.0, 0.4], height=[0.0, 1.0, 0.4])]),
+                   "pointed ends"),
+}
+
+
+@pytest.mark.parametrize("case", list(_REFUSED_AIRCRAFT))
+def test_a_configuration_outside_the_envelope_is_refused_with_advice(case):
+    """The message gives the names, the reason, the envelope and what to do instead."""
+    build, reason = _REFUSED_AIRCRAFT[case]
+    with pytest.raises(InputError, match=reason) as exc:
+        _analyze(build())
+    text = str(exc.value)
+    assert "Fuselage" in text and "Wing" in text and "solver_type='vlm'" in text and "The envelope is" in text
+    assert isinstance(exc.value, ValidityError)
+
+
+def test_ratio_limit_uses_the_largest_radius_and_the_span_of_the_tip():
+    """A ratio of exactly 0.2 is accepted. The radius is the largest one, also when the wing is not there."""
+    assert check_junction(_aircraft([_wing(0.2)])) == (0, 0)
+    ahead = _wing(0.21, position=np.array([1.0, 0.0, 0.0]))
+    with pytest.raises(InputError, match="largest body radius"):
+        check_junction(_aircraft([ahead]))
+    # The mesher has no ratio limit: the validation script measures a ratio of 0.3.
+    assert mesh_wing_body(_wing(0.3), _coords(_wing(0.3)), _body(), n_chord=4, n_span=3, n_rings=8, n_circ=16).cut_edges is not None
+
+
+_REFUSED_FLOW = {
+    "sideslip": (dict(beta=0.05), "Sideslip"),
+    "roll rate": (dict(p=0.1), "A body rate"),
+    "pitch rate": (dict(q=0.1), "A body rate"),
+    "yaw rate": (dict(r=0.1), "A body rate"),
+    "ground": (dict(h=2.0), "Ground effect"),
+}
+
+
+@pytest.mark.parametrize("case", list(_REFUSED_FLOW))
+def test_a_flow_that_is_not_checked_is_refused_before_the_mesh_and_by_the_solver(case, monkeypatch):
+    """The analysis refuses the condition before it builds a mesh, and PanelSolver refuses it with the same text."""
+    from ventorum.solvers import panel3d as factory
+
+    changes, name = _REFUSED_FLOW[case]
+    surface = _wing()
+    solver = PanelSolver(mesh_wing_body(surface, _coords(surface), _body(), n_chord=4, n_span=3, n_rings=8, n_circ=16,
+                                        half=True), S_ref=6.0, b_ref=6.0, c_ref=1.0, backend="numba")
+    with pytest.raises(ValidityError, match=f"^{name} is not checked for a wing-body junction") as direct:
+        solver.solve_conditions([_condition(), _condition(**changes)])
+
+    def no_mesh(*args, **kwargs):
+        raise AssertionError("The refusal must come before the mesh.")
+
+    monkeypatch.setattr(factory, "_build_geometry", no_mesh)
+    with pytest.raises(ValidityError) as early:
+        _analyze(condition=_condition(**changes))
+    assert str(early.value) == str(direct.value) and "solver_type='vlm'" in str(early.value)
+
+
+def test_explicit_ground_plane_is_refused():
+    """A ground plane that the caller gives is refused as a height."""
+    from ventorum.aero.system import GroundPlane
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    plane = GroundPlane(normal=np.array([0.0, 0.0, 1.0]), offset=-3.0)
+    with pytest.raises(ValidityError, match="Ground effect is not checked"):
+        PanelMethodSolver().solve(_aircraft(), _condition(), _settings(), ground=plane)
+
+
+_OTHER_ANALYSES = {
+    "gradients": lambda ac, s: vt.gradients(ac, _condition(), s, outputs=("CL",), wrt=("alpha",)),
+    "gradient check": lambda ac, s: vt.check_gradients(ac, _condition(), s, outputs=("CL",), wrt=("alpha",)),
+    "time response": lambda ac, s: vt.time_response(ac, _condition(), s, n_steps=3),
+    "free flight": lambda ac, s: vt.free_flight(ac, _condition(), s, mass=100.0, inertia=np.diag([9.0, 9.0, 9.0]),
+                                                cg=np.array([4.0, 0.0, 0.0]), n_steps=3),
+    "dynamic derivatives": lambda ac, s: vt.dynamic_derivatives(ac, _condition(), s),
+    "V1 coupling": lambda ac, s: solve_viscous(ac, _condition(), s, None, model="panel3d"),
+    "V2 coupling": lambda ac, s: solve_viscous(ac, _condition(), s, None, model="panel3d", coupling="v2_strip_ibl"),
+}
+
+
+@pytest.mark.parametrize("name", list(_OTHER_ANALYSES))
+def test_other_analyses_refuse_a_wing_on_a_body_with_advice(name):
+    """The gradients, the unsteady marches and the viscous couplings refuse the aircraft and say what to use."""
+    with pytest.raises(ValueError, match="slender bodies.*(Use .*, or remove the bodies|solver_type 'vlm')"):
+        _OTHER_ANALYSES[name](_aircraft(), _settings())
+
+
+def test_viscous_couplings_refuse_a_junction_before_the_mesh(monkeypatch):
+    """A direct call of a coupling of the 3D panel solver refuses the junction before it builds a mesh."""
+    from ventorum.solvers import panel3d as factory
+    from ventorum.viscous.alpha_correction import _solve_panel_viscous
+    from ventorum.viscous.strip_ibl import solve_strip_ibl
+
+    monkeypatch.setattr(factory, "_build_geometry", None)
+    for call in (lambda: solve_strip_ibl(_aircraft(), _condition(), _settings(), 9.0, (1.0, 1.0), 20, 1e-4, 0.5),
+                 lambda: _solve_panel_viscous(_aircraft(), _condition(), _settings(), None, 20, 1e-4, 0.5)):
+        with pytest.raises(ValidityError, match="The viscous coupling is not checked for a wing-body junction"):
+            call()
+
+
+# --------------------------------------------------------------------------
+# Panel caps
+# --------------------------------------------------------------------------
+
+def test_body_cap_counts_the_body_alone():
+    """The body of the default counts has more than 2000 panels beside the wing, and is solved."""
+    result = _analyze(n_panels=4, n_chord=40, panel_body_n_rings=None, panel_body_n_circ=None)
+    info = result.details["mesh_stats"]["body_meshes"][0]
+    assert info["n_panels"] > 2000 and info["n_panels_alone"] == 1280
+
+
+def test_body_cap_hint_gives_counts_that_the_junction_can_use():
+    """A body alone above the cap is refused, and the counts of the message are accepted."""
+    with pytest.raises(InputError, match="above the body cap of 2000 panels") as exc:
+        _analyze(n_panels=4, n_chord=6, panel_body_n_rings=44, panel_body_n_circ=60)
+    rings, circ = (int(v) for v in re.search(r"n_rings=(\d+) and panel_body_n_circ=(\d+) gives", str(exc.value)).groups())
+    assert circ % 4 == 0
+    assert _analyze(n_panels=4, n_chord=6, panel_body_n_rings=rings, panel_body_n_circ=circ).totals.CL > 0.0
+
+
+def test_total_cap_counts_every_solved_panel_and_its_hint_helps(monkeypatch):
+    """The message of the total cap gives counts below the cap, or the half mesh when that is enough."""
+    from ventorum.solvers import panel3d as factory
+
+    with pytest.raises(InputError, match="above the hard cap of 10000 panels.*use_symmetry=True: the half mesh"):
+        _analyze(use_symmetry=False, n_panels=80, n_chord=40, panel_body_n_rings=None, panel_body_n_circ=None)
+    with pytest.raises(InputError, match="above the hard cap of 10000 panels") as exc:
+        _analyze(n_panels=130, n_chord=44, panel_body_n_rings=None, panel_body_n_circ=None)
+    n_panels, n_chord = (int(v) for v in re.search(r"n_panels=(\d+) and n_chord=(\d+)", str(exc.value)).groups())
+    # The advised counts pass the cap. Build the geometry only: the solve of such a mesh is slow.
+    geometry = factory._build_geometry(
+        _aircraft(), _settings(n_panels=n_panels), [_coords(_wing())], n_chord, "cosine", True, True, junction=(0, 0),
+    )
+    assert 8000 < geometry.n_panels <= 10000
+    about = int(re.search(r"about (\d+) solved panels", str(exc.value)).group(1))
+    assert geometry.n_panels == pytest.approx(about, rel=0.02)
+
+
+def test_a_count_around_the_body_that_is_not_a_multiple_of_four_is_refused():
+    """The settings count around the body needs a node line at the side, the top and the bottom."""
+    with pytest.raises(InputError, match="multiple of 4.*panel_body_n_circ"):
+        _analyze(panel_body_n_circ=18)
+
+
+# --------------------------------------------------------------------------
+# Wings and bodies that do not touch
+# --------------------------------------------------------------------------
+
+def test_a_clear_body_keeps_its_own_mesh_and_its_notes():
+    """A body clear of the wing is still a separate closed surface, with the notes of a separate body."""
+    from ventorum.core.trust import PANEL3D_BODY_CARRYOVER_NOTE
+
+    result = _analyze(_aircraft([_wing(position=np.array([3.5, 0.0, 2.0]))]))
+    assert result.details["mesh"].cut_edges is None and "junction" not in result.details["mesh_stats"]
+    assert PANEL3D_BODY_CARRYOVER_NOTE in result.totals.trust.warnings
+    crossed = _analyze()
+    assert PANEL3D_BODY_CARRYOVER_NOTE not in crossed.totals.trust.warnings
+
+
+def test_cached_geometry_follows_an_edit_of_the_body():
+    """A second solve uses the cached solver, and a thinner body builds a new mesh."""
+    from ventorum.panel3d import clear_cache
+
+    clear_cache()
+    aircraft = _aircraft()
+    first, second = _analyze(aircraft), _analyze(aircraft, _condition(2.0))
+    assert not first.details["dispatch"]["cached_solver"] and second.details["dispatch"]["cached_solver"]
+    thin = _aircraft(None, [dataclasses.replace(_body(), width=np.array([0.0, 0.8, 0.0]), height=np.array([0.0, 0.8, 0.0]))])
+    third = _analyze(thin)
+    assert not third.details["dispatch"]["cached_solver"]
+    assert third.details["mesh_stats"]["junction"]["radius_ratio"] == pytest.approx(0.4 / 3.0)
