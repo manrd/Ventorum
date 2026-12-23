@@ -2940,7 +2940,8 @@ def _short_table_note(found: dict) -> str:
     """Return the note of a state that :func:`_refuse_large_correction` keeps (*found* is its ``short_table``)."""
     return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain their "
             f"angle. They need a correction of up to {np.degrees(found['largest']):.1f} deg, so their local loads are not "
-            "physical. Give a polar table that contains the angles of all strips.")
+            "physical. The induced drag and the total drag of this result are not usable. "
+            "Give a polar table that contains the angles of all strips.")
 
 
 def _decambering_turn(delta: np.ndarray) -> np.ndarray:
@@ -5542,6 +5543,8 @@ class _PanelCoupling:
                 res.details["notes"].append(state["two_note"])
             if state["extended"]:
                 res.details["notes"].append(extension_note(state["extended"]))
+            if "short_table" in state:
+                res.details["notes"].append(_short_table_note(state["short_table"]))
             res.details.update(
                 delta=self.full(state["x"][:len(self.maps)]), alpha_eff=av,
                 alpha0_section=self.full(zero), lift_slope_section=self.full(slope),

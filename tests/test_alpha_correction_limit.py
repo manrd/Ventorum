@@ -363,15 +363,39 @@ def test_attached_wing_with_a_short_table_keeps_its_result(monkeypatch, model):
     held = result.details["outside_table_strips"]
     assert _largest(result) > 90.0 and held.any() and not result.details["post_stall_strips"].any()
     assert result.converged and result.totals.trust.rating == "UNRELIABLE"
-    advice = [note for note in result.details["notes"] if "does not contain their angle" in note]
-    assert len(advice) == 1 and advice[0] in result.totals.trust.warnings
-    assert advice[0].startswith(f"{np.count_nonzero(np.abs(result.details['delta']) >= 0.5 * np.pi)} of {held.size} ")
     reference = _without_limit(monkeypatch, model, polar(0.0), 4.0, settings=settings)
     assert reference.converged
     _assert_same_solution(result, reference)
     full_table = _solve(model, polar(-10.0), 4.0, settings=settings)
     assert _largest(full_table) < 10.0
     assert not any("does not contain their angle" in note for note in full_table.details["notes"])
+
+
+def _short_table_case(monkeypatch, model):
+    """Return the case and the settings of an attached wing that keeps its result. The polars contain the stall.
+
+    The held strips of the small 3D panel case need a correction of 8 deg only, so the limit goes to 6 deg.
+    """
+    if model == "panel3d":
+        monkeypatch.setattr(alpha_correction, "_CORRECTION_LIMIT", np.radians(6.0))
+        return (model, _cut(_flat_plate(), 4.0, 60.0), 8.0), {}
+    return (model, _stalling(0.0), 4.0), {"n_panels": 20}
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_a_kept_state_names_the_held_strips_and_the_unusable_drag(monkeypatch, model):
+    """The note gives the advice and says what the result is worth, in all three models."""
+    case, settings = _short_table_case(monkeypatch, model)
+    result = _solve(*case, settings=settings)
+    size = np.degrees(np.abs(result.details["delta"]))
+    count = np.count_nonzero(size >= np.degrees(alpha_correction._CORRECTION_LIMIT))
+    assert result.converged and result.details["outside_table_strips"].sum() >= count > 0
+    notes = [note for note in result.details["notes"] if "does not contain their angle" in note]
+    assert len(notes) == 1 and notes[0] in result.totals.trust.warnings
+    assert notes[0].startswith(f"{count} of {size.size} strips hold the end value of a polar table")
+    assert f"a correction of up to {size.max():.1f} deg" in notes[0]
+    assert "The induced drag and the total drag of this result are not usable." in notes[0]
+    assert "Give a polar table that contains the angles of all strips." in notes[0]
 
 
 @pytest.mark.parametrize("cases", [OUTSIDE, INSIDE], ids=["outside the table", "inside the table"])
