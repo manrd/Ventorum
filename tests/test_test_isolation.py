@@ -45,7 +45,7 @@ RESOLVED = {
 SETTERS = {
     "kernel_backend": lambda: vortex.set_kernel_backend("numpy"),
     "vjp_backend": lambda: kernels.set_vjp_backend("numpy"),
-    "device": lambda: gpu.set_device("auto"),
+    "device": lambda: gpu.set_device("cpu"),
     "precision": lambda: gpu.set_precision("float64"),
     "gpu_kernels": lambda: setattr(gpu, "_kernels", "torch"),
     "cache_limit": lambda: memory.set_cache_limit(1024),
@@ -53,9 +53,13 @@ SETTERS = {
 }
 
 
-@pytest.mark.parametrize("name", list(SETTERS))
+@pytest.mark.parametrize("name", [pytest.param(n, marks=pytest.mark.gpu) if n == "device" else n for n in SETTERS])
 def test_leaves_a_setting_changed(name):
     SETTERS[name]()
+
+
+def test_without_the_gpu_marker_can_change_the_device():
+    gpu.set_device("auto")
 
 
 @pytest.mark.parametrize("name", list(RESOLVED))
@@ -106,10 +110,10 @@ def test_no_test_changes_the_start_of_the_next_one(tmp_path):
     proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rE", "-p", "no:cacheprovider", str(tmp_path)],
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300, check=False)
     out = proc.stdout + proc.stderr
-    assert "14 passed" in out and "7 errors" in out, out
+    assert "15 passed" in out and "7 errors" in out, out
     for name, change in (("vortex._kernel_backend", "'auto' before the test and 'numpy' after it"),
                          ("kernels._forced", "None before the test and 'numpy' after it"),
-                         ("gpu._device", "'cpu' before the test and 'auto' after it"),
+                         ("gpu._device", "'auto' before the test and 'cpu' after it"),
                          ("gpu._precision", "'auto' before the test and 'float64' after it"),
                          ("gpu._kernels", "'auto' before the test and 'torch' after it"),
                          ("memory._limit", "None before the test and 1024 after it"),

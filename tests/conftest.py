@@ -203,7 +203,8 @@ def deny_file_creation():
 
 
 @pytest.fixture(autouse=True)
-def _cpu_device_for_cpu_tests(request):
+def _cpu_device_for_cpu_tests(request, _keep_process_settings):
+    """Run each test without the ``gpu`` marker on the CPU, and put the device back after it."""
     from ventorum import gpu
 
     if request.node.get_closest_marker("gpu") is not None:
@@ -239,8 +240,10 @@ def _process_settings() -> list:
 
 
 @pytest.fixture(autouse=True)
-def _keep_process_settings(_cpu_device_for_cpu_tests):
+def _keep_process_settings():
     """Restore the process-wide settings of the package after each test, and fail a test that left one changed.
+
+    A test without the ``gpu`` marker can change the device: ``_cpu_device_for_cpu_tests`` puts it back.
 
     Three getters resolve the setting: with ``"auto"``, ``vortex.get_kernel_backend()`` gives the backend
     of the platform and ``gpu.get_precision()`` the precision. A test that saves such a result and sets
