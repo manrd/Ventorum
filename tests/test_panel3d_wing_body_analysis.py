@@ -134,6 +134,21 @@ def test_wing_body_mesh_statistics_describe_the_junction_and_the_closed_body():
     assert stats["watertight"] and stats["valid_panels"]
 
 
+def test_sweep_of_the_statistics_is_that_of_the_exposed_wing():
+    """A wing with two sweeps outside the body gives both of them, and not the sweep of its part inside the body."""
+    from ventorum.core.datatypes import WingSection
+    from ventorum.panel3d.junction import _junction_data
+
+    span, root = 3.0, 1.0 / 6.0
+    x_le = np.cumsum([0.0, root * np.tan(np.radians(60.0)), (0.5 - root) * np.tan(np.radians(-10.0)),
+                      0.5 * np.tan(np.radians(25.0))]) * span
+    wing = _wing(sections=[WingSection(y_frac=y, chord=1.0, x_le=x, shape="0012")
+                           for y, x in zip((0.0, root, 0.5, 1.0), x_le)])
+    data = _junction_data(wing, _body(), {"eta_e": np.array([root, 1.0]), "root_strip_ratio": 0.7})
+    np.testing.assert_allclose(data["sweep_deg"], (-10.0, 25.0), atol=1e-9)
+    assert data["root_strip_ratio"] == 0.7 and data["radius_ratio"] == pytest.approx(1.0 / 6.0)
+
+
 # --------------------------------------------------------------------------
 # The envelope and the refusals
 # --------------------------------------------------------------------------
@@ -257,9 +272,13 @@ def test_body_cap_counts_the_body_alone():
 
 
 def test_body_cap_hint_gives_counts_that_the_junction_can_use():
-    """A body alone above the cap is refused, and the counts of the message are accepted."""
+    """A body alone above the cap is refused, and the counts of the message are accepted.
+
+    For a body alone the message would give 42 panels around the body here,
+    which a junction refuses.
+    """
     with pytest.raises(InputError, match="above the body cap of 2000 panels") as exc:
-        _analyze(n_panels=4, n_chord=6, panel_body_n_rings=44, panel_body_n_circ=60)
+        _analyze(n_panels=4, n_chord=6, panel_body_n_rings=44, panel_body_n_circ=52)
     rings, circ = (int(v) for v in re.search(r"n_rings=(\d+) and panel_body_n_circ=(\d+) gives", str(exc.value)).groups())
     assert circ % 4 == 0
     assert _analyze(n_panels=4, n_chord=6, panel_body_n_rings=rings, panel_body_n_circ=circ).totals.CL > 0.0
@@ -710,6 +729,7 @@ def test_panel_tool_solves_a_wing_on_a_body_and_counts_its_panels():
     assert sum(row["CL"] for row in answer["component_loads"]) == pytest.approx(result.totals.CL, abs=2e-6)
     solved = len(result.details["mesh"].panels)
     assert _panel_counts(aircraft, 6, 8, 0.0) == (solved, solved)
+    assert _panel_counts(aircraft, 6, 8, 2.0) == (solved, 2 * solved)
     # A surface with its own count keeps it.
     aircraft.surfaces[0].n_panels = 5
     assert _panel_counts(aircraft, 6, 8, 0.0)[1] == solved - 2 * 8
