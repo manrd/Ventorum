@@ -37,6 +37,20 @@ def config_dir(tmp_path, monkeypatch):
     prof.reset_profile_cache()
 
 
+@pytest.fixture
+def large_free_memory(monkeypatch):
+    """Report 48 GiB of available memory, so each memory cap is its tuned or built-in value.
+
+    A cap is the smaller of that value and a share of the available memory of
+    the machine (:mod:`ventorum.utils.memory`; ``tests/test_memory_caps.py``
+    tests the share). Without this fixture the caps depend on the other
+    programs that run at the time of the test.
+    """
+    from ventorum.hardware import detector
+
+    monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 48 * 2**30)
+
+
 def _profile(fingerprint, workers=1, threads=1):
     return {"schema": prof.SCHEMA_VERSION, "fingerprint": fingerprint,
             "settings": {"single": {"small": {"threads": threads}},
@@ -366,7 +380,7 @@ def test_profile_can_select_torch(config_dir, monkeypatch):
         prof.reset_profile_cache()
 
 
-def test_schema_2_profile_still_loads(config_dir):
+def test_schema_2_profile_still_loads(config_dir, large_free_memory):
     fp = get_machine_fingerprint()
     prof.save_profile({"schema": 2, "fingerprint": fp,
                        "settings": {"single": {"small": {"threads": 1}},
@@ -386,7 +400,9 @@ def test_schema_2_profile_still_loads(config_dir):
     assert _ref.chunk_budget() == _ref._DEFAULT_CHUNK_VALUES
 
 
-def test_batch_threads_come_from_the_profile(config_dir):
+def test_batch_threads_come_from_the_profile(config_dir, monkeypatch):
+    # A tuned count is never above the core count: do not depend on the cores of this machine.
+    monkeypatch.setattr(par, "cpu_cores", lambda: 8)
     fp = get_machine_fingerprint()
     prof.save_profile({"schema": prof.SCHEMA_VERSION, "fingerprint": fp,
                        "settings": {"batch_threads": {"vlm": {"small": 2}}}})
@@ -439,7 +455,7 @@ def test_gpu_thresholds_come_from_the_profile(config_dir):
         prof.reset_profile_cache()
 
 
-def test_ground_chunk_cap_comes_from_the_profile(config_dir):
+def test_ground_chunk_cap_comes_from_the_profile(config_dir, large_free_memory):
     from ventorum.ground_effect import sweep as _sweep
 
     fp = get_machine_fingerprint()
