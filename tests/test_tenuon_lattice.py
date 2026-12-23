@@ -136,6 +136,8 @@ def test_tenuon_lattice_gpu_data_counts_and_releases(tenuon_gpu):
     """The Tenuon source tables are part of the cached lattice GPU bytes and leave with gpu.release()."""
     from ventorum.geometry import lattice_cache
 
+    # Earlier tests can leave other GPU data (panel solvers, ring nodes) that release() counts too.
+    gpu.release()
     lattice_cache.clear()
     try:
         ac = _aircraft(False)
