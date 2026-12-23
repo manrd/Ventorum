@@ -692,6 +692,127 @@ def test_load_on_the_rigid_wake_closes_the_drag_balance_of_a_wing_on_a_body():
     assert gap[1] < gap[0]
 
 
+def _made_up_row(level: int, tau: float, **changes) -> dict:
+    """Return a made-up result of one case that is inside every limit of the acceptance table.
+
+    The lists over the angle of attack hold the values at 2, 4, 6 and 8 deg.
+    """
+    row = {
+        "level": level, "tau": tau, "n_panels": 100, "entries_across": 0, "jump_first": 0.02, "jump_aft": 0.005,
+        "jump_first_line": 0.002, "jump_aft_line": 0.001, "cp_min_body": [-0.5, -1.0], "cp_min_root": [-1.0, -4.0],
+        "linearity": 0.992, "linearity_joined": 0.992, "deviation": 0.002, "pnk_error": [0.01] * 4,
+        "body_share": [1.0] * 4, "near": [1.0] * 4, "near_joined": [1.0] * 4, "balance": [1.0] * 4,
+        "balance_joined": [1.0] * 4, "body_axial": [-0.2] * 4, "strip_sum": [0.0] * 4, "x_np": 3.5, "CL_alpha": 4.7,
+        "body_moment": -0.3, "edges": {"open": 0, "non_manifold": 0, "conflicts": 0}, "alone_CL": 0.0,
+    }
+    assert set(changes) <= set(row)
+    return row | changes
+
+
+def _at(angle: int, value: float, other: float = 0.0) -> list[float]:
+    """Return a list over 2, 4, 6 and 8 deg with *value* at one angle [deg] and *other* at the other ones."""
+    return [value if a == angle else other for a in (2, 4, 6, 8)]
+
+
+#: Each check of the acceptance table: its item, a change just inside its limit and a change just outside. The change
+#: is for the row of level 4, at the ratio 0.3 for the item 5b and at 1/6 for the other ones.
+_LIMITS = {
+    "operator entry across the line": ("1", {}, {"entries_across": 1}),
+    "jump at the first panel": ("2a", {"jump_first": 0.0399}, {"jump_first": 0.0401}),
+    "jump beyond one chord": ("2b", {"jump_aft": 0.0149}, {"jump_aft": 0.0151}),
+    "suction of the body": ("3", {"cp_min_body": [-0.5, -4.0]}, {"cp_min_body": [-0.5, -4.01]}),
+    "linear lift, above": ("4a", {"linearity": 0.9939}, {"linearity": 0.9941}),
+    "linear lift, below": ("4a", {"linearity": 0.9901}, {"linearity": 0.9899}),
+    "deviation from a line": ("4b", {"deviation": 0.0049}, {"deviation": 0.0051}),
+    "lift ratio at 4 deg": ("5a", {"pnk_error": _at(4, 0.0599, 0.059)}, {"pnk_error": _at(4, 0.0601, 0.059)}),
+    "lift ratio at 8 deg": ("5a", {"pnk_error": _at(8, -0.0599, -0.059)}, {"pnk_error": _at(8, -0.0601, -0.059)}),
+    "lift ratio at 0.3, 4 deg": ("5b", {"pnk_error": _at(4, 0.0999, 0.099)}, {"pnk_error": _at(4, 0.1001, 0.099)}),
+    "lift ratio at 0.3, 8 deg": ("5b", {"pnk_error": _at(8, -0.0999, -0.099)}, {"pnk_error": _at(8, -0.1001, -0.099)}),
+    "change of the ratio": ("5c", {"pnk_error": _at(8, 0.0129, 0.01)}, {"pnk_error": _at(8, 0.0131, 0.01)}),
+    "near-field drag at 4 deg": ("6a", {"near": _at(4, 0.801, 1.0)}, {"near": _at(4, 0.799, 1.0)}),
+    "near-field drag at 8 deg": ("6a", {"near": _at(8, 1.199, 1.0)}, {"near": _at(8, 1.201, 1.0)}),
+    "axial force at 4 deg": ("6b", {"body_axial": _at(4, -0.399)}, {"body_axial": _at(4, -0.401)}),
+    "axial force at 8 deg": ("6b", {"body_axial": _at(8, 0.399)}, {"body_axial": _at(8, 0.401)}),
+    "strip sum": ("6c", {"strip_sum": _at(2, 0.99e-4)}, {"strip_sum": _at(2, -1.01e-4)}),
+    "neutral point": ("7", {"x_np": 3.5099}, {"x_np": 3.4899}),
+    "sign of the body moment": ("8a", {}, {"body_moment": 0.001}),
+    "large body moment": ("8b", {"body_moment": -0.449}, {"body_moment": -0.451}),
+    "small body moment": ("8b", {"body_moment": -0.201}, {"body_moment": -0.199}),
+    "open edge": ("9", {}, {"edges": {"open": 1, "non_manifold": 0, "conflicts": 0}}),
+    "edge of three panels": ("9", {}, {"edges": {"open": 0, "non_manifold": 1, "conflicts": 0}}),
+    "orientation conflict": ("9", {}, {"edges": {"open": 0, "non_manifold": 0, "conflicts": 1}}),
+    "lift of the body alone": ("10", {"alone_CL": -0.99e-4}, {"alone_CL": -1.0e-4}),
+}
+
+
+def _made_up_rows(item: str, change: dict) -> list[dict]:
+    """Return rows of two levels at the ratios 1/6 and 0.3 with a change in one row of level 4."""
+    changed = 0.3 if item == "5b" else 1.0 / 6.0
+    return [_made_up_row(level, tau, **(change if (level, tau) == (4, changed) else {}))
+            for level in (4, 6) for tau in (1.0 / 6.0, 0.3)]
+
+
+@pytest.mark.parametrize("case", list(_LIMITS))
+def test_each_check_of_the_acceptance_table_fails_outside_its_limit(case, tmp_path, capsys, monkeypatch):
+    """A value just inside the limit passes, and one just outside fails this check, the table and the exit code.
+
+    The rows are made up, and the script reads them from its data file: no
+    solve runs. A positive body moment is also outside the range of the
+    check 8b.
+    """
+    import json
+
+    from validation import panel3d_wing_body as script
+
+    def no_solve(*args, **kwargs):
+        raise AssertionError("The rows of the data file need no solve.")
+
+    monkeypatch.setattr(script, "measure", no_solve)
+    item, inside, outside = _LIMITS[case]
+    for change, failed in ((inside, set()), (outside, {"8a", "8b"} if item == "8a" else {item})):
+        rows = _made_up_rows(item, change)
+        checks = script.acceptance(rows)
+        assert {c["item"] for c in checks if c["ok"] is not True} == failed
+        file = tmp_path / f"rows{len(failed)}.json"
+        file.write_text(json.dumps(rows))
+        code = script.main(["--levels", "4", "6", "--taus", "1/6", "0.3", "--data", str(file)])
+        lines = [line for line in capsys.readouterr().out.splitlines() if line.endswith("| FAIL |")]
+        assert code == int(bool(failed))
+        assert {line.split("|")[1].strip() for line in lines} == failed
+
+
+def test_acceptance_table_has_every_check_and_uses_the_levels_of_each_check():
+    """The table has 17 checks. The jump of the doublets counts from level 4, the loads from level 3."""
+    from validation import panel3d_wing_body as script
+
+    checks = script.acceptance(_made_up_rows("1", {}))
+    assert [c["item"] for c in checks] == ["1", "2a", "2b", "3", "4a", "4b", "5a", "5b", "5c", "6a", "6b", "6c", "7",
+                                           "8a", "8b", "9", "10"]
+    assert {item for item, _, _ in _LIMITS.values()} == {c["item"] for c in checks}
+    wide = {"jump_first": 0.05, "jump_aft": 0.02}
+    rows = [*_made_up_rows("1", {}), _made_up_row(3, 1.0 / 6.0, **wide)]
+    assert all(c["ok"] for c in script.acceptance(rows))
+    rows = [*_made_up_rows("1", {}), _made_up_row(3, 1.0 / 6.0, near=_at(4, 1.3, 1.0))]
+    assert [c["item"] for c in script.acceptance(rows) if not c["ok"]] == ["6a"]
+
+
+def test_root_strip_table_marks_a_value_above_its_limit(monkeypatch):
+    """The table of the root strip marks each excess, and the jump only from level 4 and at the default counts."""
+    from validation import panel3d_wing_body as script
+
+    def made_up(mesh, tau, *, shape, spacing):
+        row = _made_up_row(mesh, tau, jump_aft=0.0151, near=_at(8, 0.79, 1.0))
+        return row | {"shape": shape.name, "spacing": spacing or "automatic", "root_strip": 0.05,
+                      "root_strip_ratio": 0.5}
+
+    monkeypatch.setattr(script, "measure", made_up)
+    text, rows = script.root_strip_table(meshes=(3, 4, script.DEFAULT), taus=("0.2",), spacings=(None,))
+    lines = [line for line in text.splitlines() if " wing | 0.2 |" in line]
+    assert len(rows) == len(lines) == 6
+    assert [line.count("(over)") for line in lines] == [1, 2, 2] * 2
+    assert "| 50.0 | 0.500 | 2.00 / 1.51 (over) | 0.000 / -0.210 (over) |" in lines[1]
+
+
 def test_checks_of_a_coarse_level_are_not_measured():
     """A coarse level enters only the checks that hold at each level; the other checks have no data."""
     from validation import panel3d_wing_body as script
