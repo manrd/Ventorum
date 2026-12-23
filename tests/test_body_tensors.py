@@ -346,6 +346,84 @@ def test_front_face_gpu(settings, h, backend, precision, tol):
         _close(a.moment, b.moment, 1e-12)
 
 
+def _fin_case(method, h=None):
+    """Return a wing, a body and two canted fins with their roots in the body beside its axis."""
+    ac, fc, st = _case(method)
+    fin = vt.LiftingSurface(name="Fin", semi_span=1.1, dihedral=np.radians(70.), is_symmetric=False,
+                            position=np.array([4.2, 0.15, 0.]),
+                            sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=vt.LinearAirfoil(Cd0=0.01, Cm0=-0.02))
+                                      for y in (0, 1)])
+    ac.surfaces = [ac.surfaces[0], fin, fin.mirrored()]
+    ac.bodies = [SlenderBody([-3, -1, 5, 7], [0, 0.8, 0.7, 0.2], [0, 0.7, 0.6, 0.2])]
+    return ac, *((fc, st) if h is None else (replace(fc, h=h), replace(st, wake_alignment="freestream")))
+
+
+@pytest.mark.parametrize("h", [None, 2.5])
+def test_force_of_fins_matches_the_host(h):
+    """The tensor form of the ground images gives the force of the fins beside the body axis, as the CPU model."""
+    torch = pytest.importorskip("torch")
+    from ventorum.aero.system import freestream_direction, ground_plane_from_condition, rotation_vector
+    from ventorum.gpu.bodies import BodyFlow
+
+    ac, fc, st = _fin_case("vlm", h)
+    ac.compute_reference_values()
+    lattice, ref_point = make_solver("vlm").build(ac, st, fc), ac.moment_reference()
+    model = lattice.geom_cache["body_model"].for_ground(
+        None if h is None else ground_plane_from_condition(lattice, fc, ref_point))
+    outer, = model.field.outer
+    np.testing.assert_array_equal(outer.upright, [False, True, True])
+    assert not outer.clears.any() and np.count_nonzero(outer.lift) > 0
+    gamma = np.random.default_rng(7).normal(size=lattice.n_panels)
+    expected, = model.induced_loads(gamma, fc, ac.S_ref, ac.c_ref, ref_point)
+    lift = np.array([-np.sin(fc.alpha), 0.0, np.cos(fc.alpha)])
+    flow = BodyFlow(model, torch.tensor(freestream_direction(fc.alpha, fc.beta))[None],
+                    torch.tensor([fc.V_inf], dtype=torch.float64), torch.tensor(rotation_vector(fc))[None],
+                    torch.tensor(ref_point))
+    force, moment = flow.induced_loads(torch.tensor(gamma)[None], torch.tensor([fc.rho], dtype=torch.float64),
+                                       torch.tensor(lift)[None])
+    assert flow.has_force and expected.CL != 0.0
+    assert float(force[0, 0]) == pytest.approx(expected.force @ lift, rel=1e-11)
+    assert float(moment[0, 0]) == pytest.approx(expected.moment[1], rel=1e-11)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("h", [None, 2.5])
+def test_gradients_with_fins_beside_the_axis(settings, h):
+    """The flight inputs include the force of the fins. The nodes refuse the lift, because the force is a part of it."""
+    pytest.importorskip("torch")
+    ac, fc, st = _fin_case("vlm", h)
+    wrt = ("alpha", "beta", "q") if h is None else ("alpha", "beta", "h", "q")
+    check = vt.check_gradients(ac, fc, st, outputs=("CL", "Cm"), wrt=wrt, rtol=1e-6)
+    assert check["pass"], check["reasons"]
+    assert all(check["groups"][key]["compared"] == 2 for key in wrt), check["groups"]
+    with pytest.raises(vt.GradientScopeError, match="'CL', 'Cm'"):
+        vt.gradients(ac, fc, st, outputs=("CL", "CDi", "Cm"), wrt=("nodes",))
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("precision, tol", [("float64", 1e-12), ("float32", 1e-5)])
+@pytest.mark.parametrize("h", [None, 2.5])
+def test_fins_beside_the_axis_gpu(settings, h, backend, precision, tol):
+    """The GPU pipelines give the force of the fins on the body in the totals, as the CPU."""
+    if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
+        pytest.skip("This CUDA backend is unavailable.")
+    ac, fc, st = _fin_case("vlm", h)
+    gpu.set_kernel_backend(backend)
+    gpu.set_precision(precision)
+    gpu.set_device("cpu")
+    expected = vt.analyze(ac, fc, st)
+    gpu.set_device("gpu")
+    actual = vt.analyze(ac, fc, st)
+    assert actual.details["device"] == "gpu" and actual.details["precision"] == precision
+    assert expected.details["body_induced_loads"][0].CL != 0.0
+    _close_totals(actual.totals, expected.totals, precision, tol)
+    _close_induced(actual, expected, tol)
+    for key in ("force_total_body", "moment_total_geometry_axes"):
+        _close(actual.details["loads"].extras[key], expected.details["loads"].extras[key], tol)
+
+
 @pytest.mark.parametrize("ground", [False, True])
 def test_induced_loads_match_the_host(ground):
     """The tensor form of the load in the field of the surfaces matches the CPU model.
@@ -379,7 +457,7 @@ def test_induced_loads_match_the_host(ground):
                         torch.tensor(ref_point), planes=planes)
         force, moment = flow.induced_loads(torch.tensor(gamma)[None], torch.tensor([fc.rho], dtype=torch.float64),
                                            torch.tensor(lift, dtype=torch.float64)[None])
-        assert flow.has_clear_surface
+        assert flow.has_force
         for k, load in enumerate(expected):
             assert load.CL != 0.0 and load.Cm != 0.0
             assert float(force[0, k]) == pytest.approx(load.force @ lift, rel=1e-11)

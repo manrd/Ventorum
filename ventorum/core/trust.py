@@ -2569,7 +2569,7 @@ _BODY_FIELD_NOTE = (
     "the closed junction for bodies of fineness 4.4 to 13, a wing aspect ratio of 4 to 12, a body radius of 0.1 to "
     "0.3 semi-spans and a wing height up to 0.7 body radii. The error of the pitching moment slope can be 0.05 per "
     "rad or 25 %, whichever is larger. "
-    "The lift of a body that a surface crosses stays the carry-over lift of the lattice."
+    "The lift of a body that a wing crosses stays the carry-over lift of the lattice."
 )
 
 #: Trust note of a lattice result with a surface that clears a slender body [-].
@@ -2601,7 +2601,8 @@ def _body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = Fal
         or a separation station) and ``clears`` (a surface clears the body)
         as bool; ``clearance`` [m] above the ground or None; and
         ``junctions``, one mapping per surface that crosses the body:
-        ``surface`` (name), ``main`` (True for the main wing),
+        ``surface`` (name), ``main`` (True for the main wing), ``upright``
+        (True for a vertical surface beside the body axis),
         ``aspect`` (aspect ratio), ``radius`` and ``height`` [-], ``chord``
         [m], ``nose`` and ``tail`` (lengths from the middle of the chord
         [m]), ``ahead`` (part of the body length ahead of the quarter chord
@@ -2629,10 +2630,13 @@ def _body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = Fal
         for junction in body["junctions"]:
             surface = f"'{junction['surface']}'"
             low, high = limits["aspect"]
-            if not low * (1.0 - 1e-9) <= junction["aspect"] <= high * (1.0 + 1e-9):
+            if junction["upright"]:
+                # The ranges are those of a wing. The comparison has no vertical surface.
+                items.append(f"the vertical surface {surface} beside the body axis")
+            elif not low * (1.0 - 1e-9) <= junction["aspect"] <= high * (1.0 + 1e-9):
                 items.append(f"aspect ratio {junction['aspect']:.3g} at {surface} (checked {low:g} to {high:g})")
             for key, label in (("radius", "body radius / semi-span"), ("height", "height / body radius")):
-                if junction[key] > limits[key] * (1.0 + 1e-9):
+                if junction[key] > limits[key] * (1.0 + 1e-9) and not junction["upright"]:
                     items.append(f"{label} {junction[key]:.3g} at {surface} (checked up to {limits[key]:g})")
             if junction["partial"]:
                 items.append(f"an end of the body inside the chord of {surface}")

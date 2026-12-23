@@ -441,6 +441,31 @@ outer panels of a gull wing on the body changes from up (a wing beside the
 body) to down (a wing above the body). A fin in the plane of the body axis
 gives no upwash on the axis, so it adds no load.
 
+#### Fins beside the body axis
+
+Twin fins with their roots in the body carry circulation because of their
+cant, or because of the tail plane that they hold. The covered parts of their
+vortices go around the body on its skin, from one fin to the other. So the
+body between the fins has lift. The covered strips of the fins are beside
+this part and do not span it. Thus the lattice adds the force and the moment
+of the model minus those of the covered strips, with $K=1$:
+
+$$
+\Delta F=F-L_c,\qquad \Delta M(x_P)=M(x_P)-M_c(x_P).
+$$
+
+$L_c$ is the lift of the covered strips. It is zero for a fin without cant.
+This rule applies to each vertical surface with all of its covered strips on
+one side of the body axis. The covered strips of a V-tail with its root on
+the axis meet there and span the body, so a V-tail keeps the couple of a wing
+at each inclination.
+
+The comparison below has no vertical surface, and a trust note names each fin
+beside the axis. Two surfaces with separate roots in the body and an
+inclination below 60 deg are a wing with a gap. The lattice has no lift in
+the gap, and the body does not get the missing force. So the load of such
+surfaces has a step at 60 deg.
+
 #### Ground effect and lateral flow
 
 With a ground plane, the upwash contains the field of the images of all

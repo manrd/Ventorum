@@ -2336,12 +2336,12 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         tot[:, [0, 8, 5, 6, 7]] += coefficients.sum(1)
         tot[:, 12:15] += force.sum(1)
         tot[:, 15:18] += moment.sum(1)
-        # The load of the bodies in the field of the surfaces. Without a clear
-        # surface it is a pitching moment only.
+        # The load of the bodies in the field of the surfaces. For a wing that
+        # crosses the body it is a pitching moment only.
         induced, pitch = body_flow.induced_loads(G, rho, lift)
         tot[:, 6] += (pitch / (scale * c_ref)).sum(1)
         tot[:, 16] += pitch.sum(1)
-        if body_flow.has_clear_surface:
+        if body_flow.has_force:
             tot[:, 0] += (induced / scale).sum(1)
             tot[:, 12:15] += induced.sum(1)[:, None] * lift
         extra = {**(extra or {}), "body_loads": torch.cat((force, moment, coefficients), dim=-1),

@@ -26,7 +26,10 @@ force of the body. So the surface adds only the couple ``K M(P) - M_c(P)``:
 at the body side, and ``K`` is the factor K_W(B) of J. R. Spreiter (NACA
 Report 962) and W. C. Pitts, J. N. Nielsen and G. E. Kaattari (NACA Report
 1307). A surface that clears the body has no covered strips. It adds the
-force and the moment of the two integrals with ``K = 1``.
+force and the moment of the two integrals with ``K = 1``. The covered strips
+of a vertical surface beside the body axis, such as one of two fins, do not
+span the body. This surface adds the force and the moment with ``K = 1``
+minus those of its covered strips.
 
 Every term is linear in the circulation. Thus one row of coefficients per
 body gives the load of each case. The functions here have no side effects,
@@ -414,8 +417,16 @@ class OuterVortices:
         True for a panel without a covered part, shape (n,).
     clears : numpy.ndarray
         True for a panel of a surface that clears the body, shape (n,).
+    pushes : numpy.ndarray
+        True for a panel of a surface that gives the body a force: it clears
+        the body, or it is an upright surface. Shape (n,).
     gain, station : numpy.ndarray
-        K [-] and x_P [m] of each part.
+        K [-] and x_P [m] of each part. An upright surface has K = 1 and the
+        origin as its station.
+    lift : numpy.ndarray
+        Lateral width [m] of the covered part of each panel of an upright
+        surface, shape (n,): its lift per unit density, speed and
+        circulation. It is zero for all other panels.
     carried : numpy.ndarray
         Moment of the covered lift about P per unit circulation [m^2], shape (n,).
     junction : numpy.ndarray
@@ -427,6 +438,9 @@ class OuterVortices:
     carries : numpy.ndarray
         True for a surface that crosses the body and is not vertical. Its
         covered strips carry the lift of the body. Shape (n_surfaces,).
+    upright : numpy.ndarray
+        True for a vertical surface that crosses the body beside its axis.
+        Its covered strips do not span the body. Shape (n_surfaces,).
     central : numpy.ndarray
         True for a surface in the plane of the body axis, such as a fin. It
         gives no load. Shape (n_surfaces,).
@@ -447,12 +461,15 @@ class OuterVortices:
     right: np.ndarray
     whole: np.ndarray
     clears: np.ndarray
+    pushes: np.ndarray
     gain: np.ndarray
     station: np.ndarray
+    lift: np.ndarray
     carried: np.ndarray
     junction: np.ndarray
     partial: np.ndarray
     carries: np.ndarray
+    upright: np.ndarray
     central: np.ndarray
 
 
@@ -491,7 +508,7 @@ class InducedRows:
     With the circulation ``G`` [m^2/s] of the panels, the normal force is
     ``rho V (force @ G)`` [N] and the moment about the local origin of the
     body is ``rho V (moment @ G)`` [N m], nose up. ``force`` is zero for each
-    panel of a surface that crosses the body: its moment is a pure couple.
+    panel of a wing that crosses the body: its moment is a pure couple.
 
     Attributes
     ----------
@@ -590,7 +607,10 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
     the part that crosses the body. A vertical surface is an exception: the
     covered strips of a fin or a pylon have no lateral width, so they do not
     carry the lift of the body. The tail plane or the wing that it holds
-    clears the body.
+    clears the body. If a vertical surface is beside the body axis, it also
+    gives the body the force that its covered strips do not carry. A steep
+    V-tail with its root on the axis does not: its covered strips meet there
+    and span the body, as those of a wing.
 
     Parameters
     ----------
@@ -634,6 +654,15 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
     width, rise = (np.array([np.abs(np.diff(h)).sum() for h in side]) for side in (lateral, upward))
     vertical = rise >= math.tan(math.radians(_VERTICAL_DEG)) * (1.0 - 1e-9) * width
     carries = crosses & ~vertical
+    # The ends of the covered parts of the bound vortices. All of them are on one side of the axis for an upright surface.
+    whole = cut[:, 0] > cut[:, 1]
+    covered = np.flatnonzero(~whole)
+    ends = a[covered, None] + cut[covered, :, None] * (b - a)[covered, None]
+    reach = _lateral(body, up, ends)[0]
+    low, high = np.full(n_surfaces, np.inf), np.full(n_surfaces, -np.inf)
+    np.minimum.at(low, surface[covered], np.min(reach, axis=1))
+    np.maximum.at(high, surface[covered], np.max(reach, axis=1))
+    upright = crosses & vertical & ~central & (np.maximum(low, -high) > _CENTRAL * body.length)
     # Length [m] and area [m^2] of each surface along its quarter-chord line. The small term keeps their ratio finite.
     steps = [np.hypot(np.diff(h), np.diff(v)) + 1e-12 * body.length for h, v in zip(lateral, upward)]
     size = np.array([[step.sum(), 0.5 * step @ (c[1:] + c[:-1])] for step, c in zip(steps, vortices.chord)])
@@ -641,7 +670,8 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
         one = group == group[k]
         length, area = size[one & (vertical == vertical[k])].sum(axis=0)
         junction[k] = _junction(body, up, lines[k], vortices.chord[k], part, np.max(extent[one], axis=0), area / length)
-        gains[k], stations[k] = junction[k, :, 0], junction[k, :, 1]
+        if not upright[k]:
+            gains[k], stations[k] = junction[k, :, 0], junction[k, :, 1]
     joined = ~crosses & np.isin(group, group[carries])
     for k in np.flatnonzero(joined):
         members = np.flatnonzero(carries & (group == group[k]))
@@ -649,14 +679,12 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
         gains[k], stations[k] = gains[main], stations[main]
     clears = ~(crosses | joined | central)
 
-    whole = cut[:, 0] > cut[:, 1]
-    covered = np.flatnonzero(~whole)
-    ends = a[covered, None] + cut[covered, :, None] * (b - a)[covered, None]
-    carried = np.zeros(n)
+    lift, carried = np.zeros(n), np.zeros(n)
+    lift[covered] = np.where(upright[surface[covered]], reach[:, 1] - reach[:, 0], 0.0)
     carried[covered] = _carried_moment(body, up, ends[:, 0], ends[:, 1], stations[surface[covered]])
     # A surface with no part outside the body has no body side: no load.
     outside = np.bincount(surface, whole | (cut[:, 0] > 0.0) | (cut[:, 1] < 1.0), n_surfaces) > 0
-    gains[~outside], carried[~outside[surface]] = 0.0, 0.0
+    gains[~outside], lift[~outside[surface]], carried[~outside[surface]] = 0.0, 0.0, 0.0
 
     to_left, to_right = cut[covered, 0] > 0.0, cut[covered, 1] < 1.0
     left, right = covered[to_left], covered[to_right]
@@ -678,10 +706,11 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
         end=np.concatenate((stop, b[right], a, b_node, aft[1][bent])),
         wake=(vortices.wake - origin) @ axes, bent=bent, chain=vortices.chain, strip=vortices.strip,
         skin=skin, left=left, right=right, whole=whole, clears=clears[surface],
+        pushes=(clears | upright & outside)[surface],
         gain=np.concatenate((gains[surface, side], gains[surface[right], _RIGHT])),
-        station=np.concatenate((stations[surface, side], stations[surface[right], _RIGHT])), carried=carried,
+        station=np.concatenate((stations[surface, side], stations[surface[right], _RIGHT])), lift=lift, carried=carried,
         junction=junction, partial=crosses & free.reshape(n_surfaces, rows).any(axis=1),
-        carries=carries, central=central,
+        carries=carries, upright=upright, central=central,
     )
 
 
@@ -888,7 +917,9 @@ def _finish(outer: OuterVortices, force: np.ndarray, moment: np.ndarray) -> Indu
     n = len(outer.whole)
     couple = outer.gain * (moment + outer.station * force)
     couple[outer.right] += couple[n:]
-    return InducedRows(np.where(outer.clears, force[:n], 0.0), np.where(outer.clears, moment[:n], couple[:n]))
+    force = force.copy()
+    force[outer.right] += force[n:]
+    return InducedRows(np.where(outer.pushes, force[:n], 0.0), np.where(outer.clears, moment[:n], couple[:n]))
 
 
 def direct_rows(outer: OuterVortices) -> InducedRows:
@@ -896,7 +927,8 @@ def direct_rows(outer: OuterVortices) -> InducedRows:
 
     The wake rays run along the body axis, so the rows do not depend on the
     flight condition. A surface that crosses the body gives ``K M(P) -
-    M_c(P)``. A surface that clears it gives the force and the moment.
+    M_c(P)``. A surface that clears it gives the force and the moment. An
+    upright surface gives both minus those of its covered strips.
     """
     sums = _part_sums(outer, outer.points, outer.up, np.array([1.0, 0.0, 0.0]), core=True) * [-1.0, 1.0]
     if len(outer.skin):
@@ -904,7 +936,7 @@ def direct_rows(outer: OuterVortices) -> InducedRows:
         part = np.concatenate((outer.left, len(outer.whole) + np.arange(len(outer.right))))
         sums[part] += _through_face(outer, load + (wash @ outer.weights) * [-1.0, 1.0])
     rows = _finish(outer, sums[:, 0], sums[:, 1])
-    return InducedRows(rows.force, rows.moment - outer.carried)
+    return InducedRows(rows.force - outer.lift, rows.moment - outer.carried)
 
 
 def straight_closure(outer: OuterVortices) -> tuple[np.ndarray, np.ndarray]:
