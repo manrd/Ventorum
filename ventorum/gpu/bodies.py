@@ -18,6 +18,7 @@ of these coefficients here, because the ground plane is then an input.
 from __future__ import annotations
 
 import math
+import threading
 
 import numpy as np
 import torch
@@ -27,6 +28,28 @@ from ventorum.bodies.aerodynamics import _mass_difference
 from ventorum.bodies.induced import OuterVortices, pitch_plane, straight_closure
 from ventorum.bodies.lattice import _quadrature
 from ventorum.gpu.kernels_torch import BLOCK_BYTES, PAIR_BYTES, pair_budget
+
+# Tenuon line-singularity calls since the last reset, per thread: a solve runs
+# its body kernels in its own thread, so the marks of GPU solves in parallel
+# threads do not mix.
+_run_state = threading.local()
+
+
+def _note_tenuon_line_run() -> None:
+    """Record that one CUDA line-singularity call of this thread ran on the Tenuon operator."""
+    _run_state.count = int(getattr(_run_state, "count", 0)) + 1
+
+
+def consume_tenuon_line_run() -> bool:
+    """Return True when a Tenuon line-singularity call ran in this thread since the reset, and reset the mark."""
+    used = int(getattr(_run_state, "count", 0)) > 0
+    _run_state.count = 0
+    return used
+
+
+def reset_tenuon_line_run() -> None:
+    """Forget the Tenuon line-singularity marks of earlier GPU solves in this thread."""
+    _run_state.count = 0
 
 
 def _added_area(body, x):
@@ -51,7 +74,11 @@ def _exterior(body, local, centres):
 
 
 def _tenuon_line_ready(targets, points, sources, doublets) -> bool:
-    """Return True when the CUDA Tenuon line-singularity operator serves these tensors."""
+    """Return True when the CUDA Tenuon line-singularity operator serves these tensors.
+
+    The path needs CUDA float64 tensors and a manual Tenuon selection of the
+    GPU kernel backend. A tuned Tenuon choice does not switch the body path.
+    """
     if points.shape[0] == 0 or targets.shape[-2] == 0 or len(sources) == 0:
         return False
     for tensor in (targets, points, sources, doublets):
@@ -61,7 +88,7 @@ def _tenuon_line_ready(targets, points, sources, doublets) -> bool:
             return False
     from ventorum.gpu import tenuon_support
 
-    return tenuon_support.tenuon_selected()
+    return tenuon_support.tenuon_manual_selected()
 
 
 def _line_velocity(targets, points, sources, doublets):
@@ -70,8 +97,9 @@ def _line_velocity(targets, points, sources, doublets):
     The weighted sources [m^3/s] and doublets [m^4/s] act in body
     coordinates. *targets* is (m, 3), shared by the cases, or (cases, m, 3),
     one set per case (the ground image). Limit the number of simultaneous
-    target-source pairs. With CUDA float64 tensors and the GPU kernel
-    backend Tenuon, one Tenuon call per case runs the operator in float64.
+    target-source pairs. With CUDA float64 tensors and a manual Tenuon
+    selection of the GPU kernel backend, one Tenuon call per case runs the
+    operator in float64.
     """
     if _tenuon_line_ready(targets, points, sources, doublets):
         from tenuon import ops
@@ -84,6 +112,7 @@ def _line_velocity(targets, points, sources, doublets):
             tg = targets[k] if batched else targets
             parts.append(ops.laplace_line_singularity_eval(
                 tg.contiguous(), points_c, sources[k].contiguous(), doublets[k].contiguous(), stream=stream))
+        _note_tenuon_line_run()
         return torch.stack(parts, dim=0)
     cases = len(sources)
     batched = targets.dim() == 3

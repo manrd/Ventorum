@@ -82,7 +82,12 @@ If the system and wake exceed the available device memory, automatic
 selection uses the CPU and records the reason. An explicit GPU request
 raises `MemoryError` in this case. Use a coarser mesh or fewer steps.
 
-Use `ventorum.gpu.set_precision` to select the LU precision. With float32
+Use `ventorum.gpu.set_precision` to select the LU precision. After a manual
+selection of the Tenuon GPU kernels (see [Run solves on the GPU](how_to_gpu)),
+Tenuon `DenseLU` factorizes the systems of the march. In float64 it uses the
+mixed-precision mode for systems of 256 rows or more: a float32 factor with
+iterative refinement in float64. The note on the device of the march names
+this solver and gives its largest number of refinement steps. With float32
 factors, the solver corrects the solution with float64 residuals before
 it computes the pressure. A residual above the tested limit reduces the
 maximum trust rating. See the [CUDA panel march](../theory/ventorum_3dp.md#cuda-panel-march).

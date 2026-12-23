@@ -134,6 +134,10 @@ Change in local lift at the right tail tip strip = -0.6633 N/m.
 ```
 <!-- wing-body-example:end -->
 
+<!-- tenuon-mixed-solve:start -->
+On the half mesh of a tapered NACA 0012 wing with 396 unknowns (alpha 4 deg, V_inf = 30 m/s), the float64 mixed solve on the GPU and the CPU numpy reference differ in CL, CDi and Cm by less than 1e-12 relative in free air and by less than 1e-11 relative in ground effect at h = 0.5 m, with at most 2 refinement steps (measured with `validation/panel3d_tenuon_solve.py`; the exact values depend on the GPU).
+<!-- tenuon-mixed-solve:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

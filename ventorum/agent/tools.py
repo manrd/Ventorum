@@ -5909,7 +5909,9 @@ def machine_capabilities() -> dict[str, Any]:
     ``"valid"``, ``"other machine"``, ``"old schema"`` or ``"disabled"``.
     The profile status describes the loaded state. The advice identifies a
     newer file. The hardware scan can find a GPU that the pipelines cannot
-    use. See ``gpu_pipeline.available`` and ``gpu_pipeline.reason``.
+    use. See ``gpu_pipeline.available`` and ``gpu_pipeline.reason``. The key
+    ``gpu_pipeline.kernels_reason`` is there only when the selected GPU
+    kernels cannot run: GPU solves are then refused.
 
     Returns
     -------
@@ -5940,6 +5942,8 @@ def machine_capabilities() -> dict[str, Any]:
     profile, advice = _profile_status(hw.fingerprint)
     gpu_txt = hw.gpu_name if hw.gpu_available else "no GPU"
     pipeline_txt = "available"
+    if gpu_pipeline.get("kernels_reason"):
+        pipeline_txt = f"refuses GPU solves with the selected kernels. {gpu_pipeline['kernels_reason']}"
     if not gpu_pipeline["available"]:
         pipeline_txt = f"unavailable. {gpu_pipeline['reason']}"
         if hw.gpu_available:

@@ -240,6 +240,17 @@ a minor version can change a public interface.
 
 ### Added
 
+- The adjoint gradients of the V1 viscous coupling (`gradients` with
+  `coupling="v1"`) also cover a vortex lattice with fixed control points
+  (`VLMSettings(fixed_control_points=True)`), for each section lift slope.
+  Their reference copy has the matrix of the coupling on the CPU and on the
+  GPU: the fixed control points without the section slope rows of the
+  inviscid solve. Each V1 gradient call checks that the production state,
+  and its response to one equal correction of all strips, solve the lattice
+  system of this copy (componentwise backward error). Above 1e-6 for a
+  float64 production solve, or 2e-5 for a float32 one, the call raises
+  `GradientScopeError`. The notes of the result give the two values.
+  `validation/v1_backward_error.py` measures them.
 - 3D panel body trust rules, body mesh counts and a small wing-body gap note.
   `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
   set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
@@ -280,6 +291,38 @@ a minor version can change a public interface.
   sharp edge). A wing-body gap below the measured small-gap threshold gets a
   trust note that the result depends on the mesh at this gap and that the body
   component loads change most, without a penalty.
+- Optional kernels of the Tenuon library for the CPU and the GPU (extra
+  `tenuon`, experimental): lattice, vortex-ring, adjoint (VJP), 2D panel, 3D
+  panel and body kernels, and the dense LU on the GPU. Tenuon is never a
+  default. A manual selection (`set_kernel_backend("tenuon")`,
+  `ventorum.gpu.set_kernel_backend("tenuon")` or the environment variables
+  `VENTORUM_KERNEL` and `VENTORUM_GPU_KERNELS`) and a choice of the tuner
+  both need a passed parity check against the numpy reference kernels on the
+  machine. The tuner can choose Tenuon for the lattice kernels, the VJP
+  kernels and the CPU kernels of the 3D panel solver; on the GPU only at
+  float64, where its lattice and VJP kernels run. The GPU 3D panel path, the
+  2D panel kernels and the body kernels use Tenuon only after a manual
+  selection. A manual selection that cannot run refuses the GPU solves with
+  the reason; `gpu.info()` and the machine tool of the agents then give it in
+  the key `kernels_reason`. Without Tenuon, or with Tenuon not selected, no
+  result changes.
+- The dispatch records name Tenuon where it ran. In a GPU lattice solve,
+  `dense_solve` is `"tenuon"` when Tenuon `DenseLU` solved a system (the
+  Newton steps of the nonlinear lifting line and large float32 systems). In
+  a GPU 3D panel solve, `kernel_backend` is `"tenuon"`, and `solve` is
+  `"tenuon"` or, for float64 systems of 256 rows or more, `"tenuon_mixed"`: a
+  float32 factor with refinement in float64, with the keys
+  `refinement_steps` and `refinement_fallback`. The device note of a GPU
+  panel time march names the Tenuon dense solver. `bodies` is `"tenuon"` when
+  the Tenuon body kernel ran. `GradientResult.partials` names the kernels
+  that computed the partials: a float32 GPU gradient with a Tenuon choice
+  runs the Warp or PyTorch kernels, and a note gives the reason.
+- `Panel2DResult` has a new optional `details` dict field (empty by default).
+  The 2D panel inviscid and viscous results record
+  `details["dispatch"] = {"backend": "tenuon"}` only when numbers of the
+  result come from a 2D panel Tenuon kernel, also when the solve took a
+  matrix from the cache that a Tenuon kernel assembled earlier; other
+  results have no `dispatch` entry. The other result fields do not change.
 - `SolverSettings.nonlinear_low_memory` (default False) is an explicit
   opt-in for the nonlinear lifting line on the CPU: the single solve, the
   sweep, the batch, the chunked sweep and the CPU fallback of the GPU
@@ -623,6 +666,61 @@ a minor version can change a public interface.
   gives a higher score or narrower uncertainty bands than a lower flag on the
   same strips, also with reverse flow at the trailing edge. A blend of two
   polars keeps the flagged intervals of its inputs and does not widen them.
+- The machine profile has schema 5; profiles of schema 2, 3 and 4 still
+  load. The tuner times the GPU kernel backends separately for float32 and
+  float64 and stores one choice per precision in
+  `settings.gpu.kernels.<precision>`. It does the same for the GPU kernels
+  of the adjoint gradients (VJP) in
+  `settings.grad_vjp.<size class>.gpu.<precision>`. One name of an older
+  profile applies to both precisions (`tenuon` to float64 only).
+- Every float64 case of the GPU Tenuon parity check has the tolerance 1e-12
+  (it was 1e-11), and the check covers every Tenuon operator of the GPU
+  paths. The GPU check suite has version 2, so a GPU parity record of
+  version 1 is stale.
+- Without an active machine profile, the CPU and GPU Tenuon parity records
+  are stored in `tenuon_parity.json` in the Ventorum configuration folder
+  instead of memory only or a new minimal machine profile. A missing
+  configuration folder is created for this file only (never a machine
+  profile); a folder that cannot be created or refuses new files gives one
+  warning and keeps the record in memory. A failed check is
+  saved and reused until `ventorum-tune` runs again or the file is deleted;
+  the tuner always measures again and replaces the record. A tuner run that
+  saves the profile also removes the file entries that it measured again,
+  so an older file record does not apply again when the profile is ignored
+  or deleted. Results do not change.
+- Every CPU and GPU Tenuon parity record (in the machine profile and in
+  `tenuon_parity.json`) now holds the Ventorum version and the version
+  number of its parity check suite (`CHECK_SUITE_VERSION` in
+  `ventorum.utils.tenuon_parity` and in `ventorum.gpu.tenuon_parity`; it is
+  raised when a check changes). A Ventorum update or a changed check suite
+  makes saved ok and failed records stale, and records without these keys
+  (from an older Ventorum) are stale too: the next Tenuon selection runs
+  the parity check again, and a tuned `tenuon` entry needs a new
+  `ventorum-tune` run or one manual Tenuon selection that passes the check.
+  Results do not change.
+- With `VENTORUM_DISABLE_AUTOTUNE=1`, a manual GPU Tenuon selection no
+  longer reads the GPU parity record of an existing machine profile file.
+  As for the CPU record and as the environment variable page says, the
+  profile is ignored: the GPU record comes from and goes to
+  `tenuon_parity.json`. The first GPU selection with autotuning disabled
+  thus runs the GPU parity check once (about 10 s) when the file has no
+  matching record.
+- The Tenuon parity records also hold the date of the check (UTC, key
+  `date`). A refusal from a saved failed record now gives this date, says
+  that no new check ran, names the place of the record (the file, the
+  machine profile or the memory of the process) and tells how to check
+  again.
+- The matrix caches of the 2D panel solver and of the viscous coupling now
+  use the kernel backend that computed an entry as a key. Before, a solve
+  with the default kernels after a Tenuon solve of the same section in the
+  same process could take the Tenuon matrix. It now gives the default
+  numbers bit for bit, and a repeated Tenuon solve gives the numbers of a
+  new Tenuon computation. Default results without a Tenuon selection in the
+  process do not change.
+- With the CPU Tenuon kernels selected, a viscous 2D solve in ground effect
+  changes at round-off: the coupling now assembles its matrix with the
+  Tenuon kernels. Before, it took from the cache the matrix that the
+  zero-lift probe had assembled with the default kernels.
 - The 2D coupled Newton solve in float32 (the PyTorch batch on the CPU
   or on CUDA, and a float32 caller of `newton_solve`) now stops at a
   tolerance floor: its tolerance is at least `FLOAT32_TOL_FLOOR` (2e-6,
@@ -829,6 +927,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The V1 viscous coupling of a vortex lattice with fixed control points no
+  longer refuses a wing airfoil table with a falling lift curve. The
+  coupling takes the lift law from the section polar, not from the section
+  lift slope of the wing airfoil. The loads still computed the section slope
+  rows of the inviscid solve, which need a positive slope, and did not use
+  them. The change applies to the solve on the CPU and on the GPU, to the
+  hinge moments of its result and to its adjoint gradients. The inviscid solve
+  uses the rows and still refuses such a table. All other results are
+  bit-identical.
 - The adjoint gradients of the 3D panel solver on a half mesh give the
   right lateral derivatives where the perturbed production solve needs
   the full mesh: beta in ground effect, and the roll and yaw rates p and

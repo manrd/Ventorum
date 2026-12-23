@@ -165,7 +165,7 @@ Every tool that solves gives the trust rating and the warnings of the solver res
 
 ## Machine capabilities and tuning
 
-`ventorum_machine_capabilities` takes no input. It reports public hardware data, kernel backends, Cython thread mode (`openmp`, `python` or null) and the torch device (or null). `gpu.available` reports detection. Check `gpu_pipeline.available` to plan a GPU solve. The summary gives the pipeline device, precision and reason for any refusal. A GPU listed by `nvidia-smi` can be unavailable to PyTorch.
+`ventorum_machine_capabilities` takes no input. It reports public hardware data, kernel backends, Cython thread mode (`openmp`, `python` or null) and the torch device (or null). `gpu.available` reports detection. Check `gpu_pipeline.available` to plan a GPU solve. The summary gives the pipeline device, precision and reason for any refusal. When the selected GPU kernels cannot run (a manual Tenuon selection), `gpu_pipeline.kernels_reason` gives the reason, and GPU solves are refused. A GPU listed by `nvidia-smi` can be unavailable to PyTorch.
 
 The profile status (`none`, `valid`, `other machine`, `old schema` or `disabled`) describes this process. For a valid profile, `profile.ventorum_version` identifies the version that wrote it. The advice tells you when the file is newer than the loaded state. No tool returns a machine identifier or fingerprint. In a lattice dispatch record, `dispatch.profile` is true when a profile is active and false otherwise.
 
