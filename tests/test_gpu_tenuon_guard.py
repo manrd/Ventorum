@@ -1134,6 +1134,94 @@ def profile_env(tenuon_env, monkeypatch):
     return meta
 
 
+def _change_gpu_key(monkeypatch, key):
+    """Start a new process whose *key* differs from the one of the saved GPU records; return the new capability data."""
+    import ventorum
+    from ventorum.gpu import tenuon_parity
+
+    meta = ts.tenuon_metadata()
+    if key == "ventorum_version":
+        monkeypatch.setattr(ventorum, "__version__", ventorum.__version__ + ".post1")
+    elif key == "check_suite":
+        monkeypatch.setattr(tenuon_parity, "CHECK_SUITE_VERSION", tenuon_parity.CHECK_SUITE_VERSION + 1)
+    elif key == "gpu":
+        meta["gpu"] = "Another GPU"
+    else:
+        meta["capabilities"] = {**meta["capabilities"], "backends": ["cpu", "cuda", "rocm"]}
+    monkeypatch.setattr(ts, "_tenuon_meta", meta)
+    profile_mod.reset_profile_cache()
+    return meta
+
+
+@pytest.mark.parametrize("place", ["profile", "file"])
+@pytest.mark.parametrize("ok", [True, False])
+@pytest.mark.parametrize("key", ["ventorum_version", "check_suite", "gpu", "capabilities"])
+def test_a_gpu_record_with_another_key_is_stale(profile_env, monkeypatch, tmp_path, key, ok, place):
+    """Each key of a GPU record counts: a saved ok record selects nothing and a failed one refuses nothing."""
+    from ventorum.gpu import tenuon_parity
+
+    if place == "profile":
+        _current_profile(profile_env, ok=ok)
+    else:
+        tenuon_parity.record_tenuon_parity(_ok_report(profile_env, ok=ok))
+        profile_mod.reset_profile_cache()
+    assert gpu._tenuon_record_state()[0] == ("ok" if ok else "failed")
+    meta = _change_gpu_key(monkeypatch, key)
+    state, reason, _ = gpu._tenuon_record_state()
+    assert state == ("stale" if place == "profile" else "missing")
+    if place == "profile":
+        words = {"gpu": "another GPU", "capabilities": "capability set"}.get(key, "Ventorum version or parity check suite")
+        assert words in reason
+        # The tuned float64 Tenuon choice of the profile does not apply.
+        assert gpu.kernel_backend("lattice") == "warp"
+    checks = []
+
+    def check(families=None, device=None):
+        checks.append(families)
+        return _ok_report(meta)
+
+    monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", check)
+    gpu.set_kernel_backend("tenuon")
+    gpu.set_kernel_backend("tenuon")
+    assert checks == [None]
+    # A new process with the new key accepts the new record.
+    profile_mod.reset_profile_cache()
+    state, _, record = gpu._tenuon_record_state()
+    assert state == "ok" and record["gpu"] == meta["gpu"] and record["capabilities"] == meta["capabilities"]
+
+
+@pytest.mark.parametrize("key", ["ventorum_version", "check_suite", "gpu", "capabilities"])
+def test_a_stale_profile_record_does_not_hide_the_record_of_the_file(profile_env, monkeypatch, key):
+    """With another key, the record of the profile is stale: a matching record of ``tenuon_parity.json`` applies."""
+    from ventorum.gpu import tenuon_parity
+
+    old = _current_profile(profile_env, ok=False)
+    meta = _change_gpu_key(monkeypatch, key)
+    assert gpu._tenuon_record_state()[::2] == ("stale", old)
+    # A selection of a process that ignores the profile writes the file.
+    monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "1")
+    new = tenuon_parity.record_tenuon_parity(_ok_report(meta))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE")
+    profile_mod.reset_profile_cache()
+    assert profile_mod.active_profile()["settings"]["gpu"]["tenuon"] == old
+    assert gpu._tenuon_record_state() == ("ok", None, new)
+    assert gpu.kernel_backend("lattice") == "tenuon"
+
+
+def test_a_check_with_other_keys_gives_no_failure_text(profile_env, monkeypatch):
+    """The refusal gives the errors of a failed check only: a record with other keys stays stale and names the reason."""
+    from ventorum.gpu import tenuon_parity
+
+    meta = profile_env
+    _current_profile(meta, record={**_valid_record(meta), "gpu": "Another GPU", "parity": "failed",
+                                   "errors": ["lattice.normal_free: relative error 1.0e-3 > tolerance 1.0e-12"]})
+    monkeypatch.setattr(tenuon_parity, "check_tenuon_parity",
+                        lambda **kwargs: _ok_report({**meta, "gpu": "A third GPU"}, ok=False))
+    with pytest.raises(ValueError, match="another GPU") as refusal:
+        gpu.set_kernel_backend("tenuon")
+    assert "check failed" not in str(refusal.value) and "normal_free" not in str(refusal.value)
+
+
 @pytest.mark.parametrize("writable", [True, False])
 @pytest.mark.parametrize("passes", [True, False])
 def test_a_new_gpu_check_wins_over_the_record_of_the_profile(profile_env, monkeypatch, tmp_path, deny_file_creation,

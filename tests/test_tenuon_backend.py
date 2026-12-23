@@ -1710,6 +1710,71 @@ def _profile_with_cpu_record(record):
     tup.reset_cache()
 
 
+@pytest.mark.parametrize("place", ["profile", "file"])
+@pytest.mark.parametrize("ok", [True, False])
+@pytest.mark.parametrize("key", ["ventorum_version", "check_suite", "tenuon_version", "capability_key", "checks", "gpu"])
+def test_a_cpu_record_with_another_key_is_stale(fake_build, monkeypatch, key, ok, place):
+    """Each key of a CPU record counts: a saved ok record selects nothing and a failed one refuses nothing.
+
+    The GPU name is a part of the machine fingerprint, which keys the profile and the parity file.
+    """
+    from ventorum.hardware import detector, profile
+
+    outcome = {"ok": ok}
+    checks = []
+
+    def check():
+        checks.append(1)
+        return {**(_ok_record_probe() if outcome["ok"] else _failed_record_probe()), "date": "2026-01-01T00:00:00Z"}
+
+    def new_process():
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+    monkeypatch.setattr(tup, "run_parity_check", check)
+    if place == "profile":
+        _profile_with_cpu_record(check())
+        assert tup.tuned_tenuon_allowed() is ok
+    else:
+        try:
+            tup.ensure_parity()
+        except ValueError:
+            assert not ok
+        new_process()
+    try:
+        assert tup.ensure_parity()["parity_ok"] is ok
+    except ValueError as exc:
+        assert not ok and "no new check ran" in str(exc)
+    assert checks == [1]
+    # A new process with another value of the key.
+    build = tp.probe()
+    if key == "ventorum_version":
+        monkeypatch.setattr(vt, "__version__", vt.__version__ + ".post1")
+    elif key == "check_suite":
+        monkeypatch.setattr(tup, "CHECK_SUITE_VERSION", tup.CHECK_SUITE_VERSION + 1)
+    elif key == "tenuon_version":
+        monkeypatch.setattr(tp, "_result", tp.ProbeResult(ok=True, version="0.7.1", capability_key=build.capability_key))
+    elif key == "capability_key":
+        monkeypatch.setattr(tp, "_result", tp.ProbeResult(ok=True, version=build.version, capability_key="another-build"))
+    elif key == "checks":
+        monkeypatch.setattr(tup, "_CHECKS", {**tup._CHECKS, "new.kernel": lambda: 0.0})
+    else:
+        monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint-with-another-gpu")
+    outcome["ok"] = True
+    new_process()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # A profile of another machine gives a warning.
+        assert tup.tuned_tenuon_allowed() is False
+        assert "tenuon" not in {V.kernel_backend_for(kernel) for kernel in V.KERNELS}
+        V.set_kernel_backend("tenuon")
+        V.set_kernel_backend("tenuon")
+        assert checks == [1, 1] and V.get_kernel_backend() == "tenuon"
+        # The new record is valid in the next process.
+        new_process()
+        assert tup.ensure_parity()["parity_ok"] is True
+    assert checks == [1, 1]
+
+
 @pytest.mark.parametrize("passes", [True, False])
 def test_a_new_cpu_check_wins_over_the_record_of_the_profile(fake_build, monkeypatch, passes):
     """The last check decides, also when it is not saved: the machine tool of the agents runs one without a write."""
