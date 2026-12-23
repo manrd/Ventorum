@@ -892,6 +892,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The record and compare modes of `validation/perf_history.py` say that
+  `ventorum` cannot be imported when neither the tree under test nor the
+  Python installation has the package. Before, the child process stopped
+  with a traceback before it reached its import check.
 - The V1 viscous coupling of a vortex lattice with fixed control points no
   longer refuses a wing airfoil table with a falling lift curve. The
   coupling takes the lift law from the section polar, not from the section
