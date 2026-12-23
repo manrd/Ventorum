@@ -193,7 +193,7 @@ _REFUSED_FLOW = {
     "roll rate": (dict(p=0.1), "A body rate"),
     "pitch rate": (dict(q=0.1), "A body rate"),
     "yaw rate": (dict(r=0.1), "A body rate"),
-    "ground": (dict(h=2.0), "Ground effect"),
+    "bank": (dict(h=2.0, phi=0.1), "Bank in ground effect"),
 }
 
 
@@ -218,14 +218,16 @@ def test_a_flow_that_is_not_checked_is_refused_before_the_mesh_and_by_the_solver
     assert str(early.value) == str(direct.value) and "solver_type='vlm'" in str(early.value)
 
 
-def test_explicit_ground_plane_is_refused():
-    """A ground plane that the caller gives is refused as a height."""
+def test_ground_effect_is_refused_before_the_mesh(monkeypatch):
+    """An analysis refuses a level ground, as a height and as a plane of the caller. PanelSolver solves it."""
     from ventorum.aero.system import GroundPlane
-    from ventorum.solvers.panel3d import PanelMethodSolver
+    from ventorum.solvers import panel3d as factory
 
+    monkeypatch.setattr(factory, "_build_geometry", None)
     plane = GroundPlane(normal=np.array([0.0, 0.0, 1.0]), offset=-3.0)
-    with pytest.raises(ValidityError, match="Ground effect is not checked"):
-        PanelMethodSolver().solve(_aircraft(), _condition(), _settings(), ground=plane)
+    for condition, ground in ((_condition(h=2.0), None), (_condition(), plane)):
+        with pytest.raises(ValidityError, match="^Ground effect is not checked for a wing-body junction.*'vlm'"):
+            factory.PanelMethodSolver().solve(_aircraft(), condition, _settings(), ground=ground)
 
 
 _OTHER_ANALYSES = {

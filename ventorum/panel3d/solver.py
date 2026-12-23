@@ -111,7 +111,7 @@ import numpy as np
 import scipy.linalg
 import scipy.sparse.linalg
 
-from ventorum.aero.system import freestream_direction, has_rates, rotation_velocity
+from ventorum.aero.system import freestream_direction, ground_normal, has_rates, rotation_velocity
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.panel3d.images import (
@@ -177,6 +177,12 @@ _ASYM_COLS = (1, 3, 5)
 #: direction for symmetry folding [-] (the same as
 #: :func:`ventorum.aero.system.is_symmetric_condition`).
 _SYMMETRY_TOL = 1e-12
+
+#: Advice [-] for a wing on a body that touches the ground plane.
+_JUNCTION_STRIKE_ADVICE = (
+    "Increase the height above the ground, or decrease the angle of attack: a positive angle brings the tail of "
+    "the body down."
+)
 
 #: Temporary array budget per host or device condition chunk [bytes].
 _CONDITION_BATCH_BYTES = 256 * 2**20
@@ -532,24 +538,41 @@ def _as_ground(ground) -> tuple[np.ndarray, float] | None:
     return k / k_norm, off
 
 
-def _check_junction_condition(condition: FlightCondition, in_ground: bool) -> None:
+def _check_junction_condition(condition: FlightCondition, ground=None) -> None:
     """Refuse a flight condition for which the loads of a wing-body mesh are not checked.
 
-    The checks of the junction are for symmetric flow in free air. In ground
-    effect the wake follows the free stream, and the path of the root wake
-    along a body is checked for the body-axis wake only.
+    The checks of the junction are for symmetric flow, in free air or above a
+    level ground plane. A level plane is not banked and lies below the
+    aircraft. The height of the condition gives a plane that is parallel to
+    the free stream.
+
+    Parameters
+    ----------
+    condition : FlightCondition
+        Flight condition. Its height sets the ground when *ground* is None.
+    ground : GroundPlane or tuple or None, optional
+        Explicit ground plane (normal [-] and offset [m]).
 
     Raises
     ------
     ValidityError
-        In ground effect, with sideslip or with a body rate.
+        With sideslip, with a body rate, above a banked ground, or for a
+        plane that is not below the aircraft.
     """
-    if in_ground:
-        raise _junction_refusal("Ground effect")
     if float(condition.beta) != 0.0:
         raise _junction_refusal("Sideslip")
     if has_rates(condition):
         raise _junction_refusal("A body rate")
+    if ground is not None:
+        normal = _as_ground(ground)[0]
+    elif condition.h is not None:
+        normal = ground_normal(float(condition.alpha), 0.0, float(getattr(condition, "phi", 0.0)))
+    else:
+        return
+    if abs(float(normal[1])) > _SYMMETRY_TOL:
+        raise _junction_refusal("Bank in ground effect")
+    if not float(normal[2]) > 0.0:
+        raise _junction_refusal("A ground plane that is not below the aircraft")
 
 
 def transposed_lu_solve(lu_info, rhs):
@@ -1704,7 +1727,7 @@ class PanelSolver:
         """Return the configuration key and its data for one condition."""
         gp = self._ground_of(condition, ground)
         if self.mesh.cut_edges is not None:
-            _check_junction_condition(condition, gp is not None)
+            _check_junction_condition(condition, gp)
         if gp is None:
             return ("free",), None, None
         normal, offset = gp
@@ -1716,6 +1739,21 @@ class PanelSolver:
             tuple(np.round(wake_dir, 12).tolist()),
         )
         return key, wake_dir, (normal, offset)
+
+    def _check_clearance(self, points: np.ndarray, ground: tuple[np.ndarray, float]) -> None:
+        """Refuse points [m] that touch or cross the ground plane, with advice for a wing on a body.
+
+        Raises
+        ------
+        GroundStrikeError
+            If a point is not above the plane.
+        """
+        try:
+            check_ground_clearance(points, ground[0], ground[1])
+        except GroundStrikeError as exc:
+            if self.mesh.cut_edges is None:
+                raise
+            raise GroundStrikeError(f"{exc} {_JUNCTION_STRIKE_ADVICE}") from None
 
     def _symmetric_config(self, wake_dir, ground) -> bool:
         """Return True if a configuration is symmetric about y = 0."""
@@ -1764,9 +1802,9 @@ class PanelSolver:
         if cut_edges is not None:
             raise ValidityError(
                 f"The wake of the wing enters the body behind the trailing edge ({n_edges} body or wake edges touch "
-                "or cross the other surface). The wake is rigid and follows the body x axis, so the body must not "
-                "be wider behind the wing than the first wake strip leaves free. Move the wing aft, or use fewer, "
-                "wider spanwise panels at the root."
+                "or cross the other surface). The wake is rigid and straight (along the body x axis in free air, along "
+                "the ground in ground effect), so the body must not be wider behind the wing than the first wake strip "
+                "leaves free. Move the wing aft, or use fewer, wider spanwise panels at the root."
             )
         raise ValidityError(
             f"The wake of 3D panel component {src} touches or passes through component {dst} "
@@ -1791,7 +1829,7 @@ class PanelSolver:
         else:
             wake = self._build_wake(
                 self.mesh.nodes, self.standardized_panels, self.mesh.wake_edges, self.normals,
-                getattr(self.mesh, "wake_cp_frac", None), wake_dir,
+                getattr(self.mesh, "wake_cp_frac", None), wake_dir, self.mesh.cut_edges,
             )
             full_wake = self._build_wake(
                 self._full_mesh.nodes,
@@ -1800,14 +1838,15 @@ class PanelSolver:
                 self._full_geom.normal,
                 getattr(self._full_mesh, "wake_cp_frac", None),
                 wake_dir,
+                self._full_mesh.cut_edges,
             )
         if shared is None:
             self._check_wake_crossing(full_wake)
         if ground is not None:
-            check_ground_clearance(self._full_mesh.nodes, ground[0], ground[1])
+            self._check_clearance(self._full_mesh.nodes, ground)
             if len(full_wake.panels) > 0:
                 try:
-                    check_ground_clearance(full_wake.panels.reshape(-1, 3), ground[0], ground[1])
+                    self._check_clearance(full_wake.panels.reshape(-1, 3), ground)
                 except GroundStrikeError as exc:
                     raise GroundStrikeError(f"The wake goes below the ground plane: {exc}") from None
         wake_m = shared.wake_panels_m if shared is not None else None
@@ -3297,7 +3336,7 @@ class PanelSolver:
         for idx, (cond, gnd) in enumerate(zip(conds, ground_list)):
             key, wake_dir, gp = self._config_key(cond, gnd)
             if gp is not None and key not in groups:
-                check_ground_clearance(self._full_mesh.nodes, gp[0], gp[1])
+                self._check_clearance(self._full_mesh.nodes, gp)
             groups.setdefault(key, []).append(idx)
             meta[key] = (wake_dir, gp)
 

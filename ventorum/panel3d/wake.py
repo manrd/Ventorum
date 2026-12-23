@@ -26,6 +26,12 @@ junction. The strip keeps one doublet strength (no other root condition). Its
 end in the Trefftz plane is on the axis, at the trailing-edge station of the
 other strip ends, so that the ends of neighbour strips stay one trace node.
 
+In ground effect the strips run along the free stream, and the body has an
+incidence to it. The root strip still lies on the panel edges of the body side
+to the tail, and it leaves the point on the axis at the tail along the free
+stream. The part beside the body is then a bent sheet between the body side and
+the straight edge of the next strip (:func:`_ground_root_strip`).
+
 In the Trefftz plane this strip covers the root strip of the exposed wing and
 half of the body. The far-field sums take the wash of the two parts separately
 (:func:`_trace_strips`): the control point of the strip on the wing part, as on
@@ -88,6 +94,13 @@ BODY_TRACE_POINTS = 4
 #: it the strip is flat for the panel mesh: the trailing-edge node of a
 #: cambered section is within about 1e-5 chord of the axis plane.
 _FLAT_STRIP_SINE = 1e-3
+
+#: Message for a wake that ends beside the body [-]. The placeholders take the
+#: wake length [m] and the distance [m] from the trailing edge to the tail.
+_SHORT_WAKE_TEXT = (
+    "The wake length {length:g} m ends on the body: the wake of the wing root follows the body to its "
+    "tail, {reach:g} m behind the trailing edge. Use a longer wake (panel_wake_length)."
+)
 
 
 @dataclass(slots=True)
@@ -239,10 +252,7 @@ def _root_strip(line: np.ndarray, outer: np.ndarray, direction: np.ndarray, leng
     """
     along = (line - line[0]) @ direction
     if not along[-1] < length:
-        raise InputError(
-            f"The wake length {length:g} m ends on the body: the wake of the wing root follows the body to its "
-            f"tail, {along[-1]:g} m behind the trailing edge. Use a longer wake (panel_wake_length)."
-        )
+        raise InputError(_SHORT_WAKE_TEXT.format(length=length, reach=along[-1]))
     # Outboard points: the trailing-edge node, then the stations of the body nodes
     # (never ahead of that node, on a trailing edge that is swept back).
     ahead = float((outer - line[0]) @ direction)
@@ -261,6 +271,68 @@ def _root_strip(line: np.ndarray, outer: np.ndarray, direction: np.ndarray, leng
     inboard, outboard = axis + t * (inner_end - axis), out + t * (outer_end - out)
     panels.extend([inboard[m], inboard[m + 1], outboard[m + 1], outboard[m]] for m in range(n_wake))
     return panels, axis - along[-1] * direction
+
+
+def _ground_root_strip(line: np.ndarray, outer: np.ndarray, direction: np.ndarray, length: float, n_wake: int):
+    """Return the faces of a root wake strip that leaves the tail of the body along a tilted wake direction.
+
+    The inboard edge follows the jump line on the body side to the last ring,
+    then the point on the axis at the end of the body, and then a line along
+    *direction*. The outboard edge is the line along *direction* from the
+    outboard trailing-edge node, which the next strip has too. The two edges
+    are not in one plane, so each face beside the body is a triangle. The
+    panel kernels project a quadrilateral on its mean plane, and this would
+    open a gap on both edges.
+
+    The strength of a strip is constant, so its potential depends on the two
+    edges and not on the faces between them, as long as no face enters the
+    body. Each node of the body side has a face edge to the outboard point at
+    its own station x, or to the outboard trailing-edge node when that node is
+    farther aft. The point on the axis has one to a point farther downstream.
+    So the face that closes the strip lies behind the tail disk and not on it.
+
+    Parameters
+    ----------
+    line, outer, direction, length, n_wake
+        As for :func:`_root_strip`. The x component of *direction* must be
+        positive.
+
+    Returns
+    -------
+    tuple
+        Panel corners [m], each (inboard, inboard, outboard, outboard) in
+        stream order with a triangle as (a, b, c, c), and the inboard end of
+        the strip in the Trefftz plane [m]: the axis point, moved along
+        *direction* to the station of the root trailing edge.
+
+    Raises
+    ------
+    InputError
+        If the wake ends before the end of the body.
+    """
+    along = (line - line[0]) @ direction
+    # Distances [m] from the outboard trailing-edge node to the stations of the side nodes.
+    beside = np.maximum((line[1:-1, 0] - outer[0]) / direction[0], 0.0)
+    reach = max(float(along[-1]), float(beside[-1]))
+    if not reach < length:
+        raise InputError(_SHORT_WAKE_TEXT.format(length=length, reach=reach))
+    side, axis = line[-2], line[-1]
+    width = float(np.linalg.norm(outer + beside[-1] * direction - side))
+    behind = float(beside[-1]) + min(width, 0.5 * (length - float(beside[-1])))
+    distance = np.concatenate([[0.0], beside, [behind]])
+    far = outer + distance[:, None] * direction
+    faces = []
+    for j in range(len(line) - 2):
+        faces.append([line[j], line[j + 1], far[j + 1], far[j + 1]])
+        if distance[j + 1] > distance[j]:
+            faces.append([line[j], far[j + 1], far[j], far[j]])
+    faces.append([side, far[-1], far[-2], far[-2]])
+    faces.append([side, axis, far[-1], far[-1]])
+    inner_end, outer_end = axis + (length - along[-1]) * direction, outer + length * direction
+    t = np.linspace(0.0, 1.0, n_wake + 1)[:, None]
+    inboard, outboard = axis + t * (inner_end - axis), far[-1] + t * (outer_end - far[-1])
+    faces.extend([inboard[m], inboard[m + 1], outboard[m + 1], outboard[m]] for m in range(n_wake))
+    return faces, axis - along[-1] * direction
 
 
 def _released_wake(wake: PanelWake, cut_edges: np.ndarray) -> PanelWake:
@@ -669,9 +741,11 @@ def build_wake(
         :class:`ventorum.panel3d.mesh.PanelMesh`). The strip whose
         trailing-edge node starts a line follows it to the axis at the end of
         the body, with one panel per edge of the line and *n_wake* panels
-        behind the body. Its trace runs from the axis to the outboard node,
-        with the evaluation point on the part outside the body (see
-        :func:`_trace_strips`). The other strips do not change.
+        behind the body. With a *wake_dir* the part beside the body has two
+        triangles per edge (see :func:`_ground_root_strip`). The trace of the
+        strip runs from the axis to the outboard node, with the evaluation
+        point on the part outside the body (see :func:`_trace_strips`). The
+        other strips do not change.
 
     Returns
     -------
@@ -754,9 +828,16 @@ def build_wake(
         line = lines.get(int(na), lines.get(int(nb)))
         if line is not None:
             outer = pb if int(na) in lines else pa
-            quads, inner = _root_strip(np.asarray(nodes, dtype=float)[line], outer, x_hat, wake_len, n_wake)
-            for q1, q2, q3, q4 in quads:
-                if np.dot(np.cross(q3 - q1, q4 - q2), n_up) < 0.0:
+            points = np.asarray(nodes, dtype=float)[line]
+            if wake_dir is None:
+                quads, inner = _root_strip(points, outer, x_hat, wake_len, n_wake)
+                turned = [np.dot(np.cross(q3 - q1, q4 - q2), n_up) < 0.0 for q1, q2, q3, q4 in quads]
+            else:
+                quads, inner = _ground_root_strip(points, outer, x_hat, wake_len, n_wake)
+                # All faces have one loop sense, and some of them are steep: the edge of the strip decides.
+                turned = [np.dot(np.cross(x_hat, outer - points[0]), n_up) < 0.0] * len(quads)
+            for (q1, q2, q3, q4), turn in zip(quads, turned):
+                if turn:
                     q2, q3, q4 = (q3, q2, q2) if np.array_equal(q3, q4) else (q4, q3, q2)
                 wake_panels_list.append([q1, q2, q3, q4])
             strip_indices.append(list(range(panel_counter, panel_counter + len(quads))))
