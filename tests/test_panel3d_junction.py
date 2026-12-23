@@ -1,7 +1,8 @@
 """Tests of the wing-body junction in the 3D panel solver: jump lines, root wake, GPU solve and loads.
 
-The mesh tests are in test_panel3d_junction_mesh.py. The checks of the loads
-use validation/panel3d_wing_body.py.
+The mesh tests are in test_panel3d_junction_mesh.py, and the tests above a ground
+plane are in test_panel3d_junction_ground.py. The checks of the loads use
+validation/panel3d_wing_body.py.
 """
 
 from __future__ import annotations
@@ -563,16 +564,6 @@ def test_wake_must_reach_behind_the_body():
     with pytest.raises(InputError, match="ends on the body"):
         _solver(_mesh(half=True), wake_length=3.0)
     assert _solver(_mesh(half=True), wake_length=6.0).solve(_condition()).CL > 0.0
-
-
-def test_ground_effect_of_a_junction_is_refused():
-    """The root wake along the body is checked for the free-air wake only."""
-    solver = _solver(_mesh(half=True))
-    with pytest.raises(ValidityError, match="Ground effect.*wing-body"):
-        solver.solve(_condition(h=2.0))
-    with pytest.raises(ValidityError, match="Ground effect.*wing-body"):
-        solver.solve(_condition(), ground=(np.array([0.0, 0.0, 1.0]), -2.0))
-    assert solver.solve(_condition()).CL > 0.0
 
 
 # --------------------------------------------------------------------------

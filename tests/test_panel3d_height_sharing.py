@@ -168,9 +168,9 @@ def test_shared_wake_clearance_at_each_height(monkeypatch):
     """A synthetic low wake tip isolates the wake check from the body check."""
     original = PanelSolver._build_wake
 
-    def low_tip(self, *args):
-        wake = original(self, *args)
-        if args[-1] is not None:
+    def low_tip(self, nodes, panels, wake_edges, normals, cp_frac, wake_dir, cut_edges=None):
+        wake = original(self, nodes, panels, wake_edges, normals, cp_frac, wake_dir, cut_edges)
+        if wake_dir is not None:
             wake.panels[0, 1, 2] = -0.5
         return wake
 

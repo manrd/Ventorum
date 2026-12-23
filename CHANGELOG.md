@@ -651,9 +651,17 @@ a minor version can change a public interface.
   against the body side (`PanelMesh.cut_edges`), and the root wake follows
   the body to its tail. The automatic spanwise spacing limits how narrow the
   root strip can be beside the body panels (`JUNCTION_ROOT_STRIP_LIMIT`). The
-  relaxed wake, ground effect, sideslip, body rates, the unsteady march and the
-  viscous couplings refuse this mesh. `validation/panel3d_wing_body.py`
-  measures the mesh. Other results do not change.
+  relaxed wake, sideslip, body rates, the unsteady march and the viscous
+  couplings refuse this mesh. `validation/panel3d_wing_body.py` measures the
+  mesh. Other results do not change.
+- `PanelSolver` solves the closed wing-body mesh above a level ground plane. The
+  root wake follows the side of the body to its tail and then runs along the free
+  stream, as the other strips. Bank, sideslip, body rates and a plane that is not
+  below the aircraft are refused, and a body or a wing that touches the ground
+  gives advice. `vt.analyze` still refuses ground effect for a wing on a body:
+  `validation/panel3d_wing_body_ground.py` measures the loads, and the height
+  centre changes too much between two mesh levels for the smallest body near the
+  ground. Results in free air and results of wings and bodies alone do not change.
 - `vt.analyze` with the 3D panel solver solves one mid wing that crosses one
   body of revolution, up to a body radius of 0.2 of the semi-span
   (`JUNCTION_RATIO_LIMIT`), in free air without sideslip and body rates. The
