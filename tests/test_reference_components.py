@@ -312,6 +312,10 @@ def test_the_error_of_the_panel_solver_reaches_the_report(tmp_path, runner, monk
     assert "Point at CL 0.3 failed: ValueError: 14240 solved panels, above the hard cap." in text
     assert "Slope over CL 0 to 0.4 failed: ValueError: 14240 solved panels, above the hard cap." in text
     assert "nan" not in text and counted["synthetic_points"] == 0
+    # The reports of the other solvers keep their text.
+    text, _ = runner.build_report(tmp_path, [case], [], [], "vlm")
+    assert "is not reached: CL 0.3 is outside the Ventorum CL range of the alpha sweep (nan to nan)" in text
+    assert "hard cap" not in text
 
 
 # -- Bodies without a surface -----------------------------------------------------------------------
