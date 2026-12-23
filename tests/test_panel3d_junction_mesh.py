@@ -402,6 +402,21 @@ def _twisted(twist_root: float, twist_tip: float) -> LiftingSurface:
                            WingSection(y_frac=1.0, chord=1.0, twist=twist_tip, shape="0012")])
 
 
+def _bulge_body() -> SlenderBody:
+    """Return a slender body that is three times wider from x = 3.5 m to 5.5 m than ahead of it."""
+    width = [0.0, 0.4, 1.2, 1.2, 0.0]
+    return _body(profile="linear", x=[0.0, 3.0, 3.5, 5.5, 8.0], width=width, height=width)
+
+
+def _wing_beside_a_bulge(sweep_deg: float) -> LiftingSurface:
+    """Return a tapered wing ahead of the bulge of :func:`_bulge_body` with its leading-edge sweep [deg]."""
+    x_tip = 3.0 * math.tan(math.radians(sweep_deg))
+    return _wing(semi_span=3.0, position=np.array([1.9, 0.0, 0.0]), sections=[
+        WingSection(y_frac=0.0, chord=1.0, x_le=0.0, shape="0010"),
+        WingSection(y_frac=1.0, chord=0.6, x_le=x_tip, shape="0010"),
+    ])
+
+
 _OUTSIDE = {
     "elliptic": (None, [_body(profile="linear", height=[0.0, 0.8, 0.0])], "circular"),
     "blunt_tail": (None, [_body(profile="linear", width=[0.0, 1.0, 0.4], height=[0.0, 1.0, 0.4])], "blunt"),
@@ -428,6 +443,7 @@ _OUTSIDE = {
                                     WingSection(y_frac=1.0, chord=3.0, shape="0021")],
                           position=np.array([2.5, 0.0, 0.0]))], None, "height of the root section"),
     "short_wing": ([_wing(semi_span=0.4)], None, "outside the body"),
+    "second_entry": ([_wing_beside_a_bulge(60.0)], [_bulge_body()], "enter the body again.*span fraction 0\\.08"),
 }
 
 
@@ -442,6 +458,22 @@ def test_a_junction_outside_the_envelope_is_refused_with_its_reason(case):
     assert "junction" in message and "Fuselage" in message and "Wing" in message
     # Callers of the former refusal catch ValidityError.
     assert isinstance(exc.value, ValidityError)
+
+
+def test_wing_may_leave_the_body_only_once():
+    """A swept wing that enters a bulge outboard of its root is refused by the mesher too, and one that clears it is not.
+
+    The exact test: every node of the exposed wing of the accepted mesh is
+    on the body surface or outside it.
+    """
+    body = _bulge_body()
+    with pytest.raises(InputError, match="enter the body again"):
+        _mesh(_wing_beside_a_bulge(60.0), body, half=True, k=3)
+    clear = _wing_beside_a_bulge(50.0)
+    assert check_junction(_aircraft([clear], [body])) == (0, 0)
+    mesh = _mesh(clear, body, half=True, k=4)
+    x, y, z = np.asarray(mesh.nodes)[np.unique(mesh.panels[mesh.component == 0])].T
+    assert np.min(np.hypot(y, z) - 0.5 * np.interp(x, body.x, body.width)) > -1e-12
 
 
 def test_washout_that_starts_outboard_of_the_junction_is_accepted():

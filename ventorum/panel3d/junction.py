@@ -25,10 +25,12 @@ Junction curve
 --------------
 Each chord station of the wing gives one line along the span on the upper and
 one on the lower surface. The junction node is the point where this line meets
-the body surface, y^2 + z^2 = r(x)^2 (bisection to round-off). The exposed wing
-starts at the outermost junction node. Its spanwise stations are those of a
-wing with the span of the exposed part, so a strip has the same width as on
-the two exposed halves joined without the body.
+the body surface, y^2 + z^2 = r(x)^2 (bisection to round-off). A line that
+enters the body again outboard of this point is refused: the mesh has only one
+junction on each side. The exposed wing starts at the outermost junction node.
+Its spanwise stations are those of a wing with the span of the exposed part,
+so a strip has the same width as on the two exposed halves joined without the
+body.
 
 Body rings
 ----------
@@ -188,8 +190,9 @@ def _junction_curve(surface, section_coords, body: SlenderBody, xt: np.ndarray) 
     Raises
     ------
     _RootOutside
-        If a chord station of the centre section is outside the body, or if a
-        line does not leave the body before the tip.
+        If a chord station of the centre section is outside the body, if a
+        line does not leave the body before the tip, or if a line enters the
+        body again outboard of its junction node.
     """
     fractions, chords, upper, lower = _section_rows(surface, section_coords, xt)
     ordinates = np.concatenate([upper, lower], axis=1)
@@ -217,6 +220,9 @@ def _junction_curve(surface, section_coords, body: SlenderBody, xt: np.ndarray) 
     first = np.argmax(values > 0.0, axis=0)
     if not np.all(np.any(values > 0.0, axis=0)):
         raise _RootOutside("tip")
+    again = np.any((values <= 0.0) & (np.arange(grid.size)[:, None] > first), axis=1)
+    if np.any(again):
+        raise _RootOutside("again", float(grid[np.argmax(again)]))
     lo, hi = grid[first - 1], grid[first]
     for _ in range(60):
         mid = 0.5 * (lo + hi)
@@ -231,7 +237,15 @@ def _junction_curve(surface, section_coords, body: SlenderBody, xt: np.ndarray) 
 
 
 class _RootOutside(ValueError):
-    """The wing root section has no closed junction curve on the body (the argument names the place)."""
+    """The wing has no single closed junction curve on the body.
+
+    The first argument names the place ("centre", "tip" or "again"), and the
+    second argument of "again" is the span fraction [-] of the second entry.
+    """
+
+    def reason(self) -> str:
+        """Return the reason [text] for the refusal."""
+        return _OUTSIDE_TEXT[self.args[0]].format(*self.args[1:])
 
 
 def _body_reasons(body: SlenderBody) -> list[str]:
@@ -305,6 +319,7 @@ def _root_reasons(surface, body: SlenderBody, curve: _JunctionCurve) -> list[str
 _OUTSIDE_TEXT = {
     "centre": "the root chord must lie inside the body, behind the nose and ahead of the tail",
     "tip": "the wing tip must be outside the body",
+    "again": "the wing must not enter the body again outboard of the body side (it does from the span fraction {:.2g})",
 }
 
 
@@ -316,7 +331,7 @@ def _geometry_reasons(surface, section_coords, body: SlenderBody) -> list[str]:
     try:
         curve = _junction_curve(surface, section_coords, body, _target_x(_CHECK_N_CHORD, "cosine"))
     except _RootOutside as exc:
-        return [_OUTSIDE_TEXT[exc.args[0]]]
+        return [exc.reason()]
     return _root_reasons(surface, body, curve)
 
 
@@ -531,7 +546,11 @@ def _build_wing_body(
         raise _refusal(surface, body, reasons)
 
     # The exposed half wing, with its root section moved onto the body surface.
-    curve = _junction_curve(surface, section_coords, body, _target_x(n_chord, chord_spacing))
+    try:
+        curve = _junction_curve(surface, section_coords, body, _target_x(n_chord, chord_spacing))
+    except _RootOutside as exc:
+        # The chord stations of the mesh are not those of the envelope check.
+        raise _refusal(surface, body, [exc.reason()]) from None
     count = (int(surface.n_panels) if surface.n_panels is not None else 20) if n_span is None else int(n_span)
     eta_e, eta_mid = _exposed_stations(surface, curve.eta_root, count, spacing)
     wing = mesh_lifting_surface(
