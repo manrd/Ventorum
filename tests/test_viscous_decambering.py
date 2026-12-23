@@ -172,6 +172,9 @@ def test_interior_change_from_direct_match(monkeypatch, taper, sweep_deg, cm0, n
     args = _planform(taper, sweep_deg, polar), _case(4), SolverSettings(n_panels=n, n_chord=8), polar
     current = solve_viscous(*args, decambering="two_variable", tol=1e-11)
     _use_direct_moment(monkeypatch)
+    # On the finest mesh the direct match turns the tip strips by more than 90 deg. The comparison
+    # reads the interior strips of this closed state, so the reference has no correction limit.
+    monkeypatch.setattr(alpha_correction, "_CORRECTION_LIMIT", np.inf)
     original = solve_viscous(*args, decambering="two_variable", tol=1e-11)
     assert original.converged and current.converged
     inside = np.abs(current.details["lattice"].eta) <= 0.8

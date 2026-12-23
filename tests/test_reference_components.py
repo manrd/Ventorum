@@ -20,6 +20,7 @@ LOADS = ("CL", "CY", "Cl", "Cm", "Cn")
 MOMENT_POINT = [0.25, 0.0, 0.0]
 WING = '[[geometry.surfaces]]\nname = "wing"\nspan_m = 6.0\nchord_m = 1.0\n'
 TAIL = '[[geometry.surfaces]]\nname = "tail"\nspan_m = 2.0\nchord_m = 0.5\nposition_m = [3.0, 0.0, 0.8]\n'
+SOLVERS = ("vlm", "linear", "nonlinear", "fourier", "panel3d")
 
 
 def _body(name="fuselage", position=(-1.5, 0.0, 0.0), base=0.2):
@@ -296,7 +297,8 @@ def test_the_report_names_a_surface_without_a_section_shape(tmp_path, runner):
     assert "Section shape: " not in runner.build_report(tmp_path, [case], [], [], "panel3d")[0]
 
 
-def test_the_error_of_the_panel_solver_reaches_the_report(tmp_path, runner, monkeypatch):
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_the_error_of_the_solver_reaches_the_report(tmp_path, runner, monkeypatch, solver):
     """When the solver refuses each angle of the sweep, the report gives its reason.
 
     Regression: a lift coefficient was "outside the range (nan to nan)".
@@ -308,14 +310,127 @@ def test_the_error_of_the_panel_solver_reaches_the_report(tmp_path, runner, monk
         raise ValueError("14240 solved panels, above the hard cap")
 
     monkeypatch.setattr(vt, "analyze", refuse)
-    text, counted = runner.build_report(tmp_path, [case], [], [], "panel3d")
+    text, counted = runner.build_report(tmp_path, [case], [], [], solver)
     assert "Point at CL 0.3 failed: ValueError: 14240 solved panels, above the hard cap." in text
     assert "Slope over CL 0 to 0.4 failed: ValueError: 14240 solved panels, above the hard cap." in text
     assert "nan" not in text and counted["synthetic_points"] == 0
-    # The reports of the other solvers keep their text.
+
+
+def test_the_reason_of_a_refused_sweep_is_the_one_of_a_small_angle(tmp_path, runner):
+    """At large angles the wing strikes the ground. This is not the reason that the solver refuses the case."""
+    case = _case(tmp_path, [WING], [_result("Cm", alpha=None, CL=[0.3])], h_m=0.1)
+    text, _ = runner.build_report(tmp_path, [case], [], [], "linear")
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("Point at CL 0.3 failed: ")]
+    assert "not valid in ground effect below" in line
+
+
+def test_a_sweep_without_a_height_above_the_ground_says_so(tmp_path, runner):
+    """The height of the solve reference point is not positive at each angle, so there is no sweep."""
+    case = _case(tmp_path, [WING], [_result("Cm", alpha=None, CL=[0.3], h_m=[0.5], height_point=[0.0, 0.0, 5.0])])
     text, _ = runner.build_report(tmp_path, [case], [], [], "vlm")
-    assert "is not reached: CL 0.3 is outside the Ventorum CL range of the alpha sweep (nan to nan)" in text
-    assert "hard cap" not in text
+    assert "Point at CL 0.3 failed: ValueError: the reference point of the solve is not above the ground" in text
+    assert "nan" not in text
+
+
+# -- The trust notes ----------------------------------------------------------------------------------
+
+
+def _trust_notes(text):
+    """Lines of the list of the trust notes of a report with one case."""
+    assert text.count("### Trust notes of the solver") <= 1
+    if "### Trust notes of the solver" not in text:
+        return []
+    return [ln for ln in text.split("### Trust notes of the solver")[1].splitlines() if ln.startswith("- ")]
+
+
+def test_the_report_lists_each_trust_note_of_a_case_once(tmp_path, runner):
+    """Notes that differ only in their numbers are one note, with the number of the solves that gave it."""
+    case = _case(tmp_path, [WING], [_result("CL", alpha=(0.0, 8.0, 12.0), moment_point=MOMENT_POINT),
+                                    _result("CY", alpha=(12.0,), moment_point=MOMENT_POINT),
+                                    _result("Cm_alpha", alpha=(12.0,), axes="body")])
+    solves = [_solve(runner, case, "vlm", a) for a in (0.0, 8.0, 12.0, 12.0, 12.5, 11.5)]
+    expected = {}
+    for res in solves:
+        for note in {n.split(":")[0]: n for n in res.totals.trust.warnings}:
+            expected[note] = expected.get(note, 0) + 1
+    assert max(expected.values()) == 6 and min(expected.values()) < 6
+    lines = _trust_notes(runner.build_report(tmp_path, [case], [], [], "vlm")[0])
+    assert len(lines) == len(expected)
+    # The order is the one of the solves. A value of round-off size in a note depends on the machine.
+    for line, (note, count) in zip(lines, expected.items()):
+        first = next(n for res in solves for n in res.totals.trust.warnings if n.startswith(note))
+        assert line.endswith(f"({count} of 6 solves)")
+        assert runner.NUMBER.sub("#", line) == runner.NUMBER.sub("#", f"- {first} ({count} of 6 solves)")
+
+
+def test_the_trust_notes_keep_the_order_of_the_solver(runner):
+    """A note comes where the first solve gave it. A digit in a name is not a number of the note."""
+    solves = [["Height 0.2 m.", "Wing1: thick.", "Wing2: thick.", "Drag 1e-3."],
+              ["Mach 0.1.", "Height 0.4 m.", "Height 0.5 m.", "Drag 2.5E-3."]]
+    lines = [ln for ln in runner.trust_lines(solves) if ln.startswith("- ")]
+    assert lines == ["- Height 0.2 m. (2 of 2 solves)", "- Wing1: thick. (1 of 2 solves)",
+                     "- Wing2: thick. (1 of 2 solves)", "- Drag 1e-3. (2 of 2 solves)", "- Mach 0.1. (1 of 2 solves)"]
+    assert runner.trust_lines([[], []]) == runner.trust_lines([]) == []
+
+
+def test_the_notes_of_the_lift_sweep_are_not_notes_of_the_case(tmp_path, runner):
+    """The sweep goes to 20 deg, where the sections stall. The compared point is at a small angle."""
+    case = _case(tmp_path, [WING], [_result("Cm", alpha=None, CL=[0.2])])
+    assert any("stall" in note for note in _solve(runner, case, "vlm", 20.0).totals.trust.warnings)
+    lines = _trust_notes(runner.build_report(tmp_path, [case], [], [], "vlm")[0])
+    assert lines and all(ln.endswith("(1 of 1 solves)") for ln in lines)
+    assert not any("stall" in ln for ln in lines)
+
+
+def test_a_result_without_a_solver_has_no_trust_notes(tmp_path, runner):
+    """The isolated loads of a body and a refused result have no trust report."""
+    case = _case(tmp_path, [_body()], [_result("Cm")], references=REFERENCES)
+    assert _trust_notes(runner.build_report(tmp_path, [case], [], [], "vlm")[0]) == []
+    case = _case(tmp_path, [WING], [_result("CL", "bodies")])
+    assert _trust_notes(runner.build_report(tmp_path, [case], [], [], "vlm")[0]) == []
+
+
+# -- The command line ----------------------------------------------------------------------------------
+
+
+def _write_folder(tmp_path):
+    """Folder with one case (three abscissas), a README and a file without a case."""
+    _case(tmp_path, [WING], [_result("CL"), _result("Cm", alpha=None, CL=[0.3]),
+                             _result("Cm", alpha=None, slope_of="CL", CL_range=[0.0, 0.4])])
+    (tmp_path / "README.md").write_text("# Cases\n\nText without a case.\n", encoding="utf-8")
+    (tmp_path / "notes.md").write_text("# Notes\n\nText without a case.\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_the_runner_ignores_the_readme_and_takes_the_panel_count(tmp_path, runner, monkeypatch):
+    """Regression: the report listed the README as a file that could not be read. Each solve has the given mesh."""
+    folder, out = _write_folder(tmp_path), tmp_path / "out" / "report.txt"
+    counts = set()
+    real = vt.analyze
+
+    def analyze(*args, **kwargs):
+        counts.add(kwargs["settings"].n_panels)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(vt, "analyze", analyze)
+    assert runner.main(["--db", str(folder), "--out", str(out), "--panels", "5"]) == out
+    text = out.read_text(encoding="utf-8")
+    assert counts == {5} and "(5 panels per semi-span)" in text
+    assert "README" not in text and "| notes.md | " in text
+
+
+def test_the_panel_count_is_40_by_default_and_positive(tmp_path, runner, monkeypatch):
+    monkeypatch.undo()
+    folder, out = _write_folder(tmp_path), tmp_path / "out" / "report.txt"
+    fresh = importlib.util.module_from_spec(runner.__spec__)
+    runner.__spec__.loader.exec_module(fresh)
+    seen = []
+    monkeypatch.setattr(fresh, "build_report", lambda *args: seen.append(args[-1]) or ("", {}))
+    fresh.main(["--db", str(folder), "--out", str(out)])
+    assert seen == [40]
+    for bad in ("0", "-3", "4.5"):
+        with pytest.raises(SystemExit):
+            fresh.main(["--db", str(folder), "--out", str(out), "--panels", bad])
 
 
 # -- Bodies without a surface -----------------------------------------------------------------------

@@ -1,11 +1,12 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Tests of the 90 deg limit on the strip corrections of the one-variable coupling.
+"""Tests of the 90 deg limit on the strip corrections of the coupling by angle-of-attack correction.
 
 A final state with a correction of 90 deg or more on a strip closes the strip
 equations, but the coupling reports it as not converged. The limit does not
 change the iteration: the tests compare each case with the same solve without
 the limit, to the bit. An attached wing with a polar table that is too short is
-an exception: it keeps its result with the rating UNRELIABLE.
+an exception: it keeps its result with the rating UNRELIABLE. In the
+two-variable mode the correction of a strip is its largest turn on the chord.
 """
 
 from __future__ import annotations
@@ -32,14 +33,17 @@ from ventorum.viscous import alpha_correction
 from ventorum.viscous.alpha_correction import solve_viscous
 
 MODELS = ("vlm", "llt", "panel3d")
+#: The vortex lattice with two variables on each strip.
+TWO_MODES = "vlm two-variable"
+COUPLINGS = (*MODELS, TWO_MODES)
 TOLERANCE = 1e-6
 NOT_CONVERGED = "The alpha-correction coupling did not converge"
 
 
-def _table(name: str, deg: np.ndarray, lift: np.ndarray) -> TabulatedAirfoil:
-    """Return a polar with the lift coefficients *lift* [-] at the angles *deg* [deg]."""
+def _table(name: str, deg: np.ndarray, lift: np.ndarray, moment: float = 0.0) -> TabulatedAirfoil:
+    """Return a polar with the lift *lift* [-] at the angles *deg* [deg] and the constant moment *moment* [-]."""
     return TabulatedAirfoil(name=name, alpha=np.radians(deg), Cl_data=lift,
-                            Cd_data=0.01 + 0.5 * np.sin(np.radians(deg)) ** 2, Cm_data=np.zeros(len(deg)), Re=1e6)
+                            Cd_data=0.01 + 0.5 * np.sin(np.radians(deg)) ** 2, Cm_data=np.full(len(deg), moment), Re=1e6)
 
 
 def _plateau(end: float) -> TabulatedAirfoil:
@@ -48,9 +52,9 @@ def _plateau(end: float) -> TabulatedAirfoil:
     return _table("plateau", deg, np.clip(2.0 * np.pi * np.radians(deg), -0.9, 0.9))
 
 
-def _no_lift() -> TabulatedAirfoil:
-    """Return a polar from -180 to 180 deg without lift."""
-    return _table("no lift", np.array([-180.0, 0.0, 180.0]), np.zeros(3))
+def _no_lift(moment: float = 0.0) -> TabulatedAirfoil:
+    """Return a polar from -180 to 180 deg without lift, with the constant moment *moment* [-]."""
+    return _table("no lift", np.array([-180.0, 0.0, 180.0]), np.zeros(3), moment)
 
 
 def _drop(level: float) -> TabulatedAirfoil:
@@ -68,10 +72,10 @@ def _flat_plate() -> TabulatedAirfoil:
     return _table("flat plate", deg, attached * 6.0 * angle + (1.0 - attached) * 1.05 * np.sin(2.0 * angle))
 
 
-def _stalling(start: float) -> TabulatedAirfoil:
+def _stalling(start: float, moment: float = 0.0) -> TabulatedAirfoil:
     """Return a polar from *start* to 30 deg: zero lift at -3 deg, the lift maximum at 12 deg, then a constant lift."""
     deg = np.arange(start, 31.0)
-    return _table(f"from {start:g} deg", deg, np.where(deg <= 12.0, 5.5 * np.radians(deg + 3.0), 0.9))
+    return _table(f"from {start:g} deg", deg, np.where(deg <= 12.0, 5.5 * np.radians(deg + 3.0), 0.9), moment)
 
 
 def _cut(polar: TabulatedAirfoil, start: float, end: float) -> TabulatedAirfoil:
@@ -81,13 +85,17 @@ def _cut(polar: TabulatedAirfoil, start: float, end: float) -> TabulatedAirfoil:
     return _table(f"{polar.name}, {start:g} to {end:g} deg", deg[use], polar.Cl_data[use])
 
 
-#: A case just below the limit for each model: polar and angle of attack [deg].
-#: The largest correction is 88.95 deg (vlm), 88.93 deg (llt) and 88.1 deg (panel3d).
-BELOW = {"vlm": (_plateau(20.0), 62.0), "llt": (_plateau(20.0), 62.0), "panel3d": (_no_lift(), 20.0)}
+#: A case just below the limit for each coupling: polar and angle of attack [deg].
+#: The largest correction is 88.95 deg (vlm), 88.93 deg (llt), 88.1 deg (panel3d) and 87.8 deg (two variables).
+BELOW = {"vlm": (_plateau(20.0), 62.0), "llt": (_plateau(20.0), 62.0), "panel3d": (_no_lift(), 20.0),
+         TWO_MODES: (_no_lift(-0.3), 40.0)}
 #: Cases above the limit: the polar reads are outside the table.
-OUTSIDE = {"vlm": (_plateau(20.0), 66.0), "llt": (_plateau(20.0), 66.0), "panel3d": (_plateau(20.0), 58.0)}
-#: Cases above the limit: the polar reads are inside a table from -180 to 180 deg.
-INSIDE = {"vlm": (_plateau(180.0), 66.0), "llt": (_plateau(180.0), 66.0), "panel3d": (_no_lift(), 46.0)}
+OUTSIDE = {"vlm": (_plateau(20.0), 66.0), "llt": (_plateau(20.0), 66.0), "panel3d": (_plateau(20.0), 58.0),
+           TWO_MODES: (_plateau(20.0), 66.0)}
+#: Cases above the limit: the polar reads are inside a table from -180 to 180 deg. With two
+#: variables the uniform turn is 71.7 deg, and the largest turn on the chord is 95.1 deg.
+INSIDE = {"vlm": (_plateau(180.0), 66.0), "llt": (_plateau(180.0), 66.0), "panel3d": (_no_lift(), 46.0),
+          TWO_MODES: (_no_lift(-0.3), 44.0)}
 
 
 def _case(model: str, twist: float = 0.0) -> tuple[LiftingSurface, SolverSettings]:
@@ -103,6 +111,8 @@ def _case(model: str, twist: float = 0.0) -> tuple[LiftingSurface, SolverSetting
 def _solve(model: str, polar: TabulatedAirfoil, alpha, *, twist: float = 0.0, h: float | None = None,
            settings: dict | None = None, **options):
     """Solve one angle [deg] or a list of angles without the runtime warnings."""
+    if model == TWO_MODES:
+        model, options["decambering"] = "vlm", "two_variable"
     wing, mesh = _case(model, twist)
     for name, value in (settings or {}).items():
         setattr(mesh, name, value)
@@ -121,9 +131,15 @@ def _without_limit(monkeypatch, *args, **kwargs):
         return _solve(*args, **kwargs)
 
 
+def _turn(result) -> np.ndarray:
+    """Return the absolute correction [rad] of each strip. With two variables it is the largest turn on the chord."""
+    turn = np.abs(result.details["delta"])
+    return turn + 0.5 * np.abs(result.details["delta2"]) if "delta2" in result.details else turn
+
+
 def _largest(result) -> float:
     """Return the largest absolute correction [deg]."""
-    return float(np.degrees(np.max(np.abs(result.details["delta"]))))
+    return float(np.degrees(np.max(_turn(result))))
 
 
 def _assert_same_solution(result, reference) -> None:
@@ -132,7 +148,8 @@ def _assert_same_solution(result, reference) -> None:
     assert result.residual_history == reference.residual_history
     for name in ("CL", "CDi", "CDp", "CD_total", "CY", "Cl", "Cm", "Cn"):
         assert getattr(result.totals, name) == getattr(reference.totals, name), name
-    for name in ("delta", "alpha_eff", "gamma", "cp", "post_stall_strips", "outside_table_strips"):
+    for name in ("delta", "delta2", "alpha_eff", "gamma", "cp", "cm_inviscid", "cm_expected", "cm_viscous",
+                 "post_stall_strips", "outside_table_strips"):
         if name in reference.details:
             np.testing.assert_array_equal(result.details[name], reference.details[name], err_msg=name)
     for strip, other in zip(result.spanwise, reference.spanwise):
@@ -142,7 +159,7 @@ def _assert_same_solution(result, reference) -> None:
 
 def _assert_refused(result) -> None:
     """Check the report of a state above the limit."""
-    size = np.abs(result.details["delta"])
+    size = _turn(result)
     count = int(np.count_nonzero(size >= 0.5 * np.pi))
     assert count > 0
     assert result.converged is False
@@ -291,20 +308,20 @@ def test_the_zero_lift_angle_of_the_polar_starts_the_lift_curve(start, end, angl
     np.testing.assert_array_equal(alpha_correction._past_lift_peak([polar], np.radians([angle]), slope, section), [False])
 
 
-@pytest.mark.parametrize("model", ["vlm", "llt"])
-def test_a_strip_on_the_rising_lift_after_the_stall_is_no_exception(monkeypatch, model):
+@pytest.mark.parametrize(("model", "start", "n_panels"), [("vlm", 4.0, 12), ("llt", 4.0, 12), (TWO_MODES, 6.0, 8)])
+def test_a_strip_on_the_rising_lift_after_the_stall_is_no_exception(monkeypatch, model, start, n_panels):
     """A post-stall state is refused, also when its strips have a positive section slope.
 
     Regression: the lift of a flat plate rises again up to 45 deg. The strips on
     this part counted as attached, so the wing at 35 deg kept its result.
     """
-    case = (model, _cut(_flat_plate(), 4.0, 60.0), 35.0)
-    settings = {"n_panels": 12}
+    case = (model, _cut(_flat_plate(), start, 60.0), 35.0)
+    settings = {"n_panels": n_panels}
     result = _solve(*case, settings=settings)
     held = result.details["outside_table_strips"]
     # Only the first condition of the exception does not hold.
     assert held.sum() == 2 and not result.details["post_stall_strips"].any()
-    assert np.all(np.abs(result.details["delta"][~held]) < 0.5 * np.pi)
+    assert np.all(_turn(result)[~held] < 0.5 * np.pi)
     _assert_refused(result)
     _assert_same_solution(result, _without_limit(monkeypatch, *case, settings=settings))
 
@@ -344,7 +361,7 @@ def test_a_state_below_the_limit_does_not_need_the_masks(monkeypatch):
         pytest.fail("No correction is above the limit.")
 
     monkeypatch.setattr(alpha_correction, "_past_lift_peak", fail)
-    for model in MODELS:
+    for model in COUPLINGS:
         assert _solve(model, *BELOW[model]).converged
 
 
@@ -381,15 +398,17 @@ def _short_table_case(monkeypatch, model):
     if model == "panel3d":
         monkeypatch.setattr(alpha_correction, "_CORRECTION_LIMIT", np.radians(6.0))
         return (model, _cut(_flat_plate(), 4.0, 60.0), 8.0), {}
+    if model == TWO_MODES:
+        return (model, _stalling(0.0, -0.05), 4.0), {"n_panels": 10}
     return (model, _stalling(0.0), 4.0), {"n_panels": 20}
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", COUPLINGS)
 def test_a_kept_state_names_the_held_strips_and_the_unusable_drag(monkeypatch, model):
-    """The note gives the advice and says what the result is worth, in all three models."""
+    """The note gives the advice and says what the result is worth, in all couplings."""
     case, settings = _short_table_case(monkeypatch, model)
     result = _solve(*case, settings=settings)
-    size = np.degrees(np.abs(result.details["delta"]))
+    size = np.degrees(_turn(result))
     count = np.count_nonzero(size >= np.degrees(alpha_correction._CORRECTION_LIMIT))
     assert result.converged and result.details["outside_table_strips"].sum() >= count > 0
     notes = [note for note in result.details["notes"] if "does not contain their angle" in note]
@@ -410,7 +429,7 @@ def test_a_table_from_the_zero_lift_angle_holds_no_strip(model, alpha):
     assert _largest(result) < 10.0
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", COUPLINGS)
 def test_a_kept_state_is_rated_unreliable(monkeypatch, model):
     """The rating of a kept state is UNRELIABLE, also when the polar contains its lift maximum.
 
@@ -445,7 +464,7 @@ def test_the_trust_page_gives_the_penalty_of_a_short_table():
 
 
 @pytest.mark.parametrize("cases", [OUTSIDE, INSIDE], ids=["outside the table", "inside the table"])
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", COUPLINGS)
 def test_state_above_the_limit_is_not_converged(monkeypatch, model, cases):
     """A closed state with a correction of 90 deg or more is reported as not converged."""
     polar, alpha = cases[model]
@@ -457,7 +476,7 @@ def test_state_above_the_limit_is_not_converged(monkeypatch, model, cases):
     _assert_same_solution(result, reference)
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", COUPLINGS)
 def test_state_below_the_limit_keeps_every_bit(monkeypatch, model):
     """A state just below the limit does not change."""
     polar, alpha = BELOW[model]
@@ -472,6 +491,29 @@ def test_state_below_the_limit_keeps_every_bit(monkeypatch, model):
     assert result.totals.trust.warnings == reference.totals.trust.warnings
 
 
+def test_the_largest_turn_on_the_chord_has_the_limit_of_two_variables():
+    """The uniform turn alone does not decide. The camber turn of the section moment counts too."""
+    result = _solve(TWO_MODES, *INSIDE[TWO_MODES])
+    assert np.degrees(np.max(np.abs(result.details["delta"]))) < 75.0 and _largest(result) > 95.0
+    _assert_refused(result)
+
+
+@pytest.mark.parametrize("alpha", [2.0, 4.0, 6.0, 8.0])
+def test_strips_that_the_guard_of_two_variables_holds_count_as_90_deg(alpha):
+    """A trial turn above 180 deg limits the turns to 90 deg. The note counts the strips at this limit.
+
+    The guard scales the two variables, so a held turn is 90 deg to round-off only.
+    """
+    result = _solve(TWO_MODES, _stalling(0.0, -0.05), alpha, settings={"n_panels": 20})
+    size = _turn(result)
+    count = int(np.count_nonzero(size > 0.5 * np.pi - 1e-12))
+    assert count > 0 and size.max() < 0.5 * np.pi + 1e-12
+    assert not result.converged and result.residual_history[-1] > TOLERANCE
+    note, = [note for note in result.details["notes"] if note.startswith(NOT_CONVERGED)]
+    assert f"{count} of {size.size} strips have a correction of 90 deg or more (largest 90.0 deg)" in note
+    assert any("A trial turn exceeded 180 deg" in note for note in result.details["notes"])
+
+
 @pytest.mark.parametrize("model", ["vlm", "llt"])
 def test_correction_without_lift_is_the_tangent_of_the_incidence(model):
     """A planar wing without lift needs the correction tan(alpha), so 90 deg is reached at 57.5 deg."""
@@ -482,30 +524,33 @@ def test_correction_without_lift_is_the_tangent_of_the_incidence(model):
     assert [result.converged for result in results] == [True, True, True, False]
 
 
-@pytest.mark.parametrize("model", ["vlm", "llt"])
-def test_lattice_models_warn_about_the_refused_state(model):
+@pytest.mark.parametrize(("model", "decambering"), [
+    ("vlm", "one_variable"), ("llt", "one_variable"), ("vlm", "two_variable")])
+def test_lattice_models_warn_about_the_refused_state(model, decambering):
     """The runtime warning names the largest correction and the number of strips."""
     polar, alpha = OUTSIDE[model]
     wing, settings = _case(model)
     with pytest.warns(RuntimeWarning, match=r"6 of 8 strips have a correction of 90 deg or more \(largest 107\.1 deg\)"):
-        solve_viscous(wing, FlightCondition(V_inf=30.0, alpha=np.radians(alpha)), settings, polar, model=model)
+        solve_viscous(wing, FlightCondition(V_inf=30.0, alpha=np.radians(alpha)), settings, polar, model=model,
+                      decambering=decambering)
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", COUPLINGS)
 def test_state_that_misses_the_tolerance_also_names_the_corrections(model):
     """The note of a state above the tolerance keeps its text and names the corrections."""
     polar, alpha = OUTSIDE[model]
     result = _solve(model, polar, alpha, max_iter=2)
-    size = np.abs(result.details["delta"])
+    size = _turn(result)
     count = int(np.count_nonzero(size >= 0.5 * np.pi))
     assert not result.converged and result.residual_history[-1] > TOLERANCE and count > 0
     notes = [note for note in result.details["notes"] if note.startswith(NOT_CONVERGED)]
     assert len(notes) == 1
-    assert notes[0].startswith(f"{NOT_CONVERGED} in {result.iterations} iterations (largest strip Cl residual ")
+    residual = "Cl or Cm" if model == TWO_MODES else "Cl"
+    assert notes[0].startswith(f"{NOT_CONVERGED} in {result.iterations} iterations (largest strip {residual} residual ")
     assert f"{count} of {size.size} strips have a correction of 90 deg or more" in notes[0]
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", COUPLINGS)
 def test_half_and_full_mesh_count_the_strips_of_the_full_span(model):
     """The strip count does not depend on the symmetric half solve."""
     polar, alpha = INSIDE[model]
@@ -521,6 +566,7 @@ def test_half_and_full_mesh_count_the_strips_of_the_full_span(model):
     ("vlm", _plateau(20.0), (62.0, 66.0, 70.0)),
     ("llt", _plateau(20.0), (62.0, 66.0, 70.0)),
     ("panel3d", _no_lift(), (20.0, 46.0, 50.0)),
+    (TWO_MODES, _plateau(20.0), (62.0, 66.0, 70.0)),
 ])
 def test_refused_state_does_not_start_the_next_angle(monkeypatch, model, polar, alphas):
     """The angle after a refused state starts from the last converged state.
@@ -538,7 +584,7 @@ def test_refused_state_does_not_start_the_next_angle(monkeypatch, model, polar, 
     assert other.residual_history != last.residual_history
 
 
-@pytest.mark.parametrize("model", ["vlm", "llt"])
+@pytest.mark.parametrize("model", ["vlm", "llt", TWO_MODES])
 def test_hysteresis_with_a_refused_top_starts_from_the_highest_converged_angle(model):
     """A refused top result is not the start of the down branch and gives no second branch."""
     polar = _plateau(20.0)
@@ -557,6 +603,7 @@ def test_hysteresis_with_a_refused_top_starts_from_the_highest_converged_angle(m
     ("vlm", _drop(-0.8), 40.0, {}),
     ("llt", _drop(-0.8), 41.0, {}),
     ("panel3d", _flat_plate(), 46.0, {"twist": 5.0, "h": 2.0, "settings": {"n_chord": 12}}),
+    (TWO_MODES, _drop(-0.8), 40.0, {}),
 ])
 def test_branch_above_the_limit_is_not_a_branch(monkeypatch, model, polar, alpha, options):
     """Only a state below the limit is a branch. The primary state keeps its bits."""
@@ -572,7 +619,8 @@ def test_branch_above_the_limit_is_not_a_branch(monkeypatch, model, polar, alpha
     assert result.details["non_unique"] is (len(kept) > 1)
 
 
-@pytest.mark.parametrize(("model", "polar", "alpha"), [("vlm", _drop(-1.2), 40.0), ("panel3d", _drop(-0.6), 20.0)])
+@pytest.mark.parametrize(("model", "polar", "alpha"), [
+    ("vlm", _drop(-1.2), 40.0), ("panel3d", _drop(-0.6), 20.0), (TWO_MODES, _drop(-1.2), 40.0)])
 def test_refused_primary_has_no_branch_verdict(monkeypatch, model, polar, alpha):
     """A refused primary state has no branches, as every solve that did not converge."""
     reference = _without_limit(monkeypatch, model, polar, alpha)
@@ -584,7 +632,7 @@ def test_refused_primary_has_no_branch_verdict(monkeypatch, model, polar, alpha)
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", COUPLINGS)
 def test_gpu_reports_the_refused_state(model, precision):
     """The GPU paths refuse the same states and keep the state below the limit."""
     if not gpu.available():
@@ -600,6 +648,7 @@ def test_gpu_reports_the_refused_state(model, precision):
         gpu.set_device(device)
         gpu.set_precision(previous)
         gpu.release()
+    assert [host.converged for host in results["cpu"]] == [True, False, False]
     for host, result in zip(results["cpu"], results["gpu"]):
         assert result.details["dispatch"]["device"] == "gpu"
         assert result.details["dispatch"]["precision"] == precision
@@ -611,7 +660,7 @@ def test_gpu_reports_the_refused_state(model, precision):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", COUPLINGS)
 def test_gpu_keeps_and_rates_an_attached_wing_with_a_short_table(monkeypatch, model, precision):
     """The GPU paths keep the same state as the CPU, with the same rating and the note."""
     if not gpu.available():

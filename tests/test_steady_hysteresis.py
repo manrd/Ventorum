@@ -19,7 +19,7 @@ from ventorum.airfoil import AirfoilShape, airfoil
 from ventorum.panel2d import viscous as vs
 from ventorum.panel2d.viscous import TWO_SOLUTION_TOL, solve_viscous as solve_viscous_2d
 from ventorum.solvers.core import check_asymmetric_seed, solve_llt_nonlinear
-from ventorum.solvers.nonlinear import HYSTERESIS_CL_DIFFERENCE, NonlinearLLTSolver
+from ventorum.solvers.nonlinear import _ASYMMETRIC_ROOT_LIMIT, HYSTERESIS_CL_DIFFERENCE, NonlinearLLTSolver
 from ventorum.viscous.alpha_correction import BRANCH_CL_DIFFERENCE, solve_viscous as solve_viscous_v1
 
 # A section polar with a lift fold: the lift drops after 13 deg and rises
@@ -619,13 +619,38 @@ def test_ground_effect_up_branch_is_a_continuation_pass():
         singles = [_quiet(solver.solve, ac, vt.FlightCondition(V_inf=30.0, h=1.5, alpha=a), _SETTINGS)
                    for a in alphas]
     cl = np.array([r.totals.CL for r in res])
-    # The ascending continuation states at 15, 17 and 20 deg (measured on the
-    # continuation pass of the review probe; cold single solves give 0.8978,
-    # 0.6529 and 0.6191 there).
-    for deg, value in ((15.0, 0.7461), (17.0, 0.8633), (20.0, 0.6856)):
+    # The ascending continuation states at 15, 17 and 20 deg, past the maximum
+    # lift. Cold single solves give 0.7413, 0.6598 and 0.6067 there.
+    for deg, value in ((15.0, 0.7331), (17.0, 0.7478), (20.0, 0.9194)):
         k = int(np.flatnonzero(np.isclose(np.degrees(alphas), deg))[0])
         assert cl[k] == pytest.approx(value, abs=2e-4)
         assert abs(cl[k] - singles[k].totals.CL) > 1e-3
+
+
+def test_limits_of_the_two_solution_rules_sit_in_gaps():
+    """The states of one branch agree much closer than the limits, and different states differ much more.
+
+    The theory page gives the limit of the asymmetry measure and this gap.
+    """
+    ac = _wing()
+    solver = NonlinearLLTSolver()
+    alphas = np.radians(np.arange(6.0, 20.01, 1.0))
+    for h in (None, 1.5):
+        res = _quiet(solver.solve_sweep, ac, vt.FlightCondition(V_inf=30.0, h=h), _SETTINGS, alphas, hysteresis=True)
+        gaps = np.array([abs(r.details["hysteresis"]["difference"]["CL"]) for r in res])
+        differ = gaps > HYSTERESIS_CL_DIFFERENCE
+        assert differ.any() and gaps[differ].min() > 0.03
+        assert gaps[~differ].max() < 1e-6
+    decayed, roots = [], []
+    for seed, angles in ((0.02, (6.0,)), (0.1, np.arange(10.0, 20.0)), (0.5, np.arange(10.0, 20.0))):
+        for angle in angles:
+            r = _quiet(solver.solve, ac, vt.FlightCondition(V_inf=30.0, alpha=np.radians(angle)),
+                       _with_seed(_SETTINGS, seed))
+            assert r.converged
+            measure = r.details["asymmetry"]
+            (roots if measure > _ASYMMETRIC_ROOT_LIMIT else decayed).append(measure)
+    assert len(decayed) > 5 and max(decayed) < 1e-6
+    assert len(roots) > 5 and min(roots) > 0.2
 
 
 def test_seeded_pass_seeds_every_case_except_the_exact_top_start(monkeypatch):

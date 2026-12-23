@@ -1,6 +1,7 @@
 """Check the tuning and GPU guidance against the settings and work estimates."""
 
 import os
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -148,11 +149,13 @@ def test_backend_guide_states_the_path_limit_of_the_record_files(tmp_path, monke
         return real(src, dst)
 
     monkeypatch.setattr(os, "replace", replace)
-    profile._write_text_atomic(tmp_path / profile.PROFILE_FILENAME, "{}")
-    # A Windows path has at most 259 characters: the folder, a backslash and the temporary name.
-    longest = 259 - 1 - len(names[0])
-    assert abs(longest - 200) <= 5
-    assert "a path of at most about 200 characters" in _page("user/how_to_backends")
+    # The process and the thread have at most eight hexadecimal digits each on Windows.
+    monkeypatch.setattr(os, "getpid", lambda: 0xFFFFFFFF)
+    monkeypatch.setattr(threading, "get_ident", lambda: 0xFFFFFFFF)
+    assert profile.save_profile({}, tmp_path / profile.PROFILE_FILENAME) is not None
+    # A Windows path has at most 259 characters: the folder, a backslash and the longest file name.
+    longest = 259 - 1 - max(len(names[0]), len(profile.PROFILE_FILENAME))
+    assert f"a path of at most {longest} characters" in _page("user/how_to_backends")
 
 
 def test_gpu_guide_states_the_tolerances_of_the_tenuon_parity_check():

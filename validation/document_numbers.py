@@ -197,6 +197,47 @@ def _tip_lift() -> str:
     )
 
 
+def _wing_parts(spacing: str | None, count: int, solver: str) -> tuple:
+    """Return CL [-], CDi over CL squared [-] and the lattice of a rectangular wing.
+
+    The wing has the chord 1 m and the semi-span 3 m. It is one surface when
+    *spacing* is None. Otherwise it has three parts that meet at half of the
+    semi-span, with *count* strips on each part of one side and the spacing
+    *spacing* on all parts.
+    """
+    def part(name: str, semi_span: float, **options) -> vt.LiftingSurface:
+        return vt.LiftingSurface(name=name, semi_span=semi_span, **options,
+                                 sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+
+    if spacing is None:
+        surfaces = [part("wing", 3.0)]
+    else:
+        outer = part("outer", 1.5, position=np.array([0.0, 1.5, 0.0]), is_symmetric=False)
+        surfaces = [part("middle", 1.5), outer, outer.mirrored()]
+    aircraft = vt.Aircraft(surfaces=surfaces, S_ref=6.0, b_ref=6.0, c_ref=1.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = vt.analyze(aircraft, vt.FlightCondition(alpha=math.radians(4.0)),
+                            vt.SolverSettings(solver_type=solver, n_panels=count, n_chord=4, spacing=spacing or "auto"))
+    totals = result.totals
+    return totals.CL, totals.CDi / totals.CL**2, result.details["lattice"]
+
+
+def _joint_widths() -> str:
+    """Compare a wing in three parts with the same wing as one surface [%]."""
+    lattice, line = _wing_parts(None, 160, "vlm"), _wing_parts(None, 160, "linear")
+    rows = ["| spacing of the parts | strips on each part | width ratio at the joint | $C_L$, lattice "
+            "| $C_{Di}/C_L^2$, lattice | $C_L$, lifting line |", "| --- | --- | --- | --- | --- | --- |"]
+    for spacing in ("half-cosine", "auto"):
+        for count in (8, 16, 32, 80):
+            lift, drag, mesh = _wing_parts(spacing, count, "vlm")
+            middle, outer = (mesh.width[surface.strips] for surface in mesh.surfaces[:2])
+            values = [lift / lattice[0], drag / lattice[1], _wing_parts(spacing, count, "linear")[0] / line[0]]
+            rows.append(f"| `{spacing}` | {count} | {outer[0] / middle[-1]:.1f} | "
+                        + " | ".join(f"{100.0 * (value - 1.0):+.3f} %" for value in values) + " |")
+    return "\n".join(rows)
+
+
 def _yaw_wing() -> vt.Aircraft:
     """Return the NACA 0012 wing of span 8 m for the yaw and speed checks."""
     wing = vt.LiftingSurface(semi_span=4.0, sections=[
@@ -764,6 +805,53 @@ def _lifting_line_ground() -> str:
     )
 
 
+def _lifting_line_long_wing() -> str:
+    """Return the circulation error of the lifting lines on very long wings (Markdown)."""
+    from validation import nonlinear_line_speed as measurement
+
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        table = measurement.long_wing_table(measurement.LONG_TABLE)
+    finally:
+        vt.gpu.set_device(previous)
+    return (
+        f"{table}\n\n"
+        "The table gives the difference of the circulation from the exact value, at the middle of the left and of the "
+        f"right half. The wing has an aspect ratio of {measurement.LONG_AR:g}, a constant chord and "
+        f"{measurement.LONG_STRIPS} strips per semi-span. The angle of attack is {measurement.LONG_TABLE[0].alpha:g} deg."
+    )
+
+
+def _lifting_line_ground_polar() -> str:
+    """Return the lift increments of the nonlinear lifting line with an ideal ground polar in its sections (Markdown)."""
+    from validation import nonlinear_line_speed as measurement
+
+    def listed(values) -> str:
+        *first, last = (f"{value:g}" for value in values)
+        return f"{', '.join(first)} and {last}"
+
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        rows = measurement.ground_polar_rows()
+        once, twice = (measurement.ground_polar_long_wing(name) for name in ("ground", "twice"))
+    finally:
+        vt.gpu.set_device(previous)
+    errors, former = ([row[name] - row["free"] for row in rows] for name in ("ground", "twice"))
+    ar, alpha_deg = measurement.GROUND_POLAR_TABLE
+    return (
+        f"{measurement.ground_polar_table(rows)}\n\n"
+        f"The table gives the lift increment near the ground in per cent of the free-air CL, for a rectangular wing of "
+        f"aspect ratio {ar:g} at {alpha_deg:g} deg. The section is an ideal flat plate. In all {len(rows)} cases (aspect "
+        f"ratios {listed(measurement.ground_script.AR_VALUES)} at {listed(measurement.ground_script.ALPHA_VALUES_DEG)} "
+        "deg), the increment with the ground polar differs from that with the free-air "
+        f"polar by {min(errors):+.2f} % to {max(errors):+.2f} %. Without the removal, the difference is up to "
+        f"{max(former):+.2f} %. At mid-span of a very long wing, the lift differs from that of the plate by {once:+.2f} %. "
+        f"Without the removal, the difference is {twice:+.2f} %."
+    )
+
+
 def _v1_line_ground_polar() -> str:
     """Return the lift increments of the coupled models with an ideal ground polar (Markdown)."""
     from validation import v1_line_ground_polar as measurement
@@ -826,6 +914,7 @@ def measurements() -> dict[str, str]:
         "row-speed": _row_speed(),
         "yaw-damping": _yaw_damping(),
         "span-convergence": _span_convergence(),
+        "joint-widths": _joint_widths(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),
@@ -842,7 +931,9 @@ def measurements() -> dict[str, str]:
         "ground-spread": _ground_spread(),
         "thick-wing-rule": _thick_wing_rule(),
         "thick-wing-limits": _thick_wing_limits(),
+        "lifting-line-long-wing": _lifting_line_long_wing(),
         "lifting-line-ground": _lifting_line_ground(),
+        "lifting-line-ground-polar": _lifting_line_ground_polar(),
         "lifting-line-irodov": _lifting_line_irodov(),
     }
 

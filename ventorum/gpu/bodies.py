@@ -234,6 +234,7 @@ def _image_rows(outer: OuterVortices, normal, offset):
     force, moment = -total[:, 0], total[:, 1]
     couple = tensor(outer.gain) * (moment + tensor(outer.station) * force)
     couple = couple[:n].index_add(0, on_right, couple[n:])
+    force = tensor(outer.exposed * outer.gain) * force
     force = force[:n].index_add(0, on_right, force[n:])
     return torch.where(fixed(outer.pushes), force, 0.), torch.where(fixed(outer.clears), moment[:n], couple)
 
@@ -354,7 +355,7 @@ class BodyFlow:
 
     @property
     def has_force(self) -> bool:
-        """True if a body gets a force from the field of a surface that clears it or of a fin beside its axis."""
+        """True if a body gets a force from the field of a surface: see ``OuterVortices.exposed``."""
         return any(outer.pushes.any() for outer in self.model.field.outer)
 
     def _rows(self) -> list:

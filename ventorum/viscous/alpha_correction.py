@@ -176,6 +176,7 @@ from ventorum.aero.loads import compute_loads, max_onset_speed, prandtl_glauert_
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
+from ventorum.aero.section_speed import STEEP_STRIP_LIMIT_DEG
 from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction, has_rates, rotation_velocity
 from ventorum.core import _thick_wing
 from ventorum.core.datatypes import (
@@ -278,12 +279,13 @@ _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 #: source; no measurement in the code or its tests supports the value.
 STALL_START_MARGIN_DEG = 5.0
 
-#: Smallest absolute correction [rad] on a strip that the one-variable mode
-#: refuses (90 deg). A strip needs a correction of about its own incidence to
-#: lose all its lift, so a state with a larger turn closes the strip equations
-#: without a physical meaning. An attached wing with a polar table that is too
-#: short keeps its result (see :func:`_refuse_large_correction`). A code limit,
-#: not from a source. The turn of the two-variable mode has the same limit value.
+#: Smallest absolute correction [rad] on a strip that the coupling refuses
+#: (90 deg). A strip needs a correction of about its own incidence to lose all
+#: its lift, so a state with a larger turn closes the strip equations without a
+#: physical meaning. An attached wing with a polar table that is too short keeps
+#: its result (see :func:`_refuse_large_correction`). A code limit, not from a
+#: source. In the two-variable mode the correction of a strip is its largest
+#: turn on the chord (see :func:`_decambering_turn`).
 _CORRECTION_LIMIT = 0.5 * np.pi
 
 #: Smallest part of the span [-] of a surface that must read inside its polar
@@ -298,14 +300,6 @@ SOURCE_Y_HINGE = 0.5
 #: Chordwise panels of the converged 2D discrete-vortex section that gives
 #: the ground factor of the thin-airfoil flap shift [-].
 GROUND_FLAP_REFERENCE_PANELS = 256
-
-#: Largest angle [deg] between the span axis of a strip and the ground plane
-#: for which a polar with a height axis is read in ground effect. A steeper
-#: strip (a fin, a strongly bent wing tip) uses free-air section data and a
-#: section relation without ground images: its 2D section is not a section
-#: above a parallel ground, so a 2D ground polar does not describe it. This
-#: limit is a code setting, not a value from a source.
-STEEP_STRIP_LIMIT_DEG = 60.0
 
 #: Trust and runtime warning when a thick section polar runs with a flap in ground effect.
 _THICK_GROUND_FLAP_NOTE = (
@@ -2934,7 +2928,7 @@ def _past_lift_peak(polars: Sequence[Any], alpha_v: np.ndarray, m: np.ndarray, a
 
 def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarray, outside: np.ndarray,
                              width: np.ndarray, surfaces: Sequence[slice]) -> bool:
-    """Report a one-variable state with a correction of 90 deg or more as not converged.
+    """Report a state with a correction of 90 deg or more as not converged.
 
     The Newton solve can close the strip equations with a turn that has no
     physical meaning. The rule reads the final state only: the iteration and
@@ -2960,7 +2954,8 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarra
         strips and True when the strip equations were closed. A kept state
         of the exception gets ``short_table`` with the first three values.
     delta : np.ndarray
-        The corrections [rad] of all strips of the lattice.
+        The corrections [rad] of all strips of the lattice. In the
+        two-variable mode, the largest turn on the chord of each strip.
     past_stall : np.ndarray
         The mask of :func:`_past_lift_peak` for all strips.
     outside : np.ndarray
@@ -3357,7 +3352,11 @@ def _solve_condition(
             sol["cm"] = wing_cm - wing_dm @ delta
             sol["cm_expected"] = base[n_ind:] - D[n_ind:] @ delta
             sol["cm_target"] = sol["cm_expected"] - r[n_ind:]
-            sol["large_turn"] = np.any(_decambering_turn(delta) >= 0.5 * np.pi - 4 * np.finfo(float).eps)
+            # The limit of the trial turns scales a strip to 90 deg with round-off. Such a strip counts as 90 deg.
+            turn = _decambering_turn(delta)
+            turn[np.abs(turn - 0.5 * np.pi) <= 4 * np.finfo(float).eps] = 0.5 * np.pi
+            sol["turn"] = turn
+            sol["large_turn"] = np.any(turn >= 0.5 * np.pi)
             sol["forward_only"] = forward_only
         return sol
 
@@ -3434,12 +3433,13 @@ def _solve_condition(
         return out
 
     def refused(sol: dict) -> bool:
-        # The limit of the one-variable mode applies to a final state only.
-        if two_variable or not np.any(np.abs(sol["delta"]) >= _CORRECTION_LIMIT):
+        # The correction limit applies to a final state only.
+        size = sol["turn"] if two_variable else sol["delta"]
+        if not np.any(np.abs(size) >= _CORRECTION_LIMIT):
             return False
         _, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
         past = _past_lift_peak(polars, sol["alpha_v"], sol["m"], alpha0, use_circ)
-        return _refuse_large_correction(sol, full(sol["delta"]), full(past, dtype=bool), full(outside, dtype=bool),
+        return _refuse_large_correction(sol, full(size), full(past, dtype=bool), full(outside, dtype=bool),
                                         lattice.width, [s.strips for s in lattice.surfaces])
 
     if model == "llt" and not primary["converged"]:
@@ -4177,9 +4177,11 @@ def solve_viscous(
         section at the strip lift. The wing keeps its 3D moment.
         Supply section Cm data and use ``model="vlm"`` with at least
         two panels along the chord.
-        A turn outside the principal range triggers a 90 deg limit.
-        If the limit prevents a match, the result reports the residual
-        and does not converge.
+        The rule for a correction of 90 deg or more also applies here, to
+        the largest turn on the chord of each strip,
+        ``abs(delta) + abs(delta2) / 2``. A trial turn above 180 deg
+        limits the later turns of the solve to 90 deg. If this prevents a
+        match, the result reports the residual and does not converge.
         With ``"moment_only"`` and ``model="panel3d"``, keep the inviscid
         pressure solution. Apply only the quarter-chord moment increment
         at the inviscid effective angle [rad]. Skip the lift iteration
@@ -4909,9 +4911,10 @@ class _PanelCoupling:
 
         metadata_settings = dataclasses.replace(settings, n_chord=1)
         chord_spacing = metadata_settings.chord_spacing
-        key = lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing)
+        # The strips of the panel mesh: each surface is one closed body with its own spacing.
+        key = ("panel", *lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing))
         lattice = lattice_cache.get_or_build(key, lambda: _build_lattice(
-            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing,
+            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing, match_joints=False,
         ))
         # Keep the cached section-mode lattice intact. Only the panel
         # metadata uses the sealed control transition of the thick mesh.

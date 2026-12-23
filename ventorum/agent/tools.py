@@ -1807,6 +1807,7 @@ def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest)
                                "pivot_point_m": [rnd(v, 5) for v in rp],
                                "alpha_step_deg": 0.5,
                                "headline_h_m": head["h_m"] if head else None,
+                               "trust_rating": head["trust_rating"] if head else None,
                                "computed_at": "lowest valid height" if only_lowest else "every valid height"}
     txt = ""
     if head is not None:
@@ -2334,6 +2335,7 @@ def stability_derivatives(
             "x_alpha_m": rnd(iro.get("x_alpha_m"), 5), "x_h_m": rnd(iro.get("x_h_m"), 5),
             "irodov_margin": rnd(mg, 5),
             "verdict": _irodov_verdict(rnd(mg, 12), hd_err if hd is None else "a lift slope is near zero or at the round-off level of the solve"),
+            "trust_rating": iro.get("trust_rating"),
             "h_step_m": rnd(hd.steps["h_m"], 6) if hd is not None else None,
             "alpha_step_deg": 0.5,
             "pivot_point_m": [rnd(v, 5) for v in ac.moment_reference()],
@@ -3872,7 +3874,8 @@ def derivative_matrix(
         iro = raw_diag["irodov"]
         diags["irodov_margin"] = rnd(iro.get("margin"), 5)
         diags["irodov"] = {"x_alpha_m": rnd(iro.get("x_alpha_m"), 5), "x_h_m": rnd(iro.get("x_h_m"), 5),
-                           "irodov_margin": rnd(iro.get("margin"), 5), "verdict": iro.get("verdict")}
+                           "irodov_margin": rnd(iro.get("margin"), 5), "verdict": iro.get("verdict"),
+                           "trust_rating": iro.get("trust_rating")}
     if "controls" in raw_diag:
         diags["controls"] = {
             name: {"CY_farfield_delta_per_rad": rnd(d["CY_farfield"]),
@@ -6059,7 +6062,7 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
         choices per size class (``"kernels"``), the thread and batch settings
         (``"single"``, ``"batch"``) and the tuning time
         (``"tuning_seconds"``). When saved, ``"profile_path"`` gives only
-        the file name.
+        the file name. When the system refuses the file, the summary says so.
     """
     q = boolean(quick, "quick")
     s = boolean(save, "save")
@@ -6089,13 +6092,15 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
     settings = profile.get("settings", {})
     kernels = settings.get("kernels", {})
     seconds = profile.get("tuning_seconds")
+    saved = s and profile.get("saved", True)
+    refused = "" if saved or not s else " The system refused the profile file, so later solves do not use these settings."
     out: dict[str, Any] = {
         "status": "success",
         "executive_summary": (
             f"[Ventorum RESULT] Tuned this machine in {fmt(seconds, '.1f')} s "
-            f"(quick={q}, saved={s}): kernel backends per size class for "
+            f"(quick={q}, saved={saved}): kernel backends per size class for "
             f"{', '.join(sorted(kernels))}. Tuning changes the speed. With float32, the GPU results agree with "
-            "the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative."
+            f"the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative.{refused}"
         ),
         "kernels": kernels,
         "single": settings.get("single", {}),
@@ -6104,7 +6109,7 @@ def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None 
         "quick": bool(profile.get("quick", q)),
         "limits": profile.get("measurements", {}).get("limits", {"threads": cap, "no_gpu": cpu_only}),
     }
-    if s:
+    if saved:
         from ventorum.hardware.profile import profile_path
 
         out["profile_path"] = profile_path().name

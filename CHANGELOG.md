@@ -246,12 +246,37 @@ a minor version can change a public interface.
   the measured lift coefficients at which the section thickness changes the
   lift by 5 %. `validation/thick_wing_ground.py` measures them with the vortex
   lattice and the 3D panel method.
-- The ground-effect page says that a section polar of a ground height needs a
-  viscous coupling. Without a coupling, the numerical lifting lines and the
-  vortex lattice count the 2D ground effect twice.
+- The ground-effect page says how each solver treats a section polar of a ground
+  height, with and without a viscous coupling.
 
 ### Added
 
+- `TabulatedAirfoil.h_over_c`: the ground height of a section polar in chords.
+  `PolarTable.at` and the live 2D solver source set it, and copies, blends,
+  control deflections and the JSON files keep it. None is free air. A section
+  polar of a ground height holds the 2D ground effect, and the ground images of
+  a wing hold it too. Without a viscous coupling:
+  - The nonlinear lifting line removes the image velocity of the polar from its
+    section relation, so it counts the 2D ground effect once. This changes its
+    lift near the ground with such polars only.
+    `validation/nonlinear_line_speed.py` measures it with the polar of an ideal
+    flat plate, and the lifting-line page gives the table.
+  - The vortex lattice and the linear lifting line count it twice, as before.
+  - Each of these solvers gives a warning in ground effect that names the number
+    of such strips and the alternatives: free-air section polars, or the
+    viscous coupling with a polar table that has a height axis.
+- The key `trust_rating` in each `irodov` dictionary: the results of
+  `height_derivatives` and `derivative_matrix`, and the agent tools
+  `ventorum_ground_effect`, `ventorum_stability_derivatives` and
+  `ventorum_derivative_matrix`. It is the rating of the Irodov margin: the
+  lowest rating of the solved cases for the vortex lattice, and `"UNRELIABLE"`
+  for a lifting line. It is None (JSON null) without a margin. No coefficient
+  and no other rating changes.
+- The lattice solvers give a mesh warning, which is also a trust note without
+  a penalty, when the strips of two joined surfaces differ in width by more
+  than a factor of 4 at their common edge. This can occur with an explicit
+  spacing or with very different strip counts. The theory manual explains the
+  error.
 - The adjoint gradients of the V1 viscous coupling (`gradients` with
   `coupling="v1"`) also cover a vortex lattice with fixed control points
   (`VLMSettings(fixed_control_points=True)`), for each section lift slope.
@@ -353,7 +378,7 @@ a minor version can change a public interface.
   sweep, the batch, the chunked sweep and the CPU fallback of the GPU
   nonlinear solve evaluate the velocity-tensor influence in blocks of
   target rows and keep only the Jacobian and its LU copy (about 16 bytes per
-  unknown squared, against the 88 bytes per unknown squared of the default
+  unknown squared, against the 48 bytes per unknown squared of the default
   estimate). The results are bit-identical (with the numpy reference
   kernels: equal to round-off); the path is slower, because it
   evaluates the kernel again in each pass over the blocks.
@@ -658,13 +683,19 @@ a minor version can change a public interface.
   root wake follows the side of the body to its tail and then runs along the free
   stream, as the other strips. Bank, sideslip, body rates and a plane that is not
   below the aircraft are refused, and a body or a wing that touches the ground
-  gives advice. `vt.analyze` still refuses ground effect for a wing on a body:
-  `validation/panel3d_wing_body_ground.py` measures the loads, and the height
-  centre changes too much between two mesh levels for the smallest body near the
-  ground. Results in free air and results of wings and bodies alone do not change.
+  gives advice. Results in free air and results of wings and bodies alone do not
+  change.
+- `vt.analyze` with the 3D panel solver solves one mid wing on one body of
+  revolution above level ground, with the shapes that it accepts in free air. The
+  clearance ratio and the thick-wing rule of the trust score use the smallest
+  clearance of the wing and the body. The result has trust notes on the wake, on
+  the height derivatives and on the range of the checks. The agent tools accept the
+  height. `validation/panel3d_wing_body_ground.py` measures the loads: all checks are
+  inside their limits except the change of the height centre with the mesh, for a
+  small body near the ground.
 - `vt.analyze` with the 3D panel solver solves one mid wing that crosses one
   body of revolution, up to a body radius of 0.2 of the semi-span
-  (`JUNCTION_RATIO_LIMIT`), in free air without sideslip and body rates. The
+  (`JUNCTION_RATIO_LIMIT`), without sideslip and body rates. The
   result has the loads of the wing and of the body, the strips of the exposed
   wing and its own trust notes, and the drag comparison of the trust score
   includes the load on the wake along the body. Each other contact of a surface
@@ -674,6 +705,57 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The nonlinear lifting line takes the section lift at the local speed and the
+  local angle in the section plane: `G = 1/2 c W_s Cl(alpha_s)` (M. Drela,
+  "QPROP Formulation", 2006, equation 16; A. van Garrel, ECN-C--03-079, 2003).
+  The chordwise speed of the section is the speed normal to the bound vortex,
+  divided by the cosine of the sweep. Before, the section lift used the
+  free-stream speed and the vortex force used the local speed. The circulation
+  was then wrong in sideslip, on a swept wing with dihedral, and near the
+  ground, where the lift increment was too large. The relation is the same in
+  free air and in ground effect, with body rates, on the CPU and the GPU, in
+  the low-memory path and in the gradients. It gives the circulation of very
+  long wings with sweep, sideslip, dihedral, twist and camber within the error
+  of their finite aspect ratio. For sections without camber, the lift increment
+  near the ground agrees with the vortex lattice.
+  `validation/nonlinear_line_speed.py` measures this, and the lifting-line page
+  gives the tables. The results of this solver change:
+  - In free air without sideslip, CL and CDi change a little. The change
+    increases with the angle of attack, the sweep and the camber. It is larger
+    on a swept wing with dihedral. On a wing with a large sweep, CL is nearer
+    to that of the vortex lattice. On a flat wing with little or no sweep at a
+    high angle of attack, CL is a little further from it: the former error
+    partly hid the lift deficit of one vortex per chord.
+  - In sideslip, the lift changes, and the rolling moment of a swept wing
+    changes strongly.
+  - Near the ground, the lift increment is smaller. The Irodov margin of a wing
+    with a tail is nearer to that of the vortex lattice. It stays UNRELIABLE.
+  - Past the maximum lift, the equations have more than one solution. The solver
+    can find another one than before, so CL at one angle can change strongly, in
+    both directions.
+  - `alpha_eff` and `alpha_i` use the chord axis of the relation.
+
+  The linear lifting line does not change. The two lifting lines therefore do
+  not agree in sideslip, and near the ground with camber, until the linear
+  solver has the same relation. The viscous coupling uses the linear equation,
+  so its results do not change.
+- The Newton solve of the nonlinear lifting line needs less host memory on the
+  default path. The estimate is 6 dense matrices (48 bytes per unknown squared,
+  before: 88).
+- The automatic spanwise spacing makes no narrow strips at the root or the tip
+  of a surface that meets another surface there, and it gives all surfaces at
+  one joint the same strip width. Before, a tip kept its narrow strips where
+  another surface started, and the step of the strip width gave wrong loads
+  that did not converge: with the default settings a rectangular wing in three
+  parts had about 4 % less lift and 20 % less induced drag than the same wing
+  as one surface. The results of the vortex lattice and of the numerical
+  lifting lines change for wings in parts, wings with winglets, T-tails, fins
+  on a tail and other joined surfaces with the automatic spacing. A surface
+  with an explicit spacing, a single surface and surfaces that do not meet
+  keep their results bit for bit. Node displacements that were made for the
+  old strips of a joined surface no longer fit the mesh: make them again with
+  `undeformed_nodes`. The planform gradients include the motion of the strips
+  with the spans of the neighbours. The 3D panel method does not change.
 - The linear and nonlinear lifting lines rate their height derivative of `Cm`,
   their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
   with and without a tail and under the viscous coupling. These solvers keep the
@@ -759,6 +841,21 @@ a minor version can change a public interface.
   UNRELIABLE (new factor `short_polar_table`). A new note names these strips,
   says that the induced drag and the total drag are not usable, and says to
   extend the table past the zero-lift angle.
+- The two-variable mode of the V1 coupling (`decambering="two_variable"`) has
+  the same limit. A final state with a turn of 90 deg or more on a strip is
+  reported as not converged. The turn is the largest change of angle on the
+  chord: the absolute `delta` plus one half of the absolute `delta2`. Before,
+  such a state had a note only and `converged=True`. The exception for a polar
+  table that is too short, its note and its UNRELIABLE rating also apply. The
+  iteration does not change, and a state below 90 deg on all strips is
+  bit-identical.
+- `validation/run_validation.py` has the option `--panels N` for the panels per
+  semi-span of all cases (default 40, as before). Each case section of the
+  report now ends with the trust notes of the solver, each note once. When a
+  solver refuses each angle of the sweep that finds a lift coefficient, the
+  report gives the error of the solver. Before, it said "not reached (nan to
+  nan)" for each solver but `panel3d`. The runner ignores a `README.md` in the
+  folder, as `load_database` does.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a
@@ -973,6 +1070,15 @@ a minor version can change a public interface.
   ground effect and the gradients use this rule. A closed body without
   `separation_x` keeps every digit, and the load of a body in the field of
   the lifting surfaces keeps its factors.
+- A tail plane, a canard or a wing with an end of a slender body inside its
+  chord gives the body a part of the force of the model in the lattice
+  solvers: the part of the chord outside the body, times the force minus the
+  lift of the covered strips. The factor of the couple decreases to one in
+  the same way. Before, the body got no force until the surface was
+  completely clear, so the slope of `Cm` had a step of up to 0.5 per rad
+  when a surface left the body. The step of the lift of a tail plane that
+  starts to receive the body wash there stays. A surface that passes through
+  the body with its complete chord keeps every digit.
 - Vertical surfaces that pass through a slender body beside its axis, such
   as twin fins or canted fins with their roots in the body, give the body a
   force in the lattice solvers. Before, the body got a couple only, as from a
@@ -1132,6 +1238,19 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The trust of an unsteady run with ground polars adds its penalties in the
+  order of the steady rating. Before, the sum could differ in the last bit in
+  Python 3.11, and a reported uncertainty could change by one unit in its
+  fourth digit.
+- The load of a slender body in the field of a tail plane is steady if the
+  body ends in a horizontal edge (a flat tail) or in a thin section and the
+  tail plane is close to this end. Before, the vortex around the body passed
+  through the centre of the edge, where its field is singular, and `Cm` had
+  peaks: its slope changed by up to 0.6 per rad when the tail plane moved by
+  2 mm. Behind a thin end the load was too large, without a limit for a
+  height that tends to zero. The core of the vortices near an end now has at
+  least the difference of the two radii of the end as its radius. Ends with a
+  ratio of height to width between 0.5 and 2 keep every digit.
 - `ventorum-tune` runs also while a manual Tenuon selection is refused (the
   setting or `VENTORUM_KERNEL=tenuon` or `VENTORUM_GPU_KERNELS=tenuon`, with
   Tenuon absent or after a failed parity check). Before, the tuner stopped
@@ -1190,6 +1309,36 @@ a minor version can change a public interface.
   valid. A former run with Tenuon stored its polars under this same key. If
   you ran the 2D solver with Tenuon before this change, clear the cache once:
   `ventorum.aero.polar_cache.PolarCache().clear()`.
+- The band `uncertainty_CL` of a result with the ground rule for a thick wing
+  is not smaller than an estimate of the thickness effect. The effect does not go
+  to zero with the lift, so the former band was too small at low lift. The
+  estimate comes from the lift limit of the rule and from the half thickness in
+  the gap. `validation/thick_wing_ground.py` shows the part of its cases that the
+  band covers, and it stops below 95 %. The loads and the ratings do not change.
+- An unsteady run of the lattice (`time_response`, `indicial_response`,
+  `free_flight`) with section polars at the strip height has the thick-wing
+  ground rule and the ground warning of its coupled steady state. Such polars
+  hold the thickness effect, so the rule does not apply. Before, the run had the
+  rule of the steady solve without the polars, and its rating was too low. The
+  rule stays with free-air polars. The loads do not change.
+- A trust score of exactly a rating limit gets the rating of the manual. The
+  penalties 0.20 and 0.40 (for example a strong ground effect and a saw-tooth
+  in the circulation) give the score 0.40, the lowest LOW score. Before, the
+  round-off of the sum gave 0.3999999999999999 and the rating UNRELIABLE. The
+  same applies to other sums of exactly 0.60, for example 0.20 + 0.20 + 0.20.
+  No other sum of the fixed penalties changes its rating, and the scores do not
+  change.
+- Machine profile: when the system refuses the file (a folder that denies new
+  files, a full disk, a folder that cannot be made), the tuner now gives one
+  warning after one attempt and returns the measured profile with the entry
+  `saved` set to `False`. The former profile stays. `ventorum-tune` then ends
+  with exit code 1, and the agent tool says that the profile is not saved.
+  Before, the run lost its measurements: the writer tried new file names
+  practically without end on Windows, or gave an error.
+  `ventorum.hardware.profile.save_profile` returns `None` for a refused write.
+  The profile, the record file of the Tenuon parity checks and the disk cache
+  of the section polars now use one writer. Its temporary file has a shorter
+  name, so on Windows the path of the configuration folder can be longer.
 - Disk cache of the section polars: when an entry cannot be written (a
   folder that denies new files, a full disk) or when the cache folder cannot
   be made, the solve now gives a warning after one attempt and returns the
@@ -1225,12 +1374,12 @@ a minor version can change a public interface.
   the steps between them. Uniform gusts keep their values (bit-identical).
 - The ground effect note of the lifting lines said that they under-predict
   the lift increment compared with the vortex lattice. The measurement shows
-  that the linear solver agrees with the lattice and that the nonlinear
-  solver gives a larger increment. The note now gives the measured
-  difference of each solver for sections without camber. With camber, the
-  difference can be larger. The note also says that a lifting line keeps the
-  section lift at the quarter chord. Use the vortex lattice for the pitching
-  moment near the ground. Only the text changes.
+  that both solvers agree with the lattice for sections without camber (the
+  nonlinear solver with its new section relation, see Changed). The note now
+  gives the measured difference. With camber, the difference can be larger.
+  The note also says that a lifting line keeps the section lift at the quarter
+  chord. Use the vortex lattice for the pitching moment near the ground. Only
+  the text changes.
 - The inviscid 2D solve checks the LU factors of its influence matrix
   for an invalid pivot before a factor is cached or used (free air and
   ground), and gives an error that names the matrix. A GPU

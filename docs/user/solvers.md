@@ -4,8 +4,8 @@
 | --- | --- | --- | --- |
 | `"auto"` (default) | Always `"vlm"` | | |
 | `"vlm"` | Vortex lattice with horseshoe vortices; one or more chordwise panels; induced drag in the Trefftz plane | Any planform: sweep, dihedral, taper, twist, several surfaces, ground effect | Linear section data. A tabulated polar is used through its linear part, with a warning. |
-| `"linear"` | Numerical lifting line with Weissinger points on swept surfaces | Lift and span loads at moderate to high aspect ratio | Check the strip count and sweep limits below. Refused in ground effect below h_min/c = 1. |
-| `"nonlinear"` | The same lifting line with Newton iteration on the section polars | Onset of stall with tabulated polars | As `"linear"`. A case can fail to converge past maximum lift. |
+| `"linear"` | Numerical lifting line with Weissinger points on swept surfaces | Lift and span loads at moderate to high aspect ratio | Check the strip count and sweep limits below. Not for a wing in sideslip. Refused in ground effect below h_min/c = 1. |
+| `"nonlinear"` | The same strips with Newton iteration on the section polars, at the local speed and angle of each section | Onset of stall with tabulated polars | The strip count, sweep and ground limits of `"linear"`. A case can fail to converge past maximum lift. |
 | `"fourier"` | Classical Fourier series (Glauert, 1926) | One symmetric, unswept, planar wing | No sideslip, no ground effect, no body rates (p, q, r), no deflected control, no compressibility (`mach > 0` is refused). |
 | `"panel3d"` | 3D potential-flow panel method with constant sources and doublets on the closed wing surface (Ventorum-3DP) | Thick wings: the section shape enters the solution; ground effect | Inviscid and incompressible: `mach > 0` is refused. Dense solve: the cost grows fast with the panel count. |
 
@@ -128,6 +128,12 @@ Use `linear` for a linear section law. Use `nonlinear` for tabulated lift
 or `solve_viscous(..., model="llt")` for viscous coupling. Check the
 quarter chord. Taper can give it sweep even with a straight leading edge.
 
+The two solvers do not agree in sideslip. The linear solver uses the free-stream
+speed in its section lift, and its error is large on a swept wing in sideslip
+(see [Checks of the section relation](../theory/numerical_lifting_line.md#checks-of-the-section-relation)).
+For a wing in sideslip, use `vlm`, or `nonlinear` with a linear section for the
+lift.
+
 ### Choose the section point
 
 `LLTSettings` extends `SolverSettings`. Import it as `vt.LLTSettings`
@@ -175,8 +181,8 @@ winglets or chordwise loads.
 ### Low-memory nonlinear solve
 
 The default nonlinear lifting line on the CPU is the fast path: it keeps the
-full velocity tensor and its Newton temporaries. Its memory estimate is 11
-dense matrices, 88 bytes per unknown squared (the velocity tensor of shape
+full velocity tensor and its Newton temporaries. Its memory estimate is 6
+dense matrices, 48 bytes per unknown squared (the velocity tensor of shape
 (n, n, 3) and the Newton arrays, counted from the code). When that host
 memory is too large for the machine, set
 `SolverSettings.nonlinear_low_memory=True`. The single solve, the sweep, the
@@ -392,7 +398,10 @@ occurs mainly when strips read outside the polar table past stall. The
 note of such a state gives the largest correction and the number of
 strips. Do not use the loads. The state is not a branch and does not start
 the next angle of a sweep. The rule applies to the default and the
-fixed-lift modes of all three models. See the [limit of the
+fixed-lift modes of all three models. It also applies to the two-variable
+mode of the vortex lattice. There, the correction is the largest turn on the
+chord: the absolute `delta` plus one half of the absolute `delta2`. See the
+[limit of the
 correction](../theory/viscous_alpha_correction.md#limit-of-the-correction).
 
 An attached wing with a table that starts above the angles of the tip

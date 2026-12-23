@@ -426,6 +426,9 @@ _GROUND_POLAR_LIMIT = (
     "Three-dimensional viscous flow in the gap is not modelled."
 )
 
+#: End of each ground proximity text of a lattice with polars at the strip height [-].
+_GROUND_POLAR_END = "Three-dimensional viscous flow in the gap is not modelled."
+
 #: The same text when only some of the strips read their polar at their height [-].
 _MIXED_GROUND_POLAR_LIMIT = (
     "Some strips read their section polar at the strip height, with 2D thickness and viscous effects. "
@@ -611,6 +614,17 @@ _PANEL3D_JUNCTION_WAKE_NOTE = (
     "induced drag of the configuration includes the width of the body with the strength of the root strip. The "
     "cross flow of the body loads this wake, so CD_pressure converges to a value below CDi."
 )
+#: The first note above a ground plane, and the note on the height derivatives [-].
+_PANEL3D_JUNCTION_GROUND_WAKE_NOTE = (
+    "The wake of the wing root lies along the body side to the tail and leaves the tail parallel to the ground. The "
+    "Trefftz induced drag of the configuration includes the width of the body with the strength of the root strip. "
+    "When the ground is parallel to the free stream, this wake has no drag and CD_pressure converges to CDi."
+)
+_PANEL3D_JUNCTION_HEIGHT_NOTE = (
+    "The moment of the body changes with the height. The height derivative of Cm and the height centre of a wing on a "
+    "body converge more slowly with the mesh than the lift and the neutral point: near the ground, compare them on two "
+    "meshes."
+)
 _PANEL3D_JUNCTION_LIFT_NOTE = (
     "The wing and the body are one closed surface, so the lift that each one induces on the other is part of the "
     "solution. The slender-body factors of NACA Report 1307 are a lower reference for the lift of a body that "
@@ -629,6 +643,11 @@ _PANEL3D_JUNCTION_LIFT_NOTE = (
 _PANEL3D_JUNCTION_FINENESS = (4.0, 14.0)
 _PANEL3D_JUNCTION_SWEEP_DEG = (-20.0, 45.0)
 _PANEL3D_JUNCTION_ALPHA_DEG = 8.0
+#: The same for a ground plane: smallest clearance of the wing and the body over
+#: the largest chord [-], and largest angle [deg] of an explicit plane to the
+#: free stream. The cases are those of validation/panel3d_wing_body_ground.py.
+_PANEL3D_JUNCTION_CLEARANCE = 0.15
+_PANEL3D_JUNCTION_PLANE_DEG = 8.0
 
 #: Trust note of a wing on a body outside the range of the checks [-]. The
 #: placeholder takes the quantities outside the range.
@@ -2226,23 +2245,30 @@ def panel3d_body_checks(
     return penalties, warnings, recommendations
 
 
-def _panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
+def _panel3d_junction_notes(junction: dict | None, alpha: float, h_over_c: float | None = None) -> list[str]:
     """Return the notes of a 3D panel result with a wing on a body.
 
     Two notes replace the notes of a separate body. A third note names each
     quantity outside the range of the checks (``_PANEL3D_JUNCTION_FINENESS``,
-    ``_PANEL3D_JUNCTION_SWEEP_DEG``, ``_PANEL3D_JUNCTION_ALPHA_DEG``), and a
-    fourth one a root strip that is too narrow for the body panels. No note
-    has a penalty.
+    ``_PANEL3D_JUNCTION_SWEEP_DEG``, ``_PANEL3D_JUNCTION_ALPHA_DEG``, and in
+    ground effect ``_PANEL3D_JUNCTION_CLEARANCE`` and
+    ``_PANEL3D_JUNCTION_PLANE_DEG``), and a fourth one a root strip that is too
+    narrow for the body panels. In ground effect the note on the wake is
+    another one, and there is a note on the height derivatives. No note has a
+    penalty.
 
     Parameters
     ----------
     junction : dict or None
         Entry ``junction`` of the mesh statistics: ``fineness`` [-],
-        ``sweep_deg`` (smallest and largest value [deg]) and
-        ``root_strip_ratio`` [-]. None gives no notes.
+        ``sweep_deg`` (smallest and largest value [deg]),
+        ``root_strip_ratio`` [-], and in ground effect ``wake_angle_deg``, the
+        angle [deg] from the wake to the free stream. None gives no notes.
     alpha : float
         Angle of attack [rad].
+    h_over_c : float or None, optional
+        Smallest clearance of the wing and the body over the largest chord [-].
+        None is free air.
 
     Returns
     -------
@@ -2253,7 +2279,10 @@ def _panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
         return []
     from ventorum.panel3d.junction import JUNCTION_ROOT_STRIP_LIMIT
 
-    notes = [_PANEL3D_JUNCTION_WAKE_NOTE, _PANEL3D_JUNCTION_LIFT_NOTE]
+    if h_over_c is None:
+        notes = [_PANEL3D_JUNCTION_WAKE_NOTE, _PANEL3D_JUNCTION_LIFT_NOTE]
+    else:
+        notes = [_PANEL3D_JUNCTION_GROUND_WAKE_NOTE, _PANEL3D_JUNCTION_LIFT_NOTE, _PANEL3D_JUNCTION_HEIGHT_NOTE]
     parts = []
     low, high = _PANEL3D_JUNCTION_FINENESS
     fineness = float(junction["fineness"])
@@ -2267,6 +2296,12 @@ def _panel3d_junction_notes(junction: dict | None, alpha: float) -> list[str]:
     angle = math.degrees(float(alpha))
     if abs(angle) > _PANEL3D_JUNCTION_ALPHA_DEG + 1e-6:
         parts.append(f"angle of attack {angle:.3g} deg (checked up to {_PANEL3D_JUNCTION_ALPHA_DEG:g} deg)")
+    if h_over_c is not None and float(h_over_c) < _PANEL3D_JUNCTION_CLEARANCE * (1.0 - 1e-9):
+        parts.append(f"smallest clearance {float(h_over_c):.3g} chords (checked from {_PANEL3D_JUNCTION_CLEARANCE:g})")
+    tilt = abs(float(junction.get("wake_angle_deg", 0.0)))
+    if tilt > _PANEL3D_JUNCTION_PLANE_DEG + 1e-6:
+        parts.append(f"ground plane at {tilt:.3g} deg to the free stream (checked up to "
+                     f"{_PANEL3D_JUNCTION_PLANE_DEG:g} deg)")
     if parts:
         notes.append(_PANEL3D_JUNCTION_RANGE_NOTE.format(parts="; ".join(parts)))
     ratio = float(junction["root_strip_ratio"])
@@ -2482,8 +2517,10 @@ def panel3d_mesh_checks(
         levels.append(level)
     elif CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
         near, wake_text = float(CD_nearfield), ""
-        wake_drag = ((mesh_stats or {}).get("junction") or {}).get("CD_wake")
-        if wake_drag is not None:
+        load = (mesh_stats or {}).get("junction") or {}
+        wake_drag = load.get("CD_wake")
+        # A wake along the free stream (ground effect) has no drag to name.
+        if wake_drag is not None and (wake_drag != 0.0 or load.get("CZ_wake") is not None):
             near += float(wake_drag)
             wake_text = f", with {float(wake_drag):+.4f} for the load on the wake along the body"
         drag_diff = abs(near - float(CDi))
@@ -3098,11 +3135,10 @@ def lattice_convergence_notes(
     if not lifting_line and folds["junction"] > WINGLET_KINK_NOTE_DEG:
         notes.append(
             f"Joined surfaces with a fold of {folds['junction']:.0f} deg (a winglet or a fin on a tip): the "
-            "near-field loads converge slowly with the spanwise panel count. In a measured case (a wing with "
-            "90 deg winglets, automatic spacing) CL was not monotone with the panel count and the sideslip "
-            "rolling moment Cl drifted; without the force on the chordwise legs at the junction the loads "
-            "converged. Compare two spanwise panel counts, or uniform spacing, before you use the lateral "
-            "values."
+            "near-field lateral loads converge slowly with the spanwise panel count. In a measured case (a wing "
+            "with 90 deg winglets and narrow strips at the junction) CL was not monotone with the panel count "
+            "and the sideslip rolling moment Cl drifted; without the force on the chordwise legs at the junction "
+            "the loads converged. Compare two spanwise panel counts before you use the lateral values."
         )
     if folds["root"] > DIHEDRAL_BREAK_NOTE_DEG:
         notes.append(
@@ -4159,15 +4195,25 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
 _ONSET_NAMES = ("u", "v", "w", "p", "q", "r")
 
 
+def _without_round_off(score: float) -> float:
+    """Return a score [-] for the comparison with a rating limit.
+
+    A sum of penalties has round-off: 1 - (0.20 + 0.40) is 0.3999999999999999.
+    This is the limit 0.40 of the rating LOW.
+    """
+    return round(score, 12)
+
+
 def _lower_rating_one_step(score, penalties, name):
     """Lower a score by one rating band and record the change in *penalties* [name].
 
     Use the lower limit of the next band on the existing score scale [-].
     Keep an UNRELIABLE rating (the loop does nothing below the LOW limit).
     """
+    level = _without_round_off(score)
     for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
                          (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
-        if score >= limit:
+        if level >= limit:
             penalties[name] = score - lower
             return lower
     return score
@@ -4186,20 +4232,26 @@ def _lower_band_keep_order(score: float) -> float:
     rule uses it, so its band step does not make the score rise with the
     incidence.
     """
-    if score >= RATING_SCORE_HIGH:
+    level = _without_round_off(score)
+    if level >= RATING_SCORE_HIGH:
         return RATING_SCORE_MODERATE
-    if score >= RATING_SCORE_MODERATE:
+    if level >= RATING_SCORE_MODERATE:
         return RATING_SCORE_LOW
     return score * (RATING_SCORE_LOW / RATING_SCORE_MODERATE)
 
 
 def _rating_from_score(score: float) -> str:
-    """Return the trust rating name of a score [-]."""
-    if score >= RATING_SCORE_HIGH:
+    """Return the trust rating name of a score [-]. All results use this function.
+
+    A score of exactly a limit gets the higher rating, also when the sum of
+    the penalties has round-off (see :func:`_without_round_off`).
+    """
+    level = _without_round_off(score)
+    if level >= RATING_SCORE_HIGH:
         return "HIGH"
-    if score >= RATING_SCORE_MODERATE:
+    if level >= RATING_SCORE_MODERATE:
         return "MODERATE"
-    if score >= RATING_SCORE_LOW:
+    if level >= RATING_SCORE_LOW:
         return "LOW"
     return "UNRELIABLE"
 
@@ -4290,12 +4342,75 @@ def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_
     rec = "Treat post-stall aerodynamic forces with caution; compare both solution branches."
     if rec not in recommendations:
         recommendations.append(rec)
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(
         trust, score=score, rating=rating, factors=factors,
         uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
         warnings=warnings, recommendations=recommendations,
     )
+
+
+def _coupled_ground_trust(trust: TrustScore, h_over_c: float, thick_wing: dict | None, uses_height: Sequence[bool],
+                          CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+    """Return the trust of a steady lattice result with the ground rules of its viscous coupling.
+
+    An unsteady run of the lattice with section polars starts from the trust of
+    the steady solve without them. Polars at the strip height hold the 2D
+    thickness and viscous effects of the gap. The ground text and the
+    thick-wing rule are then those of the coupled steady state. All other
+    rules stay.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the steady solve near the ground, without the polars.
+    h_over_c : float
+        Clearance ratio of the ground proximity rule [-].
+    thick_wing : dict or None
+        Result of :func:`ventorum.core._thick_wing.case` for the strips whose
+        polar does not hold the height, or None.
+    uses_height : sequence of bool
+        True for each strip whose section polar is at the strip height.
+    CL, CDi : float
+        Lift and induced-drag coefficients of the steady solve [-].
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The changed copy.
+    """
+    thick = _thick_wing.outcome("viscous_vlm", h_over_c, thick_wing)
+    # Keep the place of the penalty: the order of a float sum changes its last bit (Python 3.11).
+    factors = dict(trust.factors)
+    if thick is not None:
+        factors["thick_wing_ground"] = max(0.0, thick[0] - factors["ground_proximity"])
+    else:
+        factors.pop("thick_wing_ground", None)
+    warnings = []
+    for text in trust.warnings:
+        if text.startswith(("Strong ground effect", "Extreme ground proximity")):
+            text = f"{text.partition(').')[0]}). {_thin_wing_ground_limit(uses_height, thick is not None)}"
+        elif text.startswith(_thick_wing.LABEL):
+            text = None if thick is None else thick[1]
+        if text is not None:
+            warnings.append(text)
+    if "thick_wing_ground" not in trust.factors:
+        return dataclasses.replace(trust, factors=factors, warnings=warnings, recommendations=list(trust.recommendations))
+    cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
+    score = min(1.0 - factors.get("error_model", 0.0), cap)
+    rating = _rating_from_score(score)
+    # The rules of the lattice that leave the score unchanged.
+    if any("The VLM rating is UNRELIABLE" in text for text in warnings):
+        rating = "UNRELIABLE"
+    elif rating == "HIGH" and any(note in warnings for note in (_WAKE_FOLD_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE)):
+        rating = "MODERATE"
+    effect = 0.0 if thick is None else thick[2]
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, effect)
+    return dataclasses.replace(trust, score=score, rating=rating, factors=factors, warnings=warnings,
+                               recommendations=list(trust.recommendations), uncertainty_CL=unc_cl,
+                               uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld, _lift_effect=effect)
 
 
 def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CDi: float,
@@ -4335,7 +4450,7 @@ def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CD
         rating = _rating_from_score(score)
         if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
             rating = trust.rating
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(
         trust, score=score, rating=rating, factors=factors,
         uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
@@ -4484,7 +4599,7 @@ def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: f
         return trust
     score = min(trust.score, limit)
     factors = {**trust.factors, "float32_refinement": trust.score - score}
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(trust, score=score, rating=cap, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=list(trust.warnings), recommendations=list(trust.recommendations))
@@ -4522,21 +4637,14 @@ def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total:
     factors["numerical"] = factors.get("numerical", 0.0) + NONCONVERGENCE_PENALTY
     cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
     score = min(trust.score, cap)
-    if score >= RATING_SCORE_HIGH:
-        rating = "HIGH"
-    elif score >= RATING_SCORE_MODERATE:
-        rating = "MODERATE"
-    elif score >= RATING_SCORE_LOW:
-        rating = "LOW"
-    else:
-        rating = "UNRELIABLE"
+    rating = _rating_from_score(score)
     # Keep a lower rating that a rule set without a change of score.
     if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
         rating = trust.rating
     recommendations = list(trust.recommendations)
     if NONCONVERGENCE_RECOMMENDATION not in recommendations:
         recommendations.append(NONCONVERGENCE_RECOMMENDATION)
-    unc_cl, unc_cdi, unc_ld = uncertainty_bands(CL, CDi, CD_total, score)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, False, trust._lift_effect)
     return dataclasses.replace(trust, score=score, rating=rating, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=[*trust.warnings, NONCONVERGENCE_WARNING],
@@ -4705,10 +4813,14 @@ def uncertainty_bands(CL: float, CDi: float, CD_total: float | None, score: floa
     return _rated_bands(CL, CDi, CD_total, score, False)
 
 
-def _rated_bands(CL, CDi, CD_total, score, drag_limited):
-    """Return the bands [-]. Use zero score for drag alone at the clearance limit."""
+def _rated_bands(CL, CDi, CD_total, score, drag_limited, lift_effect=0.0):
+    """Return the bands [-]. Use zero score for drag alone at the clearance limit.
+
+    The lift band is not smaller than *lift_effect* [-], the estimate of the
+    thickness effect of the thick-wing ground rule (:mod:`ventorum.core._thick_wing`).
+    """
     fidelity_factor = 1.0 - score
-    unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
+    unc_cl = max(0.015, lift_effect, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
     if drag_limited:
         fidelity_factor = 1.0
     unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
@@ -4726,6 +4838,7 @@ def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], i
     cdi = np.array([cases[k].get("CDi", 0.0) for k in indices])
     cd_total = np.array([cases[k].get("CD_total") or 0.0 for k in indices])
     fidelity = 1.0 - np.array([results[k].score for k in indices])
+    floor = np.array([max(0.015, results[k]._lift_effect) for k in indices])
     # Separate ufuncs keep the scalar order. np.where keeps the first
     # argument of max(floor, value) when value is NaN, as Python does.
     with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
@@ -4735,7 +4848,7 @@ def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], i
         cd_tot = np.where(cd_total > 0.0, cd_total, np.where(cdi > 1e-6, cdi, 0.02))
         ld_ratio = cl / cd_tot
         unc_ld = np.abs(ld_ratio) * (0.05 + 0.30 * fidelity)
-    bands = np.stack((np.where(unc_cl > 0.015, unc_cl, 0.015),
+    bands = np.stack((np.where(unc_cl > floor, unc_cl, floor),
                       np.where(unc_cdi > 0.0004, unc_cdi, 0.0004),
                       np.where(unc_ld > 0.2, unc_ld, 0.2)), axis=1).tolist()
     for k, (u_cl, u_cdi, u_ld) in zip(indices, bands):
@@ -5621,14 +5734,7 @@ def _evaluate_aerodynamic_trust_case(
             score = min(score, RATING_SCORE_LOW)
         if score < start:
             penalties["body_incidence"] = start - score
-    if score >= RATING_SCORE_HIGH:
-        rating = "HIGH"
-    elif score >= RATING_SCORE_MODERATE:
-        rating = "MODERATE"
-    elif score >= RATING_SCORE_LOW:
-        rating = "LOW"
-    else:
-        rating = "UNRELIABLE"
+    rating = _rating_from_score(score)
     if non_finite_result or negative_drag:
         rating = "UNRELIABLE"  # the penalty 1.0 gives score 0; kept explicit
     if unreliable_vlm:
@@ -5640,14 +5746,16 @@ def _evaluate_aerodynamic_trust_case(
         rating = "MODERATE"
 
     # Heuristic bands (not calibrated against data).
+    lift_effect = 0.0 if thick is None else thick[2]
     unc_cl = unc_cdi = unc_ld = 0.0
     if _batch_context is None or not _batch_context["defer_uncertainty"] or type(score) is not float:
-        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits))
+        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits), lift_effect)
 
     return TrustScore(
         score=score,
         rating=rating,
         _drag_limited=bool(limits),
+        _lift_effect=lift_effect,
         uncertainty_CL=unc_cl,
         uncertainty_CDi=unc_cdi,
         uncertainty_LD=unc_ld,

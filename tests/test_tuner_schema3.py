@@ -191,10 +191,14 @@ def test_save_profile_uses_unique_temp_file_and_atomic_replace(config_dir, monke
     assert prof.read_profile(target) == {"schema": 4, "settings": {"a": 2}}
 
 
-def test_save_profile_in_a_write_denied_folder_raises_at_once(config_dir, monkeypatch, deny_file_creation):
-    """A folder that refuses new files: save_profile opens one temporary file and raises PermissionError."""
+def test_save_profile_in_a_write_denied_folder_gives_one_warning(config_dir, monkeypatch, deny_file_creation):
+    """A folder that refuses new files: one open for each write, one warning for the file, the former profile stays.
+
+    Regression: the writer tried new names for the temporary file without end.
+    """
     import os
     import tempfile
+    import warnings
     from pathlib import Path
 
     target = config_dir / "machine_profile.json"
@@ -213,8 +217,25 @@ def test_save_profile_in_a_write_denied_folder_raises_at_once(config_dir, monkey
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", counting_open)
-    with pytest.raises(PermissionError):
-        prof.save_profile({"schema": 4, "settings": {"a": 2}}, path=target)
-    assert len(opened) == 1, opened
+    texts = []
+    for _ in range(3):
+        # Python forgets the shown warnings here, as in each solve of the package.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert prof.save_profile({"schema": 4, "settings": {"a": 2}}, path=target) is None
+        texts += [str(w.message) for w in caught]
+    assert len(opened) == 3, opened
+    (text,) = texts
+    assert str(target) in text and "PermissionError" in text and "The new profile is not saved" in text
     assert target.read_bytes() == before
     assert sorted(p.name for p in config_dir.iterdir()) == ["machine_profile.json"]
+
+
+def test_save_profile_gives_a_warning_when_the_folder_cannot_be_made(tmp_path, monkeypatch):
+    """The parent of the configuration folder is a file, so the system refuses the folder."""
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path / "file" / "new"))
+    prof.reset_profile_cache()
+    with pytest.warns(RuntimeWarning, match="cannot write the machine profile"):
+        assert prof.save_profile({"schema": 4, "settings": {}}) is None
+    assert prof.read_profile() is None

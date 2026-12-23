@@ -91,6 +91,38 @@ def test_the_lattice_has_no_height_rating(h):
     assert _ratings(vt.derivative_matrix(aircraft, _condition(h), _settings("vlm")).notes) == []
 
 
+@pytest.mark.parametrize("solver", ("vlm", *LINES))
+def test_irodov_dictionary_has_the_rating_of_the_margin(solver):
+    """The margin of the lattice has the lowest rating of the cases, and that of a lifting line is UNRELIABLE."""
+    aircraft, condition, settings = _aircraft(tail=True), _condition(), _settings(solver)
+    result = vt.height_derivatives(aircraft, condition, settings)
+    expected = "UNRELIABLE"
+    if solver == "vlm":
+        stepped = result.stepped_trust_min
+        expected = result.base.totals.trust.rating if stepped is None else stepped["rating"]
+        assert expected != "UNRELIABLE"
+    assert result.irodov["margin"] is not None and result.irodov["trust_rating"] == expected
+    assert json.loads(json.dumps(result.to_dict()))["irodov"]["trust_rating"] == expected
+    matrix = vt.derivative_matrix(aircraft, condition, settings)
+    assert matrix.diagnostics["irodov"]["trust_rating"] == expected
+    assert json.loads(json.dumps(matrix.to_dict()))["diagnostics"]["irodov"]["trust_rating"] == expected
+
+
+def test_rating_of_the_margin_follows_the_cases():
+    """A stepped case with a lower trust sets the rating, and a result without a margin has none."""
+    from ventorum.solvers.height_derivatives import _margin_rating
+
+    base = vt.analyze(_aircraft(), _condition(), _settings("vlm"))
+    rating = base.totals.trust.rating
+    assert _margin_rating(0.1, base, None, False) == rating != "UNRELIABLE"
+    assert _margin_rating(0.1, base, {"rating": "UNRELIABLE"}, False) == "UNRELIABLE"
+    assert _margin_rating(0.1, base, None, True) == "UNRELIABLE"
+    assert _margin_rating(None, base, None, True) is None
+    # Far from the ground the height slope is at the round-off level, so there is no margin.
+    far = vt.height_derivatives(_aircraft(), _condition(5000.0), _settings("vlm"))
+    assert far.irodov["margin"] is None and far.irodov["trust_rating"] is None
+
+
 @pytest.mark.parametrize("solver", LINES)
 def test_derivative_matrix_has_the_rating_with_the_height_group(solver):
     """The matrix takes the note with the height column, in every axis system."""
@@ -387,6 +419,7 @@ def test_ground_effect_tool_rates_the_margin(solver, detail):
     rows = payload["irodov"]["rows"]
     assert [(row["trust_rating"], row["trust_score"]) for row in rows] == [("UNRELIABLE", 0.0)] * 2
     assert all(row["irodov_margin"] is not None for row in rows)
+    assert payload["irodov"]["trust_rating"] == "UNRELIABLE"
     note, = _ratings(payload["irodov"]["notes"])
     _check(note, "x_h", "irodov_margin", "Cm_h")
     loads = [(row["trust_score"], row["trust_rating"]) for row in payload["rows"]]
@@ -407,6 +440,7 @@ def test_stability_tool_rates_the_margin(solver):
     note, = _ratings(payload["notes"])
     _check(note, "x_h", "irodov_margin")
     assert "UNRELIABLE" in payload["irodov"]["note"]
+    assert payload["irodov"]["trust_rating"] == "UNRELIABLE"
     assessment = payload["stability_assessment"]
     assert assessment["pitch"].startswith("statically")
     for text in (assessment["pitch"], assessment["height_pitch_irodov"], payload["executive_summary"]):
@@ -422,6 +456,7 @@ def test_matrix_and_error_bar_tools_have_the_rating(solver):
     condition = {"alpha_deg": 4.0, "h_m": 3.05}
     matrix = _call("ventorum_derivative_matrix", solver, flight_condition=condition)
     assert len(_ratings(matrix["notes"])) == 1 and matrix["trust"]["rating"] != "UNRELIABLE"
+    assert matrix["diagnostics"]["irodov"]["trust_rating"] == "UNRELIABLE"
     bars = _call("ventorum_error_bars", solver, flight_condition=condition, input_uncertainties={"h_m": 0.05})
     assert len(_ratings(bars["notes"])) == 1
 
@@ -434,7 +469,24 @@ def test_tools_have_no_rating_for_the_lattice():
              ("ventorum_derivative_matrix", {"flight_condition": condition}),
              ("ventorum_error_bars", {"flight_condition": condition, "input_uncertainties": {"h_m": 0.05}}))
     for tool, arguments in calls:
-        assert "UNRELIABLE" not in json.dumps(_call(tool, "vlm", **arguments)), tool
+        payload = _call(tool, "vlm", **arguments)
+        assert "UNRELIABLE" not in json.dumps(payload), tool
+        # The irodov dictionary has the rating of its cases.
+        irodov = payload.get("diagnostics", payload).get("irodov")
+        assert (irodov is None) == (tool == "ventorum_error_bars")
+        if irodov is not None:
+            assert irodov["trust_rating"] in ("HIGH", "MODERATE", "LOW")
+            assert irodov["trust_rating"] == irodov.get("rows", [irodov])[0]["trust_rating"]
+
+
+@pytest.mark.parametrize("name", ("ventorum_ground_effect", "ventorum_stability_derivatives",
+                                  "ventorum_derivative_matrix"))
+def test_tool_description_names_the_rating_key(name):
+    """An agent reads in the description where the rating of the margin is."""
+    from ventorum.agent.schemas import AGENT_TOOL_DEFINITIONS
+
+    description, = (tool["description"] for tool in AGENT_TOOL_DEFINITIONS if tool["name"] == name)
+    assert "irodov" in description and "trust_rating" in description
 
 
 @pytest.mark.parametrize("name", ("ventorum_ground_effect", "ventorum_stability_derivatives"))

@@ -1,0 +1,697 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Check the section relation of the nonlinear lifting line against exact and independent results.
+
+Run from the repository root::
+
+    python -m validation.nonlinear_line_speed
+    python -m validation.nonlinear_line_speed long_wings linear_section
+
+The nonlinear lifting line takes the section lift at the local speed and
+angle in the section plane (``ventorum.aero.section_speed``)::
+
+    G = 1/2 c |W_s| Cl(alpha_s)
+
+The script prints one table with the measured value and the limit of each
+check. Arguments select checks by the name in ``CHECKS``. The status is
+nonzero when a value is outside its limit.
+
+Checks
+------
+long_wings
+    The middle of each half of a very long wing has the flow of an infinite
+    swept wing. Its trailing vortices are far away, so the circulation has a
+    closed form. For a thin section, ``Cl = 2 pi sin(alpha - alpha_L0)``::
+
+        G = pi c (b / |dl|) V d . (n cos(alpha_L0) - a_s sin(alpha_L0))
+
+    with the free-stream direction ``d``, the bound vortex ``dl``, its part
+    ``b`` along the span axis ``e = n x a`` of the section plane, the strip
+    normal ``n``, the chord direction ``a`` and ``a_s = a - e (dl . a) / b``.
+    The factor ``b / |dl|`` is the cosine of the sweep in the plane of the
+    strip. The error is the difference from this value in per cent. A part
+    of it is the finite aspect ratio. The second line compares the ratio of
+    the two halves, which has no such part.
+linear_section
+    With ``Cl = a0 sin(alpha - alpha_L0)`` the relation is linear in the
+    circulation. The solution of the solver is compared with the solution
+    of the linear system, and Newton's method needs one step.
+derivatives
+    The derivative of the residual with the local velocity against central
+    differences, and the adjoint gradients with the angle of attack, the
+    sideslip, the edge nodes and the planform parameters against Richardson
+    differences.
+ground, ground_camber
+    Lift increment near the ground minus that of the vortex lattice
+    (``validation/lifting_line_ground.py``), in per cent of the free-air CL
+    of the lattice. With camber, the reference is the lattice with a normal
+    turned by the zero-lift angle. The difference from a lattice on the mean
+    line of the section has no limit: one vortex per strip puts the lift of
+    the camber at the quarter chord.
+ground_polar
+    Wing sections with the polar of an ideal flat plate at the ground height
+    (``validation/v1_line_ground_polar.py``). This polar holds the 2D ground
+    effect, and the solver must count it once. The lift increment near the
+    ground is compared with that of the free-air polar of the plate, in per
+    cent of the free-air CL. The lift at mid-span of a very long wing is
+    compared with the lift of the plate at that height.
+sweep_effect
+    Rolling moment due to yaw per unit lift, ``d(Cl_psi)/d(CL)``, of
+    untapered wings of aspect ratio 5.16. The value with 45 deg of sweep
+    minus the value without sweep has a measured value (A. Goodman and
+    J. D. Brewer, NACA TN 1669, 1948, figure 9). The limit is the interval of
+    the study of the relation. The wing tips are not in this difference.
+former
+    Change of CL in free air without sideslip from the relation of
+    W. F. Phillips and D. O. Snyder (2000), eq. 15, which uses the
+    free-stream speed in the section lift. The script solves that relation
+    itself. A swept wing with dihedral has a flow along the span also
+    without sideslip, so its change is larger. It has a limit only with
+    camber. The script also gives its difference from the vortex lattice.
+convergence
+    Number of cases without convergence for a section with a lift loss
+    after the maximum lift, from 2 to 30 deg.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import sys
+import warnings
+from typing import NamedTuple
+
+import numpy as np
+
+import ventorum as vt
+from validation import lifting_line_ground as ground_script
+from validation import v1_line_ground_polar as plate_script
+from ventorum.aero import section_speed
+from ventorum.aero.system import freestream_direction
+from ventorum.solvers import core
+from ventorum.solvers.factory import make_solver
+
+#: Free-stream speed [m/s].
+V_INF = 30.0
+#: Aspect ratio of the long wings [-] and strips per semi-span of the uniform mesh.
+LONG_AR, LONG_STRIPS = 160.0, 40
+#: Limits [%] of the error of the long wings and of the ratio of the two halves.
+LONG_LIMIT, HALVES_LIMIT = 1.5, 0.5
+#: Limit of the relative difference from the linear system [-].
+LINEAR_LIMIT = 1.0e-12
+#: Limit of the relative error of the derivatives [-].
+DERIVATIVE_LIMIT = 1.0e-6
+#: Limits of the lift increment minus that of the lattice [% of CL], without and with camber.
+GROUND_LIMITS, GROUND_CAMBER_LIMITS = (-0.15, 0.45), (-0.1, 0.7)
+#: Limits with a ground polar: difference of the lift increment [% of CL], and error of the lift of a long wing [%].
+GROUND_POLAR_LIMIT, GROUND_POLAR_LONG_LIMIT = 0.6, 0.15
+#: Case of the table of the ground polars: aspect ratio [-] and angle of attack [deg].
+GROUND_POLAR_TABLE = (8.0, 4.0)
+#: Interval of the effect of 45 deg of sweep on the roll due to yaw [1/deg].
+SWEEP_EFFECT, SWEEP_EFFECT_WIDTH = 0.0043, 0.0002
+#: Largest change of CL [%] from the former relation: (angle of attack [deg], without camber, with camber).
+FORMER_LIMITS = ((4.0, 0.25, 0.6), (10.0, 0.7, 1.7))
+#: Cases without convergence of the former relation in the cases of :func:`convergence`.
+CONVERGENCE_LIMIT = 18
+
+
+class LongWing(NamedTuple):
+    """Case of a long wing. All angles are in deg."""
+
+    sweep: float
+    sideslip: float
+    alpha_L0: float = 0.0
+    twist: float = 0.0
+    dihedral: float = 0.0
+    alpha: float = 4.0
+
+
+#: Sweep, sideslip, twist and dihedral of the long wings [deg], each with a section without and with camber.
+LONG_CASES = tuple(
+    LongWing(sweep, sideslip, alpha_l0, twist, dihedral)
+    for alpha_l0 in (0.0, -4.0)
+    for sweep, sideslip, twist, dihedral in (
+        (0.0, 0.0, 0.0, 0.0), (0.0, 10.0, 0.0, 0.0), (0.0, 20.0, 0.0, 0.0), (30.0, 0.0, 0.0, 0.0),
+        (30.0, 10.0, 0.0, 0.0), (45.0, 0.0, 0.0, 0.0), (45.0, 10.0, 0.0, 0.0), (45.0, 0.0, 8.0, 0.0),
+        (45.0, 0.0, 0.0, 20.0)))
+
+
+#: Long wings of the table in the manual.
+LONG_TABLE = tuple(case for case in LONG_CASES if not case.twist and (
+    case == LongWing(0.0, 0.0) or case.sideslip and (case.sweep or case.sideslip == 20.0)
+    or case.dihedral and case.alpha_L0))
+
+
+class Row(NamedTuple):
+    """One line of the result: the check, the measured value, the limit and the verdict (None: no limit)."""
+
+    check: str
+    measured: str
+    limit: str
+    passed: bool | None
+
+
+# --------------------------------------------------------------------------------------- sections and wings
+def _polar(name: str, alpha_deg: np.ndarray, lift: np.ndarray, drag: float = 0.0) -> vt.TabulatedAirfoil:
+    return vt.TabulatedAirfoil(name=name, alpha=np.radians(alpha_deg), Cl_data=lift,
+                               Cd_data=np.full_like(lift, drag), Cm_data=np.zeros_like(lift))
+
+
+def sine_section(alpha_L0_deg: float) -> vt.TabulatedAirfoil:
+    """Return the polar ``Cl = 2 pi sin(alpha - alpha_L0)`` of a thin section without drag and moment."""
+    alpha = np.linspace(-60.0, 60.0, 1201)
+    return _polar("thin section", alpha, 2.0 * math.pi * np.sin(np.radians(alpha - alpha_L0_deg)))
+
+
+def stall_section() -> vt.TabulatedAirfoil:
+    """Return a cambered section with a lift loss after the maximum lift and the lift of a plate at large angles."""
+    alpha = np.linspace(-30.0, 60.0, 361)
+    attached = 2.0 * math.pi * 0.95 * np.sin(np.radians(alpha + 2.0))
+    weight = 1.0 / (1.0 + np.exp((np.abs(alpha) - 15.5) / 1.6))
+    return _polar("stall", alpha, weight * attached + (1.0 - weight) * 1.1 * np.sin(np.radians(2.0 * alpha)), 0.01)
+
+
+def zero_lift_angle_deg(camber: float, position: float) -> float:
+    """Return the zero-lift angle [deg] of a NACA four-digit mean line from the integral of thin-airfoil theory.
+
+    *camber* is the maximum camber over the chord [-] at *position* [chord]
+    (H. Glauert, "The Elements of Aerofoil and Airscrew Theory", 1926,
+    chapter VII).
+    """
+    theta = (np.arange(20000) + 0.5) * math.pi / 20000
+    x = 0.5 * (1.0 - np.cos(theta))
+    slope = np.where(x < position, 1.0 / position**2, 1.0 / (1.0 - position)**2) * 2.0 * camber * (position - x)
+    return math.degrees(float(np.mean(slope * (1.0 - np.cos(theta)))))
+
+
+def wing(points: tuple[tuple[float, float, float, float], ...], airfoil=None, incidence_deg: float = 0.0,
+         name: str = "Wing", position: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> vt.LiftingSurface:
+    """Return a symmetric surface from the quarter-chord points (x, y, z) [m] and the chords [m] of its sections."""
+    section = {} if airfoil is None else {"airfoil": airfoil}
+    semi_span = points[-1][1]
+    return vt.LiftingSurface(
+        name=name, semi_span=semi_span, incidence=math.radians(incidence_deg), position=np.array(position),
+        sections=[vt.WingSection(y / semi_span, chord, x_le=x - 0.25 * chord, z_le=z, **section)
+                  for x, y, z, chord in points])
+
+
+def straight_wing(ar: float, sweep_deg: float = 0.0, dihedral_deg: float = 0.0, incidence_deg: float = 0.0,
+                  airfoil=None, taper: float = 1.0) -> vt.Aircraft:
+    """Return a wing with a straight quarter-chord line and a root chord of 1 m.
+
+    Parameters
+    ----------
+    ar : float
+        Aspect ratio [-].
+    sweep_deg, dihedral_deg, incidence_deg : float, optional
+        Quarter-chord sweep, dihedral and incidence [deg].
+    airfoil : LinearAirfoil or TabulatedAirfoil or None, optional
+        Section of the wing. None is a linear section without camber.
+    taper : float, optional
+        Tip chord over root chord [-].
+
+    Returns
+    -------
+    vt.Aircraft
+        Aircraft with the wing and its computed reference values.
+    """
+    semi_span = 0.25 * ar * (1.0 + taper)
+    x_tip, z_tip = (semi_span * math.tan(math.radians(angle)) for angle in (sweep_deg, dihedral_deg))
+    return _aircraft(wing(((0.0, 0.0, 0.0, 1.0), (x_tip, semi_span, z_tip, taper)), airfoil, incidence_deg))
+
+
+def _aircraft(*surfaces: vt.LiftingSurface) -> vt.Aircraft:
+    aircraft = vt.Aircraft(surfaces=list(surfaces))
+    aircraft.compute_reference_values()
+    return aircraft
+
+
+def _solve(aircraft: vt.Aircraft, alpha_deg: float, beta_deg: float = 0.0, h: float | None = None,
+           solver: str = "nonlinear", **settings) -> vt.SolverResult:
+    """Solve one case on the CPU without the notes on the mesh, the ground and the stall."""
+    condition = vt.FlightCondition(V_inf=V_INF, alpha=math.radians(alpha_deg), beta=math.radians(beta_deg), h=h)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return vt.analyze(aircraft, condition,
+                          vt.SolverSettings(solver_type=solver, **{"tolerance": 1.0e-10, **settings}))
+
+
+# --------------------------------------------------------------------------------------- long wings
+def exact_circulation(lattice, strip: int, condition: vt.FlightCondition, alpha_L0: float) -> float:
+    """Return the circulation [m^2/s] of an infinite wing with the geometry of one strip.
+
+    *alpha_L0* [rad] is the zero-lift angle of the section
+    ``Cl = 2 pi sin(alpha - alpha_L0)``.
+    """
+    normal, chord_dir, dl = lattice.normal[strip], lattice.chord_dir[strip], lattice.dl[strip]
+    span = np.cross(normal, chord_dir)
+    width = float(dl @ span)
+    axis = chord_dir - span * float(dl @ chord_dir) / width
+    ca, cb = math.cos(condition.alpha), math.cos(condition.beta)
+    onset = condition.V_inf * np.array([ca * cb, -math.sin(condition.beta), math.sin(condition.alpha) * cb])
+    direction = normal * math.cos(alpha_L0) - axis * math.sin(alpha_L0)
+    return math.pi * float(lattice.chord[strip]) * width / float(np.linalg.norm(dl)) * float(onset @ direction)
+
+
+def long_wing_circulation(case: LongWing, solver: str = "nonlinear"
+                          ) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Return the computed and the exact circulation [m^2/s] at the middle of the left and of the right half.
+
+    *solver* is ``"nonlinear"`` or ``"linear"``. The linear solver has a
+    linear section with the slope 2 pi.
+    """
+    section = (sine_section(case.alpha_L0) if solver == "nonlinear"
+               else vt.LinearAirfoil(alpha_L0=math.radians(case.alpha_L0)))
+    aircraft = straight_wing(LONG_AR, case.sweep, case.dihedral, case.twist, section)
+    result = _solve(aircraft, case.alpha, case.sideslip, solver=solver, n_panels=LONG_STRIPS, spacing="uniform",
+                    use_symmetry=False)
+    if not result.converged:
+        raise RuntimeError(f"The {solver} lifting line did not converge for {case}.")
+    lattice, gamma = result.details["lattice"], result.details["gamma"]
+    y = lattice.qc_mid[:, 1]
+    middle = [int(np.argmin(np.abs(y - 0.5 * side * np.max(y)))) for side in (-1.0, 1.0)]
+    exact = [exact_circulation(lattice, k, result.condition, math.radians(case.alpha_L0)) for k in middle]
+    return (float(gamma[middle[0]]), float(gamma[middle[1]])), (exact[0], exact[1])
+
+
+def long_wing_errors(case: LongWing, solver: str = "nonlinear") -> tuple[float, float]:
+    """Return the circulation error [%] at the middle of the left and of the right half of a long wing."""
+    (left, right), (exact_left, exact_right) = long_wing_circulation(case, solver)
+    return 100.0 * (left / exact_left - 1.0), 100.0 * (right / exact_right - 1.0)
+
+
+def long_wing_table(cases: tuple[LongWing, ...]) -> str:
+    """Return the errors of the linear and of the nonlinear solver on long wings as a Markdown table."""
+    lines = ["| Sweep [deg] | Sideslip [deg] | Dihedral [deg] | Zero-lift angle [deg] | Linear solver, left / right [%] "
+             "| Nonlinear solver, left / right [%] |", "|" + " ---: |" * 6]
+    for case in cases:
+        cells = [" / ".join(f"{error:+.2f}" for error in long_wing_errors(case, solver))
+                 for solver in ("linear", "nonlinear")]
+        lines.append(f"| {case.sweep:g} | {case.sideslip:g} | {case.dihedral:g} | {case.alpha_L0:g} | "
+                     + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def long_wings() -> list[Row]:
+    """Check the circulation of the long wings and the ratio of their halves."""
+    print("| sweep | sideslip | alpha_L0 | twist | dihedral | left half [%] | right half [%] | exact right / left |")
+    print("|" + " ---: |" * 8)
+    worst, halves = 0.0, 0.0
+    for case in LONG_CASES:
+        value, exact = long_wing_circulation(case)
+        left, right = (100.0 * (a / b - 1.0) for a, b in zip(value, exact))
+        worst = max(worst, abs(left), abs(right))
+        halves = max(halves, abs(100.0 * (value[1] / value[0] * exact[0] / exact[1] - 1.0)))
+        print(f"| {case.sweep:g} | {case.sideslip:g} | {case.alpha_L0:g} | {case.twist:g} | {case.dihedral:g} | "
+              f"{left:+.2f} | {right:+.2f} | {exact[1] / exact[0]:.3f} |")
+    print()
+    return [
+        Row(f"Long wing, circulation against the exact value, {len(LONG_CASES)} cases [%]", f"{worst:.2f}",
+            f"{LONG_LIMIT:g}", worst <= LONG_LIMIT),
+        Row("Long wing, right half over left half against the exact ratio [%]", f"{halves:.2f}",
+            f"{HALVES_LIMIT:g}", halves <= HALVES_LIMIT)]
+
+
+# --------------------------------------------------------------------------------------- linear section, derivatives
+class _Case(NamedTuple):
+    """Lattice, condition, unknown map and velocity tensor [1/m] of one free-air case without symmetry."""
+
+    lattice: object
+    condition: vt.FlightCondition
+    umap: object
+    tensor: np.ndarray
+
+
+def _tensor_case(aircraft: vt.Aircraft, alpha_deg: float, beta_deg: float, n_panels: int,
+                 symmetric: bool = False) -> _Case:
+    condition = vt.FlightCondition(V_inf=V_INF, alpha=math.radians(alpha_deg), beta=math.radians(beta_deg))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=n_panels)
+    lattice = make_solver("nonlinear").build(aircraft, settings, condition, None, aircraft.moment_reference())
+    umap = core._unknown_map(lattice, condition, None, symmetric)
+    wake = freestream_direction(condition.alpha, condition.beta)
+    return _Case(lattice, condition, umap, core.llt_velocity_tensors(lattice, umap, wake[None, :], [None])[0])
+
+
+def linear_section() -> list[Row]:
+    """Compare the solver with the linear system of a section ``Cl = a0 sin(alpha - alpha_L0)``.
+
+    The solver reads the lift of the section through two functions of
+    ``ventorum.solvers.core``. This check replaces them for its solve.
+    """
+    a0, worst, steps = 5.9, 0.0, 0
+    saved = core.section_cl, core.section_cl_slope
+    try:
+        for sweep, beta, alpha_l0 in itertools.product((0.0, 35.0), (0.0, 12.0), (0.0, -4.0)):
+            angle = math.radians(alpha_l0)
+            core.section_cl = lambda _, alpha, angle=angle: a0 * np.sin(alpha - angle)
+            core.section_cl_slope = lambda _, alpha, angle=angle: a0 * np.cos(alpha - angle)
+            case = _tensor_case(straight_wing(7.0, sweep, 8.0, 2.0, vt.LinearAirfoil(a0=a0, alpha_L0=angle), 0.6),
+                                6.0, beta, 16)
+            lattice, condition = case.lattice, case.condition
+            axis = section_speed.section_axis(lattice.chord_dir, lattice.dl)
+            direction = lattice.normal * math.cos(angle) - axis * math.sin(angle)
+            onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)
+            matrix = np.diag(2.0 / (a0 * lattice.chord)) - np.einsum("ijk,ik->ij", case.tensor, direction)
+            expected = np.linalg.solve(matrix, direction @ onset)
+            gamma, _, info = core.solve_llt_nonlinear(lattice, condition, None, use_symmetry=False,
+                                                      tolerance=1.0e-12, Vt=case.tensor)
+            worst = max(worst, float(np.max(np.abs(gamma / expected - 1.0))))
+            steps = max(steps, info.iterations)
+    finally:
+        core.section_cl, core.section_cl_slope = saved
+    return [Row("Section a0 sin(alpha - alpha_L0): circulation against the linear system [relative]", f"{worst:.1e}",
+                f"{LINEAR_LIMIT:g}", worst <= LINEAR_LIMIT),
+            Row("The same cases: Newton steps", str(steps), "1", steps <= 1)]
+
+
+def residual_derivative_error() -> float:
+    """Return the largest relative error of ``dR/dW`` at the solution, before and after the maximum lift."""
+    worst = 0.0
+    polar = stall_section()
+    for alpha in (4.0, 14.0, 20.0):
+        case = _tensor_case(straight_wing(7.0, 30.0, 8.0, 2.0, polar, 0.6), alpha, 8.0, 12)
+        lattice = case.lattice
+        gamma, _, _ = core.solve_llt_nonlinear(lattice, case.condition, None, use_symmetry=False, Vt=case.tensor)
+        onset = V_INF * freestream_direction(case.condition.alpha, case.condition.beta)
+        velocity = onset + np.einsum("ijk,j->ik", case.tensor, gamma)
+        axis = section_speed.section_axis(lattice.chord_dir, lattice.dl)
+
+        def terms(w, lattice=lattice, axis=axis):
+            flow = section_speed.section_flow(w, lattice.normal, axis, np)
+            return flow, np.asarray(polar.Cl(flow[3]))
+
+        flow, cl = terms(velocity)
+        direction = section_speed.residual_direction(lattice.chord, flow, cl, np.asarray(polar.Cl_slope(flow[3])),
+                                                     lattice.normal, axis, np)
+        step = 1.0e-4
+        for k in range(3):
+            change = np.zeros(3)
+            change[k] = step
+            ends = [section_speed.section_residual(gamma, lattice.chord, f[2], c)
+                    for f, c in (terms(velocity + change), terms(velocity - change))]
+            error = np.abs(direction[:, k] + (ends[0] - ends[1]) / (2.0 * step))
+            worst = max(worst, float(np.max(error) / np.max(np.abs(direction))))
+    return worst
+
+
+def gradient_error() -> tuple[float, int]:
+    """Return the largest relative error and the number of the adjoint gradients of a cambered wing in sideslip.
+
+    The wing has sweep, dihedral, taper and incidence. The differences move
+    the nodes and the planform, so they change the chord axis of the relation.
+    """
+    aircraft = straight_wing(7.0, 30.0, 8.0, 2.0, vt.LinearAirfoil(alpha_L0=math.radians(-4.0)), 0.6)
+    condition = vt.FlightCondition(V_inf=V_INF, alpha=math.radians(4.0), beta=math.radians(8.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=8)
+    errors = []
+    previous = vt.gpu.get_precision()
+    vt.gpu.set_precision("float64")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for inputs in (("alpha", "beta"), ("nodes",), ("planform",)):
+                report = vt.check_gradients(aircraft, condition, settings, wrt=inputs, rtol=DERIVATIVE_LIMIT,
+                                            outputs=("CL", "CDi", "Cl", "Cm", "Cn"))
+                if not report["pass"]:
+                    raise RuntimeError(f"The gradient check of {inputs} did not pass: {report['reasons']}")
+                errors += [item["rel_err"] for item in report["details"].values()
+                           if item["compared"] and item["mode"] == "relative"]
+    finally:
+        vt.gpu.set_precision(previous)
+    return max(errors), len(errors)
+
+
+def derivatives() -> list[Row]:
+    """Check the derivatives of the relation and the adjoint gradients."""
+    residual, (gradient, count) = residual_derivative_error(), gradient_error()
+    return [Row(f"{name} [relative]", f"{error:.1e}", f"{DERIVATIVE_LIMIT:g}", error <= DERIVATIVE_LIMIT)
+            for name, error in (
+                ("Derivative of the residual with the local velocity against differences", residual),
+                (f"Adjoint gradients (alpha, beta, nodes, planform) against differences, {count} values", gradient))]
+
+
+# --------------------------------------------------------------------------------------- ground effect
+def _range_row(name: str, rows: list[dict], limits: tuple[float, float] | None) -> Row:
+    low, high = ground_script.difference_range(rows, "nonlinear")
+    text = "none" if limits is None else f"{limits[0]:+g} to {limits[1]:+g}"
+    return Row(f"{name}, {len(rows)} cases [% of CL]", f"{low:+.2f} to {high:+.2f}", text,
+               None if limits is None else limits[0] <= low and high <= limits[1])
+
+
+def ground() -> list[Row]:
+    """Compare the ground lift increment with the lattice for sections without camber."""
+    return [_range_row("Ground lift increment minus lattice, no camber", ground_script.measure(), GROUND_LIMITS)]
+
+
+def ground_camber() -> list[Row]:
+    """Compare the ground lift increment with the lattice for sections with camber."""
+    cases = {"gaps": (ground_script.GAP_RATIOS[0], 1.25, ground_script.GAP_RATIOS[-1]), "mesh": (24, 8)}
+    turned = ground_script.measure(airfoil=vt.LinearAirfoil(alpha_L0=math.radians(-4.0)), **cases)
+    angle = zero_lift_angle_deg(0.04, 0.4)
+    line = ground_script.measure(airfoil=vt.LinearAirfoil(alpha_L0=math.radians(angle)), shape="4402", **cases)
+    return [_range_row("Ground lift increment minus lattice with a turned normal, alpha_L0 -4 deg", turned,
+                       GROUND_CAMBER_LIMITS),
+            _range_row(f"Ground lift increment minus lattice on the mean line, NACA 4402, alpha_L0 {angle:.2f} deg",
+                       line, None)]
+
+
+def plate_sections(height: float) -> dict[str, vt.TabulatedAirfoil]:
+    """Return the polars of the ideal flat plate for the wing sections.
+
+    ``free`` is the polar of free air and ``ground`` that of *height* [chord].
+    ``twice`` has the data of ``ground`` without the height, so the solver
+    counts the 2D ground effect twice.
+    """
+    alpha = np.radians(plate_script.POLAR_ANGLES_DEG)
+    free = _polar("plate, free air", plate_script.POLAR_ANGLES_DEG,
+                  np.array([plate_script.plate_lift(angle) for angle in alpha]))
+    table = plate_script.plate_polar((0.95 * height, height, 1.05 * height))
+    near = table.at(Re=1.0e6, flap_deg=0.0, h_over_c=height)
+    twice = near.clone()
+    twice.h_over_c = None
+    return {"free": free, "ground": near, "twice": twice}
+
+
+def ground_polar_rows(ar_values: tuple[float, ...] = ground_script.AR_VALUES,
+                      alphas_deg: tuple[float, ...] = ground_script.ALPHA_VALUES_DEG,
+                      gaps: tuple[float, ...] = ground_script.GAP_RATIOS, **settings) -> list[dict]:
+    """Return the ground lift increments [% of the free-air CL] with the sections of :func:`plate_sections`.
+
+    Each row has the keys ``ar``, ``alpha_deg`` and ``gap`` (smallest
+    clearance over the chord) and one increment for each section.
+    """
+    rows = []
+    for ar, alpha_deg, gap in itertools.product(ar_values, alphas_deg, gaps):
+        # The trailing edge is 0.75 m aft of the quarter-chord line, and the chord is 1 m.
+        h = gap * (1.0 + ground_script._MARGIN) + 0.75 * math.sin(math.radians(alpha_deg))
+        sections = plate_sections(h)
+        mesh = {"n_panels": plate_script.MESH[0], **settings}
+        free = _solve(ground_script.make_aircraft(ar, 1.0, sections["free"]), alpha_deg, **mesh).totals.CL
+        rows.append({"ar": ar, "alpha_deg": alpha_deg, "gap": gap, **{
+            name: 100.0 * (_solve(ground_script.make_aircraft(ar, 1.0, section), alpha_deg, h=h, **mesh).totals.CL
+                           / free - 1.0) for name, section in sections.items()}})
+    return rows
+
+
+def ground_polar_table(rows: list[dict]) -> str:
+    """Return the increments of the case :data:`GROUND_POLAR_TABLE` as a Markdown table."""
+    lines = ["| h_min/c | Free-air polar | Ground polar | Ground polar, image not removed |",
+             "| ---: | ---: | ---: | ---: |"]
+    lines += [f"| {row['gap']:g} | {row['free']:.2f} | {row['ground']:.2f} | {row['twice']:.2f} |"
+              for row in rows if (row["ar"], row["alpha_deg"]) == GROUND_POLAR_TABLE]
+    return "\n".join(lines)
+
+
+def ground_polar_long_wing(section: str = "ground", section_point: str = "weissinger", alpha_deg: float = 4.0) -> float:
+    """Return the error [%] of the mid-span lift of a very long wing with a polar of :func:`plate_sections`.
+
+    The strip there has no induced angle, so its lift is that of the plate
+    at the height of the wing. The smallest clearance is one chord.
+    """
+    alpha = math.radians(alpha_deg)
+    h = 1.0 + ground_script._MARGIN + 0.75 * math.sin(alpha)
+    aircraft = ground_script.make_aircraft(200.0, 1.0, plate_sections(h)[section])
+    condition = vt.FlightCondition(V_inf=V_INF, alpha=alpha, h=h)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        strips = vt.analyze(aircraft, condition, vt.LLTSettings(
+            solver_type="nonlinear", n_panels=40, spacing="uniform", section_point=section_point,
+            tolerance=1.0e-10)).spanwise[0]
+    lift = float(strips.Cl[np.argmin(np.abs(strips.y))])
+    return 100.0 * (lift / plate_script.plate_lift(alpha, h) - 1.0)
+
+
+def ground_polar() -> list[Row]:
+    """Compare the lift with a section polar of the ground height with the free-air polar and with the plate."""
+    rows = ground_polar_rows()
+    errors = [row["ground"] - row["free"] for row in rows]
+    long_wing = ground_polar_long_wing()
+    return [Row(f"Ground lift increment, ground polar minus free-air polar, {len(rows)} cases [% of CL]",
+                f"{min(errors):+.2f} to {max(errors):+.2f}", f"{GROUND_POLAR_LIMIT:g}",
+                max(map(abs, errors)) <= GROUND_POLAR_LIMIT),
+            Row("Lift of a very long wing with the ground polar [%]", f"{long_wing:+.2f}",
+                f"{GROUND_POLAR_LONG_LIMIT:g}", abs(long_wing) <= GROUND_POLAR_LONG_LIMIT)]
+
+
+# --------------------------------------------------------------------------------------- sweep and sideslip
+def roll_due_to_yaw(sweep_deg: float, solver: str = "nonlinear", ar: float = 5.16) -> float:
+    """Return ``d(Cl_psi)/d(CL)`` [1/deg] of an untapered wing at 3 deg, from a solve at 5 deg of sideslip.
+
+    The yaw angle is minus the sideslip angle. The section slope is that of
+    the tests, 0.105 per deg.
+    """
+    aircraft = straight_wing(ar, sweep_deg, airfoil=vt.LinearAirfoil(a0=0.105 * 180.0 / math.pi))
+    kw = {"solver": solver, "n_panels": 24, "n_chord": 8 if solver == "vlm" else None}
+    return -float(_solve(aircraft, 3.0, 5.0, **kw).totals.Cl) / 5.0 / float(_solve(aircraft, 3.0, **kw).totals.CL)
+
+
+def sweep_effect() -> list[Row]:
+    """Check the effect of 45 deg of sweep on the rolling moment due to yaw."""
+    values = {solver: roll_due_to_yaw(45.0, solver) - roll_due_to_yaw(0.0, solver) for solver in ("nonlinear", "vlm")}
+    name = "Effect of 45 deg of sweep on d(Cl_psi)/d(CL), AR 5.16 [1/deg]"
+    return [Row(name, f"{values['nonlinear']:.4f}", f"{SWEEP_EFFECT:g} +- {SWEEP_EFFECT_WIDTH:g}",
+                abs(values["nonlinear"] - SWEEP_EFFECT) <= SWEEP_EFFECT_WIDTH),
+            Row(f"{name}, vortex lattice", f"{values['vlm']:.4f}", "none", None)]
+
+
+# --------------------------------------------------------------------------------------- former relation
+def free_air_wings(airfoil: vt.LinearAirfoil) -> dict[str, vt.Aircraft]:
+    """Return the wings of the comparison in free air, with one section. The last one has sweep and dihedral."""
+    b2 = 4.0
+    bent = 0.3 * b2
+    winglet = 0.15 * b2
+    angle, steep = math.radians(30.0), math.radians(80.0)
+    tail = wing(((0.0, 0.0, 0.0, 0.5), (0.0, 1.0, 0.0, 0.5)), airfoil, name="Tail", position=(4.0, 0.0, 0.5))
+    main = straight_wing(8.0, airfoil=airfoil).surfaces[0]
+    return {
+        "AR 8": straight_wing(8.0, airfoil=airfoil),
+        "AR 4": straight_wing(4.0, airfoil=airfoil),
+        "taper 0.5": straight_wing(8.0, airfoil=airfoil, taper=0.5),
+        "sweep 15 deg": straight_wing(8.0, 15.0, airfoil=airfoil),
+        "sweep 30 deg": straight_wing(8.0, 30.0, airfoil=airfoil),
+        "sweep 45 deg": straight_wing(8.0, 45.0, airfoil=airfoil),
+        "dihedral 10 deg": straight_wing(8.0, 0.0, 10.0, airfoil=airfoil),
+        "outer part up 30 deg": _aircraft(wing((
+            (0.0, 0.0, 0.0, 1.0), (0.0, b2 - bent, 0.0, 1.0),
+            (0.0, b2 - bent + bent * math.cos(angle), bent * math.sin(angle), 1.0)), airfoil)),
+        "winglet 80 deg": _aircraft(wing((
+            (0.0, 0.0, 0.0, 1.0), (0.0, b2, 0.0, 1.0),
+            (0.0, b2 + winglet * math.cos(steep), winglet * math.sin(steep), 1.0)), airfoil)),
+        "wing and tail": _aircraft(main, tail),
+        "sweep 30 deg, dihedral 10 deg": straight_wing(8.0, 30.0, 10.0, airfoil=airfoil),
+    }
+
+
+def former_circulation(case: _Case) -> np.ndarray:
+    """Return the circulation [m^2/s] of the relation of Phillips and Snyder for linear sections.
+
+    ``2 |W x dl| G = V^2 dA a0 (alpha - alpha_L0)`` with ``alpha = atan2(W . n,
+    W . a)``. Newton's method starts from the linear lifting line.
+    """
+    lattice, tensor, umap = case.lattice, case.tensor, case.umap
+    s = lattice.panel_strip[umap.unknown_panels]
+    n, a, dl, a0 = lattice.normal[s], lattice.chord_dir[s], lattice.dl[s], lattice.a0[s]
+    lift = V_INF**2 * lattice.area[s]
+    onset = V_INF * freestream_direction(case.condition.alpha, case.condition.beta)
+    start, _ = core.solve_llt_linear(lattice, case.condition, use_symmetry=umap.symmetric)
+    g = start[umap.unknown_panels]
+    vn, va = np.einsum("ijk,ik->ij", tensor, n), np.einsum("ijk,ik->ij", tensor, a)
+    for _ in range(30):
+        w = onset + np.einsum("ijk,j->ik", tensor, g)
+        force = np.cross(w, dl)
+        size = np.linalg.norm(force, axis=1)
+        wn, wa = np.sum(w * n, axis=1), np.sum(w * a, axis=1)
+        residual = 2.0 * size * g - lift * a0 * (np.arctan2(wn, wa) - lattice.alpha_L0[s])
+        if np.max(np.abs(residual) / lift) < 1.0e-12:
+            return g[umap.panel_column]
+        jacobian = (2.0 * np.diag(size)
+                    + 2.0 * g[:, None] * np.einsum("ijk,ik->ij", tensor, np.cross(dl, force / size[:, None]))
+                    - (lift * a0 / (wn**2 + wa**2))[:, None] * (wa[:, None] * vn - wn[:, None] * va))
+        g = g - np.linalg.solve(jacobian, residual)
+    raise RuntimeError("The former relation did not converge.")
+
+
+def former_lift(aircraft: vt.Aircraft, alpha_deg: float) -> tuple[float, float]:
+    """Return CL [-] of the nonlinear lifting line and CL of the former relation, without sideslip."""
+    new = _solve(aircraft, alpha_deg, n_panels=20)
+    case = _tensor_case(aircraft, alpha_deg, 0.0, 20, symmetric=True)
+    old = vt.compute_loads(case.lattice, former_circulation(case), case.condition, aircraft.S_ref, aircraft.b_ref,
+                           aircraft.c_ref, ref_point=aircraft.moment_reference())
+    return float(new.totals.CL), float(old.totals.CL)
+
+
+def former() -> list[Row]:
+    """Compare CL in free air without sideslip with the former relation."""
+    rows = []
+    for camber, index in ((0.0, 1), (zero_lift_angle_deg(0.04, 0.4), 2)):
+        wings = free_air_wings(vt.LinearAirfoil(alpha_L0=math.radians(camber)))
+        *_, both = wings
+        section = f"alpha_L0 {camber + 0.0:.2f} deg"
+        for limits in FORMER_LIMITS:
+            lift = {name: former_lift(aircraft, limits[0]) for name, aircraft in wings.items()}
+            changes = {name: 100.0 * (new / old - 1.0) for name, (new, old) in lift.items()}
+            limited = [name for name in changes if camber or name != both]
+            name = max(limited, key=lambda key: abs(changes[key]))
+            rows.append(Row(
+                f"CL in free air at {limits[0]:g} deg, {section}: largest change from the former relation, "
+                f"{len(limited)} wings ({name}) [%]", f"{changes[name]:+.2f}", f"{limits[index]:g}",
+                abs(changes[name]) <= limits[index]))
+            lattice = float(_solve(wings[both], limits[0], solver="vlm", n_panels=20, n_chord=8).totals.CL)
+            new, old = (100.0 * (value / lattice - 1.0) for value in lift[both])
+            rows.append(Row(f"The same for {both}: change; difference from the lattice, former and new relation [%]",
+                            f"{changes[both]:+.2f}; {old:+.2f}, {new:+.2f}", "none", None))
+    return rows
+
+
+# --------------------------------------------------------------------------------------- convergence
+def convergence() -> list[Row]:
+    """Count the solves without convergence from attached flow to large angles."""
+    section = stall_section()
+    failed = total = 0
+    for ar, sweep, gap in itertools.product((4.0, 8.0, 12.0), (0.0, 30.0), (None, 1.25)):
+        aircraft = straight_wing(ar, sweep, airfoil=section)
+        aft = 0.75 + 0.5 * ar * math.tan(math.radians(sweep))
+        for alpha in range(2, 31):
+            h = None if gap is None else gap + aft * math.sin(math.radians(alpha))
+            failed += not _solve(aircraft, float(alpha), h=h, n_panels=20).converged
+            total += 1
+    return [Row(f"Solves without convergence, 2 to 30 deg, {total} cases", str(failed), str(CONVERGENCE_LIMIT),
+                failed <= CONVERGENCE_LIMIT)]
+
+
+#: Checks of the script, in the order of the report.
+CHECKS = {
+    "long_wings": long_wings, "linear_section": linear_section, "derivatives": derivatives, "ground": ground,
+    "ground_camber": ground_camber, "ground_polar": ground_polar, "sweep_effect": sweep_effect, "former": former,
+    "convergence": convergence,
+}
+
+
+def run(names: tuple[str, ...] = tuple(CHECKS)) -> list[Row]:
+    """Run the checks *names* on the CPU and return their rows. The device setting is restored."""
+    unknown = [name for name in names if name not in CHECKS]
+    if unknown:
+        raise ValueError(f"Unknown checks {unknown}; use {list(CHECKS)}.")
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        return [row for name in names for row in CHECKS[name]()]
+    finally:
+        vt.gpu.set_device(previous)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the measured values and the limits, and return a nonzero status when a value is outside its limit."""
+    names = tuple(sys.argv[1:] if argv is None else argv) or tuple(CHECKS)
+    print("ventorum:", vt.__file__)
+    print()
+    rows = run(names)
+    print("| Check | Measured | Limit | Result |")
+    print("| --- | ---: | ---: | --- |")
+    for row in rows:
+        print(f"| {row.check} | {row.measured} | {row.limit} | "
+              f"{'no limit' if row.passed is None else 'passed' if row.passed else 'FAILED'} |")
+    return int(any(row.passed is False for row in rows))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

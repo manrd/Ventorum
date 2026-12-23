@@ -27,7 +27,7 @@ The values of the model parameters come from the code (the API reference shows t
 | [Conventions](conventions.md) | Axes, angles, reference values, notation | B. L. Stevens, F. L. Lewis and E. N. Johnson (2016) |
 | [Vortex filaments](vortex_kernels.md) | Biot-Savart law of the bent horseshoe vortex, the core model and the cross-surface core | J. Katz and A. Plotkin (2001); L. Rosenhead (1930) |
 | [Classical lifting line](classical_lifting_line.md) | Glauert's Fourier-series solution of the Lanchester–Prandtl lifting-line equation | F. W. Lanchester (1907); L. Prandtl (1918, 1919); H. Glauert (1926) |
-| [Numerical lifting line](numerical_lifting_line.md) | Linear and nonlinear lifting line with section polars | W. F. Phillips and D. O. Snyder (2000); W. F. Phillips (2004) |
+| [Numerical lifting line](numerical_lifting_line.md) | Linear and nonlinear lifting line with section polars | W. F. Phillips and D. O. Snyder (2000); W. F. Phillips (2004); M. Drela (2006) and A. van Garrel (2003) for the section relation of the nonlinear solver |
 | [Vortex-lattice method](vortex_lattice.md) | Bent horseshoe vortices on chordwise panels and deformed geometry | V. M. Falkner (1943); Katz and Plotkin (2001); M. Drela (2014) |
 | [Compressibility](compressibility.md) | Prandtl-Glauert rule and Goethert transformation for subsonic flow | B. H. Goethert (1946); M. Drela (2014); J. Katz and A. Plotkin (2001) |
 | [Forces and moments](forces_and_moments.md) | Kutta-Joukowski near-field forces, Trefftz-plane induced drag, section data, static derivatives | Katz and Plotkin (2001); Drela (2014); E. Trefftz (1921) |

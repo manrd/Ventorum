@@ -833,10 +833,7 @@ def record_tenuon_parity(report: dict) -> dict:
     if not isinstance(gpu_settings, dict):
         gpu_settings = settings["gpu"] = {}
     gpu_settings["tenuon"] = record
-    try:
-        prof.save_profile(data)
-    except OSError as exc:
-        store.warn_write_failed(prof.profile_path(), exc)
+    prof.save_profile(data, effect=store.KEPT_IN_MEMORY)
     # Keep the record in memory also after a write that worked: this process
     # loads the profile again, and it can find an older record there when
     # another process replaces the file.

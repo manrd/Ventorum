@@ -45,9 +45,18 @@ def _rank(trust):
 
 # --- the rule in the trust score ------------------------------------------------------------------
 
+def _thick(lift, limit=0.4, half=0.25, ratio=1.0):
+    """Return the trust input of a thick wing. *lift* and *limit* are lift coefficients [-].
+
+    *half* [-] is the half thickness divided by the clearance and *ratio* [-]
+    the wing area divided by the reference area.
+    """
+    return {"t_over_c": 0.12, "CL": lift, "CL_limit": limit, "half_thickness": half, "area_ratio": ratio}
+
+
 def _trust(solver, h_over_c, lift=0.2, limit=0.4, **extra):
     """Return the trust score of one thick wing: the lift and its limit are lift coefficients [-]."""
-    thick = {"t_over_c": 0.12, "CL": lift, "CL_limit": limit}
+    thick = _thick(lift, limit)
     return tr._evaluate_aerodynamic_trust_case(
         AR=8.0, CL=lift, CDi=0.005, solver_type=solver, h_over_c=h_over_c, n_chord=64, n_panels=64,
         thick_wing=thick, **extra)
@@ -169,17 +178,59 @@ def test_the_rule_adds_no_other_change(solver):
     factors = dict(trust.factors)
     assert factors.pop("thick_wing_ground") == pytest.approx(0.20)
     assert factors == plain.factors
-    assert trust.uncertainty_CL >= plain.uncertainty_CL
+    assert trust.uncertainty_CL > plain.uncertainty_CL
+    # The bands of the drag and of L/D follow the score only.
+    bands = tr.uncertainty_bands(0.2, 0.005, None, trust.score)
+    assert (trust.uncertainty_CDi, trust.uncertainty_LD) == bands[1:]
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+@pytest.mark.parametrize("lift", [-2.0, -0.3, 0.0, 0.2, 0.39])
+def test_the_lift_band_is_not_smaller_than_the_thickness_effect(solver, lift):
+    """The estimate is a line in the lift, with 5 % of the lift at the limit. The other terms of the band stay.
+
+    Regression: the band went to 0.015 with the lift, and the effect does not.
+    """
+    trust = _trust(solver, 0.35, lift)
+    # The gap below the skin is 0.75 of the clearance of the sheet. The lift of the panels has the effect already.
+    slope = 0.25 / 0.75 if solver in LATTICE else 0.25 / 1.25
+    effect = 0.05 * 0.4 + slope * (0.4 - lift)
+    plain = tr.uncertainty_bands(lift, 0.005, None, trust.score)[0]
+    assert trust.uncertainty_CL == pytest.approx(max(effect, plain), rel=1e-12)
+    assert effect > plain or lift == 0.39 or lift == -2.0
+
+
+def test_the_estimate_stays_finite_when_the_skin_reaches_the_ground():
+    """The sheet of a thick wing can be lower than its half thickness. The estimate then keeps its largest slope."""
+    for half in (0.9, 1.0, 3.0):
+        assert rule.thickness_effect("vlm", _thick(0.0, 1.0, half)) == pytest.approx(0.05 + 9.0)
+    assert rule.thickness_effect("panel3d", _thick(0.0, 1.0, 1.0)) == pytest.approx(0.05 + 0.5)
+
+
+@pytest.mark.parametrize("change", [
+    lambda trust: tr.cap_nonconvergence_trust(trust, 0.0, 0.005, None),
+    lambda trust: tr.cap_refinement_trust(trust, 1.0, 1e-6, 0.0, 0.005, None),
+    lambda trust: tr._apply_post_stall_branch_trust(trust, 0.0, 0.005, None),
+    lambda trust: tr._apply_two_solution_trust(trust, {"unreliable": True}, 0.0, 0.005, None),
+], ids=["not converged", "refinement", "branches", "two solutions"])
+def test_a_later_change_of_the_score_keeps_the_thickness_effect(change):
+    """The functions that lower a finished score compute the bands again."""
+    trust = _trust("viscous_vlm", 0.35, 0.0)
+    lower = change(trust)
+    assert lower.score < trust.score
+    assert lower.uncertainty_CL == trust.uncertainty_CL > 0.1
+    assert lower.clone().uncertainty_CL == change(lower.clone()).uncertainty_CL == trust.uncertainty_CL
 
 
 def test_batch_trust_equals_the_single_trust():
     """The batch evaluation uses the same rule and the same text."""
     cases = [dict(AR=8.0, CL=cl, CDi=0.005, solver_type="vlm", h_over_c=h, n_chord=64, n_panels=64,
-                  thick_wing={"t_over_c": 0.12, "CL": cl, "CL_limit": 0.4})
+                  thick_wing=_thick(cl))
              for h in (0.05, 0.2, 0.4, 0.5) for cl in (0.1, 0.5)]
     batch = tr._evaluate_aerodynamic_trust_batch(cases)
     single = [tr._evaluate_aerodynamic_trust_case(**case) for case in cases]
     assert [t.to_dict() for t in batch] == [t.to_dict() for t in single]
+    assert [t.uncertainty_CL for t in batch] == [t.uncertainty_CL for t in single]
     assert [len(_notes(t)) for t in batch] == [1, 0, 1, 0, 1, 0, 0, 0]
 
 
@@ -256,6 +307,16 @@ def test_lift_limit_follows_the_fitted_law():
     assert rule.case(wing, 0.25, 0.1, 3.0 * wing["area"])["CL"] == pytest.approx(0.3)
     # At a mean clearance of one chord or more the wing is too high.
     assert rule.case(wing, 1.0, -0.1, wing["area"])["CL_limit"] == 0.0
+
+
+def test_the_half_thickness_uses_the_mean_chord_and_the_strips_without_a_ground_polar():
+    """The estimate of the effect uses the same mean clearance and the same thickness as the limit."""
+    wing = rule.main_wing(_wing("0012", chord=3.0, tip=1.0))
+    case = rule.case(wing, 0.5, 0.1, 2.0 * wing["area"])
+    assert case["half_thickness"] == pytest.approx(0.06 * 2.0 / 0.5)
+    assert case["area_ratio"] == pytest.approx(0.5)
+    assert rule.case(wing, 0.5, 0.1, wing["area"], 0.75)["half_thickness"] == pytest.approx(0.75 * 0.06 * 2.0 / 0.5)
+    assert rule.case(wing, 2.0, 0.1, wing["area"])["half_thickness"] == 0.0
 
 
 # --- the solver paths -----------------------------------------------------------------------------
@@ -367,11 +428,92 @@ def test_time_response_keeps_the_rule_of_its_mean_state(solver):
         _check(result.base, on, result.trust)
 
 
-def test_unsteady_coupling_keeps_the_rule_of_its_uncorrected_mean_state():
-    """The rating of an unsteady run with section polars is that of the steady solve without them."""
-    result = vt.time_response(_wing("0012"), _condition(0.25), _settings("vlm"), n_steps=2, polars=GROUND)
+def test_unsteady_coupling_with_free_air_polars_keeps_the_rule_of_its_mean_state():
+    """Free-air polars do not hold the effect. The rating is that of the steady solve without them."""
+    result = vt.time_response(_wing("0012"), _condition(0.25), _settings("vlm"), n_steps=2, polars=FREE)
     note, = _notes(_check(result.base, True, result.trust))
     assert note.startswith(f"Uncorrected steady reference. {LABEL}")
+    assert result.trust.uncertainty_CL == result.base.totals.trust.uncertainty_CL > 0.1
+
+
+def _free_flight(aircraft, condition, settings, polars):
+    """Return a short flight with the coupling [kg, kg m^2, s]."""
+    return vt.free_flight(aircraft, condition, settings, mass=50.0, inertia=np.diag([20.0, 20.0, 40.0]), n_steps=2,
+                          polars=polars)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("run", [
+    lambda *args: vt.time_response(*args[:3], n_steps=2, polars=args[3]),
+    lambda *args: vt.indicial_response(*args[:3], kind="alpha", s_end=0.5, polars=args[3]),
+    _free_flight,
+], ids=["time response", "indicial response", "free flight"])
+def test_unsteady_coupling_with_ground_polars_has_the_rule_of_its_coupled_steady_state(run, device):
+    """Polars at the strip height hold the thickness effect: no rule, and the ground text of the coupling.
+
+    Regression: the run took the rule of the steady solve without the polars, so its rating was LOW.
+    """
+    if device == "gpu" and not vt.gpu.available():
+        pytest.skip(vt.gpu.unavailable_reason())
+    condition, settings = _condition(0.25), _settings("vlm")
+    steady = _coupled(GROUND, 0.25, "vlm")
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device(device)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            result = run(_wing("0012"), condition, settings, GROUND)
+    finally:
+        vt.gpu.set_device(previous)
+    # The base result has no polars, so it keeps the rule.
+    base = _check(result.base, True)
+    trust = _check(result.base, False, result.trust)
+    assert trust.factors["ground_proximity"] == steady.totals.trust.factors["ground_proximity"] == 0.20
+    text, = [w for w in trust.warnings if "Strong ground effect" in w]
+    assert text == _proximity(steady)
+    assert _rank(trust) > _rank(base) and trust.score > base.score
+    # The other rules are those of the base, and the loads do not change.
+    factors = dict(base.factors)
+    factors.pop("thick_wing_ground")
+    assert {name: trust.factors[name] for name in factors} == factors
+    # The band has no thickness effect any more.
+    assert trust.uncertainty_CL == tr.uncertainty_bands(result.base.totals.CL, 0.01, 0.01, trust.score)[0]
+
+
+def test_unsteady_coupling_with_ground_polars_on_the_tail_only_keeps_the_rule():
+    """The polars of the main wing decide, as in the coupled steady state."""
+    tail = _surface("0012", semi=1.0, chord=0.5, name="Tail", position=np.array([3.0, 0.0, 0.6]))
+    aircraft = vt.Aircraft(surfaces=[_surface("0012"), tail])
+    aircraft.compute_reference_values()
+    for polars, on in (({"Wing": GROUND, "Tail": FREE}, False), ({"Wing": FREE, "Tail": GROUND}, True)):
+        steady = _coupled(polars, 0.25, "vlm", aircraft)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            result = vt.time_response(aircraft, _condition(0.25), _settings("vlm"), n_steps=2, polars=polars)
+        _check(steady, on)
+        trust = _check(result.base, on, result.trust)
+        text, = [w for w in trust.warnings if "Strong ground effect" in w]
+        assert text == _proximity(steady)
+        assert [n.startswith("Uncorrected steady reference. ") for n in _notes(trust)] == [True] * on
+
+
+@pytest.mark.parametrize("extra, rating", [
+    ({}, "MODERATE"), (dict(condition_number=1e12), "UNRELIABLE"), (dict(te_clearance=0.05), "MODERATE"),
+    (dict(converged=False), "UNRELIABLE")])
+def test_the_ground_rules_of_the_coupling_equal_an_evaluation_with_the_polars(extra, rating):
+    """The changed trust is the trust of the same case with the flags of the polars."""
+    case = dict(AR=8.0, CL=0.2, CDi=0.005, solver_type="vlm", h_over_c=0.2, n_chord=64, n_panels=64, **extra)
+    base = tr._evaluate_aerodynamic_trust_case(**case, thick_wing=_thick(0.2))
+    for flags, thick in (([True, True], None), ([True, False], _thick(0.2, 0.3, 0.2)), ([True, False], _thick(0.2, 0.1))):
+        expected = tr._evaluate_aerodynamic_trust_case(**case, thick_wing=thick, uses_height=flags)
+        got = tr._coupled_ground_trust(base, 0.2, thick, flags, 0.2, 0.005, None)
+        # The note of the coupling adds the text on the free-air polars.
+        expected.warnings = [w + FREE_POLAR_TEXT if LABEL in w else w for w in expected.warnings]
+        # The same order gives the same float sum of the penalties in each Python version.
+        assert list(got.factors) == list(expected.factors)
+        assert got.to_dict() == expected.to_dict()
+        assert got.uncertainty_CL == expected.uncertainty_CL
+        assert got.rating == ("LOW" if rating == "MODERATE" and _notes(got) else rating)
 
 
 def test_dynamic_derivatives_keep_the_rule_of_the_mean_state():
@@ -391,6 +533,9 @@ def test_reference_values_do_not_change_the_rule(solver):
     assert custom.totals.CL == pytest.approx(10.0 * automatic.totals.CL, rel=1e-9)
     assert _notes(custom.totals.trust) == _notes(automatic.totals.trust) != []
     assert custom.totals.trust.score == automatic.totals.trust.score
+    # The band is on the reference area of the result.
+    assert automatic.totals.trust.uncertainty_CL > 0.05
+    assert custom.totals.trust.uncertainty_CL == pytest.approx(10.0 * automatic.totals.trust.uncertainty_CL, rel=1e-9)
 
 
 @pytest.mark.parametrize("solver", ["vlm", "panel3d"])

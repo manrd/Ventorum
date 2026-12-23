@@ -272,7 +272,7 @@ def test_lifting_surface_input():
 def test_to_dict_is_json_ready():
     out = vt.height_derivatives(_ac(), _cond(h=0.3), SETT).to_dict()
     json.dumps(out, allow_nan=False)
-    assert set(out["irodov"]) == {"x_alpha_m", "x_h_m", "margin", "verdict"}
+    assert set(out["irodov"]) == {"x_alpha_m", "x_h_m", "margin", "verdict", "trust_rating"}
     assert out["device"] == "cpu" and out["axes"] == "body" and len(out["derivatives"]) == 24
 
 

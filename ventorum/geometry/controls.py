@@ -280,6 +280,7 @@ def deflected_airfoil(airfoil: AirfoilType, delta: float, hinge_x_c: float) -> A
             # The shift keeps the row order: the two-solution rating stays on its row.
             two_solution_rating=(None if airfoil.two_solution_rating is None
                                  else np.array(airfoil.two_solution_rating, dtype=object)),
+            h_over_c=airfoil.h_over_c,
         )
         # A local import: the polar module is not needed for other tables.
         from ventorum.aero.polars import CompletedPolar

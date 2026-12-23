@@ -284,6 +284,13 @@ class TabulatedAirfoil:
         sorts and merges it with the angles (a repeated angle keeps the
         worst rating). The loads at a flagged angle depend on the start
         route of the source. See :meth:`two_solution_rating_at`.
+    h_over_c : float | None
+        Height of the section above the ground in chords [-] at which the
+        polar was made. The polar then holds the 2D ground effect of the
+        section. None (default) is a polar of free air, or a polar that does
+        not say so. :meth:`ventorum.aero.polar_table.PolarTable.at` and the
+        live 2D sources set it. In ground effect, the wing solvers give a note
+        about sections with such a polar.
     """
 
     name: str = "Tabulated Airfoil"
@@ -295,6 +302,7 @@ class TabulatedAirfoil:
     Cl_circulation_data: np.ndarray | None = None
     gap_mask: np.ndarray | None = None
     two_solution_rating: np.ndarray | None = None
+    h_over_c: float | None = None
     _gap_warned: bool = field(default=False, init=False, repr=False)
     _cached_a0: float | None = field(default=None, init=False, repr=False)
     _cached_alpha_L0: float | None = field(default=None, init=False, repr=False)
@@ -335,6 +343,7 @@ class TabulatedAirfoil:
             gap_mask=None if self.gap_mask is None else np.array(self.gap_mask, dtype=bool),
             two_solution_rating=(None if self.two_solution_rating is None
                                  else np.array(self.two_solution_rating, dtype=object)),
+            h_over_c=self.h_over_c,
         )
         inst._cached_a0 = self._cached_a0
         inst._cached_alpha_L0 = self._cached_alpha_L0
@@ -1794,12 +1803,15 @@ class SolverSettings:
         ``"root"`` or ``"uniform"``. ``"auto"`` gives ``"half-cosine"`` for
         the lifting-line solvers, and for the VLM ``"half-cosine"`` on planar
         wings and ``"cosine"`` with sweep or dihedral (taken from the actual
-        leading-edge line, so explicit ``x_le``/``z_le`` count too).
+        leading-edge line, so explicit ``x_le``/``z_le`` count too). Where
+        the root or the tip of a surface meets another surface, ``"auto"``
+        makes no narrow strips there and gives the surfaces at the joint one
+        strip width. An explicit spacing does not change.
     max_iterations : int
         Maximum Newton iterations of the nonlinear lifting line.
     tolerance : float
         Convergence threshold of the nonlinear lifting line: the largest
-        error in section lift coefficient, ``max_i |R_i| / (V^2 dA_i)``.
+        error in section lift coefficient, ``max_i |R_i| / (V c_i)``.
     proportional_panels : bool
         If True, scales panel counts proportionally across surfaces based on span.
     min_panels : int
@@ -1912,8 +1924,8 @@ class SolverSettings:
         ``_LLT_BLOCK_ROWS`` in ``ventorum.solvers.core``) for the single
         solve, the sweep, the batch, the chunked sweep and the CPU fallback of
         the GPU nonlinear solve. The default False path keeps the full
-        velocity tensor and its Newton temporaries: its memory estimate is 11
-        dense float64 matrices (88 bytes per unknown squared). The option True
+        velocity tensor and its Newton temporaries: its memory estimate is 6
+        dense float64 matrices (48 bytes per unknown squared). The option True
         path keeps the Jacobian and its LU copy: its estimate is 2 matrices
         (16 bytes per unknown squared) plus a block term and a state term
         that grow linearly with the unknown count (see
@@ -2213,6 +2225,8 @@ class TrustScore:
     warnings: list[str] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
     _drag_limited: bool = field(default=False, repr=False)
+    #: Smallest ``uncertainty_CL`` [-] from the thick-wing ground rule.
+    _lift_effect: float = field(default=0.0, repr=False)
 
     @property
     def drag_rating(self) -> Literal["HIGH", "MODERATE", "LOW", "UNRELIABLE"]:
@@ -2231,6 +2245,7 @@ class TrustScore:
             warnings=list(self.warnings),
             recommendations=list(self.recommendations),
             _drag_limited=self._drag_limited,
+            _lift_effect=self._lift_effect,
         )
 
     def __copy__(self) -> TrustScore:
@@ -2673,15 +2688,17 @@ def _airfoil_to_dict(af: AirfoilType) -> dict:
         "gap_mask": None if af.gap_mask is None else np.asarray(af.gap_mask, dtype=bool).tolist(),
         "two_solution_rating": (None if af.two_solution_rating is None
                                 else [None if v is None else str(v) for v in af.two_solution_rating]),
+        "h_over_c": None if af.h_over_c is None else float(af.h_over_c),
     }
 
 
 def _airfoil_from_dict(d: dict) -> AirfoilType:
     """Deserialise an airfoil from a plain dict.
 
-    A file written before the keys ``"Cl_circulation"``, ``"gap_mask"`` and
-    ``"two_solution_rating"`` existed gives a polar without circulation lift
-    data, without a gap mask and without two-solution flags.
+    A file written before the keys ``"Cl_circulation"``, ``"gap_mask"``,
+    ``"two_solution_rating"`` and ``"h_over_c"`` existed gives a polar without
+    circulation lift data, without a gap mask, without two-solution flags and
+    without a ground height.
     """
     if d["type"] == "linear":
         return LinearAirfoil(
@@ -2706,6 +2723,7 @@ def _airfoil_from_dict(d: dict) -> AirfoilType:
         Cl_circulation_data=_table_from_json(d.get("Cl_circulation")),
         gap_mask=None if gap is None else np.asarray(gap, dtype=bool),
         two_solution_rating=None if rating is None else np.asarray(rating, dtype=object),
+        h_over_c=d.get("h_over_c"),
     )
 
 

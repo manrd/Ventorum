@@ -807,47 +807,62 @@ def _junction_data(surface, body: SlenderBody, data: dict) -> dict:
     }
 
 
-def _junction_wake_load(wake, result, S_ref: float, half: bool) -> dict:
+def _junction_wake_load(wake, result, S_ref: float, half: bool, wake_dir: np.ndarray | None = None) -> dict:
     """Return the load on the rigid wake of a wing on a body, from the normal force in the Trefftz plane.
 
-    The vortex lines of the wake are parallel to x, so the wake has no force
-    along x. The cross flow of a body that closes behind the wing loads it
-    along z. With ``CZ_far = 2 cos(alpha) sum(Gamma dy) / (V S)``, the normal
-    force of all strips, the momentum theorem gives the drag of the surface
-    pressures, ``CD = CDi cos(alpha) - (CZ_far - CZ_surface) sin(alpha)`` (see
-    the section Load on the rigid wake of docs/theory/panel3d.md).
+    The vortex lines of the wake are parallel, so the wake has no force along
+    them. In free air they are along x, and the cross flow of a body that
+    closes behind the wing loads them along z. With
+    ``CZ_far = 2 cos(e) sum(Gamma dy) / (V S)``, where e is the angle from the
+    wake to the free stream (alpha in free air), the momentum theorem gives the
+    drag of the surface pressures,
+    ``CD = CDi cos(e) - (CZ_far - CZ_surface) sin(e)`` (see the sections Load on
+    the rigid wake and Level ground below a wing on a body of
+    docs/theory/panel3d.md). Above a ground plane that is parallel to the free
+    stream the wake runs along the free stream and has no drag.
 
     Parameters
     ----------
     wake : PanelWake
         Wake of the solved mesh.
     result : PanelResult
-        Result of one condition in symmetric free-air flow.
+        Result of one condition in symmetric flow.
     S_ref : float
         Reference area [m^2].
     half : bool
         True when the solved mesh is the right half.
+    wake_dir : numpy.ndarray or None, optional
+        Wake direction [-] in ground effect. None is the body x axis (free
+        air).
 
     Returns
     -------
     dict
-        ``CZ_surface`` and ``CZ_wake`` (normal force coefficients of the
-        surfaces and of the wake [-]) and ``CD_wake``, the part of the Trefftz
-        drag [-] that the surface pressures do not have:
-        ``CD_wake = CZ_wake sin(alpha) + CDi (1 - cos(alpha))``.
+        ``CZ_surface`` and ``CZ_wake`` (force coefficients of the surfaces and
+        of the wake normal to the wake direction [-]) and ``CD_wake``, the part
+        of the Trefftz drag [-] that the surface pressures do not have:
+        ``CD_wake = (CZ_far - CZ_surface) sin(e) + CDi (1 - cos(e))``. In
+        ground effect ``CZ_wake`` is None, because the images also load the
+        wake and the strengths of the strips do not give this force, and
+        ``wake_angle_deg`` has the angle e [deg].
     """
-    alpha, speed = float(result.condition.alpha), float(result.condition.V_inf)
+    angle, speed = float(result.condition.alpha), float(result.condition.V_inf)
+    if wake_dir is not None:
+        angle -= math.atan2(float(wake_dir[2]), float(wake_dir[0]))
+        # The height of a condition gives a wake along the free stream: no drag to round-off.
+        angle = 0.0 if abs(angle) < 1e-12 else angle
     # Each strip runs towards +y on both half wings. A folded tip runs back.
     width = wake.p_right[:, 1] - wake.p_left[:, 1]
     # Positive lift has a negative wake strength in the sign of the solver.
     strength = -float(np.sum(np.asarray(result.mu_w) * width)) * (2.0 if half else 1.0)
-    far = 2.0 * math.cos(alpha) * strength / (speed * S_ref)
-    near = float(result.CL) * math.cos(alpha) + float(result.CD_pressure) * math.sin(alpha)
-    return {
+    far = 2.0 * math.cos(angle) * strength / (speed * S_ref)
+    near = float(result.CL) * math.cos(angle) + float(result.CD_pressure) * math.sin(angle)
+    load = {
         "CZ_surface": near,
         "CZ_wake": far - near,
-        "CD_wake": (far - near) * math.sin(alpha) + float(result.CDi_trefftz) * (1.0 - math.cos(alpha)),
+        "CD_wake": (far - near) * math.sin(angle) + float(result.CDi_trefftz) * (1.0 - math.cos(angle)),
     }
+    return load if wake_dir is None else load | {"CZ_wake": None, "wake_angle_deg": math.degrees(angle)}
 
 
 def _mirror_wing_body(half: PanelMesh) -> PanelMesh:

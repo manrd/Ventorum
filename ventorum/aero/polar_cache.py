@@ -15,7 +15,6 @@ import hashlib
 import json
 import os
 import re
-import threading
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
@@ -24,6 +23,7 @@ from typing import Any
 import numpy as np
 
 from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.utils.files import write_text_atomic
 
 
 def _polar_to_dict(polar: TabulatedAirfoil) -> dict[str, Any]:
@@ -89,39 +89,8 @@ def _polar_from_dict(data: dict[str, Any]) -> TabulatedAirfoil:
     )
 
 
-def _open_temporary(folder: Path) -> tuple[int, Path]:
-    """Create a new temporary file in *folder* with one attempt.
-
-    The name holds the process, the thread and a random part, so no other
-    writer uses it. ``tempfile.mkstemp`` does not fit here: on Windows it
-    takes a refused write for a name that exists, and it tries again,
-    practically without end. The name is shorter than the name of a cache
-    entry, because Windows limits the length of a path.
-
-    Parameters
-    ----------
-    folder : Path
-        Cache folder.
-
-    Returns
-    -------
-    int
-        Descriptor of the open file.
-    Path
-        Path of the file.
-
-    Raises
-    ------
-    OSError
-        If the system refuses the file, for example in a folder that denies
-        writes.
-    """
-    path = folder / f"{os.getpid():x}-{threading.get_ident():x}-{os.urandom(4).hex()}.tmp"
-    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), path
-
-
-#: Names of the temporary files of :func:`_open_temporary` and of the former
-#: writer (the key of the entry and a random part).
+#: Names of the temporary files of :func:`ventorum.utils.files.write_text_atomic`
+#: and of the former writer (the key of the entry and a random part).
 _TEMPORARY_NAME = re.compile(r"(?:[0-9a-f]+-[0-9a-f]+-[0-9a-f]{8}|[0-9a-f]{64}\.\w+)\.tmp")
 
 #: Failed writes that gave a warning in this process: folder, action and error
@@ -232,23 +201,10 @@ class PolarCache:
         system stops the process during the write. :meth:`clear` removes it.
         """
         path = self.path_for(payload)
-        text = json.dumps(_polar_to_dict(polar), indent=2)
-        tmp_name = None
-        action = "write"
         try:
-            fd, tmp_name = _open_temporary(self._directory)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(text)
-            action = "replace"
-            os.replace(tmp_name, path)
-        except BaseException as error:
-            if tmp_name is not None:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-            if not isinstance(error, OSError):
-                raise
+            write_text_atomic(path, json.dumps(_polar_to_dict(polar), indent=2))
+        except OSError as error:
+            action = error.failed_step
             failure = (str(self._directory), action, error.errno)
             if failure not in _WARNED:
                 _WARNED.add(failure)

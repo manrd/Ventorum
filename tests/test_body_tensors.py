@@ -358,20 +358,30 @@ def _fin_case(method, h=None):
     return ac, *((fc, st) if h is None else (replace(fc, h=h), replace(st, wake_alignment="freestream")))
 
 
+def _end_case(method, h=None):
+    """Return a wing, a body and a tail plane with the end of the body inside its chord."""
+    ac, fc, st = _fin_case(method, h)
+    ac.surfaces[1:] = [vt.LiftingSurface(
+        name="Tail", semi_span=1.5, sweep_le=0.3, incidence=0.06, position=np.array([6.8, 0., 0.02]),
+        sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=vt.LinearAirfoil(Cd0=0.01, Cm0=-0.02)) for y in (0, 1)])]
+    return ac, fc, st
+
+
 @pytest.mark.parametrize("h", [None, 2.5])
-def test_force_of_fins_matches_the_host(h):
-    """The tensor form of the ground images gives the force of the fins beside the body axis, as the CPU model."""
+@pytest.mark.parametrize("case, upright", [(_fin_case, [False, True, True]), (_end_case, [False, False])])
+def test_force_of_fins_matches_the_host(case, upright, h):
+    """The tensor form of the ground images gives the force of two fins and of a tail plane at the end of the body."""
     torch = pytest.importorskip("torch")
     from ventorum.aero.system import freestream_direction, ground_plane_from_condition, rotation_vector
     from ventorum.gpu.bodies import BodyFlow
 
-    ac, fc, st = _fin_case("vlm", h)
+    ac, fc, st = case("vlm", h)
     ac.compute_reference_values()
     lattice, ref_point = make_solver("vlm").build(ac, st, fc), ac.moment_reference()
     model = lattice.geom_cache["body_model"].for_ground(
         None if h is None else ground_plane_from_condition(lattice, fc, ref_point))
     outer, = model.field.outer
-    np.testing.assert_array_equal(outer.upright, [False, True, True])
+    np.testing.assert_array_equal(outer.upright, upright)
     assert not outer.clears.any() and np.count_nonzero(outer.lift) > 0
     gamma = np.random.default_rng(7).normal(size=lattice.n_panels)
     expected, = model.induced_loads(gamma, fc, ac.S_ref, ac.c_ref, ref_point)
@@ -388,10 +398,11 @@ def test_force_of_fins_matches_the_host(h):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("h", [None, 2.5])
-def test_gradients_with_fins_beside_the_axis(settings, h):
-    """The flight inputs include the force of the fins. The nodes refuse the lift, because the force is a part of it."""
+@pytest.mark.parametrize("case", [_fin_case, _end_case])
+def test_gradients_with_fins_beside_the_axis(settings, case, h):
+    """The flight inputs include the force of the surface. The nodes refuse the lift, because the force is a part of it."""
     pytest.importorskip("torch")
-    ac, fc, st = _fin_case("vlm", h)
+    ac, fc, st = case("vlm", h)
     wrt = ("alpha", "beta", "q") if h is None else ("alpha", "beta", "h", "q")
     check = vt.check_gradients(ac, fc, st, outputs=("CL", "Cm"), wrt=wrt, rtol=1e-6)
     assert check["pass"], check["reasons"]
@@ -405,11 +416,12 @@ def test_gradients_with_fins_beside_the_axis(settings, h):
 @pytest.mark.parametrize("backend", ["warp", "torch"])
 @pytest.mark.parametrize("precision, tol", [("float64", 1e-12), ("float32", 1e-5)])
 @pytest.mark.parametrize("h", [None, 2.5])
-def test_fins_beside_the_axis_gpu(settings, h, backend, precision, tol):
-    """The GPU pipelines give the force of the fins on the body in the totals, as the CPU."""
+@pytest.mark.parametrize("case", [_fin_case, _end_case])
+def test_fins_beside_the_axis_gpu(settings, case, h, backend, precision, tol):
+    """The GPU pipelines give the force of the surface on the body in the totals, as the CPU."""
     if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
         pytest.skip("This CUDA backend is unavailable.")
-    ac, fc, st = _fin_case("vlm", h)
+    ac, fc, st = case("vlm", h)
     gpu.set_kernel_backend(backend)
     gpu.set_precision(precision)
     gpu.set_device("cpu")

@@ -978,6 +978,8 @@ class Ventorum2DPolarSource:
                 self.last_flap_continuation = hit.name.endswith(_CONTINUATION_MARK)
                 if dropped:
                     hit.gap_mask = gap_mask(unique_req, np.degrees(np.atleast_1d(hit.alpha)))
+                # The cache file does not hold the height: it is a part of the key.
+                hit.h_over_c = h_val
                 _warn_low_re((), re_val, "Ventorum2DPolarSource.polar")
                 return _SourcePolar.wrap(hit, self, unique_req, **inputs)
 
@@ -1059,6 +1061,7 @@ class Ventorum2DPolarSource:
             Cl_circulation_data=res_circ[keep],
             gap_mask=gap_mask(unique_req, kept_alphas) if dropped else None,
             two_solution_rating=_two_solution_ratings(res, keep),
+            h_over_c=h_val,
         )
 
         if sweep.payload is not None and self._cache is not None and _one_kernel_set(sweep.payload, res):

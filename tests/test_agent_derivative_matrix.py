@@ -107,7 +107,7 @@ def test_derivative_matrix_with_aircraft_and_ground_effect():
     assert "delta:elevon" in cols
     diag = res["diagnostics"]
     assert "irodov_margin" in diag
-    assert set(diag["irodov"]) == {"x_alpha_m", "x_h_m", "irodov_margin", "verdict"}
+    assert set(diag["irodov"]) == {"x_alpha_m", "x_h_m", "irodov_margin", "verdict", "trust_rating"}
 
 
 def test_derivative_matrix_detail_levels():

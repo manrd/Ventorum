@@ -384,7 +384,7 @@ Outside its table a polar holds its end value, so a strip can have the
 same target lift at any angle. Inside a table from $-180$ to $180$ deg,
 the same lift occurs at more than one angle.
 
-In the one-variable mode, a final state with
+A final state with
 
 $$\left|\delta_j\right|\ge\frac{\pi}{2}$$
 
@@ -406,8 +406,10 @@ in which the strips only lose their lift, because the first-order turn
 does not describe a strip at these angles.
 
 The `"fixed_lift"` mode uses the same solve, so it has the same limit.
-The `"moment_only"` mode has no correction. The two-variable mode has a
-different rule for a large turn (see its limits below).
+The `"moment_only"` mode has no correction. In the two-variable mode the
+correction of a strip is its largest turn on the chord,
+$|\delta_1|+|\delta_2|/2$ (see [two-variable
+decambering](#two-variable-decambering)).
 
 **Exception: a polar table that is too short.** Such a turn is not only a
 post-stall problem. The local lift of a wing goes to zero at the tip. When
@@ -609,17 +611,19 @@ nonlinear vortex lift on a swept wing.
 
 Ventorum checks the maximum absolute change of angle on the chord,
 $|\delta_1|+|\delta_2|/2$ [rad]. A turn of at least 90 deg gives a
-trust warning. The one-variable mode reports such a state as
-[not converged](#limit-of-the-correction), except for an attached wing with
-a polar table that is too short.
+trust warning, and the [limit of the correction](#limit-of-the-correction)
+applies: the state is reported as not converged, except for an attached
+wing with a polar table that is too short.
 If a trial leaves the principal range of signed angles
 ($-\pi$ to $\pi$), the solver limits this trial and all later trials of
 this solve to the forward half-plane. On each strip that exceeds 90 deg,
 it scales both modes by the same factor to reach 90 deg. This numerical
 guard leaves the polar targets unchanged. The solver evaluates both
 section residuals after the limit. A residual above
-the tolerance means the solution did not converge. Check the strip
-loads and residuals when you refine the mesh.
+the tolerance means the solution did not converge. After such a trial a
+held tip strip cannot reach a turn above 90 deg. A wing with a table that is
+too short then does not converge, although the one-variable mode keeps its
+result. Check the strip loads and residuals when you refine the mesh.
 
 The result stores both angles in `details["delta"]` and `details["delta2"]`
 [rad]. The dimensionless moments in `details` have these meanings.
@@ -1154,7 +1158,7 @@ residual. The result has the following data.
 - the trust penalty of a solver that did not converge (`evaluate_aerodynamic_trust` with `converged=False`), with its warning in the trust report;
 - no branch search and no branch verdict.
 
-A one-variable state that the [limit of the correction](#limit-of-the-correction)
+A state that the [limit of the correction](#limit-of-the-correction)
 refuses has the same data. Its residual is below the tolerance, and its
 warning and note also give the largest correction and the number of strips.
 

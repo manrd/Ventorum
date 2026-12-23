@@ -20,6 +20,7 @@ DOCS = ROOT / "docs"
     ("theory/ventorum_3dp", "row-speed"),
     ("theory/ventorum_3dp", "yaw-damping"),
     ("theory/panel3d", "span-convergence"),
+    ("theory/vortex_lattice", "joint-widths"),
     ("theory/ventorum_2d", "panel2d-reynolds"),
     ("user/how_to_panel3d", "body-gap-threshold"),
     ("theory/panel3d", "body-gap-threshold"),
@@ -49,7 +50,9 @@ DOCS = ROOT / "docs"
     ("user/ground_effect", "thick-wing-rule"),
     ("user/ground_effect", "thick-wing-limits"),
     ("theory/trust_score", "thick-wing-rule"),
+    ("theory/numerical_lifting_line", "lifting-line-long-wing"),
     ("theory/numerical_lifting_line", "lifting-line-ground"),
+    ("theory/numerical_lifting_line", "lifting-line-ground-polar"),
     ("theory/ground_effect", "lifting-line-irodov"),
 ])
 def test_page_includes_the_measured_section(page, section):

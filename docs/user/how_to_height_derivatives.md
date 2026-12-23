@@ -31,9 +31,9 @@ print(hd.device, hd.n_solves, hd.n_chord)
 
 ## Irodov criterion
 
-`hd.irodov` holds `x_alpha_m` and `x_h_m` (the pitch and height aerodynamic centres [m] aft of the pivot), `margin` = (x_alpha - x_h)/c_ref and `verdict`. Set `Aircraft.ref_point` to the centre of gravity. The verdict `stable` means only that the height centre is ahead of the pitch centre. At level trim, check `CL_alpha > 0`, `CL_h < 0` and `Cm_alpha < 0` separately. Use the [static checks at trim](../theory/ground_effect.md#static-checks-at-trim) for the determinant and zero-moment lift slope. The margin cannot establish damping.
+`hd.irodov` holds `x_alpha_m` and `x_h_m` (the pitch and height aerodynamic centres [m] aft of the pivot), `margin` = (x_alpha - x_h)/c_ref, `verdict` and `trust_rating` (the trust rating of the margin). The rating is the lowest rating of the nine cases. For a lifting line it is `"UNRELIABLE"` (see [Height stability of the lifting lines](../theory/trust_score.md#height-stability-of-the-lifting-lines)). Set `Aircraft.ref_point` to the centre of gravity. The verdict `stable` means only that the height centre is ahead of the pitch centre. At level trim, check `CL_alpha > 0`, `CL_h < 0` and `Cm_alpha < 0` separately. Use the [static checks at trim](../theory/ground_effect.md#static-checks-at-trim) for the determinant and zero-moment lift slope. The margin cannot establish damping.
 
-Far from the ground the height derivatives go to zero, and the differences of the solves reach the round-off level. When `|CL_h|` is below a noise bound of the solve precision, `x_h_m` and `margin` are None, `verdict` is `"not available"` and a note gives the reason. In float32 (the default precision on the GPU) this occurs at a much smaller height than in float64. The [theory chapter](../theory/ground_effect.md) gives the bound.
+Far from the ground the height derivatives go to zero, and the differences of the solves reach the round-off level. When `|CL_h|` is below a noise bound of the solve precision, `x_h_m`, `margin` and `trust_rating` are None, `verdict` is `"not available"` and a note gives the reason. In float32 (the default precision on the GPU) this occurs at a much smaller height than in float64. The [theory chapter](../theory/ground_effect.md) gives the bound.
 
 ## Steps and mesh
 

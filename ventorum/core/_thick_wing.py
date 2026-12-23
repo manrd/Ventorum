@@ -47,6 +47,24 @@ flight", NACA Report 863, 1947, https://ntrs.nasa.gov/citations/19930091936).
 
 The height limits and the ratings are owner rules, with one set for each
 solver. They are caps: they are not calibrated against measurements.
+
+The effect of the thickness does not go to zero with the lift, so it can be
+larger than the heuristic band ``uncertainty_CL`` of the trust score. The band
+of a result with the rule is thus not smaller than this estimate of the effect:
+
+.. math::
+
+   \Delta C_L = 0.05\, C_{L,\mathrm{lim}} + r\, (C_{L,\mathrm{lim}} - C_L),
+   \qquad r = \frac{t/2}{\bar h - t/2}
+
+:math:`C_{L,\mathrm{lim}}` is the lift limit. The first term is the effect at
+this limit (:data:`LEVEL`). The effect grows when the lift falls. The slope r
+of the vortex lattice is the half thickness divided by the gap below the skin,
+with the mean clearance :math:`\bar h` of the sheet. The lift of the 3D panel
+method already contains the effect, so the same line has the slope r/(1 + r)
+there. This is the half thickness divided by the clearance of the sheet, the
+mean clearance of the skin plus t/2. The slope is an estimate, not a theory.
+``validation/thick_wing_ground.py`` compares it with the measured effect.
 """
 
 from __future__ import annotations
@@ -67,16 +85,19 @@ HEIGHTS = {"vlm": (0.45, 0.30), "panel3d": (0.70, 0.30)}
 #: Cap penalties [-] of the two height ranges (cap scores 0.80 and 0.60 of the
 #: vortex lattice, 0.80 and 0.35 of the 3D panel method). The larger of this
 #: penalty and the ground proximity penalty counts, so the ground penalty never
-#: falls when the wing goes down. The small reduction keeps a sum with the
-#: penalties of other rules at or below its exact value. Without it, round-off
-#: can turn the lowest LOW score (0.40) into UNRELIABLE.
-PENALTIES = {"vlm": (0.20 - 1e-14, 0.40 - 1e-14), "panel3d": (0.20 - 1e-14, 0.65 - 1e-14)}
+#: falls when the wing goes down.
+PENALTIES = {"vlm": (0.20, 0.40), "panel3d": (0.20, 0.65)}
 #: The solver names of the trust score and their entry in the two tables.
 SOLVERS = {"vlm": "vlm", "viscous_vlm": "vlm", "panel3d": "panel3d", "3dp": "panel3d", "viscous_panel3d": "panel3d"}
 #: Smallest mean streamwise thickness ratio t/c [-] of the main wing.
 MIN_THICKNESS = 0.06
 #: Factor K [-] of the lift limit.
 LIFT_FACTOR = 1.6
+#: Effect of the thickness at the lift limit, as a fraction of the lift [-].
+LEVEL = 0.05
+#: Largest half thickness [-] in the estimate of the effect, as a fraction of
+#: the clearance of the lattice sheet. At 1 the skin is on the ground.
+MAX_HALF_THICKNESS = 0.9
 
 #: Start of the note [-]. The merged warnings of a sweep use it as the name.
 LABEL = "Thick wing near the ground at low lift"
@@ -223,18 +244,48 @@ def case(wing: dict, clearance: float, CL: float, S_ref: float, share: float = 1
     dict or None
         ``t_over_c`` [-], ``CL`` (on the area of the main wing [-]) and
         ``CL_limit`` [-]. The limit is 0 at a mean clearance of one mean
-        chord or more.
+        chord or more. ``half_thickness`` is the half thickness divided by
+        *clearance* [-] and ``area_ratio`` the area of the main wing divided
+        by *S_ref* [-].
     """
     if round(wing["t_over_c"] * share, 3) < MIN_THICKNESS:
         return None
-    limit = 0.0
+    limit = half = 0.0
     if 0.0 < clearance < wing["chord"]:
         limit = wing["lift"] * math.sqrt(share) * math.log(wing["chord"] / clearance)
-    return {"t_over_c": wing["t_over_c"], "CL": CL * S_ref / wing["area"], "CL_limit": limit}
+        half = 0.5 * wing["t_over_c"] * share * wing["chord"] / clearance
+    return {"t_over_c": wing["t_over_c"], "CL": CL * S_ref / wing["area"], "CL_limit": limit,
+            "half_thickness": half, "area_ratio": wing["area"] / S_ref}
 
 
-def outcome(solver: str | None, h_over_c: float | None, wing: dict | None) -> tuple[float, str] | None:
-    """Return the cap penalty [-] and the note of the rule, or None when the rule does not apply.
+def thickness_effect(family: str, wing: dict) -> float:
+    """Return the estimate of the thickness effect on the lift coefficient of a result with the rule [-].
+
+    Parameters
+    ----------
+    family : {"vlm", "panel3d"}
+        Entry of the solver in :data:`HEIGHTS`.
+    wing : dict
+        The result of :func:`case`.
+
+    Returns
+    -------
+    float
+        The effect on the reference area of the result (see the notes of this
+        module).
+    """
+    half = wing["half_thickness"]
+    if family == "vlm":
+        half = min(half, MAX_HALF_THICKNESS)
+        slope = half / (1.0 - half)
+    else:
+        slope = half / (1.0 + half)
+    limit = wing["CL_limit"]
+    return float((LEVEL * limit + slope * (limit - wing["CL"])) * wing["area_ratio"])
+
+
+def outcome(solver: str | None, h_over_c: float | None, wing: dict | None) -> tuple[float, str, float] | None:
+    """Return the penalty [-], the note and the thickness effect [-], or None when the rule does not apply.
 
     Parameters
     ----------
@@ -247,8 +298,9 @@ def outcome(solver: str | None, h_over_c: float | None, wing: dict | None) -> tu
 
     Returns
     -------
-    tuple of (float, str) or None
-        The penalty of the height range and the note.
+    tuple of (float, str, float) or None
+        The penalty of the height range, the note and the estimate of
+        :func:`thickness_effect`.
     """
     name = (solver or "").lower()
     family = SOLVERS.get(name)
@@ -263,4 +315,4 @@ def outcome(solver: str | None, h_over_c: float | None, wing: dict | None) -> tu
         text = PANEL_TEXT + (COUPLED_TEXTS[int(lift > 0.0)] if name == "viscous_panel3d" else "")
     note = (f"{LABEL} (h_min/c_max={h_over_c:.3f}, t/c={wing['t_over_c']:.3f}, "
             f"wing CL={lift:.3f} < {limit:.3f}): {text}")
-    return PENALTIES[family][int(h_over_c < HEIGHTS[family][1])], note
+    return PENALTIES[family][int(h_over_c < HEIGHTS[family][1])], note, thickness_effect(family, wing)

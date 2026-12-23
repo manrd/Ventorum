@@ -93,8 +93,9 @@ At the drag limit the heuristic CDi and L/D bands use a score of zero.
 The CL band keeps the overall score.
 
 The height derivative of `Cm`, the height centre `x_h` and the Irodov margin
-of a lifting line have the rating UNRELIABLE. The notes of the result give
-this rating. The overall rating and `drag_rating` do not include it. See
+of a lifting line have the rating UNRELIABLE. The notes of the result and the
+key `trust_rating` of each `irodov` dictionary give this rating. The overall
+rating and `drag_rating` do not include it. See
 [Height stability of the lifting lines](../theory/trust_score.md#height-stability-of-the-lifting-lines).
 
 For `time_response`, `free_flight`, their batch variants and `indicial_response`, trust applies the steady section-stall limits to the worst stored load state and names its time (before step normalisation for indicial results).
@@ -116,6 +117,7 @@ For `time_response`, `free_flight`, their batch variants and `indicial_response`
 - Dihedral root thickness scaling (3D panel method): when the root-thickness scale factor of any station exceeds $1/\cos(75^\circ)$ ($\approx 3.86$), a `RuntimeWarning` is raised and a trust warning is recorded because the root thickness scaling is not verified above 75 deg dihedral (lift can change by more than 10 %). The check also applies to stations turned by fold guard.
 - Stability tool: the trust of `stability_derivatives` covers its five cases. It has the score of the weakest case, the warnings of every case (a warning of a perturbed case names the case and its angles), and a warning when `CY_beta` of the near field and of the Trefftz plane do not agree.
 - Joined surfaces: a result gets a note when two surface edges lie on each other but their chordwise grids do not match (the surfaces are then not joined), when an edge is joined only to an interior strip edge of another surface (the join depends on the mesh), and when two nearly parallel edges are near but not joined. See [Vortex filaments](../theory/vortex_kernels.md).
+- Strip widths at a joint: a result gets a note when the strips of two joined surfaces differ in width by more than a factor of 4 at their common edge. The lift and the induced drag can then be wrong, also with more panels. The note gives the two widths. It does not change the score. See [Strip widths at a joint](../theory/vortex_lattice.md#strip-widths-at-a-joint).
 
 :::{warning}
 The uncertainty bands of the trust score are heuristic. They are not calibrated against experiments. Do not use them as error bars.

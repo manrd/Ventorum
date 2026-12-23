@@ -8,8 +8,9 @@ All adjoint right-hand sides share one factorization. The total
 derivative is the gradient of the Lagrangian f_j(G*, x) - lambda_j . R(G*, x)
 at the fixed converged G* (Martins and Hwang 2013; Martins and Ning 2021,
 ch. 6). No automatic differentiation runs through the solve. The nonlinear
-lifting line has a residual that is nonlinear in G; its adjoint uses the
-Newton Jacobian dR/dG at the converged state (Phillips and Snyder 2000).
+lifting line couples its strips as Phillips and Snyder (2000) do. Its
+residual is nonlinear in G (:mod:`ventorum.aero.section_speed`), and its
+adjoint uses the Newton Jacobian dR/dG at the converged state.
 
 References
 ----------
@@ -300,9 +301,10 @@ def _refuse_body_nodes(lattice: Any, beta: float, wrt: tuple[str, ...], outputs:
     of this load change (:mod:`ventorum.bodies.induced`). The adjoint keeps
     them fixed: it has no derivative of the coefficients with the nodes. The
     load is a part of ``Cm``. It is also a part of ``CL`` if a surface
-    clears a body or if a fin crosses it beside its axis, and of the rolling
-    moment in wind axes with sideslip *beta* [rad]. All other outputs keep
-    their node gradients.
+    clears a body, if a fin crosses it beside its axis or if an end of the
+    body is inside the chord of a surface, and of the rolling moment in wind
+    axes with sideslip *beta* [rad]. All other outputs keep their node
+    gradients.
     """
     model = lattice.geom_cache.get("body_model")
     if model is None or "nodes" not in wrt:
@@ -628,6 +630,8 @@ def _airfoil_tables(lattice: Any, unknown_panels: np.ndarray, device: str,
             "Cd": pp_from_scipy(f["Cd"], device, dtype),
             "Cm": pp_from_scipy(f["Cm"], device, dtype) if "Cm" in f else None,
             "table_alpha": np.asarray(af.tables()[0], dtype=float),
+            # Ground height of the polar [chord], or None (nonlinear lifting line).
+            "h_over_c": af.h_over_c,
         })
     if not tables:
         return [], None
@@ -2437,7 +2441,7 @@ def _nonlinear_notes(model: TorchReference) -> list[str]:
     if b.get("solver") != "nonlinear":
         return []
     notes = ["Nonlinear lifting line: the adjoint uses the Newton Jacobian dR/dG of the section "
-             "lift residual at the converged state (Phillips and Snyder 2000)."]
+             "relation at the converged state (Drela 2006, eq. 16, in the section plane of each strip)."]
     slope = b.get("_nl_slope")
     if slope is not None:
         dcl = np.asarray(slope.cpu(), dtype=float)
@@ -2726,8 +2730,8 @@ def gradients(
         With slender bodies, the flight-condition inputs work for all outputs,
         and ``"nodes"`` for the outputs without the load of the bodies in the
         field of the surfaces: not for ``"Cm"``, and not for ``"CL"`` if a
-        surface clears a body or a fin crosses it beside its axis
-        (``GradientScopeError``).
+        surface clears a body, a fin crosses it beside its axis or an end of
+        the body is inside the chord of a surface (``GradientScopeError``).
         Lengths in m, angles in rad, rates in rad/s, ``y_frac``
         dimensionless, Mach number in [-] per unit Mach. ``"planform"`` gives per surface the semi-span [m],
         sweep_le, dihedral and incidence [rad], position [m] and per-section

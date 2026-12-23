@@ -457,7 +457,10 @@ def test_weissinger_rows_and_loads(symmetric):
             np.testing.assert_array_equal(alpha_reused, angles[0])
             np.testing.assert_array_equal(reused_info.v_control, info.v_control)
             w = cond.V_inf * d + np.einsum("ijk,j->ik", expected, gamma[up])
-            alpha = np.arctan2((w * lat.normal[up]).sum(1), (w * lat.chord_dir[up]).sum(1))
+            # The chord axis of the section relation is normal to the bound vortex.
+            axis = np.cross(lat.dl[up], lat.normal[up])
+            axis /= (axis * lat.chord_dir[up]).sum(1)[:, None]
+            alpha = np.arctan2((w * lat.normal[up]).sum(1), (w * axis).sum(1))
             np.testing.assert_allclose(angles[0][up], alpha, rtol=1e-12, atol=1e-14)
         else:
             np.testing.assert_allclose(matrix @ gamma[up], rhs, rtol=1e-12, atol=1e-14)

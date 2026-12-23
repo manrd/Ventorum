@@ -43,13 +43,20 @@ With ``panel3d`` the drag has no profile drag: ``CD`` is ``CDi`` and has this
 mark. This solver reads the section shape (``shape``) and not the section data
 (``airfoil``). The report names each surface without a shape.
 
+Each case ends with the trust notes of the solves that gave its values, each
+note once. When a solver refuses each angle of the alpha sweep, the report
+gives its error. A ``README.md`` in the folder is ignored.
+
 Synthetic cases are marked and are never counted in the summary statistics.
 Theory cases are shown in their own section "Theory cases (verification,
 not counted)" and are never counted: they are verification, not validation.
 Cases above Mach 0.3 are listed as "outside the envelope" and are not run.
 
 Usage:
-    python validation/run_validation.py --db FOLDER --out REPORT.md [--solver vlm]
+    python validation/run_validation.py --db FOLDER --out REPORT.md [--solver vlm] [--panels 40]
+
+``--panels`` is the number of panels per semi-span of all cases. Use a smaller
+number when a case has more panels than a solver accepts.
 
 The folder can also come from the environment variable VENTORUM_REFERENCE_DB.
 The default output path is outside the repository (--out is required). The
@@ -61,6 +68,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,7 +78,7 @@ import numpy as np
 import ventorum as vt
 from ventorum.aero.system import ground_normal
 from ventorum.bodies import isolated_loads
-from ventorum.reference.database import MACH_LIMIT, ReferenceError, load_case
+from ventorum.reference.database import MACH_LIMIT, ReferenceError, case_files, load_case
 from ventorum.reference.derivatives import (
     CL_SWEEP_ALPHA_DEG,
     SLOPE_POINTS,
@@ -107,6 +115,8 @@ REFUSED = "refused"
 CONSTANT_CL = 1e-9
 #: Coefficients of the loads of a component (each solver with bodies gives them).
 COMPONENT_LOADS = ("CL", "CY", "Cl", "Cm", "Cn")
+#: A number in a trust note, but not a digit in a name (for example ``wing2``).
+NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?", re.IGNORECASE)
 
 
 def ventorum_value(totals, quantity):
@@ -146,6 +156,11 @@ def refusal(case, result, solver):
         return ("the isolated slender-body loads are for free air, and the result has a height; "
                 "the solver `panel3d` solves a body above the ground")
     return ""
+
+
+def solver_settings(solver, n_panels=None):
+    """Settings of all cases: *n_panels* panels per semi-span (``N_PANELS`` when it is None)."""
+    return vt.SolverSettings(solver_type=solver, n_panels=N_PANELS if n_panels is None else n_panels)
 
 
 def solve_case(aircraft, *, condition, settings):
@@ -231,19 +246,23 @@ def condition_factory(case, h_ref):
     return make
 
 
-def evaluate(case, result, aircraft, alpha_deg, h_ref, settings):
+def evaluate(case, result, aircraft, alpha_deg, h_ref, settings, notes=None):
     """Ventorum value of the quantity of *result* at one angle of attack [deg].
 
     A plain quantity comes from one solve. A derivative quantity comes from
     central differences (``ventorum.reference.derivatives.central_difference``)
     at the constant height ``h_ref`` [m] of the solve reference point, and
     is converted to ``result.derivative_unit``. The loads are those of
-    ``result.component``. Returns ``(value, note)``.
+    ``result.component``. The list *notes* gets the trust notes of each
+    solve. Returns ``(value, note)``.
     """
     make = condition_factory(case, h_ref)
 
     def solve(aircraft, *, condition, settings):
         res = solve_case(aircraft, condition=condition, settings=settings)
+        trust = getattr(res.totals, "trust", None)
+        if notes is not None and trust is not None:
+            notes.append(list(trust.warnings))
         return component_result(aircraft, res, result.component)
 
     if is_derivative(result.quantity):
@@ -259,18 +278,20 @@ class NotReached(Exception):
     """A lift coefficient outside the Ventorum CL range of the alpha sweep."""
 
 
-def value_at_cl(case, result, aircraft, settings, cl_target, h_point):
+def value_at_cl(case, result, aircraft, settings, cl_target, h_point, notes=None):
     """Find the alpha where Ventorum gives *cl_target* and evaluate the quantity there.
 
     The alpha sweep and the search use one mesh. With a listed height
     ``h_point`` [m], each sweep angle uses the converted height of the
     solve reference point (``point_height``); sweep angles where that
     height is not > 0 are left out. A plain quantity is evaluated with the
-    mesh of the sweep; a derivative uses one mesh for its own cases.
+    mesh of the sweep; a derivative uses one mesh for its own cases. The list
+    *notes* gets the trust notes of these cases and not those of the sweep.
     Returns ``(alpha_deg, value, note)``. Raises ``NotReached`` when the
     target is outside the CL range of the sweep (no extrapolation), and
-    ``ValueError`` when a body alone has the same lift at each angle. When
-    ``panel3d`` refuses each angle, its error goes to the caller.
+    ``ValueError`` when a body alone has the same lift at each angle or when
+    no sweep angle has a height > 0. When the solver refuses each angle, its
+    error goes to the caller.
     """
     if h_point is None:
         grid = list(CL_SWEEP_ALPHA_DEG)
@@ -282,15 +303,19 @@ def value_at_cl(case, result, aircraft, settings, cl_target, h_point):
             h_ref = point_height(case, result, h_point, alpha_deg)
             return condition_factory(case, h_ref)(alpha_deg, beta_deg)
 
+    if not grid:
+        raise ValueError(f"the reference point of the solve is not above the ground at any angle of the alpha sweep "
+                         f"for the listed height {h_point:g} m")
     alpha_deg, (cl_lo, cl_hi), sweep_settings = alpha_for_cl(
         aircraft, cl_target, case.beta_deg, make_sweep, settings, alpha_grid_deg=grid, solve=solve_case
     )
     if not aircraft.surfaces and cl_hi - cl_lo <= CONSTANT_CL:
         raise ValueError("the body has the same total lift coefficient at each angle of the alpha sweep, "
                          "so a lift coefficient gives no angle of attack")
-    if grid and np.isnan(cl_lo) and resolve_solver_type(settings.solver_type) == "panel3d":
-        # The sweep leaves out an angle that the solver refuses. Here it refused all of them: show its error.
-        solve_case(aircraft.clone(), condition=make_sweep(grid[0], case.beta_deg), settings=sweep_settings)
+    if np.isnan(cl_lo):
+        # The sweep leaves out an angle that the solver refuses. Here it refused all of them: show its error
+        # at the smallest angle, because a wing can strike the ground at a large one.
+        solve_case(aircraft.clone(), condition=make_sweep(min(grid, key=abs), case.beta_deg), settings=sweep_settings)
     if alpha_deg is None:
         raise NotReached(
             f"{NOT_REACHED}: CL {cl_target:g} is outside the Ventorum CL range of the alpha sweep "
@@ -298,11 +323,11 @@ def value_at_cl(case, result, aircraft, settings, cl_target, h_point):
         )
     h_ref = None if h_point is None else point_height(case, result, h_point, alpha_deg)
     point_settings = settings if is_derivative(result.quantity) else sweep_settings
-    value, note = evaluate(case, result, aircraft, alpha_deg, h_ref, point_settings)
+    value, note = evaluate(case, result, aircraft, alpha_deg, h_ref, point_settings, notes)
     return alpha_deg, value, note
 
 
-def run_cl_result(case, result, solver):
+def run_cl_result(case, result, solver, n_panels=None, notes=None):
     """Rows of a result with the ``CL`` abscissa.
 
     Each row is ``(CL, reference, uncertainty, Ventorum, difference,
@@ -313,11 +338,11 @@ def run_cl_result(case, result, solver):
     heights = list(result.h_m) if result.h_m is not None else [case.h_m] * len(result.values)
     uncs = result.abs_uncertainty if result.abs_uncertainty is not None else [None] * len(result.values)
     aircraft = solve_aircraft(case, result)
-    settings = vt.SolverSettings(solver_type=solver, n_panels=N_PANELS)
+    settings = solver_settings(solver, n_panels)
     rows = []
     for h_point, cl_target, ref, unc in zip(heights, result.CL, result.values, uncs):
         try:
-            alpha_deg, got, note = value_at_cl(case, result, aircraft, settings, cl_target, h_point)
+            alpha_deg, got, note = value_at_cl(case, result, aircraft, settings, cl_target, h_point, notes)
         except NotReached as exc:
             rows.append((cl_target, ref, unc, None, None, "n/a", "", str(exc), None))
             continue
@@ -330,7 +355,7 @@ def run_cl_result(case, result, solver):
     return rows
 
 
-def run_slope_result(case, result, solver):
+def run_slope_result(case, result, solver, n_panels=None, notes=None):
     """Row of a slope entry (``slope_of = "CL"``).
 
     The quantity is evaluated at 5 equally spaced lift coefficients of
@@ -344,16 +369,16 @@ def run_slope_result(case, result, solver):
     ref = result.values[0]
     lo, hi = result.CL_range
     aircraft = solve_aircraft(case, result)
-    settings = vt.SolverSettings(solver_type=solver, n_panels=N_PANELS)
+    settings = solver_settings(solver, n_panels)
     targets = [float(c) for c in np.linspace(lo, hi, SLOPE_POINTS)]
     values = []
-    notes = set()
+    marks = set()
     try:
         for cl_target in targets:
-            _, value, note = value_at_cl(case, result, aircraft, settings, cl_target, h_point)
+            _, value, note = value_at_cl(case, result, aircraft, settings, cl_target, h_point, notes)
             values.append(value)
             if note:
-                notes.add(note)
+                marks.add(note)
     except NotReached as exc:
         return [((lo, hi), ref, unc, None, None, "n/a", "", str(exc), None)]
     except Exception as exc:  # noqa: BLE001 - one bad entry must not stop the report
@@ -361,7 +386,7 @@ def run_slope_result(case, result, solver):
     slope, residual = slope_fit(targets, values)
     diff = slope - ref
     inside = "n/a" if unc is None else ("yes" if abs(diff) <= unc else "no")
-    return [((lo, hi), ref, unc, slope, diff, inside, "; ".join(sorted(notes)), None, residual)]
+    return [((lo, hi), ref, unc, slope, diff, inside, "; ".join(sorted(marks)), None, residual)]
 
 
 def refused_rows(result, reason):
@@ -375,8 +400,11 @@ def refused_rows(result, reason):
             for point, ref, unc in zip(points, result.values, uncs)]
 
 
-def run_result(case, result, solver):
+def run_result(case, result, solver, n_panels=None, notes=None):
     """Solve Ventorum at each alpha of one result. Returns rows for the report.
+
+    The mesh has *n_panels* panels per semi-span (``N_PANELS`` when it is
+    None). The list *notes* gets the trust notes of each solve behind a value.
 
     A result with the ``CL`` abscissa goes to ``run_cl_result`` and a slope
     entry to ``run_slope_result``. A derivative quantity is computed by
@@ -396,9 +424,9 @@ def run_result(case, result, solver):
     if reason:
         return refused_rows(result, reason)
     if result.slope_of is not None:
-        return run_slope_result(case, result, solver)
+        return run_slope_result(case, result, solver, n_panels, notes)
     if result.CL is not None:
-        return run_cl_result(case, result, solver)
+        return run_cl_result(case, result, solver, n_panels, notes)
     if result.h_m is not None:
         heights = list(result.h_m)
     else:
@@ -429,9 +457,9 @@ def run_result(case, result, solver):
                 )
                 continue
         aircraft = solve_aircraft(case, result)
-        settings = vt.SolverSettings(solver_type=solver, n_panels=N_PANELS)
+        settings = solver_settings(solver, n_panels)
         try:
-            got, note = evaluate(case, result, aircraft, alpha_deg, h_ref, settings)
+            got, note = evaluate(case, result, aircraft, alpha_deg, h_ref, settings, notes)
             diff = got - ref
             inside = "n/a" if unc is None else ("yes" if abs(diff) <= unc else "no")
             rows.append((alpha_deg, ref, unc, got, diff, inside, note, None))
@@ -440,7 +468,7 @@ def run_result(case, result, solver):
     return rows
 
 
-def case_section(case, solver, counted, heading="##"):
+def case_section(case, solver, counted, heading="##", n_panels=None):
     """Report section of one case inside the envelope. Appends to counted.
 
     A theory case is shown with heading level 3 under the theory section
@@ -466,6 +494,7 @@ def case_section(case, solver, counted, heading="##"):
     shape = shape_text(case, solver)
     if shape:
         parts += [shape, ""]
+    notes = []
     for result in case.results:
         moment = (
             f", moment point [{', '.join(f'{v:g}' for v in result.moment_point)}] m"
@@ -478,7 +507,7 @@ def case_section(case, solver, counted, heading="##"):
             else ""
         )
         parts += [f"### {result_heading(result)} ({result.extraction}{moment}{anchor}{derivative_text(result)})", ""]
-        rows = run_result(case, result, solver)
+        rows = run_result(case, result, solver, n_panels, notes)
         reason = refusal(case, result, solver)
         if not reason and result.component != "total" and case.aircraft.surfaces:
             parts += [component_text(case, result, solver), ""]
@@ -550,6 +579,7 @@ def case_section(case, solver, counted, heading="##"):
                 parts += [f"Point at CL {abscissa:g} failed: {message}.", ""]
             else:
                 parts += [f"Point at alpha {abscissa:g} deg failed: {message}.", ""]
+    parts += trust_lines(notes)
     if case.notes:
         parts += [f"Quality notes: {case.notes}", ""]
     return "\n".join(parts)
@@ -584,6 +614,28 @@ def shape_text(case, solver):
         return ""
     return (f"Section shape: the case gives no `shape` for the surface{'s' if len(names) > 1 else ''} {', '.join(names)}. "
             "The solver `panel3d` uses NACA 0012 there and does not read the section data of `airfoil`.")
+
+
+def trust_lines(notes):
+    """Lines of the report with the trust notes of one case, each note once.
+
+    *notes* holds the trust notes of each solve behind a value of the case.
+    Notes that differ only in their numbers are one note. The line has the
+    text of its first solve and the number of the solves that gave the note.
+    """
+    once = {}
+    for solve in notes:
+        own = {}
+        for note in solve:
+            own.setdefault(NUMBER.sub("#", note), note)
+        for key, text in own.items():
+            first, count = once.get(key, (text, 0))
+            once[key] = (first, count + 1)
+    if not once:
+        return []
+    lines = [f"- {' '.join(text.split())} ({count} of {len(notes)} solves)" for text, count in once.values()]
+    return ["### Trust notes of the solver", "",
+            "Each note is here once, with the numbers of the first solve that gave it.", "", *lines, ""]
 
 
 def component_text(case, result, solver):
@@ -625,7 +677,7 @@ def value_format(result):
     return fmt
 
 
-def build_report(db_folder, cases, outside, errors, solver):
+def build_report(db_folder, cases, outside, errors, solver, n_panels=None):
     """Assemble the full report text. Returns (text, counted)."""
     counted = {
         "cases": 0,
@@ -641,7 +693,7 @@ def build_report(db_folder, cases, outside, errors, solver):
         "# Ventorum validation report",
         "",
         f"Generated by `validation/run_validation.py` on {datetime.date.today().isoformat()}. "
-        f"Database: `{db_folder}`. Solver: `{solver}` ({N_PANELS} panels per semi-span). "
+        f"Database: `{db_folder}`. Solver: `{solver}` ({solver_settings(solver, n_panels).n_panels} panels per semi-span). "
         f"Free-stream speed follows the case Mach number with {SPEED_OF_SOUND_M_S:g} m/s "
         f"for the speed of sound (15 C, ISA sea level); coefficients do not depend on it. "
         + ("CD is CDi: the solver `panel3d` has no profile drag here." if resolve_solver_type(solver) == "panel3d"
@@ -656,14 +708,14 @@ def build_report(db_folder, cases, outside, errors, solver):
             counted["cases"] += 1
         else:
             n_synthetic += 1
-        parts.append(case_section(case, solver, counted))
+        parts.append(case_section(case, solver, counted, n_panels=n_panels))
     if theory_cases:
         parts += ["## Theory cases (verification, not counted)", ""]
         for case in theory_cases:
             if case.synthetic:
                 n_synthetic += 1
             n_theory += 1
-            parts.append(case_section(case, solver, counted, heading="###"))
+            parts.append(case_section(case, solver, counted, heading="###", n_panels=n_panels))
     parts += [
         "## Summary",
         "",
@@ -700,7 +752,11 @@ def main(argv=None):
                         help="Folder with the <case-id>.md files (or VENTORUM_REFERENCE_DB).")
     parser.add_argument("--out", required=True, help="Output report path (outside the repository).")
     parser.add_argument("--solver", default="vlm", choices=list(SOLVERS), help="Solver to run.")
+    parser.add_argument("--panels", type=int, default=N_PANELS, metavar="N",
+                        help="Panels per semi-span of all cases (default %(default)s).")
     args = parser.parse_args(argv)
+    if args.panels < 1:
+        parser.error("--panels must be at least 1.")
     if not args.db:
         parser.error("no database folder: give --db or set VENTORUM_REFERENCE_DB.")
     db_folder = Path(args.db)
@@ -714,7 +770,7 @@ def main(argv=None):
         pass
 
     cases, outside, errors = [], [], []
-    for path in sorted(db_folder.glob("*.md")):
+    for path in case_files(db_folder):
         try:
             case = load_case(path)
         except ReferenceError as exc:
@@ -725,7 +781,7 @@ def main(argv=None):
         else:
             outside.append(case)
 
-    text, _ = build_report(db_folder, cases, outside, errors, args.solver)
+    text, _ = build_report(db_folder, cases, outside, errors, args.solver, args.panels)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
     print(str(out))

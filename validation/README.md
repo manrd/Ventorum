@@ -29,7 +29,9 @@
   derivatives such as Cl_beta, and slopes against CL. A result can hold the
   loads of all lifting surfaces or of all slender bodies of a configuration,
   and a case can have bodies without a surface. `--solver` selects the solver:
-  a lattice solver (`vlm` is the default), `fourier` or `panel3d`.
+  a lattice solver (`vlm` is the default), `fourier` or `panel3d`. `--panels N`
+  sets the panels per semi-span (default 40). The report lists the trust notes
+  of each case once.
 
 * **Body load in the field of a wing**: `python validation/body_field.py`
   compares the pitching moment that a wing causes on a slender body in the
@@ -51,6 +53,17 @@
   repository, `--report PATH` prints the trend table, and
   `--compare TREE_A TREE_B` times two source trees side by side,
   alternating (see `docs/design/performance_architecture.md`).
+
+* **Section relation of the nonlinear lifting line**:
+  `python -m validation.nonlinear_line_speed` compares the solver with exact
+  and independent results, and prints the measured value and the limit of each
+  check. The checks are the circulation of very long wings with sweep,
+  sideslip, dihedral, twist and camber, the linear system of a thin section,
+  the derivatives, the lift increment near the ground against the vortex
+  lattice, section polars of a ground height, the roll due to yaw of swept
+  wings, the change from the former relation and the convergence after the
+  maximum lift. Arguments select checks. The exit code is 1 when a value is
+  outside its limit.
 
 * **Low-memory nonlinear lifting line**:
   `python validation/bench_nonlinear_low_memory.py` solves an attached case
@@ -80,7 +93,8 @@
   is 1 when a check of the table fails.
   `python validation/panel3d_wing_body_ground.py` measures the same mesh
   above a level ground plane at three clearances. `--data FILE` keeps the
-  finished cases.
+  finished cases, and `--write` writes the tables of the theory page to
+  `docs/_panel3d_wing_body_ground.inc`.
 
 * **GPU gate**: `python validation/gpu_gate.py <log.md>` runs all GPU
   tests and all examples on an NVIDIA GPU and writes a short Markdown

@@ -35,8 +35,7 @@ Cases
 * Irodov margin: ``(x_alpha - x_h) / c`` of ``ventorum.height_derivatives``
   for a straight wing, a swept wing and a straight wing with a tail. The
   missing shift of the lift makes the margin of the lifting lines larger in
-  these cases. With the tail, the too large lift increment of the nonlinear
-  solver near the ground makes its margin larger again.
+  these cases.
 * Mesh: the same strips per semi-span for all solvers, and chordwise panels
   for the lattice only. The lifting lines use the default section points.
 * Device: the CPU. The script restores the device setting.
@@ -45,9 +44,10 @@ Cases
 (``ventorum.solvers.lattice_base``) with the measurement and returns a
 nonzero status when they differ.
 
-The section equations of the lifting lines are those of W. F. Phillips and
-D. O. Snyder, "Modern adaptation of Prandtl's classic lifting-line theory",
-Journal of Aircraft 37(4), 2000, pp. 662-670.
+The lifting lines solve the system of W. F. Phillips and D. O. Snyder,
+"Modern adaptation of Prandtl's classic lifting-line theory", Journal of
+Aircraft 37(4), 2000, pp. 662-670. The nonlinear line takes the section lift
+at the local speed (``ventorum.aero.section_speed``).
 """
 
 from __future__ import annotations
@@ -85,7 +85,8 @@ V_INF = 30.0
 _MARGIN = 1.0e-9
 
 
-def make_aircraft(ar: float, taper: float) -> vt.Aircraft:
+def make_aircraft(ar: float, taper: float, airfoil: vt.LinearAirfoil | None = None,
+                  shape: str | None = None) -> vt.Aircraft:
     """Return an unswept wing with a root chord of 1 m.
 
     Parameters
@@ -94,6 +95,12 @@ def make_aircraft(ar: float, taper: float) -> vt.Aircraft:
         Aspect ratio [-].
     taper : float
         Tip chord over root chord [-].
+    airfoil : LinearAirfoil or None, optional
+        Section of the wing. None is a linear section without camber.
+    shape : str or None, optional
+        Shape that gives the vortex lattice its mean line (for example
+        ``"4402"``). None turns the normal of the lattice by the zero-lift
+        angle of the section.
 
     Returns
     -------
@@ -101,8 +108,10 @@ def make_aircraft(ar: float, taper: float) -> vt.Aircraft:
         Aircraft with the wing and its computed reference values.
     """
     semi_span = 0.25 * float(ar) * (1.0 + float(taper))
+    section = {} if airfoil is None else {"airfoil": airfoil}
     wing = vt.LiftingSurface(semi_span=semi_span, sections=[
-        vt.WingSection(eta, chord, x_le=-0.25 * chord) for eta, chord in ((0.0, 1.0), (1.0, float(taper)))
+        vt.WingSection(eta, chord, x_le=-0.25 * chord, shape=shape, **section)
+        for eta, chord in ((0.0, 1.0), (1.0, float(taper)))
     ])
     aircraft = vt.Aircraft(surfaces=[wing])
     aircraft.compute_reference_values()
@@ -119,7 +128,8 @@ def _solve(aircraft: vt.Aircraft, solver: str, alpha: float, h: float | None,
 
 def measure(ar_values: tuple[float, ...] = AR_VALUES, taper_values: tuple[float, ...] = TAPER_VALUES,
             alphas_deg: tuple[float, ...] = ALPHA_VALUES_DEG, gaps: tuple[float, ...] = GAP_RATIOS,
-            mesh: tuple[int, int] = MESH) -> list[dict]:
+            mesh: tuple[int, int] = MESH, airfoil: vt.LinearAirfoil | None = None,
+            shape: str | None = None) -> list[dict]:
     """Return one row per wing, angle of attack and height.
 
     Parameters
@@ -132,6 +142,9 @@ def measure(ar_values: tuple[float, ...] = AR_VALUES, taper_values: tuple[float,
         Smallest clearance over the root chord [-].
     mesh : tuple of (int, int), optional
         Strips per semi-span and chordwise panels of the lattice [-].
+    airfoil, shape : optional
+        Section and mean line of the wings (see :func:`make_aircraft`). The
+        default is a section without camber, as in the notes.
 
     Returns
     -------
@@ -152,7 +165,7 @@ def measure(ar_values: tuple[float, ...] = AR_VALUES, taper_values: tuple[float,
             # The notes of the lifting lines are the subject of the script.
             warnings.simplefilter("ignore", RuntimeWarning)
             for ar, taper, alpha_deg in itertools.product(ar_values, taper_values, alphas_deg):
-                aircraft, alpha = make_aircraft(ar, taper), math.radians(alpha_deg)
+                aircraft, alpha = make_aircraft(ar, taper, airfoil, shape), math.radians(alpha_deg)
                 free = {name: _solve(aircraft, name, alpha, None, mesh).totals.CL for name in ("vlm", *SOLVERS)}
                 for gap in gaps:
                     clearance = gap * (1.0 + _MARGIN)
@@ -161,7 +174,9 @@ def measure(ar_values: tuple[float, ...] = AR_VALUES, taper_values: tuple[float,
                     increment, devices, cl, cm = {}, set(), {}, {}
                     for name in free:
                         result = _solve(aircraft, name, alpha, h, mesh)
-                        if not math.isclose(result.details["h_min"], clearance, rel_tol=0.0, abs_tol=1.0e-9):
+                        # The mean line of a shape ends at the chord line within the accuracy of its coordinates.
+                        if not math.isclose(result.details["h_min"], clearance, rel_tol=0.0,
+                                            abs_tol=1.0e-9 if shape is None else 1.0e-5):
                             raise RuntimeError(f"Height mismatch for {name}: expected {clearance!r} m, "
                                                f"got {result.details['h_min']!r} m.")
                         cl[name], cm[name] = float(result.totals.CL), float(result.totals.Cm)
@@ -270,11 +285,9 @@ def margin_table(rows: list[dict]) -> str:
 def stated_values(rows: list[dict]) -> dict[str, float]:
     """Return the values [% of CL] for the notes of the two lifting lines.
 
-    The linear value is the largest magnitude, rounded up to 0.1 %. The
-    nonlinear value is the largest difference, rounded to 1 %.
+    Each value is the largest magnitude, rounded up to 0.1 %.
     """
-    linear = max(map(abs, difference_range(rows, "linear")))
-    return {"linear": math.ceil(10.0 * linear) / 10.0, "nonlinear": float(round(difference_range(rows, "nonlinear")[1]))}
+    return {solver: math.ceil(10.0 * max(map(abs, difference_range(rows, solver)))) / 10.0 for solver in SOLVERS}
 
 
 def summary_table(rows: list[dict]) -> str:
