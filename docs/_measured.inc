@@ -88,6 +88,30 @@ The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_r
 | 6.00, 0.00, 2.50 | 8.50 | 0.913 | 0.923 | +1.1 % |
 <!-- body-length-factor:end -->
 
+<!-- body-section-factor:start -->
+| Height at the nose and at the tail [widths] | Pitch, panel method | Pitch, factor | Difference | Yaw, panel method | Yaw, factor | Difference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.6, 0.6 | 0.927 | 0.947 | +2.1 % | 0.910 | 0.930 | +2.2 % |
+| 1.6, 1.6 | 0.825 | 0.858 | +4.0 % | 0.860 | 0.890 | +3.4 % |
+| 1, 0.4 | 0.951 | 0.915 | -3.7 % | 0.834 | 0.915 | +9.7 % |
+| 0.4, 1 | 0.879 | 0.915 | +4.1 % | 0.918 | 0.915 | -0.3 % |
+<!-- body-section-factor:end -->
+
+<!-- body-open-end:start -->
+| Body, lengths in diameters | Fineness | $k_2-k_1$ | Lift / slender limit | Moment, boundary solution [1/rad] | Moment, `isolated_loads` [1/rad] | Difference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| closed spheroid | 8.0 | 0.915 | no lift | +1.221 | +1.221 | +0.0 % |
+| cone nose 3 | 3.0 | 0.682 | 0.850 | -0.279 | -0.227 | -18.4 % |
+| ogive nose 2.5, cylinder 1.5 | 4.0 | 0.778 | 0.982 | +0.302 | +0.330 | +9.2 % |
+| ogive nose 2.5, cylinder 3.5 | 6.0 | 0.872 | 0.994 | +0.522 | +0.537 | +2.9 % |
+| elliptic nose 1, cylinder 5 | 6.0 | 0.872 | 0.996 | +0.742 | +0.775 | +4.5 % |
+| elliptic nose 1.5, cylinder 8.5 | 10.0 | 0.940 | 0.998 | +0.821 | +0.846 | +3.0 % |
+| ogive nose 2, cylinder 4, conical tail 2 to 0.6 D | 8.0 | 0.915 | 1.103 | +1.085 | +1.133 | +4.5 % |
+| elliptic nose 1.5, cylinder 3.5, conical tail 2 to 0.5 D | 7.0 | 0.897 | 1.134 | +1.178 | +1.228 | +4.3 % |
+| elliptic nose 1, cylinder 4, pointed tail 3, separation at 60 % | 8.0 | 0.915 | 0.993 | +0.806 | +0.839 | +4.1 % |
+| elliptic nose 1, cylinder 4, pointed tail 3, separation at 80 % | 8.0 | 0.915 | 1.153 | +1.025 | +1.106 | +7.9 % |
+<!-- body-open-end:end -->
+
 <!-- body-field:start -->
 | Layouts | Number | Inside the limit | Rms error [1/rad] | Mean error [1/rad] | Largest error / limit |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -127,8 +151,8 @@ For a body with more than 60 % of its length ahead of the quarter chord and a cl
 ```text
 Configuration       CL         CY         Cm         Cn        CDi
 Wing and tail    0.29939    0.00016   -0.03584    0.00002    0.00576
-With fuselage    0.28695    0.00015   -0.01258   -0.00120    0.00530
-Fuselage alone gives Cm = 0.00780 and Cn = -0.00122.
+With fuselage    0.28695    0.00015   -0.01262   -0.00121    0.00530
+Fuselage alone gives Cm = 0.00775 and Cn = -0.00122.
 The field of the wing and tail gives the fuselage Cm = -0.00472 and CL = 0.00003.
 Change in local lift at the right tail tip strip = -0.6633 N/m.
 ```

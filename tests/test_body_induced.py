@@ -85,12 +85,58 @@ def test_uniform_upwash_gives_the_munk_moment():
     assert errors[3] == pytest.approx(errors[0] / 4.0, rel=0.02)
 
 
+@pytest.mark.parametrize("roll", [0.0, 0.4])
+def test_uniform_upwash_on_sections_that_change_along_the_body(roll):
+    """The couple is that of the isolated body: the square of the local width sets the added mass, not the section area."""
+    from ventorum.bodies import isolated_loads
+
+    condition = vt.FlightCondition(alpha=1e-4)
+    for height in ([0.0, 1.0, 0.35, 0.0], [0.0, 0.35, 1.0, 0.0], [0.0, 0.6, 0.6, 0.0]):
+        body = SlenderBody([-3.0, -1.0, 3.0, 5.0], [0.0, 1.0, 0.8, 0.0], height, roll=roll)
+        weights = induced.axis_rule(body, 1000)[1]
+        isolated = isolated_loads(body, condition, 1.0, 1.0, 1.0).moment[1]
+        assert abs(weights[:, 0].sum()) < 1e-14
+        assert weights[:, 1].sum() == pytest.approx(isolated / (condition.rho * condition.V_inf**2 * condition.alpha), rel=3e-5)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("width, height", [(1.0, 0.35), (0.35, 1.0)])
+def test_fuselage_with_a_flat_or_a_thin_rear_below_a_wing(width, height):
+    """The moment in the field of the wing is within 0.03 per rad of the 3D panel solver.
+
+    The section is a circle at the nose. The width or the height decreases
+    toward the tail. The wing is clear of the body.
+    """
+    angle = np.linspace(0.0, 0.5 * np.pi, 11)
+    x = np.concatenate((2.0 - 2.0 * np.cos(angle), np.arange(3.0, 6.0), 6.0 + 2.0 * np.sin(angle)))
+    size = np.concatenate((np.sin(angle), np.ones(3), np.cos(angle)))
+    size[-1] = 0.0
+    body = SlenderBody(x - 3.75, *(size * np.interp(x, [2.0, 6.0], [1.0, end]) for end in (width, height)))
+    wing = vt.LiftingSurface(name="Wing", semi_span=3.0, position=np.array([0.0, 0.0, 1.0]),
+                             sections=[vt.WingSection(y, 1.0, shape="0012") for y in (0.0, 1.0)])
+    panel = vt.SolverSettings(solver_type="panel3d", n_panels=16, n_chord=20, panel_body_n_rings=12, panel_body_n_circ=28)
+
+    def slope(surfaces, settings, pick):
+        aircraft = vt.Aircraft(surfaces=surfaces, bodies=[body], S_ref=6.0, b_ref=6.0, c_ref=1.0,
+                               ref_point=np.array([0.25, 0.0, 0.0]))
+        low, high = (pick(vt.analyze(aircraft, vt.FlightCondition(alpha=a), settings)).Cm for a in (-0.05, 0.05))
+        return (high - low) / 0.1
+
+    def pressure(result):
+        return next(load for load in result.details["component_loads"] if load.kind == "body")
+
+    reference = slope([wing], panel, pressure) - slope([], panel, pressure)
+    value = slope([wing], _settings(), lambda result: result.details["body_induced_loads"][0])
+    assert value == pytest.approx(reference, abs=0.03)
+
+
 @pytest.mark.parametrize("profile", ["spheroid", "linear"])
 @pytest.mark.parametrize("end", [None, 1.5])
 def test_open_ends_match_the_momentum_flux(profile, end):
     """The end terms give the load of the two-term model on the part ahead of the base.
 
-    Integrate the load per unit length for a quadratic upwash directly.
+    Integrate the load per unit length for a quadratic upwash directly. The
+    square of the local width sets the added mass.
     """
     if profile == "spheroid":
         body = _spheroid(0.4, 0.5, 3.0, separation_x=end)
@@ -108,7 +154,13 @@ def test_open_ends_match_the_momentum_flux(profile, end):
     for a, b in zip(edges[:-1], edges[1:]):
         x = 0.5 * (a + b) + 0.5 * (b - a) * nodes
         w, slope = upwash(x)
-        load = (kz - k1) * (body.area_slope(x) * w + body.area(x) * slope) + (1.0 + k1) * body.area(x) * slope
+        added, change = body.area(x), body.area_slope(x)
+        if profile == "linear":
+            # The added mass with the factor of the ellipsoid with the largest width and height.
+            width, rate = np.interp(x, body.x, body.width), np.diff(np.interp([a, b], body.x, body.width)) / (b - a)
+            ratio = np.max(body.height) / np.max(body.width)
+            added, change = ratio * np.pi / 4.0 * width**2, ratio * np.pi / 2.0 * width * rate
+        load = (kz - k1) * (change * w + added * slope) + (1.0 + k1) * body.area(x) * slope
         force += 0.5 * (b - a) * weight @ load
         moment -= 0.5 * (b - a) * weight @ (x * load)
     points, weights = induced.axis_rule(body, 2000)
@@ -352,6 +404,72 @@ def test_surface_at_an_open_end_gives_a_steady_load(width, sweep, nose):
         result = vt.analyze(_aircraft(surfaces=surfaces, bodies=[body]), vt.FlightCondition(alpha=0.05), settings)
         loads.append(result.details["body_induced_loads"][0].Cm / 0.05)
     assert np.ptp(loads) < 0.03, loads
+
+
+@pytest.mark.parametrize("nose", [False, True])
+@pytest.mark.parametrize("end, sweep, dihedral", [("blunt end", 30.0, 0.0), ("blunt end", 5.0, 0.0), ("blunt end", -25.0, 0.0),
+                                                  ("blunt end", 30.0, 0.35), ("flat tail", 30.0, 0.0), ("flat tail", -25.0, 0.0)])
+def test_swept_row_through_an_end_face_gives_a_continuous_load(end, sweep, dihedral, nose):
+    """The load has no step when a swept row starts to leave the body through its end face, at the centre or at the rim.
+
+    The row has one bound vortex per side with the same circulation in each
+    strip. Its root moves through the end. Before, the vortex went around the
+    complete section as soon as a small part of it was in the body, and the
+    load changed by up to 70 % at the centre.
+    """
+    settings, body, side = _settings(8, 1), _fuselage(end, nose), -1.0 if nose else 1.0
+    # The root is at the end, or it is so far inside that a row without dihedral leaves at the rim.
+    places = [0.0] + [-0.15 * np.tan(np.radians(sweep))] * (sweep > 0.0 and dihedral == 0.0)
+    for place in places:
+        loads, faces = [], []
+        for distance in (place - 1e-6, place + 1e-6):
+            surface = _wing(1.2, 0.8, sweep_le=np.radians(side * sweep), dihedral=dihedral,
+                            position=np.array([side * (5.0 + distance) - 0.2, 0.0, 0.0]))
+            lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[surface]), settings, vt.FlightCondition())
+            outer = _outer(body, lattice, [True])
+            faces.append(np.count_nonzero(np.abs(outer.skin[:, 0]) > 5.0 - 1e-9))
+            loads.append(np.sum(induced.direct_rows(outer).moment))
+        assert sorted(faces) == [0, 2]
+        assert loads[0] == pytest.approx(loads[1], rel=2e-3), (place, loads)
+
+
+def test_path_of_a_vortex_that_leaves_through_an_end_face():
+    """A point on the face at the fraction s of the radius: s^2 of the path around the rim, 1 - s^2 of the straight path.
+
+    Compare with polygons along the two paths. The stations are more than
+    one radius ahead of the end, so the core of the end has no effect. The
+    vortex on the face has the force of the stream (1 + k1) V.
+    """
+    body = replace(_fuselage("blunt end"), roll=0.3)
+    lattice, _ = _solve(_wing(1.2, 0.8, sweep_le=0.5, position=np.array([4.75, 0.0, 0.04])), _settings(6, 1))
+    outer = _outer(body, lattice, [True])
+    assert len(outer.left) == len(outer.right) == 1
+    points = np.column_stack((np.linspace(1.0, 4.8, 7), np.zeros(7), np.zeros(7)))
+    outer = replace(outer, points=points, weights=np.random.default_rng(2).normal(size=(7, 2)))
+    wash, load = induced._wrapped(outer)
+    sums = induced._through_face(outer, load + (wash @ outer.weights) * [-1.0, 1.0])
+    c, s = outer.up[2], outer.up[1]
+    for k, (x, y, z) in enumerate(outer.skin):
+        assert x == pytest.approx(5.0) and not np.isclose(y, 0.0)
+        share = (y**2 + z**2) / 0.15**2
+        assert 0.05 < share < 0.6
+        start = np.arctan2(z, y)
+        crown = np.arctan2(c, s)
+        arc = start + np.linspace(0.0, (crown - start + np.pi) % (2.0 * np.pi) - np.pi, 3001)
+        around = np.column_stack((np.full(3001, x), 0.15 * np.cos(arc), 0.15 * np.sin(arc)))
+        plane = [x, y - c * (c * y - s * z), z + s * (c * y - s * z)]
+        expected = np.zeros(2)
+        for weight, path in ((share, np.vstack(([x, y, z], around))), (1.0 - share, np.array([[x, y, z], plane]))):
+            path = path if k == 0 else path[::-1]
+            field = segment_velocity(points, path[:-1], path[1:], 0.0).sum(axis=1) @ outer.up
+            expected += weight * (field @ outer.weights) * [-1.0, 1.0]
+        # The width of each complete path is the lateral distance of the point from the plane of the body axis.
+        # The arc on the skin has the slope of the skin: it adds the difference to the load on the face.
+        lift = (1.0 + induced.inertia_factors(body)[0]) * abs(c * y - s * z)
+        width = 0.15 * abs(np.cos(start - crown + 0.5 * np.pi))
+        arc_only = load[k] - (1.0 + induced.inertia_factors(body)[0]) * width * np.array([1.0, -x])
+        expected += lift * np.array([1.0, -x]) + share * arc_only
+        np.testing.assert_allclose(sums[k], expected, rtol=1e-5, atol=1e-7)
 
 
 @pytest.mark.parametrize("sweep", [25.0, 0.0, -20.0, -35.0])

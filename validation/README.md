@@ -37,6 +37,12 @@
   also compares the aerodynamic centre of measured wing-body cases in the
   format of `reference_template.md`; the repository has no such case.
 
+* **Bodies with an open end**: `python validation/open_end.py` compares the
+  isolated loads of round bodies with an open end, or with a separation
+  station, with a boundary solution of the potential flow. The solution has
+  sources on the skin and no slender-body assumption. A long cylinder behind
+  the end is the model of the dead water.
+
 * **Speed history**: `python validation/perf_history.py --history PATH`
   appends one timing record per run to a history file outside the
   repository, `--report PATH` prints the trend table, and

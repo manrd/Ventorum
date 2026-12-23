@@ -916,13 +916,30 @@ a minor version can change a public interface.
   `isolated_loads` use the finite-length factor `k2 - k1` at the fineness of
   the body for every profile. Before, only `profile="spheroid"` had this
   factor, and the linear profile used the slender limit (factor one). The
-  moment of a closed body with the linear profile, and also the force of a
-  body with an open end or a separation station, are multiplied by the
+  moment of a closed body with the linear profile is multiplied by the
   factor: 0.778 at fineness 4, 0.872 at 6, 0.915 at 8 and 0.940 at 10. The
   3D panel method confirms the factor for closed round bodies that are not
   spheroids (table in `docs/theory/bodies.md`). The GPU path and the
-  gradients follow. Bodies with `profile="spheroid"`, the body wash, the
-  ground image terms and the 3D panel solver do not change.
+  gradients follow. Closed bodies with `profile="spheroid"`, the body wash,
+  the ground image terms and the 3D panel solver do not change.
+- The isolated force of a slender body with an open end, or with
+  `separation_x`, has no finite-length factor: it is the slender-body force
+  of the section at this station. The factor `k2 - k1` acts on the moment
+  about the middle of the body, and the moment of the force goes to the
+  reference point. This changes the moment of each body with an open end or
+  a separation station, and the force of `profile="spheroid"` with
+  `separation_x`. Single, sweep and batch solves, the GPU path, body rates,
+  ground effect and the gradients use this rule. A closed body without
+  `separation_x` keeps every digit, and the load of a body in the field of
+  the lifting surfaces keeps its factors.
+- The isolated moment of a slender body with elliptic sections uses the
+  exact factors of the ellipsoid with the length, the largest width and the
+  largest height of the body, in pitch and in yaw. The load in the field of
+  the lifting surfaces already used this ellipsoid. Before, both moments had
+  the factor of the round body with the same section area. A round body
+  keeps every digit. The square of the local width still sets the moment in
+  pitch, and the square of the local height the moment in yaw. A table in
+  `docs/theory/bodies.md` compares the factors with the 3D panel method.
 - Hinge moments of controls on surfaces clear of a slender body, such as a T-tail elevator, include the body wash, as the solve does.
 - The document number check builds the yaw span table from one panel setup per mesh, and the README benchmark uses quarter-chord points in its classical lifting-line cases, as the verification does.
 - The 2D viscous Newton iteration reuses evaluated closure terms and needs about half the Python calls per polar, with bit-identical results.

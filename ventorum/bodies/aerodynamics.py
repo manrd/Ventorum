@@ -101,13 +101,32 @@ def lamb_factor(fineness: float) -> float:
     f = _finite_value("fineness", fineness)
     if f < 1:
         raise InputError("The fineness of a prolate spheroid must be at least one.")
-    return _mass_difference(f)
-
-
-def _mass_difference(fineness: float) -> float:
-    """Return k2 - k1 [-] of a spheroid. It is negative below the fineness one (an oblate spheroid)."""
-    axial, transverse, _ = ellipsoid_coefficients(fineness, 1.0, 1.0)
+    axial, transverse, _ = ellipsoid_coefficients(f, 1.0, 1.0)
     return transverse / (2 - transverse) - axial / (2 - axial)
+
+
+def _couple_factors(body: SlenderBody) -> tuple[float, float]:
+    """Return the finite-length factors [-] of the couple of the lateral and of the vertical cross flow.
+
+    Each factor is the couple of an ellipsoid divided by its slender limit
+    (H. Lamb, Hydrodynamics, 1932, article 114). The ellipsoid has the
+    length, the largest width and the largest height of the complete body,
+    as for the load in the field of the lifting surfaces. Both factors of a
+    round body are k2 - k1. The first factor is negative for a body that is
+    wider than long, and the second one for a body that is higher than long.
+    """
+    width, height = np.max(body.width), np.max(body.height)
+    # The scale does not change the integrals. This one gives a round body each digit of lamb_factor.
+    size = np.sqrt(width * height)
+    k1, ky, kz = (value / (2 - value) for value in
+                  ellipsoid_coefficients(body.length / size, width / size, height / size))
+    return float((ky - k1) * (width / height)), float((kz - k1) * (height / width))
+
+
+def _middle(body: SlenderBody) -> np.ndarray:
+    """Return the centre of the section at half the length of the complete body in local axes [m]."""
+    x = 0.5 * (body.x[0] + body.x[-1])
+    return np.array([x, 0.0, 0.0 if body.centerline_z is None else np.interp(x, body.x, body.centerline_z)])
 
 
 def isolated_loads(
@@ -124,11 +143,19 @@ def isolated_loads(
     The body is alone in the stream: :mod:`ventorum.bodies.induced` gives
     the load in the field of the lifting surfaces.
     Integrate by parts to retain the exact endpoint terms at a blunt base.
-    Apply the finite-body factor to the potential cross force at every
-    station: the apparent-mass difference of the spheroid with the fineness
-    of the complete body. See H. J. Allen and E. W. Perkins (NACA Report
-    1048, equation 2) for the linear term and L. H. Jorgensen (NASA
-    TR R-474, equation 2.1) for the factor.
+
+    The force is the flux of cross momentum through the end of the body, or
+    through the separation station. The cross flow at an end far from the
+    nose is two-dimensional, so the finite length does not change the force.
+    A closed body has no force. The finite length changes the couple about
+    the middle of the complete body. The factors of this couple in pitch and
+    in yaw are exact for a closed ellipsoid (H. Lamb, Hydrodynamics, 1932,
+    article 114). Both are k2 - k1 for a round body. The force then moves
+    from the middle to the reference point. H. J. Allen and E. W. Perkins
+    (NACA Report 1048, equation 2) give the force per unit length.
+    L. H. Jorgensen (NASA TR R-474, equation 2.1) writes it with k2 - k1 and
+    then uses one. ``validation/open_end.py`` compares the load of bodies
+    with an open end with a boundary solution.
 
     Parameters
     ----------
@@ -160,6 +187,7 @@ def isolated_loads(
     z = np.zeros_like(x) if body.centerline_z is None else np.interp(x, body.x, body.centerline_z)
     dx, dz = np.diff(x), np.diff(z)
     arms = (origin - ref) + np.outer(x, axes[:, 0]) + np.outer(z, axes[:, 2])
+    middle = (origin - ref) + axes @ _middle(body)
     # Resolve the stream in the body frame. Keep the small angles in rad
     # so that the linear lift and moment slopes are independent of angle.
     u = freestream_direction(condition.alpha, condition.beta) @ axes
@@ -189,12 +217,13 @@ def isolated_loads(
     force = base - nose
     mean = (momentum[:, 0] + 4 * momentum[:, 1] + momentum[:, 2]) / 6
     dr = np.outer(dx, axes[:, 0]) + np.outer(dz, axes[:, 2])
-    moment = np.cross(arms[-1], base) - np.cross(arms[0], nose) - np.cross(dr, mean).sum(axis=0)
-    # The separation station limits the integral. The complete body
-    # sets the constant factor for both the force and its moment.
-    factor = _mass_difference(body.fineness())
-    force *= factor
-    moment *= factor
+    couple = np.cross(arms[-1] - middle, base) - np.cross(arms[0] - middle, nose) - np.cross(dr, mean).sum(axis=0)
+    # The separation station limits the integral. The complete body sets
+    # the factors of the couple about its middle. The force has no factor.
+    # Only the vertical momentum gives a couple about the local y axis.
+    lateral, vertical = _couple_factors(body)
+    couple = lateral * couple + (vertical - lateral) * (couple @ axes[:, 1]) * axes[:, 1]
+    moment = couple + np.cross(middle, force)
 
     return _body_loads(force, moment, condition, S_ref, b_ref, c_ref)
 
