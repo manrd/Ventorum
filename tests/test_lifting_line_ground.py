@@ -20,7 +20,7 @@ def _note(result):
 
 @pytest.mark.parametrize("solver", measurement.SOLVERS)
 def test_note_states_the_measured_difference(solver):
-    """The linear solver agrees with the lattice; the nonlinear solver gives a larger lift increment."""
+    """The lift increment of both solvers agrees with the lattice within the stated value."""
     condition = vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0), h=1.5 + math.sin(math.radians(4.0)))
     aircraft = measurement.make_aircraft(8.0, 1.0)
     settings = vt.SolverSettings(solver_type=solver, n_panels=8)
@@ -32,10 +32,7 @@ def test_note_states_the_measured_difference(solver):
     assert "keeps the section lift at the quarter chord" in note
     assert "Use the VLM for the pitching moment near the ground." in note
     value = lattice_base._LLT_GE_LIFT_DIFFERENCE_PERCENT[solver]
-    if solver == "linear":
-        assert f"agreed with the VLM within {value:g} % of CL" in note
-    else:
-        assert "over-predicts" in note and f"up to about {value:g} % of CL" in note
+    assert f"increment of the {solver} solver agreed with the VLM within {value:g} % of CL" in note
     # The cases of the note are the cases of the script.
     low, high = min(measurement.AR_VALUES), max(measurement.AR_VALUES)
     assert f"AR {low:g} to {high:g}" in note
@@ -56,7 +53,11 @@ def test_no_note_at_the_warning_height_and_for_the_lattice():
 
 
 def test_measured_difference_on_two_wings():
-    """Sign and size [% of CL]: near zero for the linear solver, positive and larger for the nonlinear solver."""
+    """Both lifting lines have the lift increment of the lattice within the stated values [% of CL].
+
+    The former section relation of the nonlinear solver used the free-stream
+    speed in the section lift. Its increment was up to 6 % of CL too large.
+    """
     rows = measurement.measure(ar_values=(4.0, 8.0), taper_values=(1.0,), alphas_deg=(4.0, 8.0), gaps=(1.0, 2.0),
                                mesh=(16, 4))
     assert len(rows) == 8
@@ -64,33 +65,28 @@ def test_measured_difference_on_two_wings():
     for row in rows:
         assert row["lattice_increment"] > 0.0
         assert abs(row["linear"]) <= stated["linear"]
-        assert row["linear"] < row["nonlinear"] <= stated["nonlinear"]
-    # The difference of the nonlinear solver increases with CL and decreases with the height.
-    by_case = {(row["ar"], row["alpha_deg"], row["gap"]): row["nonlinear"] for row in rows}
-    for ar in (4.0, 8.0):
-        assert by_case[ar, 8.0, 1.0] > 1.5 * by_case[ar, 4.0, 1.0]
-        assert by_case[ar, 8.0, 1.0] > 1.5 * by_case[ar, 8.0, 2.0]
+        assert abs(row["nonlinear"]) <= stated["nonlinear"]
 
 
-@pytest.mark.filterwarnings("ignore::RuntimeWarning")
 def test_camber_makes_the_difference_larger():
-    """The stated values hold for sections without camber: with camber, both lifting lines differ more."""
-    alpha = math.radians(4.0)
-    h = 1.0 + 1e-9 + 0.75 * math.sin(alpha)
+    """The stated values hold for sections without camber.
 
-    def differences(alpha_l0_deg):
-        aircraft = measurement.make_aircraft(8.0, 1.0)
-        for section in aircraft.surfaces[0].sections:
-            section.airfoil = vt.LinearAirfoil(alpha_L0=math.radians(alpha_l0_deg))
-        free, near = ({solver: measurement._solve(aircraft, solver, alpha, height, (16, 4)).totals.CL
-                       for solver in ("vlm", *measurement.SOLVERS)} for height in (None, h))
-        gain = {solver: 100.0 * (near[solver] - free[solver]) / free["vlm"] for solver in free}
-        return [gain[solver] - gain["vlm"] for solver in measurement.SOLVERS]
-
+    The linear solver leaves out the lower speed near the ground in the term
+    of the zero-lift angle. The nonlinear solver includes it and agrees with
+    a lattice with a turned normal. Both have one vortex per strip, which puts
+    the lift of the camber at the quarter chord, so both differ from a
+    lattice on the mean line of the section.
+    """
+    case = {"ar_values": (8.0,), "taper_values": (1.0,), "alphas_deg": (2.0,), "gaps": (1.0,), "mesh": (16, 8)}
+    camber = vt.LinearAirfoil(alpha_L0=math.radians(-4.15))
+    flat, = measurement.measure(**case)
+    turned, = measurement.measure(**case, airfoil=camber)
+    mean_line, = measurement.measure(**case, airfoil=camber, shape="4402")
     stated = lattice_base._LLT_GE_LIFT_DIFFERENCE_PERCENT
-    (linear, nonlinear), (cambered_linear, cambered_nonlinear) = differences(0.0), differences(-4.0)
-    assert abs(linear) <= stated["linear"] < 0.5 * cambered_linear
-    assert 1.5 * nonlinear < cambered_nonlinear
+    assert all(abs(flat[solver]) <= stated[solver] for solver in measurement.SOLVERS)
+    assert turned["linear"] > 2.0 * stated["linear"]
+    assert abs(turned["nonlinear"]) < 1.5 * stated["nonlinear"]
+    assert all(mean_line[solver] > 2.0 * stated[solver] for solver in measurement.SOLVERS)
 
 
 def test_lifting_lines_keep_the_section_lift_at_the_quarter_chord():

@@ -562,7 +562,7 @@ def test_body_tail_in_ground_effect_counts_the_full_tensor_whatever_the_option(m
         assert len(messages) == expected, messages
         for message in messages:
             assert f"needs about {default} bytes" in message, message
-            assert "(11 dense float64 arrays in host memory)" in message, message
+            assert "(6 dense float64 arrays in host memory)" in message, message
             assert "nonlinear_low_memory" not in message, message
 
 
@@ -701,18 +701,20 @@ def _measure_host_peak(target: int, mode: str) -> tuple[int, int]:
 
 @pytest.mark.slow
 def test_blockwise_solve_host_memory_is_bounded():
-    """The old full-tensor path needs at least four times the new host memory.
+    """The full-tensor path needs at least twice the host memory of the blockwise path.
 
-    The new path keeps two dense matrices (16 bytes per unknown squared: J
-    and its LU copy); the old path keeps the velocity tensor and its
-    temporaries. The low-memory estimate is an upper bound of the new peak.
+    The blockwise path keeps two dense matrices (16 bytes per unknown squared:
+    J and its LU copy). The full-tensor path also keeps the velocity tensor
+    (24 bytes per unknown squared). Its Jacobian is one contraction of the
+    tensor, so it needs no more matrices. The low-memory estimate is an upper
+    bound of the peak of the blockwise path.
     """
     target = 1000
     n_old, old_peak = _measure_host_peak(target, "old")
     n_new, new_peak = _measure_host_peak(target, "new")
     assert n_old == n_new == target
-    assert old_peak >= 4 * new_peak, (old_peak, new_peak, old_peak / new_peak)
-    assert old_peak >= 4 * 16 * n_new**2, (old_peak, 64 * n_new**2)
+    assert old_peak >= 2 * new_peak, (old_peak, new_peak, old_peak / new_peak)
+    assert 32 * n_new**2 <= old_peak <= 48 * n_new**2, (old_peak, 48 * n_new**2)
     assert new_peak <= 24 * n_new**2, new_peak
     # The low-memory estimate (the n-squared term plus the block and state
     # terms of the code) is an upper bound of the measured peak.

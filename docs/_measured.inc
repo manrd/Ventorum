@@ -222,13 +222,28 @@ Each cell gives the measured limits of the vortex lattice and of the 3D panel me
 The limit of the lift coefficient falls with the height. It is zero when the mean clearance is one mean chord. At the heights of the table above h/c = 0.45, the measured limit of the 3D panel method is 49 % to 93 % of the limit of the rule. The rule thus starts at a higher lift than necessary on thin wings with a low aspect ratio. On all wings of the check, the effect without the rule is at most 5.6 % of the lift at these heights. At a negative lift the effect is at least 5.0 % of the lift below h/c = 0.45, and at least 2.4 % at the heights above it. At h/c = 0.8 the effect is still 5 % of the lift at a lift coefficient of 0.03 to 0.19 on the wings of the table. No rule applies at h/c = 0.7 or more.
 <!-- thick-wing-limits:end -->
 
+<!-- lifting-line-long-wing:start -->
+| Sweep [deg] | Sideslip [deg] | Dihedral [deg] | Zero-lift angle [deg] | Linear solver, left / right [%] | Nonlinear solver, left / right [%] |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 0 | 0 | -0.80 / -0.80 | -0.80 / -0.80 |
+| 0 | 20 | 0 | 0 | +5.62 / +5.25 | -0.70 / -1.02 |
+| 30 | 10 | 0 | 0 | +10.10 / -7.42 | -0.62 / -0.66 |
+| 45 | 10 | 0 | 0 | +14.29 / -10.50 | -0.47 / -0.47 |
+| 0 | 20 | 0 | -4 | +9.32 / +8.94 | -0.70 / -1.02 |
+| 30 | 10 | 0 | -4 | +17.25 / -10.98 | -0.51 / -0.65 |
+| 45 | 10 | 0 | -4 | +26.70 / -16.89 | -0.27 / -0.43 |
+| 45 | 0 | 20 | -4 | +2.56 / +2.56 | -0.35 / -0.35 |
+
+The table gives the difference of the circulation from the exact value, at the middle of the left and of the right half. The wing has an aspect ratio of 160, a constant chord and 40 strips per semi-span. The angle of attack is 4 deg.
+<!-- lifting-line-long-wing:end -->
+
 <!-- lifting-line-ground:start -->
 | h_min/c | Linear solver [% of CL] | Nonlinear solver [% of CL] |
 | ---: | ---: | ---: |
-| 1 | -0.09 to +0.34 | +0.21 to +6.11 |
-| 1.25 | -0.12 to +0.18 | +0.11 to +4.54 |
-| 1.5 | -0.11 to +0.12 | +0.07 to +3.58 |
-| 2 | -0.08 to +0.07 | +0.04 to +2.45 |
+| 1 | -0.09 to +0.34 | -0.09 to +0.40 |
+| 1.25 | -0.12 to +0.18 | -0.12 to +0.24 |
+| 1.5 | -0.11 to +0.12 | -0.11 to +0.17 |
+| 2 | -0.08 to +0.07 | -0.08 to +0.10 |
 
 The table gives the range over unswept wings without camber at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
 <!-- lifting-line-ground:end -->
@@ -239,12 +254,12 @@ The table gives the range over unswept wings without camber at 2, 4 and 8 deg. T
 | Straight wing | 1.2 | -0.093 | 0.000 | 0.000 |
 | Straight wing | 1.6 | -0.076 | 0.000 | 0.000 |
 | Straight wing | 2.5 | -0.050 | 0.000 | 0.000 |
-| Swept wing | 1.2 | -0.040 | 0.031 | 0.033 |
-| Swept wing | 1.6 | -0.010 | 0.038 | 0.040 |
-| Swept wing | 2.5 | 0.013 | 0.034 | 0.035 |
-| Straight wing with a tail | 1.2 | -0.726 | -0.636 | -0.487 |
-| Straight wing with a tail | 1.6 | -0.800 | -0.737 | -0.583 |
-| Straight wing with a tail | 2.5 | -0.806 | -0.768 | -0.632 |
+| Swept wing | 1.2 | -0.040 | 0.031 | 0.031 |
+| Swept wing | 1.6 | -0.010 | 0.038 | 0.038 |
+| Swept wing | 2.5 | 0.013 | 0.034 | 0.034 |
+| Straight wing with a tail | 1.2 | -0.726 | -0.636 | -0.635 |
+| Straight wing with a tail | 1.6 | -0.800 | -0.737 | -0.736 |
+| Straight wing with a tail | 2.5 | -0.806 | -0.768 | -0.768 |
 
-The table gives the margin at 4 deg about the root quarter chord. The wings have a chord of 1 m, no taper and an aspect ratio of 8. The swept wing has 30 deg of sweep. The tail has a chord of 0.6 m and an aspect ratio of 4, 4 m aft of the wing and in its plane. The mesh has 16 strips per semi-span, with 8 chordwise panels in the lattice. In these cases, the margin of a lifting line is 0.02 to 0.24 larger than the margin of the lattice.
+The table gives the margin at 4 deg about the root quarter chord. The wings have a chord of 1 m, no taper and an aspect ratio of 8. The swept wing has 30 deg of sweep. The tail has a chord of 0.6 m and an aspect ratio of 4, 4 m aft of the wing and in its plane. The mesh has 16 strips per semi-span, with 8 chordwise panels in the lattice. In these cases, the margin of a lifting line is 0.02 to 0.09 larger than the margin of the lattice.
 <!-- lifting-line-irodov:end -->

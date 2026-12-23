@@ -712,11 +712,12 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 #:   matrices of the cases and their LU copy). The single count is the entry
 #:   of ``DENSE_WORK_MATRICES``; ``DENSE_WORK_MATRICES_BATCH`` adds the batch
 #:   count.
-#: * ``nonlinear``: the velocity tensor (3), ``vn`` and ``va`` (2), ``dwxn``
-#:   and ``dalpha`` (2), the two Jacobian products and the Jacobian (3) in
-#:   :func:`ventorum.solvers.core.solve_llt_nonlinear`. The code count is 10;
-#:   one more matrix is a margin that keeps the estimate an upper bound of the
-#:   measured slope. With ``SolverSettings.nonlinear_low_memory=True`` the
+#: * ``nonlinear``: the velocity tensor (3), the Jacobian and its LU copy (or
+#:   the matrix of the linear start and its LU copy, or the Jacobians of two
+#:   iterations) (2) in :func:`ventorum.solvers.core.solve_llt_nonlinear`. The
+#:   code count is 5; one more matrix is a margin that keeps the estimate an
+#:   upper bound of the measured slope. With
+#:   ``SolverSettings.nonlinear_low_memory=True`` the
 #:   blockwise solve keeps only the Jacobian and its LU copy
 #:   (:data:`NONLINEAR_LOW_MEMORY_MATRICES` = 2, 16 bytes per unknown
 #:   squared) as n-by-n arrays; its estimate adds the block term and the
@@ -733,7 +734,7 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
 DENSE_WORK_MATRICES = {
     "vlm": 2,
     "linear": 4,
-    "nonlinear": 11,
+    "nonlinear": 6,
     "panel3d": 4,
 }
 
@@ -748,32 +749,30 @@ NONLINEAR_LOW_MEMORY_MATRICES = 2
 #: Float64 arrays of the size (rows, n_unknowns) [count] that are alive with
 #: one block of the low-memory path, with *rows* the block size
 #: (``ventorum.solvers.core._LLT_BLOCK_ROWS``, at most the unknown count).
-#: The code count is 10: the block of the velocity tensor (rows, n, 3) is 3
-#: arrays; the Jacobian rows (``jacobian_block`` in
-#: :func:`ventorum.solvers.core.solve_llt_nonlinear`) hold the contractions
-#: ``vn``, ``va`` and ``dwxn`` and the term ``dalpha`` (4), and at most 3
-#: temporaries of the products at one time (the two products of a
-#: difference and the difference). The linear start needs fewer (the block,
-#: the contraction, the diagonal rows and their difference: 6). The count is
-#: that of the compiled tensor kernels (Numba, Cython), which write the block
-#: directly. With the numpy reference kernels the loads set the peak: the
+#: The code count is 4: the block of the velocity tensor (rows, n, 3) is 3
+#: arrays, and the Jacobian rows (``jacobian_block`` in
+#: :func:`ventorum.solvers.core.solve_llt_nonlinear`) or the rows of the linear
+#: start are one contraction of the block. The count is that of the compiled
+#: tensor kernels (Numba, Cython), which write the block directly. With the
+#: numpy reference kernels the loads set the peak: the
 #: Trefftz-plane kernel keeps full arrays of points by vortices, so the option
 #: does not lower it. The PyTorch and Tenuon kernels build the tensor per source
 #: of a block (up to 4 sources per unknown). This count does not include these
 #: arrays.
-NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS = 10
+NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS = 4
 
 #: Float64 values per unknown [count] of the arrays of the size n_unknowns
 #: (the state term) of the low-memory path, counted from the code as an
 #: upper bound. The Newton states: the current state and up to four trial
-#: states of a line-search batch (``_LLT_TRIAL_BATCH``), 12 values each (W 3,
-#: W x dl 3, its norm, W.n, W.a, alpha, the residual and dCl/dalpha): 60.
+#: states of a line-search batch (``_LLT_TRIAL_BATCH``), 10 values each (W 3,
+#: W.n, W.a_s, |W_s|, alpha, Cl, the residual and dCl/dalpha): 50.
 #: The Newton and line-search vectors: the iterate, the step, the trial
 #: iterate, the fixed-point iterate and its difference, and up to 15 trial
 #: vectors (10 damping factors and 5 fixed-point factors): 20. The strip
-#: data of the unknowns (strip index, dl, area, normal, chord direction,
-#: a0, alpha_L0, section point and self correction: 19) and the onset
-#: terms (onset rows, scale, slopes, onset: 8): 27. The influence: the
+#: data of the unknowns (strip index, dl, area, normal, chord direction, chord,
+#: a0, alpha_L0, chord axis and zero-lift direction of the section relation,
+#: section point and self correction: 26) and the onset terms (onset rows,
+#: scale, slopes, onset: 8): 34. The influence: the
 #: evaluation points (3) and the target cores (2), the sources of
 #: :func:`ventorum.aero.system.build_sources` (up to 4 horseshoes per
 #: unknown, both halves of a symmetric lattice and their ground images, 26
@@ -782,7 +781,7 @@ NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS = 10
 #: chained legs, the group and the chain flags: 36): 145. The restart of
 #: :meth:`ventorum.solvers.nonlinear.NonlinearLLTSolver.solve_circulation`
 #: (the linear start, 4 scaled starts, the best circulation and angles and
-#: the panel circulation): 8. The sum is 260; the constant is 320, which
+#: the panel circulation): 8. The sum is 257; the constant is 320, which
 #: keeps a margin for the small index arrays and temporaries that the list
 #: does not name.
 NONLINEAR_LOW_MEMORY_STATE_VALUES = 320
@@ -875,7 +874,7 @@ def dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int = 8, batch: 
         ``itemsize * n_unknowns**2 * count`` [bytes], with *count* the entry
         of :data:`DENSE_WORK_MATRICES` (or :data:`DENSE_WORK_MATRICES_BATCH`
         with *batch* True) for *solver*. The low-memory estimate of the
-        nonlinear lifting line is ``itemsize * (2 n^2 + 10 r n + 320 n)``
+        nonlinear lifting line is ``itemsize * (2 n^2 + 4 r n + 320 n)``
         with *n* the unknown count and *r* the block rows (the block size of
         :mod:`ventorum.solvers.core`, at most *n*): the n-by-n arrays
         (:data:`NONLINEAR_LOW_MEMORY_MATRICES`), the block term

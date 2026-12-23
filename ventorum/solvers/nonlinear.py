@@ -2,16 +2,24 @@
 """
 Nonlinear numerical lifting line with section polars.
 
-The equations are those of the linear lifting line (Phillips & Snyder 2000),
-but the section lift comes from the section polar at the local angle of
-attack, and the local velocity includes the induced velocity::
+The strips are coupled as in the lifting line of Phillips and Snyder (2000).
+The section lift comes from the section polar at the local speed and the
+local angle of attack, with the induced velocity::
 
-    R_i = 2 |W_i x dl_i| G_i - V_inf^2 dA_i Cl_i(alpha_i) = 0
-    W_i = V_inf + sum_j v_ij G_j,   alpha_i = atan2(W_i . n_i, W_i . a_i)
+    R_i = 2 G_i - c_i |W_s,i| Cl_i(alpha_i) = 0
+    W_i = V_inf + sum_j v_ij G_j,   alpha_i = atan2(W_i . n_i, W_i . a_s,i)
+    |W_s,i|^2 = (W_i . n_i)^2 + (W_i . a_s,i)^2
 
-The system is solved by Newton's method with a backtracking line search,
-starting from the linear solution. Convergence is tested on the error of
-the section lift coefficient (``SolverSettings.tolerance``).
+The axis ``a_s,i`` lies in the plane of the strip, normal to its bound
+vortex. :mod:`ventorum.aero.section_speed` defines it and gives the sources of
+the relation. The system is solved by Newton's method with a backtracking
+line search, starting from the linear form of the relation. Convergence is
+tested on the error of the section lift coefficient
+(``SolverSettings.tolerance``).
+
+The linear lifting line (:mod:`ventorum.solvers.linear`) keeps the free-stream
+speed in its section lift. The two solvers therefore differ in sideslip, and
+near the ground with camber.
 
 By default (``section_point="weissinger"``) the section equations use
 the three-quarter-chord point of J. Weissinger (1947) on every surface.
@@ -74,7 +82,7 @@ from ventorum.utils.validation import (
 # max(HYSTERESIS_CL_DIFFERENCE, 1000 * settings.tolerance): two converged
 # states of the same branch, reached from different starts, agree much closer
 # than this. Measured on the fold wing (16 panels, 6 to 20 deg): same-branch
-# difference at most 7.7e-8, branch difference at least 0.22. Measured with V1
+# difference at most 3.1e-10, branch difference at least 0.037. Measured with V1
 # (stall polar, 8 panels, 10 to 20 deg): same-branch difference 4.4e-11,
 # branch difference 0.12 to 0.52. Both numbers are code settings.
 HYSTERESIS_CL_DIFFERENCE = 1.0e-3
@@ -82,7 +90,7 @@ HYSTERESIS_CL_DIFFERENCE = 1.0e-3
 #: seeded result that counts as an asymmetric root for the two-solution trust
 #: rule. A seeded start can decay to the symmetric root: on the fold wing (16
 #: panels, 6 deg, seed 0.02) the asymmetry is below 1e-6, while the measured
-#: asymmetric roots of the review cases are 0.24 to 0.55 on the fold wing
+#: asymmetric roots of the review cases are 0.22 to 0.52 on the fold wing
 #: (10 to 19 deg, seed 0.1 to 0.5) and 0.019 to 0.56 with V1. The limit 1e-3
 #: sits in this gap.
 _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
@@ -107,8 +115,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         """Solve for the panel circulation with Newton's method.
 
         If the solve does not converge, the method starts again from the
-        linear solution and from scaled linear solutions. It keeps the
-        result with the smallest finite residual. The influence (*Vt*, a
+        solution of the linear form of the section relation and from scaled
+        values of it. It keeps the result with the smallest finite residual. The influence (*Vt*, a
         velocity tensor or the blockwise influence, built here if None) is
         shared by all starts. With ``settings.nonlinear_low_memory=True`` the
         built influence is blockwise and no full velocity tensor is kept; the

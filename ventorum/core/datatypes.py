@@ -1799,7 +1799,7 @@ class SolverSettings:
         Maximum Newton iterations of the nonlinear lifting line.
     tolerance : float
         Convergence threshold of the nonlinear lifting line: the largest
-        error in section lift coefficient, ``max_i |R_i| / (V^2 dA_i)``.
+        error in section lift coefficient, ``max_i |R_i| / (V c_i)``.
     proportional_panels : bool
         If True, scales panel counts proportionally across surfaces based on span.
     min_panels : int
@@ -1912,8 +1912,8 @@ class SolverSettings:
         ``_LLT_BLOCK_ROWS`` in ``ventorum.solvers.core``) for the single
         solve, the sweep, the batch, the chunked sweep and the CPU fallback of
         the GPU nonlinear solve. The default False path keeps the full
-        velocity tensor and its Newton temporaries: its memory estimate is 11
-        dense float64 matrices (88 bytes per unknown squared). The option True
+        velocity tensor and its Newton temporaries: its memory estimate is 6
+        dense float64 matrices (48 bytes per unknown squared). The option True
         path keeps the Jacobian and its LU copy: its estimate is 2 matrices
         (16 bytes per unknown squared) plus a block term and a state term
         that grow linearly with the unknown count (see

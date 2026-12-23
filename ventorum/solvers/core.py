@@ -8,8 +8,9 @@ Solver kernels shared by the public solver classes.
   Snyder (2000). The Kutta-Joukowski lift equals the section lift
   ``a0 (alpha - alpha_L0)``. Swept surfaces use the three-quarter-chord
   point of Weissinger with the section correction of Cayon et al.
-* :func:`solve_llt_nonlinear`: the same lifting-line equations with the
-  section lift taken from the polar, solved by Newton's method with a line
+* :func:`solve_llt_nonlinear`: the lifting line with the section lift taken
+  from the polar at the local speed and angle in the section plane
+  (:mod:`ventorum.aero.section_speed`), solved by Newton's method with a line
   search (Phillips & Snyder 2000, Phillips 2004).
 
 References
@@ -30,6 +31,13 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ventorum.aero.loads import group_strips_by_airfoil, stretched_wake_direction
+from ventorum.aero.section_speed import (
+    residual_direction,
+    section_axis,
+    section_flow,
+    section_residual,
+    zero_lift_direction,
+)
 from ventorum.aero.system import (
     GroundPlane,
     UnknownMap,
@@ -525,9 +533,13 @@ def _llt_strip_data(lattice: VortexLattice, umap: UnknownMap) -> dict[str, np.nd
             "area": lattice.area[s],
             "normal": lattice.normal[s],
             "chord_dir": lattice.chord_dir[s],
+            "chord": lattice.chord[s],
             "a0": np.maximum(lattice.a0[s], 1e-6),
             "alpha_L0": lattice.alpha_L0[s],
         }
+        # Section relation of the nonlinear solver (ventorum.aero.section_speed).
+        sd["axis"] = section_axis(sd["chord_dir"], sd["dl"])
+        sd["zero_lift"] = zero_lift_direction(sd["normal"], sd["axis"], sd["alpha_L0"])
         swept = _llt_weissinger_mask(lattice)[s]
         if np.any(swept):
             # J. Weissinger (1947) and O. Cayon, M. Gaunaa and R. Schmehl
@@ -1117,17 +1129,46 @@ def solve_llt_linear_batch(
     return out
 
 
+def _linear_start_terms(
+    lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, ref_point: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the linear form of the section relation of the nonlinear lifting line.
+
+    ``2 G_i / (a0_i c_i) = W_i . (n_i - alpha_L0_i a_s,i)`` with ``W_i = U_i +
+    sum_j v_ij G_j`` (:func:`ventorum.aero.section_speed.zero_lift_direction`).
+    The solver :func:`solve_llt_linear` has a different equation: it uses the
+    free-stream speed in the term of ``alpha_L0``.
+
+    Returns
+    -------
+    direction : numpy.ndarray
+        ``n_i - alpha_L0_i a_s,i`` [-], shape (n, 3).
+    diagonal : numpy.ndarray
+        ``2 / (a0_i c_i)`` [1/m], shape (n,).
+    rhs : numpy.ndarray
+        Onset ``U_i`` along the direction [m/s], shape (n,).
+    """
+    sd = _llt_strip_data(lattice, umap)
+    onset = llt_onset(lattice, umap, condition, ref_point)
+    if onset is None:
+        onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :]
+    direction = sd["zero_lift"]
+    return direction, 2.0 / (sd["a0"] * sd["chord"]), np.sum(onset * direction, axis=1)
+
+
 def linear_llt_from_tensor(
     lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, Vt: np.ndarray,
     ref_point: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return the circulation of the unknowns of the linear lifting line from the velocity tensor *Vt*.
+    """Return the linear start of the nonlinear lifting line from the velocity tensor *Vt*.
 
+    The result is the circulation of the unknowns [m^2/s], shape (n,), for
+    the linear form of the section relation (:func:`_linear_start_terms`).
     *ref_point* [m] is the centre of the body rates (see :func:`llt_onset`).
     """
-    sd = _llt_strip_data(lattice, umap)
-    M, rhs = _linear_llt_matrix(lattice, condition, sd, np.einsum("ijk,ik->ij", Vt, sd["normal"]),
-                                llt_onset(lattice, umap, condition, ref_point))
+    direction, diagonal, rhs = _linear_start_terms(lattice, condition, umap, ref_point)
+    M = np.einsum("ijk,ik->ij", Vt, -direction)
+    M.reshape(-1)[::umap.n + 1] += diagonal   # M is contiguous
     return np.linalg.solve(M, rhs)
 
 
@@ -1138,7 +1179,7 @@ def _linear_llt_from_blocks(
     umap: UnknownMap,
     ref_point: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return the circulation of the unknowns of the linear lifting line from blockwise influence.
+    """Return the linear start of the nonlinear lifting line from blockwise influence.
 
     The result is the same, to the last bit, as
     :func:`linear_llt_from_tensor` on the full velocity tensor. *ref_point* [m]
@@ -1163,27 +1204,14 @@ def _linear_llt_from_blocks(
     numpy.ndarray
         Circulation of the unknowns [m^2/s], shape (n,).
     """
-    sd = _llt_strip_data(lattice, umap)
-    onset = llt_onset(lattice, umap, condition, ref_point)
-    if onset is None:
-        d = freestream_direction(condition.alpha, condition.beta)
-        diag = 2.0 * np.linalg.norm(cross3(d[None, :], sd["dl"]), axis=1) / (sd["a0"] * sd["area"])
-        rhs = condition.V_inf * (sd["normal"] @ d - sd["alpha_L0"])
-    else:
-        diag, rhs = _llt_onset_terms(sd, onset)
-    n = umap.n
-    normal = sd["normal"]
-    M = np.empty((n, n))
+    direction, diagonal, rhs = _linear_start_terms(lattice, condition, umap, ref_point)
+    M = np.empty((umap.n, umap.n))
 
     def fill(i0: int, i1: int, block: np.ndarray) -> None:
-        rows = i1 - i0
-        a_ind = np.einsum("ijk,ik->ij", block, normal[i0:i1])
-        # Same entries as np.diag(diag) - a_ind, row block by row block.
-        left = np.zeros((rows, n))
-        left[np.arange(rows), np.arange(i0, i1)] = diag[i0:i1]
-        M[i0:i1] = left - a_ind
+        M[i0:i1] = np.einsum("ijk,ik->ij", block, -direction[i0:i1])
 
     influence.for_each(fill)
+    M.reshape(-1)[::umap.n + 1] += diagonal
     return np.linalg.solve(M, rhs)
 
 
@@ -1248,15 +1276,19 @@ def solve_llt_nonlinear(
 ) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
     """Solve the nonlinear lifting line with section polars (Newton's method).
 
-    The residual of strip i (Phillips & Snyder 2000, eq. 15 in dimensional
-    form) is::
+    The residual of strip i is (:mod:`ventorum.aero.section_speed`)::
 
-        R_i = 2 |W_i x dl_i| G_i - V_inf^2 dA_i Cl_i(alpha_i)
+        R_i = 2 G_i - c_i |W_s,i| Cl_i(alpha_i)
 
-    with the local section velocity ``W_i = V_inf + sum_j v_ij G_j``
-    and ``alpha_i = atan2(W_i . n_i, W_i . a_i)``.
+    with the local section velocity ``W_i = V_inf + sum_j v_ij G_j``, the
+    angle ``alpha_i = atan2(W_i . n_i, W_i . a_s,i)`` and the speed
+    ``|W_s,i|^2 = (W_i . n_i)^2 + (W_i . a_s,i)^2`` in the section plane. The
+    axis ``a_s,i`` lies in the plane of the strip, normal to its bound vortex.
+    The coupled system is that of Phillips and Snyder (2000). Their section
+    lift uses the free-stream speed; here both sides of the Kutta-Joukowski
+    law use the local speed.
 
-    The convergence test uses ``max_i |R_i| / (V_inf^2 dA_i)``, the error in
+    The convergence test uses ``max_i |R_i| / (V_inf c_i)``, the error in
     the section lift coefficient.
 
     *Vt* is the velocity tensor per unknown of this case, shape (n, n, 3),
@@ -1269,7 +1301,7 @@ def solve_llt_nonlinear(
 
     With body rates, ``V_inf`` becomes the local onset ``U_i`` of each strip
     (:func:`llt_onset`, rotation about *ref_point* [m]): ``W_i = U_i +
-    sum_j v_ij G_j``, and the section lift is ``|U_i|^2 dA_i Cl_i / 2``.
+    sum_j v_ij G_j``, and the convergence test uses ``|U_i| c_i``.
 
     *asymmetric_seed* (dimensionless, default 0 = off) gives the start state
     a left-right difference: ``G_i <- G_i (1 + s sign(y_i))``, with ``s``
@@ -1285,7 +1317,7 @@ def solve_llt_nonlinear(
     gamma_strip : numpy.ndarray
         Circulation of every strip [m^2/s], shape (n_strips,).
     alpha_eff : numpy.ndarray
-        Section angle of attack at the solution [rad], shape (n_strips,).
+        Section angle of attack ``alpha_i`` at the solution [rad], shape (n_strips,).
     info : SolveInfo
         Convergence information.
     """
@@ -1302,7 +1334,7 @@ def solve_llt_nonlinear(
             Vt = _llt_velocity_blocks(lattice, umap, wd, ground)
         else:
             Vt = llt_velocity_tensors(lattice, umap, wd[None, :], [ground])[0]
-    dl, dA, n_vec, a_vec = sd["dl"], sd["area"], sd["normal"], sd["chord_dir"]
+    chord, n_vec, s_vec = sd["chord"], sd["normal"], sd["axis"]
     strips = sd["strip"]
     groups = llt_strip_groups(lattice, umap)
 
@@ -1358,12 +1390,11 @@ def solve_llt_nonlinear(
 
     onset = llt_onset(lattice, umap, condition, ref_point)
     if onset is None:
-        Vinf = V * d
-        scale = V * V * dA
-        Vinf_rows = Vinf[None, :]
+        scale = V * chord
+        Vinf_rows = V * d[None, :]
     else:
         Vinf_rows = onset
-        scale = np.sum(onset * onset, axis=1) * dA
+        scale = np.linalg.norm(onset, axis=1) * chord
 
     if isinstance(Vt, _LLTInfluenceBlocks):
         influence = Vt
@@ -1372,18 +1403,6 @@ def solve_llt_nonlinear(
 
         def merit(r: np.ndarray) -> float:
             return 0.5 * float(np.sum((r / scale) ** 2))
-
-        def dcl_block(alpha_b: np.ndarray, i0: int, i1: int) -> np.ndarray:
-            if slopes is not None:
-                return slopes[i0:i1]
-            if single_af is not None:
-                return _dcl(single_af, alpha_b)
-            dcl = np.empty_like(alpha_b)
-            for af, idx in groups:
-                local = idx[(idx >= i0) & (idx < i1)] - i0
-                if local.size:
-                    dcl[local] = _dcl(af, alpha_b[local])
-            return dcl
 
         def dcl_all(alpha: np.ndarray) -> np.ndarray:
             if slopes is not None:
@@ -1395,35 +1414,35 @@ def solve_llt_nonlinear(
                 dcl[idx] = _dcl(af, alpha[idx])
             return dcl
 
-        def jacobian_block(i0: int, i1: int, block: np.ndarray, g_vec: np.ndarray,
-                           wx_b: np.ndarray, wxn_b: np.ndarray, wn_b: np.ndarray,
-                           wa_b: np.ndarray, dcl_b: np.ndarray) -> np.ndarray:
-            # Jacobian dR_i/dG_j
-            # d|W_i x dl_i|/dG_j = u_i . (v_ij x dl_i) with u_i = (W_i x dl_i)/|W_i x dl_i|;
-            # by the scalar triple product this is v_ij . (dl_i x u_i): one cross
-            # product per strip instead of one per (i, j) pair.
-            u_b = wx_b / np.maximum(wxn_b, 1e-300)[:, None]
-            dlxu_b = cross3(dl[i0:i1], u_b)
-            vn_b = np.einsum("ijk,ik->ij", block, n_vec[i0:i1])
-            va_b = np.einsum("ijk,ik->ij", block, a_vec[i0:i1])
-            dwxn_b = np.einsum("ijk,ik->ij", block, dlxu_b)
-            denom_b = np.maximum(wa_b ** 2 + wn_b ** 2, 1e-300)
-            dalpha_b = (wa_b[:, None] * vn_b - wn_b[:, None] * va_b) / denom_b[:, None]
-            J_b = 2.0 * g_vec[i0:i1, None] * dwxn_b - (scale[i0:i1] * dcl_b)[:, None] * dalpha_b
-            J_b[np.arange(i1 - i0), np.arange(i0, i1)] += 2.0 * wxn_b
+        def cl_and_slope_block(alpha_b: np.ndarray, i0: int, i1: int) -> tuple[np.ndarray, np.ndarray]:
+            if slopes is not None:
+                return slopes[i0:i1] * (alpha_b - zero_lift[i0:i1]), slopes[i0:i1]
+            if single_af is not None:
+                return _cl(single_af, alpha_b), _dcl(single_af, alpha_b)
+            cl, dcl = np.empty_like(alpha_b), np.empty_like(alpha_b)
+            for af, idx in groups:
+                local = idx[(idx >= i0) & (idx < i1)] - i0
+                if local.size:
+                    cl[local], dcl[local] = _cl(af, alpha_b[local]), _dcl(af, alpha_b[local])
+            return cl, dcl
+
+        def jacobian_block(i0: int, i1: int, block: np.ndarray, flow_b, cl_b: np.ndarray,
+                           dcl_b: np.ndarray) -> np.ndarray:
+            # Jacobian dR_i/dG_j = 2 delta_ij - v_ij . t_i (see the full-tensor path).
+            t = residual_direction(chord[i0:i1], flow_b, cl_b, dcl_b, n_vec[i0:i1], s_vec[i0:i1], np)
+            J_b = np.einsum("ijk,ik->ij", block, -t)
+            J_b[np.arange(i1 - i0), np.arange(i0, i1)] += 2.0
             return J_b
 
         def evaluate_blocks(g_list: list[np.ndarray], build_j_idx: int | None = None):
             states = []
             for _ in g_list:
                 states.append([
-                    None,                      # R [N], filled by complete_state
+                    None,                      # R [m^2/s], filled by complete_state
                     np.empty((n, 3)),          # W [m/s]
-                    np.empty((n, 3)),          # W x dl [m^2/s]
-                    np.empty(n),               # |W x dl| [m^2/s]
-                    np.empty(n),               # W . n [m/s]
-                    np.empty(n),               # W . a [m/s]
-                    np.empty(n),               # alpha [rad]
+                    # W . n, W . a_s, |W_s| [m/s] and alpha_s [rad]
+                    (np.empty(n), np.empty(n), np.empty(n), np.empty(n)),
+                    None,                      # Cl, filled by complete_state
                     None,                      # dCl/dalpha [1/rad], computed when needed
                 ])
             J = None if build_j_idx is None else np.empty((n, n))
@@ -1434,21 +1453,13 @@ def solve_llt_nonlinear(
                         W_b = Vinf_rows + np.einsum("ijk,j->ik", block, g_vec)
                     else:
                         W_b = Vinf_rows[i0:i1] + np.einsum("ijk,j->ik", block, g_vec)
-                    wx_b = cross3(W_b, dl[i0:i1])
-                    wxn_b = np.linalg.norm(wx_b, axis=1)
-                    wn_b = np.sum(W_b * n_vec[i0:i1], axis=1)
-                    wa_b = np.sum(W_b * a_vec[i0:i1], axis=1)
-                    alpha_b = np.arctan2(wn_b, wa_b)
+                    flow_b = section_flow(W_b, n_vec[i0:i1], s_vec[i0:i1], np)
                     state = states[t]
                     state[1][i0:i1] = W_b
-                    state[2][i0:i1] = wx_b
-                    state[3][i0:i1] = wxn_b
-                    state[4][i0:i1] = wn_b
-                    state[5][i0:i1] = wa_b
-                    state[6][i0:i1] = alpha_b
+                    for full, part in zip(state[2], flow_b):
+                        full[i0:i1] = part
                     if t == build_j_idx:
-                        dcl_b = dcl_block(alpha_b, i0, i1)
-                        J[i0:i1] = jacobian_block(i0, i1, block, g_vec, wx_b, wxn_b, wn_b, wa_b, dcl_b)
+                        J[i0:i1] = jacobian_block(i0, i1, block, flow_b, *cl_and_slope_block(flow_b[3], i0, i1))
 
             influence.for_each(action)
             return states, J
@@ -1457,8 +1468,9 @@ def solve_llt_nonlinear(
             # The section Cl is evaluated on the full vector, as in the
             # full-tensor path, so the interpolated polars get the same bits
             # and one call per state.
-            cl = section_cl_all(state[6])
-            state[0] = 2.0 * state[3] * g_vec - scale * cl
+            flow = state[2]
+            state[3] = section_cl_all(flow[3])
+            state[0] = section_residual(g_vec, chord, flow[2], state[3])
             return state
 
         def select_trial(candidates: list, f0: float):
@@ -1487,7 +1499,7 @@ def solve_llt_nonlinear(
         history: list[float] = []
         states, J = evaluate_blocks([g], build_j_idx=0)
         complete_state(states[0], g)
-        R, W, wx, wxn, wn, wa, alpha, dcl = states[0]
+        R, W, flow, cl, dcl = states[0]
         res = float(np.max(np.abs(R) / scale))
         history.append(res)
         converged = res < tolerance
@@ -1497,14 +1509,11 @@ def solve_llt_nonlinear(
             f0 = merit(R)
             if it > 1:
                 if dcl is None:
-                    dcl = dcl_all(alpha)
+                    dcl = dcl_all(flow[3])
                 J = np.empty((n, n))
-                current_g = g
 
-                def build_j(i0: int, i1: int, block: np.ndarray, J=J, current_g=current_g,
-                            wx=wx, wxn=wxn, wn=wn, wa=wa, dcl=dcl) -> None:
-                    J[i0:i1] = jacobian_block(i0, i1, block, current_g, wx[i0:i1], wxn[i0:i1],
-                                              wn[i0:i1], wa[i0:i1], dcl[i0:i1])
+                def build_j(i0: int, i1: int, block: np.ndarray, J=J, flow=flow, cl=cl, dcl=dcl) -> None:
+                    J[i0:i1] = jacobian_block(i0, i1, block, tuple(x[i0:i1] for x in flow), cl[i0:i1], dcl[i0:i1])
 
                 influence.for_each(build_j)
             try:
@@ -1519,7 +1528,7 @@ def solve_llt_nonlinear(
                 out = complete_state(evaluate_blocks([trial_g])[0][0], trial_g)
                 if merit(out[0]) <= (1.0 - 1.0e-4 * 1.0) * f0:
                     g = trial_g
-                    R, W, wx, wxn, wn, wa, alpha, dcl = out
+                    R, W, flow, cl, dcl = out
                     accepted = True
                 else:
                     lambdas = []
@@ -1527,25 +1536,23 @@ def solve_llt_nonlinear(
                     while lam >= 1.0 / 1024.0:
                         lambdas.append(lam)
                         lam *= 0.5
-                    g_fp = scale * section_cl_all(alpha) / (2.0 * np.maximum(wxn, 1e-300))
-                    delta_fp = g_fp - g
+                    delta_fp = 0.5 * chord * flow[2] * cl - g
                     omegas = (0.5, 0.25, 0.1, 0.05, 0.02)
                     candidates = ([("lambda", l, g + l * step) for l in lambdas]
                                   + [("omega", om, g + om * delta_fp) for om in omegas])
                     out, vec = select_trial(candidates, f0)
                     if out is not None:
                         g = vec
-                        R, W, wx, wxn, wn, wa, alpha, dcl = out
+                        R, W, flow, cl, dcl = out
                         accepted = True
             else:
-                g_fp = scale * section_cl_all(alpha) / (2.0 * np.maximum(wxn, 1e-300))
-                delta_fp = g_fp - g
+                delta_fp = 0.5 * chord * flow[2] * cl - g
                 omegas = (0.5, 0.25, 0.1, 0.05, 0.02)
                 candidates = [("omega", om, g + om * delta_fp) for om in omegas]
                 out, vec = select_trial(candidates, f0)
                 if out is not None:
                     g = vec
-                    R, W, wx, wxn, wn, wa, alpha, dcl = out
+                    R, W, flow, cl, dcl = out
                     accepted = True
             if not accepted:
                 # No step lowers the residual. The state did not change, so a new
@@ -1558,7 +1565,7 @@ def solve_llt_nonlinear(
 
         gamma_full = g[umap.panel_column]
         alpha_full = np.empty(lattice.n_strips)
-        alpha_full[strips] = alpha
+        alpha_full[strips] = flow[3]
         if umap.symmetric:
             left = np.flatnonzero(~lattice.strip_is_right)
             alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
@@ -1571,14 +1578,9 @@ def solve_llt_nonlinear(
 
     def evaluate(g: np.ndarray):
         W = Vinf_rows + np.einsum("ijk,j->ik", Vt, g)
-        wx = cross3(W, dl)
-        wxn = np.linalg.norm(wx, axis=1)
-        wn = np.sum(W * n_vec, axis=1)
-        wa = np.sum(W * a_vec, axis=1)
-        alpha = np.arctan2(wn, wa)
-        cl, dcl = cl_and_slope(alpha)
-        R = 2.0 * wxn * g - scale * cl
-        return R, W, wx, wxn, wn, wa, alpha, dcl
+        flow = section_flow(W, n_vec, s_vec, np)
+        cl, dcl = cl_and_slope(flow[3])
+        return section_residual(g, chord, flow[2], cl), W, flow, cl, dcl
 
     if gamma0 is None:
         # Linear start from the same velocity tensor (no second kernel pass).
@@ -1590,12 +1592,10 @@ def solve_llt_nonlinear(
         g = g * (1.0 + seed * asymmetric_seed_sign(lattice, umap))
 
     history: list[float] = []
-    R, W, wx, wxn, wn, wa, alpha, dcl = evaluate(g)
+    R, W, flow, cl, dcl = evaluate(g)
     res = float(np.max(np.abs(R) / scale))
     history.append(res)
     converged = res < tolerance
-    vn = np.einsum("ijk,ik->ij", Vt, n_vec)
-    va = np.einsum("ijk,ik->ij", Vt, a_vec)
 
     def merit(r: np.ndarray) -> float:
         return 0.5 * float(np.sum((r / scale) ** 2))
@@ -1604,16 +1604,10 @@ def solve_llt_nonlinear(
     while not converged and it < max_iterations:
         it += 1
         f0 = merit(R)
-        # Jacobian dR_i/dG_j
-        # d|W_i x dl_i|/dG_j = u_i . (v_ij x dl_i) with u_i = (W_i x dl_i)/|W_i x dl_i|;
-        # by the scalar triple product this is v_ij . (dl_i x u_i): one cross
-        # product per strip instead of one per (i, j) pair.
-        u = wx / np.maximum(wxn, 1e-300)[:, None]
-        dwxn = np.einsum("ijk,ik->ij", Vt, cross3(dl, u))
-        denom = np.maximum(wa ** 2 + wn ** 2, 1e-300)
-        dalpha = (wa[:, None] * vn - wn[:, None] * va) / denom[:, None]
-        J = 2.0 * g[:, None] * dwxn - (scale * dcl)[:, None] * dalpha
-        J.reshape(-1)[::J.shape[0] + 1] += 2.0 * wxn   # the diagonal (J is contiguous)
+        # Jacobian dR_i/dG_j = 2 delta_ij - v_ij . t_i: the derivatives of the
+        # local speed and of the local angle act on one vector per strip.
+        J = np.einsum("ijk,ik->ij", Vt, -residual_direction(chord, flow, cl, dcl, n_vec, s_vec, np))
+        J.reshape(-1)[::J.shape[0] + 1] += 2.0   # the diagonal (J is contiguous)
         try:
             step = -np.linalg.solve(J, R)
         except np.linalg.LinAlgError:
@@ -1626,21 +1620,21 @@ def solve_llt_nonlinear(
                 out = evaluate(g + lam * step)
                 if merit(out[0]) <= (1.0 - 1.0e-4 * lam) * f0:
                     g = g + lam * step
-                    R, W, wx, wxn, wn, wa, alpha, dcl = out
+                    R, W, flow, cl, dcl = out
                     accepted = True
                     break
                 lam *= 0.5
         if not accepted:
             # Past the maximum lift the Newton direction can fail (negative
             # section slope). Fall back to a damped fixed-point step towards
-            # G = V^2 dA Cl / (2 |W x dl|), with the largest damping that
-            # lowers the residual.
-            g_fp = scale * section_cl_all(alpha) / (2.0 * np.maximum(wxn, 1e-300))
+            # G = c |W_s| Cl / 2, with the largest damping that lowers the
+            # residual.
+            g_fp = 0.5 * chord * flow[2] * cl
             for omega in (0.5, 0.25, 0.1, 0.05, 0.02):
                 out = evaluate(g + omega * (g_fp - g))
                 if merit(out[0]) < f0:
                     g = g + omega * (g_fp - g)
-                    R, W, wx, wxn, wn, wa, alpha, dcl = out
+                    R, W, flow, cl, dcl = out
                     accepted = True
                     break
         if not accepted:
@@ -1654,7 +1648,7 @@ def solve_llt_nonlinear(
 
     gamma_full = g[umap.panel_column]
     alpha_full = np.empty(lattice.n_strips)
-    alpha_full[strips] = alpha
+    alpha_full[strips] = flow[3]
     if umap.symmetric:
         left = np.flatnonzero(~lattice.strip_is_right)
         alpha_full[left] = alpha_full[lattice.strip_mirror[left]]

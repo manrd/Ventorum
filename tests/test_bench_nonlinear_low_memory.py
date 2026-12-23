@@ -27,7 +27,9 @@ def test_bench_counts_the_kernel_passes_without_timing(capsys):
     one pass for the linear start, one for the first state and Jacobian and
     one for the trial step, so an attached case that converges in one Newton
     step needs 3 passes. The post-stall case needs more Newton iterations,
-    line searches and restarts, so it needs more passes.
+    line searches and restarts, so it needs more passes: each iteration has at
+    least one pass for the trial step and, after the first one, one pass for
+    the Jacobian.
     """
     assert bench.main(["--sizes", "16", "--no-timing"]) == 0
     rows = _rows(capsys.readouterr().out)
@@ -38,7 +40,7 @@ def test_bench_counts_the_kernel_passes_without_timing(capsys):
     assert attached[3] == "1 / 3"
     default_passes, low_passes = (int(value) for value in stall[3].split(" / "))
     assert default_passes == 1
-    assert low_passes > 3 * int(stall[2])
+    assert int(stall[2]) > 1 and low_passes >= 2 * int(stall[2]) + 1
     # The compiled kernels give the same bits on both paths; no timing columns without timing.
     assert float(attached[4]) <= bench.SOLVE_TOLERANCE and float(stall[4]) <= bench.SOLVE_TOLERANCE
     assert len(attached) == 5

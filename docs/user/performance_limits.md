@@ -533,7 +533,7 @@ symmetric.
 | --- | --- | --- |
 | vlm | 2 | 16 |
 | linear | 4 | 32 |
-| nonlinear | 11 | 88 |
+| nonlinear | 6 | 48 |
 | panel3d | 4 | 32 |
 
 On the GPU path the dense arrays have the element size of the selected
@@ -800,12 +800,10 @@ peak, not from a fit:
   the limit, and the batch warns with its own count of 7 per case. The
   warning of either path is conservative when the work space is not larger
   than the limit, and the solve continues (owner decision: warn and solve).
-- `nonlinear`: the default path uses the velocity tensor (3), the two
-  velocity contractions `vn` and `va` (2), the two Jacobian terms `dwxn` and
-  `dalpha` (2), the two products of the Jacobian and the Jacobian itself (3).
-  The code count is 10; one more matrix is a margin that keeps the estimate
-  an upper bound of the measured slope: 11 matrices, 88 bytes per unknown
-  squared. The slow test `test_estimate_is_at_least_the_measured_slope`
+- `nonlinear`: the default path uses the velocity tensor (3) and the Jacobian
+  with its LU copy (2). The code count is 5; one more matrix is a margin that
+  keeps the estimate an upper bound of the measured slope: 6 matrices, 48
+  bytes per unknown squared. The slow test `test_estimate_is_at_least_the_measured_slope`
   (`tests/test_solver_memory_estimate.py`) measures the slope of each count.
   With `SolverSettings.nonlinear_low_memory=True` the solve works in blocks
   of target rows (block size `_LLT_BLOCK_ROWS` in `ventorum.solvers.core`):
@@ -814,16 +812,16 @@ peak, not from a fit:
   A slender body with a washed tail in ground effect is the exception: its
   ground solve (`ventorum.bodies.coupling.ground_circulation`) assembles the
   surface influence and the image system as one full velocity tensor
-  whatever the option, so its memory check uses the default count of 11
+  whatever the option, so its memory check uses the default count of 6
   matrices and its warning does not name the option. The experimental
   relaxed wake (`ventorum.solvers.relaxed_wake`) also keeps full tensors;
   its memory check counts the wake arrays only, and it does not read the
   option.
-  The estimate is 8 (2 n^2 + 10 r n + 320 n) bytes for n unknowns and r
+  The estimate is 8 (2 n^2 + 4 r n + 320 n) bytes for n unknowns and r
   block rows (at most n), counted from the code: the Jacobian and its LU copy
   (2 matrices, 16 bytes per unknown squared, `NONLINEAR_LOW_MEMORY_MATRICES`),
   the arrays of one block (`NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS`: the block of
-  the velocity tensor and the work arrays of the Jacobian rows) and the arrays
+  the velocity tensor and the Jacobian rows) and the arrays
   of the size n (`NONLINEAR_LOW_MEMORY_STATE_VALUES`: the Newton and
   line-search states, the strip data and the sources of the influence). The
   sum is an upper bound of the peak of one case, because the block arrays and

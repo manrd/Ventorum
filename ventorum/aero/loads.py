@@ -68,6 +68,7 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.section_speed import section_axis
 from ventorum.aero.system import (
     GroundPlane,
     UnknownMap,
@@ -1082,6 +1083,7 @@ def compute_loads(
     wake_dir: np.ndarray | None = None,
     leg_forces: bool | None = None,
     v_control: np.ndarray | None = None,
+    _section_axis: bool = False,
 ) -> LoadsResult:
     """Integrate forces and moments of a solved lattice.
 
@@ -1121,6 +1123,8 @@ def compute_loads(
         Induced velocity at the control points [m/s] from the solver. On a
         lifting-line lattice without leg forces the force points are the
         control points, so this replaces the kernel evaluation of the loads.
+    _section_axis : bool
+        See :func:`compute_loads_batch` (internal).
 
     Notes
     -----
@@ -1136,6 +1140,7 @@ def compute_loads(
         wake_dirs=None if wake_dir is None else np.asarray(wake_dir, dtype=float)[None, :],
         leg_forces=leg_forces,
         v_controls=None if v_control is None else np.asarray(v_control, dtype=float)[None, :, :],
+        _section_axis=_section_axis,
     )[0]
 
 
@@ -1152,6 +1157,7 @@ def compute_loads_batch(
     wake_dirs: np.ndarray | None = None,
     leg_forces: bool | None = None,
     v_controls: np.ndarray | None = None,
+    _section_axis: bool = False,
 ) -> list[LoadsResult]:
     """Integrate forces and moments of K solved cases on the same lattice.
 
@@ -1190,6 +1196,12 @@ def compute_loads_batch(
     v_controls : (K, n_panels, 3) or None
         Induced velocity at the control points [m/s] from the solver (see
         ``v_control`` in :func:`compute_loads`).
+    _section_axis : bool
+        True for the angles of the nonlinear lifting line (internal). The
+        geometric angle of ``alpha_i`` then uses the chord axis of its
+        section relation (:mod:`ventorum.aero.section_speed`), as
+        *alpha_eff_strips* does. The two axes differ only on a swept strip,
+        in a flow along the span. Default False: the chord direction.
 
     Returns
     -------
@@ -1297,8 +1309,9 @@ def compute_loads_batch(
     Cl_ff = 2.0 * strip_gamma / (V[:, None] * chord)
     Cl = Cl_ff
     alpha_geom = np.empty((K, n_s))
+    chord_axis = section_axis(lattice.chord_dir, lattice.dl) if _section_axis else lattice.chord_dir
     for k in range(K):
-        alpha_geom[k] = np.arctan2(lattice.normal @ D[k], lattice.chord_dir @ D[k])
+        alpha_geom[k] = np.arctan2(lattice.normal @ D[k], chord_axis @ D[k])
     if local:
         # Local onset of each strip: at the three-quarter chord for the
         # geometric angle, at the quarter chord for the profile drag and the
@@ -1312,7 +1325,7 @@ def compute_loads_batch(
         U_qc = _onset_at(conditions, rated, Vd, lattice.qc_mid, rp, wash)
         for k in local:
             alpha_geom[k] = np.arctan2(np.sum(lattice.normal * U34[k], axis=1),
-                                       np.sum(lattice.chord_dir * U34[k], axis=1))
+                                       np.sum(chord_axis * U34[k], axis=1))
         # Section lift coefficient on the local dynamic pressure: 2 Gamma /
         # (|U_qc| c), with U_qc the onset (free stream and body rates, no
         # induced velocity) at the quarter-chord mid-point of the strip, the

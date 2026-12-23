@@ -764,6 +764,24 @@ def _lifting_line_ground() -> str:
     )
 
 
+def _lifting_line_long_wing() -> str:
+    """Return the circulation error of the lifting lines on very long wings (Markdown)."""
+    from validation import nonlinear_line_speed as measurement
+
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        table = measurement.long_wing_table(measurement.LONG_TABLE)
+    finally:
+        vt.gpu.set_device(previous)
+    return (
+        f"{table}\n\n"
+        "The table gives the difference of the circulation from the exact value, at the middle of the left and of the "
+        f"right half. The wing has an aspect ratio of {measurement.LONG_AR:g}, a constant chord and "
+        f"{measurement.LONG_STRIPS} strips per semi-span. The angle of attack is {measurement.LONG_TABLE[0].alpha:g} deg."
+    )
+
+
 def _v1_line_ground_polar() -> str:
     """Return the lift increments of the coupled models with an ideal ground polar (Markdown)."""
     from validation import v1_line_ground_polar as measurement
@@ -842,6 +860,7 @@ def measurements() -> dict[str, str]:
         "ground-spread": _ground_spread(),
         "thick-wing-rule": _thick_wing_rule(),
         "thick-wing-limits": _thick_wing_limits(),
+        "lifting-line-long-wing": _lifting_line_long_wing(),
         "lifting-line-ground": _lifting_line_ground(),
         "lifting-line-irodov": _lifting_line_irodov(),
     }

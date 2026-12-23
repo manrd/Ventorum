@@ -33,6 +33,8 @@ import os
 
 import numpy as np
 
+from ventorum.aero.section_speed import residual_direction, section_axis, section_flow, section_residual
+
 try:
     import torch
 
@@ -1140,7 +1142,7 @@ class TorchReference:
         elif b.get("solver") == "nonlinear":
             rhs_terms = None
             A, rhs, alpha_u_nl = self._nonlinear_system(
-                t, g_unknown, d, V, cp_u, p34, correction, dl, area, normal, cdir, a0, aL0, shift_strip,
+                t, g_unknown, d, V, cp_u, p34, correction, dl, chord, normal, cdir, a0, aL0, shift_strip,
                 s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, s_sign, s_col, n_u,
                 tg_group, tg_rc, h, _unknown_onset if rated or washed else None)
         else:
@@ -1593,7 +1595,7 @@ class TorchReference:
 
     def _nonlinear_system(self, t: dict, g_unknown: torch.Tensor, d: torch.Tensor, V: torch.Tensor,
                           cp_u: torch.Tensor, p34: torch.Tensor, correction: torch.Tensor,
-                          dl: torch.Tensor, area: torch.Tensor, normal: torch.Tensor, cdir: torch.Tensor,
+                          dl: torch.Tensor, chord: torch.Tensor, normal: torch.Tensor, cdir: torch.Tensor,
                           a0: torch.Tensor, aL0: torch.Tensor, shift: torch.Tensor | None,
                           s_a: torch.Tensor, s_b: torch.Tensor, s_ate: torch.Tensor,
                           s_bte: torch.Tensor, s_wd: torch.Tensor, rc2_src: torch.Tensor,
@@ -1602,13 +1604,13 @@ class TorchReference:
                           onset: object) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (J, J G - R, alpha) of the nonlinear lifting line at the circulation *g_unknown*.
 
-        The residual of strip i (Phillips and Snyder 2000, eq. 15 in
-        dimensional form) is ``R_i = 2 |W_i x dl_i| G_i - s_i Cl_i(alpha_i)``
-        with ``W_i = U_i + sum_j v_ij G_j`` at the control point,
-        ``alpha_i = atan2(W_i . n_i, W_i . a_i)`` and ``s_i = |U_i|^2 dA_i``
-        (``U_i`` the free stream, or the local onset at the three-quarter
-        chord with body rates). At the three-quarter-chord receiver [m],
-        ``v_ii`` includes the section velocity correction [1/m].
+        The residual of strip i is ``R_i = 2 G_i - c_i |W_s,i| Cl_i(alpha_i)``,
+        from the functions of the production solve
+        (:mod:`ventorum.aero.section_speed`), with ``W_i = U_i + sum_j v_ij G_j``
+        at the control point (``U_i`` is the free stream, or the local onset
+        at the three-quarter chord with body rates). The chord axis of the
+        relation has a graph in the edge nodes. At the three-quarter-chord
+        receiver [m], ``v_ii`` includes the section velocity correction [1/m].
         ``J = dR/dG`` is the Newton Jacobian of the
         production solve, without a graph. The second value is
         ``J G - R``, so that ``J G - (J G - R) = R`` carries the graph of the
@@ -1617,28 +1619,24 @@ class TorchReference:
         """
         b = self.b
         sou = b["strip_of_unknown"]
-        dl_u = dl[sou]
-        area_u = area[sou]
+        chord_u = chord[sou]
         normal_u = normal[sou]
-        cdir_u = cdir[sou]
+        axis_u = section_axis(cdir[sou], dl[sou])
         if onset is not None:
             u_on = onset(p34)  # type: ignore[operator]
-            scale = (u_on * u_on).sum(-1) * area_u
+            scale = torch.linalg.norm(u_on, dim=1) * chord_u
         else:
             u_on = (V * d).expand(n_u, 3)
-            scale = V * V * area_u
+            scale = V * chord_u
         g_panel = g_unknown[b["panel_column_full"]]
         g_src = g_panel * s_sign if h is None else torch.cat((g_panel, g_panel), dim=0) * s_sign
         v_u = self._induced(cp_u, s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, g_src,
                             tg_group, tg_rc, own=b["llt_own"])
         W = u_on + v_u + correction * g_unknown[:, None]
-        wx = torch.linalg.cross(W, dl_u)
-        wxn = torch.linalg.norm(wx, dim=1)
-        wn = (W * normal_u).sum(-1)
-        wa = (W * cdir_u).sum(-1)
-        alpha_u = torch.atan2(wn, wa)
+        flow = section_flow(W, normal_u, axis_u, torch)
+        alpha_u = flow[3]
         cl, dcl = self._section_cl_unknowns(alpha_u, a0, aL0, shift)
-        R = 2.0 * wxn * g_unknown - scale * cl
+        R = section_residual(g_unknown, chord_u, flow[2], cl)
         with torch.no_grad():
             Vt = self._tensor_unknowns(cp_u.detach(), s_a.detach(), s_b.detach(), s_ate.detach(),
                                        s_bte.detach(), s_wd.detach(), rc2_src.detach(), s_group,
@@ -1647,29 +1645,30 @@ class TorchReference:
                                        own=b["llt_own"])
             Vt.diagonal(dim1=0, dim2=1).add_(correction.T)
             g_d = g_unknown.detach()
-            wxd, wxnd, wnd, wad = wx.detach(), wxn.detach(), wn.detach(), wa.detach()
-            u = wxd / torch.clamp_min(wxnd, 1e-300)[:, None]
-            dwxn = torch.einsum("ijk,ik->ij", Vt, torch.linalg.cross(dl_u.detach(), u))
-            vn = torch.einsum("ijk,ik->ij", Vt, normal_u.detach())
-            va = torch.einsum("ijk,ik->ij", Vt, cdir_u.detach())
-            denom = torch.clamp_min(wad * wad + wnd * wnd, 1e-300)
-            dalpha = (wad[:, None] * vn - wnd[:, None] * va) / denom[:, None]
-            J = 2.0 * g_d[:, None] * dwxn - (scale.detach() * dcl)[:, None] * dalpha
-            J = J + torch.diag(2.0 * wxnd)
-            b["_nl_slope"] = dcl.detach()
+            wn, ws, speed = (x.detach() for x in flow[:3])
+            n_d, axis_d, chord_d, cl_d, dcl_d = (x.detach() for x in (normal_u, axis_u, chord_u, cl, dcl))
+            J = -torch.einsum("ijk,ik->ij", Vt, residual_direction(chord_d, (wn, ws, speed), cl_d, dcl_d,
+                                                                   n_d, axis_d, torch))
+            J.diagonal().add_(2.0)
+            b["_nl_slope"] = dcl_d
             b["_nl_residual"] = (R.detach() / scale.detach())
             # Magnitude of the terms of J G - R before they cancel: |J| |G|,
-            # 2 |W x dl| |G|, and s |Cl| with the terms of the section angle
-            # (sum_k |W_k n_k| / |W|) and of alpha_L0 (linear strips) times
-            # the slope. See ventorum.sensitivity.adjoint._backward_error.
-            dcl_d = torch.abs(dcl.detach())
-            ang = (torch.abs(W.detach()) * torch.abs(normal_u.detach())).sum(-1) / torch.sqrt(denom)
+            # 2 |G|, and c |W_s| Cl with the terms of the speed |W_s|, of the
+            # section angle (times |W_s| and the slope) and of alpha_L0
+            # (linear strips). The terms of a dot product are sum_k |W_k n_k|.
+            # See ventorum.sensitivity.adjoint._backward_error.
+            W_d = torch.abs(W.detach())
+            terms_n = (W_d * torch.abs(n_d)).sum(-1)
+            terms_s = (W_d * torch.abs(axis_d)).sum(-1)
+            speed = torch.clamp_min(speed, 1e-300)
+            speed_terms = (torch.abs(wn) * terms_n + torch.abs(ws) * terms_s) / speed
+            angle_terms = (torch.abs(ws) * terms_n + torch.abs(wn) * terms_s) / speed
             a_l0 = torch.abs(aL0.detach()[sou])
             if b.get("tables"):
                 a_l0 = a_l0 * b["lin_strip_mask"][sou]
-            cl_terms = torch.abs(cl.detach()) + dcl_d * (ang + a_l0)
-            b["_rhs_terms"] = (torch.abs(J) @ torch.abs(g_d) + 2.0 * wxnd * torch.abs(g_d)
-                               + torch.abs(scale.detach()) * cl_terms)
+            b["_rhs_terms"] = (torch.abs(J) @ torch.abs(g_d) + 2.0 * torch.abs(g_d)
+                               + chord_d * (speed_terms * torch.abs(cl_d)
+                                            + torch.abs(dcl_d) * (angle_terms + speed * a_l0)))
         rhs = J @ g_d - R
         return J, rhs, alpha_u
 
