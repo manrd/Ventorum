@@ -384,6 +384,33 @@ iterate. In both cases `converged` is false. Do not use the loads, even
 if the last residual is small. A converged primary solution can still
 carry an oscillation warning. Inspect its strip angles before you use it.
 
+`converged` is also false when a strip has a correction
+(`result.details["delta"]` [rad]) of 90 deg or more. The strip equations
+then have a small residual, but such a turn is not physical: a strip
+needs a correction of about its own incidence to lose all its lift. This
+occurs mainly when strips read outside the polar table past stall. The
+note of such a state gives the largest correction and the number of
+strips. Do not use the loads. The state is not a branch and does not start
+the next angle of a sweep. The rule applies to the default and the
+fixed-lift modes of all three models. See the [limit of the
+correction](../theory/viscous_alpha_correction.md#limit-of-the-correction).
+
+An attached wing with a table that starts above the angles of the tip
+strips also needs such corrections at the tips. The result keeps
+`converged` when no strip is past a stall and at least one half of the span
+of the surface reads inside the table. The rating is then UNRELIABLE, and a
+note names the strips. Do not use the induced drag and the total drag of
+such a result: the held lift at the tips can multiply the induced drag. In
+the vortex lattice and the lifting line, the lift changes little when the
+held part of the span is small. In the 3D panel model the lift can change
+much more, also when the corrections stay below 90 deg. Extend the table
+until it contains the angles of all strips. The lift goes to zero at a tip,
+so the table must contain the zero-lift angle of the section. (The angles
+`result.details["alpha_eff"]` of the held strips do not show this range.)
+A sweep through the maximum lift can lose its peak when the table is a
+little too short: there, some strips are past the stall and the state is
+refused. Extend the table.
+
 Each of the three passes can use `max_iter` steps.
 `result.iterations` counts up to `3 * max_iter` steps, including each
 change of start. If the solver selects the continued root, it also

@@ -263,6 +263,17 @@ a minor version can change a public interface.
   float64 production solve, or 2e-5 for a float32 one, the call raises
   `GradientScopeError`. The notes of the result give the two values.
   `validation/v1_backward_error.py` measures them.
+- Reference cases: a result can hold the loads of a part of the
+  configuration (`component = "surfaces"` or `"bodies"`), and a geometry can
+  have slender bodies without a lifting surface. The validation runner
+  compares the component loads of the solver, accepts `--solver panel3d`, and
+  uses the isolated slender-body loads for bodies alone with a lattice solver.
+  The report names the method and what a component contains, and it refuses,
+  with the reason, what the solver does not give. With `panel3d` it marks the
+  drag as induced drag, names each surface without a section shape (the solver
+  then uses NACA 0012) and gives the error of the solver when it refuses each
+  angle of a sweep. The case template describes every field of a body. Existing
+  cases and their reports do not change.
 - 3D panel body trust rules, body mesh counts and a small wing-body gap note.
   `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
   set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
@@ -718,6 +729,28 @@ a minor version can change a public interface.
   The gradient with respect to the height (`coupling="v1"`) uses the same
   relation. Free-air polars, free-air conditions and the vortex-lattice
   coupling give the same results, to the last bit.
+- V1 viscous coupling (one-variable and fixed-lift modes of the vortex
+  lattice, the lifting line and the 3D panel solver): a final state with an
+  angle correction of 90 deg or more on a strip is now reported as not
+  converged. Before, a solve could close the strip equations with such a turn,
+  mainly with polar reads outside the table, and the result had
+  `converged=True`. A strip needs a correction of about its own incidence to
+  lose all its lift, so the turn is not physical. The change applies to
+  post-stall states and to a wing with more than one half of its span outside
+  the table. The note gives the largest correction and the number of strips.
+  The result follows the rule of each solve that did not converge: the trust
+  penalty, no branch search, no start for the next angle of a sweep or of a
+  hysteresis pass, and no gradient. A solution of the branch search above the
+  limit is no longer a branch, so `non_unique`, `branches` and the trust of a
+  post-stall result can change. The iteration does not change: the loads of
+  one condition stay the same, and a state below 90 deg on all strips is
+  bit-identical. In a sweep, the angle after a refused state starts from the
+  last converged state, so its result can change.
+  An attached wing whose tip strips read outside a table that is too short
+  keeps its result and `converged=True`. The trust score now rates it
+  UNRELIABLE (new factor `short_polar_table`). A new note names these strips,
+  says that the induced drag and the total drag are not usable, and says to
+  extend the table past the zero-lift angle.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a
@@ -1118,6 +1151,27 @@ a minor version can change a public interface.
   hinge moments of its result and to its adjoint gradients. The inviscid solve
   uses the rows and still refuses such a table. All other results are
   bit-identical.
+- Disk cache of the Ventorum-2D section polars: the key now holds the name
+  and the capability key of the kernel backend when the 2D solver uses the
+  optional Tenuon kernels. Before, a run after a switch of the kernels or
+  after an update of Tenuon could read the polar of the other kernels, which
+  differs in round-off, so the run did not repeat bit for bit. The source does
+  not store a polar when the kernels changed during its solve. The key of the
+  default kernels does not change: the cache files of the default kernels stay
+  valid. A former run with Tenuon stored its polars under this same key. If
+  you ran the 2D solver with Tenuon before this change, clear the cache once:
+  `ventorum.aero.polar_cache.PolarCache().clear()`.
+- Disk cache of the section polars: when an entry cannot be written (a
+  folder that denies new files, a full disk) or when the cache folder cannot
+  be made, the solve now gives a warning after one attempt and returns the
+  polar. Before, the error ended the run. A process gives the warning once for
+  each folder and kind of failure. On Windows the writer took the refused
+  write for a name that exists and tried again, practically without end. The
+  name of the temporary file is now shorter than the name of the entry. Thus a
+  long folder path that can hold the entry can also hold the temporary file.
+  `PolarCache.clear` also removes the temporary files of stopped writes.
+- `load_database` ignores a `README.md` in the folder of the reference cases
+  (upper or lower case). Before, this file stopped the load of all cases.
 - The adjoint gradients of the 3D panel solver on a half mesh give the
   right lateral derivatives where the perturbed production solve needs
   the full mesh: beta in ground effect, and the roll and yaw rates p and

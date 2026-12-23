@@ -41,7 +41,12 @@ lift in ``Cl_data`` [-] and the circulation lift ``2 Gamma / c`` [-] in
 The cache key holds the package version, the solver revision
 (``ventorum.panel2d.SOLVER_REVISION``) and a sha256 fingerprint of the source
 files of the 2D packages (:func:`solver_fingerprint`), so a polar of an
-older solver is never read back.
+older solver is never read back. When the 2D solver uses the optional
+Tenuon kernels, the key also holds the name of this backend and its
+capability key (:func:`ventorum.utils.tenuon.capability_key`, a hash of the
+Tenuon version and of its features). The two kernel sets agree to round-off
+only, and a polar comes back only for the kernels that made it. The source does
+not store a polar when the kernels changed during its solve.
 
 Sources: Drela, M. and Giles, M. B., 1987, Viscous-inviscid analysis of
 transonic and low Reynolds number airfoils, AIAA Journal; Drela, M., 1989,
@@ -79,6 +84,7 @@ from ventorum.aero.xfoil_runner import check_flap
 from ventorum.airfoil import AirfoilShape, airfoil
 from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.panel2d import kernels_tenuon
 from ventorum.panel2d.solver import check_point
 from ventorum.panel2d.viscous import (
     TWO_SOLUTION_NOTE,
@@ -90,6 +96,7 @@ from ventorum.panel2d.viscous import (
     check_chord_ref,
     solve_viscous,
 )
+from ventorum.utils import tenuon
 
 #: Start texts of the notes of :func:`ventorum.panel2d.viscous.row_from_result` that
 #: mark a converged angle whose loads must not be used: a near-wake sawtooth (a
@@ -586,6 +593,20 @@ def _strip_batch(jobs, angles, coupled=False) -> list[_SourcePolar] | None:
     return polars
 
 
+def _one_kernel_set(payload: dict[str, Any], res: Any) -> bool:
+    """Return True when the solve used the kernels of its cache key from start to end.
+
+    Another thread can change the kernel selection during a solve. The polar
+    then has values of two kernel sets and fits no key. The solver reports a
+    solve with a Tenuon kernel in ``details["dispatch"]`` of each angle.
+    """
+    selected = "kernel_backend" in payload
+    if kernels_tenuon.is_enabled() is not selected:
+        return False
+    rows = getattr(res, "details", None) or ()
+    return selected or not any(row.get("dispatch", {}).get("backend") == "tenuon" for row in rows)
+
+
 class Ventorum2DPolarSource:
     """Section polar source that runs the Ventorum-2D panel solver.
 
@@ -944,6 +965,9 @@ class Ventorum2DPolarSource:
                 # The solver fingerprint does not cover the polar source.
                 # An old empty polar must not prevent the retry.
                 payload["flap_continuation"] = True
+            if kernels_tenuon.is_enabled():
+                # The default kernels have no entry, so their old cache files stay valid.
+                payload["kernel_backend"] = {"name": "tenuon", "capability_key": tenuon.capability_key()}
             hit = self._cache.get(payload)
             # An old free-air entry can hold circulation lift in Cl_data.
             if hit is not None and hit.Cl_circulation_data is not None:
@@ -1037,7 +1061,7 @@ class Ventorum2DPolarSource:
             two_solution_rating=_two_solution_ratings(res, keep),
         )
 
-        if sweep.payload is not None and self._cache is not None:
+        if sweep.payload is not None and self._cache is not None and _one_kernel_set(sweep.payload, res):
             self._cache.put(sweep.payload, polar)
 
         return _SourcePolar.wrap(polar, self, unique_req, **inputs)

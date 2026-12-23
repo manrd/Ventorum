@@ -158,6 +158,15 @@ _SAW_TOOTH_PENALTY = 0.40
 #: are independent and their penalties add. A code setting, not calibrated.
 _STRIP_SPIKE_PENALTY = _SAW_TOOTH_PENALTY
 
+#: Cap penalty [-] of a viscous coupling whose section polar table is too short:
+#: tip strips hold an end value and need a correction of 90 deg or more (see
+#: :func:`ventorum.viscous.alpha_correction._refuse_large_correction`). These
+#: strips also get the penalty 0.30 of a held end value (``polar_range``). The
+#: score is thus at most 0.35 and the rating is UNRELIABLE (owner rule). The
+#: value is below :data:`NONCONVERGENCE_PENALTY`: the same state does not get a
+#: better score when the coupling refuses it. A code setting, not calibrated.
+_SHORT_TABLE_PENALTY = 0.35
+
 #: Thresholds of the low-aspect-ratio vortex-lift rule (vortex lattice).
 LOW_AR_SIDE_EDGE_AR = 2.0
 LOW_AR_SIDE_EDGE_ALPHA_DEG = 10.0
@@ -5118,17 +5127,20 @@ def _evaluate_aerodynamic_trust_case(
     strip_spike_strips: Sequence[int] | None = None,
     uses_height: Sequence[bool] | None = None,
     thick_wing: dict | None = None,
+    short_table: bool = False,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation.
 
-    The solvers give three inputs that the public entry does not take. The
+    The solvers give four inputs that the public entry does not take. The
     viscous coupling gives *strip_spike_strips* (the strip indices of a strip
     spike) and *uses_height* (one flag [-] per strip: the section polar or the
     boundary layer is at the height of the strip). The second one selects only
     the text of the ground proximity warning. *thick_wing* is the result of
     :func:`ventorum.core._thick_wing.case` for a thick main wing near the
-    ground (:mod:`ventorum.core._thick_wing` gives the rule).
+    ground (:mod:`ventorum.core._thick_wing` gives the rule). *short_table* is
+    True for a viscous coupling whose held tip strips need a correction of 90 deg
+    or more, because the polar table is too short.
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
@@ -5270,6 +5282,9 @@ def _evaluate_aerodynamic_trust_case(
     elif coverage is not None:
         range_pen = 0.30 * min(1.0, max(coverage["gap_span"], coverage["gap_lift"]))
     penalties["polar_range"] = range_pen
+    if short_table:
+        # Together with the held end values above, this gives UNRELIABLE.
+        penalties["short_polar_table"] = _SHORT_TABLE_PENALTY
 
     # 3b2. Two converged solutions at a closed sharp edge of a section polar -----------------
     # Any strip that reads a flagged interval lowers the rating one band (see the

@@ -367,6 +367,76 @@ The Newton step $\omega J^{-1}(-\mathbf{r})$ has the under-relaxation factor $\o
 
 The Reynolds number of strip $j$ is $Re_j = \rho V_\infty c_j / \mu$, with the density $\rho$ [kg/m^3] and the speed $V_\infty$ [m/s] of the flight condition and the dynamic viscosity $\mu$ = `MU_SL`, the single ISA sea-level constant of the package (`ventorum.aero.parasite`, ISO 2533). The flight condition has no viscosity field.
 
+### Limit of the correction
+
+A small residual does not make a state physical. The correction turns
+the in-plane onset of strip $j$ by $-\delta_j$ to first order. When no
+strip of a planar wing carries lift, the onset normal to each strip is
+zero:
+
+$$V_\infty\left(\sin\alpha-\delta_j\cos\alpha\right)=0,
+\qquad \delta_j=\tan\alpha.$$
+
+At small angles this is the incidence of the strip. A strip thus needs
+a correction of about its own incidence to lose all its lift. The
+iteration can also close the strip equations with a much larger turn.
+Outside its table a polar holds its end value, so a strip can have the
+same target lift at any angle. Inside a table from $-180$ to $180$ deg,
+the same lift occurs at more than one angle.
+
+In the one-variable mode, a final state with
+
+$$\left|\delta_j\right|\ge\frac{\pi}{2}$$
+
+on one or more strips is reported as not converged, except for an
+attached wing with a polar table that is too short (see below). The note
+gives the largest absolute correction, the number of strips at or above
+90 deg and the residual. The rule reads the final state only. It does not
+change the iteration or the loads, and a state below the limit does not
+change. The result follows the
+[policy of a coupling that does not converge](#post-stall-branches-and-honesty):
+no branch search, no start for the next angle of a sweep and no
+gradient. A solution of the branch search above the limit is not a
+branch.
+
+The limit of 90 deg is a code setting, not a value from a source. It is
+also a limit of the linear turn: $\tan\alpha=\pi/2$ at
+$\alpha=57.5$ deg. Above this incidence the rule also refuses a state
+in which the strips only lose their lift, because the first-order turn
+does not describe a strip at these angles.
+
+The `"fixed_lift"` mode uses the same solve, so it has the same limit.
+The `"moment_only"` mode has no correction. The two-variable mode has a
+different rule for a large turn (see its limits below).
+
+**Exception: a polar table that is too short.** Such a turn is not only a
+post-stall problem. The local lift of a wing goes to zero at the tip. When
+the table starts above the angle of the tip strips, these strips must hold
+the end lift of the table, and only a large correction can give it. The
+correction grows when the strips at the tip become narrower. The rule keeps
+such a state when three conditions hold.
+
+- No strip is past a stall. A strip is past a stall when the lift curve of
+  its polar does not rise all the way from the zero-lift angle to the angle
+  of the strip. The slope at the strip is not sufficient, because the lift of
+  a stalled section rises again at higher angles.
+- Every strip above the limit holds an end value of its table.
+- Each surface with a strip above the limit reads inside its table on at
+  least one half of its span. A strip counts with its width, because a mesh
+  can have many narrow strips at the tips. A tail inside its table does not
+  count for the wing. The share of one half is a code setting.
+
+The result keeps `converged`. Its trust rating is UNRELIABLE (the factor
+`short_polar_table` of the [trust score](trust_score.md#rules)), and a note
+names the held strips. The held lift ends in a strong tip vortex, which can
+multiply the induced drag. The induced drag and the total drag of such a
+result are thus not usable. In the vortex lattice and the lifting line, the
+lift of the complete wing changes little when the held part of the span is
+small. In the 3D panel model the lift can change much more, also when the
+corrections stay below 90 deg and the limit does not apply. Give a table that
+contains the angles of all strips. The lift goes to zero at a tip, so the
+table must contain the zero-lift angle of the section.
+
 ## Two-variable decambering
 
 Use `solve_viscous(..., model="vlm", decambering="two_variable")` with at
@@ -539,7 +609,10 @@ nonlinear vortex lift on a swept wing.
 
 Ventorum checks the maximum absolute change of angle on the chord,
 $|\delta_1|+|\delta_2|/2$ [rad]. A turn of at least 90 deg gives a
-trust warning. If a trial leaves the principal range of signed angles
+trust warning. The one-variable mode reports such a state as
+[not converged](#limit-of-the-correction), except for an attached wing with
+a polar table that is too short.
+If a trial leaves the principal range of signed angles
 ($-\pi$ to $\pi$), the solver limits this trial and all later trials of
 this solve to the forward half-plane. On each strip that exceeds 90 deg,
 it scales both modes by the same factor to reach 90 deg. This numerical
@@ -1080,6 +1153,10 @@ residual. The result has the following data.
 - one `RuntimeWarning` and a note in `details["notes"]` that give the iteration count, the largest strip residual and the tolerance;
 - the trust penalty of a solver that did not converge (`evaluate_aerodynamic_trust` with `converged=False`), with its warning in the trust report;
 - no branch search and no branch verdict.
+
+A one-variable state that the [limit of the correction](#limit-of-the-correction)
+refuses has the same data. Its residual is below the tolerance, and its
+warning and note also give the largest correction and the number of strips.
 
 The thick-surface coupling first tries the stalled and the attached starts within the remaining iterations when a strip of the last iterate is post-stall; if one of them converges, it is the result. In a sweep, a condition that did not converge does not give the start of the next condition. This is the policy of all V1 couplings (vortex lattice, lifting line and thick surface): use such a result only with its warning.
 

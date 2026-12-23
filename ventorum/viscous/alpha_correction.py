@@ -278,6 +278,19 @@ _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 #: source; no measurement in the code or its tests supports the value.
 STALL_START_MARGIN_DEG = 5.0
 
+#: Smallest absolute correction [rad] on a strip that the one-variable mode
+#: refuses (90 deg). A strip needs a correction of about its own incidence to
+#: lose all its lift, so a state with a larger turn closes the strip equations
+#: without a physical meaning. An attached wing with a polar table that is too
+#: short keeps its result (see :func:`_refuse_large_correction`). A code limit,
+#: not from a source. The turn of the two-variable mode has the same limit value.
+_CORRECTION_LIMIT = 0.5 * np.pi
+
+#: Smallest part of the span [-] of a surface that must read inside its polar
+#: table for the short-table exception of the correction limit. A code limit, not
+#: from a source: with more held strips the table does not describe the surface.
+_SHORT_TABLE_INSIDE = 0.5
+
 #: Hinge height of a control surface for a polar source, as a fraction of
 #: the local thickness [-] (ControlSurface has no hinge height).
 SOURCE_Y_HINGE = 0.5
@@ -1990,11 +2003,24 @@ def _not_converged_note(sol: dict, max_iter: int, tol: float) -> str:
     """Return the warning text of a coupling that did not converge."""
     coefficient = "Cl or Cm" if "delta2" in sol else "Cl"
     history = sol.get("primary_residual_history", sol["hist"])
+    iterations = sol.get("total_iterations", sol.get("primary_iterations", len(sol["hist"]) - 1))
     diagnostic = (" The first in-table saw-tooth root is shown for diagnosis only."
                   if "primary_residual_history" in sol else "")
+    large = sol.get("large_correction")
+    if large is not None:
+        turn = (f"{large['strips']} of {large['of']} strips have a correction of 90 deg or more "
+                f"(largest {np.degrees(large['largest']):.1f} deg). "
+                "A strip needs a correction of about its own incidence to lose all its lift.")
+        if large["closed"]:
+            return (
+                f"The alpha-correction coupling did not converge to a usable state. {turn} "
+                f"The largest strip {coefficient} residual is below the tolerance after {iterations} iterations "
+                f"({history[-1]:.2e}, tolerance {tol:.1e}). "
+                "The result is not reliable; no branch search was run."
+            )
+        diagnostic += " " + turn
     return (
-        f"The alpha-correction coupling did not converge in "
-        f"{sol.get('total_iterations', sol.get('primary_iterations', len(sol['hist']) - 1))} iterations "
+        f"The alpha-correction coupling did not converge in {iterations} iterations "
         f"(largest strip {coefficient} residual {history[-1]:.2e}, tolerance {tol:.1e}). "
         "The result is not reliable; no branch search was run." + diagnostic
     )
@@ -2853,6 +2879,126 @@ def _chord_position(
     return np.sum((points - le[s]) * lattice.chord_dir[s], axis=1) / chord[s]
 
 
+def _past_lift_peak(polars: Sequence[Any], alpha_v: np.ndarray, m: np.ndarray, alpha0: np.ndarray,
+                    circulation: np.ndarray | None = None) -> np.ndarray:
+    """Return True on each strip whose lift curve does not rise all the way to the angle of the strip.
+
+    The curve runs from the zero-lift angle of the polar to the angle of the
+    strip. The slope at the strip alone does not show a stall, because the
+    lift of a stalled section rises again (a flat plate: up to 45 deg). The
+    interpolation is monotone between two table points, so the points decide.
+    A strip that holds an end value is past a stall when the curve up to this
+    end is past one.
+
+    Parameters
+    ----------
+    polars : sequence
+        Polar of each solved strip.
+    alpha_v : np.ndarray
+        Section angle of each strip [rad].
+    m : np.ndarray
+        Section lift slope of each strip at ``alpha_v`` [1/rad]. It decides
+        for a polar without a table.
+    alpha0 : np.ndarray
+        Zero-lift angle of the wing section of each strip [rad]. The zero
+        lift of the polar next to it starts the curve. A table with reverse
+        flow has more than one zero.
+    circulation : np.ndarray or None
+        True on a strip that reads the circulation lift of its polar.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask of the strips.
+    """
+    past = np.asarray(m, dtype=float) <= 0.0
+    for j, polar in enumerate(polars):
+        table = _polar_lift_table(polar, bool(circulation[j]) if circulation is not None else False)
+        if table is None:
+            continue
+        alpha, cl = table
+        zero = float(alpha0[j])
+        # Start at the zero lift of the polar next to the section angle, or at the table end on that side.
+        if np.interp(zero, alpha, cl) > 0.0:
+            points = np.flatnonzero((alpha < zero) & (cl <= 0.0))
+            start = alpha[points[-1]] if points.size else alpha[0]
+        else:
+            points = np.flatnonzero((alpha > zero) & (cl >= 0.0))
+            start = alpha[points[0]] if points.size else alpha[-1]
+        low, high = sorted((float(start), float(alpha_v[j])))
+        first = max(int(np.searchsorted(alpha, low, side="right")) - 1, 0)
+        last = int(np.searchsorted(alpha, high, side="left"))
+        past[j] = bool(np.any(np.diff(cl[first:last + 1]) <= 0.0))
+    return past
+
+
+def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarray, outside: np.ndarray,
+                             width: np.ndarray, surfaces: Sequence[slice]) -> bool:
+    """Report a one-variable state with a correction of 90 deg or more as not converged.
+
+    The Newton solve can close the strip equations with a turn that has no
+    physical meaning. The rule reads the final state only: the iteration and
+    the loads do not change.
+
+    Exception: an attached wing with a polar table that is too short. The tip
+    strips then hold the end value of the table, and only a large correction
+    gives that lift where the lift of the wing goes to zero. The rule keeps
+    such a state when no strip is past a stall, every strip above the limit
+    holds an end value, and each surface with a strip above the limit reads
+    inside its table on at least ``_SHORT_TABLE_INSIDE`` of its span. A strip
+    counts with its width, because a mesh can have many narrow strips at the
+    tips. A surface inside its table does not count for another surface. The
+    trust score rates a kept state UNRELIABLE: its induced drag and its total
+    drag are not usable.
+
+    Parameters
+    ----------
+    sol : dict
+        The final state of a solve (changed in place). A refused state gets
+        ``converged`` False and ``large_correction``: the largest absolute
+        correction [rad], the number of refused strips, the number of all
+        strips and True when the strip equations were closed. A kept state
+        of the exception gets ``short_table`` with the first three values.
+    delta : np.ndarray
+        The corrections [rad] of all strips of the lattice.
+    past_stall : np.ndarray
+        The mask of :func:`_past_lift_peak` for all strips.
+    outside : np.ndarray
+        The outside-table mask of :func:`_strip_stall_state` for all strips.
+    width : np.ndarray
+        The width [m] of all strips.
+    surfaces : sequence of slice
+        The strips of each surface.
+
+    Returns
+    -------
+    bool
+        True when the rule refuses the state.
+    """
+    size = np.abs(delta)
+    over = size >= _CORRECTION_LIMIT
+    if not np.any(over):
+        return False
+    found = {"largest": float(np.max(size[over])), "strips": int(np.count_nonzero(over)), "of": len(size)}
+    # The margin keeps a span share of exactly one half when the sums have round-off.
+    described = all(np.average(~outside[s], weights=width[s]) >= _SHORT_TABLE_INSIDE - 1e-12
+                    for s in surfaces if np.any(over[s]))
+    if sol["converged"] and not np.any(past_stall) and np.all(outside[over]) and described:
+        sol["short_table"] = found
+        return False
+    sol["large_correction"] = {**found, "closed": bool(sol["converged"])}
+    sol["converged"] = False
+    return True
+
+
+def _short_table_note(found: dict) -> str:
+    """Return the note of a state that :func:`_refuse_large_correction` keeps (*found* is its ``short_table``)."""
+    return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain their "
+            f"angle and need a correction of 90 deg or more (largest {np.degrees(found['largest']):.1f} deg). Their local "
+            "loads are not physical. The induced drag and the total drag of this result are not usable, and its lift is "
+            "approximate. Extend the polar table past the zero-lift angle, so that it contains the angles of all strips.")
+
+
 def _decambering_turn(delta: np.ndarray) -> np.ndarray:
     """Return the largest absolute turn [rad] on each strip.
 
@@ -3287,14 +3433,26 @@ def _solve_condition(
         _keep_loads_geometry(loads_lattice, shared_geometry)
         return out
 
+    def refused(sol: dict) -> bool:
+        # The limit of the one-variable mode applies to a final state only.
+        if two_variable or not np.any(np.abs(sol["delta"]) >= _CORRECTION_LIMIT):
+            return False
+        _, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
+        past = _past_lift_peak(polars, sol["alpha_v"], sol["m"], alpha0, use_circ)
+        return _refuse_large_correction(sol, full(sol["delta"]), full(past, dtype=bool), full(outside, dtype=bool),
+                                        lattice.width, [s.strips for s in lattice.surfaces])
+
     if model == "llt" and not primary["converged"]:
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
                                previous, neighbour, strips, lattice, loads_of, full, condition.alpha)
+    refused(primary)
     gap_note = resolver.gap_note(primary["alpha_v"])
     primary_loads = primary.pop("recovery_loads", None) or loads_of(primary)
     branches: list[tuple[dict, Any]] = []
     if "alternative" in primary:
-        branches.append(primary.pop("alternative"))
+        alternative = primary.pop("alternative")
+        if primary["converged"] and not refused(alternative[0]):
+            branches.append(alternative)
     post_stall, _ = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)
     post_stall = primary.get("restart_post", post_stall)
     if primary["converged"] and np.any(post_stall):
@@ -3320,7 +3478,7 @@ def _solve_condition(
             if np.allclose(seed, primary["delta"], atol=1e-9):
                 continue
             other = newton(seed)
-            if not other["converged"]:
+            if not other["converged"] or refused(other):
                 continue
             other_loads = loads_of(other)
             cls = [primary_loads[0].totals.CL] + [b_l[0].totals.CL for _, b_l in branches]
@@ -3345,6 +3503,8 @@ def _solve_condition(
             res_notes.append(branch_note)
         if extended:
             res_notes.append(extension_note(extended))
+        if "short_table" in sol:
+            res_notes.append(_short_table_note(sol["short_table"]))
         if two_variable and (sol["large_turn"] or sol["forward_only"]):
             reason = ("A trial turn exceeded 180 deg. Further trials use a 90 deg limit. "
                       if sol["forward_only"] else "The onset turn reached or exceeded 90 deg. ")
@@ -3451,9 +3611,11 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
-        # The public trust entry does not take these three inputs. The height flags
+        # The public trust entry does not take these four inputs. The height flags
         # change only the text of the ground proximity warning.
         private_inputs = {}
+        if "short_table" in sol:
+            private_inputs["short_table"] = True
         if spike_strips:
             private_inputs["strip_spike_strips"] = spike_strips
         if np.any(uses_height):
@@ -4003,7 +4165,14 @@ def solve_viscous(
         Forced upper and lower transition positions x/c [-] for V2.
         A value of 1 leaves transition free on that side.
     decambering : {"one_variable", "two_variable", "moment_only", "fixed_lift"}
-        By default, match strip lift only. With ``"two_variable"``, also
+        By default, match strip lift only. A solution with a correction
+        of 90 deg or more on a strip has ``converged`` False: such a turn
+        is not physical. The note of the result gives the largest
+        correction and the number of strips. An attached wing whose tip
+        strips read outside a table that is too short keeps ``converged``
+        with the rating UNRELIABLE. Its induced drag and its total drag
+        are not usable. A note says to extend the table.
+        With ``"two_variable"``, also
         match the polar quarter-chord moment on the equivalent 2D
         section at the strip lift. The wing keeps its 3D moment.
         Supply section Cm data and use ``model="vlm"`` with at least
@@ -4014,7 +4183,8 @@ def solve_viscous(
         With ``"moment_only"`` and ``model="panel3d"``, keep the inviscid
         pressure solution. Apply only the quarter-chord moment increment
         at the inviscid effective angle [rad]. Skip the lift iteration
-        and the profile drag force. The Newton settings do not apply.
+        and the profile drag force. The Newton settings and the 90 deg
+        limit of the default mode do not apply.
         This is a published post-process that keeps the lift, not a
         better pitch prediction: no improvement against reference data
         is shown yet. A polar moment of zero counts as measured data, so
@@ -4024,7 +4194,8 @@ def solve_viscous(
         default one-variable coupling, including profile drag. Read
         the quarter-chord moment at the solved strip lift (Sivells
         and Neely 1947). Replace only the equivalent static 2D
-        couple. Use attached flow. The Newton settings apply.
+        couple. Use attached flow. The Newton settings and the 90 deg
+        limit of the default mode apply.
     max_iter : int
         Largest number of primary Newton iterations per condition in V1.
         Each of the two lifting-line restart methods has the same separate
@@ -4138,6 +4309,9 @@ def solve_viscous(
     -----
     A sweep runs from the angle nearest to zero upward and from there
     downward. A primary solve uses the last converged primary corrections.
+    A state that the coupling refuses for a correction of 90 deg or more is
+    not converged, so it is not a start, a branch or the top of a hysteresis
+    pass. An attached wing with a table that is too short is not refused.
     After a post-stall failure the lifting line first tries Newton
     from the polar crossings nearest zero lift. If necessary, it then
     uses stall tags to select a target crossing at each step (Wu,
@@ -5180,6 +5354,18 @@ class _PanelCoupling:
             residual = float(np.max(np.abs(primary["jump"])))
             if not residual < 1e-8:
                 return solver._pressure_refusal(condition, used, residual)
+
+        def refused(sol: dict) -> bool:
+            # The correction limit applies to a final state only.
+            delta = sol["x"][:ns]
+            if not np.any(np.abs(delta) >= _CORRECTION_LIMIT):
+                return False
+            _, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"])
+            past = _past_lift_peak(polars, sol["alpha_v"], sol["m"], zero)
+            return _refuse_large_correction(sol, self.full(delta), self.full(past), self.full(outside),
+                                            self.width, [s.strips for s in self.lattice.surfaces])
+
+        refused(primary)
         primary["panel"] = panel_result(primary)
         branches = []
         branch_runs = 0
@@ -5192,7 +5378,7 @@ class _PanelCoupling:
                     seed = branch_seed(primary, sign)
                     branch_runs += 1
                     other = newton(seed)
-                    if other["converged"]:
+                    if other["converged"] and not refused(other):
                         other["panel"] = panel_result(other)
                         if all(abs(other["panel"].CL - s["panel"].CL) > BRANCH_CL_DIFFERENCE
                                for s in [primary, *branches]):
@@ -5420,6 +5606,8 @@ class _PanelCoupling:
                 res.details["notes"].append(state["two_note"])
             if state["extended"]:
                 res.details["notes"].append(extension_note(state["extended"]))
+            if "short_table" in state:
+                res.details["notes"].append(_short_table_note(state["short_table"]))
             res.details.update(
                 delta=self.full(state["x"][:len(self.maps)]), alpha_eff=av,
                 alpha0_section=self.full(zero), lift_slope_section=self.full(slope),
@@ -5462,8 +5650,10 @@ class _PanelCoupling:
                                              "hard_lift": coverage.get("two_lift", 0.0),
                                              "flagged_reads": int(two_flags.sum()),
                                              "note": state["two_note"]}
-            # The public trust entry does not take these two inputs.
+            # The public trust entry does not take these three inputs.
             private_inputs = {}
+            if "short_table" in state:
+                private_inputs["short_table"] = True
             if np.any(uses_height):
                 private_inputs["uses_height"] = uses_height
             if thick_wing is not None:
