@@ -32,6 +32,19 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 | tapered 0.5, AR 8 | 0.0051525 / 0.0049087 / 0.0047972 / 0.0047510 | 1.13, 1.27 |
 <!-- span-convergence:end -->
 
+<!-- joint-widths:start -->
+| spacing of the middle part | strips on each part | width ratio at the joint | $C_L$, lattice | $C_{Di}/C_L^2$, lattice | $C_L$, lifting line |
+| --- | --- | --- | --- | --- | --- |
+| `auto` | 8 | 10.2 | -1.93 % | -5.96 % | -2.57 % |
+| `auto` | 16 | 20.4 | -3.83 % | -19.42 % | -4.12 % |
+| `auto` | 32 | 40.7 | -4.68 % | -18.77 % | -5.01 % |
+| `auto` | 80 | 101.9 | -4.29 % | -12.99 % | -4.59 % |
+| `uniform` | 8 | 1.6 | -0.21 % | +0.54 % | -0.24 % |
+| `uniform` | 16 | 1.6 | -0.11 % | +0.26 % | -0.13 % |
+| `uniform` | 32 | 1.6 | -0.06 % | +0.13 % | -0.07 % |
+| `uniform` | 80 | 1.6 | -0.03 % | +0.05 % | -0.03 % |
+<!-- joint-widths:end -->
+
 <!-- panel2d-reynolds:start -->
 | Chord Re | Section | Converged | Cl | Cd | Cm |
 | ---: | --- | --- | ---: | ---: | ---: |

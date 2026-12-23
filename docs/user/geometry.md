@@ -12,7 +12,7 @@ A geometry has three levels.
 
 - A symmetric surface (`is_symmetric=True`, the default) is mirrored about the plane y = 0. Its root must be on that plane.
 - For a surface off that plane, for example twin fins, set `is_symmetric=False` and add `surf.mirrored()` as the left copy. Camber and twist are mirrored too.
-- Surfaces that share an edge (two halves of a V-tail, a wing in two parts, a wing and its winglet) act as one vortex sheet.
+- Surfaces that share an edge (two halves of a V-tail, a wing in two parts, a wing and its winglet) act as one vortex sheet. Make the strips on both sides of the edge about equally wide. The automatic spacing does not do this: it makes narrow strips at each tip, also at a tip that joins another surface. The lift can then be several percent too low. Set `spacing="uniform"` on the surface that ends at the joint, and set `n_panels` of each surface in proportion to its span. A mesh warning tells you when the two widths differ by more than a factor of 4. See [Strip widths at a joint](../theory/vortex_lattice.md#strip-widths-at-a-joint).
 
 For a symmetric surface, or a mirror pair that starts at y = 0, the
 lattice applies twist and incidence about the y axis at the root. The

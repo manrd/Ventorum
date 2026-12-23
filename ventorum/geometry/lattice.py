@@ -771,6 +771,17 @@ JOIN_MIN_OVERLAP = 0.5              # least overlap, as a fraction of the shorte
 NEAR_MISS_MAX_ANGLE_DEG = 10.0      # edges closer to parallel than this can be a near miss
 NEAR_MISS_MAX_GAP_CHORDS = 2.0      # largest gap that is a near miss, in local chords
 
+#: Largest ratio of the strip widths of two surfaces at their common edge [-]
+#: without a mesh warning. The legs of the two strips lie on each other there,
+#: but each leg has the core radius of its own strip
+#: (:data:`CORE_RADIUS_FRACTION`), so their equal and opposite velocities do
+#: not cancel at the control points of the narrow strips. The width step also
+#: makes the lattice first-order accurate. This is a Ventorum mesh setting
+#: with no published source: the measured errors of CL and CDi stay below 2 %
+#: up to this ratio. M. Drela and H. Youngren (AVL User Primer) recommend
+#: smooth changes of the strip width.
+JOINT_WIDTH_RATIO_MAX = 4.0
+
 
 def _edge_strip_widths(surf: SurfaceSlice) -> np.ndarray:
     """Return the width of the narrowest strip at each edge of *surf* [m].
@@ -1018,9 +1029,10 @@ def mark_joined_edges(surfaces: list[SurfaceSlice]) -> None:
     _mark_joins(surfaces)
 
 
-def _mark_joins(surfaces: list[SurfaceSlice], *, mark: bool = True) -> tuple[list, dict]:
-    """Return joined end pairs and edge-to-surface partners. Keep flags on a rigid copy."""
+def _mark_joins(surfaces: list[SurfaceSlice], *, mark: bool = True) -> tuple[list, dict, list]:
+    """Return joined end pairs, edge-to-surface partners and all joined pairs. Keep flags on a rigid copy."""
     ends = []
+    pairs = []
     partners: dict[tuple[int, int], set[int]] = {}
     if mark:
         for sf in surfaces:
@@ -1035,9 +1047,38 @@ def _mark_joins(surfaces: list[SurfaceSlice], *, mark: bool = True) -> tuple[lis
                         surfaces[j].edge_joined[ej] = True
                     partners.setdefault((i, ei), set()).add(j)
                     partners.setdefault((j, ej), set()).add(i)
+                    pairs.append(((i, ei), (j, ej)))
                     if ei in (0, len(surfaces[i].edge_le) - 1) and ej in (0, len(surfaces[j].edge_le) - 1):
                         ends.append(((i, ei), (j, ej)))
-    return ends, partners
+    return ends, partners, pairs
+
+
+def _joint_width_note(surfaces: list[SurfaceSlice], width: np.ndarray, pairs: list) -> str | None:
+    """Return the mesh warning of the joint with the largest step of the strip width [m], or None.
+
+    *pairs* are the joined edges of :func:`_mark_joins`. An interior edge
+    has two strips: use the narrower one. The limit of the ratio [-] is
+    :data:`JOINT_WIDTH_RATIO_MAX`.
+    """
+    worst, ends = JOINT_WIDTH_RATIO_MAX, None
+    for pair in pairs:
+        found = []
+        for i, e in pair:
+            sl = surfaces[i].strips
+            found.append((float(np.min(width[sl][max(e - 1, 0):e + 1])), surfaces[i].name))
+        found.sort()
+        if found[1][0] > worst * found[0][0]:
+            worst, ends = found[1][0] / found[0][0], found
+    if ends is None:
+        return None
+    (w0, narrow), (w1, wide) = ends
+    return (
+        f"Strip widths at a joint: at the common edge of surfaces '{narrow}' and '{wide}' the strips are "
+        f"{w0:.3g} m and {w1:.3g} m wide, a factor of {worst:.3g} (limit {JOINT_WIDTH_RATIO_MAX:g}). The lift "
+        "can be several percent too low, and the induced drag can be wrong by more than 10 %. More panels with "
+        "the same spacing do not remove the error. Set spacing and n_panels of these surfaces so that the "
+        "strips at the joint have about the same width."
+    )
 
 
 def _interior_leg_weight(ops, le, te, edge, end, widths=None):
@@ -1118,7 +1159,7 @@ def _restore_joint_legs(lattice: VortexLattice) -> None:
     """Rebuild joined leg rules on a rigid copy with the original strip widths [m]."""
     from ventorum.aero.loads import leg_force_rules
 
-    ends, partners = _mark_joins(lattice.surfaces, mark=False)
+    ends, partners, _ = _mark_joins(lattice.surfaces, mark=False)
     if not ends:
         return
     if "leg_force_rules" not in lattice.geom_cache:
@@ -4097,8 +4138,12 @@ def _build_lattice(
         # Bound points and control points before the flap turn (the linear
         # 2D section model of the viscous coupling uses them).
         lattice.geom_cache["flap_points_clean"] = (undeflected[0], undeflected[1], undeflected[4])
-    joined_ends, join_partners = _mark_joins(surfaces)
+    joined_ends, join_partners, joined_pairs = _mark_joins(surfaces)
     check_overlaps(lattice)
+    note = _joint_width_note(surfaces, width, joined_pairs)
+    if note is not None:
+        mesh_warnings.append(note)
+        warnings.warn(note, RuntimeWarning, stacklevel=2)
     if collocation == "vlm":
         # The leg-force rules depend only on the mesh; their warnings join the
         # notes of every result of this lattice.

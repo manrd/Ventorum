@@ -22,6 +22,30 @@ Over the whole span of a symmetric wing, `half-cosine` is the cosine distributio
 
 A section where the planform has a kink or the airfoil changes gets priority for a strip edge. This applies to surfaces with 3 to 6 sections and at most a third as many breaks as panels (at least one break is always allowed). Move the nearest free edge only if both adjacent strips retain at least a quarter of their widths. Then apply the same rule to each control limit, also on surfaces with more sections. These limits are Ventorum settings. Without a chordwise control, the two strips next to a moved edge use the mean of their edges for the control station.
 
+### Strip widths at a joint
+
+Two surfaces can share an edge: two parts of a wing, a wing and its winglet, or a fin and the tail on its tip. Each surface has its own spacing. The `auto` rule makes narrow strips at each tip, also where another surface starts at that tip. Let two parts have the same span, `half-cosine` spacing and $n$ strips. At the joint the first strip of the outer part is then about $4n/\pi$ times wider than the last strip of the inner part.
+
+This step of the width gives two errors.
+
+1. The two legs at the joint lie on each other. Each leg has the [core radius](vortex_kernels.md#core-model) of its own strip. Let the narrow strip have the width $w_1$ [m] and the wide strip the width $w_2$ [m]. The core of the wide strip is $f_c w_2$, with $f_c$ = `CORE_RADIUS_FRACTION`, when the strip is narrower than its panels are long. Let $d$ [m] be the distance from the joint to the control point of the narrow strip. With `half-cosine` spacing it is about $w_1/4$. There the velocity of the wide leg loses the fraction
+
+   $$
+   \frac{1}{1+\left(\dfrac{d}{f_c w_2}\right)^2} .
+   $$
+
+   The velocity of the narrow leg keeps almost its full value. With equal circulation the two velocities must cancel. The rest is a false wash that is proportional to the full circulation of the strip, and not to its step. It becomes larger when the ratio $w_2/w_1$ increases, so more strips with the same spacing do not remove it. In the Trefftz plane of the vortex lattice the two ends share [one core](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane), so there is no such error there, but the drag uses the circulation of the near field. The numerical lifting line keeps the core of each strip also in the Trefftz plane.
+2. With a smooth change of the strip width, the control stations above make the error of the lattice fall faster than the strip width (R. M. James 1972 explains the reason). A step of the width at the joint makes the error first order in the width. M. Drela and H. Youngren recommend smooth changes of the strip width in the [AVL User Primer](https://web.mit.edu/drela/Public/web/avl/avl_doc.txt).
+
+The table gives the error of a rectangular wing of aspect ratio 6 in three parts, at an angle of attack of 4 deg. The reference is the same wing as one surface with 160 strips on each side. The parts meet at half of the semi-span. The lattice has 4 chordwise panels. The outer parts have the `auto` spacing. The script `validation/document_numbers.py` writes the table.
+
+:::{include} ../_measured.inc
+:start-after: <!-- joint-widths:start -->
+:end-before: <!-- joint-widths:end -->
+:::
+
+With the `auto` spacing on all parts, the induced drag at equal lift is below that of the elliptic wing, which is not possible for a planar wing. The lattice gives a mesh warning, which is also a note of the trust score without a penalty, when the ratio of the two widths at a joint is above `ventorum.geometry.lattice.JOINT_WIDTH_RATIO_MAX` (4). This limit is a Ventorum setting with no published source. To remove the error, set the spacing and the strip count of each surface so that the two widths are about equal. For two parts of a wing, use `uniform` spacing on the part that ends at the joint, and strip counts in proportion to the spans. A wing in one surface with a section at each break needs no such settings.
+
 ### Trailing-edge nodes
 
 The VLM identifies the physical wake nodes before it projects the
@@ -974,7 +998,7 @@ C_{n,\mathrm{drag}}-C_{n,T}
 - Compressibility: with `FlightCondition.mach` set, the vortex lattice applies the Prandtl-Glauert rule in the form of Goethert in free air, on the CPU and on the GPU (see [Compressibility correction](compressibility.md)). Ground effect refuses `mach > 0`. Above the Mach number `ventorum.core.constants.MACH_LIMIT_INCOMPRESSIBLE` (0.3) the case is outside the envelope and the compressibility penalty applies. The solver refuses a Mach number of 0.7 or more.
 - Two surfaces that overlap are refused (`check_overlaps`): two control points of different surfaces are closer than the smaller of 1e-3 times the smaller local chord and 0.25 times the smaller local strip width of the two strips.
 - In ground effect, panels longer than the gap get a trust penalty.
-- **Winglet junctions.** At a joined edge of two surfaces with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` (30 deg), for example a wing with 90 deg winglets, the near-field loads converge slowly with the spanwise panel count. In a mesh study with the automatic spacing, which clusters the strips at the joined tip, CL was not monotone with the panel count and the sideslip rolling moment Cl drifted. Without the force on the chordwise legs at the junction the loads converged, so the cause is the leg force at the fold. The angle alone gives a trust note with no penalty. Above this angle the joint approximation for different mean lines is unverified. It limits the rating to MODERATE. Compare two spanwise panel counts, or uniform spacing, before you use the lateral values of such a geometry.
+- **Winglet junctions.** At a joined edge of two surfaces with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` (30 deg), for example a wing with 90 deg winglets, the near-field loads converge slowly with the spanwise panel count. In a mesh study with the automatic spacing, which clusters the strips at the joined tip, CL was not monotone with the panel count and the sideslip rolling moment Cl drifted. Without the force on the chordwise legs at the junction the loads converged, so the cause is the leg force at the fold. The angle alone gives a trust note with no penalty. Above this angle the joint approximation for different mean lines is unverified. It limits the rating to MODERATE. The step of the strip width at the joint adds an error of its own (see [Strip widths at a joint](#strip-widths-at-a-joint)). Compare two spanwise panel counts, or uniform spacing, before you use the lateral values of such a geometry.
 - **Root dihedral.** On a flat wing with root dihedral, the near-field CL increases by about the same step at each doubling of the spanwise panel count: about $10^{-4}$ at 10 deg dihedral. The cause is the force on the bound vortex at the root apex, not the leg forces. The Trefftz-plane induced drag is converged. The numerical lifting line has the same behaviour. A root fold above `ventorum.core.trust.DIHEDRAL_BREAK_NOTE_DEG` (5 deg, that is 2.5 deg of dihedral) gives a trust note (no penalty).
 
 ## Implementation

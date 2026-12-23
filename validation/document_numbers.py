@@ -197,6 +197,47 @@ def _tip_lift() -> str:
     )
 
 
+def _wing_parts(spacing: str | None, count: int, solver: str) -> tuple:
+    """Return CL [-], CDi over CL squared [-] and the lattice of a rectangular wing.
+
+    The wing has the chord 1 m and the semi-span 3 m. It is one surface when
+    *spacing* is None. Otherwise it has three parts that meet at half of the
+    semi-span, with *count* strips on each part of one side. *spacing* is the
+    spacing of the middle part, and the outer parts use the automatic spacing.
+    """
+    def part(name: str, semi_span: float, **options) -> vt.LiftingSurface:
+        return vt.LiftingSurface(name=name, semi_span=semi_span, **options,
+                                 sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+
+    if spacing is None:
+        surfaces = [part("wing", 3.0)]
+    else:
+        outer = part("outer", 1.5, position=np.array([0.0, 1.5, 0.0]), is_symmetric=False)
+        surfaces = [part("middle", 1.5, spacing=spacing), outer, outer.mirrored()]
+    aircraft = vt.Aircraft(surfaces=surfaces, S_ref=6.0, b_ref=6.0, c_ref=1.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = vt.analyze(aircraft, vt.FlightCondition(alpha=math.radians(4.0)),
+                            vt.SolverSettings(solver_type=solver, n_panels=count, n_chord=4))
+    totals = result.totals
+    return totals.CL, totals.CDi / totals.CL**2, result.details["lattice"]
+
+
+def _joint_widths() -> str:
+    """Compare a wing in three parts with the same wing as one surface [%]."""
+    lattice, line = _wing_parts(None, 160, "vlm"), _wing_parts(None, 160, "linear")
+    rows = ["| spacing of the middle part | strips on each part | width ratio at the joint | $C_L$, lattice "
+            "| $C_{Di}/C_L^2$, lattice | $C_L$, lifting line |", "| --- | --- | --- | --- | --- | --- |"]
+    for spacing in ("auto", "uniform"):
+        for count in (8, 16, 32, 80):
+            lift, drag, mesh = _wing_parts(spacing, count, "vlm")
+            middle, outer = (mesh.width[surface.strips] for surface in mesh.surfaces[:2])
+            values = [lift / lattice[0], drag / lattice[1], _wing_parts(spacing, count, "linear")[0] / line[0]]
+            rows.append(f"| `{spacing}` | {count} | {outer[0] / middle[-1]:.1f} | "
+                        + " | ".join(f"{100.0 * (value - 1.0):+.2f} %" for value in values) + " |")
+    return "\n".join(rows)
+
+
 def _yaw_wing() -> vt.Aircraft:
     """Return the NACA 0012 wing of span 8 m for the yaw and speed checks."""
     wing = vt.LiftingSurface(semi_span=4.0, sections=[
@@ -826,6 +867,7 @@ def measurements() -> dict[str, str]:
         "row-speed": _row_speed(),
         "yaw-damping": _yaw_damping(),
         "span-convergence": _span_convergence(),
+        "joint-widths": _joint_widths(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),
