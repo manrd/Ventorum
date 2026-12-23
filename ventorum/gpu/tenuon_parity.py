@@ -721,24 +721,54 @@ def parity_record(report: dict) -> dict:
     }
 
 
-def record_from_parity_file() -> dict | None:
+def _store_entry(record: dict) -> dict:
+    """Return the entry of the parity *record* for :mod:`ventorum.utils.tenuon_parity_store`."""
+    from ventorum.utils import tenuon_parity_store as store
+
+    return {
+        "version": record.get("version"),
+        "capability_key": store.capability_key(record.get("capabilities")),
+        "fingerprint": store.machine_fingerprint(),
+        "gpu": record.get("gpu"),
+        "ventorum_version": record.get("ventorum_version"),
+        "check_suite": record.get("check_suite"),
+        "record": record,
+    }
+
+
+def remember_tenuon_parity(record: dict) -> None:
+    """Keep the parity *record* of a new check in the memory of this process, without a write.
+
+    A record in memory is newer than the profile that the process loaded, so
+    it is the one that applies. The tuner calls this after its own check: it
+    saves the record later, with the new profile.
+    """
+    from ventorum.utils import tenuon_parity_store as store
+
+    store.remember_entry("gpu", _store_entry(record))
+
+
+def record_from_parity_file(memory_only: bool = False) -> dict | None:
     """Return the stored GPU parity record from memory or ``tenuon_parity.json``, or None.
 
     The entry must match the Tenuon version, the capability key, the machine
     fingerprint, the GPU name, the Ventorum version and the check-suite
     version (:data:`CHECK_SUITE_VERSION`) of this process. A missing, stale
-    or unreadable file gives None.
+    or unreadable file gives None. With *memory_only* the file does not
+    count: the result is the record of the last check of this process, or None.
     """
     from ventorum.gpu import tenuon_support
     from ventorum.utils import tenuon_parity_store as store
 
+    if memory_only and not store.in_memory("gpu"):
+        return None
     capabilities = tenuon_support.tenuon_capabilities()
     if capabilities is None:
         return None
     meta = tenuon_support.tenuon_metadata()
     cap_key = store.capability_key(capabilities)
     return store.load_entry("gpu", meta.get("version"), cap_key, check_suite=CHECK_SUITE_VERSION,
-                            gpu=meta.get("gpu"))
+                            gpu=meta.get("gpu"), memory_only=memory_only)
 
 
 def record_tenuon_parity(report: dict) -> dict:
@@ -748,25 +778,18 @@ def record_tenuon_parity(report: dict) -> dict:
     (schema 4 and later) and the other keys of the profile stay. Without an
     active profile, the record goes to ``tenuon_parity.json`` in the
     configuration folder and no machine profile is created. In both cases the
-    record also stays in the memory of this process, so a write that fails
-    does not lose it. The record holds the parity result, the version, the
-    GPU name, the capability set, the Ventorum version, the check-suite
-    version, the tolerances, the worst errors, the family results, the errors
-    and the run time.
+    record also stays in the memory of this process, where it applies before
+    the record of the profile: a write that fails does not lose it, and an
+    older record that stays on the disk does not hide it. The record holds
+    the parity result, the version, the GPU name, the capability set, the
+    Ventorum version, the check-suite version, the tolerances, the worst
+    errors, the family results, the errors and the run time.
     """
     from ventorum.hardware import profile as prof
     from ventorum.utils import tenuon_parity_store as store
 
     record = parity_record(report)
-    entry = {
-        "version": record.get("version"),
-        "capability_key": store.capability_key(record.get("capabilities")),
-        "fingerprint": store.machine_fingerprint(),
-        "gpu": record.get("gpu"),
-        "ventorum_version": record.get("ventorum_version"),
-        "check_suite": record.get("check_suite"),
-        "record": record,
-    }
+    entry = _store_entry(record)
     if prof.active_profile() is None:
         store.save_entry("gpu", entry)
         return record
@@ -787,7 +810,7 @@ def record_tenuon_parity(report: dict) -> dict:
     except OSError as exc:
         store.warn_write_failed(prof.profile_path(), exc)
     # Keep the record in memory also after a write that worked: this process
-    # loads the profile again, and it can miss the file or find an older
-    # record there while another process replaces the file.
+    # loads the profile again, and it can find an older record there when
+    # another process replaces the file.
     store.remember_entry("gpu", entry)
     return record

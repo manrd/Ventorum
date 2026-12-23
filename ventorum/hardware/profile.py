@@ -163,7 +163,9 @@ def save_profile(profile: dict[str, Any], path: str | Path | None = None) -> Pat
     p.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(profile, indent=2, sort_keys=True)
     _write_text_atomic(p, text)
-    reset_profile_cache()
+    # The Tenuon parity records in the memory of this process stay: a write of
+    # one record must not lose a newer record of the other backend.
+    _forget_loaded_profile()
     return p
 
 
@@ -177,13 +179,22 @@ def read_profile(path: str | Path | None = None) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def reset_profile_cache() -> None:
-    """Forget the profile that this process loaded (the next call reads the file again)."""
+def _forget_loaded_profile() -> None:
+    """Forget the loaded profile only (the next call reads the file again)."""
     global _cached, _cached_loaded, _loaded_mtime_ns
     with _lock:
         _cached = None
         _cached_loaded = False
         _loaded_mtime_ns = None
+
+
+def reset_profile_cache() -> None:
+    """Forget the profile that this process loaded (the next call reads the file again).
+
+    The records of :mod:`ventorum.utils.tenuon_parity_store` are forgotten
+    too, as in a new process.
+    """
+    _forget_loaded_profile()
     import sys
 
     store = sys.modules.get("ventorum.utils.tenuon_parity_store")

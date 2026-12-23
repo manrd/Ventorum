@@ -1109,6 +1109,104 @@ def test_gpu_selection_with_a_stale_profile_record_uses_the_new_check(tenuon_env
         assert read()["settings"]["gpu"]["tenuon"] == record
 
 
+def _current_profile(meta, ok=True, record=None):
+    """Save a profile with a GPU Tenuon record of this version and a tuned float64 Tenuon choice; return the record."""
+    from ventorum.gpu import tenuon_parity
+
+    record = record or {**tenuon_parity.parity_record(_ok_report(meta, ok=ok)), "date": "2026-01-01T00:00:00Z"}
+    profile_mod.save_profile({"schema": profile_mod.SCHEMA_VERSION, "fingerprint": "test-fingerprint", "measurements": {},
+                              "settings": {"gpu": {"precision": "float64", "tenuon": record,
+                                                   "kernels": {"float32": "warp", "float64": "tenuon"}}}})
+    profile_mod.reset_profile_cache()
+    return record
+
+
+@pytest.fixture
+def profile_env(tenuon_env, monkeypatch):
+    """Use the real profile reader with a fake capable Tenuon build; return the capability data of the build."""
+    from ventorum.hardware import detector
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(profile_mod, "tuned_setting", _REAL_TUNED_SETTING)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    return meta
+
+
+@pytest.mark.parametrize("writable", [True, False])
+@pytest.mark.parametrize("passes", [True, False])
+def test_a_new_gpu_check_wins_over_the_record_of_the_profile(profile_env, monkeypatch, tmp_path, deny_file_creation,
+                                                             passes, writable):
+    """The last check decides: a failed one stops Tenuon and a passed one clears a failed record, also without a write."""
+    from ventorum.gpu import tenuon_parity
+
+    meta = profile_env
+    old = _current_profile(meta, ok=not passes)
+    if not writable:
+        deny_file_creation(tmp_path)
+    assert gpu._tenuon_record_state()[::2] == ("failed" if passes else "ok", old)
+    assert gpu.kernel_backend("lattice") == ("warp" if passes else "tenuon")
+    checks = []
+
+    def check(families=None, device=None):
+        checks.append(families)
+        return _ok_report(meta, ok=passes)
+
+    monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", check)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        report = gpu.check_tenuon_parity()
+    assert report["ok"] is passes
+    on_disk = profile_mod.read_profile()["settings"]["gpu"]["tenuon"]
+    assert (on_disk == old) is not writable
+    state, _, record = gpu._tenuon_record_state()
+    assert state == ("ok" if passes else "failed") and record != old
+    assert gpu.info()["tenuon"]["parity"] == record
+    # The tuned choice and a manual selection follow the new record, without one more check.
+    assert gpu.kernel_backend("lattice") == ("tenuon" if passes else "warp")
+    if passes:
+        gpu.set_kernel_backend("tenuon")
+        assert gpu.kernel_backend("lattice") == "tenuon"
+    else:
+        with pytest.raises(ValueError, match="no new check ran") as refusal:
+            gpu.set_kernel_backend("tenuon")
+        assert "lattice.normal_free" in str(refusal.value)
+        assert ("in the machine profile" if writable else "in the memory of this process") in str(refusal.value)
+    assert checks == [None]
+
+
+def test_a_write_of_another_record_keeps_the_newer_gpu_record(profile_env, monkeypatch):
+    """A failed GPU record that could not be saved stays when the CPU record or a profile is written after it."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.utils import tenuon_parity as cpu_parity
+
+    meta = profile_env
+    old = _current_profile(meta, ok=True)
+    real_replace, refused = os.replace, []
+
+    def replace_later(src, dst):
+        # Another process holds the file during the first write only.
+        if not refused:
+            refused.append(dst)
+            raise PermissionError("the file is in use")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace_later)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        tenuon_parity.record_tenuon_parity(_ok_report(meta, ok=False))
+    assert refused and gpu._tenuon_record_state()[0] == "failed"
+    cpu_record = {"parity_ok": True, "capability_key": "k", "version": "0.7.0", "checks": [], "failed": {}}
+    assert cpu_parity._save_active_profile(cpu_record) is True
+    saved = profile_mod.read_profile()["settings"]
+    assert saved["tenuon"]["parity_ok"] is True and saved["gpu"]["tenuon"] == old
+    assert gpu._tenuon_record_state()[0] == "failed"
+    assert gpu.kernel_backend("lattice") == "warp"
+    # A new process reads the profile.
+    profile_mod.reset_profile_cache()
+    assert gpu._tenuon_record_state()[0] == "ok"
+
+
 def test_gpu_selections_of_two_processes_at_the_same_time_are_accepted(tmp_path):
     """Two processes replace the stale record of one profile at the same moment: both select Tenuon.
 

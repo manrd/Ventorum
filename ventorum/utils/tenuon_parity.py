@@ -605,11 +605,29 @@ def profile_record_valid() -> bool:
     return _record_valid(settings.get("tenuon"))
 
 
+def _newer_failure(result: Any) -> dict[str, Any] | None:
+    """Return the failed record of the last check of this process when no file holds it, or None.
+
+    Such a record is newer than the records of the profile and of the parity
+    file. The tuner check gives it (:func:`remember`, also without a tuner
+    run that saves), and a write that fails. *result* is the capability probe
+    of the installed Tenuon.
+    """
+    if _last_failed is None or _last_failed_where != "memory":
+        return None
+    return _matching_failed(_last_failed, result)
+
+
 def tuned_tenuon_allowed() -> bool:
-    """Return True when a tuned profile entry may select Tenuon (capability and parity record match)."""
+    """Return True when a tuned profile entry may select Tenuon.
+
+    The capability probe must pass, the active profile must hold a valid
+    parity record, and no later check of this process may have failed.
+    """
     from ventorum.utils import tenuon as tp
 
-    return bool(tp.available() and profile_record_valid())
+    result = tp.probe()
+    return bool(result.ok and _newer_failure(result) is None and profile_record_valid())
 
 
 def run_parity_check() -> dict[str, Any]:
@@ -849,6 +867,9 @@ def _saved_record(result: Any) -> dict[str, Any] | None:
 
     if _record_valid(_last_record):
         return _last_record  # type: ignore[return-value]
+    newer = _newer_failure(result)
+    if newer is not None:
+        raise ValueError(_saved_failure_message(newer, "memory"))
     prof = profile.active_profile()
     if prof is not None:
         settings = prof.get("settings") if isinstance(prof.get("settings"), dict) else {}
@@ -916,6 +937,13 @@ def remember(record: Any) -> bool:
         _last_failed_where = "memory"
         _last_record = None
     return False
+
+
+def note_saved_in_profile() -> None:
+    """Record that the active profile now holds the last record of this process (after a saved tuner run)."""
+    global _last_failed_where
+    if _last_failed is not None:
+        _last_failed_where = "profile"
 
 
 def reset_cache() -> None:

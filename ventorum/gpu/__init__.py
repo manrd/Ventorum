@@ -640,19 +640,23 @@ def _tenuon_record_current(record) -> bool:
 def _tenuon_record() -> dict | None:
     """Return the Tenuon GPU parity record that applies in this process, or None.
 
-    The record of the active machine profile applies when it has the keys of
-    this process (see :func:`_tenuon_record_current`). Without such a record,
-    a matching record in the memory of this process (kept after a profile
-    write that failed) or in ``tenuon_parity.json`` applies. If there is no
-    matching record, the stale record of the profile is returned.
+    The newest record applies. The record of the last check of this process
+    (in its memory) is newer than the profile that the process loaded, also
+    when the write of the profile failed. Then comes the record of the active
+    machine profile when it has the keys of this process (see
+    :func:`_tenuon_record_current`), and then a matching record in
+    ``tenuon_parity.json``. If there is no matching record, the stale record
+    of the profile is returned.
     """
+    from ventorum.gpu import tenuon_parity
     from ventorum.hardware import profile as prof
 
+    newest = tenuon_parity.record_from_parity_file(memory_only=True)
+    if newest is not None:
+        return newest
     record = prof.tuned_setting("gpu", "tenuon", default=None)
     if _tenuon_record_current(record):
         return record
-    from ventorum.gpu import tenuon_parity
-
     other = tenuon_parity.record_from_parity_file()
     if isinstance(other, dict):
         return other

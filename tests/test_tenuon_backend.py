@@ -1377,6 +1377,88 @@ def test_tenuon_profile_record_follows_the_ventorum_version_and_check_suite(tmp_
         tup.reset_cache()
 
 
+@pytest.fixture
+def fake_build(tmp_path, monkeypatch, restore_kernel_backend):
+    """Pretend that a capable Tenuon build is installed (no Tenuon kernel runs), with an own configuration folder."""
+    from ventorum.hardware import detector, profile
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(tp, "_result", tp.ProbeResult(ok=True, version="0.7.0", backends=("cpu",), capability_key="build"))
+    monkeypatch.setattr(V, "_kernel_backend", "auto")
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    yield tmp_path
+    profile.reset_profile_cache()
+    tup.reset_cache()
+
+
+def _profile_with_cpu_record(record):
+    """Save a profile with the CPU Tenuon *record* and a tuned Tenuon choice of the lattice kernels."""
+    from ventorum.hardware import profile
+
+    keys = ("parity_ok", "capability_key", "version", "checks", "ventorum_version", "check_suite", "failed")
+    profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": "test-fingerprint",
+                          "settings": {"tenuon": {key: record[key] for key in keys},
+                                       "kernels": {"small": {kernel: "tenuon" for kernel in V.KERNELS}}},
+                          "measurements": {"tenuon": record}})
+    profile.reset_profile_cache()
+    tup.reset_cache()
+
+
+@pytest.mark.parametrize("passes", [True, False])
+def test_a_new_cpu_check_wins_over_the_record_of_the_profile(fake_build, monkeypatch, passes):
+    """The last check decides, also when it is not saved: the machine tool of the agents runs one without a write."""
+    from ventorum.hardware import tuner
+
+    _profile_with_cpu_record(_failed_record_probe() if passes else _ok_record_probe())
+    assert tup.tuned_tenuon_allowed() is not passes
+    checks = []
+
+    def check():
+        checks.append(1)
+        return _ok_record_probe() if passes else _failed_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", check)
+    tuner.reset_tenuon_gate()
+    try:
+        assert ("tenuon" in tuner._available_backends()) is passes
+        if passes:
+            V.set_kernel_backend("tenuon")
+            assert V.get_kernel_backend() == "tenuon"
+        else:
+            with pytest.raises(ValueError, match="RuntimeError: boom.*no new check ran|no new check ran.*RuntimeError: boom"):
+                V.set_kernel_backend("tenuon")
+            # The tuned entries stop too.
+            assert tup.tuned_tenuon_allowed() is False
+            assert "tenuon" not in {V.kernel_backend_for(kernel) for kernel in V.KERNELS}
+        assert checks == [1]
+    finally:
+        tuner.reset_tenuon_gate()
+
+
+def test_a_failed_cpu_record_of_a_saved_tuner_run_is_in_the_profile(fake_build, monkeypatch):
+    """After a tuner run saved its failed CPU record, the refusal of the same process names the machine profile."""
+    from ventorum.hardware import profile, tuner
+
+    monkeypatch.setattr(tup, "run_parity_check", _failed_record_probe)
+    tuner.reset_tenuon_gate()
+    try:
+        gate = tuner._tenuon_gate()
+        with pytest.raises(ValueError, match="in the memory of this process"):
+            tup.ensure_parity()
+        settings_entry, measurements_entry = tuner._tenuon_profile_keys(gate)
+        saved = {"schema": profile.SCHEMA_VERSION, "fingerprint": "test-fingerprint",
+                 "settings": {"tenuon": settings_entry}, "measurements": {"tenuon": measurements_entry}}
+        profile.save_profile(saved)
+        tuner._forget_replaced_parity_entries(saved)
+        with pytest.raises(ValueError, match="in the machine profile"):
+            tup.ensure_parity()
+    finally:
+        tuner.reset_tenuon_gate()
+
+
 def test_tenuon_refusal_from_a_tuner_record_names_the_failure_once(tmp_path, monkeypatch):
     """The refusal from a failed record that the tuner saved in the profile does not repeat the failure prefix."""
     _require_tenuon()

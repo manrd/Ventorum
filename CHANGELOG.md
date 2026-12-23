@@ -707,6 +707,12 @@ a minor version can change a public interface.
   `tenuon_parity.json`. The first GPU selection with autotuning disabled
   thus runs the GPU parity check once (about 10 s) when the file has no
   matching record.
+- The last Tenuon parity check of a process decides in that process, for the
+  CPU and for the GPU kernels. Before, a matching record of the machine
+  profile came before a newer record in memory: when the profile could not
+  be written, a failed new check did not stop Tenuon, and a passed one did
+  not clear a failed record. A write of one record no longer loses a newer
+  record of the other backend.
 - The Tenuon parity records also hold the date of the check (UTC, key
   `date`). A refusal from a saved failed record now gives this date, says
   that no new check ran, names the place of the record (the file, the

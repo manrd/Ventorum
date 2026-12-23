@@ -185,6 +185,37 @@ def test_tuner_remeasures_and_returns_the_new_record(gpu_doubles, monkeypatch):
     assert meas["tenuon_record"]["parity"] == "ok"
 
 
+def test_tuner_uses_its_new_record_and_not_an_older_one_in_memory(config_dir, monkeypatch):
+    """An older failed check of this process does not keep Tenuon out of a tuner run whose check passes, and v.v."""
+    from ventorum.gpu import tenuon_parity
+    from ventorum.hardware import detector
+
+    meta = {"version": "0.7.0", "gpu": "Test GPU", "capabilities": _record()["capabilities"]}
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test-fingerprint")
+    monkeypatch.setattr(gpu, "_status", (True, None))
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    monkeypatch.setattr(gpu, "tenuon_available", lambda: (True, None))
+    monkeypatch.setattr(gpu, "_kernels", "auto")
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    monkeypatch.setattr(gpu, "_precision", "auto")
+    monkeypatch.setattr(ts, "tenuon_metadata", lambda: dict(meta))
+    monkeypatch.setattr(ts, "tenuon_capabilities", lambda: dict(meta["capabilities"]))
+    seconds = {"warp": 1.0, "torch": 2.0, "tenuon": 0.5}
+    monkeypatch.setattr(tuner, "_time_warm", lambda fn, reps, warm=0.5: seconds[gpu.kernel_backend("lattice")])
+    for older, newer in ((False, True), (True, False)):
+        # A check of this process that was recorded before the tuner run (without a profile: the parity file and memory).
+        tenuon_parity.record_tenuon_parity(_report(older))
+        assert gpu._tenuon_record_state()[0] == ("ok" if older else "failed")
+        monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", lambda ok=newer, **kwargs: _report(ok))
+        choice, meas = tuner._measure_kernel_backend(True, [].append)
+        assert choice == {"float32": "warp", "float64": "tenuon" if newer else "warp"}
+        assert ("tenuon" in meas["seconds"]["float64"]) is newer
+        assert meas["tenuon_record"]["parity"] == ("ok" if newer else "failed")
+        # The record of the tuner run is the newest one of this process, also when the run saves no profile.
+        assert gpu._tenuon_record_state()[0] == ("ok" if newer else "failed")
+        assert (gpu._kernels, gpu._device, gpu._precision) == ("auto", "cpu", "auto")
+
+
 @pytest.mark.parametrize("error", [RuntimeError("CUDA error: out of memory"), ValueError("bad shape")])
 def test_tuner_tenuon_timing_error_skips_the_candidate(gpu_doubles, monkeypatch, error):
     """An error inside a Tenuon timing call drops Tenuon and keeps the incumbent backend."""

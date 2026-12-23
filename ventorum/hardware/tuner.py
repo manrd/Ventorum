@@ -895,6 +895,8 @@ def _measure_kernel_backend(quick: bool, say) -> tuple[dict[str, str] | None, di
             tenuon_note = f"Tenuon parity check failed ({type(exc).__name__})."
             record = None
         if isinstance(record, dict):
+            # The record is newer than the one of an earlier check in this process.
+            tenuon_parity.remember_tenuon_parity(record)
             meta = tenuon_metadata()
             ok_record = (
                 record.get("capabilities") == tenuon_capabilities()
@@ -1888,6 +1890,10 @@ def _forget_replaced_parity_entries(profile: dict[str, Any]) -> None:
         from ventorum.utils import tenuon_parity_store as store
 
         store.remove_entries(backends)
+    if "cpu" in backends:
+        from ventorum.utils import tenuon_parity
+
+        tenuon_parity.note_saved_in_profile()
 
 
 def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, par, vt, warnings, no_gpu) -> dict[str, Any]:
