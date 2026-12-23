@@ -3,10 +3,13 @@
 
 The tuner may choose Tenuon only after this check has passed on the machine.
 A manual Tenuon selection without a valid record runs this check once, stores
-the record in the active machine profile (schema 4, ``settings["tenuon"]`` and
-``measurements["tenuon"]``) and refuses the selection with the measured
-errors if a kernel fails. A record is valid only for the same capability set
-and the same list of checks.
+the record in the active machine profile (schema 4 and later, ``settings["tenuon"]`` and
+``measurements["tenuon"]``) or in ``tenuon_parity.json`` without an active
+profile, and refuses the selection with the measured errors if a kernel
+fails. A failed record is stored and reused. A record is valid only for the
+same Tenuon version and capability set, the same list of checks, the same
+Ventorum version and the same version number of the check suite
+(:data:`CHECK_SUITE_VERSION`); a record without the last two keys is stale.
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
+
+from ventorum.utils import tenuon_parity_store as _store
 
 #: Round-off bound of the kernel parity checks: 64 * eps * 64 (about 9.1e-13),
 #: a wide margin over the measured errors of the small fixed cases.
@@ -539,8 +544,15 @@ _CHECKS: dict[str, Callable[[], float]] = {
 }
 #: Check name -> tolerance.
 _TOL: dict[str, float] = {name: _tolerance(64) for name in _CHECKS}
+#: Version number of this parity check suite. Raise it when a check case, a
+#: tolerance or the list of checks changes: saved ok and failed records of an
+#: older suite are then stale, and the next selection runs the check again.
+CHECK_SUITE_VERSION = 1
 
 _last_record: dict[str, Any] | None = None
+_last_failed: dict[str, Any] | None = None
+#: Where the failed record of this process is kept: "file", "profile" or "memory".
+_last_failed_where = "memory"
 _parity_local = threading.local()
 
 
@@ -549,20 +561,35 @@ def check_names() -> list[str]:
     return sorted(_CHECKS)
 
 
+def _record_matches(record: Any, result: Any) -> bool:
+    """Return True when *record* has the keys of *result* and of this Ventorum and check suite.
+
+    The keys are the Tenuon version and capability key of *result*, the
+    check names, the Ventorum version and :data:`CHECK_SUITE_VERSION`. A
+    record without the last two keys (from an older Ventorum) does not match.
+    """
+    if not isinstance(record, dict):
+        return False
+    return (
+        isinstance(record.get("parity_ok"), bool)
+        and record.get("capability_key") == result.capability_key
+        and record.get("version") == result.version
+        and record.get("checks") == check_names()
+        and record.get("ventorum_version") == _store.ventorum_version()
+        and record.get("check_suite") == CHECK_SUITE_VERSION
+    )
+
+
 def _record_valid(record: Any) -> bool:
     """Return True when *record* belongs to the current capability set and build."""
-    if not isinstance(record, dict) or not bool(record.get("parity_ok")):
+    if not isinstance(record, dict) or record.get("parity_ok") is not True:
         return False
     from ventorum.utils import tenuon as tp
 
     result = tp.probe()
     if not result.ok:
         return False
-    return (
-        record.get("capability_key") == result.capability_key
-        and record.get("version") == result.version
-        and record.get("checks") == check_names()
-    )
+    return _record_matches(record, result)
 
 
 def profile_record_valid() -> bool:
@@ -590,7 +617,8 @@ def run_parity_check() -> dict[str, Any]:
 
     The record has the keys ``version``, ``capability_key``, ``parity_ok``,
     ``max_rel`` (largest relative error per check), ``tolerance``, ``failed``
-    (error text per failed check), ``checks`` and ``seconds``.
+    (error text per failed check), ``checks``, ``ventorum_version``,
+    ``check_suite``, ``date`` (UTC, ISO 8601) and ``seconds``.
     """
     from ventorum.utils import tenuon as tp
 
@@ -601,11 +629,13 @@ def run_parity_check() -> dict[str, Any]:
     start = time.perf_counter()
     max_rel: dict[str, float] = {}
     failed: dict[str, str] = {}
-    for name in check_names():
-        try:
-            max_rel[name] = float(_CHECKS[name]())
-        except Exception as exc:  # noqa: BLE001 - report any failure in the record
-            failed[name] = f"{type(exc).__name__}: {exc}"
+    # One check at a time: the checks switch the kernel backend of the process.
+    with _store.check_lock:
+        for name in check_names():
+            try:
+                max_rel[name] = float(_CHECKS[name]())
+            except Exception as exc:  # noqa: BLE001 - report any failure in the record
+                failed[name] = f"{type(exc).__name__}: {exc}"
     parity_ok = not failed and all(max_rel[name] <= _TOL[name] for name in check_names())
     return {
         "version": result.version,
@@ -615,6 +645,9 @@ def run_parity_check() -> dict[str, Any]:
         "max_rel": max_rel,
         "tolerance": {name: _TOL[name] for name in check_names()},
         "failed": failed,
+        "ventorum_version": _store.ventorum_version(),
+        "check_suite": CHECK_SUITE_VERSION,
+        "date": _store.utc_date(),
         "seconds": float(time.perf_counter() - start),
     }
 
@@ -635,45 +668,185 @@ def failure_text(record: dict[str, Any]) -> str:
     return "; ".join(parts) or "unknown error"
 
 
-def _save_active_profile(record: dict[str, Any]) -> None:
-    """Store the parity record in the active profile file when one exists (schema 4 keys)."""
+def _record_for_storage(record: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of *record* with the reason text of a failed record."""
+    payload = dict(record)
+    if not payload.get("parity_ok") and not payload.get("reason"):
+        payload["reason"] = failure_text(payload)
+    return payload
+
+
+#: Prefix of the failure reason of the tuner gate (``ventorum.hardware.tuner._tenuon_gate``).
+_GATE_REASON_PREFIX = "tenuon parity check failed: "
+
+
+def _failed_reason(record: dict[str, Any]) -> str:
+    """Return the saved failure reason of *record*, or its computed failure text.
+
+    A reason that the tuner gate saved starts with "Tenuon parity check
+    failed: ". The prefix is removed, because the refusal text says it.
+    """
+    reason = record.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        text = reason.strip()
+        if text.lower().startswith(_GATE_REASON_PREFIX):
+            text = text[len(_GATE_REASON_PREFIX):]
+        return text
+    return failure_text(record)
+
+
+def _matching_failed(record: Any, result: Any) -> dict[str, Any] | None:
+    """Return the failed payload of *record* when it matches *result*, or None."""
+    if not isinstance(record, dict) or record.get("parity_ok") is not False:
+        return None
+    if not _record_matches(record, result):
+        return None
+    return _record_for_storage(record)
+
+
+def _fresh_failure_message(payload: dict[str, Any], where: str) -> str:
+    """Return the refusal text of a parity check that ran now and failed; *where* is the place of its record."""
+    text = "The tenuon parity check failed on this machine: " + _failed_reason(payload) + "."
+    if where != "memory":
+        place, how = _store.place_text(where)
+        text += f" The result is saved {place}; a later selection is refused without a new check. To check again, {how}."
+    return text
+
+
+def _saved_failure_message(payload: dict[str, Any], where: str) -> str:
+    """Return the refusal text of a saved failed record (no check ran now); *where* is the place of the record."""
+    date = payload.get("date") or "an unknown date"
+    place, how = _store.place_text(where)
+    return (f"The tenuon parity check failed on this machine on {date} (a saved record {place}; "
+            f"no new check ran): {_failed_reason(payload)}. To check again, {how}.")
+
+
+def _save_active_profile(record: dict[str, Any]) -> bool:
+    """Store the parity record in the active profile file when one exists (schema 4 and later keys)."""
     from ventorum.hardware import profile
 
     if profile.active_profile() is None:
-        return
+        return False
     raw = profile.read_profile()
     if not isinstance(raw, dict) or raw.get("schema") not in profile.ACCEPTED_SCHEMAS:
-        return
+        return False
     settings = raw.setdefault("settings", {})
     measurements = raw.setdefault("measurements", {})
     if not isinstance(settings, dict) or not isinstance(measurements, dict):
-        return
-    settings["tenuon"] = {
-        "parity_ok": bool(record["parity_ok"]),
-        "capability_key": record["capability_key"],
-        "version": record["version"],
-        "checks": list(record["checks"]),
+        return False
+    payload = _record_for_storage(record)
+    summary = {
+        "parity_ok": bool(payload["parity_ok"]),
+        "capability_key": payload["capability_key"],
+        "version": payload["version"],
+        "checks": list(payload["checks"]),
+        "ventorum_version": payload.get("ventorum_version"),
+        "check_suite": payload.get("check_suite"),
+        "date": payload.get("date"),
     }
-    measurements["tenuon"] = dict(record)
-    profile.save_profile(raw)
+    if not payload["parity_ok"]:
+        summary["failed"] = dict(payload.get("failed", {}))
+        summary["reason"] = _failed_reason(payload)
+    settings["tenuon"] = summary
+    measurements["tenuon"] = payload
+    try:
+        profile.save_profile(raw)
+    except OSError as exc:
+        _store.warn_write_failed(profile.profile_path(), exc)
+        return False
+    return True
+
+
+def _save_parity_file(record: dict[str, Any]) -> bool:
+    """Store the parity record in ``tenuon_parity.json`` (without an active profile)."""
+    payload = _record_for_storage(record)
+    entry = {
+        "version": payload.get("version"),
+        "capability_key": payload.get("capability_key"),
+        "fingerprint": _store.machine_fingerprint(),
+        "ventorum_version": payload.get("ventorum_version"),
+        "check_suite": payload.get("check_suite"),
+        "record": payload,
+    }
+    try:
+        return _store.save_entry("cpu", entry)
+    except Exception as exc:  # noqa: BLE001 - a record write never fails the solve
+        _store.warn_write_failed(_store.parity_file_path(), exc)
+        return False
+
+
+def _save_record(record: dict[str, Any]) -> bool:
+    """Store *record* in the active profile when one exists, else in the parity file."""
+    from ventorum.hardware import profile
+
+    if profile.active_profile() is not None:
+        return _save_active_profile(record)
+    return _save_parity_file(record)
 
 
 def ensure_parity() -> dict[str, Any]:
     """Return a valid parity record, or run the check once and record it.
+
+    Without an active machine profile, the record is stored in
+    ``tenuon_parity.json`` in the configuration folder. With an active
+    profile, the record goes to the profile (schema 4 keys).
 
     Raises
     ------
     ValueError
         When Tenuon is not available, or when the parity check fails. The
         message includes the measured relative errors of each failed check.
+        For a saved failed record (no check ran now), it also gives the date
+        of the record, its place and how to run the check again.
     """
-    global _last_record
+    global _last_record, _last_failed, _last_failed_where
     from ventorum.hardware import profile
     from ventorum.utils import tenuon as tp
 
     result = tp.probe()
     if not result.ok:
         raise ValueError("The tenuon kernel backend needs the tenuon package.")
+    record = _saved_record(result)
+    if record is not None:
+        return record
+    if getattr(_parity_local, "running", False):
+        raise RuntimeError("The Tenuon parity check is already in progress.")
+    with _store.check_lock:
+        # Another thread can have run the check while this thread waited.
+        record = _saved_record(result)
+        if record is not None:
+            return record
+        prof = profile.active_profile()
+        _parity_local.running = True
+        try:
+            record = run_parity_check()
+        finally:
+            _parity_local.running = False
+        if not record["parity_ok"]:
+            payload = _record_for_storage(record)
+            _last_failed = payload
+            saved = _save_record(payload)
+            where = ("profile" if prof is not None else "file") if saved else "memory"
+            _last_failed_where = where
+            raise ValueError(_fresh_failure_message(payload, where))
+        _last_record = record
+        _last_failed = None
+        _save_record(record)
+        return record
+
+
+def _saved_record(result: Any) -> dict[str, Any] | None:
+    """Return the valid parity record of this process, the active profile or the parity file, or None.
+
+    Raises
+    ------
+    ValueError
+        When a saved failed record matches *result*, the capability probe of
+        the installed Tenuon (see :func:`ensure_parity`).
+    """
+    global _last_record, _last_failed, _last_failed_where
+    from ventorum.hardware import profile
+
     if _record_valid(_last_record):
         return _last_record  # type: ignore[return-value]
     prof = profile.active_profile()
@@ -684,39 +857,71 @@ def ensure_parity() -> dict[str, Any]:
             _last_record = cand
             return cand
         measurements = prof.get("measurements") if isinstance(prof.get("measurements"), dict) else {}
-        cand = measurements.get("tenuon")
+        cand_m = measurements.get("tenuon")
+        if _record_valid(cand_m):
+            _last_record = cand_m
+            return cand_m
+        for candidate in (cand_m, cand):
+            failed = _matching_failed(candidate, result)
+            if failed is not None:
+                _last_failed, _last_failed_where = failed, "profile"
+                raise ValueError(_saved_failure_message(failed, "profile"))
+        if _last_failed is not None and _matching_failed(_last_failed, result) is not None:
+            raise ValueError(_saved_failure_message(_last_failed, _last_failed_where))
+    else:
+        if _last_failed is not None and _matching_failed(_last_failed, result) is not None:
+            raise ValueError(_saved_failure_message(_last_failed, _last_failed_where))
+        cand = _store.load_entry("cpu", result.version, result.capability_key, check_suite=CHECK_SUITE_VERSION)
         if _record_valid(cand):
             _last_record = cand
             return cand
-    if getattr(_parity_local, "running", False):
-        raise RuntimeError("The Tenuon parity check is already in progress.")
-    _parity_local.running = True
-    try:
-        record = run_parity_check()
-    finally:
-        _parity_local.running = False
-    if not record["parity_ok"]:
-        raise ValueError(
-            "The tenuon parity check failed on this machine: " + failure_text(record)
-        )
-    _last_record = record
-    _save_active_profile(record)
-    return record
+        failed = _matching_failed(cand, result)
+        if failed is not None:
+            _last_failed, _last_failed_where = failed, _store.entry_place("cpu", cand)
+            raise ValueError(_saved_failure_message(failed, _last_failed_where))
+    return None
 
 
 def remember(record: Any) -> bool:
-    """Keep *record* as the valid parity record of this process if it is valid.
+    """Keep *record* as the parity record of this process when it matches this build.
 
-    Return True when the record is valid for the current capability set.
+    A matching ok record is kept for reuse and returns True. A matching failed
+    record is kept to refuse the selection without a new check and returns
+    False.
+
+    Parameters
+    ----------
+    record : dict or None
+        Parity record from the check.
+
+    Returns
+    -------
+    bool
+        True when *record* is a valid ok record for the current capability set.
     """
-    global _last_record
-    if _record_valid(record):
+    global _last_record, _last_failed, _last_failed_where
+    if not isinstance(record, dict):
+        return False
+    from ventorum.utils import tenuon as tp
+
+    result = tp.probe()
+    if not result.ok or not _record_matches(record, result):
+        return False
+    if record.get("parity_ok") is True:
         _last_record = record
+        _last_failed = None
         return True
+    if record.get("parity_ok") is False:
+        _last_failed = _record_for_storage(record)
+        _last_failed_where = "memory"
+        _last_record = None
     return False
 
 
 def reset_cache() -> None:
-    """Forget the in-process parity record (for tests and tools)."""
-    global _last_record
+    """Forget the in-process parity records and the parity file cache (for tests and tools)."""
+    global _last_record, _last_failed, _last_failed_where
     _last_record = None
+    _last_failed = None
+    _last_failed_where = "memory"
+    _store.reset_cache()

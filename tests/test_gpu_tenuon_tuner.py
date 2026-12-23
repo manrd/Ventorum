@@ -65,33 +65,62 @@ def gpu_doubles(monkeypatch, config_dir):
     monkeypatch.setattr(ts, "tenuon_capabilities", lambda: _record()["capabilities"])
     monkeypatch.setattr(gpu, "tenuon_available", lambda: (True, None))
     monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: ("ok", None, _record()))
+    monkeypatch.setattr(gpu, "check_tenuon_parity", lambda families=None, device=None, record=True: _report(True))
     return state
 
 
 def test_tuner_tenuon_must_beat_the_incumbent(gpu_doubles):
-    """Tenuon is timed when its record is ok, and wins only by more than the tie margin."""
+    """Tenuon is timed at float64 only, and wins only by more than the tie margin."""
     say = []
     state = gpu_doubles
     choice, meas = tuner._measure_kernel_backend(True, say.append)
-    assert choice == "tenuon"
-    assert set(meas["seconds"]) == {"warp", "torch", "tenuon"}
+    assert choice == {"float32": "warp", "float64": "tenuon"}
+    assert meas["choice"] == choice
+    assert set(meas["seconds"]) == {"float32", "float64"}
+    assert set(meas["seconds"]["float32"]) == {"warp", "torch"}
+    assert set(meas["seconds"]["float64"]) == {"warp", "torch", "tenuon"}
     assert meas["tenuon_record"]["parity"] == "ok"
     assert state == {"kb": "auto", "dev": "cpu", "times": state["times"]}
-    # Within the tie margin (Tenuon 2 % faster than Warp) the incumbent Warp stays.
+    # Within the tie margin (Tenuon 2 % faster than Warp) the incumbent Warp stays at float64.
     state["times"]["tenuon"] = 0.98
-    assert tuner._measure_kernel_backend(True, say.append)[0] == "warp"
-    # More than 3 % faster: Tenuon wins.
+    assert tuner._measure_kernel_backend(True, say.append)[0] == {"float32": "warp", "float64": "warp"}
+    # More than 3 % faster: Tenuon wins at float64; a float32 choice is never Tenuon.
     state["times"]["tenuon"] = 0.95
-    assert tuner._measure_kernel_backend(True, say.append)[0] == "tenuon"
-    # PyTorch is much faster than Warp: the incumbent is PyTorch, and Tenuon must beat it.
+    assert tuner._measure_kernel_backend(True, say.append)[0] == {"float32": "warp", "float64": "tenuon"}
+    # PyTorch is much faster than Warp: the incumbent is PyTorch, and Tenuon must beat it at float64.
     state["times"] = {"warp": 5.0, "torch": 1.0, "tenuon": 1.02}
-    assert tuner._measure_kernel_backend(True, say.append)[0] == "torch"
+    assert tuner._measure_kernel_backend(True, say.append)[0] == {"float32": "torch", "float64": "torch"}
     state["times"]["tenuon"] = 0.9
-    assert tuner._measure_kernel_backend(True, say.append)[0] == "tenuon"
+    assert tuner._measure_kernel_backend(True, say.append)[0] == {"float32": "torch", "float64": "tenuon"}
+
+
+def test_tuner_times_tenuon_only_in_float64_and_stores_per_precision(gpu_doubles, monkeypatch):
+    """A fake timer records the precision of every timed candidate: Tenuon runs only at float64."""
+    say = []
+    state = gpu_doubles
+    state["prec"] = "auto"
+    seen = []
+
+    def timed(fn, reps, warm=0.5):
+        seen.append((state["prec"], state["kb"]))
+        return state["times"][state["kb"]]
+
+    monkeypatch.setattr(gpu, "get_precision", lambda: state["prec"])
+    monkeypatch.setattr(gpu, "set_precision", lambda p: state.__setitem__("prec", p))
+    monkeypatch.setattr(tuner, "_time_warm", timed)
+    state["times"] = {"warp": 1.0, "torch": 2.0, "tenuon": 0.5}
+    choice, meas = tuner._measure_kernel_backend(True, say.append)
+    assert choice == {"float32": "warp", "float64": "tenuon"}
+    assert ("float32", "tenuon") not in seen
+    assert all(p == "float64" for p, kb in seen if kb == "tenuon")
+    assert {"float32", "float64"} <= {p for p, _ in seen}
+    assert meas["seconds"].keys() == {"float32", "float64"}
+    assert state["prec"] == "auto"
+    assert state["kb"] == "auto" and state["dev"] == "cpu"
 
 
 def test_tuner_tenuon_without_warp_keeps_torch_on_a_tie(monkeypatch, config_dir):
-    """Where Warp cannot run, PyTorch is the incumbent and wins a tie with Tenuon."""
+    """Where Warp cannot run, PyTorch is the incumbent and wins a tie with Tenuon at float64."""
     state = {"kb": "auto", "dev": "cpu", "times": {"torch": 1.0, "tenuon": 1.0}}
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(gpu, "warp_available", lambda: False)
@@ -106,25 +135,54 @@ def test_tuner_tenuon_without_warp_keeps_torch_on_a_tie(monkeypatch, config_dir)
     monkeypatch.setattr(ts, "tenuon_capabilities", lambda: _record()["capabilities"])
     monkeypatch.setattr(gpu, "tenuon_available", lambda: (True, None))
     monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: ("ok", None, _record()))
+    monkeypatch.setattr(gpu, "check_tenuon_parity", lambda families=None, device=None, record=True: _report(True))
     say = []
     choice, meas = tuner._measure_kernel_backend(True, say.append)
-    assert choice == "torch" and set(meas["seconds"]) == {"torch", "tenuon"}
+    assert choice == {"float32": "torch", "float64": "torch"}
+    assert set(meas["seconds"]["float32"]) == {"torch"}
+    assert set(meas["seconds"]["float64"]) == {"torch", "tenuon"}
     state["times"]["tenuon"] = 0.9
-    assert tuner._measure_kernel_backend(True, say.append)[0] == "tenuon"
+    assert tuner._measure_kernel_backend(True, say.append)[0] == {"float32": "torch", "float64": "tenuon"}
 
 
 def test_tuner_tenuon_not_timed_when_parity_failed(gpu_doubles, monkeypatch):
-    """A failed parity record keeps Tenuon out of the timings and gives the reason."""
+    """The tuner measures again after a failed record: a failed check keeps Tenuon out of the timings."""
     say = []
     state = gpu_doubles
+    calls = []
+
+    def recheck(families=None, device=None, record=True):
+        calls.append(record)
+        return _report(False)
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", recheck)
     monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: (
         "failed", "Tenuon is not chosen: the parity check of this machine failed.", _record(ok=False)))
     state["times"] = {"warp": 1.0, "torch": 2.0, "tenuon": 0.1}
     choice, meas = tuner._measure_kernel_backend(True, say.append)
-    assert choice == "warp"
-    assert set(meas["seconds"]) == {"warp", "torch"}
-    assert "parity check" in meas["tenuon_reason"]
+    assert calls == [False]
+    assert choice == {"float32": "warp", "float64": "warp"}
+    assert set(meas["seconds"]["float32"]) == {"warp", "torch"}
+    assert set(meas["seconds"]["float64"]) == {"warp", "torch"}
+    assert "lattice.normal_free" in meas["tenuon_reason"]
     assert meas["tenuon_record"]["parity"] == "failed"
+
+
+def test_tuner_remeasures_and_returns_the_new_record(gpu_doubles, monkeypatch):
+    """A tuner measurement runs the parity check even when an ok record is stored."""
+    say = []
+    calls = []
+
+    def recheck(families=None, device=None, record=True):
+        calls.append(record)
+        return _report(True)
+
+    monkeypatch.setattr(gpu, "check_tenuon_parity", recheck)
+    monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: ("ok", None, _record(True)))
+    choice, meas = tuner._measure_kernel_backend(True, say.append)
+    assert calls == [False]
+    assert choice == {"float32": "warp", "float64": "tenuon"}
+    assert meas["tenuon_record"]["parity"] == "ok"
 
 
 @pytest.mark.parametrize("error", [RuntimeError("CUDA error: out of memory"), ValueError("bad shape")])
@@ -144,10 +202,11 @@ def test_tuner_tenuon_timing_error_skips_the_candidate(gpu_doubles, monkeypatch,
 
     monkeypatch.setattr(tuner, "_time_warm", timed)
     choice, meas = tuner._measure_kernel_backend(True, say.append)
-    assert choice == "warp"
+    assert choice == {"float32": "warp", "float64": "warp"}
     assert calls["tenuon"] == 2
-    assert set(meas["seconds"]) == {"warp", "torch"}
-    assert "tenuon" not in meas["seconds"]
+    assert set(meas["seconds"]["float32"]) == {"warp", "torch"}
+    assert set(meas["seconds"]["float64"]) == {"warp", "torch"}
+    assert "tenuon" not in meas["seconds"]["float64"]
     assert "Tenuon" in meas["tenuon_reason"]
     assert state == {"kb": "auto", "dev": "cpu", "times": state["times"]}
 
@@ -167,7 +226,7 @@ def test_tuner_runs_the_parity_check_once_without_writing_a_profile(gpu_doubles,
     monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: ("missing", "no record", None))
     choice, meas = tuner._measure_kernel_backend(True, say.append)
     assert calls == [False]
-    assert choice == "tenuon"
+    assert choice == {"float32": "warp", "float64": "tenuon"}
     assert meas["tenuon_record"]["parity"] == "ok"
     assert meas["tenuon_record"]["version"] == "0.7.0"
     assert not (prof.config_dir() / prof.PROFILE_FILENAME).exists()
@@ -181,10 +240,76 @@ def test_tuner_failed_parity_check_is_not_timed(gpu_doubles, monkeypatch):
     monkeypatch.setattr(gpu, "check_tenuon_parity", lambda *, record=False: _report(False))
     monkeypatch.setattr(gpu, "_tenuon_record_state", lambda: ("missing", "no record", None))
     choice, meas = tuner._measure_kernel_backend(True, say.append)
-    assert choice == "warp"
-    assert set(meas["seconds"]) == {"warp", "torch"}
+    assert choice == {"float32": "warp", "float64": "warp"}
+    assert set(meas["seconds"]["float32"]) == {"warp", "torch"}
+    assert set(meas["seconds"]["float64"]) == {"warp", "torch"}
     assert "lattice.normal_free" in meas["tenuon_reason"]
     assert meas["tenuon_record"]["parity"] == "failed"
+
+
+@pytest.mark.parametrize("save", [True, False])
+def test_tuner_removes_the_gpu_parity_file_entry_it_replaced(monkeypatch, tmp_path, save):
+    """A saved tuner run with a new GPU record removes the GPU entry of tenuon_parity.json; nothing else."""
+    import itertools
+    import json
+    from types import SimpleNamespace
+
+    import ventorum as vt
+    from ventorum.gpu import tenuon_parity as gpu_parity
+    from ventorum.hardware import detector
+    from ventorum.utils import parallel as par
+    from ventorum.utils import tenuon_parity as cpu_parity
+    from ventorum.utils import tenuon_parity_store as store
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    prof.reset_profile_cache()
+    record = _record(True)
+    monkeypatch.setattr(par, "cpu_cores", lambda: 1)
+    monkeypatch.setattr(par, "estimate_panels", lambda *args: 160)
+    monkeypatch.setattr(detector, "scan_hardware", lambda **kw: SimpleNamespace(
+        fingerprint="test", public_dict=lambda: {}))
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test")
+    monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 2**32)
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=itertools.count().__next__))
+    monkeypatch.setattr(tuner, "_measure_kernels", lambda *a, **kw: ({"tensor": "numpy"}, {}))
+    monkeypatch.setattr(tuner, "_measure_plans", lambda *a, **kw: None)
+    monkeypatch.setattr(tuner, "_measure_batch_threads", lambda *a: (None, {}))
+    monkeypatch.setattr(tuner, "_measure_kernel_backend", lambda *a: (
+        {"float32": "warp", "float64": "tenuon"},
+        {"choice": {"float32": "warp", "float64": "tenuon"}, "seconds": {}, "tenuon_record": record}))
+    monkeypatch.setattr(tuner, "_measure_gpu", lambda *a, **kw: ({"available": True, "precision": "float64"}, {}))
+    monkeypatch.setattr(tuner, "_measure_panel3d", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_measure_chunks", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_gpu_info", lambda: {})
+    monkeypatch.setattr(tuner, "_grad_available", lambda: False)
+    monkeypatch.setattr(tuner, "_torch_device", lambda: None)
+    monkeypatch.setattr(tuner, "_cython_threads", lambda: None)
+    monkeypatch.setattr(vt, "analyze", lambda ac, alpha_deg, settings: alpha_deg)
+    monkeypatch.setattr(vt, "analyze_sweep", lambda ac, alphas, settings, n_jobs: n_jobs)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)
+    # An older failed GPU entry and a CPU entry that this run does not measure (no CPU Tenuon step).
+    path = tmp_path / "tenuon_parity.json"
+    gpu_keys = {"ventorum_version": vt.__version__, "check_suite": gpu_parity.CHECK_SUITE_VERSION}
+    cpu_keys = {"ventorum_version": vt.__version__, "check_suite": cpu_parity.CHECK_SUITE_VERSION}
+    path.write_text(json.dumps({
+        "schema": 1,
+        "gpu": {"version": "0.7.0", "capability_key": "k", "fingerprint": "test", "gpu": "Test GPU",
+                **gpu_keys, "record": _record(False)},
+        "cpu": {"version": "0.7.0", "capability_key": "c", "fingerprint": "test", **cpu_keys,
+                "record": {"parity_ok": False}},
+    }), encoding="utf-8")
+    store.reset_cache()
+    try:
+        tuner.tune_machine(quick=True, save=save, verbose=False)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert "cpu" in data
+        assert ("gpu" in data) is (not save)
+        if save:
+            assert prof.read_profile()["settings"]["gpu"]["tenuon"] == record
+    finally:
+        store.reset_cache()
+        prof.reset_profile_cache()
 
 
 def test_tuner_stores_the_tenuon_record_in_the_profile(monkeypatch, tmp_path):
@@ -210,7 +335,8 @@ def test_tuner_stores_the_tenuon_record_in_the_profile(monkeypatch, tmp_path):
     monkeypatch.setattr(tuner, "_measure_plans", lambda *a, **kw: None)
     monkeypatch.setattr(tuner, "_measure_batch_threads", lambda *a: (None, {}))
     monkeypatch.setattr(tuner, "_measure_kernel_backend", lambda *a: (
-        "tenuon", {"choice": "tenuon", "seconds": {}, "tenuon_record": record}))
+        {"float32": "warp", "float64": "tenuon"},
+        {"choice": {"float32": "warp", "float64": "tenuon"}, "seconds": {}, "tenuon_record": record}))
     monkeypatch.setattr(tuner, "_measure_gpu", lambda *a, **kw: ({"available": True, "precision": "float64"}, {}))
     monkeypatch.setattr(tuner, "_measure_panel3d", lambda *a, **kw: ({}, {}))
     monkeypatch.setattr(tuner, "_measure_chunks", lambda *a, **kw: ({}, {}))
@@ -221,18 +347,24 @@ def test_tuner_stores_the_tenuon_record_in_the_profile(monkeypatch, tmp_path):
     monkeypatch.setattr(vt, "analyze", lambda ac, alpha_deg, settings: alpha_deg)
     monkeypatch.setattr(vt, "analyze_sweep", lambda ac, alphas, settings, n_jobs: n_jobs)
     monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)
+    prof.save_profile({"schema": prof.SCHEMA_VERSION, "fingerprint": "test",
+                       "settings": {"gpu": {"tenuon": _record(False)}}, "measurements": {}})
+    prof.reset_profile_cache()
     data = tuner.tune_machine(quick=True, save=True, verbose=False)
+    assert data["schema"] == prof.SCHEMA_VERSION == 5
     assert data["settings"]["gpu"]["tenuon"] == record
     assert data["measurements"]["gpu_tenuon_parity"] == record
-    assert data["settings"]["gpu"]["kernels"] == "tenuon"
+    assert data["settings"]["gpu"]["kernels"] == {"float32": "warp", "float64": "tenuon"}
     saved = prof.read_profile()
     assert saved["settings"]["gpu"]["tenuon"] == record
+    assert saved["settings"]["gpu"]["kernels"] == {"float32": "warp", "float64": "tenuon"}
     prof.reset_profile_cache()
     assert prof.tuned_setting("gpu", "tenuon") == record
+    prof.reset_profile_cache()
 
 
 def test_tuner_grad_vjp_tie_keeps_the_gpu_incumbent(monkeypatch):
-    """The GPU VJP step times Tenuon; on a tie the incumbent (Warp, else PyTorch) stays."""
+    """The GPU VJP step times Tenuon at float64; on a tie the incumbent (Warp, else PyTorch) stays."""
     from ventorum.sensitivity import kernels as K
 
     state = {"backend": None}
@@ -255,13 +387,119 @@ def test_tuner_grad_vjp_tie_keeps_the_gpu_incumbent(monkeypatch):
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(K, "available", lambda b, dev: True)
     choices, times = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
-    assert choices["gpu"] == "tenuon" and "tenuon" in times["gpu"]
+    assert choices["gpu"] == {"float32": "warp", "float64": "tenuon"}
+    assert "tenuon" in times["gpu"]["float64"] and "tenuon" not in times["gpu"]["float32"]
     # Tenuon ties with Warp: Warp stays.
     table["tenuon"] = 0.5
     choices, _ = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
-    assert choices["gpu"] == "warp"
+    assert choices["gpu"] == {"float32": "warp", "float64": "warp"}
     # Warp cannot run: PyTorch kernels are the incumbent and win a tie with Tenuon.
     monkeypatch.setattr(K, "available", lambda b, dev: b != "warp")
     table["tenuon"] = 1.0
     choices, _ = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
-    assert choices["gpu"] == "torch_kernels"
+    assert choices["gpu"] == {"float32": "torch_kernels", "float64": "torch_kernels"}
+
+
+def test_tuner_grad_vjp_gpu_torch_reference_fastest_is_chosen(monkeypatch):
+    """The PyTorch reference VJP wins when it is the only GPU backend close to the best."""
+    from ventorum.sensitivity import kernels as K
+
+    state = {"backend": None}
+    table = {"numba": 4.0, "torch": 0.2, "warp": 1.0, "torch_kernels": 1.5, "tenuon": 1.1}
+
+    def grad_fn(ac, st, dev):
+        def fn(backend):
+            state["backend"] = backend
+            return None
+
+        return fn
+
+    def fake_time(fn, reps, warm=0.5):
+        fn()
+        return table[state["backend"]]
+
+    monkeypatch.setattr(tuner, "_grad_fn", grad_fn)
+    monkeypatch.setattr(tuner, "_time_warm", fake_time)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: (fn(), 1.0)[1])
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(K, "available", lambda b, dev: True)
+    choices, times = tuner._measure_grad_vjp("small", None, None, 1, lambda *_: None, quick=False)
+    assert choices["gpu"] == {"float32": "torch", "float64": "torch"}
+    assert "torch" in times["gpu"]["float32"] and "torch" in times["gpu"]["float64"]
+
+
+def _vjp_step_doubles(monkeypatch, seconds):
+    """Replace the partials and the timer of the GPU VJP step; return the list of the (precision, backend) calls.
+
+    ``seconds`` maps (precision, backend) to a time [s] or to an exception.
+    The precision is the one at the build of the partials.
+    """
+    from ventorum.sensitivity import kernels as K
+
+    seen, last = [], {}
+
+    def grad_fn(ac, st, dev):
+        built = gpu.get_precision() if dev == "cuda" else "cpu"
+
+        def fn(backend):
+            last["key"] = (built, backend)
+            seen.append(last["key"])
+
+        return fn
+
+    def timed(fn, reps, warm=0.5):
+        fn()
+        value = seconds[last["key"]]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(tuner, "_grad_fn", grad_fn)
+    monkeypatch.setattr(tuner, "_time_warm", timed)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: (fn(), 1.0)[1])
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(K, "available", lambda b, dev: True)
+    return seen
+
+
+def test_tuner_grad_vjp_times_each_precision_and_tenuon_only_in_float64(monkeypatch):
+    """The GPU VJP step builds and times the partials per precision; the Tenuon wrappers run Tenuon only in float64."""
+    seconds = {("float32", "warp"): 1.0, ("float32", "torch_kernels"): 0.5, ("float32", "torch"): 9.0,
+               ("float64", "warp"): 1.0, ("float64", "torch_kernels"): 2.0, ("float64", "tenuon"): 0.5,
+               ("float64", "torch"): 9.0}
+    seen = _vjp_step_doubles(monkeypatch, seconds)
+    monkeypatch.setattr(gpu, "_precision", "auto")
+    lines = []
+    choices, times = tuner._measure_grad_vjp("small", None, None, 1, lines.append, quick=False)
+    assert choices["gpu"] == {"float32": "torch_kernels", "float64": "tenuon"}
+    assert set(times["gpu"]["float32"]) == {"warp", "torch_kernels", "torch"}
+    assert set(times["gpu"]["float64"]) == {"warp", "torch_kernels", "tenuon", "torch"}
+    assert ("float32", "tenuon") not in seen
+    assert isinstance(choices["cpu"], str)
+    # The precision setting of the user is back, also the setting "auto".
+    assert gpu._precision == "auto"
+    assert any("float32" in line and "torch_kernels" in line for line in lines)
+    assert any("float64" in line and "tenuon" in line for line in lines)
+
+
+def test_tuner_grad_vjp_skips_a_candidate_without_gpu_memory(monkeypatch):
+    """A candidate that runs out of GPU memory is not timed; another error still stops the tuner."""
+    seconds = {("float32", "warp"): 1.0, ("float32", "torch_kernels"): 2.0, ("float32", "torch"): 9.0,
+               ("float64", "warp"): 1.0, ("float64", "torch_kernels"): 2.0, ("float64", "tenuon"): 3.0,
+               ("float64", "torch"): RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB.")}
+    _vjp_step_doubles(monkeypatch, seconds)
+    lines = []
+    choices, times = tuner._measure_grad_vjp("large", None, None, 1, lines.append, quick=False)
+    assert choices["gpu"] == {"float32": "warp", "float64": "warp"}
+    assert "torch" in times["gpu"]["float32"] and "torch" not in times["gpu"]["float64"]
+    assert any("memory" in line for line in lines)
+    # Without memory for any candidate the precision gets no choice: the built-in default applies.
+    for name in ("warp", "torch_kernels", "tenuon"):
+        seconds[("float64", name)] = seconds[("float64", "torch")]
+    choices, times = tuner._measure_grad_vjp("large", None, None, 1, lines.append, quick=False)
+    assert choices["gpu"] == {"float32": "warp"} and times["gpu"]["float64"] == {}
+    seconds[("float64", "warp")] = RuntimeError("bad shape")
+    old = gpu._precision
+    with pytest.raises(RuntimeError, match="bad shape"):
+        tuner._measure_grad_vjp("large", None, None, 1, lines.append, quick=False)
+    assert gpu._precision == old

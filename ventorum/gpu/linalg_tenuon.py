@@ -5,14 +5,20 @@ The Tenuon operator ``DenseLU`` factorizes one square matrix in place (cuSOLVER
 ``getrf``) and solves right-hand sides in place (cuSOLVER ``getrs``). The
 matrix and the right-hand sides must be Fortran-contiguous (column-major). For
 float64 matrices of 256 rows or more the mixed-precision mode keeps a float32
-factor and the float64 matrix and refines the solution in float64. This module
-gives the Fortran-order copy helper, a small stored-factor type and the
-factorize and solve functions that the GPU dense paths call when the Tenuon
-kernel backend is selected. Without Tenuon, or with another kernel backend,
-nothing here imports Tenuon.
+factor and the float64 matrix and refines the solution in float64. The
+mixed-precision iterative refinement follows J. Langou et al., "Exploiting the
+performance of 32 bit floating point arithmetic in obtaining 64 bit accuracy",
+Proc. SC 2006, and N. J. Higham, "Accuracy and Stability of Numerical
+Algorithms", 2nd ed., SIAM, 2002, chapter 12. This module gives the
+Fortran-order copy helper, a small stored-factor type and the factorize and
+solve functions that the GPU dense paths call when the Tenuon kernel backend is
+selected. Without Tenuon, or with another kernel backend, nothing here imports
+Tenuon.
 """
 
 from __future__ import annotations
+
+import threading
 
 import numpy as np
 import torch
@@ -23,14 +29,37 @@ MIXED_MIN_SIZE = 256
 __all__ = [
     "TenuonFactor",
     "MIXED_MIN_SIZE",
+    "consume_solve_run",
     "factorize",
     "factor_bytes",
     "f_order_copy",
     "is_factor",
     "ready",
+    "reset_solve_run",
     "solve",
     "solve_like",
 ]
+
+# Tenuon solves since the last reset, per thread: the marks of GPU solves in
+# parallel threads do not mix.
+_run_state = threading.local()
+
+
+def _note_solve() -> None:
+    """Record that one Tenuon dense solve ran in this thread."""
+    _run_state.count = int(getattr(_run_state, "count", 0)) + 1
+
+
+def reset_solve_run() -> None:
+    """Forget the Tenuon dense solves of earlier GPU solves in this thread."""
+    _run_state.count = 0
+
+
+def consume_solve_run() -> bool:
+    """Return True when a Tenuon dense solve ran in this thread since the reset, and reset the mark."""
+    used = int(getattr(_run_state, "count", 0)) > 0
+    _run_state.count = 0
+    return used
 
 
 class TenuonFactor:
@@ -50,20 +79,30 @@ class TenuonFactor:
         Device bytes that the factorization holds [B].
     mixed : bool
         True when the float64 mixed-precision mode is active.
+    last_refinement_iterations : int
+        Refinement iterations of the last solve [-]. Zero before the first
+        solve, for the plain LU (float32 or float64 below 256 rows) and when
+        the float64 LU fallback ran.
+    refinement_fallback : bool
+        True when the operator used the float64 LU fallback, because the
+        float32 factor was singular or the refinement did not converge.
     """
 
-    __slots__ = ("lu", "dtype", "device", "n", "nbytes", "mixed", "_work")
+    __slots__ = ("lu", "dtype", "device", "n", "nbytes", "mixed", "last_refinement_iterations",
+                 "refinement_fallback", "_work")
     #: Marker used by the panel solver to tell a Tenuon factor from a torch ``(LU, piv)`` tuple.
     is_tenuon_factor = True
 
     def __init__(self, lu, dtype: torch.dtype, device: torch.device, n: int, nbytes: int, mixed: bool,
-                 work: torch.Tensor):
+                 work: torch.Tensor, last_refinement_iterations: int = 0, refinement_fallback: bool = False):
         self.lu = lu
         self.dtype = dtype
         self.device = device
         self.n = int(n)
         self.nbytes = int(nbytes)
         self.mixed = bool(mixed)
+        self.last_refinement_iterations = int(last_refinement_iterations)
+        self.refinement_fallback = bool(refinement_fallback)
         # The Tenuon operator keeps the address of its matrix buffer: keep the buffer alive.
         self._work = work
 
@@ -73,11 +112,13 @@ def is_factor(value) -> bool:
     return isinstance(value, TenuonFactor)
 
 
-def ready(tensor) -> bool:
-    """Return True when the Tenuon DenseLU wrapper serves *tensor*.
+def ready(tensor, family: str = "lattice") -> bool:
+    """Return True when the Tenuon DenseLU wrapper serves *tensor* for the kernel *family*.
 
     The tensor must be a CUDA tensor of float32 or float64, and the resolved
-    GPU kernel backend must be Tenuon. The check does not import Tenuon.
+    GPU kernel backend of *family* must be Tenuon (the 3D panel solves use
+    the family ``"panel3d"``, which a tuned Tenuon choice does not switch).
+    The check does not import Tenuon.
     """
     if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
         return False
@@ -85,7 +126,7 @@ def ready(tensor) -> bool:
         return False
     from ventorum.gpu import tenuon_support
 
-    return tenuon_support.tenuon_selected()
+    return tenuon_support.tenuon_selected(family)
 
 
 def _tenuon_stream(stream):
@@ -184,7 +225,8 @@ def factorize(matrix: torch.Tensor, *, mixed_precision: bool | None = None, stre
         stream = torch.cuda.current_stream(matrix.device)
     lu.factorize(work, stream=_tenuon_stream(stream))
     item = 4 if matrix.dtype == torch.float32 else (12 if mixed else 8)
-    return TenuonFactor(lu, matrix.dtype, matrix.device, n, item * n * n, mixed, work)
+    return TenuonFactor(lu, matrix.dtype, matrix.device, n, item * n * n, mixed, work,
+                        refinement_fallback=bool(getattr(lu, "refinement_fallback", False)))
 
 
 def solve(factor: TenuonFactor, rhs: torch.Tensor, *, stream=None) -> torch.Tensor:
@@ -206,7 +248,10 @@ def solve(factor: TenuonFactor, rhs: torch.Tensor, *, stream=None) -> torch.Tens
     Returns
     -------
     torch.Tensor
-        The solution with the shape of *rhs*, in the dtype of *factor*.
+        The solution with the shape of *rhs*, in the dtype of *factor*. The
+        solve updates ``factor.last_refinement_iterations`` and
+        ``factor.refinement_fallback`` from the Tenuon operator after the
+        solve.
 
     Raises
     ------
@@ -228,6 +273,9 @@ def solve(factor: TenuonFactor, rhs: torch.Tensor, *, stream=None) -> torch.Tens
     if stream is None:
         stream = torch.cuda.current_stream(factor.device)
     factor.lu.solve(work, stream=_tenuon_stream(stream))
+    _note_solve()
+    factor.last_refinement_iterations = int(getattr(factor.lu, "last_refinement_iterations", 0))
+    factor.refinement_fallback = bool(getattr(factor.lu, "refinement_fallback", False))
     return work.squeeze(-1) if squeeze else work
 
 

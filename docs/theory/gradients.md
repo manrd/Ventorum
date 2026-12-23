@@ -244,12 +244,21 @@ The adjoint supports the inputs `"alpha"`, `"beta"`, `"V_inf"`, `"rho"`, `"h"`,
 lattice; `"linear"`, `"nonlinear"` and `"fourier"` use the linear lifting line (the
 coupling does not use the nonlinear section law). The 3D panel solver (`"panel3d"`)
 is refused with `GradientScopeError`: its coupling has no adjoint in this stage.
-A vortex lattice with `fixed_control_points=True` and a section lift slope other
-than 2 pi is refused with `GradientScopeError`: the coupling assembles the raw
-influence matrix, while the fixed-point reference model recomputes the control
-points from the section slope, so the adjoint would not be the derivative of the
-production matrix. With the default slope of 2 pi the two matrices agree and the
-gradient is available.
+The reference copy of the lattice is built from the production lattice of the
+coupling, so it has the same control points. With `fixed_control_points=True` the
+vortex-lattice coupling keeps the control points at three quarters of each panel
+and assembles the raw influence matrix, without the section slope rows of the
+inviscid fixed-point solve (the modified alpha method, see
+[Viscous alpha correction](viscous_alpha_correction.md)). The reference copy then
+has no section slope rows either, on the CPU and on the GPU, and the gradient is
+available for every section lift slope. A copy with the control-point shift
+`a0 / (2 pi)` or with the section slope rows would differentiate another matrix;
+the backward-error check of the V1 state (below) refuses such a copy for a float64 and
+for a float32 production solve.
+`tests/test_viscous_gradients.py`
+checks the gradients against central differences of `solve_viscous` at 1e-8 for
+the section slopes 2 pi, 5.5 and 4 (rectangular, tapered, swept, cambered and
+flapped wings, in free air and in ground effect).
 The inputs `"nodes"`, `"planform"`, `"sections"`, `"controls"`, `"mach"`, `"phi"` and
 the body rates are refused with a reason in this stage (the message names `"phi"`
 without a specific reason). A polar table that varies with a
@@ -324,6 +333,91 @@ vortex lattice (about 5e-4 relative), above the 0.1 * rtol = 1e-4 relative
 comparison threshold of the 1e-3 float32 gradient tolerance, so 1e-3 would skip
 every component. The 1e-2 tolerance
 compares the gradients at the float32 level.
+
+### Backward-error check of the V1 state
+
+The forward check of the V1 path compares the loads of the reference copy with the
+production result. These loads come from the production circulation, so the
+comparison cannot see a wrong matrix of the reference copy. The V1 path therefore
+also checks that the production state solves the lattice part `R1 = 0` of the
+coupled system of the reference copy. With the production circulation `g`, the
+converged corrections `delta` and the correction column `B`, it computes the
+componentwise backward error (Oettli and Prager 1964; Higham 2002, theorem 7.3)
+
+```text
+omega = max_i |A g - rhs - B delta|_i / (|A| |g| + f)_i
+f_i   = max(|rhs + B delta|_i, sum_k |t_ik| + sum_j |B_ij| |delta_j|)
+```
+
+with the magnitude of the onset terms `t_ik` of each row before they cancel (as in the
+backward-error check of the inviscid gradients below) and of the correction terms.
+An error of column `j` of `A` has the factor `g_j` in this value. So the state does not
+show a wrong column whose circulation is zero (a wing at zero lift, or a fin at zero
+sideslip), but the gradient uses that column. The check therefore takes the same
+measure for the response of the production solve to one equal correction of all strips.
+This correction loads all strips. With the production response `Y` (the change of `g`
+per unit correction of each strip, thus `A Y = B`) and a vector `e` of ones:
+
+```text
+omega_e = max_i |A Y e - B e|_i / (|A| |Y e| + |B e|)_i
+```
+
+The larger of the two values must be below the limit. The check does not use the
+columns of `A Y = B` one by one: very near the ground the float32 round-off of a single
+column is larger than a small defect.
+
+The check runs in float64, the precision of the V1 adjoint. Above its limit the call
+raises `GradientScopeError`: the gradient would not be the derivative of the reported
+result. The limit follows the precision of the production solve:
+
+* A float64 solve (CPU or GPU) has the limit 1e-6 of the float64 check of the inviscid
+  gradients. A correct state is at the float64 round-off, far below this limit.
+* A float32 solve (GPU) has the limit 2e-5. This solve refines its solution with float64
+  residuals. So the round-off floor of a correct state is the relative error of one
+  float32 matrix entry whose terms do not cancel, 32 `u` = 1.9e-6 (`u = 2^-24`). Above
+  this floor the result has a note that gives the value and recommends the strict check
+  in float64.
+
+The result notes always give the two values and the limit.
+
+The two values show an error of the matrix or of the right-hand side only. They do not
+show an error in the section part of the adjoint. The equation `A g = rhs + B delta`
+holds for each correction `delta`, because the lattice solve contains the correction. So
+these errors leave both values at the round-off:
+
+* a wrong polar slope, or a wrong lift response in the coupling Jacobian;
+* a wrong derivative of `B`;
+* a state that does not satisfy the strip relation `r = 0`. A coupling that did not
+  converge is refused before the check. A large tolerance `tol` of the coupling is not
+  refused, and then the gradient is less accurate.
+
+The tests against central differences of `solve_viscous` cover these parts. For another
+case, use `check_gradients`.
+
+`validation/v1_backward_error.py` measures the two values on correct reference copies
+and on copies with a defect that the script makes on purpose. The two defects are the
+control-point shift `a0 / (2 pi)` on a lattice with fixed control points, and the section
+slope rows. The last column gives the largest relative difference of the gradient. For a
+correct copy it is the difference from the gradient of the CPU in float64. For a defect it
+is the difference from the gradient of the correct copy.
+
+:::{include} ../_v1_backward_error.inc
+:start-after: <!-- v1-backward-error-table:start -->
+:end-before: <!-- v1-backward-error-table:end -->
+:::
+
+A correct state is at the round-off of its production solve, also past the stall. Very
+near the ground the influence of the wing and the influence of its image almost cancel in
+the matrix. The float32 error of an entry is then large relative to the entry, and a
+correct float32 state is above the float32 floor. The two limits come from the table:
+
+:::{include} ../_v1_backward_error.inc
+:start-after: <!-- v1-backward-error-limits:start -->
+:end-before: <!-- v1-backward-error-limits:end -->
+:::
+
+The check uses the componentwise form, because the bound of the float32 entries holds
+for each row. The norm-wise ratio `|R1| / |rhs + B delta|` has no such bound.
 
 ### Lifting-line node gradients
 
@@ -680,11 +774,12 @@ ground effect `h` is the height of the moment reference point, and the ground pl
 its images follow the inputs; a ground strike raises as in `analyze`.
 
 The forward check and the backward-error check below describe the inviscid gradients.
-The V1 viscous coupling path checks only the forward output difference (limits 1e-8 in
-float64 and 1e-4 in float32; see "GPU and precision behaviour of the V1 adjoint"
-above) and the conditioning of the coupling Jacobian (a reciprocal condition number
-below 1e-12 is refused and below 1e-8 gives a note); it does not compute the
-componentwise backward error of the production circulation.
+The V1 viscous coupling path has its own checks: the forward output difference (limits
+1e-8 in float64 and 1e-4 in float32; see "GPU and precision behaviour of the V1
+adjoint" above), the conditioning of the coupling Jacobian (a reciprocal condition
+number below 1e-12 is refused and below 1e-8 gives a note) and the componentwise
+backward error of its production state in the lattice system of the reference copy
+(see "Backward-error check of the V1 state" above).
 
 The forward check runs at every call: the differentiated reference copy also gives the
 output values. Above 1e-10 relative difference (when the gradients and the production
@@ -827,8 +922,10 @@ device and the size class, else the default backend of the device: Numba (then C
 then numpy) on the CPU, Warp on the GPU, and the PyTorch reference copy on a GPU without
 Warp. `method="kernels"` takes the forced or the default compiled backend and raises
 `ValueError` when the device has no compiled backend. `method="reference"` takes the
-PyTorch reference copy. `GradientResult.partials` names the path and the backend (for example
-`"kernels:numba"` or `"reference:torch"`); `GradientResult.method` stays `"adjoint"`.
+PyTorch reference copy. `GradientResult.partials` names the path and the backend that ran (for
+example `"kernels:numba"` or `"reference:torch"`); `GradientResult.method` stays `"adjoint"`.
+The optional Tenuon kernels of the GPU run in float64 only: float32 partials with a Tenuon
+choice run on Warp or the PyTorch kernels, and a note gives the reason.
 
 Device and precision: the gradients run on the device of the production solve (the
 device selection of `ventorum.gpu`). The gradient partials and the adjoint solve use the

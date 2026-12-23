@@ -1,5 +1,6 @@
 """Check the tuning and GPU guidance against the settings and work estimates."""
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -88,8 +89,49 @@ def test_tenuon_dense_solve_documentation_matches_the_code():
     assert "Newton step solves" in pl12 and "large float32 direct solves" in pl12
     assert "Tenuon DenseLU" in pl12
     arch = " ".join(_page("design/performance_architecture").split())
-    assert "`dense_solve` is the documented placeholder" in arch
+    assert '`"dense_solve"` names the solver of the dense systems' in arch
     assert "Tenuon `DenseLU`" in arch
+
+
+def test_tenuon_mixed_dense_solve_documentation():
+    """The GPU documents state the mixed-precision panel solve and its record keys; a script gives its agreement."""
+    guide = " ".join(_page("user/how_to_gpu").split())
+    panel = " ".join(_page("user/how_to_panel3d").split())
+    measured = (_DOCS / "_measured.inc").read_text(encoding="utf-8")
+    block = measured.split("<!-- tenuon-mixed-solve:start -->")[1].split("<!-- tenuon-mixed-solve:end -->")[0]
+    assert all(term in block for term in ("CL", "CDi", "Cm", "free air", "ground effect", "relative"))
+    for text in (guide, panel):
+        assert "tenuon_mixed" in text and "refinement_steps" in text
+        assert "256" in text and "mixed" in text
+        assert "<!-- tenuon-mixed-solve:start -->" in text
+        # No measured agreement is typed in the pages.
+        assert "2.897e-14" not in text and "4.144e-12" not in text
+
+
+def test_backend_guide_states_the_path_limit_of_the_record_files(tmp_path, monkeypatch):
+    """The longest configuration folder on Windows follows from the name of the temporary file of a write."""
+    names = []
+    real = os.replace
+
+    def replace(src, dst):
+        names.append(Path(src).name)
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    profile._write_text_atomic(tmp_path / profile.PROFILE_FILENAME, "{}")
+    # A Windows path has at most 259 characters: the folder, a backslash and the temporary name.
+    longest = 259 - 1 - len(names[0])
+    assert abs(longest - 200) <= 5
+    assert "a path of at most about 200 characters" in _page("user/how_to_backends")
+
+
+def test_gpu_guide_states_the_tolerances_of_the_tenuon_parity_check():
+    from ventorum.gpu.tenuon_parity import TOLERANCES
+
+    text = " ".join(_page("user/how_to_gpu").split())
+    names = {key: f"{value:.0e}".replace("e-0", "e-") for key, value in TOLERANCES.items()}
+    assert (f"relative tolerance {names['float64']} in float64, {names['float32']} in float32 and "
+            f"{names['float32_output']} for float32 output of a float64 kernel") in text
 
 
 def test_environment_lists_gpu_kernel_backends():

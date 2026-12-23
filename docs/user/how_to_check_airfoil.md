@@ -157,9 +157,12 @@ select one.
 
 When a solve at a closed sharp edge converges, the solver also solves the
 same case from the other start route that it has: a cold start after a
-warm start, or a warm start from 1 and 2 deg below after a cold start. If
-both converge and Cl, Cd or Cm differ by more than `TWO_SOLUTION_TOL`
-(1e-4), the result is flagged:
+warm start, and for both entries warm seeds 1 to 4 deg below the angle
+(with the 0 deg seed for small angles, and the previous converged angle
+of a sweep). Both routes solve the same mesh; a sharp-edge bisection of
+the other route is not a second solution. If both converge and Cl, Cd or
+Cm differ by more than `TWO_SOLUTION_TOL` (1e-4; 2e-4 for a batch solve
+with `dtype="float32"`, which is less accurate), the result is flagged:
 
 - the reason of the angle holds a note that starts with
   `two converged solutions` and names both solutions (Cl, Cd and Cm of
@@ -169,6 +172,19 @@ both converge and Cl, Cd or Cm differ by more than `TWO_SOLUTION_TOL`
   `limits` and `spread` of Cl, Cd and Cm, and the trust rating;
 - the loads of the row stay those of the start route that the solver used,
   so a case with one solution does not change.
+
+The check runs only when the Newton tolerance `tol` is well below this
+limit (`100 * tol <= TWO_SOLUTION_TOL`, for example `tol <= 1e-6`). With
+a larger tolerance the solver refuses the check, and the reason of each
+converged angle of a closed sharp edge gets the note "not checked for a
+second converged solution: the Newton tolerance is too large for the
+comparison limit". The agent airfoil tool solves a closed sharp edge at
+`tol = 1e-6` while its check is on, so the check runs there too. Its other
+solves keep `tol = 1e-4`. When the check finds two solutions, the agent tool
+gives the values of the solution with the higher lift and names both in its
+warnings. `solve_viscous` keeps the solution of its start route. Neither
+choice is a proof: the check cannot say which solution is right. Compare such
+an angle with a second method.
 
 The trust rating is graded. It is `UNRELIABLE` when Cl, Cd or Cm differs
 by more than `max(1 % of |value|, absolute limit)`, with the absolute
@@ -195,16 +211,30 @@ The check costs work. Set `check_two_solutions=False` (on `solve_viscous`,
 on a `ViscousCase` of the batch, on `solve_viscous_flapped`, on
 `Ventorum2DPolarSource.polar` or on the agent airfoil tool) to skip it.
 The reason of each converged angle of a closed sharp edge then ends with
-"not checked for a second converged solution". An open or blunt edge is
-never checked and gets no note. The option does not change the loads.
+"not checked for a second converged solution". A Newton tolerance above
+`TWO_SOLUTION_TOL / 100` gives the same note with the reason that the
+tolerance is too large. An open or blunt edge is never checked and gets
+no note. With `hysteresis=True` the descending pass still runs. An angle
+where it finds a second solution keeps that record, and it gets no such
+note. The option does not change the loads of `solve_viscous`. Only in the
+agent airfoil tool it also sets the Newton tolerance (1e-6 with the check,
+1e-4 without) and selects the solution with the higher lift of a flagged
+pair. The loads of the two settings can thus differ.
 
 A polar sweep keeps the solution of the continuation from the neighbouring
 converged angle. The live 2D polar source keeps a flagged angle with that
 solution and carries its rating in `two_solution_rating`. The V1 coupling
 adds a trust note that names the surface, the section polar and the
 flagged angles, and it lowers the trust of the strips that read an
-interval whose PCHIP interpolation uses a flagged angle. `build_polar_table` stores the value of the
-flagged angle (a table has no rating field).
+interval whose PCHIP interpolation uses a flagged angle. The note lists
+the flagged angles of every
+section polar of the strips of a multi-section wing, also of a polar
+that no flagged strip reads; the strip count, the UNRELIABLE level and
+the trust penalty come from the flagged strips only. The moment-only 3D
+panel coupling records no two-solution strips, note or trust factor.
+`build_polar_table` stores the rating per (Re, flap, height, alpha) knot;
+`at` gives the worst rating of the bracketing knots that the interpolation
+reads, and `to_npz`/`from_npz` keep it (an older file reads None).
 
 In float32 (`solve_viscous_batch(..., dtype="float32")`), a sweep at a
 closed sharp trailing edge can follow the other branch of the two
@@ -214,9 +244,26 @@ and the V1 coupling use float64) for polars at closed sharp trailing
 edges.
 
 The check finds a second solution only when the tried route reaches it. It
-cannot prove that a solution is unique. Its work is in
-`details["two_solutions"]["check_work"]`, not in the public work counters,
-and it can be a large part of the cost of a closed sharp-edge solve. See
+cannot prove that a solution is unique. The branch that a solve takes near
+a fold can also depend on the platform (the CPU and the math libraries),
+and the flag with it. On closed NACA 2412 (160 panels, Re 1e6, 12 deg, one
+angle) one platform gives Cl = 1.3557 with an `UNRELIABLE` flag against
+1.2491, and another platform gives Cl = 1.2491 without a flag
+(measured on 2026-12-22).
+
+The work of the check is in `details["two_solutions"]["check_work"]`, not
+in the public work counters, and it can be a large part of the cost of a
+closed sharp-edge solve. The check and the opened-edge solve together have
+one work limit per angle.
+The work estimate of the agent airfoil tool reserves two such limits for
+each angle that it checks: one for the first check and one for the
+re-check of a restarted row. It reserves nothing where no check runs (an
+open or blunt edge, or the option off). When the limit or a singular
+linear system stops the check before its last route, the reason of the
+angle gets the note "not fully checked for a second converged solution"
+with the cause, and `details["two_solution_check"]` records the route. The
+final row of `solve_viscous_flapped` from
+the deflection continuation is checked too. See
 {doc}`/theory/panel2d_viscous` for the tolerance and the evidence.
 
 ## Inspect a sparse section

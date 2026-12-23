@@ -392,11 +392,18 @@ def _core_group(lattice: VortexLattice) -> np.ndarray:
     return lattice.strip_surface if g is None else g
 
 
-def panel_targets(lattice: VortexLattice, panels: np.ndarray) -> Targets:
-    """Return the target cores and optional VLM boundary terms for these panels."""
+def panel_targets(lattice: VortexLattice, panels: np.ndarray, *, section_rows: bool = True) -> Targets:
+    """Return the target cores and optional VLM boundary terms for these panels.
+
+    A lattice with fixed control points also gives the section slope rows of
+    its boundary system (:mod:`ventorum.aero.section_slope`). Only the matrix
+    assembly uses them, and they need a positive section lift slope. A
+    caller that needs only the cores (a velocity at load points) sets
+    *section_rows* to False.
+    """
     strip = lattice.panel_strip[np.asarray(panels)]
     section = None
-    if lattice.fixed_control_points:
+    if section_rows and lattice.fixed_control_points:
         from ventorum.aero.section_slope import steady_rows
 
         section = (steady_rows(lattice), panels)

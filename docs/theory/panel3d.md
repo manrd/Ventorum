@@ -1234,6 +1234,25 @@ $O(N^3)$ work stays in float32.
 One correction does not guarantee convergence for an ill-conditioned
 system. A small residual alone does not bound the pressure error.
 
+A manual selection of the optional Tenuon GPU kernels changes the dense
+solve of the float64 path. For a system of 256 rows or more, the Tenuon
+`DenseLU` operator factorizes the matrix in float32 and refines the
+solution: it computes the residual and the update in float64 and repeats
+the step until the residual of each column passes a test at the float64
+round-off level. This is the mixed-precision iterative refinement of
+Julie Langou, Julien Langou, P. Luszczek, J. Kurzak, A. Buttari and
+J. Dongarra (*Exploiting the performance of 32 bit floating point
+arithmetic in obtaining 64 bit accuracy*, Proc. SC 2006, also
+[technical report UT-CS-06-574](https://library.eecs.utk.edu/files/ut-cs-06-574.pdf));
+see also Higham (2002, chapter 12). The $O(N^3)$ work stays in float32.
+The refinement gives the accuracy of a float64 LU for a matrix that is not
+too badly conditioned. The residual test bounds the backward error, so the
+error of the solution can grow with the condition number of the system. If
+the refinement does not converge, Tenuon solves the system with a float64
+LU. The dispatch record gives the largest number of refinement steps and
+tells if this fallback ran. The GPU time march uses the same operator for
+its systems.
+
 #### Round-off in independent float64 solves
 
 The CPU and GPU can round a doublet influence differently near a thin

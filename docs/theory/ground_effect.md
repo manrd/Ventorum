@@ -183,7 +183,7 @@ with $\varepsilon$ the machine epsilon of the solve precision (float32 also for 
 
 ## Envelope
 
-- At small gaps a real thick section can lose lift (suction under the wing) or choke the flow; the thin-wing model cannot show this. The trust score lowers the rating below fixed values of $h_\text{min}/c$ (see [Trust score](trust_score.md)).
+- At small gaps and low lift, a real thick section gains less lift than the thin wing of the model. It can also lose lift (suction under the wing) or choke the flow. The thin-wing model cannot show these effects (see [Section thickness near the ground](../user/ground_effect.md#section-thickness-near-the-ground)). The trust score lowers the rating below fixed values of $h_\text{min}/c$ (see [Trust score](trust_score.md)).
 - The lifting-line solvers are refused near the ground (see [Numerical lifting line](numerical_lifting_line.md)). The classical lifting line has no ground effect.
 - The body rates $p$, $q$, $r$ are quasi-steady, at constant height of the reference point (see [Rotation rates](rotation_rates.md)). A heave rate (a vertical velocity, which tilts the free stream against the ground) and unsteady effects are not modelled; `height_derivatives` has no heave-rate column.
 - The finite differences of the sweep derivatives depend on the grid of the sweep; the end points of the height grid are first order. `height_derivatives` uses central differences with fixed steps at one state.

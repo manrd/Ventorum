@@ -174,6 +174,23 @@ The following checks add a warning without a penalty.
 - Morino Kutta condition of the 3D panel method: the condition is linear, so the panel solve has no Kutta iteration (`kutta_converged` is always True and `kutta_iters` is 0) and the convergence flag refers only to the linear solve. The note gives the trailing-edge pressure jump (`kutta_residual`) when the result has it (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
 - Mean-line lattice conditioning: on a vortex lattice on a cambered section mean line, straight horseshoe legs would leave the curved mean surface; with narrow strips they passed close to control points of other strips, and the solve was near-singular. The legs now follow the mean surface (see [Vortex kernels](vortex_kernels.md)). The rule stays as a diagnostic: the vortex lattice warns when the strip lift changes by more than 0.3 between neighbouring strips of such a surface (strips at a deflected control are left out).
 
+### Ground proximity text
+
+For a wing, the penalty of `ground_proximity` is the same for all methods. The
+text of the warning depends on the method:
+
+- Vortex lattice, also with the viscous coupling and free-air section polars:
+  the model has no thickness and no viscous effects in the gap. At low lift, a
+  real thick section gains less lift here, or loses lift.
+  [Section thickness near the ground](../user/ground_effect.md#section-thickness-near-the-ground)
+  gives the reason, the sources and the measured size of this effect.
+- Viscous coupling of the vortex lattice with section polars at the strip
+  height: the polars include 2D thickness and viscous effects. The model has no
+  three-dimensional viscous flow in the gap. When only some strips read a polar
+  at their height, the text names both parts.
+- 3D panel method: the method includes the section thickness. It does not model
+  viscous flow in the gap.
+
 ## Sideslip
 
 The calibration covers lift, Trefftz induced drag and pitching moment.

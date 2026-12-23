@@ -36,7 +36,7 @@ def test_panel_profile_round_trip(config_dir):
     data = {"schema": prof.SCHEMA_VERSION, "fingerprint": get_machine_fingerprint(),
             "settings": {"gpu": {"panel3d": entry}}}
     prof.save_profile(data)
-    assert prof.SCHEMA_VERSION == 4
+    assert prof.SCHEMA_VERSION == 5
     assert prof.read_profile() == data
     assert prof.active_profile() == data
     assert prof.tuned_setting("gpu", "panel3d") == entry
