@@ -363,6 +363,16 @@ def test_the_report_lists_each_trust_note_of_a_case_once(tmp_path, runner):
         assert line == f"- {first} ({count} of 6 solves)"
 
 
+def test_the_trust_notes_keep_the_order_of_the_solver(runner):
+    """A note comes where the first solve gave it. A digit in a name is not a number of the note."""
+    solves = [["Height 0.2 m.", "Wing1: thick.", "Wing2: thick.", "Drag 1e-3."],
+              ["Mach 0.1.", "Height 0.4 m.", "Height 0.5 m.", "Drag 2.5E-3."]]
+    lines = [ln for ln in runner.trust_lines(solves) if ln.startswith("- ")]
+    assert lines == ["- Height 0.2 m. (2 of 2 solves)", "- Wing1: thick. (1 of 2 solves)",
+                     "- Wing2: thick. (1 of 2 solves)", "- Drag 1e-3. (2 of 2 solves)", "- Mach 0.1. (1 of 2 solves)"]
+    assert runner.trust_lines([[], []]) == runner.trust_lines([]) == []
+
+
 def test_the_notes_of_the_lift_sweep_are_not_notes_of_the_case(tmp_path, runner):
     """The sweep goes to 20 deg, where the sections stall. The compared point is at a small angle."""
     case = _case(tmp_path, [WING], [_result("Cm", alpha=None, CL=[0.2])])

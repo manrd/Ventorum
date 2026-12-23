@@ -625,7 +625,10 @@ def trust_lines(notes):
     """
     once = {}
     for solve in notes:
-        for key, text in {NUMBER.sub("#", note): note for note in reversed(solve)}.items():
+        own = {}
+        for note in solve:
+            own.setdefault(NUMBER.sub("#", note), note)
+        for key, text in own.items():
             first, count = once.get(key, (text, 0))
             once[key] = (first, count + 1)
     if not once:
