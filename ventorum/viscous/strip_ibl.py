@@ -789,7 +789,7 @@ def _separation_trust(totals, open_tail):
     cap = 1.0 - sum(value for key, value in factors.items() if key != "error_model")
     score = min(old.score, max(0.0, cap))
     rating = min(old.rating, trust._rating_from_score(score), key=trust.TRUST_RATING_ORDER.index)
-    cl, cdi, ld = trust.uncertainty_bands(totals.CL, totals.CDi, totals.CD_total, score)
+    cl, cdi, ld = trust._rated_bands(totals.CL, totals.CDi, totals.CD_total, score, False, old._lift_effect)
     totals.trust = replace(old, factors=factors, rating=rating, score=score,
                            uncertainty_CL=cl, uncertainty_CDi=cdi, uncertainty_LD=ld)
 

@@ -4306,7 +4306,7 @@ def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_
     rec = "Treat post-stall aerodynamic forces with caution; compare both solution branches."
     if rec not in recommendations:
         recommendations.append(rec)
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(
         trust, score=score, rating=rating, factors=factors,
         uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
@@ -4351,7 +4351,7 @@ def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CD
         rating = _rating_from_score(score)
         if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
             rating = trust.rating
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(
         trust, score=score, rating=rating, factors=factors,
         uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
@@ -4500,7 +4500,7 @@ def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: f
         return trust
     score = min(trust.score, limit)
     factors = {**trust.factors, "float32_refinement": trust.score - score}
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(trust, score=score, rating=cap, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=list(trust.warnings), recommendations=list(trust.recommendations))
@@ -4545,7 +4545,7 @@ def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total:
     recommendations = list(trust.recommendations)
     if NONCONVERGENCE_RECOMMENDATION not in recommendations:
         recommendations.append(NONCONVERGENCE_RECOMMENDATION)
-    unc_cl, unc_cdi, unc_ld = uncertainty_bands(CL, CDi, CD_total, score)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, False, trust._lift_effect)
     return dataclasses.replace(trust, score=score, rating=rating, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=[*trust.warnings, NONCONVERGENCE_WARNING],
@@ -4714,10 +4714,14 @@ def uncertainty_bands(CL: float, CDi: float, CD_total: float | None, score: floa
     return _rated_bands(CL, CDi, CD_total, score, False)
 
 
-def _rated_bands(CL, CDi, CD_total, score, drag_limited):
-    """Return the bands [-]. Use zero score for drag alone at the clearance limit."""
+def _rated_bands(CL, CDi, CD_total, score, drag_limited, lift_effect=0.0):
+    """Return the bands [-]. Use zero score for drag alone at the clearance limit.
+
+    The lift band is not smaller than *lift_effect* [-], the estimate of the
+    thickness effect of the thick-wing ground rule (:mod:`ventorum.core._thick_wing`).
+    """
     fidelity_factor = 1.0 - score
-    unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
+    unc_cl = max(0.015, lift_effect, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
     if drag_limited:
         fidelity_factor = 1.0
     unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
@@ -4735,6 +4739,7 @@ def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], i
     cdi = np.array([cases[k].get("CDi", 0.0) for k in indices])
     cd_total = np.array([cases[k].get("CD_total") or 0.0 for k in indices])
     fidelity = 1.0 - np.array([results[k].score for k in indices])
+    floor = np.array([max(0.015, results[k]._lift_effect) for k in indices])
     # Separate ufuncs keep the scalar order. np.where keeps the first
     # argument of max(floor, value) when value is NaN, as Python does.
     with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
@@ -4744,7 +4749,7 @@ def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], i
         cd_tot = np.where(cd_total > 0.0, cd_total, np.where(cdi > 1e-6, cdi, 0.02))
         ld_ratio = cl / cd_tot
         unc_ld = np.abs(ld_ratio) * (0.05 + 0.30 * fidelity)
-    bands = np.stack((np.where(unc_cl > 0.015, unc_cl, 0.015),
+    bands = np.stack((np.where(unc_cl > floor, unc_cl, floor),
                       np.where(unc_cdi > 0.0004, unc_cdi, 0.0004),
                       np.where(unc_ld > 0.2, unc_ld, 0.2)), axis=1).tolist()
     for k, (u_cl, u_cdi, u_ld) in zip(indices, bands):
@@ -5642,14 +5647,16 @@ def _evaluate_aerodynamic_trust_case(
         rating = "MODERATE"
 
     # Heuristic bands (not calibrated against data).
+    lift_effect = 0.0 if thick is None else thick[2]
     unc_cl = unc_cdi = unc_ld = 0.0
     if _batch_context is None or not _batch_context["defer_uncertainty"] or type(score) is not float:
-        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits))
+        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits), lift_effect)
 
     return TrustScore(
         score=score,
         rating=rating,
         _drag_limited=bool(limits),
+        _lift_effect=lift_effect,
         uncertainty_CL=unc_cl,
         uncertainty_CDi=unc_cdi,
         uncertainty_LD=unc_ld,

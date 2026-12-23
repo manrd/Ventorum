@@ -890,7 +890,7 @@ def _build_unsteady_trust(
                          trust_copy.uncertainty_LD) = _rated_bands(
                             float(base_totals.CL), float(base_totals.CDi),
                             getattr(base_totals, "CD_total", None), float(trust_copy.score),
-                            trust_copy._drag_limited)
+                            trust_copy._drag_limited, trust_copy._lift_effect)
                 trust_copy.recommendations.extend(
                     msg for msg in worst_recommendations if msg not in trust_copy.recommendations
                 )
@@ -932,7 +932,7 @@ def _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mac
                      trust_copy.uncertainty_LD) = _rated_bands(
                         float(base_totals.CL), float(base_totals.CDi),
                         getattr(base_totals, "CD_total", None), float(trust_copy.score),
-                        trust_copy._drag_limited)
+                        trust_copy._drag_limited, trust_copy._lift_effect)
 
 
 def dynamic_derivatives(

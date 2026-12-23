@@ -295,7 +295,7 @@ def _add_viscous_notes(
     ``peak_local_mach`` [-] above 0.3, the compressibility factor gets
     the penalty of the steady local-Mach envelope rule.
     """
-    from ventorum.core.trust import NOT_CONVERGED_PENALTY, _compressibility_penalty, uncertainty_bands
+    from ventorum.core.trust import NOT_CONVERGED_PENALTY, _compressibility_penalty, _rated_bands
     from ventorum.unsteady.dynamic_stall import LOCAL_MACH_NOTE, NOT_CONVERGED_NOTE
 
     for note in notes:
@@ -325,9 +325,9 @@ def _add_viscous_notes(
     trust.score = min(trust.score, cap)
     trust.rating = _rating_from_score(trust.score)
     if base_totals is not None:
-        trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD = uncertainty_bands(
+        trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD = _rated_bands(
             float(base_totals.CL), float(base_totals.CDi),
-            getattr(base_totals, "CD_total", None), float(trust.score))
+            getattr(base_totals, "CD_total", None), float(trust.score), False, trust._lift_effect)
 
 
 def _pack_panel_fields(result, out):

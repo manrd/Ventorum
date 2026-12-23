@@ -240,9 +240,19 @@ the case:
   the result of the vortex lattice.
 
 The rule is a cap. It is not calibrated against measurements, and the loads do
-not change. The band `uncertainty_CL` of the trust score is a heuristic value. It
-is usually smaller than the effect of the thickness. The difference between the
-lifts of the two solvers is a better measure of the error.
+not change. The band `uncertainty_CL` of the trust score is a heuristic value. The
+effect of the thickness does not go to zero with the lift, so the band of a result
+with this rule is not smaller than an estimate of the effect:
+
+$$\Delta C_L = 0.05\,C_{L,\mathrm{lim}} + r\,(C_{L,\mathrm{lim}} - C_L),
+\qquad r = \frac{t/2}{\bar h - t/2}$$
+
+$C_{L,\mathrm{lim}}$ is the limit of the lift coefficient and $t$ the mean
+thickness [m]. $\bar h$ [m] is the mean clearance of the lattice sheet. The lift of
+the 3D panel method already contains the effect. Its slope is $r/(1 + r)$, and its
+mean clearance of the skin is $\bar h - t/2$. The text below the table tells you how
+often the band covers the measured effect. The estimate is usually too large. The
+difference between the lifts of the two solvers is a better measure of the error.
 
 ## References
 

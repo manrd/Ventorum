@@ -26,6 +26,10 @@ Definitions
 * Measured limit: the largest lift coefficient of a solver at which the
   thickness effect is :data:`LEVEL` of the lift. It is the linear
   interpolation between two angles of attack.
+* Band: ``uncertainty_CL`` of the trust score [-]. For a result with the rule
+  it is not smaller than an estimate of the thickness effect
+  (``ventorum.core._thick_wing.thickness_effect``). :func:`check` compares it
+  with the measured effect.
 
 Both solvers are inviscid. The script compares two models. It does not compare
 a model with a measurement. In a wind-tunnel test of thick wings the measured
@@ -62,7 +66,9 @@ GAPS = (0.12, 0.2, 0.3, 0.44, 0.6, 0.69, 0.8)
 #: Angles of attack [deg], in increasing order.
 ALPHAS_DEG = (-6.0, -2.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
 #: Thickness effect that sets the measured limit, as a fraction of the lift [-].
-LEVEL = 0.05
+LEVEL = rule.LEVEL
+#: Smallest part of the cases with the rule whose band covers the effect [-].
+COVERAGE = 0.95
 #: Free-stream speed [m/s].
 V_INF = 30.0
 #: Meshes: spanwise panels per semi-span and chordwise panels [-]. A slow test
@@ -167,7 +173,7 @@ def measure_wing(gaps: tuple[float, ...] = GAPS, alphas_deg: tuple[float, ...] =
     dict
         ``wing`` (the data of the rule for this wing, or None for a thin
         wing), ``effect`` (the thickness effect [-]) and one dictionary per
-        solver: ``CL``, ``h_over_c`` and ``band`` (the heuristic band
+        solver: ``CL``, ``h_over_c`` and ``band`` (the band
         ``uncertainty_CL`` of the trust score) [-], and ``on`` (True where the
         result has the rule). Each array has one row per height and one column
         per angle.
@@ -244,8 +250,10 @@ def cases(data: dict) -> dict[str, np.ndarray]:
     rule, ``beyond`` True where the effect is larger than the band
     ``uncertainty_CL`` of the trust score and ``high`` True above the height
     limit of the vortex lattice, where only the 3D panel method has the rule.
+    ``ratio`` is the band divided by the effect [-], infinite without a
+    positive effect.
     """
-    out = {"share": [], "CL": [], "on": [], "beyond": [], "high": []}
+    out = {"share": [], "CL": [], "on": [], "beyond": [], "high": [], "ratio": []}
     for wing in data.values():
         for solver in SOLVERS:
             low = wing[solver]["h_over_c"] < rule.HEIGHTS[solver][0]
@@ -254,7 +262,9 @@ def cases(data: dict) -> dict[str, np.ndarray]:
             out["share"].append(wing["effect"][low] / np.maximum(np.abs(lift), 1e-6))
             out["CL"].append(lift)
             out["on"].append(wing[solver]["on"][low])
-            out["beyond"].append(wing["effect"][low] > wing[solver]["band"][low])
+            effect, band = wing["effect"][low], wing[solver]["band"][low]
+            out["beyond"].append(effect > band)
+            out["ratio"].append(np.divide(band, effect, out=np.full(band.shape, math.inf), where=effect > 0.0))
     return {key: np.concatenate(values) for key, values in out.items()}
 
 
@@ -268,7 +278,8 @@ def summary(data: dict) -> dict[str, float]:
     at a negative lift, below and above that limit. ``early`` [%] is the part of the cases with the rule and a
     positive lift whose effect is below :data:`LEVEL`. ``beyond`` [%] is the
     part of the cases with the rule whose effect is larger than the band
-    ``uncertainty_CL`` of the trust score.
+    ``uncertainty_CL`` of the trust score, and ``ratio`` the median of the
+    band divided by the effect [-] in the cases with the rule.
     """
     flat = cases(data)
     share, lift, on, high = 100.0 * flat["share"], flat["CL"], flat["on"], flat["high"]
@@ -277,21 +288,26 @@ def summary(data: dict) -> dict[str, float]:
             "missed_high": float(share[~on & high].max(initial=0.0)),
             "negative": float(share[(lift < 0.0) & ~high].min(initial=math.inf)),
             "negative_high": float(share[(lift < 0.0) & high].min(initial=math.inf)),
-            "early": 100.0 * float(np.mean(early)), "beyond": 100.0 * float(np.mean(flat["beyond"][on]))}
+            "early": 100.0 * float(np.mean(early)), "beyond": 100.0 * float(np.mean(flat["beyond"][on])),
+            "ratio": float(np.median(flat["ratio"][on]))}
 
 
 def check(data: dict) -> None:
     """Check that the rule of the solver results describes the measured effect.
 
     Without the rule, the effect must be below 1.5 times :data:`LEVEL`. Each
-    case with a negative lift must have the rule. A measurement that does not
-    show this raises ``RuntimeError``.
+    case with a negative lift must have the rule. The band of the trust score
+    must cover the effect in at least :data:`COVERAGE` of the cases with the
+    rule. A measurement that does not show this raises ``RuntimeError``.
     """
     flat, numbers = cases(data), summary(data)
     if numbers["missed"] > 150.0 * LEVEL:
         raise RuntimeError(f"A result without the rule has a thickness effect of {numbers['missed']:.1f} % of its lift.")
     if not np.all(flat["on"][flat["CL"] <= 0.0]):
         raise RuntimeError("A result with a zero or negative lift does not have the rule.")
+    if numbers["beyond"] > 100.0 * (1.0 - COVERAGE):
+        raise RuntimeError(f"The band uncertainty_CL is smaller than the thickness effect in {numbers['beyond']:.1f} % of "
+                           f"the cases with the rule. The limit is {100.0 * (1.0 - COVERAGE):.0f} %.")
 
 
 def _columns() -> list[tuple[float, str]]:
@@ -339,8 +355,8 @@ def text(data: dict) -> str:
         f"There are {numbers['n']} cases of both solvers below their height limits. "
         f"Without the rule, the thickness effect is at most {numbers['missed']:.1f} % of the lift. "
         f"Of the cases with the rule and a positive lift, {numbers['early']:.0f} % have an effect below "
-        f"{100 * LEVEL:g} %. In {numbers['beyond']:.0f} % of the cases with the rule, the effect is larger than the "
-        "band `uncertainty_CL` of the result.\n\n"
+        f"{100 * LEVEL:g} %. The band `uncertainty_CL` covers the effect in {100.0 - numbers['beyond']:.1f} % of the "
+        f"cases with the rule. The median of the band is {numbers['ratio']:.1f} times the effect.\n\n"
         f"The limit of the lift coefficient falls with the height. It is zero when the mean clearance is one mean "
         f"chord. At the heights of the table above h/c = {lattice:g}, the measured limit of the 3D panel method is "
         f"{ratio.min():.0f} % to {ratio.max():.0f} % of the limit of the rule. The rule thus starts at a higher lift "

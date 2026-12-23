@@ -1262,6 +1262,12 @@ a minor version can change a public interface.
   valid. A former run with Tenuon stored its polars under this same key. If
   you ran the 2D solver with Tenuon before this change, clear the cache once:
   `ventorum.aero.polar_cache.PolarCache().clear()`.
+- The band `uncertainty_CL` of a result with the ground rule for a thick wing
+  is not smaller than an estimate of the thickness effect. The effect does not go
+  to zero with the lift, so the former band was too small at low lift. The
+  estimate comes from the lift limit of the rule and from the half thickness in
+  the gap. `validation/thick_wing_ground.py` shows the part of its cases that the
+  band covers, and it stops below 95 %. The loads and the ratings do not change.
 - A trust score of exactly a rating limit gets the rating of the manual. The
   penalties 0.20 and 0.40 (for example a strong ground effect and a saw-tooth
   in the circulation) give the score 0.40, the lowest LOW score. Before, the

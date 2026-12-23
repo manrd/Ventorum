@@ -144,7 +144,7 @@ still set the reported aspect ratio and the coefficient references.
 | `negative_drag` | all | Cap: a total drag (`CD_total`, or `CDi` when there is no profile drag) or a total profile drag `CDp` below `-NEGATIVE_DRAG_TOLERANCE` (1e-8, a round-off allowance), or a negative section profile drag of a strip (the polar drag in use), gives the full penalty and the rating UNRELIABLE. A negative drag is not physical; the input checks refuse a negative section drag (`Cd0`, `Cd_data`) | |
 | `post_stall_branch` | viscous coupling by angle-of-attack correction (lattice solvers and 3D panel method) | Cap: a strip is past the maximum lift of its polar (section slope at or below zero), and the branch search finds more than one converged solution: their CL differ by more than `ventorum.viscous.alpha_correction.BRANCH_CL_DIFFERENCE`. The post-stall result is not unique. The penalty is `ventorum.core.trust.POST_STALL_BRANCH_PENALTY` | [Viscous alpha correction](viscous_alpha_correction.md) |
 
-The penalty values and the thresholds of the caps are in the code; they are design settings, not calibrated values (the drag rule and the panel shape rules of the 3D panel method come from the mesh-error study below). The cap score is $1 - \min(1, \sum \text{penalties})$ over the caps; the score is the smaller of the cap score and the error-model score. The uncertainty bands grow with $1 - \text{score}$, with fixed coefficients; this is why they are not error bars. The notes of the solver (for example a lifting line near the ground) are added to the warnings.
+The penalty values and the thresholds of the caps are in the code; they are design settings, not calibrated values (the drag rule and the panel shape rules of the 3D panel method come from the mesh-error study below). The cap score is $1 - \min(1, \sum \text{penalties})$ over the caps; the score is the smaller of the cap score and the error-model score. The uncertainty bands grow with $1 - \text{score}$, with fixed coefficients; this is why they are not error bars. The band of the lift has one more lower bound for a [thick wing near the ground](#thick-wing-near-the-ground). The notes of the solver (for example a lifting line near the ground) are added to the warnings.
 
 The default body mesh spheroid range is:
 
@@ -234,6 +234,23 @@ Two of its factors have a simple meaning:
   quarter-chord line and in the free stream. The normal component alone sets the
   pressures of a long swept wing
   ([Jones, 1947](https://ntrs.nasa.gov/citations/19930091936)).
+
+The band `uncertainty_CL` of a result with the rule is not smaller than this
+estimate of the thickness effect:
+
+$$\Delta C_L = 0.05\,C_{L,\mathrm{lim}} + r\,(C_{L,\mathrm{lim}} - C_L),
+\qquad r = \frac{t/2}{\bar h - t/2}$$
+
+$C_{L,\mathrm{lim}}$ is the limit of the lift coefficient and $t$ the mean
+thickness. At the limit the effect is 5 % of the lift, which defines the limit. The
+effect grows when the lift falls. The slope $r$ of the vortex lattice is the half
+thickness divided by the gap below the skin, with the mean clearance $\bar h$ of the
+sheet. The lift of the 3D panel method already contains the effect. From its lift
+$C_L - \Delta C_L$, the same line has the slope $r/(1 + r) = (t/2)/\bar h$. The slope is
+an estimate, not a theory. `validation/thick_wing_ground.py` compares the band with
+the measured effect and stops when it covers less than 95 % of the cases with the
+rule. The [user page](../user/ground_effect.md#rating-of-a-thick-wing-at-low-lift)
+gives the result. The bands of the drag and of L/D do not have this term.
 
 The clearance ratio falls when the wing goes down, and the limit of the lift
 coefficient rises. The sum of the two ground penalties thus never falls when the
